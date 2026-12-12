@@ -5,17 +5,20 @@ use std::{collections::BTreeMap, fs, path::Path};
 
 use sha2::{Digest, Sha256};
 
-const CORE: [(&str, &str); 3] = [
+const CORE: [(&str, &str); 4] = [
     ("0001_users.sql", "7278373422e0b100ece70c13a1c8a6c2da50f2f9d249f9699b5f5b38b160b1d3"),
     ("0002_role.sql", "85a0b6612393a73413088a60c6ad216cd6a155d655933d97a1f64bb3279d9727"),
     ("0003_seq.sql", "902da430241e81e650cb5fa294eb1d3e174a9be67d5b69435dd52dc3c4e86a2f"),
+    ("0004_users_auth.sql", "4050153bccec6dcbde3947b2737bd9897130ea32ed2db421485dc1c4505df8aa"),
 ];
 
-const EXAMPLE: [(&str, &str); 4] = [
+const EXAMPLE: [(&str, &str); 5] = [
     ("0001_init.sql", "1187cd10ee56bb3d86558effd4a613543ba901293b3bd6fb5e01a5a5accc890b"),
     ("0002_seq.sql", "549bada1a6ea93ffba3c33fb4825e1cef7eea3e14e4c6beff6a9f728607fba81"),
     ("0003_authors.sql", "152c8a2f6a74eb06c73935daf69ba4b05efc9973a87bae45c571d234ec5b7ee6"),
     ("0004_search.sql", "a268a8e5647c96d8299a59dc0a9dca09a688323d58e6d9fd255b7ba66d2263c3"),
+    // Plan 2 of part 3a, Task 8: the note count of an author (after 1d's search, which was released first).
+    ("0005_author_note_count.sql", "81cb2374cccddc36a1256a0d79b94c60f4d8985e4020961b9fe79ee7e552bebf"),
 ];
 
 fn hashes(dir: &Path) -> BTreeMap<String, String> {

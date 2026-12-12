@@ -26,6 +26,25 @@ const ENTRY_RESOLVED: &str = "\0virtual:ferrobase-schema";
 const BUILDER: &str = "@ferrobase/client/schema";
 const ONLY: &str = "a schema may import only the schema builder (@ferrobase/client/schema) and files of its own package";
 
+/// The directories of `<app>/packages`, in name order, as `(package name, directory)`. A link to a directory counts as
+/// a package. This is the one list of packages: the server module's check of the schema modules uses it.
+pub(crate) fn package_dirs(app: &Path) -> Result<Vec<(String, PathBuf)>, BuildError> {
+    let dir = app.join("packages");
+    let mut found = Vec::new();
+    if !dir.is_dir() {
+        return Ok(found);
+    }
+    for entry in std::fs::read_dir(&dir).map_err(io("read", &dir))? {
+        let path = entry.map_err(io("read", &dir))?.path();
+        if path.is_dir() {
+            let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            found.push((name, path));
+        }
+    }
+    found.sort();
+    Ok(found)
+}
+
 /// A path relative to the app, with `/`, as errors name files.
 fn relative(app: &Path, file: &Path) -> String {
     file.strip_prefix(app).unwrap_or(file).to_string_lossy().replace('\\', "/")

@@ -132,10 +132,11 @@ pub fn seq_index_name(table: &str) -> String {
     format!("ix_{table}:{SEQ_COLUMN}")
 }
 
-/// The name of the index on these fields: `ix_<table>:<field1>,<field2>`.
+/// The name of the index on these fields: `ix_<table>:<field1>,<field2>`. One source with the write path, which finds an
+/// index by this name (`ferrobase_data::index_name`).
 #[must_use]
 pub fn index_name(table: &str, fields: &[String]) -> String {
-    format!("ix_{table}:{}", fields.join(","))
+    ferrobase_data::index_name(table, fields)
 }
 
 /// The `CREATE [UNIQUE] INDEX` statement of an index, with its `;`.

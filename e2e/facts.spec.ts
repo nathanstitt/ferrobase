@@ -1,7 +1,7 @@
 import { expect, type Page, test, type WebSocket } from '@playwright/test'
 import { contextList } from './contexts'
 import { type Proxy, startProxy } from './proxy'
-import { testId } from './test-id'
+import { signIn } from './sign-in'
 
 // Fact G of the sync 2a spec (docs/specs/2026-12-02-sync-2a-queries-reconnect-design.md, section 16):
 // a TCP proxy in the harness cuts a page's WebSocket and lets it reconnect, and Playwright's
@@ -79,7 +79,7 @@ test('a cut of the proxy closes the page\'s WebSocket, and after the release a n
         sockets.push({ socket, frames: recordFrames(socket), closed: socket.waitForEvent('close') })
     })
 
-    await page.goto(`http://127.0.0.1:${proxy.port}/?user=${testId('alice')}`)
+    await signIn(page, 'alice', `http://127.0.0.1:${proxy.port}`)
     // What the fact is, whatever the data: once the page is done loading, every `sub` that it sent on the first
     // socket has exactly one answer. It is a snapshot, except for a key subscription whose values a prefetch brought
     // (a `sub` with `keys` and `since`, spec 2b revised section 11.4): its answer is a delta.
@@ -159,8 +159,9 @@ test('holdSockets holds a WebSocket and lets a page load', async ({ page }) => {
     const errors = errorsOf(page)
     proxy.holdSockets()
     const opened = page.waitForEvent('websocket')
-    // `goto` waits for the `load` event: the document and its scripts came through the proxy.
-    await page.goto(`http://127.0.0.1:${proxy.port}/?user=${testId('alice')}`)
+    // The page loads, and its sign-in (HTTP) goes through the proxy: the document, its scripts and the session came
+    // through, and the socket waits.
+    await signIn(page, 'alice', `http://127.0.0.1:${proxy.port}`)
     const socket = await opened
     const received: string[] = []
     socket.on('framereceived', ({ payload }) => received.push(String(payload)))
@@ -178,12 +179,12 @@ test('holdUplink holds what the page sends and lets the server\'s frames through
     const alice = await (await contexts.newContext(browser)).newPage()
     const aliceErrors = errorsOf(alice)
     const aliceSocket = alice.waitForEvent('websocket')
-    await alice.goto(`http://127.0.0.1:${proxy.port}/?user=${testId('alice')}`)
+    await signIn(alice, 'alice', `http://127.0.0.1:${proxy.port}`)
     await expect(alice.getByTestId('notes-count')).toBeVisible()
     const socket = await aliceSocket
     const bob = await (await contexts.newContext(browser)).newPage()
     const bobErrors = errorsOf(bob)
-    await bob.goto(`/?user=${testId('bob')}`)
+    await signIn(bob, 'bob')
     await expect(bob.getByTestId('notes-count')).toBeVisible()
 
     proxy.holdUplink()

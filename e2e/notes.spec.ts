@@ -1,6 +1,6 @@
 import { type BrowserContext, expect, type Page, test as base } from '@playwright/test'
 import { contextList } from './contexts'
-import { testId } from './test-id'
+import { signIn, type UserName } from './sign-in'
 
 interface Opened {
     page: Page
@@ -9,7 +9,7 @@ interface Opened {
 
 // Each test collects the page errors and console errors of the pages it opens; the fixture closes their contexts and
 // asserts that the list is empty when the test ends.
-const test = base.extend<{ open: (user: string) => Promise<Page> }>({
+const test = base.extend<{ open: (user: UserName) => Promise<Page> }>({
     open: async ({ browser }, use, testInfo) => {
         const contexts = contextList()
         const opened: Opened[] = []
@@ -23,8 +23,8 @@ const test = base.extend<{ open: (user: string) => Promise<Page> }>({
     },
 })
 
-// Opens a page of the user named `user` in `context`: the URL holds the user id, `testId(user)`.
-const openPage = async (context: BrowserContext, user: string): Promise<Opened> => {
+// Opens a page of the user named `user` in `context`: the page signs in as that user.
+const openPage = async (context: BrowserContext, user: UserName): Promise<Opened> => {
     const page = await context.newPage()
     const errors: string[] = []
     page.on('pageerror', (error) => errors.push(error.message))
@@ -35,7 +35,7 @@ const openPage = async (context: BrowserContext, user: string): Promise<Opened> 
         // give core no reason for any of them, so each one fails the test, whatever its type.
         else if (message.text().includes('[TanStack DB]')) errors.push(message.text())
     })
-    await page.goto(`/?user=${testId(user)}`)
+    await signIn(page, user)
     await expect(page.getByTestId('notes-count')).toBeVisible()
     return { page, errors }
 }
@@ -93,9 +93,12 @@ test('a note with a blank title is refused: the refusal shows and the row does n
     const before = (await alice.getByTestId('notes-count').textContent()) ?? ''
 
     await add(alice, '   ')
+    // The refusal of server code (`rejected`) is in the list of refused writes, and it names the field: the message shows
+    // under the title input too (server-code.spec.ts has the field error).
     const refused = alice.locator('[data-testid^="refused-row-"]')
     await expect(refused.locator('[data-testid^="refused-message-"]')).toHaveText('A note needs a title')
-    await expect(refused.locator('[data-testid^="refused-code-"]')).toHaveText('hook_rejected')
+    await expect(refused.locator('[data-testid^="refused-code-"]')).toHaveText('rejected')
+    await expect(alice.getByTestId('note-title-error')).toHaveText('A note needs a title')
     await expect(alice.getByTestId('note-error')).toHaveCount(0)
     await expect(alice.getByTestId('notes-count')).toHaveText(before)
     await expect.poll(async () => (await rawTitles(alice)).filter((title) => title.trim() === '')).toEqual([])

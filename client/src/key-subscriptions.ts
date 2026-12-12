@@ -228,24 +228,29 @@ interface KeyedSubscription {
 const KEY_ID_PREFIX = 'k'
 
 /**
- * How many times the client sends one `sub` or `keys` frame of a key subscription again after `storage`. The first
- * wait is RATE_RETRY_MS, and each later wait is twice the one before. After the last attempt the values of the frame
- * are refused (`onKeysError`) until the next `ready`. `rate_limited` has no bound: it heals.
+ * How many times the client sends one `sub` or `keys` frame of a key subscription again after `storage` or
+ * `server_busy`. The first wait is RATE_RETRY_MS, and each later wait is twice the one before. After the last attempt
+ * the values of the frame are refused (`onKeysError`) until the next `ready`. `rate_limited` has no bound: it heals.
  */
 export const STORAGE_RETRY_ATTEMPTS = 5
 
 /**
  * The one table of transient codes of a key subscription (2b spec section 11.2): after an error with one of these
  * codes (on its `sub` or on a `keys` frame), the connection sends the same values again after RATE_RETRY_MS, and no
- * load fails (`storage` at most STORAGE_RETRY_ATTEMPTS times for one frame). Every other code is final for the
- * values, and the loads, that wait on it (the filing reads this table too). A closed socket is no error: the values
- * go again at the next `ready`.
+ * load fails (`storage` and `server_busy` at most STORAGE_RETRY_ATTEMPTS times for one frame). Every other code is
+ * final for the values, and the loads, that wait on it (the filing reads this table too). A closed socket is no
+ * error: the values go again at the next `ready`. `server_busy`: the server stopped the read to free its WAL (spec
+ * section 8.10).
  */
-export const TRANSIENT_KEY_CODES: ReadonlySet<string> = new Set(['rate_limited', 'storage'])
+export const TRANSIENT_KEY_CODES: ReadonlySet<string> = new Set(['rate_limited', 'storage', 'server_busy'])
+
+// The transient codes that have the bound STORAGE_RETRY_ATTEMPTS.
+const BOUNDED_KEY_CODES: ReadonlySet<string> = new Set(['storage', 'server_busy'])
 
 // The codes of a `keys` error after which the frame's `remove` is applied (2b spec section 9.4): the server
-// refused the frame after its check. After any other code the server changed nothing.
-const REMOVE_APPLIED_CODES: ReadonlySet<string> = new Set(['too_many_rows', 'storage'])
+// refused the frame after its check (a stopped read is a failed query, as `storage`). After any other code the
+// server changed nothing.
+const REMOVE_APPLIED_CODES: ReadonlySet<string> = new Set(['too_many_rows', 'storage', 'server_busy'])
 
 // A `too_many_rows` about the rows of one answer: fewer values in one frame cure it (2b spec section 8).
 function cureByHalves(error: FerrobaseError): boolean {
@@ -794,8 +799,9 @@ export function createKeySubscriptions(context: KeyContext): KeySubscriptions {
                 endKeyed(part.owner, error)
                 return
             }
-            const retries = error.code === 'storage' ? part.subStorageRetries : 0
-            if (error.code === 'storage') {
+            const bounded = BOUNDED_KEY_CODES.has(error.code)
+            const retries = bounded ? part.subStorageRetries : 0
+            if (bounded) {
                 if (retries >= STORAGE_RETRY_ATTEMPTS) {
                     part.subStorageRetries = 0
                     partRefused(part, error)
@@ -918,7 +924,8 @@ export function createKeySubscriptions(context: KeyContext): KeySubscriptions {
             }
         }
         const retries = frame.storageRetries ?? 0
-        if (retry && error.code === 'storage' && retries >= STORAGE_RETRY_ATTEMPTS) {
+        const bounded = BOUNDED_KEY_CODES.has(error.code)
+        if (retry && bounded && retries >= STORAGE_RETRY_ATTEMPTS) {
             // The storage of the server failed for this frame again and again: its values are refused until the next
             // `ready`, so that their loads settle.
             keysFailed(part, frame, error)
@@ -926,7 +933,7 @@ export function createKeySubscriptions(context: KeyContext): KeySubscriptions {
         }
         if (retry) {
             const wireId = part.wireId
-            context.afterRateRetry(() => retryKeysFrame(part, frame, wireId, waiting, error.code === 'storage' ? retries + 1 : 0), error.code === 'storage' ? retries : 0)
+            context.afterRateRetry(() => retryKeysFrame(part, frame, wireId, waiting, bounded ? retries + 1 : 0), bounded ? retries : 0)
             return
         }
         if (frame.added.length === 0 && !applied) {

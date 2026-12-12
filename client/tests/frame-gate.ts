@@ -97,6 +97,7 @@ export class FrameGate {
     factory = (url: string): WebSocket => {
         const socket = new GatedSocket(url, this, this.sockets.length)
         this.sockets.push(socket)
+        this.changed()
         return socket
     }
 
@@ -168,8 +169,13 @@ export class FrameGate {
      * and the barrier's `unsub` never reach the client or the logs. Frames that wait in the gate (`holdWrites`) are not
      * sent yet: `flushUplink` sends them. Resolves with false, at once, when the socket is
      * dropped or closed by the server (no connection holds anything), or when the server closes it during the wait.
+     * Before the client's first socket it waits for that socket: a connection whose token source gives a promise opens
+     * its first socket only when the token came (1c spec section 25).
      */
     async drain(collection: string, where: unknown): Promise<boolean> {
+        while (this.sockets.length === 0) {
+            await new Promise<void>((resolve) => this.changeWaiters.push(resolve))
+        }
         const socket = this.sockets.at(-1)
         if (socket === undefined) {
             return false

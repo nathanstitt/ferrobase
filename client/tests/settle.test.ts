@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
-import { createSettle } from '../../example/lib/settle.ts'
+import { createSettle, type Outcome } from '../../example/lib/settle.ts'
+import { FerrobaseError } from '../src/protocol.ts'
 
 /** A transaction whose outcome the test decides. */
 function pending() {
@@ -14,8 +15,8 @@ function pending() {
 
 describe('the example app settles transactions', () => {
     it('keeps a rejection that a slower, older success would clear', async () => {
-        const shown: string[] = []
-        const settle = createSettle((message) => shown.push(message))
+        const shown: Outcome[] = []
+        const settle = createSettle((outcome) => shown.push(outcome))
         const first = pending()
         const second = pending()
         const firstDone = settle(first.transaction)
@@ -25,12 +26,12 @@ describe('the example app settles transactions', () => {
         await secondDone
         first.resolve()
         await firstDone
-        expect(shown.at(-1)).toBe('A note needs a title')
+        expect(shown.at(-1)?.message).toBe('A note needs a title')
     })
 
     it('clears the message when the latest transaction succeeds', async () => {
-        const shown: string[] = []
-        const settle = createSettle((message) => shown.push(message))
+        const shown: Outcome[] = []
+        const settle = createSettle((outcome) => shown.push(outcome))
         const first = pending()
         const done = settle(first.transaction)
         first.reject(new Error('nope'))
@@ -39,7 +40,22 @@ describe('the example app settles transactions', () => {
         const secondDone = settle(second.transaction)
         second.resolve()
         await secondDone
-        expect(shown.at(-1)).toBe('')
+        expect(shown.at(-1)).toEqual({ message: '' })
+    })
+
+    it('gives the field of a rejection that names one, and no field otherwise', async () => {
+        const shown: Outcome[] = []
+        const settle = createSettle((outcome) => shown.push(outcome))
+        const named = pending()
+        const namedDone = settle(named.transaction)
+        named.reject(new FerrobaseError('rejected', 'A note needs a title', undefined, { field: 'title', reason: 'title_required' }))
+        await namedDone
+        expect(shown.at(-1)).toEqual({ message: 'A note needs a title', field: 'title' })
+        const plain = pending()
+        const plainDone = settle(plain.transaction)
+        plain.reject(new Error('nope'))
+        await plainDone
+        expect(shown.at(-1)).toEqual({ message: 'nope', field: undefined })
     })
 
     it('counts the transactions that wait for their store step, until each one settles or fails', async () => {

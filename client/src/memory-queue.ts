@@ -30,6 +30,8 @@ interface Scope {
     /** Oldest first: by `refusedAt`, then by the order of their `settle`. */
     refused: RefusedWrite[]
     limits: StoredLimits | null
+    /** The mark of `markClear`. */
+    clear: boolean
     next: number
     open: Map<string, MemoryStore>
     waiters: Set<Waiter>
@@ -194,6 +196,16 @@ class MemoryStore implements QueueStore {
         return () => this.listeners.delete(listener)
     }
 
+    async markClear(): Promise<void> {
+        this.guard()
+        this.scope.clear = true
+    }
+
+    async clearPending(): Promise<boolean> {
+        this.guard()
+        return this.scope.clear
+    }
+
     async destroy(): Promise<void> {
         this.guard()
         const { scope } = this
@@ -205,6 +217,7 @@ class MemoryStore implements QueueStore {
         scope.entries.clear()
         scope.refused = []
         scope.limits = null
+        scope.clear = false
         this.end()
         if (scope.open.size === 0 && this.scopes.get(this.name) === scope) this.scopes.delete(this.name)
         wake(scope)
@@ -259,7 +272,17 @@ export function memoryQueue(): QueueStorage {
             const name = `${scope.server}\n${scope.user}`
             let found = scopes.get(name)
             if (found === undefined) {
-                found = { server: scope.server, user: scope.user, entries: new Map(), refused: [], limits: null, next: 1, open: new Map(), waiters: new Set() }
+                found = {
+                    server: scope.server,
+                    user: scope.user,
+                    entries: new Map(),
+                    refused: [],
+                    limits: null,
+                    clear: false,
+                    next: 1,
+                    open: new Map(),
+                    waiters: new Set(),
+                }
                 scopes.set(name, found)
             }
             const store = new MemoryStore(scopes, name, found, owner, notices)

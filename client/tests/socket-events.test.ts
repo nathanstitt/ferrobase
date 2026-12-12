@@ -2,7 +2,7 @@ import { createCollection, createLiveQueryCollection } from '@tanstack/db'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import schema from '../../example/packages/notes/schema.ts'
 import { type Connection, connect, FerrobaseError, ferrobaseCollection, MAX_WRITE_WAIT_MS, type ServerErrorCode } from '../src/index.ts'
-import { fakeSockets, ready } from './fake-socket.ts'
+import { fakeSockets, fakeToken, ready } from './fake-socket.ts'
 import { note, testId, waitFor } from './helpers.ts'
 
 describe('connection events on a fake socket', () => {
@@ -28,7 +28,7 @@ describe('connection events on a fake socket', () => {
 
     function openFake() {
         const fakes = fakeSockets()
-        const connection = connect({ url: 'ws://fake/ws', userId: testId('alice'), webSocketFactory: fakes.factory })
+        const connection = connect({ url: 'ws://fake/ws', auth: () => fakeToken('alice'), webSocketFactory: fakes.factory })
         connections.push(connection)
         return { connection, sockets: fakes.sockets }
     }
@@ -93,13 +93,17 @@ describe('connection events on a fake socket', () => {
         expect(fresh.closeCalls).toBe(0)
     })
 
-    it('an unknown_user error closes the connection for good: no reconnect, one report, every pending call rejected', async () => {
+    it('a token that the server refuses two times in sequence stops the connection: no reconnect, one report, every pending call rejected', async () => {
         vi.useFakeTimers()
         const fakes = fakeSockets()
         const reports: unknown[] = []
+        const reasons: string[] = []
         const connection = connect({
             url: 'ws://fake/ws',
-            userId: testId('mallory'),
+            auth: (reason) => {
+                reasons.push(reason)
+                return 'not a token'
+            },
             webSocketFactory: fakes.factory,
             onProtocolError: (error) => reports.push(error),
         })
@@ -114,32 +118,38 @@ describe('connection events on a fake socket', () => {
             onDelete: () => {},
             onError: (error) => subscriptionErrors.push(error),
         })
+        const isSignedOut = (error: unknown) => error instanceof FerrobaseError && error.code === 'signed_out'
         const pending = connection.write([{ op: 'insert', collection: 'notes/notes', row: note('n1', 'mallory') }])
-        const rejection = expect(pending).rejects.toSatisfy((error: unknown) => error instanceof FerrobaseError && error.code === 'unknown_user')
+        const rejection = expect(pending).rejects.toSatisfy(isSignedOut)
         const socket = first(sockets)
         socket.fireOpen()
-        socket.receive({ t: 'error', code: 'unknown_user', message: 'unknown user "mallory"' })
+        socket.receive({ t: 'error', code: 'invalid_token', message: 'the token is not valid' })
+        socket.fireClose(4002)
+        // The first refusal asks the source again, at once, and is no error for the app.
+        expect(reports).toEqual([])
+        const second = sockets[1]
+        if (!second) throw new Error('no second socket')
+        second.fireOpen()
+        second.receive({ t: 'error', code: 'invalid_token', message: 'the token is not valid' })
+        second.fireClose(4002)
         await rejection
+        expect(reasons).toEqual(['connect', 'refused'])
         expect(connection.status()).toBe('closed')
         expect(reports).toHaveLength(1)
-        expect(reports[0]).toSatisfy((error: unknown) => error instanceof FerrobaseError && error.code === 'unknown_user')
+        expect(reports[0]).toSatisfy(isSignedOut)
         expect(subscriptionErrors).toHaveLength(1)
-        expect(socket.closeCalls).toBe(1)
-        socket.fireClose()
         vi.advanceTimersByTime(LONG_WAIT_MS)
-        expect(sockets).toHaveLength(1)
+        expect(sockets).toHaveLength(2)
         expect(reports).toHaveLength(1)
-        await expect(connection.write([{ op: 'insert', collection: 'notes/notes', row: note('n2', 'mallory') }])).rejects.toSatisfy(
-            (error: unknown) => error instanceof FerrobaseError && error.code === 'unknown_user'
-        )
-        expect(sockets).toHaveLength(1)
+        await expect(connection.write([{ op: 'insert', collection: 'notes/notes', row: note('n2', 'mallory') }])).rejects.toSatisfy(isSignedOut)
+        expect(sockets).toHaveLength(2)
     })
 
-    it('an unknown_user error after a reconnect resolves a write that the server committed, and rejects a write that was never sent', async () => {
+    it('a refused token after a reconnect resolves a write that the server committed, and rejects a write that was never sent', async () => {
         vi.useFakeTimers()
         const fakes = fakeSockets()
         const reports: unknown[] = []
-        const connection = connect({ url: 'ws://fake/ws', userId: testId('alice'), webSocketFactory: fakes.factory, onProtocolError: (error) => reports.push(error) })
+        const connection = connect({ url: 'ws://fake/ws', auth: () => fakeToken('alice'), webSocketFactory: fakes.factory, onProtocolError: (error) => reports.push(error) })
         connections.push(connection)
         const { sockets } = fakes
         const old = first(sockets)
@@ -155,8 +165,14 @@ describe('connection events on a fake socket', () => {
         if (!fresh) throw new Error('no second socket')
         fresh.fireOpen()
         const unsent = connection.write([{ op: 'insert', collection: 'notes/notes', row: note('n2', 'alice') }])
-        const unsentRejection = expect(unsent).rejects.toSatisfy((error: unknown) => error instanceof FerrobaseError && error.code === 'unknown_user')
-        fresh.receive({ t: 'error', code: 'unknown_user', message: 'unknown user "alice"' })
+        const unsentRejection = expect(unsent).rejects.toSatisfy((error: unknown) => error instanceof FerrobaseError && error.code === 'signed_out')
+        fresh.receive({ t: 'error', code: 'invalid_token', message: 'the token is not valid' })
+        fresh.fireClose(4002)
+        const third = sockets[2]
+        if (!third) throw new Error('no third socket')
+        third.fireOpen()
+        third.receive({ t: 'error', code: 'invalid_token', message: 'the token is not valid' })
+        third.fireClose(4002)
         await expect(committed).resolves.toBeUndefined()
         await unsentRejection
         expect(reports).toHaveLength(1)
@@ -167,14 +183,14 @@ describe('connection events on a fake socket', () => {
         const { sockets } = openFake()
         const old = first(sockets)
         old.fireOpen()
-        expect(old.frames()[0]).toEqual({ t: 'hello', protocol: 6, userId: testId('alice') })
+        expect(old.frames()[0]).toEqual({ t: 'hello', protocol: 6, token: fakeToken('alice')})
         old.receive(ready(0, 'f'.repeat(32)))
         old.fireClose()
         vi.advanceTimersByTime(FIRST_BACKOFF_MS)
         const second = sockets[1]
         if (!second) throw new Error('no second socket')
         second.fireOpen()
-        expect(second.frames()[0]).toEqual({ t: 'hello', protocol: 6, userId: testId('alice'), resume: 'f'.repeat(32) })
+        expect(second.frames()[0]).toEqual({ t: 'hello', protocol: 6, token: fakeToken('alice'), resume: 'f'.repeat(32) })
         // The next ready brings a new session (another role, say): the third hello sends that one.
         second.receive(ready(0, 'e'.repeat(32)))
         second.fireClose()
@@ -182,7 +198,7 @@ describe('connection events on a fake socket', () => {
         const third = sockets[2]
         if (!third) throw new Error('no third socket')
         third.fireOpen()
-        expect(third.frames()[0]).toEqual({ t: 'hello', protocol: 6, userId: testId('alice'), resume: 'e'.repeat(32) })
+        expect(third.frames()[0]).toEqual({ t: 'hello', protocol: 6, token: fakeToken('alice'), resume: 'e'.repeat(32) })
     })
 
     it('a connection that never got a ready sends no resume', () => {
@@ -194,7 +210,7 @@ describe('connection events on a fake socket', () => {
         const second = sockets[1]
         if (!second) throw new Error('no second socket')
         second.fireOpen()
-        expect(second.frames()[0]).toEqual({ t: 'hello', protocol: 6, userId: testId('alice') })
+        expect(second.frames()[0]).toEqual({ t: 'hello', protocol: 6, token: fakeToken('alice')})
     })
 
     it('an unsupported_protocol error closes the connection for good: no reconnect, one report, every pending call rejected', async () => {
@@ -203,7 +219,7 @@ describe('connection events on a fake socket', () => {
         const reports: unknown[] = []
         const connection = connect({
             url: 'ws://fake/ws',
-            userId: testId('alice'),
+            auth: () => fakeToken('alice'),
             webSocketFactory: fakes.factory,
             onProtocolError: (error) => reports.push(error),
         })
@@ -260,7 +276,7 @@ describe('connection events on a fake socket', () => {
     function openFakeReporting() {
         const fakes = fakeSockets()
         const reports: FerrobaseError[] = []
-        const connection = connect({ url: 'ws://fake/ws', userId: testId('alice'), webSocketFactory: fakes.factory, onProtocolError: (error) => reports.push(error) })
+        const connection = connect({ url: 'ws://fake/ws', auth: () => fakeToken('alice'), webSocketFactory: fakes.factory, onProtocolError: (error) => reports.push(error) })
         connections.push(connection)
         return { connection, sockets: fakes.sockets, reports }
     }

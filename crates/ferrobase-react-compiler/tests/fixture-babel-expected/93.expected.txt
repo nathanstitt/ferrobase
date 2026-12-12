@@ -1,158 +1,352 @@
 import { c as _c } from "react/compiler-runtime";
-// uniwind on native beyond nine classes. Every class string is a literal (Tailwind's scanner
-// reads the source). The screen logs, with console.error (a release build writes it to os_log / logcat):
-//   Q6 boot id=<n>                          once per JS context (a reload makes a new id)
-//   Q6 theme <name> adaptive=<bool> boot=<n> renders=<n>
-//   Q6 style <probe> theme=<name> <json>    the style that uniwind's runtime resolves for the probe's classes
-//   Q6 layout <probe> w=<w> h=<h>           onLayout of the element (a class that changes size shows here)
-//   Q6 window w=<w> h=<h>                   the window size (the breakpoint md: is 768)
-// The texts `scheme:<light|dark>` and `md:<yes|no>` let a flow wait until the app has a new system setting.
-import { useEffect, useRef } from 'react';
-import { type LayoutChangeEvent, Pressable, Text, useColorScheme, useWindowDimensions, View } from 'react-native';
-import { Uniwind, useResolveClassNames, useUniwind } from 'uniwind';
-const g = globalThis as {
-  __q6boot?: number;
-};
-g.__q6boot ??= Math.floor(Math.random() * 1e9);
-const BOOT = g.__q6boot;
-const log = (message: string) => console.error(`Q6 ${message}`);
-log(`boot id=${BOOT}`);
-const C = {
-  root: 'flex-1 bg-surface px-4 pt-16 pb-4 gap-3',
-  title: 'text-2xl font-bold text-ink tracking-tight',
-  sub: 'text-sm text-gray-500 dark:text-gray-400 italic',
-  card: 'relative rounded-2xl border-2 border-brand bg-white dark:bg-slate-800 p-4 overflow-hidden',
-  row: 'flex-row items-center justify-between gap-2 mt-2',
-  boxA: 'w-16 h-16 rounded-lg bg-red-500 opacity-75',
-  boxB: 'w-12 h-12 rounded-md bg-emerald-500 rotate-45',
-  boxC: 'size-10 rounded-full bg-amber-400 scale-110',
-  badge: 'absolute top-1 right-1 px-2 py-0.5 rounded-md bg-ink',
-  badgeText: 'text-xs font-semibold text-surface uppercase',
-  body: 'text-base leading-6 text-ink text-center underline',
-  press: 'w-40 h-12 items-center justify-center rounded-xl bg-brand active:bg-amber-500 active:w-56',
-  pressText: 'text-white font-medium',
-  disabled: 'w-40 h-12 items-center justify-center rounded-xl bg-blue-600 disabled:bg-gray-400 disabled:opacity-40 disabled:w-32',
-  bp: 'w-20 h-8 bg-pink-500 md:w-64 md:bg-violet-600',
-  probeRow: 'flex-row gap-2',
-  // a platform variant: 48 wide on iOS, 56 on Android
-  plat: 'w-10 h-6 bg-teal-500 ios:w-12 android:w-14',
-  // calc() with units: 2rem + 6px = 38
-  calc: 'h-6 w-[calc(2rem+6px)] bg-orange-500',
-  border: 'self-start border border-dashed border-gray-300 ml-3 pl-3 pr-4 py-1',
-  themeRow: 'flex-row flex-wrap gap-2',
-  themeBtn: 'px-3 py-2 rounded-md bg-gray-200 dark:bg-gray-700 border border-gray-400',
-  themeBtnText: 'text-ink text-xs'
-} as const;
-type Probe = keyof typeof C;
-function StyleLog(t0) {
-  const $ = _c(7);
-  const {
-    probe,
-    theme
-  } = t0;
-  const style = useResolveClassNames(C[probe]);
+// Spike S4, part 2 (docs/plans/2026-12-07-sync-2c-offline.md, Task 19): the offline write queue of @ferrobase/client
+// on a device, stored by `sqliteQueue(open)` on op-sqlite. The step queue-write taps two writes with no server; the
+// step queue-read starts the app again with a server, which applies the stored writes. The rows come only from the
+// server (a plain subscription, no TanStack DB collection): `rows=2` with both titles proves that the server stored
+// each write one time. The connection signs in as Alice with her password (plan Task 19: a `hello` carries a token):
+// with no server the sign-in fails, and the queue of the last user (Alice) holds the writes; with a server the
+// sign-in opens the socket.
+import { type Connection, connect, newId, type QueueStorage, type QueueStore, type Row } from '@ferrobase/client';
+import { createAuth, memoryStorage, type TokenStorage } from '@ferrobase/client/auth';
+import { sqliteQueue } from '@ferrobase/client/sqlite-queue';
+import { open } from '@op-engineering/op-sqlite';
+import { useEffect, useRef, useState } from 'react';
+import { Pressable, Text, View } from 'react-native';
+import { log } from '../lib/app-log';
+
+// e2e-native/run.sh gives each build the address of the server that it starts (a public env value, inlined).
+const SERVER = String(process.env.FERROBASE_PUBLIC_E2E_SERVER);
+// The HTTP origin of the same server, for the sign-in: the socket address without `ws` and `/ws`.
+const HTTP_SERVER = SERVER.replace(/^ws/, 'http').replace(/\/ws$/, '');
+// Alice of the example app, whom e2e-native/run.sh makes with `ferrobase auth create-user` before `serve`
+// (example/lib/users.ts).
+const USER_ID = '0616C696365000000000000000';
+const EMAIL = 'alice@example.test';
+const PASSWORD = 'alice example password 1';
+
+/**
+ * The plain store of the auth module, with Alice as the last user (the key `ferrobase.user.<hash of the URL>`): the
+ * step queue-write, with no server and no sign-in, opens her queue as an offline cold start does (ruling R-d).
+ */
+function aliceLast(): TokenStorage {
+  const values = new Map<string, string>();
+  return {
+    get: async key => values.get(key) ?? (key.startsWith('ferrobase.user.') ? USER_ID : null),
+    async set(key, value) {
+      if (value === null) values.delete(key);else values.set(key, value);
+    }
+  };
+}
+
+/**
+ * `storage` with a count of the entries that its stores took: an entry counts when `add` resolved, so it is on the
+ * device. The status counts an entry when the write is made, before it is stored; the flow waits for this count
+ * before the app is stopped.
+ */
+function countingStored(storage: QueueStorage, onStored: () => void): QueueStorage {
+  return {
+    async open(scope, owner) {
+      const store = await storage.open(scope, owner);
+      const counted: QueueStore = {
+        mode: store.mode,
+        notices: store.notices,
+        durable: () => store.durable(),
+        load: () => store.load(),
+        async add(entry) {
+          const n = await store.add(entry);
+          onStored();
+          return n;
+        },
+        markSent: (ns, sentUnder) => store.markSent(ns, sentUnder),
+        markHeld: (n, heldFor) => store.markHeld(n, heldFor),
+        clearOlder: (n, adopted) => store.clearOlder(n, adopted),
+        settle: (n, refused) => store.settle(n, refused),
+        dismiss: key => store.dismiss(key),
+        setLimits: limits => store.setLimits(limits),
+        onAdopted: listener => store.onAdopted(listener),
+        markClear: () => store.markClear(),
+        clearPending: () => store.clearPending(),
+        destroy: () => store.destroy(),
+        close: () => store.close()
+      };
+      return counted;
+    },
+    close: () => storage.close?.() ?? Promise.resolve()
+  };
+}
+function titleOf(row: Row): string {
+  return String(row.title);
+}
+interface Shown {
+  status: string;
+  stored: number;
+  rows: number;
+}
+function useQueuePage() {
+  const $ = _c(6);
+  const connection = useRef(null);
+  const added = useRef(0);
+  let t0;
+  if ($[0] === Symbol.for("react.memo_cache_sentinel")) {
+    t0 = {
+      status: "entries:- mode:-",
+      stored: 0,
+      rows: 0
+    };
+    $[0] = t0;
+  } else {
+    t0 = $[0];
+  }
+  const [shown, setShown] = useState(t0);
   let t1;
-  if ($[0] !== style) {
-    t1 = JSON.stringify(style);
-    $[0] = style;
+  let t2;
+  if ($[1] === Symbol.for("react.memo_cache_sentinel")) {
+    t1 = () => {
+      if (!SERVER.startsWith("ws")) {
+        log(`queue error no server address (${SERVER})`);
+        return;
+      }
+      let stored = 0;
+      const storage = countingStored(sqliteQueue(open), () => {
+        stored = stored + 1;
+        stored;
+        log(`queue stored=${stored}`);
+        setShown(before => ({
+          ...before,
+          stored
+        }));
+      });
+      const auth = createAuth({
+        url: HTTP_SERVER,
+        storage: memoryStorage(),
+        plainStorage: aliceLast()
+      });
+      auth.signIn(EMAIL, PASSWORD).then(_temp, _temp2);
+      const made = connect({
+        url: SERVER,
+        auth,
+        queue: storage,
+        onProtocolError: _temp3,
+        webSocketFactory: _temp5
+      });
+      connection.current = made;
+      const queue = made.queue;
+      if (queue === undefined) {
+        log("queue error connect made no queue");
+        return () => made.close();
+      }
+      let loaded = false;
+      let lastLine = "";
+      const showStatus = () => {
+        if (!loaded) {
+          return;
+        }
+        const status = queue.status();
+        const line = `queue entries=${status.entries} mode=${status.mode} socket=${made.status()}`;
+        if (line !== lastLine) {
+          lastLine = line;
+          log(line);
+        }
+        setShown(before_0 => ({
+          ...before_0,
+          status: `entries:${status.entries} mode:${status.mode}`
+        }));
+      };
+      const stopStatus = queue.subscribe(showStatus);
+      queue.refused().then(() => {
+        loaded = true;
+        showStatus();
+      }, _temp6);
+      const titles = new Map();
+      const showRows = () => {
+        log(`queue rows=${titles.size}`);
+        log(`queue titles=${[...titles.values()].sort().join(",")}`);
+        setShown(before_1 => ({
+          ...before_1,
+          rows: titles.size
+        }));
+      };
+      const put = row => titles.set(String(row.id), titleOf(row));
+      const stopRows = made.subscribe("notes/notes", {
+        where: null
+      }, {
+        onSnapshot(rows) {
+          titles.clear();
+          for (const row_0 of rows) {
+            put(row_0);
+          }
+          showRows();
+        },
+        onDelta(rows_0, deletes) {
+          for (const row_1 of rows_0) {
+            put(row_1);
+          }
+          for (const id of deletes) {
+            titles.delete(id);
+          }
+          showRows();
+        },
+        onInsert(row_2) {
+          put(row_2);
+          showRows();
+        },
+        onUpdate(row_3) {
+          put(row_3);
+          showRows();
+        },
+        onDelete(id_0) {
+          titles.delete(id_0);
+          showRows();
+        },
+        onError: _temp7
+      });
+      return () => {
+        stopRows();
+        stopStatus();
+        connection.current = null;
+        made.close();
+      };
+    };
+    t2 = [];
     $[1] = t1;
+    $[2] = t2;
   } else {
     t1 = $[1];
+    t2 = $[2];
   }
-  const json = t1;
-  let t2;
+  useEffect(t1, t2);
   let t3;
-  if ($[2] !== json || $[3] !== probe || $[4] !== theme) {
-    t2 = () => {
-      log(`style ${probe} theme=${theme} ${json}`);
+  if ($[3] === Symbol.for("react.memo_cache_sentinel")) {
+    t3 = () => {
+      const made_0 = connection.current;
+      if (made_0 === null) {
+        return;
+      }
+      added.current = added.current + 1;
+      made_0.write([{
+        op: "insert",
+        collection: "notes/notes",
+        row: {
+          id: newId(),
+          title: `native ${added.current}`,
+          private: false,
+          owner: USER_ID
+        }
+      }]).catch(_temp8);
     };
-    t3 = [probe, theme, json];
-    $[2] = json;
-    $[3] = probe;
-    $[4] = theme;
-    $[5] = t2;
-    $[6] = t3;
+    $[3] = t3;
   } else {
-    t2 = $[5];
-    t3 = $[6];
+    t3 = $[3];
   }
-  useEffect(t2, t3);
-  return null;
+  const add = t3;
+  let t4;
+  if ($[4] !== shown) {
+    t4 = {
+      shown,
+      add
+    };
+    $[4] = shown;
+    $[5] = t4;
+  } else {
+    t4 = $[5];
+  }
+  return t4;
 }
-const onLayout = (probe: string) => (event: LayoutChangeEvent) => {
+function _temp8(error_3) {
+  return log(`queue error write ${String(error_3)}`);
+}
+function _temp7(error_2) {
+  return log(`queue error subscription ${error_2.code} ${error_2.message}`);
+}
+function _temp6(error_1) {
+  return log(`queue error load ${String(error_1)}`);
+}
+function _temp5(url) {
+  const socket = new WebSocket(url);
+  socket.addEventListener("close", _temp4);
+  return socket;
+}
+function _temp4(event) {
+  return log(`queue socket closed ${event.code} ${event.reason}`);
+}
+function _temp3(error_0) {
+  return log(`queue error ${error_0.code} ${error_0.message}`);
+}
+function _temp2(error) {
+  return log(`queue sign-in failed ${String(error)}`);
+}
+function _temp() {
+  return log("queue signed in");
+}
+export default function QueueScreen() {
+  const $ = _c(15);
   const {
-    width,
-    height
-  } = event.nativeEvent.layout;
-  log(`layout ${probe} w=${Math.round(width)} h=${Math.round(height)}`);
-};
-const THEMES = ['light', 'dark', 'ocean', 'sunset', 'system'] as const;
-export default function Q6() {
-  const {
-    theme,
-    hasAdaptiveThemes
-  } = useUniwind();
-  const renders = useRef(0);
-  renders.current += 1;
-  const {
-    width,
-    height
-  } = useWindowDimensions();
-  // The device's colour scheme, shown so that a flow can wait until the app has the new system setting.
-  const scheme = useColorScheme();
-  useEffect(() => {
-    log(`theme ${theme} adaptive=${hasAdaptiveThemes} boot=${BOOT} renders=${renders.current}`);
-  }, [theme, hasAdaptiveThemes]);
-  useEffect(() => {
-    log(`window w=${Math.round(width)} h=${Math.round(height)}`);
-  }, [width, height]);
-  return <View testID="q6-root" nativeID="MARKER_Q6" className={C.root} onLayout={onLayout('root')}>
-            {(Object.keys(C) as Probe[]).map(probe => <StyleLog key={probe} probe={probe} theme={theme} />)}
-            <Text testID="q6-title" className={C.title}>
-                uniwind on native
-            </Text>
-            <Text testID="q6-sub" className={C.sub}>{`theme: ${theme}`}</Text>
-            <Text testID="q6-scheme">{`scheme:${String(scheme)}`}</Text>
-            <Text testID="q6-md">{`md:${width >= 768 ? 'yes' : 'no'}`}</Text>
-            <View testID="q6-bp" className={C.bp} onLayout={onLayout('bp')} />
-            <View className={C.probeRow}>
-                <View testID="q6-plat" className={C.plat} onLayout={onLayout('plat')} />
-                <View testID="q6-calc" className={C.calc} onLayout={onLayout('calc')} />
-            </View>
-            <View testID="q6-card" className={C.card} onLayout={onLayout('card')}>
-                <View className={C.badge}>
-                    <Text className={C.badgeText}>badge</Text>
-                </View>
-                <View className={C.row}>
-                    <View testID="q6-boxA" className={C.boxA} onLayout={onLayout('boxA')} />
-                    <View testID="q6-boxB" className={C.boxB} onLayout={onLayout('boxB')} />
-                    <View testID="q6-boxC" className={C.boxC} onLayout={onLayout('boxC')} />
-                </View>
-                <Text testID="q6-body" className={C.body}>
-                    Forty classes and four themes
-                </Text>
-                {/* Control: no uniwind class; plain React Native style that changes colour with the theme. */}
-                <Text testID="q6-plain" style={{
-        color: theme === 'light' ? '#111827' : '#9a3412',
-        textDecorationLine: 'underline',
-        textAlign: 'center'
-      }}>
-                    plain style, underline
-                </Text>
-            </View>
-            <Pressable testID="q6-press" className={C.press} onLayout={onLayout('press')} onPressIn={() => log('press in')} onPressOut={() => log('press out')}>
-                <Text className={C.pressText}>Press and hold</Text>
-            </Pressable>
-            <Pressable testID="q6-disabled" disabled className={C.disabled} onLayout={onLayout('disabled')}>
-                <Text className={C.pressText}>Disabled</Text>
-            </Pressable>
-            <View testID="q6-border" className={C.border} onLayout={onLayout('border')}>
-                <Text className={C.themeBtnText}>dashed border</Text>
-            </View>
-            <View className={C.themeRow}>
-                {THEMES.map(name => <Pressable key={name} testID={`q6-theme-${name}`} className={C.themeBtn} onPress={() => Uniwind.setTheme(name)}>
-                        <Text className={C.themeBtnText}>{name}</Text>
-                    </Pressable>)}
-            </View>
-        </View>;
+    shown,
+    add
+  } = useQueuePage();
+  let t0;
+  if ($[0] === Symbol.for("react.memo_cache_sentinel")) {
+    t0 = {
+      flex: 1,
+      alignItems: "center",
+      justifyContent: "center",
+      gap: 12
+    };
+    $[0] = t0;
+  } else {
+    t0 = $[0];
+  }
+  let t1;
+  if ($[1] !== shown.status) {
+    t1 = <Text testID="queue-status">{shown.status}</Text>;
+    $[1] = shown.status;
+    $[2] = t1;
+  } else {
+    t1 = $[2];
+  }
+  const t2 = `stored:${shown.stored}`;
+  let t3;
+  if ($[3] !== t2) {
+    t3 = <Text testID="queue-stored">{t2}</Text>;
+    $[3] = t2;
+    $[4] = t3;
+  } else {
+    t3 = $[4];
+  }
+  const t4 = `rows:${shown.rows}`;
+  let t5;
+  if ($[5] !== t4) {
+    t5 = <Text testID="queue-rows">{t4}</Text>;
+    $[5] = t4;
+    $[6] = t5;
+  } else {
+    t5 = $[6];
+  }
+  let t6;
+  if ($[7] === Symbol.for("react.memo_cache_sentinel")) {
+    t6 = <Text>Add a note</Text>;
+    $[7] = t6;
+  } else {
+    t6 = $[7];
+  }
+  let t7;
+  if ($[8] !== add) {
+    t7 = <Pressable testID="queue-add" role="button" onPress={add}>{t6}</Pressable>;
+    $[8] = add;
+    $[9] = t7;
+  } else {
+    t7 = $[9];
+  }
+  let t8;
+  if ($[10] !== t1 || $[11] !== t3 || $[12] !== t5 || $[13] !== t7) {
+    t8 = <View style={t0}>{t1}{t3}{t5}{t7}</View>;
+    $[10] = t1;
+    $[11] = t3;
+    $[12] = t5;
+    $[13] = t7;
+    $[14] = t8;
+  } else {
+    t8 = $[14];
+  }
+  return t8;
 }

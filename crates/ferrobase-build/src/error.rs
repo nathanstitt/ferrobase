@@ -6,7 +6,7 @@ use rolldown_error::BatchedBuildDiagnostic;
 use crate::diagnostic::Diagnostic;
 use crate::react_compiler::ReactCompilerReport;
 
-/// Why `build_web`, `build_server_bundle` or `build_schema_bundle` failed.
+/// Why `build_web`, `build_server_module` or `build_schema_bundle` failed.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum BuildError {
@@ -35,6 +35,15 @@ pub enum BuildError {
     /// does not resolve, a missing export. Each one has its code, file, line and column.
     #[error("web build failed: {}", .0.iter().map(ToString::to_string).collect::<Vec<_>>().join("; "))]
     Web(Vec<Diagnostic>),
+    /// The web bundle failed and the server module failed too. The diagnostics are those of `web`, then those
+    /// of `server`, so that one run shows the errors of the two parts.
+    #[error("{web}; {server}")]
+    WebAndServer {
+        /// The error of the web bundle.
+        web: Box<BuildError>,
+        /// The error of the server module.
+        server: Box<BuildError>,
+    },
     /// The caller cancelled the build (`BuildOptions::cancel`) before it changed the output. The output is as it was.
     #[error("the build was cancelled; the output is as it was")]
     Cancelled,
@@ -75,7 +84,86 @@ pub enum BuildError {
         /// The file that must exist, relative to the app.
         fallback: String,
     },
-    /// Web code imports a package's `server.ts` or the `ferrobase:server` module.
+    /// Bundled server code imports a Node built-in module (spec 5.3): a specifier that starts with `node:`, or a
+    /// name of Node's built-in list that no package of `node_modules` has.
+    #[error(
+        "the server bundle imports the Node built-in module {module}{} (import chain: {}); server code runs in Ferrobase's runtime, which has no Node built-ins and no polyfills",
+        package.as_ref().map(|p| format!(" in the package {p}")).unwrap_or_default(),
+        chain.join(" > ")
+    )]
+    ServerNodeBuiltin {
+        /// The import as written (`node:fs`, `fs`).
+        module: String,
+        /// The npm package of the importing module; `None` when app code imports it.
+        package: Option<String>,
+        /// The first import chain: from the entry file of the app to the importing module, each file as an error names it.
+        chain: Vec<String>,
+    },
+    /// A package of the server bundle has a native addon (spec 5.3): one of the five checks found it.
+    #[error(
+        "the package {package} of the server bundle has a native addon (check: {check}; import chain: {}); server code runs in Ferrobase's runtime, which cannot load a native addon",
+        chain.join(" > ")
+    )]
+    ServerNativeAddon {
+        /// The npm package (`app` for app code that imports a `.node` file).
+        package: String,
+        /// The check that found the addon: `import`, `file`, `binding.gyp`, `gypfile` or `dependency:<name>`.
+        check: &'static str,
+        /// The first import chain: from the entry file of the app to the first module of the package.
+        chain: Vec<String>,
+    },
+    /// An import that would stay in the server module as an import of another module: a URL, or any specifier but
+    /// `ferrobase:server`. The runtime loads no other module and the server has no network. A `data:` URL is refused
+    /// too: Rolldown would bundle its text, and the imports inside it would skip the rules of the server bundle.
+    #[error(
+        "the server bundle imports {import} (import chain: {}), which would stay an import of the server module; the runtime gives only ferrobase:server, so bundle the code from a file of the app or of node_modules",
+        chain.join(" > ")
+    )]
+    ServerExternalImport {
+        /// The import as written.
+        import: String,
+        /// The first import chain: from the entry file of the app to the importing module; empty when the build cannot
+        /// name the importer.
+        chain: Vec<String>,
+    },
+    /// A call of `require` stays in the server module outside a `try` block of its function: a computed name, or a
+    /// module that Rolldown did not bundle. The runtime has no `require`, so the call always throws.
+    #[error(
+        "the server bundle calls {call} outside a try block (import chain: {}); the server runtime has no require, so the call always throws; import the module by a static name, or put the call in a try block if the module is optional",
+        chain.join(" > ")
+    )]
+    ServerRequire {
+        /// `require("<name>")`, or `require() of a computed value`.
+        call: String,
+        /// The import chain to the module with the call, from the source map; empty when the map names no source.
+        chain: Vec<String>,
+    },
+    /// A module of the server bundle imports a value from a schema module (`@ferrobase/client/schema` or a
+    /// `packages/<package>/schema.ts`). Only the form `import type { … }` is removed before the check: an inline
+    /// `import { type X }` keeps a bare import of the module (`only_remove_type_imports`), so it is refused too.
+    #[error(
+        "{importer} imports {import}: server code cannot import a value from a schema module; import the filter builders from @ferrobase/client/filter, and import the types of a schema with `import type {{ … }} from`, not with `import {{ type … }}`"
+    )]
+    ServerImportsSchema {
+        /// The importing file, as an error names it.
+        importer: String,
+        /// The import as written.
+        import: String,
+    },
+    /// Server code imports `server/ferrobase-fields.ts`, and the file is not the text that `ferrobase types` writes for
+    /// the schemas of the app (spec 6.9): the module is code of the bundle.
+    #[error(
+        "server/ferrobase-fields.ts {}: server code imports it, and it must be the text that `ferrobase types` writes for the schemas of the app. Run `ferrobase types --app {}` and build again",
+        fields_state(reason),
+        crate::text::shell_word(app)
+    )]
+    ServerFieldsStale {
+        /// `absent` (no file) or `differs` (another text).
+        reason: &'static str,
+        /// The `--app` text of the command, as the user gave it (see `ServerModuleInputs::app_argument`).
+        app: String,
+    },
+    /// Web code imports a file under `<app>/server/` or the `ferrobase:server` module.
     #[error("{importer} imports {import}: server code cannot be imported by the app (it runs on the server only)")]
     ServerCodeImported {
         /// The importing file, relative to the app.
@@ -222,6 +310,22 @@ pub enum BuildError {
         path: PathBuf,
         /// The first path (relative to the directory) that is not part of a Ferrobase build.
         unexpected: String,
+    },
+    /// The output directory holds a build that an older version of Ferrobase wrote, in a format that this version
+    /// cannot read. The build does not know the files of that format, so it does not replace the directory.
+    #[error(
+        "the output directory {} holds a build of an older format ({manifest} has formatVersion {found}; this version writes {current}); delete the directory and build again, or choose another directory",
+        path.display()
+    )]
+    OutputOlderFormat {
+        /// The output directory.
+        path: PathBuf,
+        /// The name of the manifest: `build.json` or `native.json`.
+        manifest: &'static str,
+        /// The `formatVersion` of the manifest in the directory.
+        found: u64,
+        /// The `formatVersion` that this version writes.
+        current: u32,
     },
     /// The output directory cannot be used: a file, a symlink, or a directory that holds or is the app.
     #[error("cannot use {} as the output directory: {reason}", path.display())]
@@ -428,9 +532,16 @@ impl BuildError {
             BuildError::Io { .. } => "io_error",
             BuildError::Bundler(_) => "bundler_setup_failed",
             BuildError::Web(_) => "web_build_failed",
+            BuildError::WebAndServer { .. } => "web_and_server_failed",
             BuildError::NoEntryChunk => "no_entry_chunk",
             BuildError::Cancelled => "cancelled",
             BuildError::ServerBundle(_) => "server_bundle_failed",
+            BuildError::ServerNodeBuiltin { .. } => "server_node_builtin",
+            BuildError::ServerNativeAddon { .. } => "server_native_addon",
+            BuildError::ServerImportsSchema { .. } => "server_imports_schema",
+            BuildError::ServerFieldsStale { .. } => "server_fields_stale",
+            BuildError::ServerExternalImport { .. } => "server_external_import",
+            BuildError::ServerRequire { .. } => "server_require",
             BuildError::RouteConflict { .. } => "route_conflict",
             BuildError::InvalidRouteFile { .. } => "invalid_route_file",
             BuildError::MissingPlatformFallback { .. } => "missing_platform_fallback",
@@ -449,6 +560,7 @@ impl BuildError {
             BuildError::BuildScript { .. } => "build_script_failed",
             BuildError::Public { .. } => "public_file_error",
             BuildError::OutputNotABuild { .. } => "output_not_a_build",
+            BuildError::OutputOlderFormat { .. } => "output_older_format",
             BuildError::OutputDir { .. } => "output_dir_invalid",
             BuildError::SourceMapsDir { .. } => "source_maps_dir_invalid",
             BuildError::CacheDir { .. } => "cache_dir_invalid",
@@ -495,6 +607,7 @@ impl BuildError {
         match self {
             // A failed web build always names at least one message; an empty list still gives the error's code.
             BuildError::Web(all) | BuildError::ServerBundle(all) | BuildError::Native(all) if !all.is_empty() => all.clone(),
+            BuildError::WebAndServer { web, server } => web.diagnostics().into_iter().chain(server.diagnostics()).collect(),
             BuildError::Css { file, line, column, message } => {
                 vec![Diagnostic::new(self.code(), message.clone()).in_file(file.clone()).at(*line, *column)]
             }
@@ -519,10 +632,18 @@ impl BuildError {
             | BuildError::NativeAsset { file, .. }
             | BuildError::ReactCompilerOtherReact { file, .. }
             | BuildError::IosLinkSetInvalid { file, .. } => vec![whole(Some(file))],
+            BuildError::ServerNodeBuiltin { chain, .. }
+            | BuildError::ServerNativeAddon { chain, .. }
+            | BuildError::ServerExternalImport { chain, .. }
+            | BuildError::ServerRequire { chain, .. } => {
+                vec![whole(chain.first().map(String::as_str))]
+            }
             BuildError::ServerCodeImported { importer, .. }
+            | BuildError::ServerImportsSchema { importer, .. }
             | BuildError::UnsupportedImport { importer, .. }
             | BuildError::FileRefused { importer, .. } => vec![whole(Some(importer))],
             BuildError::Public { path, .. } => vec![whole(Some(&format!("public/{path}")))],
+            BuildError::ServerFieldsStale { .. } => vec![whole(Some(crate::server_module::FIELDS_MODULE))],
             BuildError::AppDir { .. }
             | BuildError::Io { .. }
             | BuildError::Bundler(_)
@@ -542,6 +663,7 @@ impl BuildError {
             | BuildError::Update(_)
             | BuildError::BuildScript { .. }
             | BuildError::OutputNotABuild { .. }
+            | BuildError::OutputOlderFormat { .. }
             | BuildError::OutputDir { .. }
             | BuildError::SourceMapsDir { .. }
             | BuildError::CacheDir { .. }
@@ -552,6 +674,11 @@ impl BuildError {
             | BuildError::RouteChunk { .. } => vec![whole(None)],
         }
     }
+}
+
+/// The words of the message of `BuildError::ServerFieldsStale` for its reason.
+fn fields_state(reason: &str) -> &'static str {
+    if reason == "absent" { "is absent" } else { "differs from the text that `ferrobase types` writes" }
 }
 
 /// A build that failed, with what the build had found before the error: the warnings, and the report of React
@@ -619,9 +746,16 @@ mod tests {
             BuildError::Io { action: "read", path: "a".into(), source: io() },
             BuildError::Bundler(BatchedBuildDiagnostic::new(vec![])),
             BuildError::Web(vec![]),
+            BuildError::WebAndServer { web: Box::new(BuildError::Web(vec![])), server: Box::new(BuildError::ServerBundle(vec![])) },
             BuildError::NoEntryChunk,
             BuildError::Cancelled,
             BuildError::ServerBundle(vec![]),
+            BuildError::ServerNodeBuiltin { module: text(), package: None, chain: vec![text()] },
+            BuildError::ServerNativeAddon { package: text(), check: "file", chain: vec![] },
+            BuildError::ServerImportsSchema { importer: text(), import: text() },
+            BuildError::ServerFieldsStale { reason: "absent", app: text() },
+            BuildError::ServerExternalImport { import: text(), chain: vec![] },
+            BuildError::ServerRequire { call: text(), chain: vec![] },
             BuildError::RouteConflict { pattern: text(), first: text(), second: text() },
             BuildError::InvalidRouteFile { file: text(), reason: text() },
             BuildError::MissingPlatformFallback { file: text(), fallback: text() },
@@ -640,6 +774,7 @@ mod tests {
             BuildError::BuildScript { step: "x", source: crate::ScriptError::Thrown(text()) },
             BuildError::Public { path: text(), reason: text() },
             BuildError::OutputNotABuild { path: "a".into(), unexpected: text() },
+            BuildError::OutputOlderFormat { path: "a".into(), manifest: "build.json", found: 1, current: 2 },
             BuildError::OutputDir { path: "a".into(), reason: text() },
             BuildError::SourceMapsDir { path: "a".into(), reason: text() },
             BuildError::CacheDir { path: "a".into(), reason: text() },
@@ -670,9 +805,16 @@ mod tests {
                 | BuildError::Io { .. }
                 | BuildError::Bundler(_)
                 | BuildError::Web(_)
+                | BuildError::WebAndServer { .. }
                 | BuildError::NoEntryChunk
                 | BuildError::Cancelled
                 | BuildError::ServerBundle(_)
+                | BuildError::ServerNodeBuiltin { .. }
+                | BuildError::ServerNativeAddon { .. }
+                | BuildError::ServerImportsSchema { .. }
+                | BuildError::ServerFieldsStale { .. }
+                | BuildError::ServerExternalImport { .. }
+                | BuildError::ServerRequire { .. }
                 | BuildError::RouteConflict { .. }
                 | BuildError::InvalidRouteFile { .. }
                 | BuildError::MissingPlatformFallback { .. }
@@ -691,6 +833,7 @@ mod tests {
                 | BuildError::BuildScript { .. }
                 | BuildError::Public { .. }
                 | BuildError::OutputNotABuild { .. }
+                | BuildError::OutputOlderFormat { .. }
                 | BuildError::OutputDir { .. }
                 | BuildError::SourceMapsDir { .. }
                 | BuildError::CacheDir { .. }
@@ -741,7 +884,7 @@ mod tests {
     fn the_diagnostics_of_an_error_carry_its_code_and_a_relative_file() {
         for error in one_of_each() {
             for diagnostic in error.diagnostics() {
-                if !matches!(error, BuildError::Web(_) | BuildError::Native(_)) {
+                if !matches!(error, BuildError::Web(_) | BuildError::Native(_) | BuildError::WebAndServer { .. }) {
                     assert_eq!(diagnostic.code, error.code());
                 }
                 assert!(!diagnostic.file.as_deref().is_some_and(|f| f.starts_with('/')), "{diagnostic:?}");
@@ -752,5 +895,8 @@ mod tests {
         let conflict = BuildError::RouteConflict { pattern: "/a".into(), first: "app/a.ts".into(), second: "app/a.tsx".into() };
         assert_eq!(conflict.diagnostics()[0].file.as_deref(), Some("app/a.ts"));
         assert!(conflict.diagnostics()[0].message.contains("app/a.tsx"));
+        let both = BuildError::WebAndServer { web: Box::new(css), server: Box::new(BuildError::ServerBundle(vec![])) };
+        let codes: Vec<String> = both.diagnostics().into_iter().map(|d| d.code).collect();
+        assert_eq!(codes, ["css_error", "server_bundle_failed"]);
     }
 }

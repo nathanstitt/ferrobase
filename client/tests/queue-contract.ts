@@ -409,6 +409,24 @@ export const CONTRACT: readonly ContractCase[] = [
         },
     },
     {
+        name: 'markClear is kept for each later open of the scope, and destroy takes it away',
+        async run(t) {
+            const scope = { server: t.server(), user: ALICE }
+            const a = await t.storage().open(scope, 'a')
+            same(await a.clearPending(), false, 'no mark at first')
+            await a.add(entry('k1'))
+            await a.markClear()
+            a.close()
+            const b = await t.storage().open(scope, 'b')
+            same(await b.clearPending(), true, 'the mark after a new open')
+            await b.destroy()
+            const c = await t.storage().open(scope, 'c')
+            same(await c.clearPending(), false, 'no mark after destroy')
+            same(keysOf((await c.load()).entries), [], 'no entry after destroy')
+            c.close()
+        },
+    },
+    {
         name: 'each method of a store rejects after close',
         async run(t) {
             const store = await t.storage().open({ server: t.server(), user: ALICE }, 'a')
@@ -422,6 +440,8 @@ export const CONTRACT: readonly ContractCase[] = [
             await rejects(() => store.settle(n, null), 'settle')
             await rejects(() => store.dismiss('k1'), 'dismiss')
             await rejects(() => store.setLimits({ maxFrameBytes: 1, writeKeyRetentionSeconds: 1 }), 'setLimits')
+            await rejects(() => store.markClear(), 'markClear')
+            await rejects(() => store.clearPending(), 'clearPending')
             await rejects(() => store.destroy(), 'destroy')
         },
     },

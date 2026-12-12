@@ -1,71 +1,62 @@
 import { c as _c } from "react/compiler-runtime";
-// The notes of the dev server for the dev lab (app/dev.tsx): the count of the rows of `notes/notes`, and a write.
-// Its own module: a hot update of the lab does not run it again, so the one sync socket stays (the client's `connect`
-// is in this module, which a component change never reaches).
-import { type Connection, connect, newId, type Row } from '@ferrobase/client';
-import { useEffect, useRef, useState } from 'react';
-import { log } from './app-log';
-import { serverUrl } from './server-url';
+// The app shell's use of `@ferrobase/client/updates` (design 5c, section 11), with the module's lines in the app log
+// as `[fixture-ota] <line>` (the native e2e runner reads them). At the first start of a JS context the shell reads
+// the start link: a link with `server=<url>` (and `channel=<name>`) connects to that server before the gate. The
+// runner opens the app with such a link for each flow (e2e-native/run.sh); a test app connects with no question to
+// the user, a product app asks first.
+import { confirmConnect, connectUpdates, parseConnectLink, setUpdatesLog, startGate, subscribe, type UpdateState, watchForeground } from '@ferrobase/client/updates';
+import { useEffect, useState } from 'react';
+import { Linking } from 'react-native';
+import { runTestHooks } from './ota-test-hooks';
+export const otaLog = (line: string) => console.error(`[fixture-ota] ${line}`);
+setUpdatesLog(otaLog);
+function errorText(error: unknown): string {
+  const {
+    code,
+    message
+  } = (error ?? {}) as {
+    code?: unknown;
+    message?: unknown;
+  };
+  return `code=${typeof code === 'string' ? code : 'none'} message=${typeof message === 'string' ? message : String(error)}`;
+}
 
-// Alice of the dev server (`--dev-user` of the runner).
-const USER_ID = '0616C696365000000000000000';
-export function useDevNotes() {
-  const $ = _c(5);
-  const connection = useRef(null);
-  const [rows, setRows] = useState(0);
+// One gate for each JS context: a screen that mounts the layout again gets the same result.
+let gate: Promise<UpdateState> | undefined;
+async function firstGate(): Promise<UpdateState> {
+  const initial = await Linking.getInitialURL();
+  await runTestHooks(initial).catch((error: unknown) => otaLog(`test hook error ${errorText(error)}`));
+  const link = parseConnectLink(initial);
+  if (link) {
+    otaLog(`connect server=${link.server} channel=${link.channel ?? 'default'}`);
+    // The test app confirms the request with no UI (the runner's link is the test's own). A product app shows the
+    // server to the user and calls confirmConnect only after the user agreed (spec 11). The gate below shares the
+    // check of connectUpdates; its result is the gate's.
+    connectUpdates(confirmConnect(link)).catch((error: unknown) => otaLog(`connect error ${errorText(error)}`));
+  }
+  return startGate();
+}
+
+/** The gate of this JS context, started at the first call. */
+function theGate(): Promise<UpdateState> {
+  if (!gate) gate = firstGate();
+  return gate;
+}
+
+/** The state of the updates module for the shell: undefined until the gate ends, then each change of the state. */
+export function useUpdateGate() {
+  const $ = _c(2);
+  const [state, setState] = useState(undefined);
   let t0;
   let t1;
   if ($[0] === Symbol.for("react.memo_cache_sentinel")) {
     t0 = () => {
-      const made = connect({
-        url: serverUrl(),
-        userId: USER_ID,
-        onProtocolError: _temp
-      });
-      connection.current = made;
-      const ids = new Set();
-      const show = () => {
-        log(`dev-notes rows=${ids.size}`);
-        setRows(ids.size);
-      };
-      const put = row => ids.add(String(row.id));
-      const stop = made.subscribe("notes/notes", {
-        where: null
-      }, {
-        onSnapshot(all) {
-          ids.clear();
-          for (const row_0 of all) {
-            put(row_0);
-          }
-          show();
-        },
-        onDelta(changed, deleted) {
-          for (const row_1 of changed) {
-            put(row_1);
-          }
-          for (const id of deleted) {
-            ids.delete(id);
-          }
-          show();
-        },
-        onInsert(row_2) {
-          put(row_2);
-          show();
-        },
-        onUpdate(row_3) {
-          put(row_3);
-          show();
-        },
-        onDelete(id_0) {
-          ids.delete(id_0);
-          show();
-        },
-        onError: _temp2
-      });
+      const stop = subscribe(setState);
+      theGate().then(setState, _temp);
+      const stopWatch = watchForeground();
       return () => {
         stop();
-        connection.current = null;
-        made.close();
+        stopWatch();
       };
     };
     t1 = [];
@@ -76,44 +67,30 @@ export function useDevNotes() {
     t1 = $[1];
   }
   useEffect(t0, t1);
-  let t2;
-  if ($[2] === Symbol.for("react.memo_cache_sentinel")) {
-    t2 = title => {
-      connection.current?.write([{
-        op: "insert",
-        collection: "notes/notes",
-        row: {
-          id: newId(),
-          title,
-          private: false,
-          owner: USER_ID
-        }
-      }]).catch(_temp3);
-    };
-    $[2] = t2;
-  } else {
-    t2 = $[2];
-  }
-  const add = t2;
-  let t3;
-  if ($[3] !== rows) {
-    t3 = {
-      rows,
-      add
-    };
-    $[3] = rows;
-    $[4] = t3;
-  } else {
-    t3 = $[4];
-  }
-  return t3;
+  return state;
 }
-function _temp3(error_1) {
-  return log(`dev-notes error write ${String(error_1)}`);
-}
-function _temp2(error_0) {
-  return log(`dev-notes error subscription ${error_0.code} ${error_0.message}`);
-}
+
+/** The text of the state for the runner's flows: `ota:<status>` or `ota:refused:<reason>`. */
 function _temp(error) {
-  return log(`dev-notes error ${error.code} ${error.message}`);
+  return otaLog(`gate error ${errorText(error)}`);
+}
+export function stateText(state: UpdateState | undefined): string {
+  if (!state) return 'ota:gate';
+  return state.status === 'refused' ? `ota:refused:${state.reason}` : `ota:${state.status}`;
+}
+
+/** The message of a state whose screens are closed. */
+export function stateMessage(state: UpdateState): string {
+  switch (state.status) {
+    case 'no-server':
+      return 'Connect to a server.';
+    case 'refused':
+      return state.message;
+    case 'offline':
+      return `The update server cannot be reached (${state.code}).`;
+    case 'staged':
+      return 'An update is ready. Restart the app.';
+    default:
+      return '';
+  }
 }

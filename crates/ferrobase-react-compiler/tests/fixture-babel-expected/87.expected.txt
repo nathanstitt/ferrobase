@@ -1,337 +1,105 @@
 import { c as _c } from "react/compiler-runtime";
-// The dev lab of the native dev runner (e2e-native/run-dev.sh). The runner changes the files of its copy of this app
-// while the app runs, and checks the log lines below and the text on the screen:
-//  - the text of `dev-text`, the count of the counter and the line `dev-lab mounted <n>`: a hot update keeps the count;
-//    a reload starts the app again (a new start line);
-//  - the helper value (lib/dev-helper.ts), which a component that imports it shows;
-//  - the padding box: its class changes the place of its child, which onLayout reports (`dev-pad <y>`: the top padding);
-//  - the routes of the app, from the sitemap (the flow route adds one);
-//  - the notes of the dev server (package notes), and a button that adds one;
-//  - the button `dev-throw`: the stack of an error is symbolicated by the dev server (`dev-stack <file>:<line>`);
-//  - the button `dev-tls` (e2e-native/trust-check.sh): a fetch of `/status` over TLS from the host of the bundle
-//    origin on the TLS port of the run (`dev-tls <status>` or `dev-tls-failed`).
-import { devServerUrl, newId } from '@ferrobase/client';
-import { useSitemap } from 'one';
-import { useEffect, useState } from 'react';
-import { type LayoutChangeEvent, Pressable, Text, View } from 'react-native';
-import parseErrorStack from 'react-native/Libraries/Core/Devtools/parseErrorStack';
-import symbolicateStackTrace from 'react-native/Libraries/Core/Devtools/symbolicateStackTrace';
-import { log } from '../lib/app-log';
-import { helperValue, throwDeviceError } from '../lib/dev-helper';
-import { useDevNotes } from '../lib/dev-notes';
-type DevGlobal = {
-  __devLabMounts?: number;
-};
-const dev = globalThis as DevGlobal;
-function Counter() {
-  const $ = _c(4);
-  const [count, setCount] = useState(0);
-  let t0;
-  let t1;
-  if ($[0] === Symbol.for("react.memo_cache_sentinel")) {
-    t0 = () => setCount(_temp);
-    t1 = {
-      padding: 8,
-      backgroundColor: "#e5e7eb"
+// react-native-gesture-handler 3 on a device: a tap gesture of the legacy API (`Gesture.Tap()`) through the native
+// module and the JS of the bundle. It does not prove Ferrobase's in-memory patch of `getShadowNodeFromRef`: in 3.5.0
+// the only caller of that function is under `__DEV__`, so a release bundle does not call it (the patch matters in
+// dev mode). The probe shows `ok:gesture` after its first render, or `err:gesture` when the detector throws; each
+// tap shows `tap:<n>`.
+import { Component, type ReactNode, useState } from 'react';
+import { Text, View } from 'react-native';
+import { Gesture, GestureDetector, GestureHandlerRootView } from 'react-native-gesture-handler';
+class Probe extends Component<{
+  name: string;
+  children: ReactNode;
+}, {
+  error?: string;
+}> {
+  state: {
+    error?: string;
+  } = {};
+  static getDerivedStateFromError(error: Error) {
+    return {
+      error: String(error?.message ?? error)
     };
+  }
+  componentDidCatch(error: Error) {
+    console.error(`[fixture-gesture] err:${this.props.name}: ${error?.message}`);
+  }
+  render() {
+    if (this.state.error) return <Text testID={`probe-${this.props.name}`}>{`err:${this.props.name}`}</Text>;
+    return <View style={{
+      alignItems: 'center',
+      gap: 12
+    }}>
+                {this.props.children}
+                <Text testID={`probe-${this.props.name}`}>{`ok:${this.props.name}`}</Text>
+            </View>;
+  }
+}
+function TapBox() {
+  const $ = _c(5);
+  const [taps, setTaps] = useState(0);
+  let t0;
+  if ($[0] === Symbol.for("react.memo_cache_sentinel")) {
+    t0 = Gesture.Tap().runOnJS(true).onEnd(() => {
+      setTaps(_temp);
+    });
     $[0] = t0;
-    $[1] = t1;
   } else {
     t0 = $[0];
+  }
+  const tap = t0;
+  let t1;
+  if ($[1] === Symbol.for("react.memo_cache_sentinel")) {
+    t1 = {
+      width: 160,
+      height: 160,
+      backgroundColor: "teal",
+      justifyContent: "center"
+    };
+    $[1] = t1;
+  } else {
     t1 = $[1];
   }
-  const t2 = `count:${count}`;
-  let t3;
-  if ($[2] !== t2) {
-    t3 = <Pressable testID="dev-count" role="button" onPress={t0} style={t1}><Text>{t2}</Text></Pressable>;
+  let t2;
+  if ($[2] === Symbol.for("react.memo_cache_sentinel")) {
+    t2 = {
+      color: "white",
+      textAlign: "center"
+    };
     $[2] = t2;
-    $[3] = t3;
   } else {
-    t3 = $[3];
+    t2 = $[2];
   }
-  return t3;
+  const t3 = `tap:${taps}`;
+  let t4;
+  if ($[3] !== t3) {
+    t4 = <GestureDetector gesture={tap}><View testID="gesture-box" style={t1}><Text testID="gesture-taps" style={t2}>{t3}</Text></View></GestureDetector>;
+    $[3] = t3;
+    $[4] = t4;
+  } else {
+    t4 = $[4];
+  }
+  return t4;
 }
-
-// The lines of one mount of the lab (its effect). A plain function, so that React Compiler compiles the component.
 function _temp(n) {
   return n + 1;
 }
-function mounted() {
-  // A global count: a patch runs this module again, so a module-level count would start again at 0.
-  dev.__devLabMounts = (dev.__devLabMounts ?? 0) + 1;
-  log(`dev-lab mounted ${dev.__devLabMounts}`);
-}
-function logPad(event: LayoutChangeEvent) {
-  log(`dev-pad ${Math.round(event.nativeEvent.layout.y)}`);
-}
-function Pad() {
-  const $ = _c(1);
-  let t0;
-  if ($[0] === Symbol.for("react.memo_cache_sentinel")) {
-    t0 = <View testID="dev-pad" className="p-4 bg-amber-300"><View style={{
-        width: 40,
-        height: 8
-      }} onLayout={logPad} /></View>;
-    $[0] = t0;
-  } else {
-    t0 = $[0];
-  }
-  return t0;
-}
-
-// The place of the first frame of the error of lib/dev-helper.ts, after React Native's own symbolication (a POST to
-// `/symbolicate` of the dev server): `<file>:<line>`.
-async function thrownPlace() {
-  try {
-    throwDeviceError();
-  } catch (error) {
-    try {
-      const {
-        stack
-      } = await symbolicateStackTrace(parseErrorStack(String((error as Error).stack)));
-      return `${stack[0]?.file}:${stack[0]?.lineNumber}`;
-    } catch (failure) {
-      return `failed ${String(failure)}`;
-    }
-  }
-  return 'no error';
-}
-function ThrowButton() {
-  const $ = _c(5);
-  const [place, setPlace] = useState("");
-  let t0;
-  if ($[0] === Symbol.for("react.memo_cache_sentinel")) {
-    t0 = async () => {
-      const found = await thrownPlace();
-      log(`dev-stack ${found}`);
-      setPlace(found);
-    };
-    $[0] = t0;
-  } else {
-    t0 = $[0];
-  }
-  const symbolicate = t0;
-  let t1;
-  if ($[1] === Symbol.for("react.memo_cache_sentinel")) {
-    t1 = {
-      alignItems: "center",
-      gap: 4
-    };
-    $[1] = t1;
-  } else {
-    t1 = $[1];
-  }
-  let t2;
-  if ($[2] === Symbol.for("react.memo_cache_sentinel")) {
-    t2 = <Pressable testID="dev-throw" role="button" onPress={symbolicate} style={{
-      padding: 8,
-      backgroundColor: "#e5e7eb"
-    }}><Text>Throw</Text></Pressable>;
-    $[2] = t2;
-  } else {
-    t2 = $[2];
-  }
-  const t3 = `stack:${place}`;
-  let t4;
-  if ($[3] !== t3) {
-    t4 = <View style={t1}>{t2}<Text testID="dev-stack">{t3}</Text></View>;
-    $[3] = t3;
-    $[4] = t4;
-  } else {
-    t4 = $[4];
-  }
-  return t4;
-}
-
-// The TLS port of the run (a public env value, inlined) on the host of the bundle origin: the device trusts the server
-// certificate only when the development CA is in its trust store.
-function tlsStatusUrl(): string {
-  const origin = devServerUrl()?.http ?? 'http://localhost';
-  const host = origin.replace(/^https?:\/\//, '').replace(/:\d+$/, '');
-  return `https://${host}:${String(process.env.FERROBASE_PUBLIC_E2E_TLS_PORT)}/status`;
-}
-async function tlsResult(): Promise<string> {
-  try {
-    const response = await fetch(tlsStatusUrl());
-    return `dev-tls ${response.status}`;
-  } catch {
-    return 'dev-tls-failed';
-  }
-}
-function TlsButton() {
-  const $ = _c(5);
-  const [result, setResult] = useState("");
-  let t0;
-  if ($[0] === Symbol.for("react.memo_cache_sentinel")) {
-    t0 = async () => {
-      const found = await tlsResult();
-      log(found);
-      setResult(found);
-    };
-    $[0] = t0;
-  } else {
-    t0 = $[0];
-  }
-  const check = t0;
-  let t1;
-  if ($[1] === Symbol.for("react.memo_cache_sentinel")) {
-    t1 = {
-      alignItems: "center",
-      gap: 4
-    };
-    $[1] = t1;
-  } else {
-    t1 = $[1];
-  }
-  let t2;
-  if ($[2] === Symbol.for("react.memo_cache_sentinel")) {
-    t2 = <Pressable testID="dev-tls" role="button" onPress={check} style={{
-      padding: 8,
-      backgroundColor: "#e5e7eb"
-    }}><Text>TLS</Text></Pressable>;
-    $[2] = t2;
-  } else {
-    t2 = $[2];
-  }
-  const t3 = `tls:${result}`;
-  let t4;
-  if ($[3] !== t3) {
-    t4 = <View style={t1}>{t2}<Text testID="dev-tls-result">{t3}</Text></View>;
-    $[3] = t3;
-    $[4] = t4;
-  } else {
-    t4 = $[4];
-  }
-  return t4;
-}
-function Routes() {
-  const $ = _c(10);
-  const sitemap = useSitemap();
-  let t0;
-  if ($[0] !== sitemap?.children) {
-    t0 = sitemap?.children ?? [];
-    $[0] = sitemap?.children;
-    $[1] = t0;
-  } else {
-    t0 = $[1];
-  }
-  let T0;
-  let t1;
-  let t2;
-  if ($[2] !== t0) {
-    const paths = t0.map(_temp2);
-    T0 = Text;
-    t2 = "dev-routes";
-    t1 = paths.join(",");
-    $[2] = t0;
-    $[3] = T0;
-    $[4] = t1;
-    $[5] = t2;
-  } else {
-    T0 = $[3];
-    t1 = $[4];
-    t2 = $[5];
-  }
-  const t3 = `routes:${t1}`;
-  let t4;
-  if ($[6] !== T0 || $[7] !== t2 || $[8] !== t3) {
-    t4 = <T0 testID={t2}>{t3}</T0>;
-    $[6] = T0;
-    $[7] = t2;
-    $[8] = t3;
-    $[9] = t4;
-  } else {
-    t4 = $[9];
-  }
-  return t4;
-}
-function _temp2(child) {
-  return String(child.href);
-}
-function Notes() {
-  const $ = _c(12);
-  const {
-    rows,
-    add
-  } = useDevNotes();
-  let t0;
-  if ($[0] === Symbol.for("react.memo_cache_sentinel")) {
-    t0 = {
-      alignItems: "center",
-      gap: 4
-    };
-    $[0] = t0;
-  } else {
-    t0 = $[0];
-  }
-  const t1 = `notes:${rows}`;
-  let t2;
-  if ($[1] !== t1) {
-    t2 = <Text testID="dev-notes">{t1}</Text>;
-    $[1] = t1;
-    $[2] = t2;
-  } else {
-    t2 = $[2];
-  }
-  let t3;
-  if ($[3] !== add) {
-    t3 = () => add(`native ${newId()}`);
-    $[3] = add;
-    $[4] = t3;
-  } else {
-    t3 = $[4];
-  }
-  let t4;
-  let t5;
-  if ($[5] === Symbol.for("react.memo_cache_sentinel")) {
-    t4 = {
-      padding: 8,
-      backgroundColor: "#e5e7eb"
-    };
-    t5 = <Text>Add a note</Text>;
-    $[5] = t4;
-    $[6] = t5;
-  } else {
-    t4 = $[5];
-    t5 = $[6];
-  }
-  let t6;
-  if ($[7] !== t3) {
-    t6 = <Pressable testID="dev-add-note" role="button" onPress={t3} style={t4}>{t5}</Pressable>;
-    $[7] = t3;
-    $[8] = t6;
-  } else {
-    t6 = $[8];
-  }
-  let t7;
-  if ($[9] !== t2 || $[10] !== t6) {
-    t7 = <View style={t0}>{t2}{t6}</View>;
-    $[9] = t2;
-    $[10] = t6;
-    $[11] = t7;
-  } else {
-    t7 = $[11];
-  }
-  return t7;
-}
-export default function DevLab() {
+export default function GestureScreen() {
   const $ = _c(2);
   let t0;
   if ($[0] === Symbol.for("react.memo_cache_sentinel")) {
-    t0 = [];
+    t0 = {
+      flex: 1,
+      alignItems: "center",
+      justifyContent: "center"
+    };
     $[0] = t0;
   } else {
     t0 = $[0];
   }
-  useEffect(mounted, t0);
   let t1;
   if ($[1] === Symbol.for("react.memo_cache_sentinel")) {
-    t1 = <View nativeID="MARKER_DEV" style={{
-      flex: 1,
-      alignItems: "center",
-      paddingTop: 100,
-      gap: 10
-    }}><Text>Dev lab</Text><Counter /><TlsButton /><Text testID="dev-text">DEV_LAB_TEXT_A</Text><Text testID="dev-helper">{`helper:${helperValue}`}</Text><Pad /><ThrowButton /><Routes /><Notes /></View>;
+    t1 = <GestureHandlerRootView style={t0}><Probe name="gesture"><TapBox /></Probe></GestureHandlerRootView>;
     $[1] = t1;
   } else {
     t1 = $[1];

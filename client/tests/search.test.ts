@@ -8,7 +8,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { type Connection, connect, FerrobaseError, type FerrobaseSearchOptions, ferrobaseSearch, hasTerm, RECONNECT_DELAYS_MS } from '../src/index.ts'
 import type { Row } from '../src/protocol.ts'
 import { bool, collection, defineSchema, eq, json, text } from '../src/schema.ts'
-import { type FakeSocket, fakeSockets, ready } from './fake-socket.ts'
+import { type FakeSocket, fakeSockets, fakeToken, ready } from './fake-socket.ts'
 import { testId } from './helpers.ts'
 
 const app = defineSchema({
@@ -67,7 +67,7 @@ describe('ferrobaseSearch on a fake socket', () => {
 
     function openFake() {
         const fakes = fakeSockets()
-        const connection = connect({ url: 'ws://fake/ws', userId: testId('alice'), webSocketFactory: fakes.factory })
+        const connection = connect({ url: 'ws://fake/ws', auth: () => fakeToken('alice'), webSocketFactory: fakes.factory })
         connections.push(connection)
         const socket = (index: number): FakeSocket => {
             const found = fakes.sockets[index]

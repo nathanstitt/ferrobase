@@ -1,0 +1,206 @@
+//! The types of a call of a runtime thread (docs/specs/2026-12-06-js-runtime-3-design.md, sections 7.1 to 7.4).
+use std::time::{Duration, Instant};
+
+use ferrobase_data::{HookKind, Origin};
+
+use crate::TraceContext;
+
+/// How a runtime thread gives runtimes to its calls.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RuntimeKind {
+    /// One runtime for the life of the thread (until a recreation). One top-level call at a time, with its nested
+    /// calls. Its memory limit is `RuntimeSettings::memory_bytes`.
+    Write,
+    /// A runtime for each call. At most `calls` runtimes of the thread exist at one time (calls that started, idle
+    /// runtimes and runtimes that the thread kept aside); a call beyond that number waits in the thread. Each call
+    /// runtime has the memory limit `call_memory_bytes`. JS of one call runs at most `turn_limit` with no wait. Up to
+    /// `idle_runtimes` runtimes of calls that ended clean are kept for the next call.
+    Shared {
+        /// The most runtimes of the thread at one time.
+        calls: usize,
+        /// The memory limit of the runtime of one call, in bytes.
+        call_memory_bytes: usize,
+        /// The longest time that JS of one call runs with no wait.
+        turn_limit: Duration,
+        /// The most runtimes of calls that ended clean that the thread keeps for the next calls.
+        idle_runtimes: usize,
+    },
+}
+
+/// The function of a call, by its index in the registrations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CallTarget {
+    /// A guard, a `before` hook or a `beforeCommit` hook.
+    Hook {
+        /// The kind of the hook.
+        kind: HookKind,
+        /// The index of the registration.
+        index: usize,
+    },
+    /// An `after` hook.
+    After {
+        /// The index of the registration.
+        index: usize,
+    },
+    /// A job function.
+    Job {
+        /// The index of the registration.
+        index: usize,
+    },
+}
+
+impl CallTarget {
+    /// The registration kind as `ferrobase:server` names it, and the index of the registration.
+    pub(crate) fn parts(self) -> (&'static str, usize) {
+        match self {
+            CallTarget::Hook { kind: HookKind::Guard, index } => ("guard", index),
+            CallTarget::Hook { kind: HookKind::Before, index } => ("before", index),
+            CallTarget::Hook { kind: HookKind::BeforeCommit, index } => ("beforeCommit", index),
+            CallTarget::After { index } => ("after", index),
+            CallTarget::Job { index } => ("job", index),
+        }
+    }
+}
+
+/// One call for a runtime thread.
+#[derive(Debug)]
+pub struct CallStart {
+    /// The id of the call: the caller makes it; it is not used again on this thread.
+    pub id: u64,
+    /// On a write runtime: the call that waits on the write whose hook this is. `None` for a top-level call.
+    pub parent: Option<u64>,
+    /// The function of the call.
+    pub target: CallTarget,
+    /// The context object of the function, as JSON text.
+    pub input: String,
+    /// Where the call comes from.
+    pub origin: Origin,
+    /// The end of the call, on the clock of the thread's `HookTimer`.
+    pub deadline: Instant,
+    /// The channel of the events of the call.
+    pub events: EventSink,
+    /// The `tracing` context of the caller, in the span of the call: the thread enters it at each turn of the call
+    /// (spec 12.2, item 4).
+    pub trace: TraceContext,
+}
+
+/// The sending end of the events of one call. A send never blocks: both channels are unbounded. A send to a caller
+/// that is gone (its receiver was dropped) is dropped, and the call goes on to its end or its cut.
+#[derive(Debug, Clone)]
+pub enum EventSink {
+    /// A std channel, for a caller that blocks on its receiver (the lease of a write runtime).
+    Std(std::sync::mpsc::Sender<CallEvent>),
+    /// A tokio channel, for a caller that awaits its receiver (`Place::run`): no thread of the server blocks.
+    Tokio(tokio::sync::mpsc::UnboundedSender<CallEvent>),
+}
+
+impl EventSink {
+    /// Sends `event`; false when the receiver is gone.
+    pub(crate) fn send(&self, event: CallEvent) -> bool {
+        match self {
+            EventSink::Std(sender) => sender.send(event).is_ok(),
+            EventSink::Tokio(sender) => sender.send(event).is_ok(),
+        }
+    }
+}
+
+impl From<std::sync::mpsc::Sender<CallEvent>> for EventSink {
+    fn from(sender: std::sync::mpsc::Sender<CallEvent>) -> EventSink {
+        EventSink::Std(sender)
+    }
+}
+
+impl From<tokio::sync::mpsc::UnboundedSender<CallEvent>> for EventSink {
+    fn from(sender: tokio::sync::mpsc::UnboundedSender<CallEvent>) -> EventSink {
+        EventSink::Tokio(sender)
+    }
+}
+
+/// What a call sends to its caller.
+#[derive(Debug, Clone, PartialEq)]
+pub enum CallEvent {
+    /// The thread is about to run the first JS of the call (on a shared thread: the load of its runtime).
+    Started,
+    /// A primitive call of the JS: the caller answers with `RuntimeThread::answer`.
+    Request {
+        /// The id of the request in its call.
+        request: u64,
+        /// The text of the request.
+        text: String,
+    },
+    /// The last event of the call.
+    Ended(CallEnd),
+}
+
+/// How a call ended.
+#[derive(Debug, Clone, PartialEq)]
+pub enum CallEnd {
+    /// The JSON text of the result (`undefined` is the text `null`), and for a create or update `before` hook the
+    /// record after the call.
+    Done {
+        /// The JSON text of the result.
+        result: String,
+        /// The JSON text of the record after a create or update `before` hook.
+        record: Option<String>,
+    },
+    /// A thrown value. `code`, `reason` and `field` are those of a `FerrobaseError`.
+    Thrown {
+        /// The code of a `FerrobaseError`.
+        code: Option<String>,
+        /// The reason of a `FerrobaseError`.
+        reason: Option<String>,
+        /// The field of a `FerrobaseError`.
+        field: Option<String>,
+        /// The message of the thrown value.
+        message: String,
+        /// The stack of the thrown value; empty when it has none.
+        stack: String,
+    },
+    /// The call reached the memory limit of its runtime.
+    OutOfMemory,
+    /// A limit of time ended the call.
+    Timeout(TimeoutOf),
+    /// The promise of the call is pending, and no job and no request of the call is left.
+    NeverEnds,
+    /// The call ended and left work behind. The result of the call is inside.
+    Floating(Box<CallEnd>),
+    /// The load of the runtime of the call failed; the text is the reason (`registration_differs` for a table that differs).
+    LoadFailed(String),
+    /// The thread of the call ended for another cause, and the runtime of the call with it; the text is the reason.
+    /// The engine gives `panic`. The pool gives `thread_ended` and `thread_abandoned` (Task 12C).
+    Recreated(&'static str),
+}
+
+/// Which limit ended a call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TimeoutOf {
+    /// The deadline of the call, or a cut.
+    Call,
+    /// The turn limit of a shared thread.
+    Turn,
+    /// The load limit of the runtime of the call.
+    Load,
+}
+
+/// The runtime thread ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ThreadGone;
+
+impl std::fmt::Display for ThreadGone {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("the runtime thread ended")
+    }
+}
+
+impl std::error::Error for ThreadGone {}
+
+/// A call that the thread took: the `CallStart` with no events channel (the owner of the thread holds it).
+#[derive(Debug)]
+pub(crate) struct Begun {
+    pub(crate) id: u64,
+    pub(crate) parent: Option<u64>,
+    pub(crate) target: CallTarget,
+    pub(crate) input: String,
+    pub(crate) deadline: Instant,
+    pub(crate) trace: TraceContext,
+}

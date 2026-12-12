@@ -126,8 +126,11 @@ describe('testId', () => {
         const expected = [testId('alice'), testId('bob'), testId('carol')]
         expect(USERS.map((user) => user.id)).toEqual(expected)
         expect(USERS.map((user) => user.name.toLowerCase())).toEqual(['alice', 'bob', 'carol'])
+        // The script makes each user of the example with `ferrobase auth create-user`, with the same id, email, role,
+        // name and password, before `serve`.
         const script = readFileSync(join(import.meta.dirname, '../../e2e/start-server.sh'), 'utf8')
-        const line = script.split('\n').find((text) => text.startsWith('USERS='))
-        expect(line).toBe(`USERS="--dev-user ${expected[0]} --dev-user ${expected[1]} --dev-user ${expected[2]}:admin"`)
+        const lines = script.split('\n').filter((text) => text.startsWith('make_user '))
+        expect(lines).toEqual(USERS.map((user) => `make_user ${user.id} ${user.email} ${user.role} ${user.name} '${user.password}'`))
+        expect(script).toContain('auth create-user')
     })
 })

@@ -140,7 +140,9 @@ fn classes_of(layout: &Layout, parts: &[&str], change: &FileChange) -> Classes {
     // file directly in `packages/` (a name with an extension that is no package name) is neither.
     let package = top == "packages"
         && (parts.len() >= 3 || (parts.len() == 2 && (PackageName::parse(parts[1]).is_ok() || Path::new(name).extension().is_none())));
-    let package_server = package && parts.len() == 3 && name == "server.ts";
+    // The server code of part 3a: each file under `server/` (spec 5.1 of part 3), the entry `server/index.ts` and what
+    // it imports there, and the generated files of `ferrobase types`. A Create or a Delete there can be the entry.
+    let server_code = top == "server";
     let migration = package && parts.len() >= 3 && folded[2] == "migrations";
     // Production's route walk reads each `.ts` and `.tsx` file under `app/`, also in a dot directory. A Delete can be
     // of a directory (also one with a dot in its name, `app/v1.2`) that held routes that no batch named.
@@ -151,15 +153,17 @@ fn classes_of(layout: &Layout, parts: &[&str], change: &FileChange) -> Classes {
     let beside_server_read = layout.server_read.iter().any(|file| file.parent() == change.path.parent());
     let fix_of_failed_load =
         layout.backend_failed && change.kind == ChangeKind::Create && ((top == "packages" && parts.len() >= 2) || beside_server_read);
-    let server = (package && parts.len() == 3 && matches!(name, "schema.ts" | "server.ts"))
+    let server = (package && parts.len() == 3 && name == "schema.ts")
+        || server_code
         || migration
         || (package && parts.len() == 2 && comes_or_goes)
         || (resolves && (parts.len() == 1 || package))
         || server_read
         || fix_of_failed_load;
-    // The web build never reads a config file of the root, a package's `server.ts` or a migration. A public file can
-    // be a module that web code imports: the engine ignores a path that is no module of its graph.
-    let web = !config && !package_server && !migration;
+    // The web build never reads a config file of the root, the server code (its guard refuses an import of it) or a
+    // migration. A public file can be a module that web code imports: the engine ignores a path that is no module of
+    // its graph.
+    let web = !config && !server_code && !migration;
     // The class scan of Tailwind reads no CSS file; a CSS file is an input only when a stylesheet read it.
     let scanned = !name.ends_with(".css") && layout.scan_dirs.iter().any(|dir| strip_fs_prefix(&in_app, dir).is_some());
     let style = (web && scanned) || style_read;
@@ -270,7 +274,12 @@ mod tests {
             ("public/logo.png", Update, "public web"),
             ("public/.well-known/x", Update, "public web"),
             ("packages/notes/schema.ts", Update, "server web style"),
-            ("packages/notes/server.ts", Update, "server"),
+            ("server/index.ts", Update, "server"),
+            ("server/helpers/x.ts", Create, "server"),
+            ("server/ferrobase-fields.ts", Update, "server"),
+            ("server", Delete, "server"),
+            // Part 3a has one server directory: a `server.ts` of a package is a file of the package.
+            ("packages/notes/server.ts", Update, "web style"),
             ("packages/notes/migrations/0002_x.sql", Create, "server"),
             ("/w/linked/notes/schema.ts", Update, "server web style"),
             ("lib/rules.ts", Update, "server web style"),
@@ -303,7 +312,8 @@ mod tests {
         let layout = layout();
         for (path, kind) in [
             ("packages/todo/schema.ts", ChangeKind::Create),
-            ("packages/todo/server.ts", ChangeKind::Delete),
+            ("packages/todo/schema.ts", ChangeKind::Delete),
+            ("packages/todo/migrations", ChangeKind::Delete),
             ("packages/todo", ChangeKind::Create),
             ("packages/todo", ChangeKind::Delete),
         ] {
@@ -338,7 +348,7 @@ mod tests {
             // A package that is a link to a place inside the app has the classes of a package.
             ("shared/notes/migrations/0002_x.sql", Create, "server web style"),
             ("shared/notes/schema.ts", Create, "server web style"),
-            ("shared/notes/server.ts", Update, "server web style"),
+            ("shared/notes/server.ts", Update, "web style"),
             // The files that resolve an import of server code.
             ("packages/notes/tsconfig.json", Update, "server web style"),
             ("packages/notes/package.json", Update, "server web style"),
@@ -406,7 +416,7 @@ mod tests {
             ("app/v1.2", Delete, "routes web style"),
             // A directory under `packages/` with a name that is no package name makes the load of the app fail.
             ("packages/@x/schema.ts", Update, "server web style"),
-            ("packages/Notes/server.ts", Update, "server"),
+            ("packages/Notes/schema.ts", Update, "server web style"),
             ("lib/.env.local", Update, "web style"),
             ("tsconfig.app.json", Update, "config server"),
             ("packages/notes/migrations/sub/x.sql", Create, "server"),

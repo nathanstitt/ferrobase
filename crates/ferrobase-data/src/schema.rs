@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Deserializer};
 
 use crate::{
+    authority::Authority,
     database::normalize_value,
     expand::{ExpandError, ExpandPlan},
     expr::{Columns, Expr, ExprError, Sql},
@@ -16,8 +17,10 @@ use crate::{
     wire::{Json, shown_key},
 };
 
-/// The `formatVersion` of the compiled schema that this crate reads. Format 5 adds the `search` of a
-/// collection. Format 4 read a rule with three values for null and refused a null literal. Format 3 used
+/// The `formatVersion` of the compiled schema that this crate reads. Format 5 holds the additions of two
+/// parts; no release reads 5 yet, so neither changes the number: the `search` of a collection (1d), and a rule's
+/// `_in` whose left side is a user value, as the core's manager roles use it (1c, ruling R-a), and the session values
+/// `{"_session": "mfa"}` and `{"_session": "kind"}` of a rule (1c spec section 22a). Format 4 read a rule with three values for null and refused a null literal. Format 3 used
 /// two values for null.
 pub const FORMAT_VERSION: u64 = 5;
 
@@ -261,6 +264,13 @@ pub struct Index {
     pub unique: bool,
 }
 
+/// The SQL name of the index on `fields` of the table `table`: `ix_<table>:<field1>,<field2>`. The migration makes
+/// each index with this name, and the write path finds an index by it when SQLite names the index in an error.
+#[must_use]
+pub fn index_name(table: &str, fields: &[String]) -> String {
+    format!("ix_{table}:{}", fields.join(","))
+}
+
 /// The access rules of a collection. A missing rule denies: no reads, or no writes of that kind.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Rules {
@@ -385,7 +395,7 @@ impl Collection {
     /// with `source_params` bound before the condition's.
     #[must_use]
     pub fn filter_sql(&self, table: &str, filter: &Expr, user: &User) -> FilterSql {
-        self.query_sql(table, Some(filter), CheckedOrder::ID, user)
+        self.query_sql(table, Some(filter), CheckedOrder::ID, &Authority::User(user.clone()))
     }
 
     /// The SQL that an ordered query runs: [`Collection::filter_sql`] for the filter (its condition is
@@ -396,11 +406,18 @@ impl Collection {
     /// null. Give it a filter that `check_filter` accepted (or a window's filter built from one); the
     /// order is checked by its type (`CheckedOrder`, made by `check_order`), so no unchecked term reaches
     /// the SQL text.
-    pub(crate) fn query_sql(&self, table: &str, filter: Option<&Expr>, order: CheckedOrder<'_>, user: &User) -> FilterSql {
+    ///
+    /// With [`Authority::Full`] no field is masked: the source is the table, the filter and the order read
+    /// the real values, and the filter has no user (a user value in it is null; `check_filter` refuses one).
+    pub(crate) fn query_sql(&self, table: &str, filter: Option<&Expr>, order: CheckedOrder<'_>, authority: &Authority) -> FilterSql {
+        let user = authority.user();
         let mut names: BTreeSet<&str> = filter.map(Expr::row_fields).unwrap_or_default();
         names.extend(order.terms().iter().map(|term| term.field.as_str()));
-        let masked: Vec<(&str, &Expr)> = names.into_iter().filter_map(|name| Some((name, self.fields.get(name)?.read.as_ref()?))).collect();
-        let order_by = self.order_by(order);
+        let masked: Vec<(&str, &Expr)> = match user {
+            Some(_) => names.into_iter().filter_map(|name| Some((name, self.fields.get(name)?.read.as_ref()?))).collect(),
+            None => Vec::new(),
+        };
+        let order_by = self.order_by(order, user.is_some());
         let condition_of = |filter: Option<&Expr>| match filter {
             Some(filter) => filter.condition_sql(user, &Columns::Alias(ROW_ALIAS)),
             None => Sql::new("(1)", Vec::new()),
@@ -437,9 +454,10 @@ impl Collection {
     }
 
     /// The column of `query_sql`'s source that an order term on `field` reads: the masked column for a
-    /// field with a read rule, else the field's column. The name must be a field of the collection.
-    pub(crate) fn order_column(&self, field: &str) -> String {
-        if self.fields.get(field).is_some_and(|spec| spec.read.is_some()) {
+    /// field with a read rule when the source masks (`masked`: a user's query), else the field's column.
+    /// The name must be a field of the collection.
+    pub(crate) fn order_column(&self, field: &str, masked: bool) -> String {
+        if masked && self.fields.get(field).is_some_and(|spec| spec.read.is_some()) {
             format!("{ROW_ALIAS}.\"{MASKED_PREFIX}{field}\"")
         } else {
             format!("{ROW_ALIAS}.\"{field}\"")
@@ -447,15 +465,16 @@ impl Collection {
     }
 
     /// The `ORDER BY` list of `query_sql`: the terms, then the id.
-    fn order_by(&self, order: CheckedOrder<'_>) -> String {
-        let mut terms = self.order_terms(order);
+    fn order_by(&self, order: CheckedOrder<'_>, masked: bool) -> String {
+        let mut terms = self.order_terms(order, masked);
         terms.push(format!("{ROW_ALIAS}.\"id\" COLLATE BINARY ASC"));
         terms.join(", ")
     }
 
-    /// The SQL of each order term, over the source of `query_sql`. SQLite puts nulls first in an
-    /// ascending order and last in a descending one; each term states its nulls, so the default never decides.
-    pub(crate) fn order_terms(&self, order: CheckedOrder<'_>) -> Vec<String> {
+    /// The SQL of each order term, over the source of `query_sql` (`masked` as in `order_column`). SQLite puts
+    /// nulls first in an ascending order and last in a descending one; each term states its nulls, so the
+    /// default never decides.
+    pub(crate) fn order_terms(&self, order: CheckedOrder<'_>, masked: bool) -> Vec<String> {
         order
             .terms()
             .iter()
@@ -473,7 +492,7 @@ impl Collection {
                     Nulls::First => "NULLS FIRST",
                     Nulls::Last => "NULLS LAST",
                 };
-                format!("{}{collate} {direction} {nulls}", self.order_column(&term.field))
+                format!("{}{collate} {direction} {nulls}", self.order_column(&term.field, masked))
             })
             .collect()
     }
@@ -486,11 +505,22 @@ impl Collection {
     ///
     /// The first problem found.
     pub fn check_filter(&self, filter: &Expr, user: &User) -> Result<(), ExprError> {
+        self.check_filter_for(filter, &Authority::User(user.clone()))
+    }
+
+    /// `check_filter` for an authority: with [`Authority::Full`] no field is refused as hidden; the rest of
+    /// the check (no user value, known fields, no json field, no null literal) is the same.
+    pub(crate) fn check_filter_for(&self, filter: &Expr, authority: &Authority) -> Result<(), ExprError> {
         filter.check(&self.fields, false)?;
-        match filter.row_fields().into_iter().find(|name| self.statically_hidden(name, user)) {
+        match filter.row_fields().into_iter().find(|name| self.hidden_for(name, authority)) {
             Some(field) => Err(ExprError::HiddenField { field: field.to_string() }),
             None => Ok(()),
         }
+    }
+
+    /// `statically_hidden` for an authority: never for [`Authority::Full`].
+    pub(crate) fn hidden_for(&self, field: &str, authority: &Authority) -> bool {
+        authority.user().is_some_and(|user| self.statically_hidden(field, user))
     }
 
     /// True when `field` has a read rule that names no field of the row (it reads only the user and
@@ -516,7 +546,7 @@ fn replace_fields(expr: &Expr, replace: &dyn Fn(&str) -> Option<Expr>) -> Expr {
     let boxed = |inner: &Expr| Box::new(replace_fields(inner, replace));
     match expr {
         Expr::Field(name) => replace(name).unwrap_or_else(|| expr.clone()),
-        Expr::User(_) | Expr::Value(_) | Expr::Masked { .. } => expr.clone(),
+        Expr::User(_) | Expr::Session(_) | Expr::Value(_) | Expr::Masked { .. } => expr.clone(),
         Expr::Eq(a, b) => Expr::Eq(boxed(a), boxed(b)),
         Expr::Ne(a, b) => Expr::Ne(boxed(a), boxed(b)),
         Expr::Lt(a, b) => Expr::Lt(boxed(a), boxed(b)),

@@ -1,0 +1,1417 @@
+//! Sessions (spec 8, 9.4, 14): the start of a session, the refresh with rotation, the grace time and reuse, the limits,
+//! the end of sessions and the ended-session set, the bearer check, and the sign-in with a password.
+//!
+//! [`Auth::end_sessions`], the refresh and the trim are the only code that sets `ended_at`; each ends through
+//! [`Auth::ended_in`] and [`Auth::after_end`]: the commit, then the ended-session set, then the sockets.
+use data_encoding::{BASE64URL_NOPAD, HEXLOWER};
+use ferrobase_data::{UserId, WriteError};
+use ferrobase_sync::auth::{AuthRefusal, Binding, SessionKind};
+use hmac::{Hmac, Mac as _};
+use rusqlite::{OptionalExtension as _, Transaction, params};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::Sha256;
+use std::sync::{Arc, PoisonError};
+use subtle::ConstantTimeEq as _;
+
+use zeroize::{Zeroize as _, Zeroizing};
+
+use crate::{
+    AuthError, AuthResult,
+    events::{EventFields, Source, record_in},
+    http::address::{limit_key, stored},
+    mfa, names,
+    password::{QueueKeys, Verified},
+    random,
+    secrets::{MacLabel, WrapLabel},
+    service::{Actor, Auth, Caller, Request, SessionAnswer, SessionView, SignedIn, UserView},
+    settings::SignInWith,
+    throttle::{LimitClass, ThrottleKey},
+    token::{AccessClaims, kid_of, sign_access, verify_access},
+};
+
+/// The prefix of a refresh token (spec 7).
+pub const REFRESH_PREFIX: &str = "fb_rt_";
+
+/// The longest refresh token text that the server reads: the prefix, the session id (22 characters), the generation
+/// (at most 19 digits), two dots and 43 characters of base64url.
+pub const REFRESH_TOKEN_BYTES: usize = 6 + 22 + 1 + 19 + 1 + 43;
+
+/// How a refresh token came to R3. The replay limit of the grace time is per channel (spec 8).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Channel {
+    /// The refresh cookie of a browser. Tabs race on the same cookie, so it may replay more than one time.
+    Cookie,
+    /// A refresh token in the body (a native app or a script).
+    Body,
+}
+
+impl Channel {
+    /// The replays of the previous token that the grace time allows for this channel. One more is reuse.
+    #[must_use]
+    pub const fn grace_replays(self) -> i64 {
+        match self {
+            Self::Cookie => 5,
+            Self::Body => 1,
+        }
+    }
+}
+
+/// The shortest time between two loads of the keys for one unknown `kid` (spec 10).
+const KID_RELOAD_MS: i64 = 10_000;
+
+/// The shortest time between two loads of the keys for any unknown `kid` (review 10, item 8).
+const ANY_KID_RELOAD_MS: i64 = 1_000;
+
+/// The `kid`s whose load time [`KidReloads`] keeps; past it, the oldest entries go.
+const KID_RELOADS_KEPT: usize = 256;
+
+/// When the keys were last loaded for an unknown `kid`: for each `kid`, and for any.
+#[derive(Debug, Default)]
+pub(crate) struct KidReloads {
+    by_kid: std::collections::HashMap<String, i64>,
+    any: Option<i64>,
+}
+
+impl KidReloads {
+    /// True when a load for `kid` at `now` may run; it is then counted. A time in the future (the clock went back)
+    /// starts the wait again.
+    fn admit(&mut self, kid: &str, now: i64) -> bool {
+        let waits = |at: i64, length: i64| now < at.saturating_add(length);
+        if let Some(at) = self.any
+            && waits(at, ANY_KID_RELOAD_MS)
+        {
+            if now < at {
+                self.any = Some(now);
+            }
+            return false;
+        }
+        if let Some(&at) = self.by_kid.get(kid)
+            && waits(at, KID_RELOAD_MS)
+        {
+            if now < at {
+                self.by_kid.insert(kid.to_string(), now);
+            }
+            return false;
+        }
+        if self.by_kid.len() >= KID_RELOADS_KEPT {
+            self.by_kid.retain(|_, at| waits(*at, KID_RELOAD_MS));
+            if self.by_kid.len() >= KID_RELOADS_KEPT {
+                return false;
+            }
+        }
+        self.any = Some(now);
+        self.by_kid.insert(kid.to_string(), now);
+        true
+    }
+}
+
+/// What a first factor or another grant gives to [`Auth::start_session`] (decision P12). Later tasks add the other
+/// grants (impersonation).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Grant {
+    /// The first factor is correct and no second factor is necessary. Only `mfa.rs` builds it.
+    FirstFactorDone,
+    /// A pending step ended with a correct second factor (R24) or a complete enrolment (R26). Only `mfa.rs` builds it.
+    SecondFactorDone,
+    /// `ferrobase auth token` (spec 26.3): the CLI, whose authority is the data directory. Only `ops.rs` builds it.
+    Cli,
+    /// R33 (spec 21): a superuser with step-up acts as another user. Only `impersonation.rs` builds it. The session has
+    /// no refresh token; its one access token lives to the session's end.
+    Impersonation,
+}
+
+impl Grant {
+    /// The event that a session of this grant writes at its start (spec 23).
+    fn event(self) -> &'static str {
+        match self {
+            Self::Cli => "token.cli",
+            Self::Impersonation => "impersonation.start",
+            Self::FirstFactorDone | Self::SecondFactorDone => "sign_in",
+        }
+    }
+
+    /// The detail of the event of [`Grant::event`] for the session `id` of `user`, started by `actor`.
+    fn detail(self, method: &str, mfa: bool, id: &str, user: &str, actor: Option<&Actor>) -> Value {
+        match self {
+            Self::Cli => json!({"session": id}),
+            Self::Impersonation => json!({"actor": actor_id(actor), "target": user}),
+            Self::FirstFactorDone | Self::SecondFactorDone => json!({"method": method, "mfa": mfa}),
+        }
+    }
+}
+
+/// The user id of an actor, or null for another actor.
+fn actor_id(actor: Option<&Actor>) -> Value {
+    match actor {
+        Some(Actor::User { id, .. }) => Value::from(id.as_str()),
+        _ => Value::Null,
+    }
+}
+
+/// A session that is ready to be written: its id, its tokens and its row (decision P12). [`Auth::prepare_session`]
+/// makes it, [`Prepared::insert`] writes it in a transaction of the caller, and [`Prepared::answer`] gives the answer.
+/// The pending step uses it to decide and to start a session in one transaction (spec 19.1).
+pub(crate) struct Prepared {
+    service: Arc<Auth>,
+    id: String,
+    user: String,
+    kind: SessionKind,
+    method: String,
+    mfa: bool,
+    now: i64,
+    family: Zeroizing<[u8; FAMILY_KEY_BYTES]>,
+    refresh: Zeroizing<String>,
+    hash: [u8; 32],
+    access_token: String,
+    expires_at: i64,
+    max: i64,
+    source: Source,
+    event: &'static str,
+    detail: Value,
+    actor: Option<Actor>,
+    /// True for an impersonation session (spec 21): no refresh token and no family key; the row has the actor and the
+    /// actor's session.
+    impersonation: bool,
+}
+
+/// What [`Prepared::insert`] found.
+pub(crate) enum Started {
+    /// The user is gone.
+    Gone,
+    /// The user is disabled.
+    Disabled,
+    /// The session row is written; the user's view.
+    Live(UserView),
+}
+
+impl Prepared {
+    /// The user of the session.
+    pub(crate) fn user(&self) -> &str {
+        &self.user
+    }
+
+    /// The id of the session.
+    pub(crate) fn id(&self) -> &str {
+        &self.id
+    }
+
+    /// Writes the session row and its event in `tx`, when the user exists and is not disabled. The family key is
+    /// sealed here, on the writer, where a master key rotation swaps the key (spec 10).
+    pub(crate) fn insert(&self, tx: &Transaction<'_>) -> Result<Started, WriteError> {
+        let Some((user, disabled)) = user_row(tx, &self.user)? else { return Ok(Started::Gone) };
+        if disabled {
+            return Ok(Started::Disabled);
+        }
+        // An impersonation session has no refresh token, so no hash and no family key (spec 21).
+        let (sealed_family, hash) = if self.impersonation {
+            (None, None)
+        } else {
+            let sealed = self
+                .service
+                .master()
+                .wrap_key(WrapLabel::RefreshFamily)
+                .seal(SESSIONS, self.id.as_bytes(), self.family.as_slice())
+                .map_err(|error| WriteError::Storage(error.message))?;
+            (Some(sealed), Some(self.hash.as_slice()))
+        };
+        let (actor, actor_session) = match (&self.actor, self.impersonation) {
+            (Some(Actor::User { id, session, .. }), true) => (Some(id.as_str()), Some(session.as_str())),
+            _ => (None, None),
+        };
+        let seq = next_session_seq(tx)?;
+        tx.execute(
+            "INSERT INTO _sessions (id, user, kind, method, created_at, last_used_at, proved_at, mfa_at, refresh_hash, \
+             expires_at, user_agent, ip, tokens_until, family_key, seq, actor, actor_session) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+            params![
+                self.id,
+                self.user,
+                self.kind.as_str(),
+                self.method,
+                self.now,
+                self.mfa.then_some(self.now),
+                hash,
+                self.max,
+                self.source.user_agent,
+                self.source.ip,
+                self.expires_at,
+                sealed_family,
+                seq,
+                actor,
+                actor_session
+            ],
+        )?;
+        let fields = EventFields {
+            at: self.now,
+            user: Some(&self.user),
+            actor: self.actor.as_ref(),
+            session: Some(&self.id),
+            api_token: None,
+            source: &self.source,
+            detail: self.detail.clone(),
+        };
+        record_in(tx, self.event, fields)?;
+        Ok(Started::Live(user))
+    }
+
+    /// The session answer, after the commit of [`Prepared::insert`].
+    pub(crate) fn answer(self, user: UserView) -> SessionAnswer {
+        SessionAnswer {
+            access_token: self.access_token,
+            expires_at: self.expires_at,
+            refresh_token: (!self.impersonation).then(|| self.refresh.to_string()),
+            user,
+            session: SessionView { id: self.id, kind: self.kind.as_str(), mfa: self.mfa, proved_at: self.now },
+        }
+    }
+
+    /// The answer of what [`Prepared::insert`] found: the session, or `invalid_credentials` when the user is gone and
+    /// `user_disabled`.
+    ///
+    /// # Errors
+    ///
+    /// `invalid_credentials`, `user_disabled`.
+    pub(crate) fn finish(self, started: Started) -> AuthResult<SessionAnswer> {
+        match started {
+            Started::Gone => Err(invalid_credentials()),
+            Started::Disabled => Err(user_disabled()),
+            Started::Live(user) => Ok(self.answer(user)),
+        }
+    }
+}
+
+/// A new session.
+#[derive(Debug, Clone, Copy)]
+pub struct NewSession<'a> {
+    /// The user.
+    pub user: &'a UserId,
+    /// The kind.
+    pub kind: SessionKind,
+    /// How the user signed in: `password`, `otp`, a provider id, `invite`, `setup`, `cli`.
+    pub method: &'a str,
+    /// True when a second factor was used.
+    pub mfa: bool,
+    /// The request.
+    pub request: &'a Request<'a>,
+    /// Who started the session, for its event; `None` for the user.
+    pub actor: Option<&'a Actor>,
+}
+
+/// Which sessions [`Auth::end_sessions`] ends. Only sessions that did not end yet.
+#[derive(Debug, Clone, Copy)]
+pub enum Which<'a> {
+    /// One session.
+    One(&'a str),
+    /// Each session of the user, impersonation sessions on the user included.
+    AllOf(&'a UserId),
+    /// Each session of the user but one.
+    AllOfExcept(&'a UserId, &'a str),
+    /// Each session that the session `id` started (impersonation).
+    StartedBy(&'a str),
+    /// Each impersonation session on the user.
+    ImpersonationOn(&'a UserId),
+    /// Each impersonation session that the user started (the `actor` of the row).
+    ImpersonationBy(&'a UserId),
+}
+
+/// The event that an end records: one row, when a session ended (or always, with `always`).
+#[derive(Debug, Clone)]
+pub struct Note {
+    /// The event name of spec 23.
+    pub event: &'static str,
+    /// The user of the row; `None` takes the user of the first session that ended.
+    pub user: Option<UserId>,
+    /// The session of the row; `None` takes the first session that ended.
+    pub session: Option<String>,
+    /// The address and the user agent of the request.
+    pub source: Source,
+    /// The detail.
+    pub detail: Value,
+    /// True to write the row also when no session ended.
+    pub always: bool,
+}
+
+/// A session that an end ended: its id, its user, and when it leaves the ended-session set.
+#[derive(Debug, Clone)]
+pub(crate) struct EndedSession {
+    pub(crate) id: String,
+    pub(crate) user: String,
+    pub(crate) forget_after: i64,
+}
+
+/// The sessions that an end ended.
+pub(crate) type Ended = Vec<EndedSession>;
+
+pub(crate) fn storage(error: impl std::fmt::Display) -> AuthError {
+    AuthError::storage(format!("the sessions cannot be read or written: {error}"))
+}
+
+fn invalid_refresh() -> AuthError {
+    AuthError::new("invalid_refresh", 401, "the refresh token is unknown, reused, or of an ended session")
+}
+
+pub(crate) fn invalid_credentials() -> AuthError {
+    AuthError::new("invalid_credentials", 401, "the name or the password is wrong")
+}
+
+fn user_disabled() -> AuthError {
+    AuthError::new("user_disabled", 403, "the user is disabled")
+}
+
+/// The error of a refusal of a bearer token.
+pub(crate) fn refusal(refusal: &AuthRefusal) -> AuthError {
+    match refusal {
+        AuthRefusal::InvalidToken => AuthError::new("invalid_token", 401, "the access token does not verify"),
+        AuthRefusal::TokenExpired => AuthError::new("token_expired", 401, "the access token expired; refresh it"),
+        AuthRefusal::SessionEnded => AuthError::new("session_ended", 401, "the session ended"),
+        AuthRefusal::UserDisabled => user_disabled(),
+        AuthRefusal::Storage(message) => AuthError::storage(message.clone()),
+        // A read that a stop round of the WAL ceiling stopped: the caller tries again.
+        AuthRefusal::Busy => {
+            let mut error = AuthError::new("busy", 503, "the server is busy; try again");
+            error.retry_after = Some(1);
+            error
+        }
+    }
+}
+
+/// The row of a user that a session answer shows, and whether the user is disabled.
+pub(crate) fn user_row(tx: &rusqlite::Connection, user: &str) -> rusqlite::Result<Option<(UserView, bool)>> {
+    tx.query_row("SELECT id, name, email, username, role, superuser, email_verified, disabled FROM users WHERE id = ?1", [user], |row| {
+        Ok((
+            UserView {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                email: row.get(2)?,
+                username: row.get(3)?,
+                role: row.get(4)?,
+                superuser: row.get(5)?,
+                email_verified: row.get(6)?,
+            },
+            row.get(7)?,
+        ))
+    })
+    .optional()
+}
+
+/// The next number of the session sequence, raised in the transaction. The number never goes back, also when session
+/// rows are deleted, so a stale disable bound by it never ends a session that is made later (the ruling after Task 17;
+/// SQLite gives a freed top row number again).
+pub(crate) fn next_session_seq(tx: &rusqlite::Connection) -> rusqlite::Result<i64> {
+    tx.query_row("UPDATE _session_seq SET last = last + 1 WHERE one = 1 RETURNING last", [], |row| row.get(0))
+}
+
+/// The sessions that `which` names among the sessions that did not end, in the transaction: the id, the user, and the
+/// latest `exp` of an access token that the session got (`tokens_until`, in milliseconds).
+fn select_live(tx: &Transaction<'_>, which: Which<'_>) -> rusqlite::Result<Vec<(String, String, i64)>> {
+    let (sql, value_a, value_b): (&str, &str, &str) = match which {
+        Which::One(id) => ("SELECT id, user, tokens_until FROM _sessions WHERE id = ?1 AND ?2 = ?2 AND ended_at IS NULL", id, ""),
+        Which::AllOf(user) => {
+            ("SELECT id, user, tokens_until FROM _sessions WHERE user = ?1 AND ?2 = ?2 AND ended_at IS NULL", user.as_str(), "")
+        }
+        Which::AllOfExcept(user, keep) => {
+            ("SELECT id, user, tokens_until FROM _sessions WHERE user = ?1 AND id <> ?2 AND ended_at IS NULL", user.as_str(), keep)
+        }
+        Which::StartedBy(actor_session) => {
+            ("SELECT id, user, tokens_until FROM _sessions WHERE actor_session = ?1 AND ?2 = ?2 AND ended_at IS NULL", actor_session, "")
+        }
+        Which::ImpersonationOn(user) => (
+            "SELECT id, user, tokens_until FROM _sessions WHERE user = ?1 AND kind = 'impersonation' AND ?2 = ?2 AND ended_at IS NULL",
+            user.as_str(),
+            "",
+        ),
+        Which::ImpersonationBy(user) => (
+            "SELECT id, user, tokens_until FROM _sessions WHERE actor = ?1 AND kind = 'impersonation' AND ?2 = ?2 AND ended_at IS NULL",
+            user.as_str(),
+            "",
+        ),
+    };
+    tx.prepare(sql)?.query_map(params![value_a, value_b], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?.collect()
+}
+
+/// The length of the family key of a session.
+const FAMILY_KEY_BYTES: usize = 32;
+
+/// The secret part of the refresh token of `generation`: HMAC-SHA-256 with the session's family key over the
+/// generation (8 bytes, big endian), in base64url with no padding (43 characters). Only the server holds the family
+/// key, so it can verify a token of each generation exactly with no stored hash (the ruling after Task 11).
+fn generation_secret(family: &[u8], generation: i64) -> AuthResult<Zeroizing<String>> {
+    let mut mac = <Hmac<Sha256> as hmac::KeyInit>::new_from_slice(family)
+        .map_err(|_| AuthError::storage("the family key of a session is not a MAC key"))?;
+    mac.update(&generation.to_be_bytes());
+    Ok(Zeroizing::new(BASE64URL_NOPAD.encode(&mac.finalize().into_bytes())))
+}
+
+/// The refresh token of `session` and its `generation`, from the session's family key: the text and its hash. The text
+/// is `fb_rt_<session>.<generation>.<the secret of the generation>`.
+fn new_refresh(family: &[u8], session: &str, generation: i64) -> AuthResult<(Zeroizing<String>, [u8; 32])> {
+    let secret = generation_secret(family, generation)?;
+    let mut token = Zeroizing::new(String::with_capacity(REFRESH_TOKEN_BYTES));
+    token.push_str(&format!("{REFRESH_PREFIX}{session}.{generation}."));
+    token.push_str(&secret);
+    let hash = random::sha256(&token);
+    Ok((token, hash))
+}
+
+/// The session, the generation and the secret that a refresh token names, when its text has the form of
+/// [`new_refresh`].
+fn named_in(token: &str) -> Option<(&str, i64, &str)> {
+    let rest = token.strip_prefix(REFRESH_PREFIX)?;
+    let mut parts = rest.split('.');
+    let (session, generation, secret) = (parts.next()?, parts.next()?, parts.next()?);
+    if parts.next().is_some() || session.len() != 22 || secret.len() != 43 {
+        return None;
+    }
+    // One text for each generation (review 11, item 1): decimal digits only, and no leading zero.
+    let canonical = !generation.is_empty()
+        && generation.bytes().all(|byte| byte.is_ascii_digit())
+        && (generation == "0" || !generation.starts_with('0'));
+    if !canonical {
+        return None;
+    }
+    let generation: i64 = generation.parse().ok()?;
+    Some((session, generation, secret))
+}
+
+/// The table of the sessions: the associated data of a sealed grace pair, with the session id.
+const SESSIONS: &str = "_sessions";
+
+/// The pair of tokens of the last rotation of a session, kept sealed for the grace time (review 9, item 2).
+#[derive(Serialize, Deserialize)]
+struct GracePair {
+    #[serde(rename = "r")]
+    refresh_token: String,
+    #[serde(rename = "a")]
+    access_token: String,
+    #[serde(rename = "e")]
+    expires_at: i64,
+}
+
+impl Drop for GracePair {
+    fn drop(&mut self) {
+        self.refresh_token.zeroize();
+        self.access_token.zeroize();
+    }
+}
+
+/// What a refresh found and did in its transaction.
+enum Refreshed {
+    /// The session answer.
+    Live(SessionAnswer),
+    /// The token is refused; the sessions that the refusal ended.
+    Refused { error: AuthError, ended: Ended },
+}
+
+impl Auth {
+    /// Ends the sessions of `which` in the transaction `tx` with `reason`, and returns them. Only this function sets
+    /// `ended_at`. The caller calls [`Auth::after_end`] after the commit.
+    ///
+    /// An ended session stays in the ended-session set until each access token that it got has expired
+    /// (`tokens_until`), and at least the longest token life after the end. Both are times of the clock, and a token
+    /// is checked against the same clock, so a clock that goes back keeps the entry longer, never shorter (the ruling
+    /// after Task 9, and review 9 item 4).
+    pub(crate) fn ended_in(&self, tx: &Transaction<'_>, which: Which<'_>, reason: &str, now: i64) -> rusqlite::Result<Ended> {
+        // An end of each session of a user also ends the user's pending steps (spec 19.1, 29a), whoever calls it.
+        if let Which::AllOf(user) = which {
+            tx.execute("DELETE FROM _pending WHERE user = ?1", [user.as_str()])?;
+        }
+        let live = select_live(tx, which)?;
+        let mut ended = Vec::with_capacity(live.len());
+        for (id, user, tokens_until) in live {
+            if !self.end_one_in(tx, &id, &user, reason, now)? {
+                continue;
+            }
+            ended.push(EndedSession { forget_after: self.forget_after(now, tokens_until), id: id.clone(), user });
+            // The end of a session ends each impersonation session that it started, for each reason (spec 21, 29a).
+            for (started, target, until) in select_live(tx, Which::StartedBy(&id))? {
+                if self.end_one_in(tx, &started, &target, reason, now)? {
+                    ended.push(EndedSession { forget_after: self.forget_after(now, until), id: started, user: target });
+                }
+            }
+        }
+        Ok(ended)
+    }
+
+    /// Ends the session `id` of `user` in `tx`, when it did not end yet; for an impersonation session it writes the
+    /// event `impersonation.stop` with the actor, the target and the reason (spec 21, 23). True when it ended now.
+    fn end_one_in(&self, tx: &Transaction<'_>, id: &str, user: &str, reason: &str, now: i64) -> rusqlite::Result<bool> {
+        let changed = tx.execute(
+            "UPDATE _sessions SET ended_at = ?1, ended_reason = ?2, grace_pair = NULL, family_key = NULL \
+             WHERE id = ?3 AND ended_at IS NULL",
+            params![now, reason, id],
+        )?;
+        if changed == 0 {
+            return Ok(false);
+        }
+        let actor: Option<(Option<String>, Option<String>)> = tx
+            .query_row("SELECT actor, actor_session FROM _sessions WHERE id = ?1 AND kind = 'impersonation'", [id], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .optional()?;
+        if let Some((Some(actor), actor_session)) = actor {
+            let by = Actor::User {
+                id: UserId::from(actor.clone()),
+                session: actor_session.unwrap_or_default(),
+                superuser: false,
+                role: String::new(),
+                api_token: false,
+            };
+            let source = Source::default();
+            let fields = EventFields {
+                at: now,
+                user: Some(user),
+                actor: Some(&by),
+                session: Some(id),
+                api_token: None,
+                source: &source,
+                detail: json!({"actor": actor, "target": user, "reason": reason}),
+            };
+            crate::events::record(tx, "impersonation.stop", fields)
+                .map_err(|error| rusqlite::Error::UserFunctionError(Box::new(std::io::Error::other(error.message))))?;
+        }
+        Ok(true)
+    }
+
+    /// After the commit of an end: the ids go into the ended-session set, then to the sockets (spec 9.4).
+    pub(crate) fn after_end(&self, ended: Ended) {
+        if ended.is_empty() {
+            return;
+        }
+        let ids: Vec<String> = ended.iter().map(|session| session.id.clone()).collect();
+        self.ended.add(ended.into_iter().map(|session| (session.id, session.forget_after)), self.timer.now_ms());
+        self.sockets.end_sessions(&ids);
+    }
+
+    /// Ends the sessions of `which` with `reason` (spec 9.4), and writes the event of `note` in the same transaction:
+    /// the commit, the ended-session set, then the sockets. Returns how many sessions ended now.
+    ///
+    /// # Errors
+    ///
+    /// `storage` on a database error; nothing ended then.
+    pub fn end_sessions(&self, which: Which<'_>, reason: &str, actor: &Actor, note: Option<Note>) -> AuthResult<usize> {
+        self.end_sessions_revoking(which, reason, actor, note, None)
+    }
+
+    /// [`Auth::end_sessions`], and with `revoke_mail_of` each open mail token of that user goes in the same transaction
+    /// (spec 15.3).
+    fn end_sessions_revoking(
+        &self,
+        which: Which<'_>,
+        reason: &str,
+        actor: &Actor,
+        note: Option<Note>,
+        revoke_mail_of: Option<String>,
+    ) -> AuthResult<usize> {
+        let auth = self.arc()?;
+        let now = self.timer.now_ms();
+        let which = owned_which(which);
+        let (reason, actor) = (reason.to_string(), actor.clone());
+        let (_, ended) = self
+            .db
+            .system_write(Vec::new(), move |tx| {
+                let ended = auth.ended_in(tx, which.borrow(), &reason, now)?;
+                if let Some(user) = revoke_mail_of.filter(|_| !ended.is_empty()) {
+                    crate::mail_tokens::revoke_all(tx, &user)?;
+                }
+                if let Some(note) = note {
+                    write_note(tx, note, &ended, &actor, now)?;
+                }
+                Ok(ended)
+            })
+            .map_err(storage)?;
+        let count = ended.len();
+        self.after_end(ended);
+        Ok(count)
+    }
+
+    /// `user_disabled` when `user` is disabled (review 15, item 1). Each bearer route of `/api/auth` calls it after
+    /// [`Auth::bearer`]: a disable by another path ends the sessions just after its commit, and this read covers the
+    /// time before that end, and an end that failed and waits for its next try. The bearer check itself reads no row
+    /// (spec 9.4).
+    ///
+    /// # Errors
+    ///
+    /// `user_disabled`, `storage`.
+    pub fn refuse_disabled(&self, user: &UserId) -> AuthResult<()> {
+        let id = user.to_string();
+        let disabled: Option<bool> = self
+            .db
+            .auth_read(move |conn| conn.query_row("SELECT disabled FROM users WHERE id = ?1", [id], |row| row.get(0)).optional())
+            .map_err(storage)?;
+        if disabled == Some(true) {
+            return Err(user_disabled());
+        }
+        Ok(())
+    }
+
+    /// True when the session is in the ended-session set (no database read).
+    #[must_use]
+    pub fn is_ended(&self, session: &str) -> bool {
+        self.ended.contains(session)
+    }
+
+    /// The caller of a bearer token: an access token of this server whose session is not in the ended-session set.
+    /// No database row is read (spec 9.4), but for one load of the signing keys when the token names a `kid` that the
+    /// server does not hold (spec 10; on a blocking thread), and the actor's row of an impersonation session (spec 21:
+    /// a disabled actor or one who is no superuser ends it at once). The kind of the caller is the `knd` claim. The use
+    /// counts for `last_used_at`, which the timer of 5 minutes writes (spec 8, D8).
+    ///
+    /// # Errors
+    ///
+    /// `invalid_token` with no token or one that does not verify, `token_expired`, `session_ended`, `storage`.
+    pub async fn bearer(&self, token: Option<&str>) -> AuthResult<Caller> {
+        let token = token.ok_or_else(|| AuthError::new("invalid_token", 401, "the route needs Authorization: Bearer <access token>"))?;
+        // A text with the API token prefix is an API token (spec 22): its row is read, on a blocking thread.
+        if crate::api_tokens::parse(&self.settings.api_token_prefix, token).is_some() {
+            let text = Zeroizing::new(token.to_string());
+            let found = self.blocking(move |auth| auth.api_token_check(&text).map_err(|error| refusal(&error))).await?;
+            let Binding::ApiToken(id) = found.binding else { return Err(AuthError::storage("an API token is bound to its id")) };
+            return Ok(Caller { user: found.user.id, session: id, kind: SessionKind::ApiToken, scopes: found.scopes });
+        }
+        let now = self.timer.now_ms();
+        let verify = || verify_access(&self.keys, token, &self.issuer, &self.audience, self.longest_life_s(), now);
+        let claims = match verify() {
+            Err(AuthRefusal::InvalidToken) if self.reload_for_kid(token, now).await => verify(),
+            other => other,
+        }
+        .map_err(|error| refusal(&error))?;
+        if self.is_ended(&claims.sid) {
+            return Err(refusal(&AuthRefusal::SessionEnded));
+        }
+        // The kind of a session never changes, so the token carries it and no row of the session is read (spec 7.1, 9.4).
+        let kind = if claims.knd == SessionKind::Impersonation.as_str() { SessionKind::Impersonation } else { SessionKind::User };
+        if kind == SessionKind::Impersonation {
+            let session = claims.sid.clone();
+            let may = self
+                .blocking(move |auth| auth.db.auth_read(move |conn| crate::impersonation::actor_may_act(conn, &session)).map_err(storage))
+                .await?;
+            if !may {
+                return Err(refusal(&AuthRefusal::SessionEnded));
+            }
+        }
+        self.note_use(&claims.sid, now);
+        Ok(Caller { user: UserId::from(claims.sub), session: claims.sid, kind, scopes: None })
+    }
+
+    /// The kind of the session of the access token `token` when it verifies (spec 7.1; one load of the keys for an
+    /// unknown `kid`), else `None`. No row is read, and the use does not count: the guard of each route reads it to
+    /// refuse an impersonation session on a route that `ROUTES` does not open to it (spec 21). The route checks the
+    /// token again.
+    pub(crate) async fn bearer_kind(&self, token: &str) -> Option<SessionKind> {
+        let now = self.timer.now_ms();
+        let verify = || verify_access(&self.keys, token, &self.issuer, &self.audience, self.longest_life_s(), now);
+        let claims = match verify() {
+            Err(AuthRefusal::InvalidToken) if self.reload_for_kid(token, now).await => verify(),
+            other => other,
+        }
+        .ok()?;
+        Some(if claims.knd == SessionKind::Impersonation.as_str() { SessionKind::Impersonation } else { SessionKind::User })
+    }
+
+    /// Loads the signing keys again, on a blocking thread, when `token` names a `kid` that this server does not hold:
+    /// at most one time in [`KID_RELOAD_MS`] for a `kid`, and at most one time in [`ANY_KID_RELOAD_MS`] in all (review
+    /// 10, item 8), by the clock. A clock that went back starts the waits again. Returns true when the keys now hold
+    /// the `kid`.
+    async fn reload_for_kid(&self, token: &str, now: i64) -> bool {
+        let Some(kid) = self.kid_to_load(token, now) else { return false };
+        let loaded = self.blocking(move |auth| Ok(auth.load_kid(&kid))).await;
+        loaded.unwrap_or(false)
+    }
+
+    /// The `kid` of `token` when this server does not hold it and the limits of [`Auth::reload_for_kid`] let a load of
+    /// the keys run now.
+    pub(crate) fn kid_to_load(&self, token: &str, now: i64) -> Option<String> {
+        let kid = kid_of(token)?;
+        let admitted =
+            self.keys.public_key(&kid).is_none() && self.kid_reload.lock().unwrap_or_else(PoisonError::into_inner).admit(&kid, now);
+        admitted.then_some(kid)
+    }
+
+    /// Loads the signing keys again (on the caller's thread, which may block), and says whether they now hold `kid`.
+    pub(crate) fn load_kid(&self, kid: &str) -> bool {
+        match self.reload_keys() {
+            Ok(()) => self.keys.public_key(kid).is_some(),
+            Err(error) => {
+                tracing::warn!(code = error.code, "the signing keys did not load again for an unknown kid");
+                false
+            }
+        }
+    }
+
+    /// A signed access token for `user` and `session` of `kind`, and its expiry in milliseconds.
+    pub(crate) fn access_token_of(&self, user: &str, session: &str, kind: SessionKind, now: i64) -> (String, i64) {
+        let end = now.saturating_add(i64::from(self.settings.access_token_seconds) * 1000);
+        self.access_token_until(user, session, kind, now, end)
+    }
+
+    /// A signed access token for `user` and `session` of `kind` that expires at `end` (milliseconds; cut to whole
+    /// seconds from the second of `now`), and that expiry in milliseconds.
+    pub(crate) fn access_token_until(&self, user: &str, session: &str, kind: SessionKind, now: i64, end: i64) -> (String, i64) {
+        let iat = now.div_euclid(1000);
+        let exp = iat.saturating_add(end.saturating_sub(now).div_euclid(1000));
+        let claims = AccessClaims {
+            iss: self.issuer.clone(),
+            aud: self.audience.clone(),
+            sub: user.to_string(),
+            sid: session.to_string(),
+            knd: kind.as_str().to_string(),
+            iat,
+            exp,
+        };
+        (sign_access(&self.keys, &claims), exp.saturating_mul(1000))
+    }
+
+    /// Starts a session (spec 8): a new row of `_sessions` with the hash of a new refresh token, the event `sign_in`,
+    /// and the session answer. Only the grants of decision P12 reach it.
+    ///
+    /// # Errors
+    ///
+    /// `invalid_credentials` when the user is gone; `user_disabled`; `storage`.
+    pub(crate) fn start_session(&self, grant: Grant, new: NewSession<'_>) -> AuthResult<SessionAnswer> {
+        let prepared = self.prepare_session(grant, new)?;
+        let (_, (started, prepared)) = self
+            .db
+            .system_write(Vec::new(), move |tx| {
+                let started = prepared.insert(tx)?;
+                Ok((started, prepared))
+            })
+            .map_err(storage)?;
+        prepared.finish(started)
+    }
+
+    /// The id, the tokens and the row of a new session of `grant` (decision P12), for [`Prepared::insert`] in a
+    /// transaction of the caller. Each session of a sign-in comes here first, so a browser that cannot keep the refresh
+    /// cookie gets none on any route ([`Auth::secure_transport`]); an impersonation session has no refresh token.
+    ///
+    /// # Errors
+    ///
+    /// `insecure_transport`; `storage` when the operating system gives no random bytes, or the service stopped.
+    pub(crate) fn prepare_session(&self, grant: Grant, new: NewSession<'_>) -> AuthResult<Prepared> {
+        if grant != Grant::Impersonation {
+            self.secure_transport(new.request)?;
+        }
+        let now = self.timer.now_ms();
+        let id = BASE64URL_NOPAD.encode(&random::bytes::<16>()?);
+        let family = Zeroizing::new(random::bytes::<FAMILY_KEY_BYTES>()?);
+        let (refresh, hash) = new_refresh(family.as_slice(), &id, 0)?;
+        let impersonation = grant == Grant::Impersonation;
+        let (access_token, expires_at, max) = if impersonation {
+            // One access token that lives to the session's end: `auth.impersonation.minutes` (spec 7, 21).
+            let end = now.saturating_add(i64::from(self.settings.impersonation_minutes) * 60 * 1000);
+            let (token, exp) = self.access_token_until(new.user.as_str(), &id, new.kind, now, end);
+            (token, exp, exp)
+        } else {
+            let (token, exp) = self.access_token_of(new.user.as_str(), &id, new.kind, now);
+            let max_ms = i64::from(self.settings.session_max_days) * 24 * 60 * 60 * 1000;
+            (token, exp, now.saturating_add(max_ms))
+        };
+        Ok(Prepared {
+            service: self.arc()?,
+            detail: grant.detail(new.method, new.mfa, &id, new.user.as_str(), new.actor),
+            event: grant.event(),
+            impersonation,
+            user: new.user.to_string(),
+            kind: new.kind,
+            method: new.method.to_string(),
+            mfa: new.mfa,
+            now,
+            family,
+            refresh,
+            hash,
+            access_token,
+            expires_at,
+            max,
+            source: source_of(new.request),
+            actor: new.actor.cloned(),
+            id,
+        })
+    }
+
+    /// R3: a new access token for the session of `refresh_token` (spec 8). The current token rotates, and the new pair
+    /// is kept, sealed, for the grace time. The previous token before `prev_until` can replay up to the limit of its
+    /// `channel` ([`Channel::grace_replays`]): each replay gets back exactly that pair (a lost answer, or tabs that race
+    /// on one cookie). Each other token whose secret verifies against the session's family key (the previous token
+    /// after its grace time or past its replays, an older generation) is reuse: the session ends, with the event
+    /// `session.reuse`. A token that does not verify changes nothing. A session past its idle or absolute limit ends
+    /// with the event `session.expired`; a session of a disabled or deleted user ends.
+    ///
+    /// # Errors
+    ///
+    /// `invalid_refresh`, `user_disabled`, `storage`.
+    pub fn refresh(&self, refresh_token: &str, channel: Channel, request: &Request<'_>) -> AuthResult<SessionAnswer> {
+        if !refresh_token.starts_with(REFRESH_PREFIX) || refresh_token.len() > REFRESH_TOKEN_BYTES {
+            return Err(invalid_refresh());
+        }
+        let auth = self.arc()?;
+        let hash = random::sha256(refresh_token);
+        // The text names the session, the generation and its secret; a token of another form is unknown.
+        let Some((session, presented, secret)) = named_in(refresh_token) else { return Err(invalid_refresh()) };
+        let (id, secret) = (session.to_string(), Zeroizing::new(secret.to_string()));
+        let now = self.timer.now_ms();
+        let source = source_of(request);
+        let day_ms: i64 = 24 * 60 * 60 * 1000;
+        let idle_ms = i64::from(self.settings.session_idle_days) * day_ms;
+        let grace_ms = i64::from(self.settings.refresh_grace_seconds) * 1000;
+        let (_, outcome) = self
+            .db
+            .system_write(Vec::new(), move |tx| -> Result<Refreshed, WriteError> {
+                let refused = |error| Ok(Refreshed::Refused { error, ended: Vec::new() });
+                let sealing = |error: AuthError| WriteError::Storage(error.message);
+                // Read on the writer, where a master key rotation swaps it (spec 10).
+                let master = auth.master();
+                // A grace pair past its time is no longer kept (review 9, item 2).
+                tx.execute("UPDATE _sessions SET grace_pair = NULL WHERE grace_pair IS NOT NULL AND prev_until <= ?1", [now])?;
+                type Row =
+                    (String, String, bool, i64, i64, i64, Option<i64>, Option<i64>, bool, bool, Option<Vec<u8>>, i64, i64, Option<Vec<u8>>);
+                let found: Option<Row> = tx
+                    .query_row(
+                        "SELECT user, kind, mfa_at IS NOT NULL, proved_at, last_used_at, expires_at, ended_at, prev_until, \
+                         refresh_hash IS ?2, prev_hash IS ?2, grace_pair, grace_replays, generation, family_key \
+                         FROM _sessions WHERE id = ?1",
+                        params![id, hash.as_slice()],
+                        |row| {
+                            Ok((
+                                row.get(0)?,
+                                row.get(1)?,
+                                row.get(2)?,
+                                row.get(3)?,
+                                row.get(4)?,
+                                row.get(5)?,
+                                row.get(6)?,
+                                row.get(7)?,
+                                row.get(8)?,
+                                row.get(9)?,
+                                row.get(10)?,
+                                row.get(11)?,
+                                row.get(12)?,
+                                row.get(13)?,
+                            ))
+                        },
+                    )
+                    .optional()?;
+                let Some((
+                    user_id,
+                    kind,
+                    mfa,
+                    proved_at,
+                    last_used_at,
+                    expires_at,
+                    ended_at,
+                    prev_until,
+                    current,
+                    previous,
+                    grace_pair,
+                    grace_replays,
+                    generation,
+                    family_key,
+                )) = found
+                else {
+                    return refused(invalid_refresh());
+                };
+                if ended_at.is_some() {
+                    return refused(invalid_refresh());
+                }
+                // The secret of each generation comes from the session's family key, so a token of any generation is
+                // verified exactly (the ruling after Task 11). A master key rotation seals the family key again (the
+                // ruling after Task 12); only an end of the session and the delete trigger of its user erase it, with
+                // the hashes, so no token of a session without its family key verifies. A token that does not verify
+                // is unknown, with no other effect: the session id and the generation are public, the secret is not.
+                let Some(family_key) = family_key else { return refused(invalid_refresh()) };
+                let family = master.wrap_key(WrapLabel::RefreshFamily).open(SESSIONS, id.as_bytes(), &family_key).map_err(sealing)?;
+                let verified = current || previous || {
+                    let expected = generation_secret(&family, presented).map_err(sealing)?;
+                    bool::from(expected.as_bytes().ct_eq(secret.as_bytes()))
+                };
+                if !verified {
+                    return refused(invalid_refresh());
+                }
+                let end = |reason: &str, event: Option<(&str, Value)>, error: AuthError| -> Result<Refreshed, WriteError> {
+                    let ended = auth.ended_in(tx, Which::One(&id), reason, now)?;
+                    if let Some((event, detail)) = event {
+                        let fields = EventFields {
+                            at: now,
+                            user: Some(&user_id),
+                            actor: None,
+                            session: Some(&id),
+                            api_token: None,
+                            source: &source,
+                            detail,
+                        };
+                        record_in(tx, event, fields)?;
+                    }
+                    Ok(Refreshed::Refused { error, ended })
+                };
+                let reuse = || end("reuse", Some(("session.reuse", json!({"session": id}))), invalid_refresh());
+                // A verified token that is not the current one, and not the previous one in its grace time with a replay
+                // left for its channel, is reuse: an older generation, or the previous one past its grace time.
+                // The grace time runs from the rotation to `prev_until`: a clock that went back after the rotation does
+                // not stretch it (review 10, item 4).
+                let in_grace = previous
+                    && prev_until.is_some_and(|until| now < until && now >= until.saturating_sub(grace_ms))
+                    && grace_replays < channel.grace_replays();
+                if !current && !in_grace {
+                    return reuse();
+                }
+                // A use of an access token that the timer did not write yet counts too.
+                let last_used_at = last_used_at.max(auth.pending_use_of(&id).unwrap_or(i64::MIN));
+                if now.saturating_sub(last_used_at) >= idle_ms {
+                    return end("idle", Some(("session.expired", json!({"reason": "idle"}))), invalid_refresh());
+                }
+                if now >= expires_at {
+                    return end("absolute", Some(("session.expired", json!({"reason": "absolute"}))), invalid_refresh());
+                }
+                let Some((user, disabled)) = user_row(tx, &user_id)? else { return end("deleted", None, invalid_refresh()) };
+                if disabled {
+                    return end("disabled", None, user_disabled());
+                }
+                let kind = if kind == SessionKind::Impersonation.as_str() { SessionKind::Impersonation } else { SessionKind::User };
+                let session = SessionView { id: id.clone(), kind: kind.as_str(), mfa, proved_at };
+                let wrap = master.wrap_key(WrapLabel::RefreshGrace);
+                if !current {
+                    // A replay of the grace time: the pair that was made for this token. The count is kept, so one more
+                    // replay than the channel allows is reuse.
+                    let Some(sealed) = grace_pair else { return reuse() };
+                    let opened = wrap.open(SESSIONS, id.as_bytes(), &sealed).map_err(sealing)?;
+                    let pair: GracePair =
+                        serde_json::from_slice(&opened).map_err(|_| WriteError::Storage("a stored grace pair does not parse".into()))?;
+                    tx.execute(
+                        "UPDATE _sessions SET grace_replays = grace_replays + 1, last_used_at = max(last_used_at, ?1) WHERE id = ?2",
+                        params![now, id],
+                    )?;
+                    let answer = SessionAnswer {
+                        access_token: pair.access_token.clone(),
+                        expires_at: pair.expires_at,
+                        refresh_token: Some(pair.refresh_token.clone()),
+                        user,
+                        session,
+                    };
+                    return Ok(Refreshed::Live(answer));
+                }
+                let generation = generation.saturating_add(1);
+                let (token, new_hash) = new_refresh(&family, &id, generation).map_err(sealing)?;
+                let (access_token, expires_at) = auth.access_token_of(&user.id, &id, kind, now);
+                let pair = GracePair { refresh_token: token.to_string(), access_token: access_token.clone(), expires_at };
+                let sealed = if grace_ms > 0 {
+                    let text = Zeroizing::new(
+                        serde_json::to_vec(&pair).map_err(|_| WriteError::Storage("a grace pair does not serialize".into()))?,
+                    );
+                    Some(wrap.seal(SESSIONS, id.as_bytes(), &text).map_err(sealing)?)
+                } else {
+                    None
+                };
+                // `last_used_at` and `tokens_until` never go back, also when the clock does.
+                tx.execute(
+                    "UPDATE _sessions SET prev_hash = refresh_hash, prev_until = ?1, refresh_hash = ?2, grace_pair = ?3, \
+                     grace_replays = 0, generation = ?7, last_used_at = max(last_used_at, ?4), tokens_until = max(tokens_until, ?5) \
+                     WHERE id = ?6",
+                    params![now.saturating_add(grace_ms), new_hash.as_slice(), sealed, now, expires_at, id, generation],
+                )?;
+                let answer = SessionAnswer { access_token, expires_at, refresh_token: Some(token.to_string()), user, session };
+                Ok(Refreshed::Live(answer))
+            })
+            .map_err(storage)?;
+        match outcome {
+            Refreshed::Refused { error, ended } => {
+                self.after_end(ended);
+                Err(error)
+            }
+            Refreshed::Live(answer) => Ok(answer),
+        }
+    }
+
+    /// R4 with a refresh token: ends its session and each session that it started, as the session's own user, and
+    /// returns true. An unknown token, or one of an ended session, does nothing and returns false.
+    ///
+    /// # Errors
+    ///
+    /// `storage`.
+    pub fn sign_out_refresh(&self, refresh_token: &str, request: &Request<'_>) -> AuthResult<bool> {
+        if !refresh_token.starts_with(REFRESH_PREFIX) || refresh_token.len() > REFRESH_TOKEN_BYTES {
+            return Ok(false);
+        }
+        let hash = random::sha256(refresh_token);
+        let session: Option<String> = self
+            .db
+            .auth_read(move |conn| {
+                conn.query_row(
+                    "SELECT id FROM _sessions WHERE (refresh_hash = ?1 OR prev_hash = ?1) AND ended_at IS NULL LIMIT 1",
+                    [hash.as_slice()],
+                    |row| row.get(0),
+                )
+                .optional()
+            })
+            .map_err(storage)?;
+        let Some(session) = session else { return Ok(false) };
+        let actor = self.actor_of(&session)?.unwrap_or(Actor::System);
+        self.sign_out_session(&session, &actor, request)?;
+        Ok(true)
+    }
+
+    /// R4 and R10 for a session: it ends, with the event `sign_out`, and each impersonation session that it started
+    /// ends (spec 29a).
+    ///
+    /// # Errors
+    ///
+    /// `storage`.
+    pub fn sign_out_session(&self, session: &str, actor: &Actor, request: &Request<'_>) -> AuthResult<usize> {
+        self.sign_out_session_revoking(session, actor, request, None)
+    }
+
+    /// [`Auth::sign_out_session`]; with `revoke_mail_of`, each open mail token of that user goes in the transaction of
+    /// the end (R10: an end of a session by its owner, review 23 item 1).
+    pub(crate) fn sign_out_session_revoking(
+        &self,
+        session: &str,
+        actor: &Actor,
+        request: &Request<'_>,
+        revoke_mail_of: Option<String>,
+    ) -> AuthResult<usize> {
+        let note = Note {
+            event: "sign_out",
+            user: None,
+            session: Some(session.to_string()),
+            source: source_of(request),
+            detail: json!({}),
+            always: false,
+        };
+        let ended = self.end_sessions_revoking(Which::One(session), "sign_out", actor, Some(note), revoke_mail_of)?;
+        self.end_sessions(Which::StartedBy(session), "sign_out", actor, None)?;
+        Ok(ended)
+    }
+
+    /// The actor of a request of `session`, read from the session row and its user (decision P5): the user's
+    /// superuser flag and role. `None` when no such session exists.
+    ///
+    /// # Errors
+    ///
+    /// `storage`.
+    pub fn actor_of(&self, session: &str) -> AuthResult<Option<Actor>> {
+        let session = session.to_string();
+        self.db
+            .auth_read(move |conn| {
+                conn.query_row(
+                    "SELECT s.user, coalesce(u.superuser, 0), coalesce(u.role, '') FROM _sessions s LEFT JOIN users u ON u.id = s.user \
+                     WHERE s.id = ?1",
+                    [&session],
+                    |row| {
+                        Ok(Actor::User {
+                            id: UserId::from(row.get::<_, String>(0)?),
+                            session: session.clone(),
+                            superuser: row.get(1)?,
+                            role: row.get(2)?,
+                            api_token: false,
+                        })
+                    },
+                )
+                .optional()
+            })
+            .map_err(storage)
+    }
+
+    /// R2: a sign-in with a name and a password (spec 12.1, 13, 14). The order: a browser on a plain HTTP origin that
+    /// is not local is refused; class A is checked by address and by name; the call takes its place in the hash queue
+    /// (by name and by address); one hash runs in each case (the dummy hash for an unknown name or a user with no
+    /// password); a failure counts in class A, and is an event for a known user and a log line for an unknown name; a
+    /// right password of a disabled user is `user_disabled`; else the account counter clears, a stored text with old
+    /// parameters is hashed again, and the session starts.
+    ///
+    /// # Errors
+    ///
+    /// `insecure_transport`, `invalid_request` (a password of more than 256 bytes), `rate_limited`, `busy`,
+    /// `invalid_credentials`, `user_disabled`, `storage`.
+    pub async fn sign_in_password(&self, name: &str, password: &str, request: &Request<'_>) -> AuthResult<SignedIn> {
+        self.secure_transport(request)?;
+        if password.len() > crate::password::MAX_PASSWORD_BYTES {
+            return Err(AuthError::new("invalid_request", 400, "a password has at most 256 bytes"));
+        }
+        let form = match self.settings.sign_in_with {
+            SignInWith::Email => names::email(name).ok(),
+            SignInWith::Username => names::username(name).ok(),
+        };
+        let key_text = form.clone().unwrap_or_else(|| names::normal(name));
+        let name_hash = self.master().mac_key(MacLabel::Throttle).mac(&[b"name", key_text.as_bytes()]);
+        let by_email = self.settings.sign_in_with == SignInWith::Email;
+        let found = match form {
+            Some(form) => {
+                self.blocking(move |auth| {
+                    let column = if by_email {
+                        "SELECT user, password FROM _credentials WHERE email = ?1"
+                    } else {
+                        "SELECT user, password FROM _credentials WHERE username = ?1"
+                    };
+                    auth.db
+                        .auth_read(move |conn| {
+                            conn.query_row(column, [form], |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)))
+                                .optional()
+                        })
+                        .map_err(storage)
+                })
+                .await?
+            }
+            None => None,
+        };
+        let name_key = if found.is_some() { ThrottleKey::Name(name_hash) } else { ThrottleKey::UnknownName(name_hash) };
+        let address = limit_key(request.ip);
+        let address_key = ThrottleKey::Address(address);
+        self.throttle.check(LimitClass::A, &address_key)?;
+        self.throttle.check(LimitClass::A, &name_key)?;
+        if let Some((user, _)) = &found {
+            // The wrong second-factor codes of the user, in the database (review 25, item 1): over the limit, R2 answers
+            // as class A does, before the hash. A correct password does not clear them.
+            let (user, now, limit) = (user.clone(), self.timer.now_ms(), self.second_factor_limit());
+            let wait =
+                self.blocking(move |auth| auth.db.auth_read(move |conn| Ok(limit.wait_in(conn, &user, now))).map_err(storage)?).await?;
+            if let Some(wait) = wait {
+                return Err(crate::throttle::limited(wait));
+            }
+        }
+        let ticket = self.hasher.admit(&QueueKeys { name: Some(name_hash), address: Some(address) })?;
+        let (user, phc) = match found {
+            Some((user, phc)) => (Some(user), phc),
+            None => (None, None),
+        };
+        let verified = self.hasher.verify_with(ticket, password, phc.as_deref()).await?;
+        let (Some(user), Verified::Right { rehash }) = (&user, verified) else {
+            self.throttle.fail(LimitClass::A, &address_key);
+            self.throttle.fail(LimitClass::A, &name_key);
+            match user {
+                Some(user) => self.failed_first_factor(&user, "password", json!({}), source_of(request)).await,
+                // Spec 23: an unknown name is a log line only, with the keyed hash of the name.
+                None => {
+                    // Its own label: a log line never holds a key of the throttle maps (review 10, item 8).
+                    let logged = self.master().mac_key(MacLabel::LogName).mac(&[b"name", key_text.as_bytes()]);
+                    tracing::info!(name = %HEXLOWER.encode(&logged), "a failed sign-in for an unknown name");
+                }
+            }
+            return Err(invalid_credentials());
+        };
+        let user = user.clone();
+        let disabled = self
+            .blocking({
+                let user = user.clone();
+                move |auth| {
+                    auth.db
+                        .auth_read(move |conn| {
+                            conn.query_row("SELECT disabled FROM users WHERE id = ?1", [user], |row| row.get::<_, bool>(0)).optional()
+                        })
+                        .map_err(storage)
+                }
+            })
+            .await?;
+        match disabled {
+            None => {
+                // The user went between the two reads.
+                self.throttle.fail(LimitClass::A, &address_key);
+                self.throttle.fail(LimitClass::A, &name_key);
+                return Err(invalid_credentials());
+            }
+            Some(true) => return Err(user_disabled()),
+            Some(false) => {}
+        }
+        self.throttle.clear(LimitClass::A, &name_key);
+        if rehash {
+            self.rehash(&user, password, QueueKeys { name: Some(name_hash), address: Some(address) }).await;
+        }
+        let (ip, user_agent, browser) = (request.ip, request.user_agent.to_string(), request.browser);
+        let answer = self
+            .blocking(move |auth| {
+                let request = Request { ip, user_agent: &user_agent, browser };
+                mfa::after_first_factor(auth, &UserId::from(user), "password", &request)
+            })
+            .await?;
+        Ok(answer)
+    }
+
+    /// The event `sign_in.failed` of a known user (spec 23), at most `auth.throttle.accountFailures` rows in the
+    /// window of class A for the user, so that a flood of wrong passwords cannot fill the log. The bound reads the rows,
+    /// so a restart or a success that clears the throttle does not lift it. Past the bound, one row
+    /// `sign_in.failed_suppressed` of the window counts each further failure in its detail (review 10, item 2), so no
+    /// failure goes unrecorded. A failure to write is a log line: the answer does not change.
+    pub(crate) async fn failed_first_factor(&self, user: &str, method: &str, detail: Value, source: Source) {
+        let (user, method, now, bound) = (user.to_string(), method.to_string(), self.timer.now_ms(), self.failure_bound());
+        let written = self
+            .blocking(move |auth| {
+                auth.db
+                    .system_write(Vec::new(), move |tx| bound.record_in(tx, Failed::User(&user), &method, detail, &source, now))
+                    .map_err(storage)
+            })
+            .await;
+        if let Err(error) = written {
+            tracing::warn!(code = error.code, "the event of a failed sign-in was not written");
+        }
+    }
+
+    /// The bound of the events of failed sign-ins (`auth.throttle.accountFailures` in the window of class A).
+    pub(crate) fn failure_bound(&self) -> FailureBound {
+        FailureBound {
+            limit: i64::from(self.settings.throttle_account_failures),
+            window_ms: i64::from(self.settings.throttle_window_minutes) * 60 * 1000,
+        }
+    }
+}
+
+/// The bound of the events of failed sign-ins of one user in a window (see [`Auth::failed_first_factor`]).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct FailureBound {
+    limit: i64,
+    window_ms: i64,
+}
+
+/// Whose failure an event of [`FailureBound`] records.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Failed<'a> {
+    /// A known user: the row has the user.
+    User(&'a str),
+    /// The `_otp` row of an address of no user (the ruling after Task 28): the row has no user, and its detail has
+    /// `name`, a keyed hash (the log label) of the row's class A name, never the address.
+    UnknownName(&'a str),
+}
+
+impl FailureBound {
+    /// The write of [`Auth::failed_first_factor`] in `tx`, for a caller that writes the event in its own transaction
+    /// (R23, review 27, item 1). For [`Failed::UnknownName`] the write is the same, with the bound counted by the
+    /// hash of the name, so a wrong R23 code does the same work for each address.
+    pub(crate) fn record_in(
+        self,
+        tx: &rusqlite::Transaction<'_>,
+        failed: Failed<'_>,
+        method: &str,
+        mut detail: Value,
+        source: &Source,
+        now: i64,
+    ) -> Result<(), WriteError> {
+        if let Value::Object(map) = &mut detail {
+            map.insert("method".into(), Value::from(method));
+            if let Failed::UnknownName(name) = failed {
+                map.insert("name".into(), Value::from(name));
+            }
+        }
+        let (key, user, count_sql, last_sql) = match failed {
+            Failed::User(user) => (
+                user,
+                Some(user),
+                "SELECT count(*) FROM _auth_events WHERE user = ?1 AND event = 'sign_in.failed' AND at > ?2",
+                "SELECT id FROM _auth_events WHERE user = ?1 AND event = 'sign_in.failed_suppressed' AND at > ?2 \
+                 ORDER BY id DESC LIMIT 1",
+            ),
+            Failed::UnknownName(name) => (
+                name,
+                None,
+                "SELECT count(*) FROM _auth_events WHERE user IS NULL AND event = 'sign_in.failed' AND at > ?2 \
+                 AND detail ->> '$.name' = ?1",
+                "SELECT id FROM _auth_events WHERE user IS NULL AND event = 'sign_in.failed_suppressed' AND at > ?2 \
+                 AND detail ->> '$.name' = ?1 ORDER BY id DESC LIMIT 1",
+            ),
+        };
+        let FailureBound { limit, window_ms } = self;
+        let recent: i64 = tx.query_row(count_sql, params![key, now.saturating_sub(window_ms)], |row| row.get(0))?;
+        let mut event = "sign_in.failed";
+        if recent >= limit {
+            // Past the bound, one row of the window counts each further failure (review 10, item 2).
+            let counted: Option<i64> = tx.query_row(last_sql, params![key, now.saturating_sub(window_ms)], |row| row.get(0)).optional()?;
+            if let Some(id) = counted {
+                tx.execute(
+                    "UPDATE _auth_events SET detail = json_set(detail, '$.count', coalesce(detail ->> '$.count', 0) + 1) WHERE id = ?1",
+                    [id],
+                )?;
+                return Ok(());
+            }
+            if let Value::Object(map) = &mut detail {
+                map.insert("count".into(), Value::from(1));
+            }
+            event = "sign_in.failed_suppressed";
+        }
+        let fields = EventFields { at: now, user, actor: None, session: None, api_token: None, source, detail };
+        record_in(tx, event, fields)
+    }
+}
+
+impl Auth {
+    /// Stores a new hash of `password` with the current parameters (spec 13). A failure is a log line: the sign-in
+    /// goes on with the old text.
+    async fn rehash(&self, user: &str, password: &str, keys: QueueKeys) {
+        let phc = match self.hasher.admit(&keys) {
+            Ok(ticket) => self.hasher.hash_with(ticket, password).await,
+            Err(error) => Err(error),
+        };
+        let phc = match phc {
+            Ok(phc) => phc,
+            Err(error) => {
+                tracing::warn!(code = error.code, "the password was not hashed again with the current parameters");
+                return;
+            }
+        };
+        let (user, now) = (user.to_string(), self.timer.now_ms());
+        let written = self
+            .blocking(move |auth| {
+                auth.db
+                    .system_write(Vec::new(), move |tx| {
+                        Ok(tx.execute("UPDATE _credentials SET password = ?1, password_at = ?2 WHERE user = ?3", params![phc, now, user])?)
+                    })
+                    .map_err(storage)
+            })
+            .await;
+        if let Err(error) = written {
+            tracing::warn!(code = error.code, "the new hash of a password was not stored");
+        }
+    }
+}
+
+/// The source of a request, as an event row keeps it.
+pub(crate) fn source_of(request: &Request<'_>) -> Source {
+    Source { ip: stored(request.ip), user_agent: request.user_agent.chars().take(256).collect() }
+}
+
+/// Writes the event of `note` for the sessions that an end ended.
+fn write_note(tx: &Transaction<'_>, note: Note, ended: &Ended, actor: &Actor, now: i64) -> Result<(), WriteError> {
+    if ended.is_empty() && !note.always {
+        return Ok(());
+    }
+    let user = note.user.map(String::from).or_else(|| ended.first().map(|session| session.user.clone()));
+    let session = note.session.or_else(|| ended.first().map(|session| session.id.clone()));
+    let fields = EventFields {
+        at: now,
+        user: user.as_deref(),
+        actor: Some(actor),
+        session: session.as_deref(),
+        api_token: None,
+        source: &note.source,
+        detail: note.detail,
+    };
+    record_in(tx, note.event, fields)
+}
+
+/// [`Which`] with owned values, to move into the writer's closure.
+enum OwnedWhich {
+    One(String),
+    AllOf(UserId),
+    AllOfExcept(UserId, String),
+    StartedBy(String),
+    ImpersonationOn(UserId),
+    ImpersonationBy(UserId),
+}
+
+impl OwnedWhich {
+    fn borrow(&self) -> Which<'_> {
+        match self {
+            OwnedWhich::One(id) => Which::One(id),
+            OwnedWhich::AllOf(user) => Which::AllOf(user),
+            OwnedWhich::AllOfExcept(user, keep) => Which::AllOfExcept(user, keep),
+            OwnedWhich::StartedBy(id) => Which::StartedBy(id),
+            OwnedWhich::ImpersonationOn(user) => Which::ImpersonationOn(user),
+            OwnedWhich::ImpersonationBy(user) => Which::ImpersonationBy(user),
+        }
+    }
+}
+
+fn owned_which(which: Which<'_>) -> OwnedWhich {
+    match which {
+        Which::One(id) => OwnedWhich::One(id.to_string()),
+        Which::AllOf(user) => OwnedWhich::AllOf(user.clone()),
+        Which::AllOfExcept(user, keep) => OwnedWhich::AllOfExcept(user.clone(), keep.to_string()),
+        Which::StartedBy(id) => OwnedWhich::StartedBy(id.to_string()),
+        Which::ImpersonationOn(user) => OwnedWhich::ImpersonationOn(user.clone()),
+        Which::ImpersonationBy(user) => OwnedWhich::ImpersonationBy(user.clone()),
+    }
+}

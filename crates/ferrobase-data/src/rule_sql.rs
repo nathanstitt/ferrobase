@@ -124,7 +124,7 @@ impl RowRule {
     ) -> (String, Vec<Scalar>) {
         let Some(own) = schema.collections.get(collection) else { return fails_closed() };
         let sql = match self {
-            RowRule::Pure(expr) if expr.check_shape().is_ok() => expr.condition_sql(user, columns),
+            RowRule::Pure(expr) if expr.check_shape().is_ok() => expr.condition_sql(Some(user), columns),
             RowRule::WithExists(tree) if compiles(tree, schema, own) => {
                 let context = Context { schema, own, own_name: collection, user, columns, exclude };
                 tree_sql(tree, &context, &mut 0)
@@ -245,7 +245,7 @@ fn pair_sql(other: &Sql, class: Option<Class>, operand: &Operand, context: &Cont
         }
         _ => operand,
     };
-    let value = operand_expr(operand).operand_sql(context.user, context.columns);
+    let value = operand_expr(operand).operand_sql(Some(context.user), context.columns);
     let numeric = |a: Class, b: Class| matches!((a, b), (Class::Integer, Class::Real) | (Class::Real, Class::Integer));
     match (class, side(operand, context)) {
         (Some(_), Side::Null) => plain(other, &value),
@@ -290,7 +290,7 @@ fn tree_sql(tree: &RuleTree, context: &Context<'_>, next: &mut usize) -> Sql {
         Sql::new(format!("({text})"), parts.into_iter().flat_map(|part| part.params).collect())
     };
     match tree {
-        RuleTree::Condition(expr) => expr.condition_sql(context.user, context.columns),
+        RuleTree::Condition(expr) => expr.condition_sql(Some(context.user), context.columns),
         RuleTree::Exists(exists) => exists_sql(exists, context, next),
         RuleTree::And(items) if items.is_empty() => Sql::new("(1)", vec![]),
         RuleTree::Or(items) if items.is_empty() => Sql::new("(0)", vec![]),

@@ -1,7 +1,7 @@
 import { type Browser, expect, type Page, test as base, type WebSocket } from '@playwright/test'
 import { contextList } from './contexts'
 import { type Proxy, startProxy } from './proxy'
-import { testId } from './test-id'
+import { signIn, type UserName } from './sign-in'
 
 // The live count of public notes (design 2b, section 9). The count comes from an aggregate that the server runs at most
 // once per interval after a change, so it can lag the list: each wait is for the count to EQUAL a number that the test
@@ -37,8 +37,8 @@ test.afterEach(async ({}, testInfo) => {
     for (const { errors } of pages) expect(errors).toEqual([])
 })
 
-// Opens a page of the user named `user` at `base`: the URL holds the user id, `testId(user)`.
-async function open(browser: Browser, base: string, user: string): Promise<Opened> {
+// Opens a page of the user named `user` at `base`: the page signs in as that user.
+async function open(browser: Browser, base: string, user: UserName): Promise<Opened> {
     const page = await (await contexts.newContext(browser)).newPage()
     const result: Opened = { page, errors: [], received: [], sent: [], closed: [] }
     page.on('pageerror', (error) => result.errors.push(error.message))
@@ -57,7 +57,7 @@ async function open(browser: Browser, base: string, user: string): Promise<Opene
         socket.on('framereceived', ({ payload }) => types.push((JSON.parse(String(payload)) as { t: string }).t))
         socket.on('framesent', ({ payload }) => sentTypes.push((JSON.parse(String(payload)) as { t: string }).t))
     })
-    await page.goto(`${base}/?user=${testId(user)}`)
+    await signIn(page, user, base)
     await expect(page.getByTestId('notes-count')).toBeVisible()
     opened.push(result)
     return result

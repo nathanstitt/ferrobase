@@ -16,7 +16,7 @@ import type { WriteQueue } from '../src/queue.ts'
 import type { QueueStorage, StoredMutation } from '../src/queue-storage.ts'
 import { faulty } from './faulty-storage.ts'
 import { FrameGate } from './frame-gate.ts'
-import { mounted, testId, untilChanged } from './helpers.ts'
+import { connectAs, mounted, testId, untilChanged } from './helpers.ts'
 import { observed } from './queue-kit.ts'
 import { startServer, type TestServer } from './server.ts'
 
@@ -81,7 +81,7 @@ describe('the restore of the queue with the real server', () => {
 
     /** A connection of `user` with no gate, that reads and changes the server's rows. */
     function writer(user: string) {
-        const connection = connect({ url: server.wsUrl, userId: testId(user), pingAfterMs: 1e9 })
+        const connection = connectAs(server, testId(user), { pingAfterMs: 1e9 })
         connections.push(connection)
         return connection
     }
@@ -101,7 +101,7 @@ describe('the restore of the queue with the real server', () => {
         const gate = new FrameGate({ pass: () => passing, holdWrites: options.holdWrites ?? false })
         const { storage: failing, faults } = faulty(inner)
         const watch = observed(failing)
-        const connection = connect({ url: server.wsUrl, userId: testId(user), webSocketFactory: gate.factory, pingAfterMs: 1e9, queue: watch.storage })
+        const connection = connectAs(server, testId(user), { webSocketFactory: gate.factory, pingAfterMs: 1e9, queue: watch.storage })
         connections.push(connection)
         const register = options.register ?? ['notes', 'authors']
         const notes = register.includes('notes') ? createFerrobaseCollection({ connection, package: 'notes', collection: schema.notes }) : null
@@ -294,7 +294,9 @@ describe('the restore of the queue with the real server', () => {
         // The only test that makes alice's author row (one row for each user).
         const user = 'alice'
         const authorId = testId('wmauthor')
-        const x = noteRow('wmnote', user, authorId)
+        // The note has no author: the example's guard (server/index.ts) reads the author row before the transaction, so
+        // it refuses a note that names an author row of the same transaction.
+        const x = noteRow('wmnote', user)
         const first = await offlineRun(user, inner)
         const transaction = createTransaction({ mutationFn: writeMutations(first.connection) })
         transaction.mutate(() => {
@@ -316,19 +318,13 @@ describe('the restore of the queue with the real server', () => {
             { op: 'insert', collection: 'notes/authors' },
             { op: 'insert', collection: NOTES },
         ])
+        expect(await at('refused', second.queue.refused())).toEqual([])
         const bob = writer('bob')
         const bobNotes = createFerrobaseCollection({ connection: bob, package: 'notes', collection: schema.notes })
         const bobAuthors = createFerrobaseCollection({ connection: bob, package: 'notes', collection: schema.authors })
-        const joined = mounted(
-            createLiveQueryCollection((q) =>
-                q
-                    .from({ note: bobNotes })
-                    .join({ author: bobAuthors }, ({ note, author }) => eq(note.author, author.id))
-                    .where(({ note }) => eq(note.id, x.id))
-                    .select(({ note, author }) => ({ id: note.id, name: author?.name }))
-            )
-        )
-        await at("bob's join", untilChanged([joined], () => rowOf(joined, x.id)?.name === 'Wanda'))
+        const theNote = mounted(createLiveQueryCollection((q) => q.from({ note: bobNotes }).where(({ note }) => eq(note.id, x.id))))
+        const theAuthor = mounted(createLiveQueryCollection((q) => q.from({ author: bobAuthors }).where(({ author }) => eq(author.id, authorId))))
+        await at("bob's reads", untilChanged([theNote, theAuthor], () => has(theNote, x.id) && rowOf(theAuthor, authorId)?.name === 'Wanda'))
     })
 
     it('writeMutations rejects a mutation of a collection of another connection and sends nothing', async () => {

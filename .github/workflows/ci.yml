@@ -123,6 +123,12 @@ jobs:
                   else
                       sudo ifconfig lo0 alias 10.77.0.1
                   fi
+            # The server code fixtures that have a package.json (the boards fixture: the tests of ferrobase-js and
+            # crates/ferrobase/tests/boards.rs build it). The other fixtures of crates/ferrobase/tests/fixtures/ have no
+            # package.json: they read the node_modules of example/.
+            - run: pnpm install --frozen-lockfile
+              if: matrix.part == 'rest'
+              working-directory: crates/ferrobase-js/tests/fixtures/boards
             # The output of the tests also goes to a log, for the __eh_frame check. One step for all parts: an unknown
             # part fails, so no part can pass with no tests.
             - name: cargo test
@@ -188,10 +194,12 @@ jobs:
                       fi
                   fi
                   tools/build-hermesc.sh
-            # The output of the build also goes to a log, for the __eh_frame check.
+            # The output of the build also goes to a log, for the __eh_frame check. The second build is the binary of the
+            # client's auth tests, with the test clock (1c plan Task 16, fact B24); the first build has no test code.
             - run: |
                   set -o pipefail
                   cargo build --release -p ferrobase 2>&1 | tee cargo-release.log
+                  cargo build --release -p ferrobase --features test-support --bin ferrobase-test 2>&1 | tee -a cargo-release.log
             - name: No __eh_frame warning of the macOS linker
               if: runner.os == 'macOS'
               run: |
@@ -217,21 +225,32 @@ jobs:
                       echo "error: the release binary does not refuse the test-only flag as an unknown argument (exit $code)" >&2
                       exit 1
                   fi
-            # The binary of the product, for the client and browser tests of this platform, with its SHA-256. A job that
-            # downloads it checks the binary against this sum: a download step once ended with success but did not
-            # finish (no digest line), and the server then exited at once with no message.
-            - name: The SHA-256 of the binary
+            # The binary of the product, for the client and browser tests of this platform, and the test binary of the
+            # client's auth tests, each with its SHA-256. A job that downloads them checks each binary against its file:
+            # a download step once ended with success but did not finish (no digest line), and the server then exited
+            # at once with no message. The test binary is in its own artifact, apart from the binary of the product
+            # (review of Task 16): it must never be taken for a release.
+            - name: The SHA-256 of the binaries
               working-directory: target/release
               run: |
                   shasum -a 256 ferrobase > ferrobase.sha256
-                  ls -l ferrobase
-                  cat ferrobase.sha256
+                  shasum -a 256 ferrobase-test > ferrobase-test.sha256
+                  ls -l ferrobase ferrobase-test
+                  cat ferrobase.sha256 ferrobase-test.sha256
             - uses: actions/upload-artifact@v4
               with:
                   name: ferrobase-${{ matrix.os }}
                   path: |
                       target/release/ferrobase
                       target/release/ferrobase.sha256
+                  retention-days: 1
+                  if-no-files-found: error
+            - uses: actions/upload-artifact@v4
+              with:
+                  name: ferrobase-test-binary-${{ matrix.os }}
+                  path: |
+                      target/release/ferrobase-test
+                      target/release/ferrobase-test.sha256
                   retention-days: 1
                   if-no-files-found: error
     build-numbers:
@@ -350,15 +369,21 @@ jobs:
               with:
                   name: ferrobase-${{ matrix.os }}
                   path: target/release
-            # The binary must be the one that the release job uploaded (see its SHA-256 step). An artifact does not keep
-            # the mode bits.
-            - name: Check the downloaded binary
+            - uses: actions/download-artifact@v4
+              with:
+                  name: ferrobase-test-binary-${{ matrix.os }}
+                  path: target/release
+            # The binaries must be those that the release job uploaded (see its SHA-256 step). An artifact does not keep
+            # the mode bits. This job does not build: the auth tests run `ferrobase-test` of the release job.
+            - name: Check the downloaded binaries
               working-directory: target/release
               run: |
                   ls -l
                   shasum -a 256 -c ferrobase.sha256
-                  chmod +x ferrobase
+                  shasum -a 256 -c ferrobase-test.sha256
+                  chmod +x ferrobase ferrobase-test
                   ./ferrobase --version
+                  ./ferrobase-test --version
             - uses: pnpm/action-setup@v4
               with:
                   version: 12
@@ -389,6 +414,14 @@ jobs:
             # types: the client has no `one`, so its own tsc leaves the file out.
             - run: pnpm exec tsc --noEmit -p tsconfig.updates.json
               working-directory: example
+            # The server code of the boards fixture type-checks against the types of `ferrobase:server`.
+            - run: pnpm install --frozen-lockfile
+              working-directory: crates/ferrobase-js/tests/fixtures/boards
+            - run: pnpm exec tsc --noEmit
+              working-directory: crates/ferrobase-js/tests/fixtures/boards
+            # The two generated files of the example app are current: `ferrobase types` writes nothing that changes them.
+            - run: ./target/release/ferrobase types --app example
+            - run: git diff --exit-code example/server
             - run: pnpm exec tsc --noEmit -p ../tools/dev-client
               working-directory: e2e
             - run: pnpm exec tsc --noEmit
@@ -417,13 +450,20 @@ jobs:
               with:
                   name: ferrobase-ubuntu-24.04
                   path: target/release
-            - name: Check the downloaded binary
+            - uses: actions/download-artifact@v4
+              with:
+                  name: ferrobase-test-binary-ubuntu-24.04
+                  path: target/release
+            # The suite also runs the auth tests, on `ferrobase-test` of the release job.
+            - name: Check the downloaded binaries
               working-directory: target/release
               run: |
                   ls -l
                   shasum -a 256 -c ferrobase.sha256
-                  chmod +x ferrobase
+                  shasum -a 256 -c ferrobase-test.sha256
+                  chmod +x ferrobase ferrobase-test
                   ./ferrobase --version
+                  ./ferrobase-test --version
             - uses: pnpm/action-setup@v4
               with:
                   version: 12
@@ -488,6 +528,7 @@ jobs:
             - run: pnpm exec playwright install --with-deps chromium firefox webkit
               working-directory: e2e
               timeout-minutes: 10
+            # Each spec of e2e/ runs, `server-code.spec.ts` (the hooks and the job of the example app) among them.
             - run: pnpm exec playwright test
               working-directory: e2e
             # The tests of the example app again, on the `--prebuilt` path (the build in a directory, then `serve --prebuilt`).

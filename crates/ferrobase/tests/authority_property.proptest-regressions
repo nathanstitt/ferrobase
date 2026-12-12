@@ -1,0 +1,9 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc c19d2f99449ef83513fe91691e575aca6e00b61b5e46ad4cbf9b3df2b48f4833 # shrinks to Case { rules: RowRules { read: None, create: None, update: None, delete: None }, rows: [], members: [], op: Op { operation: "create", id: "06E65770000000000000000000", record: Object {"title": Null, "n": Null, "done": Null, "owner": Null, "secret": Null, "note": String("guarded"), "id": String("06E65770000000000000000000")}, set: Object {"secret": Null}, outside: false }, filter: None }
+cc 7fe8a8b350ecf5c64ce0140495561cbe71e95c8a1835a30be423ef76c626643b # shrinks to Case { rules: RowRules { read: Some(Object {"n": Object {"_is_null": Bool(false)}}), create: None, update: Some(Object {"_or": Array [Object {"n": Object {"_is_null": Bool(false)}}]}), delete: None }, rows: [Object {"title": Null, "n": Number(-1), "done": Null, "owner": Null, "secret": Null, "note": Null, "id": String("06930000000000000000000000")}], members: [], op: Op { operation: "update", id: "06930000000000000000000000", record: Object {"title": Null, "n": Null, "done": Null, "owner": Null, "secret": Null, "note": Null, "id": String("06930000000000000000000000")}, set: Object {"n": Null}, outside: false }, filter: None }
+cc 90e2549e4b002212d7f7c7f3c2f467f7e09be0872503842936c54907d24fd445 # shrinks to Case { rules: RowRules { read: None, create: None, update: None, delete: None }, rows: [], members: [], op: Op { operation: "create", id: "06E65770000000000000000000", record: Object {"title": Null, "n": Null, "done": Null, "owner": Null, "secret": Null, "note": String("guarded"), "id": String("06E65770000000000000000000")}, set: Object {"done": Null}, outside: true }, filter: None }

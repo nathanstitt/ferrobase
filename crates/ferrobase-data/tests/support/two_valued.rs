@@ -2,7 +2,7 @@
 //! the proof "the change never allows more" (spec section 3.3). Do not change it to follow the engine.
 use std::cmp::Ordering;
 
-use ferrobase_data::{Expr, Row, Scalar, User};
+use ferrobase_data::{Expr, Row, Scalar, SessionField, User};
 
 /// What `Expr::eval` gave before the change, for a tree that passes `check_shape`.
 pub fn eval_two_valued(expr: &Expr, row: &Row, user: &User) -> bool {
@@ -96,6 +96,8 @@ fn operand(expr: &Expr, row: &Row, user: &User) -> Option<Scalar> {
     match expr {
         Expr::Field(name) => row.get(name).map_or(Some(Scalar::Null), |value| Scalar::try_from(value).ok()),
         Expr::User(key) => user_value(key, user),
+        Expr::Session(SessionField::Mfa) => Some(Scalar::Bool(user.session.mfa)),
+        Expr::Session(SessionField::Kind) => Some(Scalar::Text(user.session.kind.as_str().to_string())),
         Expr::Value(value) => Some(value.clone()),
         Expr::Masked { .. } => panic!("the proof makes no masked operand"),
         _ => Some(Scalar::Null),
@@ -118,6 +120,6 @@ fn eval_condition(expr: &Expr, row: &Row, user: &User) -> bool {
         Expr::And(items) => items.iter().all(|item| eval_condition(item, row, user)),
         Expr::Or(items) => items.iter().any(|item| eval_condition(item, row, user)),
         Expr::Not(inner) => !eval_condition(inner, row, user),
-        Expr::Field(_) | Expr::User(_) | Expr::Value(_) | Expr::Masked { .. } => false,
+        Expr::Field(_) | Expr::User(_) | Expr::Session(_) | Expr::Value(_) | Expr::Masked { .. } => false,
     }
 }

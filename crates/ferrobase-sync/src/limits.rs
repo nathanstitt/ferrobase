@@ -17,8 +17,8 @@ pub const MAX_CONNECTIONS: usize = 10_000;
 pub const MAX_CONNECTIONS_PER_USER: usize = 32;
 
 /// The most sockets that the server closes at once (`--max-closing-sockets`): each sends its close frame
-/// (at most 500 ms) or reads and drops the rest of a frame over the limit (at most 2 s) after it stopped
-/// counting in the connection limits. A socket that the server closes when all are taken gets no wait: the
+/// (at most 500 ms), then waits for the client's close frame or reads and drops the rest of a frame over the
+/// limit (at most 2 s), after it stopped counting in the connection limits. A socket that the server closes when all are taken gets no wait: the
 /// server tries its close frame once, with no wait, and drops the socket (the client can see a reset and no
 /// close code). So the server holds at most `max_connections + max_closing_sockets` WebSockets.
 pub const MAX_CLOSING_SOCKETS: usize = 1024;

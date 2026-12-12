@@ -39,7 +39,7 @@ use tokio::sync::{
     oneshot, watch,
 };
 
-use crate::{Settings, build_command::Interrupt, dev_users::DevUser};
+use crate::{Settings, build_command::Interrupt};
 use change::ChangeSource;
 use events::Event;
 use session::{BackendThreads, DevSession, RunningDatabase, SessionOptions, SessionTls};
@@ -53,8 +53,6 @@ pub struct DevArgs {
     pub data: PathBuf,
     /// The port on `127.0.0.1` (0 is a free port).
     pub port: u16,
-    /// The users that `--dev-user` adds.
-    pub dev_users: Vec<DevUser>,
     /// False with `--no-fast-refresh`.
     pub fast_refresh: bool,
     /// The watcher reads the file system at an interval (`--watch-poll`).
@@ -270,8 +268,8 @@ async fn print_events(mut events: broadcast::Receiver<Event>) {
 /// use, a locked data directory, a backend that does not start), a server that stops, a watcher that ends, or a backend
 /// that does not stop at the end of the loop.
 pub async fn dev(args: DevArgs) -> anyhow::Result<Stopped> {
-    let DevArgs { app, data, port, dev_users, fast_refresh, watch_poll, native, lan, tls, settings } = args;
-    tracing::warn!("ferrobase dev is for development only: it serves source text and accepts an unverified user id");
+    let DevArgs { app, data, port, fast_refresh, watch_poll, native, lan, tls, settings } = args;
+    tracing::warn!("ferrobase dev is for development only: it serves the source text of the app");
     let mut interrupt = Interrupt::listen().context("cannot catch SIGINT and SIGTERM")?;
     let database = Arc::new(OnceLock::new());
     let threads = BackendThreads::default();
@@ -304,7 +302,6 @@ pub async fn dev(args: DevArgs) -> anyhow::Result<Stopped> {
     let options = SessionOptions {
         app,
         data,
-        dev_users,
         fast_refresh,
         settings,
         port,

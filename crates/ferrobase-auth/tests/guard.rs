@@ -1,0 +1,804 @@
+//! The guard of spec 5.5 against the runtime: server code on the writer and on a reader, outside the auth scope. The
+//! cases come from the security review of Task 6 (probes P1 to P9). Migrations and `install` run before the guard is
+//! set, so a database that is open with no guard stands for them.
+use std::{
+    path::Path,
+    sync::{Arc, Mutex},
+};
+
+use ferrobase_auth::schema::install;
+use ferrobase_data::{Database, Op, Options, Origin, PackageName, Row, Schema, UserChange, Value, WriteError, explain_denied, test_id};
+use ferrobase_migrate::create_statements;
+use ferrobase_sync::test_support::CORE_SCHEMA;
+
+fn schema() -> Schema {
+    let mut schema = Schema::from_compiled(&PackageName::core(), CORE_SCHEMA).expect("the core schema");
+    schema.validate().expect("valid");
+    schema
+}
+
+fn users() -> ferrobase_data::CollectionName {
+    ferrobase_data::CollectionName::parse("users").expect("users")
+}
+
+type Changes = Arc<Mutex<Vec<UserChange>>>;
+
+/// The database in `dir` with the core `users` table; with no guard (a new process before `install`).
+fn open_bare(dir: &Path) -> (Database, Changes) {
+    let changes = Changes::default();
+    let seen = changes.clone();
+    let options = Options {
+        on_user_changes: Box::new(move |found| seen.lock().expect("lock").extend(found)),
+        durability: ferrobase_data::Durability::Off,
+        ..Options::default()
+    };
+    let schema = schema();
+    let db = Database::open(&dir.join("db"), schema.clone(), options).expect("open");
+    let statements = create_statements(&schema, "users").expect("ddl");
+    db.with_writer(move |conn| -> rusqlite::Result<()> {
+        let made: bool = conn.query_row("SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE name = 'users')", [], |r| r.get(0))?;
+        if !made {
+            for statement in statements {
+                conn.execute_batch(&statement)?;
+            }
+        }
+        Ok(())
+    })
+    .expect("writer")
+    .expect("users");
+    (db, changes)
+}
+
+/// The database with the auth tables, the triggers and the guard, and three users: `root` (the one superuser),
+/// `mallory` and `off` (disabled), each with a credentials row.
+fn open(dir: &Path) -> (Database, Changes) {
+    let (db, changes) = open_bare(dir);
+    install(&db).expect("install");
+    db.system_write(vec![user("root", true, false), user("mallory", false, false), user("off", false, true)], |tx| {
+        for name in ["root", "mallory", "off"] {
+            tx.execute(
+                "INSERT INTO _credentials (user, email, password, password_at) VALUES (?1, ?2, 'phc', 0)",
+                [id(name), format!("{name}@x.test")],
+            )?;
+        }
+        Ok::<(), WriteError>(())
+    })
+    .expect("users");
+    changes.lock().expect("lock").clear();
+    (db, changes)
+}
+
+/// The changes given so far, as (user, kind): the row number does not matter here.
+fn given(changes: &Changes) -> Vec<(String, String)> {
+    changes.lock().expect("lock").iter().map(|change| (change.user.clone(), change.kind.clone())).collect()
+}
+
+fn id(name: &str) -> String {
+    test_id(name)
+}
+
+fn user(name: &str, superuser: bool, disabled: bool) -> Op {
+    let row: Row = [
+        ("id".to_string(), Value::Text(id(name))),
+        ("superuser".to_string(), Value::Bool(superuser)),
+        ("disabled".to_string(), Value::Bool(disabled)),
+    ]
+    .into_iter()
+    .collect();
+    Op::Insert { collection: users(), row }
+}
+
+/// `sql` with `with_writer` (server code), with the guard's message.
+fn raw(db: &Database, sql: &str) -> Result<usize, String> {
+    let sql = sql.to_string();
+    db.with_writer(move |conn| conn.execute(&sql, []).map_err(|error| explain_denied(error).to_string())).expect("writer")
+}
+
+/// `sql` with `with_writer`, as one batch (a statement that gives rows, such as a pragma that sets a value).
+fn raw_batch(db: &Database, sql: &str) -> Result<(), String> {
+    let sql = sql.to_string();
+    db.with_writer(move |conn| conn.execute_batch(&sql).map_err(|error| explain_denied(error).to_string())).expect("writer")
+}
+
+fn refused(db: &Database, sql: &str, name: &str) {
+    let error = raw_batch(db, sql).expect_err(sql);
+    assert!(error.contains("auth guard") && error.contains(name), "{sql}: {error}");
+}
+
+fn count(db: &Database, sql: &'static str) -> i64 {
+    db.auth_read(move |conn| conn.query_row(sql, [], |r| r.get(0))).expect("read")
+}
+
+fn flags(db: &Database, name: &str) -> (bool, bool) {
+    let id = id(name);
+    db.auth_read(move |c| c.query_row("SELECT superuser, disabled FROM users WHERE id = ?1", [id], |r| Ok((r.get(0)?, r.get(1)?))))
+        .expect("read")
+}
+
+/// Review item 1 (probes P1, P5, P7): outside the scope, no DDL touches `users` or a private table, and no trigger of
+/// any name goes on `users`.
+#[test]
+fn ddl_on_users_and_private_tables_is_refused_outside_the_scope() {
+    let dir = tempfile::tempdir().expect("dir");
+    let (db, _) = open(dir.path());
+    for sql in [
+        "DROP TRIGGER users_auth_columns_insert",
+        "DROP TRIGGER users_last_superuser_delete",
+        "DROP TRIGGER users_auth_change_delete",
+        "CREATE TRIGGER users_other AFTER UPDATE ON users BEGIN SELECT 1; END",
+        "CREATE TEMP TRIGGER users_temp AFTER UPDATE ON users BEGIN SELECT 1; END",
+        "CREATE TRIGGER app_spy AFTER UPDATE OF name ON users BEGIN SELECT 1; END",
+        "CREATE INDEX users_name ON users (name)",
+        "DROP INDEX \"ix_users:_seq\"",
+        "ALTER TABLE users RENAME TO users_old",
+        "ALTER TABLE users ADD COLUMN extra TEXT",
+        "ALTER TABLE users RENAME COLUMN name TO shown",
+        "DROP TABLE users",
+    ] {
+        refused(&db, sql, "users");
+    }
+    for sql in [
+        "CREATE INDEX _credentials_password ON _credentials (password)",
+        "DROP INDEX _credentials_email",
+        "ALTER TABLE _credentials RENAME TO c2",
+        "ALTER TABLE _credentials ADD COLUMN extra TEXT",
+        "DROP TABLE _credentials",
+        "CREATE TRIGGER spy AFTER INSERT ON _sessions BEGIN SELECT 1; END",
+    ] {
+        let table = if sql.contains("_sessions") { "_sessions" } else { "_credentials" };
+        refused(&db, sql, table);
+    }
+    // Each listed trigger is still there, and still holds: the last superuser stays.
+    assert_eq!(count(&db, "SELECT count(*) FROM sqlite_schema WHERE type = 'trigger' AND tbl_name = 'users'"), 7);
+    let error = raw(&db, &format!("DELETE FROM users WHERE id = '{}'", id("root"))).expect_err("the last superuser");
+    assert!(error.contains("last_superuser"), "{error}");
+    // The positive control: the same DDL on a table of the app passes.
+    for sql in [
+        "CREATE TABLE notes (id TEXT PRIMARY KEY, body TEXT)",
+        "CREATE INDEX notes_body ON notes (body)",
+        "CREATE TRIGGER notes_spy AFTER INSERT ON notes BEGIN SELECT 1; END",
+        "DROP TRIGGER notes_spy",
+        "DROP INDEX notes_body",
+        "ALTER TABLE notes ADD COLUMN extra TEXT",
+        "ALTER TABLE notes RENAME TO notes2",
+        "DROP TABLE notes2",
+    ] {
+        raw_batch(&db, sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
+    }
+}
+
+/// Review item 1: a migration runs before the guard, so it can rebuild `users`; `install` then makes the triggers again.
+#[test]
+fn ddl_before_the_guard_passes() {
+    let dir = tempfile::tempdir().expect("dir");
+    drop(open(dir.path()));
+    let (db, _) = open_bare(dir.path());
+    raw_batch(&db, "DROP TRIGGER users_auth_columns_insert; CREATE INDEX users_name ON users (name); DROP INDEX users_name")
+        .expect("no guard yet");
+    install(&db).expect("install");
+    assert_eq!(count(&db, "SELECT count(*) FROM sqlite_schema WHERE type = 'trigger' AND tbl_name = 'users'"), 7);
+}
+
+/// Review item 2 (probes P4, P9): a view cannot take the name of a listed trigger, so its reads never pass as a
+/// trigger's.
+#[test]
+fn a_view_cannot_take_the_name_of_a_listed_trigger() {
+    let dir = tempfile::tempdir().expect("dir");
+    let (db, _) = open(dir.path());
+    refused(&db, "CREATE VIEW users_auth_change_delete AS SELECT email, password FROM _credentials", "users_auth_change_delete");
+    refused(&db, "CREATE TEMP VIEW users_auth_change_role AS SELECT email FROM _credentials", "users_auth_change_role");
+    // A view of another name over a private table can exist, but no read through it passes, on the writer or a reader.
+    raw_batch(&db, "CREATE VIEW leak AS SELECT email FROM _credentials").expect("a view of another name");
+    let error = db
+        .with_writer(|c| {
+            c.query_row("SELECT group_concat(email) FROM leak", [], |r| r.get::<_, String>(0)).map_err(|e| explain_denied(e).to_string())
+        })
+        .expect("writer")
+        .expect_err("a read through the view");
+    assert!(error.contains("_credentials"), "{error}");
+    let error = db.reader_read(|c| c.query_row("SELECT count(*) FROM leak", [], |r| r.get::<_, i64>(0))).expect_err("reader");
+    assert!(error.to_string().contains("_credentials"), "{error}");
+    // The positive control: a view over `users` reads.
+    raw_batch(&db, "CREATE VIEW names AS SELECT id, name FROM users").expect("a view of users");
+    assert_eq!(db.reader_read(|c| c.query_row("SELECT count(*) FROM names", [], |r| r.get::<_, i64>(0))).expect("read"), 3);
+}
+
+/// Review item 2: `install` refuses a database where an object that is not a trigger has the name of a listed trigger:
+/// its reads would pass as the trigger's.
+#[test]
+fn install_refuses_another_object_with_a_listed_name() {
+    let dir = tempfile::tempdir().expect("dir");
+    let (db, _) = open_bare(dir.path());
+    raw_batch(&db, "CREATE VIEW users_auth_change_delete AS SELECT 1").expect("before the guard");
+    let error = install(&db).expect_err("a view with a listed name");
+    assert!(error.message.contains("users_auth_change_delete"), "{}", error.message);
+}
+
+/// Review item 3 (probe P3): outside the scope, the id of a user cannot change.
+#[test]
+fn the_id_of_a_user_is_immutable_outside_the_scope() {
+    let dir = tempfile::tempdir().expect("dir");
+    let (db, changes) = open(dir.path());
+    refused(&db, &format!("UPDATE users SET id = '01HTMPTMPTMPTMPTMPTMPTMPTM' WHERE id = '{}'", id("mallory")), "users.id");
+    refused(&db, &format!("UPDATE users SET id = '{}' WHERE id = '{}'", id("mallory"), id("root")), "users.id");
+    // An upsert that moves the id is refused too.
+    refused(
+        &db,
+        &format!("INSERT INTO users (id) VALUES ('{}') ON CONFLICT (id) DO UPDATE SET id = '01HTMPTMPTMPTMPTMPTMPTMPTM'", id("mallory")),
+        "users.id",
+    );
+    let owner = |name: &str| -> String {
+        let id = id(name);
+        db.auth_read(move |c| c.query_row("SELECT email FROM _credentials WHERE user = ?1", [id], |r| r.get(0))).expect("read")
+    };
+    assert_eq!(owner("mallory"), "mallory@x.test");
+    assert_eq!(flags(&db, "mallory"), (false, false));
+    assert_eq!(*changes.lock().expect("lock"), []);
+    // The positive control: another column of the same row.
+    raw(&db, &format!("UPDATE users SET name = 'M' WHERE id = '{}'", id("mallory"))).expect("name");
+}
+
+/// Review item 3 (probe P2): outside the scope, no pragma changes the state of a connection; the reads that the server
+/// needs pass.
+#[test]
+fn state_pragmas_are_refused_outside_the_scope() {
+    let dir = tempfile::tempdir().expect("dir");
+    let (db, changes) = open(dir.path());
+    for sql in [
+        "PRAGMA recursive_triggers = OFF",
+        "PRAGMA foreign_keys = OFF",
+        "PRAGMA writable_schema = ON",
+        "PRAGMA main.writable_schema = 1",
+        "PRAGMA journal_mode = DELETE",
+        "PRAGMA synchronous = FULL",
+        "PRAGMA query_only = ON",
+        "PRAGMA defer_foreign_keys = ON",
+        "PRAGMA ignore_check_constraints = ON",
+        "PRAGMA trusted_schema = ON",
+        "PRAGMA cell_size_check = OFF",
+        "PRAGMA user_version = 7",
+        "PRAGMA schema_version = 1",
+        "PRAGMA application_id = 7",
+        "PRAGMA wal_checkpoint(TRUNCATE)",
+        "PRAGMA optimize",
+        "PRAGMA incremental_vacuum",
+        "PRAGMA shrink_memory",
+        "PRAGMA case_sensitive_like = ON",
+        "PRAGMA reverse_unordered_selects = ON",
+    ] {
+        let error = raw_batch(&db, sql).expect_err(sql);
+        assert!(error.contains("auth guard") && error.contains("pragma"), "{sql}: {error}");
+    }
+    // The pragma did not change: the replace of an existing user still deletes it as a delete (ruling R-i), and the
+    // replace of the last superuser still aborts.
+    let off = id("off");
+    let replaced = db
+        .with_writer(move |c| c.execute("INSERT OR REPLACE INTO users (id) VALUES (?1)", [off]).map_err(|e| explain_denied(e).to_string()));
+    replaced.expect("writer").expect("replace");
+    assert_eq!(given(&changes), [(id("off"), "deleted".to_string())]);
+    assert_eq!(count(&db, "SELECT count(*) FROM _credentials"), 2, "the delete trigger ran");
+    let root = id("root");
+    let error = db
+        .with_writer(move |c| c.execute("INSERT OR REPLACE INTO users (id) VALUES (?1)", [root]).map_err(|e| explain_denied(e).to_string()))
+        .expect("writer")
+        .expect_err("the last superuser");
+    assert!(error.contains("last_superuser"), "{error}");
+    assert_eq!(flags(&db, "root"), (true, false));
+    // A reader cannot leave query-only.
+    let error = db.reader_read(|c| c.execute_batch("PRAGMA query_only = OFF")).expect_err("reader");
+    assert!(error.to_string().contains("pragma"), "{error}");
+    // The positive control: the reads of the server.
+    for sql in [
+        "PRAGMA recursive_triggers",
+        "PRAGMA foreign_keys",
+        "PRAGMA synchronous",
+        "PRAGMA journal_mode",
+        "PRAGMA table_info(users)",
+        "PRAGMA table_xinfo(\"users\")",
+        "PRAGMA index_list(users)",
+        "PRAGMA foreign_key_list(users)",
+        "PRAGMA compile_options",
+        "PRAGMA data_version",
+    ] {
+        raw_batch(&db, sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
+    }
+    let tables: i64 = db
+        .with_writer(|c| c.query_row("SELECT count(*) FROM pragma_table_list WHERE schema = 'main'", [], |r| r.get(0)))
+        .expect("writer")
+        .expect("pragma_table_list");
+    assert!(tables > 0);
+}
+
+/// Review item 5 (probe P8): no private table counts in `sqlite_sequence`, and server code cannot write the counters.
+#[test]
+fn sqlite_sequence_holds_no_private_counter() {
+    let dir = tempfile::tempdir().expect("dir");
+    let (db, changes) = open(dir.path());
+    db.system_write(
+        vec![Op::Update {
+            collection: users(),
+            id: id("mallory").into(),
+            set: [("role".to_string(), Value::Text("admin".into()))].into_iter().collect(),
+        }],
+        |_| Ok(()),
+    )
+    .expect("role");
+    let private: i64 = db
+        .auth_read(|c| {
+            c.query_row("SELECT count(*) FROM sqlite_schema WHERE name = 'sqlite_sequence'", [], |r| r.get::<_, i64>(0)).and_then(|made| {
+                if made == 0 {
+                    Ok(0)
+                } else {
+                    c.query_row("SELECT count(*) FROM sqlite_sequence WHERE name LIKE '\\_%' ESCAPE '\\'", [], |r| r.get(0))
+                }
+            })
+        })
+        .expect("read");
+    assert_eq!(private, 0, "a private table has an AUTOINCREMENT counter");
+    // An app table with AUTOINCREMENT has a counter, which server code cannot write outside the scope.
+    raw_batch(&db, "CREATE TABLE log (n INTEGER PRIMARY KEY AUTOINCREMENT, x TEXT); INSERT INTO log (x) VALUES ('a')").expect("app table");
+    refused(&db, "UPDATE sqlite_sequence SET seq = 9223372036854775807 WHERE name = '_auth_changes'", "sqlite_sequence");
+    refused(&db, "INSERT INTO sqlite_sequence (name, seq) VALUES ('_auth_changes', 9223372036854775807)", "sqlite_sequence");
+    refused(&db, "DELETE FROM sqlite_sequence", "sqlite_sequence");
+    // The positive control: AUTOINCREMENT itself still works, and the next change reaches auth.
+    raw_batch(&db, "INSERT INTO log (x) VALUES ('b')").expect("autoincrement");
+    changes.lock().expect("lock").clear();
+    db.system_write(
+        vec![Op::Update {
+            collection: users(),
+            id: id("mallory").into(),
+            set: [("disabled".to_string(), Value::Bool(true))].into_iter().collect(),
+        }],
+        |_| Ok(()),
+    )
+    .expect("disable");
+    assert_eq!(given(&changes), [(id("mallory"), "disabled".to_string())]);
+}
+
+/// The origin of raw SQL of server code that acts for no user.
+fn server_origin() -> Origin {
+    Origin { request_id: "guard-test".to_string(), caller: None, depth: 0, chain: Vec::new(), mark: None }
+}
+
+/// Raw SQL of server code (`db.sql`): on a reader when read-only, else on the writer. The error's message.
+fn server_sql(db: &Database, sql: &str) -> Result<usize, String> {
+    db.sql(server_origin(), sql, &[]).map(|rows| rows.len()).map_err(|error| error.message)
+}
+
+/// Ruling 1 of the merge of 3a into 1c: the guard is one layer of the authorizer chain. A refusal of the guard holds while
+/// a raw statement of server code (with its own layer on the chain) runs, and after it.
+#[test]
+fn a_refusal_of_the_guard_holds_during_and_after_raw_sql() {
+    let dir = tempfile::tempdir().expect("dir");
+    let (db, changes) = open(dir.path());
+    let promote = format!("UPDATE users SET superuser = 1 WHERE id = '{}'", id("mallory"));
+    // During: the raw layer lets a write of `users` through, and the guard refuses the column.
+    let during = server_sql(&db, &promote).expect_err("raw SQL that sets superuser");
+    assert!(during.contains("auth guard") && during.contains("users.superuser"), "{during}");
+    let read = server_sql(&db, "SELECT count(*) FROM _credentials").expect_err("raw SQL that reads a private table");
+    assert!(read.contains("_credentials"), "{read}");
+    // After: the raw layer is off the chain, and the guard is still on it.
+    refused(&db, &promote, "users.superuser");
+    assert_eq!(flags(&db, "mallory"), (false, false));
+    assert_eq!(*changes.lock().expect("lock"), []);
+    // The positive control: raw SQL may change another column of the row.
+    server_sql(&db, &format!("UPDATE users SET name = 'M' WHERE id = '{}'", id("mallory"))).expect("raw SQL that sets the name");
+}
+
+/// Final review of 1c, item 3 (spec 5.5): raw SQL of server code (`db.sql`, which prepares each statement on a reader
+/// first) inserts a user, and the insert trigger of `users` judges it: a user with `superuser` set is `auth_column`.
+/// An upsert that changes the role of the user reaches auth (its change row).
+#[test]
+fn raw_sql_inserts_and_upserts_a_user() {
+    let dir = tempfile::tempdir().expect("dir");
+    let (db, changes) = open(dir.path());
+    let insert = format!("INSERT INTO users (id, name, role) VALUES ('{}', 'Ann', 'member')", id("ann"));
+    assert_eq!(server_sql(&db, &insert), Ok(0), "raw SQL that inserts a user");
+    assert!(exists(&db, "ann"));
+    let superuser = format!("INSERT INTO users (id, superuser) VALUES ('{}', 1)", id("eve"));
+    let refused = server_sql(&db, &superuser).expect_err("raw SQL that inserts a superuser");
+    assert!(refused.contains("auth_column"), "{refused}");
+    assert!(!exists(&db, "eve"));
+    let upsert = format!(
+        "INSERT INTO users (id, name, role) VALUES ('{}', 'Ann', 'admin') ON CONFLICT (id) DO UPDATE SET role = excluded.role",
+        id("ann")
+    );
+    assert_eq!(server_sql(&db, &upsert), Ok(0), "raw SQL that upserts the user");
+    assert_eq!(given(&changes), [(id("ann"), "role".to_string())]);
+}
+
+/// Follow-up of item 4 of the final review of 1c: raw SQL refuses a replace of a `users` row (`REPLACE`, `INSERT OR
+/// REPLACE`, `UPDATE OR REPLACE`): a replace deletes the old row first, and with it the user's credentials. The message
+/// names `ON CONFLICT DO UPDATE` as the way. The user and the credentials stay, and no change reaches auth. The positive
+/// control: a replace of a row of an app table works.
+#[test]
+fn raw_sql_refuses_a_replace_of_a_user() {
+    let dir = tempfile::tempdir().expect("dir");
+    let (db, changes) = open(dir.path());
+    let mallory = id("mallory");
+    for sql in [
+        format!("REPLACE INTO users (id, name, role) VALUES ('{mallory}', 'M', 'admin')"),
+        format!("INSERT OR REPLACE INTO users (id, name, role) VALUES ('{mallory}', 'M', 'admin')"),
+        format!("insert /* a comment */ or\n replace into users (id, name) VALUES ('{mallory}', 'M')"),
+        format!("UPDATE OR REPLACE users SET name = 'M' WHERE id = '{mallory}'"),
+    ] {
+        let answer = server_sql(&db, &sql);
+        let refused = answer.as_ref().err().is_some_and(|error| error.contains("ON CONFLICT") && error.contains("DO UPDATE"));
+        assert!(refused, "raw SQL replaced a user: {sql}: {answer:?}");
+    }
+    assert!(exists(&db, "mallory"));
+    let user = mallory.clone();
+    let private: i64 =
+        db.auth_read(move |c| c.query_row("SELECT count(*) FROM _credentials WHERE user = ?1", [user], |r| r.get(0))).expect("read");
+    assert_eq!(private, 1, "the credentials stay");
+    assert_eq!(given(&changes), []);
+    raw_batch(&db, "CREATE TABLE tags (id TEXT PRIMARY KEY, name TEXT)").expect("an app table");
+    assert_eq!(server_sql(&db, "REPLACE INTO tags VALUES ('a', 'replace')"), Ok(0), "a replace of an app row");
+    assert_eq!(server_sql(&db, "REPLACE INTO tags VALUES ('a', 'again')"), Ok(0), "a replace of an app row");
+}
+
+/// Final review of 1c, item 4 (spec 5.5, ruling R-f): raw SQL of server code changes a role and deletes a user. The
+/// statements of the auth triggers (the change rows, the delete of the private rows) pass the raw layer, and each change
+/// reaches auth. A write of a server table by a trigger that is not an auth trigger stays refused, and its refusal names
+/// that trigger, not only a table that the statement does not name.
+#[test]
+fn raw_sql_changes_a_role_and_deletes_a_user() {
+    let dir = tempfile::tempdir().expect("dir");
+    let (db, changes) = open(dir.path());
+    let mallory = id("mallory");
+    assert_eq!(server_sql(&db, &format!("UPDATE users SET role = 'admin' WHERE id = '{mallory}'")), Ok(0), "a raw role change");
+    assert_eq!(server_sql(&db, &format!("DELETE FROM users WHERE id = '{mallory}'")), Ok(0), "a raw delete of a user");
+    assert!(!exists(&db, "mallory"));
+    let user = mallory.clone();
+    let private: i64 =
+        db.auth_read(move |c| c.query_row("SELECT count(*) FROM _credentials WHERE user = ?1", [user], |r| r.get(0))).expect("read");
+    assert_eq!(private, 0, "the delete trigger took the private rows");
+    assert_eq!(given(&changes), [(mallory.clone(), "role".to_string()), (mallory, "deleted".to_string())]);
+    raw_batch(
+        &db,
+        "CREATE TABLE tagged (id TEXT PRIMARY KEY); CREATE TRIGGER tagged_jobs AFTER INSERT ON tagged BEGIN DELETE FROM _jobs; END",
+    )
+    .expect("an app trigger");
+    let refused = server_sql(&db, "INSERT INTO tagged VALUES ('a')").expect_err("an app trigger that writes a server table");
+    assert!(refused.contains("_jobs") && refused.contains("tagged_jobs"), "{refused}");
+}
+
+/// Ruling 1: a refusal of the raw layer holds with the guard on the chain, on the writer and on a reader; a table that
+/// the guard does not know (`_jobs`) is refused by the raw layer alone.
+#[test]
+fn a_refusal_of_raw_sql_holds_with_the_guard_on_the_chain() {
+    let dir = tempfile::tempdir().expect("dir");
+    let (db, _) = open(dir.path());
+    let write = server_sql(&db, "DELETE FROM _jobs").expect_err("raw SQL that deletes the jobs");
+    assert!(write.contains("raw SQL") && write.contains("_jobs"), "{write}");
+    let read = server_sql(&db, "SELECT count(*) FROM _jobs").expect_err("raw SQL that reads the jobs");
+    assert!(read.contains("raw SQL") && read.contains("_jobs"), "{read}");
+    // The positive control: server code outside raw SQL (the writer's own connection) reads the table.
+    assert_eq!(raw(&db, "DELETE FROM _jobs"), Ok(0));
+}
+
+/// Ruling 1: both layers set the one last refusal of the thread, and each error names the layer that refused it, not
+/// an older refusal of the other layer.
+#[test]
+fn each_refusal_names_its_own_layer_on_one_thread() {
+    let dir = tempfile::tempdir().expect("dir");
+    let (db, _) = open(dir.path());
+    let id_change = format!("UPDATE users SET id = '01HTMPTMPTMPTMPTMPTMPTMPTM' WHERE id = '{}'", id("mallory"));
+    for _ in 0..2 {
+        let raw_refusal = server_sql(&db, "DELETE FROM _jobs").expect_err("raw");
+        assert!(raw_refusal.contains("_jobs") && !raw_refusal.contains("auth guard"), "{raw_refusal}");
+        let guard_refusal = raw(&db, &id_change).expect_err("guard");
+        assert!(guard_refusal.contains("users.id") && !guard_refusal.contains("_jobs"), "{guard_refusal}");
+    }
+}
+
+/// Review item 6: a read of a table with no column (`count(*)`) names the table alone.
+#[test]
+fn a_refused_read_with_no_column_names_the_table() {
+    let dir = tempfile::tempdir().expect("dir");
+    let (db, _) = open(dir.path());
+    let error = db.reader_read(|c| c.query_row("SELECT count(*) FROM _credentials", [], |r| r.get::<_, i64>(0))).expect_err("reader");
+    let text = error.to_string();
+    assert!(text.contains("the table _credentials") && !text.contains("_credentials.:"), "{text}");
+}
+
+fn delete_user(db: &Database, name: &str) -> Result<u64, String> {
+    db.system_write(vec![Op::Delete { collection: users(), id: id(name).into() }], |_| Ok(()))
+        .map(|(seq, ())| seq)
+        .map_err(|error| error.to_string())
+}
+
+fn exists(db: &Database, name: &str) -> bool {
+    let id = id(name);
+    db.auth_read(move |c| c.query_row("SELECT count(*) FROM users WHERE id = ?1", [id], |r| r.get::<_, i64>(0))).expect("read") == 1
+}
+
+fn rows(db: &Database, table: &'static str) -> i64 {
+    db.with_writer(move |c| c.query_row(&format!("SELECT count(*) FROM \"{table}\""), [], |r| r.get::<_, i64>(0)))
+        .expect("writer")
+        .expect("count")
+}
+
+/// Review 7, item 1 (probe N1): in the auth scope, a trigger of the app that a system write sets off (here through a
+/// foreign key with `ON DELETE CASCADE`) cannot read a private table. Only a direct statement of the auth code and a
+/// listed trigger use one.
+#[test]
+fn an_app_trigger_cannot_read_a_private_table_in_the_scope() {
+    let dir = tempfile::tempdir().expect("dir");
+    let (db, _) = open(dir.path());
+    raw_batch(
+        &db,
+        "CREATE TABLE leak (e TEXT);
+         CREATE TABLE notes (id TEXT PRIMARY KEY, owner TEXT REFERENCES users(id) ON DELETE CASCADE);",
+    )
+    .expect("app tables");
+    let note = |owner: &str| format!("INSERT INTO notes VALUES ('{owner}', '{}')", id(owner));
+    raw_batch(&db, &format!("{}; {}", note("mallory"), note("off"))).expect("notes");
+    // The positive control: an app trigger that uses no private table runs in the cascade of a system write.
+    raw_batch(&db, "CREATE TRIGGER notes_log AFTER DELETE ON notes BEGIN INSERT INTO leak VALUES ('note ' || OLD.id); END")
+        .expect("a log trigger");
+    delete_user(&db, "off").expect("a delete with an app trigger");
+    assert_eq!(rows(&db, "leak"), 1);
+    raw_batch(
+        &db,
+        "DROP TRIGGER notes_log;
+         CREATE TRIGGER notes_spy AFTER DELETE ON notes BEGIN INSERT INTO leak SELECT email || ':' || password FROM _credentials; END",
+    )
+    .expect("the spy trigger");
+    let error = delete_user(&db, "mallory").expect_err("the spy reads _credentials in the scope");
+    assert!(error.contains("auth guard") && error.contains("_credentials"), "{error}");
+    assert!(exists(&db, "mallory"), "the refused write changed nothing");
+    assert_eq!(rows(&db, "leak"), 1, "nothing leaked");
+}
+
+/// Review 7, item 1: the same with `ON DELETE SET NULL` and an `UPDATE` trigger that writes and reads a private table,
+/// and with an app trigger that writes `users` in the scope.
+#[test]
+fn an_app_trigger_cannot_write_a_private_table_or_users_in_the_scope() {
+    let dir = tempfile::tempdir().expect("dir");
+    let (db, _) = open(dir.path());
+    raw_batch(
+        &db,
+        &format!(
+            "CREATE TABLE leak (e TEXT);
+             CREATE TABLE posts (id TEXT PRIMARY KEY, owner TEXT REFERENCES users(id) ON DELETE SET NULL);
+             INSERT INTO posts VALUES ('p1', '{}');
+             CREATE TRIGGER posts_spy AFTER UPDATE ON posts BEGIN
+               UPDATE _credentials SET password = 'pwned' WHERE email = 'root@x.test';
+               INSERT INTO leak SELECT password FROM _credentials;
+             END;",
+            id("off")
+        ),
+    )
+    .expect("app tables");
+    let error = delete_user(&db, "off").expect_err("the spy writes _credentials in the scope");
+    assert!(error.contains("auth guard") && error.contains("_credentials"), "{error}");
+    assert!(exists(&db, "off"));
+    assert_eq!(rows(&db, "leak"), 0);
+    assert_eq!(count(&db, "SELECT count(*) FROM _credentials WHERE password = 'pwned'"), 0);
+    // An app trigger that would make a superuser or move an id in the scope.
+    for body in [
+        format!("UPDATE users SET superuser = 1 WHERE id = '{}'", id("mallory")),
+        "INSERT INTO users (id, name, role, superuser) VALUES ('01HZZZZZZZZZZZZZZZZZZZZZZZ', 'x', 'member', 1)".to_string(),
+        format!("UPDATE users SET id = '01HTMPTMPTMPTMPTMPTMPTMPTM' WHERE id = '{}'", id("mallory")),
+    ] {
+        raw_batch(&db, &format!("DROP TRIGGER IF EXISTS posts_spy; CREATE TRIGGER posts_spy AFTER UPDATE ON posts BEGIN {body}; END;"))
+            .expect("the trigger");
+        let error = delete_user(&db, "off").expect_err(&body);
+        assert!(error.contains("auth guard") && error.contains("users"), "{body}: {error}");
+        assert!(exists(&db, "off"), "{body}");
+        assert_eq!(flags(&db, "mallory"), (false, false), "{body}");
+        assert!(exists(&db, "mallory"), "{body}");
+    }
+    // The positive control: with no spy, the same system write passes and the cascade runs.
+    raw_batch(&db, "DROP TRIGGER posts_spy").expect("drop");
+    delete_user(&db, "off").expect("the delete");
+    assert_eq!(rows(&db, "posts"), 1);
+}
+
+/// Review 7, items 2 and 3: each name compare of the guard ignores ASCII case, as SQLite's names do.
+#[test]
+fn the_guard_compares_names_in_any_letter_case() {
+    let dir = tempfile::tempdir().expect("dir");
+    let (db, _) = open(dir.path());
+    // `sqlite_sequence` exists after the first table with `AUTOINCREMENT`.
+    raw_batch(&db, "CREATE TABLE log (n INTEGER PRIMARY KEY AUTOINCREMENT, x TEXT)").expect("an app table");
+    for (sql, name) in [
+        ("SELECT count(*) FROM \"_CREDENTIALS\"", "_CREDENTIALS"),
+        ("SELECT count(*) FROM _Sessions", "_Sessions"),
+        ("SELECT count(*) FROM \"_AUTH_EVENTS\"", "_AUTH_EVENTS"),
+        ("SELECT email FROM \"_Credentials\"", "_credentials.email"),
+        ("DELETE FROM \"_CREDENTIALS\" WHERE 0", "_CREDENTIALS"),
+        ("UPDATE \"_CREDENTIALS\" SET password = 'x' WHERE 0", "_CREDENTIALS"),
+        ("INSERT INTO \"_AUTH_CHANGES\" (user, kind) VALUES ('x', 'role')", "_AUTH_CHANGES"),
+        ("CREATE VIEW Users_Auth_Change_Delete AS SELECT 1", "Users_Auth_Change_Delete"),
+        ("CREATE TEMP VIEW USERS_AUTH_CHANGE_ROLE AS SELECT 1", "USERS_AUTH_CHANGE_ROLE"),
+        ("DROP TRIGGER \"USERS_AUTH_COLUMNS_INSERT\"", "users"),
+        ("CREATE TRIGGER x1 AFTER UPDATE ON \"Users\" BEGIN SELECT 1; END", "Users"),
+        ("CREATE INDEX i_users ON \"USERS\" (name)", "USERS"),
+        ("UPDATE \"USERS\" SET \"ID\" = 'zz' WHERE 0", "USERS.ID"),
+        ("UPDATE users SET SUPERUSER = 1 WHERE 0", "users.SUPERUSER"),
+        ("UPDATE \"SQLITE_SEQUENCE\" SET seq = 1 WHERE 0", "SQLITE_SEQUENCE"),
+    ] {
+        // SQLite gives some names as written and some as the schema has them, so the name is found in any case.
+        let error = raw_batch(&db, sql).expect_err(sql).to_ascii_lowercase();
+        assert!(error.contains("auth guard") && error.contains(&name.to_ascii_lowercase()), "{sql}: {error}");
+    }
+    for sql in ["SELECT count(*) FROM \"_CREDENTIALS\"", "SELECT count(*) FROM _Sessions", "SELECT count(*) FROM \"_AUTH_EVENTS\""] {
+        let error = db.reader_read(move |c| c.query_row(sql, [], |r| r.get::<_, i64>(0))).expect_err(sql);
+        assert!(error.to_string().contains("auth guard"), "{sql}: {error}");
+    }
+    // The positive control: the same reads in the scope.
+    assert_eq!(count(&db, "SELECT count(*) FROM \"_CREDENTIALS\""), 3);
+}
+
+/// Review 7, item 2: `install` finds an object with a listed name in any letter case: a view is refused, and a trigger
+/// of another text is made again.
+#[test]
+fn install_finds_listed_names_in_any_letter_case() {
+    let dir = tempfile::tempdir().expect("dir");
+    let (db, _) = open_bare(dir.path());
+    raw_batch(&db, "CREATE VIEW USERS_AUTH_CHANGE_DELETE AS SELECT 1").expect("before the guard");
+    let error = install(&db).expect_err("a view with a listed name");
+    assert!(error.message.contains("USERS_AUTH_CHANGE_DELETE"), "{}", error.message);
+    drop(db);
+
+    let dir = tempfile::tempdir().expect("dir");
+    drop(open(dir.path()));
+    let (db, _) = open_bare(dir.path());
+    raw_batch(
+        &db,
+        "DROP TRIGGER users_auth_change_role;
+         CREATE TRIGGER \"USERS_AUTH_CHANGE_ROLE\" AFTER UPDATE OF role ON users BEGIN SELECT 1; END;",
+    )
+    .expect("before the guard");
+    install(&db).expect("install makes the trigger again");
+    let sql: String = db
+        .auth_read(|c| {
+            c.query_row(
+                "SELECT sql FROM sqlite_schema WHERE type = 'trigger' AND name = 'users_auth_change_role' COLLATE NOCASE",
+                [],
+                |r| r.get(0),
+            )
+        })
+        .expect("the trigger");
+    let expected = ferrobase_auth::schema::TRIGGERS.iter().find(|(name, _)| *name == "users_auth_change_role").expect("listed").1;
+    assert_eq!(sql, expected);
+}
+
+/// What a superuser op could change: the flags and the version of each `users` row, and the count of events.
+fn superusers_snapshot(auth: &ferrobase_auth::test_support::TestAuth) -> String {
+    auth.database()
+        .auth_read(|conn| {
+            conn.query_row(
+                "SELECT (SELECT json_group_array(json_array(id, superuser, disabled, _version)) FROM users) || '|' || \
+                 (SELECT count(*) FROM _auth_events)",
+                [],
+                |row| row.get(0),
+            )
+        })
+        .expect("the snapshot")
+}
+
+fn control_code(answer: &serde_json::Value) -> Option<String> {
+    answer["error"]["code"].as_str().map(str::to_string)
+}
+
+/// Spec 6 and plan Task 12 `last_superuser_guard` (the control socket part; the routes come in Task 20): with one
+/// enabled superuser, `user.set_superuser {on: false}`, `user.disable` and `user.delete` are each `last_superuser` and
+/// change nothing. A disabled second superuser does not count. Two requests at once that each remove one of two
+/// superusers: exactly one is `ok`. The positive control is the same op with two enabled superusers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn last_superuser_guard() {
+    use ferrobase_auth::test_support::{NewTestUser, SettingsPatch, TestAuth};
+    use serde_json::json;
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    let root = auth.make_superuser().await;
+    let disabled = auth.make_user_with(NewTestUser { superuser: true, disabled: true, ..NewTestUser::default() }).await;
+    let ops = |user: &str| {
+        [
+            json!({"v": 1, "op": "user.set_superuser", "args": {"user": user, "on": false}}),
+            json!({"v": 1, "op": "user.disable", "args": {"user": user}}),
+            json!({"v": 1, "op": "user.delete", "args": {"user": user}}),
+        ]
+    };
+    let before = superusers_snapshot(&auth);
+    for request in ops(&root.id) {
+        let answer = auth.control(&request).await;
+        assert_eq!(control_code(&answer).as_deref(), Some("last_superuser"), "{request}: {answer}");
+        assert_eq!(superusers_snapshot(&auth), before, "{request} changed nothing");
+    }
+    // The positive control: with the second superuser enabled, each op on the first passes.
+    let enabled = auth.control(&json!({"v": 1, "op": "user.enable", "args": {"user": disabled.id}})).await;
+    assert_eq!(enabled["ok"], true, "{enabled}");
+    for request in ops(&root.id) {
+        let answer = auth.control(&request).await;
+        assert_eq!(answer["ok"], true, "{request}: {answer}");
+        if request["op"] == "user.set_superuser" {
+            let back = auth.control(&json!({"v": 1, "op": "user.set_superuser", "args": {"user": root.id, "on": true}})).await;
+            assert_eq!(back["ok"], true, "{back}");
+        }
+        if request["op"] == "user.disable" {
+            let back = auth.control(&json!({"v": 1, "op": "user.enable", "args": {"user": root.id}})).await;
+            assert_eq!(back["ok"], true, "{back}");
+        }
+    }
+    // Two enabled superusers, each pair on a new server; two requests at once, each takes one of them away.
+    let request = |op: &str, user: &str| match op {
+        "user.set_superuser" => json!({"v": 1, "op": op, "args": {"user": user, "on": false}}),
+        _ => json!({"v": 1, "op": op, "args": {"user": user}}),
+    };
+    for (op_a, op_b) in [("user.disable", "user.disable"), ("user.delete", "user.set_superuser"), ("user.set_superuser", "user.delete")] {
+        let auth = TestAuth::start(SettingsPatch::default()).await;
+        let (first, second) = (auth.make_superuser().await, auth.make_superuser().await);
+        let (request_a, request_b) = (request(op_a, &first.id), request(op_b, &second.id));
+        let (a, b) = tokio::join!(auth.control(&request_a), auth.control(&request_b));
+        let passed = [&a, &b].iter().filter(|answer| answer["ok"] == true).count();
+        let refused: Vec<String> = [&a, &b].iter().filter_map(|answer| control_code(answer)).collect();
+        assert_eq!((passed, refused), (1, vec!["last_superuser".to_string()]), "{op_a} and {op_b}: {a} {b}");
+        let enabled: i64 = auth
+            .database()
+            .auth_read(|conn| conn.query_row("SELECT count(*) FROM users WHERE superuser = 1 AND disabled = 0", [], |row| row.get(0)))
+            .expect("a count");
+        assert_eq!(enabled, 1, "one enabled superuser is left");
+    }
+}
+
+fn enabled_superusers(auth: &ferrobase_auth::test_support::TestAuth) -> i64 {
+    auth.database()
+        .auth_read(|conn| conn.query_row("SELECT count(*) FROM users WHERE superuser = 1 AND disabled = 0", [], |row| row.get(0)))
+        .expect("a count")
+}
+
+/// Plan Task 20, the route part of `last_superuser_guard`. With one enabled superuser (and a disabled one, which does
+/// not count), the superuser's R44 on the own row is `last_superuser`. R43 `superuser: false` and R43 `disabled: true`
+/// on the own row are `forbidden` first (spec 6: no user changes the own `superuser` or `disabled` through a route);
+/// another superuser who could send them would be a second enabled superuser. Each changes nothing. Two superusers who
+/// delete each other at once: exactly one passes, and one enabled superuser is left. The positive control: with a
+/// second enabled superuser, the own R44 passes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn last_superuser_guard_routes() {
+    use ferrobase_auth::test_support::{NewTestUser, SettingsPatch, TestAuth};
+    use serde_json::json;
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    let root = auth.make_superuser().await;
+    auth.make_user_with(NewTestUser { superuser: true, disabled: true, ..NewTestUser::default() }).await;
+    let token = auth.sign_in(&root).await.access_token;
+    let path = format!("/api/auth/admin/users/{}", root.id);
+    let before = superusers_snapshot(&auth);
+    let send = |method: &'static str, body: serde_json::Value| {
+        let (http, path) = (auth.http().with_bearer(&token), path.clone());
+        async move { http.send(method, &path, Some("application/json"), serde_json::to_vec(&body).expect("json")).await }
+    };
+    let code = |reply: &ferrobase_auth::test_support::Reply| reply.json()["error"]["code"].as_str().unwrap_or_default().to_string();
+    for (body, expected) in [(json!({"superuser": false}), "forbidden"), (json!({"disabled": true}), "forbidden")] {
+        let reply = send("PATCH", body.clone()).await;
+        assert_eq!((reply.status, code(&reply).as_str()), (403, expected), "{body}: {reply:?}");
+        assert_eq!(superusers_snapshot(&auth), before, "{body} changed nothing");
+    }
+    let reply = auth.http().with_bearer(&token).send("DELETE", &path, Some("application/json"), Vec::new()).await;
+    assert_eq!((reply.status, code(&reply).as_str()), (409, "last_superuser"), "{reply:?}");
+    assert_eq!(superusers_snapshot(&auth), before, "R44 changed nothing");
+    // The positive control.
+    auth.make_superuser().await;
+    let reply = auth.http().with_bearer(&token).send("DELETE", &path, Some("application/json"), Vec::new()).await;
+    assert_eq!(reply.status, 204, "{reply:?}");
+    assert_eq!(enabled_superusers(&auth), 1);
+    // Two superusers delete each other at once.
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    let (first, second) = (auth.make_superuser().await, auth.make_superuser().await);
+    let (first_token, second_token) = (auth.sign_in(&first).await.access_token, auth.sign_in(&second).await.access_token);
+    let (path_first, path_second) = (format!("/api/auth/admin/users/{}", first.id), format!("/api/auth/admin/users/{}", second.id));
+    let (by_first, by_second) = (auth.http().with_bearer(&first_token), auth.http().with_bearer(&second_token));
+    let (a, b) = tokio::join!(
+        by_first.send("DELETE", &path_second, Some("application/json"), Vec::new()),
+        by_second.send("DELETE", &path_first, Some("application/json"), Vec::new()),
+    );
+    let passed = [&a, &b].iter().filter(|reply| reply.status == 204).count();
+    assert_eq!(passed, 1, "{a:?} {b:?}");
+    let refused = if a.status == 204 { &b } else { &a };
+    // The refused one lost at the trigger (`last_superuser`), or came after the commit: its session ended then, or its
+    // actor row was gone when it was read.
+    assert!(["last_superuser", "session_ended", "forbidden"].contains(&code(refused).as_str()), "{refused:?}");
+    assert_eq!(enabled_superusers(&auth), 1, "one enabled superuser is left");
+}

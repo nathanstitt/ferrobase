@@ -1,0 +1,788 @@
+//! `ferrobase auth` (spec 26): the commands that change users, sessions, keys and org settings. Each one builds one
+//! request of the control socket. A running server gets it through `<data>/control.sock`; with no server the command
+//! takes the lock of the data directory, opens the database itself and runs the same `dispatch` with the actor `cli`
+//! (spec 26.1). With the lock held and no socket it writes nothing and fails with `server_unreachable`.
+//!
+//! A secret (a password, a hash) comes from stdin, never from an argument. The exit code is 0 for success and 1 for an
+//! error; with `--json` stdout has the JSON line of the socket, also for an error.
+//!
+//! The direct path opens `Auth`, which starts its timers on the tokio runtime of the command (`main` runs each command
+//! in one). They stop when `Auth` is dropped at the end of the command.
+use std::{
+    io::Read as _,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+
+use anyhow::Context as _;
+use clap::{ArgGroup, Args, Subcommand};
+use ferrobase_auth::{
+    Actor, Auth, AuthParts, UserChanges,
+    control::{self, ControlRequest, Reach},
+    mail::CaptureMailer,
+    secrets::{EnvValues, MasterKey},
+    settings::AuthSettings,
+};
+use ferrobase_data::{Database, Options, PackageName, Schema};
+use ferrobase_sync::{auth::NoSockets, time::SystemTimer};
+use serde_json::{Value, json};
+use zeroize::Zeroizing;
+
+use crate::{AuthStart, core_package, migrate::Outcome};
+
+/// The arguments of each `auth` command.
+#[derive(Debug, Clone, Args)]
+pub struct Common {
+    /// The data directory of the server.
+    #[arg(long)]
+    pub data: PathBuf,
+    /// Print one JSON line: the answer of the control socket, also for an error.
+    #[arg(long)]
+    pub json: bool,
+    /// With no server: the app directory, whose package.json gives settings (roles, password rules). Not read through
+    /// the socket.
+    #[arg(long, value_name = "DIR")]
+    pub app: Option<PathBuf>,
+    /// With no server: the public URL of the server (as `serve --public-url`), for the tokens of `auth token`. Also
+    /// FERROBASE_HTTP_PUBLIC_URL.
+    #[arg(long, value_name = "URL")]
+    pub public_url: Option<String>,
+    /// With no server: the .env file of the settings; the default is <data>/.env when it exists.
+    #[arg(long, value_name = "PATH")]
+    pub env_file: Option<PathBuf>,
+}
+
+/// The commands of `ferrobase auth`.
+#[derive(Debug, Subcommand)]
+pub enum AuthCommand {
+    /// Make a user. A user with this email and the same values is success; other values are an error with no change.
+    #[command(group(ArgGroup::new("secret").required(true).args(["password_stdin", "password_hash_stdin", "invite"])))]
+    CreateUser {
+        /// The data directory and the output.
+        #[command(flatten)]
+        common: Common,
+        /// The email.
+        #[arg(long)]
+        email: String,
+        /// The role.
+        #[arg(long)]
+        role: String,
+        /// The id of the user (a ULID); a new one when absent.
+        #[arg(long)]
+        id: Option<String>,
+        /// The shown name.
+        #[arg(long)]
+        name: Option<String>,
+        /// The username.
+        #[arg(long)]
+        username: Option<String>,
+        /// Make a superuser.
+        #[arg(long)]
+        superuser: bool,
+        /// Read the password from stdin.
+        #[arg(long)]
+        password_stdin: bool,
+        /// Read an Argon2id PHC text from stdin.
+        #[arg(long)]
+        password_hash_stdin: bool,
+        /// Make an invite in place of a password: print an invite token (and its link).
+        #[arg(long)]
+        invite: bool,
+    },
+    /// Set the password (read from stdin) and end the user's sessions.
+    SetPassword {
+        /// The data directory and the output.
+        #[command(flatten)]
+        common: Common,
+        /// An id or an email.
+        /// An id or an email.
+        #[arg(long)]
+        user: String,
+        /// Read the password from stdin.
+        #[arg(long, required = true)]
+        password_stdin: bool,
+    },
+    /// Set the role of a user. The sessions stay.
+    SetRole {
+        /// The data directory and the output.
+        #[command(flatten)]
+        common: Common,
+        /// An id or an email.
+        #[arg(long)]
+        user: String,
+        /// The role.
+        #[arg(long)]
+        role: String,
+    },
+    /// Give or take the superuser flag.
+    #[command(group(ArgGroup::new("flag").required(true).args(["on", "off"])))]
+    SetSuperuser {
+        /// The data directory and the output.
+        #[command(flatten)]
+        common: Common,
+        /// An id or an email.
+        #[arg(long)]
+        user: String,
+        /// Give the flag.
+        #[arg(long)]
+        on: bool,
+        /// Take the flag.
+        #[arg(long)]
+        off: bool,
+    },
+    /// Disable a user: each session ends.
+    Disable {
+        /// The data directory and the output.
+        #[command(flatten)]
+        common: Common,
+        /// An id or an email.
+        #[arg(long)]
+        user: String,
+    },
+    /// Enable a user.
+    Enable {
+        /// The data directory and the output.
+        #[command(flatten)]
+        common: Common,
+        /// An id or an email.
+        #[arg(long)]
+        user: String,
+    },
+    /// Delete a user.
+    DeleteUser {
+        /// The data directory and the output.
+        #[command(flatten)]
+        common: Common,
+        /// An id or an email.
+        #[arg(long)]
+        user: String,
+    },
+    /// End each session of a user.
+    EndSessions {
+        /// The data directory and the output.
+        #[command(flatten)]
+        common: Common,
+        /// An id or an email.
+        #[arg(long)]
+        user: String,
+    },
+    /// Delete the TOTP enrolment and the recovery codes of a user, also of a superuser, and end its sessions.
+    ResetMfa {
+        /// The data directory and the output.
+        #[command(flatten)]
+        common: Common,
+        /// An id or an email.
+        #[arg(long)]
+        user: String,
+    },
+    /// Make a session with the method `cli` and print its access token (and its refresh token with --refresh).
+    Token {
+        /// The data directory and the output.
+        #[command(flatten)]
+        common: Common,
+        /// An id or an email.
+        #[arg(long)]
+        user: String,
+        /// Also print a refresh token.
+        #[arg(long)]
+        refresh: bool,
+    },
+    /// Add a signing key; the old key verifies for 60 minutes more.
+    RotateKey {
+        /// The data directory and the output.
+        #[command(flatten)]
+        common: Common,
+    },
+    /// Make a new master key: each wrapped value is sealed again, and the key file is written (spec 10).
+    RotateMasterKey {
+        /// The data directory and the output.
+        #[command(flatten)]
+        common: Common,
+        /// The new key goes to FERROBASE_SECRET_KEY, not to the key file: the command makes it and writes it to
+        /// --key-out first. Set FERROBASE_SECRET_KEY to it (or give that file as --env-file) before the next start.
+        #[arg(long)]
+        to_env: bool,
+        /// With --to-env: a new file (mode 0600) for the line FERROBASE_SECRET_KEY=<key>, written before the rotation.
+        #[arg(long)]
+        key_out: Option<PathBuf>,
+    },
+    /// For a lost master key, with no server: a new master key and signing key; each TOTP enrolment, recovery code
+    /// and provider secret is deleted, and each session ends.
+    ResetSecrets {
+        /// The data directory and the output.
+        #[command(flatten)]
+        common: Common,
+        /// Confirm the deletes.
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Set, remove or list the sign-in providers (spec 20.1).
+    Provider {
+        /// Set, remove or list.
+        #[command(subcommand)]
+        command: ProviderCommand,
+    },
+    /// Read or change the org settings.
+    Settings {
+        /// Get or set.
+        #[command(subcommand)]
+        command: SettingsCommand,
+    },
+    /// Read the audit events, newest first.
+    Events {
+        /// The data directory and the output.
+        #[command(flatten)]
+        common: Common,
+        /// An id or an email.
+        #[arg(long)]
+        user: Option<String>,
+        /// An event name, such as user.disabled.
+        #[arg(long)]
+        event: Option<String>,
+        /// The earliest time, in milliseconds since 1970.
+        #[arg(long, value_name = "MILLISECONDS")]
+        since: Option<i64>,
+        /// The most events (1 to 1000).
+        #[arg(long)]
+        limit: Option<u32>,
+    },
+}
+
+/// The commands of `ferrobase auth settings`.
+#[derive(Debug, Subcommand)]
+pub enum SettingsCommand {
+    /// Print the org settings.
+    Get {
+        /// The data directory and the output.
+        #[command(flatten)]
+        common: Common,
+    },
+    /// Change one org setting, such as `requireMfa true`.
+    Set {
+        /// The data directory and the output.
+        #[command(flatten)]
+        common: Common,
+        /// The key of the setting.
+        key: String,
+        /// A JSON value (true, false, a number) or a text.
+        value: String,
+    },
+}
+
+/// The commands of `ferrobase auth provider`.
+#[derive(Debug, Subcommand)]
+pub enum ProviderCommand {
+    /// Make or change a provider. For `oidc` the server reads the discovery document of the issuer first. The client
+    /// secret comes from stdin or a file, never from an argument; FERROBASE_AUTH_PROVIDER_<ID>_CLIENT_SECRET of the
+    /// server's environment wins over it.
+    #[command(group(ArgGroup::new("secret").required(true).args(["client_secret_stdin", "client_secret_file"])))]
+    Set {
+        /// The data directory and the output.
+        #[command(flatten)]
+        common: Common,
+        /// The provider id: a-z, then a-z, 0-9 and '_', at most 32 characters.
+        id: String,
+        /// `oidc` or `github`.
+        #[arg(long)]
+        kind: String,
+        /// The issuer URL (oidc), such as https://accounts.google.com.
+        #[arg(long)]
+        issuer: Option<String>,
+        /// The client id at the provider.
+        #[arg(long)]
+        client_id: String,
+        /// Read the client secret from stdin.
+        #[arg(long)]
+        client_secret_stdin: bool,
+        /// Read the client secret from this file.
+        #[arg(long, value_name = "PATH")]
+        client_secret_file: Option<PathBuf>,
+        /// The shown name.
+        #[arg(long)]
+        name: Option<String>,
+        /// The scopes, separated by spaces.
+        #[arg(long)]
+        scopes: Option<String>,
+        /// Users can sign in with the provider. With neither --enabled nor --disabled, a new provider is enabled and a
+        /// stored one keeps its state.
+        #[arg(long, conflicts_with = "disabled")]
+        enabled: bool,
+        /// Users cannot sign in with the provider.
+        #[arg(long)]
+        disabled: bool,
+        /// Disable the provider or change its issuer also when it is the only sign-in method of a user. Such a user
+        /// keeps the account, the user's sessions end, and the user gets a password by the mail password reset.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Delete a provider and the links of users to it. It is refused when the provider is the only sign-in method of a
+    /// user, unless --force.
+    Remove {
+        /// The data directory and the output.
+        #[command(flatten)]
+        common: Common,
+        /// The provider id.
+        id: String,
+        /// Remove the provider also when it is the only sign-in method of a user. Such a user keeps the account and
+        /// gets a password by the mail password reset.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Print the providers, with no secret.
+    List {
+        /// The data directory and the output.
+        #[command(flatten)]
+        common: Common,
+    },
+}
+
+impl AuthCommand {
+    /// True when the command prints one JSON line.
+    #[must_use]
+    pub fn json(&self) -> bool {
+        self.common().json
+    }
+
+    fn common(&self) -> &Common {
+        match self {
+            AuthCommand::CreateUser { common, .. }
+            | AuthCommand::SetPassword { common, .. }
+            | AuthCommand::SetRole { common, .. }
+            | AuthCommand::SetSuperuser { common, .. }
+            | AuthCommand::Disable { common, .. }
+            | AuthCommand::Enable { common, .. }
+            | AuthCommand::DeleteUser { common, .. }
+            | AuthCommand::EndSessions { common, .. }
+            | AuthCommand::ResetMfa { common, .. }
+            | AuthCommand::Token { common, .. }
+            | AuthCommand::RotateKey { common }
+            | AuthCommand::RotateMasterKey { common, .. }
+            | AuthCommand::ResetSecrets { common, .. }
+            | AuthCommand::Events { common, .. }
+            | AuthCommand::Settings { command: SettingsCommand::Get { common } | SettingsCommand::Set { common, .. } }
+            | AuthCommand::Provider {
+                command: ProviderCommand::Set { common, .. } | ProviderCommand::Remove { common, .. } | ProviderCommand::List { common },
+            } => common,
+        }
+    }
+}
+
+/// The secret on stdin: all of it, without one line end at the end.
+fn read_stdin(what: &str) -> anyhow::Result<Zeroizing<String>> {
+    let mut text = Zeroizing::new(String::new());
+    std::io::stdin().read_to_string(&mut text).with_context(|| format!("cannot read the {what} from stdin"))?;
+    let trimmed = text.strip_suffix('\n').map_or(text.as_str(), |rest| rest.strip_suffix('\r').unwrap_or(rest));
+    Ok(Zeroizing::new(trimmed.to_string()))
+}
+
+/// The secret in the file `path`: all of it, without one line end at the end. The error names the path, never the text.
+fn read_secret_file(path: &Path) -> anyhow::Result<Zeroizing<String>> {
+    let text =
+        Zeroizing::new(std::fs::read_to_string(path).with_context(|| format!("cannot read the client secret file {}", path.display()))?);
+    let trimmed = text.strip_suffix('\n').map_or(text.as_str(), |rest| rest.strip_suffix('\r').unwrap_or(rest));
+    Ok(Zeroizing::new(trimmed.to_string()))
+}
+
+/// The request of a `provider` command, with the client secret of stdin or the file.
+fn provider_request(command: &ProviderCommand) -> anyhow::Result<(String, Value)> {
+    match command {
+        ProviderCommand::Set {
+            id,
+            kind,
+            issuer,
+            client_id,
+            client_secret_stdin,
+            client_secret_file,
+            name,
+            scopes,
+            enabled,
+            disabled,
+            force,
+            ..
+        } => {
+            let secret = match (client_secret_stdin, client_secret_file) {
+                (true, _) => read_stdin("client secret")?,
+                (false, Some(path)) => read_secret_file(path)?,
+                (false, None) => return Err(anyhow::anyhow!("give --client-secret-stdin or --client-secret-file")),
+            };
+            let mut args = json!({"id": id, "kind": kind, "clientId": client_id, "clientSecret": secret.as_str()});
+            for (key, value) in [("issuer", issuer), ("name", name), ("scopes", scopes)] {
+                if let Some(value) = value {
+                    args[key] = Value::from(value.as_str());
+                }
+            }
+            if *enabled || *disabled {
+                args["enabled"] = Value::Bool(*enabled);
+            }
+            if *force {
+                args["force"] = Value::Bool(true);
+            }
+            Ok(("provider.set".into(), args))
+        }
+        ProviderCommand::Remove { id, force, .. } => Ok(("provider.remove".into(), json!({"id": id, "force": force}))),
+        ProviderCommand::List { .. } => Ok(("provider.list".into(), json!({}))),
+    }
+}
+
+/// The op and the arguments of `command`, with the secrets of stdin.
+fn request(command: &AuthCommand) -> anyhow::Result<(String, Value)> {
+    let user_op = |op: &str, user: &str| Ok((op.to_string(), json!({"user": user})));
+    match command {
+        AuthCommand::CreateUser { email, role, id, name, username, superuser, password_stdin, password_hash_stdin, invite, .. } => {
+            let mut args = json!({"email": email, "role": role, "superuser": superuser});
+            for (key, value) in [("id", id), ("name", name), ("username", username)] {
+                if let Some(value) = value {
+                    args[key] = Value::from(value.as_str());
+                }
+            }
+            if *password_stdin {
+                args["password"] = Value::from(read_stdin("password")?.as_str());
+            } else if *password_hash_stdin {
+                args["passwordHash"] = Value::from(read_stdin("password hash")?.as_str());
+            } else if *invite {
+                args["invite"] = Value::Bool(true);
+            }
+            Ok(("user.create".into(), args))
+        }
+        AuthCommand::SetPassword { user, .. } => {
+            Ok(("user.set_password".into(), json!({"user": user, "password": read_stdin("password")?.as_str()})))
+        }
+        AuthCommand::SetRole { user, role, .. } => Ok(("user.set_role".into(), json!({"user": user, "role": role}))),
+        AuthCommand::SetSuperuser { user, on, .. } => Ok(("user.set_superuser".into(), json!({"user": user, "on": on}))),
+        AuthCommand::Disable { user, .. } => user_op("user.disable", user),
+        AuthCommand::Enable { user, .. } => user_op("user.enable", user),
+        AuthCommand::DeleteUser { user, .. } => user_op("user.delete", user),
+        AuthCommand::EndSessions { user, .. } => user_op("user.end_sessions", user),
+        AuthCommand::ResetMfa { user, .. } => user_op("user.reset_mfa", user),
+        AuthCommand::Token { user, refresh, .. } => Ok(("session.token".into(), json!({"user": user, "refresh": refresh}))),
+        AuthCommand::RotateKey { .. } => Ok(("key.rotate".into(), json!({}))),
+        // With --to-env, `run` adds the key that it wrote to --key-out.
+        AuthCommand::RotateMasterKey { to_env, .. } => Ok(("key.rotate_master".into(), json!({"toEnv": to_env}))),
+        AuthCommand::ResetSecrets { .. } => Err(anyhow::anyhow!("reset-secrets is not an op of the control socket")),
+        AuthCommand::Provider { command } => provider_request(command),
+        AuthCommand::Settings { command: SettingsCommand::Get { .. } } => Ok(("settings.get".into(), json!({}))),
+        AuthCommand::Settings { command: SettingsCommand::Set { key, value, .. } } => {
+            let value = serde_json::from_str(value).unwrap_or_else(|_| Value::from(value.as_str()));
+            Ok(("settings.set".into(), json!({"key": key, "value": value})))
+        }
+        AuthCommand::Events { user, event, since, limit, .. } => {
+            let mut args = json!({});
+            if let Some(user) = user {
+                args["user"] = Value::from(user.as_str());
+            }
+            if let Some(event) = event {
+                args["event"] = Value::from(event.as_str());
+            }
+            if let Some(since) = since {
+                args["since"] = Value::from(*since);
+            }
+            if let Some(limit) = limit {
+                args["limit"] = Value::from(*limit);
+            }
+            Ok(("events.list".into(), args))
+        }
+    }
+}
+
+/// The answer of an error that the CLI makes itself.
+fn failure(code: &str, message: &str) -> Value {
+    json!({"ok": false, "error": {"code": code, "message": message}})
+}
+
+/// Runs `command` (spec 26.1): through the socket, directly, or not at all.
+///
+/// # Errors
+///
+/// A secret that cannot be read from stdin. Each other failure is an answer of the socket's form, with exit code 1.
+pub async fn run(command: AuthCommand) -> anyhow::Result<Outcome> {
+    let common = command.common().clone();
+    // Before the lock file or the database can be made (review 11, item 2).
+    if let Err(error) = crate::secure_data_dir(&common.data) {
+        return Ok(outcome(&command, &failure("storage", &format!("{error:#}")), common.json));
+    }
+    // The CLI warns; `serve` refuses to start unless `--allow-acl` (review 12, item 6). A check that failed counts as
+    // an ACL (review 13, item 4).
+    let acl = crate::acl_findings(&common.data);
+    if !acl.is_empty() {
+        tracing::warn!(
+            paths = %crate::describe_acl_findings(&acl),
+            "an extended access control list is on these paths of the data directory, or cannot be ruled out: it can let \
+             other users read the password hashes or the key file; a server does not start with it unless --allow-acl"
+        );
+    }
+    if let AuthCommand::ResetSecrets { yes, .. } = &command {
+        let answer = reset_secrets(&common, *yes).await;
+        return Ok(outcome(&command, &answer, common.json));
+    }
+    let (op, mut args) = request(&command)?;
+    // The --key-out file that holds the key of this rotation, once it is written.
+    let mut key_out_written = None;
+    if let AuthCommand::RotateMasterKey { to_env, key_out, .. } = &command {
+        match new_env_key(*to_env, key_out.as_deref()) {
+            Ok(Some(key)) => {
+                args["key"] = Value::from(key.as_str());
+                key_out_written = key_out.as_deref();
+            }
+            Ok(None) => {}
+            Err(answer) => return Ok(outcome(&command, &answer, common.json)),
+        }
+    }
+    let mut line = json!({"v": control::VERSION, "op": op, "args": args});
+    // True when the op may have run with no answer back: the socket failed after the request could be sent.
+    let mut answer_lost = false;
+    let mut answer = match control::reach(&common.data) {
+        Ok(Reach::Socket(stream)) => control::call(stream, &line).await.unwrap_or_else(|error| {
+            answer_lost = true;
+            failure(error.code, &error.message)
+        }),
+        Ok(Reach::Direct(lock)) => match direct(&common, &line, lock).await {
+            Ok(answer) => answer,
+            Err(error) => failure("storage", &format!("{error:#}")),
+        },
+        Ok(Reach::Unreachable { cause: Some(cause) }) => failure(
+            "server_unreachable",
+            &format!("a server holds the data directory, and runs with no control socket: {cause}; nothing was written"),
+        ),
+        Ok(Reach::Unreachable { cause: None }) => {
+            failure("server_unreachable", "a process holds the data directory, and its control socket does not answer; nothing was written")
+        }
+        Err(error) => failure(error.code, &error.message),
+    };
+    scrub_secrets(&mut line);
+    if let Some(path) = key_out_written {
+        tell_key_out_fate(&mut answer, path, answer_lost);
+    }
+    Ok(outcome(&command, &answer, common.json))
+}
+
+/// Takes each secret out of the args of the request `line` and erases its text (review 32, item 5): the request goes
+/// out as a zeroized line, and the copy in the JSON value goes the same way.
+fn scrub_secrets(line: &mut Value) {
+    let Some(args) = line.get_mut("args").and_then(Value::as_object_mut) else { return };
+    for key in ["clientSecret", "password", "passwordHash", "key"] {
+        if let Some(Value::String(text)) = args.remove(key) {
+            drop(Zeroizing::new(text));
+        }
+    }
+}
+
+/// Adds to a failed answer of `rotate-master-key --to-env` what the `--key-out` file is now (review 13, item 3). The
+/// file is never deleted by the command. A failure before the commit did not use the key: the file may be deleted. A
+/// lost answer, or a commit whose marker failed, may have used it or did: the file must be kept.
+fn tell_key_out_fate(answer: &mut Value, path: &Path, answer_lost: bool) {
+    if answer["ok"] == true {
+        return;
+    }
+    let used = answer_lost || answer["error"]["code"] == ferrobase_auth::ops::KEY_MARKER_FAILED;
+    let note = if used {
+        format!(
+            " The key in {} may be the master key of the data now: keep that file, and start the server with {} set to it",
+            path.display(),
+            ferrobase_auth::secrets::SECRET_KEY_ENV
+        )
+    } else {
+        format!(" The rotation did not commit: the key in {} was not used, and you may delete that file", path.display())
+    };
+    // The note is a sentence of its own (review 14, item 2): the message before it ends with a full stop.
+    let before = answer["error"]["message"].as_str().unwrap_or_default().trim_end();
+    let stop = if before.is_empty() || before.ends_with('.') { "" } else { "." };
+    let message = format!("{before}{stop}{note}");
+    answer["error"]["message"] = Value::from(message);
+}
+
+/// The new key of `rotate-master-key --to-env` (review 12, item 1): the command makes it and writes it to `--key-out`
+/// before it sends the op, so the key is on disk before the server seals anything with it. `None` without `--to-env`.
+/// The error is the answer of the command: `invalid_request` for a missing `--key-out`, one without `--to-env`, or a
+/// file that exists.
+fn new_env_key(to_env: bool, key_out: Option<&Path>) -> Result<Option<Zeroizing<String>>, Value> {
+    match (to_env, key_out) {
+        (false, None) => Ok(None),
+        (false, Some(_)) => Err(failure("invalid_request", "--key-out goes with --to-env")),
+        (true, None) => Err(failure(
+            "invalid_request",
+            "--to-env needs --key-out <new file>: the command writes the new key there before the rotation, so that it cannot be lost",
+        )),
+        (true, Some(path)) => {
+            let key = Zeroizing::new(ferrobase_auth::random::bytes::<32>().map_err(|error| failure(error.code, &error.message))?);
+            let encoded = ferrobase_auth::secrets::write_key_out(path, &key).map_err(|error| failure(error.code, &error.message))?;
+            Ok(Some(encoded))
+        }
+    }
+}
+
+/// `reset-secrets --yes` (spec 10, 26.3): only with no server. It takes the lock of the data directory, opens the
+/// database as the direct path does, and calls `ops::reset_secrets`. It never writes beside a server.
+async fn reset_secrets(common: &Common, yes: bool) -> Value {
+    if !yes {
+        return failure(
+            "invalid_request",
+            "reset-secrets deletes each TOTP enrolment, recovery code and provider secret, and ends each session: give --yes",
+        );
+    }
+    let lock = match control::reach(&common.data) {
+        Ok(Reach::Direct(lock)) => lock,
+        Ok(Reach::Socket(_) | Reach::Unreachable { .. }) => {
+            return failure(
+                "server_running",
+                "a server holds this data directory: stop the server first; reset-secrets runs only with no server",
+            );
+        }
+        Err(error) => return failure(error.code, &error.message),
+    };
+    match reset_directly(common).await {
+        Ok(answer) => {
+            drop(lock);
+            answer
+        }
+        Err(error) => failure("storage", &format!("{error:#}")),
+    }
+}
+
+/// The work of `reset-secrets` under the lock.
+async fn reset_directly(common: &Common) -> anyhow::Result<Value> {
+    let data = common.data.as_path();
+    let (settings, env) = match direct_settings(common)? {
+        Ok(loaded) => loaded,
+        Err(answer) => return Ok(answer),
+    };
+    if env.get(ferrobase_auth::secrets::SECRET_KEY_ENV).is_some() {
+        return Ok(failure(
+            "invalid_request",
+            "FERROBASE_SECRET_KEY is set: reset-secrets writes a new key file, which that value would hide; unset it first",
+        ));
+    }
+    drop(env);
+    ferrobase_auth::secrets::remove_stale_key_files(data).map_err(|error| anyhow::anyhow!(error.message))?;
+    // No `Auth` here (the key is lost): the user changes that are left stay in their table for the next start, and the
+    // reset ends each session, which is more than any of them asks (review 15, item 1).
+    let database = open_database(data, &settings.manager_roles, Box::new(|_| {}))?;
+    // The op's code goes to the answer: `invalid_request` for a key that fits (review 12, item 8).
+    if let Err(error) = ferrobase_auth::ops::reset_secrets(data, &database, &SystemTimer) {
+        return Ok(failure(error.code, &error.message));
+    }
+    Ok(json!({"ok": true, "result": {}}))
+}
+
+/// The exit code and the output of an answer.
+fn outcome(command: &AuthCommand, answer: &Value, json: bool) -> Outcome {
+    let ok = answer["ok"] == true;
+    if json {
+        return Outcome { code: if ok { 0 } else { 1 }, stdout: format!("{answer}\n"), stderr: String::new() };
+    }
+    if !ok {
+        let (code, message) = (answer["error"]["code"].as_str().unwrap_or("storage"), answer["error"]["message"].as_str().unwrap_or(""));
+        return Outcome { code: 1, stdout: String::new(), stderr: format!("error: {code}: {message}\n") };
+    }
+    let result = &answer["result"];
+    let stdout = match command {
+        AuthCommand::RotateMasterKey { to_env: true, key_out: Some(path), .. } => format!(
+            "rotated: the new key is in {}; set {} to it (or give the file as --env-file) before the next start\n",
+            path.display(),
+            ferrobase_auth::secrets::SECRET_KEY_ENV
+        ),
+        AuthCommand::CreateUser { invite: true, .. } if result["invite"].is_object() => {
+            let mut text = format!("{}\ninvite token: {}\n", result["user"], result["invite"]["token"].as_str().unwrap_or_default());
+            if let Some(link) = result["invite"]["link"].as_str() {
+                text.push_str("invite link: ");
+                text.push_str(link);
+                text.push('\n');
+            }
+            text
+        }
+        AuthCommand::Token { .. } => {
+            let mut text = format!("{}\n", result["accessToken"].as_str().unwrap_or_default());
+            if let Some(refresh) = result["refreshToken"].as_str() {
+                text.push_str(refresh);
+                text.push('\n');
+            }
+            text
+        }
+        _ => format!("{result}\n"),
+    };
+    Outcome { code: 0, stdout, stderr: String::new() }
+}
+
+/// The direct path (spec 26.1): under the lock, the settings, the master key, the database with the core schema, the
+/// pending core migrations (the check of `serve`: a changed migration stops it), the auth tables and the guard, then
+/// `Auth` with no sockets, and the same `dispatch` as the socket with the actor `cli`. The next start reads the result.
+/// The settings of the direct path: the flags of `common`, the environment, the `.env` file and `--app`. A settings
+/// error keeps its code (review 11, item 6): a missing public URL is `invalid_request`.
+fn direct_settings(common: &Common) -> anyhow::Result<Result<(AuthSettings, EnvValues), Value>> {
+    let start = AuthStart {
+        flags: common.public_url.iter().map(|url| ("http.publicUrl".to_string(), url.clone())).collect(),
+        env_file: common.env_file.clone(),
+    };
+    match crate::load_auth_settings_of(common.app.as_deref(), &common.data, None, &start) {
+        Ok(loaded) => {
+            if common.app.is_none() {
+                tracing::warn!("no --app: this command uses the default password rules and roles, not those of the app's package.json");
+            }
+            Ok(Ok(loaded))
+        }
+        Err(error) => match error.downcast_ref::<ferrobase_auth::AuthError>() {
+            Some(refused) => Ok(Err(failure(refused.code, &refused.message))),
+            None => Err(error),
+        },
+    }
+}
+
+async fn direct(common: &Common, line: &Value, lock: std::fs::File) -> anyhow::Result<Value> {
+    let data = common.data.as_path();
+    let (settings, env) = match direct_settings(common)? {
+        Ok(loaded) => loaded,
+        Err(answer) => return Ok(answer),
+    };
+    ferrobase_auth::secrets::remove_stale_key_files(data).map_err(|error| anyhow::anyhow!(error.message))?;
+    let (master, source) = MasterKey::load(data, &env).map_err(|error| anyhow::anyhow!(error.message))?;
+    drop(env);
+    // The user changes that a stop left, and those of this command, reach the same handler as in `serve` (review 15,
+    // item 1).
+    let user_changes = UserChanges::new();
+    let database = open_database(data, &settings.manager_roles, user_changes.callback())?;
+    // A master key rotation that a stop cut (spec 10), as at the start of `serve`.
+    let master = master.settle(data, &database, &source).map_err(|error| anyhow::anyhow!(error.message))?;
+    let auth = Auth::open(AuthParts {
+        db: Arc::new(database),
+        data: data.to_path_buf(),
+        settings,
+        master,
+        timer: Arc::new(SystemTimer),
+        mailer: Arc::new(CaptureMailer::new(data).map_err(|error| anyhow::anyhow!(error.message))?),
+        sockets: Arc::new(NoSockets),
+    })
+    .map_err(|error| anyhow::anyhow!(error.message))?;
+    user_changes.attach(&auth).map_err(|error| anyhow::anyhow!(error.message))?;
+    let request: ControlRequest = serde_json::from_value(line.clone()).context("the request")?;
+    let answer = control::dispatch(&auth, &Actor::Cli { uid: control::own_uid() }, request).await;
+    // The changes of this command are handled before the database closes; a row that is still left goes at the next
+    // start.
+    user_changes.settled().await;
+    // The mails of this command go before the service closes (the mail queue drops what still waits at its close).
+    auth.mails_settled().await;
+    // The database closes before the lock goes.
+    drop(auth);
+    drop(lock);
+    Ok(answer)
+}
+
+/// The database of `data` with the core schema, its pending core migrations run, and the auth tables and guard.
+fn open_database(
+    data: &Path,
+    manager_roles: &[String],
+    on_user_changes: Box<dyn Fn(Vec<ferrobase_data::UserChange>) + Send>,
+) -> anyhow::Result<Database> {
+    let compiled = core_package::compiled_schema(manager_roles).context("the core schema")?;
+    let mut schema = Schema::from_compiled(&PackageName::core(), &compiled).context("the core schema")?;
+    schema.validate().context("the core schema")?;
+    let db_dir = data.join("db");
+    std::fs::create_dir_all(&db_dir).with_context(|| format!("cannot create {}", db_dir.display()))?;
+    let database = Database::open(&db_dir, schema, Options { on_user_changes, ..Options::default() })
+        .with_context(|| format!("cannot open the database in {}", db_dir.display()))?;
+    let migrations = vec![core_package::migrations()];
+    database
+        .with_writer(move |conn| ferrobase_migrate::up(conn, &migrations))
+        .context("the migrations did not run")?
+        .with_context(|| format!("the core migrations of the database in {} failed", db_dir.display()))?;
+    ferrobase_auth::schema::install(&database).map_err(|error| anyhow::anyhow!(error.message))?;
+    Ok(database)
+}

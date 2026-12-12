@@ -54,13 +54,15 @@ use super::rules::{Action, Decision, Facts, PageUpdate, decide};
 use super::secret::SessionSecret;
 use super::site::DevSite;
 use super::symbolicate::NativeMaps;
-use crate::backend::{Backend, BackendInputs, STOP_LIMIT, StartFailure, Stop, StopError, schema_pending, start_backend_with};
+use crate::backend::{
+    AuthInputs, Backend, BackendInputs, Control, STOP_LIMIT, StartFailure, Stop, StopError, schema_pending, start_backend_with,
+    start_control,
+};
 #[cfg(feature = "test-support")]
 use crate::test_hooks::NativeHooks;
 use crate::{
     Settings,
     build_command::{printable, printable_lines},
-    dev_users::DevUser,
     lock_data_dir,
 };
 
@@ -70,8 +72,6 @@ pub struct SessionOptions {
     pub app: PathBuf,
     /// The data directory: the database, and the React Compiler cache in `cache`.
     pub data: PathBuf,
-    /// The users that `--dev-user` adds.
-    pub dev_users: Vec<DevUser>,
     /// Whether the build prepares React Fast Refresh (`--no-fast-refresh` turns it off).
     pub fast_refresh: bool,
     /// The settings of the backend.
@@ -185,12 +185,13 @@ impl BackendThreads {
                     match handle.await {
                         Ok(Ok(backend)) => backend.stop_until(Stop::Final, limit.start()).await,
                         Ok(Err(failure)) => {
+                            // The text log format quotes and escapes each text field (`log_format.rs`).
                             let text = format!("{:#}", failure.into_error());
-                            tracing::warn!(error = %printable(&text), "a cancelled start of the backend failed");
+                            tracing::warn!(error = %text, "a cancelled start of the backend failed");
                             Ok(())
                         }
                         Err(error) => {
-                            tracing::warn!(error = %printable(&start_panic_text(error)), "a cancelled start of the backend did not end");
+                            tracing::warn!(error = %start_panic_text(error), "a cancelled start of the backend did not end");
                             Ok(())
                         }
                     }
@@ -350,17 +351,16 @@ impl<T> Drop for OnItsThread<T> {
 
 /// The limit of a stop of a backend: [`STOP_LIMIT`] from the call of [`Limit::start`], or the test hook of the session.
 #[derive(Clone)]
+#[cfg_attr(not(feature = "test-support"), derive(Default))]
 struct Limit {
     #[cfg(feature = "test-support")]
     hook: tokio::sync::watch::Sender<StopLimit>,
 }
 
+#[cfg(feature = "test-support")]
 impl Default for Limit {
     fn default() -> Limit {
-        Limit {
-            #[cfg(feature = "test-support")]
-            hook: tokio::sync::watch::Sender::new(StopLimit::Time),
-        }
+        Limit { hook: tokio::sync::watch::Sender::new(StopLimit::Time) }
     }
 }
 
@@ -657,6 +657,9 @@ struct Shared {
     site: Arc<RwLock<DevSite>>,
     /// The hub of the backend that runs; `None` while no backend runs (`/ws` is 503).
     hub: Arc<tokio::sync::RwLock<Option<Arc<Hub>>>>,
+    /// The router of `/api/` of the auth service of the backend that runs (part 1c); `None` while no backend runs
+    /// (`/api/` is 503).
+    api: Arc<tokio::sync::RwLock<Option<Router>>>,
     lazy: mpsc::Sender<LazyRequest>,
     /// The native engines and the stock React Native paths (5e).
     native: NativeRoutes,
@@ -715,9 +718,12 @@ pub struct DevSession {
     /// The schema version of the last backend that started (it stays when no backend runs after a failure): a new
     /// backend with another version is rule 3 of spec 10 (review of Task 24).
     last_version: String,
-    /// The users and the settings of each start of a backend.
-    dev_users: Vec<DevUser>,
+    /// The settings of each start of a backend, and the inputs of its auth service (part 1c).
     settings: Settings,
+    auth: Arc<AuthInputs>,
+    /// The control socket of the auth service of the backend that runs (1c spec 26.2): the CLI reaches it while dev
+    /// runs. It stops before its backend.
+    control: Option<Control>,
     /// The error of the backend procedure that the pages show (the kind `backend` or `schema`), until a procedure
     /// clears it.
     backend_error: Option<ErrorBody>,
@@ -844,6 +850,31 @@ impl Drop for DevSession {
     }
 }
 
+/// The router of `/api/` of the auth service of `backend` (part 1c).
+fn api_router(backend: &Backend) -> Router {
+    ferrobase_auth::http::api(ferrobase_auth::http::HttpState::new(backend.auth.clone(), backend.hub.clone()))
+}
+
+/// The handler of each `/api/` path: the request goes to the router of the auth service of the backend that runs, with
+/// its extensions (the peer address of `ConnectInfo`); 503 while no backend runs.
+fn api_answer(
+    api: Arc<tokio::sync::RwLock<Option<Router>>>,
+) -> impl Fn(Request) -> std::pin::Pin<Box<dyn Future<Output = Response> + Send>> + Clone + Send + Sync + 'static {
+    move |request: Request| {
+        let api = api.clone();
+        Box::pin(async move {
+            let current = api.read().await.clone();
+            match current {
+                Some(router) => match tower::ServiceExt::oneshot(router, request).await {
+                    Ok(response) => response,
+                    Err(never) => match never {},
+                },
+                None => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+            }
+        })
+    }
+}
+
 fn write_site(site: &RwLock<DevSite>) -> std::sync::RwLockWriteGuard<'_, DevSite> {
     site.write().unwrap_or_else(PoisonError::into_inner)
 }
@@ -865,14 +896,14 @@ fn session_id() -> anyhow::Result<String> {
 fn spawn_start(
     inputs: Arc<BackendInputs>,
     data: &Path,
-    dev_users: &[DevUser],
+    auth: &Arc<AuthInputs>,
     settings: &Settings,
     threads: &BackendThreads,
     lock: &Arc<std::fs::File>,
 ) -> impl Future<Output = Result<Backend, StartFailure>> + Send + 'static {
     #[cfg(feature = "test-support")]
     let hook = threads.next_start();
-    let (data, dev_users, settings) = (data.to_path_buf(), dev_users.to_vec(), settings.clone());
+    let (data, auth, settings) = (data.to_path_buf(), auth.clone(), settings.clone());
     let starting = threads.starting.clone();
     let started = tokio::task::spawn_blocking(move || {
         #[cfg(feature = "test-support")]
@@ -880,7 +911,7 @@ fn spawn_start(
             Ok(()) => None,
             Err(hook) => hook.run()?,
         };
-        start_backend_with(&inputs, &data, &dev_users, &settings, |database| {
+        start_backend_with(&inputs, &data, &auth, &settings, |database| {
             let mut starting = starting.lock().unwrap_or_else(PoisonError::into_inner);
             starting.retain(|known| known.strong_count() > 0);
             starting.push(Arc::downgrade(database));
@@ -962,7 +993,6 @@ impl DevSession {
         let SessionOptions {
             app,
             data,
-            dev_users,
             fast_refresh,
             mut settings,
             port,
@@ -977,9 +1007,19 @@ impl DevSession {
         let lan_port = None::<u16>;
         let app = app.canonicalize().with_context(|| format!("the app directory {}", app.display()))?;
         let platforms = native::platforms(&native)?;
+        crate::check_data_dir(&data, settings.allow_acl)?;
         let lock = Arc::new(lock_data_dir(&data)?);
         tracing::info!(data = %data.display(), "data directory locked");
-        let inputs = Arc::new(BackendInputs::load(&app).await?);
+        // The public URL of dev is its own address unless `--public-url` gave one (1c spec 24: the origin of the cookie
+        // and of the checks of the auth routes). Port 0 (a free port) is not known yet and is not a port of an origin:
+        // the URL then has no port. A local origin may open a socket on any port.
+        if !settings.auth.flags.iter().any(|(key, _)| key == "http.publicUrl") {
+            let url = if port == 0 { "http://127.0.0.1".to_string() } else { format!("http://127.0.0.1:{port}") };
+            settings.auth.flags.push(("http.publicUrl".to_string(), url));
+        }
+        let timer: Arc<dyn ferrobase_sync::time::Timer> = Arc::new(ferrobase_sync::time::SystemTimer);
+        let auth = Arc::new(crate::auth_start(&app, &data, None, &settings.auth, timer, &mut settings.sync.allowed_origins)?);
+        let inputs = Arc::new(BackendInputs::load(&app, &auth.settings.manager_roles).await?);
         // Each step that can fail comes before the backend start, so an error here leaves no backend that has no stop
         // (review 30).
         let session = session_id()?;
@@ -1005,7 +1045,20 @@ impl DevSession {
         settings.sync.local_origins = false;
         // A caller that drops this future during the start waits for the start's thread with `threads` (ruling 1 after
         // Task 29): the thread keeps the lock.
-        let backend = spawn_start(inputs.clone(), &data, &dev_users, &settings, &threads, &lock).await.map_err(StartFailure::into_error)?;
+        let backend = spawn_start(inputs.clone(), &data, &auth, &settings, &threads, &lock).await.map_err(StartFailure::into_error)?;
+        // While no superuser exists: the setup token of this start (1c spec 16.2), on stderr directly and never through the
+        // logger.
+        if let Ok(Some(line)) = backend.auth.setup_token_line() {
+            eprintln!("{line}");
+        }
+        let control = match start_control(backend.auth.clone(), &data).await {
+            Ok(control) => control,
+            Err(error) => {
+                // No backend may stay with no stop (review 30): it stops in order before the error goes out.
+                let _ = backend.stop_until(Stop::Final, Limit::default().start()).await;
+                return Err(error);
+            }
+        };
         let stop_limit = Limit::default();
         let secret = Arc::new(secret);
         let (clients, client_events) = Clients::new(session.clone(), secret.clone());
@@ -1048,6 +1101,7 @@ impl DevSession {
             clients,
             site: Arc::new(RwLock::new(DevSite::new(&session))),
             hub: Arc::new(tokio::sync::RwLock::new(Some(backend.hub.clone()))),
+            api: Arc::new(tokio::sync::RwLock::new(Some(api_router(&backend)))),
             lazy,
             native,
             ca_pem: tls.as_ref().map(|tls| Arc::from(tls.ca_pem.as_str())),
@@ -1071,8 +1125,9 @@ impl DevSession {
             last_version: backend.schema_version.clone(),
             backend: Some(backend),
             inputs,
-            dev_users,
             settings,
+            auth,
+            control: Some(control),
             backend_error: None,
             stop_failed: None,
             backend_event: None,
@@ -1270,6 +1325,9 @@ impl DevSession {
                     }
                 }),
             )
+            .route("/api", any(api_answer(shared.api.clone())))
+            .route("/api/", any(api_answer(shared.api.clone())))
+            .route("/api/{*rest}", any(api_answer(shared.api.clone())))
             .route("/__ferrobase/dev/client.js", get(shell))
             .route(
                 super::tls::CA_PATH,
@@ -1482,11 +1540,12 @@ impl DevSession {
         if let Some(web) = self.web.take()
             && let Err(error) = web.close().await
         {
-            tracing::warn!(error = %printable(&error.to_string()), "the web engine did not close cleanly");
+            tracing::warn!(error = %error, "the web engine did not close cleanly");
         }
         self.close_native().await;
         // No upgrade reaches the old hub after this; the lock is not held while the backend stops.
         *self.shared.hub.write().await = None;
+        self.close_auth().await;
         let stopped = match self.backend.take() {
             Some(backend) => self.stop_backend(backend, Stop::Final).await,
             None => Ok(()),
@@ -1562,7 +1621,7 @@ impl DevSession {
         if let Some(web) = self.web.take()
             && let Err(error) = web.close().await
         {
-            tracing::warn!(error = %printable(&error.to_string()), "the web engine did not close cleanly");
+            tracing::warn!(error = %error, "the web engine did not close cleanly");
         }
         self.engine += 1;
         self.web_engine = self.engine;
@@ -1742,7 +1801,7 @@ impl DevSession {
         }
         // Step 1: the schemas, the server bundle (built and loaded once), the migration files.
         let mut read = BTreeSet::new();
-        let loaded = BackendInputs::load_reading(&self.app, &mut read).await;
+        let loaded = BackendInputs::load_reading(&self.app, &mut read, &self.auth.settings.manager_roles).await;
         let new = match loaded {
             Ok(new) => new,
             Err(error) => {
@@ -1835,6 +1894,7 @@ impl DevSession {
             // New upgrades get 503 from now on (review of Task 20): the slot is `None`, and the guard is dropped at the
             // end of the statement, so the stop does not wait with the lock held.
             *self.shared.hub.write().await = None;
+            self.close_auth().await;
             self.hooks_after_batch();
             // The stop runs in a task of its own: when the stop of the session cancels this turn, the stop goes on and
             // the end of the loop waits for it, with the lock held (ruling 2 after Task 29).
@@ -1916,16 +1976,31 @@ impl DevSession {
     /// the text of the panic.
     fn start_with(&self, inputs: Arc<BackendInputs>) -> impl Future<Output = Result<Backend, StartFailure>> + Send + 'static {
         // The future holds no borrow of the session: the loop's future must be `Send`, and the session is not `Sync`.
-        spawn_start(inputs, &self.data, &self.dev_users, &self.settings, &self.threads, &self.lock)
+        spawn_start(inputs, &self.data, &self.auth, &self.settings, &self.threads, &self.lock)
     }
 
-    /// Puts `backend` (started with `inputs`) into the slot of the router.
+    /// Puts `backend` (started with `inputs`) into the slot of the router, with its `/api/` routes and its control socket
+    /// (part 1c). A control socket that does not start is a warning: the CLI then works on a stopped server only.
     async fn run_backend(&mut self, inputs: Arc<BackendInputs>, backend: Backend) {
         *self.shared.hub.write().await = Some(backend.hub.clone());
+        *self.shared.api.write().await = Some(api_router(&backend));
+        match start_control(backend.auth.clone(), &self.data).await {
+            Ok(control) => self.control = Some(control),
+            Err(error) => tracing::warn!(error = %format!("{error:#}"), "the control socket of the new backend did not start"),
+        }
         self.inputs = inputs;
         self.last_version.clone_from(&backend.schema_version);
         self.running_database.set(Some(&backend.database));
         self.backend = Some(backend);
+    }
+
+    /// Takes the `/api/` routes of the running backend out of the router (503 from now on) and stops its control socket,
+    /// before the backend stops (part 1c).
+    async fn close_auth(&mut self) {
+        *self.shared.api.write().await = None;
+        if let Some(control) = self.control.take() {
+            control.stop().await;
+        }
     }
 
     /// Stops `backend` for the reason `stop`, with the limit [`STOP_LIMIT`] (a test fires it through

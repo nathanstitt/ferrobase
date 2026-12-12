@@ -1,0 +1,123 @@
+// The declarations of `ferrobase:server` (src/server.d.ts) with the generated files of an app
+// (tests/fixtures/server/). tsc checks each fixture file in its own run, with the files that an app has
+// beside it: the declaration file, the field references and the schema.
+//
+// The fixture is an app: `packages/notes/schema.ts`, and the server code in `server/`. The two generated files in
+// `server/` are the output of `ferrobase types` for that schema: the test `types_of_the_client_fixture_equal_its_files`
+// of `crates/ferrobase/tests/types_command.rs` generates them again and compares them, so the two cannot drift.
+//
+// The fixture runs as an app: a copy of it in a temporary directory, with `node_modules/@ferrobase/client` linked to
+// this package. A `/// <reference types="@ferrobase/client/server" />` resolves only through `node_modules`, as in an
+// app; tsc does not resolve a type reference through the package's own name.
+
+import { spawnSync } from 'node:child_process'
+import { cpSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { basename, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { afterAll, describe, expect, it } from 'vitest'
+
+const client = fileURLToPath(new URL('..', import.meta.url))
+const fixture = join(client, 'tests/fixtures/server')
+const tsc = join(client, 'node_modules/.bin/tsc')
+const shared = ['server/ferrobase-env.d.ts', 'server/ferrobase-fields.ts', 'packages/notes/schema.ts']
+const checked = ['good.ts', 'bad-field.ts', 'bad-order.ts', 'bad-null.ts', 'bad-collection.ts', 'bad-bare-field.ts', 'bad-other-field.ts', 'bad-user-literal.ts']
+const MARK = '// error here'
+
+const app = mkdtempSync(join(tmpdir(), 'ferrobase-server-types-'))
+afterAll(() => rmSync(app, { recursive: true, force: true }))
+cpSync(fixture, app, { recursive: true })
+mkdirSync(join(app, 'node_modules/@ferrobase'), { recursive: true })
+symlinkSync(client, join(app, 'node_modules/@ferrobase/client'), 'dir')
+
+interface Diagnostic {
+    file: string
+    line: number
+    code: string
+    message: string
+}
+
+interface Check {
+    status: number | null
+    diagnostics: Diagnostic[]
+    /** The files that tsc read, by base name. */
+    files: string[]
+    output: string
+}
+
+/** One run of tsc with the fixture's tsconfig, for the shared files and `server/<file>`. */
+function check(file: string): Check {
+    const config = join(app, `${basename(file, '.ts')}.tsconfig.json`)
+    writeFileSync(config, JSON.stringify({ extends: './tsconfig.json', files: [...shared, `server/${file}`] }))
+    const result = spawnSync(tsc, ['--noEmit', '--pretty', 'false', '--listFiles', '-p', config], { cwd: client, encoding: 'utf8' })
+    const output = `${result.stdout}${result.stderr}`
+    const diagnostics: Diagnostic[] = []
+    const files: string[] = []
+    for (const line of output.split('\n')) {
+        const match = /^(.+)\((\d+),\d+\): error (TS\d+): (.*)$/.exec(line)
+        const last = diagnostics.at(-1)
+        if (match !== null) {
+            diagnostics.push({ file: basename(match[1] ?? ''), line: Number(match[2]), code: match[3] ?? '', message: match[4] ?? '' })
+        } else if (line.startsWith('/')) {
+            files.push(basename(line.trim()))
+        } else if (line.startsWith(' ') && last !== undefined) {
+            // The chain of a diagnostic: the lines under it that say why.
+            last.message += `\n${line.trim()}`
+        }
+    }
+    return { status: result.status, diagnostics, files, output }
+}
+
+/** The line (from 1) of the one mark in a fixture file of `server/`. */
+function markedLine(file: string): number {
+    const lines = readFileSync(join(fixture, 'server', file), 'utf8').split('\n')
+    const marked = lines.flatMap((text, index) => (text.includes(MARK) ? [index + 1] : []))
+    expect(marked, `${file} has one mark`).toHaveLength(1)
+    return marked[0] ?? 0
+}
+
+describe('the declarations of ferrobase:server', () => {
+    it('has exactly the fixture files that this test checks', () => {
+        const files = readdirSync(fixture, { recursive: true, withFileTypes: true })
+            .filter((entry) => entry.isFile())
+            .map((entry) => join(entry.parentPath, entry.name).slice(fixture.length + 1))
+        expect(files.sort()).toEqual([...shared, ...checked.map((file) => `server/${file}`), 'tsconfig.json'].sort())
+    })
+
+    it('S1 finds no error in each call form and context type', () => {
+        const result = check('good.ts')
+        expect(result.files, result.output).toEqual(expect.arrayContaining(['good.ts', 'server.d.ts', 'filter.ts', ...shared.map((file) => basename(file))]))
+        expect(result.diagnostics, result.output).toEqual([])
+        expect(result.status, result.output).toBe(0)
+    })
+
+    // Each refusal: the file, the code of its one error, and a part of the error's text that gives the reason.
+    const refusals: [string, string, string][] = [
+        // A field that the collection does not have.
+        ['bad-field.ts', 'TS2339', `Property 'colour' does not exist on type 'Fields<"notes/notes">'`],
+        // `gt` on a bool: the kind of the field is not `ordered`.
+        ['bad-order.ts', 'TS2769', `Type '"equality"' is not assignable to type '"ordered"'`],
+        // A value whose type has null: only the form of a rule takes it, and its result is no filter of the collection.
+        ['bad-null.ts', 'TS2322', `Type 'Filter<string>' is not assignable to type 'Where<"notes/notes"> | undefined'`],
+        // A filter of `notes/authors` in a read of `notes/notes`.
+        ['bad-collection.ts', 'TS2322', `Type '"notes/authors"' is not assignable to type '"notes/notes"'`],
+        // A field reference alone, of the collection or of another one, has no filter mark.
+        ['bad-bare-field.ts', 'TS2322', `Property '[filterMark]' is missing in type 'FieldRef<"equality", boolean, "notes/notes">'`],
+        ['bad-other-field.ts', 'TS2322', `Property '[filterMark]' is missing in type 'FieldRef<"ordered", string, "notes/authors">'`],
+        // A hand-written node of the client's tree has no filter mark, and it is not filter JSON of the collection.
+        ['bad-user-literal.ts', 'TS2322', `Property '[filterMark]' is missing in type '{ user: string; }'`],
+    ]
+    for (const [file, code, reason] of refusals) {
+        it(`S2 refuses ${file} on its marked line with ${code}`, () => {
+            const result = check(file)
+            const line = markedLine(file)
+            expect(result.files, result.output).toContain(file)
+            expect(
+                result.diagnostics.map((item) => ({ at: `${item.file}:${item.line}`, code: item.code })),
+                result.output
+            ).toEqual([{ at: `${file}:${line}`, code }])
+            expect(result.diagnostics[0]?.message, result.output).toContain(reason)
+            expect(result.status).not.toBe(0)
+        })
+    }
+})

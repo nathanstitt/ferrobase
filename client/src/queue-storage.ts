@@ -60,6 +60,10 @@ export interface RefusedWrite {
     ops: WriteOp[]
     code: string
     message: string
+    /** The field at fault, when the server named one (`invalid_row`, `rejected`, `conflict` of a unique index on one field): a form shows the error at that field. */
+    field?: string
+    /** The app's code of a `rejected` write (`reject(code, ...)` of server code). */
+    reason?: string
     createdAt: number
     refusedAt: number
 }
@@ -121,6 +125,14 @@ export interface QueueStore {
     dismiss(key: string): Promise<void>
     setLimits(limits: StoredLimits): Promise<void>
     onAdopted(listener: (entries: StoredEntry[]) => void): () => void
+    /**
+     * Marks the scope to be deleted at its next open. A sign-out marks it before `destroy`, so that a delete that fails
+     * leaves no entry that a later open sends: the queue core reads `clearPending` after each open, and deletes the scope
+     * before it loads an entry.
+     */
+    markClear(): Promise<void>
+    /** True when `markClear` marked the scope and the scope was not deleted since. */
+    clearPending(): Promise<boolean>
     destroy(): Promise<void>
     close(): void
 }

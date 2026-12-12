@@ -1,0 +1,1486 @@
+//! The shared threads of the pool (docs/specs/2026-12-06-js-runtime-3-design.md, sections 7.1, 7.4 and 7.5): their
+//! places, the route of a top-level call, and the end and the restart of a shared thread.
+//!
+//! A shared thread has `places` places: one call runtime each. The free places of a thread are its places less its
+//! calls and less the runtimes that the engine kept aside on it. A call takes the thread with the fewest calls that has
+//! a free place; a call that finds none waits on a `Notify` of the pool (an event, not a poll).
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::pin::Pin;
+#[cfg(feature = "test-support")]
+use std::sync::mpsc::Sender;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
+use std::time::{Duration, Instant};
+
+use ferrobase_data::{Origin, WriteClaim};
+
+use crate::pool::{Generation, Shared, same_table};
+use crate::primitives::{CallScope, JobRun, Outside, is_primitive, serve_outside};
+use crate::{
+    CallEnd, CallEvent, CallStart, CallTarget, EventSink, LoadError, RawRegistration, Registrations, RuntimeKind, RuntimeSettings,
+    RuntimeThread, TimeoutOf, TraceContext,
+};
+
+/// The class of a call on the shared threads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Class {
+    /// An `after` hook run: at most `PoolSettings::after_calls` at one time.
+    After,
+    /// A job step: no cap here (the job runner has its permit).
+    Job,
+}
+
+impl Class {
+    /// The place of the class in the counts of each class.
+    fn index(self) -> usize {
+        match self {
+            Class::After => 0,
+            Class::Job => 1,
+        }
+    }
+}
+
+/// The function of a top-level call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TopTarget {
+    /// An `after` hook, by its index in the table of the generation of the place: an `after` run never leaves the
+    /// generation of its commit, so the index stays valid for each attempt.
+    After {
+        /// The index of the registration.
+        index: usize,
+    },
+    /// A job function, by its name: each attempt finds it in the table of the generation of its own place, so a job
+    /// that a thread end moved to a new generation runs its own function there, or fails with `CallError::UnknownJob`.
+    Job {
+        /// The name of `jobs.define`.
+        name: String,
+    },
+}
+
+/// One top-level call for a shared thread.
+#[derive(Debug, Clone)]
+pub struct TopCall {
+    /// The function of the call.
+    pub target: TopTarget,
+    /// The context object of the function, as JSON text.
+    pub input: String,
+    /// Where the call comes from.
+    pub origin: Origin,
+    /// The limit of the call, from its first attempt (when it first has a place). It covers each later attempt of the
+    /// call and each wait for a new place when a thread ended before it started the call.
+    pub limit: Duration,
+    /// The id of the job (`_jobs.id`) of a job run: each write of the run has a key from it and its order number in the
+    /// attempt (plan 2, Task 2B). `None` for a call that is not a job run.
+    pub job: Option<String>,
+}
+
+/// Why a top-level call failed.
+#[derive(Debug, Clone, PartialEq)]
+pub enum CallError {
+    /// A thrown value.
+    Thrown {
+        /// The code of a `FerrobaseError`.
+        code: Option<String>,
+        /// The message of the thrown value.
+        message: String,
+        /// The stack of the thrown value; empty when it has none.
+        stack: String,
+    },
+    /// A limit of time ended the call.
+    Timeout(TimeoutOf),
+    /// The call reached the memory limit of its own runtime.
+    OutOfMemory,
+    /// The promise of the call is pending, and nothing can resolve it.
+    NeverEnds,
+    /// The load of the runtime of the call failed; the text is the reason.
+    LoadFailed(String),
+    /// The thread of the call ended, and the runtime of the call with it; the text is the reason: `panic`,
+    /// `thread_ended` or `thread_abandoned`.
+    Recreated(&'static str),
+    /// The call ran in a thread that was abandoned.
+    Abandoned,
+    /// The generation of the place defines no job with the name of the call (a job that moved to a new generation
+    /// whose bundle dropped it); the text is the name.
+    UnknownJob(String),
+}
+
+impl CallError {
+    /// The `outcome` of the span: `error`, `timeout`, `out_of_memory`, `recreated` or `abandoned`.
+    #[must_use]
+    pub fn outcome(&self) -> &'static str {
+        match self {
+            CallError::Thrown { .. } | CallError::NeverEnds | CallError::LoadFailed(_) | CallError::UnknownJob(_) => "error",
+            CallError::Timeout(_) => "timeout",
+            CallError::OutOfMemory => "out_of_memory",
+            CallError::Recreated(_) => "recreated",
+            CallError::Abandoned => "abandoned",
+        }
+    }
+
+    /// The `reason` of the span: `call`, `turn` or `load` for a time-out; the text of `Recreated`; else `None`.
+    #[must_use]
+    pub fn reason(&self) -> Option<&'static str> {
+        match self {
+            CallError::Timeout(TimeoutOf::Call) => Some("call"),
+            CallError::Timeout(TimeoutOf::Turn) => Some("turn"),
+            CallError::Timeout(TimeoutOf::Load) => Some("load"),
+            CallError::Recreated(reason) => Some(reason),
+            CallError::Thrown { .. }
+            | CallError::OutOfMemory
+            | CallError::NeverEnds
+            | CallError::LoadFailed(_)
+            | CallError::Abandoned
+            | CallError::UnknownJob(_) => None,
+        }
+    }
+}
+
+/// The result of a call from its end. A stack (of a throw, or in the text of a failed load) is mapped through the
+/// source map of the bundle (spec 12.3).
+fn result_of(end: CallEnd, generation: &Generation) -> Result<String, CallError> {
+    match end {
+        CallEnd::Done { result, .. } => Ok(result),
+        CallEnd::Floating(inner) => result_of(*inner, generation),
+        CallEnd::Thrown { code, message, stack, .. } => Err(CallError::Thrown { code, message, stack: generation.map_stack(&stack) }),
+        CallEnd::OutOfMemory => Err(CallError::OutOfMemory),
+        CallEnd::Timeout(of) => Err(CallError::Timeout(of)),
+        CallEnd::NeverEnds => Err(CallError::NeverEnds),
+        CallEnd::LoadFailed(reason) => Err(CallError::LoadFailed(generation.map_stack(&reason))),
+        CallEnd::Recreated(reason) => Err(CallError::Recreated(reason)),
+    }
+}
+
+/// How a shared thread ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ThreadEnd {
+    /// The watchdog abandoned it while the call `running` ran.
+    Abandoned { running: u64 },
+}
+
+/// One shared thread. The pool takes its `RuntimeThread` out when the thread ends or is abandoned, or at the drop of
+/// the pool; a place that still has the `Arc` then finds no thread.
+pub(crate) struct SharedThread {
+    runtime: Mutex<Option<RuntimeThread>>,
+    end: Mutex<Option<ThreadEnd>>,
+}
+
+impl SharedThread {
+    fn new(runtime: RuntimeThread) -> SharedThread {
+        SharedThread { runtime: Mutex::new(Some(runtime)), end: Mutex::new(None) }
+    }
+
+    /// The runtime thread, when the pool did not take it out.
+    pub(crate) fn runtime(&self) -> MutexGuard<'_, Option<RuntimeThread>> {
+        self.runtime.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn end(&self) -> Option<ThreadEnd> {
+        *self.end.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The `RuntimeThread` taken out, for its drop.
+    fn take(&self) -> Option<RuntimeThread> {
+        self.runtime().take()
+    }
+}
+
+/// One slot of a shared thread.
+struct Slot {
+    /// The thread; `None` when it ended and its restart did not succeed yet.
+    thread: Option<Arc<SharedThread>>,
+    /// The places of the slot that calls hold (also a call that did not start).
+    calls: usize,
+    /// True while a new thread starts in the slot.
+    restarting: bool,
+    /// The generation of the slot: a new thread of the slot loads its bundle.
+    generation: Arc<Generation>,
+    /// True for a slot of an old generation (spec 7.6): it takes no new call, its thread ends with its last call, and
+    /// it is never started again.
+    old: bool,
+}
+
+impl Slot {
+    fn new(thread: RuntimeThread, generation: &Arc<Generation>) -> Slot {
+        Slot { thread: Some(Arc::new(SharedThread::new(thread))), calls: 0, restarting: false, generation: generation.clone(), old: false }
+    }
+
+    /// True while the generation of the slot has a hold (`Generation::holds`): an old thread of it stays for the `after`
+    /// runs of its generation.
+    fn held(&self) -> bool {
+        self.generation.holds.load(std::sync::atomic::Ordering::SeqCst) > 0
+    }
+}
+
+/// The slots of the shared threads by their number. A swap adds the slots of the new generation with new numbers; a
+/// number is never used again, so a place or a restart helper of a slot that left the map names no other slot. An old
+/// slot leaves the map when it has no thread, no call and no restart (review 7 of 3a, item 1); each slot that a place
+/// or a restart helper names stays until then, so the index of a number that the pool holds always finds its slot.
+#[derive(Default)]
+struct Slots {
+    map: BTreeMap<usize, Slot>,
+    next: usize,
+}
+
+impl Slots {
+    fn push(&mut self, slot: Slot) {
+        self.map.insert(self.next, slot);
+        self.next += 1;
+    }
+
+    fn iter(&self) -> impl Iterator<Item = (usize, &Slot)> {
+        self.map.iter().map(|(number, slot)| (*number, slot))
+    }
+
+    fn values(&self) -> impl Iterator<Item = &Slot> {
+        self.map.values()
+    }
+
+    fn values_mut(&mut self) -> impl Iterator<Item = &mut Slot> {
+        self.map.values_mut()
+    }
+
+    fn get(&self, number: usize) -> Option<&Slot> {
+        self.map.get(&number)
+    }
+
+    fn get_mut(&mut self, number: usize) -> Option<&mut Slot> {
+        self.map.get_mut(&number)
+    }
+
+    #[cfg(feature = "test-support")]
+    fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    /// Takes the old slots that have no thread, no call and no restart out of the map.
+    fn forget_done(&mut self) {
+        self.map.retain(|_, slot| !(slot.old && slot.thread.is_none() && slot.calls == 0 && !slot.restarting));
+    }
+}
+
+impl std::ops::Index<usize> for Slots {
+    type Output = Slot;
+
+    fn index(&self, number: usize) -> &Slot {
+        match self.map.get(&number) {
+            Some(slot) => slot,
+            None => panic!("the shared slot {number} left the map while the pool named it"),
+        }
+    }
+}
+
+impl std::ops::IndexMut<usize> for Slots {
+    fn index_mut(&mut self, number: usize) -> &mut Slot {
+        match self.map.get_mut(&number) {
+            Some(slot) => slot,
+            None => panic!("the shared slot {number} left the map while the pool named it"),
+        }
+    }
+}
+
+/// The state of the shared threads, behind its lock.
+struct State {
+    slots: Slots,
+    /// The callers of `place` that wait.
+    waiting: usize,
+    /// The calls of each class (`After`, `Job`) that wait to start again, at the head of their class: their thread
+    /// ended before it started them.
+    head: [usize; 2],
+    /// The places that `after` runs hold.
+    after: usize,
+    /// The id of the next place.
+    next_place: u64,
+    /// The places whose call has not started (no `Started` event seen yet): their slot and class.
+    unstarted: HashMap<u64, (usize, Class)>,
+    /// The places that the end of their thread counted at the head of their class (`thread_ended`): the call takes the
+    /// count over when it waits for a new place, or gives it back when it had started after all or its place drops.
+    reserved: HashSet<u64>,
+    /// True after the drop of the pool.
+    closed: bool,
+    /// The new threads of shared slots.
+    recreations: u64,
+    /// The threads that this pool abandoned (shared and write).
+    abandoned: usize,
+    /// The test server of the requests of the calls (feature `test-support`).
+    #[cfg(feature = "test-support")]
+    tests: TestRequests,
+}
+
+/// What the test server of the shared calls holds.
+#[cfg(feature = "test-support")]
+#[derive(Default)]
+struct TestRequests {
+    /// The text of each request, in order.
+    seen: Vec<String>,
+    /// The names of `__test.wait(name)` that the test opened.
+    opened: HashSet<String>,
+    /// The requests `wait:<name>` that wait for their gate: the name, the thread, the call and the request.
+    pending: Vec<(String, Arc<SharedThread>, u64, u64)>,
+    /// True when the test steps the wait of a restart helper between two loads (`Pool::pace_restarts_for_tests`).
+    paced: bool,
+    /// The steps that the test gave and that no helper took yet.
+    steps: usize,
+    /// The restart helpers that wait for a step now.
+    parked: usize,
+    /// The loads of a new thread in a shared slot so far.
+    attempts: u64,
+    /// True when a call put back at the head stops after the drop of its place, until the test clears it.
+    hold_requeue: bool,
+    /// The calls that stop there now.
+    held: usize,
+    /// True when the limits of the calls end only when the test ends them.
+    hold_limits: bool,
+    /// The count of `end_limits`: a limit ends when this count is above its value at the start of the limit.
+    limits_ended: u64,
+    /// The names of the gates of hooks on write runtimes (`Pool::gate_hooks_for_tests`).
+    hook_gates: HashSet<String>,
+    /// True when the attempt of a call stops before it handles the end of its events (its thread ended), until the
+    /// test clears it (`Pool::hold_ends_for_tests`).
+    hold_ends: bool,
+    /// The attempts that stop there now.
+    held_ends: usize,
+}
+
+/// The test counts of the shared threads (feature `test-support`).
+#[cfg(feature = "test-support")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SharedTestCounts {
+    /// The loads of a new thread in a shared slot so far, failed or not.
+    pub restart_attempts: u64,
+    /// The slots whose restart helper runs now (it loads, or it waits before the next load).
+    pub restart_helpers: usize,
+    /// The restart helpers that wait for a step of the test (`Pool::pace_restarts_for_tests`).
+    pub paced_restarts: usize,
+    /// The calls put back at the head that the test holds after the drop of their place.
+    pub held_requeues: usize,
+    /// The attempts that the test holds before they handle the end of their thread (`Pool::hold_ends_for_tests`).
+    pub held_ends: usize,
+}
+
+/// What a new shared thread needs.
+pub(crate) struct ThreadStart {
+    pub(crate) settings: RuntimeSettings,
+    pub(crate) kind: RuntimeKind,
+}
+
+/// The shared threads of a pool.
+pub(crate) struct Threads {
+    state: Mutex<State>,
+    /// Wakes the callers of `place` that wait.
+    changed: tokio::sync::Notify,
+    /// Wakes a restart helper that waits before its next load: at the close of the pool, and at a step of a test.
+    retry: Condvar,
+    /// Wakes the limits of the calls that the test holds (feature `test-support`).
+    #[cfg(feature = "test-support")]
+    limits: tokio::sync::Notify,
+    /// The places of one thread.
+    places: usize,
+    /// The places that `after` runs take at most.
+    after_calls: usize,
+    /// How a new thread starts.
+    start: ThreadStart,
+}
+
+/// The counts of the shared threads.
+pub(crate) struct ThreadCounts {
+    pub(crate) calls: usize,
+    pub(crate) waiting: usize,
+    pub(crate) recreations: u64,
+    pub(crate) abandoned: usize,
+    /// The slots of old generations that still have a thread.
+    pub(crate) old: usize,
+}
+
+impl Threads {
+    pub(crate) fn new(
+        threads: Vec<RuntimeThread>,
+        generation: &Arc<Generation>,
+        places: usize,
+        after_calls: usize,
+        start: ThreadStart,
+    ) -> Threads {
+        let mut slots = Slots::default();
+        for thread in threads {
+            slots.push(Slot::new(thread, generation));
+        }
+        Threads {
+            state: Mutex::new(State {
+                slots,
+                waiting: 0,
+                head: [0, 0],
+                after: 0,
+                next_place: 0,
+                unstarted: HashMap::new(),
+                reserved: HashSet::new(),
+                closed: false,
+                recreations: 0,
+                abandoned: 0,
+                #[cfg(feature = "test-support")]
+                tests: TestRequests::default(),
+            }),
+            changed: tokio::sync::Notify::new(),
+            retry: Condvar::new(),
+            #[cfg(feature = "test-support")]
+            limits: tokio::sync::Notify::new(),
+            places,
+            after_calls,
+            start,
+        }
+    }
+
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn counts(&self) -> ThreadCounts {
+        let state = self.state();
+        ThreadCounts {
+            calls: state.slots.values().map(|slot| slot.calls).sum(),
+            waiting: state.waiting + state.head.iter().sum::<usize>(),
+            recreations: state.recreations,
+            abandoned: state.abandoned,
+            old: state.slots.values().filter(|slot| slot.old && slot.thread.is_some()).count(),
+        }
+    }
+
+    /// The swap of a generation (spec 7.6): each slot of now is old, and the threads `threads` of `generation` are new
+    /// slots after them. The thread of an old slot with no call is given back for its drop; each other one ends at the
+    /// end of its last call (`Place::drop`). The callers that wait take a place of the new slots.
+    pub(crate) fn retire_and_add(&self, threads: Vec<RuntimeThread>, generation: &Arc<Generation>) -> Vec<RuntimeThread> {
+        let ended: Vec<Arc<SharedThread>> = {
+            let mut state = self.state();
+            let mut ended = Vec::new();
+            for slot in state.slots.values_mut() {
+                if slot.old {
+                    continue;
+                }
+                slot.old = true;
+                if slot.calls == 0
+                    && !slot.held()
+                    && let Some(thread) = slot.thread.take()
+                {
+                    ended.push(thread);
+                }
+            }
+            state.slots.forget_done();
+            for thread in threads {
+                state.slots.push(Slot::new(thread, generation));
+            }
+            ended
+        };
+        // A restart helper of an old slot that waits before its next load stops.
+        self.retry.notify_all();
+        ended.iter().filter_map(|thread| thread.take()).collect()
+    }
+
+    /// The last hold of the old generation `number` ended: each old thread of it with no call is given back for its
+    /// drop.
+    pub(crate) fn end_idle(&self, number: u64) -> Vec<RuntimeThread> {
+        let ended: Vec<Arc<SharedThread>> = {
+            let mut state = self.state();
+            let ended = state
+                .slots
+                .values_mut()
+                .filter(|slot| slot.old && slot.calls == 0 && slot.generation.number == number && !slot.held())
+                .filter_map(|slot| slot.thread.take())
+                .collect();
+            state.slots.forget_done();
+            ended
+        };
+        self.changed.notify_waiters();
+        ended.iter().filter_map(|thread| thread.take()).collect()
+    }
+
+    /// Wakes the callers of `place` that wait: they choose a slot again.
+    pub(crate) fn wake(&self) {
+        self.changed.notify_waiters();
+    }
+
+    /// The slot and the thread of each slot that has one, for the watchdog.
+    pub(crate) fn threads(&self) -> Vec<(usize, Arc<SharedThread>)> {
+        self.state().slots.iter().filter_map(|(slot, entry)| entry.thread.clone().map(|thread| (slot, thread))).collect()
+    }
+
+    /// Counts a thread that the watchdog abandoned (a write runtime or a shared thread).
+    pub(crate) fn count_abandoned(&self) {
+        self.state().abandoned += 1;
+    }
+
+    /// Closes the shared threads at the drop of the pool: each wait for a place ends, and each thread is given back for
+    /// its drop.
+    pub(crate) fn close(&self) -> Vec<RuntimeThread> {
+        let threads: Vec<Arc<SharedThread>> = {
+            let mut state = self.state();
+            state.closed = true;
+            state.slots.values_mut().filter_map(|slot| slot.thread.take()).collect()
+        };
+        self.changed.notify_waiters();
+        self.retry.notify_all();
+        threads.iter().filter_map(|thread| thread.take()).collect()
+    }
+
+    /// The slot with a free place and the fewest calls, when the class is under its cap: a slot of the generation
+    /// `only` (old or not), or with `None` a slot of the current generation.
+    fn choose(&self, state: &State, class: Class, only: Option<u64>) -> Option<usize> {
+        if class == Class::After && state.after >= self.after_calls {
+            return None;
+        }
+        let mut best: Option<(usize, usize)> = None;
+        for (index, slot) in state.slots.iter() {
+            let wanted = match only {
+                Some(number) => slot.generation.number == number,
+                None => !slot.old,
+            };
+            if !wanted {
+                continue;
+            }
+            let Some(thread) = &slot.thread else { continue };
+            let kept = thread.runtime().as_ref().map_or(usize::MAX, RuntimeThread::kept);
+            if slot.calls.saturating_add(kept) >= self.places {
+                continue;
+            }
+            if best.is_none_or(|(_, calls)| slot.calls < calls) {
+                best = Some((index, slot.calls));
+            }
+        }
+        best.map(|(index, _)| index)
+    }
+}
+
+/// One place on a shared thread: the right to one call runtime there. Dropping it frees the place.
+pub struct Place {
+    shared: Arc<Shared>,
+    /// The id of the place in `State::unstarted` and `State::reserved`.
+    id: u64,
+    slot: usize,
+    class: Class,
+    thread: Arc<SharedThread>,
+    /// The generation of the thread: its table, its source map and its build id.
+    generation: Arc<Generation>,
+}
+
+impl Place {
+    /// The table of the generation of the place: a call on the place names its function by an index of this table.
+    #[must_use]
+    pub fn registrations(&self) -> Arc<Registrations> {
+        self.generation.registrations.clone()
+    }
+
+    /// The build id of the generation of the place, for the span of its call.
+    #[must_use]
+    pub fn build_id(&self) -> &str {
+        self.generation.build_id()
+    }
+
+    /// The number of the generation of the place.
+    pub(crate) fn generation(&self) -> &Arc<Generation> {
+        &self.generation
+    }
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        let threads = &self.shared.threads;
+        let ended = {
+            let mut state = threads.state();
+            // The last call of an old thread ends the thread (spec 7.6).
+            let mut ended = None;
+            if let Some(slot) = state.slots.get_mut(self.slot) {
+                slot.calls = slot.calls.saturating_sub(1);
+                // An old thread whose generation has a hold stays for the `after` runs of that generation; the last
+                // hold ends it (`Threads::end_idle`).
+                if slot.old && slot.calls == 0 && !slot.held() {
+                    ended = slot.thread.take();
+                }
+            }
+            state.slots.forget_done();
+            if self.class == Class::After {
+                state.after = state.after.saturating_sub(1);
+            }
+            state.unstarted.remove(&self.id);
+            // A count at the head that no wait took over (the future of the call was dropped) is given back.
+            if state.reserved.remove(&self.id) {
+                let head = &mut state.head[self.class.index()];
+                *head = head.saturating_sub(1);
+            }
+            ended
+        };
+        if let Some(runtime) = ended.and_then(|thread| thread.take()) {
+            // The drop joins the thread: not here, where an async task drops its place.
+            drop_later(&self.shared, runtime);
+        }
+        threads.changed.notify_waiters();
+        self.shared.changes.bump();
+    }
+}
+
+/// Counts a caller of `place` that waits, until its drop.
+struct Waiting<'a> {
+    shared: &'a Shared,
+    class: Class,
+    head: bool,
+}
+
+impl<'a> Waiting<'a> {
+    /// Counts a caller of `class` that waits, at the head of its class or not.
+    fn count(shared: &'a Shared, state: &mut State, class: Class, head: bool) -> Waiting<'a> {
+        if head {
+            state.head[class.index()] += 1;
+        } else {
+            state.waiting += 1;
+        }
+        Waiting { shared, class, head }
+    }
+}
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        {
+            let mut state = self.shared.threads.state();
+            if self.head {
+                let head = &mut state.head[self.class.index()];
+                *head = head.saturating_sub(1);
+            } else {
+                state.waiting = state.waiting.saturating_sub(1);
+            }
+        }
+        // A call at the head that took its place lets the others try again.
+        self.shared.threads.changed.notify_waiters();
+        self.shared.changes.bump();
+    }
+}
+
+/// Cuts a call at its drop while it is armed: the future of `Place::run` was dropped before the end of the call.
+struct CutOnDrop {
+    thread: Arc<SharedThread>,
+    call: u64,
+    armed: bool,
+}
+
+impl Drop for CutOnDrop {
+    fn drop(&mut self) {
+        if self.armed
+            && let Some(runtime) = self.thread.runtime().as_ref()
+        {
+            let _ = runtime.cut(self.call);
+        }
+    }
+}
+
+/// How one attempt of a call on a thread ended.
+enum Attempt {
+    Ended(Result<String, CallError>),
+    /// The thread ended before it started the call: the call starts again on a thread that lives.
+    NotStarted,
+}
+
+/// Waits for a place of `class`. `None` when the pool ends.
+pub(crate) async fn place(shared: &Arc<Shared>, class: Class) -> Option<Place> {
+    match wait_for_place(shared, class, None, None).await {
+        PlaceWait::Place(place) => Some(place),
+        PlaceWait::Closed | PlaceWait::Gone => None,
+    }
+}
+
+/// How a wait for a place ended.
+pub(crate) enum PlaceWait {
+    /// The place.
+    Place(Place),
+    /// The pool ended.
+    Closed,
+    /// No thread of the generation that the wait asked for is left, and none starts (an old generation whose threads
+    /// ended).
+    Gone,
+}
+
+/// Waits for a place of `class` on a thread of the generation `generation`, old or current: the place of an `after`
+/// run, which keeps the generation of its commit (the ruling after review 6 of 3a).
+pub(crate) async fn place_of(shared: &Arc<Shared>, class: Class, generation: u64) -> PlaceWait {
+    wait_for_place(shared, class, None, Some(generation)).await
+}
+
+/// Waits for a place of `class` for the caller `waiting`, when it is counted already. A caller at the head of its
+/// class (a call whose thread ended before it started) goes before each other caller of that class; a caller of the
+/// other class does not wait for it. The caller starts a new thread in each slot whose thread ended and whose restart
+/// helper does not run; while callers wait, that helper itself tries again (`restart`).
+async fn wait_for_place<'a>(shared: &'a Arc<Shared>, class: Class, mut waiting: Option<Waiting<'a>>, only: Option<u64>) -> PlaceWait {
+    let threads = &shared.threads;
+    let head = waiting.as_ref().is_some_and(|waiting| waiting.head);
+    loop {
+        let notified = threads.changed.notified();
+        let mut notified = std::pin::pin!(notified);
+        notified.as_mut().enable();
+        let restarts: Vec<usize> = {
+            let mut state = threads.state();
+            if state.closed {
+                return PlaceWait::Closed;
+            }
+            if (head || state.head[class.index()] == 0)
+                && let Some(slot) = threads.choose(&state, class, only)
+                && let Some(thread) = state.slots[slot].thread.clone()
+            {
+                state.slots[slot].calls += 1;
+                if class == Class::After {
+                    state.after += 1;
+                }
+                let id = state.next_place;
+                state.next_place += 1;
+                state.unstarted.insert(id, (slot, class));
+                let generation = state.slots[slot].generation.clone();
+                // The order of the grants, which spec 7.5 sets (the JS of two calls with places can start in either
+                // order), for a test.
+                #[cfg(feature = "test-support")]
+                state.tests.seen.push(format!("place:{class:?}{}", if head { ":head" } else { "" }));
+                drop(state);
+                drop(waiting);
+                shared.changes.bump();
+                return PlaceWait::Place(Place { shared: shared.clone(), id, slot, class, thread, generation });
+            }
+            if waiting.is_none() {
+                waiting = Some(Waiting::count(shared, &mut state, class, false));
+            }
+            let empty: Vec<usize> = state
+                .slots
+                .iter()
+                .filter(|(_, entry)| entry.thread.is_none() && !entry.restarting && !entry.old)
+                .map(|(slot, _)| slot)
+                .collect();
+            for slot in &empty {
+                state.slots[*slot].restarting = true;
+            }
+            // An old generation is never started again: with no thread of it left, the wait is over.
+            if let Some(number) = only
+                && !state.slots.values().any(|slot| slot.generation.number == number && (slot.thread.is_some() || slot.restarting))
+            {
+                drop(state);
+                drop(waiting);
+                for slot in empty {
+                    restart(shared.clone(), slot, None);
+                }
+                return PlaceWait::Gone;
+            }
+            empty
+        };
+        shared.changes.bump();
+        for slot in restarts {
+            restart(shared.clone(), slot, None);
+        }
+        notified.await;
+    }
+}
+
+/// The thread of `slot` ended (`reason`): the pool takes it out of the slot, drops it on a helper thread, and starts
+/// a new thread in the slot. A thread that is not in the slot any more is left.
+///
+/// Under the same lock, before the slot loses its thread and before the restart, each place of the slot whose call
+/// has not started is counted at the head of its class (spec 7.5): no other call of that class can take a place, on
+/// the new thread or another one, before those calls, whichever attempt sees the end of the thread first.
+pub(crate) fn thread_ended(shared: &Arc<Shared>, slot: usize, thread: &Arc<SharedThread>, reason: &'static str) {
+    let calls = {
+        let mut state = shared.threads.state();
+        let here = state.slots.get(slot).and_then(|entry| entry.thread.as_ref()).is_some_and(|current| Arc::ptr_eq(current, thread));
+        if !here || state.closed {
+            return;
+        }
+        let unstarted: Vec<(u64, Class)> =
+            state.unstarted.iter().filter(|(_, (of, _))| *of == slot).map(|(id, (_, class))| (*id, *class)).collect();
+        for (id, class) in unstarted {
+            if state.reserved.insert(id) {
+                state.head[class.index()] += 1;
+            }
+        }
+        let entry = &mut state.slots[slot];
+        entry.thread = None;
+        // An old thread is not started again (spec 7.6): its jobs that did not start go to the current generation.
+        entry.restarting = !entry.old;
+        let ended = (entry.calls, entry.old);
+        state.slots.forget_done();
+        ended
+    };
+    let (calls, old) = calls;
+    drop_later(shared, thread.take());
+    if old {
+        tracing::warn!(
+            kind = "shared",
+            reason,
+            calls,
+            slot,
+            "runtime_recreated: a shared thread of an old generation ended; it is not started again"
+        );
+        shared.threads.changed.notify_waiters();
+        shared.changes.bump();
+        return;
+    }
+    restart(shared.clone(), slot, Some((reason, calls)));
+}
+
+/// The watchdog found the shared thread of `slot` stuck in a turn of the call `running`.
+pub(crate) fn abandon(shared: &Arc<Shared>, slot: usize, thread: &Arc<SharedThread>, running: u64) {
+    *thread.end.lock().unwrap_or_else(PoisonError::into_inner) = Some(ThreadEnd::Abandoned { running });
+    shared.threads.count_abandoned();
+    thread_ended(shared, slot, thread, "thread_abandoned");
+}
+
+/// Drops a runtime thread (or the last handle of one) on a helper thread: a drop waits for the end of the thread, at
+/// most `THREAD_GRACE`, and then abandons it (with the log of the pool).
+pub(crate) fn drop_later<T: Send + 'static>(shared: &Shared, thread: T) {
+    let dispatch = shared.dispatch.clone();
+    let spawned = std::thread::Builder::new().name("ferrobase-js-drop".to_string()).spawn(move || {
+        tracing::dispatcher::with_default(&dispatch, || drop(thread));
+    });
+    if let Err(error) = spawned {
+        tracing::error!("a helper thread for the drop of a runtime thread did not start; the runtime thread is left: {error}");
+    }
+}
+
+/// What one load of a restart helper did.
+enum Loaded {
+    /// The slot has its new thread.
+    Installed,
+    /// The pool closed: the new thread is dropped.
+    Closed(RuntimeThread),
+    /// The load failed while callers wait: the helper waits one load limit and tries again.
+    FailedWhileWaited(LoadError),
+    /// The load failed and no caller waits: the slot stays empty, and the next caller of `place` tries again.
+    Failed(LoadError),
+}
+
+/// Starts a new thread in the shared slot `slot` on a helper thread, at most one helper for each slot. On success the
+/// slot gets the thread, the restart is counted, and `ended` (the reason and the calls of the thread before) is logged.
+/// A load that fails is logged one time. While callers of `place` wait, the helper waits the load limit and loads
+/// again, so that a slot whose callers all wait is never left empty; with no caller that waits the slot stays empty,
+/// and the next caller of `place` starts a helper.
+fn restart(shared: Arc<Shared>, slot: usize, ended: Option<(&'static str, usize)>) {
+    let dispatch = shared.dispatch.clone();
+    let helper = shared.clone();
+    let spawned = std::thread::Builder::new().name("ferrobase-js-restart".to_string()).spawn(move || {
+        let shared = helper;
+        tracing::dispatcher::with_default(&dispatch, || {
+            loop {
+                let loaded = load_slot(&shared, slot);
+                let again = match loaded {
+                    Loaded::Installed => {
+                        let (reason, calls) = ended.unwrap_or(("thread_ended", 0));
+                        tracing::warn!(
+                            kind = "shared",
+                            reason,
+                            calls,
+                            slot,
+                            "runtime_recreated: a shared thread ended; a new thread loaded the bundle"
+                        );
+                        false
+                    }
+                    Loaded::Closed(thread) => {
+                        drop(thread);
+                        false
+                    }
+                    Loaded::FailedWhileWaited(error) => {
+                        tracing::error!(
+                            slot,
+                            code = error.code(),
+                            "runtime_start_failed: the new shared thread did not start; calls wait, and the pool tries again after the load limit: {error}"
+                        );
+                        true
+                    }
+                    Loaded::Failed(error) => {
+                        tracing::error!(
+                            slot,
+                            code = error.code(),
+                            "runtime_start_failed: the new shared thread did not start; the next call tries again: {error}"
+                        );
+                        false
+                    }
+                };
+                shared.threads.changed.notify_waiters();
+                shared.changes.bump();
+                shared.watch.notify_one();
+                if !again || !pace(&shared, slot) {
+                    return;
+                }
+            }
+        });
+    });
+    if let Err(error) = spawned {
+        tracing::error!(slot, "a helper thread for the restart of a shared thread did not start: {error}");
+        shared.threads.state().slots[slot].restarting = false;
+        shared.threads.changed.notify_waiters();
+        shared.changes.bump();
+    }
+}
+
+/// One load of a new thread for the slot `slot`. The slot stays `restarting` only when the helper loads again.
+fn load_slot(shared: &Shared, slot: usize) -> Loaded {
+    let generation = shared.threads.state().slots[slot].generation.clone();
+    let started = start_shared(shared, &generation);
+    let mut state = shared.threads.state();
+    #[cfg(feature = "test-support")]
+    {
+        state.tests.attempts += 1;
+    }
+    let waited = state.waiting + state.head.iter().sum::<usize>() > 0;
+    // A slot that a swap made old while it loaded takes no thread (spec 7.6).
+    let old = state.slots[slot].old;
+    let (loaded, again) = match started {
+        Ok(thread) if state.closed || old => (Loaded::Closed(thread), false),
+        Ok(thread) => {
+            thread.on_turn(shared.watch.clone());
+            state.slots[slot].thread = Some(Arc::new(SharedThread::new(thread)));
+            state.recreations += 1;
+            (Loaded::Installed, false)
+        }
+        Err(error) if waited && !state.closed && !old => (Loaded::FailedWhileWaited(error), true),
+        Err(error) => (Loaded::Failed(error), false),
+    };
+    state.slots[slot].restarting = again;
+    state.slots.forget_done();
+    loaded
+}
+
+/// The wait of a restart helper of `slot` before its next load: the load limit, so that a load that fails fast does
+/// not run in a loop. In a test that paces the restarts, one step of the test. False when the pool closed (the slot is
+/// then no longer `restarting`).
+fn pace(shared: &Shared, slot: usize) -> bool {
+    let threads = &shared.threads;
+    let mut state = threads.state();
+    #[cfg(feature = "test-support")]
+    if state.tests.paced {
+        state.tests.parked += 1;
+        drop(state);
+        shared.changes.bump();
+        state = threads.state();
+        while state.tests.steps == 0 && !state.closed && !state.slots[slot].old {
+            state = threads.retry.wait(state).unwrap_or_else(PoisonError::into_inner);
+        }
+        state.tests.steps = state.tests.steps.saturating_sub(1);
+        state.tests.parked -= 1;
+        return still_open(shared, state, slot);
+    }
+    // A load limit too large for an `Instant` is a wait that ends only at the close.
+    let end = Instant::now().checked_add(threads.start.settings.load_limit);
+    while !state.closed && !state.slots[slot].old {
+        let Some(end) = end else {
+            state = threads.retry.wait(state).unwrap_or_else(PoisonError::into_inner);
+            continue;
+        };
+        let rest = end.saturating_duration_since(Instant::now());
+        if rest.is_zero() {
+            break;
+        }
+        state = threads.retry.wait_timeout(state, rest).unwrap_or_else(PoisonError::into_inner).0;
+    }
+    still_open(shared, state, slot)
+}
+
+/// True when the pool is open; else the slot `slot` is no longer `restarting`.
+fn still_open(shared: &Shared, mut state: MutexGuard<'_, State>, slot: usize) -> bool {
+    if state.closed || state.slots[slot].old {
+        state.slots[slot].restarting = false;
+        state.slots.forget_done();
+        drop(state);
+        shared.changes.bump();
+        return false;
+    }
+    true
+}
+
+/// Starts one shared thread of `generation`; its table must be the table of the generation.
+pub(crate) fn start_shared(shared: &Shared, generation: &Generation) -> Result<RuntimeThread, LoadError> {
+    let (thread, raw): (RuntimeThread, Vec<RawRegistration>) = RuntimeThread::start_mapped(
+        &generation.bundle,
+        &shared.threads.start.settings,
+        shared.threads.start.kind,
+        shared.timer.clone(),
+        generation.stacks.clone(),
+    )?;
+    if !same_table(&raw, &generation.table) {
+        return Err(LoadError::RegistrationDiffers);
+    }
+    Ok(thread)
+}
+
+/// The longest span of a deadline that never comes: about a hundred years.
+const NEVER: Duration = Duration::from_secs(100 * 365 * 24 * 3600);
+
+/// A deadline that never comes: the latest instant after `from` that the platform holds, up to `NEVER` after it.
+fn never_after(from: Instant) -> Instant {
+    let mut span = NEVER;
+    while !span.is_zero() {
+        if let Some(end) = from.checked_add(span) {
+            return end;
+        }
+        span /= 2;
+    }
+    from
+}
+
+/// Ends when the limit `limit` of a call has passed: wall time from the first poll, which `Place::run` makes at its
+/// first attempt. In a test that holds the limits, it ends at the next `end_limits` of the test, or at a wake of the
+/// test (`wake_limits`) when the pool's timer is past `end`.
+async fn call_limit(shared: Arc<Shared>, limit: Duration, end: Instant) {
+    #[cfg(feature = "test-support")]
+    {
+        let threads = &shared.threads;
+        // A held timer (`HookTimer::held`) holds the limits too: no limit ends by real time.
+        let held = ferrobase_data::timer_is_held(shared.timer.as_ref());
+        let start = {
+            let state = threads.state();
+            (state.tests.hold_limits || held).then_some(state.tests.limits_ended)
+        };
+        if let Some(start) = start {
+            loop {
+                let notified = threads.limits.notified();
+                let mut notified = std::pin::pin!(notified);
+                notified.as_mut().enable();
+                if threads.state().tests.limits_ended > start || shared.timer.now() >= end {
+                    return;
+                }
+                notified.await;
+            }
+        }
+    }
+    // A build without the feature `test-support` has no held timer.
+    #[cfg(not(feature = "test-support"))]
+    drop((shared, end));
+    tokio::time::sleep(limit).await;
+}
+
+impl Place {
+    /// Runs one call and gives its result as JSON text. A call that left work behind gives its own result. At the limit
+    /// of the call, or when this future is dropped before the end, the call is cut (also while it waits and runs no JS).
+    /// The limit runs from the first attempt (the start of `run`, on the clock of the pool's timer): it covers each
+    /// later attempt of the call and each wait for a new place after a thread that ended before it started the call.
+    /// The wait for the first place is not in the limit.
+    ///
+    /// # Errors
+    ///
+    /// The call threw, ran out of time or memory, could never end, its load failed, or its thread ended
+    /// (`CallError::Recreated`) or was abandoned while it ran (`CallError::Abandoned`).
+    pub async fn run(mut self, call: TopCall) -> Result<String, CallError> {
+        let shared = self.shared.clone();
+        let first = shared.timer.now();
+        // A limit too long for an `Instant` is a limit that never comes. The one limit of the call runs from here; a
+        // new place after a thread end does not start it again.
+        let deadline = first.checked_add(call.limit).unwrap_or_else(|| never_after(first));
+        let limit = call_limit(shared.clone(), call.limit, deadline);
+        let mut limit = std::pin::pin!(limit);
+        loop {
+            match self.attempt(&call, deadline, limit.as_mut()).await {
+                Attempt::Ended(result) => return result,
+                Attempt::NotStarted => {
+                    let class = self.class;
+                    // The end of the thread counted the call at the head of its class (`thread_ended`), before the
+                    // slot could restart and before its place is freed: the wait takes that count over. A call that
+                    // the end did not count (none is known) is counted here, still before the drop of its place.
+                    let waiting = {
+                        let mut state = shared.threads.state();
+                        if state.reserved.remove(&self.id) {
+                            Waiting { shared: &shared, class, head: true }
+                        } else {
+                            Waiting::count(&shared, &mut state, class, true)
+                        }
+                    };
+                    // An `after` run stays on the generation of its commit (the ruling after review 6 of 3a); a job goes
+                    // to the current generation.
+                    let only = (class == Class::After).then_some(self.generation.number);
+                    drop(self);
+                    let next = async {
+                        #[cfg(feature = "test-support")]
+                        shared.threads.hold_requeue(&shared.changes).await;
+                        wait_for_place(&shared, class, Some(waiting), only).await
+                    };
+                    tokio::select! {
+                        next = next => match next {
+                            PlaceWait::Place(next) => self = next,
+                            PlaceWait::Closed | PlaceWait::Gone => return Err(CallError::Recreated("thread_ended")),
+                        },
+                        () = limit.as_mut() => return Err(CallError::Timeout(TimeoutOf::Call)),
+                    }
+                }
+            }
+        }
+    }
+
+    /// One attempt of `call` on the thread of the place, with the engine deadline `deadline` (on the clock of the pool's
+    /// timer) and the limit of the pool `limit`, which the attempts of the call share.
+    async fn attempt(&self, call: &TopCall, deadline: Instant, mut limit: Pin<&mut impl Future<Output = ()>>) -> Attempt {
+        let shared = &self.shared;
+        let target = match &call.target {
+            TopTarget::After { index } => CallTarget::After { index: *index },
+            // The table of this place's generation, not the one of the first place of the call.
+            TopTarget::Job { name } => match self.generation.registrations.jobs.get(name) {
+                Some(index) => CallTarget::Job { index: *index },
+                None => return Attempt::Ended(Err(CallError::UnknownJob(name.clone()))),
+            },
+        };
+        let id = shared.call_id();
+        // The engine sends the events of the call to this future's tokio channel: no thread waits for them.
+        let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let start = CallStart {
+            id,
+            parent: None,
+            target,
+            input: call.input.clone(),
+            origin: call.origin.clone(),
+            deadline,
+            events: EventSink::Tokio(sender),
+            // The caller polls `run` in the span of the call (`ferrobase.after`, `ferrobase.job`).
+            trace: TraceContext::capture(),
+        };
+        let begun = match self.thread.runtime().as_ref() {
+            Some(runtime) => runtime.begin(start).is_ok(),
+            None => false,
+        };
+        if !begun {
+            thread_ended(shared, self.slot, &self.thread, "thread_ended");
+            return Attempt::NotStarted;
+        }
+        let mut guard = CutOnDrop { thread: self.thread.clone(), call: id, armed: true };
+        let mut started = false;
+        // The writer scope of this call (spec 8.6): its own, not its thread's. Its drop at the end of the attempt drops
+        // an open transaction, which the writer then rolls back.
+        let mut scope = CallScope::Outside;
+        // The writes of a job run count from 0 in each attempt (plan 2, Task 2B): an attempt whose thread ended before
+        // the call started made no write.
+        let job = call.job.clone().map(JobRun::new);
+        loop {
+            tokio::select! {
+                event = events.recv() => match event {
+                    Some(CallEvent::Started) => {
+                        started = true;
+                        self.started();
+                    }
+                    Some(CallEvent::Request { text, .. })
+                        if is_primitive(&text) && self.thread.runtime().as_ref().is_some_and(|runtime| runtime.call_over(id)) =>
+                    {
+                        // The answers of the call went over its memory limit (the M5 ruling): it ends `OutOfMemory`, and
+                        // no more of its requests is served.
+                    }
+                    Some(CallEvent::Request { request, text }) if is_primitive(&text) => {
+                        // The limit of the call also ends a request that waits (for a write runtime, the writer or a
+                        // read). A record write that the writer has begun is the exception: no write commits after the
+                        // end of its call (spec 8.9), so the end waits for its answer; the hook limits bound the wait.
+                        let claim = WriteClaim::new();
+                        let primitive = self.primitive(&mut scope, call, deadline, &text, (claim.clone(), job.clone()));
+                        let mut primitive = std::pin::pin!(primitive);
+                        let answer = tokio::select! {
+                            answer = primitive.as_mut() => answer,
+                            () = limit.as_mut() => {
+                                if !claim.give_up() {
+                                    #[cfg(feature = "test-support")]
+                                    shared.threads.note_for_tests("call_end:waits_for_write", &shared.changes);
+                                    tracing::debug!(call = id, "the end of a call waits for the answer of a write that the writer began");
+                                    let _ = primitive.as_mut().await;
+                                }
+                                guard.armed = false;
+                                if let Some(runtime) = self.thread.runtime().as_ref() {
+                                    let _ = runtime.cut(id);
+                                }
+                                return Attempt::Ended(Err(CallError::Timeout(TimeoutOf::Call)));
+                            }
+                        };
+                        if let Some(runtime) = self.thread.runtime().as_ref() {
+                            let _ = runtime.answer(id, request, answer);
+                        }
+                    }
+                    Some(CallEvent::Request { request, text }) => self.serve(id, request, &text),
+                    Some(CallEvent::Ended(end)) => {
+                        guard.armed = false;
+                        if let CallEnd::Recreated(reason) = end {
+                            thread_ended(shared, self.slot, &self.thread, reason);
+                        }
+                        return Attempt::Ended(result_of(end, &self.generation));
+                    }
+                    None => {
+                        guard.armed = false;
+                        #[cfg(feature = "test-support")]
+                        shared.threads.hold_end(&shared.changes).await;
+                        thread_ended(shared, self.slot, &self.thread, "thread_ended");
+                        if !started {
+                            return Attempt::NotStarted;
+                        }
+                        return Attempt::Ended(Err(match self.thread.end() {
+                            Some(ThreadEnd::Abandoned { running }) if running == id => CallError::Abandoned,
+                            Some(ThreadEnd::Abandoned { .. }) => CallError::Recreated("thread_abandoned"),
+                            None => CallError::Recreated("thread_ended"),
+                        }));
+                    }
+                },
+                () = limit.as_mut() => {
+                    guard.armed = false;
+                    if let Some(runtime) = self.thread.runtime().as_ref() {
+                        let _ = runtime.cut(id);
+                    }
+                    return Attempt::Ended(Err(CallError::Timeout(TimeoutOf::Call)));
+                }
+            }
+        }
+    }
+
+    /// The call of the place has started: it is no longer a call that a thread end puts back at the head. A count at the
+    /// head that the end of its thread made before this attempt saw `Started` is given back.
+    fn started(&self) {
+        let released = {
+            let mut state = self.shared.threads.state();
+            state.unstarted.remove(&self.id);
+            let released = state.reserved.remove(&self.id);
+            if released {
+                let head = &mut state.head[self.class.index()];
+                *head = head.saturating_sub(1);
+            }
+            released
+        };
+        if released {
+            self.shared.threads.changed.notify_waiters();
+            self.shared.changes.bump();
+        }
+    }
+
+    /// Serves one request of the database primitive of `call`, which ends at `ends` on the clock of the pool's timer,
+    /// with the claim of the request and the job run of the attempt.
+    async fn primitive(
+        &self,
+        scope: &mut CallScope,
+        call: &TopCall,
+        ends: Instant,
+        text: &str,
+        (claim, job): (Arc<WriteClaim>, Option<JobRun>),
+    ) -> String {
+        let Some(pool) = self.shared.pool.get().and_then(Weak::upgrade) else {
+            return crate::primitives::error_text(&ferrobase_data::DbError {
+                code: "unavailable_here",
+                message: "db does not work here: the pool has ended".to_string(),
+                field: None,
+                reason: None,
+            });
+        };
+        let database = match crate::primitives::attached(&pool) {
+            Ok(database) => database,
+            Err(answer) => return answer,
+        };
+        let outside = Outside { database, pool, origin: call.origin.clone(), ends, claim, job };
+        let answer = serve_outside(scope, &outside, text).await;
+        // This `Arc` of the pool can be the last one, and this future can run on the runtime of the watchdog's thread
+        // (an `after` run): the drop of the pool joins the threads of the pool, so it goes to a helper thread.
+        let Outside { pool, .. } = outside;
+        if Arc::strong_count(&pool) == 1 {
+            drop_later(&self.shared, pool);
+        }
+        answer
+    }
+
+    /// Serves one request of `__test` of the call `call`: in a build with the feature `test-support` the test server of
+    /// the pool records it and answers `wait:<name>` when the test opened `name`; else the request gets a server error
+    /// (only the database primitive makes requests there).
+    fn serve(&self, call: u64, request: u64, text: &str) {
+        #[cfg(feature = "test-support")]
+        {
+            let answer_now = {
+                let mut state = self.shared.threads.state();
+                state.tests.seen.push(text.to_string());
+                match text.strip_prefix("wait:") {
+                    Some(name) if state.tests.opened.contains(name) => true,
+                    Some(name) => {
+                        state.tests.pending.push((name.to_string(), self.thread.clone(), call, request));
+                        false
+                    }
+                    None => false,
+                }
+            };
+            self.shared.changes.bump();
+            if answer_now && let Some(runtime) = self.thread.runtime().as_ref() {
+                let _ = runtime.answer(call, request, "null".to_string());
+            }
+        }
+        #[cfg(not(feature = "test-support"))]
+        {
+            let _ = text;
+            let reply = r#"{"error":{"code":"server_error","message":"a request of a call is not a request of the database primitive","field":null,"reason":null}}"#;
+            if let Some(runtime) = self.thread.runtime().as_ref() {
+                let _ = runtime.answer(call, request, reply.to_string());
+            }
+        }
+    }
+}
+
+/// The test functions of the shared threads (feature `test-support`).
+#[cfg(feature = "test-support")]
+impl Threads {
+    /// Opens the gate `name`: each request `wait:<name>` gets its answer, now and later.
+    pub(crate) fn open(&self, name: &str) {
+        let pending: Vec<(Arc<SharedThread>, u64, u64)> = {
+            let mut state = self.state();
+            state.tests.opened.insert(name.to_string());
+            let (open, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut state.tests.pending).into_iter().partition(|(of, ..)| of == name);
+            state.tests.pending = rest;
+            open.into_iter().map(|(_, thread, call, request)| (thread, call, request)).collect()
+        };
+        for (thread, call, request) in pending {
+            if let Some(runtime) = thread.runtime().as_ref() {
+                let _ = runtime.answer(call, request, "null".to_string());
+            }
+        }
+    }
+
+    /// Makes the request `wait:<name>` of a hook on a write runtime wait in its lease loop until `open(name)`.
+    pub(crate) fn gate_hooks(&self, name: &str) {
+        self.state().tests.hook_gates.insert(name.to_string());
+    }
+
+    /// A test request of a hook, in its lease loop: it is recorded in the requests. A `wait:<name>` of a gate of
+    /// `gate_hooks` waits (it holds the lease loop, and the writer when the hook runs in a write) until the gate is
+    /// open, and gives true: its answer is `null`. Each other text gives false.
+    pub(crate) fn hook_test_request(&self, text: &str, changes: &crate::queue::Changes) -> bool {
+        let gate = {
+            let mut state = self.state();
+            state.tests.seen.push(text.to_string());
+            text.strip_prefix("wait:").filter(|name| state.tests.hook_gates.contains(*name)).map(str::to_string)
+        };
+        changes.bump();
+        let Some(name) = gate else {
+            return false;
+        };
+        let opened = changes.wait_until(|| self.state().tests.opened.contains(&name), crate::pool::WAIT_GUARD);
+        if !opened {
+            tracing::error!(gate = %name, "the gate of a hook of a test was not opened in the guard time");
+        }
+        true
+    }
+
+    /// Makes each restart helper wait for a step of the test (`step_restarts`) in place of the load limit.
+    pub(crate) fn pace_restarts(&self) {
+        self.state().tests.paced = true;
+    }
+
+    /// Gives one step to the restart helpers: one waiting helper loads again.
+    pub(crate) fn step_restarts(&self) {
+        self.state().tests.steps += 1;
+        self.retry.notify_all();
+    }
+
+    /// The slots that the shared threads keep.
+    pub(crate) fn slots_for_tests(&self) -> usize {
+        self.state().slots.len()
+    }
+
+    /// The test counts now.
+    pub(crate) fn test_counts(&self) -> SharedTestCounts {
+        let state = self.state();
+        SharedTestCounts {
+            restart_attempts: state.tests.attempts,
+            restart_helpers: state.slots.values().filter(|slot| slot.restarting).count(),
+            paced_restarts: state.tests.parked,
+            held_requeues: state.tests.held,
+            held_ends: state.tests.held_ends,
+        }
+    }
+
+    /// Sets or clears the hold of the attempts before they handle the end of their thread.
+    pub(crate) fn set_hold_ends(&self, on: bool) {
+        self.state().tests.hold_ends = on;
+        self.changed.notify_waiters();
+    }
+
+    /// Waits while the test holds the attempts before they handle the end of their thread.
+    async fn hold_end(&self, changes: &crate::queue::Changes) {
+        /// Counts a held attempt until its drop (also the drop of its future).
+        struct Held<'a>(&'a Threads, &'a crate::queue::Changes);
+        impl Drop for Held<'_> {
+            fn drop(&mut self) {
+                self.0.state().tests.held_ends -= 1;
+                self.1.bump();
+            }
+        }
+        {
+            let mut state = self.state();
+            if !state.tests.hold_ends {
+                return;
+            }
+            state.tests.held_ends += 1;
+        }
+        let _held = Held(self, changes);
+        changes.bump();
+        loop {
+            let notified = self.changed.notified();
+            let mut notified = std::pin::pin!(notified);
+            notified.as_mut().enable();
+            if !self.state().tests.hold_ends {
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    /// Sets or clears the hold of the calls put back at the head after the drop of their place.
+    pub(crate) fn set_hold_requeue(&self, on: bool) {
+        self.state().tests.hold_requeue = on;
+        self.changed.notify_waiters();
+    }
+
+    /// Waits while the test holds the calls put back at the head.
+    async fn hold_requeue(&self, changes: &crate::queue::Changes) {
+        /// Counts a held call until its drop (also the drop of its future).
+        struct Held<'a>(&'a Threads, &'a crate::queue::Changes);
+        impl Drop for Held<'_> {
+            fn drop(&mut self) {
+                self.0.state().tests.held -= 1;
+                self.1.bump();
+            }
+        }
+        {
+            let mut state = self.state();
+            if !state.tests.hold_requeue {
+                return;
+            }
+            state.tests.held += 1;
+        }
+        let _held = Held(self, changes);
+        changes.bump();
+        loop {
+            let notified = self.changed.notified();
+            let mut notified = std::pin::pin!(notified);
+            notified.as_mut().enable();
+            if !self.state().tests.hold_requeue {
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    /// Makes the limits of the calls end only at `end_limits`.
+    pub(crate) fn hold_limits(&self) {
+        self.state().tests.hold_limits = true;
+    }
+
+    /// Wakes each held limit: a limit whose end on the pool's timer is past ends.
+    pub(crate) fn wake_limits(&self) {
+        self.limits.notify_waiters();
+    }
+
+    /// Ends the limit of each call whose limit started before now.
+    pub(crate) fn end_limits(&self) {
+        self.state().tests.limits_ended += 1;
+        self.limits.notify_waiters();
+    }
+
+    /// Records `text` with the requests of the calls: a step of the pool that a test waits for.
+    pub(crate) fn note_for_tests(&self, text: &str, changes: &crate::queue::Changes) {
+        self.state().tests.seen.push(text.to_string());
+        changes.bump();
+    }
+
+    /// The text of each request of the calls so far.
+    pub(crate) fn seen(&self) -> Vec<String> {
+        self.state().tests.seen.clone()
+    }
+
+    /// The places that calls hold on each thread.
+    pub(crate) fn calls(&self) -> Vec<usize> {
+        self.state().slots.values().map(|slot| slot.calls).collect()
+    }
+
+    /// The gate `name` of `__test.block(name)` on the thread of the slot `slot`.
+    pub(crate) fn gate(&self, slot: usize, name: &str) -> Option<Sender<()>> {
+        let thread = self.state().slots.get(slot).and_then(|entry| entry.thread.clone())?;
+        let runtime = thread.runtime();
+        runtime.as_ref().map(|runtime| runtime.gate_for_tests(name))
+    }
+}

@@ -12,7 +12,7 @@ import {
     type WriteOp,
 } from '../src/protocol.ts'
 import { bool, collection, defineSchema, and as ruleAnd, eq as ruleEq, isNull as ruleIsNull, lt as ruleLt, not as ruleNot, or as ruleOr, inList, type RuleExpr, text } from '../src/schema.ts'
-import { type FakeSocket, fakeSockets, READY_TIME, ready } from './fake-socket.ts'
+import { type FakeSocket, fakeSockets, fakeToken, READY_TIME, ready } from './fake-socket.ts'
 import { testId } from './helpers.ts'
 
 function insert(row: Record<string, unknown>): WriteOp[] {
@@ -115,19 +115,47 @@ describe('parseServerMessage', () => {
         ratePerSecond: 50,
         rateBurst: 200,
     }
-    const fullReady = { t: 'ready', protocol: 1, seq: 57, schemaVersion: 'a'.repeat(32), session: 'b'.repeat(32), resumed: true, time: READY_TIME, limits }
+    const user = { id: testId('alice'), role: 'member' }
+    const auth = { kind: 'user', mfa: false, scopes: null }
+    const fullReady = { t: 'ready', protocol: 1, seq: 57, schemaVersion: 'a'.repeat(32), session: 'b'.repeat(32), resumed: true, time: READY_TIME, user, auth, limits }
 
     it('reads a ready with every field', () => {
         expect(parseServerMessage(JSON.stringify(fullReady))).toEqual(fullReady)
+        const token = { ...fullReady, auth: { kind: 'api_token', mfa: false, scopes: ['read', 'write'] } }
+        expect(parseServerMessage(JSON.stringify(token))).toEqual(token)
     })
 
     it('refuses a ready that lacks a field or has a field of the wrong type', () => {
-        for (const key of ['protocol', 'seq', 'schemaVersion', 'session', 'resumed', 'time', 'limits']) {
+        for (const key of ['protocol', 'seq', 'schemaVersion', 'session', 'resumed', 'time', 'user', 'auth', 'limits']) {
             const { [key]: _removed, ...without } = fullReady as Record<string, unknown>
             expect(parseServerMessage(JSON.stringify(without)), key).toBeNull()
         }
         expect(parseServerMessage(JSON.stringify({ ...fullReady, resumed: 'yes' }))).toBeNull()
         expect(parseServerMessage(JSON.stringify({ ...fullReady, session: 1 }))).toBeNull()
+        // 1c spec section 9.2: `user` is {id, role}; `auth` is {kind, mfa, scopes} with a known kind.
+        for (const wrong of [
+            { user: { id: 1, role: 'member' } },
+            { user: { id: testId('alice') } },
+            { auth: { ...auth, kind: 'root' } },
+            { auth: { ...auth, mfa: 'no' } },
+            { auth: { kind: 'user', mfa: false } },
+            { auth: { ...auth, scopes: ['read', 3] } },
+        ]) {
+            expect(parseServerMessage(JSON.stringify({ ...fullReady, ...wrong })), JSON.stringify(wrong)).toBeNull()
+        }
+    })
+
+    it('reads a token frame (1c spec section 9.2), and refuses one that lacks a field', () => {
+        const frame = { t: 'token', id: 't1', token: 'eyJ.a.b', expiresAt: 1_765_400_000_000 }
+        expect(parseServerMessage(JSON.stringify(frame))).toEqual(frame)
+        for (const key of ['id', 'token', 'expiresAt'] as const) {
+            const { [key]: _left, ...without } = frame
+            expect(parseServerMessage(JSON.stringify(without)), key).toBeNull()
+        }
+        const request: ClientMessage = { t: 'token', id: 't1' }
+        const hello: ClientMessage = { t: 'hello', protocol: PROTOCOL_VERSION, token: 'eyJ.a.b' }
+        const codes: ServerErrorCode[] = ['invalid_token', 'token_expired', 'session_ended', 'user_disabled', 'not_allowed', 'insufficient_scope']
+        expect([request.t, hello.t, codes.length]).toEqual(['token', 'hello', 6])
     })
 
     it('reads the optional key limits of a ready (keyValues, keySetBytes, connectionKeyValues), and takes a ready with unknown fields', () => {
@@ -194,6 +222,43 @@ describe('parseServerMessage', () => {
         for (const wrong of [{ since: '57' }, { seq: null }, { rows: [1] }, { deletes: [3] }, { deletes: testId('n2') }, { sub: 9 }]) {
             expect(parseServerMessage(JSON.stringify({ ...delta, ...wrong })), JSON.stringify(wrong)).toBeNull()
         }
+    })
+})
+
+describe('the field and the reason of a failed write (protocol 6)', () => {
+    const connections: Connection[] = []
+    afterEach(() => {
+        for (const connection of connections.splice(0)) connection.close()
+        vi.useRealTimers()
+    })
+
+    it('reads field and reason of a writeResult error, and takes an error with neither', () => {
+        const rejected = { t: 'writeResult', id: 'w1', ok: false, error: { code: 'rejected', message: 'A note needs a title', field: 'title', reason: 'title_required' } }
+        expect(parseServerMessage(JSON.stringify(rejected))).toEqual(rejected)
+        const plain = { t: 'writeResult', id: 'w1', ok: false, error: { code: 'server_error', message: 'the server could not do this write' } }
+        expect(parseServerMessage(JSON.stringify(plain))).toEqual(plain)
+        const wrong = { t: 'writeResult', id: 'w1', ok: false, error: { code: 'rejected', message: 'x', field: 5 } }
+        expect(parseServerMessage(JSON.stringify(wrong))).toBeNull()
+    })
+
+    it('a rejected write gives a FerrobaseError with its field and reason', async () => {
+        vi.useFakeTimers()
+        const fakes = fakeSockets()
+        const connection = connect({ url: 'ws://fake/ws', auth: () => fakeToken('alice'), webSocketFactory: fakes.factory })
+        connections.push(connection)
+        const socket = fakes.sockets[0] as FakeSocket
+        socket.fireOpen()
+        socket.receive(ready())
+        const pending = connection.write([{ op: 'insert', collection: 'notes/notes', row: { id: testId('n1'), title: ' ' } }])
+        const sent = socket.frames().at(-1) as unknown as { id: string }
+        socket.receive({ t: 'writeResult', id: sent.id, ok: false, error: { code: 'rejected', message: 'A note needs a title', field: 'title', reason: 'title_required' } })
+        const error = await pending.then(
+            () => null,
+            (failure: unknown) => failure
+        )
+        expect(error).toBeInstanceOf(FerrobaseError)
+        const { code, message, field, reason } = error as FerrobaseError
+        expect({ code, message, field, reason }).toEqual({ code: 'rejected', message: 'A note needs a title', field: 'title', reason: 'title_required' })
     })
 })
 
@@ -421,7 +486,7 @@ describe('the filter of each frame that leaves the client', () => {
         vi.useFakeTimers()
         const fakes = fakeSockets()
         const reports: FerrobaseError[] = []
-        const connection = connect({ url: 'ws://fake/ws', userId: testId('alice'), webSocketFactory: fakes.factory, random: () => 0.5, onProtocolError: (error) => reports.push(error) })
+        const connection = connect({ url: 'ws://fake/ws', auth: () => fakeToken('alice'), webSocketFactory: fakes.factory, random: () => 0.5, onProtocolError: (error) => reports.push(error) })
         connections.push(connection)
         const socket = (index: number): FakeSocket => {
             const found = fakes.sockets[index]

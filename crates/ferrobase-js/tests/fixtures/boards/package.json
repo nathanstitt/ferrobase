@@ -1,0 +1,12 @@
+{
+    "name": "ferrobase-fixture-boards",
+    "private": true,
+    "version": "0.0.0",
+    "type": "module",
+    "dependencies": {
+        "@ferrobase/client": "link:../../../../../client"
+    },
+    "devDependencies": {
+        "typescript": "^5.8.0"
+    }
+}

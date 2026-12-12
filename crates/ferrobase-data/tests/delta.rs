@@ -78,7 +78,7 @@ fn items() -> CollectionName {
 }
 
 fn user(id: &str) -> User {
-    User { id: id.into(), role: "member".into() }
+    ferrobase_data::test_user(id, "member")
 }
 
 fn text(value: &str) -> Value {
@@ -91,6 +91,11 @@ struct TestClock(Arc<AtomicI64>);
 impl Clock for TestClock {
     fn now_ms(&self) -> i64 {
         self.0.load(Ordering::SeqCst)
+    }
+
+    /// No test of this file runs the job runner, so nothing waits on this clock: a wait never ends.
+    fn sleep_until(&self, _at_ms: i64) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
+        Box::pin(std::future::pending())
     }
 }
 
@@ -346,9 +351,10 @@ fn a_since_equal_to_the_current_number_gives_an_empty_delta_at_that_number() {
     let dir = tempfile::tempdir().unwrap();
     let db = open(dir.path());
     let alice = user(&test_id("alice"));
-    db.write(&alice, vec![item(&test_id("a"), None, &test_id("alice"), false, None), delete(&test_id("a"))]).unwrap();
-    let delta = delta_of(&db, &alice, 1);
-    assert_eq!((delta.rows.len(), delta.deletes.len(), delta.seq), (0, 0, 1));
+    db.write(&alice, vec![item(&test_id("a"), None, &test_id("alice"), false, None)]).unwrap(); // seq 1
+    db.write(&alice, vec![delete(&test_id("a"))]).unwrap(); // seq 2
+    let delta = delta_of(&db, &alice, 2);
+    assert_eq!((delta.rows.len(), delta.deletes.len(), delta.seq), (0, 0, 2));
 }
 
 #[test]
@@ -433,7 +439,8 @@ fn a_delta_of_more_than_10000_entries_is_refused_and_10000_is_not() {
         db.query_delta(&alice, &items(), None, 3).unwrap(),
         Resume::Delta(Delta { rows: Vec::new(), deletes: deletes_of(1, MAX_DELTA_ENTRIES), seq: 4, nodes: Vec::new() })
     );
-    db.write(&alice, vec![item(&test_id("z"), None, &test_id("alice"), false, None), delete(&test_id("z"))]).unwrap(); // seq 5: one more tombstone
+    db.write(&alice, vec![item(&test_id("z"), None, &test_id("alice"), false, None)]).unwrap(); // seq 5
+    db.write(&alice, vec![delete(&test_id("z"))]).unwrap(); // seq 6: one more tombstone
     assert_eq!(db.query_delta(&alice, &items(), None, 3).unwrap(), Resume::Refused(ResumeRefusal::TooLarge));
 }
 
@@ -697,7 +704,7 @@ fn every_bound_value_of_the_delta_statement_is_in_its_place() {
     let db = Database::open(&dir.path().join("data"), shelf_schema(), Options::default()).unwrap();
     let ddl = support::ddl(&shelf_schema());
     db.with_writer(move |conn| conn.execute_batch(&ddl)).unwrap().unwrap();
-    let editor = User { id: test_id("eve").into(), role: "editor".into() };
+    let editor = ferrobase_data::test_user(test_id("eve"), "editor");
     // Three commits before `since` (seq 1 to 3): they must not be in the delta.
     for name in ["old1", "old2", "old3"] {
         db.write(&editor, vec![shelf_row(&test_id(name), "north", "book", 10, "vellum")]).unwrap();
@@ -734,7 +741,7 @@ fn every_bound_value_of_the_delta_statement_is_in_its_place() {
         (vec![test_id("a"), test_id("c"), test_id("e"), test_id("f")], vec![test_id("b"), test_id("d")])
     );
     // Another role cannot read the note: a filter that names it is refused, not answered.
-    let reader = User { id: test_id("ray").into(), role: "reader".into() };
+    let reader = ferrobase_data::test_user(test_id("ray"), "reader");
     assert!(matches!(db.query_window_delta(&reader, &collection, Some(&filter), &window, since), Err(QueryError::InvalidExpression(_))));
 }
 

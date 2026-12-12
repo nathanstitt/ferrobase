@@ -8,12 +8,14 @@
 //! `commit` frame of the last write, then `Hub::aggregates_settled`, then a `ping` and its `pong`.
 use std::{collections::BTreeMap, time::Duration};
 
-use ferrobase_data::{Expr, Group, Hooks, HooksFactory, NoHooks, Scalar, User, read_condition};
+use ferrobase_data::{Expr, Group, Scalar, User, read_condition};
 use ferrobase_sync::{
     limits::{HubConfig, Limits},
     protocol::{ClientMessage, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION, ServerMessage},
     server::{CLOSE_UNSUPPORTED_PROTOCOL, MAX_AGGREGATES, MAX_SUBSCRIPTIONS},
-    test_support::{Client, Held, PROJECTS_SCHEMA, TestServer, start_with_aggregate_interval, start_with_config, test_id},
+    test_support::{
+        Client, Held, PROJECTS_SCHEMA, TestAuthenticator, TestServer, start_with_aggregate_interval, start_with_config, test_id,
+    },
 };
 use futures_util::FutureExt;
 use serde_json::{Value, json};
@@ -44,22 +46,18 @@ const SCHEMA: &str = r#"{
 /// The largest int that a client can hold exactly: 2^53 - 1.
 const MAX_INT: i64 = 9_007_199_254_740_991;
 
-fn no_hooks() -> HooksFactory {
-    Box::new(|| Box::new(NoHooks) as Box<dyn Hooks>)
-}
-
 fn alice() -> User {
-    User { id: test_id("alice").into(), role: "member".into() }
+    ferrobase_data::test_user(test_id("alice"), "member")
 }
 
 /// A server whose aggregates run again only after an hour: the tests of part 1 see no `aggChange`.
 async fn serve() -> TestServer {
-    start_with_aggregate_interval(SCHEMA, no_hooks(), Duration::from_secs(3600)).await
+    start_with_aggregate_interval(SCHEMA, Duration::from_secs(3600)).await
 }
 
 /// A server whose dirty aggregates run again at the first free turn of their connection's loop.
 async fn serve_live() -> TestServer {
-    start_with_aggregate_interval(SCHEMA, no_hooks(), Duration::ZERO).await
+    start_with_aggregate_interval(SCHEMA, Duration::ZERO).await
 }
 
 fn item(id: &str, owner: &str, amount: i64) -> Value {
@@ -221,7 +219,7 @@ async fn a_null_group_by_or_null_measures_on_the_wire_is_invalid_message_with_th
 async fn protocol_2_is_unsupported_with_the_range_6_to_6() {
     let server = serve().await;
     let mut client = Client::connect_raw(server.port).await;
-    client.send(json!({"t": "hello", "protocol": 2, "userId": test_id("alice")})).await;
+    client.send(json!({"t": "hello", "protocol": 2, "token": TestAuthenticator::token(&test_id("alice"))})).await;
     let error = client.next().await;
     assert_eq!(error["code"], "unsupported_protocol", "{error}");
     assert_eq!(error["supported"], json!({"min": 6, "max": 6}), "{error}");
@@ -233,7 +231,7 @@ async fn a_version_1_client_is_refused_before_it_can_send_agg_and_the_server_goe
     let server = serve().await;
     server.write_as(&alice(), json!([item(&test_id("i1"), &test_id("alice"), 5)])).unwrap();
     let mut old = Client::connect_raw(server.port).await;
-    old.send(json!({"t": "hello", "protocol": 1, "userId": test_id("alice")})).await;
+    old.send(json!({"t": "hello", "protocol": 1, "token": TestAuthenticator::token(&test_id("alice"))})).await;
     let answer = old.next().await;
     assert_eq!((answer["t"].as_str(), answer["code"].as_str()), (Some("error"), Some("unsupported_protocol")), "{answer}");
     assert_eq!(answer["supported"], json!({"min": 6, "max": 6}), "{answer}");
@@ -336,7 +334,7 @@ async fn the_aggregate_runs_for_the_session_user_not_a_claim() {
     assert_eq!(a.next().await["groups"], json!([{"key": [], "values": {"n": 2}}]));
     assert_eq!(b.next().await["groups"], json!([{"key": [], "values": {"n": 1}}]));
     // A field of the message that names a user is not a field of the message.
-    a.send(json!({"t": "agg", "id": "a2", "userId": test_id("bob"), "collection": "notes/drafts", "where": null, "measures": [{"fn": "count", "as": "n"}]})).await;
+    a.send(json!({"t": "agg", "id": "a2", "user": test_id("bob"), "collection": "notes/drafts", "where": null, "measures": [{"fn": "count", "as": "n"}]})).await;
     assert_eq!(a.next().await["code"], "invalid_message");
 }
 
@@ -522,7 +520,7 @@ async fn ninety_nine_subscriptions_and_one_aggregate_fill_the_subscription_limit
 #[tokio::test]
 async fn an_agg_takes_a_token_of_the_message_bucket() {
     let limits = Limits { rate_per_second: 0, rate_burst: 4, ..Limits::default() };
-    let server = start_with_config(SCHEMA, no_hooks(), HubConfig { limits, ..HubConfig::default() }).await;
+    let server = start_with_config(SCHEMA, HubConfig { limits, ..HubConfig::default() }).await;
     let (mut client, _) = connect_v(&server, PROTOCOL_VERSION, &test_id("alice")).await;
     // `hello` took one of 4: three aggregates, then the bucket is empty.
     for index in 0..3 {
@@ -861,9 +859,9 @@ async fn a_live_aggregate_past_1000_groups_ends_with_too_many_groups() {
 /// changes the aggregate of `notes`. A cascade and a `setNull` of one commit change it too.
 #[tokio::test]
 async fn a_change_of_a_dependency_of_an_exists_rule_changes_the_aggregate() {
-    let server = start_with_aggregate_interval(PROJECTS_SCHEMA, no_hooks(), Duration::ZERO).await;
+    let server = start_with_aggregate_interval(PROJECTS_SCHEMA, Duration::ZERO).await;
     server.add_user_with_role(&test_id("carol"), "admin");
-    let carol = User { id: test_id("carol").into(), role: "admin".into() };
+    let carol = ferrobase_data::test_user(test_id("carol"), "admin");
     let insert = |collection: &str, row: Value| json!({"op": "insert", "collection": collection, "row": row});
     let note = |id: &str, project: &str, origin: Value| {
         insert("notes/notes", json!({"id": id, "project": project, "title": id, "owner": test_id("carol"), "origin": origin}))
@@ -1110,9 +1108,9 @@ async fn a_rerun_runs_while_every_feed_permit_is_held() {
 /// dependent subscription gives its `change` frames and its `commit` frame.
 #[tokio::test]
 async fn a_feed_query_runs_while_every_aggregate_permit_is_held() {
-    let server = start_with_aggregate_interval(PROJECTS_SCHEMA, no_hooks(), Duration::ZERO).await;
+    let server = start_with_aggregate_interval(PROJECTS_SCHEMA, Duration::ZERO).await;
     server.add_user_with_role(&test_id("carol"), "admin");
-    let carol = User { id: test_id("carol").into(), role: "admin".into() };
+    let carol = ferrobase_data::test_user(test_id("carol"), "admin");
     let insert = |collection: &str, row: Value| json!({"op": "insert", "collection": collection, "row": row});
     let note = |id: &str| {
         insert("notes/notes", json!({"id": id, "project": test_id("p1"), "title": id, "owner": test_id("carol"), "origin": null}))
@@ -1221,7 +1219,7 @@ async fn the_peak_of_sub_queries_counts_agg_and_stays_within_the_permits() {
         limits: Limits { sub_queries: 1, aggregate_interval: Duration::from_secs(3600), ..Limits::default() },
         ..HubConfig::default()
     };
-    let server = start_with_config(SCHEMA, no_hooks(), config).await;
+    let server = start_with_config(SCHEMA, config).await;
     assert_eq!(server.hub.sub_queries().peak, 0);
     let mut clients = Vec::new();
     for user in [test_id("alice"), test_id("bob"), test_id("alice")] {

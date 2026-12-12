@@ -75,7 +75,7 @@ import { writtenSizeOf } from '../src/collection.ts'
 import { registryOf } from '../src/registry.ts'
 import schema from './fixtures/keyprop/schema.ts'
 import { FrameGate } from './frame-gate.ts'
-import { keyLoadOf, mounted, nameOf, testId } from './helpers.ts'
+import { connectAs, keyLoadOf, mounted, nameOf, testId } from './helpers.ts'
 import { startServer, type TestServer } from './server.ts'
 
 const PEOPLE = 'keyprop/people'
@@ -345,7 +345,7 @@ describe('key subscriptions: the property against the real server', () => {
         const plainSub = (wireId: string) => gate.sent.some((held) => held.frame.t === 'sub' && held.frame.id === wireId && held.frame.keys === undefined)
         const alice = connect({
             url: server.wsUrl,
-            userId: ALICE,
+            auth: (reason) => server.tokenFor(ALICE, reason === 'refused'),
             webSocketFactory: gate.factory,
             random: () => 0.5,
             pingAfterMs: 1e9,
@@ -385,7 +385,7 @@ describe('key subscriptions: the property against the real server', () => {
         // Bob's connection: not gated; its gate lets every frame through, so that the test reads the number of each
         // of his writes.
         let writerGate = new FrameGate({ pass: () => true })
-        let writer = connect({ url: server.wsUrl, userId: BOB, webSocketFactory: writerGate.factory })
+        let writer = connectAs(server, BOB, {webSocketFactory: writerGate.factory })
         let lastWrite = 0
         const writeSeqs = (frames: { frame: Record<string, unknown> }[]) => frames.filter((held) => held.frame.t === 'writeResult' && typeof held.frame.seq === 'number').map((held) => Number(held.frame.seq))
 
@@ -682,7 +682,7 @@ describe('key subscriptions: the property against the real server', () => {
 
         // A fresh read of the rows of the run that Alice may read: a new connection, one plain `sub` for each collection.
         async function truth(): Promise<Record<string, Map<string, Row>>> {
-            const reader = connect({ url: server.wsUrl, userId: ALICE })
+            const reader = connectAs(server, ALICE)
             try {
                 const read = (collection: string) =>
                     new Promise<Row[]>((resolve, reject) => {
@@ -1112,7 +1112,7 @@ describe('key subscriptions: the property against the real server', () => {
                 await server.restart()
                 writer.close()
                 writerGate = new FrameGate({ pass: () => true })
-                writer = connect({ url: server.wsUrl, userId: BOB, webSocketFactory: writerGate.factory })
+                writer = connectAs(server, BOB, {webSocketFactory: writerGate.factory })
             } else if (roll < 0.45) {
                 await bobStep()
             } else if (roll < 0.55) {
@@ -1433,9 +1433,9 @@ describe('key subscriptions: the property against the real server', () => {
             const boardId = testId('M143board')
             // The frames of the first socket pass; the frames of the next socket wait in the gate.
             const gate = new FrameGate({ pass: (_frame, socket) => socket === 0 })
-            const alice = connect({ url: server.wsUrl, userId: ALICE, webSocketFactory: gate.factory, random: () => 0.5, pingAfterMs: 1e9 })
+            const alice = connectAs(server, ALICE, {webSocketFactory: gate.factory, random: () => 0.5, pingAfterMs: 1e9 })
             const boards = createFerrobaseCollection({ connection: alice, package: 'keyprop', collection: schema.boards })
-            const writer = connect({ url: server.wsUrl, userId: BOB })
+            const writer = connectAs(server, BOB)
             try {
                 await writer.write([{ op: 'insert', collection: BOARDS, row: { id: boardId, run: tag, private: false, owner: BOB, title: 'first', lead: null } }])
                 await writer.write([{ op: 'update', collection: BOARDS, id: boardId, set: { title: 'second' } }])
@@ -1479,10 +1479,10 @@ describe('key subscriptions: the property against the real server', () => {
             const boardId = testId('M494board')
             const cardId = testId('M494card')
             const gate = new FrameGate({ pass: (_frame, socket) => socket === 0 })
-            const alice = connect({ url: server.wsUrl, userId: ALICE, webSocketFactory: gate.factory, random: () => 0.5, pingAfterMs: 1e9 })
+            const alice = connectAs(server, ALICE, {webSocketFactory: gate.factory, random: () => 0.5, pingAfterMs: 1e9 })
             const cards = createFerrobaseCollection({ connection: alice, package: 'keyprop', collection: schema.cards })
-            const writer = connect({ url: server.wsUrl, userId: BOB })
-            const reader = connect({ url: server.wsUrl, userId: ALICE })
+            const writer = connectAs(server, BOB)
+            const reader = connectAs(server, ALICE)
             try {
                 await writer.write([{ op: 'insert', collection: BOARDS, row: { id: boardId, run: tag, private: false, owner: BOB, title: 'board', lead: null } }])
                 const query = mounted(createLiveQueryCollection((q) => q.from({ card: cards }).where(({ card }) => eq(card.run, tag))))

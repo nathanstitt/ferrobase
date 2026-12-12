@@ -798,13 +798,15 @@ fn a_rule_with_exists_keeps_the_256_node_limit() {
 }
 
 #[test]
-fn in_with_more_than_100_literals_or_without_a_field_first_is_refused() {
+fn in_with_more_than_100_literals_or_a_null_is_refused_and_a_user_value_first_is_accepted() {
     let literals = |count: usize| (0..count).map(|i| i.to_string()).collect::<Vec<_>>().join(",");
     assert!(Schema::from_compiled(&package("notes"), &members_and_notes(&format!(r#"{{"title":{{"_in":[{}]}}}}"#, literals(100)))).is_ok());
     let error = refused_read(&format!(r#"{{"title":{{"_in":[{}]}}}}"#, literals(101)));
     assert!(error.contains(r#""_in" takes at most 100 literals"#), "{error}");
-    let error = refused_read(r#"{"_user":{"id":{"_in":["a"]}}}"#);
-    assert!(error.contains(r#""_in" needs a field"#), "{error}");
+    // A rule takes a user value first: the core's manager roles (part 1c, spec 5.1).
+    assert!(Schema::from_compiled(&package("notes"), &members_and_notes(r#"{"_user":{"role":{"_in":["owner","admin"]}}}"#)).is_ok());
+    let error = refused_read(r#"{"_user":{"role":{"_in":["a",null]}}}"#);
+    assert!(error.contains("a list cannot hold null"), "{error}");
 }
 
 #[test]

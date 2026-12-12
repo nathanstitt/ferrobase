@@ -138,7 +138,28 @@ export const LIMITS = {
 /** The server's clock in the `ready` of `ready()` (ms since the Unix epoch). */
 export const READY_TIME = 1_800_000_000_000
 
+/** The `user` and the `auth` of the `ready` of `ready()` (1c spec section 9.2). */
+export const READY_USER = { id: '01JEXAMPLE0000000000000001', role: 'member' }
+export const READY_AUTH = { kind: 'user', mfa: false, scopes: null }
+
+/** The token of a `hello` to a fake socket: `test:<user>` (the form of the Rust tests' authenticator). */
+export function fakeToken(user: string): string {
+    return `test:${user}`
+}
+
+/** The user that the token of the first `hello` on `socket` names ({@link fakeToken}). */
+export function helloUser(socket: FakeSocket): string {
+    const hello = socket.frames().find((frame) => frame.t === 'hello') as { token?: unknown } | undefined
+    if (typeof hello?.token !== 'string' || !hello.token.startsWith('test:')) throw new Error('no hello with a fake token on this socket')
+    return hello.token.slice('test:'.length)
+}
+
+/** A `ready` frame for the user of the `hello` on `socket` (the other arguments as {@link ready}). */
+export function readyFor(socket: FakeSocket, seq = 0, session = 'a'.repeat(32), resumed = false, limits: object = LIMITS, time = READY_TIME): object {
+    return { ...ready(seq, session, resumed, limits, time), user: { id: helloUser(socket), role: 'member' } }
+}
+
 /** A `ready` frame of the client's protocol, with the fields that the client reads. */
 export function ready(seq = 0, session = 'a'.repeat(32), resumed = false, limits: object = LIMITS, time = READY_TIME): object {
-    return { t: 'ready', protocol: PROTOCOL_VERSION, seq, schemaVersion: 'b'.repeat(32), session, resumed, time, limits }
+    return { t: 'ready', protocol: PROTOCOL_VERSION, seq, schemaVersion: 'b'.repeat(32), session, resumed, time, user: READY_USER, auth: READY_AUTH, limits }
 }

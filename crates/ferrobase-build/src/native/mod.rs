@@ -9,7 +9,8 @@
 //! else runs the Reanimated worklets transform (only when the app has `react-native-worklets`), and it
 //! lowers block scoping in the final chunk (`render_chunk`), because Hermes
 //! gives a loop one binding for all its turns. The guards of the web build stay: the read rule
-//! (`crate::sources`), and the refusal of server code (`ferrobase:server` and a package's `server.*`).
+//! (`crate::sources`), and the refusal of server code (`ferrobase:server`, a file under `<app>/server/`, and a
+//! package's `server.*` until the old hook path goes).
 use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet},
@@ -311,8 +312,8 @@ struct NativePlugin {
     resolved: Arc<Mutex<Resolutions>>,
     /// In dev mode, the modules with a top-level `await` and their parsed text ([`Findings::top_level_await`]).
     top_level_await: Arc<Mutex<BTreeMap<String, String>>>,
-    /// The canonical directories of the app's packages: a file in one of them with the stem `server` is server code.
-    package_roots: BTreeSet<PathBuf>,
+    /// The app's server code by canonical path (`crate::server_module::ServerCode`).
+    server_code: crate::server_module::ServerCode,
     /// The source of `virtual:one-entry-native`. A full build of dev mode replaces it (`dev::DevNative::full_build`).
     entry_code: Arc<Mutex<String>>,
     /// The app's tsconfig, for the read rule of an alias and the message of an import that does not resolve.
@@ -387,7 +388,7 @@ impl NativePlugin {
     fn is_server_file(&self, id: &str) -> bool {
         let (file, _) = split_query(id);
         let canonical = Path::new(file).canonicalize().unwrap_or_else(|_| PathBuf::from(file));
-        crate::server_bundle::is_server_code(&self.package_roots, &canonical)
+        self.server_code.contains(&canonical)
     }
 
     /// The module of the CSS file `file`: uniwind's native style module when the file has `@import "uniwind"` and the
@@ -532,6 +533,17 @@ impl Plugin for NativePlugin {
         }
         if args.specifier == SERVER_MODULE {
             return Err(self.refuse(importer, args.specifier));
+        }
+        // No import skips the read rule because its importer is virtual (see `crate::sources::virtual_importer`). The
+        // dev shell and the native preamble are not app text: the build writes them and fixes their imports.
+        let own_dev_module = importer == dev_stubs::SHELL_RESOLVED || importer == NATIVE_PREAMBLE_RESOLVED;
+        if let Some(label) = crate::sources::virtual_importer(importer).filter(|_| !own_dev_module) {
+            let error = BuildError::UnsupportedImport {
+                importer: label.to_string(),
+                import: args.specifier.to_string(),
+                reason: crate::sources::VIRTUAL_IMPORTER_REASON.to_string(),
+            };
+            return Err(self.fail(format!("{label}\0{}", args.specifier), error));
         }
         if is_one_scale_import(args.specifier) {
             let file = display(&self.app, Path::new(split_query(importer).0));
@@ -833,7 +845,7 @@ struct NativeInputs<'a> {
 ///
 /// # Errors
 ///
-/// The error of `server_bundle::package_roots`.
+/// The error of `react_compiler::source_packages`.
 fn plugin(
     inputs: &NativeInputs<'_>,
     step: Option<Arc<Step>>,
@@ -856,7 +868,7 @@ fn plugin(
         assets: findings.assets.clone(),
         resolved: findings.resolved.clone(),
         top_level_await: findings.top_level_await.clone(),
-        package_roots: crate::server_bundle::package_roots(app)?,
+        server_code: crate::server_module::ServerCode::load(app),
         entry_code: inputs.entry_code.clone(),
         tsconfig: inputs.tsconfig.cloned(),
         errors: findings.errors.clone(),

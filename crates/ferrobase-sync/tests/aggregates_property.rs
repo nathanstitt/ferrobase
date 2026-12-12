@@ -38,9 +38,7 @@ use std::{
     time::Duration,
 };
 
-use ferrobase_data::{
-    AggregateFn, AggregateQuery, CollectionName, Expr, Group, Hooks, HooksFactory, MAX_INT, Measure, NoHooks, Scalar, User,
-};
+use ferrobase_data::{AggregateFn, AggregateQuery, CollectionName, Expr, Group, MAX_INT, Measure, Scalar, User};
 use ferrobase_sync::test_support::{
     Client, Deletes, Held, HeldAggregates, TEST_SCHEMA_VERSION, TestServer, name_of, start_with_aggregate_interval, test_id,
 };
@@ -748,7 +746,7 @@ impl Run<'_> {
             })
             .collect();
         let frames: Vec<Value> = fitted.iter().map(op_json).collect();
-        let writer = User { id: user_id(user).into(), role: "member".into() };
+        let writer = ferrobase_data::test_user(user_id(user), "member");
         if self.server().write_as(&writer, Value::Array(frames)).is_ok() {
             add(&self.counts.commits);
             for op in &fitted {
@@ -769,7 +767,7 @@ impl Run<'_> {
         let rows: Vec<Value> = (0..FLOOD_ROWS)
             .map(|index| json!({"op": "insert", "collection": ITEMS, "row": {"id": test_id(&format!("f{index:04}")), "owner": test_id("alice"), "cat": "a", "n": 1, "private": false}}))
             .collect();
-        let alice = User { id: test_id("alice").into(), role: "member".into() };
+        let alice = ferrobase_data::test_user(test_id("alice"), "member");
         if self.server().write_as(&alice, Value::Array(rows)).is_ok() {
             add(&self.counts.floods);
             add(&self.counts.commits);
@@ -1069,12 +1067,8 @@ impl Run<'_> {
     }
 }
 
-fn no_hooks() -> HooksFactory {
-    Box::new(|| Box::new(NoHooks) as Box<dyn Hooks>)
-}
-
 async fn run(case: Case, counts: &Counts, defect: Defect) {
-    let server = start_with_aggregate_interval(SCHEMA, no_hooks(), Duration::ZERO).await;
+    let server = start_with_aggregate_interval(SCHEMA, Duration::ZERO).await;
     server.add_users(&[test_id("carol")]);
     let deletes = Deletes::default();
     let mut next = 0;
@@ -1083,7 +1077,7 @@ async fn run(case: Case, counts: &Counts, defect: Defect) {
         .iter()
         .enumerate()
         .map(|(index, kind)| Conn {
-            user: User { id: user_id(index).into(), role: "member".into() },
+            user: ferrobase_data::test_user(user_id(index), "member"),
             client: None,
             aggs: kind
                 .aggs

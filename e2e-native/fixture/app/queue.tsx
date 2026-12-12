@@ -2,8 +2,11 @@
 // on a device, stored by `sqliteQueue(open)` on op-sqlite. The step queue-write taps two writes with no server; the
 // step queue-read starts the app again with a server, which applies the stored writes. The rows come only from the
 // server (a plain subscription, no TanStack DB collection): `rows=2` with both titles proves that the server stored
-// each write one time.
+// each write one time. The connection signs in as Alice with her password (plan Task 19: a `hello` carries a token):
+// with no server the sign-in fails, and the queue of the last user (Alice) holds the writes; with a server the
+// sign-in opens the socket.
 import { type Connection, connect, newId, type QueueStorage, type QueueStore, type Row } from '@ferrobase/client'
+import { createAuth, memoryStorage, type TokenStorage } from '@ferrobase/client/auth'
 import { sqliteQueue } from '@ferrobase/client/sqlite-queue'
 import { open } from '@op-engineering/op-sqlite'
 import { useEffect, useRef, useState } from 'react'
@@ -14,8 +17,28 @@ import { serverUrl } from '../lib/server-url'
 // A debug bundle takes its server from its origin; e2e-native/run.sh gives each other build the address of the server
 // that it starts (lib/server-url.ts).
 const SERVER = serverUrl()
-// Alice of the example app (`--dev-user` of the runner's server).
+// The HTTP origin of the same server, for the sign-in: the socket address without `ws` and `/ws`.
+const HTTP_SERVER = SERVER.replace(/^ws/, 'http').replace(/\/ws$/, '')
+// Alice of the example app, whom e2e-native/run.sh makes with `ferrobase auth create-user` before `serve`
+// (example/lib/users.ts).
 const USER_ID = '0616C696365000000000000000'
+const EMAIL = 'alice@example.test'
+const PASSWORD = 'alice example password 1'
+
+/**
+ * The plain store of the auth module, with Alice as the last user (the key `ferrobase.user.<hash of the URL>`): the
+ * step queue-write, with no server and no sign-in, opens her queue as an offline cold start does (ruling R-d).
+ */
+function aliceLast(): TokenStorage {
+    const values = new Map<string, string>()
+    return {
+        get: async (key) => values.get(key) ?? (key.startsWith('ferrobase.user.') ? USER_ID : null),
+        async set(key, value) {
+            if (value === null) values.delete(key)
+            else values.set(key, value)
+        },
+    }
+}
 
 /**
  * `storage` with a count of the entries that its stores took: an entry counts when `add` resolved, so it is on the
@@ -43,6 +66,8 @@ function countingStored(storage: QueueStorage, onStored: () => void): QueueStora
                 dismiss: (key) => store.dismiss(key),
                 setLimits: (limits) => store.setLimits(limits),
                 onAdopted: (listener) => store.onAdopted(listener),
+                markClear: () => store.markClear(),
+                clearPending: () => store.clearPending(),
                 destroy: () => store.destroy(),
                 close: () => store.close(),
             }
@@ -77,9 +102,15 @@ function useQueuePage() {
             log(`queue stored=${stored}`)
             setShown((before) => ({ ...before, stored }))
         })
+        const auth = createAuth({ url: HTTP_SERVER, storage: memoryStorage(), plainStorage: aliceLast() })
+        // With no server this fails, and the connection waits for a sign-in; the queue still takes the writes.
+        auth.signIn(EMAIL, PASSWORD).then(
+            () => log('queue signed in'),
+            (error: unknown) => log(`queue sign-in failed ${String(error)}`)
+        )
         const made = connect({
             url: SERVER,
-            userId: USER_ID,
+            auth,
             queue: storage,
             onProtocolError: (error) => log(`queue error ${error.code} ${error.message}`),
             // The platform's reason when a socket closes (the client does not show it; React Native puts the reason

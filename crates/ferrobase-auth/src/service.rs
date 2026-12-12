@@ -1,0 +1,1064 @@
+//! [`Auth`]: the one value of the auth service. [`Auth::open`] is its one constructor (decision P9): it checks the
+//! master key against the database, loads the signing keys, makes the password hasher and the throttle, and fills the
+//! ended-session set from `_sessions` (spec 9.4) before the server listens. It starts the three timers of a session
+//! (spec 8, 10): the trim, the write of `last_used_at`, and the reload of the keys.
+use std::{
+    collections::HashMap,
+    fmt,
+    net::IpAddr,
+    path::PathBuf,
+    sync::{
+        Arc, Mutex, PoisonError, RwLock, Weak,
+        atomic::{AtomicU64, Ordering},
+    },
+};
+
+use ferrobase_data::{Clock, Database, UserId};
+use ferrobase_sync::{
+    auth::{SessionKind, Sockets},
+    time::{Every, Timer},
+};
+use serde::Serialize;
+use serde_json::json;
+
+use crate::{
+    AuthError, AuthResult,
+    events::{EventFields, Source, record_in},
+    keys::SigningKeys,
+    mail::{Mail, MailKind, Mailer},
+    password::Hasher,
+    secrets::MasterKey,
+    settings::{AuthSettings, SignInWith},
+    throttle::Throttle,
+    trim::TimerReport,
+};
+
+/// The reports that the channel of the timers keeps for a slow receiver.
+const REPORTS: usize = 64;
+
+/// What [`Auth::open`] takes.
+pub struct AuthParts {
+    /// The database, after `schema::install`.
+    pub db: Arc<Database>,
+    /// The data directory (the capture file of mail is there).
+    pub data: PathBuf,
+    /// The start-time settings.
+    pub settings: AuthSettings,
+    /// The master key.
+    pub master: MasterKey,
+    /// The clock and the waits.
+    pub timer: Arc<dyn Timer>,
+    /// Where mail goes.
+    pub mailer: Arc<dyn Mailer>,
+    /// How an end reaches the sockets.
+    pub sockets: Arc<dyn Sockets>,
+}
+
+/// Who does an operation (decision P5).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Actor {
+    /// A signed-in user.
+    User {
+        /// The user.
+        id: UserId,
+        /// The session of the request, or the id of its API token when `api_token`.
+        session: String,
+        /// True for a superuser.
+        superuser: bool,
+        /// The role.
+        role: String,
+        /// True when the request came with an API token (spec 22): `session` is then the token's id.
+        api_token: bool,
+    },
+    /// The CLI, through the control socket or with no server.
+    Cli {
+        /// The uid of the caller.
+        uid: u32,
+    },
+    /// The server itself (a limit, a trim, a user change of another path).
+    System,
+}
+
+/// What a route keeps of the client of a request.
+#[derive(Debug, Clone, Copy)]
+pub struct Request<'a> {
+    /// The client address.
+    pub ip: IpAddr,
+    /// The user agent, at most 256 characters.
+    pub user_agent: &'a str,
+    /// True when the request has an `Origin` (a browser): the refresh token goes in the cookie.
+    pub browser: bool,
+}
+
+/// The user in a session answer (spec 12).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UserView {
+    /// The id.
+    pub id: String,
+    /// The shown name.
+    pub name: String,
+    /// The email.
+    pub email: Option<String>,
+    /// The username.
+    pub username: Option<String>,
+    /// The role.
+    pub role: String,
+    /// True for a superuser.
+    pub superuser: bool,
+    /// True when the email was verified.
+    pub email_verified: bool,
+}
+
+/// The session in a session answer (spec 12).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionView {
+    /// The session id.
+    pub id: String,
+    /// `user` or `impersonation`.
+    pub kind: &'static str,
+    /// True when the session used a second factor.
+    pub mfa: bool,
+    /// The time of the last proof of identity, in milliseconds.
+    pub proved_at: i64,
+}
+
+/// A session answer (spec 12): the access token, and the refresh token for the route to put in the body or the cookie.
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionAnswer {
+    /// The access token.
+    pub access_token: String,
+    /// When the access token stops working, in milliseconds.
+    pub expires_at: i64,
+    /// The refresh token: `None` when the answer makes no new one (a cookie refresh in the grace time).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub refresh_token: Option<String>,
+    /// The user.
+    pub user: UserView,
+    /// The session.
+    pub session: SessionView,
+}
+
+impl fmt::Debug for SessionAnswer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SessionAnswer").field("user", &self.user).field("session", &self.session).finish_non_exhaustive()
+    }
+}
+
+/// The purpose of a pending step (spec 19.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PendingPurpose {
+    /// The user enters a code.
+    MfaVerify,
+    /// The user enrols a second factor.
+    MfaEnrol,
+}
+
+/// A pending step (spec 19.1).
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingAnswer {
+    /// The pending token.
+    pub token: String,
+    /// What the step is for.
+    pub purpose: PendingPurpose,
+    /// When the step ends, in milliseconds.
+    pub expires_at: i64,
+}
+
+impl fmt::Debug for PendingAnswer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PendingAnswer").field("purpose", &self.purpose).field("expires_at", &self.expires_at).finish_non_exhaustive()
+    }
+}
+
+/// The result of a first factor: a session, or a pending step when a second factor is necessary (Task 25).
+#[derive(Debug, Clone)]
+pub enum SignedIn {
+    /// A session.
+    Session(SessionAnswer),
+    /// A pending step.
+    Pending(PendingAnswer),
+}
+
+/// The caller of a bearer route: the claims of its access token (no database row was read), or the row of its API
+/// token.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Caller {
+    /// The user.
+    pub user: UserId,
+    /// The session.
+    pub session: String,
+    /// The kind of the session.
+    pub kind: SessionKind,
+    /// The scopes of an API token (`session` is then the token's id); `None` for a session.
+    pub scopes: Option<ferrobase_sync::auth::Scopes>,
+}
+
+/// A provider in R1.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ProviderView {
+    /// The provider id.
+    pub id: String,
+    /// `oidc` or `github`.
+    pub kind: String,
+    /// The shown name.
+    pub name: String,
+}
+
+/// The answer of R1.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConfigView {
+    /// `email` or `username`.
+    pub sign_in_with: &'static str,
+    /// True when OTP sign-in is on.
+    pub otp: bool,
+    /// The fewest characters of a password.
+    pub password_min_length: u32,
+    /// The enabled providers.
+    pub providers: Vec<ProviderView>,
+    /// True while no superuser exists.
+    pub setup_required: bool,
+}
+
+/// The ended-session set (spec 9.4, D12): each ended session id, until no access token of the session can be valid.
+#[derive(Default)]
+pub(crate) struct EndedSet {
+    /// The session id and the time after which it can be forgotten, in milliseconds.
+    ids: Mutex<HashMap<String, i64>>,
+}
+
+impl EndedSet {
+    pub(crate) fn add(&self, ids: impl IntoIterator<Item = (String, i64)>, now: i64) {
+        let mut map = self.ids.lock().unwrap_or_else(PoisonError::into_inner);
+        // Forget the ids whose access tokens all expired. A clock that went back keeps them longer, never shorter.
+        map.retain(|_, until| *until > now);
+        for (id, until) in ids {
+            let entry = map.entry(id).or_insert(until);
+            *entry = (*entry).max(until);
+        }
+    }
+
+    pub(crate) fn contains(&self, id: &str) -> bool {
+        self.ids.lock().unwrap_or_else(PoisonError::into_inner).contains_key(id)
+    }
+}
+
+/// The auth service.
+pub struct Auth {
+    pub(crate) this: Weak<Auth>,
+    pub(crate) db: Arc<Database>,
+    pub(crate) settings: Arc<AuthSettings>,
+    /// The master key and its sub-keys behind one lock (spec 10): the rotation swaps them at once. Read it with
+    /// [`Auth::master`], which holds the lock only for the copy of the `Arc`, so no caller waits on the writer while
+    /// it holds the lock.
+    master: RwLock<Arc<MasterKey>>,
+    /// The key operations (`key.rotate`, `key.rotate_master`) run one at a time.
+    pub(crate) key_ops: Mutex<()>,
+    pub(crate) timer: Arc<dyn Timer>,
+    pub(crate) mailer: Arc<dyn Mailer>,
+    pub(crate) sockets: Arc<dyn Sockets>,
+    pub(crate) keys: SigningKeys,
+    pub(crate) hasher: Hasher,
+    pub(crate) throttle: Arc<Throttle>,
+    pub(crate) ended: EndedSet,
+    /// The `iss` of the access tokens: the origin of the public URL.
+    pub(crate) issuer: String,
+    /// The `aud` of the access tokens: the database id as decimal text.
+    pub(crate) audience: String,
+    /// The uses of access tokens that the timer did not write yet: the session id and the latest time (spec 8, D8).
+    pub(crate) pending_use: Mutex<HashMap<String, i64>>,
+    /// The statements that wrote `last_used_at` from [`Auth::pending_use`] so far.
+    pub(crate) last_used_statements: AtomicU64,
+    /// When the keys were last loaded for an unknown `kid` (spec 10).
+    pub(crate) kid_reload: Mutex<crate::sessions::KidReloads>,
+    /// The reports of the timers.
+    pub(crate) reports: tokio::sync::broadcast::Sender<TimerReport>,
+    /// The timers of [`Auth::open`]; they stop when the service is dropped.
+    pub(crate) timers: Mutex<Vec<Every>>,
+    /// The setup token of this start (spec 16.2).
+    pub(crate) setup: crate::setup::SetupSlot,
+    /// The tasks after a commit: the mails, and the lookup of R13 (spec 14.1, 15.1), in a bounded queue (review 22,
+    /// item 4).
+    outbox: Arc<crate::mail_queue::MailQueue>,
+    data: PathBuf,
+    /// The client of the provider requests (spec 20.3), made at its first use: a command of the CLI that reaches no
+    /// provider makes no TLS client. A test sets one that also reaches the test provider.
+    provider_http: Mutex<Option<Arc<crate::oidc::client::ProviderHttp>>>,
+    /// The held step of the tests in R13: before the lookup of the address.
+    #[cfg(feature = "test-support")]
+    reset_lookup_hold: Mutex<Option<HeldStep>>,
+    /// The gate of the tests inside `control::dispatch`.
+    #[cfg(feature = "test-support")]
+    control_gate: Mutex<Option<crate::control::ControlGate>>,
+    /// The held step of the tests in `flush_last_used`: between the read of the uses and the write.
+    #[cfg(feature = "test-support")]
+    flush_hold: Mutex<Option<HeldStep>>,
+    /// The held step of the tests in the effect of a user change: after the sockets close, before the write.
+    #[cfg(feature = "test-support")]
+    user_change_hold: Mutex<Option<HeldStep>>,
+    /// The held step of the tests in an op of a user on another user: after the op's reads, before its write.
+    #[cfg(feature = "test-support")]
+    admin_write_hold: Mutex<Option<HeldStep>>,
+    /// The held steps of the tests in R21: after the checks outside the write, before the write. One for each request.
+    #[cfg(feature = "test-support")]
+    setup_write_hold: Mutex<Vec<HeldStep>>,
+    /// The held steps of the tests in R26 with a pending step: after the reads outside the write, before the write that
+    /// counts. One for each request.
+    #[cfg(feature = "test-support")]
+    pending_write_hold: Mutex<Vec<HeldStep>>,
+    /// The held step of the tests in R26: after the match and the hashes of the recovery codes, before the last write.
+    #[cfg(feature = "test-support")]
+    enrol_finish_hold: Mutex<Option<HeldStep>>,
+    /// The held step of the tests in R22: in its task after the answer, before the lookup.
+    #[cfg(feature = "test-support")]
+    otp_lookup_hold: Mutex<Option<HeldStep>>,
+    /// The gate of the tests in R22: while it is set, each task stops before the lookup until the test drops it.
+    #[cfg(feature = "test-support")]
+    otp_lookup_gate: Mutex<Option<Arc<HeldGate>>>,
+    /// The database steps of R23, in their order, for the tests of equal work (review 27, item 1).
+    #[cfg(feature = "test-support")]
+    otp_steps: Mutex<Vec<&'static str>>,
+    /// Set by a test: the next write of a user change fails.
+    #[cfg(feature = "test-support")]
+    user_change_failure: std::sync::atomic::AtomicBool,
+}
+
+impl Drop for Auth {
+    fn drop(&mut self) {
+        // The workers stop; each mail that still waits is logged as dropped.
+        self.outbox.close();
+    }
+}
+
+/// A step that a test holds: the code says that it reached the step, then waits for the release.
+#[cfg(feature = "test-support")]
+pub(crate) struct HeldStep {
+    reached: std::sync::mpsc::Sender<()>,
+    release: std::sync::mpsc::Receiver<()>,
+}
+
+#[cfg(feature = "test-support")]
+impl HeldStep {
+    /// Says that the step is reached, and waits for the release (or for the test to drop it).
+    pub(crate) fn wait(self) {
+        let _ = self.reached.send(());
+        let _ = self.release.recv();
+    }
+}
+
+/// A gate that a test holds for many tasks: each task says that it reached the gate, then waits until the test drops
+/// the release. A dropped release opens the gate for each task, also for a task that comes later.
+#[cfg(feature = "test-support")]
+pub(crate) struct HeldGate {
+    reached: Mutex<std::sync::mpsc::Sender<()>>,
+    release: Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+#[cfg(feature = "test-support")]
+impl HeldGate {
+    /// Says that the gate is reached, and waits for the release.
+    fn wait(&self) {
+        let _ = self.reached.lock().unwrap_or_else(PoisonError::into_inner).send(());
+        let _ = self.release.lock().unwrap_or_else(PoisonError::into_inner).recv();
+    }
+}
+
+impl fmt::Debug for Auth {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Auth").field("issuer", &self.issuer).field("audience", &self.audience).finish_non_exhaustive()
+    }
+}
+
+impl Auth {
+    /// The auth service of `parts`. Call it after `schema::install`, before the server listens.
+    ///
+    /// # Errors
+    ///
+    /// `storage` when the master key does not fit the database, a signing key cannot be loaded or made, the hasher
+    /// cannot be made, or the database cannot be read.
+    pub fn open(parts: AuthParts) -> AuthResult<Arc<Auth>> {
+        let AuthParts { db, data, settings, master, timer, mailer, sockets } = parts;
+        master.check(&db)?;
+        let clock: Arc<dyn Clock> = timer.clone();
+        let keys = SigningKeys::load(&db, &master, clock)?;
+        let hasher = Hasher::new(&settings)?;
+        let throttle = Arc::new(Throttle::new(&settings, timer.clone()));
+        let audience =
+            db.database_id().map_err(|error| AuthError::storage(format!("the database id cannot be read: {error}")))?.to_string();
+        let issuer = settings.public_origin();
+        // A new setup token at each start while no superuser exists (spec 16.2).
+        let required = db
+            .auth_read(|conn| conn.query_row("SELECT NOT EXISTS (SELECT 1 FROM users WHERE superuser = 1)", [], |row| row.get(0)))
+            .map_err(|error| AuthError::storage(format!("the users cannot be read: {error}")))?;
+        let setup = crate::setup::SetupSlot::new(required, &settings)?;
+        let auth = Arc::new_cyclic(|this| Auth {
+            this: this.clone(),
+            db,
+            settings: Arc::new(settings),
+            master: RwLock::new(Arc::new(master)),
+            key_ops: Mutex::default(),
+            timer,
+            mailer,
+            sockets,
+            keys,
+            hasher,
+            throttle,
+            ended: EndedSet::default(),
+            issuer,
+            audience,
+            pending_use: Mutex::default(),
+            last_used_statements: AtomicU64::new(0),
+            kid_reload: Mutex::default(),
+            reports: tokio::sync::broadcast::channel(REPORTS).0,
+            timers: Mutex::default(),
+            setup,
+            outbox: Arc::default(),
+            data,
+            provider_http: Mutex::default(),
+            #[cfg(feature = "test-support")]
+            reset_lookup_hold: Mutex::default(),
+            #[cfg(feature = "test-support")]
+            control_gate: Mutex::default(),
+            #[cfg(feature = "test-support")]
+            flush_hold: Mutex::default(),
+            #[cfg(feature = "test-support")]
+            user_change_hold: Mutex::default(),
+            #[cfg(feature = "test-support")]
+            admin_write_hold: Mutex::default(),
+            #[cfg(feature = "test-support")]
+            setup_write_hold: Mutex::default(),
+            #[cfg(feature = "test-support")]
+            pending_write_hold: Mutex::default(),
+            #[cfg(feature = "test-support")]
+            enrol_finish_hold: Mutex::default(),
+            #[cfg(feature = "test-support")]
+            otp_lookup_hold: Mutex::default(),
+            #[cfg(feature = "test-support")]
+            otp_lookup_gate: Mutex::default(),
+            #[cfg(feature = "test-support")]
+            otp_steps: Mutex::default(),
+            #[cfg(feature = "test-support")]
+            user_change_failure: std::sync::atomic::AtomicBool::new(false),
+        });
+        crate::mail_queue::MailQueue::start_workers(&auth.outbox, &Arc::downgrade(&auth))?;
+        auth.fill_ended_set()?;
+        auth.start_timers()?;
+        Ok(auth)
+    }
+
+    /// The reports of the three timers of [`Auth::open`]: the trim, the write of `last_used_at`, and the reload of
+    /// the keys. A direct call of [`Auth::trim`] or [`Auth::flush_last_used`] sends no report.
+    #[must_use]
+    pub fn timer_reports(&self) -> tokio::sync::broadcast::Receiver<TimerReport> {
+        self.reports.subscribe()
+    }
+
+    /// How many statements wrote `last_used_at` from the uses kept in memory (spec 8, D8).
+    #[must_use]
+    pub fn last_used_writes(&self) -> u64 {
+        self.last_used_statements.load(Ordering::SeqCst)
+    }
+
+    /// Counts a use of an access token of `session` at `now`, for the timer of `last_used_at`.
+    pub(crate) fn note_use(&self, session: &str, now: i64) {
+        let mut pending = self.pending_use.lock().unwrap_or_else(PoisonError::into_inner);
+        let at = pending.entry(session.to_string()).or_insert(now);
+        *at = (*at).max(now);
+    }
+
+    /// The latest use of an access token of `session` that the timer did not write yet.
+    pub(crate) fn pending_use_of(&self, session: &str) -> Option<i64> {
+        self.pending_use.lock().unwrap_or_else(PoisonError::into_inner).get(session).copied()
+    }
+
+    /// This value as an `Arc`, for work on a blocking thread.
+    pub(crate) fn arc(&self) -> AuthResult<Arc<Auth>> {
+        self.this.upgrade().ok_or_else(|| AuthError::storage("the auth service has stopped"))
+    }
+
+    /// Runs `work` on a blocking thread: the database calls wait for the writer or a reader.
+    pub(crate) async fn blocking<T: Send + 'static>(&self, work: impl FnOnce(&Auth) -> AuthResult<T> + Send + 'static) -> AuthResult<T> {
+        let auth = self.arc()?;
+        tokio::task::spawn_blocking(move || work(&auth))
+            .await
+            .map_err(|error| AuthError::storage(format!("an auth task did not end: {error}")))?
+    }
+
+    /// The client of the provider requests: HTTPS only, on the timer of this service.
+    ///
+    /// # Errors
+    ///
+    /// `storage` when the TLS client cannot be made.
+    pub fn provider_http(&self) -> AuthResult<Arc<crate::oidc::client::ProviderHttp>> {
+        let mut slot = self.provider_http.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(http) = slot.as_ref() {
+            return Ok(http.clone());
+        }
+        let http = Arc::new(crate::oidc::client::ProviderHttp::new(self.timer.clone(), None)?);
+        *slot = Some(http.clone());
+        Ok(http)
+    }
+
+    /// The tests: the client of the provider requests is `http` (one that also reaches the test provider).
+    #[cfg(feature = "test-support")]
+    pub fn set_provider_http(&self, http: crate::oidc::client::ProviderHttp) {
+        *self.provider_http.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(http));
+    }
+
+    /// The start-time settings.
+    #[must_use]
+    pub fn settings(&self) -> &Arc<AuthSettings> {
+        &self.settings
+    }
+
+    /// The counters of spec 14.2; the HTTP layer shares them.
+    #[must_use]
+    pub fn throttle(&self) -> &Arc<Throttle> {
+        &self.throttle
+    }
+
+    /// The clock and the waits.
+    #[must_use]
+    pub fn timer(&self) -> &Arc<dyn Timer> {
+        &self.timer
+    }
+
+    /// The signing keys.
+    #[must_use]
+    pub fn keys(&self) -> &SigningKeys {
+        &self.keys
+    }
+
+    /// The password hasher.
+    #[must_use]
+    pub fn hasher(&self) -> &Hasher {
+        &self.hasher
+    }
+
+    /// The database.
+    #[must_use]
+    pub fn database(&self) -> &Arc<Database> {
+        &self.db
+    }
+
+    /// The master key that is current now. Code that seals a value and writes it reads the key inside its writer
+    /// closure: the rotation swaps the key on the writer, so a value sealed there always fits the committed check value.
+    #[must_use]
+    pub fn master(&self) -> Arc<MasterKey> {
+        self.master.read().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    /// Puts `new` in place of the master key and its sub-keys, in one step (spec 10).
+    pub fn swap_master_key(&self, new: MasterKey) {
+        self.replace_master(Arc::new(new));
+    }
+
+    /// Loads the signing keys again with the current master key. A master key rotation between the read of the key
+    /// and the read of the rows makes the first try fail; the load then runs one more time with the new key.
+    ///
+    /// # Errors
+    ///
+    /// As [`SigningKeys::reload`].
+    pub(crate) fn reload_keys(&self) -> AuthResult<()> {
+        let master = self.master();
+        match self.keys.reload(&self.db, &master) {
+            Err(_) if !Arc::ptr_eq(&master, &self.master()) => self.keys.reload(&self.db, &self.master()),
+            done => done,
+        }
+    }
+
+    /// Puts `new` in place of the master key, and gives back the key that was there.
+    pub(crate) fn replace_master(&self, new: Arc<MasterKey>) -> Arc<MasterKey> {
+        std::mem::replace(&mut *self.master.write().unwrap_or_else(PoisonError::into_inner), new)
+    }
+
+    /// The mailer.
+    #[must_use]
+    pub fn mailer(&self) -> &Arc<dyn Mailer> {
+        &self.mailer
+    }
+
+    /// The data directory.
+    #[must_use]
+    pub fn data_dir(&self) -> &std::path::Path {
+        &self.data
+    }
+
+    /// The gate of the tests inside `control::dispatch`, if one is set.
+    #[cfg(feature = "test-support")]
+    pub(crate) fn control_gate(&self) -> Option<crate::control::ControlGate> {
+        self.control_gate.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    /// Sets or clears the gate of the tests inside `control::dispatch`.
+    #[cfg(feature = "test-support")]
+    pub fn set_control_gate(&self, gate: Option<crate::control::ControlGate>) {
+        *self.control_gate.lock().unwrap_or_else(PoisonError::into_inner) = gate;
+    }
+
+    /// Holds the next `flush_last_used` between its read of the uses and its write. The first value says that the
+    /// flush reached that step; a send on the second releases it.
+    #[cfg(feature = "test-support")]
+    pub fn hold_flush(&self) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+        let (reached, reached_rx) = std::sync::mpsc::channel();
+        let (release_tx, release) = std::sync::mpsc::channel();
+        *self.flush_hold.lock().unwrap_or_else(PoisonError::into_inner) = Some(HeldStep { reached, release });
+        (reached_rx, release_tx)
+    }
+
+    /// Holds the next effect of a disable or a delete of a user between the close of the sockets and the write that
+    /// ends the sessions. The first value says that the effect reached that step; a send on the second releases it.
+    #[cfg(feature = "test-support")]
+    pub fn hold_user_change_end(&self) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+        let (reached, reached_rx) = std::sync::mpsc::channel();
+        let (release_tx, release) = std::sync::mpsc::channel();
+        *self.user_change_hold.lock().unwrap_or_else(PoisonError::into_inner) = Some(HeldStep { reached, release });
+        (reached_rx, release_tx)
+    }
+
+    /// Holds the next op of a user on another user (R40 to R47 and their ops) after its reads and before its write.
+    /// The first value says that the op reached that step; a send on the second releases it.
+    #[cfg(feature = "test-support")]
+    pub fn hold_admin_write(&self) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+        let (reached, reached_rx) = std::sync::mpsc::channel();
+        let (release_tx, release) = std::sync::mpsc::channel();
+        *self.admin_write_hold.lock().unwrap_or_else(PoisonError::into_inner) = Some(HeldStep { reached, release });
+        (reached_rx, release_tx)
+    }
+
+    /// The step of a test before the write of an op of a user on another user: it waits there when a test holds it.
+    pub(crate) fn admin_write_step(&self) {
+        #[cfg(feature = "test-support")]
+        {
+            // The lock ends before the wait: another op must not wait for it.
+            let step = self.admin_write_hold.lock().unwrap_or_else(PoisonError::into_inner).take();
+            if let Some(step) = step {
+                step.wait();
+            }
+        }
+    }
+
+    /// Holds the next `count` R21 requests after their checks outside the write (no superuser, the token, the body,
+    /// the hash) and before their write. Each request that reaches the step sends one value on the receiver; a send on
+    /// each sender releases one request.
+    #[cfg(feature = "test-support")]
+    pub fn hold_setup_write(&self, count: usize) -> (std::sync::mpsc::Receiver<()>, Vec<std::sync::mpsc::Sender<()>>) {
+        let (reached, reached_rx) = std::sync::mpsc::channel();
+        let mut releases = Vec::with_capacity(count);
+        let mut steps = self.setup_write_hold.lock().unwrap_or_else(PoisonError::into_inner);
+        for _ in 0..count {
+            let (release_tx, release) = std::sync::mpsc::channel();
+            steps.push(HeldStep { reached: reached.clone(), release });
+            releases.push(release_tx);
+        }
+        (reached_rx, releases)
+    }
+
+    /// Holds the next `count` R26 requests with a pending step after their reads outside the write and before the
+    /// write that counts a wrong code. Each request that reaches the step sends one value on the receiver; a send on
+    /// each sender releases one request.
+    #[cfg(feature = "test-support")]
+    pub fn hold_pending_write(&self, count: usize) -> (std::sync::mpsc::Receiver<()>, Vec<std::sync::mpsc::Sender<()>>) {
+        let (reached, reached_rx) = std::sync::mpsc::channel();
+        let mut releases = Vec::with_capacity(count);
+        let mut steps = self.pending_write_hold.lock().unwrap_or_else(PoisonError::into_inner);
+        for _ in 0..count {
+            let (release_tx, release) = std::sync::mpsc::channel();
+            steps.push(HeldStep { reached: reached.clone(), release });
+            releases.push(release_tx);
+        }
+        (reached_rx, releases)
+    }
+
+    /// The step of a test before the write of R26 with a pending step: it waits there when a test holds it.
+    pub(crate) fn pending_write_step(&self) {
+        #[cfg(feature = "test-support")]
+        {
+            // The lock ends before the wait: the other requests must reach their own step.
+            let step = self.pending_write_hold.lock().unwrap_or_else(PoisonError::into_inner).pop();
+            if let Some(step) = step {
+                step.wait();
+            }
+        }
+    }
+
+    /// Holds the next R26 (either path) after its match and the hashes of its recovery codes, before its last write.
+    /// The first value says that the request reached that step; a send on the second releases it.
+    #[cfg(feature = "test-support")]
+    pub fn hold_enrol_finish(&self) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+        let (reached, reached_rx) = std::sync::mpsc::channel();
+        let (release_tx, release) = std::sync::mpsc::channel();
+        *self.enrol_finish_hold.lock().unwrap_or_else(PoisonError::into_inner) = Some(HeldStep { reached, release });
+        (reached_rx, release_tx)
+    }
+
+    /// The step of a test before the last write of R26: it waits there when a test holds it.
+    pub(crate) fn enrol_finish_step(&self) {
+        #[cfg(feature = "test-support")]
+        {
+            let step = self.enrol_finish_hold.lock().unwrap_or_else(PoisonError::into_inner).take();
+            if let Some(step) = step {
+                step.wait();
+            }
+        }
+    }
+
+    /// Holds the next lookup of R22, in its task after the answer. The first value says that the task reached the
+    /// lookup; a send on the second releases it.
+    #[cfg(feature = "test-support")]
+    pub fn hold_otp_lookup(&self) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+        let (reached, reached_rx) = std::sync::mpsc::channel();
+        let (release_tx, release) = std::sync::mpsc::channel();
+        *self.otp_lookup_hold.lock().unwrap_or_else(PoisonError::into_inner) = Some(HeldStep { reached, release });
+        (reached_rx, release_tx)
+    }
+
+    /// Holds each task of R22 before its lookup, until the test drops the second value. The first value gets one
+    /// message for each task that reached the gate.
+    #[cfg(feature = "test-support")]
+    pub fn hold_otp_lookups(&self) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+        let (reached, reached_rx) = std::sync::mpsc::channel();
+        let (release_tx, release) = std::sync::mpsc::channel();
+        let gate = HeldGate { reached: Mutex::new(reached), release: Mutex::new(release) };
+        *self.otp_lookup_gate.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(gate));
+        (reached_rx, release_tx)
+    }
+
+    /// The counts of the R22 tasks so far: the tasks that started on the blocking pool, and the requests that got no
+    /// task because [`crate::mail::OTP_LOOKUPS`] tasks ran (the ruling after Task 29).
+    #[cfg(feature = "test-support")]
+    pub fn otp_lookup_counts(&self) -> (u64, u64) {
+        self.outbox.lookup_counts()
+    }
+
+    /// The log lines of refused R22 requests so far (review 30, item 4).
+    #[cfg(feature = "test-support")]
+    pub fn otp_refusal_lines(&self) -> u64 {
+        self.outbox.refusal_lines()
+    }
+
+    /// The database steps of R23 since the last call, in their order, and a new empty list (review 27, item 1).
+    #[cfg(feature = "test-support")]
+    pub fn take_otp_steps(&self) -> Vec<&'static str> {
+        std::mem::take(&mut *self.otp_steps.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    /// Notes one database step of R23 for [`Auth::take_otp_steps`]; nothing outside the tests.
+    pub(crate) fn otp_step(&self, step: &'static str) {
+        #[cfg(feature = "test-support")]
+        self.otp_steps.lock().unwrap_or_else(PoisonError::into_inner).push(step);
+        #[cfg(not(feature = "test-support"))]
+        let _ = step;
+    }
+
+    /// The step of a test before the lookup of R22: it waits there when a test holds it.
+    pub(crate) fn otp_lookup_step(&self) {
+        #[cfg(feature = "test-support")]
+        {
+            let gate = self.otp_lookup_gate.lock().unwrap_or_else(PoisonError::into_inner).clone();
+            if let Some(gate) = gate {
+                gate.wait();
+            }
+            let step = self.otp_lookup_hold.lock().unwrap_or_else(PoisonError::into_inner).take();
+            if let Some(step) = step {
+                step.wait();
+            }
+        }
+    }
+
+    /// Runs `work` (for a mail of `kind`) after the caller's commit, in the mail queue (review 22, item 4). The
+    /// receiver fires when `work` ends, also when it panics, or at once when the queue refuses it: over the cap the job
+    /// is dropped with a warning and the event `mail.dropped`; after the close, with a warning. [`Auth::mails_settled`]
+    /// waits for each job.
+    pub(crate) fn after_commit(&self, kind: MailKind, work: impl FnOnce(&Auth) + Send + 'static) -> tokio::sync::oneshot::Receiver<()> {
+        match self.outbox.push(kind, Box::new(work)) {
+            Ok(receiver) => receiver,
+            Err(crate::mail_queue::Refused::Full(receiver)) => {
+                tracing::warn!(?kind, "a mail was dropped: the mail queue is full");
+                // The write of the event must not block the caller, which can be a task of the runtime (an async
+                // route): it runs on the blocking pool (review 23, item 2). With no runtime the caller is a thread of
+                // its own, and the write runs there.
+                let write = crate::mail_queue::MailQueue::event_write(&self.outbox);
+                match (tokio::runtime::Handle::try_current(), self.arc()) {
+                    (Ok(runtime), Ok(auth)) => {
+                        runtime.spawn_blocking(move || {
+                            let _write = write;
+                            auth.mail_event("mail.dropped", kind);
+                        });
+                    }
+                    _ => {
+                        let _write = write;
+                        self.mail_event("mail.dropped", kind);
+                    }
+                }
+                receiver
+            }
+            Err(crate::mail_queue::Refused::Closed(receiver)) => {
+                tracing::warn!(?kind, "a mail was dropped at shutdown");
+                receiver
+            }
+        }
+    }
+
+    /// Writes the event `event` (`mail.dropped` or `mail.failed`) with the kind of the mail and no address. A failure
+    /// of the write is a warning.
+    pub(crate) fn mail_event(&self, event: &'static str, kind: MailKind) {
+        let now = self.timer.now_ms();
+        let written = self.db.system_write(Vec::new(), move |tx| {
+            let source = Source::default();
+            let fields = EventFields {
+                at: now,
+                user: None,
+                actor: None,
+                session: None,
+                api_token: None,
+                source: &source,
+                detail: json!({"kind": kind}),
+            };
+            record_in(tx, event, fields)
+        });
+        if let Err(error) = written {
+            tracing::warn!(event, %error, "the event of a mail was not written");
+        }
+    }
+
+    /// Sends `mail` after the caller's commit, in the mail queue (spec 15.1).
+    pub(crate) fn send_mail(&self, mail: Mail) {
+        self.after_commit(mail.kind, move |auth| auth.deliver(mail));
+    }
+
+    /// Puts a notice mail (`PasswordChanged`) to `to` in the mail queue: a test of the queue.
+    #[cfg(feature = "test-support")]
+    pub fn send_test_mail(&self, to: &str) {
+        self.send_mail(self.notice_mail(crate::mail::MailKind::PasswordChanged, to));
+    }
+
+    /// Puts a job that panics in the mail queue, for a mail of the kind `PasswordChanged`: a test of the queue.
+    #[cfg(feature = "test-support")]
+    pub fn queue_panicking_mail_job(&self) {
+        self.after_commit(crate::mail::MailKind::PasswordChanged, |_| panic!("a mail job of a test panics"));
+    }
+
+    /// Ends when each event write of a mail that was dropped over the cap has ended (review 23, item 2).
+    pub async fn mail_events_settled(&self) {
+        self.outbox.events_settled().await;
+    }
+
+    /// Closes the mail queue: each mail that waits for a worker is dropped and logged; a mail after it is dropped.
+    /// Returns the count of the dropped mails.
+    pub fn close_mail(&self) -> usize {
+        self.outbox.close()
+    }
+
+    /// Sends `mail` now. A failure is one warning with the kind of the mail, and no address, link or text, and the
+    /// event `mail.failed` (review 22, item 4).
+    pub(crate) fn deliver(&self, mail: Mail) {
+        let kind = mail.kind;
+        if let Err(error) = self.mailer.send(mail) {
+            tracing::warn!(?kind, %error, "a mail was not sent");
+            self.mail_event("mail.failed", kind);
+        }
+    }
+
+    /// Ends when each job of [`Auth::after_commit`] that was queued so far has ended: the mails of the flows, and the
+    /// lookup of R13. It waits for an event, not for a time.
+    pub async fn mails_settled(&self) {
+        self.outbox.lookups_settled().await;
+        self.outbox.settled().await;
+    }
+
+    /// Ends when the task of each R22 request so far has stored its row (and queued its mail, if any). It does not wait
+    /// for the mails.
+    pub async fn otp_requests_settled(&self) {
+        self.outbox.lookups_settled().await;
+    }
+
+    /// Runs `work` (the lookup and the row of R22) after the answer, on the blocking pool and outside the mail queue
+    /// (the ruling after Task 28): only a real send enters the queue, so a flood of addresses of no user cannot fill
+    /// it. Class G bounds the requests of one client. At most [`crate::mail::OTP_LOOKUPS`] tasks run at one time, and
+    /// at most [`crate::mail::OTP_LOOKUPS_PER_CLIENT`] of the client address `ip` (the ruling after Task 29): over a
+    /// bound, `work` does not run and the request keeps its answer, so the answer does not show the bound. With no
+    /// runtime, `work` runs on the caller's thread. The receiver fires when `work` ends, also when it panics, or at once
+    /// when `work` does not run.
+    pub(crate) fn after_answer(
+        &self,
+        ip: std::net::IpAddr,
+        work: impl FnOnce(&Auth) + Send + 'static,
+    ) -> tokio::sync::oneshot::Receiver<()> {
+        let (done, receiver) = tokio::sync::oneshot::channel();
+        let client = crate::http::address::limit_key(ip);
+        let Some(lookup) = crate::mail_queue::MailQueue::lookup(&self.outbox, client) else {
+            // One line for each window of the throttle (review 30, item 4): a flood must not flood the log. The line
+            // gives the count of the refusals of the window before it.
+            let window_ms = i64::from(self.settings.throttle_window_minutes) * 60 * 1000;
+            if let Some(before) = self.outbox.note_refusal(self.timer.now_ms(), window_ms) {
+                tracing::warn!(
+                    refused_in_the_window_before = before,
+                    "an OTP request got no task: the bound of the lookups is reached; the next refusals of this window are counted"
+                );
+            }
+            let _ = done.send(());
+            return receiver;
+        };
+        match (tokio::runtime::Handle::try_current(), self.arc()) {
+            (Ok(runtime), Ok(auth)) => {
+                runtime.spawn_blocking(move || {
+                    let _lookup = lookup;
+                    work(&auth);
+                    let _ = done.send(());
+                });
+            }
+            _ => {
+                let _lookup = lookup;
+                work(self);
+                let _ = done.send(());
+            }
+        }
+        receiver
+    }
+
+    /// Holds the next lookup of R13, in its task after the answer. The first value says that the task reached the
+    /// lookup; a send on the second releases it.
+    #[cfg(feature = "test-support")]
+    pub fn hold_reset_lookup(&self) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+        let (reached, reached_rx) = std::sync::mpsc::channel();
+        let (release_tx, release) = std::sync::mpsc::channel();
+        *self.reset_lookup_hold.lock().unwrap_or_else(PoisonError::into_inner) = Some(HeldStep { reached, release });
+        (reached_rx, release_tx)
+    }
+
+    /// The step of a test before the lookup of R13: it waits there when a test holds it.
+    pub(crate) fn reset_lookup_step(&self) {
+        #[cfg(feature = "test-support")]
+        {
+            let step = self.reset_lookup_hold.lock().unwrap_or_else(PoisonError::into_inner).take();
+            if let Some(step) = step {
+                step.wait();
+            }
+        }
+    }
+
+    /// The step of a test before the write of R21: it waits there when a test holds it.
+    pub(crate) fn setup_write_step(&self) {
+        #[cfg(feature = "test-support")]
+        {
+            // The lock ends before the wait: the other request must reach its own step.
+            let step = self.setup_write_hold.lock().unwrap_or_else(PoisonError::into_inner).pop();
+            if let Some(step) = step {
+                step.wait();
+            }
+        }
+    }
+
+    /// The held step of a user change, once.
+    #[cfg(feature = "test-support")]
+    pub(crate) fn take_user_change_hold(&self) -> Option<HeldStep> {
+        self.user_change_hold.lock().unwrap_or_else(PoisonError::into_inner).take()
+    }
+
+    /// The next write of the effect of a user change fails, as a failure of the database would.
+    #[cfg(feature = "test-support")]
+    pub fn fail_next_user_change(&self) {
+        self.user_change_failure.store(true, Ordering::SeqCst);
+    }
+
+    /// True once after [`Auth::fail_next_user_change`].
+    #[cfg(feature = "test-support")]
+    pub(crate) fn take_user_change_failure(&self) -> bool {
+        self.user_change_failure.swap(false, Ordering::SeqCst)
+    }
+
+    /// The held step of `flush_last_used`, once.
+    #[cfg(feature = "test-support")]
+    pub(crate) fn take_flush_hold(&self) -> Option<HeldStep> {
+        self.flush_hold.lock().unwrap_or_else(PoisonError::into_inner).take()
+    }
+
+    /// The longest life of a token that this server gives, in seconds: that of a session's access token, or that of an
+    /// impersonation token (spec 7). A token whose `exp - iat` is longer is refused (review 9, item 5).
+    pub(crate) fn longest_life_s(&self) -> i64 {
+        i64::from(self.settings.access_token_seconds).max(i64::from(self.settings.impersonation_minutes) * 60)
+    }
+
+    /// True when the refresh cookie may exist (spec 4, D2): the public URL is `https`, or its host is local.
+    #[must_use]
+    pub fn cookie_allowed(&self) -> bool {
+        let url = &self.settings.public_url;
+        url.scheme() == "https" || matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))
+    }
+
+    /// Refuses a browser when the refresh cookie cannot exist ([`Auth::cookie_allowed`]; spec 4, D2): such a browser gets
+    /// no session. [`Auth::prepare_session`] calls it for each session of a sign-in, so no route can miss it. A route
+    /// that runs a hash or uses up a one-time token calls it first too, so that the refusal costs and changes nothing.
+    ///
+    /// # Errors
+    ///
+    /// `insecure_transport`.
+    pub(crate) fn secure_transport(&self, request: &Request<'_>) -> AuthResult<()> {
+        if request.browser && !self.cookie_allowed() {
+            return Err(AuthError::new(
+                "insecure_transport",
+                403,
+                "a browser signs in only over https or on a local host; this server's public URL is plain http",
+            ));
+        }
+        Ok(())
+    }
+
+    /// R1: the config of a sign-in page.
+    ///
+    /// # Errors
+    ///
+    /// `storage` when the database cannot be read.
+    pub fn config(&self) -> AuthResult<ConfigView> {
+        let superusers: i64 = self
+            .db
+            .auth_read(|conn| conn.query_row("SELECT count(*) FROM users WHERE superuser = 1", [], |row| row.get(0)))
+            .map_err(|error| AuthError::storage(format!("the users cannot be read: {error}")))?;
+        Ok(ConfigView {
+            sign_in_with: match self.settings.sign_in_with {
+                SignInWith::Email => "email",
+                SignInWith::Username => "username",
+            },
+            otp: self.settings.otp_enabled,
+            password_min_length: self.settings.password_min_length,
+            providers: self.provider_views()?,
+            setup_required: superusers == 0,
+        })
+    }
+
+    /// Fills the ended-session set from `_sessions` (spec 9.4) with the rule of [`Auth::forget_after`]: each ended
+    /// session that still has an access token before its `exp`, or that ended less than the longest token life ago.
+    fn fill_ended_set(&self) -> AuthResult<()> {
+        let now = self.timer.now_ms();
+        let since = now.saturating_sub(self.longest_life_s().saturating_mul(1000));
+        let rows: Vec<(String, i64, i64)> = self
+            .db
+            .auth_read(move |conn| {
+                conn.prepare(
+                    "SELECT id, ended_at, tokens_until FROM _sessions \
+                     WHERE ended_at IS NOT NULL AND (tokens_until > ?1 OR ended_at > ?2)",
+                )?
+                .query_map([now, since], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()
+            })
+            .map_err(|error| AuthError::storage(format!("the ended sessions cannot be read: {error}")))?;
+        let count = rows.len();
+        self.ended.add(rows.into_iter().map(|(id, ended_at, tokens_until)| (id, self.forget_after(ended_at, tokens_until))), now);
+        tracing::info!(count, "ended sessions loaded");
+        Ok(())
+    }
+
+    /// When an ended session can leave the ended-session set: after the latest `exp` of an access token that the
+    /// session got (`tokens_until`: the life that the database saw, not the current setting), and not before the
+    /// longest token life after the end. Both are times of the clock that checks a token's `exp`, so a clock that goes
+    /// back keeps an entry longer, never shorter (the ruling after Task 9; review 9, item 4).
+    pub(crate) fn forget_after(&self, ended_at: i64, tokens_until: i64) -> i64 {
+        tokens_until.max(ended_at.saturating_add(self.longest_life_s().saturating_mul(1000)))
+    }
+}

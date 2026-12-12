@@ -4,7 +4,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { type Connection, connect, type FerrobaseError, RATE_RETRY_MS, type SubscriptionHandlers, type SubscriptionQuery } from '../src/index.ts'
 import type { Row } from '../src/protocol.ts'
-import { type FakeSocket, fakeSockets, ready } from './fake-socket.ts'
+import { type FakeSocket, fakeSockets, fakeToken, ready } from './fake-socket.ts'
 import { testId } from './helpers.ts'
 
 // The first back-off is 250 ms ±20 %, so 300 ms always passes it.
@@ -52,7 +52,7 @@ describe('a subscription with search in the connection', () => {
 
     function openFake() {
         const fakes = fakeSockets()
-        const connection = connect({ url: 'ws://fake/ws', userId: testId('alice'), webSocketFactory: fakes.factory })
+        const connection = connect({ url: 'ws://fake/ws', auth: () => fakeToken('alice'), webSocketFactory: fakes.factory })
         connections.push(connection)
         const socket = (index: number): FakeSocket => {
             const found = fakes.sockets[index]

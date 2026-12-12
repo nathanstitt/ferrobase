@@ -4,42 +4,64 @@
 //! reverse migrations and print schemas. [`dev`] holds the parts of `ferrobase dev`.
 //! The binary parses the arguments, sets up the log and turns an error into the exit code.
 mod app;
+pub mod auth_command;
 mod backend;
 pub mod build_command;
 pub mod build_native_command;
 pub mod core_package;
 pub mod data_command;
 pub mod dev;
-pub mod dev_users;
 pub mod fingerprint_command;
 pub mod hermesc;
-mod hooks;
 mod http;
+pub mod log_format;
 pub mod memory;
 pub mod migrate;
 pub mod ota;
 pub mod ota_command;
+mod reload;
 mod schema;
 pub mod schema_version;
+mod server_code_settings;
 mod static_files;
 #[cfg(feature = "test-support")]
 pub mod test_hooks;
 #[cfg(feature = "test-support")]
 pub mod test_log;
+pub mod types_command;
 
 use std::{
+    collections::BTreeMap,
+    future::Future,
     io::Write,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex, PoisonError},
     time::Duration,
 };
 
 use anyhow::{Context, bail};
-use backend::{BackendInputs, StartFailure};
-use dev_users::DevUser;
+use app::App;
+use backend::{AuthInputs, BackendInputs, StartFailure};
+use ferrobase_auth::{
+    Auth,
+    http::HttpState,
+    secrets::EnvValues,
+    settings::{AuthSettings, Sources},
+};
 use ferrobase_build::{BuildOptions, SourceMaps};
-use ferrobase_sync::limits::{AllowedOrigin, Limits};
+use ferrobase_data::{Database, HookTimer, SystemTimer};
+use ferrobase_js::{Bundle, Jobs, Pool};
+use ferrobase_sync::{
+    limits::{AllowedOrigin, Limits},
+    server::Hub,
+    time::Timer,
+};
 pub use schema::load_schema;
+pub use server_code_settings::{
+    LogFormat, MAX_AFTER_HOOK_BACKLOG, MAX_AFTER_HOOK_CONCURRENCY, MAX_IDLE_RUNTIMES, MAX_JOB_CONCURRENCY, MAX_RUNTIME_QUEUE_LIMIT,
+    MAX_SHARED_THREADS, MAX_WRITE_RUNTIMES, ServerCodeFlags, ServerCodeSettings,
+};
+use sha2::Digest;
 use static_files::StaticSite;
 
 /// How long the database keeps tombstones and write keys (`--tombstone-retention-days`,
@@ -98,16 +120,368 @@ impl Default for SyncSettings {
     }
 }
 
-/// The settings of `serve` that have a default: how long the database keeps its records, and what the
-/// sync server limits.
+/// The settings of the writer and the disk (`--wal-ceiling-mb`; spec section 8.10).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StorageSettings {
+    /// `Options::wal_ceiling`: the size of the WAL file above which the writer stops the reads that run. The default
+    /// is [`ferrobase_data::DEFAULT_WAL_CEILING`].
+    pub wal_ceiling: u64,
+}
+
+impl Default for StorageSettings {
+    fn default() -> Self {
+        StorageSettings { wal_ceiling: ferrobase_data::DEFAULT_WAL_CEILING }
+    }
+}
+
+/// The settings of `serve` that have a default: how long the database keeps its records, what the sync server
+/// limits, the ceiling of the WAL, the limits of server code, and the inputs of the start-time settings of auth.
 #[derive(Debug, Clone, Default)]
 pub struct Settings {
     /// Tombstones and write keys.
     pub retention: Retention,
     /// Connections, origins and times.
     pub sync: SyncSettings,
+    /// The writer and the disk.
+    pub storage: StorageSettings,
+    /// The pool, the hooks and the jobs (spec section 13).
+    pub server_code: ServerCodeSettings,
     /// The native bundles of `serve` and the update store.
     pub native: NativeServe,
+    /// The flags of the start-time settings and the `.env` file.
+    pub auth: AuthStart,
+    /// Start also when [`acl_paths`] finds an extended ACL (`--allow-acl`); without it such a start is refused.
+    pub allow_acl: bool,
+    /// The seams of the tests (feature `test-support`).
+    #[cfg(feature = "test-support")]
+    pub test: TestSeams,
+}
+
+/// What the command line gives to the start-time settings (spec section 24): the flags as (key, value) pairs
+/// (`--public-url`, `--trusted-proxy`, `--set`), and `--env-file`.
+#[derive(Debug, Clone, Default)]
+pub struct AuthStart {
+    /// `http.publicUrl` from `--public-url`, `http.trustedProxy` from each `--trusted-proxy`, and each `--set`.
+    pub flags: Vec<(String, String)>,
+    /// `--env-file`; else `<data>/.env` when it exists.
+    pub env_file: Option<PathBuf>,
+}
+
+/// The `FERROBASE_` variables of the process environment. A variable of another program is not read, also when it is
+/// not UTF-8 (`std::env::vars` would panic on it).
+///
+/// # Errors
+///
+/// A `FERROBASE_` variable whose value is not UTF-8; the message names it and holds no value.
+fn ferrobase_environment() -> anyhow::Result<BTreeMap<String, String>> {
+    let mut values = BTreeMap::new();
+    for (name, value) in std::env::vars_os() {
+        let Some(name) = name.to_str() else { continue };
+        if !name.starts_with("FERROBASE_") {
+            continue;
+        }
+        let Ok(value) = value.into_string() else {
+            bail!("the environment variable {name} is not UTF-8 text; give its value as UTF-8");
+        };
+        values.insert(name.to_string(), value);
+    }
+    Ok(values)
+}
+
+/// Loads the start-time settings from the flags, the process env, the `.env` file and the app's `package.json`
+/// (spec section 24.1), and the `FERROBASE_` values of the env and the `.env` file (the master key reads them).
+fn load_auth_settings(app: &Path, data: &Path, prebuilt: Option<&Path>, start: &AuthStart) -> anyhow::Result<(AuthSettings, EnvValues)> {
+    load_auth_settings_of(Some(app), data, prebuilt, start)
+}
+
+/// As [`load_auth_settings`], for a command that may have no app directory (`ferrobase auth` with no `--app`): then
+/// no `package.json` is read.
+pub(crate) fn load_auth_settings_of(
+    app: Option<&Path>,
+    data: &Path,
+    prebuilt: Option<&Path>,
+    start: &AuthStart,
+) -> anyhow::Result<(AuthSettings, EnvValues)> {
+    let process = ferrobase_environment()?;
+    let default_file = data.join(".env");
+    let env_file = match &start.env_file {
+        Some(path) => Some(path.clone()),
+        None => std::fs::symlink_metadata(&default_file).is_ok().then_some(default_file),
+    };
+    let file = match env_file {
+        Some(path) => ferrobase_auth::envfile::read_with(&path, app, prebuilt).map_err(|error| anyhow::anyhow!(error.message))?,
+        None => BTreeMap::new(),
+    };
+    let package_json = match app.map(|app| app.join("package.json")) {
+        None => serde_json::Value::Null,
+        Some(package_path) => match std::fs::read_to_string(&package_path) {
+            Ok(text) => serde_json::from_str(&text).with_context(|| format!("{} is not valid JSON", package_path.display()))?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => serde_json::Value::Null,
+            Err(error) => return Err(anyhow::Error::new(error).context(format!("cannot read {}", package_path.display()))),
+        },
+    };
+    let sources = Sources { flags: start.flags.clone(), env: EnvValues::new(process, file), package_json };
+    // The error keeps its code, so that the CLI can answer it (review 11, item 6).
+    let settings = AuthSettings::load(&sources).map_err(anyhow::Error::new)?;
+    Ok((settings, sources.env))
+}
+
+/// [`secure_data_dir_as`] for the effective user of this process. `serve`, `dev` and the direct path of `ferrobase
+/// auth` call it before their first write.
+///
+/// # Errors
+///
+/// As [`secure_data_dir_as`].
+pub fn secure_data_dir(data: &Path) -> anyhow::Result<()> {
+    secure_data_dir_as(data, nix::unistd::geteuid().as_raw())
+}
+
+/// Makes the data directory private to the user `euid` (review 11, item 2): the database holds password hashes, and
+/// the directory holds the key file. It sets the umask of the process to 077, so that each file and directory that
+/// this process makes after it gets mode 0600 or 0700. A directory that does not exist is made with mode 0700. A
+/// directory that another user owns stops the start, whatever its mode and also for root (review 12, item 7). A
+/// directory whose mode lets the group or others in is set to 0700, with a warn line. Each file and directory below
+/// it that `euid` owns loses its group and other bits (review 12, item 6), with one warn line; a link is not followed.
+///
+/// # Errors
+///
+/// A path that is not a directory; a directory that another user owns (its mode does not change); a directory or a
+/// file that cannot be made, read or changed.
+pub fn secure_data_dir_as(data: &Path, euid: u32) -> anyhow::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};
+    nix::sys::stat::umask(nix::sys::stat::Mode::from_bits_truncate(0o077));
+    let meta = match std::fs::metadata(data) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(data)
+                .with_context(|| format!("cannot create the data directory {}", data.display()))?;
+            return Ok(());
+        }
+        Err(error) => return Err(anyhow::Error::new(error).context(format!("cannot read the data directory {}", data.display()))),
+    };
+    if !meta.is_dir() {
+        bail!("the data directory {} is not a directory", data.display());
+    }
+    let mode = meta.mode() & 0o777;
+    if meta.uid() != euid {
+        bail!(
+            "the data directory {} belongs to the user {}, not to the user of this server ({euid}): give the directory to \
+             this user with mode 0700",
+            data.display(),
+            meta.uid()
+        );
+    }
+    if mode & 0o077 != 0 {
+        std::fs::set_permissions(data, std::fs::Permissions::from_mode(0o700))
+            .with_context(|| format!("cannot set the mode of the data directory {}", data.display()))?;
+        tracing::warn!(
+            data = %data.display(),
+            old_mode = %format!("{mode:03o}"),
+            "set the mode of the data directory to 0700: it let other users in, and it holds password hashes and the key file"
+        );
+    }
+    let changed = close_entries(data, euid)?;
+    if changed > 0 {
+        tracing::warn!(
+            data = %data.display(),
+            changed,
+            "removed the group and other bits of files and directories in the data directory: they let other users in"
+        );
+    }
+    Ok(())
+}
+
+/// The secret files of the data directory that keep their mode here: their own start checks refuse a mode that lets
+/// another user read them (spec 10, spec 24.1). A secret that another user could read may have leaked, so the start
+/// stops and says so; a silent fix would hide it.
+const CHECKED_SECRET_FILES: [&str; 3] = [".env", ferrobase_auth::secrets::SECRET_KEY_FILE, ferrobase_auth::secrets::NEW_KEY_FILE];
+
+/// Removes the group and other bits of each file and directory below `data` that `euid` owns, and returns how many
+/// changed. A link is not followed; an entry of another user is left as it is, and so are the secret files of
+/// [`CHECKED_SECRET_FILES`] at the top.
+fn close_entries(data: &Path, euid: u32) -> anyhow::Result<usize> {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+    let mut changed = 0;
+    let mut todo = vec![data.to_path_buf()];
+    while let Some(dir) = todo.pop() {
+        let entries = std::fs::read_dir(&dir).with_context(|| format!("cannot read {}", dir.display()))?;
+        for entry in entries {
+            let entry = entry.with_context(|| format!("cannot read {}", dir.display()))?;
+            let path = entry.path();
+            if dir == data && entry.file_name().to_str().is_some_and(|name| CHECKED_SECRET_FILES.contains(&name)) {
+                continue;
+            }
+            let meta = std::fs::symlink_metadata(&path).with_context(|| format!("cannot read {}", path.display()))?;
+            if meta.file_type().is_symlink() || meta.uid() != euid {
+                continue;
+            }
+            if meta.is_dir() {
+                todo.push(path.clone());
+            }
+            let mode = meta.mode() & 0o7777;
+            if mode & 0o077 != 0 {
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode & !0o077))
+                    .with_context(|| format!("cannot set the mode of {}", path.display()))?;
+                changed += 1;
+            }
+        }
+    }
+    Ok(changed)
+}
+
+/// What the ACL check found on one path (review 12, item 6; review 13, item 4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AclFinding {
+    /// The path has an extended ACL.
+    Acl,
+    /// The check could not run, or its lister failed: an ACL is not ruled out, so the path counts as one (fail closed).
+    /// The text is the reason.
+    Unchecked(String),
+}
+
+/// The paths among the data directory, `db/` and the key files that have an extended ACL, or whose check failed (review
+/// 12, item 6; review 13, item 4). An ACL can let another user read what the modes keep private. macOS only: the
+/// entries that `/bin/ls -led` prints (no crate is vendored for it, and the code has no `unsafe`). On other systems the
+/// list is empty.
+#[must_use]
+pub fn acl_findings(data: &Path) -> Vec<(std::path::PathBuf, AclFinding)> {
+    acl_findings_with(data, Path::new("/bin/ls"))
+}
+
+/// [`acl_findings`] with the lister `ls` in place of `/bin/ls`, so a test can give one that cannot run or that fails.
+#[must_use]
+pub fn acl_findings_with(data: &Path, ls: &Path) -> Vec<(std::path::PathBuf, AclFinding)> {
+    let candidates = [
+        data.to_path_buf(),
+        data.join("db"),
+        data.join(ferrobase_auth::secrets::SECRET_KEY_FILE),
+        data.join(ferrobase_auth::secrets::NEW_KEY_FILE),
+    ];
+    candidates
+        .into_iter()
+        .filter(|path| path.symlink_metadata().is_ok())
+        .filter_map(|path| {
+            // The ACL that counts is the one on the real directory or file, at the end of each link on the way (review
+            // 14, item 1). A path that does not resolve (a link to nothing) is checked as it is.
+            let real = path.canonicalize().unwrap_or_else(|_| path.clone());
+            acl_of(&real, ls).map(|finding| (path, finding))
+        })
+        .collect()
+}
+
+/// The paths of [`acl_findings`], with no reason.
+#[must_use]
+pub fn acl_paths(data: &Path) -> Vec<std::path::PathBuf> {
+    acl_findings(data).into_iter().map(|(path, _)| path).collect()
+}
+
+/// The paths of `findings` for a person: a path whose check failed has its reason.
+#[must_use]
+pub fn describe_acl_findings(findings: &[(std::path::PathBuf, AclFinding)]) -> String {
+    findings
+        .iter()
+        .map(|(path, finding)| match finding {
+            AclFinding::Acl => path.display().to_string(),
+            AclFinding::Unchecked(reason) => format!("{} (not checked: {reason})", path.display()),
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+#[cfg(target_os = "macos")]
+fn acl_of(path: &Path, ls: &Path) -> Option<AclFinding> {
+    let output = match std::process::Command::new(ls).arg("-led").arg("--").arg(path).output() {
+        Ok(output) => output,
+        Err(error) => return Some(AclFinding::Unchecked(format!("cannot run {}: {error}", ls.display()))),
+    };
+    if !output.status.success() {
+        return Some(AclFinding::Unchecked(format!("{} failed: {}", ls.display(), output.status)));
+    }
+    // `-e` prints each entry of an ACL on its own line after the line of the path: ` 0: group:everyone allow …`. (The
+    // `+` after the mode is not reliable: `@` of extended attributes takes its place.)
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .skip(1)
+        .any(|line| {
+            let line = line.trim_start();
+            let digits = line.bytes().take_while(u8::is_ascii_digit).count();
+            digits > 0 && line.as_bytes().get(digits) == Some(&b':')
+        })
+        .then_some(AclFinding::Acl)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn acl_of(_path: &Path, _ls: &Path) -> Option<AclFinding> {
+    None
+}
+
+/// The checks of the data directory before a start of `serve` or `dev` takes its lock: it is made private to this user
+/// ([`secure_data_dir`]), and an extended ACL stops the start unless `allow_acl`.
+///
+/// # Errors
+///
+/// As [`secure_data_dir`], and an ACL with no `allow_acl`.
+pub(crate) fn check_data_dir(data: &Path, allow_acl: bool) -> anyhow::Result<()> {
+    // The data directory and each file in it are for this user only (review 11, item 2), from the first write on.
+    secure_data_dir(data)?;
+    let acl = acl_findings(data);
+    if !acl.is_empty() {
+        let names = describe_acl_findings(&acl);
+        if !allow_acl {
+            bail!(
+                "an extended access control list is on {names}, or cannot be ruled out: it can let other users read the \
+                 password hashes or the key file. Remove it (chmod -N <path>), or start with --allow-acl"
+            );
+        }
+        tracing::warn!(paths = %names, "an extended access control list is on the data directory; --allow-acl lets the start go on");
+    }
+    Ok(())
+}
+
+/// The start-time settings of auth for a start of `serve` or `dev` under the lock of `data` (spec 24): the settings,
+/// the `FERROBASE_` values, and the check of the master key source, before anything is built. The origin of the public
+/// URL joins the origins that may open a socket (the owner's decision of 2026-12-10: React Native on Android sends the
+/// endpoint's own origin).
+///
+/// # Errors
+///
+/// A temporary key file that cannot be removed, settings that do not load, a wrong source of the master key, and a
+/// public URL whose origin does not parse.
+pub(crate) fn auth_start(
+    app_dir: &Path,
+    data: &Path,
+    prebuilt: Option<&Path>,
+    start: &AuthStart,
+    timer: Arc<dyn Timer>,
+    allowed_origins: &mut Vec<AllowedOrigin>,
+) -> anyhow::Result<AuthInputs> {
+    // Under the lock: no other start makes the key file now, so a temporary key file is what a crash left.
+    let stale = ferrobase_auth::secrets::remove_stale_key_files(data).map_err(|error| anyhow::anyhow!(error.message))?;
+    if stale > 0 {
+        tracing::info!(count = stale, "removed temporary key files that an earlier start left");
+    }
+    // The start-time settings stop a wrong start before anything is built.
+    let (auth_settings, env) = load_auth_settings(app_dir, data, prebuilt, start)?;
+    // The master key (spec 10): a wrong key source stops the start here, before anything is built. The first backend
+    // takes it; a backend that `dev` starts again loads it again (`AuthInputs::master`).
+    let master = ferrobase_auth::secrets::MasterKey::load(data, &env).map_err(|error| anyhow::anyhow!(error.message))?;
+    tracing::info!(source = ?master.1, "master key loaded");
+    for range in auth_settings.open_trusted_proxies() {
+        tracing::warn!(
+            %range,
+            "the trusted proxy range holds each address: each client can set its own address with X-Forwarded-For; give \
+             the range of the proxy only"
+        );
+    }
+    let public_origin = auth_settings.public_origin();
+    allowed_origins.push(
+        AllowedOrigin::parse(&public_origin).map_err(|error| anyhow::anyhow!("the origin {public_origin} of the public URL: {error}"))?,
+    );
+    tracing::info!(public_url = %public_origin, "start-time settings loaded");
+    Ok(AuthInputs::new(data, auth_settings, env, master, timer))
 }
 
 /// The native side of `serve`: the platforms whose bundles it builds and releases at start, their channel, prebuilt
@@ -124,22 +498,73 @@ pub struct NativeServe {
     pub allow_plain_js: bool,
 }
 
-/// The web build of `serve` of the app in `app`, with the React Compiler cache in `cache`. Each warning of the build
-/// is one log line at `warn` and does not stop anything; React Compiler gives at most one warning
-/// `react_compiler_restart` for a build, whose text tells the operator to restart the server. A cache that the build
-/// refuses (`cache_dir_invalid`: a file at its place, or a place inside the app's sources) does not stop the server:
-/// it is one log line at `warn` with the code and the reason, and the build runs with no cache. The build refuses
-/// it before it writes anything. What React Compiler did is one log line at `info`.
-async fn build_web(app: &Path, out: &Path, minify: bool, source_maps: SourceMaps, cache: PathBuf) -> anyhow::Result<()> {
-    let mut options =
-        BuildOptions { minify, source_maps, env: ferrobase_build::process_environment(), cache: Some(cache), ..Default::default() };
+/// The seams of the tests of `serve` (feature `test-support`; a release build has none).
+#[cfg(feature = "test-support")]
+#[derive(Clone, Default)]
+pub struct TestSeams {
+    /// `--test-hold-start`: after the database opened, the start waits for a line on stdin (or its end), so that a
+    /// test can send a signal while the start waits.
+    pub hold_start: bool,
+    /// `--test-kill-writer`: after the ready line, a line on stdin makes the writer thread panic.
+    pub kill_writer: bool,
+    /// `--test-held-limits`: the pool and the writer get one frozen timer (`FrozenTimer`), so that no hook limit, call
+    /// limit, turn limit or wait of the queue comes by real time, and a test of the server does not depend on the
+    /// speed of the machine.
+    pub held_limits: bool,
+    /// The timer of the limits of the pool and of the writer, for a test that runs `serve_until` in its own process
+    /// and moves the timer. It wins over `held_limits`.
+    pub timer: Option<Arc<dyn HookTimer>>,
+    /// `--test-hold-job-ends`: each job run stops after its call ended and its place was given back, before the end
+    /// of its row (`Jobs::hold_ends_for_tests`); the `info` event `job_end_held` says so, and a line on stdin (or its
+    /// end) lets the runs go on.
+    pub hold_job_ends: bool,
+    /// `--test-panic-at-stop`: at the stop signal, the main thread panics, as a defect of the stop would.
+    pub panic_at_stop: bool,
+}
+
+#[cfg(feature = "test-support")]
+impl std::fmt::Debug for TestSeams {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TestSeams")
+            .field("hold_start", &self.hold_start)
+            .field("kill_writer", &self.kill_writer)
+            .field("held_limits", &self.held_limits)
+            .field("timer", &self.timer.is_some())
+            .field("hold_job_ends", &self.hold_job_ends)
+            .field("panic_at_stop", &self.panic_at_stop)
+            .finish()
+    }
+}
+
+/// The web build of `serve` of the app in `app` (the web app and the server module, into `out`), with the React
+/// Compiler cache in `cache`. `server_fields_module` is the text that `server/ferrobase-fields.ts` must have when server
+/// code imports it (`None`: no check). Each warning of the build is one log line at `warn` and does not stop anything;
+/// React Compiler gives at most one warning `react_compiler_restart` for a build, whose text tells the operator to
+/// restart the server. A cache that the build refuses (`cache_dir_invalid`: a file at its place, or a place inside the
+/// app's sources) does not stop the server: it is one log line at `warn` with the code and the reason, and the build
+/// runs with no cache. The build refuses it before it writes anything. What React Compiler did is one log line at
+/// `info`.
+async fn build_web(
+    app: &Path,
+    server_fields_module: Option<String>,
+    out: &Path,
+    minify: bool,
+    source_maps: SourceMaps,
+    cache: PathBuf,
+) -> anyhow::Result<()> {
+    let mut options = BuildOptions {
+        minify,
+        source_maps,
+        env: ferrobase_build::process_environment(),
+        server_fields_module,
+        app_argument: app.to_string_lossy().into_owned(),
+        cache: Some(cache),
+        ..Default::default()
+    };
     let output = match ferrobase_build::build_web(app, out, &options).await {
         Err(error @ ferrobase_build::BuildError::CacheDir { .. }) => {
-            tracing::warn!(
-                code = %error.code(),
-                reason = %build_command::printable(&error.to_string()),
-                "the React Compiler cache is not used: the build runs with no cache"
-            );
+            // The text log format quotes and escapes each text field (`log_format.rs`).
+            tracing::warn!(code = %error.code(), reason = %error, "the React Compiler cache is not used: the build runs with no cache");
             options.cache = None;
             ferrobase_build::build_web(app, out, &options).await
         }
@@ -147,7 +572,7 @@ async fn build_web(app: &Path, out: &Path, minify: bool, source_maps: SourceMaps
     }
     .with_context(|| format!("the web build of {} failed", app.display()))?;
     for warning in output.warnings {
-        tracing::warn!(diagnostic = %build_command::printable(&warning.to_string()), code = %warning.code, "web build warning");
+        tracing::warn!(diagnostic = %warning, code = %warning.code, "web build warning");
     }
     let report = &output.react_compiler;
     tracing::info!(
@@ -160,6 +585,19 @@ async fn build_web(app: &Path, out: &Path, minify: bool, source_maps: SourceMaps
         "react compiler"
     );
     Ok(())
+}
+
+/// True when the build failed because server code imports a field module that is not current (also when the web
+/// bundle failed too).
+fn needs_fields_module(error: &anyhow::Error) -> bool {
+    fn stale(error: &ferrobase_build::BuildError) -> bool {
+        match error {
+            ferrobase_build::BuildError::ServerFieldsStale { .. } => true,
+            ferrobase_build::BuildError::WebAndServer { server, .. } => stale(server),
+            _ => false,
+        }
+    }
+    error.chain().filter_map(|cause| cause.downcast_ref::<ferrobase_build::BuildError>()).any(stale)
 }
 
 /// Takes an exclusive lock on `<data>/lock`, so that a second server cannot run on the same data
@@ -183,18 +621,54 @@ pub(crate) fn lock_data_dir(data: &Path) -> anyhow::Result<std::fs::File> {
     }
 }
 
-/// Verifies the web output in `dir` against its `build.json` and loads its files for serving. Returns the
-/// files and the build id.
-async fn load_web(dir: &Path) -> anyhow::Result<(Arc<StaticSite>, String)> {
+/// A build output, verified and loaded: the web files to serve, the build id, and the server bundle.
+pub(crate) struct LoadedBuild {
+    /// The files of `files` of the manifest, ready to serve. The server bundle is not among them.
+    pub(crate) site: Arc<StaticSite>,
+    /// The build id of the manifest.
+    pub(crate) build_id: String,
+    /// The server bundle (`server/index.js` and its map), which the pool of `serve` runs.
+    pub(crate) server: Bundle,
+}
+
+/// Reads the file `path` of the server bundle in `dir` as text, and checks it against its entry in `files`: the
+/// file can change between `read_manifest` and this read.
+fn read_server_file(
+    dir: &Path,
+    path: &str,
+    files: &std::collections::BTreeMap<String, ferrobase_build::FileEntry>,
+) -> anyhow::Result<String> {
+    let entry = files.get(path).with_context(|| format!("build.json names {path} and does not list it"))?;
+    let bytes =
+        std::fs::read(path.split('/').fold(dir.to_path_buf(), |p, part| p.join(part))).with_context(|| format!("cannot read {path}"))?;
+    let sha256: String = sha2::Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect();
+    if bytes.len() as u64 != entry.bytes || sha256 != entry.sha256 {
+        bail!("{path} changed while the server started: it does not match build.json");
+    }
+    String::from_utf8(bytes).with_context(|| format!("{path} is not UTF-8 text"))
+}
+
+/// Verifies the build output in `dir` against its `build.json`, loads its web files for serving, with the headers of
+/// the HTML answers (auth spec 11.2: the policy holds the hash of each inline script of the index), and reads its server
+/// bundle.
+async fn load_build(dir: &Path, settings: &AuthSettings) -> anyhow::Result<LoadedBuild> {
     let dir = dir.to_path_buf();
+    let settings = settings.clone();
     tokio::task::spawn_blocking(move || {
-        let manifest =
-            ferrobase_build::read_manifest(&dir).with_context(|| format!("the web build in {} cannot be served", dir.display()))?;
-        let site = StaticSite::load(&dir, &manifest).with_context(|| format!("the web build in {} cannot be served", dir.display()))?;
-        Ok((Arc::new(site), manifest.build_id))
+        let refused = || format!("the build in {} cannot be served", dir.display());
+        let manifest = ferrobase_build::read_manifest(&dir).with_context(refused)?;
+        let mut site = StaticSite::load(&dir, &manifest).with_context(refused)?;
+        let headers = static_files::html_headers(&settings, site.script_hashes()).map_err(|error| anyhow::anyhow!(error.message))?;
+        site.set_html_headers(headers);
+        let server = Bundle {
+            code: read_server_file(&dir, &manifest.server.entry, &manifest.server.files).with_context(refused)?,
+            map: Some(read_server_file(&dir, &manifest.server.map, &manifest.server.files).with_context(refused)?),
+            build_id: manifest.build_id.clone(),
+        };
+        Ok(LoadedBuild { site: Arc::new(site), build_id: manifest.build_id, server })
     })
     .await
-    .context("the web files were not loaded")?
+    .context("the build was not loaded")?
 }
 
 /// The `updates` of the ready line: for each platform that `serve` released at start, its fingerprint and the update id
@@ -236,23 +710,29 @@ fn ready_updates(
 /// line to stdout: `{"event":"ready","url":...,"seq":...,"buildId":...,"updates":{...}}` (`updates`: for each platform
 /// that `settings.native` released at start, `{"fingerprint","updateId","bundleId"}` of the current release of its
 /// line; no `updates` with no native flag and no line in the store, which then does not reserve `/ota/v1`: final
-/// review, S10).
+/// review, S10). SIGTERM and SIGINT, from the first step of the start on, stop it in order: the database closes (its
+/// mark of an open database goes), and the result is `Ok`.
 ///
-/// With `prebuilt` (a directory made by `ferrobase build`), the web app is not built: the directory is
-/// verified against its `build.json` (see `ferrobase_build::read_manifest`) and served as it is, and
-/// the server writes nothing there. That covers the web output only: the schema and the server code
-/// still come from `app_dir`, and are built at start. Without it, the web app is built into
-/// `<data>/web` with source maps served, and the React Compiler cache is `<data>/cache` (the next start reads it; a
-/// cache that the build refuses is one warning, and the build runs with no cache).
+/// With `prebuilt` (a directory made by `ferrobase build`), nothing is built into it: the directory is
+/// verified against its `build.json` (see `ferrobase_build::read_manifest`), its web files are served as they
+/// are, its server bundle is read, and the server writes nothing there. The schema still comes from
+/// `app_dir`. Without it, the web app and the server bundle are built into `<data>/build` and loaded from
+/// there, and the React Compiler cache is `<data>/cache` (the next start reads it; a cache that the build refuses is
+/// one warning, and the build runs with no cache). The pool of the server code (`ferrobase_js::Pool`) loads the server
+/// bundle before the database opens; a client batch runs its guards and hooks on it.
 ///
-/// The order at start: take the data-directory lock; evaluate the schemas (core and packages) and
-/// build the server code; build the web app; build or read the native bundles of `settings.native` and release them
-/// ([`ota::release_at_start`]); load the update store; open the database; run the pending migrations of core
-/// and the packages (one transaction); compare the tables with the schema; add the `dev_users` that
-/// `users` lacks and set the roles they give ([`dev_users`]), and raise the horizon when that added or
-/// changed a row (those writes get no `_seq`); listen. Everything that can fail
-/// without the database runs before the migrations, so that such a failure leaves the database as it
-/// was.
+/// When the engine keeps more runtimes aside than its bound (`ferrobase_js::kept_runtimes_full`, spec section 7.4),
+/// `serve` makes the same orderly stop and returns an error, so that the process ends with a failure status and its
+/// supervisor starts it again.
+///
+/// The order at start: make the data directory private and check its ACL; take the data-directory lock; load the
+/// start-time settings of auth and the master key; evaluate the schemas (core and packages); build the web app
+/// and the server bundle; build or read the native bundles of `settings.native` and release them
+/// ([`ota::release_at_start`]); load the update store; load the server bundle into the pool; open the database; run
+/// the pending migrations of core and the packages (one transaction); make the private tables and the triggers of auth
+/// and set its guard (`ferrobase_auth::schema::install`); compare the tables with the schema, with the auth triggers
+/// skipped; open the auth service; bind the control socket; listen. Everything that can fail without the database runs
+/// before the migrations, so that such a failure leaves the database as it was.
 ///
 /// # Errors
 ///
@@ -271,40 +751,427 @@ pub async fn serve(
     app_dir: &Path,
     data: &Path,
     port: u16,
-    dev_users: &[DevUser],
     source_maps: bool,
     prebuilt: Option<&Path>,
     settings: Settings,
 ) -> anyhow::Result<()> {
-    // First, before anything reads or writes the data directory; held until the process ends.
-    let _lock = lock_data_dir(data)?;
-    tracing::info!(data = %data.display(), "data directory locked");
-    // A directory that does not verify stops the start before anything is built: no fallback to a build.
-    let prebuilt_web = match prebuilt {
-        Some(dir) => Some(load_web(dir).await?),
-        None => None,
+    serve_with(Serve { app_dir, data, port, source_maps, prebuilt, settings, auth: AuthServe::product() }).await
+}
+
+/// [`serve`] for the client tests (the binary `ferrobase-test`, plan Task 16 of 1c): the clock of auth and of the hub is
+/// the wall clock plus an offset, and `POST /api/auth/_test/clock` moves it. Never in the binary `ferrobase`.
+///
+/// With `provider` (plan Task 35), the provider requests of auth also reach the plain HTTP origin of that test
+/// provider, and the provider signs its ID tokens on the server's clock.
+///
+/// # Errors
+///
+/// As [`serve`].
+#[cfg(feature = "test-support")]
+pub async fn serve_for_tests(
+    app_dir: &Path,
+    data: &Path,
+    port: u16,
+    settings: Settings,
+    provider: Option<&ferrobase_auth::test_provider::TestProvider>,
+) -> anyhow::Result<()> {
+    let clock = ferrobase_auth::test_support::ShiftedClock::default();
+    let timer: Arc<dyn Timer> = Arc::new(ferrobase_sync::time::WallTimer(clock.clone()));
+    if let Some(provider) = provider {
+        provider.use_clock(Arc::new(clock.clone()));
+    }
+    let provider_http = provider.map(|provider| provider.http(timer.clone()));
+    let opened = Box::new(move |auth: &Auth| {
+        if let Some(http) = provider_http {
+            auth.set_provider_http(http);
+        }
+    });
+    let api = Box::new(move |state: HttpState| ferrobase_auth::http::api_with_clock(state, clock));
+    let auth = AuthServe { timer, api, opened };
+    serve_with(Serve { app_dir, data, port, source_maps: false, prebuilt: None, settings, auth }).await
+}
+
+/// [`serve`] with its parts: the signals of the process stop it, and the ready line goes to stdout.
+async fn serve_with(serve: Serve<'_>) -> anyhow::Result<()> {
+    // Before the start opens the database: a signal during the start is an orderly stop too (spec section 8.10).
+    let stop = stop_signal().context("cannot catch SIGTERM and SIGINT")?;
+    let ready = |line: &serde_json::Value| -> anyhow::Result<()> {
+        print!("{}", build_command::json_line(line));
+        std::io::stdout().flush()?;
+        Ok(())
     };
-    let inputs = BackendInputs::load(app_dir).await?;
-    let (site, build_id, source) = match (prebuilt_web, prebuilt) {
-        (Some((site, build_id)), Some(dir)) => (site, build_id, format!("prebuilt {}", dir.display())),
-        _ => {
-            // The web output and the React Compiler cache are inside the data directory, which the lock holds. Only
-            // the web build reads and writes `cache`: the database is in `db`.
-            let web = data.join("web");
-            let maps = if source_maps { SourceMaps::Served } else { SourceMaps::None };
-            build_web(&inputs.app.dir, &web, false, maps, data.join("cache")).await?;
-            let (site, build_id) = load_web(&web).await?;
-            (site, build_id, "built now".to_string())
+    serve_until(serve, Ends { stop, kept: ferrobase_js::kept_runtimes_full(), ready: Box::new(ready) }).await
+}
+
+/// What `serve` serves: the arguments of [`serve`].
+pub struct Serve<'a> {
+    /// The app directory.
+    pub app_dir: &'a Path,
+    /// The data directory.
+    pub data: &'a Path,
+    /// The port on 127.0.0.1; 0 for a free one.
+    pub port: u16,
+    /// Whether the web build has source maps that are served.
+    pub source_maps: bool,
+    /// A directory of `ferrobase build` to serve in place of a build.
+    pub prebuilt: Option<&'a Path>,
+    /// The settings with a default.
+    pub settings: Settings,
+    /// The parts of auth that differ between the binaries.
+    pub auth: AuthServe,
+}
+
+/// The parts of auth of `serve` that differ between the binaries (1c): the clock and the waits of auth and the hub,
+/// the router of `/api/`, and a step after the auth service opens.
+pub struct AuthServe {
+    /// The clock and the waits of auth and the hub.
+    pub timer: Arc<dyn Timer>,
+    /// The router of `/api/` for the state of the auth service.
+    pub api: Box<dyn FnOnce(HttpState) -> axum::Router + Send>,
+    /// Runs once when the auth service opened.
+    pub opened: Box<dyn FnOnce(&Auth) + Send>,
+}
+
+impl AuthServe {
+    /// The parts of the binary `ferrobase`: the system timer, the routes of `ferrobase_auth::http::api`, nothing at
+    /// the open.
+    #[must_use]
+    pub fn product() -> AuthServe {
+        AuthServe { timer: Arc::new(ferrobase_sync::time::SystemTimer), api: Box::new(ferrobase_auth::http::api), opened: Box::new(|_| ()) }
+    }
+}
+
+/// The ends of `serve_until`, and what it calls when it is ready.
+pub struct Ends<S, K> {
+    /// The signals (SIGTERM, SIGINT): an orderly stop, and the result `Ok`.
+    pub stop: S,
+    /// The future of the kept runtimes (`ferrobase_js::kept_runtimes_full`): an orderly stop, and an error.
+    pub kept: K,
+    /// Gets the ready line (`{"event":"ready","url":...,"seq":...,"buildId":...}`) when the server listens.
+    pub ready: Ready,
+}
+
+/// What `serve_until` calls with its ready line when the server listens.
+pub type Ready = Box<dyn FnOnce(&serde_json::Value) -> anyhow::Result<()> + Send>;
+
+/// [`serve`] with its ends: the server runs until `ends.stop` (an orderly stop, `Ok`) or `ends.kept` (the same
+/// orderly stop, then an error that names `kept_runtimes_full`) resolves, from the first step of the start on.
+///
+/// # Errors
+///
+/// As [`serve`], and the stop at the kept runtimes.
+pub async fn serve_until<S, K>(serve: Serve<'_>, ends: Ends<S, K>) -> anyhow::Result<()>
+where
+    S: Future<Output = &'static str>,
+    K: Future<Output = ()>,
+{
+    let Serve { app_dir, data, port, source_maps, prebuilt, settings, auth } = serve;
+    let AuthServe { timer: auth_timer, api, opened } = auth;
+    #[cfg(feature = "test-support")]
+    let (kill_writer, hold_job_ends, panic_at_stop) = (settings.test.kill_writer, settings.test.hold_job_ends, settings.test.panic_at_stop);
+    let Ends { stop, kept, ready } = ends;
+    tokio::pin!(stop);
+    tokio::pin!(kept);
+    // The signals that `main` caught at its first step (review 7 of 3a, item 7), else the signals from here on: the
+    // default action of SIGHUP ends the process. A SIGHUP before or during the start is kept, and its reload runs after
+    // the start.
+    let early = EARLY_HANGUPS.lock().unwrap_or_else(PoisonError::into_inner).take();
+    let mut hangups = match early {
+        Some(hangups) => hangups,
+        None => Hangups::new().context("cannot catch SIGHUP")?,
+    };
+    let start = start(app_dir, data, port, source_maps, prebuilt, settings, auth_timer);
+    let Started { lock: _lock, database, hub, site, listener, seq, build_id, pool: _pool, jobs, reloader, ota, updates, auth, control } = tokio::select! {
+        started = start => started?,
+        signal = &mut stop => {
+            // The start future is dropped here, and with it the database: its drop is the orderly stop of the
+            // writer. A blocking step of the start (a migration) ends first: the signal is seen at the next wait.
+            tracing::info!(event = "stopping", signal, "a signal stops the server during its start");
+            return Ok(());
+        }
+        () = &mut kept => {
+            // As for a signal: the dropped start future is the orderly stop.
+            tracing::info!(event = "stopping", "the engine kept too many runtimes; the server stops during its start");
+            bail!("kept_runtimes_full: the engine kept more runtimes than its bound; the server stopped in order");
         }
     };
-    // The build id of a prebuilt directory is text of its `build.json`, and the source names the directory.
-    tracing::info!(
-        build_id = %build_command::printable(&build_id),
-        files = site.len(),
-        source = %build_command::printable(&source),
-        "web files ready"
-    );
+    opened(&auth);
+    // While no superuser exists: the setup token of this start (1c spec 16.2), on stderr directly and never through the
+    // logger, so it is not in Sentry or in the log database.
+    if let Some(line) = auth.setup_token_line().map_err(|error| anyhow::anyhow!(error.message))? {
+        eprintln!("{line}");
+    }
+    let mail = auth.clone();
+    let auth_http = HttpState::new(auth, hub.clone());
+    let url = format!("http://127.0.0.1:{}", listener.local_addr()?.port());
+    tracing::info!(%url, "listening");
+    let mut line = serde_json::json!({"event": "ready", "url": url, "seq": seq, "buildId": build_id});
+    if let Some(updates) = updates {
+        line["updates"] = serde_json::Value::Object(updates);
+    }
+    ready(&line)?;
+    let _close_on_panic = CloseOnPanic(database.clone());
+    // A writer that dies takes no more writes: the server stops, so that its supervisor starts it again (part 1 fixes,
+    // M3). The wait ends at the orderly stop below too (`WriterEnd::Closed`), and frees its thread then.
+    // The watch does not own the database: a panic that unwinds the server must still run the orderly stop.
+    let watched = database.writer_watch();
+    let writer_end = tokio::task::spawn_blocking(move || watched.wait());
+    #[cfg(feature = "test-support")]
+    if kill_writer {
+        let killed = database.clone();
+        tokio::spawn(async move {
+            let mut line = String::new();
+            let _ = tokio::io::AsyncBufReadExt::read_line(&mut tokio::io::BufReader::new(tokio::io::stdin()), &mut line).await;
+            killed.kill_writer_for_tests();
+        });
+    }
+    #[cfg(feature = "test-support")]
+    if hold_job_ends {
+        jobs.hold_ends_for_tests();
+        let held = jobs.held_ends_for_tests(1);
+        tokio::spawn(async move {
+            held.await;
+            tracing::info!(event = "job_end_held", "a job run waits before the end of its row (--test-hold-job-ends)");
+        });
+        let released = Arc::downgrade(&jobs);
+        tokio::spawn(async move {
+            let mut line = String::new();
+            let _ = tokio::io::AsyncBufReadExt::read_line(&mut tokio::io::BufReader::new(tokio::io::stdin()), &mut line).await;
+            if let Some(jobs) = released.upgrade() {
+                jobs.release_ends_for_tests();
+            }
+            tracing::info!(event = "job_ends_released", "the held job runs go on");
+        });
+    }
+    // The auth guard reads the peer address (`ConnectInfo`).
+    let router = http::app_router(hub.clone(), api(auth_http), site, ota).into_make_service_with_connect_info::<std::net::SocketAddr>();
+    let served = axum::serve(ferrobase_sync::server::listener(listener), router).into_future();
+    tokio::pin!(served);
+    tokio::pin!(writer_end);
+    let kept_full = loop {
+        tokio::select! {
+            served = &mut served => {
+                served?;
+                return Ok(());
+            }
+            signal = &mut stop => {
+                tracing::info!(event = "stopping", signal, "a signal stops the server");
+                #[cfg(feature = "test-support")]
+                assert!(!panic_at_stop, "a test panic at the stop (--test-panic-at-stop)");
+                break false;
+            }
+            () = &mut kept => {
+                tracing::info!(event = "stopping", "the engine kept too many runtimes; the server stops");
+                break true;
+            }
+            end = &mut writer_end => {
+                // The writer cannot remove the mark of an open database: the next start gives the database a new id,
+                // and each client takes new snapshots (spec 8.10, W5). `Closed` here has no orderly stop behind it
+                // either.
+                let end = end.map_or_else(|error| format!("the wait for the writer failed: {error}"), |end| format!("{end:?}"));
+                tracing::error!(event = "stopping", writer = %end, "writer_died: the writer of the database ended; the server stops");
+                bail!("writer_died: the writer of the database ended ({end}); the server stopped");
+            }
+            () = hangups.next() => reloader.request(),
+        }
+    };
+    // The listener stops with the dropped server; first each sync socket closes with 1001 (the hub takes no new upgrade
+    // from then on), as at the final stop of `dev`: a write on the way gets its real answer or none (the client sends it again with its key), never the
+    // `server_busy` of a closed writer, which makes a queued write with a later write on the wire end as overtaken
+    // (spec 2c). The wait is bounded: a hook ends within its limits, and a socket that does not close in time is cut
+    // when the process ends. No call of server code is waited for (spec section 8.10): the writer ends the command that
+    // runs and removes the mark of an open database. The runner stops first, so that it claims no job; a run that it
+    // cuts stays `running` and the next start recovers it (spec 11.5). The control socket goes first: a clean exit
+    // removes its file, and no CLI command reaches a server that stops.
+    control.stop().await;
+    if tokio::time::timeout(backend::STOP_LIMIT, hub.close_all(ferrobase_sync::server::CLOSE_GOING_AWAY, "the server stops")).await.is_err()
+    {
+        tracing::warn!(event = "sockets_not_closed", "the sync sockets did not close in time; the database closes now");
+    }
+    // Each mail that still waits for a worker is logged as dropped (1c review 22, item 4).
+    mail.close_mail();
+    drop(mail);
+    drop(hub);
+    drop(jobs);
+    tokio::task::spawn_blocking(move || database.close())
+        .await
+        .context("the stop of the database did not end")?
+        .context("the database did not close in order")?;
+    if kept_full {
+        bail!("kept_runtimes_full: the engine kept more runtimes than its bound; the server stopped in order");
+    }
+    Ok(())
+}
 
+/// Closes the database in order when a panic unwinds `serve` after its start. Without it, the close waits for the
+/// drop of the last holder of the database, which can be a task of the runtime (the job runner, a connection), and
+/// `main` gives the runtime 200 ms to end after a panic: a close that waits for the disk longer left the mark of an
+/// open database (`a_panic_at_the_stop_ends_the_process_with_a_failure_status`, a run on a loaded machine). Here the
+/// close runs on the thread of the panic, before the runtime ends.
+struct CloseOnPanic(Arc<Database>);
+
+impl Drop for CloseOnPanic {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            // A failed close leaves the mark of an open database, and the next start replaces the database id: safe,
+            // and there is no caller to tell during a panic.
+            let _ = self.0.close();
+        }
+    }
+}
+
+/// What the start of `serve` made: the lock of the data directory (held until the process ends), the open database,
+/// the hub, the web files, the bound listener and the pool of the server code.
+struct Started {
+    lock: std::fs::File,
+    database: Arc<Database>,
+    pool: Arc<Pool>,
+    /// The job runner: its drop stops it, before the database closes.
+    jobs: Arc<Jobs>,
+    hub: Arc<Hub>,
+    /// The web files; a reload replaces them.
+    site: Arc<static_files::Site>,
+    listener: tokio::net::TcpListener,
+    seq: u64,
+    build_id: String,
+    /// The reload on `SIGHUP` (spec 7.6).
+    reloader: Arc<reload::Reloader>,
+    /// The update store, when the server serves updates (`ota_reserved`).
+    ota: Option<Arc<ota::OtaService>>,
+    /// The `updates` of the ready line (`ready_updates`), when the server serves updates.
+    updates: Option<serde_json::Map<String, serde_json::Value>>,
+    /// The auth service of the database (1c): the hub checks each `hello` token with it.
+    auth: Arc<Auth>,
+    /// The control socket (1c spec 26.2): the CLI changes users and settings through it while the server runs.
+    control: backend::Control,
+}
+
+/// The `SIGHUP` signals that the first step of `main` catches (`catch_hangups`), for `serve_until` or for
+/// `ignore_hangups`.
+static EARLY_HANGUPS: Mutex<Option<Hangups>> = Mutex::new(None);
+
+/// Catches `SIGHUP` from now on: the default action of the signal (the end of the process) never runs after this
+/// call. `main` calls it as its first step, before it reads the arguments and sets up the log (review 7 of 3a, item 7):
+/// a signal that comes before `serve` is ready is kept, and its reload runs after the ready line; another command
+/// logs and ignores it (`ignore_hangups`). It must run inside the tokio runtime that later runs the command.
+///
+/// # Errors
+///
+/// The handler of the signal could not be installed.
+pub fn catch_hangups() -> std::io::Result<()> {
+    let hangups = Hangups::new()?;
+    *EARLY_HANGUPS.lock().unwrap_or_else(PoisonError::into_inner) = Some(hangups);
+    Ok(())
+}
+
+/// For a command that does not reload: each `SIGHUP` that `catch_hangups` caught is ignored with one `info` line.
+pub async fn ignore_hangups() {
+    let Some(mut hangups) = EARLY_HANGUPS.lock().unwrap_or_else(PoisonError::into_inner).take() else { return };
+    loop {
+        hangups.next().await;
+        tracing::info!(event = "sighup_ignored", "SIGHUP is ignored: only serve reloads");
+    }
+}
+
+/// The `SIGHUP` signals from its creation on. On a system with no Unix signals there are none.
+struct Hangups {
+    #[cfg(unix)]
+    signals: tokio::signal::unix::Signal,
+}
+
+impl Hangups {
+    fn new() -> std::io::Result<Hangups> {
+        #[cfg(unix)]
+        {
+            Ok(Hangups { signals: tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())? })
+        }
+        #[cfg(not(unix))]
+        {
+            Ok(Hangups {})
+        }
+    }
+
+    /// The next `SIGHUP`; it never resolves when no more can come.
+    async fn next(&mut self) {
+        #[cfg(unix)]
+        if self.signals.recv().await.is_some() {
+            return;
+        }
+        std::future::pending::<()>().await;
+    }
+}
+
+/// The timer of the limits of the pool and of the writer of a backend, for `serve` and `dev`: the real clock, or with
+/// the feature `test-support` the timer of the test seams (one frozen timer for `--test-held-limits`).
+#[cfg_attr(not(feature = "test-support"), expect(unused_variables, reason = "only the test seams read the settings"))]
+pub(crate) fn hook_timer(settings: &Settings) -> Arc<dyn HookTimer> {
+    #[cfg(feature = "test-support")]
+    match (&settings.test.timer, settings.test.held_limits) {
+        (Some(timer), _) => return timer.clone(),
+        (None, true) => return Arc::new(ferrobase_data::FrozenTimer::new()),
+        (None, false) => {}
+    }
+    Arc::new(SystemTimer)
+}
+
+/// The start of `serve`, up to the bound listener: the build, the database, the migrations, the dev users.
+async fn start(
+    app_dir: &Path,
+    data: &Path,
+    port: u16,
+    source_maps: bool,
+    prebuilt: Option<&Path>,
+    mut settings: Settings,
+    auth_timer: Arc<dyn Timer>,
+) -> anyhow::Result<Started> {
+    let timer = hook_timer(&settings);
+    check_data_dir(data, settings.allow_acl)?;
+    // First, before anything reads or writes the data directory; held until the process ends.
+    let lock = lock_data_dir(data)?;
+    tracing::info!(data = %data.display(), "data directory locked");
+    let auth_inputs = auth_start(app_dir, data, prebuilt, &settings.auth, auth_timer, &mut settings.sync.allowed_origins)?;
+    // A directory that does not verify stops the start before anything is built: no fallback to a build.
+    let prebuilt_build = match prebuilt {
+        Some(dir) => Some(load_build(dir, &auth_inputs.settings).await?),
+        None => None,
+    };
+    // The manager roles go into the core rules, so the schema version changes with them (1c spec 5.1).
+    let app = App::load(app_dir, &auth_inputs.settings.manager_roles).await?;
+    // Before the build: the server code that it bundles imports the field references (spec 6.9).
+    let types = prebuilt.is_none().then(|| types_command::write_types_for_serve(&app));
+    let (loaded, source) = match (prebuilt_build, prebuilt) {
+        (Some(loaded), Some(dir)) => (loaded, format!("prebuilt {}", dir.display())),
+        _ => {
+            // The build output and the React Compiler cache are inside the data directory, which the lock holds. Only
+            // the web build reads and writes `cache`: the database is in `db`.
+            let build = data.join("build");
+            let maps = if source_maps { SourceMaps::Served } else { SourceMaps::None };
+            let fields = types_command::generated_types(&app)?.fields;
+            let built = build_web(&app.dir, Some(fields), &build, false, maps, data.join("cache")).await;
+            if let Some(types_command::ServeTypes::NotWritten(error)) = &types {
+                let command = types_command::types_command_line(&app.dir);
+                if let Err(build_error) = built {
+                    if needs_fields_module(&build_error) {
+                        bail!(
+                            "the generated types of the server code could not be written ({error:#}), and the server code imports server/ferrobase-fields.ts, which is not current. Run `{command}` on a copy of the app that can be written, or serve a build of it with --prebuilt <dir>"
+                        );
+                    }
+                    return Err(build_error);
+                }
+                // The same state passes `build` with a warning: the build did not need the files.
+                tracing::warn!("the generated types of the server code could not be written ({error:#}); run `{command}`");
+            } else {
+                built?;
+            }
+            (load_build(&build, &auth_inputs.settings).await?, "built now".to_string())
+        }
+    };
+    let LoadedBuild { site, build_id, server } = loaded;
+    // The build id of a prebuilt directory is text of its `build.json`, and the source names the directory. The text log
+    // format quotes and escapes each text field (`log_format.rs`): an escape here again would double each backslash.
+    tracing::info!(%build_id, files = site.len(), %source, "web files ready");
+    let code_bytes = server.code.len();
+    let inputs = BackendInputs::of_build(app, server)?;
     // The native bundles of `--native` and `--prebuilt-native`: built (or read), imported and released, after the web
     // build and before the database opens. A failed build stops the start, as a failed web build does; a store that is
     // damaged does not (`release_at_start`).
@@ -315,23 +1182,112 @@ pub async fn serve(
     // does not load, or a line that does not verify, offers no update, with an `ERROR` line.
     let plain_js = if native.allow_plain_js { ota::PlainJs::Allow } else { ota::PlainJs::Refuse };
     let ota_service = ota::OtaService::load(data, plain_js);
-    // Final review, S10: `/ota/v1` is reserved only for a server that serves updates.
-    let ota_service = ota_reserved(native, &ota_service).then_some(ota_service);
-    let updates = ota_service.as_ref().map(|service| ready_updates(service, native, &released));
-    let backend = backend::start_backend(&inputs, data, dev_users, &settings).map_err(StartFailure::into_error)?;
+    // Final review of 5c, S10: `/ota/v1` is reserved only for a server that serves updates.
+    let ota = ota_reserved(native, &ota_service).then_some(ota_service);
+    let updates = ota.as_ref().map(|service| ready_updates(service, native, &released));
+    // Before the database opens and before a migration runs: a bundle that fails to load stops the start here.
+    log_server_code_settings(&settings.server_code);
+    let pool = backend::start_pool(inputs.bundle.clone(), inputs.app.schema.clone(), settings.server_code.pool(), timer.clone())
+        .await
+        .with_context(|| format!("the server code of {} failed to load", inputs.app.dir.display()))?;
+    tracing::info!(%build_id, code_bytes, "server code loaded");
+
+    // The start sequence of `dev` (the backend of spec 15 of part 5d), with the hold of a test between its steps.
+    let opened = backend::open_backend(&inputs, data, &settings, pool, timer).map_err(StartFailure::into_error)?;
+    #[cfg(feature = "test-support")]
+    if settings.test.hold_start {
+        tracing::info!("the start waits for a line on stdin (--test-hold-start)");
+        let mut line = String::new();
+        // A failed read or the end of stdin also ends the wait.
+        let _ = tokio::io::AsyncBufReadExt::read_line(&mut tokio::io::BufReader::new(tokio::io::stdin()), &mut line).await;
+    }
+    let reload_settings = auth_inputs.settings.clone();
+    let backend::Backend { hub, database, pool, jobs, schema_version: version, ledger, seq, auth } =
+        backend::finish_backend(opened, &inputs, &auth_inputs).map_err(StartFailure::into_error)?;
+    // The control socket (1c spec 26.2), under the lock and before the HTTP listener: the CLI changes users and settings
+    // through it while the server runs.
+    let control = backend::start_control(auth.clone(), data).await?;
+
+    let site = Arc::new(static_files::Site::new(site));
+    let source = Arc::new(reload::ServeSource {
+        app_dir: app_dir.to_path_buf(),
+        data: data.to_path_buf(),
+        prebuilt: prebuilt.map(Path::to_path_buf),
+        source_maps,
+        ledger,
+        builds: std::sync::atomic::AtomicU64::new(0),
+        auth: reload_settings,
+    });
+    let target = Arc::new(reload::ServeTarget { pool: pool.clone(), site: site.clone() });
+    let reloader = Arc::new(reload::Reloader::new(Box::new(source), target, version));
 
     let listener =
         tokio::net::TcpListener::bind(("127.0.0.1", port)).await.with_context(|| format!("cannot listen on 127.0.0.1:{port}"))?;
-    let url = format!("http://127.0.0.1:{}", listener.local_addr()?.port());
-    tracing::info!(%url, "listening");
-    let mut ready = serde_json::json!({"event": "ready", "url": url, "seq": backend.seq, "buildId": build_id});
-    if let Some(updates) = updates {
-        ready["updates"] = serde_json::Value::Object(updates);
+    Ok(Started { lock, database, pool, jobs, hub, site, listener, seq, build_id, reloader, ota, updates, auth, control })
+}
+
+/// One `info` event with the settings of server code that the start gives to the pool, the writer and the job runner.
+fn log_server_code_settings(settings: &ServerCodeSettings) {
+    let ms = |time: Duration| u64::try_from(time.as_millis()).unwrap_or(u64::MAX);
+    tracing::info!(
+        event = "server_code_settings",
+        write_runtimes = settings.write_runtimes,
+        shared_threads = settings.shared_threads,
+        runtime_memory_mb = settings.runtime_memory_mb,
+        shared_call_memory_mb = settings.shared_call_memory_mb,
+        shared_thread_memory_mb = settings.shared_thread_memory_mb,
+        shared_turn_limit_ms = ms(settings.shared_turn_limit),
+        shared_idle_runtimes = settings.shared_idle_runtimes,
+        server_sessions = settings.server_sessions,
+        after_hook_concurrency = settings.after_hook_concurrency,
+        runtime_load_limit_ms = ms(settings.runtime_load_limit),
+        hook_limit_ms = ms(settings.hook_limit),
+        before_commit_limit_ms = ms(settings.before_commit_limit),
+        transaction_hook_limit_ms = ms(settings.transaction_hook_limit),
+        guard_limit_ms = ms(settings.guard_limit),
+        call_limit_ms = ms(settings.call_limit),
+        transaction_limit_ms = ms(settings.transaction_limit),
+        hook_depth = settings.hook_depth,
+        runtime_queue_limit = settings.runtime_queue_limit,
+        runtime_queue_wait_ms = ms(settings.runtime_queue_wait),
+        after_hook_backlog = settings.after_hook_backlog,
+        job_concurrency = settings.job_concurrency,
+        job_attempts = settings.job_attempts,
+        job_retry_base_ms = ms(settings.job_retry_base),
+        job_retry_max_ms = ms(settings.job_retry_max),
+        failed_job_retention_s = settings.failed_job_retention.as_secs(),
+        "the settings of server code"
+    );
+}
+
+/// The first SIGTERM or SIGINT from the call on, by its name. On a system with no Unix signals: Ctrl-C.
+///
+/// # Errors
+///
+/// A signal handler that cannot be installed.
+fn stop_signal() -> std::io::Result<impl std::future::Future<Output = &'static str>> {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut int = signal(SignalKind::interrupt())?;
+        let mut term = signal(SignalKind::terminate())?;
+        Ok(async move {
+            tokio::select! {
+                _ = int.recv() => "SIGINT",
+                _ = term.recv() => "SIGTERM",
+            }
+        })
     }
-    print!("{}", build_command::json_line(&ready));
-    std::io::stdout().flush()?;
-    axum::serve(ferrobase_sync::server::listener(listener), http::app_router(backend.hub, site, ota_service)).await?;
-    Ok(())
+    #[cfg(not(unix))]
+    {
+        Ok(async {
+            // A failed wait for Ctrl-C leaves the server to its other end.
+            match tokio::signal::ctrl_c().await {
+                Ok(()) => "SIGINT",
+                Err(_) => std::future::pending().await,
+            }
+        })
+    }
 }
 
 /// Whether `serve` reserves `/ota/v1` (final review, S10): with `--native` or `--prebuilt-native`, or when the store
@@ -386,7 +1342,9 @@ mod tests {
         let data = tempfile::tempdir().unwrap();
         let log = crate::test_log::Capture::start();
         let _bounds = ferrobase_build::compiler_bounds::zero_bounds();
-        super::build_web(app.path(), &data.path().join("web"), false, super::SourceMaps::None, data.path().join("cache")).await.unwrap();
+        super::build_web(app.path(), None, &data.path().join("build"), false, super::SourceMaps::None, data.path().join("cache"))
+            .await
+            .unwrap();
         let text = log.text();
         let warnings: Vec<&str> = text.lines().filter(|l| l.contains(" WARN ")).collect();
         assert_eq!(warnings.len(), 1, "{text}");

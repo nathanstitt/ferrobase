@@ -1,5 +1,5 @@
 //! JSON messages of the WebSocket protocol. The TypeScript client is written from the same table.
-use ferrobase_data::{CollectionName, Group, Json, Measure, NameError, Op, OrderTerm, Row, RowId, Scalar, SearchSpec, UserId};
+use ferrobase_data::{CollectionName, Group, Json, Measure, NameError, Op, OrderTerm, Row, RowId, Scalar, SearchSpec, UserId, WriteError};
 use serde::{Deserialize, Serialize};
 
 /// The newest protocol version that this server serves. A new message, a new field or a new meaning of a
@@ -8,20 +8,23 @@ use serde::{Deserialize, Serialize};
 /// subscriptions (a `sub` with `keys`, the `keys` message and its `keyed` answer), and a `sub` must have
 /// exactly one of `where` and `keys`. Version 5 reads a filter with three values: a comparison with a
 /// field that is null is unknown, `_is_null` is the only test for null, and a null literal is refused.
-/// Version 6 holds the additions of three parts; no release speaks 6 yet, so none of them changes the number:
+/// Version 6 holds the additions of four parts; no release speaks 6 yet, so none of them changes the number:
 /// - 1d, full-text search (1d spec, sections 8 and 13): the `search` member of `sub`, the key `_snippets` of a
 ///   row, the member `ignored` of `snapshot`, the code `invalid_search` and the limit name `search` of
 ///   `too_many_rows`;
 /// - 2c, offline writes: `ready.time`, the server's clock in milliseconds;
-/// - 3a, the JS runtime (not merged yet): the `field` and the `reason` of the error of a failed write, the write
-///   codes `rejected`, `server_error` and `server_busy`.
+/// - 3a, the JS runtime: the error of a failed `writeResult` (`ErrorBody`) has two optional keys, `field` and
+///   `reason`; the write codes `rejected` (with `reason`, the app's code), `server_error` and `server_busy` are new,
+///   and the refusal code of the thin slice's hooks is gone;
+/// - 1c, auth (1c spec section 9, ruling R-a): `hello.token`, `ready.user` and `ready.auth`, the `token` frame, and
+///   the close codes 4002 to 4004.
 pub const PROTOCOL_VERSION: u32 = 6;
 
 /// The lowest protocol version that this server still serves. A `hello` below it, or above
 /// `PROTOCOL_VERSION`, gets `unsupported_protocol`. Versions 1 and 2 spelled a filter in the old form,
 /// which this server does not read; in version 3 a `sub` could leave out `where`. Version 4 used two
-/// values for null. Version 5 has no search, and a client of version 5 cannot read `ready.time`, which its
-/// write queue needs.
+/// values for null. Version 5 has no search, no `field` or `reason` in the error of a write, and a client of
+/// version 5 cannot read `ready.time`, which its write queue needs.
 pub const MIN_PROTOCOL_VERSION: u32 = 6;
 
 /// A frame from a client. A key that a message does not have makes the frame fail to parse (`invalid_message`):
@@ -36,8 +39,9 @@ pub enum ClientMessage {
         /// serves: the client of the thin slice gets `unsupported_protocol`.
         #[serde(default)]
         protocol: u32,
-        /// The user id. The thin slice trusts it.
-        user_id: UserId,
+        /// The access token or the API token (1c spec section 9.2). Required: a `hello` with no token, a null token,
+        /// or the removed `userId` fails the strict parse (`invalid_message`).
+        token: String,
         /// The id of the client's bundle. The server only logs it.
         #[serde(default)]
         bundle_id: Option<String>,
@@ -145,6 +149,12 @@ pub enum ClientMessage {
         /// The subscription's id.
         id: String,
     },
+    /// Asks for a new access token of the connection's session (1c spec section 9.2, D11). The server answers with a
+    /// `token` frame, or an `error` with the id. It takes a token of the message rate.
+    Token {
+        /// The client's id for the request.
+        id: String,
+    },
     /// Writes a batch in one transaction. The server answers with a `writeResult`.
     Write {
         /// The client's id for the write.
@@ -239,7 +249,7 @@ pub fn parse_failure(text: &str, parse_error: &serde_json::Error) -> ServerMessa
     let message = parse_error.to_string();
     match (t.as_deref(), id) {
         (Some("write"), Some(id)) => {
-            ServerMessage::WriteResult { id, ok: false, seq: None, error: Some(ErrorBody { code: "invalid_message".into(), message }) }
+            ServerMessage::WriteResult { id, ok: false, seq: None, error: Some(ErrorBody::new("invalid_message", message)) }
         }
         (_, id) => ServerMessage::Error { code: "invalid_message".into(), message, id, n, supported: None, limit: None },
     }
@@ -253,7 +263,7 @@ pub fn rate_limited(text: &str) -> ServerMessage {
     let message = "the connection sent more messages than its rate allows; send fewer".to_string();
     match (t.as_deref(), id) {
         (Some("write"), Some(id)) => {
-            ServerMessage::WriteResult { id, ok: false, seq: None, error: Some(ErrorBody { code: "rate_limited".into(), message }) }
+            ServerMessage::WriteResult { id, ok: false, seq: None, error: Some(ErrorBody::new("rate_limited", message)) }
         }
         (_, id) => ServerMessage::Error { code: "rate_limited".into(), message, id, n, supported: None, limit: None },
     }
@@ -544,13 +554,59 @@ pub struct ExpandedNode {
     pub capped: Option<Vec<RowId>>,
 }
 
-/// The error of a failed `writeResult`.
+/// The error of a failed `writeResult` (spec section 14.2 of the JS runtime).
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ErrorBody {
     /// One of the error codes of the spec, such as `rule_denied`.
     pub code: String,
-    /// A text for a developer.
+    /// A text for a developer; for `rejected`, the app's message.
     pub message: String,
+    /// The field at fault, when one field is: of `invalid_row`, `rejected`, and `conflict` of a unique index on one field.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub field: Option<String>,
+    /// The app's code of `rejected`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+impl ErrorBody {
+    /// An error with a code and a message, and no field and no reason.
+    #[must_use]
+    pub fn new(code: &str, message: String) -> ErrorBody {
+        ErrorBody { code: code.to_string(), message, field: None, reason: None }
+    }
+
+    /// The error that a client sees for a failed write: its code, its message (the fixed text of `server_error`,
+    /// `hook_timeout` and `server_busy`; the app's message for `rejected`), and its field and reason when it has them.
+    #[must_use]
+    pub fn of(error: &WriteError) -> ErrorBody {
+        ErrorBody {
+            code: error.code().to_string(),
+            message: error.to_string(),
+            field: error.field().map(str::to_string),
+            reason: error.reason().map(str::to_string),
+        }
+    }
+}
+
+/// The `user` of `ready`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ReadyUser {
+    /// The user id.
+    pub id: UserId,
+    /// The role that `hello` read from `users`.
+    pub role: String,
+}
+
+/// The `auth` of `ready`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ReadyAuth {
+    /// `user`, `api_token` or `impersonation`.
+    pub kind: &'static str,
+    /// True when the session used a second factor.
+    pub mfa: bool,
+    /// The scopes of an API token (`read`, `write`, `admin`); null for a session.
+    pub scopes: Option<Vec<&'static str>>,
 }
 
 /// A frame from the server.
@@ -573,8 +629,22 @@ pub enum ServerMessage {
         resumed: bool,
         /// The server's clock in milliseconds since the Unix epoch, read after `seq`. A client measures the age of a write key with it.
         time: i64,
+        /// The user of the connection and the role that `hello` read (1c spec section 9.2).
+        user: ReadyUser,
+        /// The kind of the session, its MFA state and the scopes of an API token (1c spec section 9.2).
+        auth: ReadyAuth,
         /// The limits of this server that a client can use.
         limits: WireLimits,
+    },
+    /// The answer to a `token` frame: a new access token of the connection's session (1c spec section 9.2).
+    #[serde(rename_all = "camelCase")]
+    Token {
+        /// The id of the `token` frame.
+        id: String,
+        /// The access token.
+        token: String,
+        /// When it expires, in milliseconds since the Unix epoch.
+        expires_at: i64,
     },
     /// The answer to `ping`.
     Pong,
@@ -791,8 +861,12 @@ mod tests {
     #[test]
     fn client_messages_parse_from_the_documented_json() {
         let alice = test_id("alice");
-        let hello: ClientMessage = serde_json::from_str(&format!(r#"{{"t":"hello","protocol":6,"userId":"{alice}"}}"#)).unwrap();
-        assert!(matches!(hello, ClientMessage::Hello { protocol: 6, user_id, .. } if user_id == alice.as_str()));
+        let user_id = serde_json::from_str::<ClientMessage>(&format!(r#"{{"t":"hello","protocol":6,"userId":"{alice}"}}"#));
+        assert!(user_id.is_err(), "a hello with userId does not parse");
+        let hello: ClientMessage = serde_json::from_str(r#"{"t":"hello","protocol":6,"token":"a.b.c"}"#).unwrap();
+        assert!(matches!(hello, ClientMessage::Hello { protocol: 6, token, .. } if token == "a.b.c"));
+        let token: ClientMessage = serde_json::from_str(r#"{"t":"token","id":"t1"}"#).unwrap();
+        assert!(matches!(token, ClientMessage::Token { id } if id == "t1"));
         let sub: ClientMessage = serde_json::from_str(r#"{"t":"sub","id":"s1","collection":"notes/notes","where":null}"#).unwrap();
         assert!(matches!(sub, ClientMessage::Sub { r#where: Some(None), keys: None, order_by: None, limit: None, until: None, .. }));
         let ordered: ClientMessage = serde_json::from_str(
@@ -852,12 +926,8 @@ mod tests {
         assert_eq!(serde_json::to_string(&short).unwrap(), r#"{"t":"snapshot","sub":"s1","rows":[],"seq":3,"ignored":["ox","zz"]}"#);
         let commit = serde_json::to_string(&ServerMessage::Commit { seq: 7 }).unwrap();
         assert_eq!(commit, r#"{"t":"commit","seq":7}"#);
-        let failed = ServerMessage::WriteResult {
-            id: "w1".into(),
-            ok: false,
-            seq: None,
-            error: Some(ErrorBody { code: "rule_denied".into(), message: "no".into() }),
-        };
+        let failed =
+            ServerMessage::WriteResult { id: "w1".into(), ok: false, seq: None, error: Some(ErrorBody::new("rule_denied", "no".into())) };
         assert_eq!(
             serde_json::to_string(&failed).unwrap(),
             r#"{"t":"writeResult","id":"w1","ok":false,"error":{"code":"rule_denied","message":"no"}}"#

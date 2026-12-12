@@ -80,9 +80,9 @@ The first users are new (greenfield) apps of the same kind as tinycld. tinycld d
 
 One binary contains these parts:
 
-1. **Data core:** SQLite, collections, migrations, access rules, auth, FTS, files, email, push notifications, cron and jobs, backups.
+1. **Data core:** SQLite, collections, migrations, access rules, auth, FTS, files, email, push notifications, backups.
 2. **Sync:** the WebSocket protocol, query subscriptions, writes, RPC, channels, and the Yjs server.
-3. **JS runtime:** a pool of QuickJS-ng runtimes that run package server code.
+3. **JS runtime:** a pool of QuickJS-ng runtimes that run package server code, with jobs and cron.
 4. **Rust primitives** that JS calls: database, FTS, files, email, push, KV, Yjs documents, MIME, images, document parsing, TLS listeners.
 5. **Package system:** install, upgrade, downgrade, uninstall, seed.
 6. **Build pipeline:** Rolldown and Oxc crates, with One's build logic in Rust.
@@ -97,14 +97,15 @@ One data directory holds the databases, files, bundles, the dependency store, th
 ### Storage
 
 - SQLite in WAL mode. One writer task and a pool of reader connections. All writes go through the writer, so the change feed has one order.
-- Logs and jobs are in a separate SQLite file, so they do not slow down data writes.
+- The writer does not wait for the disk at each commit (`synchronous = NORMAL`). A commit survives a crash of the server process. A power loss can lose the last commits. After a stop that was not clean the server writes a new database id, and each client takes snapshots (part 3a; the 3a spec, section 8.10).
+- Logs are in a separate SQLite file, so they do not slow down data writes. The job table is in the main database, so that an enqueue is part of the transaction of its write (part 3a).
 
 ### Row ids
 
 The spec is `docs/specs/2026-12-04-sync-2b-keys-and-filter-spelling-design.md`, sections 4a to 4e.
 
 - The `id` of every row, and so every user id, is a ULID: 26 characters of Crockford base 32 in upper case, the first one `0` to `7` (`^[0-7][0-9A-HJKMNP-TV-Z]{25}$`): 48 bits of time in milliseconds, then 80 random bits.
-- The client makes the id: `newId()` of `@ferrobase/client`. Inside one millisecond it raises the random part by one, so the ids of one client sort in the order of creation. The server makes no id.
+- The client makes the id: `newId()` of `@ferrobase/client`. Inside one millisecond it raises the random part by one, so the ids of one client sort in the order of creation. The server makes no id for a client's write: the write brings its own id. Server code makes an id with `newId()` of `ferrobase:server`, in the same form (part 3a).
 - The server refuses another text: an insert gets `invalid_row` ("the id must be a ULID (26 characters, upper case)"), a `hello` gets `invalid_message`. A lower-case ULID is refused. An update or a delete of a row that exists is not checked again; a literal in a filter or a rule and the SQL of a migration are not checked. A relation value needs no check: its foreign key needs a row whose id passed the check.
 - The storage does not change: `"id" TEXT PRIMARY KEY`, relation fields `TEXT`.
 - Ids sort by creation time. An id shows its creation time to each user who sees the id: a client that gets the id of a row that it cannot read (see "Reconnect") can learn when that row was made.
@@ -126,7 +127,7 @@ Part 1a built this section; its spec is `docs/specs/2026-11-30-data-core-1a-sche
 - The server stores a SHA-256 checksum of each applied migration file and refuses to start when an applied file changed, is gone, or a new file sorts before it.
 - After the migrations, the server compares the tables with the schema and refuses to start when they disagree.
 - A cascaded delete and a `setNull` update reach subscribers as normal changes in the same commit.
-- Client types are inferred from the TypeScript schema directly. There are no generated type files.
+- Client types are inferred from the TypeScript schema directly. There are no generated type files for the client. Server code has one generated declaration file, `<app>/server/ferrobase-env.d.ts`, which lists the app's schemas, with a companion module of field references for filters; the row types are still inferred (part 3a).
 - A package owns only its own tables. The runner refuses a package migration that changes a core table. To extend a core table (for example `users`), a package makes its own table with a foreign key.
 - A package can reference (foreign key) core tables and its own tables. References to the tables of packages in its `peerVersions` wait for sub-project 4.
 - The TypeScript data step of a migration and the guard that rejects DDL outside a migration wait for sub-project 3, which adds the database primitive.
@@ -136,7 +137,7 @@ Part 1a built this section; its spec is `docs/specs/2026-11-30-data-core-1a-sche
 Part 1b built this section; its spec is `docs/specs/2026-12-01-data-core-1b-rules-design.md`.
 
 - One row rule for each operation: read (list, view and subscribe), create, update, delete. A missing rule denies.
-- A rule is an expression tree, the same form as a query filter. It reads the row, `user.id`, `user.role` (read at `hello`, kept for the connection), literals and `inList` (at most 100 values). `@request` waits for part 1c.
+- A rule is an expression tree, the same form as a query filter. It reads the row, `user.id`, `user.role` (read at `hello`, kept for the connection), literals and `inList` (at most 100 values). Part 1c added `session.mfa` and `session.kind` (`{"_session": "mfa"}`); it dropped `@request`, which they replace.
 - `exists(other, ...)` reads another collection of the same package or a core collection: equalities joined by `and`, at most 8, and at most 4 `exists` in a rule. `exists` across packages waits for sub-project 4; `exists` inside `exists` and conditions other than equalities wait for a later part.
 - **Field rules:** a field can have a read rule (a user who fails it gets the row without the field) and a write rule (checked when a write changes the field). A field rule reads only the user and the row, and cannot name a field that has a read rule. A unique index cannot hold a field with a read rule. A client filter sees a hidden field as null.
 - The server compiles a rule to SQL (snapshots, and write checks with `exists`, as an `EXISTS` subquery) and to an in-memory check (change events and write checks without `exists`).
@@ -147,6 +148,7 @@ Part 1b built this section; its spec is `docs/specs/2026-12-01-data-core-1b-rule
 ### Validation
 
 - The server validates each record-API write against the schema, in this order: the row rule, the field write rules, the types and required fields, then the hook. A field write rule passes a field whose value is unchanged, so a client can send back a row that it read.
+- A `guard` hook (part 3a) runs before the transaction of the write, and so before the row rule.
 
 ### Change capture
 
@@ -154,15 +156,18 @@ Part 1b built this section; its spec is `docs/specs/2026-12-01-data-core-1b-rule
 
 ### Auth
 
-- Users are in a core table, with roles.
-- Methods: password (argon2), OAuth2/OIDC, email OTP, TOTP MFA, superuser impersonation.
-- Tokens: short-lived signed access tokens (ed25519) and refresh tokens that the server can revoke.
-- A client refreshes its token over the open WebSocket. A revoke closes the socket.
-- Flows: invite, password reset, email verification.
-- Personal API tokens with scopes.
-- Rate limits on auth endpoints.
-- First-run setup uses a one-time token that the server prints to stderr.
-- Later: passkeys, and the OAuth-provider role.
+Part 1c built this section; its spec is `docs/specs/2026-12-10-auth-1c-design.md`, and the crate is `ferrobase-auth`.
+
+- Users are in the core table `users`, with a role (`user.role`), the flag `superuser`, `disabled`, an email and an optional username. The secrets (password hashes, sessions, TOTP, tokens, keys) are in 17 private tables, which server code and rules cannot read or write. The last enabled superuser cannot be removed (a trigger, on each write path).
+- Methods: a password (Argon2id, 19 MiB, at most `auth.hashConcurrency` hashes at a time), an email OTP code, and a provider: a generic OIDC issuer (Google, Microsoft with one tenant, Apple) and GitHub. A provider links by (issuer, subject) only and never makes a user. TOTP with recovery codes is the second factor; the org setting `requireMfa` makes it necessary. Superuser impersonation, with a record of each commit.
+- Tokens: access tokens of 10 minutes (EdDSA JWT) and refresh tokens that change at each use; a reuse ends the session. On web the refresh token is an HttpOnly `__Host-` cookie; on native it is in the OS key store through `react-native-keychain`.
+- The WebSocket `hello` carries an access token or an API token; a `hello` with no token is refused. A client renews its token over the open socket with a `token` frame. The end of a session (a sign-out, a disable, a delete, a reset, a reuse) closes its sockets with 4003, and a change of the role or of the session's MFA closes them with 4004.
+- Flows: invite, first-run setup, password reset, email verification, email change. Mails go through the `Mailer` interface; in 1c the mailer captures them to a file (SMTP is part 1e).
+- Personal API tokens with scopes. Rules read `session.mfa` and `session.kind`.
+- Rate limits on auth endpoints, in memory, by account, client address and target address; the second-factor counter is in the database.
+- First-run setup uses a one-time token that the server prints to stderr. `ferrobase auth` changes users, sessions, keys and settings, also while the server runs, through the control socket of the data directory.
+- The master key seals each secret at rest; `rotate-master-key` runs while the server runs.
+- Later: passkeys, the OAuth-provider role, SMTP (part 1e), and a superuser bypass of the rules (sub-project 7).
 
 ### FTS
 
@@ -178,7 +183,7 @@ Built (part 1d, `docs/specs/2026-12-07-data-core-1d-fts-design.md`).
 - **Files:** local disk or S3, signed URLs for protected files, thumbnails. Files are content-addressed and immutable.
 - **Email:** SMTP out through `lettre`, with templates.
 - **Push notifications:** APNs and FCM from Rust, with a core device-token table.
-- **Cron and jobs:** a persistent job table, retries, a time limit for each job.
+- **Cron and jobs:** a persistent job table, retries, a time limit for each job. They are built in sub-project 3: jobs in part 3a, cron in part 3b.
 - **Backups:** SQLite online backup, to local disk or S3. The backup before a migration is database-only. Scheduled backups include files and Yjs data.
 - **TLS:** built-in ACME for HTTPS and for listener certificates.
 - **Configuration:** a file and env.
@@ -190,7 +195,7 @@ Built (part 1d, `docs/specs/2026-12-07-data-core-1d-fts-design.md`).
 
 - One WebSocket for each client. It carries queries, changes, writes, RPC, channels, and Yjs updates, multiplexed by channel.
 - File upload and download use plain HTTP.
-- Auth: the client sends its access token in the first message, with its bundle id and schema version.
+- Auth: the client sends its access token (or an API token) in the first message, `hello.token` (part 1c). `ready` names the user and the session (`ready.user`, `ready.auth`). A `token` frame renews the token on an open socket. The close codes are 4002 (the token is not valid: refresh and connect again), 4003 (the session ended) and 4004 (the role or the session's MFA changed: connect again). The bundle id and the schema version in the first message wait for a later part.
 - The first message also carries the protocol version. A server serves one version (now 6) and refuses another version with a stable error code (`unsupported_protocol`, part 2a).
 
 ### Queries
@@ -199,7 +204,7 @@ Built (part 1d, `docs/specs/2026-12-07-data-core-1d-fts-design.md`).
 - Ordered and limited queries are built (part 2a): `orderBy` on up to 3 fields and `limit` up to 1000. The server serves an ordered query as a window: every matching row from the start of the order up to a fixed end value of the first order field. The adapter folds a cursor and an `offset` into this form.
 - Related rows are built (part 2b-2, revised by the keys spec of 2026-12-04, Part B), with the pbtsdb names `fetchRelations` and `alwaysFetchRelations`: forward relations and back-relations (`x_via_y`), to a depth of 3. The client owns the membership: it files the link values of the rows that it holds into key sets and keeps the related rows live through key subscriptions (a `sub` with `keys`, changed by `keys` frames and answered by `keyed`), one for each target collection, field and set of paths. The server keeps no membership. `expand` on a `sub` is only a prefetch: the server sends the related rows of an answer's rows (`expanded`), under each collection's own read rule and field rules, at most 1000 children of one parent, and forgets them. The adapter files each row into its own TanStack DB collection, and the lazy loads of a join or an include go to the same key subscriptions, with no limit of 100 keys. A subscription with `expand` resumes with a delta, as any other.
 - Counts and aggregates are a separate live aggregate query (part 2b-1, built): count, sum, avg, min and max; one collection; a `where`; at most 2 `groupBy` fields. The read rule applies, and a field that has a read rule cannot be aggregated. The result is a small live collection. The server runs a dirty aggregate again at most once every 250 ms, so a count can lag a list for a moment.
-- The protocol version is 6: a `where` and a rule are JSON in the spelling of Hasura (`{"owner": {"_eq": {"_user": "id"}}}`), see the 2b revised spec, section 5; version 4 adds key subscriptions (sections 8 and 9 of that spec); version 5 reads a `where` with three values for null; version 6 adds search.
+- The protocol version is 6: a `where` and a rule are JSON in the spelling of Hasura (`{"owner": {"_eq": {"_user": "id"}}}`), see the 2b revised spec, section 5; version 4 adds key subscriptions (sections 8 and 9 of that spec); version 5 reads a `where` with three values for null; version 6 adds search (part 1d), `ready.time` (part 2c), and the token of `hello`, `ready.user`, `ready.auth`, the `token` frame and the close codes 4002 to 4004 (part 1c). No release spoke 6 before these parts, so they share the one number (ruling R-a of part 1c). The compiled schema's `formatVersion` is 5 for the same reason: `search` (1d), and `_in` with a user value first and `{"_session": …}` (1c).
 - Full-text search is built (part 1d): a `sub` can have `search` (a text, and optional `prefix`, `fields` and `snippets`) beside its `where`, `orderBy` and `limit`; the answer has the matching rows that the user may read, live, with no rank and no count.
 - The server converts the tree to SQL with bound values and adds the access rules, also for expanded rows.
 
@@ -260,18 +265,19 @@ A rule can read other tables (for example, "the user is a member of this project
 
 ### Runtime pool
 
-- A pool of QuickJS-ng runtimes, about one for each CPU core. Each runtime loads the server code of all packages as ES modules.
-- Async through `rquickjs` with tokio. Each Rust primitive returns a Promise.
+- A pool of QuickJS-ng runtimes. Each runtime loads the server code of all packages as ES modules. Until sub-project 4 there is one directory of server code, `<app>/server/`, treated as one package (part 3a).
+- Async through `rquickjs` with tokio. Each Rust primitive returns a Promise. There are two kinds of runtime (part 3a; the 3a spec, sections 7.3 and 7.8). Write runtimes run the hooks of one write at a time. Each other call (an `after` hook, a job) gets its own runtime, and many such runtimes take turns on a shared thread.
 - Each call has a time limit, enforced by the QuickJS interrupt handler.
-- Each runtime has a memory limit. A runtime that hits it is recreated.
+- Each runtime has a memory limit. A write runtime that hits it is recreated; the runtime of one call on a shared thread is dropped with its call.
 - JS memory is not shared between runtimes. Shared state goes in SQLite or in the KV primitive.
 - On install, upgrade, or uninstall: the server builds a new pool, sends new calls to it, and drops the old pool when its calls finish. No restart.
 
 ### Package server code
 
-- The build pipeline bundles each package's server code into one ES module. If possible, a package can use npm modules. If that is too difficult, a package cannot have dependencies. Sub-project 3 confirms which.
-- Globals: the WinterTC minimum common API (`fetch`, `URL`, `TextEncoder`/`TextDecoder`, `crypto.getRandomValues`, `crypto.subtle`, timers, `Request`/`Response`, `AbortController`). No Node APIs.
-- A server dependency that needs Node built-ins, install scripts, or native addons does not work. The build gives a clear error. There are no Node polyfills.
+- The build pipeline bundles each package's server code into one ES module. A package can use npm modules that are pure JavaScript (sub-project 3 confirmed this).
+- `ferrobase build` writes the server bundle into the build output, under the same build id as the web build, and `serve --prebuilt` loads it from there (part 3a; part 5a wrote and loaded the web output only).
+- Globals: the WinterTC minimum common API (`fetch`, `URL`, `TextEncoder`/`TextDecoder`, `crypto.getRandomValues`, `crypto.subtle`, timers, `Request`/`Response`, `AbortController`). No Node APIs. The globals come in part 3b; part 3a has `TextEncoder`/`TextDecoder` and `crypto.getRandomValues`, and has `fetch` and the timers as functions that throw. `fetch` and the timers always throw while a transaction is open.
+- A server dependency that needs Node built-ins or native addons does not work: the build gives a clear error. A dependency that has an install script and no native addon gets a build warning; the build runs no install script. There are no Node polyfills.
 
 ### Extension points
 
@@ -279,25 +285,26 @@ A rule can read other tables (for example, "the user is a member of this project
   - A "before" hook runs inside the write transaction. It can change or reject the write. It holds the single writer, so it has a short time limit (default 100 ms).
   - Slow work goes in an "after" hook or a job.
   - A write made inside a hook fires hooks too, with a depth limit of 8.
-  - A batch runs hooks for each record under one time budget for the batch.
+  - A batch runs hooks for each record under a time limit for each record (default 100 ms) and a larger limit for all hooks of the transaction (default 5 s).
+  - A hook rejects a write with `reject(code, message, { field })`; the client gets the code `rejected`. A plain throw is a server error: the client gets no detail, and the full error goes to the log. The thin slice's code `hook_rejected` is removed (part 3a).
 - **Routes:** HTTP handlers under `/api/<package>/`, with the caller's auth.
 - **RPC functions and channels:** see section 5.
-- **Jobs and cron:** declared in the manifest. Persistent, with retries.
+- **Jobs and cron:** registered by calls while the server entry loads, as hooks and routes are; not declared in the manifest. Persistent, with retries.
 - **Registries:** the core declares named extension points (search sources, quota, offboard, audit, OAuth scopes). Packages implement them. The core never names a package.
 - **Listeners:** a package can ask for a TCP/TLS port (for example IMAP on 993). Rust accepts the connection, does TLS, and splits lines or frames. JS handles each command.
-  - A connection is pinned to one runtime and keeps its state in JS memory.
+  - A connection is pinned to one runtime and keeps its state in JS memory. This is a question for part 3c: in the pool of part 3a, a runtime can be recreated because of another call (the 3a spec, section 20).
   - On a pool swap, the old pool drains with a deadline (30 s), then closes its connections. Clients reconnect.
 
 ### Primitives
 
-- **Database:** the same query shape as the client, raw SQL with bound values, batches, transactions.
+- **Database:** the same query shape as the client, with the same builder functions for a filter (`eq`, `and`, `isNull`), raw SQL with bound values, batches, transactions.
   - Raw SQL writes skip record hooks and validation. They feed subscriptions and FTS.
 - **FTS, files, email, push, KV, Yjs documents.**
 - **MIME** (`mail-parser`, `mail-builder`), **images**, **document parsing** (a Rust port of omnidoc).
 
 ### Logging, debugging, and tests
 
-- A `log` API that writes structured logs and sends warnings and errors to Sentry.
+- A `log` API that writes structured logs and sends warnings and errors to Sentry. Part 3a writes `tracing` events to stderr; Sentry and the log table in SQLite come with part 1e.
 - Logs show source-mapped stack traces. There is no debugger in v1.
 - A test harness that starts the server in-process with a temporary database, so a package can test its hooks and routes.
 
@@ -521,8 +528,8 @@ Agents in scope for v1: (a) a coding agent that builds an app or a package, and 
 ### Operations
 
 - One binary and one data directory.
-- Structured logs to stderr and to SQLite.
-- Sentry for warnings and errors.
+- Structured logs to stderr and to SQLite (SQLite: part 1e).
+- Sentry for warnings and errors (part 1e).
 - A health endpoint and Prometheus metrics.
 
 ## 11. Testing
@@ -595,6 +602,8 @@ Sub-project 5 can start after the thin slice and run in parallel with 1 to 4. It
 
 Part 5b did not build: One's `one:ios-sdk` resolver, source maps of native bundles, native dev mode and uniwind's dev mode (part 5e), the Android network config by build type, serving bundles and the `check()` patch (part 5c). The native e2e runner is a local command (`e2e-native/run.sh`), not a CI job and not `ferrobase test native`.
 
+Part 1c added one native module to the set of part 5b: `react-native-keychain` (11.0.0), the OS key store of the refresh token (ruling R-h of part 1c; `expo-secure-store` needs Expo, which One's native projects do not have). The fixture `e2e-native/fixture` links it, so its fingerprint changed (at plan Task 18 of 1c: iOS `34d796fff5f5cee655ec`, Android `659717362a2a6477f898`), and each app needs a new store binary one time.
+
 Sub-project 2 is built in four parts (2b is built in two plans). Each part has its own spec, plan and build.
 
 | Part | Contents | Depends on | State |
@@ -609,10 +618,18 @@ Sub-project 1 is built in five parts. Each part has its own spec, plan and build
 | Part | Contents | Depends on | State |
 |---|---|---|---|
 | 1a | Schema file, field types, relations, indexes, migration generator, migration runner, core `users` table | thin slice | built |
-| 1b | Full rules and validation: `inList`, `user.role`, `exists` on other tables, field read and write rules (`@request` moves to 1c) | 1a | built |
-| 1c | Auth: password, tokens, refresh, flows, MFA, OAuth, API tokens, first-run setup | 1a, 1b | |
+| 1b | Full rules and validation: `inList`, `user.role`, `exists` on other tables, field read and write rules (`@request` moved to 1c, which dropped it for `session.mfa` and `session.kind`) | 1a | built |
+| 1c | Auth: password, tokens, refresh, flows, MFA, OAuth, API tokens, first-run setup | 1a, 1b | built (`docs/specs/2026-12-10-auth-1c-design.md`; not proved: real Safari, `Linking` and a deep link on a simulator or a phone, a real provider) |
 | 1d | FTS5 behind the engine interface | 1a | built |
-| 1e | Other services: files, email, push, jobs, backups, ACME, configuration, secrets | 1a, 1c | |
+| 1e | Other services: files, email, push, backups, ACME, configuration, secrets, and the delivery of logs to SQLite and to Sentry (jobs are in part 3a, cron is in part 3b) | 1a, 1c | |
+
+Sub-project 3 is built in three parts. Each part has its own spec, plan and build. The spec of the shape of all three and of part 3a is `docs/specs/2026-12-06-js-runtime-3-design.md`.
+
+| Part | Contents | Depends on | State |
+|---|---|---|---|
+| 3a | Runtime pool, the server bundle, limits, the database primitive, record hooks (`guard`, `before`, `beforeCommit`, `after`), jobs, `log` | 1b, 5a | |
+| 3b | HTTP routes (also public routes with a token or a one-time code, upload and download), `fetch` and the other WinterTC globals, KV, cron, the test harness | 3a; 1c for the caller of a route; 1e for files | |
+| 3c | Registries and listeners | 3a, 3b | |
 
 ### Spike results (sub-project 0)
 

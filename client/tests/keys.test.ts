@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { type Connection, connect, type FerrobaseError, KEY_ADD_CHUNK, type KeyQuery, RATE_RETRY_MS, type Row, STORAGE_RETRY_ATTEMPTS } from '../src/index.ts'
 import { keyCaller } from './key-caller.ts'
 import { sendStateOf } from '../src/connection.ts'
-import { type FakeSocket, fakeSockets, LIMITS, ready } from './fake-socket.ts'
+import { type FakeSocket, fakeSockets, fakeToken, LIMITS, ready } from './fake-socket.ts'
 import { testId } from './helpers.ts'
 
 const SESSION = 'c'.repeat(32)
@@ -47,7 +47,7 @@ describe('key subscriptions on a fake socket', () => {
         const reports: FerrobaseError[] = []
         const connection = connect({
             url: 'ws://fake/ws',
-            userId: testId('alice'),
+            auth: () => fakeToken('alice'),
             webSocketFactory: fakes.factory,
             random: () => 0.5,
             onProtocolError: (error) => reports.push(error),
@@ -400,6 +400,37 @@ describe('key subscriptions on a fake socket', () => {
             caller.need(['b'])
             await tick()
             expect(sent(socket(0)).at(-1)?.keys?.values).toEqual(ids('b'))
+        })
+
+        it('a keys frame that the server stopped goes out again, with the bound of storage', async () => {
+            const { connection, socket, reports } = openFake()
+            const caller = await answered(connection, socket(0), ['x'])
+            caller.need(['a', 'b'])
+            await tick()
+            let delay = RATE_RETRY_MS
+            for (let attempt = 0; attempt < STORAGE_RETRY_ATTEMPTS; attempt += 1) {
+                const frame = sent(socket(0)).at(-1)
+                expect(frame?.add).toEqual(ids('a', 'b'))
+                const count = sent(socket(0)).length
+                socket(0).receive({ t: 'error', code: 'server_busy', message: 'the server stopped this read; send it again', id: caller.id, n: frame?.n })
+                await tick()
+                expect(caller.seen.keysErrors).toEqual([])
+                vi.advanceTimersByTime(delay - 1)
+                await tick()
+                expect(sent(socket(0)).length).toBe(count)
+                vi.advanceTimersByTime(1)
+                await tick()
+                expect(sent(socket(0)).length).toBe(count + 1)
+                delay *= 2
+            }
+            const last = sent(socket(0)).at(-1)
+            const count = sent(socket(0)).length
+            socket(0).receive({ t: 'error', code: 'server_busy', message: 'm', id: caller.id, n: last?.n })
+            await tick()
+            expect(sendStateOf(connection).timers).toBe(0)
+            expect(sent(socket(0)).length).toBe(count)
+            expect(caller.seen.keysErrors).toEqual([{ code: 'server_busy', values: ids('a', 'b') }])
+            expect([caller.seen.errors, reports]).toEqual([[], []])
         })
 
         it('rate_limited has no bound: it heals', async () => {

@@ -7,7 +7,7 @@ import { connect, MAX_WRITE_WAIT_MS, type QueuedWrite, queueLinkOf, RECONNECT_DE
 import { memoryQueue } from '../src/memory-queue.ts'
 import type { WriteOp } from '../src/protocol.ts'
 import type { NewEntry } from '../src/queue-storage.ts'
-import { type FakeSocket, fakeSockets, LIMITS, READY_TIME, ready } from './fake-socket.ts'
+import { type FakeSocket, fakeSockets, fakeToken, LIMITS, READY_TIME, readyFor } from './fake-socket.ts'
 import {
     author,
     big,
@@ -191,7 +191,7 @@ describe('a write with a queue', () => {
         connection.subscribe('notes/notes', { where: null }, handlers)
         const socket = sockets[0] as FakeSocket
         socket.fireOpen()
-        socket.receive(ready(7, SESSION, false, LIMITS))
+        socket.receive(readyFor(socket, 7, SESSION, false, LIMITS))
         const sub = await socket.sentFrame((frame) => frame.t === 'sub')
         const frame = await socket.sentFrame(withKey(entry?.key ?? ''))
         const [restored] = link.restored.list()
@@ -207,7 +207,7 @@ describe('a write with a queue', () => {
         await faults.untilDone('load', 1)
         const socket = sockets[0] as FakeSocket
         socket.fireOpen()
-        socket.receive(ready(9, SESSION, false, LIMITS))
+        socket.receive(readyFor(socket, 9, SESSION, false, LIMITS))
         const done = connection.write(insert('n1'))
         const frame = await socket.sentFrame(isWrite)
         socket.receive({ t: 'writeResult', id: frame.id, ok: true, seq: 9 })
@@ -238,7 +238,7 @@ describe('a write with a queue', () => {
 
     it('connection.queue is absent with no queue option, and a write then waits 60 s as before', async () => {
         const { factory } = fakeSockets()
-        const connection = connect({ url: URL, userId: USER, webSocketFactory: factory })
+        const connection = connect({ url: URL, auth: () => fakeToken(USER), webSocketFactory: factory })
         connections.push(connection)
         expect(connection.queue).toBeUndefined()
         const result = expect(connection.write(insert('n1'))).rejects.toMatchObject({ code: 'offline' })
@@ -289,7 +289,7 @@ describe('a write with a queue', () => {
         })
         expect(link.restored.list()).toEqual([])
         const { factory } = fakeSockets()
-        const plain = connect({ url: URL, userId: USER, webSocketFactory: factory })
+        const plain = connect({ url: URL, auth: () => fakeToken(USER), webSocketFactory: factory })
         connections.push(plain)
         expect(queueLinkOf(plain)).toBeUndefined()
     })

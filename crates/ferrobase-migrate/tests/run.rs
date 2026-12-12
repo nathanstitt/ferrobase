@@ -680,10 +680,10 @@ fn check_shape_passes_after_up_of_generated_migrations_and_lists_the_differences
     let mut conn = open();
     let files = [core(vec![generated(&schema, &PackageName::core())]), notes(vec![generated(&schema, &notes_package())])];
     up(&mut conn, &files).expect("up");
-    check_shape(&conn, &schema).expect("the tables match");
+    check_shape(&conn, &schema, &[]).expect("the tables match");
 
     conn.execute_batch("ALTER TABLE notes_notes ADD COLUMN extra TEXT; ALTER TABLE users ADD COLUMN nick TEXT;").expect("alter");
-    let error = check_shape(&conn, &schema).expect_err("differs");
+    let error = check_shape(&conn, &schema, &[]).expect_err("differs");
     let ShapeCheckError::Mismatch(mismatch) = &error else { panic!("{error:?}") };
     assert_eq!(mismatch.packages(), [&PackageName::core(), &notes_package()]);
     let text = error.to_string();
@@ -701,7 +701,7 @@ fn a_table_of_a_package_that_is_not_installed_is_a_difference_that_says_so() {
     up(&mut conn, &files).expect("up");
     conn.execute_batch("CREATE TABLE journal_entries (id TEXT PRIMARY KEY) STRICT; CREATE TABLE notes_stray (id TEXT) STRICT;")
         .expect("tables");
-    let error = check_shape(&conn, &schema).expect_err("extra tables");
+    let error = check_shape(&conn, &schema, &[]).expect_err("extra tables");
     let ShapeCheckError::Mismatch(mismatch) = &error else { panic!("{error:?}") };
     assert_eq!(mismatch.packages(), [&notes_package()], "a table of no installed package needs no generate hint");
     let text = error.to_string();
@@ -720,10 +720,10 @@ fn check_shape_refuses_a_table_without_seq_or_its_index() {
     let files = [core(vec![generated(&schema, &PackageName::core())]), notes(vec![generated(&schema, &notes_package())])];
     up(&mut conn, &files).expect("up");
     conn.execute_batch(r#"DROP INDEX "ix_notes_notes:_seq";"#).expect("drop index");
-    let text = check_shape(&conn, &schema).expect_err("no index").to_string();
+    let text = check_shape(&conn, &schema, &[]).expect_err("no index").to_string();
     assert!(text.contains("ix_notes_notes:_seq") || text.contains("_seq"), "{text}");
     conn.execute_batch(r#"ALTER TABLE notes_notes DROP COLUMN "_seq";"#).expect("drop column");
-    let error = check_shape(&conn, &schema).expect_err("no column");
+    let error = check_shape(&conn, &schema, &[]).expect_err("no column");
     let ShapeCheckError::Mismatch(mismatch) = &error else { panic!("{error:?}") };
     assert_eq!(mismatch.packages(), [&notes_package()]);
     assert!(error.to_string().lines().any(|line| line.contains("notes_notes") && line.contains("_seq")), "{error}");
@@ -747,7 +747,7 @@ fn searched_database() -> (Connection, Schema) {
 }
 
 fn only_difference(conn: &Connection, schema: &Schema) -> ferrobase_migrate::Mismatch {
-    let error = check_shape(conn, schema).expect_err("differs");
+    let error = check_shape(conn, schema, &[]).expect_err("differs");
     let ShapeCheckError::Mismatch(mismatch) = error else { panic!("{error:?}") };
     let [only] = <[ferrobase_migrate::Mismatch; 1]>::try_from(mismatch.differences).unwrap_or_else(|d| panic!("{d:?}"));
     only
@@ -758,7 +758,7 @@ fn the_start_up_check_passes_for_the_canonical_objects() {
     let (conn, schema) = searched_database();
     let shape = read_shape(&conn).expect("read");
     assert_eq!(shape.tables["notes_notes"].search.len(), 4, "the generated file made the index");
-    check_shape(&conn, &schema).expect("the tables and the index match");
+    check_shape(&conn, &schema, &[]).expect("the tables and the index match");
 }
 
 #[test]
@@ -787,12 +787,37 @@ fn the_start_up_check_refuses_another_tokenizer() {
     );
 }
 
+/// The core's private objects (part 1c, ruling R-g): the check skips exactly the listed names, and only on a core table.
+#[test]
+fn the_shape_check_skips_the_listed_objects() {
+    const LISTED: &[&str] = &["users_guard"];
+    let schema = sample_schema();
+    let mut conn = open();
+    let files = [core(vec![generated(&schema, &PackageName::core())]), notes(vec![generated(&schema, &notes_package())])];
+    up(&mut conn, &files).expect("up");
+    conn.execute_batch("CREATE TRIGGER users_guard BEFORE DELETE ON users BEGIN SELECT 1; END").expect("a core trigger");
+    check_shape(&conn, &schema, LISTED).expect("the listed trigger is skipped");
+    // The control: with no list it is a difference.
+    let error = check_shape(&conn, &schema, &[]).expect_err("an extra trigger");
+    assert!(error.to_string().contains("users_guard"), "{error}");
+    // A trigger on `users` that is not in the list still fails with the list.
+    conn.execute_batch("CREATE TRIGGER users_other BEFORE DELETE ON users BEGIN SELECT 1; END").expect("another trigger");
+    let error = check_shape(&conn, &schema, LISTED).expect_err("not listed");
+    assert!(error.to_string().contains("users_other") && !error.to_string().contains("users_guard"), "{error}");
+    conn.execute_batch("DROP TRIGGER users_other").expect("drop");
+    // A package cannot use the list: the same name on a table of a package is not skipped.
+    conn.execute_batch("DROP TRIGGER users_guard; CREATE TRIGGER users_guard BEFORE DELETE ON notes_notes BEGIN SELECT 1; END")
+        .expect("a package trigger");
+    let error = check_shape(&conn, &schema, LISTED).expect_err("a package's trigger");
+    assert!(error.to_string().contains("users_guard"), "{error}");
+}
+
 #[test]
 fn check_shape_reports_a_missing_table() {
     let schema = sample_schema();
     let mut conn = open();
     up(&mut conn, &[core(vec![generated(&schema, &PackageName::core())])]).expect("up");
-    let error = check_shape(&conn, &schema).expect_err("no notes table");
+    let error = check_shape(&conn, &schema, &[]).expect_err("no notes table");
     assert!(error.to_string().contains("the database has no table notes_notes"), "{error}");
 }
 
@@ -837,7 +862,7 @@ fn a_file_that_writes_its_own_ledger_row_fails_up_and_changes_nothing() {
 /// database: afterwards the writer still enforces them, and a client delete still cascades.
 #[test]
 fn after_up_through_the_writer_foreign_keys_are_on_and_a_delete_cascades() {
-    use ferrobase_data::{Database, Op, Options, User, Value};
+    use ferrobase_data::{Database, Op, Options, Value};
     let schema_json = r#"{"formatVersion":5,"collections":{
         "parents":{"fields":{},"indexes":[],"rules":{"read":{},"create":{},"update":{},"delete":{}}},
         "kids":{"fields":{"parent":{"type":"relation","target":"parents","onDelete":"cascade","required":true}},"indexes":[],"rules":{"read":{},"create":{},"update":null,"delete":null}}}}"#;
@@ -855,7 +880,7 @@ fn after_up_through_the_writer_foreign_keys_are_on_and_a_delete_cascades() {
     db.with_writer(move |conn| up(conn, &migrations)).expect("writer").expect("up");
     assert_eq!(db.with_writer(|conn| foreign_keys(conn)).expect("writer"), 1);
 
-    let user = User { id: test_id("alice").into(), role: "member".into() };
+    let user = ferrobase_data::test_user(test_id("alice"), "member");
     // Each value here is the name of an id: the row holds its test id.
     let row = |pairs: &[(&str, &str)]| pairs.iter().map(|(k, v)| (k.to_string(), Value::Text(test_id(v)))).collect();
     let parents = ferrobase_data::CollectionName::parse("notes/parents").expect("name");

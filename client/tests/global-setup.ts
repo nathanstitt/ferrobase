@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process'
-import { cpSync, mkdirSync, mkdtempSync, rmSync, symlinkSync } from 'node:fs'
+import { cpSync, existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, relative, resolve } from 'node:path'
 import { nodeVersionProblem } from './node-version.ts'
@@ -7,7 +7,12 @@ import { nodeVersionProblem } from './node-version.ts'
 const repo = resolve(import.meta.dirname, '../..')
 const example = join(repo, 'example')
 const binary = join(repo, 'target/release/ferrobase')
-const LEFT_OUT = new Set(['node_modules', 'dist'])
+// The server of the auth tests (tests/auth-server.ts): the binary with the test clock (plan Task 16).
+const testBinary = join(repo, 'target/release/ferrobase-test')
+// vite.config.ts is for One's own tools; Ferrobase never reads it, and each build of an app that has it gives the
+// warning `vite_config_ignored`. Each server that a test starts builds the copy, so with the file in the copy the log
+// gets one such warning for each server start.
+const LEFT_OUT = new Set(['node_modules', 'dist', 'vite.config.ts'])
 
 /** The copy of the example app and its built web app, below a directory of its own that `remove` removes. */
 export interface ExampleCopy {
@@ -21,10 +26,27 @@ export interface ExampleCopy {
 export default function setup(): () => void {
     const problem = nodeVersionProblem(process.versions.node)
     if (problem !== null) throw new Error(problem)
+    for (const required of [binary, testBinary]) {
+        if (!existsSync(required)) {
+            throw new Error(
+                `${required} is missing: run cargo build --release -p ferrobase && cargo build --release -p ferrobase --features test-support --bin ferrobase-test`
+            )
+        }
+    }
+    // The ruling after Task 20 of 1c: no server and no CLI of a test uses the real home. Each test file runs in a process
+    // that inherits this environment, and each server and CLI that it starts inherits it from there. In /tmp: a short
+    // path, so that the control socket of a long data path fits below it.
+    const home = mkdtempSync('/tmp/fbhome')
+    mkdirSync(join(home, 'run'), { mode: 0o700 })
+    process.env.HOME = home
+    process.env.XDG_RUNTIME_DIR = join(home, 'run')
     const copy = makeCopy(binary, tmpdir())
     process.env.FERROBASE_TEST_APP = copy.app
     process.env.FERROBASE_TEST_WEB = copy.web
-    return copy.remove
+    return () => {
+        copy.remove()
+        rmSync(home, { recursive: true, force: true })
+    }
 }
 
 // The copy, below a new directory in `root`, made with the binary `ferrobase`.
@@ -56,6 +78,9 @@ function fill(ferrobase: string, copyRoot: string, remove: () => void): ExampleC
         cpSync(join(import.meta.dirname, 'fixtures', name, 'schema.ts'), join(target, 'schema.ts'))
         execFileSync(ferrobase, ['migrate', 'generate', '--app', app, '--package', name, '--name', 'init'], { stdio: ['ignore', 'ignore', 'inherit'] })
     }
+    // The new packages change the generated types that the example's server code imports: `build` writes nothing in
+    // the app and refuses a stale `server/ferrobase-fields.ts`, so the copy gets them first, as an app developer would.
+    execFileSync(ferrobase, ['types', '--app', app], { stdio: ['ignore', 'ignore', 'inherit'] })
     // The web app is built once for the run: each test server serves this directory (`serve --prebuilt`) and builds
     // only its schemas and server code at a start.
     const web = join(copyRoot, 'web')

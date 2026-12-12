@@ -24,7 +24,9 @@ fn ferrobase(args: &[&str]) -> Command {
     command
 }
 
-/// A copy of the example app but its `node_modules` (a link to the example's) and its build output.
+/// A copy of the example app but its `node_modules` (a link to the example's), its build output and its
+/// `vite.config.ts`. Ferrobase does not read that file, and with it each build of the copy gives the warning
+/// `vite_config_ignored`; the test of that warning uses the example itself.
 fn example_copy() -> tempfile::TempDir {
     fn copy(from: &Path, to: &Path) {
         std::fs::create_dir_all(to).unwrap();
@@ -42,7 +44,7 @@ fn example_copy() -> tempfile::TempDir {
     for entry in std::fs::read_dir(EXAMPLE).unwrap() {
         let entry = entry.unwrap();
         let name = entry.file_name();
-        if name == "node_modules" || name == "dist" {
+        if name == "node_modules" || name == "dist" || name == "vite.config.ts" {
             continue;
         }
         if entry.path().is_dir() {
@@ -115,9 +117,12 @@ fn json_success_has_the_manifest_the_out_path_the_times_and_the_warnings() {
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
     let result = json(&output);
     let manifest: Value = serde_json::from_slice(&std::fs::read(target.join("build.json")).unwrap()).unwrap();
-    for key in ["buildId", "entry", "styles", "routes", "files", "formatVersion"] {
+    for key in ["buildId", "entry", "styles", "routes", "files", "formatVersion", "server"] {
         assert_eq!(result[key], manifest[key], "{key}");
     }
+    assert_eq!(result["formatVersion"], 2);
+    assert_eq!(result["server"]["entry"], "server/index.js");
+    assert!(target.join("server/index.js").is_file() && target.join("server/index.js.map").is_file());
     assert_eq!(result["out"], target.to_str().unwrap());
     assert!(result["durationMs"].is_u64(), "{result}");
     assert!(result["peakMemoryBytes"].as_u64().unwrap() > 1_000_000, "{result}");
@@ -144,7 +149,7 @@ fn warnings_go_to_stderr_and_also_into_the_json() {
 fn a_vite_config_gives_exactly_one_warning_and_no_config_gives_none() {
     let app = example_copy();
     let out = tempfile::tempdir().unwrap();
-    std::fs::remove_file(app.path().join("vite.config.ts")).unwrap();
+    assert!(Path::new(EXAMPLE).join("vite.config.ts").is_file() && !app.path().join("vite.config.ts").exists());
     let none = build(app.path(), &out.path().join("a"), &["--json"]);
     assert_eq!(json(&none)["warnings"], serde_json::json!([]), "{}", stderr(&none));
     for name in ["vite.config.js", "vite.config.mjs"] {
@@ -298,24 +303,140 @@ fn without_json_a_failure_prints_nothing_on_stdout_and_one_error_line() {
 #[test]
 fn a_server_code_error_has_a_code_and_the_file() {
     let app = example_copy();
-    write(app.path(), "packages/notes/server.ts", "import { x } from './nowhere'\nexport default {}\n");
+    write(app.path(), "server/index.ts", "import { x } from './nowhere'\nexport default x\n");
     let (result, _) = failure(app.path());
-    assert_eq!(result["error"]["code"], "server_bundle_failed", "{result}");
+    assert_eq!(result["error"]["code"], "unresolved_import", "{result}");
+    assert_eq!(result["error"]["file"], "server/index.ts", "{result}");
     assert!(result["error"]["message"].as_str().unwrap().contains("nowhere"), "{result}");
 }
 
-/// A diagnostic with a line end (here the message of an error that the server code throws) keeps its line end on
-/// stderr: each line is escaped, and the text `\n` does not take the place of the line end.
-#[test]
-fn a_diagnostic_with_more_than_one_line_keeps_its_line_ends_on_stderr() {
+/// A copy of the example with the server code and the npm packages of the build crate's fixture `name`: its
+/// `node_modules` is a directory with a link to each package of the example's, and a copy of each fixture package.
+fn example_with_server_fixture(name: &str) -> tempfile::TempDir {
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../ferrobase-build/tests").join(name);
     let app = example_copy();
-    write(app.path(), "packages/notes/server.ts", "throw new Error('first line\\nsecond \\u001b[31mline')\nexport default {}\n");
+    let modules = app.path().join("node_modules");
+    std::fs::remove_file(&modules).unwrap();
+    std::fs::create_dir(&modules).unwrap();
+    for entry in std::fs::read_dir(Path::new(EXAMPLE).join("node_modules")).unwrap() {
+        let entry = entry.unwrap();
+        std::os::unix::fs::symlink(entry.path().canonicalize().unwrap(), modules.join(entry.file_name())).unwrap();
+    }
+    let mut packages = 0;
+    for entry in std::fs::read_dir(fixture.join("node_modules")).unwrap() {
+        let entry = entry.unwrap();
+        for file in std::fs::read_dir(entry.path()).unwrap() {
+            let file = file.unwrap();
+            assert!(file.file_type().unwrap().is_file(), "{}: a fixture package is flat", file.path().display());
+            write(
+                app.path(),
+                &format!("node_modules/{}/{}", entry.file_name().to_string_lossy(), file.file_name().to_string_lossy()),
+                &std::fs::read_to_string(file.path()).unwrap(),
+            );
+        }
+        packages += 1;
+    }
+    assert!(packages > 0, "the fixture {name} has no package");
+    write(app.path(), "server/index.ts", &std::fs::read_to_string(fixture.join("server/index.ts")).unwrap());
+    app
+}
+
+#[test]
+fn a_server_module_error_reaches_the_command_in_json_and_in_text() {
+    let app = example_with_server_fixture("fixture-server-builtin");
+    let out = tempfile::tempdir().unwrap();
+    let (result, output) = failure(app.path());
+    assert_eq!(result["error"]["code"], "server_node_builtin", "{result}");
+    let message = result["error"]["message"].as_str().unwrap();
+    assert!(message.contains("reads-fs") && message.contains("server/index.ts"), "{message}");
+    assert!(stderr(&output).lines().any(|l| l.starts_with("error: ") && l.contains("reads-fs")), "{}", stderr(&output));
+    let text = build(app.path(), &out.path().join("text"), &[]);
+    assert_eq!(text.status.code(), Some(1));
+    assert!(text.stdout.is_empty(), "{}", stdout(&text));
+    assert!(stderr(&text).lines().any(|l| l.starts_with("error: ") && l.contains("reads-fs")), "{}", stderr(&text));
+}
+
+#[test]
+fn the_install_script_warning_of_the_server_module_reaches_the_command_in_json_and_in_text() {
+    let app = example_with_server_fixture("fixture-server-install-script");
+    let out = tempfile::tempdir().unwrap();
+    let with_json = build(app.path(), &out.path().join("json"), &["--json"]);
+    assert_eq!(with_json.status.code(), Some(0), "{}", stderr(&with_json));
+    let result = json(&with_json);
+    let warnings = result["warnings"].as_array().unwrap().clone();
+    let codes: Vec<&str> = warnings.iter().map(|w| w["code"].as_str().unwrap()).collect();
+    assert_eq!(codes, ["server_install_script"], "{warnings:?}");
+    assert!(warnings[0]["message"].as_str().unwrap().contains("has-postinstall"), "{warnings:?}");
+    let code = std::fs::read_to_string(out.path().join("json/server/index.js")).unwrap();
+    assert!(code.contains("ferrobase:server"), "{code}");
+    let text = build(app.path(), &out.path().join("text"), &[]);
+    assert_eq!(text.status.code(), Some(0), "{}", stderr(&text));
+    assert_eq!(stdout(&text), format!("{}\n", out.path().join("text").display()));
+    let text_stderr = stderr(&text);
+    let lines: Vec<&str> = text_stderr.lines().filter(|l| l.starts_with("warning: ")).collect();
+    assert_eq!(lines.len(), 1, "{text_stderr}");
+    assert!(lines[0].contains("has-postinstall"), "{}", lines[0]);
+}
+
+/// Each error and warning code of the server module has its row in the tables of README.md, with a cause and a
+/// remedy.
+#[test]
+fn the_codes_of_the_server_module_are_in_the_readme() {
+    let readme = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../README.md")).unwrap();
+    let codes = [
+        "server_node_builtin",
+        "server_native_addon",
+        "server_imports_schema",
+        "server_external_import",
+        "server_require",
+        "server_optional_require",
+        "server_install_script",
+    ];
+    for code in codes {
+        let row = readme
+            .lines()
+            .find(|l| l.starts_with(&format!("| `{code}` |")))
+            .unwrap_or_else(|| panic!("README.md has no table row for {code}"));
+        let cells: Vec<&str> = row.split(" | ").collect();
+        assert_eq!(cells.len(), 3, "{code}: a row has the code, the cause and the remedy: {row}");
+        assert!(cells[1].len() > 10 && cells[2].len() > 10, "{row}");
+    }
+}
+
+/// The output holds the server code in full text, so the README tells the user not to put it on a static host,
+/// and tells what the server map holds (the test `the_server_map_holds_no_source_text...` of ferrobase-build pins it).
+#[test]
+fn the_readme_tells_that_the_server_bundle_is_not_for_a_static_host() {
+    let readme = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../README.md")).unwrap();
+    let paragraph = readme
+        .split("\n\n")
+        .find(|p| p.starts_with("The server bundle is the app's server code"))
+        .unwrap_or_else(|| panic!("README.md has no paragraph on the server bundle"));
+    for words in [
+        "never minified",
+        "all of the source text of the server code",
+        "Do not upload or publish the output directory as it is to a static host or a CDN",
+        "`ferrobase serve --prebuilt`",
+        "no source text (no `sourcesContent`)",
+    ] {
+        assert!(paragraph.contains(words), "the paragraph does not say \"{words}\": {paragraph}");
+    }
+}
+
+/// The text that server code throws at its load is escaped where the pool reads it (review 4 of part 3a, item 4): a line
+/// end of the text is the two characters `\n` on stderr, a backslash of the text is `\\`, and a control character is
+/// `\u{..}`. So the text cannot make a line of stderr of its own, and the error is one `error:` line.
+#[test]
+fn a_thrown_text_with_a_line_end_is_one_escaped_line_on_stderr() {
+    let app = example_copy();
+    write(app.path(), "server/index.ts", "throw new Error('first line\\nsecond \\u001b[31mline \\\\n')\n");
     let out = tempfile::tempdir().unwrap();
     let output = build(app.path(), &out.path().join("web"), &[]);
     assert_eq!(output.status.code(), Some(1));
     let text = stderr(&output);
-    assert!(text.contains("the script failed: first line\nsecond \\u{1b}[31mline\n"), "{text}");
-    assert!(!text.contains("first line\\n"), "{text}");
+    let errors: Vec<&str> = text.lines().filter(|line| line.contains("first line")).collect();
+    assert_eq!(errors.len(), 1, "{text}");
+    assert!(errors[0].starts_with("error: ") && errors[0].contains(r"first line\nsecond \u{1b}[31mline \\n"), "{text}");
     assert!(!text.contains('\u{1b}'), "{text}");
 }
 
@@ -329,6 +450,25 @@ fn a_directory_that_is_not_a_build_is_refused_and_the_stray_path_is_named() {
     assert_eq!(error["code"], "output_not_a_build", "{error}");
     assert!(error["message"].as_str().unwrap().contains("precious.txt"), "{error}");
     assert_eq!(std::fs::read_to_string(out.path().join("precious.txt")).unwrap(), "keep");
+}
+
+/// A build of format 1 (before the server bundle) is a build, but the build cannot read its manifest: the message
+/// says that, and tells the user to delete the directory. The directory stays as it was.
+#[test]
+fn a_build_of_an_older_format_in_the_output_is_refused_with_a_delete_remedy() {
+    let out = tempfile::tempdir().unwrap();
+    let manifest = r#"{"buildId": "x", "entry": "assets/entry-a.js", "files": {}, "formatVersion": 1, "routes": {}, "styles": []}"#;
+    std::fs::write(out.path().join("build.json"), manifest).unwrap();
+    std::fs::write(out.path().join("index.html"), "<!doctype html>").unwrap();
+    let output = build(Path::new(EXAMPLE), out.path(), &["--json"]);
+    assert_eq!(output.status.code(), Some(1));
+    let error = json(&output)["error"].clone();
+    assert_eq!(error["code"], "output_older_format", "{error}");
+    let message = error["message"].as_str().unwrap();
+    assert!(message.contains("holds a build of an older format"), "{message}");
+    assert!(message.contains("formatVersion 1"), "{message}");
+    assert!(message.contains("delete the directory"), "{message}");
+    assert_eq!(std::fs::read_to_string(out.path().join("build.json")).unwrap(), manifest);
 }
 
 #[test]
@@ -374,16 +514,20 @@ fn a_source_map_directory_gets_the_maps_and_the_output_has_none() {
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
     let in_maps: Vec<_> = walk(&maps).into_iter().filter(|p| p.extension().is_some_and(|e| e == "map")).collect();
     assert!(!in_maps.is_empty(), "no map in {}", maps.display());
+    // The server bundle has its own map in the output (it is never served), whatever the flag says.
+    let server_map = target.join("server/index.js.map");
+    assert!(server_map.is_file());
     for file in walk(&target) {
-        assert!(file.extension().is_none_or(|e| e != "map"), "{} is in the output", file.display());
+        assert!(file == server_map || file.extension().is_none_or(|e| e != "map"), "{} is in the output", file.display());
         if file.extension().is_some_and(|e| e == "js") {
             assert!(!std::fs::read_to_string(&file).unwrap().contains("sourceMappingURL"), "{}", file.display());
         }
     }
-    // Without the flag, no map is written anywhere.
+    // Without the flag, no map of a web file is written anywhere.
     let plain = out.path().join("plain");
     assert_eq!(build(Path::new(EXAMPLE), &plain, &[]).status.code(), Some(0));
-    assert!(walk(&plain).iter().all(|p| p.extension().is_none_or(|e| e != "map")));
+    let server_map = plain.join("server/index.js.map");
+    assert!(walk(&plain).iter().all(|p| *p == server_map || p.extension().is_none_or(|e| e != "map")));
 }
 
 #[test]
@@ -408,43 +552,116 @@ fn snapshot(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
     files
 }
 
+/// The time of day of a log line, in seconds: each line of the log starts with its UTC time
+/// (`2026-12-08T00:09:36.064618Z`). `None` for a line with no time.
+fn log_seconds(line: &str) -> Option<f64> {
+    let time = line.split_whitespace().next()?.split_once('T')?.1.strip_suffix('Z')?;
+    let mut parts = time.split(':');
+    let hours: f64 = parts.next()?.parse().ok()?;
+    let minutes: f64 = parts.next()?.parse().ok()?;
+    let seconds: f64 = parts.next()?.parse().ok()?;
+    Some(hours * 3600.0 + minutes * 60.0 + seconds)
+}
+
+/// The time from the first line of `log` to the first line that holds `needle`, in seconds (across midnight too).
+/// The first line is the event "loading the app", logged right after the limit's clock started.
+fn log_offset(log: &str, needle: &str) -> Option<f64> {
+    let start = log.lines().find_map(log_seconds)?;
+    let at = log.lines().find(|line| line.contains(needle)).and_then(log_seconds)?;
+    Some((at - start).rem_euclid(86_400.0))
+}
+
+/// The time from the first line of `log` to its last line with a time, in seconds.
+fn log_span(log: &str) -> Option<f64> {
+    let start = log.lines().find_map(log_seconds)?;
+    let end = log.lines().filter_map(log_seconds).next_back()?;
+    Some((end - start).rem_euclid(86_400.0))
+}
+
+/// A limit text that no earlier run of a sweep used: each run of a sweep has its own limit.
+fn new_limit(seconds: f64, tried: &mut Vec<String>) -> String {
+    let mut millis = (seconds * 1000.0).round().max(10.0);
+    loop {
+        let limit = format!("{}", millis / 1000.0);
+        if !tried.contains(&limit) {
+            tried.push(limit.clone());
+            return limit;
+        }
+        millis += 10.0;
+    }
+}
+
+/// The most runs of a sweep. Each run aims from the evidence of the runs before it, so a sweep that needs more
+/// runs than this shows a machine whose step times change by more than the window at each run.
+const SWEEP_RUNS: usize = 40;
+
+/// The time limit stops the build in the web step, and the output stays as it was; beside it, only a staging
+/// directory of a step that the exit killed may be left, and the next build sweeps it (races, item 4). The window is
+/// the web step, whose length depends on the machine and its load: the first build (no limit) is the evidence that
+/// aims the first limit at the middle of the web step, and each run that misses the window gives the evidence for
+/// the next limit. A run that ended in an earlier step moves the limit later by one eighth (at least 20 ms); a run
+/// that passed the web step (the build ended) aims again at the middle of the web step of that run.
 #[test]
 fn the_time_limit_stops_the_build_and_leaves_the_output_as_it_was() {
     let app = example_copy();
     let parent = tempfile::tempdir().unwrap();
     let target = parent.path().join("web");
-    assert_eq!(build(app.path(), &target, &[]).status.code(), Some(0));
-    let before = snapshot(&target);
+    let first = build(app.path(), &target, &[]);
+    assert_eq!(first.status.code(), Some(0), "{}", stderr(&first));
+    let mut before = snapshot(&target);
     let entries = |dir: &Path| -> Vec<_> {
         let mut names: Vec<_> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name()).collect();
         names.sort();
         names
     };
     let parent_before = entries(parent.path());
-    // A sweep of real limits on a real build, from short to long. The steps run in their own task, so a limit fires
-    // while a step is still computing; the sweep goes on until one limit stops the build in the web step.
-    let mut stopped_in_web = false;
-    for millis in (20..3000).step_by(20) {
-        let limit = format!("{}", f64::from(millis) / 1000.0);
+    // The middle of the web step of a build that ran to its end.
+    let aim = |log: &str| -> f64 {
+        let web = log_offset(log, "building the web app").unwrap_or_else(|| panic!("no start of the web step in the log:\n{log}"));
+        let end = log_span(log).unwrap_or(web);
+        web + (end - web) / 2.0
+    };
+    let mut seconds = aim(&stderr(&first));
+    let mut tried = Vec::new();
+    let mut runs = Vec::new();
+    for _ in 0..SWEEP_RUNS {
+        let limit = new_limit(seconds, &mut tried);
         let output = build(app.path(), &target, &["--json", "--time-limit", &limit]);
+        let log = stderr(&output);
         if output.status.code() == Some(0) {
-            break;
+            // The limit came after the web step of this run: the build wrote its output again (the same files).
+            runs.push(format!("{limit} s: the build ended"));
+            before = snapshot(&target);
+            seconds = aim(&log);
+            continue;
         }
-        assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+        assert_eq!(output.status.code(), Some(1), "{log}");
         let error = json(&output)["error"].clone();
         assert_eq!(error["code"], "time_limit", "{error}");
         let message = error["message"].as_str().unwrap();
         assert!(message.contains("time limit") && message.contains(&limit), "{message}");
         assert_eq!(snapshot(&target), before, "the output changed at {limit} s");
-        assert_eq!(entries(parent.path()), parent_before, "a temporary directory is left at {limit} s");
+        // A step that the exit killed in a long synchronous section can leave its staging directory (races, item 4):
+        // only such a directory may be new beside the output, and nothing else changed there.
+        let after = entries(parent.path());
+        assert!(parent_before.iter().all(|name| after.contains(name)), "an entry beside the output is gone at {limit} s: {after:?}");
+        let left: Vec<_> = after.iter().filter(|name| !parent_before.contains(name)).collect();
+        assert!(
+            left.iter().all(|name| name.to_string_lossy().starts_with(".web.building-")),
+            "a directory that is not a staging directory is left at {limit} s: {left:?}"
+        );
+        // The next build sweeps it at its start (`remove_leftovers`), and writes the same output. 0 means no limit.
+        let next = build(app.path(), &target, &["--time-limit", "0"]);
+        assert_eq!(next.status.code(), Some(0), "{}", stderr(&next));
+        assert_eq!(entries(parent.path()), parent_before, "the next build left a staging directory after the stop at {limit} s");
+        before = snapshot(&target);
         if message.contains("building the web app") {
-            stopped_in_web = true;
-            break;
+            return;
         }
+        runs.push(format!("{limit} s: {message}"));
+        seconds += (seconds / 8.0).max(0.02);
     }
-    assert!(stopped_in_web, "no limit stopped the build inside the web step");
-    // 0 means no limit.
-    assert_eq!(build(app.path(), &target, &["--time-limit", "0"]).status.code(), Some(0));
+    panic!("no limit stopped the build inside the web step in {SWEEP_RUNS} runs: {runs:#?}");
 }
 
 /// After a limit the process exits at once: a blocking task that still runs does not hold the exit. The proof is by
@@ -495,7 +712,8 @@ fn a_limit_ends_the_process_promptly() {
         }
     }
     assert!(
-        seen.iter().any(|line| line.contains("schema_bundle{package=\"notes\" ") && line.contains("schema_bundle: close")),
+        // The text log of part 3a quotes each field: the close of a span is `message="close"`.
+        seen.iter().any(|line| line.contains("schema_bundle{package=\"notes\" ") && line.contains("message=\"close\"")),
         "the bundle of the schema ended before the hold:\n{}",
         seen.join("\n")
     );
@@ -606,10 +824,10 @@ fn error_without_paths(app: &tempfile::TempDir) -> Value {
 #[test]
 fn a_server_file_with_an_unresolved_import_has_no_absolute_path_and_a_place() {
     let app = example_copy();
-    write(app.path(), "packages/notes/server.ts", "import { x } from './nowhere'\nexport default {}\n");
+    write(app.path(), "server/index.ts", "import { x } from './nowhere'\nexport default x\n");
     let error = error_without_paths(&app);
-    assert_eq!(error["code"], "server_bundle_failed", "{error}");
-    assert_eq!(error["file"], "packages/notes/server.ts", "{error}");
+    assert_eq!(error["code"], "unresolved_import", "{error}");
+    assert_eq!(error["file"], "server/index.ts", "{error}");
     assert_eq!((error["line"].as_u64(), error["column"].as_u64()), (Some(1), Some(19)), "{error}");
     assert!(error["message"].as_str().unwrap().contains("./nowhere"), "{error}");
 }
@@ -623,9 +841,9 @@ fn a_broken_schema_has_no_absolute_path() {
 }
 
 #[test]
-fn a_hook_file_that_throws_at_load_has_no_absolute_path() {
+fn server_code_that_throws_at_load_has_no_absolute_path() {
     let app = example_copy();
-    write(app.path(), "packages/notes/server.ts", "throw new Error('boom at load')\nexport default {}\n");
+    write(app.path(), "server/index.ts", "throw new Error('boom at load')\n");
     let error = error_without_paths(&app);
     assert_eq!(error["code"], "server_code_invalid", "{error}");
     assert!(error["message"].as_str().unwrap().contains("boom at load"), "{error}");

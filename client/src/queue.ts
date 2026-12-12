@@ -105,6 +105,14 @@ export interface QueueEntry {
 
 export type AnswerKind = 'refusal' | 'transient' | 'rate'
 
+/** The refusal of a queued write: the code and message, and the field and the app's reason when the server gave them. */
+export interface Refusal {
+    code: string
+    message: string
+    field?: string
+    reason?: string
+}
+
 /** `rate_limited` is `rate`; the codes of `TRANSIENT_CODES` are `transient`; every other code is a refusal. */
 export function answerKind(code: string): AnswerKind {
     if (code === 'rate_limited') return 'rate'
@@ -124,7 +132,11 @@ export function transientDelay(attempts: number): number {
 
 export interface QueueDeps {
     storage: QueueStorage
-    scope: QueueScope
+    /**
+     * The scope of the store. A promise while the user is not known yet (an `Auth` reads `lastUserId` after `connect`);
+     * null from it means that no user is known: the store never opens, and the connection stops with `signed_out`.
+     */
+    scope: QueueScope | Promise<QueueScope | null>
     owner: string
     now(): number
     report(error: FerrobaseError): void
@@ -172,7 +184,7 @@ export interface QueueCore {
      */
     clearOlder(entry: QueueEntry, adopted: (entries: QueueEntry[]) => void): Promise<void>
     /** Removes the entry from the store; with `refusal`, adds the refused write and calls `onRefused` after the store has it, then `onRefusedDropped` for each write that the store deleted. Never rejects: a failure is reported one time as `queue_storage`, and the entry leaves the status (the store keeps it for the next start). */
-    settle(entry: QueueEntry, refusal: { code: string; message: string } | null): Promise<void>
+    settle(entry: QueueEntry, refusal: Refusal | null): Promise<void>
     /** Stores the limits of a `ready` when they differ from the stored ones. */
     limitsFromReady(limits: StoredLimits): void
     setStalled(stalled: QueueStatus['stalled']): void
@@ -318,7 +330,7 @@ export function createQueue(deps: QueueDeps): QueueCore {
         return undefined
     }
 
-    function refusalFor(entry: QueueEntry, refusal: { code: string; message: string }): RefusedWrite {
+    function refusalFor(entry: QueueEntry, refusal: Refusal): RefusedWrite {
         let ops: RefusedWrite['ops'] = []
         try {
             const parsed: unknown = JSON.parse(entry.ops)
@@ -326,7 +338,10 @@ export function createQueue(deps: QueueDeps): QueueCore {
         } catch {
             ops = []
         }
-        return { key: entry.key, ops, code: refusal.code, message: refusal.message, createdAt: entry.createdAt, refusedAt: now() }
+        const refused: RefusedWrite = { key: entry.key, ops, code: refusal.code, message: refusal.message, createdAt: entry.createdAt, refusedAt: now() }
+        if (refusal.field !== undefined) refused.field = refusal.field
+        if (refusal.reason !== undefined) refused.reason = refusal.reason
+        return refused
     }
 
     const api: WriteQueue = {
@@ -407,8 +422,22 @@ export function createQueue(deps: QueueDeps): QueueCore {
     /** Opens the store and loads it (`start`). */
     async function begin(): Promise<QueueEntry[] | null> {
         let opened: QueueStore
+        const known = await scope
+        if (known === null) {
+            // No user: the connection stops with `signed_out` and reports it; this is no failure of the storage.
+            failed = true
+            return null
+        }
         try {
-            opened = await serial(() => storage.open(scope, owner))
+            const first = await serial(() => storage.open(known, owner))
+            // A sign-out whose delete failed left its mark (`signOut`): the scope goes before any of its entries is
+            // loaded or sent, whoever opens it now.
+            if (await serial(() => first.clearPending())) {
+                await serial(() => first.destroy())
+                opened = await serial(() => storage.open(known, owner))
+            } else {
+                opened = first
+            }
         } catch (error) {
             failed = true
             report(storageError('open its store; writes are refused until a restart', error))
@@ -627,9 +656,18 @@ export function createQueue(deps: QueueDeps): QueueCore {
             // A failure is `queue_storage`, reported as the other failures of the storage are; the next call tries again.
             return started.then(() =>
                 serial(async () => {
+                    const known = await scope
                     // A store that `close` ended (or never opened) is opened again, so that the sign-out deletes the scope.
-                    const target = store ?? (await storage.open(scope, owner))
+                    // With no known user no store was opened, and there is no scope to delete.
+                    const target = store ?? (known === null ? null : await storage.open(known, owner))
+                    if (target === null) {
+                        return
+                    }
                     store = null
+                    // The mark first: when the delete fails, the next open deletes the scope before it loads an entry,
+                    // so no write of this user goes out after the sign-out, whoever signs in next. A mark that fails
+                    // leaves it to the delete; a delete that fails is reported below.
+                    await target.markClear().catch(() => undefined)
                     await target.destroy()
                 }).catch((error: unknown) => {
                     const failure = storageError('delete the store at sign-out', error)

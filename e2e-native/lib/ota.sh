@@ -12,7 +12,7 @@
 #     bytecode 99, and the seven update ids are different.
 #  2. The stale check of the binary (as run.sh), and the copy of the binary with bundle E and the embedded manifest of
 #     `ota embed`. Two checks.
-#  3. Three servers `ferrobase serve --app example --data <dir> --port 0 --insecure-dev-auth`, with
+#  3. Three servers `ferrobase serve --app example --data <dir> --port 0 --public-url http://localhost`, with
 #     RUST_LOG=info,ota=debug,rolldown=warn (stderr to server-<n>.log; each request below /ota/v1 is one debug line):
 #     S1 (data-1, `--prebuilt-native` A), S2 (data-2, C), S3 (data-3, A in the channel `elsewhere` only: no update for
 #     the channel production; the native flag reserves /ota/v1, final review S10). On iOS each store has the
@@ -78,7 +78,7 @@ ota_server_start() {
     shift 2
     : > "$RUN/server-$n.out"
     (cd "$REPO" && RUST_LOG=info,ota=debug,rolldown=warn exec "$FB" serve --app example --data "$RUN/data-$n" \
-        --port "$port" --insecure-dev-auth "$@" > "$RUN/server-$n.out" 2>> "$RUN/server-$n.log") &
+        --port "$port" --public-url http://localhost "$@" > "$RUN/server-$n.out" 2>> "$RUN/server-$n.log") &
     SERVER_PIDS[n]=$!
     # The first line on stdout is the ready line; the end of the process first is a failure.
     if ! "${ASSERT[@]}" wait "$RUN/server-$n.out" 0 '"event":"ready"' "${SERVER_PIDS[n]}" > /dev/null 2> "$RUN/server-$n.wait"; then

@@ -12,10 +12,8 @@ use dev::{Harness, body, repo};
 use ferrobase::dev::change::FileChange;
 use ferrobase::dev::events::{BackendState, Event};
 use ferrobase::dev::lan::Lan;
-use ferrobase::dev_users::DevUser;
 use ferrobase::test_hooks::file_reads;
 use ferrobase_build::Platform;
-use ferrobase_data::test_id;
 use ferrobase_sync::test_support::{Client, HANG_GUARD};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::json;
@@ -352,7 +350,6 @@ fn example() -> std::path::PathBuf {
 
 async fn start_backend() -> Harness {
     Harness::start(&example(), &[], |options| {
-        options.dev_users = ["alice"].map(|user| DevUser::parse(&test_id(user)).unwrap()).to_vec();
         options.lan = Some(Lan { address: ip(LOCALHOST), devices: vec![ip(LOCALHOST)] });
     })
     .await
@@ -395,9 +392,10 @@ async fn the_hub_of_a_restarted_backend_has_the_union_again() {
     let mut h = start_backend().await;
     each_listener_takes_its_own_origin(&h).await;
     let server: FileChange = {
-        let text = h.read("packages/notes/server.ts");
-        assert!(text.contains("return { ...row, title }"));
-        h.write("packages/notes/server.ts", &text.replace("return { ...row, title }", "return { ...row, title: 'NEW:' + title }"))
+        let text = h.read("server/index.ts");
+        let line = "record.title = record.title.trim()";
+        assert!(text.contains(line));
+        h.write("server/index.ts", &text.replace(line, "record.title = 'NEW:' + record.title.trim()"))
     };
     h.send_one(server);
     loop {

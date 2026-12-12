@@ -10,7 +10,7 @@ import { type Connection, connect, ferrobaseCollection, FerrobaseError, type Row
 import type { Condition } from '../src/wire.ts'
 import kinds from './fixtures/kinds/schema.ts'
 import rules from './fixtures/rules/schema.ts'
-import { mounted, testId, untilChanged, waitFor } from './helpers.ts'
+import { connectAs, mounted, testId, untilChanged, waitFor } from './helpers.ts'
 import { startServer, type TestServer } from './server.ts'
 
 interface SentFrame {
@@ -65,7 +65,7 @@ describe('ordered and limited live queries on the real server', () => {
 
     // A connection of the user named `name`: its user id is `testId(name)`.
     function open(name: string, record = false): Connection {
-        const connection = connect({ url: server.wsUrl, userId: testId(name), webSocketFactory: record ? recording(frames) : undefined })
+        const connection = connectAs(server, testId(name), { webSocketFactory: record ? recording(frames) : undefined })
         connections.push(connection)
         return connection
     }

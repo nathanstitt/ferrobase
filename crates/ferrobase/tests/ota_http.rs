@@ -799,10 +799,12 @@ fn each_request_is_a_debug_line() {
     let path = manifest_path("android", FP);
     let answer = get(&server, &path);
     // Review of Task 14, item 6: the field is the length of the answer body (`Content-Length`), not a count of bytes sent.
-    let lines = log_lines(&log, &["DEBUG", &format!("path={path}"), "status=200", &format!("length={}", answer.body.len())]);
+    // The text log quotes and escapes each text field (part 3a, `log_format.rs`), so the path is quoted.
+    let field = format!("path=\"{path}\"");
+    let lines = log_lines(&log, &["DEBUG", &field, "status=200", &format!("length={}", answer.body.len())]);
     assert_eq!(lines.len(), 1, "{:?}", std::fs::read_to_string(&log).unwrap());
     request(&server, "HEAD", &path, &[]);
-    assert_eq!(log_lines(&log, &["DEBUG", &format!("path={path}"), "status=200", "length=0"]).len(), 1);
+    assert_eq!(log_lines(&log, &["DEBUG", &field, "status=200", "length=0"]).len(), 1);
 }
 
 #[test]

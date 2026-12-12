@@ -337,12 +337,12 @@ impl Harness {
         Harness::start_on(&app, &data, vec![dir], edit).await
     }
 
-    /// The options of a session on `app` and `data`, with no Fast Refresh, no dev user, and the port `port`.
+    /// The options of a session on `app` and `data`, with no Fast Refresh and the port `port`. The users are made with
+    /// `ferrobase auth` (`common::token_for`), through the control socket of the session.
     pub fn options(app: &Path, data: &Path, port: u16) -> SessionOptions {
         SessionOptions {
             app: app.to_path_buf(),
             data: data.to_path_buf(),
-            dev_users: Vec::new(),
             fast_refresh: false,
             settings: Settings::default(),
             port,

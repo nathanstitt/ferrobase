@@ -5,7 +5,7 @@ import { createCollection, createLiveQueryCollection } from '@tanstack/db'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import schema from '../../example/packages/notes/schema.ts'
 import { type Connection, connect, ferrobaseCollection } from '../src/index.ts'
-import { type FakeSocket, fakeSockets, ready } from './fake-socket.ts'
+import { type FakeSocket, fakeSockets, fakeToken, ready } from './fake-socket.ts'
 import { testId } from './helpers.ts'
 
 const SESSION = 'd'.repeat(32)
@@ -31,7 +31,7 @@ describe('a write answered after a reconnect, with a window and a full list', ()
     async function start() {
         vi.useFakeTimers()
         const fakes = fakeSockets()
-        const connection = connect({ url: 'ws://fake/ws', userId: testId('alice'), webSocketFactory: fakes.factory, random: () => 0.5 })
+        const connection = connect({ url: 'ws://fake/ws', auth: () => fakeToken('alice'), webSocketFactory: fakes.factory, random: () => 0.5 })
         connections.push(connection)
         const socket = (index: number) => fakes.sockets[index] as FakeSocket
         const subs = (index: number) => socket(index).frames().filter((frame) => frame.t === 'sub') as unknown as SubFrame[]

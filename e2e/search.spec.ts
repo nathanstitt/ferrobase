@@ -1,6 +1,6 @@
 import { type BrowserContext, expect, type Page, test as base } from '@playwright/test'
 import { contextList } from './contexts'
-import { testId } from './test-id'
+import { signIn, type UserName } from './sign-in'
 
 interface Opened {
     page: Page
@@ -9,7 +9,7 @@ interface Opened {
 
 // As in notes.spec.ts: each test collects the page errors and console errors of the pages it opens, and the fixture
 // asserts that the list is empty when the test ends, after it closed their contexts.
-const test = base.extend<{ open: (user: string) => Promise<Page> }>({
+const test = base.extend<{ open: (user: UserName) => Promise<Page> }>({
     open: async ({ browser }, use, testInfo) => {
         const contexts = contextList()
         const opened: Opened[] = []
@@ -23,7 +23,7 @@ const test = base.extend<{ open: (user: string) => Promise<Page> }>({
     },
 })
 
-const openPage = async (context: BrowserContext, user: string): Promise<Opened> => {
+const openPage = async (context: BrowserContext, user: UserName): Promise<Opened> => {
     const page = await context.newPage()
     const errors: string[] = []
     page.on('pageerror', (error) => errors.push(error.message))
@@ -31,7 +31,7 @@ const openPage = async (context: BrowserContext, user: string): Promise<Opened> 
         if (message.type() === 'error') errors.push(message.text())
         else if (message.text().includes('[TanStack DB]')) errors.push(message.text())
     })
-    await page.goto(`/?user=${testId(user)}`)
+    await signIn(page, user)
     await expect(page.getByTestId('notes-count')).toBeVisible()
     return { page, errors }
 }

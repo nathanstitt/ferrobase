@@ -1,6 +1,6 @@
-//! The backend of an app as one value (spec 15): the compiled schemas, the server bundle, the `Database`, the `Hub` and
-//! the schema version. `serve` and `dev` make it with the same function, and `dev` stops it and starts a new one in the
-//! process.
+//! The backend of an app as one value (spec 15 of part 5d): the compiled schemas, the server module, the `Database`, the
+//! `Hub`, the pool of the server code with its job runner (part 3a), and the schema version. `serve` and `dev` make it
+//! with the same functions, and `dev` stops it and starts a new one in the process.
 use std::{
     collections::BTreeSet,
     path::{Path, PathBuf},
@@ -8,63 +8,158 @@ use std::{
     time::Duration,
 };
 
-use anyhow::{Context, bail};
-use ferrobase_data::{CollectionName, Database, Options, User, UserId, WriterPanicked};
-use ferrobase_js::HookRuntime;
+use anyhow::Context;
+use ferrobase_auth::{
+    Auth, AuthParts, UserChanges,
+    mail::CaptureMailer,
+    secrets::{EnvValues, KeySource, MasterKey},
+    settings::AuthSettings,
+};
+use ferrobase_data::{Commit, Database, Durability, HookTimer, Options, Schema, SystemTimer, WriterPanicked};
+use ferrobase_js::{Bundle, Jobs, Pool, PoolSettings};
 use ferrobase_migrate::{PackageMigrations, ShapeCheckError, ShapeMismatch, check_shape, up};
 use ferrobase_sync::{
     limits::{HubConfig, Limits},
     server::{CLOSE_GOING_AWAY, CLOSE_SERVICE_RESTART, Hub},
+    time::Timer,
 };
 
-use crate::{Settings, app::App, core_package, dev_users, dev_users::DevUser, hooks, schema_version};
+use crate::{Settings, app::App, core_package, schema_version, types_command};
 
-/// The time that one hook may run.
-pub(crate) const HOOK_TIME_LIMIT: Duration = Duration::from_millis(100);
+/// What each backend of a process needs to open its auth service (part 1c): the data directory, the start-time
+/// settings, the `FERROBASE_` values (the master key reads them), the master key of the start, and the clock and the
+/// waits of auth and the hub.
+pub(crate) struct AuthInputs {
+    pub data: PathBuf,
+    pub settings: AuthSettings,
+    env: EnvValues,
+    /// The master key that the start loaded: the first backend takes it; a later one (a restart of `dev`) loads it again.
+    first: std::sync::Mutex<Option<(MasterKey, KeySource)>>,
+    pub timer: Arc<dyn Timer>,
+}
+
+impl AuthInputs {
+    /// The inputs of the backends of a start in `data`.
+    pub(crate) fn new(
+        data: &Path,
+        settings: AuthSettings,
+        env: EnvValues,
+        master: (MasterKey, KeySource),
+        timer: Arc<dyn Timer>,
+    ) -> AuthInputs {
+        AuthInputs { data: data.to_path_buf(), settings, env, first: std::sync::Mutex::new(Some(master)), timer }
+    }
+
+    /// The master key and its source for a backend: the key of the start for the first, else the key as the data
+    /// directory and the environment give it now (a rotation since the start is in it).
+    fn master(&self) -> anyhow::Result<(MasterKey, KeySource)> {
+        if let Some(first) = self.first.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take() {
+            return Ok(first);
+        }
+        MasterKey::load(&self.data, &self.env).map_err(|error| anyhow::anyhow!(error.message))
+    }
+}
+
+/// The control socket of a running server (1c spec 26.2), and the signal that stops it.
+pub(crate) struct Control {
+    task: tokio::task::JoinHandle<()>,
+    stop: tokio::sync::oneshot::Sender<()>,
+}
+
+impl Control {
+    /// Stops the socket; a clean stop removes its file.
+    pub(crate) async fn stop(self) {
+        let _ = self.stop.send(());
+        let _ = self.task.await;
+    }
+}
+
+/// Starts the control socket of `data` for `auth`, and returns when its file is bound with mode 0600.
+///
+/// # Errors
+///
+/// The socket did not start.
+pub(crate) async fn start_control(auth: Arc<Auth>, data: &Path) -> anyhow::Result<Control> {
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let (bound, is_bound) = tokio::sync::oneshot::channel::<()>();
+    let (failed, failure) = tokio::sync::oneshot::channel::<String>();
+    let data = data.to_path_buf();
+    let task = tokio::spawn(async move {
+        // `serve` polls its stop signal first right after the bind.
+        let served = ferrobase_auth::control::serve(auth, &data, async move {
+            let _ = bound.send(());
+            let _ = stopped.await;
+        })
+        .await;
+        if let Err(error) = served {
+            let _ = failed.send(error.message);
+        }
+    });
+    tokio::select! {
+        Ok(()) = is_bound => Ok(Control { task, stop }),
+        Ok(message) = failure => anyhow::bail!("the control socket did not start: {message}"),
+        else => anyhow::bail!("the control socket did not start"),
+    }
+}
 
 /// What a backend is made from: all that can fail with no database.
 pub(crate) struct BackendInputs {
     /// The app: its packages and the merged schema.
     pub app: App,
-    /// The server bundle, which loaded once in a scratch runtime.
-    pub bundle: String,
+    /// The server module (`server/index.js` and its map), which the pool of the backend loads.
+    pub bundle: Bundle,
     /// The migrations of core and of each package.
     pub migrations: Vec<PackageMigrations>,
-    /// Each file that the schema bundles and the server bundle read, canonical (with the paths that a missing
+    /// Each file that the schema bundles and the server module read, canonical (with the paths that a missing
     /// relative import would have read).
     pub read: BTreeSet<PathBuf>,
 }
 
 impl BackendInputs {
-    /// Evaluates the schemas, builds the server bundle and loads it once in a scratch runtime, and reads the migration
-    /// files.
+    /// Evaluates the schemas, builds the server module with the checks of `build` for the generated types (it writes
+    /// nothing in the app), loads it once in a scratch pool (the check of `build`), and reads the migration files. The path of `dev`; `serve` takes its server module from its build ([`BackendInputs::of_build`]).
     ///
     /// # Errors
     ///
     /// The errors of `serve` before it opens the database: an app that does not load, server code that does not
     /// build or load, migrations that cannot be read.
-    pub(crate) async fn load(app_dir: &Path) -> anyhow::Result<BackendInputs> {
-        BackendInputs::load_reading(app_dir, &mut BTreeSet::new()).await
+    pub(crate) async fn load(app_dir: &Path, manager_roles: &[String]) -> anyhow::Result<BackendInputs> {
+        BackendInputs::load_reading(app_dir, &mut BTreeSet::new(), manager_roles).await
     }
 
     /// As [`BackendInputs::load`]; `read` gets each file that the bundles read, also when the load fails (the dev
-    /// session watches them, so that their fix loads the backend again).
+    /// session watches them, so that their fix loads the backend again). `manager_roles` go into the core rules (1c).
     ///
     /// # Errors
     ///
     /// As [`BackendInputs::load`].
-    pub(crate) async fn load_reading(app_dir: &Path, read: &mut BTreeSet<PathBuf>) -> anyhow::Result<BackendInputs> {
-        let app = App::load_with_files(app_dir, read).await?;
+    pub(crate) async fn load_reading(
+        app_dir: &Path,
+        read: &mut BTreeSet<PathBuf>,
+        manager_roles: &[String],
+    ) -> anyhow::Result<BackendInputs> {
+        let app = App::load_with_files(app_dir, read, manager_roles).await?;
         let bundle = build_server(&app, read).await?;
         let migrations = migrations_of(&app)?;
         Ok(BackendInputs { app, bundle, migrations, read: read.clone() })
     }
 
-    /// True when the compiled schemas, the server bundle and the list of migration files (package, name, text) are
-    /// equal.
+    /// The inputs of `serve`: the app, the server module of its build (`bundle`), and the migrations. Nothing is read
+    /// for a watch.
+    ///
+    /// # Errors
+    ///
+    /// Migrations that cannot be read.
+    pub(crate) fn of_build(app: App, bundle: Bundle) -> anyhow::Result<BackendInputs> {
+        let migrations = migrations_of(&app)?;
+        Ok(BackendInputs { app, bundle, migrations, read: BTreeSet::new() })
+    }
+
+    /// True when the compiled schemas, the server module (its code and its map) and the list of migration files
+    /// (package, name, text) are equal.
     pub(crate) fn same_as(&self, other: &BackendInputs) -> bool {
         self.app.compiled == other.app.compiled
-            && self.bundle == other.bundle
+            && (&self.bundle.code, &self.bundle.map) == (&other.bundle.code, &other.bundle.map)
             && migration_files(&self.migrations) == migration_files(&other.migrations)
     }
 
@@ -88,16 +183,29 @@ fn migration_files(migrations: &[PackageMigrations]) -> Vec<(String, &str, &[u8]
     files
 }
 
-/// A backend that runs: the hub has the database.
+/// The rows of the migration ledger as (package, file name, checksum), in order of package and file name.
+pub(crate) type Ledger = Vec<(String, String, String)>;
+
+/// A backend that runs: the hub has the database and the server code; the pool is attached to the database, and the
+/// job runner runs.
 pub(crate) struct Backend {
     /// The sync hub, attached to the database.
     pub hub: Arc<Hub>,
     /// The database.
     pub database: Arc<Database>,
+    /// The pool of the server code: the guards and hooks of a client batch, the `after` hooks and the jobs run on it.
+    pub pool: Arc<Pool>,
+    /// The job runner: its drop stops it, before the database stops.
+    pub jobs: Arc<Jobs>,
     /// The schema version that the hub gives its clients.
     pub schema_version: String,
+    /// The migration ledger after the start: the reload of `serve` compares a new build with it.
+    pub ledger: Ledger,
     /// The `seq` of the database when the backend started.
     pub seq: u64,
+    /// The auth service of the database (part 1c): the hub checks each `hello` token with it, and its routes serve
+    /// `/api/auth`.
+    pub auth: Arc<Auth>,
 }
 
 /// The longest time that the stop of a backend ([`Backend::stop_until`]) waits for the sync sockets and the database.
@@ -148,15 +256,28 @@ impl Backend {
     pub(crate) async fn stop_until(self, stop: Stop, limit: impl Future<Output = ()>) -> Result<(), StopError> {
         tokio::pin!(limit);
         let (code, reason) = stop.close();
+        let Backend { hub, database, pool, jobs, auth, .. } = self;
         tokio::select! {
             biased;
-            () = self.hub.close_all(code, reason) => {}
+            () = hub.close_all(code, reason) => {}
             () = &mut limit => return Err(StopError::Sockets),
         }
-        let database = self.database;
-        // `shutdown` waits for the writer thread and for each read that runs: not on an async worker thread. At the
-        // limit the thread goes on, with no one to wait for it.
-        let shutdown = tokio::task::spawn_blocking(move || database.shutdown());
+        // Each mail that still waits for a worker is logged as dropped (1c review 22, item 4); the service holds the
+        // database, so it goes before the stop of the database.
+        auth.close_mail();
+        drop(auth);
+        // No connection is left; the hub gives the pool back, so that the drop below is its last.
+        hub.attach_server_code(Arc::new(ferrobase_data::NoServerCode));
+        // The runner stops first, so that it claims no job; a run that it cuts stays `running`, and the next start
+        // recovers it (spec 11.5 of part 3).
+        drop(jobs);
+        // `shutdown` waits for the writer thread and for each read that runs, and the drop of the pool joins its threads:
+        // not on an async worker thread. At the limit the thread goes on, with no one to wait for it.
+        let shutdown = tokio::task::spawn_blocking(move || {
+            let stopped = database.shutdown();
+            drop(pool);
+            stopped
+        });
         tokio::select! {
             biased;
             ended = shutdown => match ended {
@@ -219,33 +340,87 @@ impl StartFailure {
     }
 }
 
-/// The start sequence of `serve` with no web build and no listener: open, load the hooks, migrate, compare, add the
-/// dev users, attach. A database that opened is stopped again when a later step fails, so that a next start in the
-/// process can open it.
+/// The start sequence of `serve` with no web build and no listener: load the server code into the pool, open, migrate,
+/// make the auth tables, compare, attach, open the auth service, start the job runner. A database that opened is
+/// stopped again when a later step fails, so that a next start in the process can open it.
 ///
 /// # Errors
 ///
 /// [`StartFailure`], by what the database is now.
-pub(crate) fn start_backend(
-    inputs: &BackendInputs,
-    data: &Path,
-    dev_users: &[DevUser],
-    settings: &Settings,
-) -> Result<Backend, StartFailure> {
-    start_backend_with(inputs, data, dev_users, settings, |_| {})
+#[cfg(test)]
+pub(crate) fn start_backend(inputs: &BackendInputs, data: &Path, auth: &AuthInputs, settings: &Settings) -> Result<Backend, StartFailure> {
+    start_backend_with(inputs, data, auth, settings, |_| {})
 }
 
 /// [`start_backend`] that gives the database to `opened` as soon as it is open, before its migrations: the dev session
 /// keeps a weak reference to it, so that a last close at a second signal reaches a start that still runs (review 29).
+/// It blocks (the load of the pool, the writer): the dev session runs it on a blocking thread, inside the runtime that
+/// runs the job runner.
 pub(crate) fn start_backend_with(
     inputs: &BackendInputs,
     data: &Path,
-    dev_users: &[DevUser],
+    auth: &AuthInputs,
     settings: &Settings,
     opened: impl FnOnce(&Arc<Database>),
 ) -> Result<Backend, StartFailure> {
-    // The native side is `serve`'s, before the backend starts (`ota::release_at_start`).
-    let Settings { retention, sync, native: _ } = settings;
+    let timer = crate::hook_timer(settings);
+    // Before the database opens: a bundle that does not load leaves it as it was.
+    let pool =
+        Pool::start_with_timer(inputs.bundle.clone(), Arc::new(inputs.app.schema.clone()), settings.server_code.pool(), timer.clone())
+            .with_context(|| format!("the server code of {} failed to load", inputs.app.dir.display()))
+            .map_err(StartFailure::Unchanged)?;
+    let opened_backend = open_backend(inputs, data, settings, pool, timer)?;
+    opened(&opened_backend.database);
+    finish_backend(opened_backend, inputs, auth)
+}
+
+/// A backend whose database is open and has not run its migrations ([`open_backend`]).
+pub(crate) struct OpenedBackend {
+    pub(crate) hub: Arc<Hub>,
+    pub(crate) database: Arc<Database>,
+    pub(crate) pool: Arc<Pool>,
+    db_dir: PathBuf,
+    jobs: ferrobase_js::JobSettings,
+    /// The changes of `users` that the database gives (rulings R-c and R-f of 1c): the cell keeps them until the auth
+    /// service opens (`UserChanges::attach`).
+    user_changes: Arc<UserChanges>,
+}
+
+/// Starts the pool of the server code `bundle` with `settings` and the timer of its limits, on the blocking pool: each
+/// runtime loads the module and the table is checked against `schema`. A load that fails, two loads that differ, or a
+/// registration for a collection that the schema does not have stop the caller here.
+///
+/// # Errors
+///
+/// The load of the server code failed, or its task did not end.
+pub(crate) async fn start_pool(
+    bundle: Bundle,
+    schema: Schema,
+    settings: PoolSettings,
+    timer: Arc<dyn HookTimer>,
+) -> anyhow::Result<Arc<Pool>> {
+    tokio::task::spawn_blocking(move || Pool::start_with_timer(bundle, Arc::new(schema), settings, timer))
+        .await
+        .context("the load of the server code did not end")?
+        .context("the server code failed to load")
+}
+
+/// The first steps of a start after the pool loaded: the hub, and the database open with the listener of its commits
+/// (the hub's, then the `after` listener of `pool`) and the settings of the writer. `timer` is the timer of the limits
+/// of the pool, which the writer gets too.
+///
+/// # Errors
+///
+/// [`StartFailure::Unchanged`]: the database directory cannot be made, or the database does not open.
+pub(crate) fn open_backend(
+    inputs: &BackendInputs,
+    data: &Path,
+    settings: &Settings,
+    pool: Arc<Pool>,
+    timer: Arc<dyn HookTimer>,
+) -> Result<OpenedBackend, StartFailure> {
+    // The native side is `serve`'s, before the backend starts (`ota::release_at_start`); the test seams are `serve`'s.
+    let Settings { retention, sync, storage, server_code, .. } = settings;
     let limits = Limits {
         max_connections: sync.max_connections,
         max_connections_per_user: sync.max_connections_per_user,
@@ -261,12 +436,25 @@ pub(crate) fn start_backend_with(
         local_origins: sync.local_origins,
         write_key_retention: retention.write_keys,
     });
-    let (hooks, load_failure) = hooks::factory(inputs.bundle.clone(), HOOK_TIME_LIMIT);
+    let jobs = server_code.jobs();
+    // Each commit goes to the hub first, then to the `after` listener of the pool. Neither waits (spec 9.4 of part 3).
+    let (to_hub, after) = (hub.on_commit(), pool.after_listener());
+    // Each `users` change, by any path, reaches the auth service (rulings R-c and R-f of 1c). The database opens before
+    // the service, so the cell keeps the changes until `attach`.
+    let user_changes = UserChanges::new();
     let options = Options {
-        hooks,
-        on_commit: hub.on_commit(),
+        on_user_changes: user_changes.callback(),
+        on_commit: Box::new(move |commit: Arc<Commit>| {
+            to_hub(commit.clone());
+            after(commit);
+        }),
         tombstone_retention: retention.tombstones,
         write_key_retention: retention.write_keys,
+        failed_job_retention: jobs.failed_retention,
+        durability: Durability::Normal,
+        wal_ceiling: storage.wal_ceiling,
+        hook_limits: server_code.hooks(),
+        hook_timer: timer,
         ..Options::default()
     };
     let db_dir = data.join("db");
@@ -274,39 +462,70 @@ pub(crate) fn start_backend_with(
     let database = Database::open(&db_dir, inputs.app.schema.clone(), options)
         .with_context(|| format!("cannot open the database in {}", db_dir.display()))
         .map_err(StartFailure::Unchanged)?;
-    let database = Arc::new(database);
-    opened(&database);
-    let started = (|| {
-        // `open` returns before the writer thread runs the hooks factory; the writer answers this empty batch only
-        // after the factory has run, so the failure slot is final after it. An empty batch checks no rule, so its user
-        // has no id and no role.
-        database
-            .write(&User { id: UserId::default(), role: String::new() }, Vec::new())
-            .map_err(|e| StartFailure::Unchanged(anyhow::anyhow!("the database writer is not ready: {e}")))?;
-        if let Some(message) = load_failure.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take() {
-            return Err(StartFailure::Unchanged(anyhow::anyhow!(
-                "the server code of {} failed to load: {message}",
-                inputs.app.dir.display()
-            )));
-        }
-        tracing::info!(db = %db_dir.display(), "database open");
-        after_open(inputs, &database, &db_dir, dev_users)
-    })();
+    tracing::info!(db = %db_dir.display(), "database open");
+    Ok(OpenedBackend { hub, database: Arc::new(database), pool, db_dir, jobs, user_changes })
+}
+
+/// The last steps of a start: migrate, make the auth tables and set the guard, compare, read the schema version, attach
+/// the hub and the pool to the database, open the auth service and give the hub its authenticator, and start the job
+/// runner (its recovery of the runs that a stop cut first, spec 11.5 of part 3). A step that fails stops the database
+/// again (with [`STOP_LIMIT`]).
+///
+/// # Errors
+///
+/// [`StartFailure`], by what the database is now.
+pub(crate) fn finish_backend(opened: OpenedBackend, inputs: &BackendInputs, auth: &AuthInputs) -> Result<Backend, StartFailure> {
+    let OpenedBackend { hub, database, pool, db_dir, jobs, user_changes } = opened;
+    let started = after_open(inputs, &database, &db_dir).and_then(|(schema_version, ledger, seq)| {
+        hub.attach(database.clone(), schema_version.clone());
+        pool.attach(database.clone());
+        hub.attach_server_code(pool.clone());
+        let service = open_auth(&database, &hub, auth, &user_changes).map_err(StartFailure::After)?;
+        let jobs = Jobs::start(pool.clone(), database.clone(), jobs)
+            .map_err(|error| StartFailure::After(anyhow::anyhow!("the job runner did not start: {error}")))?;
+        Ok((schema_version, ledger, seq, jobs, service))
+    });
     match started {
-        Ok((schema_version, seq)) => {
-            hub.attach(database.clone(), schema_version.clone());
-            Ok(Backend { hub, database, schema_version, seq })
+        Ok((schema_version, ledger, seq, jobs, auth)) => Ok(Backend { hub, database, pool, jobs, schema_version, ledger, seq, auth }),
+        Err(failure) => {
+            // The hub can hold the pool, and the pool the database: neither is used again.
+            hub.attach_server_code(Arc::new(ferrobase_data::NoServerCode));
+            drop(pool);
+            match shutdown_within(database, |end| end.recv_timeout(STOP_LIMIT)) {
+                Ok(()) => Err(failure),
+                Err(stop) => Err(StartFailure::NotStopped(Box::new(failure), stop)),
+            }
         }
-        Err(failure) => match shutdown_within(database, |end| end.recv_timeout(STOP_LIMIT)) {
-            Ok(()) => Err(failure),
-            Err(stop) => Err(StartFailure::NotStopped(Box::new(failure), stop)),
-        },
     }
 }
 
-/// The steps of [`start_backend`] after the hooks loaded: migrate, compare, add the dev users, read the schema version
-/// and the `seq`.
-fn after_open(inputs: &BackendInputs, database: &Database, db_dir: &Path, dev_users: &[DevUser]) -> Result<(String, u64), StartFailure> {
+/// Opens the auth service of `database` (part 1c): the master key that fits the check value (a rotation that a stop cut
+/// settles here, spec 10), the service with the hub's sockets, the user changes that waited for it, and the hub's
+/// authenticator of `hello` tokens (1c spec 9). Before the hub takes a connection.
+fn open_auth(database: &Arc<Database>, hub: &Arc<Hub>, inputs: &AuthInputs, user_changes: &UserChanges) -> anyhow::Result<Arc<Auth>> {
+    let (master, key_source) = inputs.master()?;
+    let master = master.settle(&inputs.data, database, &key_source).map_err(|error| anyhow::anyhow!(error.message))?;
+    let mailer = Arc::new(CaptureMailer::new(&inputs.data).map_err(|error| anyhow::anyhow!(error.message))?);
+    let auth = Auth::open(AuthParts {
+        db: database.clone(),
+        data: inputs.data.clone(),
+        settings: inputs.settings.clone(),
+        master,
+        timer: inputs.timer.clone(),
+        mailer,
+        sockets: hub.sockets(),
+    })
+    .map_err(|error| anyhow::anyhow!(error.message))?;
+    // The changes that a stop left end their sessions, so the ended-session set has them before the first `hello`.
+    user_changes.attach(&auth).map_err(|error| anyhow::anyhow!(error.message))?;
+    hub.attach_authenticator(Arc::new(ferrobase_auth::AuthAuthenticator::new(auth.clone())), inputs.timer.clone());
+    Ok(auth)
+}
+
+/// The steps of [`finish_backend`] on the database: migrate, make the private tables and the triggers of auth and set
+/// its guard (`ferrobase_auth::schema::install`, spec 5.2 and 5.5 of 1c), compare (with the auth triggers skipped), read
+/// the ledger, the schema version and the `seq`.
+fn after_open(inputs: &BackendInputs, database: &Database, db_dir: &Path) -> Result<(String, Ledger, u64), StartFailure> {
     let app = &inputs.app;
     // No client is connected yet: `with_writer` runs these with change capture off. The migrations run in one
     // transaction: a failure leaves the database as it was.
@@ -317,9 +536,13 @@ fn after_open(inputs: &BackendInputs, database: &Database, db_dir: &Path, dev_us
         .map_err(StartFailure::Unchanged)?
         .with_context(|| format!("the migrations of the database in {} failed", db_dir.display()))
         .map_err(StartFailure::Unchanged)?;
+    // The private tables and the triggers of auth, made again when a rebuild of `users` dropped them (spec 5.2 of 1c),
+    // and the guard of the writer and the readers (spec 5.5): before the shape check, which skips exactly these triggers.
+    ferrobase_auth::schema::install(database).map_err(|error| StartFailure::After(anyhow::anyhow!(error.message)))?;
     let schema = app.schema.clone();
+    let private = ferrobase_auth::schema::PRIVATE_OBJECTS;
     match database
-        .with_writer(move |conn| check_shape(conn, &schema))
+        .with_writer(move |conn| check_shape(conn, &schema, private))
         .context("the tables were not checked")
         .map_err(StartFailure::After)?
     {
@@ -331,20 +554,7 @@ fn after_open(inputs: &BackendInputs, database: &Database, db_dir: &Path, dev_us
             ));
         }
     }
-    if !dev_users.is_empty() {
-        let users = dev_users.to_vec();
-        let applied = database
-            .with_writer(move |conn| dev_users::apply(conn, &users))
-            .context("the dev users were not added")
-            .map_err(StartFailure::After)?
-            .context("cannot add the dev users")
-            .map_err(StartFailure::After)?;
-        // Counts only: an id or a role is a value of a row.
-        tracing::info!(given = dev_users.len(), added = applied.added, roles_changed = applied.changed, "dev users");
-        // These rows have no `_seq` (the writes bypass the write batch): `with_writer` raised the horizon itself.
-    }
-
-    // After the migrations and the dev users: the version covers the ledger as it is when clients connect.
+    // After the migrations: the version covers the ledger as it is when clients connect.
     let ledger = database
         .with_writer(read_ledger)
         .context("the migration ledger was not read")
@@ -354,36 +564,54 @@ fn after_open(inputs: &BackendInputs, database: &Database, db_dir: &Path, dev_us
     let version = schema_version::schema_version(&app.compiled, &ledger);
     tracing::info!(schema_version = %version, "schema version");
     let seq = database.seq().map_err(|e| StartFailure::After(anyhow::anyhow!("cannot read the sequence number: {e}")))?;
-    Ok((version, seq))
+    Ok((version, ledger, seq))
 }
 
-/// Builds the server bundle and loads it once, so that an import, a throw at load, a wrong export
-/// shape or hooks for a collection that the package's schema does not declare fail here. The writer
-/// thread could not report a bundle that fails to load. `read` gets the files that the bundle read, also when it fails.
-pub(crate) async fn build_server(app: &App, read: &mut BTreeSet<PathBuf>) -> anyhow::Result<String> {
+/// The build id of a server module that `dev` built: the pool names its generation by it.
+const DEV_BUILD_ID: &str = "dev";
+
+/// Builds the server module with the checks of `build` for the generated types (spec 6.9 of part 3): a stale declaration
+/// file is one warning, and a stale `server/ferrobase-fields.ts` that server code imports is the error
+/// `server_fields_stale`. As `build`, it writes nothing in the app: no file appears in the app directory of `dev`
+/// (spec 5d). Then it loads the module once in a scratch pool ([`check_load`]), so that an import, a throw at load or a
+/// registration for a collection that the schema does not have fail here, before a database opens. `read` gets the
+/// files that the module read, also when it fails.
+///
+/// # Errors
+///
+/// The server code does not build or load.
+pub(crate) async fn build_server(app: &App, read: &mut BTreeSet<PathBuf>) -> anyhow::Result<Bundle> {
+    let generated = types_command::generated_types(app)?;
+    if let Some(warning) = types_command::stale_declaration_warning(&app.dir, &generated.env, &app.dir) {
+        tracing::warn!(code = %ferrobase_build::printable(&warning.code), "warning: {}", ferrobase_build::printable(&warning.to_string()));
+    }
+    let app_argument = app.dir.to_string_lossy();
+    let inputs = ferrobase_build::ServerModuleInputs { fields_module: Some(&generated.fields), app_argument: &app_argument };
     // The messages name no path of the machine: the files of the app are named relative to it.
-    let (bundle, files) = ferrobase_build::build_server_bundle_with_files(&app.dir).await;
+    let (module, files) = ferrobase_build::build_server_module_with_files(&app.dir, inputs).await;
     read.extend(files);
-    let bundle = bundle.context("the server code failed to build")?;
-    let runtime = HookRuntime::new(&bundle, HOOK_TIME_LIMIT).context("the server code failed to load")?;
-    let hooked = runtime.hooked_collections().context("the server code failed to load")?;
-    check_hooked_collections(app, &hooked)?;
+    let module = module.context("the server code failed to build")?;
+    for warning in &module.warnings {
+        tracing::warn!(code = %ferrobase_build::printable(&warning.code), "warning: {}", ferrobase_build::printable(&warning.to_string()));
+    }
+    let bundle = Bundle { code: module.code, map: Some(module.map), build_id: DEV_BUILD_ID.to_string() };
+    check_load(app, bundle.clone()).await.with_context(|| format!("the server code of {} failed to load", app.dir.display()))?;
     Ok(bundle)
 }
 
-/// Every collection with hooks, by its address `<package>/<collection>`, must be in the schema: a
-/// hook for a collection that does not exist would never run, and a write it was meant to check would pass.
-fn check_hooked_collections(app: &App, hooked: &[String]) -> anyhow::Result<()> {
-    for address in hooked {
-        let known = CollectionName::parse(address).is_ok_and(|name| app.schema.collections.contains_key(&name));
-        if !known {
-            let (package, collection) = address.split_once('/').unwrap_or(("", address));
-            bail!(
-                "packages/{package}/server.ts defines hooks for the collection \"{collection}\", which packages/{package}/schema.ts does not declare"
-            );
-        }
-    }
-    Ok(())
+/// Loads `bundle` in a scratch pool and drops it: a throw at load, a registration for a collection that the schema
+/// of `app` does not have, or two loads that differ fail here. One write runtime for the writes and one for a server
+/// session, and one shared thread: two loads, so that `registration_differs` has two tables to compare. The check runs
+/// no write; it has one server session all the same, because the pool refuses a bundle with jobs or `after` hooks and
+/// none (review 8 of 3a, item 3).
+///
+/// # Errors
+///
+/// The load failed, or the task of the check did not end.
+pub(crate) async fn check_load(app: &App, bundle: Bundle) -> anyhow::Result<()> {
+    let settings = PoolSettings { write_runtimes: 2, server_sessions: 1, shared_threads: 1, ..PoolSettings::default() };
+    let pool = start_pool(bundle, app.schema.clone(), settings, Arc::new(SystemTimer)).await?;
+    tokio::task::spawn_blocking(move || drop(pool)).await.context("the check of the server code stopped")
 }
 
 /// The migrations of core and of each package of the app.
@@ -407,7 +635,8 @@ fn migrations_of(app: &App) -> anyhow::Result<Vec<PackageMigrations>> {
 /// The writer did not run the check, or the check failed for another reason than a difference.
 pub(crate) fn schema_pending(inputs: &BackendInputs, database: &Database) -> anyhow::Result<Option<String>> {
     let schema = inputs.app.schema.clone();
-    match database.with_writer(move |conn| check_shape(conn, &schema)).context("the tables were not checked")? {
+    let private = ferrobase_auth::schema::PRIVATE_OBJECTS;
+    match database.with_writer(move |conn| check_shape(conn, &schema, private)).context("the tables were not checked")? {
         Ok(()) => Ok(None),
         Err(ShapeCheckError::Mismatch(mismatch)) => {
             let mut text = format!("the schemas have a change with no migration file: {mismatch}");
@@ -450,11 +679,10 @@ fn read_ledger(conn: &mut rusqlite::Connection) -> rusqlite::Result<Vec<(String,
 mod tests {
     use std::path::{Path, PathBuf};
 
-    use ferrobase_data::{CollectionName, Op, User, UserId, Value, test_id};
+    use ferrobase_data::{CollectionName, Op, Value, test_id};
     use ferrobase_sync::test_support::{Client, HANG_GUARD};
 
     use super::*;
-    use crate::dev_users::DevUser;
 
     fn copy_dir(from: &Path, to: &Path) {
         std::fs::create_dir_all(to).unwrap();
@@ -469,14 +697,61 @@ mod tests {
         }
     }
 
-    /// A copy of the example app's packages, with a link to its `node_modules` (the schema builder).
+    /// A copy of the example app's packages and server code, with a link to its `node_modules` (the schema builder and
+    /// the filter module of the server code).
     fn example_app() -> (tempfile::TempDir, PathBuf) {
         let example = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../example").canonicalize().unwrap();
         let dir = tempfile::tempdir().unwrap();
         let app = dir.path().canonicalize().unwrap().join("app");
         copy_dir(&example.join("packages"), &app.join("packages"));
+        copy_dir(&example.join("server"), &app.join("server"));
         std::os::unix::fs::symlink(example.join("node_modules"), app.join("node_modules")).unwrap();
         (dir, app)
+    }
+
+    /// `ferrobase types` on the copy: the load writes nothing in the app, and the server code of the example imports
+    /// the field module, so a change of the fields of a schema needs it.
+    async fn write_types(app: &Path) {
+        crate::types_command::write_types(&App::load(app, &[]).await.unwrap()).unwrap();
+    }
+
+    /// The inputs of [`BackendInputs::load`] with no manager roles.
+    async fn load(app: &Path) -> anyhow::Result<BackendInputs> {
+        BackendInputs::load(app, &[]).await
+    }
+
+    /// The auth inputs of a backend on `data`: a public URL on localhost and a master key from the environment, so that
+    /// no key file is made (part 1c).
+    fn auth_inputs(data: &Path) -> AuthInputs {
+        let key = [("FERROBASE_SECRET_KEY".to_string(), "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY".to_string())];
+        let env = EnvValues::new(key.into_iter().collect(), std::collections::BTreeMap::new());
+        let sources = ferrobase_auth::settings::Sources {
+            flags: vec![("http.publicUrl".to_string(), "http://localhost".to_string())],
+            env: env.clone(),
+            package_json: serde_json::Value::Null,
+        };
+        let settings = AuthSettings::load(&sources).unwrap();
+        let master = MasterKey::load(data, &env).unwrap();
+        AuthInputs::new(data, settings, env, master, Arc::new(ferrobase_sync::time::SystemTimer))
+    }
+
+    /// The user `u1` of the rows of the tests, made through the auth service, and an access token of it.
+    async fn user_token(backend: &Backend) -> String {
+        let create = ferrobase_auth::ops::UserCreate {
+            id: Some(test_id("u1")),
+            email: "u1@example.test".into(),
+            name: None,
+            username: None,
+            role: "member".into(),
+            superuser: false,
+            // The user needs one way in; the test signs it in with a session of the system, not with the password.
+            password: Some("the password of the user of a backend test".into()),
+            password_hash: None,
+            invite: None,
+        };
+        let actor = ferrobase_auth::Actor::System;
+        ferrobase_auth::ops::user_create(&backend.auth, &actor, create).await.unwrap();
+        ferrobase_auth::ops::session_token(&backend.auth, &actor, &test_id("u1"), false).unwrap().access_token
     }
 
     fn replace(file: &Path, from: &str, to: &str) {
@@ -485,11 +760,7 @@ mod tests {
         std::fs::write(file, text.replace(from, to)).unwrap();
     }
 
-    fn user() -> DevUser {
-        DevUser::parse(&test_id("u1")).unwrap()
-    }
-
-    /// A row of `notes/authors` for the dev user.
+    /// A row of `notes/authors` for the user `u1`.
     fn author(id: &str) -> ferrobase_data::Row {
         [
             ("id".to_string(), Value::Text(test_id(id))),
@@ -500,33 +771,46 @@ mod tests {
         .collect()
     }
 
+    /// A backend whose hook limits are held (`--test-held-limits`): a hook of the example's server code ends by its
+    /// work, never by the speed of the machine (a write failed with `hook_timeout` on a loaded machine).
     fn started(inputs: &BackendInputs, data: &Path) -> Backend {
-        match start_backend(inputs, data, &[user()], &crate::Settings::default()) {
+        let settings =
+            crate::Settings { test: crate::TestSeams { held_limits: true, ..crate::TestSeams::default() }, ..crate::Settings::default() };
+        match start_backend(inputs, data, &auth_inputs(data), &settings) {
             Ok(backend) => backend,
             Err(failure) => panic!("the backend did not start: {:#}", failure.into_error()),
         }
+    }
+
+    /// [`started`], with the user `u1` and an access token of it.
+    async fn started_with_user(inputs: &BackendInputs, data: &Path) -> (Backend, String) {
+        let backend = started(inputs, data);
+        let token = user_token(&backend).await;
+        (backend, token)
     }
 
     #[tokio::test]
     async fn equal_inputs_are_the_same_and_each_part_makes_them_differ() {
         let (_dir, app) = example_app();
         let notes = app.join("packages/notes");
-        let base = BackendInputs::load(&app).await.unwrap();
-        assert!(base.same_as(&BackendInputs::load(&app).await.unwrap()));
-        assert!(base.read.contains(&notes.join("schema.ts")) && base.read.contains(&notes.join("server.ts")), "{:#?}", base.read);
+        let base = load(&app).await.unwrap();
+        assert!(base.same_as(&load(&app).await.unwrap()));
+        let server = app.join("server/index.ts");
+        assert!(base.read.contains(&notes.join("schema.ts")) && base.read.contains(&server), "{:#?}", base.read);
+        assert!(base.read.contains(&app.join("server/ferrobase-fields.ts")), "a module that the server code imports: {:#?}", base.read);
 
-        replace(&notes.join("server.ts"), "A note needs a title", "A note needs a name");
-        assert!(!base.same_as(&BackendInputs::load(&app).await.unwrap()), "a changed hook text");
-        replace(&notes.join("server.ts"), "A note needs a name", "A note needs a title");
-        assert!(base.same_as(&BackendInputs::load(&app).await.unwrap()));
+        replace(&server, "A note needs a title", "A note needs a name");
+        assert!(!base.same_as(&load(&app).await.unwrap()), "a changed hook text");
+        replace(&server, "A note needs a name", "A note needs a title");
+        assert!(base.same_as(&load(&app).await.unwrap()));
 
         replace(&notes.join("schema.ts"), "eq(user.role, 'admin')", "eq(user.role, 'owner')");
-        assert!(!base.same_as(&BackendInputs::load(&app).await.unwrap()), "a changed rule");
+        assert!(!base.same_as(&load(&app).await.unwrap()), "a changed rule");
         replace(&notes.join("schema.ts"), "eq(user.role, 'owner')", "eq(user.role, 'admin')");
-        assert!(base.same_as(&BackendInputs::load(&app).await.unwrap()));
+        assert!(base.same_as(&load(&app).await.unwrap()));
 
         std::fs::write(notes.join("migrations/0099_x.sql"), "SELECT 1;\n").unwrap();
-        assert!(!base.same_as(&BackendInputs::load(&app).await.unwrap()), "a new migration file");
+        assert!(!base.same_as(&load(&app).await.unwrap()), "a new migration file");
     }
 
     /// Review of Task 20 (item 4, probe b3): a migration file that keeps its name and gets other bytes is a change.
@@ -534,11 +818,11 @@ mod tests {
     async fn a_migration_with_the_same_name_and_other_bytes_differs() {
         let (_dir, app) = example_app();
         let first = app.join("packages/notes/migrations/0001_init.sql");
-        let base = BackendInputs::load(&app).await.unwrap();
+        let base = load(&app).await.unwrap();
         let mut bytes = std::fs::read(&first).unwrap();
         bytes.push(b'\n');
         std::fs::write(&first, &bytes).unwrap();
-        assert!(!base.same_as(&BackendInputs::load(&app).await.unwrap()), "one byte more in 0001_init.sql");
+        assert!(!base.same_as(&load(&app).await.unwrap()), "one byte more in 0001_init.sql");
     }
 
     /// Review of Task 20 (item 2): `stop` closes each sync socket with 1012 and stops the database, so a write on the
@@ -557,7 +841,7 @@ mod tests {
     async fn stop_closes_each_sync_socket_with(stop: Stop, code: u16, reason: &str) {
         let (_dir, app) = example_app();
         let data = tempfile::tempdir().unwrap();
-        let backend = started(&BackendInputs::load(&app).await.unwrap(), data.path());
+        let (backend, _) = started_with_user(&load(&app).await.unwrap(), data.path()).await;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let router = ferrobase_sync::server::router(backend.hub.clone());
@@ -568,11 +852,47 @@ mod tests {
 
         backend.stop_until(stop, std::future::pending()).await.unwrap();
 
-        let writer = User { id: UserId::from(test_id("u1").as_str()), role: String::new() };
+        let writer = ferrobase_data::test_user(test_id("u1"), "member");
         let collection = CollectionName::parse("notes/authors").unwrap();
+        // A write that reaches a writer that has stopped is `server_busy`, which a client sends again (part 3a, M4).
         let error = database.write(&writer, vec![Op::Insert { collection, row: author("a2") }]).unwrap_err();
-        assert!(error.to_string().contains("stopped"), "{error}");
+        assert!(matches!(error, ferrobase_data::WriteError::Busy), "{error}");
         assert_eq!(client.read_close().await, Some((code, reason.into())));
+    }
+
+    /// Part 3a in the backend that `dev` starts again in the process (spec 15 of part 5d): a client write runs the hooks
+    /// of the server code on the pool of the backend (the `before` hook of `notes/authors` enqueues the job
+    /// `note-digest`), and after a restart the job waits in `_jobs` for the runner of the new backend. The copy delays the
+    /// job by an hour, so that no runner takes it during the test.
+    #[tokio::test]
+    async fn a_backend_runs_its_server_code_and_keeps_its_jobs_across_a_restart() {
+        let (_dir, app) = example_app();
+        replace(&app.join("server/index.ts"), "delay: 1000", "delay: 3_600_000");
+        let data = tempfile::tempdir().unwrap();
+        let inputs = load(&app).await.unwrap();
+        let (backend, token) = started_with_user(&inputs, data.path()).await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let router = ferrobase_sync::server::router(backend.hub.clone());
+        tokio::spawn(async move { axum::serve(listener, router).await });
+        let (mut client, ready) = Client::connect_with_token(port, &token).await;
+        assert_eq!(ready["t"], "ready", "{ready}");
+        let row = serde_json::json!({"id": test_id("u1"), "name": "Ann", "user": test_id("u1")});
+        let answer = client.write("w1", serde_json::json!([{"op": "insert", "collection": "notes/authors", "row": row}])).await;
+        assert_eq!(answer["ok"], true, "{answer}");
+        let waiting = |database: &Database| -> i64 {
+            database
+                .read_for_tests(|conn| {
+                    conn.query_row("SELECT count(*) FROM _jobs WHERE name = 'note-digest' AND state = 'waiting'", [], |r| r.get(0))
+                })
+                .unwrap()
+        };
+        assert_eq!(waiting(&backend.database), 1, "the hook of the server code enqueued the job");
+        drop(client);
+        backend.stop_until(Stop::Restart, std::future::pending()).await.unwrap();
+        let again = started(&inputs, data.path());
+        assert_eq!(waiting(&again.database), 1, "the job waits for the runner of the new backend");
+        again.stop_until(Stop::Final, std::future::pending()).await.unwrap();
     }
 
     /// Review of Task 20 (item 5): a stop whose database cannot stop (a write that does not end) fails with a named
@@ -581,7 +901,7 @@ mod tests {
     async fn a_stop_that_cannot_end_fails_with_a_named_error_at_its_limit() {
         let (_dir, app) = example_app();
         let data = tempfile::tempdir().unwrap();
-        let backend = started(&BackendInputs::load(&app).await.unwrap(), data.path());
+        let backend = started(&load(&app).await.unwrap(), data.path());
         let database = backend.database.clone();
         let (entered, on_entered) = std::sync::mpsc::channel();
         let (release, on_release) = std::sync::mpsc::channel::<()>();
@@ -611,8 +931,8 @@ mod tests {
     async fn a_stop_after_the_writer_thread_panicked_is_panicked() {
         let (_dir, app) = example_app();
         let data = tempfile::tempdir().unwrap();
-        let backend = started(&BackendInputs::load(&app).await.unwrap(), data.path());
-        backend.database.panic_writer();
+        let backend = started(&load(&app).await.unwrap(), data.path());
+        backend.database.kill_writer_for_tests();
         match backend.stop_until(Stop::Restart, std::future::pending()).await {
             Err(error @ StopError::Panicked) => assert!(error.to_string().contains("panicked"), "{error}"),
             other => panic!("not StopError::Panicked: {other:?}"),
@@ -639,7 +959,7 @@ mod tests {
         assert!(shutdown_within(database, now).is_ok());
 
         let (database, _dir) = open();
-        database.panic_writer();
+        database.kill_writer_for_tests();
         assert!(matches!(shutdown_within(database, now), Err(StopError::Panicked)));
 
         let (database, _dir) = open();
@@ -670,7 +990,7 @@ mod tests {
     async fn a_stop_whose_sync_connection_does_not_end_fails_with_sockets_at_its_limit() {
         let (_dir, app) = example_app();
         let data = tempfile::tempdir().unwrap();
-        let backend = started(&BackendInputs::load(&app).await.unwrap(), data.path());
+        let backend = started(&load(&app).await.unwrap(), data.path());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let router = ferrobase_sync::server::router(backend.hub.clone());
@@ -703,8 +1023,8 @@ mod tests {
         let data = tempfile::tempdir().unwrap();
         // b2: the database directory is a file.
         std::fs::write(data.path().join("db"), "x").unwrap();
-        let inputs = BackendInputs::load(&app).await.unwrap();
-        match start_backend(&inputs, data.path(), &[user()], &crate::Settings::default()) {
+        let inputs = load(&app).await.unwrap();
+        match start_backend(&inputs, data.path(), &auth_inputs(data.path()), &crate::Settings::default()) {
             Err(StartFailure::Unchanged(error)) => assert!(format!("{error:#}").contains("db"), "{error:#}"),
             Err(other) => panic!("not Unchanged: {:#}", other.into_error()),
             Ok(_) => panic!("a start with a file in place of the database directory"),
@@ -715,19 +1035,22 @@ mod tests {
         let schema = app.join("packages/notes/schema.ts");
         let before = std::fs::read_to_string(&schema).unwrap();
         replace(&schema, "private: bool({ required: true }),", "private: bool({ required: true }),\n            tag: text(),");
-        let changed = BackendInputs::load(&app).await.unwrap();
-        assert!(matches!(start_backend(&changed, data.path(), &[user()], &crate::Settings::default()), Err(StartFailure::Shape(_))));
+        write_types(&app).await;
+        let changed = load(&app).await.unwrap();
+        let shape = start_backend(&changed, data.path(), &auth_inputs(data.path()), &crate::Settings::default());
+        assert!(matches!(shape, Err(StartFailure::Shape(_))));
         std::fs::write(&schema, before).unwrap();
-        started(&BackendInputs::load(&app).await.unwrap(), data.path()).stop_until(Stop::Restart, std::future::pending()).await.unwrap();
+        write_types(&app).await;
+        started(&load(&app).await.unwrap(), data.path()).stop_until(Stop::Restart, std::future::pending()).await.unwrap();
     }
 
     #[tokio::test]
     async fn a_backend_starts_stops_and_starts_again_on_the_same_data() {
         let (_dir, app) = example_app();
         let data = tempfile::tempdir().unwrap();
-        let inputs = BackendInputs::load(&app).await.unwrap();
-        let first = started(&inputs, data.path());
-        let writer = User { id: UserId::from(test_id("u1").as_str()), role: String::new() };
+        let inputs = load(&app).await.unwrap();
+        let (first, _) = started_with_user(&inputs, data.path()).await;
+        let writer = ferrobase_data::test_user(test_id("u1"), "member");
         let collection = CollectionName::parse("notes/authors").unwrap();
         first.database.write(&writer, vec![Op::Insert { collection, row: author("a1") }]).unwrap();
         let seq = first.database.seq().unwrap();
@@ -745,14 +1068,14 @@ mod tests {
         let data = tempfile::tempdir().unwrap();
         let file = app.join("packages/notes/migrations/0099_x.sql");
         std::fs::write(&file, "CREATE TABL x (id TEXT);\n").unwrap();
-        let inputs = BackendInputs::load(&app).await.unwrap();
-        match start_backend(&inputs, data.path(), &[user()], &crate::Settings::default()) {
+        let inputs = load(&app).await.unwrap();
+        match start_backend(&inputs, data.path(), &auth_inputs(data.path()), &crate::Settings::default()) {
             Err(StartFailure::Unchanged(error)) => assert!(format!("{error:#}").contains("0099_x.sql"), "{error:#}"),
             Err(other) => panic!("not Unchanged: {:#}", other.into_error()),
             Ok(_) => panic!("a migration that fails started a backend"),
         }
         std::fs::remove_file(&file).unwrap();
-        let backend = started(&BackendInputs::load(&app).await.unwrap(), data.path());
+        let backend = started(&load(&app).await.unwrap(), data.path());
         backend.stop_until(Stop::Restart, std::future::pending()).await.unwrap();
     }
 
@@ -760,14 +1083,15 @@ mod tests {
     async fn tables_that_do_not_match_are_shape_with_the_command() {
         let (_dir, app) = example_app();
         let data = tempfile::tempdir().unwrap();
-        started(&BackendInputs::load(&app).await.unwrap(), data.path()).stop_until(Stop::Restart, std::future::pending()).await.unwrap();
+        started(&load(&app).await.unwrap(), data.path()).stop_until(Stop::Restart, std::future::pending()).await.unwrap();
         replace(
             &app.join("packages/notes/schema.ts"),
             "private: bool({ required: true }),",
             "private: bool({ required: true }),\n            tag: text(),",
         );
-        let inputs = BackendInputs::load(&app).await.unwrap();
-        match start_backend(&inputs, data.path(), &[user()], &crate::Settings::default()) {
+        write_types(&app).await;
+        let inputs = load(&app).await.unwrap();
+        match start_backend(&inputs, data.path(), &auth_inputs(data.path()), &crate::Settings::default()) {
             Err(StartFailure::Shape(text)) => {
                 assert!(text.contains("ferrobase migrate generate --package notes --name <name>"), "{text}");
                 assert!(text.contains("tag"), "{text}");

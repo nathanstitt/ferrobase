@@ -15,9 +15,9 @@ import { SubsetRows } from '../src/subset-rows.ts'
 import { registryOf } from '../src/registry.ts'
 import type { Condition } from '../src/wire.ts'
 import { coreSchema } from '../src/schema.ts'
-import { type FakeSocket, fakeSockets, ready } from './fake-socket.ts'
+import { type FakeSocket, fakeSockets, fakeToken, ready } from './fake-socket.ts'
 import schema from './fixtures/expand/schema.ts'
-import { mounted, nameOf, stderrLines, testId, untilChanged, waitFor } from './helpers.ts'
+import { connectAs, mounted, nameOf, stderrLines, testId, untilChanged, waitFor } from './helpers.ts'
 import { FrameGate } from './frame-gate.ts'
 import { Gate } from './sockets.ts'
 import { startServer, type TestServer } from './server.ts'
@@ -82,7 +82,7 @@ describe('expand on a fake socket', () => {
         }
     })
 
-    function setup(options: { alwaysFetchRelations?: ExpandPath<typeof schema.notes>[]; userId?: string } = {}) {
+    function setup(options: { alwaysFetchRelations?: ExpandPath<typeof schema.notes>[] } = {}) {
         const fakes = fakeSockets()
         const reported: FerrobaseError[] = []
         // The waits of `reports`: each resolves when `reported` has its count.
@@ -100,7 +100,7 @@ describe('expand on a fake socket', () => {
         const reports = (count: number) =>
             reported.length >= count ? Promise.resolve() : new Promise<void>((resolve) => reportWaiters.add({ count, resolve }))
         // `random` gives the back-off no jitter: a reconnect comes after exactly RECONNECT_DELAYS_MS[0].
-        const connection = connect({ url: 'ws://fake/ws', userId: options.userId ?? testId('alice'), webSocketFactory: fakes.factory, onProtocolError, random: () => 0.5 })
+        const connection = connect({ url: 'ws://fake/ws', auth: () => fakeToken('alice'), webSocketFactory: fakes.factory, onProtocolError, random: () => 0.5 })
         connections.push(connection)
         const socket = (index = 0): FakeSocket => {
             const found = fakes.sockets[index]
@@ -217,7 +217,7 @@ describe('expand on a fake socket', () => {
     describe('the registry', () => {
         it('another connection registers the same address on its own registry', () => {
             const s = setup()
-            const other = connect({ url: 'ws://fake/ws', userId: testId('alice'), webSocketFactory: fakeSockets().factory })
+            const other = connect({ url: 'ws://fake/ws', auth: () => fakeToken('alice'), webSocketFactory: fakeSockets().factory })
             connections.push(other)
             const theirs = createFerrobaseCollection({ connection: other, package: 'expand', collection: schema.authors })
             expect(theirs).not.toBe(s.authors)
@@ -266,7 +266,7 @@ describe('expand on a fake socket', () => {
 
         it('a load whose expand names a collection that is not registered rejects with unregistered_collection and sends no sub', async () => {
             const fakes = fakeSockets()
-            const connection = connect({ url: 'ws://fake/ws', userId: testId('alice'), webSocketFactory: fakes.factory })
+            const connection = connect({ url: 'ws://fake/ws', auth: () => fakeToken('alice'), webSocketFactory: fakes.factory })
             connections.push(connection)
             fakes.sockets[0]?.fireOpen()
             fakes.sockets[0]?.receive(ready())
@@ -1591,7 +1591,10 @@ describe('expand on a fake socket', () => {
             load.release()
         })
 
-        it.each(['unsupported_protocol', 'unknown_user'])('a connection that stops for good (%s) rejects the load of a join', async (code) => {
+        it.each([
+            ['unsupported_protocol', 4001],
+            ['session_ended', 4003],
+        ] as const)('a connection that stops for good (%s) rejects the load of a join', async (code, closeCode) => {
             const s = setup()
             const filing = registryOf(s.connection).filing
             // The loads that TanStack DB gives the filing for the join, with their outcome.
@@ -1620,6 +1623,7 @@ describe('expand on a fake socket', () => {
             await nextSub(s, (frame) => frame.collection === AUTHORS)
             expect(outcomes.length).toBe(1)
             s.socket().receive({ t: 'error', code, message: 'no' })
+            s.socket().fireClose(closeCode)
             expect(await outcomes[0]).toBe(code)
             expect(await loaded).toBe(code)
             await query.cleanup()
@@ -2189,7 +2193,7 @@ describe('expand against the real server', () => {
 
     /** A connection of the user named `user` (its id is `testId(user)`) that records the collection, the expand and the key field of each subscription that it makes. */
     function open(user: string, gate?: { factory: (url: string) => WebSocket }) {
-        const real = connect({ url: server.wsUrl, userId: testId(user), webSocketFactory: gate?.factory })
+        const real = connectAs(server, testId(user), { webSocketFactory: gate?.factory })
         connections.push(real)
         const sent: { collection: string; expand: string[] | undefined; keys?: string }[] = []
         const connection: Connection = {

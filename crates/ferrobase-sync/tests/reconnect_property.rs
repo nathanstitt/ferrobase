@@ -26,7 +26,7 @@ use std::{
     time::Duration,
 };
 
-use ferrobase_data::{Hooks, HooksFactory, NoHooks, User, replace_database_id};
+use ferrobase_data::{User, replace_database_id};
 use ferrobase_sync::test_support::{Client, Deletes, Held, TEST_SCHEMA_VERSION, TestClock, TestServer, name_of, start_with_clock, test_id};
 use proptest::{
     prelude::*,
@@ -670,7 +670,7 @@ impl Run<'_> {
             })
             .collect();
         let frames: Vec<Value> = fitted.iter().flat_map(op_json).collect();
-        let writer = User { id: user_id(user).into(), role: "member".into() };
+        let writer = ferrobase_data::test_user(user_id(user), "member");
         if self.server().write_as(&writer, Value::Array(frames)).is_ok() {
             add(&self.counts.commits);
             for op in &fitted {
@@ -968,13 +968,9 @@ impl Run<'_> {
     }
 }
 
-fn no_hooks() -> HooksFactory {
-    Box::new(|| Box::new(NoHooks) as Box<dyn Hooks>)
-}
-
 async fn run(case: Case, counts: &Counts, since_skew: u64) {
     let clock = TestClock::at(1_000_000_000_000);
-    let server = start_with_clock(SCHEMA, no_hooks(), clock.clone(), TOMBSTONE_RETENTION).await;
+    let server = start_with_clock(SCHEMA, clock.clone(), TOMBSTONE_RETENTION).await;
     server.add_users(&[test_id("carol")]);
     let deletes = Deletes::default();
     let mut run = Run {
@@ -1003,7 +999,7 @@ async fn run(case: Case, counts: &Counts, since_skew: u64) {
             })
             .collect();
         run.conns.push(Conn {
-            user: User { id: user_id(index).into(), role: "member".into() },
+            user: ferrobase_data::test_user(user_id(index), "member"),
             client: None,
             held: Held::with_deletes(deletes.clone()),
             subs,

@@ -33,6 +33,9 @@ pub enum Expr {
     Field(String),
     /// A value of the calling user: `id` or `role` (both text). A filter cannot use it.
     User(String),
+    /// A value of the session of the calling user (1c spec section 22a): `mfa` (a bool) or `kind` (a text). A filter
+    /// cannot use it.
+    Session(SessionField),
     /// A literal.
     Value(Scalar),
     /// Equal. Unknown when a side is null; values of two kinds are not equal.
@@ -85,6 +88,36 @@ pub const MAX_LITERALS: usize = 100;
 /// The user values that a rule can read: `{"_user": "id"}` and `{"_user": "role"}`.
 pub(crate) const USER_KEYS: [&str; 2] = ["id", "role"];
 
+/// A value of the session that a rule can read (1c spec section 22a).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionField {
+    /// `{"_session": "mfa"}`: true when the session proved a second factor.
+    Mfa,
+    /// `{"_session": "kind"}`: `user`, `api_token`, `impersonation` or `server`.
+    Kind,
+}
+
+impl SessionField {
+    /// The key of the field in the JSON form.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SessionField::Mfa => "mfa",
+            SessionField::Kind => "kind",
+        }
+    }
+
+    /// The field of the key `key`; `None` for another key.
+    #[must_use]
+    pub fn parse(key: &str) -> Option<SessionField> {
+        match key {
+            "mfa" => Some(SessionField::Mfa),
+            "kind" => Some(SessionField::Kind),
+            _ => None,
+        }
+    }
+}
+
 /// The canonical JSON form; an error for a tree that has none (see `wire::write_condition`).
 impl Serialize for Expr {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
@@ -110,6 +143,16 @@ pub enum ExprError {
     /// A user value (`_user`) in a filter: only rules may use one.
     #[error("a filter cannot use a user value")]
     UserNotAllowed,
+    /// A session value (`_session`) in a filter: only rules may use one.
+    #[error("a filter cannot use a session value")]
+    SessionNotAllowed,
+    /// An ordering operator (`_lt`, `_lte`, `_gt`, `_gte`) with a session value: a session value has `_eq`, `_neq`,
+    /// `_in` and `_is_null` only (review 30, item 3; the client types agree).
+    #[error("a session value cannot be compared with \"{operator}\"; it has \"_eq\", \"_neq\", \"_in\" and \"_is_null\" only")]
+    SessionOrdering {
+        /// The operator.
+        operator: String,
+    },
     /// A user value other than `id` and `role`.
     #[error("unknown user value \"{0}\"; a rule can use \"id\" and \"role\"")]
     UnknownUserValue(String),
@@ -153,9 +196,9 @@ pub enum ExprError {
     /// More than 256 nodes.
     #[error("the expression has more than 256 nodes")]
     TooLarge,
-    /// An `In` whose first part is not a field.
-    #[error("\"_in\" needs a field")]
-    InNeedsAField,
+    /// An `In` whose first part is not a field or a user value.
+    #[error("\"_in\" needs a field or a user value")]
+    InNeedsAnOperand,
     /// An `In` with more than `MAX_LITERALS` literals. The reader of the JSON form refuses such a list
     /// first; this is the guard for a tree built in code.
     #[error("\"_in\" has {0} literals; at most {MAX_LITERALS}")]
@@ -263,6 +306,14 @@ fn user_value(key: &str, user: &User) -> Option<Scalar> {
         "id" => Some(Scalar::Text(user.id.to_string())),
         "role" => Some(Scalar::Text(user.role.clone())),
         _ => None,
+    }
+}
+
+/// The value of `{"_session": field}`: `mfa` is a bool, `kind` is a text. Neither is ever null.
+fn session_value(field: SessionField, user: &User) -> Scalar {
+    match field {
+        SessionField::Mfa => Scalar::Bool(user.session.mfa),
+        SessionField::Kind => Scalar::Text(user.session.kind.as_str().to_string()),
     }
 }
 
@@ -400,7 +451,7 @@ impl Expr {
         match self {
             // The rule of a masked operand was checked with the schema: a filter that `check` accepted
             // keeps its size when it is masked.
-            Expr::Field(_) | Expr::User(_) | Expr::Value(_) | Expr::Masked { .. } => 1,
+            Expr::Field(_) | Expr::User(_) | Expr::Session(_) | Expr::Value(_) | Expr::Masked { .. } => 1,
             Expr::In(a, literals) => 1 + a.node_count() + literals.len(),
             Expr::Eq(a, b) | Expr::Ne(a, b) | Expr::Lt(a, b) | Expr::Lte(a, b) | Expr::Gt(a, b) | Expr::Gte(a, b) => {
                 1 + a.node_count() + b.node_count()
@@ -424,7 +475,7 @@ impl Expr {
             Expr::Field(name) => {
                 names.insert(name);
             }
-            Expr::User(_) | Expr::Value(_) => {}
+            Expr::User(_) | Expr::Session(_) | Expr::Value(_) => {}
             Expr::Masked { field, rule } => {
                 names.insert(field);
                 rule.collect_row_fields(names);
@@ -439,12 +490,12 @@ impl Expr {
     }
 
     fn is_operand(&self) -> bool {
-        matches!(self, Expr::Field(_) | Expr::User(_) | Expr::Value(_) | Expr::Masked { .. })
+        matches!(self, Expr::Field(_) | Expr::User(_) | Expr::Session(_) | Expr::Value(_) | Expr::Masked { .. })
     }
 
     /// The shape rule: an operand is a field, a known user value or a literal; a condition is a comparison
-    /// of two operands, an `in` of a field and at most `MAX_LITERALS` literals, or and/or/not of conditions.
-    /// `eval` and `to_sql` rely on it.
+    /// of two operands, an `in` of a field or a user value and at most `MAX_LITERALS` literals, or
+    /// and/or/not of conditions. `eval` and `to_sql` rely on it.
     pub(crate) fn check_shape(&self) -> Result<(), ExprError> {
         if self.node_count() > MAX_NODES {
             return Err(ExprError::TooLarge);
@@ -458,12 +509,25 @@ impl Expr {
                 if !(a.is_operand() && b.is_operand()) {
                     return Err(ExprError::NotAnOperand);
                 }
+                let ordering = match self {
+                    Expr::Lt(..) => Some("_lt"),
+                    Expr::Lte(..) => Some("_lte"),
+                    Expr::Gt(..) => Some("_gt"),
+                    Expr::Gte(..) => Some("_gte"),
+                    _ => None,
+                };
+                if let Some(operator) = ordering
+                    && (matches!(**a, Expr::Session(_)) || matches!(**b, Expr::Session(_)))
+                {
+                    return Err(ExprError::SessionOrdering { operator: operator.into() });
+                }
                 a.check_operand()?;
                 b.check_operand()
             }
+            // A user value in a list is for a rule (the core's manager roles); `check_names` refuses it in a filter.
             Expr::In(a, literals) => {
-                if !matches!(**a, Expr::Field(_) | Expr::Masked { .. }) {
-                    return Err(ExprError::InNeedsAField);
+                if !matches!(**a, Expr::Field(_) | Expr::User(_) | Expr::Session(_) | Expr::Masked { .. }) {
+                    return Err(ExprError::InNeedsAnOperand);
                 }
                 a.check_operand()?;
                 if literals.len() > MAX_LITERALS {
@@ -475,14 +539,14 @@ impl Expr {
                 Ok(())
             }
             Expr::IsNull(a) => {
-                if !matches!(**a, Expr::Field(_) | Expr::User(_) | Expr::Masked { .. }) {
+                if !matches!(**a, Expr::Field(_) | Expr::User(_) | Expr::Session(_) | Expr::Masked { .. }) {
                     return Err(ExprError::IsNullNeedsAnOperand);
                 }
                 a.check_operand()
             }
             Expr::And(items) | Expr::Or(items) => items.iter().try_for_each(Expr::check_condition),
             Expr::Not(inner) => inner.check_condition(),
-            Expr::Field(_) | Expr::User(_) | Expr::Value(_) | Expr::Masked { .. } => Err(ExprError::NotACondition),
+            Expr::Field(_) | Expr::User(_) | Expr::Session(_) | Expr::Value(_) | Expr::Masked { .. } => Err(ExprError::NotACondition),
         }
     }
 
@@ -505,7 +569,8 @@ impl Expr {
             },
             Expr::Masked { .. } => Err(ExprError::MaskedNotAllowed),
             Expr::User(_) if !allow_user => Err(ExprError::UserNotAllowed),
-            Expr::User(_) | Expr::Value(_) => Ok(()),
+            Expr::Session(_) if !allow_user => Err(ExprError::SessionNotAllowed),
+            Expr::User(_) | Expr::Session(_) | Expr::Value(_) => Ok(()),
             // `in` follows `eq`: any field but a json one, and any literal but null.
             Expr::In(a, literals) => {
                 a.check_names(fields, allow_user)?;
@@ -581,6 +646,7 @@ impl Expr {
         match self {
             Expr::Field(name) => row.get(name).map_or(Some(Scalar::Null), |value| Scalar::try_from(value).ok()),
             Expr::User(key) => user_value(key, user),
+            Expr::Session(field) => Some(session_value(*field, user)),
             Expr::Value(value) => Some(value.clone()),
             // The field is shown only when its read rule is true: an unknown rule hides it.
             Expr::Masked { field, rule } => {
@@ -659,7 +725,7 @@ impl Expr {
             Expr::And(items) => Truth::all(items.iter().map(|item| item.eval_condition(row, user))),
             Expr::Or(items) => Truth::any(items.iter().map(|item| item.eval_condition(row, user))),
             Expr::Not(inner) => inner.eval_condition(row, user).not(),
-            Expr::Field(_) | Expr::User(_) | Expr::Value(_) | Expr::Masked { .. } => Truth::False,
+            Expr::Field(_) | Expr::User(_) | Expr::Session(_) | Expr::Value(_) | Expr::Masked { .. } => Truth::False,
         }
     }
 
@@ -671,16 +737,19 @@ impl Expr {
         if self.check_shape().is_err() {
             return ("(0)".to_string(), vec![]);
         }
-        let sql = self.condition_sql(user, &Columns::Bare);
+        let sql = self.condition_sql(Some(user), &Columns::Bare);
         (sql.text, sql.params)
     }
 
-    /// The SQL of an operand: a field reads from `columns`; a user value and a literal are bound.
-    pub(crate) fn operand_sql(&self, user: &User, columns: &Columns<'_>) -> Sql {
+    /// The SQL of an operand: a field reads from `columns`; a user value and a literal are bound. With no
+    /// `user` (a filter of full authority, which `check` keeps free of user values), a user value is null:
+    /// each comparison with it is unknown, so it fails closed.
+    pub(crate) fn operand_sql(&self, user: Option<&User>, columns: &Columns<'_>) -> Sql {
         match self {
             Expr::Field(name) => columns.field(name),
-            // `check_shape` refuses an unknown key, so the null is never used.
-            Expr::User(key) => Sql::new("?", vec![user_value(key, user).unwrap_or(Scalar::Null)]),
+            // `check_shape` refuses an unknown key, so the null is never used for one.
+            Expr::User(key) => Sql::new("?", vec![user.and_then(|user| user_value(key, user)).unwrap_or(Scalar::Null)]),
+            Expr::Session(field) => Sql::new("?", vec![user.map_or(Scalar::Null, |user| session_value(*field, user))]),
             Expr::Value(value) => Sql::new("?", vec![value.clone()]),
             // The column's value or NULL: its `typeof` is the column's type or 'null', so the kind guard of
             // a comparison treats it as it treats the column. The rule is 1, 0 or NULL, and `CASE WHEN NULL`
@@ -697,7 +766,7 @@ impl Expr {
     /// The SQL of the condition, 1, 0 or NULL (unknown), with each field read from `columns`. The tree must
     /// pass `check_shape`. A null operand has the kind NULL, so a comparison with it is NULL; `AND`, `OR` and
     /// `NOT` are SQLite's own three-valued operators.
-    pub(crate) fn condition_sql(&self, user: &User, columns: &Columns<'_>) -> Sql {
+    pub(crate) fn condition_sql(&self, user: Option<&User>, columns: &Columns<'_>) -> Sql {
         let operands = |a: &Expr, b: &Expr| {
             let (left, right) = (a.operand_sql(user, columns), b.operand_sql(user, columns));
             let left_value = a.literal_sql(Sql::new(left.text.clone(), left.params.clone()), b, &right);
@@ -750,7 +819,7 @@ impl Expr {
                 let inner = inner.condition_sql(user, columns);
                 Sql::new(format!("(NOT {})", inner.text), inner.params)
             }
-            Expr::Field(_) | Expr::User(_) | Expr::Value(_) | Expr::Masked { .. } => Sql::new("(0)", vec![]),
+            Expr::Field(_) | Expr::User(_) | Expr::Session(_) | Expr::Value(_) | Expr::Masked { .. } => Sql::new("(0)", vec![]),
         }
     }
 }
@@ -765,7 +834,7 @@ mod tests {
     }
 
     fn user() -> User {
-        User { id: crate::test_id("alice").into(), role: "member".into() }
+        crate::scalar::test_user(crate::test_id("alice"), "member")
     }
 
     #[test]
@@ -1242,6 +1311,18 @@ mod tests {
         assert!(Expr::Not(Box::new(list)).eval(&state(text("y")), &user()));
     }
 
+    /// `eval` and the SQL agree on a list of a user value: the role of `user()` is `member`.
+    #[test]
+    fn in_of_a_user_value_is_the_same_in_eval_and_in_sql() {
+        let role_in =
+            |roles: &[&str]| Expr::In(Box::new(Expr::User("role".into())), roles.iter().map(|role| Scalar::Text((*role).into())).collect());
+        for (expr, expected) in [(role_in(&["owner", "member"]), true), (role_in(&["owner"]), false), (role_in(&[]), false)] {
+            assert_eq!(expr.check_shape(), Ok(()), "{expr:?}");
+            assert_eq!(expr.eval(&row(&[]), &user()), expected, "{expr:?}");
+            assert_eq!(sql_on_row(&expr, &Scalar::Null, &Scalar::Null), Some(i64::from(expected)), "{expr:?}");
+        }
+    }
+
     #[test]
     fn check_allows_in_on_every_kind_but_json_and_refuses_another_first_operand_and_a_long_list() {
         for name in ["t", "n", "r", "d", "b", "e", "p"] {
@@ -1249,9 +1330,17 @@ mod tests {
         }
         assert_eq!(is_in("j", vec![Scalar::Int(1)]).check(&typed_fields(), true), Err(ExprError::JsonOperand { field: "j".into() }));
         assert_eq!(is_in("nope", vec![]).check(&typed_fields(), true), Err(ExprError::UnknownField("nope".into())));
-        for first in [Expr::User("id".into()), Expr::Value(Scalar::Int(1)), Expr::IsNull(Box::new(field("t")))] {
-            assert_eq!(Expr::In(Box::new(first), vec![]).check(&typed_fields(), true), Err(ExprError::InNeedsAField));
+        for first in [Expr::Value(Scalar::Int(1)), Expr::IsNull(Box::new(field("t")))] {
+            assert_eq!(Expr::In(Box::new(first), vec![]).check(&typed_fields(), true), Err(ExprError::InNeedsAnOperand));
         }
+        // A user value is a first operand of a rule (the core's manager roles), never of a filter.
+        let role_in = || Expr::In(Box::new(Expr::User("role".into())), vec![Scalar::Text("owner".into())]);
+        assert_eq!(role_in().check(&typed_fields(), true), Ok(()));
+        assert_eq!(role_in().check(&typed_fields(), false), Err(ExprError::UserNotAllowed));
+        assert_eq!(
+            Expr::In(Box::new(Expr::User("name".into())), vec![]).check(&typed_fields(), true),
+            Err(ExprError::UnknownUserValue("name".into()))
+        );
         let literals = |count: i64| (0..count).map(Scalar::Int).collect::<Vec<_>>();
         assert_eq!(is_in("n", literals(100)).check(&typed_fields(), true), Ok(()));
         assert_eq!(is_in("n", literals(101)).check(&typed_fields(), true), Err(ExprError::TooManyLiterals(101)));
@@ -1293,14 +1382,14 @@ mod tests {
         );
         assert_eq!(message(is_in("n", vec![Scalar::Null])), r#"a list cannot hold null: use "_is_null""#);
         assert_eq!(message(Expr::IsNull(Box::new(Expr::Value(Scalar::Int(1))))), r#""_is_null" needs a field or a user value"#);
-        assert_eq!(message(Expr::In(Box::new(Expr::Value(Scalar::Int(1))), vec![])), r#""_in" needs a field"#);
+        assert_eq!(message(Expr::In(Box::new(Expr::Value(Scalar::Int(1))), vec![])), r#""_in" needs a field or a user value"#);
         assert_eq!(message(is_in("n", (0..101).map(Scalar::Int).collect())), r#""_in" has 101 literals; at most 100"#);
         assert_eq!(message(Expr::Field("n".into())), r#"a filter or rule must be a comparison, or "_and", "_or" or "_not" of comparisons"#);
     }
 
     #[test]
     fn user_role_is_the_role_as_text() {
-        let admin = User { id: crate::test_id("alice").into(), role: "admin".into() };
+        let admin = crate::scalar::test_user(crate::test_id("alice"), "admin");
         let is_admin = eq(Expr::User("role".into()), Expr::Value(Scalar::Text("admin".into())));
         assert!(is_admin.eval(&Row::new(), &admin));
         assert!(!is_admin.eval(&Row::new(), &user()));

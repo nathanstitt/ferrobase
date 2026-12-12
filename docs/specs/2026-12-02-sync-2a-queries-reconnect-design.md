@@ -284,6 +284,8 @@ At sequence number N the client held, for the subscription, exactly the rows of 
 
 This holds while sequence numbers only grow. An operator who restores a data directory by hand from an older backup makes them go back, and a client could then get a delta that misses changes. Before the next start, the operator runs `ferrobase data new-id --data <dir>` (refused while a server holds the directory): it writes a new random database id, so that every session fingerprint changes and every reconnect gets snapshots.
 
+**Added 2026-12-07 (part 3a).** The numbers can also go back with no restore: the writer does not wait for the disk at each commit, so a power loss can lose the last commits. The server then does the step above by itself: at an open after a stop that was not clean, it writes a new database id before it accepts a connection. `docs/specs/2026-12-06-js-runtime-3-design.md`, section 8.10, has the rule.
+
 ## 9. Idempotent writes
 
 - Each `write` carries `key`: 16 to 64 characters of `[A-Za-z0-9_-]`. The client makes 16 random bytes (`crypto.getRandomValues`, which also works outside a secure context) as 32 hex characters. 2c's offline queue sends its own `idempotencyKey` (a UUID), which fits the same rule. A key that does not fit is `invalid_message`.
@@ -314,6 +316,7 @@ This holds while sequence numbers only grow. An operator who restores a data dir
 | No `hello` | no valid `hello` within `PRE_HELLO_TIMEOUT` 10 s of the socket's open, whatever else the socket sends | Close 4000 (reason `no_hello`) |
 | Unknown user | the `hello` names a user that `users` does not have | `error` `unknown_user`, then close 4002 at once |
 | Id length | an `id` of `sub`, `unsub` or `write` longer than `MAX_ID_BYTES` 128 bytes | `error` `invalid_message` with no `id`; no answer of the server echoes such an id |
+| Id text | an `id` (or the `sub` of `keys`) with a control character, U+2028 or U+2029 (review 4 of 3a) | `error` `invalid_message` with no `id`, as for a long id; the log records each id quoted and escaped |
 | Slow client | `COMMIT_BUFFER` 1024 commits in the hub's channel (kept). While a `sub` waits for its query permit or its query, the connection queues its commits, at most 8 × `COMMIT_BUFFER`, and handles them after the answer, one commit at a time | The hub drops the connection: close 1013 with the reason `fell_behind`; the same when the own queue passes its bound |
 | Subscriptions | `MAX_SUBSCRIPTIONS` 100 (as before) | `too_many_subscriptions` |
 | `Origin` | `localhost`, `127.0.0.1`, `[::1]` with any port, plus each `--allow-origin <origin>` (exact scheme, host and port) | HTTP 403 (as before) |

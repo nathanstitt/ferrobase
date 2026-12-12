@@ -120,9 +120,27 @@ pub(crate) fn package_name(specifier: &str) -> Option<&str> {
     }
 }
 
+/// Why a client build refuses an import of a virtual module (`virtual_importer`).
+pub(crate) const VIRTUAL_IMPORTER_REASON: &str =
+    "an import inside a virtual module would skip the read rule; put the code in a file of the app and import it from there";
+
+/// The name of a virtual importer (an id that starts with `\0`) for an error, or `None` for a real file. The read
+/// rule judges an import by the importer's file, and a virtual module has none, so the web and native builds refuse
+/// each import of one. The plugins handle their own entry first. The other virtual modules of these builds:
+/// - `\0rolldown/runtime.js`: Rolldown's runtime helpers (CommonJS interop is one of them); on the browser and
+///   neutral platforms it imports nothing, and Rolldown loads it with no resolve hook.
+/// - `\0@oxc-project+runtime…/helpers/…`: Oxc's transform helpers. Rolldown's own plugin runs before the build's
+///   plugin and resolves them and their imports (each one is `./<helper>.js`), so they never reach it.
+/// - `\0rolldown/data-url:…`: the module of a `data:` import. A `data:` module that imports nothing is allowed; each
+///   import inside one is refused here.
+pub(crate) fn virtual_importer(importer: &str) -> Option<&str> {
+    let id = importer.strip_prefix('\0')?;
+    Some(if id.starts_with("rolldown/data-url:") { "a data: URL module" } else { id })
+}
+
 /// The package root of a package file (canonical): below its last `node_modules` component, else the
 /// nearest directory above it whose `package.json` has a `name` (a linked package).
-fn own_package_root(file: &Path) -> Option<PathBuf> {
+pub(crate) fn own_package_root(file: &Path) -> Option<PathBuf> {
     let parts: Vec<Component<'_>> = file.components().collect();
     if let Some(at) = parts.iter().rposition(|c| c.as_os_str() == "node_modules") {
         let scoped = parts.get(at + 1).is_some_and(|c| c.as_os_str().to_string_lossy().starts_with('@'));

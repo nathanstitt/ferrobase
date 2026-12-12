@@ -49,7 +49,7 @@ fn a_scalar_writes_to_json_as_before() {
 fn an_expression_value_node_reads_a_fraction() {
     let expr: Expr = serde_json::from_str(r#"{"score":{"_eq":1.5}}"#).unwrap();
     let row: Row = [("score".to_string(), Value::Real(1.5))].into();
-    assert!(expr.eval(&row, &ferrobase_data::User { id: ferrobase_data::test_id("u").into(), role: "member".into() }));
+    assert!(expr.eval(&row, &ferrobase_data::test_user(ferrobase_data::test_id("u"), "member")));
 }
 
 #[test]

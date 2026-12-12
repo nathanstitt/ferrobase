@@ -13,6 +13,7 @@ use std::cmp::Ordering;
 use serde::{Deserialize, Serialize};
 
 use crate::{
+    authority::Authority,
     expr::{Expr, compare},
     scalar::{Row, Scalar, User},
     schema::{Collection, Field, FieldType},
@@ -194,6 +195,12 @@ pub enum OrderError {
         /// The first term's field.
         field: String,
     },
+    /// The `limit` of a read of server code (`Database::find_records`) is 0 or above `max`.
+    #[error("the limit is out of range; it must be 1 to {max}")]
+    LimitOutOfRange {
+        /// The largest limit ([`crate::MAX_FIND_ROWS`]).
+        max: usize,
+    },
 }
 
 /// The range of a window as a condition on the first term's field `f`: the rows at or before `end`
@@ -320,6 +327,11 @@ impl Collection {
     ///
     /// The first problem found.
     pub fn check_order(&self, order: &[OrderTerm], extent: &Extent, user: &User) -> Result<(), OrderError> {
+        self.check_order_for(order, extent, &Authority::User(user.clone()))
+    }
+
+    /// `check_order` for an authority: with [`Authority::Full`] no field is refused as hidden.
+    fn check_order_for(&self, order: &[OrderTerm], extent: &Extent, authority: &Authority) -> Result<(), OrderError> {
         let Some(first) = order.first() else {
             return Err(OrderError::NoTerms);
         };
@@ -334,7 +346,7 @@ impl Collection {
             match self.fields.get(&term.field) {
                 None => return Err(OrderError::UnknownField { field }),
                 Some(Field { field_type: FieldType::Json, .. }) => return Err(OrderError::NotOrderable { field }),
-                Some(_) if self.statically_hidden(&term.field, user) => return Err(OrderError::HiddenField { field }),
+                Some(_) if self.hidden_for(&term.field, authority) => return Err(OrderError::HiddenField { field }),
                 Some(_) => {}
             }
         }
@@ -350,8 +362,13 @@ impl Collection {
     }
 
     /// `check_order`, and the order in the form that the SQL of a query takes (`CheckedOrder`).
-    pub(crate) fn checked_order<'a>(&self, order: &'a [OrderTerm], extent: &Extent, user: &User) -> Result<CheckedOrder<'a>, OrderError> {
-        self.check_order(order, extent, user)?;
+    pub(crate) fn checked_order<'a>(
+        &self,
+        order: &'a [OrderTerm],
+        extent: &Extent,
+        authority: &Authority,
+    ) -> Result<CheckedOrder<'a>, OrderError> {
+        self.check_order_for(order, extent, authority)?;
         Ok(CheckedOrder { terms: order })
     }
 }

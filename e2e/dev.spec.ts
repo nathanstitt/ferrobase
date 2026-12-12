@@ -3,7 +3,7 @@ import { readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { originalPositionFor, TraceMap } from '@jridgewell/trace-mapping'
 import { expect, test, type Page } from '@playwright/test'
-import { type DevServer, nextApplied, nextLoad, nextReadyFrame, startDev, watchDevEvents } from './dev-server'
+import { type DevServer, giveToken, nextApplied, nextLoad, nextReadyFrame, startDev, watchDevEvents } from './dev-server'
 
 // `ferrobase dev` (docs/specs/2026-12-07-build-5d-web-dev-design.md, section 18, browser tests; the numbers are those
 // of the spec). Fast Refresh is on: a JavaScript change that a boundary takes is a hot update, a route or config change
@@ -60,8 +60,9 @@ function collectErrors(page: Page, caused?: string): string[] {
 }
 
 /** Opens `path` of `dev` in `page`, with the dev events watched, and waits for the `ready` frame of the dev socket: the
- * server then knows the page, and a change after it reaches the page. */
+ * server then knows the page, and a change after it reaches the page. The page gets alice's access token first. */
 async function open(page: Page, dev: DevServer, path: string) {
+    await giveToken(page, dev)
     await watchDevEvents(page)
     const ready = nextReadyFrame(page)
     await page.goto(`${dev.url}${path}`)
@@ -427,13 +428,15 @@ test('10 the lab page of React Compiler', async ({ page }) => {
     expect(errors).toEqual([])
 })
 
-test('11 a change of server.ts', async ({ page }) => {
+test('11 a change of the server code', async ({ page }) => {
     const errors = collectErrors(page)
     await open(page, server, '/notes')
     await expect(page.getByTestId('notes-ready')).toHaveText('ready')
     await stay(page)
     const restarted = server.nextEvent('backend')
-    edit(server, 'packages/notes/server.ts', (text) => text.replace('return { ...row, title }', "return { ...row, title: 'NEW:' + title }"))
+    edit(server, 'server/index.ts', (text) =>
+        text.replace('record.title = record.title.trim()', "record.title = 'NEW:' + record.title.trim()"),
+    )
     expect((await restarted).state).toBe('restarted')
     const title = `dev-11-${token()}`
     await page.getByTestId('note-title').fill(title)

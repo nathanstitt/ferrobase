@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
 import { expect, test, type Page } from '@playwright/test'
+import { testHome } from './test-home'
 
 // One's file routes in the production web build (docs/specs/2026-12-01-build-5a-web-build-design.md,
 // sections 5 and 11): each route file is a lazy chunk, and every route kind opens by a link and by a
@@ -30,9 +31,9 @@ test.beforeAll(async () => {
     symlinkSync(join(root, 'example/node_modules'), join(app, 'node_modules'))
     // As start-server.sh: PATH is one empty directory, so no JS runtime is in reach of the server.
     const emptyPath = mkdtempSync(join(tmpdir(), 'ferrobase-path-'))
-    const args = ['serve', '--app', app, '--data', join(work, 'data'), '--port', String(port), '--insecure-dev-auth']
+    const args = ['serve', '--app', app, '--data', join(work, 'data'), '--port', String(port), '--public-url', `http://localhost:${port}`]
     server = spawn(join(root, 'target/release/ferrobase'), args, {
-        env: { HOME: process.env.HOME, PATH: emptyPath },
+        env: { ...testHome(), PATH: emptyPath },
         stdio: ['ignore', 'pipe', 'pipe'],
     })
     // The log goes to the error message if the server stops before it listens.
@@ -58,7 +59,7 @@ test.afterAll(async () => {
 
 /** The chunk file under assets/ whose code has `marker`. */
 function chunkWith(marker: string): string {
-    const assets = join(work, 'data/web/assets')
+    const assets = join(work, 'data/build/assets')
     const names = readdirSync(assets).filter((name) => readFileSync(join(assets, name), 'utf8').includes(marker))
     expect(names, `exactly one chunk has ${marker}`).toHaveLength(1)
     return `/assets/${names[0]}`

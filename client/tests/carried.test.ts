@@ -5,7 +5,7 @@ import type { LoadSubsetOptions } from '@tanstack/db'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import schema from '../../example/packages/notes/schema.ts'
 import { type Connection, connect, ferrobaseCollection, FerrobaseError, RECONNECT_DELAYS_MS, type Row, type SubscriptionHandlers } from '../src/index.ts'
-import { type FakeSocket, fakeSockets, ready } from './fake-socket.ts'
+import { type FakeSocket, fakeSockets, fakeToken, ready } from './fake-socket.ts'
 import { testId } from './helpers.ts'
 
 const SESSION = 'a'.repeat(32)
@@ -24,7 +24,7 @@ describe('a carried write and two resumed subscriptions', () => {
     it('a write that the server committed while the socket was down stays pending after the first delta and settles after the second', async () => {
         vi.useFakeTimers()
         const fakes = fakeSockets()
-        const connection = connect({ url: 'ws://fake/ws', userId: testId('alice'), webSocketFactory: fakes.factory, random: () => 0.5 })
+        const connection = connect({ url: 'ws://fake/ws', auth: () => fakeToken('alice'), webSocketFactory: fakes.factory, random: () => 0.5 })
         connections.push(connection)
         const socket = (index: number) => fakes.sockets[index] as FakeSocket
         socket(0).fireOpen()
