@@ -317,17 +317,16 @@ impl<T> Drop for OnItsThread<T> {
 
 /// The limit of a stop of a backend: [`STOP_LIMIT`] from the call of [`Limit::start`], or the test hook of the session.
 #[derive(Clone)]
+#[cfg_attr(not(feature = "test-support"), derive(Default))]
 struct Limit {
     #[cfg(feature = "test-support")]
     hook: tokio::sync::watch::Sender<StopLimit>,
 }
 
+#[cfg(feature = "test-support")]
 impl Default for Limit {
     fn default() -> Limit {
-        Limit {
-            #[cfg(feature = "test-support")]
-            hook: tokio::sync::watch::Sender::new(StopLimit::Time),
-        }
+        Limit { hook: tokio::sync::watch::Sender::new(StopLimit::Time) }
     }
 }
 
