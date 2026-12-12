@@ -148,7 +148,7 @@ pub(super) async fn debug_fingerprints(app: &Path, platforms: &[ClientPlatform])
                 found.insert(platform, fingerprint.value);
             }
             Ok(Err(error)) => {
-                tracing::warn!(error = %printable(&error.to_string()), "no debug fingerprint for {}: its clients get no fingerprint warning", platform.as_str());
+                tracing::warn!(error = %printable(&error.to_string()), "no debug fingerprint computed for {}: a value from before stays, and with none its clients get no fingerprint warning", platform.as_str());
             }
             Err(error) => {
                 tracing::warn!(error = %error, "the debug fingerprint of {} did not finish", platform.as_str());
@@ -1073,7 +1073,13 @@ impl DevSession {
     /// of the fingerprint). It runs off the runtime's threads: the dev sockets stay served while it runs.
     pub(super) async fn refresh_fingerprints(&mut self) {
         let platforms: Vec<ClientPlatform> = self.shared.native.gates.keys().copied().collect();
-        self.fingerprints = debug_fingerprints(&self.app, &platforms).await;
+        let mut fresh = debug_fingerprints(&self.app, &platforms).await;
+        // Fail open, but one bad save (an unreadable `package.json`) must not clear the compare: a platform that cannot
+        // be computed keeps its last good value, and `debug_fingerprints` has logged the error (Review 36, item 3).
+        for (platform, last) in std::mem::take(&mut self.fingerprints) {
+            fresh.entry(platform).or_insert(last);
+        }
+        self.fingerprints = fresh;
     }
 
     /// A patch ran on a native client: the worker gives it to the engine after the task that runs (Review 16, item 1).

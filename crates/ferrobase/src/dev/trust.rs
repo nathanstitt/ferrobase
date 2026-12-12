@@ -257,6 +257,8 @@ pub fn trust(
         fingerprint = Some(ca.fingerprint());
         ca.write_install_file(dir).context("the development CA")?
     };
+    // Review 36, item 2: the copy is deleted when the install calls are done, on each path (also an error).
+    let _install_file = InstallFile(file.clone());
     let pem = file.to_str().with_context(|| format!("the path {} is not UTF-8", file.display()))?;
     let mut host = host(args.remove, macos, login_keychain, pem, runner);
     // TLS review, item 1: a phone gets the CA over plain HTTP; the user compares this value on the phone.
@@ -276,6 +278,21 @@ pub fn trust(
         }
     }
     Ok(results)
+}
+
+/// The install file of the CA directory; deleted when dropped. A failed delete is only a log line: the next `trust`
+/// writes the file again, and the CA loader removes a leftover one.
+struct InstallFile(PathBuf);
+
+impl Drop for InstallFile {
+    fn drop(&mut self) {
+        match std::fs::remove_file(&self.0) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                tracing::warn!(path = %self.0.display(), %error, "the copy of the CA for the installers is not deleted");
+            }
+            _ => {}
+        }
+    }
 }
 
 #[cfg(test)]
@@ -413,6 +430,24 @@ mod tests {
         assert_eq!(exit_code(&results), 0);
     }
 
+    /// Review 36, item 2: the install file is deleted after the install calls, on each path.
+    #[test]
+    fn the_install_file_is_deleted_after_the_calls() {
+        let (_parent, dir) = ca_dir("dev-ca");
+        let runner = FakeRunner::with(ADB, SIMCTL);
+        trust(&install(), &dir, true, Path::new(KEYCHAIN), &runner, now()).unwrap();
+        assert!(!dir.join(INSTALL_FILE).exists(), "the install file stayed after an install");
+        let failing = FakeRunner::new(|program, args| match (program, args) {
+            ("security", _) => Ok(failed("refused")),
+            ("adb", ["devices"]) => Ok(ok(ADB)),
+            ("xcrun", ["simctl", "list", "devices", "booted", "--json"]) => Ok(ok(SIMCTL)),
+            _ => Ok(ok("")),
+        });
+        let results = trust(&install(), &dir, true, Path::new(KEYCHAIN), &failing, now()).unwrap();
+        assert!(results.iter().any(|r| !r.ok), "{results:?}");
+        assert!(!dir.join(INSTALL_FILE).exists(), "the install file stayed after a failed install");
+    }
+
     #[test]
     fn on_linux_the_host_commands_are_printed_and_not_run() {
         let (_parent, dir) = ca_dir("dev-ca");
@@ -528,6 +563,7 @@ mod tests {
         for c in calls.iter().filter(|c| c.contains(&"add-root-cert".to_string()) || c.contains(&"push".to_string())) {
             assert!(c.contains(&pem), "the path is not one argument: {c:?}");
         }
-        assert!(Path::new(&pem).is_file());
+        // Review 36, item 2: the file is only for the install calls.
+        assert!(!Path::new(&pem).exists());
     }
 }

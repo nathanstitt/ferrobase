@@ -641,6 +641,27 @@ async fn no_fingerprint_gives_no_warning() {
     h.stop().await;
 }
 
+/// Review 36, item 3: a Config batch that leaves `package.json` unreadable keeps the last good fingerprint, so one bad
+/// save does not clear the compare.
+#[tokio::test]
+async fn an_unreadable_package_json_keeps_the_last_good_fingerprint() {
+    let mut h = ios().await;
+    let before = debug_fingerprint(&h, Platform::Ios);
+    // The build reads this file, so it must stay valid; a listed native file that is missing makes the fingerprint fail.
+    let mut package: Value = serde_json::from_str(&h.read("package.json")).unwrap();
+    package["ferrobase"] = json!({"nativeFiles": {"ios": ["ios-extra/Missing.plist"]}});
+    h.send_one(h.write("package.json", &package.to_string()));
+    h.engine_events(2).await;
+    assert!(ferrobase_build::debug_fingerprint(&h.app, Platform::Ios, ferrobase_build::BYTECODE_VERSION).is_err());
+    let (head, _) = h.bundle("ios").await;
+    let (_phone, _) = phone_with_fingerprint(&h, &head, Some("0123456789abcdef0123")).await;
+    let (_, warning) = connected_event(&mut h).await;
+    let message =
+        format!("the debug binary was built for another native set (0123456789abcdef0123, now {before}): build the debug binary again");
+    assert_eq!(warning.as_deref(), Some(message.as_str()));
+    h.stop().await;
+}
+
 /// A Config change (here a key of `package.json` that is an input of the fingerprint) makes the session compute the
 /// debug fingerprint again: the value of the old app is a warning, the value of the new app is not.
 #[tokio::test]

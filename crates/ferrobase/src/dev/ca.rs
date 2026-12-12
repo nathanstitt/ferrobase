@@ -60,23 +60,26 @@ const PERMITTED_IPS: [(IpAddr, u8); 8] = [
 /// `FERROBASE_DEV_CA_DIR` is not an absolute path: a relative path depends on the directory of the process, and a path
 /// that starts with `-` would go to a program as an option (Trust review, item 4).
 pub fn ca_dir(env: impl Fn(&str) -> Option<String>, home: &Path, macos: bool) -> Result<PathBuf, CaError> {
-    if let Some(dir) = env("FERROBASE_DEV_CA_DIR").filter(|dir| !dir.is_empty()) {
-        let dir = PathBuf::from(dir);
-        return if dir.is_absolute() { Ok(dir) } else { Err(CaError::RelativeDir(dir)) };
-    }
-    let config = if macos {
-        home.join("Library").join("Application Support")
-    } else {
-        env("XDG_CONFIG_HOME").map(PathBuf::from).filter(|dir| dir.has_root()).unwrap_or_else(|| home.join(".config"))
+    let dir = match env("FERROBASE_DEV_CA_DIR").filter(|dir| !dir.is_empty()) {
+        Some(dir) => PathBuf::from(dir),
+        None => {
+            let config = if macos {
+                home.join("Library").join("Application Support")
+            } else {
+                env("XDG_CONFIG_HOME").map(PathBuf::from).filter(|dir| dir.has_root()).unwrap_or_else(|| home.join(".config"))
+            };
+            config.join("ferrobase").join("dev-ca")
+        }
     };
-    Ok(config.join("ferrobase").join("dev-ca"))
+    // Review 36, item 1: also a relative home directory gives a relative path.
+    if dir.is_absolute() { Ok(dir) } else { Err(CaError::RelativeDir(dir)) }
 }
 
 /// An error of the development CA. No variant holds key material.
 #[derive(Debug, thiserror::Error)]
 pub enum CaError {
-    /// `FERROBASE_DEV_CA_DIR` is a relative path.
-    #[error("FERROBASE_DEV_CA_DIR ({}) must be an absolute path", .0.display())]
+    /// The directory of the CA is a relative path (`FERROBASE_DEV_CA_DIR`, or the home directory).
+    #[error("the directory of the development CA ({}) must be an absolute path; set FERROBASE_DEV_CA_DIR to one", .0.display())]
     RelativeDir(PathBuf),
     /// The key file has a mode that gives other users access.
     #[error("the key file {0} can be read by other users (mode {1:o}); it must be 0600")]
@@ -157,6 +160,7 @@ impl DevCa {
         let ca = match loaded {
             Some(ca) => ca,
             None => {
+                remove_leftover_install_file(dir)?;
                 create(dir, now)?;
                 Self::load(dir, now)?.ok_or_else(|| unreadable(dir, "the new CA is not in the directory"))?
             }
@@ -653,6 +657,18 @@ fn create(dir: &Path, now: OffsetDateTime) -> Result<(), CaError> {
         // after it made the CA. Each other I/O error is the error (CA review, item 6).
         Err(CaError::Io(error)) if lost_race(&error, dir) => Ok(()),
         other => other,
+    }
+}
+
+/// A directory with no CA that still holds [`INSTALL_FILE`] (a `dev trust` that ended before it deleted the file): the
+/// file is a copy that nothing reads, and it would make the rename of a new CA fail.
+fn remove_leftover_install_file(dir: &Path) -> Result<(), CaError> {
+    if !check_dir(dir)? {
+        return Ok(());
+    }
+    match fs::remove_file(dir.join(INSTALL_FILE)) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e.into()),
+        _ => Ok(()),
     }
 }
 
@@ -1332,6 +1348,34 @@ mod tests {
             assert!(matches!(error, CaError::RelativeDir(_)), "{value}: {error:?}");
             assert!(error.to_string().contains("absolute"), "{error}");
         }
+    }
+
+    /// Review 36, item 1: a directory that is not absolute is refused whatever gives it: also a home directory that is
+    /// relative or starts with `-`.
+    #[test]
+    fn a_relative_home_gives_no_ca_dir() {
+        let none = |_: &str| None;
+        for home in ["-p", "rel", ""] {
+            for macos in [true, false] {
+                let error = ca_dir(none, Path::new(home), macos).unwrap_err();
+                assert!(matches!(error, CaError::RelativeDir(_)), "{home:?} {macos}: {error:?}");
+            }
+        }
+    }
+
+    /// Review 36, item 2: a directory that holds only a leftover install file has no CA: the file is deleted and the CA is
+    /// made.
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_with_only_a_leftover_install_file_gets_a_new_ca() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (dir, ca) = ca_in(&tmp);
+        ca.write_install_file(&dir).unwrap();
+        std::fs::remove_file(dir.join(KEY_FILE)).unwrap();
+        std::fs::remove_file(dir.join(CERT_FILE)).unwrap();
+        DevCa::load_or_create(&dir, now()).unwrap();
+        assert!(dir.join(KEY_FILE).exists() && dir.join(CERT_FILE).exists());
+        assert!(!dir.join(INSTALL_FILE).exists());
     }
 
     /// Trust review, item 1: the install file holds the PEM that was checked, with the mode 0600, and replaces an older
