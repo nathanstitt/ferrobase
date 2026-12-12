@@ -4,8 +4,8 @@
 # ${FIXED_SECOND}, ${CHANGING_SECOND} (after 1 more tick). Compiler on: 1 4, 1 5. Compiler off: 4 4, 6 6.
 appId: ${APP_ID}
 ---
-- launchApp:
-    clearState: true
+- clearState
+- runFlow: open.yaml
 - tapOn:
     id: "go-memo"
 - repeat:

@@ -1,5 +1,8 @@
 //! An app directory: its packages and the merged schema.
-use std::path::{Path, PathBuf};
+use std::{
+    collections::BTreeSet,
+    path::{Path, PathBuf},
+};
 
 use anyhow::{Context, bail};
 use ferrobase_data::{PackageName, Schema};
@@ -43,10 +46,16 @@ pub(crate) fn packages(dir: &Path) -> anyhow::Result<Vec<Package>> {
 impl App {
     /// Lists `packages/*` in name order and loads the merged schema of their `schema.ts` files, with
     /// `manager_roles` (the setting `auth.managerRoles`) in the core rules. The core text in `compiled` has the
-    /// roles filled in, so the schema version changes with them (spec 5.1).
+    /// roles filled in, so the schema version changes with them (spec 5.1 of 1c).
     pub async fn load(dir: &Path, manager_roles: &[String]) -> anyhow::Result<App> {
+        App::load_with_files(dir, &mut BTreeSet::new(), manager_roles).await
+    }
+
+    /// As `load`; `read` gets each file that the schema bundles read (canonical), also when the load fails: the dev
+    /// session watches them (spec 7, the class Server), so that the fix of such a file loads the app again.
+    pub async fn load_with_files(dir: &Path, read: &mut BTreeSet<PathBuf>, manager_roles: &[String]) -> anyhow::Result<App> {
         let packages = packages(dir)?;
-        let (schema, texts) = crate::schema::compiled_schemas(dir, &packages, manager_roles).await?;
+        let (schema, texts) = crate::schema::compiled_schemas_with_files(dir, &packages, read, manager_roles).await?;
         let compiled = texts.into_iter().map(|(name, json)| (name.to_string(), json)).collect();
         Ok(App { dir: dir.to_path_buf(), schema, packages, compiled })
     }
@@ -54,13 +63,15 @@ impl App {
 
 #[cfg(test)]
 mod tests {
+    use std::{collections::BTreeSet, path::Path};
+
     use super::App;
     use crate::{
         core_package::{MANAGER_ROLES_MARKER, compiled_schema},
         schema_version::schema_version,
     };
 
-    /// A change of `auth.managerRoles` changes the core rules, so it gives a new schema version (spec 5.1).
+    /// A change of `auth.managerRoles` changes the core rules, so it gives a new schema version (spec 5.1 of 1c).
     #[tokio::test]
     async fn the_schema_version_has_the_manager_roles() {
         let dir = tempfile::tempdir().expect("dir");
@@ -74,5 +85,27 @@ mod tests {
         // The hashed core text is the one with the roles filled in.
         assert_eq!(owners.compiled, [("core".to_string(), compiled_schema(&managers).expect("filled"))]);
         assert!(!owners.compiled[0].1.contains(MANAGER_ROLES_MARKER));
+    }
+
+    /// The review of Task 17 of 5d: a schema that fails still names the files that its bundle read, so that the fix of a
+    /// file that it imports starts the backend procedure again.
+    #[tokio::test]
+    async fn a_load_that_fails_names_the_files_that_the_schema_bundles_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = dir.path().canonicalize().unwrap();
+        let client = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../client").canonicalize().unwrap();
+        std::fs::create_dir_all(app.join("node_modules/@ferrobase")).unwrap();
+        std::os::unix::fs::symlink(client, app.join("node_modules/@ferrobase/client")).unwrap();
+        std::fs::create_dir_all(app.join("packages/notes")).unwrap();
+        std::fs::write(
+            app.join("packages/notes/schema.ts"),
+            "import { defineSchema } from '@ferrobase/client/schema'\nimport { x } from './h2'\nexport default defineSchema({})\n",
+        )
+        .unwrap();
+        std::fs::write(app.join("packages/notes/h2.ts"), "export const x = ;\n").unwrap();
+        let mut read = BTreeSet::new();
+        assert!(App::load_with_files(&app, &mut read, &[]).await.is_err());
+        assert!(read.contains(&app.join("packages/notes/schema.ts")), "{read:#?}");
+        assert!(read.contains(&app.join("packages/notes/h2.ts")), "{read:#?}");
     }
 }

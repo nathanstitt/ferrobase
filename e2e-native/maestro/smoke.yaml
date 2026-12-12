@@ -2,8 +2,8 @@
 # process.env name), a lazy import, and a Reanimated screen.
 appId: ${APP_ID}
 ---
-- launchApp:
-    clearState: true
+- clearState
+- runFlow: open.yaml
 - assertVisible:
     id: "home-title"
 - assertVisible:

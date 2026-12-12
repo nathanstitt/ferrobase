@@ -7,7 +7,7 @@ use std::{
 };
 
 use ferrobase_auth::schema::install;
-use ferrobase_data::{Database, Op, Options, PackageName, Row, Schema, UserChange, Value, WriteError, explain_denied, test_id};
+use ferrobase_data::{Database, Op, Options, Origin, PackageName, Row, Schema, UserChange, Value, WriteError, explain_denied, test_id};
 use ferrobase_migrate::create_statements;
 use ferrobase_sync::test_support::CORE_SCHEMA;
 
@@ -29,7 +29,7 @@ fn open_bare(dir: &Path) -> (Database, Changes) {
     let seen = changes.clone();
     let options = Options {
         on_user_changes: Box::new(move |found| seen.lock().expect("lock").extend(found)),
-        wait_for_disk: false,
+        durability: ferrobase_data::Durability::Off,
         ..Options::default()
     };
     let schema = schema();
@@ -353,6 +353,65 @@ fn sqlite_sequence_holds_no_private_counter() {
     )
     .expect("disable");
     assert_eq!(given(&changes), [(id("mallory"), "disabled".to_string())]);
+}
+
+/// The origin of raw SQL of server code that acts for no user.
+fn server_origin() -> Origin {
+    Origin { request_id: "guard-test".to_string(), caller: None, depth: 0, chain: Vec::new(), mark: None }
+}
+
+/// Raw SQL of server code (`db.sql`): on a reader when read-only, else on the writer. The error's message.
+fn server_sql(db: &Database, sql: &str) -> Result<usize, String> {
+    db.sql(server_origin(), sql, &[]).map(|rows| rows.len()).map_err(|error| error.message)
+}
+
+/// Ruling 1 of the merge of 3a into 1c: the guard is one layer of the authorizer chain. A refusal of the guard holds while
+/// a raw statement of server code (with its own layer on the chain) runs, and after it.
+#[test]
+fn a_refusal_of_the_guard_holds_during_and_after_raw_sql() {
+    let dir = tempfile::tempdir().expect("dir");
+    let (db, changes) = open(dir.path());
+    let promote = format!("UPDATE users SET superuser = 1 WHERE id = '{}'", id("mallory"));
+    // During: the raw layer lets a write of `users` through, and the guard refuses the column.
+    let during = server_sql(&db, &promote).expect_err("raw SQL that sets superuser");
+    assert!(during.contains("auth guard") && during.contains("users.superuser"), "{during}");
+    let read = server_sql(&db, "SELECT count(*) FROM _credentials").expect_err("raw SQL that reads a private table");
+    assert!(read.contains("_credentials"), "{read}");
+    // After: the raw layer is off the chain, and the guard is still on it.
+    refused(&db, &promote, "users.superuser");
+    assert_eq!(flags(&db, "mallory"), (false, false));
+    assert_eq!(*changes.lock().expect("lock"), []);
+    // The positive control: raw SQL may change another column of the row.
+    server_sql(&db, &format!("UPDATE users SET name = 'M' WHERE id = '{}'", id("mallory"))).expect("raw SQL that sets the name");
+}
+
+/// Ruling 1: a refusal of the raw layer holds with the guard on the chain, on the writer and on a reader; a table that
+/// the guard does not know (`_jobs`) is refused by the raw layer alone.
+#[test]
+fn a_refusal_of_raw_sql_holds_with_the_guard_on_the_chain() {
+    let dir = tempfile::tempdir().expect("dir");
+    let (db, _) = open(dir.path());
+    let write = server_sql(&db, "DELETE FROM _jobs").expect_err("raw SQL that deletes the jobs");
+    assert!(write.contains("raw SQL") && write.contains("_jobs"), "{write}");
+    let read = server_sql(&db, "SELECT count(*) FROM _jobs").expect_err("raw SQL that reads the jobs");
+    assert!(read.contains("raw SQL") && read.contains("_jobs"), "{read}");
+    // The positive control: server code outside raw SQL (the writer's own connection) reads the table.
+    assert_eq!(raw(&db, "DELETE FROM _jobs"), Ok(0));
+}
+
+/// Ruling 1: both layers set the one last refusal of the thread, and each error names the layer that refused it, not
+/// an older refusal of the other layer.
+#[test]
+fn each_refusal_names_its_own_layer_on_one_thread() {
+    let dir = tempfile::tempdir().expect("dir");
+    let (db, _) = open(dir.path());
+    let id_change = format!("UPDATE users SET id = '01HTMPTMPTMPTMPTMPTMPTMPTM' WHERE id = '{}'", id("mallory"));
+    for _ in 0..2 {
+        let raw_refusal = server_sql(&db, "DELETE FROM _jobs").expect_err("raw");
+        assert!(raw_refusal.contains("_jobs") && !raw_refusal.contains("auth guard"), "{raw_refusal}");
+        let guard_refusal = raw(&db, &id_change).expect_err("guard");
+        assert!(guard_refusal.contains("users.id") && !guard_refusal.contains("_jobs"), "{guard_refusal}");
+    }
 }
 
 /// Review item 6: a read of a table with no column (`count(*)`) names the table alone.

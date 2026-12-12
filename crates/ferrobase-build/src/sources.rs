@@ -120,9 +120,27 @@ pub(crate) fn package_name(specifier: &str) -> Option<&str> {
     }
 }
 
+/// Why a client build refuses an import of a virtual module (`virtual_importer`).
+pub(crate) const VIRTUAL_IMPORTER_REASON: &str =
+    "an import inside a virtual module would skip the read rule; put the code in a file of the app and import it from there";
+
+/// The name of a virtual importer (an id that starts with `\0`) for an error, or `None` for a real file. The read
+/// rule judges an import by the importer's file, and a virtual module has none, so the web and native builds refuse
+/// each import of one. The plugins handle their own entry first. The other virtual modules of these builds:
+/// - `\0rolldown/runtime.js`: Rolldown's runtime helpers (CommonJS interop is one of them); on the browser and
+///   neutral platforms it imports nothing, and Rolldown loads it with no resolve hook.
+/// - `\0@oxc-project+runtime…/helpers/…`: Oxc's transform helpers. Rolldown's own plugin runs before the build's
+///   plugin and resolves them and their imports (each one is `./<helper>.js`), so they never reach it.
+/// - `\0rolldown/data-url:…`: the module of a `data:` import. A `data:` module that imports nothing is allowed; each
+///   import inside one is refused here.
+pub(crate) fn virtual_importer(importer: &str) -> Option<&str> {
+    let id = importer.strip_prefix('\0')?;
+    Some(if id.starts_with("rolldown/data-url:") { "a data: URL module" } else { id })
+}
+
 /// The package root of a package file (canonical): below its last `node_modules` component, else the
 /// nearest directory above it whose `package.json` has a `name` (a linked package).
-fn own_package_root(file: &Path) -> Option<PathBuf> {
+pub(crate) fn own_package_root(file: &Path) -> Option<PathBuf> {
     let parts: Vec<Component<'_>> = file.components().collect();
     if let Some(at) = parts.iter().rposition(|c| c.as_os_str() == "node_modules") {
         let scoped = parts.get(at + 1).is_some_and(|c| c.as_os_str().to_string_lossy().starts_with('@'));
@@ -351,9 +369,67 @@ pub(crate) fn check_build_read(app: &Path, path: &Path) -> Result<PathBuf, Refus
     })
 }
 
+/// The text of the file at `path`, and the canonical path of the file that was opened. The path comes from the open
+/// file, not from a second look at `path`: a link that gets another target between the read and that look cannot give
+/// the bytes of one file with the name of another (the digest of dev mode holds both).
+///
+/// # Errors
+///
+/// The file cannot be opened or read, or is not UTF-8.
+pub(crate) fn read_with_target(path: &Path) -> std::io::Result<(String, PathBuf)> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path)?;
+    let mut text = String::new();
+    file.read_to_string(&mut text)?;
+    // With no path of the open file on this system (no `/proc`), the target is the path made canonical now: a link
+    // that changes between the read and this call is then not seen until its next change (a limit).
+    let target = match opened_path(&file) {
+        Some(target) => target,
+        None => path.canonicalize()?,
+    };
+    Ok((text, target))
+}
+
+/// The path of an open file, as the system gives it for its descriptor: `/proc/self/fd/<fd>` on Linux, `F_GETPATH`
+/// on macOS. `None` when the system gives none.
+fn opened_path(file: &std::fs::File) -> Option<PathBuf> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd())).ok().filter(|path| path.is_absolute())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let mut path = PathBuf::new();
+        nix::fcntl::fcntl(file, nix::fcntl::FcntlArg::F_GETPATH(&mut path)).ok().map(|_| path)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = file;
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The path of a file that was opened through a link is the target at the open: a new target of the link after
+    /// the open does not change it (the race of the review of Task 18, concern 4).
+    #[test]
+    fn the_path_of_an_opened_file_is_the_target_at_the_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::write(root.join("one.css"), ".a {}\n").unwrap();
+        std::fs::write(root.join("two.css"), ".a {}\n").unwrap();
+        std::os::unix::fs::symlink(root.join("one.css"), root.join("entry.css")).unwrap();
+        let file = std::fs::File::open(root.join("entry.css")).unwrap();
+        std::fs::remove_file(root.join("entry.css")).unwrap();
+        std::os::unix::fs::symlink(root.join("two.css"), root.join("entry.css")).unwrap();
+        assert_eq!(opened_path(&file), Some(root.join("one.css")));
+        let (text, target) = read_with_target(&root.join("entry.css")).unwrap();
+        assert_eq!((text.as_str(), target), (".a {}\n", root.join("two.css")));
+    }
 
     #[test]
     fn package_names_of_specifiers() {

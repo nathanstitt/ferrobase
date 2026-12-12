@@ -250,6 +250,11 @@ impl Clock for At {
     fn now_ms(&self) -> i64 {
         self.0
     }
+
+    /// The time of this clock does not move: a time at or before it has come, a later one never comes.
+    fn sleep_until(&self, at_ms: i64) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
+        if at_ms <= self.0 { Box::pin(std::future::ready(())) } else { Box::pin(std::future::pending()) }
+    }
 }
 
 /// The base64url of the SHA-256 of `text`: the S256 challenge of a PKCE verifier (RFC 7636).

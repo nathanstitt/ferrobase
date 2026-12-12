@@ -1,9 +1,10 @@
-# A deep link starts the stopped app on a route (scheme ferrobasefixture).
+# A deep link starts the stopped app on a route (scheme ferrobasefixture), with the update server of the run
+# (${QUERY}, as maestro/open.yaml): the route's screen opens when the updates module says `current`.
 appId: ${APP_ID}
 ---
 - clearState
 - stopApp
-- openLink: "ferrobasefixture:///gesture"
+- openLink: "ferrobasefixture:///gesture${QUERY}"
 # iOS asks "Open in <app>?" for a custom URL scheme; Android opens the app directly. Wait until one of the two is on
 # the screen (a `when` is tested one time), then tap "Open" when it is the question.
 - extendedWaitUntil:

@@ -1,10 +1,12 @@
 //! `ferrobase build`: builds the web app into a directory, builds and checks the schemas and the server
 //! code, and reports in a form that a script or an agent can read.
 //!
-//! What `build` produces: the web output in `--out` (`index.html`, `assets/`, the files of `public/`, and
-//! `build.json`), and, with `--source-maps <dir>`, the source maps in that directory. The schemas and the
-//! server code of the packages are built and loaded to check them; they are not written (`serve` builds
-//! its own).
+//! What `build` produces: the output in `--out` (`index.html`, `assets/`, the files of `public/`, the server
+//! bundle `server/index.js` with its map `server/index.js.map`, and `build.json`), and, with
+//! `--source-maps <dir>`, the source maps of the web files in that directory. The schemas and the server code are
+//! built and loaded in a pool to check them (each runtime must register the same hooks and jobs). The build writes
+//! nothing in the app: it checks the generated files of `ferrobase types` (the warning `server_types_stale`, the error
+//! `server_fields_stale`).
 //!
 //! The output contract: stdout holds only the result. Progress, warnings and errors in text go to stderr.
 //! Exit 0 for a build, 1 for a failure; the exit code 2 is for a usage error and comes from the argument
@@ -197,6 +199,18 @@ pub(crate) fn time_limit(seconds: Option<f64>) -> Option<Duration> {
     seconds.filter(|s| *s > 0.0).and_then(|s| Duration::try_from_secs_f64(s).ok())
 }
 
+/// The seconds of a time limit for a message, to the millisecond and with no trailing zeros: the number that the
+/// user gave (`3.744`), not the nearest binary value of `as_secs_f64` (`3.7439999999999998`). `0` for no limit.
+fn seconds_text(limit: Option<Duration>) -> String {
+    let millis = limit.map_or(0, |limit| (limit.as_nanos() + 500_000) / 1_000_000);
+    let (whole, part) = (millis / 1000, millis % 1000);
+    if part == 0 {
+        return whole.to_string();
+    }
+    let fraction = format!("{part:03}");
+    format!("{whole}.{}", fraction.trim_end_matches('0'))
+}
+
 /// The limits of a build command.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Limits {
@@ -214,6 +228,8 @@ pub(crate) struct Limits {
 pub(crate) struct Interrupt {
     /// The name of the first signal that came (`SIGINT` or `SIGTERM`).
     received: tokio::sync::watch::Receiver<Option<&'static str>>,
+    /// The number of signals that came.
+    count: tokio::sync::watch::Receiver<u32>,
 }
 
 impl Interrupt {
@@ -228,16 +244,19 @@ impl Interrupt {
         let mut int = signal(SignalKind::interrupt())?;
         let mut term = signal(SignalKind::terminate())?;
         let (sender, received) = tokio::sync::watch::channel(None);
+        let (counter, count) = tokio::sync::watch::channel(0_u32);
         tokio::spawn(async move {
-            let name = tokio::select! {
-                _ = int.recv() => "SIGINT",
-                _ = term.recv() => "SIGTERM",
-            };
-            let _ = sender.send(Some(name));
-            // The process keeps the handlers; later signals are caught and do nothing.
-            std::future::pending::<()>().await;
+            // The process keeps the handlers: each later signal is counted, and a command can act on it.
+            loop {
+                let name = tokio::select! {
+                    _ = int.recv() => "SIGINT",
+                    _ = term.recv() => "SIGTERM",
+                };
+                sender.send_if_modified(|first| first.is_none() && first.replace(name).is_none());
+                counter.send_modify(|count| *count = count.saturating_add(1));
+            }
         });
-        Ok(Self { received })
+        Ok(Self { received, count })
     }
 
     /// No signal is caught on this platform.
@@ -255,14 +274,30 @@ impl Interrupt {
     pub(crate) fn never() -> Self {
         // With no sender, `wait` never ends.
         let (_, received) = tokio::sync::watch::channel(None);
-        Self { received }
+        let (_, count) = tokio::sync::watch::channel(0);
+        Self { received, count }
+    }
+
+    /// Ends when the second signal comes (a stop in order that takes too long: `ferrobase dev` then exits at once).
+    pub(crate) async fn second(&mut self) {
+        if self.count.wait_for(|count| *count >= 2).await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+
+    /// The name of the first signal that came, if one came.
+    pub(crate) fn received(&self) -> Option<&'static str> {
+        *self.received.borrow()
     }
 
     /// The name of the first signal, when it comes.
-    async fn wait(&mut self) -> &'static str {
-        match self.received.wait_for(Option::is_some).await {
-            Ok(name) => name.unwrap_or("a signal"),
-            Err(_) => std::future::pending().await,
+    pub(crate) async fn wait(&mut self) -> &'static str {
+        // The name is copied out of the guard first: the guard of the channel must not live across the next await (the
+        // future of `dev`'s change source is `Send`).
+        let name = self.received.wait_for(Option::is_some).await.ok().map(|name| name.unwrap_or("a signal"));
+        match name {
+            Some(name) => name,
+            None => std::future::pending().await,
         }
     }
 }
@@ -335,6 +370,14 @@ pub(crate) async fn run_limited<T: Send + 'static>(
     let mut interrupt = limits.interrupt.clone();
     let outcome = {
         let deadline = async {
+            // A test fires the limit itself (`test_hooks`).
+            #[cfg(feature = "test-support")]
+            if time_limit.is_some()
+                && let Some(fired) = crate::test_hooks::time_limit_on_stdin()
+            {
+                fired.await;
+                return;
+            }
             match time_limit {
                 Some(limit) => tokio::time::sleep(limit).await,
                 None => std::future::pending().await,
@@ -402,7 +445,7 @@ pub(crate) async fn run_limited<T: Send + 'static>(
             "time_limit",
             format!(
                 "the build was stopped while {step_name}: it ran longer than the time limit of {} s (--time-limit); the output is as it was{compiling}",
-                time_limit.map_or(0.0, |l| l.as_secs_f64())
+                seconds_text(time_limit)
             ),
         )),
     })
@@ -413,27 +456,54 @@ async fn steps(args: BuildArgs, step: Step, cancel: Cancel, watch: CompileWatch)
     tracing::info!("loading the app");
     // A build checks the schemas and writes no schema version; the manager roles are a setting of `serve`.
     let app = App::load(&args.app, &[]).await.map_err(|e| failure_of(&e, "app_invalid"))?;
-    set_step(&step, "building the server code");
-    tracing::info!("building the server code");
-    // The bundle is built and loaded to check it; `serve` builds its own, so it is not written.
-    crate::build_server(&app).await.map_err(|e| failure_of(&e, "server_code_invalid"))?;
+    // The build writes nothing in the app: it checks the generated files of `ferrobase types` (spec 6.9). A stale
+    // declaration file is a warning (only `tsc` reads it); a stale field module that server code imports is an error
+    // of the server module build (it is code of the bundle).
+    let generated = crate::types_command::generated_types(&app).map_err(|e| failure_of(&e, "app_invalid"))?;
+    set_step(&step, "loading the server code");
+    tracing::info!("loading the server code");
+    let server_module = check_server_code(&app, &generated.fields, &args.app).await?;
     set_step(&step, "building the web app");
     tracing::info!("building the web app");
+    let stale_types = crate::types_command::stale_declaration_warning(&app.dir, &generated.env, &args.app);
     let options = BuildOptions {
         minify: args.minify,
         source_maps: args.source_maps.clone().map_or(SourceMaps::None, SourceMaps::Directory),
         env: ferrobase_build::process_environment(),
         cancel,
+        server_fields_module: Some(generated.fields),
+        app_argument: args.app.to_string_lossy().into_owned(),
+        // The one build of the server module: the output gets the module that the check loaded.
+        server_module: Some(server_module),
         react_compiler: react_compiler_option(args.react_compiler),
         cache: args.cache.clone(),
         watch,
     };
-    ferrobase_build::build_web_with_report(&app.dir, &args.out, &options).await.map_err(BuildFailure::of)
+    let mut output = ferrobase_build::build_web_with_report(&app.dir, &args.out, &options).await.map_err(BuildFailure::of)?;
+    output.warnings.extend(stale_types);
+    Ok(output)
 }
 
 /// The React Compiler option of a build command: the app's setting, or off (`--no-react-compiler`).
 pub(crate) fn react_compiler_option(on: bool) -> ferrobase_build::ReactCompiler {
     if on { ferrobase_build::ReactCompiler::FromApp } else { ferrobase_build::ReactCompiler::Off }
+}
+
+/// Builds the server module and loads it one time, before the web build writes the output, so that a throw at load, a
+/// registration for a collection that the schema does not have, or two loads that differ fail the build and leave the
+/// output as it was. It loads with one write runtime and one shared thread: two loads, so that `registration_differs`
+/// has two tables to compare. The pool is dropped after the check. This is the one build of the server module: the web
+/// build writes the module that this returns. A module that does not build stops the build here with its errors (the
+/// errors of the web bundle then come at the next build).
+async fn check_server_code(app: &App, fields: &str, app_argument: &std::path::Path) -> Result<ferrobase_build::ServerModule, BuildFailure> {
+    let app_argument = app_argument.to_string_lossy();
+    let inputs = ferrobase_build::ServerModuleInputs { fields_module: Some(fields), app_argument: &app_argument };
+    let module = ferrobase_build::build_server_module_with(&app.dir, inputs)
+        .await
+        .map_err(|error| BuildFailure { errors: error.diagnostics(), ..BuildFailure::default() })?;
+    let bundle = ferrobase_js::Bundle { code: module.code.clone(), map: Some(module.map.clone()), build_id: "build-check".to_string() };
+    crate::backend::check_load(app, bundle).await.map_err(|e| failure_of(&e, "server_code_invalid"))?;
+    Ok(module)
 }
 
 /// The failure for an error of a step: the diagnostics of the build error in its chain, or one diagnostic
@@ -518,6 +588,14 @@ pub(crate) fn render_failure(json: bool, failure: &BuildFailure) -> Outcome {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_time_limit_in_a_message_is_the_number_that_was_given() {
+        for (given, text) in [(3.744, "3.744"), (5.0, "5"), (0.02, "0.02"), (1.5, "1.5"), (0.001, "0.001")] {
+            assert_eq!(seconds_text(time_limit(Some(given))), text, "{given}");
+        }
+        assert_eq!(seconds_text(None), "0");
+    }
 
     fn failure(count: usize) -> BuildFailure {
         BuildFailure {

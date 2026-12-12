@@ -1,0 +1,186 @@
+// Each call form of spec sections 6.3, 6.4, 6.6 and 6.10, and each context type. tsc must find no error here.
+import { and, eq, gt, gte, inList, isNull, lt, lte, ne, not, or } from '@ferrobase/client/filter'
+import {
+    type AfterCreateContext,
+    type AfterDeleteContext,
+    type AfterUpdateContext,
+    type BatchOperation,
+    type BeforeCommitContext,
+    type BeforeCreateContext,
+    type BeforeDeleteContext,
+    type BeforeUpdateContext,
+    type Change,
+    type Db,
+    type GuardCreateContext,
+    type GuardDeleteContext,
+    type GuardUpdateContext,
+    type JobContext,
+    type New,
+    type OrderBy,
+    type ReadDb,
+    type Rec,
+    type SqlValue,
+    type Tx,
+    type User,
+    type UserDb,
+    type Where,
+    authorize,
+    can,
+    db,
+    hooks,
+    jobs,
+    log,
+    newId,
+    reject,
+} from 'ferrobase:server'
+import { fields } from './ferrobase-fields.ts'
+
+const note = fields['notes/notes']
+const author = fields['notes/authors']
+
+// The records of each address.
+const stored: Rec<'notes/notes'> = {
+    id: 'n1',
+    _version: 1,
+    title: 'Milk',
+    private: false,
+    state: 'draft',
+    count: 0,
+    due: null,
+    owner: 'u1',
+    author: null,
+    meta: null,
+}
+const draft: New<'notes/notes'> = { title: 'Milk', private: false, owner: 'u1' }
+const person: Rec<'users'> = { id: 'u1', _version: 1, role: 'member' }
+const order: OrderBy<'notes/notes'> = [{ field: 'title', direction: 'asc' }, { field: 'id', direction: 'desc', nulls: 'last' }]
+const values: SqlValue[] = [null, true, 1, 'a', ['a', 'b'], { a: 1 }]
+
+export async function sectionSix(user: User, id: string, authorId: string, authorIds: string[], last: string, maybe: string | null): Promise<void> {
+    // 6.3
+    const one: Rec<'notes/notes'> | null = await db.get('notes/notes', id)
+    const notes: Rec<'notes/notes'>[] = await db.find('notes/notes', {
+        where: and(eq(note.owner, user.id), eq(note.private, false)),
+        orderBy: [{ field: 'title', direction: 'asc' }],
+        limit: 50,
+    })
+    const made: Rec<'notes/notes'> = await db.create('notes/notes', { title: 'Milk', private: false, owner: user.id })
+    const next: Rec<'notes/notes'> = await db.update('notes/notes', id, { title: 'Bread' })
+    await db.delete('notes/notes', id)
+    await db.batch([
+        { create: 'notes/notes', record: { title: 'A', private: false, owner: user.id } },
+        { update: 'notes/notes', id, set: { private: true } },
+        { delete: 'notes/authors', id: authorId },
+    ])
+    const page = await db.find('notes/notes', { where: gt(note.id, last), orderBy: [{ field: 'id', direction: 'asc' }], limit: 100 })
+
+    // 6.4
+    const number: number = await db.transaction(async (tx) => {
+        const [row] = await tx.sql<{ next: number }>`
+            UPDATE notes_notes SET count = count + 1 WHERE id = ${id} RETURNING count - 1 AS next`
+        await tx.update('notes/notes', id, { count: row?.next ?? 0 })
+        await tx.as(user).update('notes/notes', id, { title: 'Tea' })
+        return row?.next ?? 0
+    })
+
+    // 6.5
+    const totals = await db.sql<{ owner: string; total: number }>`
+        SELECT owner, count(*) AS total FROM notes_notes WHERE id IN (SELECT value FROM json_each(${[id, last]})) GROUP BY owner`
+
+    // 6.6
+    const visible = await db.as(user).find('notes/notes', { where: eq(note.private, false) })
+    await db.as(user).update('notes/notes', id, { title: 'Jam' })
+    const showDelete: boolean = await can(user, 'delete', 'notes/notes', stored)
+    const showRead: boolean = await can(user, 'read', 'notes/notes', stored)
+    const mayCreate: boolean = await can(user, 'create', 'notes/notes', draft)
+    const mayUpdate: boolean = await can(user, 'update', 'notes/notes', stored, { title: 'Tea' })
+    await authorize(user, 'update', 'notes/notes', stored)
+    await authorize(user, 'update', 'notes/notes', stored, { private: true })
+    await authorize(person, 'read', 'users', person)
+
+    // 6.7, 6.8
+    const fresh: string = newId()
+    const jobId: string = await jobs.enqueue('send-notice', { noteId: id }, { delay: 60_000, key: `notice:${id}` })
+    log.warn('notes.notice', 'the note has no owner', { noteId: id })
+    log.debug('notes.notice', 'a step')
+    log.info('notes.notice', 'a step')
+    log.error('notes.notice', 'a step', 1)
+
+    // 6.10
+    await db.find('notes/notes', { where: eq(note.owner, user.id) })
+    await db.find('notes/notes', { where: and(eq(note.private, false), inList(note.author, authorIds)) })
+    await db.find('notes/notes', { where: or(isNull(note.author), ne(note.author, authorId)) })
+    await db.find('notes/notes', { where: { owner: { _eq: user.id } } })
+    await db.find('notes/notes', { where: { _or: [{ author: { _is_null: true } }, { count: { _gt: 2 } }] } })
+    await db.find('notes/notes', { where: not(isNull(note.author)) })
+    await db.find('notes/notes', { where: and(lt(note.count, 5), lte(note.due, 10), gte(note.title, 'a'), eq(note.state, 'done')) })
+    await db.find('notes/notes', { where: eq(note.title, note.title) })
+    await db.find('notes/notes', { where: maybe === null ? isNull(note.author) : eq(note.author, maybe) })
+    await db.find('notes/authors', { where: eq(author.user, user.id) })
+    await db.find('users', { where: eq(fields.users.role, 'admin') })
+
+    const where: Where<'notes/notes'> = eq(note.owner, user.id)
+    const operations: BatchOperation[] = [{ delete: 'notes/notes', id }]
+    log.info('notes.counts', 'done', { one, notes, made, next, page, number, totals, visible, showDelete, showRead, mayCreate, mayUpdate, fresh, jobId, where, operations, values, order })
+}
+
+// 6.1 and section 9: one context type for each kind and operation.
+hooks.guard('notes/notes', 'create', ({ user, values, db }: GuardCreateContext<'notes/notes'>) => {
+    const read: ReadDb = db
+    if (values.owner !== user.id) {
+        throw reject('forged_owner', 'The owner must be the sender', { field: 'owner' })
+    }
+    log.debug('notes.guard', 'checked', { read })
+})
+hooks.guard('notes/notes', 'update', async ({ values, old, db }: GuardUpdateContext<'notes/notes'>) => {
+    const title: string | undefined = values.title
+    const before: Rec<'notes/notes'> | null = old
+    await db.get('notes/notes', before?.id ?? '')
+    log.debug('notes.guard', 'checked', { title })
+})
+hooks.guard('notes/notes', 'delete', ({ old }: GuardDeleteContext<'notes/notes'>) => {
+    if (old === null) {
+        throw reject('missing', 'The note does not exist')
+    }
+})
+hooks.before('notes/notes', 'create', async ({ record, db }: BeforeCreateContext<'notes/notes'>) => {
+    const [row] = await db.sql<{ n: number }>`SELECT count(*) AS n FROM notes_notes WHERE owner = ${record.owner}`
+    record.count = row?.n ?? 0
+})
+hooks.before('notes/notes', 'update', ({ record, old, user }: BeforeUpdateContext<'notes/notes'>) => {
+    record.title = `${old.title} (${user?.id ?? 'server'})`
+})
+hooks.before('notes/authors', 'delete', async ({ record, db }: BeforeDeleteContext<'notes/authors'>) => {
+    const notes = await db.find('notes/notes', { where: eq(note.author, record.id), limit: 2 })
+    if (notes.length > 0) {
+        throw reject('in_use', 'The author has notes')
+    }
+})
+hooks.beforeCommit('notes/notes', async ({ changes, db }: BeforeCommitContext<'notes/notes'>) => {
+    const each: Change<'notes/notes'>[] = changes
+    for (const change of each) {
+        const owner = (change.record ?? change.old)?.owner
+        if (change.operation === 'delete' && owner !== undefined) {
+            await db.update('notes/notes', change.id, { title: owner })
+        }
+    }
+})
+hooks.after('notes/notes', 'create', async ({ record, seq, db }: AfterCreateContext<'notes/notes'>) => {
+    const full: Db = db
+    await full.transaction(async (tx: Tx) => tx.get('notes/notes', record.id))
+    log.info('notes.after', 'made', { seq })
+})
+hooks.after('notes/notes', 'update', ({ record, old }: AfterUpdateContext<'notes/notes'>) => {
+    log.info('notes.after', 'changed', { from: old.title, to: record.title })
+})
+hooks.after('notes/notes', 'delete', ({ record, user }: AfterDeleteContext<'notes/notes'>) => {
+    const caller: UserDb | null = user === null ? null : db.as(user)
+    log.info('notes.after', 'deleted', { id: record.id, caller: caller !== null })
+})
+jobs.define('send-notice', async ({ payload, job, db }: JobContext<{ noteId: string }>) => {
+    await db.get('notes/notes', payload.noteId)
+    log.info('notes.job', 'ran', { attempt: job.attempt, name: job.name, id: job.id })
+})
+jobs.define<{ step: number }>('import-step', async ({ payload }) => {
+    await jobs.enqueue('import-step', { step: payload.step + 1 })
+}, { attempts: 3 })

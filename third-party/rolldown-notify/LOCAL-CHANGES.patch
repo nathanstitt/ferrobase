@@ -1,0 +1,605 @@
+diff -ruN a/Cargo.toml b/Cargo.toml
+--- a/Cargo.toml	2026-12-11 05:43:29
++++ b/Cargo.toml	2026-12-11 05:43:29
+@@ -159,6 +159,11 @@
+     "Win32_System_IO",
+ ]
+ 
++# ferrobase: Cargo caps the lints of a crates.io dependency, not of a path dependency, and the workspace denies
++# warnings. This table does for the copy what Cargo does for the package (third-party/rolldown-notify/PATCHED.md).
++[lints.rust]
++warnings = "allow"
++
+ [lints.clippy]
+ allow_attributes = "deny"
+ case_sensitive_file_extension_comparisons = "allow"
+diff -ruN a/src/fsevent.rs b/src/fsevent.rs
+--- a/src/fsevent.rs	2026-12-11 05:43:29
++++ b/src/fsevent.rs	2026-12-11 05:43:30
+@@ -140,14 +140,24 @@
+ unsafe impl Sync for FsEventWatcher {}
+ 
+ #[expect(clippy::too_many_lines)]
+-fn translate_flags(flags: &StreamFlags, precise: bool, root_path_exists: bool) -> Vec<Event> {
++fn translate_flags(flags: &StreamFlags, precise: bool, path_exists: bool) -> Vec<Event> {
+     let mut evs = Vec::new();
+-    translate_flags_with(flags, precise, root_path_exists, |ev| evs.push(ev));
++    translate_flags_with(flags, precise, path_exists, |ev| evs.push(ev));
+     evs
+ }
+ 
++/// ferrobase patch (a removal of a path that exists): FSEvents repeats the earlier flags of a path, and gives a
++/// removal late. An event with `ITEM_REMOVED` of a path that exists now (`rm -rf d && mkdir d`, then a repeat of the
++/// removal's flags after the files of the new `d` were written) is a removal older than the path. Upstream emits
++/// `Create`, then `Remove`, so the last fact says that an existing path is gone. The debouncer then drops the
++/// `Create` and the events that wait below the path (`push_remove_event`), and no walk of the new directory comes:
++/// a file written in it gives no event at all. So for a path that exists the `Remove` goes first, then a `Create`.
++fn removed_before_create(flags: &StreamFlags, path_exists: bool) -> bool {
++    flags.contains(StreamFlags::ITEM_REMOVED) && !flags.contains(StreamFlags::ROOT_CHANGED) && path_exists
++}
++
+ // Keep this in sync with `translate_flags_with`; the callback uses it to avoid path clones.
+-fn translated_event_count(flags: &StreamFlags, precise: bool) -> usize {
++fn translated_event_count(flags: &StreamFlags, precise: bool, path_exists: bool) -> usize {
+     if flags.contains(StreamFlags::HISTORY_DONE) {
+         return 0;
+     }
+@@ -161,7 +171,10 @@
+     count += usize::from(root_changed);
+     count += usize::from(flags.contains(StreamFlags::MOUNT));
+     count += usize::from(flags.contains(StreamFlags::UNMOUNT));
+-    count += usize::from(flags.contains(StreamFlags::ITEM_CREATED));
++    // ferrobase patch (a removal of a path that exists): the `Create` after the `Remove`.
++    count += usize::from(
++        flags.contains(StreamFlags::ITEM_CREATED) || removed_before_create(flags, path_exists),
++    );
+     count += usize::from(flags.contains(StreamFlags::ITEM_RENAMED) && !root_changed);
+     count += usize::from(flags.contains(StreamFlags::INODE_META_MOD));
+     count += usize::from(flags.contains(StreamFlags::FINDER_INFO_MOD));
+@@ -175,7 +188,7 @@
+ fn translate_flags_with(
+     flags: &StreamFlags,
+     precise: bool,
+-    root_path_exists: bool,
++    path_exists: bool,
+     mut emit: impl FnMut(Event),
+ ) {
+     // «Denotes a sentinel event sent to mark the end of the "historical" events
+@@ -256,7 +269,7 @@
+         // When ROOT_CHANGED fires but the path still exists on disk, the
+         // remove is spurious (e.g. creating a previously non-existent watched
+         // path, or recreating a deleted one).
+-        if !kind.is_remove() || !root_path_exists {
++        if !kind.is_remove() || !path_exists {
+             emit_event(Event::new(kind).set_info("root changed"));
+         }
+     }
+@@ -271,7 +284,13 @@
+         emit_event(Event::new(EventKind::Remove(RemoveKind::Other)).set_info("mount"));
+     }
+ 
+-    if flags.contains(StreamFlags::ITEM_CREATED) {
++    // ferrobase patch (a removal of a path that exists): see `removed_before_create`.
++    let removed_first = removed_before_create(flags, path_exists);
++    if removed_first {
++        emit_event(remove_event(flags));
++    }
++
++    if flags.contains(StreamFlags::ITEM_CREATED) || removed_first {
+         emit_event(if flags.contains(StreamFlags::IS_DIR) {
+             Event::new(EventKind::Create(CreateKind::Folder))
+         } else if flags.contains(StreamFlags::IS_FILE) {
+@@ -336,23 +355,30 @@
+     }
+ 
+     // Avoid emitting duplicate events around a root change by checking `root_changed`.
+-    if flags.contains(StreamFlags::ITEM_REMOVED) && !root_changed {
+-        emit_event(if flags.contains(StreamFlags::IS_DIR) {
+-            Event::new(EventKind::Remove(RemoveKind::Folder))
+-        } else if flags.contains(StreamFlags::IS_FILE) {
+-            Event::new(EventKind::Remove(RemoveKind::File))
++    // ferrobase patch (a removal of a path that exists): not when the removal went first.
++    if flags.contains(StreamFlags::ITEM_REMOVED) && !root_changed && !removed_first {
++        emit_event(remove_event(flags));
++    }
++}
++
++/// The `Remove` event of `flags` (upstream's code, moved to a function by the ferrobase patch (a removal of a path
++/// that exists), which emits it in two places).
++fn remove_event(flags: &StreamFlags) -> Event {
++    if flags.contains(StreamFlags::IS_DIR) {
++        Event::new(EventKind::Remove(RemoveKind::Folder))
++    } else if flags.contains(StreamFlags::IS_FILE) {
++        Event::new(EventKind::Remove(RemoveKind::File))
++    } else {
++        let e = Event::new(EventKind::Remove(RemoveKind::Other));
++        if flags.contains(StreamFlags::IS_SYMLINK) {
++            e.set_info("is: symlink")
++        } else if flags.contains(StreamFlags::IS_HARDLINK) {
++            e.set_info("is: hardlink")
++        } else if flags.contains(StreamFlags::ITEM_CLONED) {
++            e.set_info("is: clone")
+         } else {
+-            let e = Event::new(EventKind::Remove(RemoveKind::Other));
+-            if flags.contains(StreamFlags::IS_SYMLINK) {
+-                e.set_info("is: symlink")
+-            } else if flags.contains(StreamFlags::IS_HARDLINK) {
+-                e.set_info("is: hardlink")
+-            } else if flags.contains(StreamFlags::ITEM_CLONED) {
+-                e.set_info("is: clone")
+-            } else {
+-                Event::new(EventKind::Remove(RemoveKind::Any))
+-            }
+-        });
++            Event::new(EventKind::Remove(RemoveKind::Any))
++        }
+     }
+ }
+ 
+@@ -669,7 +695,10 @@
+                     // is intended to prevent this.
+                     let event_id = fs::FSEventsGetCurrentEventId();
+                     let device = fs::FSEventStreamGetDeviceBeingWatched(stream);
+-                    if !fs::FSEventsPurgeEventsForDeviceUpToEventId(device, event_id) {
++                    // ferrobase patch (purge of no device): a stream of `FSEventStreamCreate` (not
++                    // `FSEventStreamCreateRelativeToDevice`) watches no one device, and its device is 0. The purge of
++                    // device 0 always fails, so each stop logged an error. Such a stream has nothing to purge.
++                    if device != 0 && !fs::FSEventsPurgeEventsForDeviceUpToEventId(device, event_id) {
+                         tracing::error!(
+                             "FSEventsPurgeEventsForDeviceUpToEventId failed for device {device}, event id {event_id}",
+                         );
+@@ -793,13 +822,19 @@
+ 
+         tracing::trace!(?path, ?flag, "FSEvent event received");
+ 
+-        let translated_count = translated_event_count(&flag, true);
++        // ferrobase patch (a removal of a path that exists): the disk is read for a removal too. A link counts as the
++        // path (`symlink_metadata`): the event is of the link, not of its target.
++        let path_exists = if flag.contains(StreamFlags::ROOT_CHANGED) {
++            path.exists()
++        } else {
++            flag.contains(StreamFlags::ITEM_REMOVED) && path.symlink_metadata().is_ok()
++        };
++        let translated_count = translated_event_count(&flag, true, path_exists);
+         if translated_count == 0 {
+             continue;
+         }
+ 
+-        let root_path_exists = flag.contains(StreamFlags::ROOT_CHANGED) && path.exists();
+-        translate_flags_with(&flag, true, root_path_exists, |mut ev| {
++        translate_flags_with(&flag, true, path_exists, |mut ev| {
+             ev.paths.push(path.to_path_buf());
+ 
+             let event_handler =
+@@ -1122,6 +1157,39 @@
+             modify.iter().all(|e| e.info() == Some("is: clone")),
+             "all events should be annotated as clone-related: {modify:?}"
+         );
++    }
++
++    /// ferrobase patch (a removal of a path that exists): FSEvents repeats the flags of a path, so an event with
++    /// `ITEM_REMOVED` can come after the path was made again (`rm -rf d && mkdir d`). When the path exists, the
++    /// removal is older than the path: `Remove` first, then `Create`. When it does not exist, the order stays.
++    #[test]
++    fn a_removal_of_a_path_that_exists_is_followed_by_a_create() {
++        let kinds = |flags: StreamFlags, exists: bool| -> Vec<EventKind> {
++            translate_flags(&flags, true, exists).into_iter().map(|event| event.kind).collect()
++        };
++        let made_again = || StreamFlags::ITEM_CREATED | StreamFlags::ITEM_REMOVED | StreamFlags::IS_DIR;
++        assert_eq!(
++            kinds(made_again(), true),
++            [EventKind::Remove(RemoveKind::Folder), EventKind::Create(CreateKind::Folder)]
++        );
++        assert_eq!(
++            kinds(StreamFlags::ITEM_REMOVED | StreamFlags::IS_DIR, true),
++            [EventKind::Remove(RemoveKind::Folder), EventKind::Create(CreateKind::Folder)]
++        );
++        assert_eq!(
++            kinds(StreamFlags::ITEM_REMOVED | StreamFlags::ITEM_MODIFIED | StreamFlags::IS_FILE, true),
++            [
++                EventKind::Remove(RemoveKind::File),
++                EventKind::Create(CreateKind::File),
++                EventKind::Modify(ModifyKind::Data(DataChange::Content)),
++            ]
++        );
++        // The path is gone: the removal is the last fact.
++        assert_eq!(
++            kinds(made_again(), false),
++            [EventKind::Create(CreateKind::Folder), EventKind::Remove(RemoveKind::Folder)]
++        );
++        assert_eq!(kinds(StreamFlags::ITEM_REMOVED | StreamFlags::IS_DIR, false), [EventKind::Remove(RemoveKind::Folder)]);
+     }
+ 
+     #[test]
+diff -ruN a/src/inotify.rs b/src/inotify.rs
+--- a/src/inotify.rs	2026-12-11 05:43:29
++++ b/src/inotify.rs	2026-12-11 05:43:30
+@@ -277,10 +277,13 @@
+         let mut remove_watches = Vec::new();
+         let mut remove_watches_no_syscall = Vec::new();
+ 
+-        if let Some(ref mut inotify) = self.inotify {
++        // ferrobase patch (race of a new directory): `self.inotify` is borrowed for each read only, so that the loop
++        // can add the watch of a new directory (`&mut self`) before its event goes to the handler.
++        if self.inotify.is_some() {
+             let mut buffer = [0; 1024];
+             // Read all buffers available.
+             loop {
++                let Some(inotify) = self.inotify.as_mut() else { break };
+                 match inotify.read_events(&mut buffer) {
+                     Ok(events) => {
+                         let mut num_events = 0;
+@@ -289,8 +292,11 @@
+ 
+                             num_events += 1;
+                             if event.mask.contains(EventMask::Q_OVERFLOW) {
+-                                let ev = Ok(Event::new(EventKind::Other).set_flag(Flag::Rescan));
+-                                self.event_handler.handle_event(ev);
++                                // ferrobase patch (lost events): see `watch_again_after_overflow`.
++                                let roots = self.watch_again_after_overflow();
++                                let mut ev = Event::new(EventKind::Other).set_flag(Flag::Rescan);
++                                ev.paths = roots;
++                                self.event_handler.handle_event(Ok(ev));
+                             }
+ 
+                             let path = match event.name {
+@@ -372,16 +378,24 @@
+                                     }
+                                 }
+ 
+-                                let is_file_without_hardlinks = !event
+-                                    .mask
+-                                    .contains(EventMask::ISDIR)
++                                let is_dir = event.mask.contains(EventMask::ISDIR);
++                                let is_file_without_hardlinks = !is_dir
+                                     && metadata(&path).is_ok_and(|m| m.is_file_without_hardlinks());
+-                                add_watch_by_event(
+-                                    &path,
+-                                    is_file_without_hardlinks,
+-                                    &self.watches,
+-                                    &mut add_watches,
+-                                );
++                                if is_dir {
++                                    // ferrobase patch (race of a new directory): see the CREATE branch.
++                                    self.watch_new_directory(
++                                        &path,
++                                        &mut remove_watches,
++                                        &mut remove_watches_no_syscall,
++                                    );
++                                } else {
++                                    add_watch_by_event(
++                                        &path,
++                                        is_file_without_hardlinks,
++                                        &self.watches,
++                                        &mut add_watches,
++                                    );
++                                }
+                             }
+                             if event.mask.contains(EventMask::MOVE_SELF) {
+                                 remove_watch_by_event(
+@@ -415,12 +429,25 @@
+                                 }
+                                 let is_file_without_hardlinks = !is_dir
+                                     && metadata(&path).is_ok_and(|m| m.is_file_without_hardlinks());
+-                                add_watch_by_event(
+-                                    &path,
+-                                    is_file_without_hardlinks,
+-                                    &self.watches,
+-                                    &mut add_watches,
+-                                );
++                                if is_dir {
++                                    // ferrobase patch (race of a new directory): the watch of a new directory is
++                                    // added now, before its event goes to the handler. Upstream adds it after the
++                                    // loop has read every event that waits; the handler can walk the directory
++                                    // before that, and a file written between the walk and the watch gives no
++                                    // event at all.
++                                    self.watch_new_directory(
++                                        &path,
++                                        &mut remove_watches,
++                                        &mut remove_watches_no_syscall,
++                                    );
++                                } else {
++                                    add_watch_by_event(
++                                        &path,
++                                        is_file_without_hardlinks,
++                                        &self.watches,
++                                        &mut add_watches,
++                                    );
++                                }
+                             }
+                             if event.mask.contains(EventMask::DELETE) {
+                                 if Self::is_watched_path(&self.watches, &path) {
+@@ -553,26 +580,13 @@
+             "processing inotify watch changes"
+         );
+ 
++        // ferrobase patch (a directory made again): the removal is one function, which `watch_new_directory` runs too.
+         for path in remove_watches_no_syscall {
+-            if self
+-                .watches
+-                .get(&path)
+-                .is_some_and(|watch_mode| watch_mode.target_mode == TargetMode::NoTrack)
+-            {
+-                self.watches.remove(&path);
+-            }
+-            self.remove_maybe_recursive_watch(&path, true, true).ok();
++            self.remove_deferred_watch(&path, true);
+         }
+ 
+         for path in remove_watches {
+-            if self
+-                .watches
+-                .get(&path)
+-                .is_some_and(|watch_mode| watch_mode.target_mode == TargetMode::NoTrack)
+-            {
+-                self.watches.remove(&path);
+-            }
+-            self.remove_maybe_recursive_watch(&path, true, false).ok();
++            self.remove_deferred_watch(&path, false);
+         }
+ 
+         for (path, is_recursive, is_file_without_hardlinks) in add_watches {
+@@ -594,6 +608,95 @@
+         }
+     }
+ 
++    /// ferrobase patch (a directory made again): the removal of a watch whose event the loop of `handle_inotify` read
++    /// (a delete, a move away), as upstream runs it after the loop.
++    fn remove_deferred_watch(&mut self, path: &Path, without_os_call: bool) {
++        if self
++            .watches
++            .get(path)
++            .is_some_and(|watch_mode| watch_mode.target_mode == TargetMode::NoTrack)
++        {
++            self.watches.remove(path);
++        }
++        self.remove_maybe_recursive_watch(path, true, without_os_call).ok();
++    }
++
++    /// ferrobase patch (race of a new directory): adds the watch of the new directory `path` (created or moved in)
++    /// at once, as the list of `handle_inotify` would add it after the loop. A failure is handled as there: the limit
++    /// of watches goes to the handler.
++    ///
++    /// ferrobase patch (a directory made again): a directory that was removed or moved away and is made again at the
++    /// same path (`rm -rf gen && mkdir gen`, a `git checkout`) still has the watch of the old directory, and its
++    /// removal waits in `remove_watches` (or `remove_watches_no_syscall`) for the end of the loop. The new watch would
++    /// then not be added (the path has a watch), and the removal at the end of the loop would take the path's watch
++    /// away: no later event in the directory. So each removal that waits for `path` or a path below it runs first,
++    /// and leaves its list.
++    fn watch_new_directory(
++        &mut self,
++        path: &PathBuf,
++        remove_watches: &mut Vec<PathBuf>,
++        remove_watches_no_syscall: &mut Vec<PathBuf>,
++    ) {
++        for (waiting, without_os_call) in [(remove_watches_no_syscall, true), (remove_watches, false)] {
++            let mut now = Vec::new();
++            waiting.retain(|waiting_path| {
++                let below = waiting_path.starts_with(path);
++                if below {
++                    now.push(waiting_path.clone());
++                }
++                !below
++            });
++            for waiting_path in now {
++                self.remove_deferred_watch(&waiting_path, without_os_call);
++            }
++        }
++        let mut now = Vec::new();
++        add_watch_by_event(path, false, &self.watches, &mut now);
++        for (path, is_recursive, is_file_without_hardlinks) in now {
++            if let Err(add_watch_error) =
++                self.add_maybe_recursive_watch(path, is_recursive, is_file_without_hardlinks, false)
++                && let ErrorKind::MaxFilesWatch = add_watch_error.kind
++            {
++                self.event_handler.handle_event(Err(add_watch_error));
++            }
++        }
++    }
++
++    /// ferrobase patch (lost events): the queue of the kernel overflowed, so the events after the overflow are lost,
++    /// the `CREATE` of a new directory too: no watch would ever be added for such a directory, and no later change in
++    /// it would give an event. So each directory below a recursive watch that has no watch gets one now, before the
++    /// rescan goes to the handler: a walk of the handler after the rescan, and each change after that walk, are then
++    /// seen. A path that went meanwhile is skipped; the limit of watches goes to the handler, as in `handle_inotify`.
++    /// Returns the watched paths, sorted: the paths of the rescan.
++    fn watch_again_after_overflow(&mut self) -> Vec<PathBuf> {
++        let mut roots: Vec<(PathBuf, bool)> = self
++            .watches
++            .iter()
++            .map(|(path, mode)| (path.clone(), mode.recursive_mode == RecursiveMode::Recursive))
++            .collect();
++        roots.sort();
++        for (root, recursive) in &roots {
++            if !recursive {
++                continue;
++            }
++            let directories: Vec<PathBuf> = self
++                .ignore_filter
++                .walk(WalkDir::new(root).follow_links(self.follow_links))
++                .filter_map(filter_dir)
++                .map(walkdir::DirEntry::into_path)
++                .collect();
++            for directory in directories {
++                if let Err(error) = self.add_single_watch(directory, false, false)
++                    && let ErrorKind::MaxFilesWatch = error.kind
++                {
++                    self.event_handler.handle_event(Err(error));
++                    break;
++                }
++            }
++        }
++        roots.into_iter().map(|(path, _)| path).collect()
++    }
++
+     #[tracing::instrument(level = "trace", skip(self))]
+     fn add_watch(&mut self, path: PathBuf, watch_mode: WatchMode) -> Result<()> {
+         // an ignored path is not watched
+@@ -974,6 +1077,60 @@
+ 
+     fn ignoring_watcher() -> (TestWatcher<INotifyWatcher>, Receiver) {
+         ignoring_channel()
++    }
++
++    /// ferrobase patch (lost events): the queue of the kernel overflows while the loop is held (its first event waits
++    /// for the test), and a directory is made then: its event is lost. After the overflow the watcher watches it all
++    /// the same, before it gives the rescan: a file written in it after the rescan gives an event. The rescan names
++    /// the root.
++    #[test]
++    fn a_directory_made_during_an_overflow_is_watched_after_the_rescan() {
++        // A failure, not a wait: each wait below ends at an event.
++        const GUARD: Duration = Duration::from_secs(60);
++        let tmpdir = testdir();
++        let root = tmpdir.path().canonicalize().unwrap();
++        let (events, received) = mpsc::channel();
++        let (release, released) = mpsc::channel::<()>();
++        let held = std::sync::Mutex::new(Some(released));
++        let mut watcher = INotifyWatcher::new(
++            move |result: Result<Event>| {
++                if let Some(released) = held.lock().unwrap().take() {
++                    let _ = released.recv();
++                }
++                let _ = events.send(result);
++            },
++            Config::default(),
++        )
++        .unwrap();
++        watcher.watch(&root, WatchMode::recursive()).unwrap();
++        let limit: usize = std::fs::read_to_string("/proc/sys/fs/inotify/max_queued_events")
++            .unwrap()
++            .trim()
++            .parse()
++            .unwrap();
++        // Each write gives at least two events (open and close); two files in turn, so that the kernel merges none.
++        let (a, b) = (root.join("a"), root.join("b"));
++        for i in 0..=limit {
++            std::fs::write(if i % 2 == 0 { &a } else { &b }, i.to_string()).unwrap();
++        }
++        let made = root.join("made");
++        std::fs::create_dir(&made).unwrap();
++        release.send(()).unwrap();
++        loop {
++            let event = received.recv_timeout(GUARD).expect("no rescan: the queue did not overflow").unwrap();
++            if event.need_rescan() {
++                assert_eq!(event.paths, vec![root.clone()]);
++                break;
++            }
++        }
++        let file = made.join("x");
++        std::fs::write(&file, "x").unwrap();
++        loop {
++            let event = received.recv_timeout(GUARD).expect("no event of a file in the directory made during the overflow");
++            if event.unwrap().paths.contains(&file) {
++                break;
++            }
++        }
+     }
+ 
+     #[test]
+diff -ruN a/src/poll.rs b/src/poll.rs
+--- a/src/poll.rs	2026-12-11 05:43:29
++++ b/src/poll.rs	2026-12-11 05:43:30
+@@ -325,14 +325,24 @@
+             }
+ 
+             // remove disappeared paths
++            let mut untracked = false;
+             for path in disappeared_paths {
+                 let old_path_data = self.all_path_data.remove(&path);
++                // ferrobase patch (a removed path of no track): a watched path of `NoTrack` that went is watched no
++                // more, as the inotify watch of a removed file goes with it: a path made again there gives no event.
++                if self.watches.get(&path).is_some_and(|mode| mode.target_mode == crate::TargetMode::NoTrack) {
++                    self.watches.remove(&path);
++                    untracked = true;
++                }
+ 
+                 if let Some(event_kind) = PathData::compare_to_kind(old_path_data.as_ref(), None) {
+                     let event = Event::new(event_kind).add_path(path);
+                     data_builder.emitter.emit_ok(event);
+                 }
+             }
++            if untracked {
++                self.watch_handlers.recalculate(&self.watches);
++            }
+         }
+ 
+         /// Get all `PathData` by given configuration.
+@@ -497,7 +507,10 @@
+                         Some(EventKind::Modify(ModifyKind::Metadata(
+                             MetadataKind::WriteTime,
+                         )))
+-                    } else if new.hash != old.hash {
++                    // ferrobase patch (a hash that cannot be read): a file that went between the read of its metadata
++                    // and the read of its bytes has no hash; that is no change of its data (the next scan gives the
++                    // removal).
++                    } else if new.hash.is_some() && new.hash != old.hash {
+                         Some(EventKind::Modify(ModifyKind::Data(DataChange::Any)))
+                     } else {
+                         None
+@@ -580,6 +593,30 @@
+             }
+         }
+     }
++
++    // ferrobase patch (a hash that cannot be read): the test of the fix in `compare_to_kind`.
++    #[cfg(test)]
++    mod hash_tests {
++        use super::*;
++
++        /// A scan reads the metadata of a file, and the file goes (a rename, a removal) before the scan reads its bytes:
++        /// its hash is `None`. That is no change of its data: the next scan gives the removal.
++        #[test]
++        fn a_hash_that_cannot_be_read_is_no_change_of_the_data() {
++            let file_type = std::fs::metadata(env!("CARGO_MANIFEST_DIR")).expect("metadata").file_type();
++            let data = |hash: Option<u64>| PathData { mtime: SystemTime::UNIX_EPOCH, file_type, hash, last_check: Instant::now() };
++            let (read, unread) = (data(Some(1)), data(None));
++            assert_eq!(PathData::compare_to_kind(Some(&read), Some(&unread)), None);
++            assert_eq!(
++                PathData::compare_to_kind(Some(&read), Some(&data(Some(2)))),
++                Some(EventKind::Modify(ModifyKind::Data(DataChange::Any)))
++            );
++            assert_eq!(
++                PathData::compare_to_kind(Some(&unread), Some(&read)),
++                Some(EventKind::Modify(ModifyKind::Data(DataChange::Any)))
++            );
++        }
++    }
+ }
+ 
+ enum EventLoopMsg {
+@@ -1254,6 +1291,35 @@
+         std::fs::write(&path, "").expect("write");
+ 
+         rx.ensure_empty_with_wait();
++    }
++
++    /// ferrobase patch (a removed path of no track): as `delete_self_file_no_track`, with a scan after the write in
++    /// place of a short wait. A poll that waited in the queue of the loop ran such a scan in that test under load, and
++    /// gave a `Create` of the path. The second `wait_next_scan` returns after a scan that began after the write.
++    #[test]
++    fn a_removed_path_of_no_track_gives_no_event_at_a_later_scan() {
++        let tmpdir = testdir();
++        let (mut watcher, rx) = watcher();
++        let path = tmpdir.path().join("entry");
++        std::fs::File::create_new(&path).expect("Unable to create");
++        watcher.watch(
++            &path,
++            WatchMode {
++                recursive_mode: RecursiveMode::NonRecursive,
++                target_mode: TargetMode::NoTrack,
++            },
++        );
++        watcher.watcher.wait_next_scan().expect("wait next scan");
++        std::fs::remove_file(&path).expect("Unable to remove");
++        rx.sleep_while_exists(&path);
++        rx.wait_ordered_exact([
++            expected(&path).modify_data_any().optional(),
++            expected(&path).remove_file(),
++        ]);
++        std::fs::write(&path, "").expect("write");
++        watcher.watcher.wait_next_scan().expect("wait next scan");
++        watcher.watcher.wait_next_scan().expect("wait next scan");
++        rx.ensure_empty();
+     }
+ 
+     #[test]

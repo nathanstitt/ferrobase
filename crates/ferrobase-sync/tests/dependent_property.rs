@@ -17,7 +17,7 @@ use std::{
     sync::atomic::{AtomicUsize, Ordering},
 };
 
-use ferrobase_data::{Hooks, HooksFactory, NoHooks, User};
+use ferrobase_data::User;
 use ferrobase_sync::test_support::{Client, Deletes, Held, PROJECTS_SCHEMA, TestServer, name_of, start, test_id};
 use proptest::{
     prelude::*,
@@ -302,10 +302,6 @@ fn without_versions(rows: &BTreeMap<String, Value>) -> BTreeMap<String, Value> {
         .collect()
 }
 
-fn no_hooks() -> HooksFactory {
-    Box::new(|| Box::new(NoHooks) as Box<dyn Hooks>)
-}
-
 /// The users with their roles, in the order of `USERS`.
 fn users(case: &Case) -> Vec<User> {
     USERS
@@ -550,7 +546,7 @@ async fn check(server: &TestServer, connections: &mut [Connection], seq: u64, co
 }
 
 async fn run(case: Case, coverage: &Coverage) {
-    let server = start(&schema(), no_hooks()).await;
+    let server = start(&schema()).await;
     let deletes = Deletes::default();
     load(&server, &case);
     let users = users(&case);
@@ -591,8 +587,12 @@ async fn run(case: Case, coverage: &Coverage) {
         };
         let allowed = if batch.fitted { allowed_writers(&server, &users, &writes[0]) } else { Vec::new() };
         let writer = if allowed.is_empty() { batch.user } else { allowed[batch.user % allowed.len()] };
+        let before = server.database.seq().unwrap();
         let result = server.write_as(&users[writer], Value::Array(writes.iter().map(op).collect()));
-        if let Ok(seq) = result {
+        // A batch whose changes cancel out makes no commit: it answers the current number, and no frame comes for it.
+        if let Ok(seq) = result
+            && seq > before
+        {
             // A note id is used again after its delete; the model client must know of each delete.
             for write in &writes {
                 let deleted = match write {

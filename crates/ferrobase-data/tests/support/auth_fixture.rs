@@ -117,7 +117,7 @@ pub fn open(dir: &Path, guard: bool) -> (Database, Seen) {
     let options = Options {
         on_commit: Box::new(move |commit| commits.lock().unwrap().push(commit)),
         on_user_changes: Box::new(move |found| changes.lock().unwrap().extend(found)),
-        wait_for_disk: false,
+        durability: ferrobase_data::Durability::Off,
         ..Options::default()
     };
     let schema = schema();

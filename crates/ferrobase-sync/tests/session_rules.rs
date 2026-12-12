@@ -1,7 +1,7 @@
 //! The session values in rules (1c spec section 22a): `session.mfa` and `session.kind` are fixed for the life of a
 //! connection, come from the identity of its token, and reach the row rules, the write rules and the field rules. Server
 //! code that acts as a user has the kind `server`, which no connection has.
-use ferrobase_data::{Hooks, HooksFactory, NoHooks, SessionKindValue, SessionValues, User, UserId};
+use ferrobase_data::{SessionKindValue, SessionValues, User, UserId};
 use ferrobase_sync::{
     auth::SessionKind,
     test_support::{Client, TestAuthenticator, TestServer, start, test_id},
@@ -55,10 +55,6 @@ const SCHEMA: &str = r#"{
     }
 }"#;
 
-fn no_hooks() -> HooksFactory {
-    Box::new(|| Box::new(NoHooks) as Box<dyn Hooks>)
-}
-
 fn alice() -> String {
     test_id("alice")
 }
@@ -70,7 +66,7 @@ fn alice_with_mfa() -> User {
 
 /// A server with the user alice, her doc `d1`, her note `n1` with a secret, and one mark of each kind.
 async fn serve() -> TestServer {
-    let server = start(SCHEMA, no_hooks()).await;
+    let server = start(SCHEMA).await;
     let doc = json!({"op": "insert", "collection": "notes/docs", "row": {"id": test_id("d1"), "owner": alice(), "title": "t"}});
     let note = json!({"op": "insert", "collection": "notes/notes", "row": {"id": test_id("n1"), "owner": alice(), "secret": "s"}});
     server.write_as(&alice_with_mfa(), json!([doc, note])).expect("the seed rows");

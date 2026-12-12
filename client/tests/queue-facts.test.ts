@@ -262,11 +262,13 @@ describe('spike S1: a restored change with the Ferrobase adapter and the real se
     })
 
     it('S1.6 a row that a key set holds is kept after a restored update of it settles, by resolve and by reject', async () => {
-        const bob = writer()
-        await writer(ALICE).write([insertOp(AUTHORS, { id: ALICE, name: 'Alice', user: ALICE })])
-        const first = noteRow('s6n1', BOB, ALICE)
-        const second = noteRow('s6n2', BOB, ALICE)
-        await bob.write([insertOp(NOTES, first), insertOp(NOTES, second)])
+        // The example's guard (server/index.ts) refuses a note whose author is not the writer's own: Alice writes the
+        // notes of her author on a second connection.
+        const other = writer(ALICE)
+        await other.write([insertOp(AUTHORS, { id: ALICE, name: 'Alice', user: ALICE })])
+        const first = noteRow('s6n1', ALICE, ALICE)
+        const second = noteRow('s6n2', ALICE, ALICE)
+        await other.write([insertOp(NOTES, first), insertOp(NOTES, second)])
 
         // The example's query: the notes with their author, through the key set of the authors.
         function joined(alice: ReturnType<typeof open>) {
@@ -295,8 +297,8 @@ describe('spike S1: a restored change with the Ferrobase adapter and the real se
         await untilChanged([query], () => nameIn(query, first.id) === 'Alice R')
         await resolved.when('settled')
         // A later change of the server is the event after which the sweep of the settled transaction has run.
-        const after = noteRow('s6m1', BOB, ALICE)
-        await bob.write([insertOp(NOTES, after)])
+        const after = noteRow('s6m1', ALICE, ALICE)
+        await other.write([insertOp(NOTES, after)])
         await untilChanged([query], () => has(query, after.id))
         expect(nameIn(query, first.id)).toBe('Alice R')
         expect(one.authors.base.get(ALICE)?.name).toBe('Alice R')
@@ -312,8 +314,8 @@ describe('spike S1: a restored change with the Ferrobase adapter and the real se
         settle.reject(new Error('refused'))
         await untilChanged([again], () => nameIn(again, second.id) === 'Alice R')
         expect(rejected.state).toBe('failed')
-        const later = noteRow('s6m2', BOB, ALICE)
-        await bob.write([insertOp(NOTES, later)])
+        const later = noteRow('s6m2', ALICE, ALICE)
+        await other.write([insertOp(NOTES, later)])
         await untilChanged([again], () => has(again, later.id))
         expect(nameIn(again, second.id)).toBe('Alice R')
         expect(two.authors.base.get(ALICE)?.name).toBe('Alice R')

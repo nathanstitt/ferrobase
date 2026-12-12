@@ -1,0 +1,14 @@
+# A step of the flow `ota` of e2e-native/run.sh: stop the app and start it with no link (its URL file stays), wait
+# until the text of `ota-state` is ${STATE} (the state that the step expects: the end of the step's update flow), and
+# tap the mark (${MARK}).
+appId: ${APP_ID}
+---
+- stopApp
+- launchApp:
+    stopApp: true
+- extendedWaitUntil:
+    visible:
+        id: "ota-state"
+        text: "${STATE}"
+    timeout: 15000
+- runFlow: mark.yaml

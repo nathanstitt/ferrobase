@@ -98,8 +98,8 @@
     "example/app/index.tsx": {
         "reason": "In `useQueue`, a `useMemo` with the dependency `writeQueue` makes `run = latestOnly(...)` and returns a callback over it. The plugin gives the `latestOnly(...)` call a scope of its own with no dependency (made one time, a sentinel check), and then the callback a scope that depends on `writeQueue`; the crate keeps the call and the callback in one scope that depends on `writeQueue`, as the source's `useMemo` says. So the plugin has one slot more (16 and 15), and every later slot index is one higher. At run time the crate makes `run` again when the queue changes, and the plugin keeps the first `run`; the example's queue does not change while the page is mounted. Not a version gap: not checked whether a later plugin revision merges the scopes.",
         "text": {
-            "rust": [15, 18, 5, 19, 35, 9, 2, 4, 2, 5, 46, 3, 6, 4, 4, 13, 3, 2, 4, 4, 2, 2, 5, 4, 2, 101],
-            "babel": [16, 18, 5, 19, 35, 9, 2, 4, 2, 5, 46, 3, 6, 4, 4, 13, 3, 2, 4, 4, 2, 2, 5, 4, 2, 101],
+            "rust": [15, 18, 5, 20, 38, 9, 2, 4, 2, 5, 46, 3, 6, 4, 4, 17, 2, 3, 3, 2, 4, 4, 2, 2, 5, 4, 2, 110],
+            "babel": [16, 18, 5, 20, 38, 9, 2, 4, 2, 5, 46, 3, 6, 4, 4, 17, 2, 3, 3, 2, 4, 4, 2, 2, 5, 4, 2, 110],
             "lines": [
                 "rust: const $ = _c(15);",
                 "babel: const $ = _c(16);",
@@ -177,7 +177,7 @@
                 "rust: return t5;",
                 "babel: return t6;"
             ],
-            "rust_hash": "39e104a5fa36d5d9"
+            "rust_hash": "e5629f25644ee008"
         }
     },
     "example/app/_layout.tsx": {

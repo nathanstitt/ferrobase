@@ -3,7 +3,6 @@
 //! fingerprint, and the refusal of `userId` (plan Task 19). No test waits on time.
 use std::sync::Arc;
 
-use ferrobase_data::{Hooks, HooksFactory, NoHooks};
 use ferrobase_sync::{
     auth::{AuthRefusal, SessionKind},
     limits::{HubConfig, Limits},
@@ -25,16 +24,12 @@ const SCHEMA: &str = r#"{
     }
 }"#;
 
-fn no_hooks() -> HooksFactory {
-    Box::new(|| Box::new(NoHooks) as Box<dyn Hooks>)
-}
-
 async fn serve() -> TestServer {
-    start(SCHEMA, no_hooks()).await
+    start(SCHEMA).await
 }
 
 async fn serve_with(config: HubConfig) -> TestServer {
-    start_with_config(SCHEMA, no_hooks(), config).await
+    start_with_config(SCHEMA, config).await
 }
 
 fn authenticator(server: &TestServer) -> &Arc<TestAuthenticator> {

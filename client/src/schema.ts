@@ -5,36 +5,57 @@
 // The server evaluates this file in QuickJS with no clock, no random source and no I/O.
 // So this module is pure ES2023: it imports no Node module and reads no clock or random number.
 
-import { type Expr, FerrobaseError, type Scalar } from './protocol.ts'
+import { type Expr, FerrobaseError } from './protocol.ts'
 import { type ComparisonOperator, constantOf, foldComparison } from './fold.ts'
+import {
+    and,
+    type AnyRuleExpr,
+    describeValue,
+    eq,
+    type FieldKind,
+    type FieldRef,
+    type Filter,
+    type FilterExpr,
+    HELPERS,
+    inList,
+    inRule,
+    isMadeExpression,
+    made,
+    madeOperand,
+    or,
+    type OtherRef,
+    type RuleExpr,
+    type RuleTree,
+    runRule,
+    type SessionKindName,
+    type SessionRef,
+    type UserRef,
+} from './filter-core.ts'
 import { type Condition, ruleToWire, toWire } from './wire.ts'
+
+// The builder functions of a rule are those of the filter module (`@ferrobase/client/filter` exports them from the same
+// file, filter-core.ts): one implementation, and one brand set.
+export { and, eq, gt, gte, inList, isNull, lt, lte, ne, not, or } from './filter-core.ts'
+export type {
+    AnyRuleExpr,
+    FieldKind,
+    FieldRef,
+    Filter,
+    FilterExpr,
+    Operand,
+    OrderedOperand,
+    OtherRef,
+    RuleExpr,
+    SessionExpr,
+    SessionKey,
+    SessionKindName,
+    SessionRef,
+    UserRef,
+} from './filter-core.ts'
 
 // ---- The compiled schema (the JSON) ----
 
 export type OnDelete = 'restrict' | 'cascade' | 'setNull'
-
-/**
- * The client's tree of a rule: the shared `Expr` (`in` included), and `exists` with the operand `{ other }` of
- * its pairs. A field rule never has `exists`. The compiled schema holds its JSON form (`ruleToWire`, wire.ts).
- */
-export type RuleTree =
-    | { field: string }
-    | { user: string }
-    | { session: SessionKey }
-    | { value: Scalar }
-    | { other: string }
-    | { eq: [RuleTree, RuleTree] }
-    | { ne: [RuleTree, RuleTree] }
-    | { lt: [RuleTree, RuleTree] }
-    | { lte: [RuleTree, RuleTree] }
-    | { gt: [RuleTree, RuleTree] }
-    | { gte: [RuleTree, RuleTree] }
-    | { in: [RuleTree, RuleTree[]] }
-    | { and: RuleTree[] }
-    | { or: RuleTree[] }
-    | { not: RuleTree }
-    | { isNull: RuleTree }
-    | { exists: { collection: string; where: [RuleTree, RuleTree][] } }
 
 /** A field of the compiled schema. `read` and `write`, its field rules, are in the JSON form (spec section 5). */
 export type CompiledField =
@@ -84,80 +105,15 @@ export interface CompiledSchema {
 }
 
 // ---- Expressions of rules ----
+//
+// The builder functions and their brands are in filter.ts. `user` and `exists` are for rules only, so they are here.
 
-/**
- * What a rule can do with a field, by its type: `ordered` fields (text, int, real, date, id) take every
- * operator; `equality` fields (bool, enum, relation) take `eq`, `ne` and `inList` only; a `json` field takes none.
- */
-export type FieldKind = 'ordered' | 'equality' | 'json'
-
-declare const refKind: unique symbol
-declare const refValue: unique symbol
-
-/**
- * A field of the row in a rule. `K` and `V` are for the type system only: `K` keeps a field from an operator
- * that its type does not allow, and `V` (the value type) types the list of `inList`.
- */
-export type FieldRef<K extends FieldKind = FieldKind, V = unknown> = { readonly field: string; readonly [refKind]?: K; readonly [refValue]?: V }
-/** A field of the other collection, in the condition of `exists`. */
-export type OtherRef<K extends FieldKind = FieldKind> = { readonly other: string; readonly [refKind]?: K }
-export type UserRef = { readonly user: string }
-
-/** The keys of the session values of a rule (spec 1c, section 22a). */
-export type SessionKey = 'mfa' | 'kind'
-/** The kinds of a session, as `session.kind` gives them. `server` is server code that acts as a user. */
-export type SessionKindName = 'user' | 'api_token' | 'impersonation' | 'server'
-/** A value of the session in a rule. `V` (the value type) is for the type system only. */
-export type SessionRef<V = unknown> = { readonly session: SessionKey; readonly [refValue]?: V }
-
-declare const sessionMark: unique symbol
-/**
- * An expression that reads no session value: a rule and a filter take it. A `SessionExpr` is not assignable to it
- * (review 30, item 3), so a widening cannot lose the session mark.
- */
-export type RuleExpr = RuleTree & { readonly [sessionMark]?: never }
-/**
- * An expression that reads a session value. A rule can hold it; a filter cannot (the server refuses it), so the
- * `where` of a filter takes a `FilterExpr`. The mark is a type only: the JSON is the same.
- */
-export type SessionExpr = RuleTree & { readonly [sessionMark]: true }
-/** What a rule takes: an expression with or without a session value. */
-export type AnyRuleExpr = RuleExpr | SessionExpr
-/** An expression that reads no session value: what the `where` of a filter returns. */
-export type FilterExpr = RuleExpr
-/** `SessionExpr` when one of the parts `T` reads a session value, else `RuleExpr`. */
-type Marked<T> = [Extract<T, { readonly [sessionMark]: true }>] extends [never] ? RuleExpr : SessionExpr
-/** What a session value can be compared with, apart from a literal of its own type. */
-type SessionPeer = FieldRef<'ordered' | 'equality'> | UserRef | SessionRef
-
-/** An operand of `eq` and `ne`: any field but a json field. */
-export type Operand = Scalar | FieldRef<'ordered' | 'equality'> | UserRef | OtherRef<'ordered' | 'equality'>
-/** An operand of `lt`, `lte`, `gt` and `gte`: no null literal, and only a field whose type has an order. */
-export type OrderedOperand = string | number | boolean | FieldRef<'ordered'> | UserRef
-
-// A field reference, the user marker and an expression are valid only when this module made them.
-// A WeakSet is the brand: it needs no property on the object, so the JSON stays the same, and a hand-written
-// `{ field: 'x' }` is refused. (A WeakSet is pure and exists in QuickJS.)
-const madeOperands = new WeakSet<object>()
-const madeExpressions = new WeakSet<object>()
 // The call of `exists` that made each `{ other }` reference, so that a pair cannot use a reference of another `exists`.
 const otherOwners = new WeakMap<object, object>()
 // The collection definition that each `exists` node names; `defineSchema` resolves it to a name.
 const existsTargets = new WeakMap<object, object>()
 // The fields of each collection definition that `collection` made.
 const definitionFields = new WeakMap<object, FieldMap>()
-
-/** The rule whose function runs now, so that `inList` and `exists` can name it in an error. */
-let running: { collection: string; rule: string } | undefined
-
-function inRule(helper: string): string {
-    return running === undefined ? `${helper}: ` : `collection "${running.collection}": the ${running.rule} rule: ${helper}: `
-}
-
-function madeOperand<T extends object>(value: T): T {
-    madeOperands.add(Object.freeze(value))
-    return value
-}
 
 function fieldRef(field: string): FieldRef {
     return madeOperand({ field })
@@ -176,148 +132,7 @@ export const session: { readonly mfa: SessionRef<boolean>; readonly kind: Sessio
     kind: madeOperand({ session: 'kind' as const }),
 })
 
-function describeValue(value: unknown): string {
-    return typeof value === 'object' && value !== null ? 'an object that this module did not make' : typeof value === 'number' ? String(value) : typeof value
-}
-
-function isLiteral(value: unknown): value is Scalar {
-    return value === null || typeof value === 'string' || typeof value === 'boolean' || (typeof value === 'number' && Number.isFinite(value))
-}
-
-function operand(helper: string, value: Operand | OrderedOperand | SessionRef): RuleExpr {
-    if (isLiteral(value)) {
-        return { value }
-    }
-    if (typeof value === 'object' && madeOperands.has(value)) {
-        return value
-    }
-    throw new Error(
-        `${helper}: an operand must be a string, a finite number, a boolean, null, a field of the row, user.id, user.role, session.mfa or session.kind; got ${describeValue(value)}`
-    )
-}
-
-const HELPERS = 'eq, ne, lt, lte, gt, gte, inList, isNull, exists, and, or or not'
-
-function isMadeExpression(value: unknown): value is RuleTree {
-    return typeof value === 'object' && value !== null && madeExpressions.has(value)
-}
-
-function expression(helper: string, value: RuleTree): RuleTree {
-    if (!isMadeExpression(value)) {
-        throw new Error(`${helper}: an argument must be an expression made by ${HELPERS}`)
-    }
-    return value
-}
-
-/** Registers `expr` as made by this module. Its type is the plain expression; an overload gives a `SessionExpr`. */
-function made(expr: RuleTree): RuleExpr {
-    madeExpressions.add(expr)
-    return expr as RuleExpr
-}
-
-/**
- * The two operands of a comparison. Two literals are allowed here: a filter folds them (fold.ts), and a rule
- * refuses them in `finishRule`.
- */
-function sides(helper: string, a: Operand | OrderedOperand | SessionRef, b: Operand | OrderedOperand | SessionRef): [RuleTree, RuleTree] {
-    return [operand(helper, a), operand(helper, b)]
-}
-
-/**
- * Equal. A session value compares with a literal of its own type, a field, a user value or a session value; the result
- * is a `SessionExpr`, which a rule takes and a filter does not.
- *
- * The plain signature is first, so an argument typed `never` picks it, and again last, so `ReturnType<typeof eq>` is
- * `RuleExpr`.
- */
-export function eq(a: Operand, b: Operand): RuleExpr
-export function eq<V>(a: SessionRef<V>, b: NoInfer<V> | SessionPeer): SessionExpr
-export function eq<V>(a: NoInfer<V> | SessionPeer, b: SessionRef<V>): SessionExpr
-export function eq(a: Operand, b: Operand): RuleExpr
-export function eq(a: Operand | SessionRef, b: Operand | SessionRef): RuleTree {
-    return made({ eq: sides('eq', a, b) })
-}
-/** Not equal; a session value and the order of the signatures as in `eq`. */
-export function ne(a: Operand, b: Operand): RuleExpr
-export function ne<V>(a: SessionRef<V>, b: NoInfer<V> | SessionPeer): SessionExpr
-export function ne<V>(a: NoInfer<V> | SessionPeer, b: SessionRef<V>): SessionExpr
-export function ne(a: Operand, b: Operand): RuleExpr
-export function ne(a: Operand | SessionRef, b: Operand | SessionRef): RuleTree {
-    return made({ ne: sides('ne', a, b) })
-}
-export function lt(a: OrderedOperand, b: OrderedOperand): RuleExpr {
-    return made({ lt: sides('lt', a, b) })
-}
-export function lte(a: OrderedOperand, b: OrderedOperand): RuleExpr {
-    return made({ lte: sides('lte', a, b) })
-}
-export function gt(a: OrderedOperand, b: OrderedOperand): RuleExpr {
-    return made({ gt: sides('gt', a, b) })
-}
-export function gte(a: OrderedOperand, b: OrderedOperand): RuleExpr {
-    return made({ gte: sides('gte', a, b) })
-}
-/** All parts. A `SessionExpr` when a part reads a session value. */
-export function and<T extends AnyRuleExpr[]>(...exprs: T): Marked<T[number]> {
-    return made({ and: exprs.map((expr) => expression('and', expr)) }) as Marked<T[number]>
-}
-/** Any part. A `SessionExpr` when a part reads a session value. */
-export function or<T extends AnyRuleExpr[]>(...exprs: T): Marked<T[number]> {
-    return made({ or: exprs.map((expr) => expression('or', expr)) }) as Marked<T[number]>
-}
-/** The negation. A `SessionExpr` when the part reads a session value. */
-export function not<T extends AnyRuleExpr>(expr: T): Marked<T> {
-    return made({ not: expression('not', expr) }) as Marked<T>
-}
-
-/** The most literals that one `inList` can have. */
-const IN_LIST_LIMIT = 100
-
-/**
- * The field equals one of the literals. An empty list is always false. The list cannot hold null: to test for null,
- * use `isNull(x)`. A rule with a null in the list is refused when the schema is compiled.
- *
- * The first argument is a field of the row, or a user value (`user.id`, `user.role`) or a session value
- * (`session.kind`, `session.mfa`) in a rule: `inList(user.role, ['owner', 'admin'])`. A filter of an aggregate
- * refuses a user value and a session value.
- */
-export function inList<V>(field: FieldRef<'ordered' | 'equality', V>, values: readonly NoInfer<V>[]): RuleExpr
-export function inList(field: UserRef, values: readonly string[]): RuleExpr
-export function inList<V>(field: SessionRef<V>, values: readonly NoInfer<V>[]): SessionExpr
-export function inList(field: FieldRef<'ordered' | 'equality'> | UserRef | SessionRef, values: readonly unknown[]): RuleTree {
-    if (typeof field !== 'object' || field === null || !madeOperands.has(field) || !('field' in field || 'user' in field || 'session' in field)) {
-        throw new Error(
-            `${inRule('inList')}the first argument must be a field of the row, a user value or a session value (not a literal or a field of the other collection of an exists)`
-        )
-    }
-    if (!Array.isArray(values)) {
-        throw new Error(`${inRule('inList')}the second argument must be an array of literals; got ${describeValue(values)}`)
-    }
-    if (values.length > IN_LIST_LIMIT) {
-        throw new Error(`${inRule('inList')}the list has ${values.length} literals; at most ${IN_LIST_LIMIT} are allowed`)
-    }
-    // `Array.from`, not `.map`: `.map` skips a hole, which JSON would write as null.
-    const list = Array.from(values, (value: unknown): RuleTree => {
-        if (!isLiteral(value)) {
-            throw new Error(`${inRule('inList')}a literal must be a string, a finite number, a boolean or null; got ${describeValue(value)}`)
-        }
-        return { value }
-    })
-    return made({ in: [field, list] })
-}
-
-/**
- * The operand is null. It is never unknown. This is the only test for null: a rule that compares with a null literal
- * is refused when the schema is compiled, and in a filter such a comparison matches no row. `not(isNull(x))` is
- * "x is not null".
- */
-export function isNull(x: Operand): RuleExpr
-export function isNull(x: SessionRef): SessionExpr
-export function isNull(x: Operand | SessionRef): RuleTree {
-    return made({ isNull: operand('isNull', x) })
-}
-
-function containsExists(expr: RuleTree): boolean {
+function containsExists(expr: RuleExpr): boolean {
     if ('exists' in expr) {
         return true
     }
@@ -398,7 +213,7 @@ type OtherProxy<F extends FieldMap> = { readonly id: OtherRef<'ordered'> } & { r
  * compares a field of the other collection (the callback's argument) with a field of the row, a user value or a literal.
  * `other` is a collection definition (the value that `collection` returns), of this schema or of `core`.
  */
-export function exists<F extends FieldMap>(other: CollectionDefinition<F>, condition: (row: OtherProxy<F>) => RuleExpr): RuleExpr {
+export function exists<F extends FieldMap>(other: CollectionDefinition<F>, condition: (row: OtherProxy<F>) => RuleExpr): Filter {
     const fields = typeof other === 'object' && other !== null ? definitionFields.get(other) : undefined
     if (fields === undefined) {
         throw new Error(`${inRule('exists')}the first argument must be a collection definition (the value that collection() returns); got ${describeValue(other)}`)
@@ -798,14 +613,7 @@ function compileRule(scope: RuleScope, rule: string, fn: ((row: never) => unknow
             `collection "${scope.collection}": the ${rule} rule reads the field "${property}", which the collection does not have (fields: ${[...scope.fieldNames].join(', ')})`,
         fieldRef
     )
-    const previous = running
-    running = { collection: scope.collection, rule }
-    let result: unknown
-    try {
-        result = fn(row as never)
-    } finally {
-        running = previous
-    }
+    const result: unknown = runRule(scope.collection, rule, () => fn(row as never))
     if (!isMadeExpression(result)) {
         throw new Error(`collection "${scope.collection}": the ${rule} rule must return an expression made by ${HELPERS}`)
     }

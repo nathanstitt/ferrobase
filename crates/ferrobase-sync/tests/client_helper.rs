@@ -1,5 +1,4 @@
 //! The test client itself: a helper that reads ahead must give the frames that it did not use in arrival order.
-use ferrobase_data::{Hooks, HooksFactory, NoHooks};
 use ferrobase_sync::test_support::{Client, fresh_key, start, test_id};
 use serde_json::{Value, json};
 
@@ -14,10 +13,6 @@ const SCHEMA: &str = r#"{
     }
 }"#;
 
-fn no_hooks() -> HooksFactory {
-    Box::new(|| Box::new(NoHooks) as Box<dyn Hooks>)
-}
-
 fn insert(id: &str) -> Value {
     json!([{"op": "insert", "collection": "notes/notes", "row": {"id": test_id(id), "title": "t"}}])
 }
@@ -27,7 +22,7 @@ fn insert(id: &str) -> Value {
 /// comes before the result of `w2`, and the commits come in rising order.
 #[tokio::test]
 async fn write_keyed_leaves_the_backlog_in_arrival_order() {
-    let server = start(SCHEMA, no_hooks()).await;
+    let server = start(SCHEMA).await;
     let mut client = Client::connect(server.port, &test_id("alice")).await;
     // Three writes with no read between them, then a fourth whose helper reads (and keeps) the frames of the first three.
     for n in 0..3 {

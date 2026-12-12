@@ -83,6 +83,7 @@ async fn run(command: Command) -> anyhow::Result<()> {
         sync,
         auth: ferrobase::AuthStart { flags, env_file: None },
         allow_acl: false,
+        ..ferrobase::Settings::default()
     };
     ferrobase::serve_for_tests(&app, &data, port, settings, provider.as_ref()).await
 }

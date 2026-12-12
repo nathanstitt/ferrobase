@@ -2,11 +2,11 @@
 //! connection that sends `sub` with `since: N` gets a `delta` (the rows changed after N that match, and
 //! deletes), when the server can give one, else a `snapshot`. After either, the live feed continues from
 //! its `seq` with no gap and no repeat.
-use ferrobase_data::{Hooks, HooksFactory, MAX_DELTA_ENTRIES, NoHooks, User};
+use ferrobase_data::{MAX_DELTA_ENTRIES, User};
 use ferrobase_sync::{
     protocol::{ClientMessage, ServerMessage},
     server::MAX_CONNECTION_ROWS,
-    test_support::{Client, Held, TestServer, start, test_id},
+    test_support::{Client, Held, TEST_SCHEMA_VERSION, TestServer, start, test_id},
 };
 use serde_json::{Value, json};
 
@@ -48,12 +48,8 @@ const SCHEMA: &str = r#"{
 const NOTES: &str = "notes/notes";
 const TASKS: &str = "notes/tasks";
 
-fn no_hooks() -> HooksFactory {
-    Box::new(|| Box::new(NoHooks) as Box<dyn Hooks>)
-}
-
 async fn serve() -> TestServer {
-    start(SCHEMA, no_hooks()).await
+    start(SCHEMA).await
 }
 
 fn user(id: &str) -> User {
@@ -76,8 +72,9 @@ fn delete(id: &str) -> Value {
     json!({"op": "delete", "collection": NOTES, "id": id})
 }
 
+/// A write of the setup, with full authority: the tests change rows that alice cannot read.
 fn write(server: &TestServer, ops: Value) -> u64 {
-    server.write_as(&alice(), ops).unwrap()
+    server.write_full(ops).unwrap()
 }
 
 /// Sends a `sub` of `collection` with `where: null` and the keys of `extra`, and returns the answer: the
@@ -165,6 +162,43 @@ async fn a_since_that_is_not_an_unsigned_integer_is_invalid_message() {
             "{since}: {answer}"
         );
     }
+}
+
+// ---- A stop that was not clean (spec section 8.10) ----
+
+/// A client that held a snapshot of `notes` and its session, and a server that has one more commit after it: the
+/// `since` of the client is then below the `seq` of a new `ready`, so only a resumed connection gets a delta.
+async fn held_before_a_stop(server: &TestServer) -> (String, u64) {
+    write(server, json!([note(&test_id("n1"), "a", &test_id("alice"), false)]));
+    let (mut client, ready) = Client::connect_resuming(server.port, &test_id("alice"), None).await;
+    let session = ready["session"].as_str().unwrap().to_string();
+    let snapshot = sub(&mut client, "s", NOTES, json!({})).await;
+    assert_eq!(snapshot["t"], "snapshot", "{snapshot}");
+    let since = snapshot["seq"].as_u64().unwrap();
+    drop(client);
+    write(server, json!([note(&test_id("n2"), "b", &test_id("alice"), false)]));
+    (session, since)
+}
+
+#[tokio::test]
+async fn a_client_of_a_server_that_did_not_stop_in_order_is_not_resumed_and_takes_snapshots() {
+    let server = serve().await;
+    let (session, since) = held_before_a_stop(&server).await;
+    let server = server.restart_unclean(TEST_SCHEMA_VERSION).await;
+    let (mut client, ready) = Client::connect_resuming(server.port, &test_id("alice"), Some(&session)).await;
+    assert_eq!(ready["resumed"], false, "{ready}");
+    assert_ne!(ready["session"], json!(session), "{ready}");
+    let answer = sub(&mut client, "s", NOTES, json!({"since": since})).await;
+    is_snapshot_of_now(&server, &answer, NOTES);
+
+    // The twin: a server that stopped in order resumes the client, and the same `sub` gets a delta.
+    let server = serve().await;
+    let (session, since) = held_before_a_stop(&server).await;
+    let server = server.restart(TEST_SCHEMA_VERSION, None).await;
+    let (mut client, ready) = Client::connect_resuming(server.port, &test_id("alice"), Some(&session)).await;
+    assert_eq!(ready["resumed"], true, "{ready}");
+    let answer = sub(&mut client, "s", NOTES, json!({"since": since})).await;
+    assert_eq!(answer["t"], "delta", "{answer}");
 }
 
 // ---- The delta, then the live feed ----

@@ -1,0 +1,9 @@
+# The native files that One's built-in dependency patches (one-dep-patches.lock) change in place, for each One version.
+# One's prebuild keeps the installed bytes of such a file as `<file>.vxrn.original`. The fingerprint takes the original
+# as the input only when the installed One version has a line for the file here, the original is a regular file in
+# the package, its SHA-256 is the published one, and the file's SHA-256 is that of vxrn's patch of it
+# (`installed_bytes` in ../fingerprint.rs). Else the file counts with its own bytes.
+# A section starts with `one <version>`. A line: package, version, path in the package, SHA-256 of the file in the
+# package tarball, SHA-256 of vxrn's patch of it (tab-separated).
+one 2.24.0
+react-native	0.88.0	ReactCommon/react/nativemodule/core/platform/ios/ReactCommon/RCTTurboModule.mm	88665e99fcf2b553bc0e88ac9ee0d8ac4eb235a1520ee5eb1f34e3de57ea2b77	9a6f11dcbfd76aba5643f134eb76066fc23afa083b17a034114e22a10c67a488

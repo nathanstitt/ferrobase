@@ -98,7 +98,6 @@ const PIXEL_PNG: &[u8] = include_bytes!("../fixture-css/app/pixel.png");
 const BG_PNG: &[u8] = include_bytes!("../fixture-css/app/bg.png");
 const FONT_WOFF2: &[u8] = include_bytes!("GeistMono-Regular.woff2");
 const NOTES_SCHEMA: &str = include_str!("../fixture-routes/packages/notes/schema.ts");
-const NOTES_SERVER: &str = include_str!("../fixture-routes/packages/notes/server.ts");
 const NOTES_MIGRATION: &str = include_str!("../fixture-routes/packages/notes/migrations/0001_init.sql");
 const NOTES_SEQ_MIGRATION: &str = include_str!("../fixture-routes/packages/notes/migrations/0002_seq.sql");
 
@@ -135,7 +134,6 @@ fn fixed_files(files: &mut Vec<File>, seed: u64) {
     push(files, "lib/media/bg.png", BG_PNG);
     push(files, "lib/media/fixture.woff2", FONT_WOFF2);
     push(files, "packages/notes/schema.ts", NOTES_SCHEMA);
-    push(files, "packages/notes/server.ts", NOTES_SERVER);
     push(files, "packages/notes/migrations/0001_init.sql", NOTES_MIGRATION);
     push(files, "packages/notes/migrations/0002_seq.sql", NOTES_SEQ_MIGRATION);
     push(

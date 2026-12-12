@@ -962,7 +962,7 @@ fn open_database_with(
             }
         }),
         clock: Arc::new(clock.clone()),
-        wait_for_disk: false,
+        durability: ferrobase_data::Durability::Off,
         ..Options::default()
     };
     let database = Database::open(&dir.join("db"), schema.clone(), options).expect("the database opens");
@@ -1155,6 +1155,11 @@ impl ShiftedClock {
 impl ferrobase_data::Clock for ShiftedClock {
     fn now_ms(&self) -> i64 {
         ferrobase_data::SystemClock.now_ms().saturating_add(self.0.load(Ordering::SeqCst))
+    }
+
+    /// Sleeps in steps and reads this clock after each, as the system timer does: a move ends it at its next step.
+    fn sleep_until(&self, at_ms: i64) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
+        Box::pin(ferrobase_sync::time::wall_sleep_until(self.clone(), at_ms))
     }
 }
 

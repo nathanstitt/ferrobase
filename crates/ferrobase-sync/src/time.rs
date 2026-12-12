@@ -15,11 +15,9 @@ use futures_util::FutureExt as _;
 /// The longest step of an absolute wait of the system timer between two reads of the wall clock.
 pub const MAX_STEP: Duration = Duration::from_secs(60);
 
-/// A clock that can also wait.
+/// A clock that can also wait a length of time. Its absolute wait is [`Clock::sleep_until`]: for a timer it ends when
+/// `now_ms() >= at_ms`, never early when the clock goes back, and at once for a time that has passed.
 pub trait Timer: Clock {
-    /// Ends when `now_ms() >= at_ms`. It never ends early when the clock goes back. A time that has passed ends at once.
-    fn sleep_until(&self, at_ms: i64) -> Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
-
     /// Ends after `length`, measured from the call. A change of the wall clock does not stretch it or cut it.
     fn sleep(&self, length: Duration) -> Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
 }
@@ -32,13 +30,13 @@ impl Clock for SystemTimer {
     fn now_ms(&self) -> i64 {
         SystemClock.now_ms()
     }
+
+    fn sleep_until(&self, at_ms: i64) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+        Box::pin(wall_sleep_until(SystemTimer, at_ms))
+    }
 }
 
 impl Timer for SystemTimer {
-    fn sleep_until(&self, at_ms: i64) -> Pin<Box<dyn Future<Output = ()> + Send + 'static>> {
-        Box::pin(wall_sleep_until(SystemTimer, at_ms))
-    }
-
     fn sleep(&self, length: Duration) -> Pin<Box<dyn Future<Output = ()> + Send + 'static>> {
         Box::pin(tokio::time::sleep(length))
     }
@@ -49,24 +47,25 @@ impl Timer for SystemTimer {
 #[derive(Debug, Clone, Default)]
 pub struct WallTimer<C>(pub C);
 
-impl<C: Clock> Clock for WallTimer<C> {
+impl<C: Clock + Clone + 'static> Clock for WallTimer<C> {
     fn now_ms(&self) -> i64 {
         self.0.now_ms()
+    }
+
+    fn sleep_until(&self, at_ms: i64) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+        Box::pin(wall_sleep_until(self.0.clone(), at_ms))
     }
 }
 
 impl<C: Clock + Clone + 'static> Timer for WallTimer<C> {
-    fn sleep_until(&self, at_ms: i64) -> Pin<Box<dyn Future<Output = ()> + Send + 'static>> {
-        Box::pin(wall_sleep_until(self.0.clone(), at_ms))
-    }
-
     fn sleep(&self, length: Duration) -> Pin<Box<dyn Future<Output = ()> + Send + 'static>> {
         Box::pin(tokio::time::sleep(length))
     }
 }
 
-/// Sleeps on tokio's clock in steps of at most [`MAX_STEP`] until the wall clock reaches `at_ms`.
-async fn wall_sleep_until(clock: impl Clock, at_ms: i64) {
+/// Sleeps on tokio's clock in steps of at most [`MAX_STEP`] until the wall clock of `clock` reaches `at_ms`: the
+/// absolute wait of a clock that reads a wall clock ([`Clock::sleep_until`]).
+pub async fn wall_sleep_until(clock: impl Clock, at_ms: i64) {
     loop {
         let left = at_ms.saturating_sub(clock.now_ms());
         let Ok(left) = u64::try_from(left) else { return };

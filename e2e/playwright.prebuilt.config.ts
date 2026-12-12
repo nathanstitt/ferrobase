@@ -6,6 +6,8 @@ import base from './playwright.config'
 export default defineConfig({
     ...base,
     testMatch: 'notes.spec.ts',
+    // dev.spec.ts starts its own dev servers; the prebuilt path has no part in it.
+    testIgnore: ['dev.spec.ts'],
     reporter: [['line'], ['junit', { outputFile: '.results/results-prebuilt.xml' }]],
     webServer: { ...base.webServer!, env: { FERROBASE_E2E_PREBUILT: '1' } },
 })

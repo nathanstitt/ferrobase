@@ -183,6 +183,9 @@ interface RefusedWrite {
     ops: WriteOp[]
     code: string
     message: string
+    /** The field at fault and the app's code of the refusal, when the server gave them (protocol 6, part 3a). */
+    field?: string
+    reason?: string
     createdAt: number
     refusedAt: number
 }
@@ -771,3 +774,4 @@ Two more changes that the merge does not show as conflicts:
 - `client/src/connection.ts`: both parts changed the wait of a refused write. 3a replaced `refusedForRate` with `refused` (a code of `RESENT_WRITE_CODES`, `server_busy` and `hook_timeout`, sent again at most `BUSY_RETRY_ATTEMPTS` times) and added `busyRetries` to subscriptions and aggregates. 2c replaced it with `heldBack`, `heldFor`, `transient`, `rateAnswers` and the overtaken rule. The merged code keeps 2c's fields and rules for a write with a queue entry, and 3a's rule for a write with none; a held-back write of either kind holds the later writes (`firstRefusedWrite`).
 - **`server_error` (ruling of 2026-12-10, correction 42; the owner can veto).** For a queued write `server_error` is a refusal, as 3a never sends it again: a hook that throws throws again. The write goes to the refused list with its code, where the app keeps it and can send it again. `server_busy` and `hook_timeout` stay transient. 2c builds this now (`TRANSIENT_CODES`), so the merge has no decision left here.
 - With 3a's codes, `rejected` (which replaces `hook_rejected`) is a refusal for the queue, as every code that section 9 does not name.
+- **The field of a refusal (the merge of 3a, 2026-12-11).** 3a's error of a failed write has `field` and `reason`, so that a form shows the server's refusal at its field. With the queue a refusal of the server never comes through the transaction of the write, so the refused write keeps them: `RefusedWrite` has the optional `field` and `reason`, each storage keeps them (the SQL storage in two columns of `refused`, which the format 1 has from this merge on; no release had the format before), and the example shows the field error of the newest refused add under its title input.

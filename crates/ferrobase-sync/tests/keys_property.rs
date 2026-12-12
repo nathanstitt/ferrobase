@@ -53,7 +53,7 @@ use std::{
     sync::atomic::{AtomicUsize, Ordering},
 };
 
-use ferrobase_data::{CollectionName, Hooks, HooksFactory, NoHooks, RowId, User, test_id};
+use ferrobase_data::{CollectionName, RowId, User, test_id};
 use ferrobase_sync::{
     limits::{HubConfig, Limits},
     test_support::{
@@ -2178,10 +2178,6 @@ fn reinsert_ops(now: &Stored, kind: ReinsertKind, user: usize, child: usize, see
     }
 }
 
-fn no_hooks() -> HooksFactory {
-    Box::new(|| Box::new(NoHooks) as Box<dyn Hooks>)
-}
-
 fn limits(mode: Mode) -> Limits {
     let mut expand = ferrobase_data::ExpandLimits { back_relation_rows: CAP, ..ferrobase_data::ExpandLimits::default() };
     let mut prefetch_rows = Limits::default().prefetch_rows;
@@ -2204,7 +2200,7 @@ fn limits(mode: Mode) -> Limits {
 }
 
 async fn run(case: Case, counts: &Counts, mode: Mode, defect: Defect) {
-    let server = start_with_config(SCHEMA, no_hooks(), HubConfig { limits: limits(mode), ..HubConfig::default() }).await;
+    let server = start_with_config(SCHEMA, HubConfig { limits: limits(mode), ..HubConfig::default() }).await;
     server.add_users(&[test_id("carol")]);
     let conns = (0..case.connections.len())
         .map(|index| Conn {

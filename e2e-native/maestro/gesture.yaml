@@ -1,8 +1,8 @@
 # react-native-gesture-handler: a tap gesture on the box counts one tap.
 appId: ${APP_ID}
 ---
-- launchApp:
-    clearState: true
+- clearState
+- runFlow: open.yaml
 - tapOn:
     id: "go-gesture"
 - assertVisible: "ok:gesture"

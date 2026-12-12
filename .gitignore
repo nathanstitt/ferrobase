@@ -1,5 +1,7 @@
 target/
 node_modules/
+# The server-bundle fixtures have a hand-made node_modules: it is test data, not an install.
+!crates/ferrobase-build/tests/fixture-server-*/node_modules/
 dist/
 *.tsbuildinfo
 test-results/

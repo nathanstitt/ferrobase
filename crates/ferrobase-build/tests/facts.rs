@@ -381,3 +381,103 @@ async fn measure_the_cache_seam_on_300_modules() {
 }
 
 // Fact C (uniwind's themes on the web) is now the production adapter's check: `tests/tailwind.rs`.
+
+// Facts of the server module (docs/specs/2026-12-06-js-runtime-3-design.md, risks 3 and 6 of section 21).
+
+/// A plugin that makes the import `ferrobase:server` external.
+#[derive(Debug)]
+struct ExternalServerModule;
+
+impl rolldown::plugin::Plugin for ExternalServerModule {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "external-server-module".into()
+    }
+
+    async fn resolve_id(
+        &self,
+        _ctx: &rolldown::plugin::PluginContext,
+        args: &rolldown::plugin::HookResolveIdArgs<'_>,
+    ) -> rolldown::plugin::HookResolveIdReturn {
+        if args.specifier != "ferrobase:server" {
+            return Ok(None);
+        }
+        Ok(Some(rolldown::plugin::HookResolveIdOutput {
+            id: "ferrobase:server".into(),
+            external: Some(rolldown_common::ResolvedExternal::Bool(true)),
+            ..Default::default()
+        }))
+    }
+
+    fn register_hook_usage(&self) -> rolldown::plugin::HookUsage {
+        rolldown::plugin::HookUsage::ResolveId
+    }
+}
+
+/// The helper module of the server app: line 3 has the `throw`.
+const SERVER_HELPER: &str =
+    "export function check(title: string): void {\n    if (title.length > 0) return\n    throw new Error('empty title')\n}\n";
+
+/// Writes a two-file TypeScript server app, bundles `server/index.ts` as one ES module with a source map
+/// that has no `sourcesContent`, and gives the code and the map.
+async fn server_module(app: &Path) -> (String, String) {
+    std::fs::create_dir_all(app.join("server")).unwrap();
+    std::fs::write(
+        app.join("server/index.ts"),
+        "import { hooks } from 'ferrobase:server'\nimport { check } from './helper'\n\nhooks.before('notes/notes', 'create', (ctx: { record: { title: string } }) => {\n    check(ctx.record.title)\n})\n",
+    )
+    .unwrap();
+    std::fs::write(app.join("server/helper.ts"), SERVER_HELPER).unwrap();
+    let out = app.join("out");
+    let options = rolldown::BundlerOptions {
+        input: Some(vec![rolldown::InputItem { name: Some("server".into()), import: "./server/index.ts".into() }]),
+        cwd: Some(app.to_path_buf()),
+        dir: Some(out.display().to_string()),
+        platform: Some(rolldown::Platform::Neutral),
+        format: Some(rolldown::OutputFormat::Esm),
+        code_splitting: Some(rolldown::CodeSplittingMode::Bool(false)),
+        sourcemap: Some(rolldown::SourceMapType::Hidden),
+        sourcemap_exclude_sources: Some(true),
+        ..Default::default()
+    };
+    let plugin = rolldown::plugin::__inner::Pluginable::new(ExternalServerModule);
+    let mut bundler = rolldown::Bundler::with_plugins(options, vec![Arc::new(plugin)]).unwrap();
+    let output = bundler.write().await.unwrap();
+    assert!(output.warnings.is_empty(), "{:?}", output.warnings.iter().map(|w| w.kind().to_string()).collect::<Vec<_>>());
+    let files: Vec<String> = std::fs::read_dir(&out).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+    assert_eq!(files.iter().filter(|f| f.ends_with(".js")).count(), 1, "one module: {files:?}");
+    (std::fs::read_to_string(out.join("server.js")).unwrap(), std::fs::read_to_string(out.join("server.js.map")).unwrap())
+}
+
+#[tokio::test]
+async fn rolldown_keeps_an_external_import_of_ferrobase_server_in_an_es_module() {
+    let app = tempfile::tempdir().unwrap();
+    let (code, _) = server_module(&app.path().canonicalize().unwrap()).await;
+    println!("{code}");
+    assert!(code.contains("from \"ferrobase:server\"") || code.contains("from 'ferrobase:server'"), "{code}");
+    assert!(code.contains("empty title"), "the helper is bundled: {code}");
+}
+
+#[tokio::test]
+async fn a_source_map_without_sources_content_maps_a_position_to_its_typescript_line() {
+    let app = tempfile::tempdir().unwrap();
+    let (code, map) = server_module(&app.path().canonicalize().unwrap()).await;
+    let parsed: serde_json::Value = serde_json::from_str(&map).unwrap();
+    assert!(parsed.get("sourcesContent").is_none_or(serde_json::Value::is_null), "{map}");
+    let map = oxc_sourcemap::SourceMap::from_json_string(&map).unwrap();
+    println!("sources: {:?}", map.get_sources().collect::<Vec<_>>());
+    let table = map.generate_lookup_table();
+    // The 0-based line and column of `Error` in the output, as a QuickJS frame gives them 1-based.
+    let (line, text) = code
+        .lines()
+        .enumerate()
+        .find(|(_, text)| text.contains("new Error('empty title')") || text.contains("new Error(\"empty title\")"))
+        .unwrap();
+    let column = text.find("Error").unwrap();
+    let token = map.lookup_source_view_token(&table, u32::try_from(line).unwrap(), u32::try_from(column).unwrap()).unwrap();
+    let source = token.get_source().unwrap();
+    println!("output {}:{} maps to {source}:{}:{}", line + 1, column + 1, token.get_src_line() + 1, token.get_src_col() + 1);
+    // Rolldown writes each source relative to the map's directory (`out/`); the server code's path
+    // transform makes it relative to the app.
+    assert_eq!(source, "../server/helper.ts");
+    assert_eq!(token.get_src_line() + 1, 3, "the line of the throw in helper.ts");
+}

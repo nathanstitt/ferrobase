@@ -11,7 +11,15 @@
         "./auth": "./src/auth/index.ts",
         "./auth/native": "./src/auth/native.ts",
         "./schema": "./src/schema.ts",
-        "./sqlite-queue": "./src/sqlite-queue.ts"
+        "./filter": "./src/filter.ts",
+        "./server": {
+            "types": "./src/server.d.ts"
+        },
+        "./sqlite-queue": "./src/sqlite-queue.ts",
+        "./updates": {
+            "react-native": "./src/updates.native.ts",
+            "default": "./src/updates.ts"
+        }
     },
     "scripts": {
         "test": "vitest run",

@@ -32,7 +32,7 @@ fn open_bare(dir: &Path) -> (Database, Changes) {
     let seen = changes.clone();
     let options = Options {
         on_user_changes: Box::new(move |found| seen.lock().expect("lock").extend(found)),
-        wait_for_disk: false,
+        durability: ferrobase_data::Durability::Off,
         ..Options::default()
     };
     let schema = schema();

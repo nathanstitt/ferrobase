@@ -1,0 +1,1219 @@
+// The JS half of the module `ferrobase:server` (docs/specs/2026-12-06-js-runtime-3-design.md, sections 6 and 14.1).
+// Rust declares this text as the module `ferrobase:server` and evaluates it before the bundle. It also sets the
+// globals of part 3a (section 6.7). It changes no built-in function of the engine: the bundle sees each one as the
+// engine gives it. The native functions come from the global `__ferrobaseNative`, which this module takes and removes
+// before any code of the app runs.
+//
+// Server code runs after this module and can change each global and each prototype. So this module takes, at its
+// start, each intrinsic that its own internals use later, and calls it only through these captured references. It
+// does not use a syntax that calls a replaceable method (`for...of`, spread of an array, an array assignment past its
+// end).
+//
+// The native functions:
+// - register(record): the index of the registration, -1 when the table is closed (after the load), -2 past the
+//   largest number of registrations. `record` has no prototype, so Rust reads only its own data properties.
+// - log(level, context, message, extra, flags): one event with the target `ferrobase::server_code`; `flags` says that
+//   `extra` was cut (1) or that JSON could not write it (2).
+// - randomBytes(count): an ArrayBuffer of `count` random bytes.
+// - request(text): a promise of the answer of the caller of the call that runs now. Each primitive is one request (the
+//   bridge of a primitive); Rust holds the resolve and reject functions, and resolves the promise in a turn of the call.
+// - setEntry(run): gives Rust the entry function of the calls, `run(kind, index, input)`, one time at the load.
+// - newId(): a ULID that Rust makes; the ids of one runtime go up.
+// - inCall(): true while the JS of a call runs (false at the load).
+// - test: the natives of the object `__test`, only in a build with the feature `test-support`.
+
+const native = globalThis.__ferrobaseNative
+delete globalThis.__ferrobaseNative
+
+// The captured intrinsics.
+const ReflectApply = Reflect.apply
+const ReflectDefineProperty = Reflect.defineProperty
+const ReflectDeleteProperty = Reflect.deleteProperty
+const ReflectGetOwnPropertyDescriptor = Reflect.getOwnPropertyDescriptor
+const ReflectGetPrototypeOf = Reflect.getPrototypeOf
+const ObjectFreeze = Object.freeze
+const StringConstructor = String
+const StringFromCharCode = String.fromCharCode
+const JSONStringify = JSON.stringify
+const JSONParse = JSON.parse
+const MapConstructor = Map
+const ErrorConstructor = Error
+const TypeErrorConstructor = TypeError
+const RangeErrorConstructor = RangeError
+const DOMExceptionConstructor = DOMException
+const Uint8ArrayConstructor = Uint8Array
+const Uint16ArrayConstructor = Uint16Array
+const ArrayBufferIsView = ArrayBuffer.isView
+const ArrayIsArray = Array.isArray
+const TypedArrayPrototype = ReflectGetPrototypeOf(Uint8Array.prototype)
+
+/** `fn` as a function that takes its receiver as the first argument. */
+const uncurry = (fn) => (self, ...args) => ReflectApply(fn, self, args)
+const getter = (object, key) => uncurry(ReflectGetOwnPropertyDescriptor(object, key).get)
+const setter = (object, key) => uncurry(ReflectGetOwnPropertyDescriptor(object, key).set)
+
+const StringSlice = uncurry(String.prototype.slice)
+const StringTrim = uncurry(String.prototype.trim)
+const StringToLowerCase = uncurry(String.prototype.toLowerCase)
+const StringToWellFormed = uncurry(String.prototype.toWellFormed)
+const StringCodePointAt = uncurry(String.prototype.codePointAt)
+const StringCharCodeAt = uncurry(String.prototype.charCodeAt)
+const StringPadStart = uncurry(String.prototype.padStart)
+const NumberToString = uncurry(Number.prototype.toString)
+const MapSet = uncurry(Map.prototype.set)
+const MapGet = uncurry(Map.prototype.get)
+const TypedArraySet = uncurry(TypedArrayPrototype.set)
+const TypedArrayTag = getter(TypedArrayPrototype, Symbol.toStringTag)
+const TypedArrayBuffer = getter(TypedArrayPrototype, 'buffer')
+const TypedArrayByteOffset = getter(TypedArrayPrototype, 'byteOffset')
+const TypedArrayByteLength = getter(TypedArrayPrototype, 'byteLength')
+const DataViewBuffer = getter(DataView.prototype, 'buffer')
+const DataViewByteOffset = getter(DataView.prototype, 'byteOffset')
+const DataViewByteLength = getter(DataView.prototype, 'byteLength')
+const ArrayBufferByteLength = getter(ArrayBuffer.prototype, 'byteLength')
+const SharedArrayBufferByteLength = getter(SharedArrayBuffer.prototype, 'byteLength')
+// The engine keeps these two in the context: a data property that server code puts in their place does not change
+// them; only these captured accessors do.
+const getPrepareStackTrace = getter(Error, 'prepareStackTrace')
+const setPrepareStackTrace = setter(Error, 'prepareStackTrace')
+const getStackTraceLimit = getter(Error, 'stackTraceLimit')
+const setStackTraceLimit = setter(Error, 'stackTraceLimit')
+const getStack = getter(Error.prototype, 'stack')
+
+// The call-site objects of the engine (QuickJS-ng gives V8's form to a `prepareStackTrace` function). The module
+// reads the place of a frame from them, so the names of functions, which server code sets, never take part.
+const returnSites = (error, sites) => sites
+const sampleSites = (() => {
+    const prepare = getPrepareStackTrace(ErrorConstructor)
+    setPrepareStackTrace(ErrorConstructor, returnSites)
+    try {
+        return getStack(new ErrorConstructor())
+    } finally {
+        setPrepareStackTrace(ErrorConstructor, prepare)
+    }
+})()
+const CallSitePrototype = ReflectGetPrototypeOf(sampleSites[0])
+const CallSiteIsNative = uncurry(CallSitePrototype.isNative)
+const CallSiteFileName = uncurry(CallSitePrototype.getFileName)
+const CallSiteLineNumber = uncurry(CallSitePrototype.getLineNumber)
+const CallSiteColumnNumber = uncurry(CallSitePrototype.getColumnNumber)
+
+/** Defines an own data property that a setter of a prototype cannot see. */
+function defineValue(object, key, value) {
+    ReflectDefineProperty(object, key, { __proto__: null, value, writable: true, enumerable: true, configurable: true })
+}
+
+// The functions of the table, by index: `{ kind, operation, run }`. A call of Rust names its function by its index.
+const table = new MapConstructor()
+
+// The names of the defined jobs, for `jobs.enqueue` (`unknown_job`). The load fills it.
+const jobNames = new MapConstructor()
+
+// The limits of the texts of a registration, in UTF-16 units. Rust checks the same limits in bytes.
+const MAX_ADDRESS_UNITS = 256
+const MAX_OPERATION_UNITS = 16
+const MAX_JOB_UNITS = 64
+const MAX_POSITION_UNITS = 512
+
+// The longest text of one log field, in UTF-16 units. Rust also cuts each field to 8 KiB of UTF-8.
+const MAX_LOG_UNITS = 8 * 1024
+
+/** The error of a primitive (spec 14.1): an `Error` with `code`, `message`, and `field` and `reason` when they apply. */
+class FerrobaseError extends ErrorConstructor {
+    constructor(code, message, options) {
+        super(message)
+        defineValue(this, 'name', 'FerrobaseError')
+        defineValue(this, 'code', code)
+        if (options !== undefined && options.field !== undefined) defineValue(this, 'field', options.field)
+        if (options !== undefined && options.reason !== undefined) defineValue(this, 'reason', options.reason)
+    }
+}
+
+function unavailable(name, why) {
+    return new FerrobaseError('unavailable_here', `${name} does not work here: ${why}`)
+}
+
+const AT_LOAD = 'a primitive does not work while the entry module loads, so that each runtime gets the same table'
+
+/**
+ * The position `file:line:column` of the first frame that is not native and not in this module: the caller of the
+ * registration. The frames are the engine's call-site objects: this module's own `prepareStackTrace` returns them,
+ * and it and the `stackTraceLimit` replace those of server code for the time of the capture only, through the captured
+ * accessors. The file, the line and the column come from the call site, not from a text that holds a function name.
+ */
+function callerPosition() {
+    const prepare = getPrepareStackTrace(ErrorConstructor)
+    const limit = getStackTraceLimit(ErrorConstructor)
+    let sites
+    try {
+        setPrepareStackTrace(ErrorConstructor, returnSites)
+        setStackTraceLimit(ErrorConstructor, 10)
+        sites = getStack(new ErrorConstructor())
+    } catch {
+        sites = undefined
+    } finally {
+        setPrepareStackTrace(ErrorConstructor, prepare)
+        setStackTraceLimit(ErrorConstructor, limit)
+    }
+    if (!ArrayIsArray(sites)) return 'unknown'
+    for (let i = 0; i < sites.length; i++) {
+        const site = sites[i]
+        if (CallSiteIsNative(site)) continue
+        const file = CallSiteFileName(site)
+        if (typeof file !== 'string' || file === 'ferrobase:server') continue
+        const place = `${file}:${CallSiteLineNumber(site)}:${CallSiteColumnNumber(site)}`
+        return place.length > MAX_POSITION_UNITS ? StringSlice(place, 0, MAX_POSITION_UNITS) : place
+    }
+    return 'unknown'
+}
+
+/** Puts the text `value` in `record[key]` when it is a text within `limit`; a longer text is named in `tooLong`. */
+function putText(record, key, value, limit) {
+    if (typeof value !== 'string') return
+    if (value.length > limit) {
+        if (record.tooLong === null) record.tooLong = key
+        return
+    }
+    record[key] = value
+}
+
+function register(kind, name, collection, operation, job, attempts, run) {
+    const record = {
+        __proto__: null,
+        kind,
+        collection: null,
+        operation: null,
+        job: null,
+        attempts,
+        function: typeof run === 'function',
+        position: callerPosition(),
+        tooLong: null,
+    }
+    putText(record, 'collection', collection, MAX_ADDRESS_UNITS)
+    putText(record, 'operation', operation, MAX_OPERATION_UNITS)
+    putText(record, 'job', job, MAX_JOB_UNITS)
+    const index = native.register(record)
+    if (index === -1) throw unavailable(name, 'a registration works only while the entry module loads')
+    if (index === -2) throw new RangeErrorConstructor(`${name}: the bundle makes too many registrations`)
+    MapSet(table, index, { __proto__: null, kind, operation, run })
+    if (kind === 'job' && typeof job === 'string') MapSet(jobNames, job, true)
+}
+
+/** The `attempts` option as Rust reads it: null when it is not given, NaN when it cannot be a number of attempts. */
+function attemptsOf(options) {
+    if (options === undefined) return null
+    if (options === null || typeof options !== 'object') return NaN
+    const attempts = options.attempts
+    if (attempts === undefined) return null
+    return typeof attempts === 'number' ? attempts : NaN
+}
+
+/** The text of a log argument. A log call must never change a result, so each failure gives a fixed text. */
+function logText(value) {
+    if (typeof value === 'string') return value
+    try {
+        const json = JSONStringify(value)
+        if (json !== undefined) return json
+    } catch {}
+    try {
+        return StringConstructor(value)
+    } catch {
+        return '[unprintable]'
+    }
+}
+
+/** At most `MAX_LOG_UNITS` units, and well formed (a lone surrogate is not UTF-8). */
+function logCut(text) {
+    const short = text.length > MAX_LOG_UNITS ? StringSlice(text, 0, MAX_LOG_UNITS) : text
+    return StringToWellFormed(short)
+}
+
+// The flags of the `extra` of a log call, for Rust.
+const EXTRA_CUT = 1
+const EXTRA_INVALID = 2
+
+/** A `context` or a `message` of `log`: a string, or the value turned into one with `String()`. */
+function logString(value) {
+    if (typeof value === 'string') return value
+    try {
+        return StringConstructor(value)
+    } catch {
+        return '[unprintable]'
+    }
+}
+
+/** The reason of an error of `JSON.stringify`, for the text `[not JSON: <reason>]`. It never throws. */
+function notJsonReason(error) {
+    try {
+        if (error === null) return 'out of memory'
+        const message = error.message
+        if (typeof message !== 'string') return 'unknown'
+        return message.length > 200 ? StringSlice(message, 0, 200) : message
+    } catch {
+        return 'unknown'
+    }
+}
+
+/**
+ * The `extra` of `log` (spec 12.2, item 1): its JSON text and its flags. Text above `MAX_LOG_UNITS` is cut at a
+ * character border (never in a surrogate pair) and gets `EXTRA_CUT`; Rust cuts it again to 8 KiB of UTF-8, at a
+ * character border. A value that JSON cannot write (a cycle, a `bigint`, a function) is `[not JSON: <reason>]` with
+ * `EXTRA_INVALID` (plan 2, E5).
+ */
+function logExtra(extra) {
+    let text
+    try {
+        text = JSONStringify(extra)
+    } catch (error) {
+        return [`[not JSON: ${notJsonReason(error)}]`, EXTRA_INVALID]
+    }
+    if (typeof text !== 'string') return ['[not JSON: the value has no JSON form]', EXTRA_INVALID]
+    if (text.length <= MAX_LOG_UNITS) return [text, 0]
+    let end = MAX_LOG_UNITS
+    const last = StringCharCodeAt(text, end - 1)
+    if (last >= 0xd800 && last <= 0xdbff) end -= 1
+    return [StringSlice(text, 0, end), EXTRA_CUT]
+}
+
+/** One log call of `log` or `console`. A log call never throws and never changes the result of its call. */
+function emit(level, context, message, extra, fromConsole) {
+    try {
+        if (fromConsole) {
+            native.log(level, 'console', logCut(message), undefined, 0)
+            return
+        }
+        const contextText = logCut(logString(context))
+        const messageText = logCut(logString(message))
+        if (extra === undefined) {
+            native.log(level, contextText, messageText, undefined, 0)
+            return
+        }
+        const pair = logExtra(extra)
+        native.log(level, contextText, messageText, logCut(pair[0]), pair[1])
+    } catch {
+        try {
+            native.log(level, 'console', '[unprintable log call]', undefined, 0)
+        } catch {}
+    }
+}
+
+export const hooks = ObjectFreeze({
+    guard(collection, operation, run) {
+        register('guard', 'hooks.guard', collection, operation, null, null, run)
+    },
+    before(collection, operation, run) {
+        register('before', 'hooks.before', collection, operation, null, null, run)
+    },
+    beforeCommit(collection, run) {
+        register('beforeCommit', 'hooks.beforeCommit', collection, null, null, null, run)
+    },
+    after(collection, operation, run) {
+        register('after', 'hooks.after', collection, operation, null, null, run)
+    },
+})
+
+export const jobs = ObjectFreeze({
+    define(name, run, options) {
+        register('job', 'jobs.define', null, null, name, attemptsOf(options), run)
+    },
+    enqueue: inCallOnly('jobs.enqueue', enqueue),
+})
+
+// `jobs.enqueue` (spec 6.8 and 11.2; plan 2, E4).
+const MAX_JOB_DELAY = 30 * 86_400_000
+const MAX_JOB_KEY_BYTES = 255
+
+/** The bytes of `text` in UTF-8: a lone surrogate counts as the 3 bytes of its replacement. */
+function utf8Bytes(text) {
+    let bytes = 0
+    for (let i = 0; i < text.length; i++) {
+        const unit = StringCharCodeAt(text, i)
+        if (unit < 0x80) bytes += 1
+        else if (unit < 0x800) bytes += 2
+        else if (unit >= 0xd800 && unit <= 0xdbff && i + 1 < text.length) {
+            const next = StringCharCodeAt(text, i + 1)
+            if (next >= 0xdc00 && next <= 0xdfff) {
+                bytes += 4
+                i++
+            } else bytes += 3
+        } else bytes += 3
+    }
+    return bytes
+}
+
+/**
+ * `jobs.enqueue(name, payload, { delay, key })`: the id of the job (or of the waiting job with the same name and key).
+ * The checks come in this order: the name (a string, else `TypeError`; a defined job, else `unknown_job`), the delay (a
+ * finite number of milliseconds from 0 to 30 days, else `TypeError`), the key (a text of 1 to 255 bytes, else
+ * `TypeError`), the payload (JSON, else `invalid_row`). In a transaction (a hook, `db.transaction`) the job is part of
+ * it; else it is its own small write.
+ */
+async function enqueue(name, payload, options) {
+    if (typeof name !== 'string') throw typeError('jobs.enqueue', 'the name must be a string')
+    if (MapGet(jobNames, name) !== true) throw new FerrobaseError('unknown_job', `jobs.enqueue: no job is defined with the name ${name}`)
+    if (options !== undefined && (options === null || typeof options !== 'object')) {
+        throw typeError('jobs.enqueue', 'the options must be an object')
+    }
+    const delay = options === undefined || options.delay === undefined ? 0 : options.delay
+    if (typeof delay !== 'number' || !NumberIsFinite(delay) || delay < 0 || delay > MAX_JOB_DELAY) {
+        throw typeError('jobs.enqueue', `the delay must be a number of milliseconds from 0 to ${MAX_JOB_DELAY} (30 days)`)
+    }
+    const key = options === undefined || options.key === undefined ? null : options.key
+    if (key !== null && (typeof key !== 'string' || key.length === 0 || utf8Bytes(key) > MAX_JOB_KEY_BYTES)) {
+        throw typeError('jobs.enqueue', `the key must be a text of 1 to ${MAX_JOB_KEY_BYTES} bytes`)
+    }
+    let json
+    try {
+        // `JSON.stringify` first: it refuses a cycle and a `bigint`, on which the strict writer would recurse or pass.
+        JSONStringify(payload)
+        json = JSONStringify(plainValue(payload, 'payload'))
+    } catch {
+        throw new FerrobaseError('invalid_row', 'the payload of a job must be JSON')
+    }
+    const message = {
+        op: 'enqueue',
+        name: 'jobs.enqueue',
+        view: openTransactions > 0 ? 'tx' : 'ctx',
+        as: null,
+        job: name,
+        payload: json,
+        key,
+        delay: delay - (delay % 1),
+    }
+    return (await ask(message)).enqueued
+}
+
+// The database primitive (spec 6.3 to 6.6). Each database call is one request: a JSON text `{ op, name, view, as,
+// … }` that Rust serves for the call that runs (section 8.6). Rust decides what a request may do from the call that it
+// serves; the view in the text only names the object that made it (`global`: the module's `db`; `ctx`: the `db` of the
+// context, and `can` and `authorize` outside a transaction; `tx`: the handle of `db.transaction`).
+
+const FILTER = Symbol.for('ferrobase.filter')
+const SNAKE_CASE = /^[a-z][a-z0-9]*(_[a-z0-9]+)*$/
+const RegExpTest = uncurry(RegExp.prototype.test)
+const ObjectIsFrozen = Object.isFrozen
+const ObjectPrototype = Object.prototype
+const ReflectOwnKeys = Reflect.ownKeys
+const NumberIsFinite = Number.isFinite
+const OPERATIONS = ObjectFreeze(['read', 'create', 'update', 'delete'])
+const HOLDS_THE_WRITER = 'db is not available while a transaction is open: use ctx.db or tx; the call holds the single writer'
+
+// The transactions of the call that are open. A call on a shared thread has a runtime of its own, so this count is
+// the call's own (its writer scope).
+let openTransactions = 0
+
+// True while the call is a job run (a job with a job id): only its writes have keys (plan 2, Task 2B). `runCall` sets
+// it for each call of the runtime.
+let jobRun = false
+
+// The ids of a job run (spec 11.4). `jobRunId` is the job id, or null outside a job run and after a divergence. An id
+// of a run comes from the job id and a label: the write's order number k (`nextOrder` mirrors the numbers that Rust
+// gives: one for each record write outside a transaction and each `db.transaction`, with no own key) and the index of
+// the id within that write (`w:<k>:<i>`); the own key of a write (`o:<key>:<i>`); in a transaction, its label and a
+// count (`<label>:<n>`); a `newId()` outside a transaction, the next order number and a count (`n:<k>:<n>`). A replayed
+// write takes its number as the first run did, so unchanged code makes the same ids in each run.
+let jobRunId = null
+let nextOrder = 0
+let newIdCount = 0
+let txScope = null
+let txIndex = 0
+
+// The ids that this job run made from its job id (`makeId` with a label), so that a create with such an id says so
+// (`generated`): after a divergence Rust turns the create into an update of the row that an earlier run made with it.
+let runIds = new MapConstructor()
+
+/** A new id: the id of `label` in a job run, else a random ULID that Rust makes. */
+function makeId(label) {
+    if (jobRunId === null || label === null) return native.newId()
+    const id = native.jobId(jobRunId, label)
+    MapSet(runIds, id, true)
+    return id
+}
+
+/**
+ * The label of the write of a view (`view`, its own `key` or null) that is about to send its request: it takes the
+ * next order number as Rust does. Null outside a job run, after a divergence, and for a write in a transaction.
+ */
+function writeScope(view, key) {
+    if (!jobRun || jobRunId === null || view === 'tx') return null
+    if (key !== null) return `o:${key}`
+    newIdCount = 0
+    return `w:${nextOrder++}`
+}
+
+/**
+ * Gives each create op of `ops` with no id its id: from `scope` and its index in the write, or in a transaction from
+ * its label. In a job run a create whose id the run made (here, or by `newId()`) says so (`generated`): after a
+ * divergence Rust turns it into an update of the row that an earlier run made with that id (spec 11.4).
+ */
+function assignIds(view, ops, scope) {
+    let index = 0
+    for (let i = 0; i < ops.length; i++) {
+        const op = ops[i]
+        if (op.create === undefined) continue
+        if (op.record.id !== undefined) {
+            if (jobRun && MapGet(runIds, op.record.id) === true) defineValue(op, 'generated', true)
+            continue
+        }
+        let label = null
+        if (view === 'tx') label = txScope === null ? null : `${txScope}:${txIndex++}`
+        else if (scope !== null) label = `${scope}:${index++}`
+        defineValue(op.record, 'id', makeId(label))
+        if (label !== null && jobRunId !== null) defineValue(op, 'generated', true)
+    }
+}
+
+// A write key: 16 to 64 characters of `[A-Za-z0-9_-]` (`WriteKey::parse`).
+const WRITE_KEY = /^[A-Za-z0-9_-]{16,64}$/
+
+function typeError(name, message) {
+    return new TypeErrorConstructor(`${name}: ${message}`)
+}
+
+/**
+ * The own key of a write of a job run, from the options of the write (`{ key }`), or null. A key outside a job run, a
+ * key of a write in a transaction, and a key that is not a write key are a `TypeError` that names `key`.
+ */
+function writeKeyOption(name, view, options) {
+    if (options === undefined) return null
+    if (options === null || typeof options !== 'object') throw typeError(name, 'the options must be an object')
+    const key = options.key
+    if (key === undefined) return null
+    if (!jobRun) throw typeError(name, 'only a job run has write keys: key works in a job only')
+    if (view === 'tx') throw typeError(name, 'a write in a transaction has the key of its transaction: give key to db.transaction')
+    if (typeof key !== 'string' || !RegExpTest(WRITE_KEY, key)) {
+        throw typeError(name, 'the key must be 16 to 64 characters of A-Z, a-z, 0-9, "_" and "-"')
+    }
+    return key
+}
+
+/** Appends `value` to the array `list` with no call of a replaceable method. */
+function append(list, value) {
+    defineValue(list, list.length, value)
+}
+
+function invalidRow(field, why) {
+    return new FerrobaseError('invalid_row', `the value of the field ${field} ${why}: it cannot be stored`, { field })
+}
+
+function isPlainObject(value) {
+    if (value === null || typeof value !== 'object' || ArrayIsArray(value)) return false
+    const prototype = ReflectGetPrototypeOf(value)
+    return prototype === ObjectPrototype || prototype === null
+}
+
+/**
+ * The strict writer of a value of a record: null, a boolean, a finite number, a string, an array or a plain object of
+ * those. Each other value (`undefined`, a function, a symbol, a `bigint`, a number that is not finite, a `Date`, a
+ * `Map`) throws `invalid_row` with the field.
+ */
+function plainValue(value, field) {
+    if (value === null) return null
+    const type = typeof value
+    if (type === 'string' || type === 'boolean') return value
+    if (type === 'number') {
+        if (!NumberIsFinite(value)) throw invalidRow(field, 'is not a finite number')
+        return value
+    }
+    if (type === 'object' && ArrayIsArray(value)) {
+        const list = []
+        for (let i = 0; i < value.length; i++) append(list, plainValue(value[i], field))
+        return list
+    }
+    if (type === 'object') {
+        if (!isPlainObject(value)) throw invalidRow(field, 'is not a plain object or an array')
+        const object = {}
+        const keys = ReflectOwnKeys(value)
+        for (let i = 0; i < keys.length; i++) {
+            if (typeof keys[i] === 'string') defineValue(object, keys[i], plainValue(value[keys[i]], field))
+        }
+        return object
+    }
+    throw invalidRow(field, `is ${type === 'undefined' ? 'undefined' : 'a ' + type}`)
+}
+
+/** A record for the data core: an object whose values pass the strict writer. */
+function recordValue(name, record) {
+    if (!isPlainObject(record)) throw typeError(name, 'the record must be a plain object')
+    const out = {}
+    const keys = ReflectOwnKeys(record)
+    for (let i = 0; i < keys.length; i++) {
+        if (typeof keys[i] === 'string') defineValue(out, keys[i], plainValue(record[keys[i]], keys[i]))
+    }
+    return out
+}
+
+/**
+ * The record or the `set` of a write, and the record of a check: as `recordValue`, with no `_version`. A record that
+ * the database returned has `_version`, and a write ignores it (spec 6.2), so such a record can be written back.
+ */
+function writeValue(name, record) {
+    const out = recordValue(name, record)
+    ReflectDeleteProperty(out, '_version')
+    return out
+}
+
+function collectionArg(name, collection) {
+    if (typeof collection !== 'string') throw typeError(name, 'the collection must be a string')
+    return collection
+}
+
+function idArg(name, target) {
+    if (typeof target === 'string') return target
+    if (target !== null && typeof target === 'object' && typeof target.id === 'string') return target.id
+    throw typeError(name, 'the id must be a string, or a record with a string id')
+}
+
+function userArg(name, user) {
+    if (user === null || typeof user !== 'object' || typeof user.id !== 'string' || typeof user.role !== 'string') {
+        throw typeError(name, 'the user must be an object with a string id and a string role')
+    }
+    return { id: user.id, role: user.role }
+}
+
+function messageOf(error) {
+    if (error !== null && typeof error === 'object' && typeof error.message === 'string') return error.message
+    return StringConstructor(error)
+}
+
+/** The JSON of a `where`: a filter object of the builder (its JSON writer), or a plain object, sent as it is. */
+function whereValue(name, collection, where) {
+    if (where === null || typeof where !== 'object') throw typeError(name, 'where must be a filter or a plain object')
+    const write = where[FILTER]
+    if (typeof write === 'function') {
+        let made
+        try {
+            made = write()
+        } catch (error) {
+            throw new FerrobaseError('invalid_expression', `${name}: ${messageOf(error)}`)
+        }
+        if (made.address !== undefined && made.address !== collection) {
+            throw new FerrobaseError('invalid_expression', `${name}: the filter is of the collection ${made.address}, not of ${collection}`)
+        }
+        return made.json
+    }
+    if (!isPlainObject(where)) throw typeError(name, 'where must be a filter or a plain object')
+    return plainValue(where, 'where')
+}
+
+function findOptions(name, collection, options) {
+    const out = { where: null, orderBy: null, limit: null }
+    if (options === undefined || options === null) return out
+    if (typeof options !== 'object') throw typeError(name, 'the options must be an object')
+    if (options.where !== undefined && options.where !== null) out.where = whereValue(name, collection, options.where)
+    if (options.orderBy !== undefined) {
+        if (!ArrayIsArray(options.orderBy)) throw typeError(name, 'orderBy must be an array')
+        out.orderBy = plainValue(options.orderBy, 'orderBy')
+    }
+    if (options.limit !== undefined) {
+        if (typeof options.limit !== 'number' || !NumberIsFinite(options.limit)) throw typeError(name, 'limit must be a number')
+        out.limit = options.limit
+    }
+    return out
+}
+
+function opValue(name, item) {
+    if (item === null || typeof item !== 'object') throw typeError(name, 'each item must be an object')
+    if (item.create !== undefined) {
+        const record = writeValue(name, item.record)
+        return { create: collectionArg(name, item.create), record }
+    }
+    if (item.update !== undefined) return { update: collectionArg(name, item.update), id: idArg(name, item.id), set: writeValue(name, item.set) }
+    if (item.delete !== undefined) return { delete: collectionArg(name, item.delete), id: idArg(name, item.id) }
+    throw typeError(name, 'an item has create, update or delete')
+}
+
+/**
+ * Sends one request and gives the answer object; an answer with an error throws its `FerrobaseError`. An answer that
+ * says that the job run diverged (spec 11.4) makes the ids of the rest of the run random.
+ */
+async function ask(message) {
+    const answer = JSONParse(await native.request(JSONStringify(message)))
+    if (answer.diverged === true) jobRunId = null
+    if (answer.error !== undefined) {
+        const error = answer.error
+        throw new FerrobaseError(error.code, error.message, {
+            field: error.field === null ? undefined : error.field,
+            reason: error.reason === null ? undefined : error.reason,
+        })
+    }
+    return answer
+}
+
+/** Throws before anything when the module's `db` is used while a transaction of the call is open (spec 8.6). */
+function checkScope(name, view) {
+    if (view === 'global' && openTransactions > 0) throw unavailable(name, HOLDS_THE_WRITER)
+}
+
+/** The value of a bound parameter of `sql`: an array or a plain object binds as its JSON text. */
+function sqlParam(name, value) {
+    if (value === null || typeof value === 'boolean' || typeof value === 'string') return value
+    if (typeof value === 'number') {
+        if (!NumberIsFinite(value)) throw typeError(name, 'a value is a number that is not finite')
+        return value
+    }
+    if (ArrayIsArray(value) || isPlainObject(value)) return JSONStringify(plainValue(value, 'value'))
+    throw typeError(name, 'a value is null, a boolean, a number, a string, an array or a plain object')
+}
+
+/** The text and the values of a tagged template; anything else is a `TypeError`. */
+function sqlRequest(name, strings, values) {
+    if (!ArrayIsArray(strings) || !ObjectIsFrozen(strings) || !ArrayIsArray(strings.raw) || strings.length !== values.length + 1) {
+        throw typeError(name, 'sql takes a tagged template only: db.sql`SELECT ... ${value}`')
+    }
+    let text = ''
+    const params = []
+    for (let i = 0; i < strings.length; i++) {
+        if (typeof strings[i] !== 'string') throw typeError(name, 'sql takes a tagged template only')
+        text += strings[i]
+        if (i < values.length) {
+            // A plain `?`: the data core takes only plain markers, bound in order (Task 10).
+            text += '?'
+            append(params, sqlParam(name, values[i]))
+        }
+    }
+    return { text, params }
+}
+
+/**
+ * A view of the database: `view` is `global`, `ctx` or `tx`; `as` is the user of `db.as(user)`, or null. `prefix`
+ * names the functions in messages (`db` or `tx`).
+ */
+function makeView(view, as, prefix) {
+    const name = (fn) => `${prefix}${as === null ? '' : '.as(user)'}.${fn}`
+    const request = (fn, op, fields) => {
+        const message = { op, name: name(fn), view, as }
+        const keys = ReflectOwnKeys(fields)
+        for (let i = 0; i < keys.length; i++) defineValue(message, keys[i], fields[keys[i]])
+        return ask(message)
+    }
+    // `key` is the own key of a write of a job run, or null (`writeKeyOption`).
+    // The checks of the write are done: it takes its order number and its ids (`writeScope`, `assignIds`), then sends.
+    const write = async (fn, ops, key) => {
+        assignIds(view, ops, writeScope(view, key))
+        return (await request(fn, 'write', { ops, key })).written
+    }
+    // Each function checks its arguments and sends its request before its first `await`, in the turn of its caller.
+    const functions = {
+        async get(collection, id) {
+            checkScope(name('get'), view)
+            const fields = { collection: collectionArg(name('get'), collection), id: idArg(name('get'), id) }
+            return (await request('get', 'get', fields)).record
+        },
+        async find(collection, options) {
+            checkScope(name('find'), view)
+            collectionArg(name('find'), collection)
+            const fields = findOptions(name('find'), collection, options)
+            defineValue(fields, 'collection', collection)
+            return (await request('find', 'find', fields)).records
+        },
+        async create(collection, record, options) {
+            checkScope(name('create'), view)
+            collectionArg(name('create'), collection)
+            const row = writeValue(name('create'), record)
+            const key = writeKeyOption(name('create'), view, options)
+            return (await write('create', [{ create: collection, record: row }], key))[0]
+        },
+        async update(collection, target, set, options) {
+            checkScope(name('update'), view)
+            const op = { update: collectionArg(name('update'), collection), id: idArg(name('update'), target), set: writeValue(name('update'), set) }
+            return (await write('update', [op], writeKeyOption(name('update'), view, options)))[0]
+        },
+        async delete(collection, target, options) {
+            checkScope(name('delete'), view)
+            const op = { delete: collectionArg(name('delete'), collection), id: idArg(name('delete'), target) }
+            await write('delete', [op], writeKeyOption(name('delete'), view, options))
+        },
+        async batch(items, options) {
+            checkScope(name('batch'), view)
+            if (!ArrayIsArray(items)) throw typeError(name('batch'), 'the argument must be an array of ops')
+            const ops = []
+            for (let i = 0; i < items.length; i++) append(ops, opValue(name('batch'), items[i]))
+            await write('batch', ops, writeKeyOption(name('batch'), view, options))
+        },
+        async sql(strings, ...values) {
+            if (as !== null) throw unavailable(name('sql'), 'raw SQL needs full authority; db.as(user) has no sql')
+            checkScope(name('sql'), view)
+            return (await request('sql', 'sql', sqlRequest(name('sql'), strings, values))).rows
+        },
+    }
+    if (as === null) {
+        defineValue(functions, 'as', (user) => makeView(view, userArg(`${prefix}.as`, user), prefix))
+    }
+    if (view === 'global' && as === null) defineValue(functions, 'transaction', transaction)
+    const guarded = {}
+    const keys = ReflectOwnKeys(functions)
+    for (let i = 0; i < keys.length; i++) defineValue(guarded, keys[i], inCallOnly(name(keys[i]), functions[keys[i]]))
+    return ObjectFreeze(guarded)
+}
+
+/** `run` as a function that throws `unavailable_here` at once outside a call: at the load, so that each runtime gets
+ * the same table. */
+function inCallOnly(name, run) {
+    return function (...args) {
+        if (!native.inCall()) throw unavailable(name, AT_LOAD)
+        return ReflectApply(run, undefined, args)
+    }
+}
+
+/** The handle of an open transaction of the call (spec 6.4): the API of `db`, with no `transaction`. */
+const txDb = makeView('tx', null, 'tx')
+
+/**
+ * `db.transaction(run)` (spec 6.4 and 8.5): Rust takes the write runtime of the hooks and then opens the transaction;
+ * `run(tx)`'s result commits it, a throw rolls it back and is thrown again. In a job run the transaction is one write
+ * with a key (`{ key }` in `options`, or its order number; plan 2, Task 2B), which Rust looks up at the begin: when the
+ * key holds an answer, `run` does not run again, and the result is the JSON value of `run`'s result in the run that
+ * committed (spec 11.4). So in a job run the result of `run` must be JSON: the commit stores it with the key.
+ */
+async function transaction(run, options) {
+    if (typeof run !== 'function') throw typeError('db.transaction', 'the argument must be a function')
+    checkScope('db.transaction', 'global')
+    const key = writeKeyOption('db.transaction', 'global', options)
+    // The transaction takes its order number as the first run did, also when its key holds an answer.
+    const scope = writeScope('global', key)
+    const begun = await ask({ op: 'begin', name: 'db.transaction', view: 'global', as: null, key })
+    if (begun.replayed !== undefined) return JSONParse(begun.replayed)
+    openTransactions++
+    txScope = scope
+    txIndex = 0
+    let result
+    let stored = null
+    try {
+        result = await run(txDb)
+        if (jobRun) stored = storedResult(result)
+    } catch (error) {
+        openTransactions--
+        txScope = null
+        try {
+            await ask({ op: 'rollback', name: 'tx.rollback', view: 'tx', as: null })
+        } catch {}
+        throw error
+    }
+    openTransactions--
+    txScope = null
+    await ask({ op: 'commit', name: 'tx.commit', view: 'tx', as: null, result: stored })
+    return result
+}
+
+/** The JSON text of the result of the callback of a `db.transaction` of a job run, which its key stores. */
+function storedResult(result) {
+    let text
+    try {
+        text = JSONStringify(result)
+    } catch {
+        throw typeError('db.transaction', 'in a job run the result of the callback must be JSON: its key stores it')
+    }
+    return text === undefined ? 'null' : text
+}
+
+export const db = makeView('global', null, 'db')
+
+/** The request of `can` and `authorize`: inside a transaction of the call it reads that transaction (spec 6.6). */
+function check(name, user, operation, collection, record, set) {
+    const checked = userArg(name, user)
+    let known = false
+    for (let i = 0; i < OPERATIONS.length; i++) known = known || OPERATIONS[i] === operation
+    if (!known) throw typeError(name, 'the operation must be read, create, update or delete')
+    const message = {
+        op: 'check',
+        name,
+        view: openTransactions > 0 ? 'tx' : 'ctx',
+        as: null,
+        user: checked,
+        operation,
+        collection: collectionArg(name, collection),
+        record: writeValue(name, record),
+        set: set === undefined || set === null ? null : writeValue(name, set),
+    }
+    return ask(message)
+}
+
+export const can = inCallOnly('can', async (user, operation, collection, record, set) => {
+    return (await check('can', user, operation, collection, record, set)).allowed
+})
+
+export const authorize = inCallOnly('authorize', async (user, operation, collection, record, set) => {
+    const answer = await check('authorize', user, operation, collection, record, set)
+    if (!answer.allowed) throw new FerrobaseError('rule_denied', 'this write is not permitted')
+})
+
+/** `throw reject(code, message, { field })` (spec 6.7): `code` is the app's code, in `snake_case`. */
+export function reject(code, message, options) {
+    if (typeof code !== 'string' || !RegExpTest(SNAKE_CASE, code)) throw typeError('reject', 'the code must be snake_case text')
+    const field = options !== undefined && options !== null && typeof options.field === 'string' ? options.field : undefined
+    return new FerrobaseError('rejected', StringConstructor(message), { reason: code, field })
+}
+
+/**
+ * A ULID that Rust makes (spec 6.7). In a job run (spec 11.4): in a transaction the next id of its label; else the next
+ * id before the next order number (`n:<k>:<n>`).
+ */
+export function newId() {
+    if (jobRunId === null) return native.newId()
+    if (openTransactions > 0 && txScope !== null) return makeId(`${txScope}:${txIndex++}`)
+    return makeId(`n:${nextOrder}:${newIdCount++}`)
+}
+
+/** The `db` of a guard: `get` and `find`, which read as the user of the write. */
+const guardDb = (() => {
+    const view = makeView('ctx', null, 'db')
+    return ObjectFreeze({ get: view.get, find: view.find })
+})()
+
+/** The `db` of a `before` or `beforeCommit` hook: the transaction of its write. */
+const hookDb = makeView('ctx', null, 'db')
+
+/** The `db` of the context of a call of `kind`. */
+function dbFor(kind) {
+    if (kind === 'guard') return guardDb
+    if (kind === 'before' || kind === 'beforeCommit') return hookDb
+    return db
+}
+
+/**
+ * The entry function of the calls. Rust calls it with the kind and the index of the registration and the context
+ * object as JSON text; its promise gives the JSON text of the result (`null` for `undefined`), and for a create or
+ * update `before` hook the JSON text of the record after the call. The function of the registration runs at once, so
+ * that its synchronous part is in the first turn of the call.
+ */
+async function runCall(kind, index, input) {
+    const entry = MapGet(table, index)
+    if (entry === undefined || entry.kind !== kind) {
+        throw new ErrorConstructor(`the call names the ${kind} function ${index}, which the table does not have`)
+    }
+    if (typeof entry.run !== 'function') {
+        throw new TypeErrorConstructor(`the ${kind} registration ${index} has no function`)
+    }
+    const context = JSONParse(input)
+    // Read before the function runs: the function can change its context. Rust checks it again for each key.
+    jobRun = kind === 'job' && context.job !== null && typeof context.job === 'object' && typeof context.job.id === 'string'
+    jobRunId = jobRun ? context.job.id : null
+    runIds = new MapConstructor()
+    nextOrder = 0
+    newIdCount = 0
+    txScope = null
+    txIndex = 0
+    defineValue(context, 'db', dbFor(kind))
+    const value = await entry.run(context)
+    const result = JSONStringify(value)
+    let record = null
+    if (kind === 'before' && (entry.operation === 'create' || entry.operation === 'update')) {
+        // The strict writer: a value that cannot be stored is `invalid_row` with its field, not a dropped key.
+        if (isPlainObject(context.record)) record = JSONStringify(recordValue('the record of a before hook', context.record))
+    }
+    return { __proto__: null, result: result === undefined ? 'null' : result, record }
+}
+
+native.setEntry(runCall)
+
+export const log = ObjectFreeze({
+    debug(context, message, extra) {
+        emit('debug', context, message, extra)
+    },
+    info(context, message, extra) {
+        emit('info', context, message, extra)
+    },
+    warn(context, message, extra) {
+        emit('warn', context, message, extra)
+    },
+    error(context, message, extra) {
+        emit('error', context, message, extra)
+    },
+})
+
+// The globals of part 3a (spec 6.7).
+
+function consoleCall(...args) {
+    let line = ''
+    for (let i = 0; i < args.length && line.length <= MAX_LOG_UNITS; i++) {
+        if (i > 0) line += ' '
+        // Each part is cut first, so that a call costs no more than the cut of its text.
+        line += logCut(logText(args[i]))
+    }
+    emit('info', 'console', line, undefined, true)
+}
+
+const console = {
+    log: consoleCall,
+    info: consoleCall,
+    warn: consoleCall,
+    error: consoleCall,
+    debug: consoleCall,
+}
+
+const INTEGER_TAGS = ObjectFreeze([
+    'Int8Array',
+    'Uint8Array',
+    'Uint8ClampedArray',
+    'Int16Array',
+    'Uint16Array',
+    'Int32Array',
+    'Uint32Array',
+    'BigInt64Array',
+    'BigUint64Array',
+])
+
+function isIntegerTag(tag) {
+    for (let i = 0; i < INTEGER_TAGS.length; i++) {
+        if (INTEGER_TAGS[i] === tag) return true
+    }
+    return false
+}
+
+function getRandomValues(view) {
+    if (!isIntegerTag(TypedArrayTag(view))) {
+        throw new TypeErrorConstructor('crypto.getRandomValues: the argument must be an integer typed array')
+    }
+    const length = TypedArrayByteLength(view)
+    if (length > 65536) {
+        throw new DOMExceptionConstructor(`crypto.getRandomValues: ${length} bytes is more than the limit of 65536`, 'QuotaExceededError')
+    }
+    const target = new Uint8ArrayConstructor(TypedArrayBuffer(view), TypedArrayByteOffset(view), length)
+    TypedArraySet(target, new Uint8ArrayConstructor(native.randomBytes(length)))
+    return view
+}
+
+function randomUUID() {
+    const bytes = getRandomValues(new Uint8ArrayConstructor(16))
+    bytes[6] = (bytes[6] & 0x0f) | 0x40
+    bytes[8] = (bytes[8] & 0x3f) | 0x80
+    let hex = ''
+    for (let i = 0; i < 16; i++) hex += StringPadStart(NumberToString(bytes[i], 16), 2, '0')
+    return `${StringSlice(hex, 0, 8)}-${StringSlice(hex, 8, 12)}-${StringSlice(hex, 12, 16)}-${StringSlice(hex, 16, 20)}-${StringSlice(hex, 20)}`
+}
+
+const crypto = { getRandomValues, randomUUID }
+
+class TextEncoder {
+    get encoding() {
+        return 'utf-8'
+    }
+
+    encode(input = '') {
+        const text = StringConstructor(input)
+        const bytes = new Uint8ArrayConstructor(text.length * 3)
+        let at = 0
+        for (let i = 0; i < text.length; i++) {
+            let point = StringCodePointAt(text, i)
+            if (point > 0xffff) i++
+            if (point >= 0xd800 && point <= 0xdfff) point = 0xfffd
+            if (point < 0x80) {
+                bytes[at++] = point
+            } else if (point < 0x800) {
+                bytes[at++] = 0xc0 | (point >> 6)
+                bytes[at++] = 0x80 | (point & 0x3f)
+            } else if (point < 0x10000) {
+                bytes[at++] = 0xe0 | (point >> 12)
+                bytes[at++] = 0x80 | ((point >> 6) & 0x3f)
+                bytes[at++] = 0x80 | (point & 0x3f)
+            } else {
+                bytes[at++] = 0xf0 | (point >> 18)
+                bytes[at++] = 0x80 | ((point >> 12) & 0x3f)
+                bytes[at++] = 0x80 | ((point >> 6) & 0x3f)
+                bytes[at++] = 0x80 | (point & 0x3f)
+            }
+        }
+        const result = new Uint8ArrayConstructor(at)
+        TypedArraySet(result, new Uint8ArrayConstructor(TypedArrayBuffer(bytes), 0, at))
+        return result
+    }
+}
+
+const UTF_8_LABELS = ObjectFreeze(['utf-8', 'utf8', 'unicode-1-1-utf-8'])
+
+function isUtf8Label(label) {
+    const name = StringToLowerCase(StringTrim(StringConstructor(label)))
+    for (let i = 0; i < UTF_8_LABELS.length; i++) {
+        if (UTF_8_LABELS[i] === name) return true
+    }
+    return false
+}
+
+function bytesOf(input) {
+    if (input === undefined) return new Uint8ArrayConstructor(0)
+    if (ArrayBufferIsView(input)) {
+        if (TypedArrayTag(input) !== undefined) {
+            return new Uint8ArrayConstructor(TypedArrayBuffer(input), TypedArrayByteOffset(input), TypedArrayByteLength(input))
+        }
+        return new Uint8ArrayConstructor(DataViewBuffer(input), DataViewByteOffset(input), DataViewByteLength(input))
+    }
+    try {
+        ArrayBufferByteLength(input)
+        return new Uint8ArrayConstructor(input)
+    } catch {}
+    try {
+        SharedArrayBufferByteLength(input)
+        return new Uint8ArrayConstructor(input)
+    } catch {}
+    throw new TypeErrorConstructor('TextDecoder.decode: the input must be an ArrayBuffer or a view of one')
+}
+
+class TextDecoder {
+    #fatal
+    #ignoreBOM
+
+    constructor(label = 'utf-8', options = {}) {
+        if (!isUtf8Label(label)) {
+            throw new RangeErrorConstructor(`TextDecoder: the encoding ${StringConstructor(label)} is not supported; only utf-8 is`)
+        }
+        this.#fatal = !!options?.fatal
+        this.#ignoreBOM = !!options?.ignoreBOM
+    }
+
+    get encoding() {
+        return 'utf-8'
+    }
+
+    get fatal() {
+        return this.#fatal
+    }
+
+    get ignoreBOM() {
+        return this.#ignoreBOM
+    }
+
+    /** The UTF-8 decoder of the Encoding Standard, with no stream state. */
+    decode(input, options) {
+        if (options?.stream) throw new TypeErrorConstructor('TextDecoder.decode: the stream option is not supported')
+        const bytes = bytesOf(input)
+        const units = new Uint16ArrayConstructor(4096)
+        let count = 0
+        let text = ''
+        const flush = () => {
+            text += ReflectApply(StringFromCharCode, null, new Uint16ArrayConstructor(TypedArrayBuffer(units), 0, count))
+            count = 0
+        }
+        const push = (point) => {
+            if (count >= 4094) flush()
+            if (point > 0xffff) {
+                point -= 0x10000
+                units[count++] = 0xd800 | (point >> 10)
+                units[count++] = 0xdc00 | (point & 0x3ff)
+            } else {
+                units[count++] = point
+            }
+        }
+        const bad = () => {
+            if (this.#fatal) throw new TypeErrorConstructor('TextDecoder.decode: the input is not valid UTF-8')
+            push(0xfffd)
+        }
+        let point = 0
+        let needed = 0
+        let seen = 0
+        let lower = 0x80
+        let upper = 0xbf
+        for (let i = 0; i < bytes.length; i++) {
+            const byte = bytes[i]
+            if (needed === 0) {
+                if (byte <= 0x7f) {
+                    push(byte)
+                } else if (byte >= 0xc2 && byte <= 0xdf) {
+                    needed = 1
+                    point = byte & 0x1f
+                } else if (byte >= 0xe0 && byte <= 0xef) {
+                    if (byte === 0xe0) lower = 0xa0
+                    if (byte === 0xed) upper = 0x9f
+                    needed = 2
+                    point = byte & 0x0f
+                } else if (byte >= 0xf0 && byte <= 0xf4) {
+                    if (byte === 0xf0) lower = 0x90
+                    if (byte === 0xf4) upper = 0x8f
+                    needed = 3
+                    point = byte & 0x07
+                } else {
+                    bad()
+                }
+                continue
+            }
+            if (byte < lower || byte > upper) {
+                point = 0
+                needed = 0
+                seen = 0
+                lower = 0x80
+                upper = 0xbf
+                bad()
+                i--
+                continue
+            }
+            lower = 0x80
+            upper = 0xbf
+            point = (point << 6) | (byte & 0x3f)
+            seen++
+            if (seen === needed) {
+                push(point)
+                point = 0
+                needed = 0
+                seen = 0
+            }
+        }
+        if (needed !== 0) bad()
+        flush()
+        if (!this.#ignoreBOM && StringCharCodeAt(text, 0) === 0xfeff) return StringSlice(text, 1)
+        return text
+    }
+}
+
+function unavailableGlobal(name) {
+    return function () {
+        throw unavailable(name, 'part 3a of the server has no network and no timers')
+    }
+}
+
+const globals = [
+    ['console', console],
+    ['crypto', crypto],
+    ['TextEncoder', TextEncoder],
+    ['TextDecoder', TextDecoder],
+    ['fetch', unavailableGlobal('fetch')],
+    ['setTimeout', unavailableGlobal('setTimeout')],
+    ['setInterval', unavailableGlobal('setInterval')],
+    ['clearTimeout', unavailableGlobal('clearTimeout')],
+    ['clearInterval', unavailableGlobal('clearInterval')],
+]
+
+for (let i = 0; i < globals.length; i++) {
+    ReflectDefineProperty(globalThis, globals[i][0], { __proto__: null, value: globals[i][1], writable: true, configurable: true, enumerable: false })
+}
+
+// A high-resolution clock is not in the list of section 6.7: `Date` is the clock of server code.
+delete globalThis.performance
+
+// The test-only object `__test` (feature `test-support`). Its functions work at a load too.
+// - wait(name): a request with the text `wait:<name>` that the test answers; a promise of the answer.
+// - mark(name): the event `Request` with the text `mark:<name>`; nothing awaits an answer, and no request stays open.
+// - block(name): the event `Request` with the text `block:<name>`, then the thread waits until the test opens the gate.
+// - loads(): the number of loads of the bundle on the thread.
+// - flag(name): true while the test sets the flag `name`.
+// - panic(): a panic in a native function.
+// - leak(): keeps a JS value of the runtime in Rust, in a cell that the drop of the runtime does not clear.
+if (native.test !== undefined) {
+    const test = native.test
+    const testObject = ObjectFreeze({
+        wait(name) {
+            return native.request('wait:' + StringConstructor(name))
+        },
+        mark(name) {
+            test.mark('mark:' + StringConstructor(name))
+        },
+        block(name) {
+            test.block(StringConstructor(name))
+        },
+        loads() {
+            return test.loads()
+        },
+        flag(name) {
+            return test.flag(StringConstructor(name))
+        },
+        panic() {
+            test.panic()
+        },
+        leak() {
+            test.leak()
+        },
+    })
+    ReflectDefineProperty(globalThis, '__test', { __proto__: null, value: testObject, writable: false, configurable: false, enumerable: false })
+}
+
+
+

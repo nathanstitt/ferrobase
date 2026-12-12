@@ -1,0 +1,1081 @@
+//! The dev session (`docs/specs/2026-12-07-build-5d-web-dev-design.md`, sections 6, 10, 12 to 14 and 17): one loop
+//! from a change batch to the events and the frames of the pages. Each test drives a `ChannelSource` and waits on the
+//! events of the session, the frames of a dev socket and HTTP answers, never on time.
+//!
+//! The app is a copy of `e2e/fixture-dev` with these files added in the copy (the fixture itself does not change):
+//! - `global.css`: Tailwind and one rule, imported by `app/_layout.tsx` (which the copy writes again with the import);
+//! - `public/hello.txt`: a public file;
+//! - `app/about.tsx`: a second route;
+//! - `lib/env.ts`: a public env value, imported by `app/index.tsx` (which the copy writes again with the import).
+#[path = "common/dev.rs"]
+#[expect(dead_code, reason = "the harness is shared with tests/dev_backend.rs, which uses the hooks of the backend")]
+mod dev;
+
+use std::path::{Path, PathBuf};
+
+use dev::{DevSocket, Harness, repo};
+use ferrobase::dev::events::{BuildState, Event};
+use ferrobase::dev::rules::Action;
+use ferrobase::dev::session::Turn;
+use serde_json::{Value, json};
+
+const GLOBAL_CSS: &str = "@import 'tailwindcss';\n\n.dev-rule {\n    margin: 7px;\n}\n";
+const LAYOUT: &str = "import { Slot } from 'one'\nimport '../global.css'\n\nexport default function Layout() {\n    return <Slot />\n}\n";
+const INDEX: &str = "import { Counter } from './Counter'\nimport { envValue } from '../lib/env'\n\nexport default function Home() {\n    return (\n        <div data-env={envValue}>\n            <Counter />\n        </div>\n    )\n}\n";
+const ABOUT: &str = "export default function About() {\n    return <p>ABOUT_PAGE</p>\n}\n";
+const ENV: &str = "export const envValue = process.env.FERROBASE_PUBLIC_X ?? 'none'\n";
+
+/// The files that the tests add to the copy of the fixture.
+const ADDED: [(&str, &str); 6] = [
+    ("global.css", GLOBAL_CSS),
+    ("app/_layout.tsx", LAYOUT),
+    ("public/hello.txt", "HELLO_ONE\n"),
+    ("app/about.tsx", ABOUT),
+    ("lib/env.ts", ENV),
+    ("app/index.tsx", INDEX),
+];
+
+fn fixture() -> PathBuf {
+    repo().join("e2e/fixture-dev")
+}
+
+/// A session whose `event` skips the `backend` events: these tests are of the web steps (`tests/dev_backend.rs` has the
+/// backend procedure), and a config file is a Server path too.
+fn web_only(mut h: Harness) -> Harness {
+    h.web_only = true;
+    h
+}
+
+/// A session with Fast Refresh (stage 2, Task 30).
+async fn start() -> Harness {
+    web_only(Harness::start(&fixture(), &ADDED, |options| options.fast_refresh = true).await)
+}
+
+/// A session as `--no-fast-refresh` gives it.
+async fn start_with_no_fast_refresh() -> Harness {
+    web_only(Harness::start(&fixture(), &ADDED, |options| options.fast_refresh = false).await)
+}
+
+/// The URL of the `js` part of an `update` frame, and the name of its file: the payload path of the engine `engine`
+/// (the correction after the review of Task 21: `/__ferrobase/dev/payload/<engine>/<file>`).
+fn patch_url(frame: &Value, engine: u64) -> (String, String) {
+    let url = frame["js"]["url"].as_str().unwrap_or_else(|| panic!("no js part: {frame}")).to_string();
+    let file = url.strip_prefix(&format!("/__ferrobase/dev/payload/{engine}/")).unwrap_or_else(|| panic!("{frame}")).to_string();
+    (url, file)
+}
+
+/// The `built` event, or a panic with the event that came.
+fn built(event: Event) -> (u64, Vec<String>, Action, Value) {
+    match event {
+        Event::Built { build, changed, action, react_compiler, .. } => {
+            (build, changed, action, serde_json::to_value(react_compiler).unwrap())
+        }
+        other => panic!("not built: {other:?}"),
+    }
+}
+
+/// The `failed` event's errors as JSON, or a panic.
+fn failed(event: Event) -> Vec<Value> {
+    match event {
+        Event::Failed { errors, .. } => errors.iter().map(|e| serde_json::to_value(e).unwrap()).collect(),
+        other => panic!("not failed: {other:?}"),
+    }
+}
+
+/// `Counter.tsx` of the fixture with `marker` in place of `count:`.
+fn counter(_h: &Harness, marker: &str) -> String {
+    std::fs::read_to_string(fixture().join("app/Counter.tsx")).unwrap().replace("count:", marker)
+}
+
+/// A socket that opened the home page.
+async fn page_on_home(h: &mut Harness) -> DevSocket {
+    let (mut socket, ready) = h.socket().await;
+    assert_eq!(ready["t"], "ready", "{ready}");
+    h.visit(&mut socket, "app/index.tsx").await;
+    socket
+}
+
+/// The blocker fix of Task 30 (spec 22): with Fast Refresh the page runs the refresh script before the entry, and the
+/// site serves it (through the same request checks as each path); with no Fast Refresh there is neither. A new engine
+/// keeps it.
+#[tokio::test]
+async fn the_page_runs_the_refresh_script_before_the_entry() {
+    let script = r#"<script type="module" src="/__ferrobase/dev/refresh.js"></script>"#;
+    let mut h = start().await;
+    let (_, html) = h.get("/").await;
+    let refresh = html.find(script).unwrap_or_else(|| panic!("no refresh script: {html}"));
+    let entry = html.find(r#"<script type="module" src="/assets/entry.js"></script>"#).unwrap();
+    assert!(refresh < entry, "{html}");
+    let (status, code) = h.get("/__ferrobase/dev/refresh.js").await;
+    assert_eq!(status, 200, "{code}");
+    assert!(code.contains("RefreshRuntime.injectIntoGlobalHook(globalThis);"), "{code}");
+    let (status, _) = h.raw(&format!("GET /__ferrobase/dev/refresh.js HTTP/1.1\r\nHost: evil.com:{}", h.port)).await;
+    assert_eq!(status, 403);
+    h.send_one(h.write("pnpm-lock.yaml", "lockfileVersion: '9.0'\n"));
+    assert_eq!(built(h.event().await).2, Action::Reload);
+    assert!(h.get("/").await.1.contains(script), "the page of a new engine has the refresh script");
+    assert_eq!(h.get("/__ferrobase/dev/refresh.js").await.0, 200);
+    let h = start_with_no_fast_refresh().await;
+    assert!(!h.get("/").await.1.contains("refresh.js"));
+    assert_eq!(h.get("/__ferrobase/dev/refresh.js").await.0, 404);
+}
+
+#[tokio::test]
+async fn the_first_build_is_served() {
+    let h = start().await;
+    match &h.ready {
+        Event::Ready { mode, build, state, url, session, .. } => {
+            assert_eq!((*mode, *build, *state), ("dev", 1, BuildState::Ok));
+            assert_eq!(url, &format!("http://127.0.0.1:{}", h.port));
+            let (status, html) = h.get("/").await;
+            assert_eq!(status, 200);
+            assert!(html.contains("/assets/entry.js"), "{html}");
+            assert!(html.contains(session.as_str()), "{html}");
+        }
+        other => panic!("not ready: {other:?}"),
+    }
+    let (status, shell) = h.get("/__ferrobase/dev/client.js").await;
+    assert_eq!(status, 200);
+    assert_eq!(shell, ferrobase::dev::clients::DEV_SHELL);
+}
+
+#[tokio::test]
+async fn a_component_change_gives_refresh_and_an_update_with_a_patch() {
+    let mut h = start().await;
+    let mut socket = page_on_home(&mut h).await;
+    let change = h.write("app/Counter.tsx", &counter(&h, "SESSION_CHANGED:"));
+    h.send_one(change);
+    let (build, changed, action, compiler) = built(h.event().await);
+    assert_eq!((build, changed.as_slice(), action), (2, &["app/Counter.tsx".to_string()][..], Action::Refresh));
+    assert_eq!(compiler["compiledFiles"], 1, "{compiler}");
+    let frame = socket.next().await;
+    let (url, file) = patch_url(&frame, 1);
+    assert_eq!(frame, json!({"t": "update", "build": 2, "js": {"url": url, "seq": 1, "changedIds": ["app/Counter.tsx"]}}));
+    let (status, code) = h.get(&url).await;
+    assert_eq!(status, 200, "{code}");
+    assert!(code.contains("SESSION_CHANGED:"), "{code}");
+    let lines: Vec<&str> = code.lines().filter(|line| !line.is_empty()).collect();
+    let [.., statement, comment] = lines.as_slice() else { panic!("{code}") };
+    assert_eq!(*statement, format!("__rolldown_runtime__.payloadDelivered(\"{file}\");"), "{code}");
+    assert_eq!(*comment, format!("//# sourceMappingURL={file}.map"), "{code}");
+    let (status, map) = h.get(&format!("{url}.map")).await;
+    assert_eq!(status, 200, "{map}");
+    let map: Value = serde_json::from_str(&map).unwrap();
+    let sources = map["sources"].as_array().unwrap_or_else(|| panic!("{map}"));
+    assert!(sources.iter().any(|source| source.as_str().is_some_and(|s| s.ends_with("app/Counter.tsx"))), "{sources:?}");
+}
+
+#[tokio::test]
+async fn no_fast_refresh_gives_reload_for_a_component_change_and_css_for_a_style_change() {
+    let mut h = start_with_no_fast_refresh().await;
+    let mut socket = page_with_stylesheet(&mut h).await;
+    h.send_one(h.write("app/Counter.tsx", &h.read("app/Counter.tsx").replace("<div>", "<div className=\"mt-[13px]\">")));
+    let (build, changed, action, _) = built(h.event().await);
+    assert_eq!((changed.as_slice(), action), (&["app/Counter.tsx".to_string()][..], Action::Reload));
+    assert_eq!(socket.next().await, json!({"t": "reload", "build": build, "reason": "no fast refresh"}));
+    // A page that loads now gets the new code and a stylesheet with the new class.
+    let (other, _) = h.socket().await;
+    let (status, code) = h.lazy("app/index.tsx?rolldown-lazy=1", &other.client).await;
+    assert_eq!(status, 200);
+    assert!(code.contains("mt-[13px]"), "{code}");
+    let (_, html) = h.get("/").await;
+    let at = html.find("/assets/app-").expect("the page links a stylesheet");
+    let href = &html[at..at + html[at..].find('"').unwrap()];
+    let (_, css) = h.get(href).await;
+    assert!(css.contains("13px"), "{css}");
+    // The page reloads, as a page does after `reload`: a new page opens the layout and the home page.
+    socket.close().await;
+    other.close().await;
+    let (mut socket, _) = h.socket().await;
+    h.visit(&mut socket, "app/_layout.tsx").await;
+    h.visit(&mut socket, "app/index.tsx").await;
+    h.send_one(h.write("global.css", &GLOBAL_CSS.replace("7px", "9px")));
+    let (_, changed, action, _) = built(h.event().await);
+    let frame = socket.next().await;
+    assert_eq!((changed.as_slice(), action), (&["global.css".to_string()][..], Action::Css), "{frame}");
+    assert_eq!(frame["t"], "update", "{frame}");
+    assert!(frame.get("js").is_none(), "{frame}");
+    assert!(frame["css"]["href"].as_str().is_some_and(|href| href.starts_with("/assets/app-")), "{frame}");
+}
+
+#[tokio::test]
+async fn two_pages_get_their_own_seq() {
+    let mut h = start().await;
+    let mut first = page_on_home(&mut h).await;
+    h.send_one(h.write("app/Counter.tsx", &counter(&h, "SESSION_SEQ_ONE:")));
+    assert_eq!(built(h.event().await).2, Action::Refresh);
+    assert_eq!(first.next().await["js"]["seq"], 1);
+    let mut second = page_on_home(&mut h).await;
+    h.send_one(h.write("app/Counter.tsx", &counter(&h, "SESSION_SEQ_TWO:")));
+    assert_eq!(built(h.event().await).2, Action::Refresh);
+    let (one, two) = (first.next().await, second.next().await);
+    assert_eq!(one["js"]["seq"], 2, "{one}");
+    assert_eq!(two["js"]["seq"], 1, "{two}");
+}
+
+/// The engine keeps what each page ran (U5, the correction after the group 3 fixes): a page that reported the first
+/// patch as run does not get its unchanged modules again; a page that did not report it gets them in the next patch.
+#[tokio::test]
+async fn a_delivered_frame_reaches_the_engine() {
+    let mut h = start().await;
+    let mut told = page_on_home(&mut h).await;
+    let mut silent = page_on_home(&mut h).await;
+    let counter_change = h.write("app/Counter.tsx", &counter(&h, "SESSION_DELIVERED_ONE:"));
+    let label = h.write("lib/label.ts", "export const label = () => ['LABEL_ONE'][0]\n");
+    h.send(vec![vec![counter_change, label]]);
+    assert_eq!(built(h.event().await).2, Action::Refresh);
+    let frame = told.next().await;
+    let (url, file) = patch_url(&frame, 1);
+    let (_, code) = h.get(&url).await;
+    assert!(code.contains("LABEL_ONE") && code.contains("SESSION_DELIVERED_ONE:"), "the first patch carries both: {code}");
+    silent.next_of("update").await;
+    told.send(json!({"t": "delivered", "file": file})).await;
+    told.send(json!({"t": "applied", "build": told.build, "result": "refresh"})).await;
+    // The `applied` of the page comes after its `delivered` in the loop: the engine has it now.
+    loop {
+        if let Event::Applied { client, .. } = h.event().await
+            && client == told.client
+        {
+            break;
+        }
+    }
+    h.send_one(h.write("app/Counter.tsx", &counter(&h, "SESSION_DELIVERED_TWO:")));
+    assert_eq!(built(h.event().await).2, Action::Refresh);
+    let (url, _) = patch_url(&told.next().await, 1);
+    let (_, code) = h.get(&url).await;
+    assert!(code.contains("SESSION_DELIVERED_TWO:"), "{code}");
+    assert!(!code.contains("LABEL_ONE"), "the page ran lib/label.ts already: {code}");
+    let (url, _) = patch_url(&silent.next().await, 1);
+    let (_, code) = h.get(&url).await;
+    assert!(code.contains("LABEL_ONE"), "the page that did not report the first patch gets lib/label.ts again: {code}");
+}
+
+#[tokio::test]
+async fn applied_from_a_page_is_an_event() {
+    let mut h = start().await;
+    let (mut socket, _) = h.socket().await;
+    socket.send(json!({"t": "applied", "build": 1, "result": "refresh"})).await;
+    let event = h.event().await;
+    assert_eq!(event, Event::Applied { client: socket.client.clone(), build: 1, result: Action::Refresh });
+}
+
+#[tokio::test]
+async fn the_same_bytes_give_none_and_no_frame() {
+    let mut h = start().await;
+    let socket = page_on_home(&mut h).await;
+    let text = counter(&h, "SESSION_SAME:");
+    h.send_one(h.write("app/Counter.tsx", &text));
+    assert_eq!(built(h.event().await).0, 2);
+    // The page reloads, as a page does: a new page opens the home page again.
+    socket.close().await;
+    let mut socket = page_on_home(&mut h).await;
+    h.send_one(h.write("app/Counter.tsx", &text));
+    let (build, _, action, _) = built(h.event().await);
+    assert_eq!((build, action), (2, Action::None));
+    h.send_one(h.write("app/Counter.tsx", &counter(&h, "SESSION_LATER:")));
+    assert_eq!(built(h.event().await).0, 3);
+    assert_eq!(socket.next().await["build"], 3, "the first frame is that of the later change");
+}
+
+/// The fix of a failed batch is a patch that follows the patch before the error (rule 1 of spec 10, and fact R4).
+#[tokio::test]
+async fn after_a_failed_batch_the_fix_gives_an_update_not_a_reload() {
+    let mut h = start().await;
+    let mut socket = page_on_home(&mut h).await;
+    h.send_one(h.write("app/Counter.tsx", &counter(&h, "SESSION_BEFORE_ERROR:")));
+    assert_eq!(built(h.event().await).2, Action::Refresh);
+    assert_eq!(socket.next().await["js"]["seq"], 1);
+    let good = h.read("app/Counter.tsx");
+    h.send_one(h.write("app/Counter.tsx", "export function Counter( {\n"));
+    failed(h.event().await);
+    let frame = socket.next().await;
+    assert_eq!((frame["t"].as_str(), frame["kind"].as_str()), (Some("error"), Some("build")), "{frame}");
+    h.send_one(h.write("app/Counter.tsx", &good.replace("SESSION_BEFORE_ERROR:", "SESSION_AFTER_ERROR:")));
+    let (build, _, action, _) = built(h.event().await);
+    assert_eq!((build, action), (3, Action::Refresh));
+    assert_eq!(socket.next().await, json!({"t": "clear", "kind": "build"}));
+    let frame = socket.next().await;
+    let (url, _) = patch_url(&frame, 1);
+    assert_eq!(frame, json!({"t": "update", "build": 3, "js": {"url": url, "seq": 2, "changedIds": ["app/Counter.tsx"]}}));
+}
+
+#[tokio::test]
+async fn a_syntax_error_gives_failed_and_the_fix_gives_built() {
+    let mut h = start_with_no_fast_refresh().await;
+    let mut socket = page_on_home(&mut h).await;
+    let good = h.read("app/Counter.tsx");
+    h.send_one(h.write("app/Counter.tsx", "export function Counter( {\n"));
+    let errors = failed(h.event().await);
+    let error = &errors[0];
+    assert_eq!(error["file"], "app/Counter.tsx", "{errors:#?}");
+    assert!(error["line"].is_u64() && error["column"].is_u64(), "{errors:#?}");
+    let frame = socket.next().await;
+    assert_eq!((frame["t"].as_str(), frame["kind"].as_str()), (Some("error"), Some("build")), "{frame}");
+    // The site keeps the last good build, and a new page's `ready` has the error.
+    assert_eq!(h.page_meta().await.1, 1);
+    let (_, ready) = h.socket().await;
+    assert_eq!(ready["error"]["kind"], "build", "{ready}");
+    h.send_one(h.write("app/Counter.tsx", &good.replace("count:", "SESSION_FIXED:")));
+    let (build, _, action, _) = built(h.event().await);
+    assert_eq!((build, action), (2, Action::Reload));
+    assert_eq!(socket.next().await, json!({"t": "clear", "kind": "build"}));
+    assert_eq!(socket.next().await["t"], "reload");
+}
+
+/// A page that opened the layout (which imports `global.css`) and the home page; the stylesheet that the visit of the
+/// layout made is taken.
+async fn page_with_stylesheet(h: &mut Harness) -> DevSocket {
+    let (mut socket, _) = h.socket().await;
+    let (_, events) = h.visit(&mut socket, "app/_layout.tsx").await;
+    let [event] = events.as_slice() else { panic!("one event for the first stylesheet: {events:#?}") };
+    assert_eq!(built(event.clone()).2, Action::Css);
+    let (frame, _) = socket.next_of("update").await;
+    assert!(frame["css"]["href"].as_str().is_some_and(|href| href.starts_with("/assets/app-")), "{frame}");
+    h.visit(&mut socket, "app/index.tsx").await;
+    socket
+}
+
+/// Review 26, item 5: a `built` event with no task of the engine (the first stylesheet of a lazy compile, a change of a
+/// CSS file) has a documented state of React Compiler (README: `on` or `off (…)`), the state of the engine, and no
+/// counts.
+#[tokio::test]
+async fn a_built_event_with_no_task_has_the_state_of_the_compiler() {
+    let mut h = start().await;
+    let (mut socket, _) = h.socket().await;
+    let (_, events) = h.visit(&mut socket, "app/_layout.tsx").await;
+    let [event] = events.as_slice() else { panic!("one event for the first stylesheet: {events:#?}") };
+    let (_, changed, first_action, compiler) = built(event.clone());
+    assert_eq!(changed, Vec::<String>::new());
+    // Final review, item 5 (README, the `built` row): the first visit that adds CSS is `css` for the pages.
+    assert_eq!(first_action, Action::Css);
+    assert_eq!(compiler["state"], "on", "{compiler}");
+    assert_eq!(compiler["compiledFiles"], 0, "{compiler}");
+    h.send_one(h.write("global.css", &GLOBAL_CSS.replace("7px", "8px")));
+    let (_, _, action, compiler) = built(h.event().await);
+    assert_eq!(action, Action::Css);
+    assert_eq!(compiler["state"], "on", "{compiler}");
+}
+
+#[tokio::test]
+async fn a_css_change_gives_css_with_a_new_url() {
+    let mut h = start().await;
+    let mut socket = page_with_stylesheet(&mut h).await;
+    h.send_one(h.write("global.css", &GLOBAL_CSS.replace("7px", "9px")));
+    let (_, changed, action, _) = built(h.event().await);
+    assert_eq!((changed.as_slice(), action), (&["global.css".to_string()][..], Action::Css));
+    let frame = socket.next().await;
+    assert_eq!(frame["t"], "update", "{frame}");
+    assert!(frame.get("js").is_none(), "{frame}");
+    let href = frame["css"]["href"].as_str().unwrap();
+    assert!(href.starts_with("/assets/app-"), "{frame}");
+    let (status, css) = h.get(href).await;
+    assert_eq!(status, 200);
+    assert!(css.contains("9px"), "{css}");
+}
+
+/// Spec 10, rule 6: a new class in a component is one `update` with both parts (the page loads the stylesheet first).
+#[tokio::test]
+async fn a_new_tailwind_class_gives_an_update_with_both_parts() {
+    let mut h = start().await;
+    let mut socket = page_with_stylesheet(&mut h).await;
+    h.send_one(h.write("app/Counter.tsx", &h.read("app/Counter.tsx").replace("<div>", "<div className=\"mt-[13px]\">")));
+    let (build, _, action, _) = built(h.event().await);
+    assert_eq!(action, Action::Refresh);
+    let frame = socket.next().await;
+    assert_eq!((frame["t"].as_str(), frame["build"].as_u64()), (Some("update"), Some(build)), "{frame}");
+    let (url, _) = patch_url(&frame, 1);
+    assert_eq!(frame["js"]["changedIds"], json!(["app/Counter.tsx"]), "{frame}");
+    let (_, code) = h.get(&url).await;
+    assert!(code.contains("mt-[13px]"), "{code}");
+    let href = frame["css"]["href"].as_str().unwrap_or_else(|| panic!("no css part: {frame}"));
+    let (_, css) = h.get(href).await;
+    assert!(css.contains("13px"), "{css}");
+}
+
+#[tokio::test]
+async fn a_new_route_file_gives_reload_and_the_entry_has_it() {
+    let mut h = start().await;
+    let mut socket = page_on_home(&mut h).await;
+    h.send_one(h.write("app/extra.tsx", ABOUT));
+    let (_, _, action, _) = built(h.event().await);
+    assert_eq!(action, Action::Reload);
+    assert_eq!(socket.next().await["reason"], "config, routes or public");
+    let (_, entry) = h.get("/assets/entry.js").await;
+    assert!(entry.contains("\"/app/extra.tsx\""));
+}
+
+#[tokio::test]
+async fn a_deleted_route_file_gives_reload_and_the_entry_does_not_have_it() {
+    let mut h = start().await;
+    let (_, entry) = h.get("/assets/entry.js").await;
+    assert!(entry.contains("\"/app/about.tsx\""));
+    h.send_one(h.remove("app/about.tsx"));
+    assert_eq!(built(h.event().await).2, Action::Reload);
+    let (_, entry) = h.get("/assets/entry.js").await;
+    assert!(!entry.contains("\"/app/about.tsx\""));
+}
+
+/// Each path under `/assets/` that `text` names.
+fn asset_paths(text: &str) -> Vec<String> {
+    text.match_indices("/assets/")
+        .filter_map(|(at, _)| {
+            let rest = &text[at..];
+            let end = rest.find(['"', '\'', ')', ' ', '\n'])?;
+            Some(rest[..end].to_string())
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn a_change_of_env_development_gives_a_new_engine() {
+    let mut h = start().await;
+    let _socket = page_on_home(&mut h).await;
+    h.send_one(h.write(".env.development", "FERROBASE_PUBLIC_X=two\nSECRET=abc123xyz\n"));
+    assert_eq!(built(h.event().await).2, Action::Reload);
+    let (other, _) = h.socket().await;
+    let (_, chunk) = h.lazy("app/index.tsx?rolldown-lazy=1", &other.client).await;
+    assert!(chunk.contains("\"two\""), "{chunk}");
+    assert!(!chunk.contains("abc123xyz"));
+    let (_, html) = h.get("/").await;
+    let (_, entry) = h.get("/assets/entry.js").await;
+    let mut paths = asset_paths(&html);
+    paths.extend(asset_paths(&entry));
+    paths.push("/assets/entry.js.map".into());
+    for path in paths {
+        let (_, text) = h.get(&path).await;
+        assert!(!text.contains("abc123xyz"), "{path} holds the secret");
+    }
+}
+
+#[tokio::test]
+async fn the_lock_file_gives_a_new_engine_and_a_reload() {
+    let mut h = start().await;
+    let mut socket = page_on_home(&mut h).await;
+    h.send_one(h.write("pnpm-lock.yaml", "lockfileVersion: '9.0'\n"));
+    assert_eq!(built(h.event().await).2, Action::Reload);
+    assert_eq!(socket.next().await["reason"], "config, routes or public");
+    socket.close().await;
+    // The new engine has the number 2: its patches are under its own path.
+    let mut socket = page_on_home(&mut h).await;
+    h.send_one(h.write("app/Counter.tsx", &counter(&h, "SESSION_ENGINE_TWO:")));
+    assert_eq!(built(h.event().await).2, Action::Refresh);
+    let frame = socket.next().await;
+    assert!(frame["js"]["url"].as_str().is_some_and(|url| url.starts_with("/__ferrobase/dev/payload/2/")), "{frame}");
+}
+
+#[tokio::test]
+async fn the_react_compiler_key_is_read_again_by_the_new_engine() {
+    let mut h = start().await;
+    let package =
+        h.read("package.json").replace("\"type\": \"module\"", "\"type\": \"module\", \"ferrobase\": { \"reactCompiler\": false }");
+    h.send_one(h.write("package.json", &package));
+    let (_, _, action, compiler) = built(h.event().await);
+    assert_eq!(action, Action::Reload);
+    assert_eq!(compiler["state"], "off (package.json)", "{compiler}");
+}
+
+#[tokio::test]
+async fn a_config_file_that_is_broken_then_fixed_gives_a_new_engine() {
+    let mut h = start().await;
+    let good = h.read("package.json");
+    h.send_one(h.write("package.json", "{"));
+    let errors = failed(h.event().await);
+    assert_eq!(errors[0]["code"], "react_compiler_config", "{errors:#?}");
+    h.send_one(h.write("app/Counter.tsx", &counter(&h, "SESSION_NO_ENGINE:")));
+    assert_eq!(failed(h.event().await), errors);
+    h.send_one(h.write("package.json", &good));
+    assert_eq!(built(h.event().await).2, Action::Reload);
+}
+
+#[tokio::test]
+async fn a_public_file_change_gives_reload_and_the_new_bytes() {
+    let mut h = start().await;
+    assert_eq!(h.get("/hello.txt").await, (200, "HELLO_ONE\n".to_string()));
+    h.send_one(h.write("public/hello.txt", "HELLO_TWO\n"));
+    assert_eq!(built(h.event().await).2, Action::Reload);
+    assert_eq!(h.get("/hello.txt").await, (200, "HELLO_TWO\n".to_string()));
+}
+
+#[tokio::test]
+async fn a_path_in_no_class_gives_no_event() {
+    let mut h = start().await;
+    h.send_one(h.write(".x.swp", "swap"));
+    h.send_one(h.write("app/Counter.tsx", &counter(&h, "SESSION_AFTER_SWAP:")));
+    assert_eq!(built(h.event().await).1, ["app/Counter.tsx"]);
+}
+
+#[tokio::test]
+async fn two_batches_that_wait_are_one_build() {
+    let mut h = start().await;
+    let counter_change = h.write("app/Counter.tsx", &counter(&h, "SESSION_TWO:"));
+    let label = h.write("lib/label.ts", "export const label = () => 'LABEL_TWO'\n");
+    h.send(vec![vec![counter_change], vec![label]]);
+    assert_eq!(built(h.event().await).1, ["app/Counter.tsx", "lib/label.ts"]);
+    h.send_one(h.write("app/Counter.tsx", &counter(&h, "SESSION_THREE:")));
+    assert_eq!(built(h.event().await).1, ["app/Counter.tsx"]);
+}
+
+#[tokio::test]
+async fn fifty_batches_that_wait_are_one_build_and_one_frame() {
+    let mut h = start().await;
+    let mut socket = page_on_home(&mut h).await;
+    let mut waiting = Vec::new();
+    for n in 0..49 {
+        waiting.push(vec![h.write("app/Counter.tsx", &counter(&h, &format!("SESSION_FIFTY_{n}:")))]);
+    }
+    waiting.push(vec![h.write("lib/new.ts", "export const fresh = 1\n")]);
+    h.send(waiting);
+    let (build, changed, _, _) = built(h.event().await);
+    assert_eq!(changed, ["app/Counter.tsx", "lib/new.ts"]);
+    assert_eq!(socket.next().await["build"], build);
+    h.send_one(h.write("app/Counter.tsx", &counter(&h, "SESSION_FIFTY_LATER:")));
+    let (later, _, _, _) = built(h.event().await);
+    assert_eq!(socket.next().await["build"], later, "exactly one frame came for the 50 batches");
+}
+
+#[tokio::test]
+async fn a_module_deleted_while_a_build_runs_fails_and_its_restore_builds() {
+    let mut h = start().await;
+    let _socket = page_on_home(&mut h).await;
+    let label = h.read("lib/label.ts");
+    let index = h.write("app/index.tsx", &h.read("app/index.tsx"));
+    let deleted = h.remove("lib/label.ts");
+    h.send(vec![vec![index], vec![deleted]]);
+    let errors = failed(h.event().await);
+    assert!(errors.iter().any(|e| e["code"] == "unresolved_import"), "{errors:#?}");
+    h.send_one(h.write("lib/label.ts", &label));
+    built(h.event().await);
+}
+
+/// The correction after Task 15: the merge knows the modules of the engine, so the one `Delete` of a directory (as the
+/// watcher gives it for `rm -rf lib`) is a `Delete` of each module below it; a directory with no known file below it
+/// stays one `Delete`, and the session goes on.
+#[tokio::test]
+async fn a_deleted_directory_deletes_its_modules_and_an_unknown_one_is_one_delete() {
+    let mut h = start().await;
+    let _socket = page_on_home(&mut h).await;
+    std::fs::create_dir_all(h.path("lib/gen")).unwrap();
+    h.send_one(h.remove("lib/gen"));
+    built(h.event().await);
+    let label = h.read("lib/label.ts");
+    let env = h.read("lib/env.ts");
+    h.send_one(h.remove("lib"));
+    let errors = failed(h.event().await);
+    assert!(errors.iter().any(|e| e["code"] == "unresolved_import"), "{errors:#?}");
+    let restored = [h.write("lib/label.ts", &label), h.write("lib/env.ts", &env)];
+    h.send(vec![restored.to_vec()]);
+    built(h.event().await);
+}
+
+#[tokio::test]
+async fn a_page_that_joins_gets_nothing_and_loads_the_current_output() {
+    let mut h = start().await;
+    h.send_one(h.write("app/Counter.tsx", &counter(&h, "SESSION_BEFORE_JOIN:")));
+    let (build, ..) = built(h.event().await);
+    let (mut socket, ready) = h.socket().await;
+    assert_eq!(ready, json!({"t": "ready", "build": build}));
+    let (code, _) = h.visit(&mut socket, "app/index.tsx").await;
+    assert!(code.contains("SESSION_BEFORE_JOIN:"), "{code}");
+    h.send_one(h.write("app/Counter.tsx", &counter(&h, "SESSION_AFTER_JOIN:")));
+    let (later, ..) = built(h.event().await);
+    assert_eq!(socket.next().await["build"], later, "the first frame is that of the later change");
+}
+
+#[tokio::test]
+async fn a_lazy_route_is_served_for_a_registered_client_and_an_unknown_id_is_404() {
+    let h = start().await;
+    let (_, entry) = h.get("/assets/entry.js").await;
+    assert!(entry.contains("\"app/index.tsx?rolldown-lazy=1\""));
+    let (socket, _) = h.socket().await;
+    let (status, code) = h.lazy("app/index.tsx?rolldown-lazy=1", &socket.client).await;
+    assert_eq!(status, 200);
+    assert!(code.contains("registerFactory("));
+    assert_eq!(h.lazy("/etc/passwd?rolldown-lazy=1", &socket.client).await.0, 404);
+    assert_eq!(h.lazy("app/index.tsx?rolldown-lazy=1", &h.new_client()).await.0, 404, "a client that is no page");
+    assert_eq!(h.lazy("app/index.tsx?rolldown-lazy=1", "c1").await.0, 400, "a client id that is no UUID");
+}
+
+/// The name of the lazy chunk `code`: the file that its delivery statement names.
+fn chunk_name(code: &str) -> String {
+    let at = code.rfind("payloadDelivered(\"").expect("the chunk reports its delivery") + "payloadDelivered(\"".len();
+    code[at..at + code[at..].find('"').unwrap()].to_string()
+}
+
+/// A page on the home page (it ran the route's chunk); the name of the chunk goes into `names`.
+async fn page_on_home_with_name(h: &mut dev::Harness, names: &mut std::collections::BTreeSet<String>) -> DevSocket {
+    let (mut socket, ready) = h.socket().await;
+    assert_eq!(ready["t"], "ready", "{ready}");
+    let (code, _) = h.visit(&mut socket, "app/index.tsx").await;
+    names.insert(chunk_name(&code));
+    socket
+}
+
+/// Final review, item 1: 200 loads of `/` with no edit, each page unloaded (its socket closes with 1001) before the next
+/// loads, give one chunk name; the engine drops each page that left, and the site serves one chunk at most.
+#[tokio::test]
+async fn two_hundred_loads_with_no_edit_share_one_chunk_and_the_site_stays_bounded() {
+    let mut h = start().await;
+    let mut names = std::collections::BTreeSet::new();
+    let mut most = (0, 0);
+    for _ in 0..200 {
+        let socket = page_on_home_with_name(&mut h, &mut names).await;
+        most = (most.0.max(h.kept.lazy_chunks()), most.1.max(h.kept.pages()));
+        socket.leave().await;
+        // The `Gone` of the page is in the queue of the loop before its socket ends.
+        h.clients.until_sockets(0).await;
+    }
+    // One more page: its `applied` comes after each `Gone` in the queue of the loop.
+    page_on_home_with_name(&mut h, &mut names).await;
+    assert_eq!(names.len(), 1, "{names:?}");
+    assert_eq!(most, (1, 1), "the most chunks of the site and pages of the engine during the loads");
+    assert_eq!((h.kept.lazy_chunks(), h.kept.pages()), (1, 1));
+}
+
+/// Re-review item 3: a page that left (1001) is no page that is away. When its id connects again, after a build, the
+/// engine registers it with an empty record (it opens its route again), and it gets no reload.
+#[tokio::test]
+async fn a_page_that_left_and_connects_again_after_a_build_gets_no_reload() {
+    let mut h = start().await;
+    let left = page_on_home(&mut h).await;
+    let client = left.client.clone();
+    left.leave().await;
+    h.clients.until_sockets(0).await;
+    // Another page: its `applied` comes after the `Gone` of the page that left in the queue of the loop.
+    let mut other = page_on_home(&mut h).await;
+    h.send_one(h.write("app/Counter.tsx", &counter(&h, "SESSION_LEFT:")));
+    built(h.event().await);
+    other.next_of("update").await;
+    let (mut again, ready) = h.socket_as(&client).await;
+    assert_eq!(ready["t"], "ready", "{ready}");
+    // The `Joined` of the page goes before its lazy request in the loop: a page that must reload gets no chunk.
+    h.visit(&mut again, "app/index.tsx").await;
+    h.send_one(h.write("app/Counter.tsx", &counter(&h, "SESSION_BACK:")));
+    built(h.event().await);
+    let (frame, before) = again.next_of("update").await;
+    assert!(before.iter().all(|frame| frame["t"] != "reload"), "{before:?}");
+    assert!(frame["js"].is_object(), "{frame}");
+}
+
+/// The answer of the lazy path for a route that did not compile (Task 26): 200 with a module that waits for ever and
+/// registers nothing. A failed status, or a module that throws, is a console error of the page (the browser's failed
+/// load and the router's "Error loading route"), and a build error is not a console error; the `error` frame gives the
+/// overlay, and the page reloads after the fix.
+fn assert_failed_route(status: u16, code: &str) {
+    assert_eq!(status, 200, "{code}");
+    assert!(code.contains("await new Promise(() => {})") && !code.contains("registerFactory("), "{code}");
+}
+
+/// Required by the review of Task 2: a page holds the home page, a change breaks it, another page asks for another
+/// route: its `error` frame names the file of the other route and says so.
+#[tokio::test]
+async fn a_route_that_cannot_open_while_another_route_is_broken_says_so() {
+    let mut h = start().await;
+    let _holder = page_on_home(&mut h).await;
+    h.send_one(h.write("app/index.tsx", "export default function Home( {\n"));
+    failed(h.event().await);
+    let (mut other, _) = h.socket().await;
+    let (status, code) = h.lazy("app/about.tsx?rolldown-lazy=1", &other.client).await;
+    assert_failed_route(status, &code);
+    let (frame, _) = other.next_of("error").await;
+    let first = &frame["errors"][0];
+    assert_eq!(first["file"], "app/index.tsx", "{frame}");
+    assert!(first["message"].as_str().is_some_and(|m| m.contains("app/about.tsx") && m.contains("another route")), "{frame}");
+}
+
+/// The review of Task 22 (spec D34): a page whose socket closed and connected again with its id, with no build in the
+/// gap, keeps its state in the engine; after a build in the gap, its `hello` gets `reload`.
+#[tokio::test]
+async fn a_page_that_connects_again_keeps_its_state_until_a_build() {
+    let mut h = start().await;
+    let socket = page_on_home(&mut h).await;
+    let client = socket.client.clone();
+    socket.close().await;
+    tokio::time::timeout(ferrobase_sync::test_support::HANG_GUARD, h.clients.until_sockets(0)).await.expect("the socket stayed open");
+    let (mut again, ready) = h.socket_as(&client).await;
+    assert_eq!(ready["t"], "ready", "{ready}");
+    h.send_one(h.write("app/Counter.tsx", &counter(&h, "SESSION_AGAIN:")));
+    assert_eq!(built(h.event().await).2, Action::Refresh);
+    assert_eq!(again.next().await["js"]["seq"], 1, "the engine kept the page's modules");
+    again.close().await;
+    tokio::time::timeout(ferrobase_sync::test_support::HANG_GUARD, h.clients.until_sockets(0)).await.expect("the socket stayed open");
+    // A build while the page is away: the page reloads when it connects again.
+    h.send_one(h.write("app/Counter.tsx", &counter(&h, "SESSION_AWAY:")));
+    built(h.event().await);
+    let (session, _) = h.page_meta().await;
+    let (_, first) = h.socket_hello(&client, &session, 2).await;
+    assert_eq!(first["t"], "reload", "{first}");
+}
+
+/// Each answer of the dev server, a refusal too, has the headers of spec 17 rule 5.
+fn protected(headers: &[(String, String)]) -> bool {
+    let has = |name: &str, value: &str| headers.iter().any(|(n, v)| n == name && v.eq_ignore_ascii_case(value));
+    has("cross-origin-resource-policy", "same-origin") && has("x-content-type-options", "nosniff")
+}
+
+const UPGRADE: &str =
+    "Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==";
+
+/// The paths of the dev server, with the headers that a request of each needs.
+fn each_path(client: &str) -> Vec<(String, &'static str)> {
+    vec![
+        ("/".into(), ""),
+        ("/assets/entry.js".into(), ""),
+        ("/__ferrobase/dev/client.js".into(), ""),
+        (format!("/__ferrobase/dev/lazy?id={}&client={client}", dev::encode("app/index.tsx?rolldown-lazy=1")), ""),
+        ("/ws".into(), UPGRADE),
+        ("/__ferrobase/dev/ws".into(), UPGRADE),
+    ]
+}
+
+#[tokio::test]
+async fn a_request_with_another_host_is_403_for_each_path() {
+    let h = start().await;
+    let (socket, _) = h.socket().await;
+    for (path, extra) in each_path(&socket.client) {
+        for host in ["evil.com".to_string(), format!("localhost:{}", h.port + 1), format!("127.0.0.1.nip.io:{}", h.port)] {
+            let extra = if extra.is_empty() { String::new() } else { format!("\r\n{extra}") };
+            let (status, headers) = h.raw(&format!("GET {path} HTTP/1.1\r\nHost: {host}{extra}")).await;
+            assert_eq!(status, 403, "{path} with Host {host}");
+            assert!(protected(&headers), "{path}: {headers:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_cross_site_request_is_403() {
+    let h = start().await;
+    let (socket, _) = h.socket().await;
+    let host = format!("Host: 127.0.0.1:{}", h.port);
+    for (path, _) in each_path(&socket.client) {
+        for header in ["Sec-Fetch-Site: cross-site", "Sec-Fetch-Site: same-site", "Origin: http://evil.com"] {
+            let (status, headers) = h.raw(&format!("GET {path} HTTP/1.1\r\n{host}\r\n{header}")).await;
+            assert_eq!(status, 403, "{path} with {header}");
+            assert!(protected(&headers), "{path}: {headers:?}");
+        }
+    }
+}
+
+/// The review of Task 20: the router's layer gives each answer the headers of spec 17 rule 5, also the answers that are
+/// no file (a refused upgrade, a 404 of the lazy path).
+#[tokio::test]
+async fn each_answer_has_corp_and_nosniff() {
+    let h = start().await;
+    let (socket, _) = h.socket().await;
+    let host = format!("Host: 127.0.0.1:{}", h.port);
+    let mut paths: Vec<String> = each_path(&socket.client).into_iter().map(|(path, _)| path).collect();
+    paths.push(format!("/__ferrobase/dev/lazy?id=x&client={}", h.new_client()));
+    for path in paths {
+        // A GET of `/ws` or of the dev socket with no upgrade is refused by the handler.
+        let (status, headers) = h.raw(&format!("GET {path} HTTP/1.1\r\n{host}")).await;
+        assert!(protected(&headers), "{path} ({status}): {headers:?}");
+    }
+}
+
+#[tokio::test]
+async fn react_compiler_has_cache_hits_in_a_second_session_on_the_same_data() {
+    let mut h = start().await;
+    let _socket = page_on_home(&mut h).await;
+    let app = h.app.clone();
+    let data = h.data.clone();
+    let dirs = h.stop().await;
+    let cache = data.join("cache/react-compiler");
+    let count = |dir: &Path| walkdir::WalkDir::new(dir).into_iter().filter_map(Result::ok).filter(|e| e.file_type().is_file()).count();
+    let before = count(&cache);
+    assert!(before > 0, "the first session wrote no cache entry");
+    let mut second = web_only(Harness::start_on(&app, &data, dirs, |_| {}).await);
+    let _socket = page_on_home(&mut second).await;
+    assert_eq!(count(&cache), before, "each file of the second session was a hit");
+}
+
+// Review of Task 23.
+
+/// The next `built` event whose changed paths are `changed`; the events before it (a lazy compile can give a `built`
+/// with no path, when it adds a CSS file) are skipped.
+async fn built_for(h: &mut Harness, changed: &[&str]) -> (u64, Action) {
+    loop {
+        if let Event::Built { build, changed: paths, action, .. } = h.event().await
+            && paths == changed
+        {
+            return (build, action);
+        }
+    }
+}
+
+/// Item 1: lazy requests do not hold off the batches. Eight threads ask for a lazy route with no pause. A batch that
+/// waits runs at the latest in the turn after the turn that runs when it comes. The loop's turn log (a test hook; no
+/// time) says when it came: each record says whether a batch waited.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_batch_that_waits_goes_next_while_lazy_requests_come() {
+    let mut h = start().await;
+    let (page, _) = h.socket().await;
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (answered, mut answers) = tokio::sync::mpsc::unbounded_channel();
+    let url = format!(
+        "http://127.0.0.1:{}/__ferrobase/dev/lazy?id={}&client={}",
+        h.port,
+        dev::encode("app/index.tsx?rolldown-lazy=1"),
+        page.client
+    );
+    let workers: Vec<_> = (0..8)
+        .map(|_| {
+            let (url, stop, answered) = (url.clone(), stop.clone(), answered.clone());
+            std::thread::spawn(move || {
+                while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+                    let _ = ureq::get(&url).call();
+                    let _ = answered.send(());
+                }
+            })
+        })
+        .collect();
+    for _ in 0..16 {
+        answers.recv().await.unwrap();
+    }
+    // A held step: more lazy turns end before the batch comes. A turn that ended before the drain can still give one
+    // message after it (one for each worker), so 16 messages are at least 8 turns that end after the drain.
+    while answers.try_recv().is_ok() {}
+    for _ in 0..16 {
+        answers.recv().await.unwrap();
+    }
+    h.send_one(h.write("app/Counter.tsx", &counter(&h, "SESSION_FLOOD:")));
+    built_for(&mut h, &["app/Counter.tsx"]).await;
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    let turns = h.turns.lock().unwrap().clone();
+    for worker in workers {
+        worker.join().unwrap();
+    }
+    // The batch came in the first turn whose record saw it wait (or between two turns: then it is the next turn).
+    let batch = turns.iter().position(|record| record.turn == Turn::Batch).expect("the batch is in the turn log");
+    let came = turns[..batch].iter().position(|record| record.batch_waits).unwrap_or(batch);
+    let at = batch - came;
+    assert!(at <= 1, "the batch ran {at} turns after it came: {:?}", &turns[came..=batch]);
+}
+
+/// Item 3 (probe p2): a new engine that does not start keeps the pages that are connected. Such a page whose socket
+/// closes and connects again, with no build in the gap, is no stale page: it gets no reload then, and the engine of
+/// the fix registers it.
+#[tokio::test]
+async fn a_failed_engine_start_keeps_a_connected_page() {
+    let mut h = start().await;
+    let page = page_on_home(&mut h).await;
+    let (client, build) = (page.client.clone(), page.build);
+    let good = h.read("package.json");
+    h.send_one(h.write("package.json", "{"));
+    failed(h.event().await);
+    page.close().await;
+    tokio::time::timeout(ferrobase_sync::test_support::HANG_GUARD, h.clients.until_sockets(0)).await.expect("the socket stayed open");
+    let (session, _) = h.page_meta().await;
+    let (mut again, ready) = h.socket_hello(&client, &session, build).await;
+    assert_eq!(ready["t"], "ready", "{ready}");
+    h.send_one(h.write("package.json", &good));
+    let (fixed, action) = built_for(&mut h, &["package.json"]).await;
+    assert_eq!(action, Action::Reload);
+    let frame = again.next_of("reload").await.0;
+    assert_ne!(frame["reason"], "a build happened while the page was away", "{frame}");
+    assert_eq!(frame["build"], fixed, "{frame}");
+    let (status, _) = h.lazy("app/index.tsx?rolldown-lazy=1", &client).await;
+    assert_eq!(status, 200, "the new engine registered the page");
+}
+
+/// Item 4 (spec D34): a page that is away while a new engine does not start comes back to a reload, with the reason.
+#[tokio::test]
+async fn a_page_away_during_a_failed_engine_start_reloads_when_it_comes_back() {
+    let mut h = start().await;
+    let page = page_on_home(&mut h).await;
+    let (client, build) = (page.client.clone(), page.build);
+    page.close().await;
+    tokio::time::timeout(ferrobase_sync::test_support::HANG_GUARD, h.clients.until_sockets(0)).await.expect("the socket stayed open");
+    h.send_one(h.write("package.json", "{"));
+    failed(h.event().await);
+    let (session, current) = h.page_meta().await;
+    assert_eq!(current, build, "a failed batch gives no new build number");
+    let (mut again, ready) = h.socket_hello(&client, &session, build).await;
+    assert_eq!(ready["t"], "ready", "{ready}");
+    let frame = again.next_of("reload").await.0;
+    assert_eq!(frame["reason"], "a build happened while the page was away", "{frame}");
+}
+
+/// Item 7: a batch whose web task built but whose styles step failed keeps the site of the last good batch: the entry
+/// does not list the new route until the stylesheet is fixed.
+#[tokio::test]
+async fn a_batch_whose_styles_fail_keeps_the_last_good_output() {
+    let mut h = start().await;
+    // The stylesheet is built once a page opened the layout, which imports `global.css`.
+    let _socket = page_with_stylesheet(&mut h).await;
+    let route = h.write("app/later.tsx", "export default function Later() {\n    return <p>LATER</p>\n}\n");
+    let css = h.write("global.css", "@import 'tailwindcss';\n\n.dev-rule {\n    @apply no-such-utility;\n}\n");
+    h.send(vec![vec![route, css]]);
+    failed(h.event().await);
+    let entry = h.get("/assets/entry.js").await.1;
+    assert!(!entry.contains("app/later.tsx?rolldown-lazy=1"), "the site has the output of the failed batch");
+    h.send_one(h.write("global.css", GLOBAL_CSS));
+    built(h.event().await);
+    let entry = h.get("/assets/entry.js").await.1;
+    assert!(entry.contains("app/later.tsx?rolldown-lazy=1"), "the good batch publishes the new route");
+}
+
+/// Item 8: a page whose route did not open reloads after the next good batch with a new build number, also when the
+/// batch gives no page anything (else the shell's guard, once for each build, could refuse the reload).
+#[tokio::test]
+async fn a_page_whose_route_failed_reloads_with_a_new_build_number() {
+    let mut added = ADDED;
+    added[3] = ("app/about.tsx", "export default function About( {\n");
+    let mut h = web_only(Harness::start(&fixture(), &added, |_| {}).await);
+    let (mut page, ready) = h.socket().await;
+    let (status, code) = h.lazy("app/about.tsx?rolldown-lazy=1", &page.client).await;
+    assert_failed_route(status, &code);
+    page.next_of("error").await;
+    h.send_one(h.write("lib/unused.ts", "export const unused = 1\n"));
+    let (build, _) = built_for(&mut h, &["lib/unused.ts"]).await;
+    let frame = page.next_of("reload").await.0;
+    assert_eq!(frame["reason"], "a route of the page did not open", "{frame}");
+    assert!(frame["build"].as_u64() > ready["build"].as_u64(), "{frame} after {ready}");
+    assert_eq!(frame["build"], build, "{frame}");
+}
+
+/// Review 26, item 1 (the reviewer's probe): a page whose route did not open, whose socket closes and connects again
+/// with its id (D34), still shows the error of its route (`ready` carries it), and the fix of the route reloads it. The
+/// error of the route stays with the page across the reconnect, as the rest of its state does.
+#[tokio::test]
+async fn a_page_whose_route_failed_keeps_the_error_across_a_reconnect_and_reloads_after_the_fix() {
+    let mut added = ADDED;
+    added[3] = ("app/about.tsx", "export default function About( {\n");
+    let mut h = web_only(Harness::start(&fixture(), &added, |_| {}).await);
+    let (mut page, _ready) = h.socket().await;
+    let client = page.client.clone();
+    let (status, code) = h.lazy("app/about.tsx?rolldown-lazy=1", &client).await;
+    assert_failed_route(status, &code);
+    let shown = page.next_of("error").await.0;
+    page.close().await;
+    tokio::time::timeout(ferrobase_sync::test_support::HANG_GUARD, h.clients.until_sockets(0)).await.expect("the socket stayed open");
+    let (mut again, ready) = h.socket_as(&client).await;
+    assert_eq!(ready["t"], "ready", "{ready}");
+    let shown = json!({"kind": shown["kind"], "errors": shown["errors"]});
+    assert_eq!(ready["error"], shown, "ready must carry the error of the route: {ready}");
+    h.send_one(h.write("app/about.tsx", "export default function About() { return null }\n"));
+    let (build, _) = built_for(&mut h, &["app/about.tsx"]).await;
+    let frame = again.next_of("reload").await.0;
+    assert_eq!(frame["reason"], "a route of the page did not open", "{frame}");
+    assert_eq!(frame["build"], build, "{frame}");
+}
+
+/// Review 26, item 2: a route that does not compile is a build error for the tools too: the `failed` event, with no
+/// changed path and the error of the route (README, "Develop"; spec 1). The page still gets the module that waits.
+#[tokio::test]
+async fn a_route_that_does_not_compile_gives_the_failed_event() {
+    let mut added = ADDED;
+    added[3] = ("app/about.tsx", "export default function About( {\n");
+    let mut h = web_only(Harness::start(&fixture(), &added, |_| {}).await);
+    let (page, _ready) = h.socket().await;
+    let client = page.client.clone();
+    let (status, code) = h.lazy("app/about.tsx?rolldown-lazy=1", &client).await;
+    assert_failed_route(status, &code);
+    let errors = loop {
+        if let Event::Failed { changed, errors, .. } = h.event().await {
+            assert_eq!(changed, Vec::<String>::new());
+            break errors;
+        }
+    };
+    assert_eq!(errors.first().and_then(|e| e.file.as_deref()), Some("app/about.tsx"), "{errors:#?}");
+    assert_eq!(errors[0].code, "syntax_error", "{errors:#?}");
+}
+
+/// Review 26, item 1: a page whose route did not open and whose socket is closed during the good build that follows
+/// comes back to a reload, not to the old error.
+#[tokio::test]
+async fn a_page_whose_route_failed_and_that_is_away_during_the_fix_reloads_when_it_comes_back() {
+    let mut added = ADDED;
+    added[3] = ("app/about.tsx", "export default function About( {\n");
+    let mut h = web_only(Harness::start(&fixture(), &added, |_| {}).await);
+    let (mut page, first) = h.socket().await;
+    let client = page.client.clone();
+    let (status, code) = h.lazy("app/about.tsx?rolldown-lazy=1", &client).await;
+    assert_failed_route(status, &code);
+    page.next_of("error").await;
+    page.close().await;
+    tokio::time::timeout(ferrobase_sync::test_support::HANG_GUARD, h.clients.until_sockets(0)).await.expect("the socket stayed open");
+    h.send_one(h.write("app/about.tsx", "export default function About() { return null }\n"));
+    built_for(&mut h, &["app/about.tsx"]).await;
+    let (session, _) = h.page_meta().await;
+    let (mut again, ready) = h.socket_hello(&client, &session, first["build"].as_u64().unwrap()).await;
+    if ready["t"] == "ready" {
+        assert_eq!(ready["error"], Value::Null, "the page must not show the old error: {ready}");
+        again.next_of("reload").await;
+    } else {
+        assert_eq!(ready["t"], "reload", "{ready}");
+    }
+}
+
+/// Item 8: the end of the loop closes the dev sockets.
+#[tokio::test]
+async fn the_end_of_the_loop_closes_the_dev_sockets() {
+    let mut h = start().await;
+    let mut page = page_on_home(&mut h).await;
+    let _dirs = h.stop().await;
+    page.closed().await;
+}
+
+/// Item 8: the stale ids are those of one engine: a new engine forgets the older ones.
+#[tokio::test]
+async fn a_new_engine_forgets_the_pages_that_were_stale() {
+    let mut h = start().await;
+    let page = page_on_home(&mut h).await;
+    let client = page.client.clone();
+    page.close().await;
+    tokio::time::timeout(ferrobase_sync::test_support::HANG_GUARD, h.clients.until_sockets(0)).await.expect("the socket stayed open");
+    h.send_one(h.write("app/Counter.tsx", &counter(&h, "SESSION_STALE:")));
+    built(h.event().await);
+    // A new engine; then the page of the old engine comes back with the current build: it is a new page.
+    h.send_one(h.write("package.json", &h.read("package.json")));
+    let (build, _) = built_for(&mut h, &["package.json"]).await;
+    let (session, _) = h.page_meta().await;
+    let (mut again, ready) = h.socket_hello(&client, &session, build).await;
+    assert_eq!(ready["t"], "ready", "{ready}");
+    h.visit(&mut again, "app/index.tsx").await;
+}
+
+/// Re-review item 2 (counters, no RSS): a page that stays open through edits holds one chunk of an older source. The
+/// engine and the site keep that one chunk, and no more after more edits; a reload replaces it with one chunk of the
+/// current source.
+#[tokio::test]
+async fn edits_and_reloads_keep_one_chunk_in_the_engine_and_in_the_site() {
+    let mut h = start().await;
+    let mut page = page_on_home(&mut h).await;
+    let mut bytes = std::collections::BTreeSet::new();
+    for round in 0..3 {
+        for edit in 0..5 {
+            h.send_one(h.write("app/Counter.tsx", &counter(&h, &format!("SESSION_KEPT_{round}_{edit}:"))));
+            built(h.event().await);
+            page.next_of("update").await;
+            let engine = h.kept.engine().expect("an engine runs");
+            assert_eq!((engine.lazy_chunks, engine.old_lazy_chunks, h.kept.lazy_chunks()), (1, 1, 1), "round {round}, edit {edit}");
+            assert_eq!(engine.lazy_chunk_bytes, h.kept.lazy_chunk_bytes());
+            bytes.insert(engine.lazy_chunk_bytes);
+        }
+        page.leave().await;
+        h.clients.until_sockets(0).await;
+        page = page_on_home(&mut h).await;
+        let engine = h.kept.engine().expect("an engine runs");
+        assert_eq!((engine.lazy_chunks, engine.old_lazy_chunks, h.kept.lazy_chunks()), (1, 0, 1), "reload {round}");
+    }
+    // The edits change one line of a module of the chunk: the chunk keeps its size within a few bytes.
+    assert!(bytes.last().unwrap() - bytes.first().unwrap() < 100, "{bytes:?}");
+}
+
+/// Review 16 of 5e, item 7: a file of a native platform (`*.native.*`, `*.ios.*`, `*.android.*`) that no web module
+/// imports is nothing for the web engine, as in the production web build: its create, a delete below it, and a broken
+/// import in it give a good web build.
+#[tokio::test]
+async fn a_native_only_file_does_not_fail_the_web_build() {
+    let mut h = start().await;
+    let extra = h.write("lib/extra/a.native.ts", "export const extra = 'EXTRA'\n");
+    let platform = h.write("lib/platform.native.ts", "import { extra } from './extra/a.native'\nexport const name = 'native' + extra\n");
+    let ios = h.write("lib/platform.ios.tsx", "import { gone } from './nothing-here'\nexport const name = gone\n");
+    let android = h.write("lib/platform.android.js", "import { gone } from './nothing-here'\nexport const name = gone\n");
+    h.send(vec![vec![extra, platform, ios, android]]);
+    built(h.event().await);
+    h.send_one(h.remove("lib/extra"));
+    built(h.event().await);
+    h.send_one(h.write("lib/platform.native.ts", "import { extra } from './nothing-here'\nexport const name = 'native' + extra\n"));
+    built(h.event().await);
+    h.stop().await;
+}

@@ -1,4 +1,4 @@
-import { and, bool, collection, defineSchema, eq, or, relation, text, user } from '@ferrobase/client/schema'
+import { and, bool, collection, defineSchema, eq, int, or, relation, text, user } from '@ferrobase/client/schema'
 
 export default defineSchema({
     // The name that the notes of a user show. The `name` of the core `users` row is written only by the server, so
@@ -9,6 +9,8 @@ export default defineSchema({
             name: text({ required: true }),
             // One author row for each user; deleting the user deletes it.
             user: relation('users', { required: true, unique: true, onDelete: 'cascade' }),
+            // The number of notes that show this author. The server code keeps it (its `beforeCommit` hook on notes).
+            note_count: int({ required: true, default: 0 }),
         },
         rules: {
             // Every signed-in user reads every name.
@@ -16,6 +18,10 @@ export default defineSchema({
             create: (author) => eq(author.user, user.id),
             update: (author) => eq(author.user, user.id),
             delete: (author) => eq(author.user, user.id),
+        },
+        fieldRules: {
+            // No user passes this rule: only server code, with full authority, writes the count.
+            note_count: { write: () => or() },
         },
     }),
     notes: collection({

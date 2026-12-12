@@ -80,9 +80,9 @@ The first users are new (greenfield) apps of the same kind as tinycld. tinycld d
 
 One binary contains these parts:
 
-1. **Data core:** SQLite, collections, migrations, access rules, auth, FTS, files, email, push notifications, cron and jobs, backups.
+1. **Data core:** SQLite, collections, migrations, access rules, auth, FTS, files, email, push notifications, backups.
 2. **Sync:** the WebSocket protocol, query subscriptions, writes, RPC, channels, and the Yjs server.
-3. **JS runtime:** a pool of QuickJS-ng runtimes that run package server code.
+3. **JS runtime:** a pool of QuickJS-ng runtimes that run package server code, with jobs and cron.
 4. **Rust primitives** that JS calls: database, FTS, files, email, push, KV, Yjs documents, MIME, images, document parsing, TLS listeners.
 5. **Package system:** install, upgrade, downgrade, uninstall, seed.
 6. **Build pipeline:** Rolldown and Oxc crates, with One's build logic in Rust.
@@ -97,14 +97,15 @@ One data directory holds the databases, files, bundles, the dependency store, th
 ### Storage
 
 - SQLite in WAL mode. One writer task and a pool of reader connections. All writes go through the writer, so the change feed has one order.
-- Logs and jobs are in a separate SQLite file, so they do not slow down data writes.
+- The writer does not wait for the disk at each commit (`synchronous = NORMAL`). A commit survives a crash of the server process. A power loss can lose the last commits. After a stop that was not clean the server writes a new database id, and each client takes snapshots (part 3a; the 3a spec, section 8.10).
+- Logs are in a separate SQLite file, so they do not slow down data writes. The job table is in the main database, so that an enqueue is part of the transaction of its write (part 3a).
 
 ### Row ids
 
 The spec is `docs/specs/2026-12-04-sync-2b-keys-and-filter-spelling-design.md`, sections 4a to 4e.
 
 - The `id` of every row, and so every user id, is a ULID: 26 characters of Crockford base 32 in upper case, the first one `0` to `7` (`^[0-7][0-9A-HJKMNP-TV-Z]{25}$`): 48 bits of time in milliseconds, then 80 random bits.
-- The client makes the id: `newId()` of `@ferrobase/client`. Inside one millisecond it raises the random part by one, so the ids of one client sort in the order of creation. The server makes no id.
+- The client makes the id: `newId()` of `@ferrobase/client`. Inside one millisecond it raises the random part by one, so the ids of one client sort in the order of creation. The server makes no id for a client's write: the write brings its own id. Server code makes an id with `newId()` of `ferrobase:server`, in the same form (part 3a).
 - The server refuses another text: an insert gets `invalid_row` ("the id must be a ULID (26 characters, upper case)"), a `hello` gets `invalid_message`. A lower-case ULID is refused. An update or a delete of a row that exists is not checked again; a literal in a filter or a rule and the SQL of a migration are not checked. A relation value needs no check: its foreign key needs a row whose id passed the check.
 - The storage does not change: `"id" TEXT PRIMARY KEY`, relation fields `TEXT`.
 - Ids sort by creation time. An id shows its creation time to each user who sees the id: a client that gets the id of a row that it cannot read (see "Reconnect") can learn when that row was made.
@@ -126,7 +127,7 @@ Part 1a built this section; its spec is `docs/specs/2026-11-30-data-core-1a-sche
 - The server stores a SHA-256 checksum of each applied migration file and refuses to start when an applied file changed, is gone, or a new file sorts before it.
 - After the migrations, the server compares the tables with the schema and refuses to start when they disagree.
 - A cascaded delete and a `setNull` update reach subscribers as normal changes in the same commit.
-- Client types are inferred from the TypeScript schema directly. There are no generated type files.
+- Client types are inferred from the TypeScript schema directly. There are no generated type files for the client. Server code has one generated declaration file, `<app>/server/ferrobase-env.d.ts`, which lists the app's schemas, with a companion module of field references for filters; the row types are still inferred (part 3a).
 - A package owns only its own tables. The runner refuses a package migration that changes a core table. To extend a core table (for example `users`), a package makes its own table with a foreign key.
 - A package can reference (foreign key) core tables and its own tables. References to the tables of packages in its `peerVersions` wait for sub-project 4.
 - The TypeScript data step of a migration and the guard that rejects DDL outside a migration wait for sub-project 3, which adds the database primitive.
@@ -147,6 +148,7 @@ Part 1b built this section; its spec is `docs/specs/2026-12-01-data-core-1b-rule
 ### Validation
 
 - The server validates each record-API write against the schema, in this order: the row rule, the field write rules, the types and required fields, then the hook. A field write rule passes a field whose value is unchanged, so a client can send back a row that it read.
+- A `guard` hook (part 3a) runs before the transaction of the write, and so before the row rule.
 
 ### Change capture
 
@@ -181,7 +183,7 @@ Built (part 1d, `docs/specs/2026-12-07-data-core-1d-fts-design.md`).
 - **Files:** local disk or S3, signed URLs for protected files, thumbnails. Files are content-addressed and immutable.
 - **Email:** SMTP out through `lettre`, with templates.
 - **Push notifications:** APNs and FCM from Rust, with a core device-token table.
-- **Cron and jobs:** a persistent job table, retries, a time limit for each job.
+- **Cron and jobs:** a persistent job table, retries, a time limit for each job. They are built in sub-project 3: jobs in part 3a, cron in part 3b.
 - **Backups:** SQLite online backup, to local disk or S3. The backup before a migration is database-only. Scheduled backups include files and Yjs data.
 - **TLS:** built-in ACME for HTTPS and for listener certificates.
 - **Configuration:** a file and env.
@@ -263,18 +265,19 @@ A rule can read other tables (for example, "the user is a member of this project
 
 ### Runtime pool
 
-- A pool of QuickJS-ng runtimes, about one for each CPU core. Each runtime loads the server code of all packages as ES modules.
-- Async through `rquickjs` with tokio. Each Rust primitive returns a Promise.
+- A pool of QuickJS-ng runtimes. Each runtime loads the server code of all packages as ES modules. Until sub-project 4 there is one directory of server code, `<app>/server/`, treated as one package (part 3a).
+- Async through `rquickjs` with tokio. Each Rust primitive returns a Promise. There are two kinds of runtime (part 3a; the 3a spec, sections 7.3 and 7.8). Write runtimes run the hooks of one write at a time. Each other call (an `after` hook, a job) gets its own runtime, and many such runtimes take turns on a shared thread.
 - Each call has a time limit, enforced by the QuickJS interrupt handler.
-- Each runtime has a memory limit. A runtime that hits it is recreated.
+- Each runtime has a memory limit. A write runtime that hits it is recreated; the runtime of one call on a shared thread is dropped with its call.
 - JS memory is not shared between runtimes. Shared state goes in SQLite or in the KV primitive.
 - On install, upgrade, or uninstall: the server builds a new pool, sends new calls to it, and drops the old pool when its calls finish. No restart.
 
 ### Package server code
 
-- The build pipeline bundles each package's server code into one ES module. If possible, a package can use npm modules. If that is too difficult, a package cannot have dependencies. Sub-project 3 confirms which.
-- Globals: the WinterTC minimum common API (`fetch`, `URL`, `TextEncoder`/`TextDecoder`, `crypto.getRandomValues`, `crypto.subtle`, timers, `Request`/`Response`, `AbortController`). No Node APIs.
-- A server dependency that needs Node built-ins, install scripts, or native addons does not work. The build gives a clear error. There are no Node polyfills.
+- The build pipeline bundles each package's server code into one ES module. A package can use npm modules that are pure JavaScript (sub-project 3 confirmed this).
+- `ferrobase build` writes the server bundle into the build output, under the same build id as the web build, and `serve --prebuilt` loads it from there (part 3a; part 5a wrote and loaded the web output only).
+- Globals: the WinterTC minimum common API (`fetch`, `URL`, `TextEncoder`/`TextDecoder`, `crypto.getRandomValues`, `crypto.subtle`, timers, `Request`/`Response`, `AbortController`). No Node APIs. The globals come in part 3b; part 3a has `TextEncoder`/`TextDecoder` and `crypto.getRandomValues`, and has `fetch` and the timers as functions that throw. `fetch` and the timers always throw while a transaction is open.
+- A server dependency that needs Node built-ins or native addons does not work: the build gives a clear error. A dependency that has an install script and no native addon gets a build warning; the build runs no install script. There are no Node polyfills.
 
 ### Extension points
 
@@ -282,25 +285,26 @@ A rule can read other tables (for example, "the user is a member of this project
   - A "before" hook runs inside the write transaction. It can change or reject the write. It holds the single writer, so it has a short time limit (default 100 ms).
   - Slow work goes in an "after" hook or a job.
   - A write made inside a hook fires hooks too, with a depth limit of 8.
-  - A batch runs hooks for each record under one time budget for the batch.
+  - A batch runs hooks for each record under a time limit for each record (default 100 ms) and a larger limit for all hooks of the transaction (default 5 s).
+  - A hook rejects a write with `reject(code, message, { field })`; the client gets the code `rejected`. A plain throw is a server error: the client gets no detail, and the full error goes to the log. The thin slice's code `hook_rejected` is removed (part 3a).
 - **Routes:** HTTP handlers under `/api/<package>/`, with the caller's auth.
 - **RPC functions and channels:** see section 5.
-- **Jobs and cron:** declared in the manifest. Persistent, with retries.
+- **Jobs and cron:** registered by calls while the server entry loads, as hooks and routes are; not declared in the manifest. Persistent, with retries.
 - **Registries:** the core declares named extension points (search sources, quota, offboard, audit, OAuth scopes). Packages implement them. The core never names a package.
 - **Listeners:** a package can ask for a TCP/TLS port (for example IMAP on 993). Rust accepts the connection, does TLS, and splits lines or frames. JS handles each command.
-  - A connection is pinned to one runtime and keeps its state in JS memory.
+  - A connection is pinned to one runtime and keeps its state in JS memory. This is a question for part 3c: in the pool of part 3a, a runtime can be recreated because of another call (the 3a spec, section 20).
   - On a pool swap, the old pool drains with a deadline (30 s), then closes its connections. Clients reconnect.
 
 ### Primitives
 
-- **Database:** the same query shape as the client, raw SQL with bound values, batches, transactions.
+- **Database:** the same query shape as the client, with the same builder functions for a filter (`eq`, `and`, `isNull`), raw SQL with bound values, batches, transactions.
   - Raw SQL writes skip record hooks and validation. They feed subscriptions and FTS.
 - **FTS, files, email, push, KV, Yjs documents.**
 - **MIME** (`mail-parser`, `mail-builder`), **images**, **document parsing** (a Rust port of omnidoc).
 
 ### Logging, debugging, and tests
 
-- A `log` API that writes structured logs and sends warnings and errors to Sentry.
+- A `log` API that writes structured logs and sends warnings and errors to Sentry. Part 3a writes `tracing` events to stderr; Sentry and the log table in SQLite come with part 1e.
 - Logs show source-mapped stack traces. There is no debugger in v1.
 - A test harness that starts the server in-process with a temporary database, so a package can test its hooks and routes.
 
@@ -406,8 +410,8 @@ The production build has no module cache: a build of 300 modules takes about 15 
 ### Dev mode
 
 - `ferrobase dev`: file watch, incremental rebuild, and full reload on web and native. This is the v1 minimum.
-- Web: proved with the `rolldown_dev` crate, which has the file watch and the incremental rebuild; file save to new text on the page takes 0.2 s to 0.3 s (spike Q7).
-- React Fast Refresh: the dev engine gives HMR patches when it is driven from Rust (spike Q7). A Ferrobase client runtime and a WebSocket transport are still necessary.
+- Web: proved with the `rolldown_dev` crate, which has the incremental rebuild; file save to new text on the page takes 0.2 s to 0.3 s (spike Q7). Built in part 5d (`docs/specs/2026-12-07-build-5d-web-dev-design.md`): full reload, stylesheet update, the error overlay and the backend restart (stage 1), and React Fast Refresh (stage 2). The file watcher is Ferrobase's own change source (one watcher for the modules, the styles, the config files and the server code, and a seam for tests), not the watcher of `rolldown_dev`, which is off. Routes are lazy compiles in dev mode: a route compiles when a page first opens it.
+- React Fast Refresh on web: built in part 5d, stage 2. The dev engine gives HMR patches when it is driven from Rust (spike Q7). The Ferrobase dev client (a shell and a runtime, two plain JavaScript files in the binary) gets them on its own WebSocket, the dev socket, and the runtime applies them with the rules of Fast Refresh: a component change keeps the state of the page, with React Compiler on. The page runs the app's `react-refresh` from a refresh script before the entry. `--no-fast-refresh` gives a full reload for each JavaScript change.
 - Native dev mode is not proved at all. It needs debug binaries and the React Native dev-server protocol, and gets its own spike before a plan.
 
 ### Build resources
@@ -447,11 +451,11 @@ Hermes bytecode is a firm requirement.
 - Wire format: One.Updates (`manifest.json` plus assets named by SHA-256).
 - **Runtime version:** a fingerprint of the native modules and the Hermes bytecode version of the app binary. The Ferrobase CLI computes it, and the app binary build writes it as the One.Updates `runtimeVersion`. The fingerprint is computed for each platform. It covers the native modules and their native files, the app's native config (also files that One's config cannot express, such as Android's network security config) and the bytecode version.
 - Built in part 5b: `ferrobase fingerprint --app <dir> --platform <ios|android>`. The value is the first 20 hex characters of a SHA-256 over sorted input lines: the platform; the bytecode version; React Native's version and its Hermes engine's version; the native app name (`ferrobase.nativeAppName`, or the package name), which the binary starts; each `vite.config.*` file; each package that React Native links for the platform (the app's `dependencies`, `peerDependencies` and `devDependencies`, and One's `bundledNativePackages`), with a hash of its native directories and root build files; the app's `op-sqlite` key in `package.json`, and its `c_sources/` files when that key sets tokenizers (on Android also `c_sources/tokenizers.h`); each pnpm patch of React Native or of a package with native code, also from the pnpm workspace root above the app; and the files that `package.json` lists in `"ferrobase": {"nativeFiles": {"ios": […], "android": […]}}` (the place for Android's network security config). No line holds an absolute path, a time or a fact of the machine. Known gap: a package's own `react-native.config.js` is not read.
-- **Bundle id:** a hash of the build inputs (package set, versions, the Ferrobase build-pipeline version, platform, fingerprint). Two builds on different machines with the same inputs have the same id. The app compares the id of its bundle with the server's; equal ids mean no download. The id is in the manifest's `metadata`; the patched launcher compares it (spike 2 Q4). The id must not depend on the build directory or the machine.
+- **Bundle id:** a hash of the build inputs (package set, versions, the Ferrobase build-pipeline version, platform, fingerprint). Two builds on different machines with the same inputs have the same id. The id must not depend on the build directory or the machine. Built in part 5c: the bundle id names a build and stays in the manifest's `metadata.bundleId` for logs; the app does not compare it. The manifest `id` is the **update id**, a hash of the runtime version and of the path and SHA-256 of each file that the phone downloads (the bytecode too). The launcher computes it again from each manifest and refuses another id, so one id names one content, also across servers. Equal update ids mean no download.
 - Built in part 5b: the bundle id is the first 20 hex characters of a SHA-256 over the pipeline version, the crate version, the platform, minify, the Hermes tag (or `plain-js`), the fingerprint (or "no fingerprint"), the SHA-256 of the plain JS of the bundle, and the path and SHA-256 of each asset file. The bytecode is not an input, so the id does not depend on the host's compiler. `build-native` writes the id and the fingerprint into `native.json`. Proved: the same id for the same app in two directories (test), and on Linux x64, Linux arm64 and macOS arm64 (CI job `native-id-agree`). The binary's embedded manifest gets this id as its `id` (e2e fixture). The bundle registers the app under `"ferrobase": {"nativeAppName"}` of `package.json`, which must equal One's `native.app.name`; without the key the package name is used and the build warns.
 - **Update URL:** the app sets it at run time from the server URL that the user typed. One.Updates has no run-time URL; the method is a small patch of One's two native launchers, which read the URL from a file that the app writes (spike Q6). An upstream option in One would replace the patch.
 - **Update selection: the connected server's bundle wins.** One.Updates takes a bundle only if it is newer than the running one. Ferrobase replaces that rule: the app runs the bundle that its server names, also when it is older (a change of server, a roll back). This is a second change to One's launcher; spike 2 built it as a patch of One's two launchers, about 35 lines each [simulator and emulator], and it also passed on a real iPhone (spike 2 Q7).
-- **Bundles for each fingerprint:** the server builds a native bundle for each (platform, fingerprint) on first request and caches it.
+- **Bundles for each fingerprint:** the server builds the native bundle of each platform of `serve --native` at start, before it listens, and releases it to its update store (`<data>/ota`); no request starts a build (part 5c, decision 14). Other bundles enter the store with `ferrobase ota publish`.
 - Packages declare their native modules in the manifest. A binary that lacks one gets "update the app". The admin API reports that a new store binary is necessary.
 - Channels (production, staging), in the URL path.
 - The last N updates are kept for rollback.
@@ -460,7 +464,7 @@ Hermes bytecode is a firm requirement.
 - iOS: ATS permits this with `NSAllowsLocalNetworking = true` (`NSAllowsArbitraryLoads` stays false). It permits local IP addresses and `.local` names. A public name or a public IP over HTTP is refused [the refusals: simulator only]. The binary needs `NSLocalNetworkUsageDescription`, and the user allows local network access once.
 - Android: the debug build type has a network security config with `cleartextTrafficPermitted="true"`. The release build type has clear text off [emulator only; the decision waits for a run on a real Android phone].
 - Dev TLS with a private CA is an opt-in: a CA profile plus the full-trust switch on iOS; a user-CA install plus a binary that trusts user CAs on Android.
-- **Refusal:** a server with no bundle for (bytecode version, fingerprint) answers 426. A patch of One's native `check()` gives the status and the body to JS, and the app shows "Update the app". It downloads nothing and keeps its bundle. (Spike 2 read the status with a JS request before One's check; the `check()` patch is not built.)
+- **Refusal:** a server with no bundle for (bytecode version, fingerprint) answers 426 (`update_app`), and the app shows "Update the app". A server whose channel has no release for the platform answers 404 (`no_update`), and the app shows "This server has no app for this device"; One's own code answers `none` to a 404, so the patch makes it a refusal too. Built in part 5c: a patch of One's native `check()` and `fetch()` gives the status and the body to JS (`E_UPDATES_REFUSED`). The app downloads nothing and keeps its bundle.
 - A failed check looks like "no server" to JS. The client logs the error code and tries again at the next start. iOS stops a request after 30 s, Android after 120 s, so the manifest answer must be fast (static, cached) (spike 2 Q3).
 - An update bundle is built by Ferrobase, not by One. It gets the same transforms as the bundle in the binary (view-config codegen, the in-memory patches). The native e2e flows run on an update bundle before it is published (spike 2 Q1, Q2).
 - The bundle in the app binary gets its calculated bundle id in the embedded manifest, so that a server can name it.
@@ -524,8 +528,8 @@ Agents in scope for v1: (a) a coding agent that builds an app or a package, and 
 ### Operations
 
 - One binary and one data directory.
-- Structured logs to stderr and to SQLite.
-- Sentry for warnings and errors.
+- Structured logs to stderr and to SQLite (SQLite: part 1e).
+- Sentry for warnings and errors (part 1e).
 - A health endpoint and Prometheus metrics.
 
 ## 11. Testing
@@ -592,7 +596,7 @@ Sub-project 5 can start after the thin slice and run in parallel with 1 to 4. It
 |---|---|---|---|
 | 5a | Production web build: `ferrobase build`, `serve --prebuilt`, route code splitting, assets, plain CSS, Tailwind with uniwind, env values, source maps | thin slice | built |
 | 5b | Native bundles: `ferrobase build-native`, React Native transforms, Hermes bytecode, assets, the fingerprint (`ferrobase fingerprint`), uniwind on native, a local native e2e runner | 5a, and a native spike | built (the bundle ran in a release binary on an iOS simulator and an Android emulator: 21 Maestro flows, 3 runs each; equal bundle ids on the three CI targets) |
-| 5c | OTA updates: serving bundles for each (platform, fingerprint), run-time update URL, "the connected server's bundle wins", the `check()` patch, channels, rollback | 5b | |
+| 5c | OTA updates: serving bundles for each (platform, fingerprint), run-time update URL, "the connected server's bundle wins", the `check()` patch, channels, rollback | 5b | built (spec `docs/specs/2026-12-07-build-5c-ota-design.md`). Proved: the update id, the manifest and the store by Rust tests; `serve --native` and the `/ota/v1` handler by Rust tests against the binary; the launcher patch by host vectors of its pure functions in Swift and Kotlin; the client module by vitest; the whole path on an iOS simulator and an Android emulator (`e2e-native/run.sh <platform> ota`, 19 steps); the fingerprint and the bytecode of the e2e fixture equal on macOS arm64 and Linux x86_64. Not proved: a real phone (the owner's checklist), a native crash as a test step, `serve --native` on a device, a One upgrade |
 | 5d | Web dev mode: `ferrobase dev`, file watch, incremental rebuild with the module cache, React Fast Refresh | 5a | |
 | 5e | Native dev mode: dev server for phones, dev TLS, Fast Refresh on native | 5b, 5d | |
 
@@ -617,7 +621,15 @@ Sub-project 1 is built in five parts. Each part has its own spec, plan and build
 | 1b | Full rules and validation: `inList`, `user.role`, `exists` on other tables, field read and write rules (`@request` moved to 1c, which dropped it for `session.mfa` and `session.kind`) | 1a | built |
 | 1c | Auth: password, tokens, refresh, flows, MFA, OAuth, API tokens, first-run setup | 1a, 1b | built (`docs/specs/2026-12-10-auth-1c-design.md`; not proved: real Safari, `Linking` and a deep link on a simulator or a phone, a real provider) |
 | 1d | FTS5 behind the engine interface | 1a | built |
-| 1e | Other services: files, email, push, jobs, backups, ACME, configuration, secrets | 1a, 1c | |
+| 1e | Other services: files, email, push, backups, ACME, configuration, secrets, and the delivery of logs to SQLite and to Sentry (jobs are in part 3a, cron is in part 3b) | 1a, 1c | |
+
+Sub-project 3 is built in three parts. Each part has its own spec, plan and build. The spec of the shape of all three and of part 3a is `docs/specs/2026-12-06-js-runtime-3-design.md`.
+
+| Part | Contents | Depends on | State |
+|---|---|---|---|
+| 3a | Runtime pool, the server bundle, limits, the database primitive, record hooks (`guard`, `before`, `beforeCommit`, `after`), jobs, `log` | 1b, 5a | |
+| 3b | HTTP routes (also public routes with a token or a one-time code, upload and download), `fetch` and the other WinterTC globals, KV, cron, the test harness | 3a; 1c for the caller of a route; 1e for files | |
+| 3c | Registries and listeners | 3a, 3b | |
 
 ### Spike results (sub-project 0)
 

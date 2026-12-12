@@ -17,8 +17,9 @@
 //! A file that the CSS reads (`@import`, `url()`) must be inside the app directory or under a
 //! `node_modules` directory: the build never copies other files of the machine into the output.
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
+    sync::{Mutex, PoisonError},
 };
 
 use lightningcss::{
@@ -80,6 +81,12 @@ struct Provider<'a> {
     compiled: &'a BTreeMap<PathBuf, String>,
     disk: FileProvider,
     packages: Resolver,
+    /// The bytes of each file read from disk, by its canonical path, as the bundle first read them.
+    read_bytes: Mutex<BTreeMap<PathBuf, Vec<u8>>>,
+    /// For each canonical path that a relative `@import` resolved to, the paths as the imports wrote them (in the
+    /// importer's directory, not canonical): a link of the app can get another target, and the digest of dev mode
+    /// must see that.
+    written: Mutex<BTreeMap<PathBuf, BTreeSet<PathBuf>>>,
 }
 
 impl SourceProvider for Provider<'_> {
@@ -97,6 +104,11 @@ impl SourceProvider for Provider<'_> {
         let canonical = file.canonicalize().map_err(|e| ProviderError(format!("cannot read {}: {e}", name_of(self.app, file))))?;
         let text = self.disk.read(&canonical).map_err(|e| ProviderError(format!("cannot read {}: {e}", name_of(self.app, &canonical))))?;
         check_no_marks(text).map_err(|reason| ProviderError(format!("{}: {reason}", name_of(self.app, &canonical))))?;
+        // A CSS file that code imports is also an input by its own path: it can be a link that gets another target.
+        if self.files.iter().any(|entry| entry == file) {
+            self.written.lock().unwrap_or_else(PoisonError::into_inner).entry(canonical.clone()).or_default().insert(file.to_path_buf());
+        }
+        self.read_bytes.lock().unwrap_or_else(PoisonError::into_inner).entry(canonical).or_insert_with(|| text.as_bytes().to_vec());
         Ok(text)
     }
 
@@ -113,7 +125,15 @@ impl SourceProvider for Provider<'_> {
         if specifier.starts_with('/') {
             return Err(ProviderError(format!("the @import {specifier} is root-absolute; use a relative path or a package name")));
         }
-        let dir = from.parent().unwrap_or(Path::new("."));
+        // The imports of a file resolve from the directory of the file that was read: for a CSS file that code imports
+        // and that is a link, its target's, as for every other file here (`from` is canonical) and as in Tailwind's
+        // step (`tailwind::Stylesheets::load`).
+        let real = if self.files.iter().any(|entry| entry == from) {
+            from.canonicalize().map_err(|e| ProviderError(format!("cannot read {}: {e}", name_of(self.app, from))))?
+        } else {
+            from.to_path_buf()
+        };
+        let dir = real.parent().unwrap_or(Path::new("."));
         let relative = dir.join(specifier);
         let explicit = specifier.starts_with("./") || specifier.starts_with("../");
         let checked = |target: &Path, as_written: &str| {
@@ -124,7 +144,16 @@ impl SourceProvider for Provider<'_> {
                 return Err(ProviderError(format!("cannot find the @import {specifier}")));
             }
             // A bare name that is a file beside the importer is a relative path, not a package.
-            return checked(&relative, &format!("./{}", specifier.trim_start_matches("./")));
+            let resolved = checked(&relative, &format!("./{}", specifier.trim_start_matches("./")))?;
+            if let ResolveResult::File(canonical) = &resolved {
+                self.written
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .entry(canonical.clone())
+                    .or_default()
+                    .insert(as_read(&relative));
+            }
+            return Ok(resolved);
         }
         match self.packages.resolve(dir, specifier) {
             Ok(resolution) => checked(&resolution.full_path(), specifier),
@@ -326,7 +355,17 @@ fn error_at(app: &Path, file: &str, line: usize, column: usize, message: impl In
 pub(crate) struct Stylesheet {
     pub(crate) code: String,
     pub(crate) map: Option<String>,
+    /// Each file that the step read from disk (the CSS files of the bundle that are not compiled, and the `url()`
+    /// targets), as the step read it (the digest of dev mode): by its canonical path, and also by the path as a relative
+    /// `@import` or a `url()` wrote it, so that a link of the app that gets another target is a change.
+    pub(crate) inputs: Inputs,
 }
+
+/// The files that a step of the stylesheet read, for the digest of dev mode: each path that the step read (canonical,
+/// or as an import wrote it), with the canonical file that the path led to when the step read it, and its bytes. A
+/// link that gets another target is a change also when the two targets have the same bytes: the relative imports and
+/// `url()`s of the target are resolved from the target's directory.
+pub(crate) type Inputs = BTreeMap<PathBuf, (PathBuf, Vec<u8>)>;
 
 /// Replaces each occurrence of `from` in `code` with `to`, and shifts the columns of the map after it on
 /// its line, so that the map stays right for the new text.
@@ -405,7 +444,10 @@ pub(crate) fn bundle_css(
             main_fields: vec!["style".into()],
             ..ResolveOptions::default()
         }),
+        read_bytes: Mutex::default(),
+        written: Mutex::default(),
     };
+    let mut url_targets = BTreeMap::new();
     let mut bundler = Bundler::new(&provider, None, ParserOptions::default());
     let mut sheet = bundler.bundle(&provider.entry_path).map_err(|e| {
         let (file, line, column) =
@@ -442,7 +484,7 @@ pub(crate) fn bundle_css(
             }
             Dependency::Url(url) => {
                 let in_compiled = compiled.contains_key(Path::new(&url.loc.file_path));
-                let value = rewrite_url(
+                let (value, target) = rewrite_url(
                     app,
                     sink,
                     marks,
@@ -451,6 +493,10 @@ pub(crate) fn bundle_css(
                     &url.loc.file_path,
                     (url.loc.start.line as usize, url.loc.start.column as usize),
                 )?;
+                if let Some((written, file, bytes)) = target {
+                    url_targets.entry(written).or_insert_with(|| (file.clone(), bytes.clone()));
+                    url_targets.entry(file.clone()).or_insert((file, bytes));
+                }
                 let replacement = if plain_url(&value) { format!("url({value})") } else { format!("url(\"{}\")", css_escape(&value)) };
                 replace_with_map(&mut code, &format!("url(\"{}\")", url.placeholder), &replacement, map.as_mut());
                 replace_with_map(&mut code, &format!("url({})", url.placeholder), &replacement, map.as_mut());
@@ -474,7 +520,18 @@ pub(crate) fn bundle_css(
         Some(mut map) => Some(source_map_json(app, &provider, &sheet.sources, &mut map)?),
         None => None,
     };
-    Ok(Some(Stylesheet { code, map }))
+    let read = std::mem::take(&mut *provider.read_bytes.lock().unwrap_or_else(PoisonError::into_inner));
+    let mut inputs: Inputs = read.into_iter().map(|(canonical, bytes)| (canonical.clone(), (canonical, bytes))).collect();
+    // Each file also by the paths that the imports wrote, with its target and the bytes of its target.
+    let written = std::mem::take(&mut *provider.written.lock().unwrap_or_else(PoisonError::into_inner));
+    let aliases: Vec<(PathBuf, (PathBuf, Vec<u8>))> = written
+        .into_iter()
+        .filter_map(|(canonical, paths)| inputs.get(&canonical).cloned().map(|input| (paths, input)))
+        .flat_map(|(paths, input)| paths.into_iter().map(move |path| (path, input.clone())))
+        .collect();
+    inputs.extend(aliases);
+    inputs.extend(url_targets);
+    Ok(Some(Stylesheet { code, map, inputs }))
 }
 
 /// The source map as JSON text: the printer's mappings, the files named as the app names them (relative to
@@ -505,7 +562,11 @@ fn source_map_json(
     serde_json::to_string(&json).map_err(|e| fail(e.to_string()))
 }
 
-/// The URL that a `url()` of `css_file` gets in the output.
+/// A file that a `url()` names: the path as the `url()` wrote it (in the directory of its CSS file, not canonical), the
+/// canonical target, and the bytes that its asset got.
+type UrlTarget = (PathBuf, PathBuf, Vec<u8>);
+
+/// The URL that a `url()` of `css_file` gets in the output, and the target when it is a file.
 fn rewrite_url(
     app: &Path,
     sink: &AssetSink,
@@ -514,19 +575,21 @@ fn rewrite_url(
     url: &str,
     css_file: &str,
     (line, column): (usize, usize),
-) -> Result<String, BuildError> {
+) -> Result<(String, Option<UrlTarget>), BuildError> {
     let (css_file, url) = unrebase(url, css_file, marks, in_compiled).map_err(|message| error_at(app, css_file, line, column, message))?;
     let css_file = css_file.as_ref();
     if leaves_alone(url) {
-        return Ok(url.to_string());
+        return Ok((url.to_string(), None));
     }
     let split = url.find(['?', '#']).unwrap_or(url.len());
     let (path_part, suffix) = url.split_at(split);
     if path_part.is_empty() {
-        return Ok(url.to_string());
+        return Ok((url.to_string(), None));
     }
     let fail = |message: String| error_at(app, css_file, line, column, message);
-    let from = Path::new(css_file).parent().unwrap_or(Path::new("."));
+    // From the directory of the file that was read: for a CSS file that is a link, its target's (as an `@import`).
+    let real = Path::new(css_file).canonicalize().unwrap_or_else(|_| PathBuf::from(css_file));
+    let from = real.parent().unwrap_or(Path::new("."));
     let written = from.join(path_part);
     if !written.exists() {
         return Err(fail(format!("url({url}) names a file that does not exist")));
@@ -547,8 +610,14 @@ fn rewrite_url(
             ASSET_EXTENSIONS.join(", ")
         )));
     }
-    let name = sink.emit(&target)?;
-    Ok(format!("/assets/{name}{suffix}"))
+    let (name, bytes) = sink.emit_read(&target)?;
+    Ok((format!("/assets/{name}{suffix}"), Some((as_read(&written), target, bytes))))
+}
+
+/// `path` with no `.` part, and its `..` parts kept: the path as the file system reads it. Removing `dir/..` would
+/// give another file when `dir` is a link (the file system goes to the parent of the link's target).
+fn as_read(path: &Path) -> PathBuf {
+    path.components().filter(|part| !matches!(part, std::path::Component::CurDir)).collect()
 }
 
 #[cfg(test)]

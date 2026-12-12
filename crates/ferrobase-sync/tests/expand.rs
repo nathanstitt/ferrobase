@@ -12,16 +12,14 @@
 //! Ids are ULIDs: the tests name a row or a user by a short name, `write` stores `test_id` of each name in an id
 //! or a link field, and `sub_of`, `frames_until_commit` and `next_named` give the frames with each test id back
 //! as its name.
-use ferrobase_data::{
-    ExpandLimits, Hooks, HooksFactory, MAX_BACK_RELATION_ROWS, MAX_EXPAND_PATH_BYTES, MAX_SNAPSHOT_ROWS, NoHooks, Row, RowId, User,
-    is_ulid, test_id,
-};
+use ferrobase_data::{ExpandLimits, MAX_BACK_RELATION_ROWS, MAX_EXPAND_PATH_BYTES, MAX_SNAPSHOT_ROWS, Row, RowId, User, is_ulid, test_id};
 use ferrobase_sync::{
     limits::{HubConfig, Limits, MAX_PREFETCH_ROWS},
     protocol::{ClientMessage, Event, ExpandedNode, ServerMessage},
     server::MAX_CONNECTION_ROWS,
     test_support::{Client, TestServer, start, start_with_back_relation_rows, start_with_config},
 };
+use futures_util::FutureExt;
 use serde_json::{Value, json};
 
 /// Package `notes`:
@@ -99,10 +97,6 @@ const SCHEMA: &str = r#"{
 }"#;
 
 const NOTES: &str = "notes/notes";
-
-fn no_hooks() -> HooksFactory {
-    Box::new(|| Box::new(NoHooks) as Box<dyn Hooks>)
-}
 
 fn alice() -> User {
     ferrobase_data::test_user(test_id("alice"), "member")
@@ -201,7 +195,7 @@ fn fill(server: &TestServer) -> u64 {
 }
 
 async fn serve() -> TestServer {
-    start(SCHEMA, no_hooks()).await
+    start(SCHEMA).await
 }
 
 /// Sends a `sub` of `collection` with `where: null` and the keys of `extra`, and returns the first frame
@@ -257,7 +251,7 @@ fn bob() -> User {
 }
 
 async fn serve_with(limits: Limits) -> TestServer {
-    start_with_config(SCHEMA, no_hooks(), HubConfig { limits, ..HubConfig::default() }).await
+    start_with_config(SCHEMA, HubConfig { limits, ..HubConfig::default() }).await
 }
 
 /// The next frame, with each test id as its name.
@@ -428,7 +422,7 @@ const EXAMPLE: &str = r#"{
 /// the example's names, and the sequence numbers start at the `ready` of the connection (57 in the spec).
 #[tokio::test]
 async fn the_example_of_spec_section_8_goes_over_the_wire_as_written() {
-    let server = start(EXAMPLE, no_hooks()).await;
+    let server = start(EXAMPLE).await;
     let update =
         |collection: &str, id: &str, set: Value| json!({"op": "update", "collection": format!("notes/{collection}"), "id": id, "set": set});
     write(
@@ -633,7 +627,7 @@ async fn the_snapshot_of_three_paths_has_the_nodes_in_breadth_first_order_under_
 
 #[tokio::test]
 async fn a_back_node_keeps_the_first_children_by_id_up_to_the_cap_and_names_the_capped_parents() {
-    let server = start_with_back_relation_rows(SCHEMA, no_hooks(), 2).await;
+    let server = start_with_back_relation_rows(SCHEMA, 2).await;
     let seq = fill(&server);
     let mut client = Client::connect(server.port, &test_id("bob")).await;
     // n1 has c1, c2 and c3 for bob: the first 2 by id, and n1 is capped. n2 has c4 only.
@@ -1030,6 +1024,32 @@ async fn with_no_free_feed_permit_a_change_has_no_expanded_and_the_answers_keep_
     );
 }
 
+/// The hold of the feed permits takes every permit, also those that a feed query holds when the hold
+/// starts: it waits for that query to end. Then no permit is free while the hold lasts, and a `change`
+/// goes out with no `expanded`. The first hold stands for the feed queries that run when the second hold
+/// starts (those of a connection that was just cut, for example).
+#[tokio::test]
+async fn the_hold_of_the_feed_permits_also_takes_the_permits_that_a_running_feed_query_gives_back() {
+    let server = serve().await;
+    fill(&server);
+    let mut client = Client::connect(server.port, &test_id("alice")).await;
+    assert_eq!(sub(&mut client, "s", json!(["author"])).await["t"], "snapshot");
+    let running = server.hub.hold_feed_permits().await;
+    let mut hold = Box::pin(server.hub.hold_feed_permits());
+    // One poll puts the hold in the queue of the semaphore before the running query gives its permits back.
+    let early = hold.as_mut().now_or_never();
+    drop(running);
+    let _held = match early {
+        Some(held) => held,
+        None => hold.await,
+    };
+    let next = write(&server, &alice(), json!([note("n4", "d", "alice", false, Some("bob"))])).unwrap();
+    assert_eq!(
+        frames_until_commit(&mut client, next).await,
+        [json!({"t": "change", "sub": "s", "seq": next, "event": "insert", "row": row_as(&server, &alice(), "notes", "n4")}), commit(next)]
+    );
+}
+
 /// The prefetch of a commit is one `Database::expand_rows` call for each subscription (all its inserts
 /// together); a `delete`, and an `update` that changes no link field, make none.
 #[tokio::test]
@@ -1271,7 +1291,7 @@ async fn a_sub_with_expand_waits_for_its_permit_while_the_connection_answers_pin
 #[tokio::test]
 async fn a_node_of_more_than_max_snapshot_rows_is_left_out_of_the_snapshot() {
     let cap = 2 * MAX_SNAPSHOT_ROWS;
-    let server = start_with_back_relation_rows(SCHEMA, no_hooks(), cap).await;
+    let server = start_with_back_relation_rows(SCHEMA, cap).await;
     let mut ops = vec![note("n1", "a", "alice", false, None)];
     ops.extend((0..=MAX_SNAPSHOT_ROWS).map(|index| comment(&format!("c{index:05}"), "n1", None, "alice", false)));
     write(&server, &alice(), Value::Array(ops)).unwrap();
@@ -1322,7 +1342,7 @@ fn fill_tasks(server: &TestServer) {
 async fn the_root_rows_count_against_the_connection_rows_and_the_expanded_rows_do_not() {
     assert_eq!(MAX_CONNECTION_ROWS, 100_000);
     let config = HubConfig { limits: Limits { rate_burst: 1000, ..Limits::default() }, ..HubConfig::default() };
-    let server = start_with_config(SCHEMA, no_hooks(), config).await;
+    let server = start_with_config(SCHEMA, config).await;
     fill_tasks(&server);
     let mut client = Client::connect(server.port, &test_id("alice")).await;
     let tasks = json!({"expand": ["author"]});

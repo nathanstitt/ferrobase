@@ -9,16 +9,20 @@ const example = join(repo, 'example')
 const binary = join(repo, 'target/release/ferrobase')
 // The server of the auth tests (tests/auth-server.ts): the binary with the test clock (plan Task 16).
 const testBinary = join(repo, 'target/release/ferrobase-test')
-const LEFT_OUT = new Set(['node_modules', 'dist'])
+// vite.config.ts is for One's own tools; Ferrobase never reads it, and each build of an app that has it gives the
+// warning `vite_config_ignored`. Each server that a test starts builds the copy, so with the file in the copy the log
+// gets one such warning for each server start.
+const LEFT_OUT = new Set(['node_modules', 'dist', 'vite.config.ts'])
+
+/** The copy of the example app and its built web app, below a directory of its own that `remove` removes. */
+export interface ExampleCopy {
+    app: string
+    web: string
+    remove: () => void
+}
 
 // The tests serve a copy of the working tree's example app, made once for the run, so that a build
 // never writes into example/. Its dependencies are linked, not copied. The copy is removed at the end.
-//
-// The copy gets four more packages, so that the example stays small: `kinds`
-// (tests/fixtures/kinds/schema.ts), with a field of every type, `expand` (tests/fixtures/expand/schema.ts),
-// with links for the expand tests, `rules` (tests/fixtures/rules/schema.ts), with each rule form, and `keyprop`
-// (tests/fixtures/keyprop/schema.ts), with links and a read rule for the property test of key subscriptions. Their
-// migrations are generated here by the binary, as an app developer would make them.
 export default function setup(): () => void {
     const problem = nodeVersionProblem(process.versions.node)
     if (problem !== null) throw new Error(problem)
@@ -29,14 +33,42 @@ export default function setup(): () => void {
             )
         }
     }
-    // The ruling after Task 20: no server and no CLI of a test uses the real home. Each test file runs in a process
+    // The ruling after Task 20 of 1c: no server and no CLI of a test uses the real home. Each test file runs in a process
     // that inherits this environment, and each server and CLI that it starts inherits it from there. In /tmp: a short
     // path, so that the control socket of a long data path fits below it.
     const home = mkdtempSync('/tmp/fbhome')
     mkdirSync(join(home, 'run'), { mode: 0o700 })
     process.env.HOME = home
     process.env.XDG_RUNTIME_DIR = join(home, 'run')
-    const copyRoot = mkdtempSync(join(tmpdir(), 'ferrobase-example-'))
+    const copy = makeCopy(binary, tmpdir())
+    process.env.FERROBASE_TEST_APP = copy.app
+    process.env.FERROBASE_TEST_WEB = copy.web
+    return () => {
+        copy.remove()
+        rmSync(home, { recursive: true, force: true })
+    }
+}
+
+// The copy, below a new directory in `root`, made with the binary `ferrobase`.
+//
+// The copy gets four more packages, so that the example stays small: `kinds`
+// (tests/fixtures/kinds/schema.ts), with a field of every type, `expand` (tests/fixtures/expand/schema.ts),
+// with links for the expand tests, `rules` (tests/fixtures/rules/schema.ts), with each rule form, and `keyprop`
+// (tests/fixtures/keyprop/schema.ts), with links and a read rule for the property test of key subscriptions. Their
+// migrations are generated here by the binary, as an app developer would make them.
+export function makeCopy(ferrobase: string, root: string): ExampleCopy {
+    const copyRoot = mkdtempSync(join(root, 'ferrobase-example-'))
+    const remove = () => rmSync(copyRoot, { recursive: true, force: true })
+    try {
+        return fill(ferrobase, copyRoot, remove)
+    } catch (error) {
+        // A failed setup returns no teardown: the copy goes here.
+        remove()
+        throw error
+    }
+}
+
+function fill(ferrobase: string, copyRoot: string, remove: () => void): ExampleCopy {
     const app = join(copyRoot, 'example')
     cpSync(example, app, { recursive: true, filter: (source) => !LEFT_OUT.has(relative(example, source)) })
     symlinkSync(join(example, 'node_modules'), join(app, 'node_modules'))
@@ -44,11 +76,14 @@ export default function setup(): () => void {
         const target = join(app, 'packages', name)
         mkdirSync(target)
         cpSync(join(import.meta.dirname, 'fixtures', name, 'schema.ts'), join(target, 'schema.ts'))
-        execFileSync(binary, ['migrate', 'generate', '--app', app, '--package', name, '--name', 'init'], { stdio: ['ignore', 'ignore', 'inherit'] })
+        execFileSync(ferrobase, ['migrate', 'generate', '--app', app, '--package', name, '--name', 'init'], { stdio: ['ignore', 'ignore', 'inherit'] })
     }
-    process.env.FERROBASE_TEST_APP = app
-    return () => {
-        rmSync(copyRoot, { recursive: true, force: true })
-        rmSync(home, { recursive: true, force: true })
-    }
+    // The new packages change the generated types that the example's server code imports: `build` writes nothing in
+    // the app and refuses a stale `server/ferrobase-fields.ts`, so the copy gets them first, as an app developer would.
+    execFileSync(ferrobase, ['types', '--app', app], { stdio: ['ignore', 'ignore', 'inherit'] })
+    // The web app is built once for the run: each test server serves this directory (`serve --prebuilt`) and builds
+    // only its schemas and server code at a start.
+    const web = join(copyRoot, 'web')
+    execFileSync(ferrobase, ['build', '--app', app, '--out', web], { stdio: ['ignore', 'ignore', 'inherit'] })
+    return { app, web, remove }
 }

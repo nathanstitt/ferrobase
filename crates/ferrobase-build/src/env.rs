@@ -7,7 +7,7 @@
 //! The bundle gets values through Rolldown's `define` option, which replaces exact member
 //! expressions. The define list is built from three parts only, and nothing else:
 //!
-//! 1. the fixed values of a production web build (`process.env.NODE_ENV`, `import.meta.env.MODE`, ...);
+//! 1. the fixed values of the build's mode (`process.env.NODE_ENV`, `import.meta.env.MODE`, ...; see [`EnvMode`]);
 //! 2. the names that One's client runtime needs (`ONE_CLIENT_ENV`, an allow-list in code);
 //! 3. the public values: names with the prefix `FERROBASE_PUBLIC_` from the build's environment.
 //!
@@ -35,10 +35,12 @@
 //! # Where the values come from
 //!
 //! The process environment is a parameter of the build (`BuildEnv`), so that a test never changes the
-//! real one; the binary passes its own (`process_environment`). Sources, first wins, later sources fill
-//! only names that earlier ones do not have: the process environment, `<app>/.env.production`, `<app>/.env`.
-//! `.env.local`, `.env.development`, `.env.test` and any `.env.*.local` are never read by a production
-//! build, and no parent directory is searched. A `.env` file is read in full (an invalid line is an
+//! real one; the binary passes its own (`process_environment`). The process environment wins over each
+//! file. The files, each later one winning over the earlier ones: in a production build `<app>/.env`, then
+//! `<app>/.env.production`; in the dev build (`ferrobase dev`) `<app>/.env`, `.env.development`, `.env.local`,
+//! then `.env.development.local`. A production build never reads `.env.local`, `.env.development`, `.env.test`
+//! or any `.env.*.local`; no build reads `.env.test`, `.env.production.local`, or a file of a parent directory.
+//! A `.env` file is read in full (an invalid line is an
 //! error), but only public names are kept; the other names are counted and never logged at info level.
 //! There is no variable expansion: `${OTHER}` stays literal, because an expansion could copy a secret
 //! into a public value.
@@ -69,8 +71,26 @@ pub type BuildEnv = BTreeMap<String, String>;
 /// The prefix that makes a name public.
 pub const PUBLIC_PREFIX: &str = "FERROBASE_PUBLIC_";
 
-/// The env files that a production build reads, in the order of precedence after the process environment.
-const ENV_FILES: [&str; 2] = [".env.production", ".env"];
+/// Which build reads the env values: a production build (`ferrobase build`, `serve`) or the dev build (`ferrobase dev`).
+/// It chooses the env files and the fixed values of the define list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EnvMode {
+    /// A production build.
+    Production,
+    /// The web build of dev mode.
+    Development,
+}
+
+/// The env files that a build reads, from the lowest precedence to the highest: a later file replaces the value of
+/// an earlier one, and the process environment replaces each. As Vite's modes: a production build reads `.env` and
+/// `.env.production` (no `.local` file: the build of a release does not depend on the files of one machine); the dev
+/// build reads `.env`, `.env.development`, `.env.local` and `.env.development.local`.
+fn env_files(mode: EnvMode) -> &'static [&'static str] {
+    match mode {
+        EnvMode::Production => &[".env", ".env.production"],
+        EnvMode::Development => &[".env", ".env.development", ".env.local", ".env.development.local"],
+    }
+}
 
 /// The real environment of this process, for a caller that builds with it. A name or a value that is
 /// not valid Unicode is left out.
@@ -206,31 +226,31 @@ impl PublicEnv {
     /// # Errors
     ///
     /// An env file that cannot be read, or has an invalid line.
-    pub(crate) fn load(app: &Path, process: &BuildEnv) -> Result<Self, BuildError> {
+    pub(crate) fn load(app: &Path, process: &BuildEnv, mode: EnvMode) -> Result<Self, BuildError> {
         let mut values = BTreeMap::new();
         let mut ignored: BTreeSet<&str> = BTreeSet::new();
         let mut owned_ignored: BTreeSet<String> = BTreeSet::new();
-        for (name, value) in process {
-            if is_public(name) {
-                values.insert(name.clone(), value.clone());
-            } else {
-                ignored.insert(name);
-            }
-        }
-        for file in ENV_FILES {
+        for file in env_files(mode) {
             let path = app.join(file);
             if !path.is_file() {
                 continue;
             }
             let text = std::fs::read_to_string(&path).map_err(io("read", &path))?;
-            // A name that appears twice in one file: the later line wins.
-            let in_file: BTreeMap<String, String> = parse_dotenv(&text, file)?.into_iter().collect();
-            for (name, value) in in_file {
+            // A name that appears twice in one file: the later line wins; a later file wins over an earlier one.
+            for (name, value) in parse_dotenv(&text, file)? {
                 if is_public(&name) {
-                    values.entry(name).or_insert(value);
+                    values.insert(name, value);
                 } else {
                     owned_ignored.insert(name);
                 }
+            }
+        }
+        // The process environment wins over each file.
+        for (name, value) in process {
+            if is_public(name) {
+                values.insert(name.clone(), value.clone());
+            } else {
+                ignored.insert(name);
             }
         }
         let ignored_count = ignored.iter().map(ToString::to_string).chain(owned_ignored).collect::<BTreeSet<_>>().len();
@@ -251,7 +271,8 @@ impl PublicEnv {
 /// The names that One's client runtime reads in a production web SPA build, with One's values
 /// (the app name is `ONE_APP_NAME`, added by `client_defines`). An allow-list: nothing else from One.
 ///
-/// - `NODE_ENV`: `vxrn/src/config/getBaseViteConfigOnly.ts` (`define`, line 88: the mode, `production`).
+/// - `NODE_ENV`: `vxrn/src/config/getBaseViteConfigOnly.ts` (`define`, line 88: the mode, `production`). The
+///   value here is that of a production build; `one_client_env` gives `development` in the dev build.
 /// - `REACT_NATIVE_VERSION`: the same file and block: the `version` of `react-native/package.json`.
 /// - `VITE_ENVIRONMENT`, `VITE_NATIVE`, `ONE_PLATFORM`, `TAMAGUI_TARGET`, `TAMAGUI_ENVIRONMENT`: the
 ///   `client` entry of `@vxrn/utils/src/platformEnv.ts`, which `one/src/vite/one.ts` line 742
@@ -287,13 +308,19 @@ pub(crate) enum ClientTarget {
 /// `define`, as spike 2 of the native bundle took them): `VITE_ENVIRONMENT`, `ONE_PLATFORM`,
 /// `EXPO_OS` and `TAMAGUI_ENVIRONMENT` are the platform, `VITE_NATIVE` is `"1"`, `TAMAGUI_TARGET`
 /// is `native`, and `VXRN_REACT_19` is the boolean `false`.
-fn one_client_env(target: ClientTarget) -> Vec<(String, String)> {
+fn one_client_env(target: ClientTarget, mode: EnvMode) -> Vec<(String, String)> {
+    let node_env = match mode {
+        EnvMode::Production => "production",
+        EnvMode::Development => "development",
+    };
     match target {
-        ClientTarget::Web => ONE_CLIENT_ENV.iter().map(|(k, v)| ((*k).to_string(), js_string(v))).collect(),
+        ClientTarget::Web => {
+            ONE_CLIENT_ENV.iter().map(|(k, v)| ((*k).to_string(), js_string(if *k == "NODE_ENV" { node_env } else { v }))).collect()
+        }
         ClientTarget::Native(platform) => {
             let platform = js_string(platform.as_str());
             [
-                ("NODE_ENV", js_string("production")),
+                ("NODE_ENV", js_string(node_env)),
                 ("VXRN_REACT_19", "false".to_string()),
                 ("VITE_ENVIRONMENT", platform.clone()),
                 ("VITE_NATIVE", js_string("1")),
@@ -312,16 +339,21 @@ fn one_client_env(target: ClientTarget) -> Vec<(String, String)> {
 /// The define list of a client build, sorted by key: the fixed values, One's names for the target, the
 /// app name and the public values; then the fallbacks that make every other name `undefined` (and the
 /// whole object `{}`), as Vite's define plugin does for a client build.
-pub(crate) fn client_defines(target: ClientTarget, app_name: &str, public: &PublicEnv) -> Vec<(String, String)> {
+pub(crate) fn client_defines(target: ClientTarget, app_name: &str, public: &PublicEnv, mode: EnvMode) -> Vec<(String, String)> {
     let mut list: BTreeMap<String, String> = BTreeMap::new();
     // `__DEV__`: `vxrn/src/config/getBaseViteConfigOnly.ts` line 88, false in production. The
-    // `import.meta.env` built-ins are Vite's for a client build.
+    // `import.meta.env` built-ins are Vite's for a client build. The dev build has React's development builds,
+    // which Fast Refresh needs.
+    let (dev, prod, name) = match mode {
+        EnvMode::Production => ("false", "true", "\"production\""),
+        EnvMode::Development => ("true", "false", "\"development\""),
+    };
     for (key, value) in [
-        ("__DEV__", "false"),
+        ("__DEV__", dev),
         ("import.meta.env.SSR", "false"),
-        ("import.meta.env.DEV", "false"),
-        ("import.meta.env.PROD", "true"),
-        ("import.meta.env.MODE", "\"production\""),
+        ("import.meta.env.DEV", dev),
+        ("import.meta.env.PROD", prod),
+        ("import.meta.env.MODE", name),
         ("process.env", "{}"),
         ("global.process.env", "{}"),
         ("globalThis.process.env", "{}"),
@@ -330,7 +362,7 @@ pub(crate) fn client_defines(target: ClientTarget, app_name: &str, public: &Publ
         list.insert(key.to_string(), value.to_string());
     }
     // `ONE_APP_NAME`: `one/src/vite/one.ts` line 1025, read by `one/src/platform/app-info`.
-    let one = one_client_env(target).into_iter().chain([("ONE_APP_NAME".to_string(), js_string(app_name))]);
+    let one = one_client_env(target, mode).into_iter().chain([("ONE_APP_NAME".to_string(), js_string(app_name))]);
     let public = public.values.iter().map(|(k, v)| (k.clone(), js_string(v)));
     for (name, value) in one.chain(public) {
         // The scanner takes `globalThis.process.env.NAME` and `global.process.env.NAME` as the same name.
@@ -673,7 +705,9 @@ mod tests {
             (".env.test", "FERROBASE_PUBLIC_T=test\n"),
             (".env.production.local", "FERROBASE_PUBLIC_P=production-local\n"),
         ]);
-        let loaded = PublicEnv::load(dir.path(), &env(&[("FERROBASE_PUBLIC_A", "process"), ("SECRET", "ghi"), ("HOME", "/h")])).unwrap();
+        let loaded =
+            PublicEnv::load(dir.path(), &env(&[("FERROBASE_PUBLIC_A", "process"), ("SECRET", "ghi"), ("HOME", "/h")]), EnvMode::Production)
+                .unwrap();
         assert_eq!(
             loaded.pairs(),
             pairs(&[("FERROBASE_PUBLIC_A", "process"), ("FERROBASE_PUBLIC_B", "prod"), ("FERROBASE_PUBLIC_C", "env")])
@@ -683,17 +717,20 @@ mod tests {
     #[test]
     fn a_public_name_that_is_not_a_valid_identifier_is_ignored() {
         let dir = app_with(&[]);
-        let loaded =
-            PublicEnv::load(dir.path(), &env(&[("FERROBASE_PUBLIC_A-B", "x"), ("FERROBASE_PUBLIC_OK", "y"), ("FERROBASE_PUBLIC_", "z")]))
-                .unwrap();
+        let loaded = PublicEnv::load(
+            dir.path(),
+            &env(&[("FERROBASE_PUBLIC_A-B", "x"), ("FERROBASE_PUBLIC_OK", "y"), ("FERROBASE_PUBLIC_", "z")]),
+            EnvMode::Production,
+        )
+        .unwrap();
         assert_eq!(loaded.pairs(), pairs(&[("FERROBASE_PUBLIC_", "z"), ("FERROBASE_PUBLIC_OK", "y")]));
     }
 
     #[test]
     fn the_defines_are_sorted_and_hold_only_the_allow_list_and_the_public_values() {
         let dir = app_with(&[(".env", "FERROBASE_PUBLIC_G=hi\nSECRET=abc\n")]);
-        let public = PublicEnv::load(dir.path(), &env(&[("SECRET", "ghi")])).unwrap();
-        let list = client_defines(ClientTarget::Web, "My \"app\"", &public);
+        let public = PublicEnv::load(dir.path(), &env(&[("SECRET", "ghi")]), EnvMode::Production).unwrap();
+        let list = client_defines(ClientTarget::Web, "My \"app\"", &public, EnvMode::Production);
         assert!(list.windows(2).all(|w| w[0].0 < w[1].0), "sorted and unique");
         let map: BTreeMap<_, _> = list.iter().cloned().collect();
         assert_eq!(map["process.env.ONE_APP_NAME"], "\"My \\\"app\\\"\"");
@@ -720,11 +757,57 @@ mod tests {
     }
 
     #[test]
+    fn the_development_files_are_read_and_a_later_file_wins() {
+        let dir = app_with(&[
+            (".env", "FERROBASE_PUBLIC_A=1\nFERROBASE_PUBLIC_B=1\n"),
+            (".env.development", "FERROBASE_PUBLIC_B=2\nFERROBASE_PUBLIC_C=2\n"),
+            (".env.local", "FERROBASE_PUBLIC_C=3\n"),
+            (".env.development.local", "FERROBASE_PUBLIC_A=4\n"),
+            (".env.production", "FERROBASE_PUBLIC_D=9\n"),
+        ]);
+        let development = PublicEnv::load(dir.path(), &env(&[]), EnvMode::Development).unwrap();
+        assert_eq!(development.pairs(), pairs(&[("FERROBASE_PUBLIC_A", "4"), ("FERROBASE_PUBLIC_B", "2"), ("FERROBASE_PUBLIC_C", "3")]));
+        // The process environment wins over each file.
+        let process = PublicEnv::load(dir.path(), &env(&[("FERROBASE_PUBLIC_B", "7")]), EnvMode::Development).unwrap();
+        assert_eq!(process.pairs(), pairs(&[("FERROBASE_PUBLIC_A", "4"), ("FERROBASE_PUBLIC_B", "7"), ("FERROBASE_PUBLIC_C", "3")]));
+        let production = PublicEnv::load(dir.path(), &env(&[]), EnvMode::Production).unwrap();
+        assert_eq!(production.pairs(), pairs(&[("FERROBASE_PUBLIC_A", "1"), ("FERROBASE_PUBLIC_B", "1"), ("FERROBASE_PUBLIC_D", "9")]));
+    }
+
+    #[test]
+    fn a_secret_of_env_local_is_not_defined() {
+        let dir = app_with(&[(".env.local", "SECRET=abc123xyz\nFERROBASE_PUBLIC_X=1\n")]);
+        let public = PublicEnv::load(dir.path(), &env(&[]), EnvMode::Development).unwrap();
+        assert_eq!(public.pairs(), pairs(&[("FERROBASE_PUBLIC_X", "1")]));
+        let list = client_defines(ClientTarget::Web, "app", &public, EnvMode::Development);
+        assert!(list.iter().all(|(key, value)| !key.contains("SECRET") && !value.contains("abc123xyz")), "{list:#?}");
+    }
+
+    #[test]
+    fn the_development_defines_have_the_mode() {
+        let public = PublicEnv::default();
+        let development: BTreeMap<_, _> = client_defines(ClientTarget::Web, "app", &public, EnvMode::Development).into_iter().collect();
+        let production: BTreeMap<_, _> = client_defines(ClientTarget::Web, "app", &public, EnvMode::Production).into_iter().collect();
+        let keys = ["process.env.NODE_ENV", "import.meta.env.MODE", "__DEV__", "import.meta.env.DEV", "import.meta.env.PROD"];
+        let values = |map: &BTreeMap<String, String>| keys.iter().map(|key| map[*key].clone()).collect::<Vec<_>>();
+        assert_eq!(values(&development), ["\"development\"", "\"development\"", "true", "true", "false"]);
+        assert_eq!(values(&production), ["\"production\"", "\"production\"", "false", "false", "true"]);
+        // Each form of `NODE_ENV` follows the mode.
+        for key in ["globalThis.process.env.NODE_ENV", "global.process.env.NODE_ENV", "import.meta.env.NODE_ENV"] {
+            assert_eq!(development[key], "\"development\"", "{key}");
+        }
+        // Only the mode differs: the same keys, and the same values for every other key.
+        assert_eq!(development.keys().collect::<Vec<_>>(), production.keys().collect::<Vec<_>>());
+        let differ: Vec<&String> = development.keys().filter(|key| development[*key] != production[*key]).collect();
+        assert_eq!(differ.len(), 8, "{differ:#?}");
+    }
+
+    #[test]
     fn the_native_defines_have_the_platform_and_the_same_app_name_and_public_values() {
         let dir = app_with(&[(".env", "FERROBASE_PUBLIC_G=hi\nSECRET=abc\n")]);
-        let public = PublicEnv::load(dir.path(), &env(&[])).unwrap();
+        let public = PublicEnv::load(dir.path(), &env(&[]), EnvMode::Production).unwrap();
         for platform in [Platform::Ios, Platform::Android] {
-            let list = client_defines(ClientTarget::Native(platform), "notes", &public);
+            let list = client_defines(ClientTarget::Native(platform), "notes", &public, EnvMode::Production);
             let map: BTreeMap<_, _> = list.iter().cloned().collect();
             let name = format!("\"{}\"", platform.as_str());
             for key in ["ONE_PLATFORM", "EXPO_OS", "VITE_ENVIRONMENT", "TAMAGUI_ENVIRONMENT"] {
@@ -784,7 +867,7 @@ mod tests {
 
     #[test]
     fn the_report_has_one_warning_for_each_name_with_its_first_file_and_one_error_for_the_first_whole_use() {
-        let names = DefinedNames::of(&client_defines(ClientTarget::Web, "a", &PublicEnv::default()));
+        let names = DefinedNames::of(&client_defines(ClientTarget::Web, "a", &PublicEnv::default(), EnvMode::Production));
         let mut report = EnvReport::default();
         let use_of = |name: Option<&str>, line| EnvUse { object: EnvObject::Process, name: name.map(String::from), line, column: 1 };
         report.add("app/z.tsx", &[use_of(Some("SECRET_KEY"), 1), use_of(Some("NODE_ENV"), 2)], &names);
@@ -801,7 +884,7 @@ mod tests {
 
     #[test]
     fn the_not_public_warning_names_the_build_that_replaces_the_value() {
-        let names = DefinedNames::of(&client_defines(ClientTarget::Web, "a", &PublicEnv::default()));
+        let names = DefinedNames::of(&client_defines(ClientTarget::Web, "a", &PublicEnv::default(), EnvMode::Production));
         let mut report = EnvReport::default();
         report.add("app/a.tsx", &[EnvUse { object: EnvObject::Process, name: Some("SECRET_KEY".into()), line: 1, column: 1 }], &names);
         let web = report.warnings(ClientTarget::Web)[0].message.clone();

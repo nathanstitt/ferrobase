@@ -8,7 +8,10 @@ license.workspace = true
 [features]
 # The binary `ferrobase-test` of the client tests (plan Task 16, fact B24): the test helpers of auth, and the clock route
 # `POST /api/auth/_test/clock`. Never `ferrobase-auth/test-routes`. `cargo build --release -p ferrobase` builds neither.
-test-support = ["ferrobase-auth/test-support"]
+# Also the hidden test flags of `serve` (`--test-hold-start`, `--test-kill-writer`), and the test hooks of the binary,
+# which the tests of the binary turn on by environment variables (`test_hooks`). A release build has none of them: the
+# tests of this crate turn the feature on through the dev-dependency on the crate itself.
+test-support = ["ferrobase-auth/test-support", "ferrobase-data/test-support", "ferrobase-build/test-support", "ferrobase-js/test-support"]
 
 # The binary `ferrobase` is `src/main.rs`.
 [[bin]]
@@ -18,13 +21,20 @@ required-features = ["test-support"]
 
 [dependencies]
 tracing.workspace = true
-tracing-subscriber.workspace = true
+# `json`: `serve --log-format json` (spec 12.2 item 7).
+tracing-subscriber = { workspace = true, features = ["json"] }
 anyhow.workspace = true
 tokio.workspace = true
 axum.workspace = true
 clap.workspace = true
+# The stream of blocks of an asset answer below `/ota/v1` (`ota::http`).
+futures-util.workspace = true
+# The update store's `index.json` (`ota::store`) and the JSON events of `ferrobase dev`.
+serde.workspace = true
 serde_json.workspace = true
 ferrobase-data = { path = "../ferrobase-data" }
+# The random session id of `ferrobase dev` (the version that `ferrobase-data` pins; no new crate).
+getrandom = { version = "=0.3.4", features = ["std"] }
 ferrobase-js = { path = "../ferrobase-js" }
 ferrobase-sync = { path = "../ferrobase-sync" }
 ferrobase-build = { path = "../ferrobase-build" }
@@ -39,6 +49,15 @@ thiserror.workspace = true
 zeroize.workspace = true
 # `build-native` writes the embedded Hermes compiler to a temporary directory for the command.
 tempfile.workspace = true
+# The file watcher of `ferrobase dev`, its event kinds, and the patterns of the directories that it does not watch.
+rolldown_fs_watcher.workspace = true
+rolldown_common.workspace = true
+rolldown_utils.workspace = true
+# The search for the directories that hold a `CACHEDIR.TAG` when the watcher starts.
+walkdir.workspace = true
+# `ferrobase dev` sends each `/api/` request to the router of the auth service of the backend that runs (`oneshot`).
+# The version that axum uses (already in the lock).
+tower = { version = "0.5", default-features = false, features = ["util"] }
 
 # The peak resident size of the process for `ferrobase build`: a safe wrapper of `getrusage`, so that the
 # workspace's `unsafe_code = "forbid"` holds. Used on Unix only. `fs` and `user`: the umask and the owner of the data
@@ -48,6 +67,9 @@ nix = { version = "=0.30.1", default-features = false, features = ["resource", "
 
 [dev-dependencies]
 rquickjs.workspace = true
+# The tests of the dev socket connect as a page does.
+tokio-tungstenite.workspace = true
+futures-util.workspace = true
 rolldown.workspace = true
 # Plain HTTP to the test server only. Its default features (TLS, gzip) would turn on other features of flate2,
 # which the build of Rolldown's resolver depends on: then a test build and a release build of `ferrobase` share no
@@ -56,11 +78,23 @@ ureq = { version = "2", default-features = false }
 ferrobase-sync = { path = "../ferrobase-sync", features = ["test-support"] }
 # `test_id`: the fixed ULIDs of the test rows and users.
 ferrobase-data = { path = "../ferrobase-data", features = ["test-support"] }
+# `Pool::run_for_tests`: the proofs of `tests/authority_property.rs`, `server_sql.rs` and `server_filters.rs` run the
+# jobs of their fixture.
+ferrobase-js = { path = "../ferrobase-js", features = ["test-support"] }
+# The capture of the log events of `tests/stack_traces.rs`, with their fields.
+ferrobase-testlog = { path = "../ferrobase-testlog" }
 # `compiler_bounds`: React Compiler's bounds at zero, for the test of the restart warning of `serve`.
 ferrobase-build = { path = "../ferrobase-build", features = ["test-support"] }
 # The binary of these tests is built with the test helpers of auth and without its test routes, as the binary
 # `ferrobase-test` is (`static_files.rs`, `the_binary_has_no_test_route`).
 ferrobase-auth = { path = "../ferrobase-auth", features = ["test-support"] }
+# The hidden test flags of `serve` for `tests/serve.rs`, and the test hooks of the binary that the tests run.
+ferrobase = { path = ".", features = ["test-support"] }
+proptest.workspace = true
+
+# `tests/serve.rs` sends SIGTERM to the server (`nix::sys::signal::kill`).
+[target.'cfg(unix)'.dev-dependencies]
+nix = { version = "=0.30.1", default-features = false, features = ["signal"] }
 
 [lints]
 workspace = true

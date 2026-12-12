@@ -15,9 +15,10 @@ use std::{
 /// A fixed ULID for a short name: the id of a row or a user in a test.
 pub use ferrobase_data::test_id;
 use ferrobase_data::{
-    Clock, CollectionName, Database, ExpandLimits, Expr, Extent, Group, HooksFactory, MAX_SEARCH_OPS, Op, Options, OrderTerm, PackageName,
-    QueryError, Scalar, Schema, SearchSpec, SystemClock, User, Window, WindowEnd, WriteError, condition_from_str,
+    Clock, CollectionName, Commit, Database, ExpandLimits, Expr, Extent, Group, HookTimer, MAX_SEARCH_OPS, Op, Options, OrderTerm,
+    PackageName, QueryError, Scalar, Schema, SearchSpec, ServerCode, SystemClock, User, Window, WindowEnd, WriteError, condition_from_str,
 };
+use ferrobase_js::{Bundle, Pool, PoolSettings};
 use ferrobase_migrate::{create_statements, run_statements};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
@@ -31,7 +32,7 @@ use crate::{
     auth::{AuthRefusal, Authenticator, Binding, Identity, Scopes, SessionKind, session_user},
     limits::{HubConfig, Limits},
     protocol::PROTOCOL_VERSION,
-    server::{Hub, router},
+    server::{CLOSE_SERVICE_RESTART, Hub, upgrade_on},
     time::Timer,
 };
 
@@ -45,6 +46,9 @@ pub struct TestAuthenticator {
     database: Mutex<std::sync::Weak<Database>>,
     state: Mutex<AuthState>,
 }
+
+/// The kind of a test token of an API token with the scope `read` only ([`TestAuthenticator::read_only_api_token`]).
+const READ_ONLY_API_TOKEN: &str = "api_token_read";
 
 /// What a test changed in a [`TestAuthenticator`].
 #[derive(Debug, Default)]
@@ -66,6 +70,12 @@ impl TestAuthenticator {
     #[must_use]
     pub fn token_with(user: &str, kind: SessionKind, mfa: bool, session: &str) -> String {
         format!("test:{user}:{}:{}:{session}", kind.as_str(), if mfa { "1" } else { "0" })
+    }
+
+    /// The API token `token` of `user` with the scope `read` only.
+    #[must_use]
+    pub fn read_only_api_token(user: &str, token: &str) -> String {
+        format!("test:{user}:{READ_ONLY_API_TOKEN}:0:{token}")
     }
 
     /// Sets the database whose `users` rows give the roles. It holds the database weakly, so a restart can close it.
@@ -98,15 +108,16 @@ impl TestAuthenticator {
         self.state().issued.clone()
     }
 
-    /// The parts of a token: the user, the kind, the MFA state.
-    fn parse(token: &str) -> Option<(&str, SessionKind, bool)> {
+    /// The parts of a token: the user, the kind, the MFA state, and true for an API token with the scope `write`.
+    fn parse(token: &str) -> Option<(&str, SessionKind, bool, bool)> {
         let mut parts = token.strip_prefix("test:")?.split(':');
         let user = parts.next()?;
-        let Some(kind) = parts.next() else { return Some((user, SessionKind::User, false)) };
-        let kind = match kind {
-            "user" => SessionKind::User,
-            "api_token" => SessionKind::ApiToken,
-            "impersonation" => SessionKind::Impersonation,
+        let Some(kind) = parts.next() else { return Some((user, SessionKind::User, false, true)) };
+        let (kind, write) = match kind {
+            "user" => (SessionKind::User, true),
+            "api_token" => (SessionKind::ApiToken, true),
+            READ_ONLY_API_TOKEN => (SessionKind::ApiToken, false),
+            "impersonation" => (SessionKind::Impersonation, true),
             _ => return None,
         };
         let mfa = match parts.next()? {
@@ -115,7 +126,7 @@ impl TestAuthenticator {
             _ => return None,
         };
         let _session = parts.next()?;
-        parts.next().is_none().then_some((user, kind, mfa))
+        parts.next().is_none().then_some((user, kind, mfa, write))
     }
 
     /// The role of `user` in `users`, read as `hello`'s old path reads it; `None` with no row.
@@ -138,7 +149,7 @@ impl Authenticator for TestAuthenticator {
         if let Some(refusal) = self.state().refusals.get(token) {
             return Err(refusal.clone());
         }
-        let Some((user, kind, mfa)) = TestAuthenticator::parse(token) else { return Err(AuthRefusal::InvalidToken) };
+        let Some((user, kind, mfa, write)) = TestAuthenticator::parse(token) else { return Err(AuthRefusal::InvalidToken) };
         if self.state().ended.contains(token) {
             return Err(AuthRefusal::SessionEnded);
         }
@@ -147,7 +158,7 @@ impl Authenticator for TestAuthenticator {
             return Err(AuthRefusal::UserDisabled);
         }
         let (scopes, binding) = match kind {
-            SessionKind::ApiToken => (Some(Scopes { read: true, write: true, admin: false }), Binding::ApiToken(token.to_string())),
+            SessionKind::ApiToken => (Some(Scopes { read: true, write, admin: false }), Binding::ApiToken(token.to_string())),
             SessionKind::User | SessionKind::Impersonation => (None, Binding::Session(token.to_string())),
         };
         // The sync tests have no auth guard, so a test identity carries no commit mark (a marked write needs the guard).
@@ -198,7 +209,9 @@ pub struct TestServer {
     /// The authenticator of the hub's `hello` tokens.
     pub authenticator: Arc<TestAuthenticator>,
     /// The task that accepts connections.
-    serve: tokio::task::JoinHandle<std::io::Result<()>>,
+    serve: Listening,
+    /// The hub that the listener gives each upgrade.
+    current: CurrentHub,
     /// What `restart` needs to open the database again; none for `serve_again`.
     reopen: Option<Reopen>,
     _dir: tempfile::TempDir,
@@ -211,10 +224,13 @@ struct Reopen {
     limits: Limits,
     clock: Arc<dyn Clock>,
     tombstone_retention: Duration,
+    /// The server code of the hub, when the test gave one. A pool keeps the database of the first start for the
+    /// primitives of its calls; its guards and hooks run on the database of each write.
+    code: Option<Arc<dyn ServerCode>>,
 }
 
-/// A clock for the writer and a [`Timer`] that moves only when the test moves it, in milliseconds since the Unix
-/// epoch. A wait of `sleep_until` ends when `advance` or `set` moves the clock to its time or past it.
+/// A clock for the writer (and the job runner) and a [`Timer`] that moves only when the test moves it, in milliseconds
+/// since the Unix epoch. A wait of `sleep_until` ends when `advance` or `set` moves the clock to its time or past it.
 #[derive(Debug, Clone, Default)]
 pub struct TestClock(Arc<ClockState>);
 
@@ -324,10 +340,8 @@ impl Clock for TestClock {
     fn now_ms(&self) -> i64 {
         self.0.now.load(Ordering::SeqCst)
     }
-}
 
-impl Timer for TestClock {
-    fn sleep_until(&self, at_ms: i64) -> Pin<Box<dyn std::future::Future<Output = ()> + Send + 'static>> {
+    fn sleep_until(&self, at_ms: i64) -> Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
         if self.now_ms() >= at_ms {
             return Box::pin(std::future::ready(()));
         }
@@ -348,7 +362,9 @@ impl Timer for TestClock {
             }
         })
     }
+}
 
+impl Timer for TestClock {
     /// A relative wait on the test clock ends at `now + length`: the test moves the clock to end it.
     fn sleep(&self, length: Duration) -> Pin<Box<dyn std::future::Future<Output = ()> + Send + 'static>> {
         let length = i64::try_from(length.as_millis()).unwrap_or(i64::MAX);
@@ -390,6 +406,22 @@ impl TestServer {
         let ops: Vec<crate::protocol::WriteOp> = serde_json::from_value(ops).unwrap();
         let ops: Vec<Op> = ops.into_iter().map(|op| Op::try_from(op).unwrap()).collect();
         self.database.write(user, ops)
+    }
+
+    /// Writes a batch with full authority (no rule applies), as [`TestServer::write_as`] otherwise: for the setup of
+    /// a test that is not about rules. A user's update or delete of a row that the user cannot read is `not_found`.
+    ///
+    /// # Panics
+    ///
+    /// When `ops` is not an array of write operations.
+    ///
+    /// # Errors
+    ///
+    /// The write's error, such as `not_found`.
+    pub fn write_full(&self, ops: Value) -> Result<u64, WriteError> {
+        let ops: Vec<crate::protocol::WriteOp> = serde_json::from_value(ops).unwrap();
+        let ops: Vec<Op> = ops.into_iter().map(|op| Op::try_from(op).unwrap()).collect();
+        self.database.write_as(&ferrobase_data::Authority::Full, ops)
     }
 
     /// The rows of a new snapshot of `address` for `user` with the JSON `filter`, as JSON by `id`: what a
@@ -563,7 +595,8 @@ fn id_of(row: &Value) -> String {
 
 /// A compiled schema of the package `notes` with a dependent collection, for the tests of its change
 /// feed. `notes` is readable through membership: a note is visible to a user who has a `members` row
-/// for the note's project. A user reads the own `members` rows. An `admin` creates and deletes projects
+/// for the note's project. A user reads the own `members` rows; an `admin` reads every `members` row (a user
+/// deletes only a row that the user can read). An `admin` creates and deletes projects
 /// and creates and deletes members; a member of a project creates, updates (in the old and in the new
 /// project) and deletes its notes. A project's delete cascades to its members and notes, and sets the
 /// `origin` of a note that names it to null.
@@ -590,7 +623,7 @@ pub const PROJECTS_SCHEMA: &str = r#"{
             },
             "indexes": [{ "fields": ["project"], "unique": false }],
             "rules": {
-                "read": { "user": { "_eq": { "_user": "id" } } },
+                "read": { "_or": [{ "user": { "_eq": { "_user": "id" } } }, { "_user": { "role": { "_eq": "admin" } } }] },
                 "create": { "_user": { "role": { "_eq": "admin" } } },
                 "update": null,
                 "delete": { "_user": { "role": { "_eq": "admin" } } }
@@ -1084,64 +1117,118 @@ pub const USERS: [&str; 2] = ["alice", "bob"];
 /// Serves a new database on a free port. `schema_json` is the compiled schema of the package `notes`;
 /// the server's schema is it merged with the core schema. The tables are made by the canonical DDL
 /// of `ferrobase-migrate`, and `users` holds [`USERS`].
-pub async fn start(schema_json: &str, hooks: HooksFactory) -> TestServer {
-    let hub = Hub::with_config(HubConfig::default());
-    start_with_hub(schema_json, hooks, hub, TEST_SCHEMA_VERSION).await
+pub async fn start(schema_json: &str) -> TestServer {
+    start_with_hub(schema_json, Hub::new(), TEST_SCHEMA_VERSION).await
+}
+
+/// Like `start`, with `code` as the server code of the hub: a client batch runs its guards and hooks on it.
+pub async fn start_with_server_code(schema_json: &str, code: Arc<dyn ServerCode>) -> TestServer {
+    let server = start(schema_json).await;
+    server.hub.attach_server_code(code.clone());
+    server.with_code(code)
+}
+
+/// Like `start`, with a pool of server code: `bundle` is the text of the ES module (`server/index.js`) and `settings`
+/// the settings of the pool. The pool is attached to the database and is the server code of the hub. The commits of
+/// the database go to the hub, then to the `after` listener of the pool, as `serve` gives them.
+///
+/// # Panics
+///
+/// When the pool does not start.
+pub async fn start_with_pool(schema_json: &str, bundle: &str, settings: PoolSettings) -> (TestServer, Arc<Pool>) {
+    let bundle = Bundle { code: bundle.to_string(), map: None, build_id: "test-server".to_string() };
+    let schema = Arc::new(test_schema(schema_json));
+    let pool = match tokio::task::spawn_blocking(move || Pool::start(bundle, schema, settings)).await.unwrap() {
+        Ok(pool) => pool,
+        Err(error) => panic!("the pool did not start: {error}"),
+    };
+    let retention = ferrobase_data::DEFAULT_WRITE_KEY_RETENTION;
+    let server =
+        start_with_options(schema_json, Hub::new(), TEST_SCHEMA_VERSION, retention, Arc::new(SystemClock), None, Some((&pool, None))).await;
+    pool.attach(server.database.clone());
+    server.hub.attach_server_code(pool.clone());
+    (server.with_code(pool.clone()), pool)
+}
+
+/// Like `start_with_pool`, with a whole `bundle` (a built module and its source map), the writer's clock `clock`
+/// (also the clock of a job runner), and `timer`, the clock of the limits of the hooks and of the calls of the pool.
+///
+/// # Panics
+///
+/// When the pool does not start.
+pub async fn start_with_bundle(
+    schema_json: &str,
+    bundle: Bundle,
+    settings: PoolSettings,
+    clock: Arc<dyn Clock>,
+    timer: Arc<dyn HookTimer>,
+) -> (TestServer, Arc<Pool>) {
+    let schema = Arc::new(test_schema(schema_json));
+    let pool_timer = timer.clone();
+    let pool = match tokio::task::spawn_blocking(move || Pool::start_with_timer(bundle, schema, settings, pool_timer)).await.unwrap() {
+        Ok(pool) => pool,
+        Err(error) => panic!("the pool did not start: {error}"),
+    };
+    let retention = ferrobase_data::DEFAULT_WRITE_KEY_RETENTION;
+    let server = start_with_options(schema_json, Hub::new(), TEST_SCHEMA_VERSION, retention, clock, None, Some((&pool, Some(timer)))).await;
+    pool.attach(server.database.clone());
+    server.hub.attach_server_code(pool.clone());
+    (server.with_code(pool.clone()), pool)
 }
 
 /// The schema version that `start` gives the hub. The real server computes it (a hash); a test server needs a fixed one.
 pub const TEST_SCHEMA_VERSION: &str = "00112233445566778899aabbccddeeff";
 
 /// Like `start`, with the schema version `schema_version` for the hub.
-pub async fn start_with_schema_version(schema_json: &str, hooks: HooksFactory, schema_version: &str) -> TestServer {
-    start_with_hub(schema_json, hooks, Hub::new(), schema_version).await
+pub async fn start_with_schema_version(schema_json: &str, schema_version: &str) -> TestServer {
+    start_with_hub(schema_json, Hub::new(), schema_version).await
 }
 
 /// Like `start`, with a hub whose connections buffer at most `commits` commits each.
-pub async fn start_with_commit_buffer(schema_json: &str, hooks: HooksFactory, commits: usize) -> TestServer {
-    start_with_hub(schema_json, hooks, Hub::with_commit_buffer(commits), TEST_SCHEMA_VERSION).await
+pub async fn start_with_commit_buffer(schema_json: &str, commits: usize) -> TestServer {
+    start_with_hub(schema_json, Hub::with_commit_buffer(commits), TEST_SCHEMA_VERSION).await
 }
 
 /// Like `start`, with a hub whose change-feed queries run at most `feed_queries` at a time.
-pub async fn start_with_feed_permits(schema_json: &str, hooks: HooksFactory, feed_queries: usize) -> TestServer {
-    start_with_hub(schema_json, hooks, Hub::with_limits(crate::server::COMMIT_BUFFER, feed_queries), TEST_SCHEMA_VERSION).await
+pub async fn start_with_feed_permits(schema_json: &str, feed_queries: usize) -> TestServer {
+    start_with_hub(schema_json, Hub::with_limits(crate::server::COMMIT_BUFFER, feed_queries), TEST_SCHEMA_VERSION).await
 }
 
 /// Like `start`, with a hub whose queries of `sub` run at most `sub_queries` at a time.
-pub async fn start_with_sub_queries(schema_json: &str, hooks: HooksFactory, sub_queries: usize) -> TestServer {
-    start_with_hub(schema_json, hooks, Hub::with_sub_queries(sub_queries), TEST_SCHEMA_VERSION).await
+pub async fn start_with_sub_queries(schema_json: &str, sub_queries: usize) -> TestServer {
+    start_with_hub(schema_json, Hub::with_sub_queries(sub_queries), TEST_SCHEMA_VERSION).await
 }
 
 /// Like `start`, with a hub of this configuration. The database keeps write keys for `config.write_key_retention`.
-pub async fn start_with_config(schema_json: &str, hooks: HooksFactory, config: HubConfig) -> TestServer {
+pub async fn start_with_config(schema_json: &str, config: HubConfig) -> TestServer {
     let retention = config.write_key_retention;
-    start_with_options(schema_json, hooks, Hub::with_config(config), TEST_SCHEMA_VERSION, retention, Arc::new(SystemClock), None).await
+    start_with_options(schema_json, Hub::with_config(config), TEST_SCHEMA_VERSION, retention, Arc::new(SystemClock), None, None).await
 }
 
 /// Like `start`, with a hub whose dirty aggregates run again `interval` after their last query
 /// (`Limits::aggregate_interval`). `Duration::ZERO` runs them at the first free turn of the connection's loop.
-pub async fn start_with_aggregate_interval(schema_json: &str, hooks: HooksFactory, interval: Duration) -> TestServer {
+pub async fn start_with_aggregate_interval(schema_json: &str, interval: Duration) -> TestServer {
     let limits = Limits { aggregate_interval: interval, ..Limits::default() };
-    start_with_config(schema_json, hooks, HubConfig { limits, ..HubConfig::default() }).await
+    start_with_config(schema_json, HubConfig { limits, ..HubConfig::default() }).await
 }
 
 /// Like `start`, with a hub whose back-relation nodes keep at most `cap` children for each parent
 /// (`Limits::expand`).
-pub async fn start_with_back_relation_rows(schema_json: &str, hooks: HooksFactory, cap: usize) -> TestServer {
+pub async fn start_with_back_relation_rows(schema_json: &str, cap: usize) -> TestServer {
     let limits = Limits { expand: ExpandLimits { back_relation_rows: cap, ..ExpandLimits::default() }, ..Limits::default() };
-    start_with_config(schema_json, hooks, HubConfig { limits, ..HubConfig::default() }).await
+    start_with_config(schema_json, HubConfig { limits, ..HubConfig::default() }).await
 }
 
 /// Like `start`, with the writer's clock `clock` and the tombstone retention `tombstone_retention`, for a
 /// test of the trim. [`TestServer::restart`] opens the database again with the same settings.
-pub async fn start_with_clock(schema_json: &str, hooks: HooksFactory, clock: TestClock, tombstone_retention: Duration) -> TestServer {
+pub async fn start_with_clock(schema_json: &str, clock: TestClock, tombstone_retention: Duration) -> TestServer {
     let retention = ferrobase_data::DEFAULT_WRITE_KEY_RETENTION;
-    start_with_options(schema_json, hooks, Hub::new(), TEST_SCHEMA_VERSION, retention, Arc::new(clock), Some(tombstone_retention)).await
+    start_with_options(schema_json, Hub::new(), TEST_SCHEMA_VERSION, retention, Arc::new(clock), Some(tombstone_retention), None).await
 }
 
-async fn start_with_hub(schema_json: &str, hooks: HooksFactory, hub: Arc<Hub>, schema_version: &str) -> TestServer {
+async fn start_with_hub(schema_json: &str, hub: Arc<Hub>, schema_version: &str) -> TestServer {
     let retention = ferrobase_data::DEFAULT_WRITE_KEY_RETENTION;
-    start_with_options(schema_json, hooks, hub, schema_version, retention, Arc::new(SystemClock), None).await
+    start_with_options(schema_json, hub, schema_version, retention, Arc::new(SystemClock), None, None).await
 }
 
 /// The server's schema: `schema_json` as the package `notes`, merged with the core schema.
@@ -1151,34 +1238,80 @@ fn test_schema(schema_json: &str) -> Schema {
     schema
 }
 
-/// Accepts connections for `hub` on a free port.
-async fn listen(hub: &Arc<Hub>) -> (u16, tokio::task::JoinHandle<std::io::Result<()>>) {
+/// The task that accepts the connections of a test server. Its drop cancels the task: the task holds the hub, and the
+/// hub holds the database and the server code (a pool and its threads), so a task left to run would keep them all for
+/// the rest of the process, and a test that starts many servers would run out of files.
+struct Listening(tokio::task::JoinHandle<std::io::Result<()>>);
+
+impl Drop for Listening {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// The hub that the listener of a test server gives each upgrade: `TestServer::restart_in_process` puts a new
+/// one in, and the port stays.
+type CurrentHub = Arc<Mutex<Arc<Hub>>>;
+
+/// Accepts connections for `hub` on a free port, through the upgrade of the endpoint of `router`
+/// (`upgrade_on`) with the hub of the returned cell.
+async fn listen(hub: &Arc<Hub>) -> (u16, Listening, CurrentHub) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
-    (port, tokio::spawn(axum::serve(crate::server::listener(listener), router(hub.clone())).into_future()))
+    let current: CurrentHub = Arc::new(Mutex::new(hub.clone()));
+    let router = axum::Router::new().route(
+        "/ws",
+        axum::routing::get({
+            let current = current.clone();
+            move |request: axum::extract::Request| {
+                let hub = current.lock().unwrap().clone();
+                upgrade_on(hub, request)
+            }
+        }),
+    );
+    (port, Listening(tokio::spawn(axum::serve(crate::server::listener(listener), router).into_future())), current)
 }
+
+/// The listener of the commits: the hub's first, then the `after` listener of `pool` when there is one (as `serve`).
+fn on_commit(hub: &Hub, pool: Option<&Arc<Pool>>) -> Box<dyn Fn(Arc<Commit>) + Send> {
+    let to_hub = hub.on_commit();
+    match pool.map(Pool::after_listener) {
+        Some(after) => Box::new(move |commit: Arc<Commit>| {
+            to_hub(commit.clone());
+            after(commit);
+        }),
+        None => to_hub,
+    }
+}
+
+/// The server code of a test server: its pool, and the clock of the hook limits when the test gives one.
+type Code<'a> = (&'a Arc<Pool>, Option<Arc<dyn HookTimer>>);
 
 async fn start_with_options(
     schema_json: &str,
-    hooks: HooksFactory,
     hub: Arc<Hub>,
     schema_version: &str,
     write_key_retention: Duration,
     clock: Arc<dyn Clock>,
     tombstone_retention: Option<Duration>,
+    code: Option<Code<'_>>,
 ) -> TestServer {
     let dir = tempfile::tempdir().unwrap();
     let tombstone_retention = tombstone_retention.unwrap_or(ferrobase_data::DEFAULT_TOMBSTONE_RETENTION);
+    let (pool, hook_timer) = code.map_or((None, None), |(pool, timer)| (Some(pool), timer));
     // The commits do not wait for the disk: a test that races its writer against the change feed (dependent_stress.rs)
     // needs the commit rate of the code, not of the machine's disk (an ARM runner's disk gave it about 1 in 20 of it).
     let options = Options {
-        hooks,
-        on_commit: hub.on_commit(),
+        on_commit: on_commit(&hub, pool),
         write_key_retention,
         tombstone_retention,
         clock: clock.clone(),
-        wait_for_disk: false,
+        durability: ferrobase_data::Durability::Off,
         ..Options::default()
+    };
+    let options = match hook_timer {
+        Some(hook_timer) => Options { hook_timer, ..options },
+        None => options,
     };
     let schema = test_schema(schema_json);
     let mut statements = Vec::new();
@@ -1197,9 +1330,9 @@ async fn start_with_options(
     let database = Arc::new(database);
     hub.attach(database.clone(), schema_version.to_string());
     let authenticator = authenticate(&hub, &database);
-    let (port, serve) = listen(&hub).await;
-    let reopen = Some(Reopen { schema_json: schema_json.to_string(), limits: hub.limits.clone(), clock, tombstone_retention });
-    TestServer { port, hub, database, authenticator, serve, reopen, _dir: dir }
+    let (port, serve, current) = listen(&hub).await;
+    let reopen = Some(Reopen { schema_json: schema_json.to_string(), limits: hub.limits.clone(), clock, tombstone_retention, code: None });
+    TestServer { port, hub, database, authenticator, serve, current, reopen, _dir: dir }
 }
 
 /// A new [`TestAuthenticator`] on `database`, given to `hub`.
@@ -1212,6 +1345,14 @@ fn authenticate(hub: &Hub, database: &Arc<Database>) -> Arc<TestAuthenticator> {
 }
 
 impl TestServer {
+    /// The server, with `code` kept for `restart`: the new hub of a restart gets the same server code.
+    fn with_code(mut self, code: Arc<dyn ServerCode>) -> TestServer {
+        if let Some(reopen) = self.reopen.as_mut() {
+            reopen.code = Some(code);
+        }
+        self
+    }
+
     /// Serves the same database on another free port, through a new hub with the schema version
     /// `schema_version`. The new hub gets no commits (its `on_commit` is not the database's), so use it
     /// for `hello` and `ready` only.
@@ -1219,9 +1360,43 @@ impl TestServer {
         let hub = Hub::new();
         hub.attach(self.database.clone(), schema_version.to_string());
         let authenticator = authenticate(&hub, &self.database);
-        let (port, serve) = listen(&hub).await;
+        let (port, serve, current) = listen(&hub).await;
         let database = self.database.clone();
-        TestServer { port, hub, database, authenticator, serve, reopen: None, _dir: tempfile::tempdir().unwrap() }
+        TestServer { port, hub, database, authenticator, serve, current, reopen: None, _dir: tempfile::tempdir().unwrap() }
+    }
+
+    /// Starts the backend again in the process, as `ferrobase dev` does: the hub closes each socket with
+    /// [`CLOSE_SERVICE_RESTART`] and waits for each connection task, the database stops its writer thread,
+    /// and the same data directory opens under a new hub with the same schema version and limits, which the
+    /// same listener (the same port) serves from then on. A client connects again and resumes.
+    ///
+    /// # Panics
+    ///
+    /// For a server of `serve_again`, or when the database does not open again.
+    pub async fn restart_in_process(&mut self) {
+        let reopen = self.reopen.as_ref().expect("restart a server of start, not of serve_again");
+        self.hub.close_all(CLOSE_SERVICE_RESTART, "backend_restart").await;
+        self.database.shutdown().expect("the writer thread of the test server panicked");
+        let schema_version = self.hub.schema_version.get().cloned().expect("the hub of a test server has a schema version");
+        let hub = Hub::with_config(HubConfig { limits: reopen.limits.clone(), ..HubConfig::default() });
+        let options = Options {
+            on_commit: hub.on_commit(),
+            tombstone_retention: reopen.tombstone_retention,
+            clock: reopen.clock.clone(),
+            durability: ferrobase_data::Durability::Off,
+            ..Options::default()
+        };
+        let database = Arc::new(Database::open(&self._dir.path().join("data"), test_schema(&reopen.schema_json), options).unwrap());
+        hub.attach(database.clone(), schema_version);
+        if let Some(code) = &reopen.code {
+            hub.attach_server_code(code.clone());
+        }
+        // The same authenticator, so that the refusals and ends that the test set stay; it reads the new database.
+        self.authenticator.set_database(&database);
+        hub.attach_authenticator(self.authenticator.clone(), Arc::new(crate::time::SystemTimer));
+        *self.current.lock().unwrap() = hub.clone();
+        self.hub = hub;
+        self.database = database;
     }
 
     /// Copies the database to a new file in the server's temporary directory, as a backup that a restore
@@ -1258,29 +1433,69 @@ impl TestServer {
     /// For a server of `serve_again`, when a connection does not end within `HANG_GUARD`, or when the
     /// database does not open again.
     pub async fn restart(self, schema_version: &str, restore: Option<PathBuf>) -> TestServer {
-        let TestServer { hub, database, serve, reopen, _dir: dir, .. } = self;
+        self.restart_after(schema_version, restore, true).await
+    }
+
+    /// As `restart` with no restore, but the database ends with `stop_unclean_for_tests`: the mark of an open
+    /// database stays, as after a kill of the process, so the next open gives the database a new id.
+    ///
+    /// # Panics
+    ///
+    /// As `restart`.
+    pub async fn restart_unclean(self, schema_version: &str) -> TestServer {
+        self.restart_after(schema_version, None, false).await
+    }
+
+    /// An orderly stop of a server that has server code, and a start of the same data directory with a new pool of
+    /// `bundle` (the settings `settings`, the clock of limits `timer`): the new pool is the server code of the new
+    /// hub, gets the commits of the database for its `after` runs, and is attached to it. The caller drops each
+    /// other holder of the old pool and of the database first (its `Arc<Pool>`, its job runner): the database
+    /// closes in order only when the last one is gone, and then it keeps its id.
+    ///
+    /// # Panics
+    ///
+    /// As `restart`, or when the pool does not start.
+    pub async fn restart_with_bundle(
+        self,
+        schema_version: &str,
+        bundle: Bundle,
+        settings: PoolSettings,
+        timer: Arc<dyn HookTimer>,
+    ) -> (TestServer, Arc<Pool>) {
+        let TestServer { hub, database, serve, current, reopen, _dir: dir, .. } = self;
+        let mut reopen = reopen.expect("restart a server of start, not of serve_again");
+        // The old pool: the hub and the kept code held it.
+        reopen.code = None;
+        stop_database(hub, database, serve, current, true).await;
+        let schema = Arc::new(test_schema(&reopen.schema_json));
+        let pool_timer = timer.clone();
+        let pool = match tokio::task::spawn_blocking(move || Pool::start_with_timer(bundle, schema, settings, pool_timer)).await.unwrap() {
+            Ok(pool) => pool,
+            Err(error) => panic!("the pool did not start: {error}"),
+        };
+        let hub = Hub::with_config(HubConfig { limits: reopen.limits.clone(), ..HubConfig::default() });
+        let options = Options {
+            on_commit: on_commit(&hub, Some(&pool)),
+            tombstone_retention: reopen.tombstone_retention,
+            clock: reopen.clock.clone(),
+            hook_timer: timer,
+            durability: ferrobase_data::Durability::Off,
+            ..Options::default()
+        };
+        let database = Arc::new(Database::open(&dir.path().join("data"), test_schema(&reopen.schema_json), options).unwrap());
+        hub.attach(database.clone(), schema_version.to_string());
+        pool.attach(database.clone());
+        hub.attach_server_code(pool.clone());
+        reopen.code = Some(pool.clone());
+        let authenticator = authenticate(&hub, &database);
+        let (port, serve, current) = listen(&hub).await;
+        (TestServer { port, hub, database, authenticator, serve, current, reopen: Some(reopen), _dir: dir }, pool)
+    }
+
+    async fn restart_after(self, schema_version: &str, restore: Option<PathBuf>, clean: bool) -> TestServer {
+        let TestServer { hub, database, serve, current, reopen, _dir: dir, .. } = self;
         let reopen = reopen.expect("restart a server of start, not of serve_again");
-        serve.abort();
-        // A cancelled task gives a JoinError; nothing else is left to read from it.
-        let _ = serve.await;
-        drop(hub);
-        // The tasks of the connections end when their clients have gone; the last one drops the database.
-        // Nothing signals the last drop, so the loop gives the runtime its turn until it comes.
-        let mut database = Some(database);
-        let database = tokio::time::timeout(HANG_GUARD, async {
-            loop {
-                match Arc::try_unwrap(database.take().expect("the loop keeps the database")) {
-                    Ok(database) => break database,
-                    Err(shared) => {
-                        database = Some(shared);
-                        tokio::task::yield_now().await;
-                    }
-                }
-            }
-        })
-        .await
-        .expect("every connection ends after its client has gone");
-        drop(database);
+        stop_database(hub, database, serve, current, clean).await;
         let data = dir.path().join("data");
         if let Some(backup) = restore {
             for name in ["data.sqlite-wal", "data.sqlite-shm"] {
@@ -1293,14 +1508,48 @@ impl TestServer {
             on_commit: hub.on_commit(),
             tombstone_retention: reopen.tombstone_retention,
             clock: reopen.clock.clone(),
-            wait_for_disk: false,
+            durability: ferrobase_data::Durability::Off,
             ..Options::default()
         };
         let database = Arc::new(Database::open(&data, test_schema(&reopen.schema_json), options).unwrap());
         hub.attach(database.clone(), schema_version.to_string());
+        if let Some(code) = &reopen.code {
+            hub.attach_server_code(code.clone());
+        }
         let authenticator = authenticate(&hub, &database);
-        let (port, serve) = listen(&hub).await;
-        TestServer { port, hub, database, authenticator, serve, reopen: Some(reopen), _dir: dir }
+        let (port, serve, current) = listen(&hub).await;
+        TestServer { port, hub, database, authenticator, serve, current, reopen: Some(reopen), _dir: dir }
+    }
+}
+
+/// Stops the listener and the hub of a test server and waits until the database has no other holder, then closes it in
+/// order (`clean`) or leaves its mark (`stop_unclean_for_tests`).
+async fn stop_database(hub: Arc<Hub>, database: Arc<Database>, mut serve: Listening, current: CurrentHub, clean: bool) {
+    serve.0.abort();
+    // A cancelled task gives a JoinError; nothing else is left to read from it.
+    let _ = (&mut serve.0).await;
+    drop(current);
+    drop(hub);
+    // The tasks of the connections end when their clients have gone; the last one drops the database.
+    // Nothing signals the last drop, so the loop gives the runtime its turn until it comes.
+    let mut database = Some(database);
+    let database = tokio::time::timeout(HANG_GUARD, async {
+        loop {
+            match Arc::try_unwrap(database.take().expect("the loop keeps the database")) {
+                Ok(database) => break database,
+                Err(shared) => {
+                    database = Some(shared);
+                    tokio::task::yield_now().await;
+                }
+            }
+        }
+    })
+    .await
+    .expect("every connection ends after its client has gone");
+    if clean {
+        drop(database);
+    } else {
+        database.stop_unclean_for_tests();
     }
 }
 
@@ -1601,6 +1850,23 @@ impl Client {
                     return frame.map(|frame| (u16::from(frame.code), frame.reason.to_string()));
                 }
                 Some(Ok(_)) => {}
+            }
+        }
+    }
+
+    /// After the close frame: ends the close handshake and reads the TCP stream until the server closes it. The server
+    /// frees the places of the connection before it closes the socket (`serve`), so after this a new connection finds
+    /// them free. Panics when the stream does not end within `HANG_GUARD`.
+    pub async fn wait_tcp_end(&mut self) {
+        use tokio::io::AsyncReadExt;
+        // Sends the reply to the server's close frame, if it is not sent yet; the stream is closed by the peer then.
+        let _ = futures_util::SinkExt::close(&mut self.socket).await;
+        let MaybeTlsStream::Plain(stream) = self.socket.get_mut() else { panic!("the test client has a plain socket") };
+        let mut buffer = [0u8; 1024];
+        loop {
+            let read = tokio::time::timeout(HANG_GUARD, stream.read(&mut buffer)).await.expect("the server did not close the TCP stream");
+            if matches!(read, Ok(0) | Err(_)) {
+                return;
             }
         }
     }

@@ -80,6 +80,7 @@ fn native_options(platform: Platform, react_compiler: ReactCompiler) -> NativeOp
         react_compiler,
         cache: None,
         watch: ferrobase_build::CompileWatch::default(),
+        known_bytecode: Vec::new(),
     }
 }
 
@@ -578,6 +579,9 @@ async fn the_fingerprint_does_not_change_with_the_step() {
     let root = tempfile::tempdir().unwrap();
     let app = root.path().join("app");
     fixture_app("fixture-react-compiler", &app);
+    // The iOS value of a binary reads the groups that its pod links (`native_link_set`).
+    std::fs::create_dir_all(app.join("ios")).unwrap();
+    std::fs::write(app.join("ios/one-link-set.json"), r#"{"groups": [], "frameworks": []}"#).unwrap();
     let version = ferrobase_build::BYTECODE_VERSION;
     let platforms = [Platform::Ios, Platform::Android];
     let on: Vec<_> = platforms.iter().map(|&platform| ferrobase_build::fingerprint(&app, platform, version).unwrap()).collect();

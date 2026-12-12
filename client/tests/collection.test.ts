@@ -167,7 +167,7 @@ describe('ferrobaseCollection', () => {
         const transaction = alice.insert(newNote('n1', 'alice', '   '))
         expect(view.toArray).toHaveLength(1)
         await expect(transaction.when('settled')).rejects.toSatisfy(
-            (error: unknown) => error instanceof FerrobaseError && error.code === 'hook_rejected'
+            (error: unknown) => error instanceof FerrobaseError && error.code === 'rejected'
         )
         expect(view.toArray).toHaveLength(0)
     })

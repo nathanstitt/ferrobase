@@ -1,0 +1,6 @@
+{
+  "git": {
+    "sha1": "67e2203c42de55b525c532922830b5df791a84a4"
+  },
+  "path_in_vcs": "crates/rolldown_fs_watcher"
+}

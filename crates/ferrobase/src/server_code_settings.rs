@@ -1,0 +1,349 @@
+//! The settings of server code of `serve` (spec section 13): 25 flags, one for each line of the table, and the
+//! defaults that follow the flags that a command line gives.
+//!
+//! The sources of a setting (auth spec 1c, section 24.1) are, in order: a flag, the process env, the `.env` file,
+//! `package.json`, the default. These settings have the first source and the last one now; [`ServerCodeFlags`] holds
+//! the given values as options, so that the other sources fill the same options before [`ServerCodeFlags::settings`]
+//! makes the defaults.
+use std::num::NonZero;
+use std::time::Duration;
+
+use anyhow::bail;
+use ferrobase_data::HookLimits;
+use ferrobase_js::{JobSettings, PoolSettings, RuntimeSettings};
+
+/// One MiB.
+const MIB: usize = 1024 * 1024;
+
+/// The largest `--write-runtimes`: each one is an OS thread with a heap of up to its memory.
+pub const MAX_WRITE_RUNTIMES: usize = 1024;
+/// The largest `--shared-threads`.
+pub const MAX_SHARED_THREADS: usize = 256;
+/// The largest `--shared-idle-runtimes`.
+pub const MAX_IDLE_RUNTIMES: usize = 1024;
+/// The largest `--after-hook-concurrency`, also as a default that follows the places.
+pub const MAX_AFTER_HOOK_CONCURRENCY: usize = 1_000_000;
+/// The largest `--runtime-queue-limit`.
+pub const MAX_RUNTIME_QUEUE_LIMIT: usize = 1_000_000;
+/// The largest `--after-hook-backlog`.
+pub const MAX_AFTER_HOOK_BACKLOG: usize = 10_000_000;
+/// The largest `--job-concurrency`, also as a default that follows the shared threads (the permits of a semaphore).
+pub const MAX_JOB_CONCURRENCY: usize = 100_000;
+
+/// Each limit and setting of server code (spec section 13), in the order of its table. It is not named
+/// `RuntimeSettings`: `ferrobase_js::RuntimeSettings` (the limits of one runtime) has that name (E11).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ServerCodeSettings {
+    /// `--write-runtimes`: the CPU cores less the shared threads, at least 2.
+    pub write_runtimes: usize,
+    /// `--shared-threads`: a quarter of the CPU cores, at least 1.
+    pub shared_threads: usize,
+    /// `--runtime-memory-mb`: the memory of one write runtime, 128.
+    pub runtime_memory_mb: usize,
+    /// `--shared-call-memory-mb`: the memory of the runtime of one call on a shared thread, 16.
+    pub shared_call_memory_mb: usize,
+    /// `--shared-thread-memory-mb`: the memory of the call runtimes of one shared thread, 2,048 (128 places).
+    pub shared_thread_memory_mb: usize,
+    /// `--shared-turn-limit-ms`: the JS of one call with no wait on a shared thread, 1 s.
+    pub shared_turn_limit: Duration,
+    /// `--shared-idle-runtimes`: the idle runtimes kept on one shared thread, 0.
+    pub shared_idle_runtimes: usize,
+    /// `--server-sessions`: the write runtimes that server sessions hold at one time, half of the write runtimes, at
+    /// least 1.
+    pub server_sessions: usize,
+    /// `--after-hook-concurrency`: the `after` runs at one time, half of the places, at least 1.
+    pub after_hook_concurrency: usize,
+    /// `--runtime-load-limit-ms`: the load of the bundle in one runtime, 5 s.
+    pub runtime_load_limit: Duration,
+    /// `--hook-limit-ms`: the `before` hooks of one record, 100 ms.
+    pub hook_limit: Duration,
+    /// `--before-commit-limit-ms`: the `beforeCommit` hooks of one collection in one transaction, 100 ms.
+    pub before_commit_limit: Duration,
+    /// `--transaction-hook-limit-ms`: the hooks of one transaction, and the guards of one batch, 5 s.
+    pub transaction_hook_limit: Duration,
+    /// `--guard-limit-ms`: the guards of one op, 100 ms.
+    pub guard_limit: Duration,
+    /// `--call-limit-ms`: an `after` hook and a job step, 10 s.
+    pub call_limit: Duration,
+    /// `--transaction-limit-ms`: `db.transaction`, 1 s.
+    pub transaction_limit: Duration,
+    /// `--hook-depth`: the deepest hook chain, 8.
+    pub hook_depth: u8,
+    /// `--runtime-queue-limit`: the write sessions that can wait, 1,000.
+    pub runtime_queue_limit: usize,
+    /// `--runtime-queue-wait-ms`: the wait of a write session, 5 s.
+    pub runtime_queue_wait: Duration,
+    /// `--after-hook-backlog`: the `after` runs that wait, 10,000.
+    pub after_hook_backlog: usize,
+    /// `--job-concurrency`: the jobs at one time, 4 for each shared thread.
+    pub job_concurrency: usize,
+    /// `--job-attempts`: the runs of a job before it fails, 5.
+    pub job_attempts: u32,
+    /// `--job-retry-base-ms`: the first retry delay, 10 s.
+    pub job_retry_base: Duration,
+    /// `--job-retry-max-ms`: the largest retry delay, 1 h.
+    pub job_retry_max: Duration,
+    /// `--failed-job-retention-days`: how long a failed job is kept, 7 days.
+    pub failed_job_retention: Duration,
+}
+
+impl Default for ServerCodeSettings {
+    /// The defaults of the spec's table on this machine.
+    fn default() -> Self {
+        // No flag is given, so the shared thread total is not below the memory of a call.
+        ServerCodeFlags::default().resolve()
+    }
+}
+
+impl ServerCodeSettings {
+    /// The settings of the pool.
+    #[must_use]
+    pub fn pool(&self) -> PoolSettings {
+        PoolSettings {
+            write_runtimes: self.write_runtimes,
+            shared_threads: self.shared_threads,
+            runtime: RuntimeSettings { memory_bytes: self.runtime_memory_mb.saturating_mul(MIB), load_limit: self.runtime_load_limit },
+            shared_call_memory_bytes: self.shared_call_memory_mb.saturating_mul(MIB),
+            shared_thread_memory_bytes: self.shared_thread_memory_mb.saturating_mul(MIB),
+            turn_limit: self.shared_turn_limit,
+            idle_runtimes: self.shared_idle_runtimes,
+            call_limit: self.call_limit,
+            queue_limit: self.runtime_queue_limit,
+            queue_wait: self.runtime_queue_wait,
+            server_sessions: self.server_sessions,
+            after_backlog: self.after_hook_backlog,
+            after_calls: self.after_hook_concurrency,
+            // The guards read `guard` (one op) and `transaction` (one batch).
+            guard_limits: self.hooks(),
+        }
+    }
+
+    /// The limits of the hooks of the writer, and the hook depth.
+    #[must_use]
+    pub fn hooks(&self) -> HookLimits {
+        HookLimits {
+            record: self.hook_limit,
+            commit: self.before_commit_limit,
+            transaction: self.transaction_hook_limit,
+            db_transaction: self.transaction_limit,
+            guard: self.guard_limit,
+            depth: self.hook_depth,
+        }
+    }
+
+    /// The settings of the job runner.
+    #[must_use]
+    pub fn jobs(&self) -> JobSettings {
+        JobSettings {
+            concurrency: self.job_concurrency,
+            attempts: self.job_attempts,
+            retry_base: self.job_retry_base,
+            retry_max: self.job_retry_max,
+            failed_retention: self.failed_job_retention,
+        }
+    }
+}
+
+/// The flags of server code of `serve`: a flag that a command line does not give is `None`, and its default follows
+/// the flags that it gives ([`ServerCodeFlags::settings`]). Clap refuses 0 for each size, limit and count, with a
+/// message that names the flag; `--shared-idle-runtimes` takes 0, its default.
+#[derive(Debug, Clone, Default, clap::Args)]
+pub struct ServerCodeFlags {
+    /// The write runtimes, which run the hooks of client batches (default: the CPU cores less the shared threads, at
+    /// least 2).
+    #[arg(long, value_name = "N", value_parser = count())]
+    pub write_runtimes: Option<usize>,
+    /// The shared threads, which run `after` hooks and jobs (default: a quarter of the CPU cores, at least 1).
+    #[arg(long, value_name = "N", value_parser = count())]
+    pub shared_threads: Option<usize>,
+    /// The memory of one write runtime, in MiB (default 128).
+    #[arg(long, value_name = "MB", value_parser = count())]
+    pub runtime_memory_mb: Option<usize>,
+    /// The memory of the runtime of one call on a shared thread, in MiB (default 16).
+    #[arg(long, value_name = "MB", value_parser = count())]
+    pub shared_call_memory_mb: Option<usize>,
+    /// The memory of the call runtimes of one shared thread, in MiB (default 2048). Divided by
+    /// --shared-call-memory-mb, it gives the calls at one time on a thread; it cannot be below it.
+    #[arg(long, value_name = "MB", value_parser = count())]
+    pub shared_thread_memory_mb: Option<usize>,
+    /// The longest time that the JS of one call on a shared thread runs with no wait, in ms (default 1000).
+    #[arg(long, value_name = "MS", value_parser = millis())]
+    pub shared_turn_limit_ms: Option<u64>,
+    /// The idle runtimes that a shared thread keeps for the next calls (default 0).
+    #[arg(long, value_name = "N", value_parser = clap::builder::RangedU64ValueParser::<usize>::new())]
+    pub shared_idle_runtimes: Option<usize>,
+    /// The write runtimes that server sessions (writes of `after` hooks and jobs) hold at one time (default: half of
+    /// the write runtimes, at least 1).
+    #[arg(long, value_name = "N", value_parser = count())]
+    pub server_sessions: Option<usize>,
+    /// The `after` runs at one time (default: half of the places of the shared threads, at least 1).
+    #[arg(long, value_name = "N", value_parser = count())]
+    pub after_hook_concurrency: Option<usize>,
+    /// The load of the bundle in one runtime, also in the runtime of a call, in ms (default 5000).
+    #[arg(long, value_name = "MS", value_parser = millis())]
+    pub runtime_load_limit_ms: Option<u64>,
+    /// The `before` hooks of one record, together, in ms (default 100).
+    #[arg(long, value_name = "MS", value_parser = millis())]
+    pub hook_limit_ms: Option<u64>,
+    /// The `beforeCommit` hooks of one collection in one transaction, together, in ms (default 100).
+    #[arg(long, value_name = "MS", value_parser = millis())]
+    pub before_commit_limit_ms: Option<u64>,
+    /// All `before` and `beforeCommit` hooks of one transaction, and all guards of one batch, in ms (default 5000).
+    #[arg(long, value_name = "MS", value_parser = millis())]
+    pub transaction_hook_limit_ms: Option<u64>,
+    /// The guards of one op, together, in ms (default 100).
+    #[arg(long, value_name = "MS", value_parser = millis())]
+    pub guard_limit_ms: Option<u64>,
+    /// An `after` hook and a job step, in ms (default 10000).
+    #[arg(long, value_name = "MS", value_parser = millis())]
+    pub call_limit_ms: Option<u64>,
+    /// A `db.transaction` of server code, in ms (default 1000).
+    #[arg(long, value_name = "MS", value_parser = millis())]
+    pub transaction_limit_ms: Option<u64>,
+    /// The deepest chain of hooks that write (default 8).
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u8).range(1..))]
+    pub hook_depth: Option<u8>,
+    /// The client write sessions that can wait for a write runtime (default 1000).
+    #[arg(long, value_name = "N", value_parser = count())]
+    pub runtime_queue_limit: Option<usize>,
+    /// The longest wait of a client write session for a write runtime, in ms (default 5000).
+    #[arg(long, value_name = "MS", value_parser = millis())]
+    pub runtime_queue_wait_ms: Option<u64>,
+    /// The `after` runs that can wait (default 10000).
+    #[arg(long, value_name = "N", value_parser = count())]
+    pub after_hook_backlog: Option<usize>,
+    /// The jobs at one time (default: 4 for each shared thread).
+    #[arg(long, value_name = "N", value_parser = count())]
+    pub job_concurrency: Option<usize>,
+    /// The runs of a job before it fails, when its definition gives none (default 5).
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..=i64::from(ferrobase_js::MAX_JOB_ATTEMPTS)))]
+    pub job_attempts: Option<u32>,
+    /// The delay before the second run of a job, in ms; each later delay is twice the one before (default 10000).
+    #[arg(long, value_name = "MS", value_parser = millis())]
+    pub job_retry_base_ms: Option<u64>,
+    /// The largest delay before a run of a job, in ms (default 3600000).
+    #[arg(long, value_name = "MS", value_parser = millis())]
+    pub job_retry_max_ms: Option<u64>,
+    /// How long a failed job is kept, in days (default 7).
+    #[arg(long, value_name = "DAYS", value_parser = clap::value_parser!(u32).range(1..))]
+    pub failed_job_retention_days: Option<u32>,
+}
+
+/// The parser of a size or a count: at least 1.
+fn count() -> clap::builder::RangedU64ValueParser<usize> {
+    clap::builder::RangedU64ValueParser::<usize>::new().range(1..)
+}
+
+/// The parser of a time in ms: at least 1.
+fn millis() -> clap::builder::RangedU64ValueParser<u64> {
+    clap::builder::RangedU64ValueParser::<u64>::new().range(1..)
+}
+
+impl ServerCodeFlags {
+    /// The settings: each given value, and the default of each other one, which follows the given values.
+    ///
+    /// # Errors
+    ///
+    /// A `--shared-thread-memory-mb` below `--shared-call-memory-mb`: a shared thread would have no place for a call. A
+    /// `--job-retry-base-ms` above `--job-retry-max-ms` (the given values or their defaults): the first retry delay would
+    /// be above the largest. A given count above its largest value (`MAX_WRITE_RUNTIMES` and the others); a derived one
+    /// is clamped. A given `--server-sessions` that is not below `--write-runtimes`.
+    pub fn settings(&self) -> anyhow::Result<ServerCodeSettings> {
+        let settings = self.resolve();
+        if settings.shared_thread_memory_mb < settings.shared_call_memory_mb {
+            bail!(
+                "--shared-thread-memory-mb ({}) is below --shared-call-memory-mb ({}): a shared thread would have no place for a call",
+                settings.shared_thread_memory_mb,
+                settings.shared_call_memory_mb
+            );
+        }
+        if settings.job_retry_base > settings.job_retry_max {
+            bail!(
+                "--job-retry-base-ms ({}) is above --job-retry-max-ms ({}): the first retry delay would be above the largest",
+                settings.job_retry_base.as_millis(),
+                settings.job_retry_max.as_millis()
+            );
+        }
+        // Each count has a largest value (spec 13): a larger job concurrency panicked in the semaphore of the runner
+        // (review 6 of 3a, item 2). A given value above it is refused; a default that follows other values is clamped
+        // to it in `resolve` (review 7 of 3a, item 5).
+        let counts = [
+            ("--write-runtimes", self.write_runtimes, MAX_WRITE_RUNTIMES),
+            ("--shared-threads", self.shared_threads, MAX_SHARED_THREADS),
+            ("--shared-idle-runtimes", self.shared_idle_runtimes, MAX_IDLE_RUNTIMES),
+            ("--after-hook-concurrency", self.after_hook_concurrency, MAX_AFTER_HOOK_CONCURRENCY),
+            ("--runtime-queue-limit", self.runtime_queue_limit, MAX_RUNTIME_QUEUE_LIMIT),
+            ("--after-hook-backlog", self.after_hook_backlog, MAX_AFTER_HOOK_BACKLOG),
+            ("--job-concurrency", self.job_concurrency, MAX_JOB_CONCURRENCY),
+        ];
+        for (flag, value, largest) in counts {
+            if let Some(value) = value
+                && value > largest
+            {
+                bail!("{flag} ({value}) is above its largest value, {largest}");
+            }
+        }
+        // One write runtime always stays free of server sessions, for the sessions of client batches (review 6 of 3a,
+        // item 4). The default is below `--write-runtimes` (0 for one write runtime); only a given value can be at or
+        // above it (the ruling of review 7 of 3a, item 6).
+        if self.server_sessions.is_some() && settings.server_sessions >= settings.write_runtimes {
+            bail!(
+                "--server-sessions ({}) is not below --write-runtimes ({}): one write runtime must stay free for the writes of clients",
+                settings.server_sessions,
+                settings.write_runtimes
+            );
+        }
+        Ok(settings)
+    }
+
+    /// The settings with no check. A default that follows other values is clamped to the largest value of its count.
+    fn resolve(&self) -> ServerCodeSettings {
+        let cores = std::thread::available_parallelism().map_or(2, NonZero::get);
+        let shared_threads = self.shared_threads.unwrap_or_else(|| (cores / 4).clamp(1, MAX_SHARED_THREADS));
+        let write_runtimes = self.write_runtimes.unwrap_or_else(|| cores.saturating_sub(shared_threads).clamp(2, MAX_WRITE_RUNTIMES));
+        let shared_call_memory_mb = self.shared_call_memory_mb.unwrap_or(16);
+        let shared_thread_memory_mb = self.shared_thread_memory_mb.unwrap_or(2048);
+        let places = shared_thread_memory_mb.checked_div(shared_call_memory_mb).unwrap_or(0);
+        let ms = |given: Option<u64>, default: u64| Duration::from_millis(given.unwrap_or(default));
+        ServerCodeSettings {
+            write_runtimes,
+            shared_threads,
+            runtime_memory_mb: self.runtime_memory_mb.unwrap_or(128),
+            shared_call_memory_mb,
+            shared_thread_memory_mb,
+            shared_turn_limit: ms(self.shared_turn_limit_ms, 1000),
+            shared_idle_runtimes: self.shared_idle_runtimes.unwrap_or(0),
+            server_sessions: self.server_sessions.unwrap_or_else(|| ferrobase_js::default_server_sessions(write_runtimes)),
+            after_hook_concurrency: self
+                .after_hook_concurrency
+                .unwrap_or_else(|| (shared_threads.saturating_mul(places) / 2).clamp(1, MAX_AFTER_HOOK_CONCURRENCY)),
+            runtime_load_limit: ms(self.runtime_load_limit_ms, 5000),
+            hook_limit: ms(self.hook_limit_ms, 100),
+            before_commit_limit: ms(self.before_commit_limit_ms, 100),
+            transaction_hook_limit: ms(self.transaction_hook_limit_ms, 5000),
+            guard_limit: ms(self.guard_limit_ms, 100),
+            call_limit: ms(self.call_limit_ms, 10_000),
+            transaction_limit: ms(self.transaction_limit_ms, 1000),
+            hook_depth: self.hook_depth.unwrap_or(8),
+            runtime_queue_limit: self.runtime_queue_limit.unwrap_or(1000),
+            runtime_queue_wait: ms(self.runtime_queue_wait_ms, 5000),
+            after_hook_backlog: self.after_hook_backlog.unwrap_or(10_000),
+            job_concurrency: self.job_concurrency.unwrap_or_else(|| shared_threads.saturating_mul(4).clamp(1, MAX_JOB_CONCURRENCY)),
+            job_attempts: self.job_attempts.unwrap_or(5),
+            job_retry_base: ms(self.job_retry_base_ms, 10_000),
+            job_retry_max: ms(self.job_retry_max_ms, 3_600_000),
+            failed_job_retention: Duration::from_secs(u64::from(self.failed_job_retention_days.unwrap_or(7)) * 24 * 3600),
+        }
+    }
+}
+
+/// The values of `serve --log-format`: `text` (one line for each event) or `json` (one object for each event, with
+/// the current span and the span list).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
+pub enum LogFormat {
+    /// One line for each event, and a line when a span closes.
+    #[default]
+    Text,
+    /// One JSON object for each event, with the current span and the span list.
+    Json,
+}

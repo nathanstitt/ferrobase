@@ -7,6 +7,7 @@
         "test": "playwright test"
     },
     "devDependencies": {
+        "@jridgewell/trace-mapping": "^0.3.31",
         "@playwright/test": "^1.65.0",
         "@types/node": "^22.20.7",
         "esbuild": "^0.28.2",

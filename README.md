@@ -35,7 +35,7 @@ The example page signs in with an email and a password (`example/app/sign-in.tsx
 
 Open http://127.0.0.1:4200/ in three browsers (or private windows: one browser keeps one session), and sign in as `alice@example.test`, `bob@example.test` and `carol@example.test`. The page keeps the session over a reload; "Sign out" ends it in each tab of that browser. The browser keeps the refresh token in an HttpOnly cookie that Chromium and Firefox accept on `http://localhost` and `http://127.0.0.1`; Safari needs TLS for it.
 
-A note that Alice adds appears on Bob's page. A private note stays hidden from Bob. A hook in `example/packages/notes/server.ts` trims each title. Carol is an admin: she can delete the notes of each user.
+A note that Alice adds appears on Bob's page. A private note stays hidden from Bob. A hook in `example/server/index.ts` trims each title. Carol is an admin: she can delete the notes of each user.
 
 The server writes its log to stderr; stdout has only the JSON ready line. Set `RUST_LOG` to change the log filter, for example `RUST_LOG=debug` or `RUST_LOG=ferrobase_sync=debug`. The default is `info`.
 
@@ -70,19 +70,152 @@ cargo run --release -p ferrobase -- auth end-sessions --data /tmp/ferrobase-data
 cargo run --release -p ferrobase -- auth events --data /tmp/ferrobase-data --limit 5
 ```
 
+## Develop: `ferrobase dev`
+
+```bash
+./target/release/ferrobase dev --app example --data /tmp/ferrobase-dev
+```
+
+The dev server has the auth of `serve`: make each user with `ferrobase auth create-user --data /tmp/ferrobase-dev …` (before the start, or while it runs, through the control socket of the dev server), or use the setup token that the dev server writes to stderr when no superuser exists. Then open http://127.0.0.1:8080/. The dev server watches the files of the app and builds only what changed. The open page shows the change: a component change is a hot update with React Fast Refresh and the page keeps its state; a CSS change swaps the stylesheet and the page keeps its state; other changes reload the page. A build error shows in the terminal and in the page, and the next good build removes it. A change of server code or of a schema starts the backend again in the same process, on the same port.
+
+### Flags
+
+| Flag | Meaning |
+|---|---|
+| `--app <dir>` | The app directory. Required. |
+| `--data <dir>` | The data directory: the database (`<data>/db`) and the React Compiler cache (`<data>/cache`). Required. Nothing goes into `<data>/web`. |
+| `--port <n>` | The port on 127.0.0.1. 8080 by default; 0 is a free port. |
+| `--public-url <url>` | As for `serve`. `http://127.0.0.1:<port>` by default. |
+| `--env-file <path>`, `--set <key>=<value>` | Start-time settings, as for `serve`. |
+| `--allow-acl` | As for `serve`. |
+| `--no-fast-refresh` | No React Fast Refresh: a JavaScript change reloads the page. A style change still swaps the stylesheet. |
+| `--watch-poll` | Read the file system at an interval, for a file system that gives no change events. |
+
+There is no `--host`, `--prebuilt`, `--source-maps` or `--allow-origin`. Source maps are always on. React Compiler follows the key `"ferrobase": { "reactCompiler": false }` of `package.json`, as `serve` does. The dev server holds the lock of the data directory, as `serve` does. It writes nothing into the app directory: the web output stays in memory.
+
+Exit codes: never 0. SIGINT (Ctrl-C) and SIGTERM stop the server in this order: the sockets close (each sync socket with the code 1001, "going away"; a backend restart closes them with 1012), the job runner stops, the database closes cleanly, and the pool of the server code ends. The stop does not wait for a job or an `after` run: a job run that the stop cuts stays `running`, and the next start runs it again. The stop starts at once: the server takes no new connection, and a build that runs is cancelled. The exit code is then 130 (SIGINT) or 143 (SIGTERM), from the first signal. A second signal during a stop that takes long exits at once with the code of the first signal, after a last attempt (at most 1 s) to close the database. 1: a failure at start that is not a build error of the app (a locked data directory, a port in use), or a stop that did not end. 2: a usage error. A build error of the app does not stop the server.
+
+### Events
+
+Stdout has one JSON line for each event; the log goes to stderr. A test or a tool waits on these lines, never on a time.
+
+| Event | Fields | When |
+|---|---|---|
+| `ready` | `url`, `seq`, `mode: "dev"`, `session`, `build`, `state` (`ok` or `failed`) | The server listens. Once. |
+| `built` | `build`, `changed` (paths relative to the app), `action` (`none`, `css`, `refresh`, `reload`), `durationMs`, `warnings`, `reactCompiler` (the counts of the build; a build of the stylesheet only has the `state` and zero counts) | A change gave a good build. Also a first visit of a route that adds CSS: `changed` is empty, `action` is `css` (each open page gets the new stylesheet), and the counts are zero. |
+| `failed` | `changed`, `errors` (each `{code, message, file?, line?, column?}`, at most 20, and `omittedErrors`) | A change gave a build error, or a route that a page opened did not compile (then `changed` is empty). |
+| `backend` | `state` (`restarted`, `unchanged`, `pending`, `failed`), `schemaVersion`, `message?` | The backend procedure (below) ended. |
+| `applied` | `client`, `build`, `result` (`refresh`, `css`, `none`, `reload`) | A page reported what it did with a change. |
+
+`build` is the number of the last good build that a page can see: 1 after a good first build, 0 when the first build failed. A good build whose `action` is not `none` adds 1. A build error has the codes of `ferrobase build` (see "Error codes"). Each error is also one `error:` line on stderr, and each warning one `warning:` line.
+
+### What goes to the page
+
+For each change the server sends at most one message to each open page. The first rule that matches wins.
+
+| # | Condition | Message | `action` |
+|---|---|---|---|
+| 1 | The build or the styles step failed | The error overlay (it covers the page) | (event `failed`) |
+| 2 | A config file, a route file (added or removed) or a file of `public/` changed | Reload | `reload` |
+| 3 | The backend started again with another schema version | Reload | `reload` |
+| 4 | The build cannot update the page | Reload | `reload` |
+| 5 | `--no-fast-refresh` (or the warning `fast_refresh_unavailable`), and a JavaScript module of the page changed | Reload | `reload` |
+| 6 | A JavaScript module of the page changed, or the stylesheet changed | An update: the new code, the new stylesheet, or both | `refresh` when it has code, else `css` |
+| 7 | Else | Nothing | `none` |
+
+An update with both parts loads the new stylesheet first, so a new class is never on the page without its rule. The `action` of `built` is the strongest action that a page got. A module that only a route imports which the page did not open gives `none`: the page gets the new code when it opens that route. Routes compile when a page first opens them, so an error in a route that no page opened shows only then; `ferrobase build` checks each route. A page whose route did not compile shows the overlay and loads again after the fix.
+
+### React Fast Refresh
+
+The page decides what to do with the new code; the server never names a module that takes an update. From each changed module that the page ran, the page walks up through its importers until each path meets a **boundary**: a module whose exports are all React components, or a module that called `import.meta.hot.accept()`. The page then runs those modules again and React renders the changed components with their state. A path that meets the entry, an import cycle or no module that the page ran gives a reload.
+
+What you see:
+
+| Change | Result |
+|---|---|
+| The body of a component, in a file that exports only components | The component renders again; its state stays |
+| The hooks of a component (their order or their kind) | React mounts that component again (its state starts again); no reload |
+| A file with a custom hook, a constant or a helper | Each component file that imports it (directly or through other files) runs again; state stays where the hooks did not change |
+| A file that exports a component and another value | The files that import it run again. When a component file takes the update, the page keeps its state; when the walk reaches the entry (for example a route file that exports a component and another value), the page reloads |
+| The root layout (`app/_layout.tsx`) | Reload: One calls the root layout as a function and keeps its first module, so no hot update reaches it |
+| The module that opens the sync connection (it calls `connect`) | Reload: a second run would open a second connection. A component change keeps the one sync socket and each live query |
+| A module that throws while it runs again | The bar `update_threw`; the page stays as it is, and the next update runs the module again |
+
+When a reload comes while a build or backend error covers the page, the page does not reload: it waits for the next message. A next error keeps it waiting; any other message (the update or the reload of the fix) reloads the page in its place. With `--no-fast-refresh`, each JavaScript change reloads the page. Fast Refresh needs the app's `react-refresh` package (`react-native` brings it) with its development build; else the first build gives the warning `fast_refresh_unavailable` and each JavaScript change reloads the page. React Compiler stays on with Fast Refresh: React clears the memo cache of a component that changed, and the compiled component is memoized again after the update.
+
+The page runs `/__ferrobase/dev/refresh.js` before the entry: it puts React's refresh runtime into React's global hook before any chunk starts React DOM. Source maps are always on: the place of an error in new code is the line of the source file.
+
+### Error codes of dev mode
+
+A build error in `ferrobase dev` has the codes of `ferrobase build` (see "Error codes"). The page can also show these:
+
+| Code | Kind | What is wrong |
+|---|---|---|
+| `route_blocked` | `build` | The route that the page opens cannot compile while another route, which a page holds, has an error. The next errors name that file. |
+| `dev_engine` | `build` | The dev engine ended a build with no output and no error (a fault of the engine). The next change builds again. |
+| `backend_failed` | `backend` | The backend procedure failed: server code that does not build or that throws at load, a migration that fails, or tables that do not match the schemas after the migrations. The last backend runs on, or none (the sync path answers 503). |
+| `schema_pending` | `schema` | A field or a collection in `schema.ts` has no migration file. The bar names the command `ferrobase migrate generate`. |
+| `update_threw` | `update` | A module threw while an update ran it again. The page keeps its state; the next update runs the module again. |
+| `accept_threw` | `update` | An `import.meta.hot.accept` function threw. The update was applied. |
+| `reload_loop` | `update` | The server asked again for a reload for a build for which this tab already reloaded. Reload the page by hand. |
+
+The overlay of the kinds `build` and `backend` covers the page; the bar of the kinds `schema` and `update` can be closed. The warning `fast_refresh_unavailable` comes once for each new dev engine: in the log at start, and in the `built` event of a change that makes a new engine (a config file).
+
+### Server code and schemas
+
+A change of the server code (each file under `server/`, and each file that `server/index.ts` imports), of `schema.ts`, or of a migration file runs the checks of `serve` and starts the backend again in the process. The page and the port stay; each sync client connects again and resumes.
+
+The backend of `dev` is the backend of `serve`: the pool of the server code (its hooks and its `after` hooks), the job runner, the database and the sync hub. Each load checks the server code as `build` does, and as `build` it writes nothing in the app: when the schemas change, run `ferrobase types --app <dir>` (a stale `server/ferrobase-fields.ts` that server code imports is the error `server_fields_stale`). A restart first stops the old backend, in this order: each sync socket closes with 1012, the job runner stops, the database closes, and the old pool ends. Then the new backend starts: a new pool loads the server code, the database opens and migrates, and a new runner starts. A job that a restart cut stays `running` and the new runner runs it again, as after a stop of `serve`. `dev` uses the defaults of the server-code settings of `serve`, and it does not reload on `SIGHUP`: a change of a file starts the backend again.
+
+| Change | Backend | Page |
+|---|---|---|
+| `server/index.ts` or a file that it imports | Starts again | Stays; the sync socket connects again |
+| A rule in `schema.ts` | Starts again; the schema version changes | Reload |
+| A field or a collection in `schema.ts`, with no migration file | Stays, with the old schema (`pending`) | Stays; a bar names the command `ferrobase migrate generate` |
+| A new migration file | Starts again and applies it | Reload when the schema version changed |
+| `packages/<p>/` added or removed | Starts again | Reload |
+
+The dev server never writes a migration and never changes a table outside a migration file. When a check fails (server code that throws at load, a migration that fails), the event is `backend failed`, the page shows the error, and the last backend runs on. `ferrobase migrate generate` and `migrate check` run beside the dev server; `migrate down` needs it stopped.
+
+### Security
+
+The dev server gives the source text of the app to each client that can reach it. So:
+
+1. It listens on 127.0.0.1 only. There is no flag for another address.
+2. Each request must have a `Host` of `localhost`, `127.0.0.1` or `[::1]` with the port of the server. Else 403.
+3. A request with an `Origin` header must have the dev server's own origin (a local name and its port). Else 403.
+4. A request with a `Sec-Fetch-Site` other than `same-origin` or `none` gets 403: a link from another site, and a `<script>` on a page of another local port.
+5. Each response has `Cross-Origin-Resource-Policy: same-origin` and `X-Content-Type-Options: nosniff`, and no `Access-Control-Allow-Origin`.
+6. The server starts no program and reads no `vite.config.*`. The log says at start that the server is for development only.
+
+The dev output can hold absolute paths of your machine. It never leaves the machine: the server listens on 127.0.0.1 only.
+
+### Limits
+
+- One build at a time and one backend procedure at a time.
+- At most 32 dev sockets. The server keeps the last 64 updates; a page that asks for an older one reloads.
+- No time limit and no memory limit for a dev build; `ferrobase build` has them.
+- A change in `node_modules` that the lock file does not show, a change of a package that is a link in `node_modules`, and a change of the Ferrobase binary need a new start.
+- A page that was open during a restart of `ferrobase dev` reloads when its socket connects again.
+- Fast Refresh does not keep the state of the page through a change of the root layout, of a module that the entry imports with no component file between, of a file whose importers lead to the entry with no boundary (for example a route file that exports a component and another value), or of the module that opens the sync connection: these reload the page. A change of the hooks of a component starts the state of that component again.
+- A change of a module runs it again: a side effect at load (a timer, a global listener) runs again too, unless the module removes it in `import.meta.hot.dispose`.
+- The memory grows with the modules that the session builds. On Linux, set `MALLOC_ARENA_MAX=2` for a long session: else the glibc arenas of each thread keep much freed memory.
+
 ## Build for production
 
 ```bash
 ./target/release/ferrobase build --app example --out dist-web
 ```
 
-`build` writes a complete web build to `--out`: `index.html`, `assets/` (hashed names, one chunk for each route), the files of `public/`, and `build.json`, which lists every file with its size and SHA-256. It also builds and loads the schemas and the server code of the packages, to check them; it does not write those. No Node runs. Serve the result with `ferrobase serve --prebuilt dist-web ...`.
+`build` writes a complete build to `--out`: `index.html`, `assets/` (hashed names, one chunk for each route), the files of `public/`, the server bundle in `server/` (see below), and `build.json`, which lists every file with its size and SHA-256. It also builds the schemas and loads the server code, to check them; it does not write those. No Node runs. Serve the result with `ferrobase serve --prebuilt dist-web ...`.
+
+The server bundle is the app's server code, `<app>/server/index.ts` and what it imports, as one ES module: `server/index.js`, with its source map `server/index.js.map`. The module is never minified (the web files are, by default), so `server/index.js` holds all of the source text of the server code. The map holds no source text (no `sourcesContent`): it has only the paths and the positions. An app with no `server/index.ts` gets the same two files, from an empty module. The server never serves these two files: the static handler serves only the files that `files` of `build.json` lists, and the server bundle is not in `files`. Do not upload or publish the output directory as it is to a static host or a CDN: that host serves `server/` too. Serve the output only with `ferrobase serve --prebuilt`. A file of `public/` under `server/` is a build error (`public_file_error`). `serve` runs the server bundle: see "Server code".
 
 | Flag | Meaning |
 |---|---|
 | `--app <dir>` | The app directory. |
 | `--out <dir>` | The output directory. It must be absent, empty, or an earlier Ferrobase build; it is replaced only when the build succeeds. |
-| `--source-maps <dir>` | Write the source maps to this directory. The output has none, and no `sourceMappingURL`. Default: no maps. |
+| `--source-maps <dir>` | Write the source maps of the web files to this directory. The output then has no map of a web file, and no `sourceMappingURL`. Default: no maps. The server bundle always has its map, `server/index.js.map`, which is never served. |
 | `--no-minify` | Do not minify. |
 | `--time-limit <s>` | Stop after this many seconds (a decimal is allowed; `0` is no limit; default 600). |
 | `--max-memory <MB>` | A soft memory limit (see below). Default: none. |
@@ -104,7 +237,7 @@ The build does not use Rolldown's module cache. `--cache` is only for the output
 
 ### What `build.json` holds
 
-`build.json` is the manifest of the output. Its fields, in this order: `buildId`, `entry` (the entry chunk), `files` (every file except `build.json`, with `bytes` and `sha256`), `formatVersion`, `routes` (One's route key to the chunk of that route) and `styles` (the stylesheets, in link order). The `buildId` is a hash of the output, of the options that change the output and of the public env values. The same app, options and public values give the same bytes and the same `buildId`, on any machine.
+`build.json` is the manifest of the output. Its fields, in this order: `buildId`, `entry` (the entry chunk), `files` (every file that a client can get: all files except `build.json` and the server bundle, with `bytes` and `sha256`), `formatVersion` (2), `routes` (One's route key to the chunk of that route), `server` and `styles` (the stylesheets, in link order). `server` is `{ "entry": "server/index.js", "files": { ... }, "map": "server/index.js.map" }`; its `files` lists the two files of the server bundle with `bytes` and `sha256`. The `buildId` is a hash of the output (the files of `files` and of `server.files`), of the options that change the output and of the public env values. Thus one `buildId` names the client code and the server code that go together, and a change of server code alone changes it. The same app, options and public values give the same bytes and the same `buildId`, on any machine. A `build.json` of `formatVersion` 1 is refused: `serve --prebuilt` does not start, and `build` does not write into that directory (`output_older_format`). Delete the directory and build again.
 
 ### Env values
 
@@ -112,7 +245,7 @@ Only a name with the prefix `FERROBASE_PUBLIC_` reaches a client file. The build
 
 ### Source maps
 
-By default the build writes no source map, and no file has a `sourceMappingURL` comment. `--source-maps <dir>` writes one map for each `.js` and `.css` file into `<dir>`, outside `--out`. `ferrobase serve` also publishes no map by default. `ferrobase serve --source-maps` (a build at start, not `--prebuilt`) serves the maps at `/assets/<file>.map`. A map holds the source text of every client module that the bundle contains. Whoever can reach the server can then read that source. Use the flag for debugging only.
+By default the build writes no source map of a web file, and no file has a `sourceMappingURL` comment. (The server bundle always has its map, `server/index.js.map`. It holds no source text, and it is never served.) `--source-maps <dir>` writes one map for each `.js` and `.css` file into `<dir>`, outside `--out`. `ferrobase serve` also publishes no map by default. `ferrobase serve --source-maps` (a build at start, not `--prebuilt`) serves the maps at `/assets/<file>.map`. A map holds the source text of every client module that the bundle contains. Whoever can reach the server can then read that source. Use the flag for debugging only.
 
 In a file that React Compiler changed, the map gives each part of the code the place in your source where you wrote it, also inside a compiled function and in a callback that the compiler moved out of it (`_temp`). The code that the compiler adds itself (the memo cache and its tests and stores) has no place in your source.
 
@@ -139,7 +272,7 @@ The line is a log line at the level `warn` (`serve` writes it to its log).
 
 When `--time-limit` (or `--max-memory`, or SIGINT) stops the build, the error ends with `; React Compiler was still compiling <files>`. To fix it, put `"use no memo"` at the top of that file: the compiler then does not read the file. A `"use no memo"` in the function does not help, because the compiler compiles the function and then drops the result. Or turn the compiler off.
 
-**Known differences from the Babel plugin.** CI compares the output with the Babel plugin `babel-plugin-react-compiler` (target `19`) on a corpus (`crates/ferrobase-react-compiler/tests/corpus`; the test `babel_reference`). The last reviewed record (`tests/fixture-babel-expected/counts.json`, 110 files), by the code: 57 files equal, 26 unchanged by both, 1 equal after the reviewed normalisation, and 26 known differences; by the report: 80 equal and 30 known differences (`differences.json`). The known differences:
+**Known differences from the Babel plugin.** CI compares the output with the Babel plugin `babel-plugin-react-compiler` (target `19`) on a corpus (`crates/ferrobase-react-compiler/tests/corpus`; the test `babel_reference`). The last reviewed record (`tests/fixture-babel-expected/counts.json`, 117 files), by the code: 59 files equal, 30 unchanged by both, 1 equal after the reviewed normalisation, and 27 known differences; by the report: 87 equal and 30 known differences (`differences.json`). The known differences:
 
 - A function in which a `catch` parameter is used: the plugin compiles some of them, and the build compiles none (see "Known limits"). Where the plugin's output reads the parameter in a memo block that it tests on the first render only, that output is wrong (a later error shows the first one); else the build loses the memoization only.
 - A function that reads the implicit `arguments` object: the plugin compiles it and memoizes `Array.from(arguments)` on the first render only (a later render with other arguments shows the first ones); the build does not compile it.
@@ -190,8 +323,8 @@ The last result: 2026-12-06, Apple M4 Pro (macOS 27, arm64), a large private app
 - Tailwind plugins and `@config`. Both are build errors.
 - `vite.config.ts` (or `.js`, `.mjs`) is not read. The build warns once (`vite_config_ignored`).
 - Server-side rendering, static generation, API routes, middleware and a custom `+html`. The output is a single-page app.
-- For React Compiler: dev mode and Fast Refresh with the compiler (part 5e), an ESLint rule, a view of the compiled code, the compiler options `compilationMode`, `sources` and `gating`, React 17 and 18, source maps of native bundles, the removal of old cache entries, and a `serve` flag.
-- OTA updates (part 5c of sub-project 5), a web dev mode with file watch (part 5d), and a native dev mode (part 5e). For native bundles, see "Build a native bundle".
+- For React Compiler: an ESLint rule, a view of the compiled code, the compiler options `compilationMode`, `sources` and `gating`, React 17 and 18, source maps of native bundles, the removal of old cache entries, and a `serve` flag.
+- OTA updates (part 5c of sub-project 5) and a native dev mode (part 5e). For native bundles, see "Build a native bundle".
 - Tailwind scans `app/`, `lib/` and `packages/` of the app for class names, and no other directory. Put shared components in `lib/`. Use `@source` to add a directory inside the app.
 
 ### Numbers
@@ -218,7 +351,7 @@ Run of 2026-12-06, branch `react-compiler`. The compiler adds about 12 ms to a b
 ### Output contract
 
 - Stdout has only the result. Progress, warnings and errors in text go to stderr. The command asks nothing.
-- Exit `0`: built. Stdout is the output path, or with `--json` one object: the fields of `build.json` (`buildId`, `entry`, `styles`, `routes`, `files`, `formatVersion`) and `out`, `durationMs`, `peakMemoryBytes` (the peak resident size of the process; left out where the platform gives none), `warnings` and `reactCompiler` (see "The React Compiler report" below).
+- Exit `0`: built. Stdout is the output path, or with `--json` one object: the fields of `build.json` (`buildId`, `entry`, `styles`, `routes`, `files`, `formatVersion`, `server`) and `out`, `durationMs`, `peakMemoryBytes` (the peak resident size of the process; left out where the platform gives none), `warnings` and `reactCompiler` (see "The React Compiler report" below).
 - Exit `1`: failed. Stderr has one `error:` line for each error, with `file:line:column:` first when it is known (the file is relative to the app). `line` and `column` both count from 1. `column` counts characters (Unicode scalar values), not bytes. With `--json`, stdout is `{"error": {...}}`, with `code`, `message` and, when known, `file`, `line`, `column`. When there is more than one error, `errors` has all of them and `error` is the first one. The build reports at most 20 errors; `omittedErrors` counts the others, and stderr says `and N more`. A failed build also gives what it found before the error: the warnings (`warning:` lines on stderr, and `warnings` in the JSON when there are some), and, when React Compiler ran before the error, the React Compiler lines on stderr and `reactCompiler` in the JSON. For example, a syntax error gives the `syntax_error` error, the `react_compiler_failed` warning of that file, and the report of the other files.
 - Exit `2`: a usage error (from the argument parser). Nothing is built.
 - A warning is `{ "code", "message", "file"?, "line"?, "column"? }`, on stderr as `warning: ...` and in the JSON. A `vite.config.ts`, `.js` or `.mjs` in the app gives one warning, `vite_config_ignored`: Ferrobase does not read it. The warning codes are in the table below. A file that React Compiler cannot compile is a warning (`react_compiler_failed`), not an error: the exit code stays `0`.
@@ -272,12 +405,13 @@ A file is named relative to the app with `/`. A line and a column count from 1. 
 | `syntax_error`, `unresolved_import`, `missing_export` | Rolldown found a syntax error, an import that does not resolve, or an import of a name that app code does not export. They have file, line and column. Any other Rolldown kind has its own name in lower case. |
 | `css_error` | A CSS syntax error, an `@import` or `url()` that cannot be read. |
 | `route_conflict`, `invalid_route_file`, `missing_platform_fallback` | The route files of `app/` that One's router cannot hold. |
-| `server_code_imported`, `unsupported_import`, `file_refused` | An import that the web build refuses. |
+| `server_code_imported`, `unsupported_import`, `file_refused` | An import that the web build refuses. `unsupported_import` is also an import inside a `data:` module: such an import has no file, so the read rule cannot judge it. |
 | `env_object`, `env_file_invalid` | `process.env` read as a whole; a bad line in `.env`. |
 | `tsconfig_unreadable`, `tsconfig_outside_app` | The tsconfig. |
 | `tailwind_error`, `uniwind_error`, `package_missing`, `unsupported_version`, `build_script_failed` | Tailwind and uniwind (also: `DEBUG` set in the environment of a Tailwind build). |
 | `public_file_error`, `route_chunk_missing`, `no_entry_chunk`, `bundler_setup_failed`, `web_build_failed` | `public/` files; the output of Rolldown. |
 | `output_not_a_build`, `output_dir_invalid`, `source_maps_dir_invalid` | The output or source map directory is refused; the message names the path that is not part of a build. |
+| `output_older_format` | The output directory holds a build of an older format (its `build.json` has a lower `formatVersion`). The build does not replace it. Delete the directory and build again, or choose another directory. |
 | `io_error`, `app_dir_unreadable`, `random_source_failed` | A file operation or the operating system failed. |
 | `schema_bundle_failed`, `server_bundle_failed`, `app_invalid`, `server_code_invalid` | A schema or the server code of a package fails to build, to evaluate or to load. |
 | `time_limit`, `memory_limit`, `memory_limit_unsupported` | A limit. |
@@ -295,7 +429,20 @@ A file is named relative to the app with `/`. A line and a column count from 1. 
 | `react_compiler_other_react` | `build` and `build-native`: React Compiler compiled a file of a package that finds another `react` package than the app's (for example, the package has its own `node_modules/react`). The compiled file imports `react/compiler-runtime` from that copy, or from none. A build has one copy of React. Make `react` a peer dependency of the package and install again, or turn the compiler off. |
 | `cache_dir_invalid` | The React Compiler cache directory is refused before the build writes: it is a file or below a file, a part of it is a link to a missing target, it is the app directory or around it, it is the output or the source map directory (or inside or around one), or it is inside the `app/`, `lib/`, `packages/`, `public/` or `node_modules/` directory of the app. Links are resolved as the system resolves them, and the check is done again after the build creates the directory. |
 
-`build-native` can give these error codes: `native_build_failed`, `native_transform`, `unresolved_import` (and the other Rolldown kinds), `stale_patch`, `patch_package`, `native_asset`, `hermes`, `native_app_name`, `no_hermes_compiler`, `hermes_install_failed`, `interrupted`, `time_limit`, `server_code_imported`, `file_refused`, `uniwind_error`, `tailwind_error`, `package_missing`, `unsupported_version`, `build_script_failed`, `bundler_setup_failed`, `no_entry_chunk`, `output_not_a_build`, `output_dir_invalid`, `app_dir_unreadable`, `io_error`, `cancelled`, `build_task_failed`, `react_compiler_config`, `react_compiler_react_version`, `react_compiler_other_react` and `cache_dir_invalid`. `fingerprint` can give `fingerprint`, `native_app_name`, `file_refused` and `app_dir_unreadable`.
+The server bundle (`<app>/server/index.ts` and what it imports) has these codes. Each message names the npm package or the file, and the first import chain from `server/index.ts`. A warning does not stop the build.
+
+| Code | Cause | Remedy |
+|---|---|---|
+| `server_node_builtin` | Bundled server code imports a Node built-in module (`node:fs`, `fs`, `child_process`, and the other names of Node's list), and no package of `node_modules` has that name. The runtime of the server has no Node built-ins and no polyfills. | Remove the import, or use a package that does not need Node. When a package does it, the message names the package: replace the package. |
+| `server_native_addon` | A package of the server bundle has a native addon. The message names the check that found it: `import` (a `.node` file is imported), `file` (the package holds a `.node` file), `binding.gyp`, `gypfile`, or `dependency:<name>` (a loader or builder of addons in its dependencies). The runtime cannot load native code. | Use a package in plain JavaScript in its place. |
+| `server_imports_schema` | Server code imports a value from a schema module (`@ferrobase/client/schema` or a `packages/<package>/schema.ts`). An inline `import { type X }` counts as a value import. | Import the filter builders from `@ferrobase/client/filter`. Import the types of a schema with `import type { ... } from`. |
+| `server_fields_stale` | Server code imports `server/ferrobase-fields.ts`, and the file is absent, or its text is not the text that `ferrobase types` writes for the schemas of the app. The message says `is absent` or `differs`. The module is code of the server bundle. | Run `ferrobase types --app <dir>` and commit the file. See "Types of the server code". |
+| `server_external_import` | An import would stay in the server module as an import of another module: a URL, or a module that the build cannot bundle. The runtime gives only the module `ferrobase:server`. A `data:` import also has this code: the imports inside it would skip the rules of the server bundle. | Bundle the code: import a file of the app or a package of `node_modules`. Server code has no network, so code from a URL cannot load. |
+| `server_require` | A call of `require` stays in the server module outside a `try` block: a computed name (`require(name)`), or a module that the build did not bundle. The runtime has no `require`, so the call always throws. | Import the module by a static name. If the module is optional, put the call in a `try` block. |
+| `server_optional_require` | A warning, not an error. A package of the server bundle calls `require` in a `try` block for a module that the build did not bundle (an optional dependency). The call always throws on the server, so the package runs its `catch` block. The message gives the package and the name. | If the package needs that module on the server, use another package. Else no action is necessary. |
+| `server_install_script` | A warning, not an error. A package of the server bundle has a `preinstall`, `install` or `postinstall` script, and no native addon. Ferrobase never runs an install script. The message gives the script and its text. | If the package needs the result of the script, it does not work on the server: use another package. Else no action is necessary. |
+
+`build-native` can give these error codes: `native_build_failed`, `native_transform`, `unresolved_import` (and the other Rolldown kinds), `stale_patch`, `patch_package`, `native_asset`, `hermes`, `native_app_name`, `no_hermes_compiler`, `hermes_install_failed`, `interrupted`, `time_limit`, `server_code_imported`, `unsupported_import` (an import inside a `data:` module), `file_refused`, `uniwind_error`, `tailwind_error`, `package_missing`, `unsupported_version`, `build_script_failed`, `bundler_setup_failed`, `no_entry_chunk`, `output_not_a_build`, `output_dir_invalid`, `app_dir_unreadable`, `io_error`, `cancelled`, `build_task_failed`, `react_compiler_config`, `react_compiler_react_version`, `react_compiler_other_react` and `cache_dir_invalid`. `fingerprint` can give `fingerprint`, `native_app_name`, `file_refused`, `app_dir_unreadable`, `ios_link_set_missing`, `ios_link_set_invalid` and `ota_patch_missing` (the app's installed One does not have the launcher patch: run `ferrobase ota patch --app <dir>`). `ferrobase ota embed` can also give `ota_bundle_invalid` (the bundle does not verify against its `native.json`), `ota_no_fingerprint` (the bundle was built without `--fingerprint`), `io_error` (the record file cannot be written), `ios_link_set_mismatch`: the set of One feature groups that the Release pod compiled is not the set of `ios/one-link-set.json`, or not the set of the embedded bundle (run `pod install` again, then build the binary again); and `ota_fingerprint_mismatch`: the bundle's fingerprint is not the fingerprint of the binary (release, or debug with `--debug`), so build the bundle with `build-native --fingerprint <the binary's value>`. `ferrobase ota patch` can give `patch_conflict` (the workspace's `patchedDependencies`, in `pnpm-workspace.yaml` or in `package.json`, has another patch for this One), `workspace_invalid` (the workspace's `pnpm-workspace.yaml` or `package.json` cannot be read as pnpm reads it) and `patch_outside_app` (the app's `patches` is a link out of the app).
 
 Warning codes:
 
@@ -306,9 +453,13 @@ Warning codes:
 | `route_without_component` | A route file has no component export. One renders nothing for it. |
 | `env_not_public` | App code uses an env name that does not start with `FERROBASE_PUBLIC_`. It reads as `undefined`. |
 | `style_warning` | A warning from the CSS step (Lightning CSS, Tailwind or uniwind). |
+| `server_install_script` | A package of the server bundle has an install script, which Ferrobase does not run. See the table of the server bundle above. |
+| `server_optional_require` | A package of the server bundle calls `require` in a `try` block for a module that the build did not bundle. See the table of the server bundle above. |
+| `server_types_stale` | The app has a `server/` directory, and `server/ferrobase-env.d.ts` is absent or is not the text that `ferrobase types` writes. `tsc` checks the server code with old types. Run `ferrobase types --app <dir>`. See "Types of the server code". |
 | `react_compiler_failed` | `build` and `build-native`: React Compiler cannot compile a file as a whole (its parser does not read the file, or the compiler stopped). The build uses the file as it is. |
 | `react_compiler_cache` | The React Compiler cache cannot read or write a file (a read-only directory, a full disk). The message gives the first error. The build compiles the files itself, and its output is the same. |
 | `react_compiler_restart` | A counter of React Compiler for the whole process is at half of its range, so this process does not compile more files. The files that it did not compile are built as they are. Restart the process. |
+| `fast_refresh_unavailable` | `dev`: the app has no `react-refresh` package with its development build (`react-native` brings it), so each JavaScript change reloads the page. Each new dev engine gives it once (at start, in the log). |
 | `native_app_name_default` | `build-native`: `package.json` has no `ferrobase.nativeAppName`, so the bundle registers the app under the package name. The native binary must start the same name, or it stops at start. |
 
 Any other warning code comes from the bundler (Rolldown's kind in lower case). Those codes are not stable.
@@ -319,15 +470,16 @@ Any other warning code comes from the bundler (Rolldown's kind in lower case). T
 ./target/release/ferrobase serve --app example --data ./data --port 8080 --public-url http://localhost:8080 --prebuilt dist-web
 ```
 
-`--prebuilt <dir>` serves the web app from a directory that `ferrobase build` made. The server builds no web app at start, so a start is fast and cannot fail on a build. `--app` is still read, for the schemas and the server code.
+`--prebuilt <dir>` serves the web app and loads the server bundle from a directory that `ferrobase build` made. The server builds nothing into it at start, so a start is fast and cannot fail on a web build. `--app` is still read, for the schemas and the migrations.
 
 - At start the server checks the directory against its `build.json`: every listed file must exist with its size and SHA-256, and no other file may be there. If one check fails, the server does not start, and the error names the file. The server writes nothing into the directory. `--source-maps` is a usage error with `--prebuilt`.
 - The ready line on stdout holds the `buildId` of the build that is served.
+- The server bundle (`server/index.js` and its map) is never served. A request for it gets the answer of a path that is not a file of the build (404).
 - Files under `assets/` have `Cache-Control: public, max-age=31536000, immutable`. `index.html` and the files of `public/` have `no-cache`. Every file has a strong `ETag`, `If-None-Match` gives 304, and `HEAD` works. Every response has `X-Content-Type-Options: nosniff`.
 - A path that is not a file of the build gets the app (`index.html`), so that client routes load by a direct URL. There are two exceptions. A path under `assets/`, and a path whose last part has an extension of a known static type (`/x.js`, `/x.JS`, `/logo.png`), get 404. A path with any other extension, or none (`/users/john.doe`, `/.env`), gets the app. A request that does not accept HTML (an `Accept` of `image/png`, for example) gets 404, not the app.
 - One's client asks for small preload files under `/assets/` when a pointer moves towards a link. The server answers those requests itself, as One's own server does.
 
-Without `--prebuilt`, `serve` builds the web app at start with the same code as `ferrobase build`, but it does not minify (a development build, as the design says). Use `ferrobase build` and `--prebuilt` for a minified build.
+Without `--prebuilt`, `serve` builds the web app and the server bundle at start into `<data>/build`, with the same code as `ferrobase build`, but it does not minify (a development build, as the design says). Use `ferrobase build` and `--prebuilt` for a minified build.
 
 ## Build a native bundle
 
@@ -376,6 +528,8 @@ CI builds the Hermes compiler with the script on Linux x64, Linux arm64 and macO
 
 Result of the first full run: the bytecode is byte-equal on the three targets. The compiler binaries are different on each target, but `bundle.hbc` has the same SHA-256 on Linux x64, Linux arm64 and macOS arm64, for iOS and for Android.
 
+The same job also runs `cargo test --release -p ferrobase --test fixture_numbers -- --ignored --nocapture` on the native e2e fixture (`e2e-native/fixture`, a real app with One, Reanimated and op-sqlite). It prints the fingerprint of each platform, its input lines, and the bundle id, the SHA-256 of `bundle.hbc`, the SHA-256 of the file list and the update id of a bytecode build with that fingerprint. The job `fixture-id-agree` fails when a fingerprint or a bundle id is not the same on the three targets. It prints whether the bytecode, the files and the update id are equal, and does not fail on them: then each phone downloads the bundle one time after an install. Result on two hosts (macOS arm64 and Linux x64, 2026-12-10): the fingerprints are equal, and the bytecode of the fixture is byte-equal (`docs/plans/2026-12-07-build-5c-ota-facts.md`, N4 and N5). The fingerprint changed after that run, and the newer values were computed on the Mac only. The three CI targets give their result on the pull request.
+
 ### The fingerprint
 
 ```bash
@@ -388,6 +542,7 @@ Result of the first full run: the bytecode is byte-equal on the three targets. T
 |---|---|
 | `--app <dir>` | The app directory. |
 | `--platform <ios\|android>` | The platform. Another name is a usage error (exit `2`). |
+| `--configuration <release\|debug>` | The build configuration of the binary. Default `release`. A debug iOS binary links every One feature group, so it has another value than a release binary, and the command reads no `ios/one-link-set.json` for it. Give the value of the configuration that the binary is built with (`ota embed --debug` takes the debug value). |
 | `--json` | Print one JSON object: `fingerprint`, `platform`, `bytecodeVersion`, `inputs` (the input lines, sorted) and `packages` (`name`, `version`, `nativeFiles`). |
 
 Exit `0`: done. Exit `1`: failed, for example with the code `fingerprint`, `native_app_name` for a `ferrobase.nativeAppName` of a wrong form, or `file_refused` for a listed file that the read rule refuses. Exit `2`: a usage error.
@@ -405,6 +560,8 @@ The inputs, one line each:
 Not read: a package's own `react-native.config.js` (it is JavaScript, and the build runs none). On Android, `c_sources/tokenizers.h` is an input when it exists: commit it, or the value differs before and after the first `pod install`.
 
 ### Styles on native
+
+A bare import is looked up in the `node_modules` directories from the importing file up, and then in the app's own `node_modules`, as Metro's `nodeModulesPaths` of a workspace. The second place changes only an import that the first does not find: that of a package that the app links from a directory out of the app (pnpm's `link:`), for example `react-native` in `@ferrobase/client/updates`.
 
 With uniwind, `build-native` makes the CSS entry into uniwind's native style module. The module is byte-equal to the module of uniwind 1.14.0's Metro transformer, for iOS and for Android (`crates/ferrobase-build/tests/uniwind_native.rs`). `react-native` imports resolve to uniwind's components, as uniwind's Metro resolver does.
 
@@ -425,6 +582,10 @@ With uniwind, `build-native` makes the CSS entry into uniwind's native style mod
 
 `nativeFiles` lists, for each platform, files that are inputs of the fingerprint. A path is a file or a directory in the app. A listed directory adds each file below it. Use this key for native config that One's config cannot express (for example Android's network security config). A listed path that does not exist is the error `fingerprint`.
 
+### A change of the update server
+
+`@ferrobase/client/updates` runs the update that its server names. A link never changes the server by itself: anyone can send a link. `parseConnectLink(url)` of a link `<scheme>:///?server=<url>&channel=<name>` gives only a pending request (`{ kind: 'connect-request', server, channel }`). The app must show the server to the user, ask the user to confirm the change, and only then call `connectUpdates(confirmConnect(request))`. `connectUpdates` does not take the request itself (a type error, and a `TypeError` at run time): only `confirmConnect`, which the app calls after the user agreed, gives the options. A test app (as `e2e-native/fixture`) can confirm with no UI. `confirmConnect` is a rule for the app's own code, not a security boundary: the app's own code can always call `connectUpdates` with any URL. It keeps a link from changing the server with no question to the user. `disconnectUpdates()` removes the server, and the module's state is `no-server` (the screens stay closed). At the next start the launcher has no server, so it starts the bundle that the binary embeds and forgets the update that it selected before. `connectUpdates` refuses a host with a punycode label (`xn--`, which can look like another name) unless the app gives `allowPunycode: true`. Plain `http:` is allowed only to `localhost`, a `.local` name, or a private or link-local address, for development on a local network.
+
 ### Native e2e (local)
 
 `e2e-native/` proves the bundle of `build-native` in a release binary on the iOS simulator and the Android emulator, with Maestro flows. It is a local command on macOS, not a CI job.
@@ -438,14 +599,16 @@ JAVA_HOME=<JDK 17> ANDROID_HOME=<Android SDK> e2e-native/run.sh android
 ```
 
 - `build-binaries.sh` builds the fixture's release binary with Xcode or Gradle. It embeds the bundle of `build-native`, not a Metro bundle. It needs about 18 GB of free disk.
-- `run.sh` builds the bundle with no Node on `PATH`, puts it into a copy of the binary, starts the device with no window, and runs the flows. `run.sh ios smoke gesture` runs only these flows. The last line is `<platform>: <n> checks ok, <m> failed`.
+- `run.sh` builds the bundle with no Node on `PATH`, puts it into a copy of the binary, starts the device with no window, and runs the flows. The fixture uses `@ferrobase/client/updates`: a binary with no data has no update server and keeps its screens closed, so `run.sh` starts `ferrobase serve --app example --prebuilt-native <the run's bundle>` (it needs `pnpm install --frozen-lockfile` in `example/`) and each flow opens the app with the start link `ferrobasefixture:///?server=<url>`. `run.sh ios smoke gesture` runs only these flows. The last line is `<platform>: <n> checks ok, <m> failed`.
+- `run.sh ios ota` (the flow `ota` must be the only flow of its run) proves the OTA updates against `ferrobase serve` and the `ferrobase ota` commands: three servers (one with update A, one with C, one with A in another channel only, so that it has no update for the app's channel), seven bundles (E, which the copy of the binary embeds; A, B, C; T, which throws before the root layout; H, which hangs; V, with bytecode version 98), and 19 steps: the first update, a newer one, a release rollback, another server and back, the same update again, the server down, a damaged launch file, a refusal (426), the embedded bundle named by the server, a bundle that throws, the same refused bundle again, a bundle that hangs and is killed, a wrong bytecode version, a channel, a server with no update (404), `disconnectUpdates` with the restart onto the embedded bundle, and a connect to the first server again (the embedded bundle, then a download of A). Each step checks the app's log and the server's request log (`RUST_LOG=info,ota=debug`). A step that expects no request from the app (after `disconnectUpdates`) also sends one request of its own to the server and counts it, so that the check reads a live log. The header of `e2e-native/lib/ota.sh` gives each step.
+- No check waits for a time. Two guards against a hang have a time: Maestro's `extendedWaitUntil … timeout` (the only form of a wait for a text on the screen) and `HANG_GUARD` (120 s) of `e2e-native/lib/ota.sh` (the wait for the line `[fixture] hang` on the live device log). Each one only fails a run that hangs; it is not an assertion on time.
 - `run.sh` stops and names `build-binaries.sh` when the binary is missing or stale: when its runtime version is not the current fingerprint, or (Android) when an asset of the build is not a resource of the APK. A change of JavaScript only needs no new binary.
 - Maestro runs the flows. It needs a JDK 17 in `JAVA_HOME`.
 - The header comments of the two scripts give the tools, the environment variables and each step.
 - The flow `sqlite` proves op-sqlite in the binary: rows that stay over a stop of the app. The flow `queue` proves the offline queue on SQLite: two writes with no server, a stop of the app, then a start with a server (`ferrobase serve` of `example/`), which applies each write one time. It needs `example/node_modules`. The runner's relay (`e2e-native/lib/relay.py`) holds the server's address for the whole run, so the build can inline it.
-- The Android binary of the fixture permits cleartext traffic only to `10.0.2.2` and `localhost` (`e2e-native/fixture/e2e-network/network_security_config.xml`), for that local `ws://` server. This is for the fixture only: a product app uses `wss://` and must not copy the file.
+- The Android binary of the fixture permits cleartext traffic only to `10.0.2.2` and `localhost` (`e2e-native/fixture/e2e-network/network_security_config.xml`), for the local `ws://` and `http://` servers of `run.sh`. This is for the fixture only: a product app uses `wss://` and must not copy the file.
 
-Result: a whole run is 28 steps and 244 checks (with the flows `sqlite` and `queue`). The run of 24 steps was 210 checks. The flow `memo` runs the React Compiler lab page two times: in the bundle with the compiler on, and in a second bundle with `--no-react-compiler`. The flow `worklet` runs Reanimated worklets with no hand-written directive in compiled components. The run of 21 steps and 180 checks (before React Compiler) passed two times on each platform; the run of 24 steps passed one time on each platform (iPhone 17 Pro Max simulator, iOS 26.5; Android emulator `Medium_Phone`). Not proved:
+Result: a whole run is 28 steps and 246 checks (with the flows `sqlite` and `queue`, and the two runner checks of the updates module: `ota patch --check` and the default server). The run of 24 steps was 210 checks. The flow `memo` runs the React Compiler lab page two times: in the bundle with the compiler on, and in a second bundle with `--no-react-compiler`. The flow `worklet` runs Reanimated worklets with no hand-written directive in compiled components. The run of 21 steps and 180 checks (before React Compiler) passed two times on each platform; the run of 24 steps passed one time on each platform (iPhone 17 Pro Max simulator, iOS 26.5; Android emulator `Medium_Phone`). The flow `ota` (18 steps, 144 checks and the line of the whole run) passed three times on each platform on 2026-12-11 (iPhone 17 Pro Max simulator, iOS 26.5; Android emulator `Medium_Phone`): `ios: 145 checks ok, 0 failed` and `android: 145 checks ok, 0 failed`, three times each. After the merge of parts 2c and 5d and the fixes of review 20 (2026-12-11, binaries built again): `ios: 247 checks ok, 0 failed` and `android: 247 checks ok, 0 failed` (the whole run of 28 steps), and `ios: 156 checks ok, 0 failed` and `android: 156 checks ok, 0 failed` (the flow `ota`: 19 steps and 155 checks). Not proved:
 
 - a real phone;
 - react-native-maps (not in the fixture);
@@ -453,6 +616,191 @@ Result: a whole run is 28 steps and 244 checks (with the flows `sqlite` and `que
 - the stale check with a real stale binary;
 - the Android path that finds an app that died by a crash (the ActivityManager death line, `FATAL EXCEPTION`): only an app that `am force-stop` stopped was tried;
 - a crash during a flow that a restart hides: the app can crash and start again before the step's mark line, and then the step can pass.
+
+## Serve updates to native apps
+
+A Ferrobase server gives each native app binary the JavaScript bundle that fits it, as a One.Updates update. The app runs the update that its server names: a newer one, an older one (a release rollback, another server), or the bundle in the binary. The design is `docs/specs/2026-12-07-build-5c-ota-design.md`.
+
+```bash
+./target/release/ferrobase serve --app example --data data --public-url http://localhost:8080 --native ios --native android
+```
+
+### The flags of `serve`
+
+| Flag | Meaning |
+|---|---|
+| `--native <ios\|android>` | Build the native bundle of the app for this platform at start, with the Hermes compiler of the binary, and release it. Any number of times. Default: none. |
+| `--native-channel <name>` | The channel of these releases: `[a-z][a-z0-9-]{0,31}`. Default `production`. |
+| `--prebuilt-native <dir>` | Release this bundle (an output of `build-native --fingerprint`) at start, and build none for its platform. Any number of times. A directory that does not verify stops the start. |
+
+- The build runs at start, after the web build and before the database opens. No request starts a build. A start with no change runs no Hermes step: it takes the bytecode of the bundle with the same bundle id from the store.
+- A failed native build stops the start (exit 1), as a failed web build does. A binary with no Hermes compiler stops with exit 2. A damaged store does not stop the start: the web app and sync start, and each request below `/ota/v1` is 503 `ota_unavailable`.
+- An iOS bundle is released only when the store has the link-set record of its fingerprint (`ota register`). Else the start stops with `ios_link_set_missing`.
+- The ready line gets `"updates": {"ios": {"fingerprint", "updateId", "bundleId"}, "android": {…}}`: for each released platform, the current release of its line. Without the flags it is `{}` when the store has a line (the server serves the store as it is), and it is not in the ready line when the store has no line.
+- A release of `serve` never undoes a release rollback: it moves `current` only when the update is not in the list yet. It sets its own line active again (one warning when the line was inactive). It never sets another line inactive.
+- With `--native` or `--prebuilt-native`, or when the store has a line at start (or does not load), the path `/ota/v1` and each path below it are reserved for updates, as `/ws` is for sync: an app route below `/ota/v1` is not served. Else the server serves no updates, and a path below `/ota/v1` is the web app's.
+
+### The `ferrobase ota` commands
+
+Each command takes `--data <dir>` (except `patch` and `embed`, which take `--app <dir>`) and `--json`. It never asks a question, and it works beside a running server: it takes only the lock `<data>/ota/lock`, not the lock of the data directory. A running server sees each change at its next request below `/ota/v1`, with no restart. A server that started with no native flag and no line in the store serves no updates: it needs a restart after the first publish.
+
+| Command | Does | Output (text) |
+|---|---|---|
+| `ota publish (--bundle <dir> \| --id <update id>) [--channel <name>]` | Imports the bundle (or takes an update of the store) and makes it the current release of its channel, platform and fingerprint. `--id` moves an update from one channel to another. | `<channel> <platform> <fingerprint>: current is <update id>`, and ` (no change)` when nothing changed; one `warning:` line on stderr for each line that it retired. `--json`: `channel`, `platform`, `fingerprint`, `updateId`, `changed`, `copied`, `retired` |
+| `ota rollback --platform <p> [--channel <name>] [--fingerprint <f>] [--to <update id>]` | A release rollback: the release before the current one, or the one of `--to`, becomes current. `--fingerprint` is necessary only when the platform has more than one active fingerprint. | `<channel> <platform> <fingerprint>: rolled back to <update id>` |
+| `ota retire --platform <p> --fingerprint <f> [--channel <name>]` | Sets the line inactive: its binaries get 426. | `<channel> <platform> <fingerprint>: inactive` |
+| `ota status` | Prints each line (channel, platform, fingerprint, `active` or `inactive`) and its releases, with `*` at the current one. A damaged release marks its line `damaged`, with a warning line. | `production ios <fingerprint> active`, then `  * <update id> <time> publish` |
+| `ota register --fingerprint <f> --record <file> [--replace]` | Keeps the link-set record of an iOS binary (the file of `ota embed --record-out`) under its fingerprint. Another record for a fingerprint that has one is refused; with `--replace` it replaces it, with a warning and a line in `<data>/ota/audit.log`. The same record again is a change of the store (a new generation): run it again after a register that stopped. The record `"all"` (a debug binary) is one warning, with or without `--replace`. | `ios <fingerprint>: the record <record>` |
+| `ota patch --app <dir> [--check]` | Writes the launcher patch of One into `<app>/patches/` and prints the `patchedDependencies` lines. `--check` writes nothing. | `patchedDependencies:` and the line, then `add these lines to pnpm-workspace.yaml and run pnpm install`; with `--check`: `ok` |
+| `ota embed --app <dir> --bundle <dir> [--record-out <file>] [--debug]` | Prints the embedded manifest of the bundle for the binary build. An iOS bundle needs `--record-out`: the binary's link-set record (what the Release pod compiled; `"all"` with `--debug`). | `{"id","createdAt","runtimeVersion"}` and a line feed, with and without `--json` |
+
+- Exit `0`: done. Exit `1`: failed; stderr has `error: <message>`, and with `--json` stdout has `{"error": {"code", "message"}}`. Exit `2`: a usage error.
+- `ota patch` and `ota embed` print the warning `worklets_reload_crash` on stderr when the app's `react-native-worklets` is below 0.14.0. The exit code does not change.
+- **A new line of `ota publish` retires the other lines of its channel and platform.** When a publish makes a line for a new fingerprint, each other line of that channel and platform becomes inactive, and its binaries get 426. The command names each one (`warning:` on stderr; `retired` with `--json`). An operator who knows that an old binary still fits publishes to its line again (`ota publish --id` of its current update), which sets it active.
+- **Who can publish.** Only a process that can write the data directory: the server itself (`serve --native`, from its app directory) and the `ferrobase ota` commands on the server's machine. No HTTP request changes the store. A person who can write `<data>/ota` can give code to each phone.
+- **Who can read.** Everyone who can reach the server. A bundle holds only what the web bundle holds: no secret (only `FERROBASE_PUBLIC_` values).
+- **A release rollback moves only the client bundle.** The server code and the schema stay. The operator must know that the earlier bundle works with the present schema.
+
+### The store
+
+```
+<data>/ota/
+    lock                          an exclusive lock, held only during a change (a read takes it shared)
+    index.json                    the releases of each channel, platform and fingerprint; replaced by a rename
+    generation                    one line, `<number> <nonce>`: the generation of the index
+    updates/<update id>/          a copy of a bundle, never changed: native.json, bundle.hbc, the assets, manifest.json
+    binaries/ios/<fingerprint>.json   the link-set record of an iOS binary
+    audit.log                     a line for each `ota register --replace`
+```
+
+- `generation`: one line, `<number> <nonce>` (16 hex characters), and a line end. Each change adds one to the number of `index.json` and writes a new random nonce there, renames the index, and then writes the same pair to this file. A server reads only this file at each request below `/ota/v1`, and loads the index again when the pair is another one, in either direction (also a backup that was put back). A load that fails leaves no index: the requests are 503 until a load succeeds. Each `ota` command and each server start write the file again when it is not the index's pair (a change that stopped between the two renames).
+- A line keeps at most 10 releases. A release beyond that removes the oldest one that is not current. An update directory that no list names is deleted in the same change. At most 16 channels.
+- An import verifies each file against `native.json` and syncs the copy before the rename, so a power loss leaves an update complete or absent. A plain JavaScript bundle is refused (`plain_js_refused`).
+
+### The wire format
+
+The app writes `<server>/ota/v1/<channel>/hbc-<n>` as its update URL. `<n>` is the bytecode version of its Hermes runtime. One's launcher adds the rest.
+
+| Request | Answer |
+|---|---|
+| `GET /ota/v1/<channel>/hbc-<n>/<platform>/<fingerprint>/manifest.json` | 200 and the manifest, or a refusal |
+| `GET /ota/v1/<channel>/hbc-<n>/<platform>/<fingerprint>/assets/<hash>` | 200 and the bytes, 404, 503 or 500 |
+
+- An asset answer is 503 `ota_unavailable` when the store does not load, or when the file changed on the disk after its verification and its bytes no longer have their hash (the server checks the size, the modification time and the inode of the file before each answer, and hashes a changed file again). It is 500 when the file cannot be read, and 404 when the line does not list the hash or the file is gone.
+- `HEAD` works for both; another method is 405. A path part that does not match its pattern is 400 `invalid_request`. The server looks each part up in memory; it never joins a part to a directory.
+- The manifest is One.Updates' form. Its `id` is the update id: a hash of the runtime version and of each file's path and SHA-256. The launcher computes it again and refuses another id, so one id always names the same bytes. `runtimeVersion` is the fingerprint. `createdAt` is a constant. `metadata` has `bundleId`, `bytecodeVersion` and `format`.
+- The manifest has `Cache-Control: no-cache` and a strong `ETag`. An asset has `Cache-Control: public, max-age=31536000, immutable`. No auth: the launcher sends no header.
+
+A refusal is a JSON object `{"error", "message"}` of at most 1024 bytes:
+
+| Status | `error` | When | What the app does |
+|---|---|---|---|
+| 426 | `update_app` | The channel has a release for the platform, but none for this fingerprint and bytecode version (or the line is retired). The body also has `fingerprint` and `bytecodeVersion`. | Shows "Update the app". Keeps its bundle. |
+| 404 | `no_update` | The channel does not exist, or has no release for the platform. | Shows "This server has no app for this device". |
+| 400 | `invalid_request` | A path part does not match. | Shows the server error screen. |
+| 503 | `ota_unavailable` | The store does not load, or the current release of this line does not verify, is damaged, or does not fit the link-set record of its fingerprint. The server offers no update that it cannot prove. | Keeps its bundle: `offline`. |
+
+The server logs the first 426 of each platform and fingerprint at `warn`, for at most 256 pairs (`MAX_REFUSAL_LOG`) from its start; then one `warn` line says that no more are logged. It logs each request below `/ota/v1` at `debug` with the path, the status and the length (`RUST_LOG=info,ota=debug`).
+
+### The binary
+
+The app project builds its binary with its own tools. For updates it must do this (`e2e-native/build-binaries.sh` does it for the fixture):
+
+1. Apply the launcher patch of One: `ferrobase ota patch --app <dir>`, add the `patchedDependencies` line to `pnpm-workspace.yaml`, and run `pnpm install`. `ferrobase fingerprint` and `ota embed` refuse an app without it (`ota_patch_missing`).
+2. Set One's `updates: { runtimeVersion }` to the output of `ferrobase fingerprint`. Set no `url`: the app writes it at run time.
+3. Build the bundle with `build-native --fingerprint <value>` and put it into the binary as the launch bundle, with its assets.
+4. Write the output of `ferrobase ota embed --app <dir> --bundle <dir>` as `one-updates-embedded.json`: `{"id": <update id>, "createdAt": "1970-01-01T00:00:00.000Z", "runtimeVersion": <fingerprint>}`. A server with the same bundle names that id, and the app downloads nothing.
+5. iOS: commit `ios/one-link-set.json`, and put the binary's link-set record (the file of `ota embed --record-out`) into the app. Register that record in the store of each server that serves the binary (`ota register`).
+
+An app with OTA updates must use `react-native-worklets` 0.14 or later (and so `react-native-reanimated` 4.8 or later). With 0.13, an in-session reload (an update's reload, or the rollback after a fatal error) can crash the app on iOS: worklets 0.13 frees a JSI value on Hermes's finalizer thread while the old runtime is destroyed. `ota patch` and `ota embed` give the warning `worklets_reload_crash` for such an app.
+
+### The client module
+
+`@ferrobase/client/updates` (`client/src/updates.native.ts`; on the web each function answers `disabled`) calls One's `Updates` object and writes the update URL to a file that the launcher reads at each start.
+
+| State | Meaning |
+|---|---|
+| `disabled` | The web, or a debug binary. |
+| `no-server` | No server is connected. Show the "connect to server" screen. |
+| `current` (`updateId`) | The server names the running update. |
+| `staged` (`updateId`) | An update was downloaded at run time; it runs at the next start, or at `applyUpdate()`. |
+| `offline` (`code`, `usable`) | The check failed (no network, a slow server, a hash that failed). `usable` is true only when the server and the running update are the last pair that was `current`. |
+| `refused` (`reason`, `message`, `httpStatus`) | `update_app` (426), `no_update` (404), `server_error` (400), or `bad_update` (the update failed on this device, and the running update is not the last pair that was `current`). |
+
+- Open the app's screens only for `current`, and for `offline` with `usable: true`. For each other state show a screen with the message and a way to change the server (`opensScreens(state)`). So a bundle of one server never works on the data of another server.
+- At start, call `startGate()`: it gives the state of the check, or after `CHECK_GATE_MS` (3000) the state `offline` with the code `E_UPDATES_GATE` (the check goes on). A check that gives a new update fetches it and reloads one time. The module reloads at most one time for one update id: when the launcher did not start it, the state is `offline` with `E_UPDATES_NOT_APPLIED`.
+- At run time, `watchForeground()` checks again when the app comes to the foreground and the last check is older than 15 minutes (a failed check: 60 seconds). A new update is fetched and `staged`; the module never reloads a running app by itself.
+- When the sync connection stops with `unsupported_protocol`, call `checkUpdates()` at once; it reloads when an update was fetched.
+- A change of server: delete the session and the local data of the old server first, then call `connectUpdates({ server, channel })`. A link gives only a pending request: `connectUpdates(confirmConnect(request))` after the user agreed (see "A change of the update server"). `confirmConnect` is a rule for the app's own code, not a security boundary.
+- Give `bundleId: running.updateId` to `connect` of `@ferrobase/client`: the server logs the bundle that each client runs.
+
+### Limits
+
+| Limit | Value |
+|---|---|
+| Releases of one line | 10 |
+| Channels | 16; a name is `[a-z][a-z0-9-]{0,31}` |
+| Files of one update | at most 10 000; one file at most 256 MiB |
+| Refusal body | at most 1024 bytes; the launcher reads at most 4096 bytes |
+| Manifest body | at most 8 MiB |
+| Refused updates on a phone | 16, each for 24 hours |
+| Updates on a phone | 3: the running, the selected and the previous one |
+| `index.json` | read up to 64 MiB |
+| `CHECK_GATE_MS`, `CHECK_INTERVAL_MS`, `RETRY_MS` | 3000, 900 000, 60 000 |
+
+The manifest answer comes from memory: no build and no database read. Update files are read from disk for each request.
+
+### Not proved
+
+- A real phone (iPhone or Android phone) with the product binary and `ferrobase serve` behind HTTPS. The owner's checklist is `docs/plans/2026-12-07-build-5c-ota-phone-checklist.md`; it is no gate.
+- A native crash before the launch proof as a test step: it has the code path of the step that kills the app before the proof, and one iOS run had such a crash (the worklets crash) with the right fallback.
+- `serve --native` on a device: the device runs use `--prebuilt-native` and `ota publish`; `serve --native` is proved by the Rust tests on the host.
+- An upgrade of One: the patch, its lock and the vectors are for One 2.24.0 only (`ota patch` refuses another version).
+
+### Error codes of updates
+
+| Code | Where | Meaning |
+|---|---|---|
+| `update_app` | HTTP 426 body | No release for this fingerprint and bytecode version (or the line is retired). |
+| `no_update` | HTTP 404 body | The channel has no release for the platform. |
+| `invalid_request` | HTTP 400 body | A path part does not match its pattern. |
+| `ota_unavailable` | HTTP 503 body | The store does not load, or the current release of the line does not verify or does not fit its record. |
+| `ota_record_conflict` | `ota register`, `ota rollback` | A current release of an active iOS line (or the rollback target) uses a group or framework that the record does not hold. The message names each release. |
+| `ota_bundle_invalid` | `ota publish`, `ota embed`, `serve --prebuilt-native` | The directory does not verify against its `native.json`. |
+| `ota_no_fingerprint` | import, `ota embed` | The bundle was built without `--fingerprint`. |
+| `plain_js_refused` | import | A plain JavaScript bundle. |
+| `ota_unknown_update` | `publish --id`, `rollback --to` | The store has no such update. |
+| `no_earlier_release` | `rollback` | The list has no release before the current one. |
+| `ota_ambiguous_fingerprint` | `rollback` | More than one active fingerprint and no `--fingerprint`. |
+| `ota_unknown_line` | `retire`, `rollback --fingerprint` | No line of that channel, platform and fingerprint. |
+| `line_retired` | `rollback` | The line is retired: publish to it first. |
+| `ota_limit` | import, `publish` | A limit of "Limits". |
+| `ota_store_invalid` | each command; `error` lines of `serve` | `index.json` does not read, is missing in a store that had a change or holds updates, or an update does not verify. |
+| `io_error` | each `ota` command, `ota patch`, `ota embed` | A file operation failed. The message names the action and the path. |
+| `ota_patch_missing` | `fingerprint`, `ota embed`, `ota patch --check` | The installed One does not have the launcher patch. The message names the file and `ferrobase ota patch --app <dir>`. |
+| `unsupported_version` | `ota patch` | The installed One is not 2.24.0. |
+| `package_missing` | `ota patch` | The app has no installed One. |
+| `patch_conflict` | `ota patch` | The workspace has another patch for this One (`one` or a `one@<range>` key that includes it) in `pnpm-workspace.yaml` or `package.json`. Nothing is written. |
+| `workspace_invalid` | `ota patch` | `pnpm-workspace.yaml` or the root `package.json` does not read, or its `patchedDependencies` is not a map of texts. Nothing is written. |
+| `patch_outside_app` | `ota patch` | The app's `patches` is a link to a directory out of the app. Nothing is written. |
+| `ota_fingerprint_mismatch` | `ota embed` | The bundle's fingerprint is not the binary's (`fingerprint`, or `fingerprint --configuration debug` with `--debug`). The message names both values. |
+| `worklets_reload_crash` | `ota patch`, `ota embed` (a warning) | `react-native-worklets` below 0.14.0. The exit code does not change. |
+| `ios_group_not_linked` | `ota publish`, `serve --native`, `serve --prebuilt-native` | The update uses a One feature group or SDK framework that the record of its fingerprint does not hold. |
+| `ios_link_set_invalid` | `fingerprint`, `build-native`, `ota embed`, `ota register`, the store | A link-set file or record does not read or has another form, or the store has another record for the fingerprint (`ota register` without `--replace`). |
+| `ios_link_set_missing` | `fingerprint`, `ota embed`, the store | No `ios/one-link-set.json`, no compiled `One.release.xcconfig` (run `pod install`), or no record for the fingerprint of an iOS update. |
+| `ios_link_set_mismatch` | `ota embed` | The set that the Release pod compiled is not the set of `ios/one-link-set.json`, or the bundle's set is not the compiled set. |
+| `fingerprint_mismatch` | `build-native --platform ios --fingerprint` | The value is not the fingerprint of the app with the bundle's link set: the bundle uses a group that the binary of that fingerprint does not link. |
+| `E_UPDATES_REFUSED` | launcher, to JavaScript | The manifest answer was not 2xx: `{"status", "body"}`. The module reads the refusal; another body (a proxy's 502) is `offline`. |
+| `E_UPDATES_BAD_UPDATE` | launcher, to JavaScript | The update failed before its first screen on this device, or its files on the device did not pass the launcher's checks at a start. No download for 24 hours. With the last `current` pair the state is `offline` with `usable: true` (the app opens on the update that runs); else `refused` with `bad_update`. |
+| `E_UPDATES_CHECK`, `E_UPDATES_FETCH` | launcher, to JavaScript | The check or the download failed, or the manifest is not usable (another id, another `runtimeVersion`, another bytecode version, the server changed during the download). State `offline`. |
+| `E_UPDATES_DISABLED` | launcher, to JavaScript | No update URL. |
+| `E_UPDATES_NOT_APPLIED` | client module | The launcher did not start the update of the last reload. State `offline`, `usable: false`. |
+| `E_UPDATES_GATE` | client module | The check did not end in `CHECK_GATE_MS`; the check goes on. |
+| `E_UPDATES_NOT_CHECKED` | client module | The state before the first check. |
+| `E_UPDATES_UNKNOWN` | client module | A rejection with no code (not One's native object). State `offline`, with the pair rule. |
+| `invalid_server_url`, `invalid_channel` | `connectUpdates` (`UpdatesError`) | The server URL or the channel is refused before a request. |
+| `server_error` | client module (a reason of `refused`) | The server answered 400 `invalid_request`: the app and the server do not agree on the form of a request. |
+| `bad_update` | client module (a reason of `refused`) | `E_UPDATES_BAD_UPDATE` when the running update is not the last pair that was `current`. |
 
 ## Change the schema
 
@@ -468,6 +816,7 @@ To change the tables:
 1. Edit `example/packages/<package>/schema.ts`.
 2. Run `./target/release/ferrobase migrate generate --app example --package <package> --name <what>`. It writes `example/packages/<package>/migrations/NNNN_<what>.sql` with the next number and prints its path. When the migrations and the schema already agree, it prints `no changes` and writes nothing.
 3. Read the file. Commit it with the change of `schema.ts`.
+4. Run `./target/release/ferrobase types --app example`. It writes the types of the server code again (see "Types of the server code"). Commit the files that it changed.
 
 The server applies pending migrations at the next start. It refuses to start when the tables and the schema disagree.
 
@@ -507,9 +856,30 @@ In these commands, `ferrobase` is `./target/release/ferrobase` or the binary on 
 - `ferrobase data new-id --data <dir>` writes a new database id (see "Restore a data directory").
 - `ferrobase data reindex --app example --data <dir>` checks or makes again the search indexes (see "Check and repair a search index").
 
+### Types of the server code
+
+`ferrobase types --app <dir>` writes two files in `<dir>/server/`. It makes the directory when it is absent.
+
+- `ferrobase-env.d.ts`: the declaration file. It gives the types of `ferrobase:server` (from `@ferrobase/client/server`) the list of the schemas of the app. `tsc` reads it.
+- `ferrobase-fields.ts`: the field references of each collection, also of the core collections. Server code imports `fields` from it and gives a field reference to the filter functions: `eq(fields['notes/notes'].owner, user.id)`. A `json` field has no field reference.
+
+Run the command after each change of a `schema.ts`. It writes only a file whose text changed, and prints the path of each file that it wrote, one on each line. When the files are current, it prints nothing. Exit codes: `0` done, `1` the app does not load or a file cannot be written, `2` a usage error.
+
+Commit the two files. They are source files of the app: `tsc` and the build read them, and a build from a new clone must find them. The text depends only on the schemas: the same schemas give the same bytes on each machine (fixed order, LF line ends, no time, no path of the machine). Do not edit them: the next run of the command writes them again.
+
+Do not format the two files. Exclude them from your formatters: for example, add `server/ferrobase-*` to `.prettierignore`, and to `files.includes` of `biome.json` as `!server/ferrobase-*`. A formatter changes their bytes (quotes, commas, line breaks), and the checks below then find them not current.
+
+A file that differs only because its lines end in CRLF (a Git checkout with `core.autocrlf=true`) is current: the checks read each CRLF as LF, and `ferrobase types` does not write the file again.
+
+The commands check the two files:
+
+- `ferrobase build` writes nothing in the app. When the app has a `server/` directory and `ferrobase-env.d.ts` is absent, cannot be read, or is not current, the build gives the warning `server_types_stale` and continues. When server code imports `ferrobase-fields.ts` and the file is absent or not current, the build fails with `server_fields_stale`. A file that is not current only because of a change by hand counts as not current. The message of each gives the command to run, with the `--app` value that you gave.
+- `ferrobase serve` without `--prebuilt` writes the two files at start, before it builds, when their text changed. It writes nothing for an app with no `server/` directory: that app has no server code. When it cannot write the files (for example, the app directory is read-only) and the build needs the field module, the server does not start: run `ferrobase types --app <dir>` on a copy of the app that you can write, or serve a build with `--prebuilt`. When the build does not need the files, the server starts and logs one warning with the command to run. With `--prebuilt` it writes nothing in the app.
+- `ferrobase build-native` does not check them: the native bundle holds no server code.
+
 ## Use a collection in the app
 
-The app imports a package's `schema.ts` for its types. There are no generated type files.
+The app imports a package's `schema.ts` for its types. Client code has no generated type files.
 
 ```ts
 import { connect, ferrobaseCollection, type FerrobaseRow, newId } from '@ferrobase/client'
@@ -529,16 +899,7 @@ notes.insert({ id: newId(), title: 'Milk', private: false, owner: '0616C69636500
 - To read related rows with a list (joins, includes, `expand`), make the collections with `createFerrobaseCollection` in place of `createCollection(ferrobaseCollection(...))`. See "Related rows".
 - A value that the schema refuses (an unknown field, `null` for a required field, an enum value outside the list, an `int` or a `date` that is not an integer in its range) rejects the write with `invalid_row` before it leaves the client.
 
-A hook in `server.ts` gets its row type the same way, with a type-only import that the server bundle leaves out:
-
-```ts
-import type schema from './schema'
-import { defineHooks } from 'ferrobase:server'
-
-export default defineHooks<typeof schema>({
-    notes: { beforeCreate: (row) => ({ ...row, title: row.title.trim() }) },
-})
-```
+A hook of the server code gets its row type from `ferrobase types`: see "Server code".
 
 A row passes through a hook as JavaScript values. An `int` and a `date` are safe integers, so they stay exact. In a `json` value, the hook gets back normalized number text (`1.50` becomes `1.5`), and object keys that look like integers move first (`{"b": 1, "2": 2}` becomes `{"2": 2, "b": 1}`). A collection with no hook keeps the text and the key order that the client sent. The server refuses a `json` number that a JavaScript number cannot hold exactly: a number that is not finite, or an integer outside ±9007199254740991.
 
@@ -553,6 +914,8 @@ A row passes through a hook as JavaScript values. An `int` and a `date` are safe
 ## Rules
 
 Each collection has four row rules: `read`, `create`, `update` and `delete`. A missing rule denies. A rule is a condition on the row and the user. Rules run on the server only; they are not in the database, so a change of a rule needs no migration.
+
+An update or a delete of a row that the user cannot read fails with `not_found`, the same answer as for a row that does not exist. So a user cannot learn that such a row exists. The `update` and `delete` rules therefore apply only to rows that the user can read: give a user who must change a row a `read` rule that lets the user read it. A row that the user can read and may not change fails with `rule_denied`.
 
 A row rule can read the role of the user:
 
@@ -609,7 +972,7 @@ const staff = collection({
 A field that a field read rule names decides who can read the protected field, so it needs its own write protection. Here every user may update the row: without the write rule on `owner`, any user could set `owner` to the own id and then read `salary`.
 
 - A user who fails the read rule of a field gets the row without that key. The row type marks the field as optional (`salary?: number | null`). When a change of the row makes the field visible or hidden for a user, the user gets the new row.
-- The write rule is checked only when a write changes the value of the field. A client can send back a row that it read. A denied write is `rule_denied`, and the message names the field. For a user who cannot read the field, each write that holds the field is checked, also when it holds the current value: the rule tells the user nothing about the value.
+- The write rule is checked only when a write changes the value of the field. A client can send back a row that it read. A denied write is `rule_denied`, and the message names the field. For a user who cannot read the field, each write that holds the field is checked, also when it holds the current value: the rule tells the user nothing about the value. (A user who cannot read the row gets `not_found` before this check.)
 - Row rules and hooks see every field.
 
 Limits:
@@ -934,7 +1297,7 @@ Do not use a mutation function that returns `connection.write(ops)` with a queue
 | Answer | The write | The screen |
 |---|---|---|
 | `ok` | Leaves the queue | The change stays; the server's row takes its place when the stream reaches the commit |
-| `rule_denied`, `invalid_row`, `hook_rejected`, `not_found`, `conflict`, `unknown_collection`, `key_reused`, `frame_too_large`, `server_error` (a hook that throws throws again) | Leaves the queue, goes to `refused()`; never sent again by the queue (the app can send it again) | The change leaves the screen; `onRefused` |
+| `rule_denied`, `invalid_row`, `rejected`, `not_found`, `conflict`, `unknown_collection`, `key_reused`, `frame_too_large`, `server_error` (a hook that throws throws again) | Leaves the queue, goes to `refused()`; never sent again by the queue (the app can send it again) | The change leaves the screen; `onRefused` |
 | `storage`, `hook_timeout`, `server_busy` | Stays; sent again after 1, 2, 5, 10, 30, then every 60 s; the later writes wait | The change stays; `stalled` after 3 attempts |
 | `rate_limited` | Stays; sent again after 1 s, doubled for each such answer in a row, at most 30 s | The change stays; `stalled` after 3 in a row |
 | A transient answer, and a later write of the same connection was applied or its outcome is unknown | Refused with the code of its wait (overtaken); never sent again, because the server would apply it after the later write | As a refusal |
@@ -1402,6 +1765,224 @@ The compiled schema has `formatVersion` 5. Format 5 adds the `search` of a colle
 - **Pacing.** The client sends its `sub` and `write` frames no faster than the rate that `ready.limits` tells (`ratePerSecond`, `rateBurst`), with a margin. A frame that the server still refuses with `rate_limited` is sent again after 1 s; the app gets no error.
 - **Write rate.** Writes reach the server in the order that the app made them: a write that waits to be sent again holds back the later writes. An app that writes faster than 40 writes a second for 60 s gets `rate_limited` for the writes that could not be sent; a refused write whose later write the server already applied also rejects with `rate_limited`, and is not stored.
 
+## Server code
+
+Server code is TypeScript that runs inside the server: it checks and changes writes, it does work after a commit, and it runs jobs. The spec is `docs/specs/2026-12-06-js-runtime-3-design.md`.
+
+### The directory and the entry
+
+- Server code is the directory `<app>/server/`. Its entry is `<app>/server/index.ts`. An app with no entry has no server code.
+- The entry can import other files and npm modules that are pure JavaScript. A module that needs a Node built-in or a native addon does not build.
+- A web module must not import a file of `server/` or the module `ferrobase:server`.
+- Name a collection by its client address: `notes/notes`, or `users` for a core collection.
+- `ferrobase types --app <dir>` writes the types of `ferrobase:server` and the field references (see "Types of the server code"). Run it after each change of a schema.
+- `ferrobase build` bundles the server code with the web build. `serve` builds it at start, or loads it from a prebuilt directory.
+
+### The eight exports of `ferrobase:server`
+
+`hooks` and `jobs` register code while the entry loads. A later call throws `unavailable_here`. No other export works at load.
+
+```ts
+import { hooks, reject } from 'ferrobase:server'
+
+hooks.before('notes/notes', 'create', ({ record }) => {
+    record.title = record.title.trim()
+    if (!record.title) throw reject('title_required', 'A note needs a title', { field: 'title' })
+})
+```
+
+`reject(code, message, { field })` refuses a write. The client gets the error `rejected`, with your `code` as its `reason` and your `field`. Any other throw gives the client `server_error` with no detail; the full error and its stack go to the log.
+
+```ts
+import { hooks, reject } from 'ferrobase:server'
+
+hooks.guard('notes/notes', 'create', ({ user, values }) => {
+    if (values.owner !== user.id) throw reject('forged_owner', 'The owner must be the sender', { field: 'owner' })
+})
+```
+
+`db` reads and writes records with full authority: `db.get`, `db.find`, `db.create`, `db.update`, `db.delete`, `db.batch`, `db.transaction` and `db.sql`. Build a filter with the functions of `@ferrobase/client/filter` and the field references of `ferrobase types`.
+
+```ts
+import { eq } from '@ferrobase/client/filter'
+import { db, hooks, reject } from 'ferrobase:server'
+import { fields } from './ferrobase-fields.ts'
+
+const note = fields['notes/notes']
+
+hooks.beforeCommit('notes/notes', async ({ changes }) => {
+    for (const change of changes) {
+        const owner = (change.record ?? change.old)?.owner
+        if (owner === undefined) continue
+        const mine = await db.find('notes/notes', { where: eq(note.owner, owner), limit: 101 })
+        if (mine.length > 100) throw reject('too_many_notes', 'A user can keep 100 notes', { field: 'owner' })
+    }
+})
+```
+
+A `db.transaction` holds the single writer, so keep it short (1 s by default). A throw rolls it back.
+
+```ts
+import { db } from 'ferrobase:server'
+
+export async function renumber(id: string): Promise<number> {
+    return db.transaction(async (tx) => {
+        const [row] = await tx.sql<{ next: number }>`UPDATE notes_notes SET count = count + 1 WHERE id = ${id} RETURNING count - 1 AS next`
+        await tx.update('notes/notes', id, { count: row?.next ?? 0 })
+        return row?.next ?? 0
+    })
+}
+```
+
+`db.as(user)` has the same calls with the rules of that user: the row rules and the field rules, as for a client write. `can(user, operation, collection, record)` answers `true` or `false`. `authorize` has the same arguments and throws `rule_denied` when the answer is no. Both read the stored record, not your copy.
+
+```ts
+import { authorize, can, db, type User } from 'ferrobase:server'
+
+export async function mayDelete(user: User, id: string): Promise<boolean> {
+    const stored = await db.get('notes/notes', id)
+    if (stored === null) return false
+    await authorize(user, 'read', 'notes/notes', stored)
+    return can(user, 'delete', 'notes/notes', stored)
+}
+```
+
+`newId()` makes a ULID, as `newId` of `@ferrobase/client` does. `log` writes an event (see "The log").
+
+```ts
+import { db, log, newId } from 'ferrobase:server'
+
+export async function addNote(owner: string): Promise<void> {
+    const note = await db.as({ id: owner, role: 'member' }).create('notes/notes', { id: newId(), title: 'Milk', private: false, owner })
+    log.info('notes.add', 'a note was added', { id: note.id })
+}
+```
+
+### The four hook kinds
+
+| Kind | Runs | It can |
+|---|---|---|
+| `guard` | Before the transaction of a write, with the values that the client sent | Refuse the write with `reject`. It has no write access to the transaction |
+| `before` | In the transaction, for each record, before the write | Change the record, refuse the write, write other records |
+| `beforeCommit` | In the transaction, once for the changes of one collection, after the `before` hooks | Refuse the write, write other records |
+| `after` | After the commit, outside the transaction | Do slow work, write, enqueue jobs. Its errors go to the log only |
+
+The order is fixed: the guards, then for each op the `before` hooks, then the `beforeCommit` hooks, then the commit, then the `after` hooks. Several hooks of one kind on one collection and operation run in the order of their registration, and each `before` hook sees the record as the hook before it left it. The first refusal or error stops the rest. A write that a hook makes runs the hooks again, up to a depth of 8.
+
+### Limits and their flags
+
+Each limit is a flag of `serve`. A value that is not valid is refused at the start, with the name of its flag.
+
+| Limit | Default | Flag |
+|---|---|---|
+| Write runtimes | CPU cores less the shared threads, at least 2 | `--write-runtimes` |
+| Shared threads | A quarter of the CPU cores, at least 1 | `--shared-threads` |
+| Memory of one write runtime | 128 MiB | `--runtime-memory-mb` |
+| Memory of the runtime of one call on a shared thread | 16 MiB | `--shared-call-memory-mb` |
+| Memory of all call runtimes of one shared thread | 2 GiB | `--shared-thread-memory-mb` |
+| JS of one call with no `await`, on a shared thread | 1 s | `--shared-turn-limit-ms` |
+| Idle runtimes kept on a shared thread | 0 | `--shared-idle-runtimes` |
+| Write runtimes that `after` hooks and jobs hold at one time | Half of the write runtimes, at least 1, and always below the write runtimes: 0 with `--write-runtimes 1`. A given value must be below `--write-runtimes`. With 0, server code that has jobs or `after` hooks does not start | `--server-sessions` |
+| `after` runs at one time | Half of the places of the shared threads | `--after-hook-concurrency` |
+| Load of the bundle in one runtime | 5 s | `--runtime-load-limit-ms` |
+| `before` hooks of one record | 100 ms | `--hook-limit-ms` |
+| `beforeCommit` hooks of one collection | 100 ms | `--before-commit-limit-ms` |
+| All hooks of one transaction, and all guards of one batch | 5 s | `--transaction-hook-limit-ms` |
+| Guards of one op | 100 ms | `--guard-limit-ms` |
+| An `after` hook, or one run of a job | 10 s | `--call-limit-ms` |
+| One `db.transaction` | 1 s | `--transaction-limit-ms` |
+| Depth of hooks that write | 8 | `--hook-depth` |
+| Client writes that wait for a write runtime | 1,000 | `--runtime-queue-limit` |
+| Wait of a client write for a write runtime | 5 s | `--runtime-queue-wait-ms` |
+| `after` runs that wait | 10,000 | `--after-hook-backlog` |
+| Jobs at one time | 4 for each shared thread | `--job-concurrency` |
+| Runs of a job before it fails | 5 | `--job-attempts` |
+| Delay before the second run of a job | 10 s | `--job-retry-base-ms` |
+| Largest delay before a run of a job | 1 h | `--job-retry-max-ms` |
+| How long a failed job is kept | 7 days | `--failed-job-retention-days` |
+
+When a hook passes its limit, the client write gets `hook_timeout`. When a write cannot get a write runtime in time, it gets `server_busy`, and the client sends it again. The memory limit ends the call: a hook gives `server_error`, and a job run fails. Part "The memory limit of server code is not exact" says what the limit counts.
+
+The other codes of a call in server code are `unavailable_here` (the call does not work in this place: at load, `sql` on `db.as(user)`, and `fetch` and the timers, which throw it everywhere in part 3a), `forbidden_sql` (the authorizer refused a raw statement), `unknown_job` (`jobs.enqueue` of a name that no `jobs.define` made) and `transaction_closed` (a call on a `tx` after its transaction ended).
+
+### Jobs
+
+```ts
+import { hooks, jobs, log } from 'ferrobase:server'
+
+jobs.define<{ noteId: string }>(
+    'send-notice',
+    async ({ payload, job, db }) => {
+        const note = await db.get('notes/notes', payload.noteId)
+        if (note === null) return
+        log.info('notes.notice', 'a notice was sent', { id: note.id, attempt: job.attempt })
+    },
+    { attempts: 3 }
+)
+
+hooks.after('notes/notes', 'create', async ({ record }) => {
+    await jobs.enqueue('send-notice', { noteId: record.id }, { delay: 60_000, key: `notice:${record.id}` })
+})
+```
+
+- `jobs.enqueue(name, payload, { delay, key })` returns the id of the job. In a transaction (a `before` hook, a `beforeCommit` hook, `db.transaction`) the job exists only when the transaction commits. A second enqueue with the same name and key, while the first waits, does nothing and returns the id of the first.
+- A job has a run at least one time for one enqueue. A failure, a stop of the server or the end of its thread can make it run again, so a job must be safe to run again. Each write of a run has a write key, so a run that starts again does not repeat a write that committed.
+- A run that fails goes back to waiting after 10 s, then 20 s, 40 s and so on, up to `--job-retry-max-ms`. After the last attempt the job is `failed`, with its error, and stays for `--failed-job-retention-days`.
+- A job has full authority and no caller. A job that acts for a user uses `db.as(user)`.
+
+### The log
+
+`log.debug`, `log.info`, `log.warn` and `log.error` take a context (a short, stable text), a message and an optional `extra` value. The server writes one event for each call, and a span for each guard, hook and job run, with the package (`app`), the kind, the outcome and the request id. The log goes to stderr. A thrown error has its stack mapped to your TypeScript source.
+
+`--log-format json` writes one JSON object for each event, with the current span and the list of spans. The default, `text`, writes one line for each event. `RUST_LOG` sets the filter.
+
+### `SIGHUP`
+
+`kill -HUP <pid>` reloads the server code. With `--prebuilt` the server reads the directory again; without it, it builds again. It checks the new build, loads it, and then replaces the web files and the server code together. A call that runs ends on the old code. A build with another schema version is refused (the event `schema_changed`): a schema change needs a restart. The events `reload_requested`, `reloaded` and `reload_failed` tell the result.
+
+### Authority and raw SQL
+
+- `db` has full authority: no row rule and no field rule applies. `db.as(user)` has the authority of that user.
+- Raw SQL (`db.sql`) has no rule and no validation, and a raw write runs no hook. It still feeds subscriptions. The authorizer of SQLite refuses `CREATE`, `DROP`, `ALTER`, `PRAGMA`, `ATTACH`, `VACUUM`, a write to a table whose name starts with `_`, a read of a table whose name starts with `_` or `sqlite_` (the tables of the server and of SQLite; server code reaches them only through the primitives), and an update of `id`, `_seq` and `_version` in any table (`forbidden_sql`). A new id is a delete and a create. Raw SQL needs full authority: `db.as(user)` has no `sql`.
+- Server code is trusted. It is not a sandbox against the author of the app.
+
+### What part 3a does not have
+
+- Routes, `fetch`, timers, a key-value store, cron and a test harness for server code (part 3b). `fetch` and the timers exist and throw `unavailable_here`.
+- Registries and listeners (part 3c).
+- More than one server directory. The package system comes later.
+- A rebuild on a change of a file. Use `SIGHUP`.
+- Delivery of the log to Sentry and to SQLite.
+- `expand` and aggregates in `db.find`. Use `db.sql`.
+- A graceful stop of the calls. A stop does not wait for a job or an `after` run.
+- A debugger.
+
+### Where code runs
+
+There are two kinds of runtime. A guard and a `before` or `beforeCommit` hook of a client write run on a write runtime: it serves one write at a time, and it keeps its module state. An `after` hook and a job run on a shared thread: each call gets its own runtime, and many calls take turns on the thread. Code must give the same result on both kinds, with its module state empty.
+
+What an app author can see differently on the two kinds:
+
+| Subject | In a guard or a hook (write runtime) | In an `after` hook, a job (a call runtime on a shared thread) |
+|---|---|---|
+| Module state | Lasts between the calls of the runtime (a cache) | Empty at each call |
+| Cost of a call | No load | A new runtime and one load of the bundle |
+| A loop of other code | Never holds this call | Holds this call up to the turn limit |
+| The memory limit | 128 MiB for the runtime; the limit of other code never ends this call | 16 MiB for this call; the limit of other code never ends this call |
+| JS with no `await` | Up to the hook limits (100 ms) | Up to the turn limit (1 s), inside the call limit (10 s) |
+| A record write with hooks | Runs on the same runtime, on the open transaction | Waits for a write runtime; can throw `server_busy` |
+| The hooks of that write | See the module state of the caller's runtime | Never see the caller's module state |
+| `db.transaction` | Not applicable (the hook is in a transaction) | Works; a loop of another call on the thread can make it time out |
+| `fetch`, timers (3b) | Throw `unavailable_here` | Throw `unavailable_here` in part 3a; part 3b makes them work outside a transaction |
+
+### The writer and the disk
+
+A commit does not wait for the disk (`synchronous = NORMAL` in WAL mode). A commit whose answer went out survives a crash of the server process. A power loss can lose the last commits, at most about 1,000 pages of the WAL. The database is not damaged: it has the state of an earlier commit.
+
+After a stop that was not clean (a kill, a crash, a power loss), the next start gives the database a new id, and each client takes new snapshots of its subscriptions. A write whose answer the client got is not sent again, so a write that a lost commit held is lost. A write with no answer is sent again with its key.
+
+A long read can keep the WAL file growing. The flag `--wal-ceiling-mb` (256 by default) sets the size at which the server stops the reads that run, with `server_busy`; the client sends them again. See "Limits and flags".
+
 ## Limits and flags
 
 | Limit | Value | When it is passed |
@@ -1437,8 +2018,13 @@ Flags of `serve`:
 - `--allow-origin <origin>`: lets web pages of this origin open the socket, in addition to `localhost`, `127.0.0.1` and `[::1]` on any port. An origin is a scheme, a host and an optional port, such as `https://app.example.com`. Give it once for each origin. A request with no `Origin` header (a script) is always let in. React Native on Android sends the endpoint's own origin (`https://<host>` for `wss://<host>/ws`; seen on the emulator, and in React Native's `WebSocketModule.kt`), so a server that Android apps reach by another host than `localhost` needs `--allow-origin` with that origin. Whether iOS sends one is not checked.
 - `--tombstone-retention-days <n>` (7 by default, at least 1): how long the server keeps the record of a deleted row. A client that was away longer gets snapshots.
 - `--write-key-retention-days <n>` (7 by default, at least 1): how long the server keeps a write key. A write sent again after this time runs again.
+- `--wal-ceiling-mb <n>` (256 by default, at least 1): the ceiling of the WAL file of the database. When a long read keeps the WAL file growing above it, the server stops the reads that run, with `server_busy` (the client sends them again), and SQLite cuts the file back to the ceiling.
+
+SIGTERM and SIGINT stop `serve` in order: the database closes, and its id stays. After any other stop (a kill, a crash, a power loss), the next start gives the database a new id, so every client takes full snapshots. A commit survives a crash of the server process; a power loss or a crash of the operating system can lose the last commits.
 
 The server has no limit for each client address. Put that limit in the reverse proxy in front of the server.
+
+The dev server (`ferrobase dev`, see "Develop: `ferrobase dev`") refuses requests from other sites and from other local servers. A link or a redirect from another site to the dev page gets 403, also as a top-level page. So does each request that the browser marks as not of the dev server itself (`Sec-Fetch-Site` other than `same-origin` or `none`, which includes a `<script>` on a page of another local port), each request with an `Origin` that is not the dev server's own (a local name and the dev server's port), and each request with a `Host` that has another port. Each response has `Cross-Origin-Resource-Policy: same-origin`, so a browser with no `Sec-Fetch-Site` also keeps the files from a page of another origin. The reason: the dev server gives the source of the app and accepts a user id with no check, so no page of another site or of another local server may open it, include its files or send it a request. Open the dev page by its URL, or by a link on a page of the dev server itself.
 
 The offline queue's limits and constants (exported by `@ferrobase/client`; see "Offline writes"):
 
@@ -1453,7 +2039,11 @@ The offline queue's limits and constants (exported by `@ferrobase/client`; see "
 | `QUEUE_FORMAT` | 1: the version of the stored format, in the store's name |
 | `MAX_WRITE_WAIT_MS` | 60 000, only without a queue |
 
-`serve` has no flag for React Compiler. It reads the key `"ferrobase": { "reactCompiler": false }` of `package.json`. When `serve` builds the web app (not with `--prebuilt`), it writes the output to `<data>/web` and keeps the React Compiler cache in `<data>/cache`. The next start reads the cache. The log has one line `react compiler` at the level `info` with `state`, `compiled_files`, `skipped_functions`, `failed_files`, `cache_hits` and `cache_misses`. Each warning of the build is one line at the level `warn`. Only the web build reads `<data>/cache`: the database is in `<data>/db`. You can delete `<data>/cache` while the server is stopped; the next start compiles each file again. The cache directory is trusted input, as for `build`: keep the data directory private. When the build refuses `<data>/cache` (`cache_dir_invalid`: for example, a file has that name, or the app directory is `<data>/cache`), the server starts all the same: the log has one line at the level `warn` with `code=cache_dir_invalid` and the reason, and the build runs with no cache.
+`serve` has no flag for React Compiler. It reads the key `"ferrobase": { "reactCompiler": false }` of `package.json`. When `serve` builds the app (not with `--prebuilt`), it writes the output to `<data>/build` and keeps the React Compiler cache in `<data>/cache`. The next start, and each reload build of `SIGHUP`, reads the cache. The log has one line `react compiler` at the level `info` with `state`, `compiled_files`, `skipped_functions`, `failed_files`, `cache_hits` and `cache_misses`. Each warning of the build is one line at the level `warn`. Only the web build reads `<data>/cache`: the database is in `<data>/db`. You can delete `<data>/cache` while the server is stopped; the next start compiles each file again. The cache directory is trusted input, as for `build`: keep the data directory private. When the build refuses `<data>/cache` (`cache_dir_invalid`: for example, a file has that name, or the app directory is `<data>/cache`), the server starts all the same: the log has one line at the level `warn` with `code=cache_dir_invalid` and the reason, and the build runs with no cache.
+
+### The memory limit of server code is not exact
+
+The memory limit of a JS runtime (`--runtime-memory-mb`, `--shared-call-memory-mb`) counts the live bytes that QuickJS asked for. QuickJS takes small blocks from arenas of 4 KiB, and the limit does not count the arena, only the blocks in it. A script that keeps one small object in each arena can hold several times the limit in real memory. One probe held about 112 MB under a limit of 16 MiB. Set the memory limit of the process (the operating system or the container) as the outer bound. A later change can count the arenas (spec `docs/specs/2026-12-06-js-runtime-3-design.md`, section 3).
 
 ## Restore a data directory: `ferrobase data new-id`
 
@@ -1555,7 +2145,8 @@ client/                       # @ferrobase/client (TypeScript)
 example/                      # the example One app
     lib/db.ts                 # the notes collection, the notes search and the own users row, typed from the schemas
     lib/queue-storage.*.ts    # the queue's storage: IndexedDB on the web, SQLite on native
-    packages/notes/           # schema.ts, migrations/, server.ts
+    packages/notes/           # schema.ts, migrations/
+    server/                   # index.ts (the server code), and the files of `ferrobase types`
 e2e/                          # Playwright tests against the binary
 e2e-native/                   # native e2e: fixture app, binary build script, runner, Maestro flows
 spike/                        # the earlier spike and its answers
@@ -1571,6 +2162,7 @@ spike/                        # the earlier spike and its answers
 - [Sync part 2a: protocol version, ordered queries, reconnect, idempotent writes and limits](docs/specs/2026-12-02-sync-2a-queries-reconnect-design.md)
 - [Sync part 2b: aggregates and expand](docs/specs/2026-12-03-sync-2b-expand-aggregates-design.md)
 - [Sync part 2b revised: ids, filter spelling, key subscriptions and expand as a prefetch](docs/specs/2026-12-04-sync-2b-keys-and-filter-spelling-design.md)
+- [JS runtime, jobs and logs: part 3a](docs/specs/2026-12-06-js-runtime-3-design.md)
 - [Data core part 1d: full-text search](docs/specs/2026-12-07-data-core-1d-fts-design.md)
 - [Sync part 2c: offline write queue and local persistence](docs/specs/2026-12-07-sync-2c-offline-design.md), with its [facts](docs/plans/2026-12-07-sync-2c-offline-facts.md)
 - [Spike summary](spike/answers/SUMMARY.md)

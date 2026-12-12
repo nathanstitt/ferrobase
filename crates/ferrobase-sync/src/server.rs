@@ -34,7 +34,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     sync::{
-        Arc, Mutex, MutexGuard, OnceLock,
+        Arc, Mutex, MutexGuard, OnceLock, RwLock,
         atomic::{AtomicU64, AtomicUsize, Ordering},
     },
 };
@@ -48,9 +48,10 @@ use axum::{
     routing::get,
 };
 use ferrobase_data::{
-    AggregateQuery, AggregateSnapshot, CheckedSearch, CollectionName, Commit, CommitMark, Database, Delta, ExpandLimits, ExpandPlan, Expr,
-    Extent, Json, KeyField, MAX_SNAPSHOT_ROWS, NodeRows, Op, OrderTerm, QueryError, Resume, ResumeRefusal, Row, RowId, SearchError,
-    SearchSpec, Snapshot, User, UserId, Window, WindowEnd, WriteKey, effective_filter, read_condition,
+    AggregateQuery, AggregateSnapshot, Authority, CheckedSearch, CollectionName, Commit, CommitMark, Database, Delta, ExpandLimits,
+    ExpandPlan, Expr, Extent, Json, KeyField, MAX_SNAPSHOT_ROWS, NoServerCode, NodeRows, Op, OrderTerm, Origin, QueryError, Resume,
+    ResumeRefusal, Row, RowId, SearchError, SearchSpec, ServerCode, Snapshot, User, UserId, Value, Window, WindowEnd, WriteError, WriteKey,
+    Written, effective_filter, new_ulid, read_condition,
 };
 use futures_util::{FutureExt, SinkExt, StreamExt};
 use hyper_util::rt::TokioIo;
@@ -59,8 +60,9 @@ use tokio::io::AsyncReadExt;
 use tokio::sync::{
     Notify, OwnedSemaphorePermit, Semaphore,
     mpsc::{self, error::TrySendError},
-    oneshot,
+    oneshot, watch,
 };
+use tokio::task::JoinSet;
 use tokio_tungstenite::{
     WebSocketStream,
     tungstenite::{
@@ -364,7 +366,8 @@ struct Feed {
     commits: mpsc::Sender<Arc<Commit>>,
     /// Takes the close of a revoke (1c spec section 9.4). Dropped with no value, as when the hub drops a connection
     /// that fell behind, the connection task closes its socket with 1013: a hub that drops a connection must not
-    /// leave a client that waits for commits that never come.
+    /// leave a client that waits for commits that never come. (`Hub::close_all` reaches each task through its own
+    /// watch, `Hub::stop`.)
     closer: oneshot::Sender<HubClose>,
     /// The user of the connection, for the index.
     user: UserId,
@@ -390,6 +393,13 @@ struct Index {
     /// when it joins the index: a change means a revoke came between, and the `hello` reads the session again.
     revokes: u64,
 }
+
+/// The close code of a server that starts its backend again: the client connects again and resumes.
+pub const CLOSE_SERVICE_RESTART: u16 = 1012;
+
+/// The close code of a server that stops and does not start again ("going away"): the client connects again with its
+/// back-off, and resumes when a server is there.
+pub const CLOSE_GOING_AWAY: u16 = 1001;
 
 /// Removes `id` from the set of `key` in `map`, and the set when it is empty.
 fn unlink<K: std::hash::Hash + Eq>(map: &mut HashMap<K, HashSet<u64>>, key: &K, id: u64) {
@@ -465,7 +475,7 @@ pub struct Hub {
     next_id: AtomicU64,
     pub(crate) database: OnceLock<Arc<Database>>,
     /// The schema version of the attached database; set with `database`.
-    schema_version: OnceLock<String>,
+    pub(crate) schema_version: OnceLock<String>,
     pub(crate) counters: Arc<Counters>,
     slots: Arc<Slots>,
     /// The permits of the change-feed queries: `FEED_QUERY_PERMITS`, or the count given to `with_limits`.
@@ -474,6 +484,9 @@ pub struct Hub {
     sub_permits: Arc<Semaphore>,
     /// The permits of the re-runs of live aggregates: `AGGREGATE_QUERY_PERMITS`, or `Limits::aggregate_queries`.
     pub(crate) aggregate_permits: Arc<Semaphore>,
+    /// The server code of the app: the guards and hooks of a client batch run on it. `NoServerCode` until
+    /// `attach_server_code`.
+    server_code: RwLock<Arc<dyn ServerCode>>,
     /// The closing budget: one permit for each socket that sends its close frame or drains
     /// (`Limits::max_closing_sockets`). A socket that finds none is dropped at once.
     close_places: Arc<Semaphore>,
@@ -482,6 +495,13 @@ pub struct Hub {
     authenticator: OnceLock<Arc<dyn Authenticator>>,
     /// The clock of the authenticator, for a close at `Identity::expires_at`; set with `authenticator`.
     timer: OnceLock<Arc<dyn Timer>>,
+    /// The close code and reason of `close_all`, once it was called. Each connection task watches it, also one
+    /// with no `hello` yet. It is set under the lock of `tasks` (no upgrade starts a task after it) and of
+    /// `connections` (no `hello` registers after it).
+    stop: watch::Sender<Option<(u16, &'static str)>>,
+    /// The task of each connection, so that `close_all` can wait for their end. A task that ended is taken out
+    /// at the next upgrade.
+    tasks: Mutex<JoinSet<()>>,
 }
 
 /// How many queries of `sub` wait for a permit, run now, and ran at once at most, for tests and diagnostics.
@@ -674,7 +694,47 @@ impl Hub {
             slots: Arc::default(),
             authenticator: OnceLock::new(),
             timer: OnceLock::new(),
+            server_code: RwLock::new(Arc::new(NoServerCode)),
+            stop: watch::Sender::new(None),
+            tasks: Mutex::new(JoinSet::new()),
         })
+    }
+
+    /// The server code of this hub. With none, a write runs no JS. A write that started before the call keeps the
+    /// server code that it had.
+    pub fn attach_server_code(&self, code: Arc<dyn ServerCode>) {
+        *self.server_code.write().unwrap_or_else(std::sync::PoisonError::into_inner) = code;
+    }
+
+    /// The server code now.
+    fn server_code(&self) -> Arc<dyn ServerCode> {
+        self.server_code.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+    }
+
+    /// Closes each socket with `code` and `reason`, takes no new upgrade (503) and no new `hello`, and returns
+    /// when each connection task has ended. For a restart of the backend in the process: after it no task holds
+    /// the database, and a client connects again (to a new hub) and resumes.
+    pub async fn close_all(&self, code: u16, reason: &'static str) {
+        let mut tasks = {
+            let mut tasks = lock_tasks(&self.tasks);
+            let mut index = locked(&self.connections);
+            self.stop.send_replace(Some((code, reason)));
+            let ids: Vec<u64> = index.feeds.keys().copied().collect();
+            for id in ids {
+                // A task that has ended dropped its receiver: nothing is left to close.
+                if let Some(feed) = index.remove(id) {
+                    let _ = feed.closer.send(HubClose { code, reason });
+                }
+            }
+            std::mem::take(&mut *tasks)
+        };
+        // A task that panicked has ended too, which is all that the call waits for.
+        while tasks.join_next().await.is_some() {}
+    }
+
+    /// The close code and reason of `close_all`, once it was called.
+    fn stopped(&self) -> Option<(u16, &'static str)> {
+        *self.stop.borrow()
     }
 
     /// Takes a place of the total limit, or `None` when the hub holds `max_connections` sockets.
@@ -726,12 +786,11 @@ impl Hub {
         self.slots.users().get(user).copied().unwrap_or(0)
     }
 
-    /// Takes every free permit of the queries of `sub` and holds them until the guard is dropped. A test
-    /// hook, to make the `sub` frames wait deterministically.
+    /// Takes every permit of the queries of `sub` and holds them until the guard is dropped: it waits for the
+    /// queries that run now to give theirs back. A test hook, to make the `sub` frames wait deterministically.
     #[cfg(feature = "test-support")]
     pub async fn hold_sub_permits(&self) -> tokio::sync::OwnedSemaphorePermit {
-        let all = u32::try_from(self.sub_permits.available_permits()).expect("the permit count fits u32");
-        self.sub_permits.clone().acquire_many_owned(all).await.expect("the hub never closes its semaphore")
+        hold_every_permit(&self.sub_permits, self.limits.sub_queries).await
     }
 
     /// The sockets that the server is closing now: each sends its close frame or drains a frame over the
@@ -834,20 +893,20 @@ impl Hub {
         }
     }
 
-    /// Takes every free permit of the change-feed queries and holds them until the guard is dropped: when
-    /// no feed query runs, no feed query starts meanwhile. A test hook, to saturate the feed deterministically.
+    /// Takes every permit of the change-feed queries and holds them until the guard is dropped: it waits for
+    /// the feed queries that run now (of a connection that was just cut, for example) to give theirs back, and
+    /// no feed query starts meanwhile. A test hook, to saturate the feed deterministically.
     #[cfg(feature = "test-support")]
     pub async fn hold_feed_permits(&self) -> tokio::sync::OwnedSemaphorePermit {
-        let all = u32::try_from(self.feed_permits.available_permits()).expect("the permit count fits u32");
-        self.feed_permits.clone().acquire_many_owned(all).await.expect("the hub never closes its semaphore")
+        hold_every_permit(&self.feed_permits, self.limits.feed_queries).await
     }
 
-    /// Takes every free permit of the re-runs of live aggregates and holds them until the guard is dropped: no
-    /// re-run starts its query meanwhile. A test hook, to make the re-runs wait deterministically.
+    /// Takes every permit of the re-runs of live aggregates and holds them until the guard is dropped: it waits
+    /// for the re-runs that run now, and no re-run starts its query meanwhile. A test hook, to make the re-runs
+    /// wait deterministically.
     #[cfg(feature = "test-support")]
     pub async fn hold_aggregate_permits(&self) -> tokio::sync::OwnedSemaphorePermit {
-        let all = u32::try_from(self.aggregate_permits.available_permits()).expect("the permit count fits u32");
-        self.aggregate_permits.clone().acquire_many_owned(all).await.expect("the hub never closes its semaphore")
+        hold_every_permit(&self.aggregate_permits, self.limits.aggregate_queries).await
     }
 
     /// For `ferrobase_data::Options`. It runs on the writer thread and never waits: a connection
@@ -968,15 +1027,25 @@ impl Hub {
         self.next_id.fetch_add(1, Ordering::Relaxed)
     }
 
-    /// Puts the connection into the index, and returns the count of revokes at that moment.
-    fn register(self: &Arc<Self>, id: u64, user: &UserId, binding: &Binding) -> (Registration, FeedReceiver, u64) {
+    /// Puts the connection into the index, and returns the count of revokes at that moment; or gives the close code and
+    /// reason of `close_all` when it was called: the check and the insert are under the lock that `close_all` takes to
+    /// close the connections.
+    fn register(
+        self: &Arc<Self>,
+        id: u64,
+        user: &UserId,
+        binding: &Binding,
+    ) -> Result<(Registration, FeedReceiver, u64), (u16, &'static str)> {
         let (commits, commits_receiver) = mpsc::channel(self.limits.commit_buffer);
         let (closer, closed) = oneshot::channel();
         let mut index = locked(&self.connections);
+        if let Some(stopped) = self.stopped() {
+            return Err(stopped);
+        }
         index.insert(id, Feed { commits, closer, user: user.clone(), binding: binding.clone() });
         let revokes = index.revokes;
         drop(index);
-        (Registration { connections: self.connections.clone(), id }, FeedReceiver { commits: commits_receiver, closed }, revokes)
+        Ok((Registration { connections: self.connections.clone(), id }, FeedReceiver { commits: commits_receiver, closed }, revokes))
     }
 
     /// Closes each connection that `ids` finds in the index, under its lock, with `close`.
@@ -1069,6 +1138,11 @@ impl Sockets for std::sync::Weak<Hub> {
     }
 }
 
+fn lock_tasks(tasks: &Mutex<JoinSet<()>>) -> MutexGuard<'_, JoinSet<()>> {
+    // The set has no invariant that a panic can break half way.
+    tasks.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// Removes the connection from the hub on every way out of its task.
 #[must_use = "dropping the registration removes the connection from the hub"]
 struct Registration {
@@ -1117,7 +1191,14 @@ fn no_delay(socket: &mut tokio::net::TcpStream) {
 /// socket under it, so that after a frame over the limit it can send the close frame and then read and
 /// drop the rest of that frame (`drain`): a socket closed with unread bytes is reset, and a reset can lose
 /// the close frame on the client.
-async fn upgrade(State(hub): State<Arc<Hub>>, mut request: Request) -> Response {
+async fn upgrade(State(hub): State<Arc<Hub>>, request: Request) -> Response {
+    upgrade_on(hub, request).await
+}
+
+/// The upgrade of the sync socket for `hub`, for a router that chooses the hub for each request (a server that
+/// starts its backend again in the process serves a new hub on the same listener). The checks are those of the
+/// endpoint of [`router`]; a hub after [`Hub::close_all`] answers 503.
+pub async fn upgrade_on(hub: Arc<Hub>, mut request: Request) -> Response {
     if request.method() != Method::GET {
         return StatusCode::METHOD_NOT_ALLOWED.into_response();
     }
@@ -1149,7 +1230,8 @@ async fn upgrade(State(hub): State<Arc<Hub>>, mut request: Request) -> Response 
     let span = tracing::debug_span!("connection", id, user.id = Empty, protocol = Empty, bundle.id = Empty, client.schema_version = Empty);
     let max = hub.limits.max_frame_bytes;
     let config = WebSocketConfig::default().max_message_size(Some(max)).max_frame_size(Some(max));
-    tokio::spawn(
+    let task = {
+        let hub = hub.clone();
         async move {
             match on_upgrade.await {
                 Ok(upgraded) => {
@@ -1159,8 +1241,20 @@ async fn upgrade(State(hub): State<Arc<Hub>>, mut request: Request) -> Response 
                 Err(failure) => tracing::debug!(error = %failure, "the upgrade failed"),
             }
         }
-        .instrument(span),
-    );
+        .instrument(span)
+    };
+    {
+        // The check and the spawn are under the lock that `close_all` takes: a task starts before it, and is
+        // waited for, or not at all.
+        let mut tasks = lock_tasks(&hub.tasks);
+        if hub.stopped().is_some() {
+            tracing::debug!(code = "closing", "an upgrade is refused: the hub closes all its sockets");
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
+        // The results of the tasks that ended are taken out, so the set holds about the live tasks only.
+        while tasks.try_join_next().is_some() {}
+        tasks.spawn(task);
+    }
     let accept = derive_accept_key(key.as_bytes());
     Response::builder()
         .status(StatusCode::SWITCHING_PROTOCOLS)
@@ -1204,7 +1298,8 @@ pub fn origin_is_allowed(hub: &Hub, origin: &str) -> bool {
 }
 
 /// True for an `http(s)` origin whose host is exactly `localhost`, `127.0.0.1` or `[::1]`, with an optional port.
-fn origin_allowed(origin: &str) -> bool {
+#[must_use]
+pub fn origin_allowed(origin: &str) -> bool {
     let Some(authority) = origin.strip_prefix("http://").or_else(|| origin.strip_prefix("https://")) else {
         return false;
     };
@@ -1683,6 +1778,14 @@ pub(crate) struct PendingAgg {
 pub(crate) type QueryOutcome<T> = Option<Result<T, tokio::task::JoinError>>;
 
 /// What the query of a `sub` gives.
+/// Takes all `total` permits of `permits` (the size that the hub gave it), waiting for those that a query
+/// holds now. Taking only the free ones would leave free the permits that a running query gives back later.
+#[cfg(feature = "test-support")]
+async fn hold_every_permit(permits: &Arc<Semaphore>, total: usize) -> OwnedSemaphorePermit {
+    let all = u32::try_from(total).expect("the permit count fits u32");
+    permits.clone().acquire_many_owned(all).await.expect("the hub never closes its semaphore")
+}
+
 type SubResult = QueryOutcome<Result<Answer, QueryError>>;
 
 /// What the query of an `agg` gives.
@@ -1822,11 +1925,115 @@ fn keys_error(code: &str, message: impl Into<String>, sub: String, n: u64) -> Se
     ServerMessage::Error { code: code.to_string(), message: message.into(), id: Some(sub), n: Some(n), supported: None, limit: None }
 }
 
-/// Runs blocking database work on tokio's blocking pool, in the current span, so that its events
-/// (and the writer thread's, which takes the span on) keep the connection's context.
+/// Runs blocking database work on tokio's blocking pool, in the current span and with the current dispatcher (a
+/// `TraceContext`), so that its events (and the writer thread's, which takes the context on) keep the connection's
+/// context.
 pub(crate) async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Result<T, tokio::task::JoinError> {
-    let span = Span::current();
-    tokio::task::spawn_blocking(move || span.in_scope(work)).await
+    let context = ferrobase_data::TraceContext::capture();
+    tokio::task::spawn_blocking(move || context.run(work)).await
+}
+
+/// A new request id for the log: a ULID of the time now and 80 random bits. When the system gives no random bytes, a
+/// count of the process takes their place: the id is for the log, not a secret.
+fn request_id() -> String {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| u64::try_from(since.as_millis()).unwrap_or(u64::MAX));
+    let mut random = [0u8; 10];
+    if getrandom::fill(&mut random).is_err() {
+        random[2..].copy_from_slice(&NEXT.fetch_add(1, Ordering::Relaxed).to_be_bytes());
+    }
+    new_ulid(now_ms, random)
+}
+
+/// The `(collection, id)` of each op of a batch, for the read of the `old` records of its guards. An insert gives the
+/// id of its row (or an empty id, which no stored row has).
+fn op_ids(ops: &[Op]) -> Vec<(CollectionName, RowId)> {
+    ops.iter()
+        .map(|op| match op {
+            Op::Insert { collection, row } => {
+                let id = match row.get("id") {
+                    Some(Value::Text(id)) => id.clone(),
+                    _ => String::new(),
+                };
+                (collection.clone(), RowId::from(id))
+            }
+            Op::Update { collection, id, .. } | Op::Delete { collection, id } => (collection.clone(), id.clone()),
+        })
+        .collect()
+}
+
+/// A client batch under its write key, with the server code (spec section 8.4): the stored answer of a repeat first,
+/// then the session (it can wait for a write runtime), then, with a session, the `old` records and the guards, and last
+/// the write with the session. The lock order is a write runtime, then the writer: the session exists before the
+/// command goes to the writer. A refusal of a guard that is a decision about the ops is stored with the key.
+///
+/// `server_busy` (no write runtime in time, or a read of the `old` records that the writer stopped) is not stored. A
+/// refusal that is not stored is the answer only when the key still holds no answer (`Database::store_refusal_for`).
+///
+/// `mark` is the mark of a connection of an impersonation session (1c spec section 21): the commit writes it, so it
+/// marks the writes of the batch's hooks too.
+fn write_batch(
+    database: &Database,
+    code: &dyn ServerCode,
+    (user, mark): (&User, Option<CommitMark>),
+    key: &WriteKey,
+    ops: Vec<Op>,
+    request_id: String,
+) -> Result<Written, WriteError> {
+    // A repeat gets the stored answer, and takes no session and runs no guard and no hook: a full pool never refuses the
+    // resend of a committed write (final review of 3a, item 1). A replayed key has no records.
+    if let Some(answer) = database.stored_answer(user, key, &ops).map_err(read_failure)? {
+        return answer;
+    }
+    // A twin of the write can commit the key while this one waits for a write runtime.
+    let Ok(mut session) = code.session(&ops) else {
+        return database.store_refusal_for(user, key, &ops, &WriteError::Busy);
+    };
+    if let Some(held) = session.as_mut() {
+        let stored = database.stored_rows(user, &op_ids(&ops)).map_err(read_failure)?;
+        // An insert has no `old` record; an update or a delete of a row that the batch makes, or that the user cannot
+        // read, gets `None` from `stored_rows`.
+        let old: Vec<Option<Row>> =
+            ops.iter().zip(stored).map(|(op, row)| if matches!(op, Op::Insert { .. }) { None } else { row }).collect();
+        if let Err(refusal) = code.guard(held.as_mut(), user, &request_id, &ops, &old) {
+            drop(session);
+            return database.store_refusal_for(user, key, &ops, &refusal);
+        }
+    }
+    let origin = Origin { request_id, caller: Some(user.clone()), depth: 0, chain: Vec::new(), mark: None };
+    database.write_keyed_marked_with(&Authority::User(user.clone()), origin, Some(key), ops, session, mark)
+}
+
+/// The message that a client gets for a write that failed on the server (`storage`, `server_error`): a fixed text for
+/// each code, so that no SQL text, file path or panic text reaches a client (spec 14.2).
+const STORAGE_MESSAGE: &str = "the server could not store this write";
+const SERVER_ERROR_MESSAGE: &str = "the server could not do this write";
+
+/// The error body of a failed write for the client. A `storage` or `server_error` failure gets the fixed message of its
+/// code, and its detail goes to the log as one `error` event with the code and the request id. The other codes are
+/// refusals whose messages are written for the client.
+fn write_failure_body(failure: &WriteError, request_id: &str) -> ErrorBody {
+    let message = match failure {
+        WriteError::Storage(detail) => Some((STORAGE_MESSAGE, detail.as_str())),
+        WriteError::ServerError(detail) => Some((SERVER_ERROR_MESSAGE, detail.as_str())),
+        _ => None,
+    };
+    let Some((message, detail)) = message else {
+        tracing::debug!(code = failure.code(), "refused");
+        return ErrorBody::of(failure);
+    };
+    tracing::error!(code = failure.code(), request_id, detail, "a write failed on the server");
+    ErrorBody { code: failure.code().to_string(), message: message.to_string(), field: None, reason: failure.reason().map(str::to_string) }
+}
+
+/// A failed read before the write: a read that the writer stopped is `server_busy`, which is not stored (spec 8.10).
+fn read_failure(error: QueryError) -> WriteError {
+    match error {
+        QueryError::Stopped => WriteError::Busy,
+        other => WriteError::Storage(other.to_string()),
+    }
 }
 
 /// The longest part of a user id that an error message shows.
@@ -1839,6 +2046,42 @@ fn shown(id: &str) -> String {
         text.push_str("...");
     }
     text
+}
+
+/// A read of `hello` (the user, the sequence number, the database id) that failed.
+enum HelloRead {
+    /// A stop round of the WAL ceiling stopped the read (spec 8.10): the client connects again.
+    Stopped,
+    /// Any other failure; the text is for the log only.
+    Failed(String),
+}
+
+/// The message of `server_busy` for a `hello` whose read a stop round stopped.
+const HELLO_BUSY_MESSAGE: &str = "the server is busy; connect again";
+/// The message of `storage` for a `hello` whose read failed; the detail is in the log.
+const HELLO_STORAGE_MESSAGE: &str = "the server could not read its data";
+
+impl HelloRead {
+    fn of(failure: &QueryError) -> HelloRead {
+        match failure {
+            QueryError::Stopped => HelloRead::Stopped,
+            other => HelloRead::Failed(other.to_string()),
+        }
+    }
+
+    /// The error frame for the client, with a fixed message; the detail goes to the log with `what`.
+    fn frame(self, what: &str) -> ServerMessage {
+        match self {
+            HelloRead::Stopped => {
+                tracing::warn!(read = what, "a stop round stopped a read of hello; the client gets server_busy");
+                error("server_busy", HELLO_BUSY_MESSAGE, None)
+            }
+            HelloRead::Failed(detail) => {
+                tracing::error!(read = what, error = %detail, "a read of hello failed");
+                error("storage", HELLO_STORAGE_MESSAGE, None)
+            }
+        }
+    }
 }
 
 /// The message of `too_many_rows` when the subscriptions of a connection would hold more than `MAX_CONNECTION_ROWS` rows.
@@ -2034,6 +2277,22 @@ impl Connection {
             }
             return vec![refusal];
         }
+        // An id goes into the log (the span of its frame) and back to the client: a control character in it could
+        // start a new line of the log or send a terminal command (review 4 of 3a, item 3). It is refused, and not echoed.
+        if let ClientMessage::Sub { id, .. }
+        | ClientMessage::Agg { id, .. }
+        | ClientMessage::Unsub { id }
+        | ClientMessage::Write { id, .. }
+        | ClientMessage::Keys { sub: id, .. } = &message
+            && id.chars().any(|c| c.is_control() || c == '\u{2028}' || c == '\u{2029}')
+        {
+            record_failure("invalid_message", "an id with a control character");
+            let mut refusal = error("invalid_message", "an id cannot hold a control character", None);
+            if let ServerMessage::Error { n, .. } = &mut refusal {
+                *n = keys_n;
+            }
+            return vec![refusal];
+        }
         if self.session.is_none() && !matches!(message, ClientMessage::Hello { .. }) {
             let id = match &message {
                 ClientMessage::Sub { id, .. }
@@ -2076,6 +2335,8 @@ impl Connection {
                 // Of `expand`, only the number of paths, then of nodes and of their rows. Of a search, never the
                 // text: only that there is one, and the numbers of its terms and snippets (after the check).
                 let terms = order_by.as_ref().map_or(0, Vec::len);
+                // The id and the address are the client's text: the text log of the binary quotes and escapes each
+                // field (`ferrobase::log_format`), so that they cannot forge a field of a line of the log.
                 let span = tracing::debug_span!(
                     "sub",
                     id = %id,
@@ -2153,8 +2414,8 @@ impl Connection {
                 Vec::new()
             }
             ClientMessage::Write { id, key, ops } => {
-                // The key is never logged.
-                let span = tracing::debug_span!("write", id = %id, ops = ops.len(), seq = Empty, code = Empty);
+                // The key is never logged; the id is the client's text, which the text log quotes and escapes.
+                let span = tracing::debug_span!("write", id = %id, ops = ops.len(), request_id = Empty, seq = Empty, code = Empty);
                 self.write(id, key, ops).instrument(span).await
             }
         }
@@ -2196,7 +2457,15 @@ impl Connection {
         };
         #[cfg(feature = "test-support")]
         wait_at_join(&self.hub).await;
-        let (registration, commits, joined_at) = self.hub.register(self.id, &user.id, &binding);
+        let (registration, commits, joined_at) = match self.hub.register(self.id, &user.id, &binding) {
+            Ok(registered) => registered,
+            // The hub closes all its sockets (`Hub::close_all`): this one gets no `ready`, and the same close.
+            Err(stopped) => {
+                drop(user_slot);
+                self.close_with = Some(stopped);
+                return Vec::new();
+            }
+        };
         // A revoke came between: read the session again. A revoke after the join finds the connection in the index.
         if joined_at != revokes {
             match self.identity_of(token).await {
@@ -2224,14 +2493,8 @@ impl Connection {
         .await;
         let (seq, time, database_id) = match read {
             Ok(Ok(read)) => read,
-            Ok(Err(failure)) => {
-                tracing::error!(error = %failure, "cannot read the sequence number");
-                return vec![error("storage", failure.to_string(), None)];
-            }
-            Err(failure) => {
-                tracing::error!(error = %failure, "the sequence number task failed");
-                return vec![error("storage", failure.to_string(), None)];
-            }
+            Ok(Err(failure)) => return vec![HelloRead::of(&failure).frame("the sequence number")],
+            Err(failure) => return vec![HelloRead::Failed(failure.to_string()).frame("the sequence number")],
         };
         Span::current().record("user.id", user.id.as_str());
         let session = session_fingerprint(database_id, &schema_version, &user, kind, mfa);
@@ -2321,7 +2584,7 @@ impl Connection {
             ClientMessage::Write { id, .. } if !scopes.write => {
                 let message = refused("write");
                 record_failure("insufficient_scope", &message);
-                let body = ErrorBody { code: "insufficient_scope".into(), message };
+                let body = ErrorBody::new("insufficient_scope", message);
                 return Some(ServerMessage::WriteResult { id: id.clone(), ok: false, seq: None, error: Some(body) });
             }
             ClientMessage::Sub { id, .. } | ClientMessage::Agg { id, .. } | ClientMessage::Keys { sub: id, .. } if !scopes.read => {
@@ -2998,7 +3261,7 @@ impl Connection {
                     id,
                     ok: false,
                     seq: None,
-                    error: Some(ErrorBody { code: "invalid_message".into(), message }),
+                    error: Some(ErrorBody::new("invalid_message", message)),
                 }];
             }
         };
@@ -3017,22 +3280,28 @@ impl Connection {
                     id,
                     ok: false,
                     seq: None,
-                    error: Some(ErrorBody { code: "unknown_collection".into(), message }),
+                    error: Some(ErrorBody::new("unknown_collection", message)),
                 }];
             }
         };
-        // A write of an impersonation session writes its mark in the commit's transaction (1c spec section 21).
-        let result = blocking(move || database.write_keyed_marked(&user, &key, ops, mark)).await;
-        let (code, message) = match result {
-            Ok(Ok(seq)) => {
-                Span::current().record("seq", seq);
-                return vec![ServerMessage::WriteResult { id, ok: true, seq: Some(seq), error: None }];
+        let request_id = request_id();
+        Span::current().record("request_id", request_id.as_str());
+        let code = self.hub.server_code();
+        let logged_id = request_id.clone();
+        // A write of an impersonation session writes its mark in the commit's transaction (1c spec section 21), with
+        // the writes of its hooks.
+        let result = blocking(move || write_batch(&database, &*code, (&user, mark), &key, ops, request_id)).await;
+        let failure = match result {
+            Ok(Ok(written)) => {
+                Span::current().record("seq", written.seq);
+                return vec![ServerMessage::WriteResult { id, ok: true, seq: Some(written.seq), error: None }];
             }
-            Ok(Err(failure)) => (failure.code(), failure.to_string()),
-            Err(failure) => ("storage", failure.to_string()),
+            Ok(Err(failure)) => failure,
+            // A panic of the write's task: its text stays in the log.
+            Err(failure) => WriteError::ServerError(format!("the task of the write failed: {failure}")),
         };
-        record_failure(code, &message);
-        vec![ServerMessage::WriteResult { id, ok: false, seq: None, error: Some(ErrorBody { code: code.into(), message }) }]
+        Span::current().record("code", failure.code());
+        vec![ServerMessage::WriteResult { id, ok: false, seq: None, error: Some(write_failure_body(&failure, &logged_id)) }]
     }
 
     /// The changes of the commit for each subscription, then the `commit` marker. A queried
@@ -3565,8 +3834,8 @@ async fn next_commit(commits: &mut Option<mpsc::Receiver<Arc<Commit>>>) -> Optio
     }
 }
 
-/// Ends when the hub has dropped the connection: with the close of a revoke, or with none when the connection fell
-/// behind.
+/// Ends when the hub has dropped the connection: with the close of a revoke or of `Hub::close_all`, or with none when
+/// the connection fell behind (the hub dropped its feed).
 async fn dropped_by_hub(closed: &mut Option<oneshot::Receiver<HubClose>>) -> Option<HubClose> {
     match closed {
         Some(receiver) => receiver.await.ok(),
@@ -3590,6 +3859,16 @@ async fn close_dropped(socket: &mut Socket, connection: &mut Connection, revoke:
 
 fn log_dropped(commit_buffer: usize) {
     tracing::warn!(commit_buffer, "closing a connection that fell behind by a full commit buffer; the client reconnects");
+}
+
+/// Ends when the hub closes all its sockets (`Hub::close_all`), with the close code and reason. It sees a call
+/// that came before the wait began too.
+async fn hub_stopped(stop: &mut watch::Receiver<Option<(u16, &'static str)>>) -> (u16, &'static str) {
+    match stop.wait_for(Option::is_some).await.map(|stopped| *stopped) {
+        Ok(Some(stopped)) => stopped,
+        // The hub lives as long as this task (the task holds it), so its sender is never dropped first.
+        Ok(None) | Err(_) => std::future::pending().await,
+    }
 }
 
 /// How long the server waits to send a close frame to a client that does not read. A client that does
@@ -3747,6 +4026,8 @@ async fn serve(mut socket: Socket, hub: Arc<Hub>, id: u64, slot: SocketSlot) {
         began,
     };
     let mut closed = None;
+    // `Hub::close_all`, also for a socket with no `hello` yet (no feed of commits, so no `closed`).
+    let mut stop = connection.hub.stop.subscribe();
     let commit_buffer = limits.commit_buffer;
     // The client frames that wait while the connection is busy; past it the task stops reading the socket.
     let frame_queue_bound = usize::try_from(limits.rate_burst).unwrap_or(usize::MAX).max(1);
@@ -3798,6 +4079,10 @@ async fn serve(mut socket: Socket, hub: Arc<Hub>, id: u64, slot: SocketSlot) {
         } else {
             tokio::select! {
             biased;
+            (code, reason) = hub_stopped(&mut stop) => {
+                close(&mut socket, &mut connection, code, reason).await;
+                break;
+            }
             revoke = dropped_by_hub(&mut closed) => {
                 close_dropped(&mut socket, &mut connection, revoke, commit_buffer).await;
                 break;
@@ -3905,6 +4190,10 @@ async fn serve(mut socket: Socket, hub: Arc<Hub>, id: u64, slot: SocketSlot) {
         let sent = tokio::select! {
             biased;
             sent = send_all(&mut socket, outgoing, limits.idle_timeout) => sent,
+            (code, reason) = hub_stopped(&mut stop) => {
+                close(&mut socket, &mut connection, code, reason).await;
+                break;
+            }
             revoke = dropped_by_hub(&mut closed) => {
                 close_dropped(&mut socket, &mut connection, revoke, commit_buffer).await;
                 break;

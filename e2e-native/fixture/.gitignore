@@ -1,6 +1,9 @@
 node_modules
 dist
-ios
+# `one prebuild` writes ios/. Only the link set is kept: the binary's fingerprint reads it, and the build of the
+# binaries checks that prebuild writes the same file again.
+ios/*
+!ios/one-link-set.json
 android
 .vite
 *.tsbuildinfo

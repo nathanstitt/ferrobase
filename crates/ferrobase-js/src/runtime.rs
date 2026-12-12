@@ -1,0 +1,1327 @@
+//! A runtime thread of server code: its mailbox, the state that its owner shares with it, the module
+//! `ferrobase:server`, the globals of part 3a and the limits (docs/specs/2026-12-06-js-runtime-3-design.md, sections
+//! 6.1, 6.7 and 7.1 to 7.4). The calls of the thread and their runtimes are in `engine.rs`.
+//!
+//! The thread owns its QuickJS runtimes and a current-thread tokio runtime that drives their job queues. Other threads
+//! reach it only through its mailbox, and never wait for it without a bound. Also here: the runtime of `evaluate_pure`
+//! (`limited_runtime`).
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use ferrobase_data::{HookTimer, SystemTimer};
+use rquickjs::{ArrayBuffer, Ctx, Function, Object, Persistent, Promise, Runtime, Value};
+
+use crate::call::{Begun, CallEnd, CallEvent, CallStart, EventSink, RuntimeKind, ThreadGone};
+use crate::engine::{Engine, Fired};
+use crate::error::{Thrown, cut, escape_control};
+use crate::table::{MAX_ADDRESS_BYTES, MAX_JOB_NAME_BYTES, MAX_OPERATION_BYTES, MAX_POSITION_BYTES, MAX_REGISTRATIONS};
+use crate::{Bundle, LoadError, RawRegistration, RegistrationKind, StackMap};
+
+/// The memory limit of the runtime of `evaluate_pure`.
+pub(crate) const MEMORY_LIMIT: usize = 64 * 1024 * 1024;
+
+/// The longest text of one field of a log event of server code (`context`, `message`, `extra`): 8 KiB, after the
+/// escape of its control characters. Longer text is cut.
+pub const MAX_LOG_TEXT_BYTES: usize = 8 * 1024;
+
+/// The log text that one top-level call (and its nested calls), or one load, can write: 1 MiB. Later log calls of the
+/// call are dropped, and one `warn` event `log_budget_spent` says so.
+pub const LOG_BUDGET_BYTES: usize = 1024 * 1024;
+
+/// The time that the host waits for a runtime thread past its own limit: for the reply of a load after the load
+/// limit, and for the end of the thread after a stop. A thread that does not answer in this time is abandoned.
+pub const THREAD_GRACE: Duration = Duration::from_secs(2);
+
+/// The most runtimes that one process keeps aside at their drop (spec 7.4).
+pub const MAX_KEPT_RUNTIMES: usize = 8;
+
+/// The stack that QuickJS lets JS use: 1 MiB. A deeper recursion throws `RangeError`.
+pub(crate) const JS_STACK_BYTES: usize = 1024 * 1024;
+
+/// The stack of a runtime thread. It is larger than `JS_STACK_BYTES`, so that the frames of QuickJS and of the
+/// native functions above the limit of JS fit.
+const THREAD_STACK_BYTES: usize = 8 * 1024 * 1024;
+
+/// The runtime threads that the host abandoned in this process (see [`abandoned_threads`]).
+static ABANDONED: AtomicUsize = AtomicUsize::new(0);
+
+/// The runtimes that this process kept aside (see [`kept_runtimes`]).
+static KEPT: AtomicUsize = AtomicUsize::new(0);
+
+/// True when the event `kept_runtimes_full` was logged.
+static FULL_LOGGED: AtomicBool = AtomicBool::new(false);
+
+/// Wakes the futures of [`kept_runtimes_full`].
+fn full_wakers() -> &'static tokio::sync::Notify {
+    static FULL: OnceLock<tokio::sync::Notify> = OnceLock::new();
+    FULL.get_or_init(tokio::sync::Notify::new)
+}
+
+/// The number of runtime threads that this process ever abandoned: a load or a stop that did not answer in its limit
+/// plus [`THREAD_GRACE`]. The count never goes down: a thread in a bounded native call that ends later by itself (and
+/// frees its runtimes) stays counted, and a thread in an endless native loop keeps one core busy until the process
+/// ends (see [`RuntimeThread`]). It does not say how many abandoned threads still run.
+#[must_use]
+pub fn abandoned_threads() -> usize {
+    ABANDONED.load(Ordering::SeqCst)
+}
+
+/// The runtimes that this process kept aside at their drop: a runtime with a JS value left is never dropped.
+#[must_use]
+pub fn kept_runtimes() -> usize {
+    KEPT.load(Ordering::SeqCst)
+}
+
+/// Resolves when a runtime was kept beyond `MAX_KEPT_RUNTIMES`; at once when that is so already. `serve` then makes
+/// an orderly stop with a failure status (Task 14).
+pub async fn kept_runtimes_full() {
+    loop {
+        let notified = full_wakers().notified();
+        let mut notified = std::pin::pin!(notified);
+        notified.as_mut().enable();
+        if kept_runtimes() > MAX_KEPT_RUNTIMES {
+            return;
+        }
+        notified.await;
+    }
+}
+
+/// Counts a runtime that `control`'s thread kept aside, logs it, and wakes [`kept_runtimes_full`] past the bound.
+pub(crate) fn note_kept(control: &Control, kind: &'static str, obj_count: i64) {
+    let kept = KEPT.fetch_add(1, Ordering::SeqCst) + 1;
+    let of_thread = control.kept.fetch_add(1, Ordering::SeqCst) + 1;
+    tracing::error!(
+        kind,
+        obj_count,
+        kept,
+        of_thread,
+        "runtime_kept: a runtime had a JS value left at its drop; it is kept aside and never dropped (a defect of the engine)"
+    );
+    if kept > MAX_KEPT_RUNTIMES {
+        if !FULL_LOGGED.swap(true, Ordering::SeqCst) {
+            tracing::error!(
+                kept,
+                bound = MAX_KEPT_RUNTIMES,
+                "kept_runtimes_full: the process kept more runtimes aside than its bound; the server must stop"
+            );
+        }
+        full_wakers().notify_waiters();
+    }
+}
+
+/// The limits of one runtime (spec section 13).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RuntimeSettings {
+    /// The memory limit of the runtime, in bytes: 128 MiB by default.
+    pub memory_bytes: usize,
+    /// The time that the load of the bundle can take: 5 s by default.
+    pub load_limit: Duration,
+}
+
+impl Default for RuntimeSettings {
+    fn default() -> RuntimeSettings {
+        RuntimeSettings { memory_bytes: 128 * 1024 * 1024, load_limit: Duration::from_secs(5) }
+    }
+}
+
+/// What the owner of a runtime thread sends to it.
+pub(crate) enum Message {
+    /// Ends the thread.
+    Stop,
+    /// Starts a call.
+    Begin(Begun),
+    /// The answer to a request of a call.
+    Answer { call: u64, request: u64, text: String },
+    /// Ends a call.
+    Cut { call: u64 },
+    /// Evaluates a script and replies with its value as text, or the text of its error.
+    #[cfg(feature = "test-support")]
+    Eval { script: String, limit: Duration, reply: std::sync::mpsc::Sender<Result<String, String>> },
+    /// Calls a host function that panics, from JS.
+    #[cfg(feature = "test-support")]
+    PanicInHost { reply: std::sync::mpsc::Sender<Result<String, String>> },
+    /// Replies with the `malloc_size` of the runtime of the call `call`; `None` when the call has no runtime.
+    #[cfg(feature = "test-support")]
+    CallMemory { call: u64, reply: std::sync::mpsc::Sender<Option<i64>> },
+}
+
+/// What a runtime thread does at its start.
+#[derive(Clone)]
+pub(crate) struct Start {
+    pub(crate) code: String,
+    pub(crate) settings: RuntimeSettings,
+    pub(crate) kind: RuntimeKind,
+    pub(crate) timer: Arc<dyn HookTimer>,
+    /// The source map of the bundle, for the stack of a load that fails on the thread; `None` with no map.
+    pub(crate) stacks: Option<Arc<StackMap>>,
+}
+
+/// What the owner of a runtime thread and the thread share.
+pub(crate) struct Control {
+    /// Set by the drop of the owner: each interrupt handler of the thread stops its JS.
+    pub(crate) stop: AtomicBool,
+    /// The recreations of the write runtime.
+    pub(crate) recreations: AtomicU64,
+    /// The runtimes that the thread kept aside.
+    pub(crate) kept: AtomicUsize,
+    /// The loads of the bundle on the thread.
+    pub(crate) loads: AtomicU64,
+    /// The memory limit of one call: the bytes that Rust may hold for a call, the answers that wait in the mailbox (the
+    /// M5 ruling) and the texts of its requests that are not answered yet (the part-1 ruling; final review of 3a, item
+    /// 3): the limit of a call runtime on a shared thread, of the runtime on a write thread.
+    answer_limit: usize,
+    state: Mutex<ControlState>,
+    /// The reloads of the write runtime that started (feature `test-support`): a test waits for one before it moves
+    /// the clock past the load limit, as the end of the load is read at its start.
+    #[cfg(feature = "test-support")]
+    pub(crate) reload_starts: ReloadStarts,
+    /// Gets the name of the thread on which the owner of the thread drops it (feature `test-support`).
+    #[cfg(feature = "test-support")]
+    pub(crate) drop_witness: Mutex<Option<std::sync::mpsc::Sender<String>>>,
+}
+
+/// The count of the started reloads of a write runtime, and its condition (feature `test-support`).
+#[cfg(feature = "test-support")]
+#[derive(Default)]
+pub(crate) struct ReloadStarts {
+    count: Mutex<u64>,
+    changed: std::sync::Condvar,
+}
+
+#[cfg(feature = "test-support")]
+impl ReloadStarts {
+    /// Counts the start of a reload, after its end is set.
+    pub(crate) fn note(&self) {
+        *self.count.lock().unwrap_or_else(PoisonError::into_inner) += 1;
+        self.changed.notify_all();
+    }
+
+    /// Blocks until `count` reloads started; false when they did not start in `guard`.
+    pub(crate) fn wait_for(&self, count: u64, guard: Duration) -> bool {
+        let started = self.count.lock().unwrap_or_else(PoisonError::into_inner);
+        self.changed.wait_timeout_while(started, guard, |started| *started < count).is_ok_and(|(_, timeout)| !timeout.timed_out())
+    }
+}
+
+/// The part of [`Control`] behind its lock.
+#[derive(Default)]
+struct ControlState {
+    /// The call whose JS runs now, and the end of its turn.
+    running: Option<(u64, Instant)>,
+    /// The calls that the owner cut and whose cut the thread did not serve yet.
+    cut: HashSet<u64>,
+    /// The events channel of each call that the thread took and did not end.
+    senders: HashMap<u64, EventSink>,
+    /// The wakers of `on_turn`.
+    wakers: Vec<Arc<tokio::sync::Notify>>,
+    /// The primitive requests that the JS of the turn that runs made: the call, the request and its text. They go to
+    /// their callers at the end of the turn, when the engine knows that their call still lives (spec 7.3).
+    outbox: Vec<(u64, u64, String)>,
+    /// The bytes that Rust holds for each call: the answers that wait in the mailbox, and the texts of its requests that
+    /// are not answered yet.
+    queued: HashMap<u64, usize>,
+    /// The bytes of the text of each request (call, request) that is not answered yet: they leave `queued` with its
+    /// answer.
+    requests: HashMap<(u64, u64), usize>,
+    /// The calls whose bytes in Rust went over `answer_limit`: each ends `OutOfMemory`, and gets no more answers and
+    /// sends no more requests.
+    over: HashSet<u64>,
+    /// The gates of `__test.block`.
+    #[cfg(feature = "test-support")]
+    gates: HashMap<String, Receiver<()>>,
+    /// The flags of `__test.flag`.
+    #[cfg(feature = "test-support")]
+    flags: HashSet<String>,
+}
+
+impl Control {
+    fn new(answer_limit: usize) -> Control {
+        Control {
+            stop: AtomicBool::new(false),
+            recreations: AtomicU64::new(0),
+            kept: AtomicUsize::new(0),
+            loads: AtomicU64::new(0),
+            answer_limit,
+            state: Mutex::new(ControlState::default()),
+            #[cfg(feature = "test-support")]
+            reload_starts: ReloadStarts::default(),
+            #[cfg(feature = "test-support")]
+            drop_witness: Mutex::new(None),
+        }
+    }
+
+    /// Counts an answer of `bytes` for the call `call` that goes to the mailbox. False when the call is over the limit
+    /// (now or before): the answer is not queued, and the call ends `OutOfMemory`.
+    fn queue_answer(&self, call: u64, bytes: usize) -> bool {
+        self.count_bytes(&mut self.state(), call, bytes)
+    }
+
+    /// Adds `bytes` to the bytes that Rust holds for the call `call`. False when the call is over the limit (now or
+    /// before): the caller drops what it would have held.
+    fn count_bytes(&self, state: &mut ControlState, call: u64, bytes: usize) -> bool {
+        if state.over.contains(&call) {
+            return false;
+        }
+        let queued = state.queued.entry(call).or_default();
+        *queued = queued.saturating_add(bytes);
+        if *queued > self.answer_limit {
+            state.queued.remove(&call);
+            state.requests.retain(|(of, _), _| *of != call);
+            state.over.insert(call);
+            return false;
+        }
+        true
+    }
+
+    /// The request `request` of the call `call` got its answer: the bytes of its text leave the count of the call.
+    fn answered(&self, call: u64, request: u64) {
+        let mut state = self.state();
+        if let Some(bytes) = state.requests.remove(&(call, request))
+            && let Some(queued) = state.queued.get_mut(&call)
+        {
+            *queued = queued.saturating_sub(bytes);
+            if *queued == 0 {
+                state.queued.remove(&call);
+            }
+        }
+    }
+
+    /// The thread took an answer of `bytes` of the call `call` from the mailbox.
+    pub(crate) fn took_answer(&self, call: u64, bytes: usize) {
+        let mut state = self.state();
+        if let Some(queued) = state.queued.get_mut(&call) {
+            *queued = queued.saturating_sub(bytes);
+            if *queued == 0 {
+                state.queued.remove(&call);
+            }
+        }
+    }
+
+    /// True when the answers of the call `call` went over the limit.
+    pub(crate) fn is_over(&self, call: u64) -> bool {
+        self.state().over.contains(&call)
+    }
+
+    /// Forgets the answer counts of a call that ended.
+    pub(crate) fn forget_answers(&self, call: u64) {
+        let mut state = self.state();
+        state.queued.remove(&call);
+        state.requests.retain(|(of, _), _| *of != call);
+        state.over.remove(&call);
+    }
+
+    /// The state. A panic of a thread that held the lock leaves it whole: each change is one statement.
+    fn state(&self) -> MutexGuard<'_, ControlState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Sends `event` to the call `call`; false when the call has no channel or its receiver is gone.
+    pub(crate) fn send(&self, call: u64, event: CallEvent) -> bool {
+        self.state().senders.get(&call).is_some_and(|sender| sender.send(event))
+    }
+
+    /// Keeps a primitive request of the turn that runs, for `take_outbox`. Its text counts against the memory limit of
+    /// its call until its answer (`answered`). False when the call is over the limit (now or before): the text is
+    /// dropped, and the call ends `OutOfMemory` (the interrupt handler fires while its JS runs; else at the end of the
+    /// turn).
+    fn queue_request(&self, call: u64, request: u64, text: String) -> bool {
+        let mut state = self.state();
+        if !self.count_bytes(&mut state, call, text.len()) {
+            return false;
+        }
+        state.requests.insert((call, request), text.len());
+        state.outbox.push((call, request, text));
+        true
+    }
+
+    /// The primitive requests that the turn made, in order.
+    pub(crate) fn take_outbox(&self) -> Vec<(u64, u64, String)> {
+        std::mem::take(&mut self.state().outbox)
+    }
+
+    /// Sends the end of the call `call`, and drops its channel. A caller that is gone gets nothing.
+    pub(crate) fn end(&self, call: u64, end: CallEnd) {
+        if let Some(sender) = self.state().senders.remove(&call) {
+            sender.send(CallEvent::Ended(end));
+        }
+    }
+
+    /// Drops the channel of the call `call` with no end.
+    pub(crate) fn forget(&self, call: u64) {
+        self.state().senders.remove(&call);
+    }
+
+    /// Drops the channel of each call.
+    pub(crate) fn disconnect_all(&self) {
+        let senders = std::mem::take(&mut self.state().senders);
+        drop(senders);
+    }
+
+    /// Sets the call whose JS runs now, and wakes each waker of `on_turn` when a turn starts.
+    pub(crate) fn set_running(&self, running: Option<(u64, Instant)>) {
+        let mut state = self.state();
+        state.running = running;
+        if running.is_some() {
+            for waker in &state.wakers {
+                waker.notify_one();
+            }
+        }
+    }
+
+    /// `Stop` when the stop flag is set, `Cut` when the owner cut the call whose JS runs now.
+    pub(crate) fn halt(&self) -> Option<Fired> {
+        if self.stop.load(Ordering::SeqCst) {
+            return Some(Fired::Stop);
+        }
+        let state = self.state();
+        let running = state.running.map(|(call, _)| call);
+        if running.is_some_and(|call| state.over.contains(&call)) {
+            return Some(Fired::Memory);
+        }
+        running.is_some_and(|call| state.cut.contains(&call)).then_some(Fired::Cut)
+    }
+
+    /// True when the stop flag is set.
+    pub(crate) fn stopping(&self) -> bool {
+        self.stop.load(Ordering::SeqCst)
+    }
+
+    /// Takes the cut of the call `call` (the thread serves it now).
+    pub(crate) fn take_cut(&self, call: u64) {
+        self.state().cut.remove(&call);
+    }
+
+    /// The receiver of the gate `name`.
+    #[cfg(feature = "test-support")]
+    fn take_gate(&self, name: &str) -> Option<Receiver<()>> {
+        self.state().gates.remove(name)
+    }
+
+    /// True when the flag `name` is set on this thread or for the process (`set_process_flag_for_tests`).
+    #[cfg(feature = "test-support")]
+    fn flag(&self, name: &str) -> bool {
+        self.state().flags.contains(name) || process_flags().lock().unwrap_or_else(PoisonError::into_inner).contains(name)
+    }
+}
+
+/// The flags of `__test.flag(name)` for each thread of the process: a thread that starts later (a restart of a slot of
+/// the pool) sees them at its load. A test uses a name of its own.
+#[cfg(feature = "test-support")]
+fn process_flags() -> &'static Mutex<HashSet<String>> {
+    static FLAGS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    FLAGS.get_or_init(Mutex::default)
+}
+
+/// Sets or clears the flag `name` of `__test.flag(name)` for each runtime thread of the process.
+#[cfg(feature = "test-support")]
+pub(crate) fn set_process_flag_for_tests(name: &str, on: bool) {
+    let mut flags = process_flags().lock().unwrap_or_else(PoisonError::into_inner);
+    if on {
+        flags.insert(name.to_string());
+    } else {
+        flags.remove(name);
+    }
+}
+
+/// A thread whose runtimes and their `Persistent` values must never be dropped (a drop after a panic can abort). The
+/// values of `__test.leak` are forgotten at the end of the thread too.
+struct Forgotten;
+
+impl Drop for Forgotten {
+    fn drop(&mut self) {
+        #[cfg(feature = "test-support")]
+        LEAKED.with(|leaked| std::mem::forget(leaked.take()));
+    }
+}
+
+#[cfg(feature = "test-support")]
+thread_local! {
+    /// The values of `__test.leak`: a cell of the thread that the rule of the drop does not clear.
+    static LEAKED: RefCell<Vec<Persistent<Object<'static>>>> = const { RefCell::new(Vec::new()) };
+}
+
+/// One runtime thread. Dropping it ends the thread.
+///
+/// The runtimes and their contexts never leave the thread: each request is a message. A write thread has one runtime
+/// that serves each call; a shared thread gives each call a runtime of its own (`RuntimeKind`). `start` gives the raw
+/// registration table of the load for `Registrations::check`.
+///
+/// The host never waits for the thread without a bound. The engine does not poll the interrupt handler in some of its
+/// native loops (`tests/native_loops.rs` lists the known ones: `join`, `sort`, a spread and others on a sparse array or
+/// an array-like with a length of 2^32 or more). When a load does not answer in its limit plus [`THREAD_GRACE`], or
+/// the thread does not end in [`THREAD_GRACE`] after a stop, the host abandons the thread: it does not join it, it logs
+/// the `error` event `runtime_thread_abandoned`, and [`abandoned_threads`] counts it. The load ends with
+/// `LoadError::Timeout`; the events channel of each call of the thread disconnects.
+///
+/// - A bounded native call that runs longer than the limit plus the grace is abandoned though it would end. Such a
+///   thread ends later by itself and frees its runtimes.
+/// - A call in an endless native loop holds one core and the memory of the runtimes of the thread until the process
+///   ends.
+///
+/// Only a patch of the engine (an interrupt poll in its loops) or a runtime in a separate process closes this class.
+/// The owner decides.
+pub struct RuntimeThread {
+    mailbox: Option<std::sync::mpsc::Sender<Message>>,
+    thread: Option<JoinHandle<()>>,
+    /// Disconnects when the thread returns.
+    ended: Receiver<()>,
+    control: Arc<Control>,
+    #[cfg(feature = "test-support")]
+    eval_limit: Duration,
+    #[cfg(feature = "test-support")]
+    ended_for_tests: Mutex<Option<Receiver<()>>>,
+}
+
+impl RuntimeThread {
+    /// Starts a write thread (`RuntimeKind::Write`), loads `bundle` in a new runtime on it, and returns the thread with
+    /// the raw registration table of the load. A load that fails ends the thread before this function returns, so its
+    /// runtime is dropped (or, when the thread does not answer, abandons it).
+    ///
+    /// # Errors
+    ///
+    /// The bundle does not parse, throws or rejects, leaves a rejection that it does not handle, or awaits a promise
+    /// that nothing resolves (`LoadError::Bundle`); it runs past `settings.load_limit` (`LoadError::Timeout`), also in
+    /// a native call that ends after the limit or that never ends (then the thread is abandoned); it runs past
+    /// `settings.memory_bytes` (`LoadError::MemoryLimit`); it makes more than `MAX_REGISTRATIONS` registrations
+    /// (`LoadError::Registration`); the module `ferrobase:server` fails (`LoadError::Glue`); QuickJS fails
+    /// (`LoadError::Engine`); or the thread does not start or ends (`LoadError::Thread`).
+    pub fn start(bundle: &Bundle, settings: &RuntimeSettings) -> Result<(RuntimeThread, Vec<RawRegistration>), LoadError> {
+        RuntimeThread::start_with_timer(bundle, settings, Arc::new(SystemTimer))
+    }
+
+    /// As `start`, with the clock of the thread: after the evaluation of the entry module and after the job drain, a
+    /// load that `timer` gives as past the load limit fails with `LoadError::Timeout` (a long native call does not stop
+    /// at the interrupt). The interrupt handler of the load uses the real clock; the interrupt handlers of the calls
+    /// use `timer`.
+    ///
+    /// # Errors
+    ///
+    /// As for `start`.
+    pub fn start_with_timer(
+        bundle: &Bundle,
+        settings: &RuntimeSettings,
+        timer: Arc<dyn HookTimer>,
+    ) -> Result<(RuntimeThread, Vec<RawRegistration>), LoadError> {
+        RuntimeThread::start_kind(bundle, settings, RuntimeKind::Write, timer)
+    }
+
+    /// As `start_with_timer`, for a kind. `start` and `start_with_timer` stay and mean `RuntimeKind::Write`.
+    /// A shared thread loads the bundle one time in a runtime that it then drops: the load gives the raw table.
+    ///
+    /// # Errors
+    ///
+    /// As for `start`. On a shared thread the load has the memory limit of a call. A source map of `bundle` that does
+    /// not parse is `LoadError::SourceMap`: the thread maps the stack of its own load events through it (spec 12.3).
+    pub fn start_kind(
+        bundle: &Bundle,
+        settings: &RuntimeSettings,
+        kind: RuntimeKind,
+        timer: Arc<dyn HookTimer>,
+    ) -> Result<(RuntimeThread, Vec<RawRegistration>), LoadError> {
+        let stacks = StackMap::of_bundle(bundle)?.map(Arc::new);
+        RuntimeThread::start_mapped(bundle, settings, kind, timer, stacks)
+    }
+
+    /// As `start_kind`, with the source map that the pool read one time for its generation.
+    pub(crate) fn start_mapped(
+        bundle: &Bundle,
+        settings: &RuntimeSettings,
+        kind: RuntimeKind,
+        timer: Arc<dyn HookTimer>,
+        stacks: Option<Arc<StackMap>>,
+    ) -> Result<(RuntimeThread, Vec<RawRegistration>), LoadError> {
+        RuntimeThread::spawn(Start { code: bundle.code.clone(), settings: *settings, kind, timer, stacks })
+    }
+
+    fn spawn(start: Start) -> Result<(RuntimeThread, Vec<RawRegistration>), LoadError> {
+        let (mailbox, inbox) = std::sync::mpsc::channel();
+        let (loaded, load_result) = std::sync::mpsc::sync_channel(1);
+        let (ended_sender, ended) = std::sync::mpsc::channel::<()>();
+        #[cfg(feature = "test-support")]
+        let (test_sender, test_ended) = std::sync::mpsc::channel::<()>();
+        let settings = start.settings;
+        let answer_limit = match start.kind {
+            RuntimeKind::Shared { call_memory_bytes, .. } => call_memory_bytes,
+            RuntimeKind::Write => settings.memory_bytes,
+        };
+        let control = Arc::new(Control::new(answer_limit));
+        let thread_control = control.clone();
+        // The events of server code go to the subscriber of the thread that starts the runtime.
+        let dispatch = tracing::dispatcher::get_default(Clone::clone);
+        let thread = std::thread::Builder::new()
+            .name("ferrobase-js".to_string())
+            .stack_size(THREAD_STACK_BYTES)
+            .spawn(move || {
+                let _ended = ended_sender;
+                #[cfg(feature = "test-support")]
+                let _test_ended = test_sender;
+                let _dispatch = tracing::dispatcher::set_default(&dispatch);
+                let _forgotten = Forgotten;
+                serve(&start, inbox, &loaded, &thread_control);
+            })
+            .map_err(|error| LoadError::Thread(error.to_string()))?;
+        let mut runtime = RuntimeThread {
+            mailbox: Some(mailbox),
+            thread: Some(thread),
+            ended,
+            control,
+            #[cfg(feature = "test-support")]
+            eval_limit: settings.load_limit,
+            #[cfg(feature = "test-support")]
+            ended_for_tests: Mutex::new(Some(test_ended)),
+        };
+        let answer = match settings.load_limit.checked_add(THREAD_GRACE) {
+            Some(wait) => load_result.recv_timeout(wait),
+            // A limit too large for a `Duration` is a limit that never comes.
+            None => load_result.recv().map_err(|_| RecvTimeoutError::Disconnected),
+        };
+        match answer {
+            Ok(Ok(raw)) => Ok((runtime, raw)),
+            Ok(Err(error)) => Err(error),
+            Err(RecvTimeoutError::Timeout) => {
+                runtime.abandon("load");
+                Err(LoadError::Timeout(settings.load_limit))
+            }
+            Err(RecvTimeoutError::Disconnected) => Err(LoadError::Thread("the runtime thread ended before its load ended".to_string())),
+        }
+    }
+
+    /// Starts a call. The events of the call come on `call.events`.
+    ///
+    /// # Errors
+    ///
+    /// The thread ended.
+    pub fn begin(&self, call: CallStart) -> Result<(), ThreadGone> {
+        let CallStart { id, parent, target, input, origin: _, deadline, events, trace } = call;
+        // The owner holds the channel, so that it disconnects when the thread is abandoned.
+        self.control.state().senders.insert(id, events);
+        let sent = self.message(Message::Begin(Begun { id, parent, target, input, deadline, trace }));
+        if sent.is_err() {
+            self.control.forget(id);
+        }
+        sent
+    }
+
+    /// The answer to a `CallEvent::Request`. An answer for a call that ended or was cut is dropped.
+    ///
+    /// The answers that wait in the mailbox count against the memory limit of their call (the M5 ruling). An answer
+    /// that takes the call over the limit, and each later one, is not queued: the thread ends the call `OutOfMemory`
+    /// (at once when its JS runs, else at the next message of the call), and the caller stops serving it
+    /// (`call_over`).
+    ///
+    /// # Errors
+    ///
+    /// The thread ended.
+    pub fn answer(&self, call: u64, request: u64, text: String) -> Result<(), ThreadGone> {
+        // The text of the request leaves the count of the call, and its answer comes in.
+        self.control.answered(call, request);
+        if self.control.queue_answer(call, text.len()) {
+            self.message(Message::Answer { call, request, text })
+        } else {
+            self.message(Message::Answer { call, request, text: String::new() })
+        }
+    }
+
+    /// True when the answers of the call `call` went over its memory limit: the caller serves it no more.
+    #[must_use]
+    pub fn call_over(&self, call: u64) -> bool {
+        self.control.is_over(call)
+    }
+
+    /// Ends a call. When it waits: no JS of it runs after this. When it runs: the interrupt handler stops its JS.
+    /// The call sends `Ended(Timeout(TimeoutOf::Call))`. A cut of a call that ended does nothing.
+    ///
+    /// # Errors
+    ///
+    /// The thread ended.
+    pub fn cut(&self, call: u64) -> Result<(), ThreadGone> {
+        self.control.state().cut.insert(call);
+        self.message(Message::Cut { call })
+    }
+
+    /// The call and the end of the turn that runs now; `None` when the thread runs no JS. For the watchdog.
+    #[must_use]
+    pub fn running(&self) -> Option<(u64, Instant)> {
+        self.control.state().running
+    }
+
+    /// Wakes `waker` at each start of a turn of this thread. For the watchdog.
+    pub fn on_turn(&self, waker: Arc<tokio::sync::Notify>) {
+        self.control.state().wakers.push(waker);
+    }
+
+    /// The control of the thread, for a wait of a test that must not hold the lock of the thread's owner.
+    #[cfg(feature = "test-support")]
+    pub(crate) fn control(&self) -> Arc<Control> {
+        self.control.clone()
+    }
+
+    /// How many times the thread made its runtime again (a write thread only; a shared thread gives 0).
+    #[must_use]
+    pub fn recreations(&self) -> u64 {
+        self.control.recreations.load(Ordering::SeqCst)
+    }
+
+    /// The runtimes of this thread that it kept aside. On a shared thread each one holds one of `calls`.
+    #[must_use]
+    pub fn kept(&self) -> usize {
+        self.control.kept.load(Ordering::SeqCst)
+    }
+
+    fn message(&self, message: Message) -> Result<(), ThreadGone> {
+        match &self.mailbox {
+            Some(mailbox) if mailbox.send(message).is_ok() => Ok(()),
+            _ => Err(ThreadGone),
+        }
+    }
+
+    /// Gives up the thread: it is not joined, nothing is sent to it again, and the events channel of each of its calls
+    /// disconnects.
+    fn abandon(&mut self, during: &'static str) {
+        self.mailbox = None;
+        self.thread = None;
+        self.control.disconnect_all();
+        let abandoned = ABANDONED.fetch_add(1, Ordering::SeqCst) + 1;
+        tracing::error!(
+            during,
+            abandoned,
+            "runtime_thread_abandoned: the runtime thread did not answer in its limit; it keeps one core busy until the process ends"
+        );
+    }
+
+    /// Evaluates `script` as a global script on the write runtime, under the load limit of the runtime, runs the jobs
+    /// that it leaves, and gives its value as text; a promise gives the value that it resolves to. The error is the
+    /// text of the thrown value. The wait for the answer has the limit plus [`THREAD_GRACE`].
+    ///
+    /// # Errors
+    ///
+    /// The script throws or rejects, the thread does not answer in time, the thread has no write runtime, or the
+    /// thread ended.
+    #[cfg(feature = "test-support")]
+    pub fn eval_for_tests(&self, script: &str) -> Result<String, String> {
+        let (reply, answer) = std::sync::mpsc::channel();
+        self.message(Message::Eval { script: script.to_string(), limit: self.eval_limit, reply }).map_err(|gone| gone.to_string())?;
+        let wait = self.eval_limit.saturating_add(THREAD_GRACE);
+        answer.recv_timeout(wait).map_err(|error| format!("the runtime thread did not answer: {error}"))?
+    }
+
+    /// Calls, from JS, a host function that panics. The panic does not unwind across the C frames of QuickJS: the
+    /// binding catches it and resumes it on the runtime thread, which ends.
+    ///
+    /// # Errors
+    ///
+    /// The thread ended (the expected result), or the thread did not start.
+    #[cfg(feature = "test-support")]
+    pub fn panic_in_host_for_tests(&self) -> Result<String, String> {
+        let (reply, answer) = std::sync::mpsc::channel();
+        self.message(Message::PanicInHost { reply }).map_err(|gone| gone.to_string())?;
+        answer.recv_timeout(THREAD_GRACE).map_err(|error| format!("the runtime thread did not answer: {error}"))?
+    }
+
+    /// The `malloc_size` of the runtime of the call `call` (on a write thread: of the write runtime), for the
+    /// measurement of `examples/call_load.rs`. `None` when the call has no runtime, or the thread does not answer in
+    /// [`THREAD_GRACE`].
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn call_memory_for_tests(&self, call: u64) -> Option<i64> {
+        let (reply, answer) = std::sync::mpsc::channel();
+        self.message(Message::CallMemory { call, reply }).ok()?;
+        answer.recv_timeout(THREAD_GRACE).ok().flatten()
+    }
+
+    /// A channel that disconnects when the thread returns; `None` after the first call.
+    #[cfg(feature = "test-support")]
+    pub fn ended_for_tests(&self) -> Option<Receiver<()>> {
+        self.ended_for_tests.lock().ok().and_then(|mut ended| ended.take())
+    }
+
+    /// The gate `name` of `__test.block(name)`: the JS that calls it waits until the test sends on the result.
+    #[cfg(feature = "test-support")]
+    pub fn gate_for_tests(&self, name: &str) -> std::sync::mpsc::Sender<()> {
+        let (open, gate) = std::sync::mpsc::channel();
+        self.control.state().gates.insert(name.to_string(), gate);
+        open
+    }
+
+    /// Sets or clears the flag `name` of `__test.flag(name)`.
+    #[cfg(feature = "test-support")]
+    pub fn set_flag_for_tests(&self, name: &str, on: bool) {
+        let mut state = self.control.state();
+        if on {
+            state.flags.insert(name.to_string());
+        } else {
+            state.flags.remove(name);
+        }
+    }
+}
+
+impl Drop for RuntimeThread {
+    fn drop(&mut self) {
+        #[cfg(feature = "test-support")]
+        if let Some(witness) = self.control.drop_witness.lock().unwrap_or_else(PoisonError::into_inner).take() {
+            let _ = witness.send(std::thread::current().name().unwrap_or("").to_string());
+        }
+        // The flag stops JS that runs now, before the join.
+        self.control.stop.store(true, Ordering::SeqCst);
+        if let Some(mailbox) = self.mailbox.take() {
+            // A thread that ended already has no receiver; the wait below then ends at once.
+            let _ = mailbox.send(Message::Stop);
+        }
+        let Some(thread) = self.thread.take() else {
+            return;
+        };
+        match self.ended.recv_timeout(THREAD_GRACE) {
+            // The thread returned (or panicked): the join does not wait. A panic was already printed.
+            Ok(()) | Err(RecvTimeoutError::Disconnected) => {
+                let _ = thread.join();
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                self.thread = Some(thread);
+                self.abandon("stop");
+            }
+        }
+    }
+}
+
+/// The body of a runtime thread: the load, then the mailbox until `Stop`, the drop of the owner, or a panic.
+fn serve(
+    start: &Start,
+    inbox: Receiver<Message>,
+    loaded: &std::sync::mpsc::SyncSender<Result<Vec<RawRegistration>, LoadError>>,
+    control: &Arc<Control>,
+) {
+    let tokio = match tokio::runtime::Builder::new_current_thread().build() {
+        Ok(tokio) => tokio,
+        Err(error) => {
+            let _ = loaded.send(Err(LoadError::Thread(error.to_string())));
+            return;
+        }
+    };
+    let mut engine = match tokio.block_on(Engine::start(start, control.clone())) {
+        Ok((engine, raw)) => {
+            if loaded.send(Ok(raw)).is_err() {
+                tokio.block_on(engine.stop());
+                return;
+            }
+            engine
+        }
+        Err(error) => {
+            let _ = loaded.send(Err(error));
+            return;
+        }
+    };
+    loop {
+        // The owner always sends `Stop` before it drops the mailbox.
+        let message = inbox.recv().unwrap_or(Message::Stop);
+        let served = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| tokio.block_on(engine.handle(message))));
+        match served {
+            Ok(true) => {}
+            Ok(false) => break,
+            Err(_) => {
+                // The Rust state of the thread is not trusted after a panic: each started call ends, and the thread
+                // ends with its runtimes, which it forgets (a drop after a panic can abort).
+                engine.after_panic();
+                drop(inbox);
+                control.disconnect_all();
+                std::mem::forget(engine);
+                return;
+            }
+        }
+    }
+    tokio.block_on(engine.stop());
+    drop(inbox);
+    control.disconnect_all();
+}
+
+/// The budget of log text of a top-level call or of a load.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Budget {
+    /// The bytes of log text so far.
+    pub(crate) logged: usize,
+    /// True when the budget is spent.
+    pub(crate) spent: bool,
+}
+
+/// The resolve and reject functions of the open requests of a runtime, by call and request.
+type Requests = BTreeMap<(u64, u64), (Persistent<Function<'static>>, Persistent<Function<'static>>)>;
+
+/// What the native functions of `ferrobase:server` of one runtime share with the engine.
+///
+/// The native closures of the runtime hold this state, and it holds JS values of the runtime: the resolve and reject
+/// functions of open requests and the entry function of the calls. These are a cycle that the GC of QuickJS cannot
+/// see. The engine removes each of them before the drop of the context (`clear_values`), so the drop of the runtime
+/// finds none.
+pub(crate) struct State {
+    /// True while the entry module loads: only then does a registration count.
+    pub(crate) open: Cell<bool>,
+    /// The registrations of the load, in the order of the calls.
+    pub(crate) raw: RefCell<Vec<RawRegistration>>,
+    /// The position of the first registration past `MAX_REGISTRATIONS`.
+    pub(crate) too_many: RefCell<Option<String>>,
+    /// The log budget of the call or the load that runs now.
+    pub(crate) budget: Cell<Budget>,
+    /// Promise rejections that nothing handles now: +1 for each one that QuickJS reports, -1 when it is handled later.
+    pub(crate) unhandled: Cell<i64>,
+    /// The reason of the last rejection that was not handled.
+    pub(crate) rejection: RefCell<Option<String>>,
+    /// True when a rejection that nothing handled was the out-of-memory error.
+    pub(crate) out_of_memory: Cell<bool>,
+    /// The call whose JS runs now.
+    pub(crate) call: Cell<Option<u64>>,
+    /// The id of the next request of the runtime.
+    next_request: Cell<u64>,
+    /// The open requests.
+    requests: RefCell<Requests>,
+    /// The entry function of the calls, which `ferrobase:server` gives at its load.
+    entry: RefCell<Option<Persistent<Function<'static>>>>,
+    /// The maker of the ids of `newId()`: they go up within the runtime.
+    ids: RefCell<ferrobase_data::UlidMaker>,
+    control: Arc<Control>,
+}
+
+/// A text field of a registration record, read with a limit on its length before any copy to Rust.
+enum Bounded {
+    /// Not a text.
+    Absent,
+    /// A text within the limit.
+    Text(String),
+    /// A text longer than the limit; it is not copied.
+    TooLong,
+}
+
+/// The text `value` when it has at most `limit` bytes of UTF-8. The length is read from the engine's own conversion
+/// (in the memory of the runtime, under its limit) before a Rust string is made.
+fn bounded(value: &Value<'_>, limit: usize) -> rquickjs::Result<Bounded> {
+    let Some(text) = value.as_string() else {
+        return Ok(Bounded::Absent);
+    };
+    let converted = text.clone().to_cstring()?;
+    let bytes = converted.as_bytes();
+    if bytes.len() > limit {
+        return Ok(Bounded::TooLong);
+    }
+    Ok(Bounded::Text(crate::error::wtf8_lossy(bytes)))
+}
+
+/// The first `limit` bytes of the text `value` at most (a cut character becomes U+FFFD), with no copy of the rest.
+fn cut_text(value: &Value<'_>, limit: usize) -> rquickjs::Result<Option<String>> {
+    let Some(text) = value.as_string() else {
+        return Ok(None);
+    };
+    let converted = text.clone().to_cstring()?;
+    let bytes = converted.as_bytes();
+    Ok(Some(crate::error::wtf8_lossy(&bytes[..bytes.len().min(limit)])))
+}
+
+/// The text `value` cut to at most `limit` bytes at a character border, with no copy of the rest, and true when it was
+/// cut. `None` when `value` is not a text.
+fn log_text(value: &Value<'_>, limit: usize) -> rquickjs::Result<Option<(String, bool)>> {
+    let Some(text) = value.as_string() else {
+        return Ok(None);
+    };
+    let converted = text.clone().to_cstring()?;
+    let bytes = converted.as_bytes();
+    let cut = bytes.len() > limit;
+    let head = &bytes[..bytes.len().min(limit)];
+    let text = match std::str::from_utf8(head) {
+        Ok(text) => text.to_string(),
+        // The limit fell inside a character: the text ends before it.
+        Err(error) if error.error_len().is_none() => crate::error::wtf8_lossy(&head[..error.valid_up_to()]),
+        // A lone surrogate is one U+FFFD (review 6 of 3a, item 6).
+        Err(_) => crate::error::wtf8_lossy(head),
+    };
+    Ok(Some((text, cut)))
+}
+
+/// The text of a field that must be a short text, or a native error.
+fn field_text(record: &Object<'_>, name: &'static str) -> rquickjs::Result<String> {
+    match bounded(&record.get::<_, Value>(name)?, MAX_FIELD_NAME_BYTES)? {
+        Bounded::Text(text) => Ok(text),
+        Bounded::Absent | Bounded::TooLong => Err(native_error("register", "a field of the registration record is not valid")),
+    }
+}
+
+/// The longest text of the `kind` and `tooLong` fields of a registration record of `server_module.js`.
+const MAX_FIELD_NAME_BYTES: usize = 16;
+
+impl State {
+    pub(crate) fn new(control: Arc<Control>) -> State {
+        State {
+            open: Cell::new(false),
+            raw: RefCell::default(),
+            too_many: RefCell::default(),
+            budget: Cell::default(),
+            unhandled: Cell::new(0),
+            rejection: RefCell::default(),
+            out_of_memory: Cell::new(false),
+            call: Cell::new(None),
+            next_request: Cell::new(0),
+            requests: RefCell::default(),
+            entry: RefCell::default(),
+            ids: RefCell::default(),
+            control,
+        }
+    }
+
+    /// The native `newId()`: a ULID of the time now; two ids of one runtime go up (spec 6.7).
+    fn new_id(&self) -> rquickjs::Result<String> {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |since| u64::try_from(since.as_millis()).unwrap_or(u64::MAX));
+        let mut failed = None;
+        let id = self.ids.borrow_mut().next(now_ms, |bytes| {
+            if let Err(error) = getrandom::fill(bytes) {
+                failed = Some(error);
+            }
+        });
+        match failed {
+            Some(error) => Err(native_error("newId", &format!("no random bytes: {error}"))),
+            None => Ok(id),
+        }
+    }
+
+    /// The native `register`: the index of the registration, -1 when the table is closed, -2 past
+    /// `MAX_REGISTRATIONS`. The record is an object with no prototype that `server_module.js` makes, so each read is
+    /// of an own data property.
+    fn register(&self, record: &Object<'_>) -> rquickjs::Result<i64> {
+        if !self.open.get() {
+            return Ok(-1);
+        }
+        let position = cut_text(&record.get::<_, Value>("position")?, MAX_POSITION_BYTES)?.unwrap_or_else(|| "unknown".to_string());
+        let position = escape_control(&position, MAX_POSITION_BYTES);
+        if self.raw.borrow().len() >= MAX_REGISTRATIONS {
+            self.too_many.borrow_mut().get_or_insert(position);
+            return Ok(-2);
+        }
+        let kind = RegistrationKind::of_name(&field_text(record, "kind")?)
+            .ok_or_else(|| native_error("register", "an unknown registration kind"))?;
+        // The name of a field that `server_module.js` found too long and did not send.
+        let mut too_long = match bounded(&record.get::<_, Value>("tooLong")?, MAX_FIELD_NAME_BYTES)? {
+            Bounded::Text(name) => too_long_name(&name),
+            Bounded::Absent | Bounded::TooLong => None,
+        };
+        let mut text = |name: &'static str, limit: usize| -> rquickjs::Result<Option<String>> {
+            Ok(match bounded(&record.get::<_, Value>(name)?, limit)? {
+                Bounded::Text(text) => Some(text),
+                Bounded::Absent => None,
+                Bounded::TooLong => {
+                    too_long.get_or_insert(name);
+                    None
+                }
+            })
+        };
+        let collection = text("collection", MAX_ADDRESS_BYTES)?;
+        let operation = text("operation", MAX_OPERATION_BYTES)?;
+        let job = text("job", MAX_JOB_NAME_BYTES)?;
+        let attempts: Option<f64> = record.get::<_, Value>("attempts")?.as_number();
+        let function = record.get::<_, Value>("function")?.as_bool().unwrap_or(false);
+        let mut raw = self.raw.borrow_mut();
+        let index = i64::try_from(raw.len()).map_err(|_| native_error("register", "too many registrations"))?;
+        raw.push(RawRegistration { kind, collection, operation, job, attempts, function, position, too_long });
+        Ok(index)
+    }
+
+    /// The native `log`: one event with the target `ferrobase::server_code`, inside the log budget of the call. Each
+    /// text is cut at a character border and stays as server code gave it: the text format of the binary quotes and
+    /// escapes each field one time, so one call gives one line, and the JSON format keeps the text (review 6 of 3a,
+    /// item 5). `flags` comes from `server_module.js`: 1 when it cut `extra`, 2 when JSON could not write it. An `extra`
+    /// that either side cut gets the field `extra_cut = true`; one that JSON could not write gets `extra_invalid = true`.
+    fn log(&self, level: &str, (context, message, extra): (&Value<'_>, &Value<'_>, &Value<'_>), flags: i32) -> rquickjs::Result<()> {
+        let field = |value: &Value<'_>| -> rquickjs::Result<Option<(String, bool)>> { log_text(value, MAX_LOG_TEXT_BYTES) };
+        let context = field(context)?.map(|(text, _)| text).unwrap_or_default();
+        let message = field(message)?.map(|(text, _)| text).unwrap_or_default();
+        let extra = field(extra)?;
+        let extra_cut = (extra.as_ref().is_some_and(|(_, cut)| *cut) || flags & 1 != 0).then_some(true);
+        let extra_invalid = (flags & 2 != 0).then_some(true);
+        let extra = extra.map(|(text, _)| text);
+        let size = context.len() + message.len() + extra.as_ref().map_or(0, String::len);
+        let mut budget = self.budget.get();
+        // After the budget is spent, each later log call of the call is dropped, also a short one that would fit.
+        if budget.spent {
+            return Ok(());
+        }
+        let logged = budget.logged.saturating_add(size);
+        if logged > LOG_BUDGET_BYTES {
+            if !budget.spent {
+                budget.spent = true;
+                self.budget.set(budget);
+                tracing::warn!(
+                    budget = LOG_BUDGET_BYTES,
+                    "log_budget_spent: the server code logged more text than the budget of one call; later log calls of the call are dropped"
+                );
+            }
+            return Ok(());
+        }
+        budget.logged = logged;
+        self.budget.set(budget);
+        let (context, message, extra) = (context.as_str(), message.as_str(), extra.as_deref());
+        // The target is a fixed text, not the module path: `RUST_LOG=ferrobase::server_code=debug` sets the level of
+        // server code alone.
+        match level {
+            "debug" => tracing::debug!(target: "ferrobase::server_code", context, message, extra, extra_cut, extra_invalid),
+            "info" => tracing::info!(target: "ferrobase::server_code", context, message, extra, extra_cut, extra_invalid),
+            "warn" => tracing::warn!(target: "ferrobase::server_code", context, message, extra, extra_cut, extra_invalid),
+            "error" => tracing::error!(target: "ferrobase::server_code", context, message, extra, extra_cut, extra_invalid),
+            _ => return Err(native_error("log", "an unknown log level")),
+        }
+        Ok(())
+    }
+
+    /// The promise rejection tracker: counts the rejections that nothing handles.
+    fn track_rejection(&self, reason: Value<'_>, handled: bool) {
+        if handled {
+            self.unhandled.set(self.unhandled.get() - 1);
+            return;
+        }
+        self.unhandled.set(self.unhandled.get() + 1);
+        match Thrown::read(reason, false) {
+            Thrown::OutOfMemory => self.out_of_memory.set(true),
+            Thrown::Message(message) => *self.rejection.borrow_mut() = Some(cut(message, crate::error::MAX_THROWN_BYTES)),
+        }
+    }
+
+    /// Sets the counts of the rejection tracker back, for a new load or a new top-level call.
+    pub(crate) fn reset_rejections(&self) {
+        self.unhandled.set(0);
+        *self.rejection.borrow_mut() = None;
+        self.out_of_memory.set(false);
+    }
+
+    /// True when, since the last reset, the out-of-memory error rejected a promise that had no handler at that moment
+    /// (a promise reaction at the limit). A later adoption of the promise does not clear it: the limit was reached in
+    /// work of the call that did not catch it. A call that catches the `null` form itself (a `try`/`catch`, or a
+    /// handler that it attached before the rejection) does not set it.
+    pub(crate) fn out_of_memory_unhandled(&self) -> bool {
+        self.out_of_memory.get()
+    }
+
+    /// The id of a new request of the call that runs now, and the call; an error when no call runs.
+    fn new_request(&self, function: &'static str) -> rquickjs::Result<(u64, u64)> {
+        let call = self.call.get().ok_or_else(|| native_error(function, "no call runs"))?;
+        let request = self.next_request.get();
+        self.next_request.set(request + 1);
+        Ok((call, request))
+    }
+
+    /// The native `request(text)`: a promise that the answer of the caller resolves. The request goes to the caller at
+    /// the end of the turn, and only while its call lives: a request of a call that ended in the same turn (a promise
+    /// that the call did not await) is never served (spec 7.3).
+    fn request<'js>(&self, ctx: &Ctx<'js>, text: String) -> rquickjs::Result<Promise<'js>> {
+        if self.open.get() {
+            return Err(native_error("request", "a primitive does not work while the entry module loads"));
+        }
+        let (call, request) = self.new_request("request")?;
+        // The text counts against the memory limit of the call while Rust holds it (final review of 3a, item 3). Over
+        // the limit it is dropped here, and the call ends `OutOfMemory`.
+        if !self.control.queue_request(call, request, text) {
+            return Err(native_error("request", "the call is over its memory limit"));
+        }
+        let (promise, resolve, reject) = ctx.promise()?;
+        self.requests.borrow_mut().insert((call, request), (Persistent::save(ctx, resolve), Persistent::save(ctx, reject)));
+        Ok(promise)
+    }
+
+    /// True when the request `request` of the call `call` is open.
+    pub(crate) fn has_request(&self, call: u64, request: u64) -> bool {
+        self.requests.borrow().contains_key(&(call, request))
+    }
+
+    /// True when the call `call` has an open request.
+    pub(crate) fn has_requests(&self, call: u64) -> bool {
+        self.requests.borrow().range((call, 0)..=(call, u64::MAX)).next().is_some()
+    }
+
+    /// Takes the resolve and reject functions of an open request.
+    pub(crate) fn take_request(&self, call: u64, request: u64) -> Option<(Persistent<Function<'static>>, Persistent<Function<'static>>)> {
+        self.requests.borrow_mut().remove(&(call, request))
+    }
+
+    /// Drops the open requests of the call `call`: no JS that awaits them runs again.
+    pub(crate) fn drop_requests(&self, call: u64) {
+        let dropped: Vec<_> = {
+            let mut requests = self.requests.borrow_mut();
+            let keys: Vec<(u64, u64)> = requests.range((call, 0)..=(call, u64::MAX)).map(|(key, _)| *key).collect();
+            keys.into_iter().filter_map(|key| requests.remove(&key)).collect()
+        };
+        drop(dropped);
+    }
+
+    /// The entry function of the calls.
+    pub(crate) fn entry(&self) -> Option<Persistent<Function<'static>>> {
+        self.entry.borrow().clone()
+    }
+
+    /// Drops each JS value that this state holds: the open requests and the entry function (the rule of the drop,
+    /// step 1).
+    pub(crate) fn clear_values(&self) {
+        let requests = std::mem::take(&mut *self.requests.borrow_mut());
+        drop(requests);
+        let entry = self.entry.borrow_mut().take();
+        drop(entry);
+    }
+}
+
+/// The static name of a field that `server_module.js` reports as too long.
+fn too_long_name(name: &str) -> Option<&'static str> {
+    match name {
+        "collection" => Some("collection"),
+        "operation" => Some("operation"),
+        "job" => Some("job"),
+        _ => None,
+    }
+}
+
+pub(crate) fn native_error(function: &'static str, message: &str) -> rquickjs::Error {
+    rquickjs::Error::new_from_js_message("ferrobase:server", function, message)
+}
+
+/// The native `randomBytes`: `count` random bytes from the operating system, at most 65,536.
+fn random_bytes(ctx: Ctx<'_>, count: usize) -> rquickjs::Result<ArrayBuffer<'_>> {
+    if count > 65536 {
+        return Err(native_error("randomBytes", "more than 65536 bytes"));
+    }
+    let mut bytes = vec![0_u8; count];
+    getrandom::fill(&mut bytes).map_err(|error| native_error("randomBytes", &error.to_string()))?;
+    ArrayBuffer::new(ctx, bytes)
+}
+
+/// Sets the global `__ferrobaseNative`, which the module `ferrobase:server` takes and removes.
+pub(crate) fn set_natives<'js>(ctx: &Ctx<'js>, state: &Rc<State>) -> rquickjs::Result<()> {
+    let natives = Object::new(ctx.clone())?;
+    let registrations = state.clone();
+    natives.set("register", Function::new(ctx.clone(), move |record: Object<'_>| registrations.register(&record))?)?;
+    let log = state.clone();
+    natives.set(
+        "log",
+        Function::new(ctx.clone(), move |level: String, context: Value<'_>, message: Value<'_>, extra: Value<'_>, flags: Value<'_>| {
+            log.log(&level, (&context, &message, &extra), flags.as_int().unwrap_or(0))
+        })?,
+    )?;
+    natives.set("randomBytes", Function::new(ctx.clone(), random_bytes)?)?;
+    let ids = state.clone();
+    natives.set("newId", Function::new(ctx.clone(), move || ids.new_id())?)?;
+    // The ids of a job run (spec 11.4): the same in each run of the job.
+    natives.set(
+        "jobId",
+        Function::new(ctx.clone(), |job: String, label: String| {
+            ferrobase_data::job_ulid(&job, &label).ok_or_else(|| native_error("newId", "the id of the job run is not a ULID"))
+        })?,
+    )?;
+    let calls = state.clone();
+    // A load of a call runtime runs inside its call (spec 7.2), but a primitive does not work while the entry module
+    // loads: each runtime must get the same table, and a load must make no request.
+    natives.set("inCall", Function::new(ctx.clone(), move || calls.call.get().is_some() && !calls.open.get())?)?;
+    let requests = state.clone();
+    natives.set(
+        "request",
+        Function::new(ctx.clone(), move |ctx: Ctx<'js>, text: String| -> rquickjs::Result<Promise<'js>> { requests.request(&ctx, text) })?,
+    )?;
+    let entry = state.clone();
+    natives.set(
+        "setEntry",
+        Function::new(ctx.clone(), move |ctx: Ctx<'js>, function: Function<'js>| {
+            *entry.entry.borrow_mut() = Some(Persistent::save(&ctx, function));
+        })?,
+    )?;
+    #[cfg(feature = "test-support")]
+    natives.set("test", test_natives(ctx, state)?)?;
+    ctx.globals().set("__ferrobaseNative", natives)
+}
+
+/// The natives of `__test` (feature `test-support`).
+#[cfg(feature = "test-support")]
+fn test_natives<'js>(ctx: &Ctx<'js>, state: &Rc<State>) -> rquickjs::Result<Object<'js>> {
+    let test = Object::new(ctx.clone())?;
+    let mark = state.clone();
+    test.set(
+        "mark",
+        Function::new(ctx.clone(), move |text: String| -> rquickjs::Result<()> {
+            let (call, request) = mark.new_request("mark")?;
+            mark.control.send(call, CallEvent::Request { request, text });
+            Ok(())
+        })?,
+    )?;
+    let block = state.clone();
+    test.set(
+        "block",
+        Function::new(ctx.clone(), move |name: String| -> rquickjs::Result<()> {
+            let (call, request) = block.new_request("block")?;
+            let gate = block.control.take_gate(&name).ok_or_else(|| native_error("block", "no gate of this name"))?;
+            block.control.send(call, CallEvent::Request { request, text: format!("block:{name}") });
+            gate.recv().map_err(|_| native_error("block", "the gate was dropped"))
+        })?,
+    )?;
+    let loads = state.clone();
+    test.set("loads", Function::new(ctx.clone(), move || loads.control.loads.load(Ordering::SeqCst))?)?;
+    let flags = state.clone();
+    test.set("flag", Function::new(ctx.clone(), move |name: String| flags.control.flag(&name))?)?;
+    test.set("panic", Function::new(ctx.clone(), || -> rquickjs::Result<()> { panic!("__test.panic() in a native function") })?)?;
+    test.set(
+        "leak",
+        Function::new(ctx.clone(), |ctx: Ctx<'_>| -> rquickjs::Result<()> {
+            let object = Object::new(ctx.clone())?;
+            let saved = Persistent::save(&ctx, object);
+            LEAKED.with(|leaked| leaked.borrow_mut().push(saved));
+            Ok(())
+        })?,
+    )?;
+    Ok(test)
+}
+
+/// The rejection tracker of a runtime.
+pub(crate) fn rejection_tracker(state: &Rc<State>) -> rquickjs::runtime::RejectionTracker {
+    let tracker = state.clone();
+    Box::new(move |_ctx, _promise, reason, handled| tracker.track_rejection(reason, handled))
+}
+
+/// The load error of a thrown value of the server bundle.
+pub(crate) fn load_error(thrown: Thrown, memory: usize) -> LoadError {
+    match thrown {
+        Thrown::OutOfMemory => LoadError::MemoryLimit { bytes: memory },
+        Thrown::Message(message) => LoadError::Bundle(message),
+    }
+}
+
+/// The text of a value of `eval_for_tests`.
+#[cfg(feature = "test-support")]
+pub(crate) fn text_of(value: Value<'_>) -> Result<String, String> {
+    value.get::<rquickjs::Coerced<String>>().map(|text| text.0).map_err(|error| error.to_string())
+}
+
+#[cfg(feature = "test-support")]
+pub(crate) fn thrown_text(thrown: Thrown) -> String {
+    match thrown {
+        Thrown::OutOfMemory => "out of memory".to_string(),
+        Thrown::Message(message) => message,
+    }
+}
+
+/// The deadline of the running script of `evaluate_pure`, `None` when no script runs.
+pub(crate) type Deadline = Arc<Mutex<Option<Instant>>>;
+
+/// A runtime with the memory limit of `evaluate_pure`, and an interrupt handler that stops a script
+/// at the deadline and sets the flag, so that a timeout is told apart from a thrown error.
+pub(crate) fn limited_runtime() -> Result<(Runtime, Deadline, Arc<AtomicBool>), LoadError> {
+    let runtime = Runtime::new()?;
+    runtime.set_memory_limit(MEMORY_LIMIT);
+    let deadline: Deadline = Arc::new(Mutex::new(None));
+    let interrupted = Arc::new(AtomicBool::new(false));
+    {
+        let deadline = deadline.clone();
+        let interrupted = interrupted.clone();
+        runtime.set_interrupt_handler(Some(Box::new(move || {
+            let past = deadline.lock().map_or(true, |d| d.is_some_and(|d| Instant::now() >= d));
+            if past {
+                interrupted.store(true, Ordering::SeqCst);
+            }
+            past
+        })));
+    }
+    Ok((runtime, deadline, interrupted))
+}

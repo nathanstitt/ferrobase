@@ -1,10 +1,14 @@
-# Spike S4, part 2 (app/queue.tsx), after queue-write.yaml and with the runner's server: start the app with its data.
-# The queue loads the two stored writes and sends them; the server applies them, and the subscription of notes/notes
-# shows its two rows.
+# Spike S4, part 2 (app/queue.tsx), after queue-write.yaml and with the runner's sync server: start the app with its
+# data (no link: the app keeps the update server of queue-write.yaml), and wait until the updates module says
+# `current`. The queue loads the two stored writes and sends them; the server applies them, and the subscription of
+# notes/notes shows its two rows.
 appId: ${APP_ID}
 ---
 - launchApp:
     clearState: false
+- extendedWaitUntil:
+    visible: "ota:current"
+    timeout: 15000
 - tapOn:
     id: "go-queue"
 - assertVisible: "entries:0 mode:persistent"

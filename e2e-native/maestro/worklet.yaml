@@ -3,8 +3,8 @@
 # and a layout animation's withCallback callback reports through runOnJS to a prop (entered:60:true).
 appId: ${APP_ID}
 ---
-- launchApp:
-    clearState: true
+- clearState
+- runFlow: open.yaml
 - tapOn:
     id: "go-worklet"
 - assertVisible: "box w=50"

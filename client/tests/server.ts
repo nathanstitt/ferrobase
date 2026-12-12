@@ -8,13 +8,13 @@ import { testId } from './helpers.ts'
 const repo = resolve(import.meta.dirname, '../..')
 const binary = join(repo, 'target/release/ferrobase')
 
-// The copy of the example app that tests/global-setup.ts makes for the run.
-function exampleApp(): string {
-    const app = process.env.FERROBASE_TEST_APP
-    if (!app) {
-        throw new Error('FERROBASE_TEST_APP is not set: run the tests with vitest, which runs tests/global-setup.ts')
+// The copy of the example app that tests/global-setup.ts makes for the run, and its web build.
+function fromSetup(name: 'FERROBASE_TEST_APP' | 'FERROBASE_TEST_WEB'): string {
+    const value = process.env[name]
+    if (!value) {
+        throw new Error(`${name} is not set: run the tests with vitest, which runs tests/global-setup.ts`)
     }
-    return app
+    return value
 }
 
 // A test run must not leave a server behind, also when it is killed.
@@ -90,7 +90,7 @@ function run(args: readonly string[], stdin?: string): Promise<string> {
 
 /** Runs `ferrobase auth <args> --data <dir> --json` with no server (the direct path) and gives its `result`. */
 async function auth(dataDir: string, args: readonly string[], stdin?: string): Promise<Record<string, unknown>> {
-    const direct = ['--app', exampleApp(), '--public-url', 'http://localhost']
+    const direct = ['--app', fromSetup('FERROBASE_TEST_APP'), '--public-url', 'http://localhost']
     const answer = JSON.parse(await run(['auth', ...args, '--data', dataDir, '--json', ...direct], stdin)) as
         | { ok: true; result: Record<string, unknown> }
         | { ok: false; error: { code: string; message: string } }
@@ -119,7 +119,12 @@ function launch(dataDir: string, port: number, options: ServerOptions): Promise<
     const interval = options.aggregateIntervalMs === undefined ? [] : ['--aggregate-interval-ms', String(options.aggregateIntervalMs)]
     // The first start is on port 0, so the URL has no port. The origin is local, which the sync server lets in anyway.
     const publicUrl = ['--public-url', 'http://localhost']
-    const child = spawn(binary, ['serve', '--app', exampleApp(), '--data', dataDir, '--port', String(port), ...publicUrl, ...interval], {
+    // `--prebuilt`: the web build of the run, made once by tests/global-setup.ts. A server that built the web app at each
+    // start and restart (hundreds in a run, each with a thread for every core) took the CPU from the test files that
+    // run at the same time, and their tests ran past the time-out.
+    const web = ['--prebuilt', fromSetup('FERROBASE_TEST_WEB')]
+    const app = fromSetup('FERROBASE_TEST_APP')
+    const child = spawn(binary, ['serve', '--app', app, '--data', dataDir, '--port', String(port), ...publicUrl, ...web, ...interval], {
         stdio: ['ignore', 'pipe', 'inherit'],
     })
     running.add(child)

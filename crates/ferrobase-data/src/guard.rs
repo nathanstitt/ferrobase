@@ -1,12 +1,14 @@
-//! The guard of the auth tables (part 1c, spec 5.5, ruling R-c): an SQLite authorizer that, outside the auth scope,
-//! refuses an update of the guarded columns of `users` and each use of a private auth table, and the SQL function
-//! `ferrobase_auth_scope()` that the insert trigger of `users` reads.
+//! The guard of the auth tables (part 1c, spec 5.5, ruling R-c): a layer of the SQLite authorizer chain
+//! ([`crate::authorizer`]) that, outside the auth scope, refuses an update of the guarded columns of `users` and each
+//! use of a private auth table, and the SQL function `ferrobase_auth_scope()` that the insert trigger of `users` reads.
+//!
+//! The guard is one layer of the connection in the chain, never the whole authorizer: the raw layer of a statement of
+//! server code (part 3a) stays on the chain with it, and an action passes only when both allow it.
 //!
 //! The auth scope is a flag of one connection. Only [`crate::Database::system_write`] and
 //! [`crate::Database::auth_read`] set it, for the time of their work; a value of [`InScope`] clears it on drop, also
 //! when the work panics.
 use std::{
-    cell::RefCell,
     fmt,
     sync::{
         Arc,
@@ -17,7 +19,7 @@ use std::{
 use rusqlite::{
     Connection, ErrorCode, ffi,
     functions::FunctionFlags,
-    hooks::{AuthAction, AuthContext, Authorization},
+    hooks::{AuthAction, AuthContext},
 };
 
 /// The name of the SQL function that gives 1 inside the auth scope and 0 outside it.
@@ -144,12 +146,6 @@ impl Drop for InScope {
     }
 }
 
-thread_local! {
-    /// The last refusal of the guard on this thread. The authorizer runs on the thread that prepares the statement,
-    /// so the caller that gets SQLite's `not authorized` takes it here (see [`explain`]).
-    static DENIED: RefCell<Option<Denied>> = const { RefCell::new(None) };
-}
-
 /// The table that holds the counters of `AUTOINCREMENT`.
 const SEQUENCE_TABLE: &str = "sqlite_sequence";
 
@@ -272,16 +268,19 @@ pub(crate) fn decide(guard: &AuthGuard, in_scope: bool, context: &AuthContext<'_
     }
 }
 
-/// Sets the guard as the authorizer of `conn`, with the scope `scope`. A refusal is kept on this thread for
-/// [`explain`].
-pub(crate) fn install(conn: &Connection, guard: AuthGuard, scope: ScopeFlag) {
-    conn.authorizer(Some(move |context: AuthContext<'_>| match decide(&guard, scope.get(), &context) {
-        Ok(()) => Authorization::Allow,
-        Err(refused) => {
-            DENIED.with(|last| *last.borrow_mut() = Some(refused));
-            Authorization::Deny
+/// Sets the authorizer chain of `conn` ([`crate::authorizer::install`]) with the guard as its one layer of the
+/// connection, with the scope `scope`; with no guard, the chain with no layer of the connection. The layers of a
+/// statement (the raw layer of server code) are not touched. A refusal of the guard is the chain's last refusal of the
+/// thread, as a refusal of the raw layer is: [`explain`] reads it.
+pub(crate) fn install_chain(conn: &Connection, guard: Option<AuthGuard>, scope: &ScopeFlag) {
+    let layers: Vec<crate::authorizer::Layer> = match guard {
+        Some(guard) => {
+            let scope = scope.clone();
+            vec![Box::new(move |context: &AuthContext<'_>| decide(&guard, scope.get(), context).map_err(|refused| refused.to_string()))]
         }
-    }));
+        None => Vec::new(),
+    };
+    crate::authorizer::install(conn, layers);
 }
 
 /// Adds the function `ferrobase_auth_scope()` to `conn`: 1 while `scope` is set, else 0. It is not deterministic: the
@@ -290,15 +289,17 @@ pub(crate) fn register_scope_function(conn: &Connection, scope: ScopeFlag) -> ru
     conn.create_scalar_function(AUTH_SCOPE_FUNCTION, 0, FunctionFlags::SQLITE_UTF8, move |_| Ok(i64::from(scope.get())))
 }
 
-/// The error of a statement that the guard refused, with a message that names the table and the column and no value;
-/// any other error as it is. Call it on the thread that prepared the statement, right after the error.
+/// The error of a statement that the authorizer chain refused (the guard, or another layer), with the message of the
+/// refusal, which names the table and the column and no value; any other error as it is. Call it on the thread that
+/// prepared the statement, right after the error: it takes the chain's last refusal of the thread
+/// ([`crate::authorizer::take_last_refusal`]).
 #[must_use]
 pub fn explain(error: rusqlite::Error) -> rusqlite::Error {
     if error.sqlite_error_code() != Some(ErrorCode::AuthorizationForStatementDenied) {
         return error;
     }
-    match DENIED.with(|last| last.borrow_mut().take()) {
-        Some(refused) => rusqlite::Error::SqliteFailure(ffi::Error::new(ffi::SQLITE_AUTH), Some(refused.to_string())),
+    match crate::authorizer::take_last_refusal() {
+        Some(refused) => rusqlite::Error::SqliteFailure(ffi::Error::new(ffi::SQLITE_AUTH), Some(refused)),
         None => error,
     }
 }

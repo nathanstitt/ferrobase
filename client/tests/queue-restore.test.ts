@@ -294,7 +294,9 @@ describe('the restore of the queue with the real server', () => {
         // The only test that makes alice's author row (one row for each user).
         const user = 'alice'
         const authorId = testId('wmauthor')
-        const x = noteRow('wmnote', user, authorId)
+        // The note has no author: the example's guard (server/index.ts) reads the author row before the transaction, so
+        // it refuses a note that names an author row of the same transaction.
+        const x = noteRow('wmnote', user)
         const first = await offlineRun(user, inner)
         const transaction = createTransaction({ mutationFn: writeMutations(first.connection) })
         transaction.mutate(() => {
@@ -316,19 +318,13 @@ describe('the restore of the queue with the real server', () => {
             { op: 'insert', collection: 'notes/authors' },
             { op: 'insert', collection: NOTES },
         ])
+        expect(await at('refused', second.queue.refused())).toEqual([])
         const bob = writer('bob')
         const bobNotes = createFerrobaseCollection({ connection: bob, package: 'notes', collection: schema.notes })
         const bobAuthors = createFerrobaseCollection({ connection: bob, package: 'notes', collection: schema.authors })
-        const joined = mounted(
-            createLiveQueryCollection((q) =>
-                q
-                    .from({ note: bobNotes })
-                    .join({ author: bobAuthors }, ({ note, author }) => eq(note.author, author.id))
-                    .where(({ note }) => eq(note.id, x.id))
-                    .select(({ note, author }) => ({ id: note.id, name: author?.name }))
-            )
-        )
-        await at("bob's join", untilChanged([joined], () => rowOf(joined, x.id)?.name === 'Wanda'))
+        const theNote = mounted(createLiveQueryCollection((q) => q.from({ note: bobNotes }).where(({ note }) => eq(note.id, x.id))))
+        const theAuthor = mounted(createLiveQueryCollection((q) => q.from({ author: bobAuthors }).where(({ author }) => eq(author.id, authorId))))
+        await at("bob's reads", untilChanged([theNote, theAuthor], () => has(theNote, x.id) && rowOf(theAuthor, authorId)?.name === 'Wanda'))
     })
 
     it('writeMutations rejects a mutation of a collection of another connection and sends nothing', async () => {

@@ -5,30 +5,53 @@
 //! The write path sets `_seq` in its own statements (an insert, an update, the version raise of a
 //! set-null row), so for those rows the pass runs no statement. It finds the other rows in the
 //! preupdate capture, which records every row change of the batch, the foreign-key actions of SQLite
-//! and the rows that raw SQL changes included. The capture ignores tables whose name starts with `_`,
+//! and the rows that raw SQL changes included. A row that raw SQL made or changed also gets its `_version`
+//! from the pass, whatever the statement wrote (spec sections 6.5 and 15.2). The capture ignores tables whose name starts with `_`,
 //! so the tombstone writes and the stamping updates of this pass add nothing that it must read again.
 //! A stamping update is captured as a change of its row, and `to_changes` merges it into that row's
 //! one change.
 use std::collections::BTreeMap;
 
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension as _};
 
 use crate::{
     capture::{Stored, id_in},
-    database::{Feed, WriteError, deleted_version},
+    database::{Deadline, Feed, HookTimer, WriteError, deleted_version},
     names::CollectionName,
 };
 
 /// The name of the system column that holds the sequence number of a row's last change.
 pub(crate) const SEQ: &str = "_seq";
 
+/// The name of the system column that holds the version of a row.
+pub(crate) const VERSION: &str = "_version";
+
+/// A collection row that exists after the batch.
+struct Present {
+    /// Its `_seq` after its last change.
+    seq: Option<i64>,
+    /// A raw statement made or changed it (spec section 6.5): the commit writes its `_seq` and its `_version`.
+    raw: bool,
+}
+
 /// What the capture says about the rows of a batch.
 #[derive(Default)]
 struct Touched {
     /// Each collection row that the batch deleted, at least once, with the highest `_version` it had then.
     deleted: BTreeMap<(CollectionName, String), i64>,
-    /// Each collection row that exists after the batch, with its `_seq` after its last change.
-    present: BTreeMap<(CollectionName, String), Option<i64>>,
+    /// Each collection row that exists after the batch.
+    present: BTreeMap<(CollectionName, String), Present>,
+    /// The `_version` of each row before the batch, from the first change of its id; `None` when that change
+    /// made the row.
+    before: BTreeMap<(CollectionName, String), Option<i64>>,
+}
+
+/// The value of the integer column `column` in `values`.
+fn int_column(values: &[Stored], columns: &[String], column: &str) -> Option<i64> {
+    columns.iter().position(|name| name == column).and_then(|index| match values.get(index) {
+        Some(Stored::Integer(value)) => Some(*value),
+        _ => None,
+    })
 }
 
 /// Reads the capture. The capture's lock is held only here, while no SQL runs.
@@ -66,19 +89,26 @@ fn collect(feed: &Feed<'_>) -> Result<Touched, WriteError> {
             },
             None => None,
         };
+        if let (Some(id), Some(values)) = (old_id, change.old.as_deref()) {
+            touched.before.entry((name.clone(), id.to_string())).or_insert_with(|| int_column(values, columns, VERSION));
+        }
+        if let Some(id) = new_id {
+            touched.before.entry((name.clone(), id.to_string())).or_insert(None);
+        }
+        let mut raw = !change.by_record;
         if let Some(old_id) = old_id.filter(|old_id| Some(*old_id) != new_id) {
             let key = (name.clone(), old_id.to_string());
             touched.present.remove(&key);
             let version = change.old.as_deref().map_or(1, |values| deleted_version(values, columns));
             let entry = touched.deleted.entry(key).or_insert(version);
             *entry = (*entry).max(version);
+        } else if let Some(id) = old_id {
+            // An earlier raw change of the row still counts after a later change by a record write.
+            raw |= touched.present.get(&(name.clone(), id.to_string())).is_some_and(|present| present.raw);
         }
         if let (Some(id), Some(values)) = (new_id, change.new.as_deref()) {
-            let seq = columns.iter().position(|column| column == SEQ).and_then(|index| match values.get(index) {
-                Some(Stored::Integer(seq)) => Some(*seq),
-                _ => None,
-            });
-            touched.present.insert((name.clone(), id.to_string()), seq);
+            let present = Present { seq: int_column(values, columns, SEQ), raw };
+            touched.present.insert((name.clone(), id.to_string()), present);
         }
     });
     match problem {
@@ -95,25 +125,70 @@ pub(crate) struct Stamped {
     pub tombstones: usize,
 }
 
-/// Runs the stamping pass for the commit `seq` at the time `at` (milliseconds). Cost: one pass over
-/// the batch's captured changes in memory, one `UPDATE` by primary key for each row whose `_seq` is
-/// not `seq` yet, and one upsert for each deleted row.
-pub(crate) fn stamp(conn: &Connection, feed: &Feed<'_>, seq: i64, at: i64) -> Result<Stamped, WriteError> {
+/// The `_version` that a row that raw SQL made or changed gets, whatever the statement wrote (raw SQL cannot reach
+/// `_version`, spec section 15.2; an `INSERT` can name it): one above the highest version that the server knew for its
+/// id: the version before the batch, a delete of the batch, and for a row that the batch made, the tombstone of an
+/// earlier commit; 1 when it knew none. A client applies "the higher `_version` wins", so the row then wins over each
+/// version that a client can hold.
+fn stamped_version(conn: &Connection, touched: &Touched, key: &(CollectionName, String)) -> Result<i64, WriteError> {
+    let before = touched.before.get(key).copied().flatten();
+    let tombstone: Option<i64> = match before {
+        Some(_) => None,
+        None => conn
+            .prepare_cached("SELECT version FROM _tombstones WHERE collection = ?1 AND id = ?2")
+            .and_then(|mut statement| statement.query_row(rusqlite::params![key.0.to_string(), key.1], |r| r.get(0)).optional())
+            .map_err(|e| WriteError::Storage(format!("collection \"{}\": the tombstone of a changed row cannot be read: {e}", key.0)))?,
+    };
+    let known = [before, touched.deleted.get(key).copied(), tombstone].into_iter().flatten().max();
+    Ok(known.map_or(1, |known| known.saturating_add(1)))
+}
+
+/// The end of the time of the commit, and the timer that reads it: the stamp of many rows that a raw statement
+/// changed stops there, as the statement does.
+pub(crate) type StampEnd<'e> = Option<(Deadline, &'e dyn HookTimer)>;
+
+/// `hook_timeout` when the time of the commit is over.
+fn past(end: StampEnd<'_>) -> Result<(), WriteError> {
+    match end {
+        Some((end, timer)) if timer.now() >= end.at => {
+            tracing::error!(event = "hook_timeout", limit = end.limit.as_str(), "the stamp of a commit did not end in time; it is stopped");
+            Err(WriteError::HookTimeout { limit: end.limit })
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Runs the stamping pass for the commit `seq` at the time `at` (milliseconds). With `end`, each statement of the
+/// pass runs only before the end of the time (`hook_timeout` after it). Cost: one pass over the batch's captured
+/// changes in memory, one `UPDATE` by primary key for each row whose `_seq` is not `seq` yet and for each row that
+/// raw SQL made or changed, one tombstone read for each row that raw SQL made, and one upsert for each deleted row.
+pub(crate) fn stamp(conn: &Connection, feed: &Feed<'_>, seq: i64, at: i64, end: StampEnd<'_>) -> Result<Stamped, WriteError> {
     let touched = collect(feed)?;
+    // The pass's own updates are bookkeeping, not record writes: a row that only raw SQL changed stays a raw change.
+    let _mark = feed.capture.raw_mark();
     let mut stamped = 0;
-    for ((name, id), row_seq) in &touched.present {
-        if *row_seq == Some(seq) {
+    for (key, present) in &touched.present {
+        let (name, id) = key;
+        if present.seq == Some(seq) && !present.raw {
             continue;
         }
+        past(end)?;
+        let version = if present.raw { Some(stamped_version(conn, &touched, key)?) } else { None };
         if feed.columns.get(name).is_none_or(|columns| !columns.iter().any(|column| column == SEQ)) {
             return Err(WriteError::Storage(format!("collection \"{name}\": the table has no {SEQ} column; run its migrations")));
         }
         // The table name comes from a validated schema name, so it is safe as a quoted identifier.
-        let sql = format!("UPDATE \"{}\" SET \"{SEQ}\" = ?1 WHERE \"id\" = ?2", name.table());
-        let changed = conn
-            .prepare_cached(&sql)
-            .and_then(|mut statement| statement.execute(rusqlite::params![seq, id]))
-            .map_err(|e| WriteError::Storage(format!("collection \"{name}\": the sequence number of a changed row cannot be set: {e}")))?;
+        let changed = match version {
+            None => {
+                let sql = format!("UPDATE \"{}\" SET \"{SEQ}\" = ?1 WHERE \"id\" = ?2", name.table());
+                conn.prepare_cached(&sql).and_then(|mut statement| statement.execute(rusqlite::params![seq, id]))
+            }
+            Some(version) => {
+                let sql = format!("UPDATE \"{}\" SET \"{SEQ}\" = ?1, \"{VERSION}\" = ?2 WHERE \"id\" = ?3", name.table());
+                conn.prepare_cached(&sql).and_then(|mut statement| statement.execute(rusqlite::params![seq, version, id]))
+            }
+        }
+        .map_err(|e| WriteError::Storage(format!("collection \"{name}\": the sequence number of a changed row cannot be set: {e}")))?;
         // A row that the capture saw but the table no longer holds would be a silent gap for a client.
         if changed != 1 {
             return Err(WriteError::Storage(format!(
@@ -129,6 +204,7 @@ pub(crate) fn stamp(conn: &Connection, feed: &Feed<'_>, seq: i64, at: i64) -> Re
         )
         .map_err(|e| WriteError::Storage(format!("the tombstone statement cannot be prepared: {e}")))?;
     for ((name, id), version) in &touched.deleted {
+        past(end)?;
         tombstone
             .execute(rusqlite::params![name.to_string(), id, seq, at, version])
             .map_err(|e| WriteError::Storage(format!("collection \"{name}\": a tombstone cannot be written: {e}")))?;
@@ -160,7 +236,7 @@ mod tests {
         let tables = table_names(&schema);
         let no_columns = BTreeMap::new();
         let feed = Feed { capture: &capture, tables: &tables, columns: &no_columns };
-        let error = stamp(&conn, &feed, 1, 0).err().expect("the pass refuses a change it cannot map");
+        let error = stamp(&conn, &feed, 1, 0, None).err().expect("the pass refuses a change it cannot map");
         assert_eq!(error.code(), "storage");
         assert!(error.to_string().contains("app/items"), "{error}");
     }

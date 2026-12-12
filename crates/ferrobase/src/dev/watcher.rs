@@ -1,0 +1,783 @@
+//! The file watcher of `ferrobase dev` (spec, section 7) as a change source: `rolldown_fs_watcher` (decision D5,
+//! fact U10) on the app directory and on each linked package directory, with its debounce. Each batch of the library
+//! is one batch of the source; the session merges the batches that wait (Task 15).
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap},
+    future::Future,
+    path::{Path, PathBuf},
+    pin::Pin,
+    time::{Duration, SystemTime},
+};
+
+use anyhow::{Context, anyhow, bail};
+use rolldown_common::WatcherChangeKind;
+use rolldown_fs_watcher::{FsEvent, FsEventHandler, FsWatcher, FsWatcherConfig};
+use rolldown_utils::pattern_filter::{StringOrRegex, normalize_path};
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+
+use super::change::{ChangeKind, ChangeSource, FileChange, Waiting};
+
+/// The directories that the watcher watches, and the directories below them that it does not.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WatchRoots {
+    /// The app directory.
+    pub app: PathBuf,
+    /// The real directory of each package of `<app>/packages` that is a link to a place outside the app.
+    pub linked: Vec<PathBuf>,
+    /// The real directory of each package of `<app>/packages` that is a link to a place inside the app, with the
+    /// package name. The app root watches it already; the session gives its files the classes of a package.
+    pub inside: Vec<(PathBuf, String)>,
+    /// Directories below the roots that are not watched (the data directory when it is inside the app).
+    pub ignored: Vec<PathBuf>,
+}
+
+impl WatchRoots {
+    /// The roots of `app` (canonical): the real directory of each package of `<app>/packages` that is a link to a
+    /// place outside the app (sorted), each package that is a link to a place inside the app (sorted), and `data` as
+    /// ignored when it is inside the app.
+    ///
+    /// # Errors
+    ///
+    /// When `app` cannot be made canonical, `packages` cannot be read or has a directory with no valid package name,
+    /// a linked package cannot be made canonical, or a package is a link to the app or to a directory that holds it.
+    pub fn of(app: &Path, data: &Path) -> anyhow::Result<WatchRoots> {
+        let app = app.canonicalize().with_context(|| format!("the app directory {}", app.display()))?;
+        let mut linked = Vec::new();
+        let mut inside = Vec::new();
+        for package in crate::app::packages(&app)? {
+            let is_link = std::fs::symlink_metadata(&package.dir).is_ok_and(|meta| meta.file_type().is_symlink());
+            if !is_link {
+                continue;
+            }
+            let real = package.dir.canonicalize().with_context(|| format!("the linked package {}", package.dir.display()))?;
+            if app.starts_with(&real) {
+                bail!(
+                    "the package packages/{} is a link to {}, which holds the app; a package must be a directory of its own",
+                    package.name,
+                    real.display()
+                );
+            }
+            if real.starts_with(&app) {
+                inside.push((real, package.name.to_string()));
+            } else {
+                linked.push(real);
+            }
+        }
+        linked.sort();
+        linked.dedup();
+        inside.sort();
+        let data = canonical_or_given(data);
+        let ignored = if data.starts_with(&app) && data != app { vec![data] } else { Vec::new() };
+        Ok(WatchRoots { app, linked, inside, ignored })
+    }
+}
+
+/// The debounce of the watcher, inside the change source (spec 7).
+pub const DEBOUNCE_MS: u64 = 20;
+
+/// The interval of the poll mode (the default of the library, and of chokidar).
+const POLL_INTERVAL_MS: u64 = 100;
+
+/// The file that marks a cache directory (<https://bford.info/cachedir/>).
+const CACHEDIR_TAG: &str = "CACHEDIR.TAG";
+
+/// The names of the directories that are never watched, wherever they are.
+const NEVER_WATCHED: [&str; 2] = ["node_modules", ".git"];
+
+/// The file watcher as a change source.
+pub struct WatcherSource {
+    /// The watcher stops when it is dropped, so the source keeps it.
+    _watcher: FsWatcher,
+    /// The batches of the watcher, oldest first.
+    batches: UnboundedReceiver<Vec<FileChange>>,
+}
+
+impl WatcherSource {
+    /// Watches `roots.app` and each `roots.linked` directory with everything below. Not watched: `node_modules`, `.git`,
+    /// each directory of `roots.ignored`, and each directory that holds a `CACHEDIR.TAG`.
+    ///
+    /// `poll` uses polling in place of the events of the operating system (for a file system that gives no events).
+    ///
+    /// # Errors
+    ///
+    /// When a root cannot be made canonical, or the watcher cannot start or cannot watch a root.
+    pub fn start(roots: &WatchRoots, poll: bool) -> anyhow::Result<WatcherSource> {
+        let app = roots.app.canonicalize().with_context(|| format!("the app directory {}", roots.app.display()))?;
+        let mut watched = vec![app.clone()];
+        for linked in &roots.linked {
+            watched.push(linked.canonicalize().with_context(|| format!("the linked directory {}", linked.display()))?);
+        }
+        let ignored: Vec<PathBuf> = roots.ignored.iter().map(|dir| canonical_or_given(dir)).collect();
+
+        let found = walk(&watched, &ignored);
+        // A glob ignores a directory only when it matches every path below it, so each pattern ends with `/**`.
+        let mut patterns: Vec<StringOrRegex> = NEVER_WATCHED.iter().map(|name| StringOrRegex::String(format!("**/{name}/**"))).collect();
+        for dir in ignored.iter().chain(&found.tagged) {
+            patterns.push(StringOrRegex::String(format!("{}/**", glob_literal(dir))));
+        }
+
+        let (sender, batches) = unbounded_channel();
+        let handler = Handler::with_found(watched.clone(), ignored, sender, found.files);
+        let config = FsWatcherConfig {
+            enabled: true,
+            use_debounce: true,
+            debounce_delay: DEBOUNCE_MS,
+            use_polling: poll,
+            poll_interval: POLL_INTERVAL_MS,
+            ignored: Some(patterns),
+            cwd: app,
+            ..FsWatcherConfig::default()
+        };
+        let mut watcher = FsWatcher::new(handler, &config).map_err(|error| anyhow!("the file watcher cannot start: {error:?}"))?;
+        watcher.watch_paths(&watched, |_| true).map_err(|error| anyhow!("the file watcher cannot watch the app: {error:?}"))?;
+        // The library skips a path that it cannot watch and tries it again at its next call; there is no next call.
+        if let Some(root) = watched.iter().find(|root| !watcher.is_watched(root)) {
+            bail!("the file watcher cannot watch {}", root.display());
+        }
+        Ok(WatcherSource { _watcher: watcher, batches })
+    }
+}
+
+impl ChangeSource for WatcherSource {
+    fn next(&mut self) -> Pin<Box<dyn Future<Output = Option<Waiting>> + Send + '_>> {
+        Box::pin(async move {
+            let mut waiting = vec![self.batches.recv().await?];
+            while let Ok(batch) = self.batches.try_recv() {
+                waiting.push(batch);
+            }
+            Some(waiting)
+        })
+    }
+}
+
+/// What the handler keeps of a file to see a change that no event named (a rescan): its size, its time, and on Unix
+/// its identity (device and inode: another file renamed onto the path) and the time of the last change of its
+/// metadata (`ctime`: a write whose time was put back; no call can set it).
+///
+/// A file system keeps these times with a coarse clock (a tick of some milliseconds on Linux, one second or two on
+/// some file systems). A write in the same tick as the stamp, of the same size, with its time put back, changes no
+/// field. So a file whose last change is less than [`RACY_WINDOW`] older than its stamp also keeps the hash of its
+/// bytes, and a rescan compares them (git's "racily clean" rule).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Stamp {
+    len: u64,
+    modified: Option<SystemTime>,
+    /// Device, inode, and `ctime` in seconds and nanoseconds.
+    #[cfg(unix)]
+    identity: (u64, u64, i64, i64),
+    /// The SHA-256 of the bytes, for a file whose last change was in the window of the stamp.
+    content: Option<[u8; 32]>,
+}
+
+/// The coarsest clock of a common file system (FAT: two seconds).
+const RACY_WINDOW: Duration = Duration::from_secs(2);
+
+/// The stamp of `path` now; `None` when it cannot be read (it is then compared as such).
+fn stamp(path: &Path) -> Option<Stamp> {
+    #[cfg(unix)]
+    use std::os::unix::fs::MetadataExt;
+    let taken = SystemTime::now();
+    let meta = std::fs::metadata(path).ok()?;
+    #[cfg(unix)]
+    let changed = u64::try_from(meta.ctime())
+        .ok()
+        .and_then(|secs| SystemTime::UNIX_EPOCH.checked_add(Duration::new(secs, u32::try_from(meta.ctime_nsec()).unwrap_or(0))));
+    #[cfg(not(unix))]
+    let changed = meta.modified().ok();
+    // A time that cannot be read, or a change in the window (or after the stamp: a clock step), keeps the bytes.
+    let racy = changed.is_none_or(|changed| taken.duration_since(changed).map_or(true, |age| age < RACY_WINDOW));
+    Some(Stamp {
+        len: meta.len(),
+        modified: meta.modified().ok(),
+        #[cfg(unix)]
+        identity: (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec()),
+        content: if racy { content_hash(path) } else { None },
+    })
+}
+
+/// The SHA-256 of the bytes of `path`; `None` when it cannot be read.
+fn content_hash(path: &Path) -> Option<[u8; 32]> {
+    use sha2::{Digest, Sha256};
+    std::fs::read(path).ok().map(|bytes| Sha256::digest(bytes).into())
+}
+
+/// Whether the file `path`, known with the stamp `known`, changed: a field of its stamp `now` differs, or the hash of
+/// its bytes, which `known` keeps when its last change was in the window of its stamp.
+fn changed(path: &Path, known: Option<&Stamp>, now: Option<&Stamp>) -> bool {
+    let (Some(known), Some(now)) = (known, now) else { return known.is_some() != now.is_some() };
+    let fields = |stamp: &Stamp| Stamp { content: None, ..*stamp };
+    if fields(known) != fields(now) {
+        return true;
+    }
+    match known.content {
+        Some(hash) => now.content.or_else(|| content_hash(path)) != Some(hash),
+        None => false,
+    }
+}
+
+/// Gives the events of the watcher to the source, with no change below a directory that holds a `CACHEDIR.TAG`.
+struct Handler {
+    /// The watched roots, canonical.
+    roots: Vec<PathBuf>,
+    /// The directories below the roots that are not watched (`WatchRoots::ignored`), for a rescan.
+    ignored: Vec<PathBuf>,
+    sender: UnboundedSender<Vec<FileChange>>,
+    /// For each directory that an event was below: whether it holds a `CACHEDIR.TAG`.
+    tagged: HashMap<PathBuf, bool>,
+    /// The watched files that exist, as the walk at the start and the events since give them, each with its stamp.
+    /// Ordered, so that the files below a directory are one range.
+    files: BTreeMap<PathBuf, Option<Stamp>>,
+}
+
+impl FsEventHandler for Handler {
+    /// The backend lost events (FSEvents in a burst; the patch of `rolldown_fs_watcher`): no event names what changed.
+    /// The roots are walked again and compared with the known files: a new file is a `Create`, a file that is gone a
+    /// `Delete`, a file whose stamp changed an `Update`. One batch, sorted by path. Below a path that the walk could not
+    /// read, nothing is known now: the known files there stay as they are, with no `Delete`.
+    fn handle_rescan(&mut self, _paths: Vec<PathBuf>) {
+        self.rescan(|| {});
+    }
+
+    fn handle_events(&mut self, events: Vec<FsEvent>) {
+        self.events(events);
+    }
+}
+
+impl Handler {
+    /// The body of `handle_rescan`; `after_walk` runs between the walk and the stamps (a test removes a file there).
+    fn rescan(&mut self, after_walk: impl FnOnce()) {
+        let roots = self.roots.clone();
+        let batch = self.differences(&roots, after_walk);
+        // The answers about tags are made again from the disk.
+        self.tagged.clear();
+        if !batch.is_empty() {
+            // The send fails only when the source was dropped: then no one waits for the batch.
+            let _ = self.sender.send(batch);
+        }
+    }
+
+    /// Walks `tops` (each a root, or a path below a root) and compares what it finds with the known files below them:
+    /// a new file is a `Create`, a file that is gone a `Delete`, a file whose stamp changed an `Update`. The known files
+    /// below `tops` become those that the walk found. Below a path that the walk could not read, nothing is known now:
+    /// the known files there stay, with no `Delete`. Sorted by path. `after_walk` runs between the walk and the stamps
+    /// (a test removes a file there).
+    fn differences(&mut self, tops: &[PathBuf], after_walk: impl FnOnce()) -> Vec<FileChange> {
+        let found = walk(tops, &self.ignored);
+        after_walk();
+        let mut now = stamped(found.files);
+        let below: Vec<PathBuf> = self.files.keys().filter(|path| tops.iter().any(|top| path.starts_with(top))).cloned().collect();
+        for path in &below {
+            if found.failed.iter().any(|failed| path.starts_with(failed)) {
+                now.entry(path.clone()).or_insert(self.files.get(path).copied().flatten());
+            }
+        }
+        let mut batch: Vec<FileChange> = Vec::new();
+        for (path, now_stamp) in &now {
+            match self.files.get(path) {
+                None => batch.push(FileChange { path: path.clone(), kind: ChangeKind::Create }),
+                Some(known) if changed(path, known.as_ref(), now_stamp.as_ref()) => {
+                    batch.push(FileChange { path: path.clone(), kind: ChangeKind::Update });
+                }
+                Some(_) => {}
+            }
+        }
+        batch.extend(
+            below.iter().filter(|path| !now.contains_key(*path)).map(|path| FileChange { path: path.clone(), kind: ChangeKind::Delete }),
+        );
+        batch.sort_by(|a, b| a.path.cmp(&b.path));
+        for path in below {
+            self.files.remove(&path);
+        }
+        self.files.extend(now);
+        batch
+    }
+
+    /// The body of `handle_events`.
+    fn events(&mut self, events: Vec<FsEvent>) {
+        // A tag that comes or goes changes the answer for its directory. The patterns of the watcher hold only the
+        // tagged directories of the start; a later tag is found here.
+        for event in &events {
+            if event.path.file_name().is_some_and(|name| name == CACHEDIR_TAG)
+                && let Some(dir) = event.path.parent()
+            {
+                self.tagged.remove(dir);
+            }
+        }
+        let mut batch: Vec<FileChange> = Vec::with_capacity(events.len());
+        for event in events {
+            if self.is_below_a_tag(&event.path) {
+                continue;
+            }
+            // The removal of a path that exists again (review of Task 24, a ruling): the patch of `rolldown-notify` gives
+            // `Remove`, then `Create`, and the debouncer can flush them in two batches. A `Delete` would make the session
+            // delete files that exist; the differences below the path are what changed.
+            if matches!(event.kind, WatcherChangeKind::Delete)
+                && std::fs::symlink_metadata(&event.path).is_ok()
+                && !event.path.join(CACHEDIR_TAG).is_file()
+            {
+                batch.extend(self.differences(std::slice::from_ref(&event.path), || {}));
+                continue;
+            }
+            // FSEvents can give the events of writes that ended before the stream started (Task 26): a known file whose
+            // stamp did not change is no change.
+            if matches!(event.kind, WatcherChangeKind::Create | WatcherChangeKind::Update)
+                && let Some(known) = self.files.get(&event.path)
+                && !changed(&event.path, known.as_ref(), stamp(&event.path).as_ref())
+            {
+                continue;
+            }
+            batch.push(FileChange { kind: self.kind(&event), path: event.path });
+        }
+        if !batch.is_empty() {
+            // The send fails only when the source was dropped: then no one waits for the batch.
+            let _ = self.sender.send(batch);
+        }
+    }
+}
+
+/// Each of `files` with its stamp now.
+///
+/// A file that is gone since the walk (no entry at its path at all) is not in the result, so that a rescan gives its
+/// `Delete`. A file whose stamp cannot be read for another reason (a link to nothing, no access) keeps `None`.
+fn stamped(files: BTreeSet<PathBuf>) -> BTreeMap<PathBuf, Option<Stamp>> {
+    files
+        .into_iter()
+        .filter_map(|file| match stamp(&file) {
+            Some(now) => Some((file, Some(now))),
+            None if std::fs::symlink_metadata(&file).is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound) => None,
+            None => Some((file, None)),
+        })
+        .collect()
+}
+
+impl Handler {
+    /// A handler for `roots` (canonical) without `ignored`, which knows the files that a walk finds now.
+    #[cfg(test)]
+    fn new(roots: Vec<PathBuf>, ignored: Vec<PathBuf>, sender: UnboundedSender<Vec<FileChange>>) -> Self {
+        let found = walk(&roots, &ignored);
+        Self::with_found(roots, ignored, sender, found.files)
+    }
+
+    /// A handler that knows `files` (the walk at the start).
+    fn with_found(roots: Vec<PathBuf>, ignored: Vec<PathBuf>, sender: UnboundedSender<Vec<FileChange>>, files: BTreeSet<PathBuf>) -> Self {
+        Self { roots, ignored, sender, tagged: HashMap::new(), files: stamped(files) }
+    }
+
+    /// Whether a directory between `path` and its root (the root not included) holds a `CACHEDIR.TAG`.
+    fn is_below_a_tag(&mut self, path: &Path) -> bool {
+        let Some(root) = self.roots.iter().filter(|root| path.starts_with(root)).max_by_key(|root| root.as_os_str().len()) else {
+            return false;
+        };
+        for dir in path.ancestors().skip(1).take_while(|dir| *dir != root.as_path() && dir.starts_with(root)) {
+            let tagged = *self.tagged.entry(dir.to_path_buf()).or_insert_with(|| dir.join(CACHEDIR_TAG).is_file());
+            if tagged {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+impl Handler {
+    /// The kind of the change that `event` is. The library says `Create` for each event of a file that exists and
+    /// whose event has the flag "created": FSEvents keeps the flags of a path from earlier events, so on macOS a write
+    /// of a file that was created while the watcher ran is `Create` again (and so is a rename over a file). A `Create`
+    /// of a file that exists before the event is an `Update`: the classes of the session (spec 7) give a full build for
+    /// a new route file, not for a saved one. The other way too: when FSEvents dropped or coalesced the event with
+    /// "created", the first event of a new file says only "modified"; an `Update` of a file that the handler does not
+    /// know is a `Create`.
+    fn kind(&mut self, event: &FsEvent) -> ChangeKind {
+        match event.kind {
+            WatcherChangeKind::Create | WatcherChangeKind::Update => {
+                let known = self.files.insert(event.path.clone(), stamp(&event.path)).is_some();
+                if known { ChangeKind::Update } else { ChangeKind::Create }
+            }
+            WatcherChangeKind::Delete => {
+                // A directory that goes (a delete or a rename) gives one `Delete` of the directory only, on both
+                // systems: every file below it goes with it, so that a new file at one of their paths is a `Create`.
+                let below: Vec<PathBuf> = self
+                    .files
+                    .range(event.path.clone()..)
+                    .map(|(file, _)| file)
+                    .take_while(|file| file.starts_with(&event.path))
+                    .cloned()
+                    .collect();
+                for file in below {
+                    self.files.remove(&file);
+                }
+                // A directory made again at the same path has no tag until one is written.
+                self.tagged.retain(|dir, _| !dir.starts_with(&event.path));
+                ChangeKind::Delete
+            }
+        }
+    }
+}
+
+/// What the watched roots hold when the watcher starts.
+struct Found {
+    /// The directories below the roots that hold a `CACHEDIR.TAG`.
+    tagged: Vec<PathBuf>,
+    /// The files that are watched.
+    files: BTreeSet<PathBuf>,
+    /// The paths that the walk could not read (a directory with no read access, a file that went during the walk):
+    /// what is below them is not known.
+    failed: Vec<PathBuf>,
+}
+
+/// Walks `roots`. The walk does not enter a directory that is never watched or that `ignored` holds.
+fn walk(roots: &[PathBuf], ignored: &[PathBuf]) -> Found {
+    let mut tagged = Vec::new();
+    let mut files = BTreeSet::new();
+    let mut failed = Vec::new();
+    for root in roots {
+        // A root that is a link is not followed (review of Task 25): the walk of a path that an event names (a link made
+        // again) must not know files through it. The roots of the start and of a rescan are canonical: no link.
+        let walk = walkdir::WalkDir::new(root).follow_root_links(false).into_iter().filter_entry(|entry| {
+            entry.depth() == 0
+                || !(entry.file_type().is_dir()
+                    && (NEVER_WATCHED.iter().any(|name| entry.file_name() == *name) || ignored.iter().any(|dir| dir == entry.path())))
+        });
+        // A directory that cannot be read cannot be watched either; the walk goes on, and keeps its path.
+        let entries =
+            walk.filter_map(|entry| entry.map_err(|error| failed.push(error.path().map_or_else(|| root.clone(), Path::to_path_buf))).ok());
+        for entry in entries {
+            if entry.file_type().is_dir() {
+                continue;
+            }
+            if entry.depth() > 1
+                && entry.file_name() == CACHEDIR_TAG
+                && let Some(dir) = entry.path().parent()
+            {
+                tagged.push(dir.to_path_buf());
+            }
+            files.insert(entry.into_path());
+        }
+    }
+    files.retain(|file| !tagged.iter().any(|dir| file.starts_with(dir)));
+    Found { tagged, files, failed }
+}
+
+/// The canonical form of `dir`; for a directory that does not exist yet, its canonical parent joined with its name;
+/// else `dir` as it is.
+fn canonical_or_given(dir: &Path) -> PathBuf {
+    if let Ok(canonical) = dir.canonicalize() {
+        return canonical;
+    }
+    match (dir.parent().map(Path::canonicalize), dir.file_name()) {
+        (Some(Ok(parent)), Some(name)) => parent.join(name),
+        _ => dir.to_path_buf(),
+    }
+}
+
+/// `path` as a glob that matches only itself: the separators as `/`, and each character of the glob syntax escaped.
+fn glob_literal(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    let mut glob = String::with_capacity(text.len() + 8);
+    for c in normalize_path(&text).chars() {
+        if matches!(c, '\\' | '*' | '?' | '[' | ']' | '{' | '}' | '!') {
+            glob.push('\\');
+        }
+        glob.push(c);
+    }
+    glob
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_glob_literal_escapes_the_glob_syntax() {
+        assert_eq!(glob_literal(Path::new("/a/[b]/c*{d}!")), "/a/\\[b\\]/c\\*\\{d\\}\\!");
+    }
+
+    /// The rescan path (the patch of `rolldown_fs_watcher`): the backend lost events (FSEvents in a burst) and says so
+    /// with one rescan. The handler walks the roots and gives each difference with the files that it knows: a new file
+    /// is a `Create`, a file that is gone a `Delete`, a file whose size or time changed an `Update`. Nothing below
+    /// `node_modules`, an ignored directory or a tagged directory. A second rescan with no change gives no batch.
+    #[test]
+    fn a_rescan_gives_each_difference_with_the_known_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let write = |relative: &str, text: &str| {
+            let path = root.join(relative);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, text).unwrap();
+            path
+        };
+        let a = write("a.ts", "1");
+        let b = write("lib/b.ts", "1");
+        write("cache/CACHEDIR.TAG", "Signature: 8a477f597d28d172789f06886806bc55");
+        write("data/d.db", "1");
+        let (sender, mut batches) = unbounded_channel();
+        let mut handler = Handler::new(vec![root.clone()], vec![root.join("data")], sender);
+        // Changes that no event named.
+        write("a.ts", "a longer text");
+        std::fs::remove_file(&b).unwrap();
+        let c = write("new/c.ts", "1");
+        write("node_modules/m/index.js", "1");
+        write("cache/x", "1");
+        write("data/e.db", "1");
+        handler.handle_rescan(vec![root.clone()]);
+        let mut batch = batches.try_recv().expect("a rescan with differences gives one batch");
+        batch.sort_by(|x, y| x.path.cmp(&y.path));
+        assert_eq!(
+            batch,
+            vec![
+                FileChange { path: a, kind: ChangeKind::Update },
+                FileChange { path: b, kind: ChangeKind::Delete },
+                FileChange { path: c, kind: ChangeKind::Create },
+            ]
+        );
+        handler.handle_rescan(vec![root]);
+        assert!(batches.try_recv().is_err(), "no change since the last rescan: no batch");
+    }
+
+    #[test]
+    fn the_roots_have_each_linked_package_and_ignore_the_data_directory_inside_the_app() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let app = base.join("app");
+        std::fs::create_dir_all(app.join("packages/todo")).unwrap();
+        std::fs::create_dir_all(base.join("notes")).unwrap();
+        std::os::unix::fs::symlink(base.join("notes"), app.join("packages/notes")).unwrap();
+        let roots = WatchRoots::of(&app, &app.join(".data")).unwrap();
+        let expected =
+            WatchRoots { app: app.clone(), linked: vec![base.join("notes")], inside: Vec::new(), ignored: vec![app.join(".data")] };
+        assert_eq!(roots, expected);
+        // A data directory outside the app is no part of the roots; a relative app is made canonical.
+        let roots = WatchRoots::of(&app.join("packages/.."), &base.join("data")).unwrap();
+        assert_eq!(roots, WatchRoots { ignored: Vec::new(), ..expected });
+        // A package that links to a place inside the app is watched with the app, and the session knows it as a
+        // package (review of Task 17).
+        std::fs::create_dir_all(app.join("lib/shared")).unwrap();
+        std::os::unix::fs::symlink(app.join("lib/shared"), app.join("packages/shared")).unwrap();
+        let roots = WatchRoots::of(&app, &base.join("data")).unwrap();
+        assert_eq!(roots.linked, vec![base.join("notes")]);
+        assert_eq!(roots.inside, vec![(app.join("lib/shared"), "shared".to_string())]);
+    }
+
+    /// A package that links to the app or to a directory that holds it would watch the app again below itself; it is
+    /// refused (review of Task 17).
+    #[test]
+    fn a_package_that_links_to_a_directory_that_holds_the_app_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let app = base.join("app");
+        std::fs::create_dir_all(app.join("packages")).unwrap();
+        std::os::unix::fs::symlink(&base, app.join("packages/up")).unwrap();
+        let error = format!("{:#}", WatchRoots::of(&app, &base.join("data")).unwrap_err());
+        assert!(error.contains("packages/up") && error.contains("holds the app"), "{error}");
+        std::fs::remove_file(app.join("packages/up")).unwrap();
+        std::os::unix::fs::symlink(&app, app.join("packages/up")).unwrap();
+        let error = format!("{:#}", WatchRoots::of(&app, &base.join("data")).unwrap_err());
+        assert!(error.contains("packages/up") && error.contains("holds the app"), "{error}");
+    }
+
+    /// A temporary root with the file `a.ts` (and `lib/b.ts` when `lib`), and a handler that knows them.
+    fn root_with_a(lib: bool) -> (tempfile::TempDir, PathBuf, Handler, UnboundedReceiver<Vec<FileChange>>) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::write(root.join("a.ts"), "1").unwrap();
+        if lib {
+            std::fs::create_dir(root.join("lib")).unwrap();
+            std::fs::write(root.join("lib/b.ts"), "1").unwrap();
+        }
+        let (sender, batches) = unbounded_channel();
+        let handler = Handler::new(vec![root.clone()], Vec::new(), sender);
+        (dir, root, handler, batches)
+    }
+
+    /// Review of Task 13: a write that keeps the size, with the time of the file put back (a tool that keeps the
+    /// time, a clock step), is still an `Update` at a rescan: the stamp has the time of the last change of the file's
+    /// metadata, which no one can put back.
+    #[test]
+    fn a_rescan_sees_a_write_of_the_same_size_with_the_old_time() {
+        let (_dir, root, mut handler, mut batches) = root_with_a(false);
+        let a = root.join("a.ts");
+        let modified = std::fs::metadata(&a).unwrap().modified().unwrap();
+        std::fs::write(&a, "2").unwrap();
+        std::fs::File::options().write(true).open(&a).unwrap().set_modified(modified).unwrap();
+        assert_eq!(std::fs::metadata(&a).unwrap().modified().unwrap(), modified, "the test put the time back");
+        handler.handle_rescan(vec![root]);
+        assert_eq!(batches.try_recv().ok(), Some(vec![FileChange { path: a, kind: ChangeKind::Update }]));
+    }
+
+    /// Review of Task 13: another file renamed onto a known path, with the same size and time, is an `Update` at a
+    /// rescan: the stamp has the identity of the file.
+    #[test]
+    fn a_rescan_sees_a_rename_onto_a_known_path() {
+        let (_dir, root, mut handler, mut batches) = root_with_a(false);
+        let a = root.join("a.ts");
+        let modified = std::fs::metadata(&a).unwrap().modified().unwrap();
+        let other = root.join("a.ts.tmp");
+        std::fs::write(&other, "1").unwrap();
+        std::fs::File::options().write(true).open(&other).unwrap().set_modified(modified).unwrap();
+        std::fs::rename(&other, &a).unwrap();
+        handler.handle_rescan(vec![root]);
+        assert_eq!(batches.try_recv().ok(), Some(vec![FileChange { path: a, kind: ChangeKind::Update }]));
+    }
+
+    /// Review of Task 13: a directory that the walk of a rescan cannot read gives no `Delete` for the files below it,
+    /// which still exist; when it can be read again, a change below it is seen.
+    #[cfg(unix)]
+    #[test]
+    fn a_rescan_gives_no_delete_below_a_directory_that_it_cannot_read() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_dir, root, mut handler, mut batches) = root_with_a(true);
+        let lib = root.join("lib");
+        let b = lib.join("b.ts");
+        std::fs::set_permissions(&lib, std::fs::Permissions::from_mode(0o000)).unwrap();
+        handler.handle_rescan(vec![root.clone()]);
+        let unreadable = batches.try_recv().ok();
+        std::fs::set_permissions(&lib, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(unreadable, None, "no change: the files below lib/ still exist");
+        std::fs::write(&b, "a longer text").unwrap();
+        handler.handle_rescan(vec![root]);
+        assert_eq!(batches.try_recv().ok(), Some(vec![FileChange { path: b, kind: ChangeKind::Update }]));
+    }
+
+    /// FSEvents gives the flags of a path as it has them, not as they happened: when the event with "created" was
+    /// dropped (a burst of another watcher of the process) or coalesced away, the first event of a new file can say
+    /// only "modified". A file that the handler does not know is new: `Create` (the Routes class of spec 7 needs it).
+    #[test]
+    fn an_update_of_a_file_that_is_not_known_is_a_create() {
+        let (_dir, root, mut handler, mut batches) = root_with_a(false);
+        let new = root.join("new.ts");
+        std::fs::write(&new, "1").unwrap();
+        let a = root.join("a.ts");
+        std::fs::write(&a, "2").unwrap();
+        handler
+            .handle_events(vec![FsEvent::new(new.clone(), WatcherChangeKind::Update), FsEvent::new(a.clone(), WatcherChangeKind::Update)]);
+        assert_eq!(
+            batches.try_recv().ok(),
+            Some(vec![FileChange { path: new.clone(), kind: ChangeKind::Create }, FileChange { path: a, kind: ChangeKind::Update }])
+        );
+        // A write of the known file (an event of a known file that did not change is no change).
+        std::fs::write(&new, "22").unwrap();
+        handler.handle_events(vec![FsEvent::new(new.clone(), WatcherChangeKind::Update)]);
+        assert_eq!(batches.try_recv().ok(), Some(vec![FileChange { path: new, kind: ChangeKind::Update }]));
+    }
+
+    /// Review of Task 24, item 2 (probe `probe24_watch`, made deterministic): the patch of `rolldown-notify` turns a late
+    /// FSEvents removal of a path that exists into `Remove`, then `Create`, and the debouncer can flush the two in two
+    /// batches. The first batch alone holds `Delete` of a directory that exists again, with files below it that the
+    /// handler knew, files that are new, and files that are gone. The handler checks the path before it gives a
+    /// `Delete`: the path exists, so it gives the differences below it (`Create`, `Update`, `Delete` of a file) and no
+    /// `Delete` of the path. The `Create` events of the second batch then name files that the handler knows: `Update`.
+    /// After the merge with the files that the session knows, no file that exists is deleted.
+    #[test]
+    fn a_delete_of_a_path_that_exists_again_gives_the_differences_below_it() {
+        let (_dir, root, mut handler, mut batches) = root_with_a(true);
+        let lib = root.join("lib");
+        let (a, b, c, new) = (root.join("a.ts"), lib.join("b.ts"), lib.join("c.ts"), lib.join("new.ts"));
+        std::fs::write(&c, "1").unwrap();
+        handler.handle_events(vec![FsEvent::new(c.clone(), WatcherChangeKind::Create)]);
+        assert_eq!(batches.try_recv().ok(), Some(vec![FileChange { path: c.clone(), kind: ChangeKind::Create }]));
+        // The directory is made again: `b.ts` with other bytes, `new.ts`, and no `c.ts`; `a.ts` is made again too.
+        std::fs::remove_dir_all(&lib).unwrap();
+        std::fs::create_dir(&lib).unwrap();
+        std::fs::write(&b, "a longer text").unwrap();
+        std::fs::write(&new, "1").unwrap();
+        std::fs::remove_file(&a).unwrap();
+        std::fs::write(&a, "another text").unwrap();
+        // The first flush: the removals only.
+        handler
+            .handle_events(vec![FsEvent::new(lib.clone(), WatcherChangeKind::Delete), FsEvent::new(a.clone(), WatcherChangeKind::Delete)]);
+        let first = batches.try_recv().expect("a batch for the first flush");
+        assert_eq!(
+            first,
+            vec![
+                FileChange { path: b.clone(), kind: ChangeKind::Update },
+                FileChange { path: c.clone(), kind: ChangeKind::Delete },
+                FileChange { path: new.clone(), kind: ChangeKind::Create },
+                FileChange { path: a.clone(), kind: ChangeKind::Update },
+            ]
+        );
+        // The second flush: the creates of the patch and of the walk of the new directory.
+        handler.handle_events(vec![
+            FsEvent::new(lib.clone(), WatcherChangeKind::Create),
+            FsEvent::new(b.clone(), WatcherChangeKind::Create),
+            FsEvent::new(new.clone(), WatcherChangeKind::Create),
+            FsEvent::new(a.clone(), WatcherChangeKind::Create),
+        ]);
+        let second = batches.try_recv().expect("a batch for the second flush");
+        let known: BTreeSet<PathBuf> = [a.clone(), b.clone(), c.clone()].into();
+        let merged = crate::dev::change::merge(vec![first, second], &known);
+        let deleted: Vec<&FileChange> = merged.iter().filter(|change| change.kind == ChangeKind::Delete).collect();
+        assert_eq!(deleted, [&FileChange { path: c, kind: ChangeKind::Delete }], "{merged:#?}");
+        for file in [&a, &b, &new] {
+            assert!(merged.iter().any(|change| change.path == *file && change.kind != ChangeKind::Delete), "{file:?}: {merged:#?}");
+        }
+    }
+
+    /// FSEvents can give, after the stream started, the events of writes that ended before it started (seen in the
+    /// browser tests of Task 26: a copy of the app, then `ferrobase dev`, then a batch of `tsconfig.json`, `lib/db.ts`
+    /// and the file that the test edited before the start: a new engine and a reload of a page that had just opened).
+    /// The walk at the start has the stamps of those files: an event of a known file whose stamp did not change is no
+    /// change. A real write after it is one.
+    #[test]
+    fn an_event_of_a_known_file_that_did_not_change_is_no_change() {
+        let (_dir, root, mut handler, mut batches) = root_with_a(false);
+        let a = root.join("a.ts");
+        handler.handle_events(vec![FsEvent::new(a.clone(), WatcherChangeKind::Create), FsEvent::new(a.clone(), WatcherChangeKind::Update)]);
+        assert_eq!(batches.try_recv().ok(), None);
+        std::fs::write(&a, "2").unwrap();
+        handler.handle_events(vec![FsEvent::new(a.clone(), WatcherChangeKind::Update)]);
+        assert_eq!(batches.try_recv().ok(), Some(vec![FileChange { path: a, kind: ChangeKind::Update }]));
+    }
+
+    /// Review of Task 25 (probe `probe25_link_test`): a link of a directory made again (`ln -sfn`, pnpm) gives a
+    /// `Delete` of the link, which exists. The walk of that path does not go through the link, as the walk at the start
+    /// does not: no `Create` comes for the files below it, and the handler does not know them.
+    #[cfg(unix)]
+    #[test]
+    fn a_delete_of_a_link_that_exists_again_does_not_walk_through_it() {
+        let (_dir, root, mut handler, mut batches) = root_with_a(false);
+        let outside = tempfile::tempdir().unwrap();
+        let real = outside.path().canonicalize().unwrap();
+        std::fs::write(real.join("x.ts"), "1").unwrap();
+        std::fs::create_dir(root.join("packages")).unwrap();
+        let link = root.join("packages/foo");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        handler.handle_events(vec![FsEvent::new(link.clone(), WatcherChangeKind::Create)]);
+        let _ = batches.try_recv();
+        let known_before: Vec<PathBuf> = handler.files.keys().cloned().collect();
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        handler.handle_events(vec![FsEvent::new(link.clone(), WatcherChangeKind::Delete)]);
+        let through: Vec<FileChange> = batches
+            .try_recv()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|change| change.path.starts_with(&link) && change.path != link)
+            .collect();
+        assert_eq!(through, [], "changes through the link");
+        let known: Vec<PathBuf> = handler.files.keys().filter(|file| file.starts_with(&link) && **file != link).cloned().collect();
+        assert_eq!(known, Vec::<PathBuf>::new(), "files known through the link; before: {known_before:?}");
+    }
+
+    /// Review of Task 14: a file that the walk found and that is gone before its stamp is a `Delete`, not an `Update`.
+    #[test]
+    fn a_file_gone_between_the_walk_and_its_stamp_is_a_delete() {
+        let (_dir, root, mut handler, mut batches) = root_with_a(true);
+        let b = root.join("lib/b.ts");
+        let gone = b.clone();
+        handler.rescan(move || std::fs::remove_file(&gone).unwrap());
+        assert_eq!(batches.try_recv().ok(), Some(vec![FileChange { path: b, kind: ChangeKind::Delete }]));
+    }
+
+    /// Review of Task 14: when the walk cannot read a root, every known file stays and no `Delete` goes out.
+    #[cfg(unix)]
+    #[test]
+    fn a_rescan_that_cannot_read_a_root_gives_no_delete() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_dir, root, mut handler, mut batches) = root_with_a(true);
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o000)).unwrap();
+        handler.handle_rescan(vec![root.clone()]);
+        let unreadable = batches.try_recv().ok();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(unreadable, None, "no change: the files below the root still exist");
+        assert_eq!(handler.files.keys().cloned().collect::<Vec<_>>(), [root.join("a.ts"), root.join("lib/b.ts")]);
+    }
+}

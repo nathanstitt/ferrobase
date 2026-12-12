@@ -1,7 +1,8 @@
 //! The `ferrobase` command: `build` builds an app, `build-native` builds its React Native bundle,
 //! `fingerprint` prints the runtime fingerprint of its native binary, `serve`
-//! builds, migrates and serves it; `migrate` writes, checks, lists and reverses migrations; `schema print`
-//! prints a compiled schema.
+//! builds, migrates and serves it; `dev` serves it for development and builds it again when a file
+//! changes; `migrate` writes, checks, lists and reverses migrations; `schema print`
+//! prints a compiled schema; `types` writes the generated type files of the server code.
 //!
 //! Exit codes: 0 success, 1 failure, 2 a usage error (clap), 3 a change that needs a decision flag
 //! (`migrate generate`). `build` and `build-native` print their result, also a failure, by their own
@@ -22,7 +23,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Build the web app into a directory, and build and check the schemas and the server code.
+    /// Build the web app and the server bundle (server/index.js, never served) into a directory, and build and
+    /// check the schemas and the server code.
     ///
     /// Stdout holds only the result: the output path, or with --json one JSON object (the fields of
     /// build.json, and `out`, `durationMs`, `peakMemoryBytes`, `warnings`, `reactCompiler`). Progress, warnings,
@@ -135,6 +137,10 @@ enum Command {
         /// The platform: ios or android.
         #[arg(long, value_parser = parse_platform)]
         platform: ferrobase_build::Platform,
+        /// The build configuration of the binary. A debug iOS binary links every One feature group, so it has
+        /// another value than a release binary and reads no ios/one-link-set.json.
+        #[arg(long, value_enum, default_value_t = ferrobase::fingerprint_command::Configuration::Release)]
+        configuration: ferrobase::fingerprint_command::Configuration,
         /// Print the result, or the error, as one JSON object on stdout.
         #[arg(long)]
         json: bool,
@@ -172,9 +178,11 @@ enum Command {
         /// (the maps of a prebuilt directory are those that its build.json lists).
         #[arg(long, conflicts_with = "prebuilt")]
         source_maps: bool,
-        /// Serve the web app from this directory (made by `ferrobase build`) and build none. It covers the web
-        /// output only: --app is still read for the schema and the server code. The directory must match
-        /// its build.json exactly, or the server does not start. The server writes nothing there.
+        /// Serve the web app and load the server bundle from this directory (made by `ferrobase build`) and build
+        /// none into it. --app is still read for the schema and the migrations.
+        /// The directory must match its
+        /// build.json exactly, or the server does not start. The server writes nothing there. Without it, the
+        /// build goes to <data>/build.
         #[arg(long, value_name = "DIR")]
         prebuilt: Option<PathBuf>,
         /// Keep the record of a deleted row this many days (at least 1). A client that was offline longer
@@ -213,11 +221,115 @@ enum Command {
         /// last query, in ms (0 or more; 0 runs it at the first free turn of its connection).
         #[arg(long, value_name = "MS", hide = true)]
         aggregate_interval_ms: Option<u64>,
+        /// The ceiling of the WAL file of the database, in MiB (at least 1). While a long read holds the WAL and the
+        /// file grows above it, the server stops the reads that run (a client sends them again), and SQLite cuts the
+        /// file back to it.
+        #[arg(long, value_name = "MB", default_value_t = 256, value_parser = clap::value_parser!(u64).range(1..))]
+        wal_ceiling_mb: u64,
+        /// The limits of server code: the runtimes, the hooks and the jobs. Boxed: 25 options in place make the other
+        /// commands as large.
+        #[command(flatten)]
+        server_code: Box<ferrobase::ServerCodeFlags>,
+        /// The format of the log on stderr: text (one line for each event) or json (one object for each event, with
+        /// the current span and the span list). The ready line on stdout does not change.
+        #[arg(long, value_enum, default_value_t = ferrobase::LogFormat::Text)]
+        log_format: ferrobase::LogFormat,
+        /// A test setting (feature `test-support`): after the database opened, the start waits for a line on stdin.
+        #[cfg(feature = "test-support")]
+        #[arg(long, hide = true)]
+        test_hold_start: bool,
+        /// A test setting (feature `test-support`): after the ready line, a line on stdin makes the writer panic.
+        #[cfg(feature = "test-support")]
+        #[arg(long, hide = true)]
+        test_kill_writer: bool,
+        /// A test setting (feature `test-support`): no limit of a hook, a call or the queue comes by real time.
+        #[cfg(feature = "test-support")]
+        #[arg(long, hide = true)]
+        test_held_limits: bool,
+        /// A test setting (feature `test-support`): each job run waits before the end of its row, until a line on stdin.
+        #[cfg(feature = "test-support")]
+        #[arg(long, hide = true)]
+        test_hold_job_ends: bool,
+        /// A test setting (feature `test-support`): the main thread panics at the stop signal.
+        #[cfg(feature = "test-support")]
+        #[arg(long, hide = true)]
+        test_panic_at_stop: bool,
+        /// Build the native bundle of the app for this platform (ios or android) at start, with the Hermes compiler of
+        /// this binary, and release it to the update store. Any number of times. An iOS bundle is imported only when
+        /// the store has the link-set record of its fingerprint (`ferrobase ota register`).
+        #[arg(long = "native", value_name = "PLATFORM", value_parser = parse_platform)]
+        native: Vec<ferrobase_build::Platform>,
+        /// The channel of the releases of --native and --prebuilt-native: [a-z][a-z0-9-]{0,31}.
+        #[arg(long, value_name = "NAME", default_value = ferrobase::ota::DEFAULT_CHANNEL, value_parser = parse_channel)]
+        native_channel: ferrobase::ota::Channel,
+        /// Release this native bundle (an output of `build-native --fingerprint`) at start, and build none for its
+        /// platform. Any number of times, one directory for each platform. The directory must verify, or the server does
+        /// not start.
+        #[arg(long = "prebuilt-native", value_name = "DIR")]
+        prebuilt_native: Vec<PathBuf>,
+        /// A test setting: an update of the store that is plain JavaScript is served (a phone runs bytecode).
+        #[arg(long, hide = true)]
+        ota_allow_plain_js: bool,
+    },
+    /// Serve the app for development, and build it again when a file changes.
+    ///
+    /// The server listens on 127.0.0.1 only. It watches the app's files, builds only what changed, keeps the web
+    /// output in memory (nothing goes into the app directory or into <data>/web), and sends the change to each open
+    /// page: a component change is a hot update with React Fast Refresh (the state of the page stays), a style change
+    /// swaps the stylesheet, and other changes reload the page. A change of server code or of a schema starts the
+    /// backend again in the process. It is for development only: it serves the source text of the app. Each client
+    /// signs in, as with `serve`: make the users with `ferrobase auth create-user --data <data>` (also while dev runs,
+    /// through the control socket). Stdout has one JSON line for each event (ready, built, failed, backend, applied); the
+    /// log goes to stderr. A build error of the app does not stop the server. SIGINT and SIGTERM stop it in order (the
+    /// sockets close and the database stops): exit 130 or 143. A second signal exits at once with the same code.
+    /// Exit 1: a failure at start that is no build error of the app (a locked data directory, a port in use), or a
+    /// stop that failed. Exit 2: a usage error.
+    Dev {
+        /// The app directory.
+        #[arg(long)]
+        app: PathBuf,
+        /// The data directory: the database and the React Compiler cache.
+        #[arg(long)]
+        data: PathBuf,
+        /// The port on 127.0.0.1 (0 is a free port).
+        #[arg(long, default_value_t = 8080)]
+        port: u16,
+        /// The public URL, as for `serve`. The default is the URL of the dev server, http://127.0.0.1:<port>.
+        #[arg(long, value_name = "URL")]
+        public_url: Option<String>,
+        /// The .env file of the start-time settings, as for `serve`.
+        #[arg(long, value_name = "PATH")]
+        env_file: Option<PathBuf>,
+        /// A start-time setting, as for `serve`. Any number of times.
+        #[arg(long = "set", value_name = "KEY=VALUE", value_parser = parse_set)]
+        set: Vec<(String, String)>,
+        /// Start also when the data directory has an extended ACL (macOS), as for `serve`.
+        #[arg(long)]
+        allow_acl: bool,
+        /// No React Fast Refresh: a JavaScript change gives a full reload of the page. A style change still gives a
+        /// stylesheet update.
+        #[arg(long)]
+        no_fast_refresh: bool,
+        /// Read the file system at an interval, for a file system that gives no change events.
+        #[arg(long)]
+        watch_poll: bool,
     },
     /// Write, check, list and reverse migrations.
     Migrate {
         #[command(subcommand)]
         command: MigrateCommand,
+    },
+    /// Write the generated type files of the server code: server/ferrobase-env.d.ts (the schemas for the
+    /// declarations of `ferrobase:server`) and server/ferrobase-fields.ts (the field references of each
+    /// collection). Run it after a change of a schema.ts.
+    ///
+    /// The command writes only a file whose content differs, and makes the directory server/ when it is absent.
+    /// Stdout holds each path that it wrote, one on each line; nothing when the files were current. Exit 0: done.
+    /// Exit 1: the app does not load, or a file cannot be written. Exit 2: a usage error.
+    Types {
+        /// The app directory.
+        #[arg(long)]
+        app: PathBuf,
     },
     /// Print a compiled schema.
     Schema {
@@ -235,6 +347,139 @@ enum Command {
     Auth {
         #[command(subcommand)]
         command: ferrobase::auth_command::AuthCommand,
+    },
+    /// Over-the-air updates of native apps: the update store of a data directory. Each command takes only the lock
+    /// of the store, so it works beside a running server. Exit 0: one result line, or with --json one JSON object.
+    /// Exit 1: `error:` on stderr; with --json stdout holds `{"error": {code, message}}`. Exit 2: a usage error.
+    Ota {
+        #[command(subcommand)]
+        command: OtaCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum OtaCommand {
+    /// Import a build-native output directory (--bundle) or take an update of the store (--id), and release it to
+    /// the channel. --id moves an update from one channel to another.
+    #[command(group = clap::ArgGroup::new("from").required(true).multiple(false))]
+    Publish {
+        #[arg(long)]
+        data: PathBuf,
+        /// A build-native output directory, built with --fingerprint.
+        #[arg(long, group = "from")]
+        bundle: Option<PathBuf>,
+        /// An update id that the store holds.
+        #[arg(long, group = "from")]
+        id: Option<String>,
+        /// The channel: [a-z][a-z0-9-]{0,31}.
+        #[arg(long, default_value = ferrobase::ota::DEFAULT_CHANNEL, value_parser = parse_channel)]
+        channel: ferrobase::ota::Channel,
+        /// Print one JSON object.
+        #[arg(long)]
+        json: bool,
+        /// A test setting: take a plain JavaScript bundle (a phone runs bytecode).
+        #[arg(long, hide = true)]
+        allow_plain_js: bool,
+    },
+    /// A release rollback: the release before the current one (or --to) becomes the current one. --fingerprint is
+    /// necessary only when the platform has more than one active fingerprint.
+    Rollback {
+        #[arg(long)]
+        data: PathBuf,
+        /// The platform: ios or android.
+        #[arg(long, value_parser = parse_platform)]
+        platform: ferrobase_build::Platform,
+        /// The channel: [a-z][a-z0-9-]{0,31}.
+        #[arg(long, default_value = ferrobase::ota::DEFAULT_CHANNEL, value_parser = parse_channel)]
+        channel: ferrobase::ota::Channel,
+        /// The fingerprint of the line: [0-9a-f]{20}.
+        #[arg(long, value_parser = parse_fingerprint)]
+        fingerprint: Option<String>,
+        /// The update id of a release of the list.
+        #[arg(long)]
+        to: Option<String>,
+        /// Print one JSON object.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Set a line inactive: a binary of that fingerprint gets no update.
+    Retire {
+        #[arg(long)]
+        data: PathBuf,
+        /// The platform: ios or android.
+        #[arg(long, value_parser = parse_platform)]
+        platform: ferrobase_build::Platform,
+        /// The fingerprint of the line: [0-9a-f]{20}.
+        #[arg(long, value_parser = parse_fingerprint)]
+        fingerprint: String,
+        /// The channel: [a-z][a-z0-9-]{0,31}.
+        #[arg(long, default_value = ferrobase::ota::DEFAULT_CHANNEL, value_parser = parse_channel)]
+        channel: ferrobase::ota::Channel,
+        /// Print one JSON object.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Print the index: each channel, platform and fingerprint with its releases; `*` marks the current one.
+    Status {
+        #[arg(long)]
+        data: PathBuf,
+        /// Print the index as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Keep the link-set record of an iOS binary (the file that `ota embed` wrote for it) under its fingerprint. An
+    /// iOS update is imported only when its fingerprint has a record and the record holds each group it uses.
+    Register {
+        #[arg(long)]
+        data: PathBuf,
+        /// The fingerprint of the binary: [0-9a-f]{20}.
+        #[arg(long, value_parser = parse_fingerprint)]
+        fingerprint: String,
+        /// The record file: "all", or {"groups": [...], "frameworks": [...]}.
+        #[arg(long)]
+        record: PathBuf,
+        /// Replace the record that the store has for this fingerprint (also one that does not read), with a warning
+        /// and a line in <data>/ota/audit.log.
+        #[arg(long)]
+        replace: bool,
+        /// Print one JSON object.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Write the launcher patch of One into <app>/patches/ and print the patchedDependencies lines for
+    /// pnpm-workspace.yaml. With --check: exit 0 and `ok` when the installed One has the patch (or the app has no One),
+    /// exit 1 with ota_patch_missing when it does not. Both warn (worklets_reload_crash) when the app's
+    /// react-native-worklets is below 0.14.
+    Patch {
+        /// The app directory.
+        #[arg(long)]
+        app: PathBuf,
+        /// Only check the installed One; write nothing.
+        #[arg(long)]
+        check: bool,
+        /// Print one JSON object.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Print the embedded manifest of a bundle for the binary build: {"id","createdAt","runtimeVersion"} and a line
+    /// feed. The installed One of the app must have the launcher patch. For an iOS bundle it also writes the binary's
+    /// link-set record to --record-out: what the Release pod compiled (from ios/Pods), or "all" with --debug.
+    Embed {
+        /// The app directory.
+        #[arg(long)]
+        app: PathBuf,
+        /// A build-native output directory, built with --fingerprint.
+        #[arg(long)]
+        bundle: PathBuf,
+        /// The binary is a debug build: its pod compiles every group, so its record is "all" (iOS only).
+        #[arg(long)]
+        debug: bool,
+        /// The file of the binary's link-set record (iOS only; `ota register --record` reads it).
+        #[arg(long, value_name = "FILE")]
+        record_out: Option<PathBuf>,
+        /// Print an error as one JSON object (the manifest is the same).
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -379,33 +624,79 @@ impl Command {
         }
     }
 
-    /// The default log filter: `serve` and `build` log their start-up at `info`; the other commands
+    /// The default log filter: `serve`, `dev` and `build` log their start-up at `info`; the other commands
     /// print a result and are quiet on success.
     fn default_log_filter(&self) -> &'static str {
         match self {
-            Command::Build { .. } | Command::BuildNative { .. } | Command::Serve { .. } => "info,rolldown=warn",
+            Command::Build { .. } | Command::BuildNative { .. } | Command::Serve { .. } | Command::Dev { .. } => "info,rolldown=warn",
             Command::Migrate { .. }
             | Command::Schema { .. }
             | Command::Data { .. }
             | Command::Fingerprint { .. }
+            | Command::Types { .. }
+            | Command::Ota { .. }
             | Command::Auth { .. } => "warn",
+        }
+    }
+
+    /// The log format: `serve --log-format`; text for the other commands.
+    fn log_format(&self) -> ferrobase::LogFormat {
+        match self {
+            Command::Serve { log_format, .. } => *log_format,
+            _ => ferrobase::LogFormat::Text,
         }
     }
 }
 
 /// Logs go to stderr: stdout carries only the JSON ready line of `serve`, or the result of a command.
 /// `RUST_LOG` sets the filter (for example `RUST_LOG=debug`); the default is `default` (see
-/// `Command::default_log_filter`). A span's fields (a build's duration, a write's result) show on the
-/// line that closes it.
-fn init_tracing(default: &str) {
+/// `Command::default_log_filter`).
+///
+/// Text: one line for each event; a span's fields (a build's duration, a write's result) show on the line that closes
+/// it. JSON (spec 12.2 item 7): one object for each event, with the current span and the span list, and one object at
+/// the end of each span with its fields. Each span of Ferrobase passes the filter, so that an event has the fields of
+/// its spans also when `RUST_LOG` names only the target of the event.
+///
+/// A write to stderr that fails (a log pipe whose reader ended) loses its line and nothing else: the subscriber's own
+/// report of the failure (`log_internal_errors`) is off, because it is an `eprintln!` into the same broken stderr,
+/// which panics on the thread that logged (the open failure of Task 8: the line of the stop panicked on the main thread).
+fn init_tracing(default: &str, format: ferrobase::LogFormat) {
     use std::io::IsTerminal;
+    use tracing_subscriber::layer::SubscriberExt;
+    use tracing_subscriber::util::SubscriberInitExt;
+    use tracing_subscriber::{Layer, filter::FilterExt};
     let filter = tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(default));
-    tracing_subscriber::fmt()
-        .with_writer(std::io::stderr)
-        .with_ansi(std::io::stderr().is_terminal())
-        .with_env_filter(filter)
-        .with_span_events(tracing_subscriber::fmt::format::FmtSpan::CLOSE)
-        .init();
+    match format {
+        ferrobase::LogFormat::Text => tracing_subscriber::fmt()
+            .with_writer(std::io::stderr)
+            .log_internal_errors(false)
+            .with_ansi(std::io::stderr().is_terminal())
+            // The message of server code is a quoted field, never the bare message of a line (`log_format`).
+            .fmt_fields(ferrobase::log_format::LogFields)
+            .with_env_filter(filter)
+            .with_span_events(tracing_subscriber::fmt::format::FmtSpan::CLOSE)
+            .init(),
+        ferrobase::LogFormat::Json => {
+            let spans = tracing_subscriber::filter::filter_fn(is_span);
+            let layer = tracing_subscriber::fmt::layer()
+                .json()
+                .with_current_span(true)
+                .with_span_list(true)
+                // The same span events as the text format: the end of a span is an object with its fields
+                // (`duration_us`, `outcome`), which the span records at its end (review 6 of 3a, item 1).
+                .with_span_events(tracing_subscriber::fmt::format::FmtSpan::CLOSE)
+                .with_writer(std::io::stderr)
+                .log_internal_errors(false)
+                .with_filter(filter.or(spans));
+            tracing_subscriber::registry().with(layer).init();
+        }
+    }
+}
+
+/// The filter that lets each span of Ferrobase pass, in the JSON format. The spans of other crates (the trace spans of
+/// the bundler) stay under `RUST_LOG`: each span that passes writes one object at its end.
+fn is_span(meta: &tracing::Metadata<'_>) -> bool {
+    meta.is_span() && meta.target().starts_with("ferrobase")
 }
 
 /// The shortest keepalive time that `serve` takes: a smaller one closes healthy connections.
@@ -448,6 +739,20 @@ fn parse_platform(text: &str) -> Result<ferrobase_build::Platform, String> {
     text.parse()
 }
 
+/// The value of `--channel`: `[a-z][a-z0-9-]{0,31}`.
+fn parse_channel(text: &str) -> Result<ferrobase::ota::Channel, String> {
+    text.parse()
+}
+
+/// The value of `--fingerprint`: 20 lower-case hex characters.
+fn parse_fingerprint(text: &str) -> Result<String, String> {
+    if text.len() == 20 && text.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+        Ok(text.to_string())
+    } else {
+        Err(format!("{text:?} is no fingerprint: a fingerprint has the form [0-9a-f]{{20}}"))
+    }
+}
+
 /// A number of seconds: a finite number, not negative, that a `Duration` can hold.
 fn parse_seconds(text: &str) -> Result<f64, String> {
     match text.parse::<f64>() {
@@ -456,17 +761,62 @@ fn parse_seconds(text: &str) -> Result<f64, String> {
     }
 }
 
+/// The storage settings of `--wal-ceiling-mb`.
+fn storage_settings(wal_ceiling_mb: u64) -> ferrobase::StorageSettings {
+    ferrobase::StorageSettings { wal_ceiling: wal_ceiling_mb.saturating_mul(1024 * 1024) }
+}
+
+/// A test step at the first step of `main` (feature `test-support`): with `FERROBASE_TEST_HOLD_MAIN` set, the process
+/// writes one line to stderr and waits for a line on stdin, so that a test can send a signal there.
+#[cfg(feature = "test-support")]
+fn hold_at_the_first_step() {
+    if std::env::var_os("FERROBASE_TEST_HOLD_MAIN").is_some() {
+        eprintln!("held at the first step of main");
+        let _ = std::io::stdin().read_line(&mut String::new());
+    }
+}
+
 fn main() -> ExitCode {
+    // The first step: the runtime and the handler of SIGHUP, before the arguments and the log (review 7 of 3a, item
+    // 7). From here on a SIGHUP never ends the process: `serve` reloads after it is ready, each other command ignores
+    // it with a log line.
+    let runtime = match tokio::runtime::Runtime::new() {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            eprintln!("error: the async runtime did not start: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let caught = runtime.block_on(async { ferrobase::catch_hangups() });
+    #[cfg(feature = "test-support")]
+    hold_at_the_first_step();
     let cli = Cli::parse();
-    init_tracing(cli.command.default_log_filter());
+    // Before the command runs: a platform to build needs the compiler, as `build-native` does.
+    if let Command::Serve { native, prebuilt_native, .. } = &cli.command
+        && let Some(text) = ferrobase::ota::compiler_refusal(native, prebuilt_native, ferrobase::hermesc::embedded().is_some())
+    {
+        eprintln!("error: {text}");
+        return ExitCode::from(2);
+    }
+    init_tracing(cli.command.default_log_filter(), cli.command.log_format());
+    if let Err(error) = caught {
+        // `serve` tries again at its start, and fails there when it cannot catch the signal.
+        tracing::warn!(error = %error, "the first step could not catch SIGHUP");
+    }
+    if !matches!(cli.command, Command::Serve { .. }) {
+        runtime.spawn(ferrobase::ignore_hangups());
+    }
     let json = cli.command.json();
-    let result = tokio::runtime::Runtime::new().map_err(Into::into).and_then(|runtime| {
-        let result = runtime.block_on(run(cli.command));
-        // After a limit, a blocking task (a build step) may still run. Dropping the runtime would wait for it;
-        // this gives it a short time and then ends the process.
-        runtime.shutdown_timeout(std::time::Duration::from_millis(200));
-        result
-    });
+    // A panic of the command (the hook printed it already) must not unwind through the drop of the runtime: that drop
+    // waits with no limit for each blocking task, and `serve` has one (the wait on the end of the writer) that only a
+    // closed database ends. The runtime then ends as after a command, below.
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| runtime.block_on(run(cli.command))));
+    // After a limit, a blocking task (a build step) may still run. Dropping the runtime would wait for it; this gives
+    // it a short time and then ends the process.
+    runtime.shutdown_timeout(std::time::Duration::from_millis(200));
+    let Ok(result) = result else {
+        return ExitCode::FAILURE;
+    };
     match result {
         Ok(outcome) => {
             print!("{}", outcome.stdout);
@@ -531,8 +881,37 @@ async fn run(command: Command) -> anyhow::Result<Outcome> {
             };
             Ok(ferrobase::build_native_command::run(&args).await)
         }
-        Command::Fingerprint { app, platform, json } => {
-            Ok(ferrobase::fingerprint_command::run(&ferrobase::fingerprint_command::FingerprintArgs { app, platform, json }))
+        Command::Fingerprint { app, platform, configuration, json } => {
+            Ok(ferrobase::fingerprint_command::run(&ferrobase::fingerprint_command::FingerprintArgs { app, platform, configuration, json }))
+        }
+        Command::Ota { command } => {
+            use ferrobase::ota_command::{self as ota, PublishFrom};
+            Ok(match command {
+                OtaCommand::Publish { data, bundle, id, channel, json, allow_plain_js } => {
+                    // The clap group lets exactly one of the two through; the last arm is the usage error all the same.
+                    let plain_js = if allow_plain_js { ferrobase::ota::PlainJs::Allow } else { ferrobase::ota::PlainJs::Refuse };
+                    match (bundle, id) {
+                        (Some(bundle), None) => ota::publish(&data, &PublishFrom::Bundle(bundle), &channel, plain_js, json),
+                        (None, Some(id)) => ota::publish(&data, &PublishFrom::Id(id), &channel, plain_js, json),
+                        _ => Outcome { code: 2, stdout: String::new(), stderr: "error: give exactly one of --bundle and --id\n".into() },
+                    }
+                }
+                OtaCommand::Rollback { data, platform, channel, fingerprint, to, json } => {
+                    ota::rollback(&data, &channel, platform, fingerprint.as_deref(), to.as_deref(), json)
+                }
+                OtaCommand::Retire { data, platform, fingerprint, channel, json } => {
+                    ota::retire(&data, &channel, platform, &fingerprint, json)
+                }
+                OtaCommand::Status { data, json } => ota::status(&data, json),
+                OtaCommand::Register { data, fingerprint, record, replace, json } => {
+                    ota::register(&data, &fingerprint, &record, replace, json)
+                }
+                OtaCommand::Patch { app, check, json } => ota::patch(&app, check, json),
+                OtaCommand::Embed { app, bundle, debug, record_out, json } => {
+                    let binary = if debug { ferrobase::ota::embed::Binary::Debug } else { ferrobase::ota::embed::Binary::Release };
+                    ota::embed(&app, &bundle, binary, record_out.as_deref(), json)
+                }
+            })
         }
         Command::Serve {
             app,
@@ -554,6 +933,23 @@ async fn run(command: Command) -> anyhow::Result<Outcome> {
             ping_interval_ms,
             idle_timeout_ms,
             aggregate_interval_ms,
+            wal_ceiling_mb,
+            server_code,
+            log_format: _,
+            #[cfg(feature = "test-support")]
+            test_hold_start,
+            #[cfg(feature = "test-support")]
+            test_kill_writer,
+            #[cfg(feature = "test-support")]
+            test_held_limits,
+            #[cfg(feature = "test-support")]
+            test_hold_job_ends,
+            #[cfg(feature = "test-support")]
+            test_panic_at_stop,
+            native,
+            native_channel,
+            prebuilt_native,
+            ota_allow_plain_js,
         } => {
             let days = |count: u32| std::time::Duration::from_secs(u64::from(count) * 24 * 3600);
             let retention = ferrobase::Retention { tombstones: days(tombstone_retention_days), write_keys: days(write_key_retention_days) };
@@ -574,8 +970,45 @@ async fn run(command: Command) -> anyhow::Result<Outcome> {
             flags.extend(public_url.map(|url| ("http.publicUrl".to_string(), url)));
             flags.extend(trusted_proxy.into_iter().map(|range| ("http.trustedProxy".to_string(), range)));
             flags.extend(set);
-            let settings = ferrobase::Settings { retention, sync, auth: ferrobase::AuthStart { flags, env_file }, allow_acl };
+            let native = ferrobase::NativeServe {
+                platforms: native,
+                channel: Some(native_channel),
+                prebuilt: prebuilt_native,
+                allow_plain_js: ota_allow_plain_js,
+            };
+            let settings = ferrobase::Settings {
+                retention,
+                sync,
+                storage: storage_settings(wal_ceiling_mb),
+                server_code: server_code.settings()?,
+                native,
+                auth: ferrobase::AuthStart { flags, env_file },
+                allow_acl,
+                #[cfg(feature = "test-support")]
+                test: ferrobase::TestSeams {
+                    hold_start: test_hold_start,
+                    kill_writer: test_kill_writer,
+                    held_limits: test_held_limits,
+                    timer: None,
+                    hold_job_ends: test_hold_job_ends,
+                    panic_at_stop: test_panic_at_stop,
+                },
+            };
             ferrobase::serve(&app, &data, port, source_maps, prebuilt.as_deref(), settings).await.map(done)
+        }
+        Command::Dev { app, data, port, public_url, env_file, set, allow_acl, no_fast_refresh, watch_poll } => {
+            let mut flags: Vec<(String, String)> = Vec::new();
+            flags.extend(public_url.map(|url| ("http.publicUrl".to_string(), url)));
+            flags.extend(set);
+            let settings =
+                ferrobase::Settings { auth: ferrobase::AuthStart { flags, env_file }, allow_acl, ..ferrobase::Settings::default() };
+            let args = ferrobase::dev::DevArgs { app, data, port, fast_refresh: !no_fast_refresh, watch_poll, settings };
+            // A stop in order (a signal) has the exit code of the signal; any other end is an error (spec 5: never 0).
+            ferrobase::dev::dev(args).await.map(|stopped| Outcome {
+                code: stopped.exit_code(),
+                stdout: String::new(),
+                stderr: String::new(),
+            })
         }
         Command::Migrate { command } => match command {
             MigrateCommand::Generate { app, package, name, rename, allow_drop, backfill, allow_cast, allow_lossy, json, dry_run } => {
@@ -591,9 +1024,40 @@ async fn run(command: Command) -> anyhow::Result<Outcome> {
             ferrobase::data_command::reindex(&app, &data, collection.as_deref(), check, json).await
         }
         Command::Auth { command } => ferrobase::auth_command::run(command).await,
+        Command::Types { app } => ferrobase::types_command::run(&app).await,
         Command::Schema { command: SchemaCommand::Print { app, package, core, pretty } } => match (app, package) {
             (Some(app), Some(package)) if !core => migrate::print_schema(&app, &package, pretty).await,
             _ => Ok(migrate::print_core_schema()),
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn serve_args(extra: &[&str]) -> Result<Cli, clap::Error> {
+        let mut args = vec!["ferrobase", "serve", "--app", "app", "--data", "data"];
+        args.extend_from_slice(extra);
+        Cli::try_parse_from(args)
+    }
+
+    fn storage_of(cli: Cli) -> ferrobase::StorageSettings {
+        match cli.command {
+            Command::Serve { wal_ceiling_mb, .. } => storage_settings(wal_ceiling_mb),
+            _ => panic!("a serve command"),
+        }
+    }
+
+    #[test]
+    fn the_wal_ceiling_flag_sets_the_storage_setting() {
+        assert_eq!(storage_of(serve_args(&["--wal-ceiling-mb", "64"]).unwrap()).wal_ceiling, 64 * 1024 * 1024);
+        assert_eq!(storage_of(serve_args(&[]).unwrap()).wal_ceiling, ferrobase_data::DEFAULT_WAL_CEILING);
+    }
+
+    #[test]
+    fn a_wal_ceiling_of_zero_is_refused() {
+        let Err(error) = serve_args(&["--wal-ceiling-mb", "0"]) else { panic!("0 is refused") };
+        assert!(error.to_string().contains("--wal-ceiling-mb"), "{error}");
     }
 }

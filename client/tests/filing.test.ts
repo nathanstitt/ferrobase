@@ -32,7 +32,6 @@
 // owners, the connection's deferred calls and key parts, and the written rows of the version rule.
 
 import { createLiveQueryCollection, eq } from '@tanstack/db'
-import { isDeepStrictEqual } from 'node:util'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { type Connection, connect, createFerrobaseCollection, RATE_RETRY_MS, RECONNECT_DELAYS_MS, type Row } from '../src/index.ts'
 import type { KeySet } from '../src/filing.ts'
@@ -852,32 +851,25 @@ describe('filings against a seeded fake server', () => {
         return { expected: { ...expected, after: { notes: 0, comments: 0, authors: 0, subs: 0, records: emptyRecords }, errors: [] }, actual: { ...actual, after, errors }, seen: server.seen }
     }
 
-    it('the stores hold exactly the rows that the mounted query reaches, at their newest versions', async () => {
-        const total: Record<string, number> = {}
-        // The seeds whose stores differ from the truth while the query is mounted (the main state), and those that keep
-        // something after the end of the query. The first seed of each list shows its difference.
-        const failed: { main: number[]; after: number[] } = { main: [], after: [] }
-        const first: { main?: [object, object]; after?: [object, object] } = {}
-        for (let seed = 1; seed <= 150; seed += 1) {
-            const { expected, actual, seen } = await run(seed)
-            const { after: actualAfter, ...actualMain } = actual
-            const { after: expectedAfter, ...expectedMain } = expected
-            if (!isDeepStrictEqual(actualMain, expectedMain)) {
-                failed.main.push(seed)
-                first.main ??= [{ seed, ...actualMain }, { seed, ...expectedMain }]
-            }
-            if (!isDeepStrictEqual(actualAfter, expectedAfter)) {
-                failed.after.push(seed)
-                first.after ??= [{ seed, ...actualAfter }, { seed, ...expectedAfter }]
-            }
-            for (const [name, count] of Object.entries(seen)) {
-                total[name] = (total[name] ?? 0) + count
-            }
+    // One test for each seed, so that no test depends on the speed of the machine: each seed is one run of the model.
+    // The cases that each seed reached add up in `total`, which the last test reads (the tests of a file run in order).
+    const total: Record<string, number> = {}
+    const seeds = Array.from({ length: 150 }, (_, index) => index + 1)
+
+    it.each(seeds)('seed %i: the stores hold exactly the rows that the mounted query reaches, at their newest versions', async (seed) => {
+        const { expected, actual, seen } = await run(seed)
+        for (const [name, count] of Object.entries(seen)) {
+            total[name] = (total[name] ?? 0) + count
         }
-        expect(first.main?.[0]).toEqual(first.main?.[1])
-        expect(first.after?.[0]).toEqual(first.after?.[1])
-        expect(failed).toEqual({ main: [], after: [] })
-        // Every case of the model ran in some seed.
+        const { after: actualAfter, ...actualMain } = actual
+        const { after: expectedAfter, ...expectedMain } = expected
+        // The main state, while the query is mounted; then what stays after the end of the query.
+        expect({ seed, ...actualMain }).toStrictEqual({ seed, ...expectedMain })
+        expect({ seed, ...actualAfter }).toStrictEqual({ seed, ...expectedAfter })
+    })
+
+    it('every case of the model ran in some seed', () => {
+        expect(Object.keys(total).length).toBeGreaterThan(0)
         expect(Object.entries(total).filter(([, count]) => count === 0)).toEqual([])
     })
 })

@@ -76,7 +76,7 @@ describe('connection', () => {
         const alice = open('alice')
         const result = alice.write([{ op: 'insert', collection: 'notes/notes', row: note('n1', 'alice', { title: '   ' }) }])
         await expect(result).rejects.toSatisfy(
-            (error: unknown) => error instanceof FerrobaseError && error.code === 'hook_rejected' && error.message === 'A note needs a title'
+            (error: unknown) => error instanceof FerrobaseError && error.code === 'rejected' && error.message === 'A note needs a title' && error.field === 'title'
         )
     })
 
@@ -510,6 +510,30 @@ describe('reconnect by sequence number on a fake socket', () => {
     // A row named `name`: its id is `testId(name)`.
     const row = (name: string) => ({ id: testId(name), title: name, private: false, owner: testId('alice'), _version: 1 })
 
+    // Ferrobase part 5d: the dev runtime reloads the page when an update opens a second connection.
+    it('the dev signal is called once for each socket', () => {
+        const dev = globalThis as { __ferrobase_dev_connection__?: () => void }
+        let calls = 0
+        dev.__ferrobase_dev_connection__ = () => {
+            calls += 1
+        }
+        try {
+            const { socket } = openFake()
+            expect(calls).toBe(1)
+            reconnect(socket, 0)
+            expect(calls).toBe(2)
+        } finally {
+            delete dev.__ferrobase_dev_connection__
+        }
+    })
+
+    it('no dev signal is no error', () => {
+        expect(typeof (globalThis as { __ferrobase_dev_connection__?: () => void }).__ferrobase_dev_connection__).toBe('undefined')
+        const { socket } = openFake()
+        const second = reconnect(socket, 0)
+        expect(second.frames().filter((frame) => frame.t === 'hello')).toHaveLength(1)
+    })
+
     it('appliedSeq follows the snapshot, then a delta, then each commit: the sub after a resumed ready sends it as since', () => {
         const { connection, socket } = openFake()
         const { sub } = plainSub(connection, socket(0))
@@ -714,6 +738,50 @@ describe('reconnect by sequence number on a fake socket', () => {
         second.receive({ t: 'delta', sub: resub?.id, since: 3, seq: 4, rows: [row('n1')], deletes: [] })
         await pending
         expect(outcome).toBe('resolved')
+    })
+
+    // A subscription whose errors are collected, not reported.
+    function busySub(connection: Connection, socket: FakeSocket) {
+        const { handlers, seen } = collector()
+        const errors: FerrobaseError[] = []
+        connection.subscribe('notes/notes', { where: null }, { ...handlers, onError: (error) => errors.push(error) })
+        return { seen, errors, sent: () => subs(socket) }
+    }
+
+    it('a sub that the server stopped goes out again and its load ends well', () => {
+        const { connection, socket } = openFake()
+        const { seen, errors, sent } = busySub(connection, socket(0))
+        const first = sent()[0]
+        socket(0).receive({ t: 'error', code: 'server_busy', message: 'the server stopped this read; send it again', id: first?.id })
+        expect(errors).toEqual([])
+        vi.advanceTimersByTime(RATE_RETRY_MS - 1)
+        expect(sent()).toHaveLength(1)
+        vi.advanceTimersByTime(1)
+        const again = sent()[1]
+        expect(sent()).toHaveLength(2)
+        expect(again?.id).not.toBe(first?.id)
+        socket(0).receive({ t: 'snapshot', sub: again?.id, seq: 0, rows: [row('n1')] })
+        expect(seen.snapshots).toEqual([[row('n1')]])
+        expect(errors).toEqual([])
+    })
+
+    it('after six server_busy answers in a row the app gets the error', () => {
+        const { connection, socket } = openFake()
+        const { seen, errors, sent } = busySub(connection, socket(0))
+        for (let retry = 0; retry < 5; retry += 1) {
+            socket(0).receive({ t: 'error', code: 'server_busy', message: 'stopped', id: sent()[retry]?.id })
+            const wait = RATE_RETRY_MS * 2 ** retry
+            vi.advanceTimersByTime(wait - 1)
+            expect(sent()).toHaveLength(retry + 1)
+            vi.advanceTimersByTime(1)
+            expect(sent()).toHaveLength(retry + 2)
+            expect(errors).toEqual([])
+        }
+        socket(0).receive({ t: 'error', code: 'server_busy', message: 'stopped', id: sent()[5]?.id })
+        expect(errors.map((error) => error.code)).toEqual(['server_busy'])
+        vi.advanceTimersByTime(RATE_RETRY_MS * 2 ** 6)
+        expect(sent()).toHaveLength(6)
+        expect(seen.snapshots).toEqual([])
     })
 })
 
@@ -1200,5 +1268,25 @@ describe('aggregate on a fake socket', () => {
         expect(reports.map((error) => error.code)).toEqual(['handler_failed'])
         socket(0).receive({ t: 'aggChange', agg: frame?.id, seq: 2, upserts: [group('a', 1)], deletes: [] })
         expect(changes).toEqual([1])
+    })
+})
+
+describe('hello', () => {
+    it('hello_carries_the_bundle_id', () => {
+        const hellos: Record<string, unknown>[] = []
+        for (const bundleId of ['abc', undefined]) {
+            const fakes = fakeSockets()
+            const connection = connect({ url: 'ws://fake/ws', auth: () => fakeToken('alice'), webSocketFactory: fakes.factory, bundleId })
+            const socket = fakes.sockets[0]
+            if (!socket) throw new Error('no socket')
+            socket.fireOpen()
+            const first = socket.frames()[0] as Record<string, unknown> | undefined
+            connection.close()
+            if (!first) throw new Error('no frame after open')
+            hellos.push(first)
+        }
+        expect(hellos[0]).toMatchObject({ t: 'hello', bundleId: 'abc' })
+        expect(hellos[1]?.t).toBe('hello')
+        expect(hellos[1]).not.toHaveProperty('bundleId')
     })
 })

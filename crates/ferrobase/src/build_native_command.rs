@@ -14,7 +14,9 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use ferrobase_build::{Bytecode, Cancel, CompileWatch, Diagnostic, HermesCompiler, NativeOptions, NativeOutput, Platform};
+use ferrobase_build::{
+    Bytecode, Cancel, CompileWatch, Diagnostic, HermesCompiler, NativeFingerprint, NativeOptions, NativeOutput, Platform, UpdateError,
+};
 
 use crate::build_command::{
     BuildFailure, Interrupt, Limits, Step, diagnostic_line, json_line, react_compiler_json, react_compiler_option, react_compiler_text,
@@ -99,12 +101,14 @@ async fn run_with(args: &BuildNativeArgs, compiler: Option<HermesCompiler>, inte
         platform: args.platform,
         minify: args.minify,
         bytecode,
-        fingerprint: args.fingerprint.clone(),
+        fingerprint: args.fingerprint.clone().map(NativeFingerprint::Given),
         env: ferrobase_build::process_environment(),
         cancel: cancel.clone(),
         react_compiler: react_compiler_option(args.react_compiler),
         cache: args.cache.clone(),
         watch: watch.clone(),
+        // Only `serve` gives earlier bytecode (Task 15).
+        known_bytecode: Vec::new(),
     };
     let (app, out) = (args.app.clone(), args.out.clone());
     let task = async move { ferrobase_build::build_native_with_report(&app, &out, &options).await.map_err(BuildFailure::of) };
@@ -117,9 +121,16 @@ async fn run_with(args: &BuildNativeArgs, compiler: Option<HermesCompiler>, inte
     }
 }
 
-/// The result as text: the output path, or with `--json` one object (with `warnings` and `reactCompiler`). Each
-/// warning is also a `warning:` line on stderr; without `--json` the React Compiler lines follow them, as for `build`.
+/// The result as text: the output path, or with `--json` one object (with `updateId`, `warnings` and `reactCompiler`).
+/// Each warning is also a `warning:` line on stderr; without `--json` the React Compiler lines follow them, as for
+/// `build`. A bundle with a fingerprint that cannot be an update (a path that breaks the grammar of the update id) is
+/// a failure with the code of the update error.
 fn render_output(args: &BuildNativeArgs, output: &NativeOutput) -> Outcome {
+    let update_id = match ferrobase_build::update_id(&output.manifest) {
+        Ok(id) => Some(id),
+        Err(UpdateError::NoFingerprint) => None,
+        Err(error) => return render_failure(args.json, &BuildFailure::one(Diagnostic::new(error.code(), error.to_string()))),
+    };
     let mut stderr: String = output.warnings.iter().map(|w| diagnostic_line("warning", w)).collect();
     if !args.json {
         stderr.push_str(&react_compiler_text(&output.react_compiler));
@@ -127,6 +138,7 @@ fn render_output(args: &BuildNativeArgs, output: &NativeOutput) -> Outcome {
     let stdout = if args.json {
         let value = serde_json::json!({
             "bundleId": output.manifest.bundle_id,
+            "updateId": update_id,
             "platform": output.manifest.platform,
             "bytecodeVersion": output.manifest.bytecode_version,
             "files": output.files,

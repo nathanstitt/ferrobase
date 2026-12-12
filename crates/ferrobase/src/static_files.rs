@@ -1,6 +1,7 @@
-//! The static files of the web app. The server holds an index of exactly the files that the build manifest
-//! lists; a request path is looked up in the index and is never joined to a directory, so no path can
-//! reach a file that the manifest does not list (`build.json` itself is not listed).
+//! The static files of the web app. The server holds an index of exactly the files that `files` of the build
+//! manifest lists; a request path is looked up in the index and is never joined to a directory, so no path can
+//! reach a file that `files` does not list. `build.json` itself is not listed, and neither is the server bundle
+//! (`server/index.js` and its map are in `server.files`), so a client never gets server code.
 //!
 //! Files are held in memory when their total size is at most [`MEMORY_LIMIT`]: serving then does not
 //! depend on the directory after the start. Above the limit, each request reads the file and checks its
@@ -11,6 +12,7 @@
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
+    sync::{Mutex, PoisonError},
 };
 
 use axum::{
@@ -106,6 +108,31 @@ impl Entry {
     }
 }
 
+/// The web files that `serve` serves now. A reload on `SIGHUP` replaces them in the last step of the swap of the
+/// server code (spec 7.6); a request takes the files of one build for its whole answer.
+pub struct Site {
+    current: std::sync::RwLock<std::sync::Arc<StaticSite>>,
+}
+
+impl Site {
+    /// The site of the files `site`.
+    #[must_use]
+    pub fn new(site: std::sync::Arc<StaticSite>) -> Site {
+        Site { current: std::sync::RwLock::new(site) }
+    }
+
+    /// The files that serve now.
+    #[must_use]
+    pub fn current(&self) -> std::sync::Arc<StaticSite> {
+        self.current.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+    }
+
+    /// Serves `site` from now on.
+    pub fn replace(&self, site: std::sync::Arc<StaticSite>) {
+        *self.current.write().unwrap_or_else(std::sync::PoisonError::into_inner) = site;
+    }
+}
+
 /// The files of one build, by their manifest path, ready to serve.
 pub struct StaticSite {
     entries: HashMap<String, Entry>,
@@ -113,6 +140,21 @@ pub struct StaticSite {
     script_hashes: Vec<String>,
     /// The headers of each HTML answer (auth spec 11.2).
     html_headers: Vec<(HeaderName, HeaderValue)>,
+    /// The directory of a reload build that this site owns: its drop deletes it (`own_dir`).
+    owned_dir: Mutex<Option<PathBuf>>,
+}
+
+impl Drop for StaticSite {
+    /// Deletes the directory that the site owns. The last holder of the site drops it: after a reload replaced it, the
+    /// last request that served from it. A failure is a `warn` event.
+    fn drop(&mut self) {
+        let Some(dir) = self.owned_dir.get_mut().unwrap_or_else(PoisonError::into_inner).take() else { return };
+        if let Err(error) = std::fs::remove_dir_all(&dir)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!(dir = %dir.display(), error = %error, "the directory of an old reload build was not deleted");
+        }
+    }
 }
 
 /// The headers of each HTML answer of the static site (auth spec 11.2): the policy, `X-Frame-Options: DENY` and
@@ -315,7 +357,7 @@ impl StaticSite {
             }
             None => Vec::new(),
         };
-        Ok(Self { entries, script_hashes, html_headers: Vec::new() })
+        Ok(Self { entries, script_hashes, html_headers: Vec::new(), owned_dir: Mutex::new(None) })
     }
 
     /// The `'sha256-…'` source of each inline script of `index.html`, in order.
@@ -327,6 +369,18 @@ impl StaticSite {
     /// Sets the headers of each HTML answer ([`html_headers`]).
     pub fn set_html_headers(&mut self, headers: Vec<(HeaderName, HeaderValue)>) {
         self.html_headers = headers;
+    }
+
+    /// A site with no file.
+    #[cfg(test)]
+    pub(crate) fn empty() -> StaticSite {
+        StaticSite { entries: HashMap::new(), script_hashes: Vec::new(), html_headers: Vec::new(), owned_dir: Mutex::new(None) }
+    }
+
+    /// Makes the site the owner of the directory `dir` of its build: the drop of the site (the last request that holds
+    /// it, after a reload replaced it) deletes the directory (review 7 of 3a, item 4).
+    pub(crate) fn own_dir(&self, dir: PathBuf) {
+        *self.owned_dir.lock().unwrap_or_else(PoisonError::into_inner) = Some(dir);
     }
 
     /// The number of files.
@@ -415,16 +469,16 @@ fn hex_sha256(bytes: &[u8]) -> String {
 }
 
 /// A 500 for a file that changed after the start. Every static response has `nosniff`.
-fn server_error() -> Response {
+pub(crate) fn server_error() -> Response {
     (StatusCode::INTERNAL_SERVER_ERROR, [(header::X_CONTENT_TYPE_OPTIONS, "nosniff")]).into_response()
 }
 
-fn not_found() -> Response {
+pub(crate) fn not_found() -> Response {
     (StatusCode::NOT_FOUND, [(header::X_CONTENT_TYPE_OPTIONS, "nosniff")]).into_response()
 }
 
 /// One's preload and loader modules, which no build can write. They change with the request, so they are not cached.
-fn stub_response(stub: &'static str, head: bool) -> Response {
+pub(crate) fn stub_response(stub: &'static str, head: bool) -> Response {
     let headers = [
         (header::CONTENT_TYPE, "text/javascript; charset=utf-8".to_string()),
         (header::CACHE_CONTROL, NO_CACHE.to_string()),
@@ -438,7 +492,7 @@ fn stub_response(stub: &'static str, head: bool) -> Response {
 /// plain file name: no `..`, `.` or empty part, no backslash, no NUL, and no encoded slash, backslash or
 /// NUL after the percent-decoding of a part. `/` is `index.html`; one trailing slash is allowed (a client
 /// route may end with one).
-fn lookup_key(url_path: &str) -> Option<String> {
+pub(crate) fn lookup_key(url_path: &str) -> Option<String> {
     if url_path == "/" {
         return Some("index.html".to_string());
     }
@@ -486,7 +540,7 @@ fn percent_decode(part: &str) -> Option<String> {
 
 /// A client route: not under `assets/`, a last part whose extension is not in the content-type table, and a request that accepts HTML
 /// (`text/html`, `application/xhtml+xml`, `text/*` or `*/*`; no `Accept` header counts as `*/*`).
-fn is_page_request(key: &str, headers: &HeaderMap) -> bool {
+pub(crate) fn is_page_request(key: &str, headers: &HeaderMap) -> bool {
     if key == "assets" || key.starts_with("assets/") {
         return false;
     }
@@ -507,15 +561,20 @@ fn is_page_request(key: &str, headers: &HeaderMap) -> bool {
         .any(|item| matches!(item.as_str(), "text/html" | "application/xhtml+xml" | "*/*" | "text/*"))
 }
 
-/// True when `If-None-Match` has `*` or the tag (weak comparison: a `W/` prefix is ignored).
-fn matches_etag(headers: &HeaderMap, etag: &HeaderValue) -> bool {
-    let Some(condition) = headers.get(header::IF_NONE_MATCH).and_then(|v| v.to_str().ok()) else {
-        return false;
-    };
+/// True when an `If-None-Match` header has `*` or the tag (weak comparison: a `W/` prefix is ignored). Each header line
+/// and each value of its list counts (RFC 9110: the lines of one field are one list; review of Task 14, item 8); a line
+/// that is not text is ignored.
+pub(crate) fn matches_etag(headers: &HeaderMap, etag: &HeaderValue) -> bool {
     let Ok(etag) = etag.to_str() else {
         return false;
     };
-    condition.split(',').map(str::trim).any(|candidate| candidate == "*" || candidate.strip_prefix("W/").unwrap_or(candidate) == etag)
+    headers
+        .get_all(header::IF_NONE_MATCH)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|condition| condition.split(','))
+        .map(str::trim)
+        .any(|candidate| candidate == "*" || candidate.strip_prefix("W/").unwrap_or(candidate) == etag)
 }
 
 #[cfg(test)]
