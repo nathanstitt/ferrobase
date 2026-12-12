@@ -385,6 +385,54 @@ fn a_refusal_of_the_guard_holds_during_and_after_raw_sql() {
     server_sql(&db, &format!("UPDATE users SET name = 'M' WHERE id = '{}'", id("mallory"))).expect("raw SQL that sets the name");
 }
 
+/// Final review of 1c, item 3 (spec 5.5): raw SQL of server code (`db.sql`, which prepares each statement on a reader
+/// first) inserts a user, and the insert trigger of `users` judges it: a user with `superuser` set is `auth_column`.
+/// An upsert that changes the role of the user reaches auth (its change row).
+#[test]
+fn raw_sql_inserts_and_upserts_a_user() {
+    let dir = tempfile::tempdir().expect("dir");
+    let (db, changes) = open(dir.path());
+    let insert = format!("INSERT INTO users (id, name, role) VALUES ('{}', 'Ann', 'member')", id("ann"));
+    assert_eq!(server_sql(&db, &insert), Ok(0), "raw SQL that inserts a user");
+    assert!(exists(&db, "ann"));
+    let superuser = format!("INSERT INTO users (id, superuser) VALUES ('{}', 1)", id("eve"));
+    let refused = server_sql(&db, &superuser).expect_err("raw SQL that inserts a superuser");
+    assert!(refused.contains("auth_column"), "{refused}");
+    assert!(!exists(&db, "eve"));
+    let upsert = format!(
+        "INSERT INTO users (id, name, role) VALUES ('{}', 'Ann', 'admin') ON CONFLICT (id) DO UPDATE SET role = excluded.role",
+        id("ann")
+    );
+    assert_eq!(server_sql(&db, &upsert), Ok(0), "raw SQL that upserts the user");
+    assert_eq!(given(&changes), [(id("ann"), "role".to_string())]);
+}
+
+/// Final review of 1c, item 4 (spec 5.5, ruling R-f): raw SQL of server code changes a role and deletes a user. The
+/// statements of the auth triggers (the change rows, the delete of the private rows) pass the raw layer, and each change
+/// reaches auth. A write of a server table by a trigger that is not an auth trigger stays refused, and its refusal names
+/// that trigger, not only a table that the statement does not name.
+#[test]
+fn raw_sql_changes_a_role_and_deletes_a_user() {
+    let dir = tempfile::tempdir().expect("dir");
+    let (db, changes) = open(dir.path());
+    let mallory = id("mallory");
+    assert_eq!(server_sql(&db, &format!("UPDATE users SET role = 'admin' WHERE id = '{mallory}'")), Ok(0), "a raw role change");
+    assert_eq!(server_sql(&db, &format!("DELETE FROM users WHERE id = '{mallory}'")), Ok(0), "a raw delete of a user");
+    assert!(!exists(&db, "mallory"));
+    let user = mallory.clone();
+    let private: i64 =
+        db.auth_read(move |c| c.query_row("SELECT count(*) FROM _credentials WHERE user = ?1", [user], |r| r.get(0))).expect("read");
+    assert_eq!(private, 0, "the delete trigger took the private rows");
+    assert_eq!(given(&changes), [(mallory.clone(), "role".to_string()), (mallory, "deleted".to_string())]);
+    raw_batch(
+        &db,
+        "CREATE TABLE tagged (id TEXT PRIMARY KEY); CREATE TRIGGER tagged_jobs AFTER INSERT ON tagged BEGIN DELETE FROM _jobs; END",
+    )
+    .expect("an app trigger");
+    let refused = server_sql(&db, "INSERT INTO tagged VALUES ('a')").expect_err("an app trigger that writes a server table");
+    assert!(refused.contains("_jobs") && refused.contains("tagged_jobs"), "{refused}");
+}
+
 /// Ruling 1: a refusal of the raw layer holds with the guard on the chain, on the writer and on a reader; a table that
 /// the guard does not know (`_jobs`) is refused by the raw layer alone.
 #[test]

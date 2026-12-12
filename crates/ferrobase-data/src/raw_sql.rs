@@ -229,9 +229,18 @@ const SAVEPOINT: &str = "raw_sql";
 /// (`index_trigger_write`), or a shadow table of a search index, which FTS5 reads while a raw write of its collection is
 /// prepared (it holds the text of rows that raw SQL reads in the collection). Each other read of a table whose name
 /// starts with `_` or `sqlite_` is refused: the server's tables and the private tables of the auth crate (part 1c) are
-/// never readable from raw SQL, whatever a layer of the connection does (the ruling after the final review of 3a).
-fn internal_read(table: &str, accessor: Option<&str>, prepared: bool) -> bool {
-    prepared || index_trigger_write(table, accessor) || index_shadow_write(table)
+/// never readable from raw SQL, whatever a layer of the connection does (the ruling after the final review of 3a). The
+/// one other reader is a statement of an auth trigger (`auth_trigger`), which a raw write of `users` runs.
+fn internal_read(table: &str, accessor: Option<&str>, prepared: bool, auth_triggers: &[&str]) -> bool {
+    prepared || index_trigger_write(table, accessor) || index_shadow_write(table) || auth_trigger(accessor, auth_triggers)
+}
+
+/// True when `accessor` is a trigger of the auth crate (`AuthGuard::triggers`; none before the guard is set). A raw
+/// write of `users` runs these triggers, and their statements write the change rows and delete the private rows of a
+/// deleted user (spec 5.5, ruling R-f). Raw SQL cannot make or change a trigger, and the guard refuses an object with
+/// such a name, so no statement of server code passes as one.
+fn auth_trigger(accessor: Option<&str>, auth_triggers: &[&str]) -> bool {
+    accessor.is_some_and(|name| auth_triggers.iter().any(|trigger| trigger.eq_ignore_ascii_case(name)))
 }
 
 /// The first keyword of `text`, after white space, comments and empty statements: the keyword of the statement that
@@ -297,16 +306,24 @@ struct Seen {
 /// start with `_` (the server's tables) or `sqlite_` (SQLite's own tables). The server tables that a raw write of a
 /// collection reaches are those of its search index (part 1d): the index, only from a trigger of that index
 /// (`accessor`, see [`index_trigger_write`]), and the shadow tables of the index, only from the statements that FTS5
-/// prepares while the statement runs (`prepared`, see [`index_shadow_write`]).
-fn writable(table: &str, database: Option<&str>, accessor: Option<&str>, prepared: bool) -> Result<(), String> {
+/// prepares while the statement runs (`prepared`, see [`index_shadow_write`]). A raw write of `users` reaches the
+/// private tables of the auth crate through its triggers only (see [`auth_trigger`]). A refused write that a trigger
+/// does names that trigger: the statement of server code does not name the table.
+fn writable(table: &str, database: Option<&str>, accessor: Option<&str>, prepared: bool, auth_triggers: &[&str]) -> Result<(), String> {
     if database != Some("main") {
         return Err(format!("raw SQL cannot write the table \"{table}\": it is not in the main database"));
     }
-    if index_trigger_write(table, accessor) || (prepared && index_shadow_write(table)) {
+    if index_trigger_write(table, accessor) || (prepared && index_shadow_write(table)) || auth_trigger(accessor, auth_triggers) {
         return Ok(());
     }
     if table.starts_with('_') {
-        return Err(format!("raw SQL cannot write the server table \"{table}\""));
+        return Err(match accessor {
+            Some(trigger) => format!(
+                "raw SQL cannot write the server table \"{table}\": the trigger \"{trigger}\" that the statement runs writes it, \
+                 and only a trigger of the auth crate or of a search index may write a server table"
+            ),
+            None => format!("raw SQL cannot write the server table \"{table}\""),
+        });
     }
     if table.get(..7).is_some_and(|prefix| prefix.eq_ignore_ascii_case("sqlite_")) {
         return Err(format!("raw SQL cannot write the SQLite table \"{table}\""));
@@ -335,15 +352,18 @@ fn index_shadow_write(table: &str) -> bool {
 }
 
 /// The allow-list of the authorizer. The message of a refusal names the action and its table, column or function,
-/// and never a value of the statement (a `PRAGMA` value, a file name). `prepared`: see `Seen::prepared`.
-fn judge(context: &AuthContext<'_>, prepared: bool) -> Result<(), String> {
+/// and never a value of the statement (a `PRAGMA` value, a file name). `prepared`: see `Seen::prepared`. `auth_triggers`:
+/// see [`auth_trigger`].
+fn judge(context: &AuthContext<'_>, prepared: bool, auth_triggers: &[&str]) -> Result<(), String> {
     match context.action {
         AuthAction::Select | AuthAction::Recursive => Ok(()),
         AuthAction::Read { table_name, .. } => {
             let lower = table_name.to_ascii_lowercase();
             if lower.starts_with("pragma_") || lower == "dbstat" {
                 Err(format!("raw SQL cannot read \"{table_name}\": it is a PRAGMA or a view of the file"))
-            } else if (lower.starts_with('_') || lower.starts_with("sqlite_")) && !internal_read(table_name, context.accessor, prepared) {
+            } else if (lower.starts_with('_') || lower.starts_with("sqlite_"))
+                && !internal_read(table_name, context.accessor, prepared, auth_triggers)
+            {
                 Err(format!(
                     "raw SQL cannot read \"{table_name}\": it is a table of the server or of SQLite; server code reaches it only through a primitive"
                 ))
@@ -359,10 +379,10 @@ fn judge(context: &AuthContext<'_>, prepared: bool) -> Result<(), String> {
             }
         }
         AuthAction::Insert { table_name } | AuthAction::Delete { table_name } => {
-            writable(table_name, context.database_name, context.accessor, prepared)
+            writable(table_name, context.database_name, context.accessor, prepared, auth_triggers)
         }
         AuthAction::Update { table_name, column_name } => {
-            writable(table_name, context.database_name, context.accessor, prepared)?;
+            writable(table_name, context.database_name, context.accessor, prepared, auth_triggers)?;
             // The id of a row is its identity for the clients and for the keys of writes: no raw statement changes it,
             // in any table. The search index keeps its own rows (its triggers and FTS5's own statements).
             let index = index_trigger_write(table_name, context.accessor) || (prepared && index_shadow_write(table_name));
@@ -456,19 +476,25 @@ struct Fence<'c> {
 
 impl<'c> Fence<'c> {
     /// Pushes the raw layer on the authorizer chain, and installs a progress handler that stops a statement at `end` on
-    /// the clock of `timer`, and the limits of `raw_limits`.
+    /// the clock of `timer`, and the limits of `raw_limits`. `auth_triggers`: the triggers of the auth guard of the
+    /// database (none before the guard is set).
     ///
     /// # Errors
     ///
     /// A fatal `storage` error when SQLite refuses a limit (it does not for a valid category): the statement must not
     /// run without it. The limits set before it are put back.
-    fn install(conn: &'c Connection, end: Instant, timer: Arc<dyn HookTimer>) -> Result<Fence<'c>, RawFailure> {
+    fn install(
+        conn: &'c Connection,
+        end: Instant,
+        timer: Arc<dyn HookTimer>,
+        auth_triggers: &'static [&'static str],
+    ) -> Result<Fence<'c>, RawFailure> {
         let seen = Arc::new(Mutex::new(Seen::default()));
         let sink = seen.clone();
         let layer = authorizer::push(Box::new(move |context: &AuthContext<'_>| {
             let mut seen = sink.lock().unwrap_or_else(PoisonError::into_inner);
             seen.actions += 1;
-            judge(context, seen.prepared).inspect_err(|message| {
+            judge(context, seen.prepared, auth_triggers).inspect_err(|message| {
                 seen.denied.get_or_insert_with(|| message.clone());
             })
         }));
@@ -564,6 +590,7 @@ pub(crate) fn prepare_raw<'c>(
     end: Deadline,
     timer: &Arc<dyn HookTimer>,
     stopped: Option<&Arc<AtomicBool>>,
+    auth_triggers: &'static [&'static str],
 ) -> Result<Prepared<'c>, RawFailure> {
     if text.len() > MAX_SQL_TEXT_BYTES {
         return Err(forbidden(format!("the text is longer than {MAX_SQL_TEXT_BYTES} bytes")));
@@ -576,7 +603,7 @@ pub(crate) fn prepare_raw<'c>(
     if first_keyword(text).is_some_and(|keyword| keyword.eq_ignore_ascii_case("vacuum")) {
         return Err(forbidden("raw SQL cannot run VACUUM"));
     }
-    let fence = Fence::install(conn, end.at, timer.clone())?;
+    let fence = Fence::install(conn, end.at, timer.clone(), auth_triggers)?;
     let mut batch = Batch::new(conn, text);
     let first = batch.next();
     let (actions, denied) = fence.seen();
@@ -722,12 +749,13 @@ impl Prepared<'_> {
     }
 }
 
-/// One raw statement of server code on `conn`: `prepare_raw`, then `run`. With `capture` (the writer), each change
-/// has the raw mark. `end` is the end of the time of the statement on the clock of `timer`.
+/// One raw statement of server code on `conn` with no auth guard: `prepare_raw`, then `run`. With `capture`, each
+/// change has the raw mark. `end` is the end of the time of the statement on the clock of `timer`.
 ///
 /// # Errors
 ///
 /// As `prepare_raw` and `Prepared::run`.
+#[cfg(test)]
 pub(crate) fn run_raw(
     conn: &Connection,
     text: &str,
@@ -736,7 +764,7 @@ pub(crate) fn run_raw(
     timer: &Arc<dyn HookTimer>,
     capture: Option<&Capture>,
 ) -> Result<Vec<SqlRow>, RawFailure> {
-    prepare_raw(conn, text, params, end, timer, None)?.run(capture)
+    prepare_raw(conn, text, params, end, timer, None, &[])?.run(capture)
 }
 
 /// A raw statement on the writer's open transaction, in a savepoint: the changes of a refused or failed statement
@@ -746,8 +774,8 @@ pub(crate) fn run_raw(
 ///
 /// # Errors
 ///
-/// As `run_raw`, `invalid_row` of `check_new_rows`, and a fatal `storage` error when the savepoint fails or SQLite
-/// ended the transaction.
+/// As `prepare_raw` and `Prepared::run`, `invalid_row` of `check_new_rows`, and a fatal `storage` error when the
+/// savepoint fails or SQLite ended the transaction.
 pub(crate) fn raw_on_writer(
     conn: &Connection,
     schema: &Schema,
@@ -759,7 +787,8 @@ pub(crate) fn raw_on_writer(
 ) -> Result<Vec<SqlRow>, RawFailure> {
     let start = feed.capture.recorded();
     conn.execute_batch(&format!("SAVEPOINT {SAVEPOINT}")).map_err(|error| RawFailure::Fatal(write_storage(error)))?;
-    let result = run_raw(conn, text, params, end, timer, Some(feed.capture))
+    let result = prepare_raw(conn, text, params, end, timer, None, feed.auth_triggers)
+        .and_then(|prepared| prepared.run(Some(feed.capture)))
         .and_then(|rows| check_new_rows(feed, schema, start).map(|()| rows).map_err(|error| RawFailure::Refused(DbError::from(&error))));
     // A fatal error first: SQLite rolls the whole transaction back when it stops a write, and the cause is the limit.
     let result = match result {
@@ -869,9 +898,9 @@ mod tests {
     fn a_raw_read_with_its_stop_flag_set_keeps_its_own_error() {
         let conn = connection();
         let stopped = Arc::new(AtomicBool::new(true));
-        let syntax = prepare_raw(&conn, "SELEC 1", &[], far(), &timer(), Some(&stopped)).map(|_| ()).unwrap_err();
+        let syntax = prepare_raw(&conn, "SELEC 1", &[], far(), &timer(), Some(&stopped), &[]).map(|_| ()).unwrap_err();
         assert!(matches!(&syntax, RawFailure::Refused(DbError { code: "storage", .. })), "{syntax:?}");
-        let step = prepare_raw(&conn, "SELECT json('{') AS j", &[], far(), &timer(), Some(&stopped)).unwrap().run(None).unwrap_err();
+        let step = prepare_raw(&conn, "SELECT json('{') AS j", &[], far(), &timer(), Some(&stopped), &[]).unwrap().run(None).unwrap_err();
         assert!(matches!(&step, RawFailure::Fatal(WriteError::Storage(_))), "{step:?}");
     }
 
@@ -886,14 +915,14 @@ mod tests {
         assert_eq!(run_raw(&conn, "SELECT 1 AS one", &[], far(), &timer(), None).unwrap().len(), 1);
         conn.execute_batch("CREATE TABLE after_success (a)").expect("no authorizer after a success");
         let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _fence = Fence::install(&conn, Instant::now(), timer()).unwrap();
+            let _fence = Fence::install(&conn, Instant::now(), timer(), &[]).unwrap();
             panic!("a panic while the fence is on");
         }));
         assert!(panicked.is_err());
         conn.execute_batch("CREATE TABLE after_panic (a)").expect("no authorizer after a panic");
         // A deadline that passed: with the handler left on, this statement would be stopped.
         let past = Deadline::after(&SystemTimer, Duration::ZERO, Limit::DbTransaction);
-        drop(Fence::install(&conn, past.at, timer()).unwrap());
+        drop(Fence::install(&conn, past.at, timer(), &[]).unwrap());
         let count: i64 = conn
             .query_row("WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 100000) SELECT count(*) FROM c", [], |r| {
                 r.get(0)
@@ -910,7 +939,7 @@ mod tests {
         let before: Vec<i32> = raw_limits().iter().map(|(limit, _)| conn.limit(*limit).unwrap()).collect();
         assert!(before.iter().zip(raw_limits()).all(|(old, (_, value))| *old > value), "each limit is lower than SQLite's default");
         {
-            let _fence = Fence::install(&conn, far().at, timer()).unwrap();
+            let _fence = Fence::install(&conn, far().at, timer(), &[]).unwrap();
             for (limit, value) in raw_limits() {
                 assert_eq!(conn.limit(limit).unwrap(), value, "{limit:?}");
             }
@@ -923,7 +952,7 @@ mod tests {
         assert_eq!(run_raw(&conn, "SELECT 1 AS one", &[], far(), &timer(), None).unwrap().len(), 1);
         assert_eq!(now(&conn), before, "after a success");
         let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _fence = Fence::install(&conn, far().at, timer()).unwrap();
+            let _fence = Fence::install(&conn, far().at, timer(), &[]).unwrap();
             panic!("a panic while the fence is on");
         }));
         assert!(panicked.is_err());

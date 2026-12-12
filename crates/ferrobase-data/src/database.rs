@@ -1443,6 +1443,14 @@ pub(crate) struct Feed<'a> {
     pub(crate) capture: &'a Capture,
     pub(crate) tables: &'a BTreeMap<String, CollectionName>,
     pub(crate) columns: &'a BTreeMap<CollectionName, Vec<String>>,
+    /// The triggers of the auth guard (`AuthGuard::triggers`), whose statements raw SQL lets through; none before the
+    /// guard is set.
+    pub(crate) auth_triggers: &'static [&'static str],
+}
+
+/// The triggers of `guard`, for [`Feed::auth_triggers`].
+fn auth_triggers(guard: Option<AuthGuard>) -> &'static [&'static str] {
+    guard.map_or(&[], |guard| guard.triggers)
 }
 
 /// Raises by one the `_version` of each row that a `setNull` action of the delete statement changed,
@@ -3214,8 +3222,12 @@ struct Reader {
 fn open_reader(dir: &Path) -> Result<Reader, OpenError> {
     let path = db_path(dir);
     let conn = crate::connection::open(&path).map_err(|source| OpenError::Reader { path: path.clone(), source })?;
+    // Raw SQL of server code prepares each statement on a reader first (`Database::sql`): a write of `users` is prepared
+    // with the insert trigger of the auth crate, which calls the scope function (spec 5.5).
+    let scope = ScopeFlag::default();
+    crate::guard::register_scope_function(&conn, scope.clone()).map_err(|source| OpenError::Reader { path: path.clone(), source })?;
     conn.execute_batch("PRAGMA query_only = ON; PRAGMA foreign_keys = ON;").map_err(|source| OpenError::Reader { path, source })?;
-    Ok(Reader { conn, scope: ScopeFlag::default(), guarded: false })
+    Ok(Reader { conn, scope, guarded: false })
 }
 
 /// Puts the writer connection back in the state that the write path needs, after a `with_writer`
@@ -3393,7 +3405,7 @@ fn writer_loop(
                 trim_when_due(&mut conn, &mut last_trim, now, &retention);
                 // A change from before this batch must never reach this batch's commit.
                 capture.clear();
-                let feed = Feed { capture: &capture, tables: &tables, columns: &columns };
+                let feed = Feed { capture: &capture, tables: &tables, columns: &columns, auth_triggers: auth_triggers(guard) };
                 let auth = Auth { guard: guard.as_ref(), scope: &scope, again: &again };
                 let changes_from = changes_before(&conn, auth);
                 let run =
@@ -3480,7 +3492,7 @@ fn writer_loop(
                 let now = clock.now_ms();
                 trim_when_due(&mut conn, &mut last_trim, now, &retention);
                 capture.clear();
-                let feed = Feed { capture: &capture, tables: &tables, columns: &columns };
+                let feed = Feed { capture: &capture, tables: &tables, columns: &columns, auth_triggers: auth_triggers(guard) };
                 let auth = Auth { guard: guard.as_ref(), scope: &scope, again: &again };
                 let changes_from = changes_before(&conn, auth);
                 let open = Open { origin: &origin, session: session.as_mut(), requests, begun, ended, at: now };
@@ -3523,7 +3535,7 @@ fn writer_loop(
                 let now = clock.now_ms();
                 trim_when_due(&mut conn, &mut last_trim, now, &retention);
                 capture.clear();
-                let feed = Feed { capture: &capture, tables: &tables, columns: &columns };
+                let feed = Feed { capture: &capture, tables: &tables, columns: &columns, auth_triggers: auth_triggers(guard) };
                 let auth = Auth { guard: guard.as_ref(), scope: &scope, again: &again };
                 let changes_from = changes_before(&conn, auth);
                 let result = run_sql_command(&mut conn, &schema, &feed, tools, &command, now);
@@ -3633,7 +3645,7 @@ fn writer_loop(
                 let _entered = span.enter();
                 let now = clock.now_ms();
                 capture.clear();
-                let feed = Feed { capture: &capture, tables: &tables, columns: &columns };
+                let feed = Feed { capture: &capture, tables: &tables, columns: &columns, auth_triggers: auth_triggers(guard) };
                 let auth = Auth { guard: guard.as_ref(), scope: &scope, again: &again };
                 let changes_from = changes_before(&conn, auth);
                 let ran = {
@@ -4593,9 +4605,10 @@ impl Database {
 
     fn raw(&self, origin: Origin, text: &str, params: &[SqlValue], claim: Option<Arc<WriteClaim>>) -> Result<Vec<SqlRow>, DbError> {
         let end = Deadline::after(self.timer.as_ref(), self.limits.db_transaction, Limit::DbTransaction);
+        let auth_triggers = self.guard.get().map_or(&[][..], |guard| guard.triggers);
         let read = self
             .with_watched_reader(|conn, stopped| {
-                Ok(prepare_raw(conn, text, params, end, &self.timer, Some(stopped))
+                Ok(prepare_raw(conn, text, params, end, &self.timer, Some(stopped), auth_triggers)
                     .and_then(|prepared| if prepared.readonly() { prepared.run(None).map(Some) } else { Ok(None) }))
             })
             .map_err(|error| DbError::from(&error))?;
