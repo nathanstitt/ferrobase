@@ -14,15 +14,14 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex, PoisonError,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
 };
 
 use rolldown::{BundlerConfig, plugin::__inner::Pluginable};
 use rolldown_common::{ClientHmrUpdate, HmrUpdate, Output, WatcherChangeKind};
-use rolldown_dev::{BundleOutput, DevEngine, DevWatchOptions, RebuildStrategy};
-use rolldown_error::{BatchedBuildDiagnostic, BuildDiagnostic, BuildResult};
+use rolldown_error::BuildDiagnostic;
 use rolldown_utils::indexmap::FxIndexMap;
 
 use super::{
@@ -30,8 +29,8 @@ use super::{
     entry::entry_module, maps, native_app_name, notice, plugin, swc, worklets_version,
 };
 use crate::dev::{
-    ChangeKind, ClientUpdate, EngineGraph, FULL_BUILD, FileChange, Kind, OBSERVER, PageChange, Patch, dedup, exports, fast_refresh_state,
-    joined, page_change, sort_warning, with_delivery,
+    ChangeKind, ClientUpdate, EngineCore, EngineGraph, FileChange, Kind, OBSERVER, PageChange, Patch, dedup, exports, fast_refresh_state,
+    joined, lock, page_change, sort_warning, with_delivery,
 };
 use crate::diagnostic::Diagnostic;
 use crate::env::{BuildEnv, ClientTarget, EnvMode, PublicEnv, client_defines, js_string};
@@ -144,17 +143,6 @@ pub fn head_line(session: &str, bundle: &NativeDevBundle, platform: Platform, cl
     )
 }
 
-/// What the callbacks of the engine gave during one task.
-#[derive(Default)]
-struct Pending {
-    output: Option<BuildResult<BundleOutput>>,
-    updates: Vec<ClientHmrUpdate>,
-    hmr_error: Option<BatchedBuildDiagnostic>,
-    /// The assets of the HMR stage, and their warnings.
-    assets: Vec<Output>,
-    asset_warnings: Vec<BuildDiagnostic>,
-}
-
 /// The native build of an app in dev mode for one platform: one dev engine, the plugin's findings, and the React
 /// Compiler step.
 ///
@@ -167,8 +155,9 @@ pub struct DevNative {
     core: Arc<Core>,
 }
 
+/// What the native build keeps besides the engine of [`EngineCore`] (`Deref`: `engine`, `pending`, `turn`, `clients`).
 struct Core {
-    engine: DevEngine,
+    base: EngineCore,
     app: PathBuf,
     platform: Platform,
     /// Whether the build has the refresh code (the preamble and the footers): the option of the start, when the app has
@@ -187,13 +176,8 @@ struct Core {
     styles: Arc<Mutex<BTreeMap<PathBuf, NativeStyles>>>,
     /// The React Compiler step, or the state of its report when the setting is off.
     step: Result<Arc<Step>, &'static str>,
-    pending: Arc<Mutex<Pending>>,
-    /// Held by each call that runs a task and reads its results: the callbacks of the engine write into one `pending`.
-    turn: tokio::sync::Mutex<()>,
     /// Whether the engine makes source maps (`NativeDevOptions::maps`).
     maps: bool,
-    /// The registered clients, [`OBSERVER`] not among them. A full build reloads each.
-    clients: Mutex<BTreeSet<String>>,
     /// The importer search of the missing exports, and what it parsed (as in `crate::dev`).
     exports: Mutex<exports::Cache>,
     /// The asset files of each asset module that a task loaded, by module id: an incremental build loads only the
@@ -229,8 +213,12 @@ struct Builds {
     errors: Vec<Diagnostic>,
 }
 
-fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+impl std::ops::Deref for Core {
+    type Target = EngineCore;
+
+    fn deref(&self) -> &EngineCore {
+        &self.base
+    }
 }
 
 /// The lowering step for a whole chunk or a patch: the ESM text of the dev engine becomes the script that Hermes runs
@@ -411,21 +399,13 @@ impl DevNative {
     /// Registers the client `client`: the HMR stage of each later task gives it one update. [`OBSERVER`] is always
     /// registered; a call with it does nothing.
     pub async fn register_client(&self, client: &str) {
-        if client == OBSERVER {
-            return;
-        }
-        self.core.engine.register_client(client.to_string()).await;
-        lock(&self.core.clients).insert(client.to_string());
+        self.core.base.register_client(client).await;
     }
 
     /// Removes the client `client` (a phone that went; a reload is a new client): it gets no more updates, and the
     /// engine drops its payloads that wait. [`OBSERVER`] is never removed; a call with it does nothing.
     pub async fn remove_client(&self, client: &str) {
-        if client == OBSERVER {
-            return;
-        }
-        self.core.engine.remove_client(client).await;
-        lock(&self.core.clients).remove(client);
+        self.core.base.remove_client(client).await;
     }
 
     /// The client reports that the patch `file` ran: its modules are then the client's, and a later patch for the
@@ -523,43 +503,9 @@ impl Core {
         // The dev build always shims a missing export: a second bundle run, as the production build does, is not
         // possible inside one engine (as on the web, `crate::dev`).
         let bundler_options = bundler_options(&inputs, true);
-        let pending = Arc::new(Mutex::new(Pending::default()));
-        let engine = DevEngine::new(
-            BundlerConfig::new(bundler_options, vec![Arc::new(Pluginable::new(plugin))]),
-            rolldown_dev::DevOptions {
-                on_hmr_updates: Some(Arc::new({
-                    let pending = pending.clone();
-                    move |result| match result {
-                        Ok((updates, _files)) => lock(&pending).updates.extend(updates),
-                        Err(error) => lock(&pending).hmr_error = Some(error),
-                    }
-                })),
-                on_output: Some(Arc::new({
-                    let pending = pending.clone();
-                    move |result| {
-                        let mut pending = lock(&pending);
-                        // A task gives one output; an error is kept over a later output of the same task.
-                        if !matches!(pending.output, Some(Err(_))) {
-                            pending.output = Some(result);
-                        }
-                    }
-                })),
-                on_additional_assets: Some(Arc::new({
-                    let pending = pending.clone();
-                    move |output: BundleOutput| {
-                        let mut pending = lock(&pending);
-                        pending.assets.extend(output.assets);
-                        pending.asset_warnings.extend(output.warnings);
-                    }
-                })),
-                rebuild_strategy: Some(RebuildStrategy::Always),
-                watch: Some(DevWatchOptions { enabled: Some(false), skip_write: true, ..Default::default() }),
-                hot_update: None,
-            },
-        )
-        .map_err(BuildError::Bundler)?;
+        let base = EngineCore::new(BundlerConfig::new(bundler_options, vec![Arc::new(Pluginable::new(plugin))]))?;
         let core = Core {
-            engine,
+            base,
             app,
             platform: options.platform,
             refresh_code: fast_refresh,
@@ -569,10 +515,7 @@ impl Core {
             findings,
             styles,
             step,
-            pending,
-            turn: tokio::sync::Mutex::default(),
             maps: options.maps,
-            clients: Mutex::default(),
             exports: Mutex::default(),
             assets: Mutex::default(),
             builds: Mutex::default(),
@@ -583,10 +526,7 @@ impl Core {
             #[cfg(feature = "test-support")]
             hold: Mutex::default(),
         };
-        // With no client, a task still says what a client would get (5d spec 10): the engine makes an update only for
-        // a registered client, and this one is no phone.
-        core.engine.register_client(OBSERVER.to_string()).await;
-        core.engine.run().await.map_err(BuildError::Bundler)?;
+        core.run().await?;
         core.settle().await;
         let mut task = core.take_task().await;
         // The first build: no client holds an earlier output.
@@ -701,9 +641,8 @@ impl Core {
                     None => return Err(BundleError::NoGoodBuild(builds.errors.clone())),
                 }
             };
-            if let Some(client) = client.filter(|client| *client != OBSERVER) {
-                self.engine.register_client(client.to_string()).await;
-                lock(&self.clients).insert(client.to_string());
+            if let Some(client) = client {
+                self.base.register_client(client).await;
             }
             taken
         };
@@ -793,21 +732,12 @@ impl Core {
             };
             task.build = Err(awaits.into_iter().chain(others).collect());
         }
-        let full_build = observer.is_empty() && task.build.is_ok();
-        if full_build {
-            let clients: Vec<String> =
-                lock(&self.clients).iter().filter(|client| !task.updates.iter().any(|u| u.client() == client.as_str())).cloned().collect();
-            task.updates.extend(clients.into_iter().map(|client| ClientUpdate::FullReload { client, reason: FULL_BUILD.to_string() }));
-        }
+        let full_build = self.reload_after_full_build(task.build.is_ok(), &observer, &mut task.updates);
         task.page_change = page_change(observer.iter().chain(&task.updates), full_build);
         if task.page_change == PageChange::Code && !self.fast_refresh.load(Ordering::SeqCst) {
             task.page_change = PageChange::Reload(NO_FAST_REFRESH.to_string());
         }
-        for update in &observer {
-            if let ClientUpdate::Patch { patch, .. } = update {
-                self.engine.notify_payload_delivered(&patch.file).await;
-            }
-        }
+        self.observer_ran(&observer).await;
         let mut builds = lock(&self.builds);
         match &task.build {
             // Ruling 2 of Task 16: a task that changes nothing that a client runs (no update, no full build) keeps the
@@ -828,7 +758,7 @@ impl Core {
     /// and the observer's updates, apart (not lowered: no phone runs them). Its `page_change` is `None`; `take_task`
     /// sets it.
     fn collect(&self) -> (NativeTask, Vec<ClientUpdate>) {
-        let pending = std::mem::take(&mut *lock(&self.pending));
+        let pending = self.take_pending();
         let app = self.app.as_path();
         let (react_compiler, mut warnings) = match &self.step {
             Ok(step) => step.finish(),
