@@ -557,7 +557,8 @@ pub async fn serve(
     prebuilt: Option<&Path>,
     settings: Settings,
 ) -> anyhow::Result<()> {
-    let serving = Serving { timer: Arc::new(SystemTimer), api: Box::new(ferrobase_auth::http::api), source_maps, prebuilt };
+    let serving =
+        Serving { timer: Arc::new(SystemTimer), api: Box::new(ferrobase_auth::http::api), opened: Box::new(|_| ()), source_maps, prebuilt };
     serve_with(app_dir, data, port, settings, serving).await
 }
 
@@ -567,25 +568,44 @@ pub async fn serve(
 /// # Errors
 ///
 /// As [`serve`].
+///
+/// With `provider` (plan Task 35), the provider requests of auth also reach the plain HTTP origin of that test
+/// provider, and the provider signs its ID tokens on the server's clock.
 #[cfg(feature = "test-support")]
-pub async fn serve_for_tests(app_dir: &Path, data: &Path, port: u16, settings: Settings) -> anyhow::Result<()> {
+pub async fn serve_for_tests(
+    app_dir: &Path,
+    data: &Path,
+    port: u16,
+    settings: Settings,
+    provider: Option<&ferrobase_auth::test_provider::TestProvider>,
+) -> anyhow::Result<()> {
     let clock = ferrobase_auth::test_support::ShiftedClock::default();
     let timer: Arc<dyn Timer> = Arc::new(ferrobase_sync::time::WallTimer(clock.clone()));
+    if let Some(provider) = provider {
+        provider.use_clock(Arc::new(clock.clone()));
+    }
+    let provider_http = provider.map(|provider| provider.http(timer.clone()));
+    let opened = Box::new(move |auth: &Auth| {
+        if let Some(http) = provider_http {
+            auth.set_provider_http(http);
+        }
+    });
     let api = Box::new(move |state: HttpState| ferrobase_auth::http::api_with_clock(state, clock));
-    serve_with(app_dir, data, port, settings, Serving { timer, api, source_maps: false, prebuilt: None }).await
+    serve_with(app_dir, data, port, settings, Serving { timer, api, opened, source_maps: false, prebuilt: None }).await
 }
 
-/// The inputs of [`serve`] that differ between the binaries (the clock and the waits of auth and the hub, and the
-/// router of `/api/`), and its other flags.
+/// The inputs of [`serve`] that differ between the binaries (the clock and the waits of auth and the hub, the router
+/// of `/api/`, and a step after the auth service opens), and its other flags.
 struct Serving<'a> {
     timer: Arc<dyn Timer>,
     api: Box<dyn FnOnce(HttpState) -> axum::Router + Send>,
+    opened: Box<dyn FnOnce(&Auth) + Send>,
     source_maps: bool,
     prebuilt: Option<&'a Path>,
 }
 
 async fn serve_with(app_dir: &Path, data: &Path, port: u16, settings: Settings, serving: Serving<'_>) -> anyhow::Result<()> {
-    let Serving { timer, api, source_maps, prebuilt } = serving;
+    let Serving { timer, api, opened, source_maps, prebuilt } = serving;
     let Settings { retention, mut sync, auth, allow_acl } = settings;
     // The data directory and each file in it are for this user only (review 11, item 2), from the first write on.
     secure_data_dir(data)?;
@@ -734,6 +754,7 @@ async fn serve_with(app_dir: &Path, data: &Path, port: u16, settings: Settings, 
         sockets: hub.sockets(),
     })
     .map_err(|error| anyhow::anyhow!(error.message))?;
+    opened(&auth);
     // While no superuser exists: the setup token of this start (spec 16.2), on stderr directly and never through the
     // logger, so it is not in Sentry or in the log database.
     if let Some(line) = auth.setup_token_line().map_err(|error| anyhow::anyhow!(error.message))? {

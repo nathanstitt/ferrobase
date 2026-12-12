@@ -355,7 +355,8 @@ fn oauth_error(error: &str) -> Response {
 }
 
 /// `/authorize`: the person of [`TestProvider::set_person`] signs in at once; a redirect to `redirect_uri` with a code,
-/// the `state` and the `iss`.
+/// the `state` and the `iss`. A `login_hint` in the query names the subject of this one grant, with no more claims: a
+/// test out of the process (the client tests of plan Task 35) picks its person so.
 fn authorize(state: &ProviderState, query: &str) -> Response {
     let query = pairs(query);
     state.authorize_queries.lock().unwrap_or_else(PoisonError::into_inner).push(query.clone());
@@ -366,7 +367,10 @@ fn authorize(state: &ProviderState, query: &str) -> Response {
         return oauth_error("invalid_request");
     };
     let code = data_encoding::BASE64URL_NOPAD.encode(&crate::random::bytes::<16>().expect("random bytes"));
-    let (subject, claims) = state.person.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    let (subject, claims) = match query.get("login_hint") {
+        Some(hint) => (hint.clone(), json!({})),
+        None => state.person.lock().unwrap_or_else(PoisonError::into_inner).clone(),
+    };
     let mut back = url::Url::parse(&redirect_uri).expect("the redirect URI is a URL");
     {
         let mut query = back.query_pairs_mut();

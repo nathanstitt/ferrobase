@@ -30,6 +30,7 @@ import {
 import { impersonation } from './impersonate.ts'
 import { setAuthLink, type TokenReason } from './link.ts'
 import { type MfaHelpers, mfaHelpers } from './mfa.ts'
+import { type ProviderHelpers, providerHelpers } from './provider.ts'
 import { shared, underRefreshLock } from './refresh.ts'
 import { type AuthState, createAuthStore } from './state.ts'
 import { keysOf, localStorageOf, memoryStorage, signedOutKeyOf, type TokenStorage } from './storage.ts'
@@ -43,6 +44,7 @@ export type {
     EventFilter,
     EventPage,
     EventRow,
+    IdentityView,
     InviteArgs,
     Invited,
     InviteView,
@@ -69,6 +71,7 @@ export type {
 export { tokenFromLocation } from './account.ts'
 export type { AdminHelpers } from './admin.ts'
 export type { MfaHelpers } from './mfa.ts'
+export type { FinishProviderOptions, ProviderHelpers, ProviderPurpose, StartProviderOptions } from './provider.ts'
 export type { TokenReason } from './link.ts'
 export { REFRESH_LOCK } from './refresh.ts'
 export type { AuthState } from './state.ts'
@@ -176,7 +179,7 @@ export interface CreateAuthOptions {
     storageTimeoutMs?: number
 }
 
-export interface Auth extends AccountHelpers, MfaHelpers {
+export interface Auth extends AccountHelpers, MfaHelpers, ProviderHelpers {
     /** The helpers of the admin routes (1c spec section 12.7). */
     readonly admin: AdminHelpers
     /** `unknown` until the first refresh answers, then `signedOut`, `pending` (a pending step) or `signedIn`. */
@@ -718,6 +721,7 @@ export function createAuth(options: CreateAuthOptions): Auth {
         },
         ...helpers,
         ...mfa,
+        ...providerHelpers({ ...context, base }),
         admin: adminHelpers(authed),
         async signOut() {
             const bearer = access?.token

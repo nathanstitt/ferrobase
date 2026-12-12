@@ -88,6 +88,10 @@ export interface AuthServer {
     wsUrl: string
     /** The data directory. */
     data: string
+    /** The issuer of the test provider (`http://127.0.0.1:<port>`), or null when the server has none. */
+    issuer: string | null
+    /** The `oidc` provider row `id` of the test provider (`ferrobase auth provider set`), with the client id `client-<id>`. */
+    oidcProvider(id: string): Promise<void>
     /** Makes a user named `name` (id `testId(name)`, email `<name>@example.test`, the password {@link PASSWORD}). */
     createUser(name: string, role?: string): Promise<string>
     /** A new session of the user by `ferrobase auth token --user <id> --json`: its access token. */
@@ -121,9 +125,15 @@ interface StderrLog {
     until(text: string): Promise<void>
 }
 
-function launch(dataDir: string, release: boolean, set: readonly string[]): Promise<{ child: ChildProcess; url: string; log: StderrLog }> {
+function launch(
+    dataDir: string,
+    release: boolean,
+    set: readonly string[],
+    testProvider: boolean
+): Promise<{ child: ChildProcess; url: string; issuer: string | null; log: StderrLog }> {
     const settings = set.flatMap((pair) => ['--set', pair])
-    const args = ['serve', '--app', exampleApp(), '--data', dataDir, '--port', '0', '--public-url', 'http://localhost', '--aggregate-interval-ms', '0', ...settings]
+    const provider = testProvider ? ['--test-provider'] : []
+    const args = ['serve', '--app', exampleApp(), '--data', dataDir, '--port', '0', '--public-url', 'http://localhost', '--aggregate-interval-ms', '0', ...settings, ...provider]
     const child = spawn(release ? BINARY : TEST_BINARY, args, { stdio: ['ignore', 'pipe', 'pipe'] })
     running.add(child)
     child.once('exit', () => running.delete(child))
@@ -146,11 +156,17 @@ function launch(dataDir: string, release: boolean, set: readonly string[]): Prom
     return new Promise((resolveStart, rejectStart) => {
         child.once('exit', (code, signal) => rejectStart(new Error(`ferrobase-test exited before it was ready (code ${code}, signal ${signal})`)))
         const lines = createInterface({ input: child.stdout ?? undefined })
+        // The line of the test provider comes before the ready line (`ferrobase-test serve --test-provider`).
+        let issuer: string | null = null
         lines.on('line', (line) => {
             const event: unknown = JSON.parse(line)
-            if (typeof event === 'object' && event !== null && 'event' in event && event.event === 'ready' && 'url' in event && typeof event.url === 'string') {
+            if (typeof event !== 'object' || event === null || !('event' in event)) return
+            if (event.event === 'test_provider' && 'issuer' in event && typeof event.issuer === 'string') {
+                issuer = event.issuer
+            }
+            if (event.event === 'ready' && 'url' in event && typeof event.url === 'string') {
                 lines.close()
-                resolveStart({ child, url: event.url, log })
+                resolveStart({ child, url: event.url, issuer, log })
             }
         })
     })
@@ -173,11 +189,12 @@ export function run(binary: string, args: readonly string[], stdin?: string): Pr
 
 /**
  * Starts `ferrobase-test serve`; with `release`, the binary of the product (`ferrobase serve`), which has no test route.
- * `set` gives start-time settings (`KEY=VALUE`, as `--set`).
+ * `set` gives start-time settings (`KEY=VALUE`, as `--set`). With `testProvider`, the server also starts the test OIDC
+ * provider (`--test-provider`; plan Task 35), whose issuer is `issuer`.
  */
-export async function startAuthServer(options: { release?: boolean; set?: readonly string[] } = {}): Promise<AuthServer> {
+export async function startAuthServer(options: { release?: boolean; set?: readonly string[]; testProvider?: boolean } = {}): Promise<AuthServer> {
     const data = mkdtempSync(join(tmpdir(), 'ferrobase-auth-test-'))
-    const { child, url, log } = await launch(data, options.release === true, options.set ?? [])
+    const { child, url, issuer, log } = await launch(data, options.release === true, options.set ?? [], options.testProvider === true)
     const port = new URL(url).port
     const advanceClock = async (ms: number): Promise<number> => {
         const response = await fetch(`http://127.0.0.1:${port}/api/auth/_test/clock`, {
@@ -202,6 +219,12 @@ export async function startAuthServer(options: { release?: boolean; set?: readon
         url: `http://127.0.0.1:${port}`,
         wsUrl: `ws://127.0.0.1:${port}/ws`,
         data,
+        issuer,
+        async oidcProvider(id) {
+            if (issuer === null) throw new Error('the server has no test provider: start it with testProvider')
+            const args = ['provider', 'set', id, '--kind', 'oidc', '--issuer', issuer, '--client-id', `client-${id}`, '--name', id, '--enabled', '--client-secret-stdin']
+            await ok(args, 'a test client secret\n')
+        },
         async createUser(name, role = 'member') {
             const id = testId(name)
             await ok(['create-user', '--email', `${name}@example.test`, '--role', role, '--id', id, '--name', name, '--password-stdin'], `${PASSWORD}\n`)

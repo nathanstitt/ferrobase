@@ -37,6 +37,11 @@ enum Command {
         /// The least time between two runs of a dirty aggregate, in ms.
         #[arg(long, value_name = "MS")]
         aggregate_interval_ms: Option<u64>,
+        /// Also start the test OIDC provider of `ferrobase-auth` (plan Task 35) on a free port of 127.0.0.1. The
+        /// server's provider requests reach its plain HTTP origin, and it signs its ID tokens on the server's clock.
+        /// Before the ready line, stdout holds `{"event":"test_provider","issuer":...}`.
+        #[arg(long)]
+        test_provider: bool,
     },
 }
 
@@ -55,7 +60,17 @@ fn init_tracing() {
 }
 
 async fn run(command: Command) -> anyhow::Result<()> {
-    let Command::Serve { app, data, port, public_url, set, aggregate_interval_ms } = command;
+    let Command::Serve { app, data, port, public_url, set, aggregate_interval_ms, test_provider } = command;
+    // It lives as long as the server: dropping it stops it.
+    let provider = if test_provider {
+        let provider = ferrobase_auth::test_provider::TestProvider::start().await;
+        let line = serde_json::json!({"event": "test_provider", "issuer": provider.issuer()});
+        println!("{line}");
+        std::io::stdout().flush()?;
+        Some(provider)
+    } else {
+        None
+    };
     let defaults = ferrobase::SyncSettings::default();
     let sync = ferrobase::SyncSettings {
         aggregate_interval: aggregate_interval_ms.map_or(defaults.aggregate_interval, std::time::Duration::from_millis),
@@ -69,7 +84,7 @@ async fn run(command: Command) -> anyhow::Result<()> {
         auth: ferrobase::AuthStart { flags, env_file: None },
         allow_acl: false,
     };
-    ferrobase::serve_for_tests(&app, &data, port, settings).await
+    ferrobase::serve_for_tests(&app, &data, port, settings, provider.as_ref()).await
 }
 
 fn main() -> ExitCode {

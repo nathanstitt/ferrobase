@@ -6,6 +6,24 @@ import { ACCESSIBLE, getGenericPassword, getSecurityLevel, resetGenericPassword,
 import { FerrobaseError } from '../protocol.ts'
 import type { TokenStorage } from './storage.ts'
 
+/** The part of React Native's `Linking` that {@link systemBrowser} uses. */
+export interface LinkingLike {
+    openURL(url: string): Promise<unknown>
+}
+
+/**
+ * The `open` of `auth.startProvider` in a native app: the URL goes to the system browser through `Linking.openURL`
+ * (1c spec section 20.4; RFC 8252 requires an external user agent, never a web view). Give React Native's `Linking`:
+ * `auth.startProvider('google', 'sign_in', { open: systemBrowser(Linking) })`. This package does not import React
+ * Native itself. The app gets the return URL (`auth.urls.oauthReturnNative`) as a deep link and gives it to
+ * `auth.finishProvider`.
+ */
+export function systemBrowser(linking: LinkingLike): (url: string) => Promise<void> {
+    return async (url) => {
+        await linking.openURL(url)
+    }
+}
+
 /** The options of {@link secureStorage}. */
 export interface SecureStorageOptions {
     /** Gets the warning when the device has no secure hardware for the key (Android). Default: `console.warn`. */

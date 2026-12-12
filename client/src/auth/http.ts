@@ -82,6 +82,13 @@ export interface ReauthProof {
     recoveryCode?: string
 }
 
+/** A provider identity linked to the user (R6, R37 `link`). `id` is the id of R38, not the provider's subject. */
+export interface IdentityView {
+    id: string
+    provider: string
+    createdAt: number
+}
+
 /** The answer of R8. */
 export interface Proof {
     provedAt: number
