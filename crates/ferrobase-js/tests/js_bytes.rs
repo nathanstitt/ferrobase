@@ -41,6 +41,17 @@ fn a_detached_buffer_gives_none() {
 }
 
 #[test]
+fn a_view_with_shadowed_properties_still_gives_its_real_window() {
+    let shadow = "const shadow = (v) => { for (const key of ['buffer', 'byteOffset', 'byteLength', 'length']) { \
+                  Object.defineProperty(v, key, { value: key === 'buffer' ? new ArrayBuffer(100) : 50 }); } return v; };\
+                  const whole = new Uint8Array([0, 1, 2, 3, 4, 5, 6, 7]);";
+    assert_eq!(bytes_of(&format!("{shadow} shadow(new Uint8Array(whole.buffer, 2, 3))")), Some(vec![2, 3, 4]));
+    assert_eq!(bytes_of(&format!("{shadow} shadow(new Uint16Array(whole.buffer, 2, 2))")), Some(vec![2, 3, 4, 5]));
+    assert_eq!(bytes_of(&format!("{shadow} shadow(new Float64Array(whole.buffer, 0, 1))")), Some(vec![0, 1, 2, 3, 4, 5, 6, 7]));
+    assert_eq!(bytes_of(&format!("{shadow} shadow(new DataView(whole.buffer, 5, 2))")), Some(vec![5, 6]));
+}
+
+#[test]
 fn a_resizable_buffer_gives_its_size_after_a_resize() {
     let make = "const b = new ArrayBuffer(2, { maxByteLength: 8 }); new Uint8Array(b).set([1, 2]);";
     assert_eq!(bytes_of(&format!("{make} b.resize(5); b")), Some(vec![1, 2, 0, 0, 0]));
