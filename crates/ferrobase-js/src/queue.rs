@@ -128,7 +128,6 @@ impl FullLog {
             return None;
         }
         self.logged = Some(now);
-        self.events += 1;
         Some(std::mem::take(&mut self.refused))
     }
 }
@@ -294,10 +293,18 @@ impl Queue {
         let next = (state.full.refused > 0).then(|| state.full.logged.and_then(|at| at.checked_add(QUEUE_FULL_LOG_PERIOD))).flatten();
         drop(state);
         if let Some(refused) = logged {
-            log_full(limit, refused);
-            self.changes.bump();
+            self.log_full(limit, refused);
         }
         next
+    }
+
+    /// Writes the event `runtime_queue_full`, then counts it: a test that waits for the count
+    /// (`wait_for_queue_full_logs_for_tests`) then reads the event too. A count taken with the refusals, before the
+    /// event is written, let the wait end before the event was there.
+    fn log_full(&self, limit: usize, refused: u64) {
+        log_full(limit, refused);
+        self.state().full.events += 1;
+        self.changes.bump();
     }
 
     /// The `runtime_queue_full` events that were logged.
@@ -382,8 +389,7 @@ impl Queue {
             let first_pending = logged.is_none() && state.full.refused == 1;
             drop(state);
             if let Some(refused) = logged {
-                log_full(limit, refused);
-                self.changes.bump();
+                self.log_full(limit, refused);
             } else if first_pending {
                 // The watchdog learns the end of the period of this count.
                 self.watch.notify_one();
