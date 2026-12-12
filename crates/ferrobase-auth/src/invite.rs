@@ -113,7 +113,7 @@ fn invalid_request(message: &str) -> AuthError {
 }
 
 /// True when the user `id` can sign in: a password or a provider identity (spec 16.1).
-fn active(conn: &Connection, id: &str) -> rusqlite::Result<bool> {
+pub(crate) fn active(conn: &Connection, id: &str) -> rusqlite::Result<bool> {
     conn.query_row(
         "SELECT coalesce((SELECT password IS NOT NULL FROM _credentials WHERE user = ?1), 0) \
          OR EXISTS (SELECT 1 FROM _oauth_identities WHERE user = ?1)",

@@ -455,7 +455,7 @@ Each path is below `/api/auth`. The columns:
 |---|---|---|---|---|---|---|
 | R12 | POST `/password/change` | step | `{password}` | 204. Each other session of the user ends | `weak_password`, `busy` | G |
 | R13 | POST `/password/reset/request` | none | `{email}` | 202 `{}`, always | | M |
-| R14 | POST `/password/reset/confirm` | none | `{token, password}` | 204 | `invalid_token`, `weak_password`, `busy` | T |
+| R14 | POST `/password/reset/confirm` | none | `{token, password}` | 204 | `invalid_token`, `user_disabled`, `weak_password`, `busy` | T |
 | R15 | POST `/email/verify/request` | bearer | | 202 `{}` | | M |
 | R16 | POST `/email/verify/confirm` | none | `{token}` | 204 | `invalid_token` | T |
 | R17 | POST `/email/change/request` | step | `{email}` | 202 `{}`, also when the address is in use | `invalid_email` | M |
@@ -513,7 +513,7 @@ An API token can call these routes only with the scope `admin`, and never a rout
 | R42 | DELETE `/admin/users/:id/invite` | manager | | 204. The user row stays | `forbidden`, `not_found` | G |
 | R43 | PATCH `/admin/users/:id` | manager; superuser and step for `superuser` | `{name?, role?, disabled?, superuser?}` | `{user}` | `forbidden`, `not_found`, `invalid_role`, `last_superuser` | G |
 | R44 | DELETE `/admin/users/:id` | manager, step | | 204 | `forbidden`, `not_found`, `last_superuser` | G |
-| R45 | POST `/admin/users/:id/password-reset` | manager, step | `{sendMail?, sendTo?}` | `{reset: {token, link, expiresAt}}` | `forbidden`, `not_found` | M |
+| R45 | POST `/admin/users/:id/password-reset` | manager, step | `{sendMail?, sendTo?}` | `{reset: {token, link, expiresAt}}` | `forbidden`, `not_found`, `conflict` (the user is invited) | M |
 | R46 | POST `/admin/users/:id/mfa-reset` | manager, step | | 204. Each session of the target ends. A superuser target needs a superuser actor | `forbidden`, `not_found` | G |
 | R47 | POST `/admin/users/:id/sign-out` | manager | | 204. Each session of the target ends | `forbidden`, `not_found` | G |
 | R48 | GET `/admin/events?user=&event=&before=&limit=` | superuser | | `{events: [...], next}` | `forbidden` | G |
@@ -583,7 +583,7 @@ pub trait Mailer: Send + Sync { fn send(&self, mail: Mail) -> Result<(), MailErr
 
 - 1c has one implementation, the capture mailer (D1). It keeps the last 100 mails in memory, for tests in the process. It also adds each mail as one JSON line to `<data>/captured-mail.jsonl` (mode 0600), for the e2e tests and for an operator. At start the server logs a warning: mail is captured, not sent.
 - The texts are plain English text in the binary. Templates come with part 1e.
-- A mail that fails is a log line and no error for the caller: the flow's answer was sent already, or holds the link.
+- A mail that fails is a log line and no error for the caller: the flow's answer was sent already, or holds the link. The log line is one warning with the kind of the mail, and no address, link or text (the ruling after Task 22; the test `a_failed_mail_is_one_warning` uses a test mailer that refuses each mail).
 - No mail text and no link goes to Sentry or to the log database.
 
 ### 15.2 Links
@@ -613,7 +613,9 @@ pub trait Mailer: Send + Sync { fn send(&self, mail: Mail) -> Result<(), MailErr
 
 - R13 makes a token only for a user who exists, is not disabled, and has accepted the invite.
 - R14 sets the password. It ends each session of the user and each pending step. It keeps the TOTP enrolment, the recovery codes and the API tokens. It does not sign the user in. The user gets a notice mail.
+- R14 refuses a user who is disabled now (the user became disabled after the token was made) with `user_disabled`. The check runs inside the write transaction, before any write: the password does not change, and the token stays unused (the ruling after Task 22).
 - A manager can make a reset link for a user below the own role (section 6) (R45), with step-up. A superuser target needs a superuser actor. The event `password.reset_link` records the actor. `sendTo` sends the mail to another address than the user's.
+- R45 refuses an invited user (no password and no provider identity) with `conflict`, inside its write transaction. Only R20 makes an invited user active, so R14 can never make one active (the ruling after Task 22).
 
 **Email verification (R15, R16).** R15 sends a token to the user's address. R16 sets `email_verified`. Sign-in does not require a verified address. See question 5 for the state after an invite.
 

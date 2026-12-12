@@ -110,9 +110,13 @@ async fn manager_strictly_below() {
         for target_role in ROLES {
             for route in &routes {
                 rows += 1;
-                // R40 invites a new user of the target role; each other route acts on an invited user of that role.
-                let subject =
-                    if *route == "R40" { ferrobase_data::test_id(&format!("invited{rows}")) } else { target(&auth, target_role).await.id };
+                // R40 invites a new user of the target role; R45 acts on an active user of that role, as it refuses an
+                // invited user (the ruling after Task 22); each other route acts on an invited user of that role.
+                let subject = match *route {
+                    "R40" => ferrobase_data::test_id(&format!("invited{rows}")),
+                    "R45" => auth.make_user(target_role).await.id,
+                    _ => target(&auth, target_role).await.id,
+                };
                 let reply = call(&auth, &signed.access_token, route, &subject, target_role).await;
                 let what = format!("{actor_role} {route} on {target_role}");
                 if expected(actor_role, target_role) {

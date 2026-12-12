@@ -6,7 +6,7 @@ use std::{
     path::Path,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
 };
 
@@ -24,13 +24,28 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::{
     http::{HttpState, api_with},
-    mail::{CaptureMailer, Mail},
+    mail::{CaptureMailer, Mail, MailError, Mailer},
     names,
     secrets::{EnvValues, MasterKey},
     service::{Auth, AuthParts},
     settings::{AuthSettings, Sources},
     user_changes::UserChanges,
 };
+
+/// The mailer of a test server: the capture mailer, which refuses each mail while `failing` is true.
+struct SwitchMailer {
+    capture: Arc<CaptureMailer>,
+    failing: Arc<AtomicBool>,
+}
+
+impl Mailer for SwitchMailer {
+    fn send(&self, mail: Mail) -> Result<(), MailError> {
+        if self.failing.load(Ordering::SeqCst) {
+            return Err(MailError("the test mailer refuses each mail".to_string()));
+        }
+        self.capture.send(mail)
+    }
+}
 
 /// The public URL of a test server when the patch gives none.
 pub const TEST_PUBLIC_URL: &str = "https://app.example.test";
@@ -142,6 +157,7 @@ pub struct TestAuth {
     auth: Arc<Auth>,
     hub: Arc<Hub>,
     mailer: Arc<CaptureMailer>,
+    mail_fails: Arc<AtomicBool>,
     user_changes: Arc<Mutex<Vec<UserChange>>>,
     cell: Arc<UserChanges>,
     users_made: AtomicUsize,
@@ -356,13 +372,14 @@ impl TestAuth {
             }
         };
         let mailer = Arc::new(CaptureMailer::new(dir.path()).expect("the capture mailer"));
+        let mail_fails = Arc::new(AtomicBool::new(false));
         let opened = Auth::open(AuthParts {
             db: database.clone(),
             data: dir.path().to_path_buf(),
             settings,
             master,
             timer,
-            mailer: mailer.clone(),
+            mailer: Arc::new(SwitchMailer { capture: mailer.clone(), failing: mail_fails.clone() }),
             sockets: hub.sockets(),
         });
         let auth = match opened {
@@ -417,6 +434,7 @@ impl TestAuth {
             auth,
             hub,
             mailer,
+            mail_fails,
             user_changes,
             cell,
             users_made: AtomicUsize::new(0),
@@ -481,6 +499,11 @@ impl TestAuth {
     pub async fn mails(&self) -> Vec<Mail> {
         self.auth.mails_settled().await;
         self.mailer.last()
+    }
+
+    /// With `true`, the mailer refuses each mail after this call (spec 15.1: a failed mail is one warning).
+    pub fn fail_mails(&self, on: bool) {
+        self.mail_fails.store(on, Ordering::SeqCst);
     }
 
     /// The setup token of this start (spec 16.2), from the line that the binary writes to stderr: once; `None` when a

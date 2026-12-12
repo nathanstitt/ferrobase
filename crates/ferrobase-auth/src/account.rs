@@ -591,11 +591,12 @@ impl Auth {
 
     /// R14 (spec 15.4, 29a): the new password of a reset token. Each session of the user ends, and each pending step;
     /// the TOTP enrolment, the recovery codes and the API tokens stay; nobody is signed in. The use of the token, the
-    /// password and the event `password.reset` commit together; then a notice mail.
+    /// password and the event `password.reset` commit together; then a notice mail. A disabled user is refused in the
+    /// transaction before any write, and the token stays (the ruling after Task 22).
     ///
     /// # Errors
     ///
-    /// `invalid_token` (400), `weak_password`, `invalid_request`, `busy`, `storage`.
+    /// `invalid_token` (400), `user_disabled` (403), `weak_password`, `invalid_request`, `busy`, `storage`.
     pub async fn password_reset_confirm(&self, token: &str, password: &str) -> AuthResult<()> {
         self.password_reset_confirm_from(token, password, &Source::default()).await
     }
@@ -614,9 +615,22 @@ impl Auth {
                 let now = auth.timer.now_ms();
                 let refusal = Refusal::default();
                 let kept = refusal.clone();
+                // Before any write (the ruling after Task 22): a disabled user gets no password, and the token stays.
+                let first = {
+                    let (kept, id) = (refusal.clone(), user.clone());
+                    move |tx: &Transaction<'_>| {
+                        let disabled: Option<bool> =
+                            tx.query_row("SELECT disabled FROM users WHERE id = ?1", [&id], |row| row.get(0)).optional()?;
+                        match disabled {
+                            None => Err(kept.refuse(invalid_token())),
+                            Some(true) => Err(kept.refuse(AuthError::new("user_disabled", 403, "the user is disabled"))),
+                            Some(false) => Ok(()),
+                        }
+                    }
+                };
                 let (_, ended) = auth
                     .db
-                    .system_write(Vec::new(), move |tx| {
+                    .system_write_checked(first, Vec::new(), move |tx| {
                         let used = mail_tokens::consume(tx, MailTokenKind::Reset, &token, now).map_err(|error| kept.refuse(error))?;
                         if used.user != user {
                             return Err(kept.refuse(invalid_token()));
@@ -649,11 +663,13 @@ impl Auth {
     /// R45 (spec 15.4): a reset token of the user `user`, made by a manager below whose role the user is (spec 6); a
     /// superuser target needs a superuser actor. The route requires step-up. With `send.send_mail` the mail goes to
     /// `send.send_to`, else to the user's address. The event `password.reset_link` records the actor and `sendTo`. The
-    /// checks of the actor and the target run again inside the write (review 20, item 1).
+    /// checks of the actor and the target run again inside the write (review 20, item 1). An invited user is refused
+    /// there too: only R20 makes an invited user active (the ruling after Task 22).
     ///
     /// # Errors
     ///
-    /// `not_found`, `forbidden`, `invalid_email`, `session_ended`, `user_disabled`, `storage`.
+    /// `not_found`, `forbidden`, `conflict` (the user is invited), `invalid_email`, `session_ended`, `user_disabled`,
+    /// `storage`.
     pub fn password_reset_link(&self, actor: &Actor, user: &str, send: SendMail) -> AuthResult<IssuedToken> {
         self.password_reset_link_from(actor, user, send, &Source::default())
     }
@@ -668,7 +684,18 @@ impl Auth {
             (true, Some(to)) => Some(to),
             (true, None) => view.email.clone(),
         };
-        let (refusal, first) = checked(self, actor, user, Act::ResetPassword);
+        let (refusal, check) = checked(self, actor, user, Act::ResetPassword);
+        let first = {
+            let (kept, id) = (refusal.clone(), user.to_string());
+            move |tx: &Transaction<'_>| {
+                check(tx)?;
+                // Only R20 makes an invited user active (the ruling after Task 22): R14 would set a password.
+                if !crate::invite::active(tx, &id)? {
+                    return Err(kept.refuse(AuthError::new("conflict", 409, "the user has not accepted the invite")));
+                }
+                Ok(())
+            }
+        };
         let kept = refusal.clone();
         let (now, settings, actor, source) = (self.timer.now_ms(), self.settings.clone(), actor.clone(), source.clone());
         let (id, sent_to, send_mail) = (user.to_string(), to.clone().unwrap_or_default(), send.send_mail);

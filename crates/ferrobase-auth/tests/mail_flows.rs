@@ -363,6 +363,91 @@ async fn manager_reset_link() {
     assert_eq!((late.status, code(&late).as_str()), (403, "reauth_required"), "{late:?}");
 }
 
+/// Spec 15.4, R45 (the ruling after Task 22): only R20 makes an invited user active, so R45 refuses an invited user
+/// with `conflict`, makes no token and sends no mail. The positive control: an active member gets the link.
+#[tokio::test]
+async fn manager_reset_link_refuses_an_invited_user() {
+    let auth = TestAuth::start(tinycld()).await;
+    let owner = auth.make_user("owner").await;
+    let token = auth.sign_in(&owner).await.access_token;
+    let invited = auth
+        .make_user_with(NewTestUser {
+            role: "member".into(),
+            email: Some("invited@example.test".into()),
+            password: None,
+            ..NewTestUser::default()
+        })
+        .await;
+    let refused = reset_link(&auth, &token, &invited.id, &json!({"sendMail": true})).await;
+    assert_eq!(refused.status, 409, "{refused:?}");
+    assert_eq!(code(&refused), "conflict");
+    assert_eq!(count(&auth, "SELECT count(*) FROM _auth_tokens WHERE user = ?1 AND kind = 'reset'", &invited.id), 0, "no token");
+    assert!(mails_to(&auth, &invited.email, MailKind::Reset).await.is_empty(), "no mail");
+    assert!(!auth.events().iter().any(|event| event.event == "password.reset_link"), "no event");
+    let member = auth.make_user("member").await;
+    assert_eq!(reset_link(&auth, &token, &member.id, &json!({})).await.status, 200, "the positive control");
+}
+
+/// Spec 15.4 and 29a, R14 (the ruling after Task 22): a user who became disabled after the token was made gets
+/// `user_disabled`. The check runs in the transaction before any write: the password stays, the token stays unused,
+/// and no event is written. The positive control: after the user is enabled again, the same token works.
+#[tokio::test]
+async fn reset_confirm_refuses_a_disabled_user() {
+    let auth = TestAuth::start(tinycld()).await;
+    let owner = auth.make_user("owner").await;
+    let token = auth.sign_in(&owner).await.access_token;
+    let member = auth.make_user("member").await;
+    let reply = reset_link(&auth, &token, &member.id, &json!({})).await;
+    assert_eq!(reply.status, 200, "{reply:?}");
+    let reset = reply.json()["reset"]["token"].as_str().expect("a token").to_string();
+    let patch = |disabled: bool| {
+        let (http, path) = (auth.http().with_bearer(&token), format!("/api/auth/admin/users/{}", member.id));
+        let body = serde_json::to_vec(&json!({"disabled": disabled})).expect("JSON");
+        async move { http.send("PATCH", &path, Some("application/json"), body).await }
+    };
+    let disable = patch(true).await;
+    assert_eq!(disable.status, 200, "{disable:?}");
+    let before = user_text(&auth, "SELECT password FROM _credentials WHERE user = ?1", &member.id);
+    let refused = reset_confirm(&auth, &reset, NEW_PASSWORD).await;
+    assert_eq!(refused.status, 403, "{refused:?}");
+    assert_eq!(code(&refused), "user_disabled");
+    assert_eq!(user_text(&auth, "SELECT password FROM _credentials WHERE user = ?1", &member.id), before, "the password stays");
+    assert_eq!(count(&auth, "SELECT count(*) FROM _auth_tokens WHERE user = ?1 AND kind = 'reset'", &member.id), 1, "the token stays");
+    assert!(!auth.events().iter().any(|event| event.event == "password.reset"), "no event");
+    assert!(mails_to(&auth, &member.email, MailKind::PasswordChanged).await.is_empty(), "no notice");
+    let enable = patch(false).await;
+    assert_eq!(enable.status, 200, "{enable:?}");
+    assert_eq!(reset_confirm(&auth, &reset, NEW_PASSWORD).await.status, 204, "the positive control");
+}
+
+/// Spec 15.1 (the ruling after Task 22): a mail that the mailer refuses is one warning line with the kind of the mail,
+/// and no address, token or text; the caller gets the normal answer and the flow's rows commit. The positive control:
+/// the same flow with a working mailer writes no such line.
+#[tokio::test]
+async fn a_failed_mail_is_one_warning() {
+    let log = log();
+    let auth = TestAuth::start(tinycld()).await;
+    let user = user_with_email(&auth, "member", "failing.mail@example.test").await;
+    let signed = auth.sign_in(&user).await;
+    let bearer = auth.http().with_bearer(&signed.access_token);
+    let lines = || {
+        let text = String::from_utf8_lossy(&log.lock().unwrap_or_else(std::sync::PoisonError::into_inner)).to_string();
+        text.lines().filter(|line| line.contains("a mail was not sent")).map(str::to_string).collect::<Vec<_>>()
+    };
+    assert_eq!(bearer.post("/api/auth/email/verify/request", &json!({})).await.status, 202);
+    assert_eq!(mails_to(&auth, &user.email, MailKind::Verify).await.len(), 1, "the mailer works");
+    assert!(lines().is_empty(), "no warning while the mailer works: {:?}", lines());
+    auth.fail_mails(true);
+    let reply = bearer.post("/api/auth/email/verify/request", &json!({})).await;
+    assert_eq!((reply.status, reply.json()), (202, json!({})), "no error for the caller: {reply:?}");
+    assert_eq!(mails_to(&auth, &user.email, MailKind::Verify).await.len(), 1, "the mail did not go");
+    assert_eq!(count(&auth, "SELECT count(*) FROM _auth_tokens WHERE user = ?1 AND kind = 'verify'", &user.id), 1, "the token commits");
+    let warned = lines();
+    assert_eq!(warned.len(), 1, "one warning: {warned:?}");
+    assert!(warned[0].contains("WARN") && warned[0].contains("Verify"), "the level and the kind: {}", warned[0]);
+    assert!(!warned[0].contains(&user.email) && !warned[0].contains("fb_verify_"), "no address and no token: {}", warned[0]);
+}
+
 /// Spec 15.4, R15 and R16: the token goes to the user's address; R16 sets `email_verified`, one time.
 #[tokio::test]
 async fn email_verify() {
