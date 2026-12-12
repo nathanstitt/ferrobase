@@ -22,6 +22,7 @@ pub mod session;
 pub mod site;
 pub mod symbolicate;
 pub mod tls;
+pub mod trust;
 pub mod watcher;
 
 use std::{

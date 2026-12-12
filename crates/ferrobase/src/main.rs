@@ -9,7 +9,7 @@
 //! contract (see `ferrobase::build_command` and `ferrobase::build_native_command`).
 use std::{io::Write, path::PathBuf, process::ExitCode};
 
-use anyhow::bail;
+use anyhow::{Context, bail};
 use clap::{CommandFactory, Parser, Subcommand, error::ErrorKind};
 use ferrobase::dev_users::{DevUser, conflicting_roles};
 use ferrobase::migrate::{self, DecisionFlags, GenerateArgs, Outcome};
@@ -325,6 +325,24 @@ enum DevCommand {
         #[arg(long)]
         json: bool,
     },
+    /// Install the development CA in the TLS trust stores of this computer and of the running devices, and end.
+    ///
+    /// Makes the CA when it does not exist (`FERROBASE_DEV_CA_DIR`, else the CA directory of this user). On macOS:
+    /// `security add-trusted-cert -r trustRoot -p ssl -k <login keychain> ca.pem` (macOS asks for your password; the
+    /// CA is trusted for TLS only). On Linux: prints the commands of Debian and Fedora and runs none (they need root).
+    /// Each booted iOS simulator: `xcrun simctl keychain <udid> add-root-cert ca.pem`. Each running Android emulator:
+    /// `adb push` of ca.pem to Download, and the steps in the Settings app. --remove takes it out of this computer and
+    /// of the emulators, prints the command that erases the trust of a simulator, and deletes the CA directory.
+    /// Stdout has one line for each result, or with --json one object `{"devices": [...]}`. Exit 0: each step passed.
+    /// Exit 1: a step failed. Exit 2: a usage error.
+    Trust {
+        /// Take the CA out, and delete the CA directory.
+        #[arg(long)]
+        remove: bool,
+        /// Print one JSON object on stdout.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -463,7 +481,7 @@ impl Command {
                 | MigrateCommand::Down { json, .. } => *json,
             },
             Command::Data { command: DataCommand::NewId { json, .. } | DataCommand::Reindex { json, .. } } => *json,
-            Command::Dev { command: Some(DevCommand::Device { json, .. }), .. } => *json,
+            Command::Dev { command: Some(DevCommand::Device { json, .. } | DevCommand::Trust { json, .. }), .. } => *json,
             _ => false,
         }
     }
@@ -728,6 +746,21 @@ async fn run(command: Command, lan: Option<ferrobase::dev::lan::Lan>) -> anyhow:
         Command::Dev { command: Some(DevCommand::Device { app, port, platform, ios_bundle_id, json }), .. } => {
             let args = ferrobase::dev::device::DeviceArgs { app, port, platforms: platform, ios_bundle_id, json };
             let results = ferrobase::dev::device::device(&args, &ferrobase::dev::device::SystemRunner)?;
+            Ok(Outcome {
+                code: ferrobase::dev::device::exit_code(&results),
+                stdout: ferrobase::dev::device::render(&results, json),
+                stderr: String::new(),
+            })
+        }
+        Command::Dev { command: Some(DevCommand::Trust { remove, json }), .. } => {
+            let home = std::env::home_dir().context("the home directory of this user is not known")?;
+            let macos = cfg!(target_os = "macos");
+            let dir = ferrobase::dev::ca::ca_dir(|name| std::env::var(name).ok(), &home, macos);
+            // Always the login keychain of the user: no flag and no test seam changes it (spec 21 of 5e).
+            let keychain = ferrobase::dev::trust::login_keychain(&home);
+            let args = ferrobase::dev::trust::TrustArgs { remove, json };
+            let now = time::OffsetDateTime::now_utc();
+            let results = ferrobase::dev::trust::trust(&args, &dir, macos, &keychain, &ferrobase::dev::device::SystemRunner, now)?;
             Ok(Outcome {
                 code: ferrobase::dev::device::exit_code(&results),
                 stdout: ferrobase::dev::device::render(&results, json),

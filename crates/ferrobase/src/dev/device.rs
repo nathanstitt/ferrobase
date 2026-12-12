@@ -148,30 +148,30 @@ pub fn parse_simctl(stdout: &str) -> Result<Vec<(String, String)>, serde_json::E
 }
 
 /// A note about a whole platform: nothing failed, and nothing was done.
-fn note(platform: &'static str, action: &str, message: String) -> DeviceResult {
+pub(crate) fn note(platform: &'static str, action: &str, message: String) -> DeviceResult {
     DeviceResult { platform, id: String::new(), name: String::new(), action: action.to_string(), ok: true, message: Some(message) }
 }
 
 /// A failure of a whole platform.
-fn failure(platform: &'static str, action: &str, message: String) -> DeviceResult {
+pub(crate) fn failure(platform: &'static str, action: &str, message: String) -> DeviceResult {
     DeviceResult { ok: false, ..note(platform, action, message) }
 }
 
 /// The text of `value` with each character that is not printable ASCII escaped, so that a name from a tool cannot
 /// write a control sequence to the terminal.
-fn printable(value: &str) -> String {
+pub(crate) fn printable(value: &str) -> String {
     value.chars().flat_map(|c| if c.is_ascii_graphic() || c == ' ' { vec![c] } else { c.escape_default().collect() }).collect()
 }
 
 /// The last line of the message of a failed program: stderr, else stdout, else the code.
-fn failure_message(output: &Output) -> String {
+pub(crate) fn failure_message(output: &Output) -> String {
     let text = if output.stderr.trim().is_empty() { &output.stdout } else { &output.stderr };
     let text = text.trim();
     if text.is_empty() { format!("exit code {}", output.status) } else { printable(&text.chars().take(300).collect::<String>()) }
 }
 
 /// Runs `program` and gives its output, or the result for a program that is not installed or that failed.
-fn run_checked(runner: &dyn Runner, platform: &'static str, program: &str, args: &[&str]) -> Result<Output, DeviceResult> {
+pub(crate) fn run_checked(runner: &dyn Runner, platform: &'static str, program: &str, args: &[&str]) -> Result<Output, DeviceResult> {
     let action = format!("{program} {}", args.join(" "));
     match runner.run(program, args) {
         Ok(output) if output.status == 0 => Ok(output),
@@ -379,29 +379,28 @@ pub fn render(results: &[DeviceResult], json: bool) -> String {
     text
 }
 
+/// A runner of the tests of `dev device` and `dev trust`: it records each call and answers from a function.
 #[cfg(test)]
-mod tests {
-    use std::{cell::RefCell, io::ErrorKind, path::Path};
+pub(crate) mod fake {
+    use std::cell::RefCell;
 
-    use ferrobase_build::Platform;
-
-    use super::*;
+    use super::{Output, Runner};
 
     type Answer = Box<dyn Fn(&str, &[&str]) -> std::io::Result<Output>>;
 
     /// A runner that records each call and answers from a function.
-    struct FakeRunner {
+    pub(crate) struct FakeRunner {
         calls: RefCell<Vec<Vec<String>>>,
         answer: Answer,
     }
 
     impl FakeRunner {
-        fn new(answer: impl Fn(&str, &[&str]) -> std::io::Result<Output> + 'static) -> FakeRunner {
+        pub(crate) fn new(answer: impl Fn(&str, &[&str]) -> std::io::Result<Output> + 'static) -> FakeRunner {
             FakeRunner { calls: RefCell::default(), answer: Box::new(answer) }
         }
 
         /// A runner with the output of `adb devices` and of `simctl list`; every other call passes.
-        fn with(adb: &'static str, simctl: &'static str) -> FakeRunner {
+        pub(crate) fn with(adb: &'static str, simctl: &'static str) -> FakeRunner {
             FakeRunner::new(move |program, args| match (program, args) {
                 ("adb", ["devices"]) => Ok(ok(adb)),
                 ("xcrun", ["simctl", "list", "devices", "booted", "--json"]) => Ok(ok(simctl)),
@@ -409,7 +408,8 @@ mod tests {
             })
         }
 
-        fn calls(&self) -> Vec<Vec<String>> {
+        /// Each call: the program, then its arguments.
+        pub(crate) fn calls(&self) -> Vec<Vec<String>> {
             self.calls.borrow().clone()
         }
     }
@@ -423,13 +423,32 @@ mod tests {
         }
     }
 
-    fn ok(stdout: &str) -> Output {
+    /// An exit 0 with `stdout`.
+    pub(crate) fn ok(stdout: &str) -> Output {
         Output { status: 0, stdout: stdout.to_string(), stderr: String::new() }
     }
 
-    fn failed(stderr: &str) -> Output {
+    /// An exit 1 with `stderr`.
+    pub(crate) fn failed(stderr: &str) -> Output {
         Output { status: 1, stdout: String::new(), stderr: stderr.to_string() }
     }
+
+    /// A call as the list that [`FakeRunner::calls`] gives.
+    pub(crate) fn call(parts: &[&str]) -> Vec<String> {
+        parts.iter().map(ToString::to_string).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{io::ErrorKind, path::Path};
+
+    use ferrobase_build::Platform;
+
+    use super::{
+        fake::{FakeRunner, call, failed, ok},
+        *,
+    };
 
     const ADB: &str = "List of devices attached\nemulator-5554\tdevice\nR58M123\toffline\nABCDEF\tunauthorized\n\n";
     const NO_ADB: &str = "List of devices attached\n\n";
@@ -439,10 +458,6 @@ mod tests {
 
     fn args() -> DeviceArgs {
         DeviceArgs { app: None, port: 8081, platforms: Vec::new(), ios_bundle_id: Some("org.example.app".into()), json: false }
-    }
-
-    fn call(parts: &[&str]) -> Vec<String> {
-        parts.iter().map(ToString::to_string).collect()
     }
 
     fn package_json(text: &str) -> tempfile::TempDir {

@@ -6,8 +6,10 @@
 //  - the padding box: its class changes the place of its child, which onLayout reports (`dev-pad <y>`: the top padding);
 //  - the routes of the app, from the sitemap (the flow route adds one);
 //  - the notes of the dev server (package notes), and a button that adds one;
-//  - the button `dev-throw`: the stack of an error is symbolicated by the dev server (`dev-stack <file>:<line>`).
-import { newId } from '@ferrobase/client'
+//  - the button `dev-throw`: the stack of an error is symbolicated by the dev server (`dev-stack <file>:<line>`);
+//  - the button `dev-tls` (e2e-native/trust-check.sh): a fetch of `/status` over TLS from the host of the bundle
+//    origin on the TLS port of the run (`dev-tls <status>` or `dev-tls-failed`).
+import { devServerUrl, newId } from '@ferrobase/client'
 import { useSitemap } from 'one'
 import { useEffect, useState } from 'react'
 import { type LayoutChangeEvent, Pressable, Text, View } from 'react-native'
@@ -82,6 +84,41 @@ function ThrowButton() {
     )
 }
 
+// The TLS port of the run (a public env value, inlined) on the host of the bundle origin: the device trusts the server
+// certificate only when the development CA is in its trust store.
+function tlsStatusUrl(): string {
+    const origin = devServerUrl()?.http ?? 'http://localhost'
+    const host = origin.replace(/^https?:\/\//, '').replace(/:\d+$/, '')
+    return `https://${host}:${String(process.env.FERROBASE_PUBLIC_E2E_TLS_PORT)}/status`
+}
+
+async function tlsResult(): Promise<string> {
+    try {
+        const response = await fetch(tlsStatusUrl())
+        return `dev-tls ${response.status}`
+    } catch {
+        return 'dev-tls-failed'
+    }
+}
+
+function TlsButton() {
+    const [result, setResult] = useState('')
+    const check = async () => {
+        const found = await tlsResult()
+        // The log line first: the flow waits for the text on the screen, and the check reads the log after it.
+        log(found)
+        setResult(found)
+    }
+    return (
+        <View style={{ alignItems: 'center', gap: 4 }}>
+            <Pressable testID="dev-tls" role="button" onPress={check} style={{ padding: 8, backgroundColor: '#e5e7eb' }}>
+                <Text>TLS</Text>
+            </Pressable>
+            <Text testID="dev-tls-result">{`tls:${result}`}</Text>
+        </View>
+    )
+}
+
 function Routes() {
     const sitemap = useSitemap()
     const paths = (sitemap?.children ?? []).map((child) => String(child.href))
@@ -106,6 +143,7 @@ export default function DevLab() {
         <View nativeID="MARKER_DEV" style={{ flex: 1, alignItems: 'center', paddingTop: 100, gap: 10 }}>
             <Text>Dev lab</Text>
             <Counter />
+            <TlsButton />
             <Text testID="dev-text">DEV_LAB_TEXT_A</Text>
             <Text testID="dev-helper">{`helper:${helperValue}`}</Text>
             <Pad />

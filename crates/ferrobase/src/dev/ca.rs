@@ -32,7 +32,8 @@ pub const SERVER_DAYS: i64 = 90;
 pub const CA_WARN_DAYS: i64 = 30;
 
 const KEY_FILE: &str = "ca.key";
-const CERT_FILE: &str = "ca.pem";
+/// The file of the CA certificate in the CA directory (the file that `ferrobase dev trust` installs).
+pub const CERT_FILE: &str = "ca.pem";
 /// A CA file is a few hundred bytes; a larger file is not read into memory.
 const FILE_LIMIT: u64 = 64 * 1024;
 /// The DNS names that the CA permits: `localhost` and each name below `local` (a constraint permits its subdomains).

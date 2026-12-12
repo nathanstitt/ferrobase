@@ -1,0 +1,414 @@
+//! `ferrobase dev trust` (spec 14 of 5e): the development CA goes into the TLS trust store of the host, of each booted
+//! iOS simulator and of each running Android emulator; `--remove` takes it out and deletes the CA directory. A program
+//! starts with an argument list and never through a shell, and each argument that comes from a tool is checked first.
+use std::path::{Path, PathBuf};
+
+use anyhow::Context;
+
+use super::{
+    ca::{CERT_FILE, DevCa},
+    device::{
+        DeviceResult, Output, Runner, failure, failure_message, is_device_id, note, parse_adb_devices, parse_simctl, printable, run_checked,
+    },
+};
+
+/// The place of the CA file on an emulator, where the Settings app finds it.
+const ON_EMULATOR: &str = "/sdcard/Download/ferrobase-dev-ca.pem";
+
+/// The name of the host in a result.
+const HOST: &str = "this computer";
+
+/// The login keychain of the user whose home is `home` (macOS).
+#[must_use]
+pub fn login_keychain(home: &Path) -> PathBuf {
+    home.join("Library").join("Keychains").join("login.keychain-db")
+}
+
+/// `text` as one word of a POSIX shell, for a command that the user copies.
+fn shell_word(text: &str) -> String {
+    format!("'{}'", text.replace('\'', r"'\''"))
+}
+
+/// The result of the host: one program run, or (on a system with no command that does it) the commands to run.
+fn host_result(id: &'static str, action: String, outcome: Result<String, String>) -> DeviceResult {
+    let ok = outcome.is_ok();
+    let message = match outcome {
+        Ok(message) | Err(message) => message,
+    };
+    DeviceResult { platform: "host", id: id.to_string(), name: HOST.to_string(), action, ok, message: Some(message) }
+}
+
+/// The host: on macOS `security` with the login keychain and the TLS policy only; else the commands of the
+/// distributions, printed (they need root).
+fn host(remove: bool, macos: bool, login_keychain: &Path, pem: &str, runner: &dyn Runner) -> DeviceResult {
+    if !macos {
+        let file = shell_word(pem);
+        let message = if remove {
+            "run as root. Debian and Ubuntu: sudo rm -f /usr/local/share/ca-certificates/ferrobase-dev-ca.crt && sudo update-ca-certificates --fresh. \
+             Fedora: sudo rm -f /etc/pki/ca-trust/source/anchors/ferrobase-dev-ca.pem && sudo update-ca-trust"
+                .to_string()
+        } else {
+            format!(
+                "run as root. Debian and Ubuntu: sudo cp {file} /usr/local/share/ca-certificates/ferrobase-dev-ca.crt && sudo update-ca-certificates. \
+                 Fedora: sudo cp {file} /etc/pki/ca-trust/source/anchors/ferrobase-dev-ca.pem && sudo update-ca-trust"
+            )
+        };
+        return host_result("linux", "print".to_string(), Ok(message));
+    }
+    let keychain = login_keychain.to_string_lossy();
+    let args: Vec<&str> = if remove {
+        vec!["remove-trusted-cert", pem]
+    } else {
+        // `-p ssl`: the CA is trusted for TLS only (CA review of Task 31, item 2).
+        vec!["add-trusted-cert", "-r", "trustRoot", "-p", "ssl", "-k", &keychain, pem]
+    };
+    let action = format!("security {}", args.join(" "));
+    let outcome = match runner.run("security", &args) {
+        Ok(output) if output.status == 0 && remove => Ok("the CA is no longer trusted by this user".to_string()),
+        Ok(output) if output.status == 0 => Ok("the CA is trusted for TLS by this user".to_string()),
+        Ok(output) => Err(failure_message(&output)),
+        Err(error) => Err(format!("security did not start: {error}")),
+    };
+    host_result("macos", action, outcome)
+}
+
+/// A device that gets no command: its id has characters that are not allowed.
+fn skipped(platform: &'static str, id: &str, name: &str, action: String) -> DeviceResult {
+    DeviceResult {
+        platform,
+        id: printable(id),
+        name: printable(name),
+        action,
+        ok: true,
+        message: Some("skipped: the id has characters that are not allowed".to_string()),
+    }
+}
+
+/// The result of one command on one device.
+fn device_result(
+    platform: &'static str,
+    id: String,
+    name: String,
+    action: String,
+    ran: std::io::Result<Output>,
+    done: Option<String>,
+) -> DeviceResult {
+    let (ok, message) = match ran {
+        Ok(output) if output.status == 0 => (true, done),
+        Ok(output) => (false, Some(failure_message(&output))),
+        Err(error) => (false, Some(format!("the program did not start: {error}"))),
+    };
+    DeviceResult { platform, id, name, action, ok, message }
+}
+
+/// Each booted simulator: `simctl keychain add-root-cert`. No `simctl` command takes one root out, so a removal is a
+/// message with the command that erases the trust of the simulator.
+fn simulators(remove: bool, pem: &str, runner: &dyn Runner) -> Vec<DeviceResult> {
+    let listed = match run_checked(runner, "ios", "xcrun", &["simctl", "list", "devices", "booted", "--json"]) {
+        Ok(output) => output,
+        Err(result) => return vec![result],
+    };
+    let simulators = match parse_simctl(&listed.stdout) {
+        Ok(simulators) => simulators,
+        Err(error) => {
+            return vec![failure("ios", "xcrun simctl list devices booted --json", format!("the list of simulators is not JSON: {error}"))];
+        }
+    };
+    let mut results = Vec::new();
+    for (udid, name) in simulators {
+        if !is_device_id(&udid) {
+            results.push(skipped("ios", &udid, &name, "xcrun simctl keychain".to_string()));
+            continue;
+        }
+        if remove {
+            results.push(DeviceResult {
+                platform: "ios",
+                message: Some(format!("erase the simulator's trust with: xcrun simctl keychain {udid} reset")),
+                id: udid,
+                name: printable(&name),
+                action: "skip".to_string(),
+                ok: true,
+            });
+            continue;
+        }
+        let args = ["simctl", "keychain", &udid, "add-root-cert", pem];
+        let action = format!("xcrun {}", args.join(" "));
+        let ran = runner.run("xcrun", &args);
+        results.push(device_result("ios", udid.clone(), printable(&name), action, ran, None));
+    }
+    results
+}
+
+/// Each running emulator (a serial `emulator-<port>` of `adb devices` in the state `device`): the CA file goes to its
+/// Download folder, and the message has the steps in the Settings app (a stock image installs a user CA only there).
+fn emulators(remove: bool, pem: &str, runner: &dyn Runner) -> Vec<DeviceResult> {
+    let listed = match run_checked(runner, "android", "adb", &["devices"]) {
+        Ok(output) => output,
+        Err(result) => return vec![result],
+    };
+    let mut results = Vec::new();
+    for serial in parse_adb_devices(&listed.stdout).into_iter().filter(|serial| serial.starts_with("emulator-")) {
+        if !is_device_id(&serial) {
+            results.push(skipped("android", &serial, &serial, "adb".to_string()));
+            continue;
+        }
+        let (args, done) = if remove {
+            (
+                vec!["-s", &serial, "shell", "rm", "-f", ON_EMULATOR],
+                "the file is deleted; remove the CA in Settings > Security & privacy > More security settings > Encryption & credentials > \
+                 Trusted credentials > User",
+            )
+        } else {
+            (
+                vec!["-s", &serial, "push", pem, ON_EMULATOR],
+                "install it in Settings > Security & privacy > More security settings > Encryption & credentials > Install a certificate > \
+                 CA certificate, and pick Download/ferrobase-dev-ca.pem",
+            )
+        };
+        let action = format!("adb {}", args.join(" "));
+        let ran = runner.run("adb", &args);
+        results.push(device_result("android", serial.clone(), serial.clone(), action, ran, Some(done.to_string())));
+    }
+    results
+}
+
+/// What `ferrobase dev trust` is made from.
+#[derive(Debug, Clone, Copy)]
+pub struct TrustArgs {
+    /// Take the CA out, and delete the CA directory.
+    pub remove: bool,
+    /// Print one JSON object.
+    pub json: bool,
+}
+
+/// Installs (or with `remove` takes out) the CA of `dir` on the host, each booted simulator and each running emulator.
+/// `macos` selects the host commands; on another system the host result has `ok: true`, the action `print`, and the
+/// commands in `message`.
+///
+/// The order of the results: the host, the simulators, the emulators. `--remove` deletes the CA directory after the
+/// steps, also when a step failed (the failure stays in the results, so the exit code is 1). A removal with no CA file
+/// runs no program.
+///
+/// # Errors
+///
+/// The CA cannot be read or made, its path is not UTF-8, or (with `remove`) `dir` is a link or no directory.
+pub fn trust(
+    args: &TrustArgs,
+    dir: &Path,
+    macos: bool,
+    login_keychain: &Path,
+    runner: &dyn Runner,
+    now: time::OffsetDateTime,
+) -> anyhow::Result<Vec<DeviceResult>> {
+    let file = dir.join(CERT_FILE);
+    if args.remove {
+        // An ended CA or one of an older form is removed too: `load` would refuse it, and the removal is its fix.
+        let is_dir = std::fs::symlink_metadata(dir).is_ok_and(|meta| meta.is_dir());
+        let has_file = std::fs::symlink_metadata(&file).is_ok_and(|meta| meta.is_file());
+        if !(is_dir && has_file) {
+            DevCa::remove(dir).with_context(|| format!("the CA directory {}", dir.display()))?;
+            return Ok(vec![note("host", "remove", format!("no development CA in {}: nothing to remove", dir.display()))]);
+        }
+    } else {
+        DevCa::load_or_create(dir, now).context("the development CA")?;
+    }
+    let pem = file.to_str().with_context(|| format!("the path {} is not UTF-8", file.display()))?;
+    let mut results = vec![host(args.remove, macos, login_keychain, pem, runner)];
+    results.extend(simulators(args.remove, pem, runner));
+    results.extend(emulators(args.remove, pem, runner));
+    if args.remove {
+        let action = format!("delete {}", dir.display());
+        match DevCa::remove(dir) {
+            Ok(()) => results.push(note("host", &action, format!("the development CA in {} is deleted", dir.display()))),
+            Err(error) => results.push(failure("host", &action, format!("the CA directory is not deleted: {error}"))),
+        }
+    }
+    Ok(results)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::{
+        super::{
+            ca::DevCa,
+            device::{
+                exit_code,
+                fake::{FakeRunner, call, failed, ok},
+            },
+        },
+        *,
+    };
+
+    const ADB: &str = "List of devices attached\nemulator-5554\tdevice\nR58M123\tdevice\n\n";
+    const SIMCTL: &str =
+        r#"{"devices":{"com.apple.CoreSimulator.SimRuntime.iOS-26-0":[{"udid":"AAAA-1111","name":"iPhone 17","state":"Booted"}]}}"#;
+    const KEYCHAIN: &str = "/Users/someone/Library/Keychains/login.keychain-db";
+    const ON_EMULATOR: &str = "/sdcard/Download/ferrobase-dev-ca.pem";
+
+    fn now() -> time::OffsetDateTime {
+        time::OffsetDateTime::now_utc()
+    }
+
+    fn install() -> TrustArgs {
+        TrustArgs { remove: false, json: false }
+    }
+
+    fn remove() -> TrustArgs {
+        TrustArgs { remove: true, json: false }
+    }
+
+    /// A temporary directory and the CA directory in it (not made yet).
+    fn ca_dir(name: &str) -> (tempfile::TempDir, PathBuf) {
+        let parent = tempfile::tempdir().unwrap();
+        let dir = parent.path().join(name);
+        (parent, dir)
+    }
+
+    fn pem_of(dir: &Path) -> String {
+        dir.join("ca.pem").to_str().unwrap().to_string()
+    }
+
+    #[test]
+    fn trust_makes_the_ca_and_installs_it_on_the_host_and_each_device() {
+        let (_parent, dir) = ca_dir("dev-ca");
+        let runner = FakeRunner::with(ADB, SIMCTL);
+        let results = trust(&install(), &dir, true, Path::new(KEYCHAIN), &runner, now()).unwrap();
+        let pem = pem_of(&dir);
+        assert_eq!(
+            runner.calls(),
+            [
+                call(&["security", "add-trusted-cert", "-r", "trustRoot", "-p", "ssl", "-k", KEYCHAIN, &pem]),
+                call(&["xcrun", "simctl", "list", "devices", "booted", "--json"]),
+                call(&["xcrun", "simctl", "keychain", "AAAA-1111", "add-root-cert", &pem]),
+                call(&["adb", "devices"]),
+                // The USB phone `R58M123` is no emulator: it gets nothing.
+                call(&["adb", "-s", "emulator-5554", "push", &pem, ON_EMULATOR]),
+            ]
+        );
+        assert!(DevCa::load(&dir, now()).unwrap().is_some(), "the CA was not made");
+        assert_eq!(results.iter().map(|r| r.platform).collect::<Vec<_>>(), ["host", "ios", "android"], "{results:?}");
+        assert!(results.iter().all(|r| r.ok), "{results:?}");
+        assert_eq!((results[1].id.as_str(), results[2].id.as_str()), ("AAAA-1111", "emulator-5554"));
+        let steps = results[2].message.as_deref().unwrap_or_default();
+        assert!(steps.contains("Settings") && steps.contains("CA certificate"), "{steps}");
+        assert_eq!(exit_code(&results), 0);
+    }
+
+    #[test]
+    fn on_linux_the_host_commands_are_printed_and_not_run() {
+        let (_parent, dir) = ca_dir("dev-ca");
+        let runner = FakeRunner::with(ADB, SIMCTL);
+        let results = trust(&install(), &dir, false, Path::new(KEYCHAIN), &runner, now()).unwrap();
+        let programs: Vec<String> = runner.calls().into_iter().map(|c| c[0].clone()).collect();
+        for program in ["security", "update-ca-certificates", "update-ca-trust", "trust", "sudo"] {
+            assert!(!programs.iter().any(|p| p == program), "{program} ran: {programs:?}");
+        }
+        let host = &results[0];
+        assert_eq!((host.platform, host.action.as_str(), host.ok), ("host", "print", true), "{host:?}");
+        let message = host.message.as_deref().unwrap_or_default();
+        // Debian and Ubuntu, and Fedora, with the file of the CA.
+        assert!(message.contains("update-ca-certificates") && message.contains("/usr/local/share/ca-certificates/"), "{message}");
+        assert!(message.contains("update-ca-trust") && message.contains("/etc/pki/ca-trust/source/anchors/"), "{message}");
+        assert!(message.contains(&pem_of(&dir)), "{message}");
+        // The removal prints the commands that take it out.
+        let results = trust(&remove(), &dir, false, Path::new(KEYCHAIN), &runner, now()).unwrap();
+        let message = results[0].message.as_deref().unwrap_or_default();
+        assert!(message.contains("update-ca-certificates --fresh") && message.contains("update-ca-trust"), "{message}");
+        assert_eq!(results[0].action, "print");
+    }
+
+    #[test]
+    fn remove_takes_it_out_and_deletes_the_directory() {
+        let (_parent, dir) = ca_dir("dev-ca");
+        DevCa::load_or_create(&dir, now()).unwrap();
+        let runner = FakeRunner::with(ADB, SIMCTL);
+        let results = trust(&remove(), &dir, true, Path::new(KEYCHAIN), &runner, now()).unwrap();
+        let pem = pem_of(&dir);
+        assert_eq!(
+            runner.calls(),
+            [
+                call(&["security", "remove-trusted-cert", &pem]),
+                call(&["xcrun", "simctl", "list", "devices", "booted", "--json"]),
+                call(&["adb", "devices"]),
+                call(&["adb", "-s", "emulator-5554", "shell", "rm", "-f", ON_EMULATOR]),
+            ]
+        );
+        let ios = results.iter().find(|r| r.platform == "ios").unwrap_or_else(|| panic!("{results:?}"));
+        assert_eq!((ios.id.as_str(), ios.action.as_str(), ios.ok), ("AAAA-1111", "skip", true), "{ios:?}");
+        assert_eq!(ios.message.as_deref(), Some("erase the simulator's trust with: xcrun simctl keychain AAAA-1111 reset"));
+        assert!(!dir.exists(), "the CA directory is still there");
+        assert_eq!(exit_code(&results), 0, "{results:?}");
+    }
+
+    #[test]
+    fn remove_with_no_ca_is_exit_0_with_a_message() {
+        let (_parent, dir) = ca_dir("dev-ca");
+        let runner = FakeRunner::with(ADB, SIMCTL);
+        let results = trust(&remove(), &dir, true, Path::new(KEYCHAIN), &runner, now()).unwrap();
+        assert!(runner.calls().is_empty(), "{:?}", runner.calls());
+        assert_eq!(results.len(), 1, "{results:?}");
+        assert!(results[0].ok, "{results:?}");
+        assert!(results[0].message.as_deref().is_some_and(|m| m.contains("no development CA")), "{results:?}");
+        assert_eq!(exit_code(&results), 0);
+        assert!(!dir.exists());
+    }
+
+    #[test]
+    fn a_failed_host_step_is_exit_1_and_the_devices_still_run() {
+        let answer = |program: &str, args: &[&str]| match (program, args) {
+            ("security", _) => Ok(failed("SecTrustSettingsSetTrustSettings: The authorization was denied")),
+            ("adb", ["devices"]) => Ok(ok(ADB)),
+            ("xcrun", ["simctl", "list", ..]) => Ok(ok(SIMCTL)),
+            _ => Ok(ok("")),
+        };
+        let (_parent, dir) = ca_dir("dev-ca");
+        let runner = FakeRunner::new(answer);
+        let results = trust(&install(), &dir, true, Path::new(KEYCHAIN), &runner, now()).unwrap();
+        assert!(!results[0].ok, "{results:?}");
+        assert!(results[0].message.as_deref().is_some_and(|m| m.contains("authorization was denied")), "{results:?}");
+        let calls = runner.calls();
+        assert!(calls.iter().any(|c| c.contains(&"add-root-cert".to_string())), "{calls:?}");
+        assert!(calls.iter().any(|c| c.contains(&"push".to_string())), "{calls:?}");
+        assert_eq!(exit_code(&results), 1);
+        // `--remove` deletes the directory also when a step failed; the failure stays in the results.
+        let runner = FakeRunner::new(answer);
+        let results = trust(&remove(), &dir, true, Path::new(KEYCHAIN), &runner, now()).unwrap();
+        assert!(!results[0].ok, "{results:?}");
+        assert!(runner.calls().iter().any(|c| c.contains(&"rm".to_string())), "{:?}", runner.calls());
+        assert_eq!(exit_code(&results), 1);
+        assert!(!dir.exists(), "the CA directory is still there");
+    }
+
+    /// S17, the second half: a serial or a UDID with other characters gets no command.
+    #[test]
+    fn a_serial_with_shell_characters_is_skipped() {
+        let adb = "List of devices attached\nemulator-5554;rm -rf ~\tdevice\nemulator-$(touch x)\tdevice\n";
+        let simctl = r#"{"devices":{"r":[{"udid":"A B","name":"x","state":"Booted"},{"udid":"-x","name":"y","state":"Booted"}]}}"#;
+        let (_parent, dir) = ca_dir("dev-ca");
+        let runner = FakeRunner::with(adb, simctl);
+        let results = trust(&install(), &dir, true, Path::new(KEYCHAIN), &runner, now()).unwrap();
+        let calls = runner.calls();
+        assert!(calls.iter().all(|c| !c.contains(&"push".to_string()) && !c.contains(&"add-root-cert".to_string())), "{calls:?}");
+        let skipped: Vec<_> = results.iter().filter(|r| r.platform != "host").collect();
+        assert_eq!(skipped.len(), 4, "{results:?}");
+        assert!(skipped.iter().all(|r| r.message.as_deref().is_some_and(|m| m.starts_with("skipped"))), "{results:?}");
+        // The text of a refused id is shown with its control characters escaped.
+        assert!(skipped.iter().all(|r| r.id.chars().all(|c| c.is_ascii_graphic() || c == ' ')), "{results:?}");
+    }
+
+    #[test]
+    fn the_ca_path_argument_is_the_file_of_the_directory() {
+        let (_parent, dir) = ca_dir("my dev ca");
+        let runner = FakeRunner::with(ADB, SIMCTL);
+        trust(&install(), &dir, true, Path::new(KEYCHAIN), &runner, now()).unwrap();
+        let pem = pem_of(&dir);
+        let calls = runner.calls();
+        assert_eq!(calls[0].last(), Some(&pem), "{calls:?}");
+        for c in calls.iter().filter(|c| c.contains(&"add-root-cert".to_string()) || c.contains(&"push".to_string())) {
+            assert!(c.contains(&pem), "the path is not one argument: {c:?}");
+        }
+        assert!(Path::new(&pem).is_file());
+    }
+}

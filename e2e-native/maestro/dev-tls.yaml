@@ -1,0 +1,21 @@
+# The flow of e2e-native/trust-check.sh: open the dev lab and tap `dev-tls`, a fetch of `/status` over TLS.
+# before: the device does not trust the development CA yet: the fetch fails.
+# after: the CA is in the device's trust store: the fetch gets 200.
+appId: ${APP_ID}
+---
+- tapOn:
+    id: "go-dev"
+- assertVisible: "Dev lab"
+- tapOn:
+    id: "dev-tls"
+- runFlow:
+    when:
+      true: ${STEP == "before"}
+    commands:
+      - assertVisible: "tls:dev-tls-failed"
+- runFlow:
+    when:
+      true: ${STEP == "after"}
+    commands:
+      - assertVisible: "tls:dev-tls 200"
+- runFlow: mark.yaml

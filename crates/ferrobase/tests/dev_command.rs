@@ -861,6 +861,67 @@ fn dev_device_with_a_bad_bundle_id_is_a_usage_error() {
     assert!(!dir.path().join("calls").exists(), "a program started");
 }
 
+/// `ferrobase dev trust` with a `PATH` that holds ONLY stand-in scripts named `security`, `xcrun` and `adb`, which
+/// write their arguments to a file. The real `security` program is not on that `PATH`, so this test cannot change a
+/// trust setting of the user (spec 21 of 5e).
+#[test]
+fn dev_trust_json_with_stand_in_programs() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let bin = dir.path().join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    let record = dir.path().join("calls");
+    let simctl = r#"{"devices":{"rt":[{"udid":"AAAA-1111","name":"iPhone 17","state":"Booted"}]}}"#;
+    let scripts = [
+        ("security", String::new()),
+        ("xcrun", format!("case \"$2\" in list) printf '%s\\n' '{simctl}';; esac\n")),
+        ("adb", "case \"$1\" in devices) printf 'List of devices attached\\nemulator-5554\\tdevice\\n';; esac\n".to_string()),
+    ];
+    for (name, tail) in scripts {
+        // Shell built-ins only: the `PATH` has no other program.
+        let text = format!("#!/bin/sh\necho \"{name} $*\" >> '{}'\n{tail}", record.display());
+        std::fs::write(bin.join(name), text).unwrap();
+        std::fs::set_permissions(bin.join(name), std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let ca = dir.path().join("ca dir");
+    let run = |args: &[&str]| {
+        let mut command = ferrobase(args);
+        command.env("PATH", &bin).env("FERROBASE_DEV_CA_DIR", &ca);
+        finished(command)
+    };
+    let output = run(&["dev", "trust", "--json"]);
+    assert_eq!(output.status.code(), Some(0), "{}", String::from_utf8_lossy(&output.stderr));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(stdout.lines().count(), 1, "{stdout}");
+    let json: Value = serde_json::from_str(&stdout).unwrap_or_else(|_| panic!("not one JSON object: {stdout:?}"));
+    let platforms: Vec<&str> = json["devices"].as_array().unwrap().iter().map(|d| d["platform"].as_str().unwrap()).collect();
+    assert_eq!(platforms, ["host", "ios", "android"], "{json}");
+    let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(&ca), 0o700);
+    assert_eq!(mode(&ca.join("ca.key")), 0o600);
+    assert!(ca.join("ca.pem").is_file());
+    let pem = ca.join("ca.pem").display().to_string();
+    let calls = std::fs::read_to_string(&record).unwrap();
+    if cfg!(target_os = "macos") {
+        let keychain = std::env::home_dir().unwrap().join("Library/Keychains/login.keychain-db");
+        let install = format!("security add-trusted-cert -r trustRoot -p ssl -k {} {pem}", keychain.display());
+        assert!(calls.lines().any(|line| line == install), "{calls}");
+    } else {
+        assert!(!calls.contains("security"), "{calls}");
+    }
+    assert!(calls.lines().any(|line| line == format!("xcrun simctl keychain AAAA-1111 add-root-cert {pem}")), "{calls}");
+    assert!(calls.lines().any(|line| line == format!("adb -s emulator-5554 push {pem} /sdcard/Download/ferrobase-dev-ca.pem")), "{calls}");
+    // `--remove` takes it out and deletes the directory.
+    let output = run(&["dev", "trust", "--remove", "--json"]);
+    assert_eq!(output.status.code(), Some(0), "{}", String::from_utf8_lossy(&output.stderr));
+    assert!(!ca.exists(), "the CA directory is still there");
+    let calls = std::fs::read_to_string(&record).unwrap();
+    if cfg!(target_os = "macos") {
+        assert!(calls.lines().any(|line| line == format!("security remove-trusted-cert {pem}")), "{calls}");
+    }
+    assert!(calls.lines().any(|line| line == "adb -s emulator-5554 shell rm -f /sdcard/Download/ferrobase-dev-ca.pem"), "{calls}");
+}
+
 #[test]
 fn dev_with_no_subcommand_still_needs_app_and_data() {
     let output = finished(ferrobase(&["dev", "--insecure-dev-auth"]));
