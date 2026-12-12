@@ -19,7 +19,8 @@
 # bundle from the dev server on the stock dev port 8081.
 #   iOS      bin/Fixture-debug.app     (simulator, Debug configuration)
 #   Android  bin/fixture-debug.apk     (assembleDebug, arm64-v8a only, signed with the debug keystore)
-# Its record has the line `fingerprint <runtime version> debug`.
+# Its record has the line `fingerprint <runtime version> debug` and, on Android, the hash of each file of the debug
+# network overlay (lib/record.sh), so that run-dev.sh finds a debug binary stale after a change of the overlay.
 #
 # Needs: pnpm, cargo (the caller's CARGO_HOME is used), Xcode and CocoaPods for iOS, JAVA_HOME (JDK 17) and
 # ANDROID_HOME for Android, about 18 GB of free disk. Took about 7 min (iOS) and 9 min (Android) on an M-series Mac.
@@ -302,7 +303,8 @@ rm -rf node_modules
 pnpm install --frozen-lockfile
 AFTER=$(env PATH=/usr/bin:/bin "$FERROBASE" fingerprint --app "$FIXTURE" --platform "$PLATFORM")
 [ "$AFTER" = "$RV" ] || { echo "error: the fingerprint changed from $RV to $AFTER" >&2; exit 1; }
-binary_record "$PLATFORM" "$RV" "$OUT" "$CONFIG" > "$RECORD.tmp"
+if [ "$CONFIG" = debug ]; then RECORD_DIR="$FIXTURE/e2e-network/debug"; else RECORD_DIR="$OUT"; fi
+binary_record "$PLATFORM" "$RV" "$RECORD_DIR" "$CONFIG" > "$RECORD.tmp"
 mv "$RECORD.tmp" "$RECORD"
 echo "record: $RECORD ($(grep -c . "$RECORD") lines)"
 du -sh "$DST" | sed 's/^/size: /'

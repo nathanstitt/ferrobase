@@ -67,6 +67,8 @@ ERRORS="$ERRORS|$APP_FATAL"
 source "$HERE/lib/wait.sh"
 # shellcheck source=lib/fixture.sh
 source "$HERE/lib/fixture.sh"
+# shellcheck source=lib/record.sh
+source "$HERE/lib/record.sh"
 
 # A run that was killed with `kill -9` left its edits in the fixture, and a marker for each: put those files back before
 # this run reads them. A fixture file that differs from HEAD with no marker is the edit of a developer: the run stops.
@@ -123,6 +125,18 @@ done
 
 echo "== the release binary"
 (cd "$REPO" && cargo build --release -p ferrobase) || fail_setup "the build of target/release/ferrobase failed"
+
+echo "== the debug binary's record"
+# The record of build-binaries.sh (lib/record.sh) must equal the record of the sources: the fingerprint and, on
+# Android, the files of the debug network overlay, which are no input of the fingerprint.
+RV=$(env PATH=/usr/bin:/bin "$FB" fingerprint --app "$FIXTURE" --platform "$PLATFORM") \
+    || fail_setup "cannot compute the fingerprint of the fixture"
+mkdir -p "$HERE/out"
+binary_record "$PLATFORM" "$RV" "$FIXTURE/e2e-network/debug" debug > "$HERE/out/run-dev-$PLATFORM.record" \
+    || fail_setup "cannot compute the record of the debug binary"
+cmp -s "$DEBUG_BINARY.record" "$HERE/out/run-dev-$PLATFORM.record" \
+    || fail_setup "the debug binary is stale: its record differs from the sources (first: \
+$(diff "$DEBUG_BINARY.record" "$HERE/out/run-dev-$PLATFORM.record" | grep -m1 '^[<>]')); run e2e-native/build-binaries.sh $PLATFORM debug"
 
 rm -rf "$RUN"
 mkdir -p "$RUN"
