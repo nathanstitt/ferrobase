@@ -836,6 +836,23 @@ async fn a_failed_claim_waits_with_a_backoff_on_the_clock() {
     assert_eq!(last.as_deref(), Some("1000"), "the wait starts again at 1 s after a claim that worked");
 }
 
+/// Final review of 3a, item 9: a claim that meets a writer that has stopped (the stop of the server: `server_busy`) is
+/// no fault of the claim: one `debug` event `job_claim_stopped`, and no `job_claim_failed` at the level `error`.
+/// Mutation: the old log → a `job_claim_failed` event at ERROR for each claim after the stop.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_claim_after_the_stop_of_the_writer_is_not_an_error() {
+    let server = server_with_jobs(SCHEMA, RECORDS);
+    server.enqueue_after("record", "{}", 1_000);
+    server.db.shutdown().unwrap();
+    let failed = server.jobs.claims_failed_for_tests(1);
+    server.advance(ms(1_000));
+    tokio::time::timeout(HANG_GUARD, failed).await.unwrap_or_else(|_| panic!("no claim came after the stop"));
+    assert!(server.events.named("job_claim_failed").is_empty(), "{:?}", server.events.named("job_claim_failed"));
+    let stopped = server.events.named("job_claim_stopped");
+    assert!(!stopped.is_empty(), "no job_claim_stopped event");
+    assert!(stopped.iter().all(|event| event.level == tracing::Level::DEBUG), "{stopped:?}");
+}
+
 /// Q5 (review of Task 3): a job whose promise nothing can resolve is a failed attempt.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn q5_never_ends_is_a_failed_attempt() {

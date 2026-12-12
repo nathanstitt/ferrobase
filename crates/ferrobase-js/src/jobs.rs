@@ -297,9 +297,17 @@ async fn run_loop(inner: Arc<Inner>) {
         let claim = Claim::new(&inner);
         let claimed = blocking({
             let database = inner.database.clone();
-            move || database.claim_job().map_err(|error| error.to_string())
+            move || Ok(database.claim_job())
         })
         .await;
+        // A claim that the writer refuses as busy met a writer that has stopped (the stop of the server): it is no fault
+        // of the claim, and no `error` of the log (final review of 3a, item 9).
+        let (claimed, stopped) = match claimed {
+            Ok(Ok(job)) => (Ok(job), false),
+            Ok(Err(WriteError::Busy)) => (Err(WriteError::Busy.to_string()), true),
+            Ok(Err(error)) => (Err(error.to_string()), false),
+            Err(error) => (Err(error), false),
+        };
         match claimed {
             Ok(Some(job)) => {
                 backoff = None;
@@ -329,7 +337,11 @@ async fn run_loop(inner: Arc<Inner>) {
                 // The end of the wait is read before the failure is counted: a test that sees the count and then moves
                 // the clock moves it past this end, never before it is read.
                 let at = inner.clock.now_ms().saturating_add(i64::try_from(wait_ms).unwrap_or(i64::MAX));
-                tracing::error!(error = %error, backoff_ms = wait_ms, "job_claim_failed: the claim of a job failed; the runner waits");
+                if stopped {
+                    tracing::debug!(backoff_ms = wait_ms, "job_claim_stopped: the writer has stopped; the runner waits for its own stop");
+                } else {
+                    tracing::error!(error = %error, backoff_ms = wait_ms, "job_claim_failed: the claim of a job failed; the runner waits");
+                }
                 inner.claims_failed.fetch_add(1, Ordering::SeqCst);
                 inner.bump_state();
                 inner.clock.sleep_until(at).await;
