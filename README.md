@@ -45,6 +45,31 @@ The data directory is for the user of the server only: the database holds passwo
 
 While it runs, the server listens on the control socket `<data>/control.sock` (mode 0600), through which `ferrobase auth` reaches it. A socket path has a limit (104 bytes on macOS, 108 on Linux). When the path in the data directory is longer, the server binds the socket in a short private directory (mode 0700, owned by the user of the server): `~/Library/Caches/ferrobase/s` on macOS, `$XDG_RUNTIME_DIR/ferrobase` on Linux, else `/tmp/ferrobase-<uid>/`. The name is made from a hash of the data directory's canonical path, and the server writes the socket path to `<data>/control.sock.path`. `ferrobase auth` uses that file only when it names the socket of the same data directory. When no short directory can be used, the server runs with no control socket and writes the cause to `<data>/control.sock.refused`, which `ferrobase auth` shows. A clean stop removes the socket and the files.
 
+## Auth
+
+Part 1c built the auth of the server. The spec is `docs/specs/2026-12-10-auth-1c-design.md`; its section 12 lists each route.
+
+- **Sign-in methods:** a password (Argon2id), a code by mail (email OTP), and a provider: a generic OIDC issuer (Google, Microsoft with one tenant, Apple) or GitHub. A provider signs in only a user that has a link to it; a provider never makes a user, and an email claim never finds one.
+- **A second factor:** TOTP with 10 recovery codes. With the org setting `requireMfa` (`ferrobase auth settings set --data <data> requireMfa true`), a user with no enrolment must enrol at the next sign-in. A route that changes the account (a password, an email, MFA, API tokens, a link) needs a fresh proof (step-up).
+- **Sessions:** an access token of 10 minutes (EdDSA) and a refresh token that changes at each use. A reuse of an old refresh token ends the session. A disable, a delete, a password reset and a sign-out end sessions at once, and the server closes their sockets with 4003.
+- **Other paths:** invites (by a manager or `create-user --invite`), first-run setup with a one-time token that `serve` writes to stderr when no superuser exists, personal API tokens with scopes, and impersonation of a user by a superuser, with a record of each write.
+- **Settings:** a flag (`--set <key>=<value>`), the process environment (`auth.passwordMinLength` is `FERROBASE_AUTH_PASSWORD_MIN_LENGTH`), `<data>/.env`, and `"ferrobase": {"auth": {…}}` in the app's `package.json`, in that order (spec section 24). A secret (the master key, a client secret of a provider) never comes from `package.json` or from a command-line argument.
+- **Keys:** the master key is in `<data>/secret.key`, or in `FERROBASE_SECRET_KEY`. `ferrobase auth rotate-key` adds a signing key; `ferrobase auth rotate-master-key` seals each wrapped value again while the server runs. For a lost master key, `ferrobase auth reset-secrets` on a stopped server makes new keys; it deletes each TOTP enrolment, recovery code and provider secret, and ends each session.
+
+The client module is `@ferrobase/client/auth`: `createAuth({ url, storage })` gives an `auth`, and `connect({ url, auth })` takes the token of each `hello` from it (`example/lib/auth.ts`). On the web, the server keeps the refresh token in the cookie `__Host-fb_refresh` (HttpOnly, Secure, SameSite=Strict). On native, `secureStorage()` of `@ferrobase/client/auth/native` keeps it in the OS key store through `react-native-keychain`.
+
+**Safari and local web development.** WebKit refuses the `__Host-fb_refresh` cookie from `http://localhost` and from `http://127.0.0.1`, although the page is a secure context (fact B14 of `docs/plans/2026-12-10-auth-1c-facts.md`, with WebKit of Playwright on Linux). Chromium and Firefox keep it. So on Safari a session does not live through a reload on a plain HTTP server: local web development on Safari needs dev TLS. Real Safari was not checked; WebKit's result makes the same refusal likely. The browser tests run on Chromium only.
+
+The commands below run while the server of the quick start runs; they go through the control socket. `token` prints an access token for a script, `set-role` changes a role (the user's sockets close with 4004 and connect again), `end-sessions` ends each session of a user (the sockets close with 4003), and `events` prints the audit events, newest first.
+
+<!-- test: auth-commands -->
+```bash
+cargo run --release -p ferrobase -- auth token --data /tmp/ferrobase-data --user alice@example.test
+cargo run --release -p ferrobase -- auth set-role --data /tmp/ferrobase-data --user bob@example.test --role admin
+cargo run --release -p ferrobase -- auth end-sessions --data /tmp/ferrobase-data --user bob@example.test
+cargo run --release -p ferrobase -- auth events --data /tmp/ferrobase-data --limit 5
+```
+
 ## Build for production
 
 ```bash
@@ -902,7 +927,7 @@ Do not use a mutation function that returns `connection.write(ops)` with a queue
 - `connection.close()` keeps the store. The same user gets the writes at the next `connect`. Each write with no answer rejects with `closed`.
 - A store belongs to one server and one user. A `connect` for another user deletes the stores of the other users of that server (`queue_purged`, with the count of writes), except a store that a live connection holds (another account in another tab).
 - With `connect({ auth })` (`@ferrobase/client/auth`), `auth.signOut()` calls `connection.signOut()` of each connection of that `auth`, and closes a connection with no queue. A sign-in of another user stops each connection of the user before (`other_user`); connect again for the new user.
-- `auth.signOut()` always signs out on this device, and does not throw. Its result `{ serverEnded, error }` tells whether the server ended the session (R4). When `serverEnded` is false (no network), the session can stay live on the server, and on web the refresh cookie with it, until a later sign-out succeeds or the session ends. The client keeps a local sign-out mark: the next `auth.start()` does not use the cookie until a new sign-in.
+- `auth.signOut()` always signs out on this device, and does not throw. Its result has `server`, a promise of `{ serverEnded, error }` that tells whether the server ended the session (R4), and `storage`, a promise of the result of the writes of the stores. When `serverEnded` is false (no network), the session can stay live on the server, and on web the refresh cookie with it, until a later sign-out succeeds or the session ends. The client keeps a local sign-out mark: the next `auth.start()` does not use the cookie until a new sign-in.
 
 ### The answers of the server
 

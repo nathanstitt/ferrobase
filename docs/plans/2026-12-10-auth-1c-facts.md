@@ -208,3 +208,39 @@ Answer: true. Read on the branch `offline-2c` (`204d1be`, worktree `/Users/nas/c
 
 **B24. The test binary.** Does `crates/ferrobase/Cargo.toml` have a `[features]` table and a `[[bin]]` entry today? Can a second binary, `ferrobase-test`, with `required-features = ["test-support"]`, share `src/lib.rs` so that the release binary holds no test endpoint (check with `strings target/release/ferrobase | grep _test/clock`)? Does `.github/workflows/ci.yml` build the binary before vitest, so that it can also build `ferrobase-test`? Read by: Task 16.
 Answer: true, with one change to Task 16. `crates/ferrobase/Cargo.toml` has no `[features]` table and no `[[bin]]` entry (the one binary is the implicit `src/main.rs`; `src/lib.rs` is the library). Cargo allows a second `[[bin]]` with `required-features` in the same package; it uses the same library, built with the feature only in a build that turns it on, so `cargo build --release -p ferrobase` builds neither `ferrobase-test` nor the test code. `cargo test --workspace` skips a binary whose required feature is off. Today `strings target/release/ferrobase | grep -c _test/clock` gives 0 (brokkr). The workspace resolver is 2. CI: the job `release` (`.github/workflows/ci.yml:123-185`) builds `target/release/ferrobase` on three runners, writes its SHA-256 and uploads it; the job `client` (`:260-311`) does not build: it downloads that artifact, checks the SHA-256 and runs `tsc` and vitest. Changes Task 16: the job `release` also builds `ferrobase-test` (`cargo build --release -p ferrobase --features test-support --bin ferrobase-test`), puts it with its SHA-256 into the artifact, and the job `client` checks it and sets its mode. "Before vitest" in the client job is not possible as the jobs are.
+
+## Part C. The final numbers (Task 37)
+
+Measured on 2026-12-12 on brokkr (Intel Xeon E5-2680 v4, 24 CPUs, Linux x64), with the release build of the branch `auth-1c` after the commit `b307efe1`. These are numbers of a document, not assertions of a test. The scripts were small programs outside the repository: `serve --app example` on a new data directory, its users made with `ferrobase auth create-user`, and Node 26 as the client. Each memory value is a line of `/proc/<pid>/status` of the server.
+
+**B3, the size of the release binary.** `target/release/ferrobase`: 103 229 792 bytes. Before 1c (B3, `aa6e439`): 85 674 304 bytes. 1c adds 17 555 488 bytes (+20.5 %). In B18's probe the provider client alone (`reqwest` with `rustls` and `aws-lc-rs`, and `jsonwebtoken`) added 7.29 MB; the rest is the auth crate and the embedded list of common passwords. Not split further.
+
+**B4, one Argon2id hash** (`m=19456, t=2, p=1`; `cargo run --release -p ferrobase-auth --example hash_cost`, 20 hashes): median 30.6 ms (fastest 30.6 ms, slowest 38.1 ms); peak memory of the process `VmHWM` 21 592 kB. The same as B4 of Task 1 (30.5 ms).
+
+**B19, the memory at rest and with 100 sockets.**
+
+| State | `VmRSS` | Before 1c (B19) |
+|---|---|---|
+| At rest, after the start (the start builds the web app; `VmHWM` 162 164 kB) | 146 964 kB | 129 932 kB |
+| After 4 tokens of `ferrobase auth token` (the control socket) | 147 352 kB | |
+| With 100 sockets (25 for each of 4 users), each with `hello` (an access token) and `ready` | 152 664 kB (+5 312 kB, about 53 kB for each socket) | 142 064 kB (+12 132 kB) |
+
+1c adds about 17 MB at rest.
+
+**The memory under 40 sign-ins at once (the goal of spec 13: a server of 512 MiB).** Each round sends 40 R2 requests at once, with right passwords. Two forms:
+- 40 sign-ins of one user from one address: 2 answers 200 and 38 answers 429 `rate_limited`. The fair share of the hash queue (at most 2 calls of one name and 4 of one address; review of Task 8, item 6) admits only 2. `VmRSS` after 3 rounds: 190 628 kB.
+- 40 sign-ins of 40 users from 40 addresses (`--trusted-proxy 127.0.0.1/32` and `X-Forwarded-For`): 34 answers 200 (2 hashes run and 32 wait) and 6 answers 503 `busy`, at each round. `VmRSS`: 145 592 kB at rest; 186 436 kB after the first round; 187 240 kB after 6 rounds (`VmHWM` the same). So a burst adds about 41 MB, the memory of the 2 hash slots (2 × 19 MiB), and it does not grow with more bursts.
+
+**The goal is met**: the server holds 187 MiB under a sign-in burst, well below 512 MiB.
+
+**A defect that the measurement found, and its fix (commit `b307efe1`).** Before the fix, the same 6 rounds of 40 users took `VmRSS` from 146 084 kB to 574 612 kB after round 1 and to 1 176 468 kB (1.12 GiB) after round 6, with 107 threads. The cause: each hash took 19 MiB of new memory on the blocking thread that ran it, and the allocator of glibc kept the freed memory in the arena of that thread (after the first free of a large block, glibc raises its threshold for `mmap`, so later blocks of that size come from the arena and stay). Tokio has many blocking threads, so the memory grew with the number of threads that ran a hash, not with `auth.hashConcurrency`. The fix: each hash slot keeps its memory and uses it again (`hash_password_into_with_memory`), and erases it after each hash (spec 13; test `password.rs` `hashes_use_the_memory_of_their_slots`). The goal was not met before the fix.
+
+## Part D. The merge (ruling R-a; Task 37, step 3)
+
+Read on 2026-12-12 after `git fetch`: `origin/main` is `64e5759f` (the merge of part 5c). On it, `PROTOCOL_VERSION` and `MIN_PROTOCOL_VERSION` are 6 (`crates/ferrobase-sync/src/protocol.rs:18`, `:25`; `client/src/protocol.ts:20`), and the schema `FORMAT_VERSION` is 5 (`crates/ferrobase-data/src/schema.rs:22`; `client/src/schema.ts:81`). `auth-1c` has the same numbers. No tag of a release exists, so no release speaks protocol 6 or reads format 5. The comment of `PROTOCOL_VERSION` on `origin/main` lists 1d, 2c and 3a (3a not merged); on `auth-1c` it also has the line of 1c. The other open branches: `js-runtime-3a` and `native-dev-5e` have 6 and 5; `ci-time`, `reconnect-flake`, `js-runtime-spec` and `sync-2b-keys` are older (4 and 3 or less).
+
+What the merge of `auth-1c` must do:
+1. **When `origin/main` still has protocol 6 and format 5:** keep the numbers. Join the comments: the comment of `PROTOCOL_VERSION` (Rust and TypeScript) has one line for each part that shares 6 (1d, 2c, 3a, 1c, and each part that merged since), and the comment of `FORMAT_VERSION` has the lines of 1d and 1c (`_in` with a user value first, and `_session`). Keep `MIN_PROTOCOL_VERSION` at 6 with its reasons.
+2. **When another lane merged first with a bump to 7 (or format 6)**, because a release spoke 6: 1c's additions are new in the next number. Move the line of 1c to the new version in the comments, keep the merged lane's number (the merged lane's bump wins, ruling R-a), and check that `MIN_PROTOCOL_VERSION` refuses a client of the version without `hello.token`: a server of 1c has no reader of `userId` (no backward compatibility, decision P8). The same for the schema format: 1c's `_in` and `_session` go into the next format, and each fixture and the test `format_4_is_refused_and_the_message_names_5` name the new number.
+3. **3a (`js-runtime-3a`)** must adapt at its merge (rulings R-b and R-i): `User` has `session` (server code has the kind `server` and `mfa` false), and one SQLite authorizer chains the guard of 1c (`Database::auth_guard`) and the checks of 3a; 3a must not set `authorizer(None)`.
+4. After the merge, run the last commands of the plan (Global Constraints) on brokkr.

@@ -1,6 +1,7 @@
 //! The quick start of README.md must work: its `create-user` lines make the fixed users of the example, its `serve`
 //! command line runs, with this test's port and data directory, the first user signs in with the password of its line,
-//! and a `hello` with that access token gets `ready`. Each JSON condition of the part "Filters and rules as JSON" must
+//! and a `hello` with that access token gets `ready`; then each command of the part "Auth" runs beside the server
+//! (the token of `auth token` also gets `ready`). Each JSON condition of the part "Filters and rules as JSON" must
 //! be read by the server, so the README cannot show a form that the server refuses. No file names the removed dev mode.
 use std::{
     io::{BufRead, BufReader, Write as _},
@@ -32,13 +33,21 @@ impl Drop for Running {
     }
 }
 
-/// The lines of the marked code block of README.md.
-fn quick_start_lines() -> Vec<String> {
+/// The marker on the line before the fenced code block of the commands of the part "Auth".
+const AUTH_MARKER: &str = "<!-- test: auth-commands -->";
+
+/// The lines of the code block of README.md after `marker`.
+fn block_lines(marker: &str) -> Vec<String> {
     let readme = std::fs::read_to_string(Path::new(ROOT).join("README.md")).unwrap();
-    let (_, after) = readme.split_once(MARKER).unwrap_or_else(|| panic!("README.md has no {MARKER}"));
+    let (_, after) = readme.split_once(marker).unwrap_or_else(|| panic!("README.md has no {marker}"));
     let block = after.trim_start().strip_prefix("```bash\n").expect("a ```bash block follows the marker");
     let (block, _) = block.split_once("```").expect("the block ends");
     block.lines().map(str::to_string).collect()
+}
+
+/// The lines of the marked code block of the quick start.
+fn quick_start_lines() -> Vec<String> {
+    block_lines(MARKER)
 }
 
 /// The arguments after `command` on `line`.
@@ -149,6 +158,25 @@ async fn the_quick_start_of_the_readme_signs_in_its_first_user() {
     let token = body["accessToken"].as_str().unwrap_or_else(|| panic!("no access token: {body}"));
     let (_client, ready) = Client::connect_with_token(port, token).await;
     assert_eq!(ready["user"]["id"], ids[0].as_str(), "{ready}");
+
+    // The commands of the part "Auth" run beside the server, through its control socket.
+    let commands = block_lines(AUTH_MARKER);
+    assert!(!commands.is_empty(), "the part Auth has commands");
+    for command in &commands {
+        let words = args_after(command, "--");
+        assert_eq!(words.first().map(String::as_str), Some("auth"), "{command}");
+        let output = home(&mut Command::new(env!("CARGO_BIN_EXE_ferrobase")))
+            .args(with_test_data_and_port(&words, data.path()))
+            .current_dir(ROOT)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+        assert!(output.status.success(), "{command}: {}", String::from_utf8_lossy(&output.stderr));
+        if words.get(1).map(String::as_str) == Some("token") {
+            let (_client, ready) = Client::connect_with_token(port, stdout.trim()).await;
+            assert_eq!(ready["user"]["id"], ids[0].as_str(), "the token of `auth token`: {ready}");
+        }
+    }
 }
 
 /// The texts of the removed dev mode, put together so that this file holds none of them.

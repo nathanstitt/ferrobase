@@ -1,7 +1,7 @@
 # Data core, part 1c: auth: design
 
 Date: 2026-12-10
-Status: draft for review. The owner made each decision on 2026-12-10 (`.superpowers/sdd/1c-decisions/decisions.md`, D1 to D30 of `docs/plans/2026-12-10-auth-1c-decisions-research.md`). This spec applies them. The owner answered the questions of the first draft on the same day; section 30 records the answers and two new questions.
+Status: built (2026-12-12), on the branch `auth-1c`, by the plan `docs/plans/2026-12-10-auth-1c.md` (Tasks 0 to 37). The sections below state what was built; section 32 lists each ruling of the build that changed the first text of this spec. The facts and the final measurements are in `docs/plans/2026-12-10-auth-1c-facts.md`. Not proved: real Safari (fact B14), `Linking` and a deep link with a fragment on a simulator or a phone (fact B15), and a real provider (Google, Microsoft, Apple, GitHub): the tests use the test provider in the process. The owner made each decision on 2026-12-10 (`.superpowers/sdd/1c-decisions/decisions.md`, D1 to D30 of `docs/plans/2026-12-10-auth-1c-decisions-research.md`). This spec applies them. The owner answered the questions of the first draft on the same day; section 30 records the answers and two new questions.
 Parent: `docs/specs/2026-11-30-ferrobase-design.md`, section 4 ("Auth"). Builds on part 1a, part 1b (`docs/specs/2026-12-01-data-core-1b-rules-design.md`) and part 2a (`docs/specs/2026-12-02-sync-2a-queries-reconnect-design.md`).
 
 A mark such as "(D7)" names the decision that a statement comes from.
@@ -532,6 +532,7 @@ There are 53 routes.
 - **Hash (D15).** Argon2id, version 0x13: 19 MiB of memory (`m=19456`), 2 iterations, 1 lane, a salt of 16 random bytes, an output of 32 bytes. The stored value is the PHC text. The three parameters are settings. OWASP's Password Storage Cheat Sheet names this set as one of its minimum sets.
 - **Before the hash,** the server makes the password NFKC. It does not change the case and removes nothing.
 - **A semaphore** lets 2 hashes run at a time (`auth.hashConcurrency`), on blocking threads. At most 32 requests wait for it. The next request gets 503 `busy` with `retryAfter: 2`. A recovery code uses the same hash and the same queue (section 18). So hashing uses at most 38 MiB at the defaults. The smallest server has 512 MiB as the goal, and up to 1 GB is acceptable (Q8).
+- **The memory of a hash slot is kept and used again** (the measurement of plan Task 37). Each hash slot has its own memory, which the next hash of the slot uses again (`hash_password_into_with_memory`); the server erases it after each hash. A hash with larger imported parameters grows its slot to them (at most 2 times). Reason: a hash that took new memory on each blocking thread left its 19 MiB in the allocator of that thread, and 40 sign-ins at once (6 rounds) took the server from 146 MiB to 1.15 GiB on brokkr.
 - **A call keeps its place until its hash ends** (review of Task 8, item 1). When a caller goes away (a client closes its connection), its hash still runs on the blocking thread, and its place in the queue and its hash slot stay taken until the hash ends. Else a client could start more hashes than the semaphore allows.
 - **A fair share of the queue** (review of Task 8, item 6). At most 2 calls for one sign-in name and at most 4 calls from one client address are in the queue (running or waiting) at a time. The next call gets 429 `rate_limited` with `retryAfter: 2`, at once. The class A counters are checked before a call takes its place.
 - **Before the queue,** a password of more than 256 bytes (of the input, before NFKC) is refused with `invalid_request`, and no hash runs (review of Task 8, item 4).
@@ -1303,7 +1304,7 @@ An HTTP request with the access token of an ended session is refused at once thr
 - **The control socket** gives each power over users to a process that can open it. The mode 0600, the directory and the uid check are the only guards. A deployment that gives the data directory to a group gives away the server.
 - **The `.env` file** holds secrets in clear. The mode check and the place outside the app directory are the guards. A backup of the data directory holds it, as it holds `secret.key`.
 - **A new set of recovery codes** runs 10 hashes in the queue, and sign-ins wait behind it for about 0.3 s.
-- **Memory.** Two hashes use 38 MiB. The provider stage adds a TLS client. The plan measures the server at rest and under a sign-in burst against the 512 MiB goal.
+- **Memory.** Two hashes use 38 MiB. The provider stage adds a TLS client. Measured in plan Task 37 on brokkr (the facts file, part C): 147 MiB at rest, 153 MiB with 100 sockets, and 187 MiB after 6 bursts of 40 sign-ins at once: the 512 MiB goal is met. The release binary is 103 MB (+17.6 MB for 1c). Before the fix of section 13 (each hash slot keeps its memory), the bursts took the server to 1.12 GiB.
 
 ## 30. Questions for the owner
 
@@ -1376,4 +1377,47 @@ Each stage ends with a server that builds, passes its tests and has no half-open
 | 10 | Rule values and impersonation | `session.mfa` and `session.kind` (`formatVersion` 5, the fingerprint, the differential tests). Impersonation (R33), its limits and its records |
 | 11 | Providers (last) | The HTTPS client. The generic OIDC client with discovery; Google, Microsoft, Apple. GitHub. R34 to R38, R51 to R53, `auth provider`. The native flow. The provider path of invites and of step-up. A test provider in the process |
 
-After stage 11: the design document gets the new state of "Auth" and of the protocol version, part 5b's native modules get `react-native-keychain`, and this spec gets its section "Changes made during the build".
+After stage 11: the design document gets the new state of "Auth" and of the protocol version, part 5b's native modules get `react-native-keychain`, and this spec gets its section "Changes made during the build" (done in plan Task 37: section 32).
+
+## 32. Changes made during the build
+
+Each line is one ruling of the build that changed the first text of this spec. The sections above hold the rule as it was built; the plan's "Corrections" and the ledger of the build give the details. The owner can veto each ruling that says so.
+
+| When | The change | Section |
+|---|---|---|
+| Facts of Task 1 (B5) | A change of `users` reaches auth by triggers and `_auth_changes`, not by the change capture (ruling R-f) | 5.2, 9.4 |
+| Facts of Task 1 (B7) | The shape check skips an explicit list of private objects (ruling R-g) | 5.2 |
+| Facts of Task 1 (B17) | The native key store is `react-native-keychain`, not `expo-secure-store` (ruling R-h) | 25, 27 |
+| Facts of Task 1 (B20) | `recursive_triggers` is on in the writer, so `INSERT OR REPLACE` runs the last-superuser trigger (ruling R-i) | 5.5 |
+| Facts of Task 1 (B9, B14) | The CSP holds the SHA-256 of each inline script of the web build; the browser tests run on Chromium only, because WebKit refuses the `__Host-` cookie on plain HTTP | 11.2, 29b |
+| Task 6 | No foreign key from a private table to `users`: the delete trigger deletes the private rows | 5.2 |
+| Review of Task 7 | The test route exists only with the feature `test-routes`; the binary never has it | 11 |
+| Review of Task 8 | The common list holds 100 000 passwords and each long entry of the top million; one map of class M for each target address (accepted risk); a fair share of the hash queue for each name and address | 13, 14.2 |
+| Review of Task 9 | A refresh family with one replay in the grace time; `verify_access` bounds the token life; R4 ends each presented session; a disable ends the sessions at once | 7.1, 8, 12.1, 29a |
+| Reviews of Tasks 10 and 11 | The access token has the claim `knd`; the family key (HMAC of the generation) replaces the table of refresh hashes, so a made-up old token ends no session | 7.1, 8 |
+| Review of Task 11 | The data directory is private (0700 and 0600); a data directory of another owner stops the start | 1 |
+| Task 12 | The master key swaps on the writer, in the transaction of the rotation; a rotation seals the family keys again | 10 |
+| Review of Task 12 | `rotate-master-key --to-env` needs `--key-out`; the marker file; an extended ACL on macOS stops `serve` unless `--allow-acl` | 10, 1 |
+| Review of Task 13 | `hello` and the `token` frame check the session's absolute and idle limits | 8, 9 |
+| After Task 17 | A stale disable is bound by the session sequence `_session_seq` | 5.2, 9.4 |
+| Review of Task 17 | A sign-out never waits for the network or a store; each route call has a timeout | 25 |
+| After Task 18 | A long control-socket path binds in a short private directory, with a pointer file | 26.2 |
+| After Task 20 | The checks of the actor and the target of a manager's act run inside the write transaction | 6 |
+| Review of Task 21 | The lock of setup by class S is an accepted risk; the CLI path is the way around it | 16.2 |
+| Review of Task 22 | Each change of trust ends each open mail token; mails go through a bounded queue | 15.1, 15.3 |
+| Review of Task 23 | R45 keeps `revoke_all`; the CLI's `set-password` activates an invited user | 15.3, 15.4 |
+| Review of Task 25 | The wrong second-factor codes of a user are counted in `_totp`, across a restart, and a right password never clears them; R26 with a bearer counts its tries and needs step-up | 14.2, 18 |
+| Review of Task 26 | Each step route of a TOTP user needs `mfa_at >= proved_at`; a recovery code opens the lock | 19.3, 14.2 |
+| After Task 27 | A locked R2 stays refused for each password; the ways out are the mail reset and the MFA reset | 14.2 |
+| Review of Task 27 | R22 makes dummy rows for unknown addresses, with the same work and no mail job | 14.1, 17 |
+| Review of Task 28 | A disable revokes the user's API tokens; the API token prefix has 2 to 16 characters | 22 |
+| After Task 29 | The lookups of R22 are bounded: 32 in all, 4 for each client | 17 |
+| Review of Task 30 | `session.mfa` is true only while the user still has the factor; R27 clears it on each session and closes its sockets with 4004 | 22a |
+| Review of Task 31 | R4 with an impersonation bearer ignores the refresh cookie; each write of an impersonation session must have its mark | 21, 25 |
+| After Task 32 | R53 needs `force` when the provider is the only sign-in method of a user; such a user keeps the account and gets a password by the mail reset | 20.2 |
+| Review of Task 33 | A provider `reauth` is allowed for a user with a password; a forced removal ends the sessions of the users that it marks | 19.3, 20.2 |
+| Review of Task 34 | A link counts only when its provider is enabled and its issuer is the provider's; a new issuer or kind deletes the provider's links under the force guard | 20.2 |
+| After Task 36 | A new client id of Microsoft or Apple is a new issuer (their subject is per application or per team); for other providers a new client id needs no force | 20.2 |
+| Task 36 | A wrong method of a path answers 404 `not_found` as JSON, not an empty 405 | 11.3 |
+| Review of Task 36 | R34 answers `returnTo`; `finishProvider` refuses a URL that is not the flow's return URL before it takes the verifier; an unknown `#error=` is `provider_error`; a failed `open` removes the verifier; the fragment goes with `history.replaceState` | 12.6, 25 |
+| Task 37 | Each hash slot keeps its memory and uses it again: without this, 40 sign-ins at once took the server above 1 GiB | 13 |
