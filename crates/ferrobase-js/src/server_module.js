@@ -1233,6 +1233,18 @@ if (native.test !== undefined) {
             if (options !== undefined && options.answerBytes !== undefined) fields.answer_bytes = options.answerBytes
             return native.requestBytes(JSONStringify(sideRequest('test.echo', newSideHandle(), fields)), view)
         },
+        // A stream that Rust backs (`Incoming`) with the given chunks: a number (that many bytes), a string, or
+        // `{ error: 'cut' }`; `options` has `limit` (bytes) and `open` (the stream does not end after its chunks).
+        async incoming(chunks, options) {
+            const fields = { chunks }
+            if (options !== undefined && options.limit !== undefined) fields.limit = options.limit
+            if (options !== undefined && options.open === true) fields.open = true
+            return incomingStream((await ask(sideRequest('test.incoming', newSideHandle(), fields))).stream)
+        },
+        // A sink of Rust (`Outgoing`) for `readable.pipeTo(sink)`; the test reads the chunks with `Pool::outgoing_chunk_for_tests`.
+        async outgoing() {
+            return outgoingSink((await ask(sideRequest('test.outgoing', newSideHandle()))).stream)
+        },
         wait(name) {
             return native.request('wait:' + StringConstructor(name))
         },

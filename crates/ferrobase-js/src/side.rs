@@ -1,13 +1,14 @@
 //! The side requests of a call on a shared thread (plan 3b, ruling 11): the requests that are served at the same time
 //! as each other request of the call (fetch, the timers, the body streams). The requests of the database primitive keep
 //! their order (`shared.rs`); a side request never waits for one of them, and none waits for another.
-use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::sync::{Arc, Weak};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Instant;
 
 use ::bytes::Bytes;
 use ferrobase_data::Clock;
 use futures_util::StreamExt;
+use futures_util::future::{AbortHandle, Aborted, abortable};
 use futures_util::stream::FuturesUnordered;
 
 use crate::pool::Pool;
@@ -32,6 +33,12 @@ pub(crate) enum SideKind {
     /// only in a build with the feature `test-support`.
     #[cfg(feature = "test-support")]
     TestEcho,
+    /// A request that the test server answers with a new `Incoming` stream (`__test.incoming`). Feature `test-support`.
+    #[cfg(feature = "test-support")]
+    TestIncoming,
+    /// A request that the test server answers with a new `Outgoing` stream (`__test.outgoing`). Feature `test-support`.
+    #[cfg(feature = "test-support")]
+    TestOutgoing,
 }
 
 /// True when `text` is a side request: a JSON object whose `op` is `timer`, `fetch`, `body.read`, `body.write`,
@@ -53,6 +60,10 @@ pub(crate) fn side_kind(text: &str) -> Option<SideKind> {
         "cancel" => Some(SideKind::Cancel),
         #[cfg(feature = "test-support")]
         "test.echo" => Some(SideKind::TestEcho),
+        #[cfg(feature = "test-support")]
+        "test.incoming" => Some(SideKind::TestIncoming),
+        #[cfg(feature = "test-support")]
+        "test.outgoing" => Some(SideKind::TestOutgoing),
         _ => None,
     }
 }
@@ -69,6 +80,10 @@ impl SideKind {
             SideKind::Cancel => "cancel",
             #[cfg(feature = "test-support")]
             SideKind::TestEcho => "test.echo",
+            #[cfg(feature = "test-support")]
+            SideKind::TestIncoming => "test.incoming",
+            #[cfg(feature = "test-support")]
+            SideKind::TestOutgoing => "test.outgoing",
         }
     }
 
@@ -78,20 +93,7 @@ impl SideKind {
             SideKind::Timer | SideKind::Fetch | SideKind::BodyRead | SideKind::BodyWrite | SideKind::Respond => true,
             SideKind::Cancel => false,
             #[cfg(feature = "test-support")]
-            SideKind::TestEcho => false,
-        }
-    }
-
-    /// The message of a refusal while a kind is not built yet.
-    fn not_built(self) -> &'static str {
-        match self {
-            SideKind::Timer => "the timers are built",
-            SideKind::Fetch => "Task 5 adds fetch",
-            SideKind::BodyRead | SideKind::BodyWrite => "Task 5 adds the body streams",
-            SideKind::Respond => "Task 12 adds the answer of a route",
-            SideKind::Cancel => "cancel is built",
-            #[cfg(feature = "test-support")]
-            SideKind::TestEcho => "the test server answers test.echo",
+            SideKind::TestEcho | SideKind::TestIncoming | SideKind::TestOutgoing => false,
         }
     }
 }
@@ -111,30 +113,159 @@ pub(crate) fn refused_in_transaction(kind: SideKind) -> String {
     unavailable_here(format!("{} is not available while a transaction is open: the call holds the single writer", kind.name()))
 }
 
-/// The streams of the body of a call. Task 5 fills it.
-#[derive(Default)]
-pub(crate) struct StreamTable {
-    #[allow(dead_code, reason = "a placeholder: Task 5 replaces it with the streams")]
-    streams: (),
+/// The largest chunk of a body that crosses one request or one answer.
+pub const CHUNK_BYTES: usize = 64 * 1024;
+
+/// The most chunks that an `Outgoing` holds that the receiver did not take: the back-pressure of `body.write`.
+pub(crate) const OUTGOING_CHUNKS: usize = 4;
+
+/// Why an incoming stream ended early: `too_large` (the limit), `cut` (the peer went away), `aborted`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum StreamError {
+    /// The body is larger than its limit, in bytes.
+    TooLarge { limit: u64 },
+    /// The peer went away.
+    Cut,
+    /// The reader or its caller ended the stream.
+    Aborted,
 }
 
-/// A body that the call reads. Task 5 fills it.
-#[allow(dead_code, reason = "declared here for Task 5, which fills it")]
-pub(crate) struct Incoming;
+impl StreamError {
+    /// The `code` of the error in the answer of `body.read`.
+    fn code(&self) -> &'static str {
+        match self {
+            StreamError::TooLarge { .. } => "too_large",
+            StreamError::Cut => "cut",
+            StreamError::Aborted => "aborted",
+        }
+    }
+}
 
-/// A body that the call writes. Task 5 fills it.
-#[allow(dead_code, reason = "declared here for Task 5, which fills it")]
-pub(crate) struct Outgoing;
+/// A stream whose bytes come from Rust (a route's request body, a fetch answer): the JS reads it with `body.read`.
+pub(crate) struct Incoming {
+    pub(crate) chunks: tokio::sync::mpsc::Receiver<Result<Bytes, StreamError>>,
+    /// The most bytes that the stream gives; a chunk that passes it is the error `too_large`.
+    pub(crate) limit: u64,
+    /// The bytes that the stream gave so far.
+    pub(crate) seen: u64,
+}
+
+/// A stream whose bytes go to Rust (a route's answer body, a fetch request body): the JS writes it with `body.write`.
+pub(crate) struct Outgoing {
+    pub(crate) chunks: tokio::sync::mpsc::Sender<Result<Bytes, std::io::Error>>,
+}
+
+/// An `Incoming` and what a read keeps between two answers: the rest of a chunk that was larger than `CHUNK_BYTES`, and
+/// the error that ended the stream (each later read gives it again).
+struct Reading {
+    stream: Incoming,
+    rest: Bytes,
+    ended: Option<StreamError>,
+}
+
+impl Reading {
+    /// The answer of one `body.read`: the next piece of at most `CHUNK_BYTES`, the end, or the error.
+    async fn read(&mut self) -> (String, Option<Bytes>) {
+        if let Some(error) = &self.ended {
+            return (error_answer(error.code()), None);
+        }
+        if self.rest.is_empty() {
+            match self.stream.chunks.recv().await {
+                None => return (DONE_STREAM.to_string(), None),
+                Some(Err(error)) => return self.end_with(error),
+                Some(Ok(chunk)) => {
+                    let size = u64::try_from(chunk.len()).unwrap_or(u64::MAX);
+                    self.stream.seen = self.stream.seen.saturating_add(size);
+                    if self.stream.seen > self.stream.limit {
+                        return self.end_with(StreamError::TooLarge { limit: self.stream.limit });
+                    }
+                    self.rest = chunk;
+                }
+            }
+        }
+        let piece = self.rest.split_to(self.rest.len().min(CHUNK_BYTES));
+        (r#"{"done":false}"#.to_string(), Some(piece))
+    }
+
+    fn end_with(&mut self, error: StreamError) -> (String, Option<Bytes>) {
+        let answer = error_answer(error.code());
+        self.ended = Some(error);
+        (answer, None)
+    }
+}
+
+const DONE_STREAM: &str = r#"{"done":true}"#;
+
+fn error_answer(code: &str) -> String {
+    format!(r#"{{"error":{{"code":"{code}"}}}}"#)
+}
+
+/// The streams of the body of a call, by their id (a number that Rust makes, from 1).
+#[derive(Default, Clone)]
+pub(crate) struct StreamTable {
+    inner: Arc<Mutex<Streams>>,
+}
+
+#[derive(Default)]
+struct Streams {
+    last: u64,
+    incoming: HashMap<u64, Arc<tokio::sync::Mutex<Reading>>>,
+    outgoing: HashMap<u64, tokio::sync::mpsc::Sender<Result<Bytes, std::io::Error>>>,
+}
+
+impl StreamTable {
+    fn streams(&self) -> MutexGuard<'_, Streams> {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Adds a stream that the JS reads; the id of the stream.
+    pub(crate) fn add_incoming(&self, stream: Incoming) -> u64 {
+        let mut streams = self.streams();
+        streams.last += 1;
+        let id = streams.last;
+        streams.incoming.insert(id, Arc::new(tokio::sync::Mutex::new(Reading { stream, rest: Bytes::new(), ended: None })));
+        id
+    }
+
+    /// Adds a stream that the JS writes; the id of the stream.
+    pub(crate) fn add_outgoing(&self, stream: Outgoing) -> u64 {
+        let mut streams = self.streams();
+        streams.last += 1;
+        let id = streams.last;
+        streams.outgoing.insert(id, stream.chunks);
+        id
+    }
+
+    /// Drops the stream `id` that the JS reads: its sender sees the end of the receiver.
+    fn drop_incoming(&self, id: u64) {
+        self.streams().incoming.remove(&id);
+    }
+
+    fn reading(&self, id: u64) -> Option<Arc<tokio::sync::Mutex<Reading>>> {
+        self.streams().incoming.get(&id).cloned()
+    }
+
+    fn writer(&self, id: u64) -> Option<tokio::sync::mpsc::Sender<Result<Bytes, std::io::Error>>> {
+        self.streams().outgoing.get(&id).cloned()
+    }
+
+    /// Ends the stream `id` that the JS writes: its receiver sees the end of the stream.
+    fn finish_outgoing(&self, id: u64) {
+        self.streams().outgoing.remove(&id);
+    }
+}
 
 /// What a side request may use: the clock of the database (the clock itself, not the database or the pool: an attempt
 /// does not keep an `Arc` of the pool, whose drop joins the threads), the pool, the end of the call, the streams and the
 /// fetch count of the call.
-#[allow(dead_code, reason = "Tasks 5, 7 and 12 read the other fields; the timers read `clock`")]
 pub(crate) struct SideContext {
     pub(crate) clock: Option<Arc<dyn Clock>>,
+    #[allow(dead_code, reason = "Tasks 7 and 12 read it")]
     pub(crate) pool: Weak<Pool>,
+    #[allow(dead_code, reason = "Task 7 reads it")]
     pub(crate) ends: Instant,
     pub(crate) streams: StreamTable,
+    #[allow(dead_code, reason = "Task 7 reads it")]
     pub(crate) fetches: Arc<tokio::sync::Semaphore>,
 }
 
@@ -154,7 +285,7 @@ const DONE: &str = r#"{"done":true}"#;
 /// The side requests of one attempt that are in flight.
 #[derive(Default)]
 pub(crate) struct Side {
-    /// The kinds that run as a future of their own. No kind builds one yet (Task 5 adds `fetch`).
+    /// The kinds that run as a future of their own: the body reads and writes (Task 7 adds `fetch`).
     running: FuturesUnordered<Flying>,
     /// The answers that are ready at once (a refusal, the answer of a `cancel`, a request that a `cancel` ended), in order.
     ready: VecDeque<Answer>,
@@ -163,46 +294,81 @@ pub(crate) struct Side {
     timers: BTreeMap<(i64, u64), u64>,
     /// The key in `timers` of each handle `h` of the JS half that a `cancel` can end.
     handles: HashMap<u64, (i64, u64)>,
+    /// The body reads in flight, by handle `h`: the request that each one answers, and the way to end it.
+    reads: HashMap<u64, (u64, AbortHandle)>,
+    /// The handle of each body read in flight, by request: `finished` forgets the read when it answers.
+    read_handles: HashMap<u64, u64>,
+    /// The requests of the body reads that a `cancel` ended: `cancel` answered them, so the answer of the future that
+    /// is left (its end, or a chunk that it had read) is dropped.
+    cancelled_reads: HashSet<u64>,
     /// The clock of the timers (the clock of the call's database).
     clock: Option<Arc<dyn Clock>>,
 }
 
+/// The JSON value of the request text `text`; `None` when it is not JSON.
+fn request_json(text: &str) -> Option<serde_json::Value> {
+    serde_json::from_str(text).ok()
+}
+
 /// The JSON integer `field` of the request text `text`.
 fn integer_field(text: &str, field: &str) -> Option<i64> {
-    serde_json::from_str::<serde_json::Value>(text).ok()?.get(field)?.as_i64()
+    request_json(text)?.get(field)?.as_i64()
+}
+
+/// The non-negative JSON integer `field` of the request text `text`.
+fn id_field(text: &str, field: &str) -> Option<u64> {
+    integer_field(text, field).and_then(|value| u64::try_from(value).ok())
 }
 
 impl Side {
     /// Starts the side request `request` with the text `text` and the buffer `bytes`. Its answer comes from `next`.
     /// `timer` waits for the clock of the call; `cancel` ends the request with its handle, and is answered at once:
-    /// `{ "done": true }`. Each other kind is refused with `unavailable_here` until its task builds it.
-    pub(crate) fn start(&mut self, request: u64, text: &str, _bytes: Option<Bytes>, context: &SideContext) {
+    /// `{ "done": true }`; `body.read` and `body.write` serve the body streams of the call. Each other kind is refused
+    /// with `unavailable_here` until its task builds it.
+    pub(crate) fn start(&mut self, request: u64, text: &str, bytes: Option<Bytes>, context: &SideContext) {
         match side_kind(text) {
-            Some(SideKind::Cancel) => self.cancel(request, text),
+            Some(SideKind::Cancel) => self.cancel(request, text, context),
             Some(SideKind::Timer) => self.timer(request, text, context),
-            Some(kind) => {
-                self.answer_now(request, unavailable_here(format!("{} does not work here yet: {}", kind.name(), kind.not_built())));
+            Some(SideKind::BodyRead) => self.body_read(request, text, context),
+            Some(SideKind::BodyWrite) => self.body_write(request, text, bytes, context),
+            Some(SideKind::Fetch) => self.answer_now(request, unavailable_here("fetch does not work here yet: Task 7 adds it".to_string())),
+            Some(SideKind::Respond) => {
+                self.answer_now(request, unavailable_here("respond does not work here yet: Task 12 adds it".to_string()));
             }
+            Some(kind) => self.answer_now(request, unavailable_here(format!("{} is not served by the side requests", kind.name()))),
             None => self.answer_now(request, unavailable_here("the request is not a side request".to_string())),
         }
     }
 
-    /// `{ op: 'cancel', h }`: ends the request in flight whose handle is `h`; its promise gets `{ "cancelled": true }`. A
-    /// handle that is not in flight (its request was answered) is not an error: the answer is `{ "done": true }` too.
-    fn cancel(&mut self, request: u64, text: &str) {
-        let key = integer_field(text, "h").and_then(|h| u64::try_from(h).ok()).and_then(|h| self.handles.remove(&h));
-        if let Some(key) = key
-            && self.timers.remove(&key).is_some()
-        {
-            self.ready.push_back((key.1, CANCELLED.to_string(), None));
+    /// `{ op: 'cancel', h, stream? }`: ends the request in flight whose handle is `h`; its promise gets
+    /// `{ "cancelled": true }`. With `stream`, it also drops that incoming stream of the call, so its sender sees the
+    /// end of the receiver. A handle that is not in flight (its request was answered) is not an error: the answer is
+    /// `{ "done": true }` too.
+    fn cancel(&mut self, request: u64, text: &str, context: &SideContext) {
+        if let Some(h) = id_field(text, "h") {
+            if let Some(key) = self.handles.remove(&h)
+                && self.timers.remove(&key).is_some()
+            {
+                self.ready.push_back((key.1, CANCELLED.to_string(), None));
+            }
+            // The read gets its answer before the answer of the `cancel`, as a timer does: a call that goes on after the
+            // `cancel` finds no request of the read open.
+            if let Some((read, handle)) = self.reads.remove(&h) {
+                handle.abort();
+                self.read_handles.remove(&read);
+                self.cancelled_reads.insert(read);
+                self.ready.push_back((read, CANCELLED.to_string(), None));
+            }
+        }
+        if let Some(stream) = id_field(text, "stream") {
+            context.streams.drop_incoming(stream);
         }
         self.answer_now(request, DONE.to_string());
     }
 
     /// `{ op: 'timer', h, at }`: answered `{ "fired": true }` when the clock of the call reaches `at` (milliseconds).
     fn timer(&mut self, request: u64, text: &str, context: &SideContext) {
-        let h = integer_field(text, "h").and_then(|h| u64::try_from(h).ok());
-        let (Some(h), Some(at)) = (h, integer_field(text, "at")) else {
+        let (Some(h), Some(at)) = (id_field(text, "h"), integer_field(text, "at")) else {
             self.answer_now(request, unavailable_here("a timer request has an integer h and an integer at".to_string()));
             return;
         };
@@ -215,9 +381,70 @@ impl Side {
         self.handles.insert(h, (at, request));
     }
 
+    /// `{ op: 'body.read', h, stream }`: the next piece of an incoming stream. The answer is `{ "done": false }` with the
+    /// bytes (at most `CHUNK_BYTES`), `{ "done": true }`, or `{ "error": { "code" } }` with `too_large`, `cut` or
+    /// `aborted`; a `cancel` of `h` ends the read with `{ "cancelled": true }`.
+    fn body_read(&mut self, request: u64, text: &str, context: &SideContext) {
+        let (Some(h), Some(stream)) = (id_field(text, "h"), id_field(text, "stream")) else {
+            self.answer_now(request, unavailable_here("a body.read request has an integer h and an integer stream".to_string()));
+            return;
+        };
+        let Some(reading) = context.streams.reading(stream) else {
+            self.answer_now(request, error_answer("cut"));
+            return;
+        };
+        let (read, handle) = abortable(async move { reading.lock().await.read().await });
+        self.reads.insert(h, (request, handle));
+        self.read_handles.insert(request, h);
+        self.running.push(Box::pin(async move {
+            match read.await {
+                Ok((answer, bytes)) => (request, answer, bytes),
+                Err(Aborted) => (request, CANCELLED.to_string(), None),
+            }
+        }));
+    }
+
+    /// `{ op: 'body.write', h, stream, end }` with one chunk: `{ "done": true }` when the receiver took the chunk (the
+    /// channel holds `OUTGOING_CHUNKS` chunks, so a write waits when the receiver is slow), or
+    /// `{ "error": { "code": "cut" } }` when the receiver is gone. `end` closes the stream after the chunk.
+    fn body_write(&mut self, request: u64, text: &str, bytes: Option<Bytes>, context: &SideContext) {
+        let (Some(stream), Some(spec)) = (id_field(text, "stream"), request_json(text)) else {
+            self.answer_now(request, unavailable_here("a body.write request has an integer stream".to_string()));
+            return;
+        };
+        let end = spec.get("end").and_then(serde_json::Value::as_bool) == Some(true);
+        let Some(sender) = context.streams.writer(stream) else {
+            self.answer_now(request, error_answer("cut"));
+            return;
+        };
+        let streams = context.streams.clone();
+        self.running.push(Box::pin(async move {
+            let taken = match bytes {
+                Some(chunk) if !chunk.is_empty() => sender.send(Ok(chunk)).await.is_ok(),
+                _ => !sender.is_closed(),
+            };
+            if end {
+                streams.finish_outgoing(stream);
+            }
+            (request, if taken { DONE.to_string() } else { error_answer("cut") }, None)
+        }));
+    }
+
     /// Answers `request` at once with `text`.
     pub(crate) fn answer_now(&mut self, request: u64, text: String) {
         self.ready.push_back((request, text, None));
+    }
+
+    /// Forgets what a finished request left, and gives its answer; `None` for the leftover of a read that a `cancel`
+    /// already answered.
+    fn finished(&mut self, answer: Answer) -> Option<Answer> {
+        if self.cancelled_reads.remove(&answer.0) {
+            return None;
+        }
+        if let Some(h) = self.read_handles.remove(&answer.0) {
+            self.reads.remove(&h);
+        }
+        Some(answer)
     }
 
     /// The next answer: (request, text, bytes). `None` at once when no side request is in flight and no answer is ready.
@@ -229,7 +456,11 @@ impl Side {
                 return Some(answer);
             }
             let Some((&(at, request), &h)) = self.timers.first_key_value() else {
-                return self.running.next().await;
+                let answer = self.running.next().await?;
+                if let Some(answer) = self.finished(answer) {
+                    return Some(answer);
+                }
+                continue;
             };
             let clock = self.clock.clone()?;
             if clock.now_ms() >= at {
@@ -238,9 +469,12 @@ impl Side {
                 return Some((request, FIRED.to_string(), None));
             }
             // A clock can wake a waiter early (`SystemClock` computes its wait once): the loop reads the time again.
-            tokio::select! {
-                Some(answer) = self.running.next() => return Some(answer),
-                () = clock.sleep_until(at) => {}
+            let answer = tokio::select! {
+                Some(answer) = self.running.next() => Some(answer),
+                () = clock.sleep_until(at) => None,
+            };
+            if let Some(answer) = answer.and_then(|answer| self.finished(answer)) {
+                return Some(answer);
             }
         }
     }
@@ -251,5 +485,92 @@ impl Side {
         self.ready.clear();
         self.timers.clear();
         self.handles.clear();
+        self.reads.clear();
+        self.read_handles.clear();
+        self.cancelled_reads.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use futures_util::FutureExt;
+
+    use super::*;
+
+    fn context() -> SideContext {
+        SideContext {
+            clock: None,
+            pool: Weak::new(),
+            ends: Instant::now(),
+            streams: StreamTable::default(),
+            fetches: Arc::new(tokio::sync::Semaphore::new(FETCHES_PER_CALL)),
+        }
+    }
+
+    fn write(stream: u64) -> String {
+        format!(r#"{{"op":"body.write","h":1,"stream":{stream},"end":false}}"#)
+    }
+
+    /// The fifth write to an `Outgoing` that nobody reads waits (the channel holds 4 chunks) and is answered when the
+    /// receiver takes one. This polls the answers with no wait, so no time takes part.
+    #[tokio::test]
+    async fn the_fifth_write_waits_until_the_receiver_takes_a_chunk() {
+        let context = context();
+        let (chunks, mut receiver) = tokio::sync::mpsc::channel(OUTGOING_CHUNKS);
+        let stream = context.streams.add_outgoing(Outgoing { chunks });
+        let mut side = Side::default();
+        for request in 1..=5 {
+            side.start(request, &write(stream), Some(Bytes::from_static(b"x")), &context);
+        }
+        let mut answered = Vec::new();
+        while let Some(Some(answer)) = side.next().now_or_never() {
+            answered.push(answer.0);
+        }
+        assert_eq!(answered, [1, 2, 3, 4]);
+        assert!(receiver.recv().await.is_some());
+        assert_eq!(side.next().await.map(|answer| answer.0), Some(5));
+    }
+
+    /// A write to a stream that its receiver dropped is answered `cut`, and a write with `end` closes the stream.
+    #[tokio::test]
+    async fn a_write_to_a_gone_receiver_is_cut_and_an_end_closes_the_stream() {
+        let context = context();
+        let (chunks, receiver) = tokio::sync::mpsc::channel(OUTGOING_CHUNKS);
+        let stream = context.streams.add_outgoing(Outgoing { chunks });
+        drop(receiver);
+        let mut side = Side::default();
+        side.start(1, &write(stream), Some(Bytes::from_static(b"x")), &context);
+        side.start(2, &format!(r#"{{"op":"body.write","h":2,"stream":{stream},"end":true}}"#), None, &context);
+        side.start(3, &write(stream), Some(Bytes::from_static(b"x")), &context);
+        let mut answers = Vec::new();
+        while let Some(Some((request, text, _))) = side.next().now_or_never() {
+            answers.push((request, text));
+        }
+        let cut = error_answer("cut");
+        assert_eq!(answers, [(1, cut.clone()), (2, cut.clone()), (3, cut)]);
+    }
+
+    /// A read gives at most `CHUNK_BYTES` of a chunk, then the rest, then the end; a limit ends the stream with
+    /// `too_large` for the read that passes it and for each read after.
+    #[tokio::test]
+    async fn a_read_gives_pieces_and_stops_at_the_limit() {
+        let context = context();
+        let (sender, chunks) = tokio::sync::mpsc::channel(4);
+        let stream = context.streams.add_incoming(Incoming { chunks, limit: 150_000, seen: 0 });
+        assert!(sender.send(Ok(Bytes::from(vec![7_u8; 100_000]))).await.is_ok());
+        assert!(sender.send(Ok(Bytes::from(vec![8_u8; 100_000]))).await.is_ok());
+        let mut side = Side::default();
+        let mut sizes = Vec::new();
+        for request in 1..=4 {
+            side.start(request, &format!(r#"{{"op":"body.read","h":{request},"stream":{stream}}}"#), None, &context);
+            let (_, text, bytes) = side.next().await.unwrap_or_default();
+            sizes.push((text, bytes.map(|bytes| bytes.len())));
+        }
+        let done = r#"{"done":false}"#.to_string();
+        let too_large = error_answer("too_large");
+        assert_eq!(
+            sizes,
+            [(done.clone(), Some(CHUNK_BYTES)), (done, Some(100_000 - CHUNK_BYTES)), (too_large.clone(), None), (too_large, None)]
+        );
     }
 }

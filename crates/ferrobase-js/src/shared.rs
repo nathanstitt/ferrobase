@@ -353,6 +353,13 @@ struct TestRequests {
     hold_ends: bool,
     /// The attempts that stop there now.
     held_ends: usize,
+    /// The receiver of the last `Outgoing` that `__test.outgoing()` made: the test reads the chunks that the JS wrote.
+    outgoing: Option<tokio::sync::mpsc::Receiver<Result<bytes::Bytes, std::io::Error>>>,
+    /// The `body.write` requests (call, request) that wait for their answer (`track_write`).
+    writes: HashSet<(u64, u64)>,
+    /// The senders of the `Incoming` streams that `__test.incoming(chunks, { open: true })` made: kept so that the stream
+    /// does not end.
+    incoming_open: Vec<tokio::sync::mpsc::Sender<Result<bytes::Bytes, crate::side::StreamError>>>,
 }
 
 /// The test counts of the shared threads (feature `test-support`).
@@ -1286,6 +1293,8 @@ impl Place {
     /// An answer of a side request goes to its call. No answer comes after the end of the attempt: `Side::clear` drops
     /// each side request in flight first, and an answer to an ended call is dropped by the thread.
     fn answer_side(&self, call: u64, (request, text, bytes): (u64, String, Option<bytes::Bytes>)) {
+        #[cfg(feature = "test-support")]
+        self.shared.threads.note_write_answer(call, request, &self.shared.changes);
         if let Some(runtime) = self.thread.runtime().as_ref() {
             let _ = runtime.answer_bytes(call, request, text, bytes);
         }
@@ -1306,9 +1315,18 @@ impl Place {
         if matches!(side_kind(&text), Some(kind) if kind != SideKind::TestEcho) {
             self.shared.threads.note_for_tests(&text, &self.shared.changes);
         }
+        #[cfg(feature = "test-support")]
+        if side_kind(&text) == Some(SideKind::BodyWrite) {
+            self.shared.threads.track_write(call, request);
+        }
         match side_kind(&text) {
             #[cfg(feature = "test-support")]
             Some(SideKind::TestEcho) => self.serve(call, request, &text, bytes),
+            #[cfg(feature = "test-support")]
+            Some(kind @ (SideKind::TestIncoming | SideKind::TestOutgoing)) => {
+                let answer = self.shared.threads.test_stream(kind, &text, &context.streams);
+                side.answer_now(request, answer);
+            }
             // The call is over its memory limit and ends `OutOfMemory`: no side request of it starts.
             Some(_) if self.thread.runtime().as_ref().is_some_and(|runtime| runtime.call_over(call)) => {}
             Some(kind) if in_transaction && kind.waits_on_a_peer() => side.answer_now(request, refused_in_transaction(kind)),
@@ -1615,6 +1633,71 @@ impl Threads {
     /// The text of each request of the calls so far.
     pub(crate) fn seen(&self) -> Vec<String> {
         self.state().tests.seen.clone()
+    }
+
+    /// Takes the receiver of the last test `Outgoing` (the test reads it, then puts it back).
+    pub(crate) fn take_outgoing(&self) -> Option<tokio::sync::mpsc::Receiver<Result<bytes::Bytes, std::io::Error>>> {
+        self.state().tests.outgoing.take()
+    }
+
+    /// Keeps `receiver` as the receiver of the last test `Outgoing`.
+    pub(crate) fn keep_outgoing(&self, receiver: tokio::sync::mpsc::Receiver<Result<bytes::Bytes, std::io::Error>>) {
+        self.state().tests.outgoing = Some(receiver);
+    }
+
+    /// Remembers the `body.write` request `request` of `call`: its answer is recorded as `answer:body.write`, so a test
+    /// sees the order of the answer and of its own steps (the back-pressure of an `Outgoing`).
+    pub(crate) fn track_write(&self, call: u64, request: u64) {
+        self.state().tests.writes.insert((call, request));
+    }
+
+    /// Records `answer:body.write` when `request` of `call` is a tracked `body.write`.
+    pub(crate) fn note_write_answer(&self, call: u64, request: u64, changes: &crate::queue::Changes) {
+        let tracked = self.state().tests.writes.remove(&(call, request));
+        if tracked {
+            self.note_for_tests("answer:body.write", changes);
+        }
+    }
+
+    /// Keeps the sender of a test `Incoming` that stays open.
+    pub(crate) fn keep_incoming_open(&self, sender: tokio::sync::mpsc::Sender<Result<bytes::Bytes, crate::side::StreamError>>) {
+        self.state().tests.incoming_open.push(sender);
+    }
+
+    /// The answer of `test.incoming` and `test.outgoing`: `{ "stream": id }` of a new stream of `streams`.
+    ///
+    /// `test.incoming` has `chunks`: each one a number (that many bytes, `i % 251` at index `i`), a string (its UTF-8
+    /// bytes) or `{ "error": "cut" | "aborted" }` (the error that ends the stream); and `limit` (bytes) and `open` (the
+    /// stream does not end after its chunks). `test.outgoing` makes a channel of `OUTGOING_CHUNKS` chunks, whose receiver
+    /// the test reads with `Pool::outgoing_chunk_for_tests`.
+    pub(crate) fn test_stream(&self, kind: SideKind, text: &str, streams: &StreamTable) -> String {
+        use crate::side::{Incoming, OUTGOING_CHUNKS, Outgoing, StreamError};
+        let id = if kind == SideKind::TestOutgoing {
+            let (chunks, receiver) = tokio::sync::mpsc::channel(OUTGOING_CHUNKS);
+            self.keep_outgoing(receiver);
+            streams.add_outgoing(Outgoing { chunks })
+        } else {
+            let spec: serde_json::Value = serde_json::from_str(text).unwrap_or_default();
+            let chunks = spec["chunks"].as_array().cloned().unwrap_or_default();
+            let (sender, receiver) = tokio::sync::mpsc::channel(chunks.len() + 1);
+            for chunk in &chunks {
+                let item = match (chunk.as_u64(), chunk.as_str(), chunk["error"].as_str()) {
+                    (Some(size), _, _) => {
+                        Ok(::bytes::Bytes::from((0..size).map(|i| u8::try_from(i % 251).unwrap_or(0)).collect::<Vec<u8>>()))
+                    }
+                    (_, Some(text), _) => Ok(::bytes::Bytes::from(text.to_string())),
+                    (_, _, Some("aborted")) => Err(StreamError::Aborted),
+                    _ => Err(StreamError::Cut),
+                };
+                let _ = sender.try_send(item);
+            }
+            if spec["open"].as_bool() == Some(true) {
+                self.keep_incoming_open(sender);
+            }
+            let limit = spec["limit"].as_u64().unwrap_or(u64::MAX);
+            streams.add_incoming(Incoming { chunks: receiver, limit, seen: 0 })
+        };
+        format!(r#"{{"stream":{id}}}"#)
     }
 
     /// The places that calls hold on each thread.

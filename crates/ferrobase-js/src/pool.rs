@@ -692,8 +692,30 @@ impl Pool {
 
     /// Records `text` with the requests of the calls: a step of the pool that a test waits for.
     #[cfg(feature = "test-support")]
-    pub(crate) fn note_for_tests(&self, text: &str) {
+    pub fn note_for_tests(&self, text: &str) {
         self.shared.threads.note_for_tests(text, &self.shared.changes);
+    }
+
+    /// The next chunk that the JS wrote to the last `Outgoing` of `__test.outgoing()`; `None` when the JS ended the
+    /// stream (or no `Outgoing` was made). It waits for the chunk.
+    ///
+    /// # Panics
+    ///
+    /// No chunk came in [`WAIT_GUARD`], or the stream gave an error.
+    #[cfg(feature = "test-support")]
+    pub fn outgoing_chunk_for_tests(&self) -> Option<Vec<u8>> {
+        let mut receiver = self.shared.threads.take_outgoing()?;
+        let waited = match tokio::runtime::Builder::new_current_thread().enable_time().build() {
+            Ok(runtime) => runtime.block_on(async { tokio::time::timeout(WAIT_GUARD, receiver.recv()).await }),
+            Err(error) => panic!("outgoing_chunk_for_tests: no runtime: {error}"),
+        };
+        let Ok(chunk) = waited else { panic!("outgoing_chunk_for_tests: no chunk came in {WAIT_GUARD:?}") };
+        self.shared.threads.keep_outgoing(receiver);
+        match chunk {
+            Some(Ok(bytes)) => Some(bytes.to_vec()),
+            Some(Err(error)) => panic!("outgoing_chunk_for_tests: the stream gave an error: {error}"),
+            None => None,
+        }
     }
 
     /// The text of each request of the shared calls so far.

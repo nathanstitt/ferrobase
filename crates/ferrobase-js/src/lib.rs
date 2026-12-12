@@ -59,6 +59,7 @@ pub use runtime::{
 #[cfg(feature = "test-support")]
 pub use shared::SharedTestCounts;
 pub use shared::{CallError, Class, Place, TopCall, TopTarget};
+pub use side::CHUNK_BYTES;
 pub use stack::{MAX_MAP_BYTES, StackMap};
 pub use table::{
     Bundle, MAX_ADDRESS_BYTES, MAX_JOB_ATTEMPTS, MAX_JOB_NAME_BYTES, MAX_OPERATION_BYTES, MAX_POSITION_BYTES, MAX_REGISTRATIONS,
