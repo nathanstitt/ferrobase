@@ -390,15 +390,16 @@ async function enqueue(name, payload, options) {
 // `kv` (plan 3b, rulings 20 and 21): the key-value store of the package. In a transaction (`db.transaction`, a hook) a set
 // or a delete is part of it; outside, it is its own small write. A guard and the load get `unavailable_here`. The
 // request has no prototype and only primitive values, so that no `toJSON` of `Object.prototype` or `Array.prototype`
-// can rewrite it: the value goes as JSON text that `kvJson` writes itself, and the package is not in the request (Rust
-// adds it). Rust checks each limit again.
+// can rewrite it: the value goes as JSON text of `plainValue`'s copy, and the package is not in the request (Rust adds it).
+// Rust checks each limit again.
 const MAX_KV_KEY_BYTES = 512
 const MAX_KV_VALUE_BYTES = 64 * 1024
 const MAX_KV_LIST = 1000
 const MAX_KV_TTL = 30 * 86_400_000
 // Deeper than this is refused as a value that cannot be stored (it also stops a cycle).
-const MAX_KV_DEPTH = 64
+const MAX_VALUE_DEPTH = 64
 const NumberIsInteger = Number.isInteger
+const ObjectSetPrototypeOf = Object.setPrototypeOf
 
 export const kv = ObjectFreeze({
     get: inCallOnly('kv.get', kvGet),
@@ -427,37 +428,6 @@ function kvKey(key) {
     return key
 }
 
-/**
- * The JSON text of `value`: null, a boolean, a finite number, a string, an array or a plain object of those. It is
- * written here, not by `JSON.stringify` over the objects of the app, which would call a `toJSON` of the app.
- */
-function kvJson(value, depth) {
-    if (value === null) return 'null'
-    const type = typeof value
-    if (type === 'string') return JSONStringify(value)
-    if (type === 'boolean') return value ? 'true' : 'false'
-    if (type === 'number') {
-        if (!NumberIsFinite(value)) throw invalidRow('value', 'is not a finite number')
-        return JSONStringify(value)
-    }
-    if (type !== 'object') throw invalidRow('value', `is ${type === 'undefined' ? 'undefined' : 'a ' + type}`)
-    if (depth > MAX_KV_DEPTH) throw invalidRow('value', `is nested deeper than ${MAX_KV_DEPTH} levels, or has a cycle`)
-    let text = ''
-    if (ArrayIsArray(value)) {
-        for (let i = 0; i < value.length; i++) text += (i === 0 ? '' : ',') + kvJson(value[i], depth + 1)
-        return '[' + text + ']'
-    }
-    if (!isPlainObject(value)) throw invalidRow('value', 'is not a plain object or an array')
-    const keys = ReflectOwnKeys(value)
-    let first = true
-    for (let i = 0; i < keys.length; i++) {
-        if (typeof keys[i] !== 'string') continue
-        text += (first ? '' : ',') + JSONStringify(keys[i]) + ':' + kvJson(value[keys[i]], depth + 1)
-        first = false
-    }
-    return '{' + text + '}'
-}
-
 /** The options of `kv.set` and `kv.list`: an object, or none. */
 function kvOptions(name, options) {
     if (options !== undefined && (options === null || typeof options !== 'object')) throw typeError(name, 'the options must be an object')
@@ -482,7 +452,7 @@ async function kvSet(key, value, options) {
     const ifAbsent = options === undefined || options.ifAbsent === undefined ? false : options.ifAbsent
     if (typeof ifAbsent !== 'boolean') throw typeError('kv.set', 'ifAbsent must be true or false')
     const checked = kvKey(key)
-    const json = kvJson(value, 0)
+    const json = JSONStringify(plainValue(value, 'value'))
     if (utf8Bytes(json) > MAX_KV_VALUE_BYTES) {
         throw new FerrobaseError('invalid_row', `the value of a KV row must be JSON of at most ${MAX_KV_VALUE_BYTES} bytes`, { field: 'value' })
     }
@@ -666,34 +636,63 @@ function isPlainObject(value) {
  * `Map`) throws `invalid_row` with the field.
  */
 function plainValue(value, field) {
+    return safeCopy(value, 0, field)
+}
+
+/** An array with no prototype: `JSON.stringify` still writes it as an array, and no `toJSON` of `Array.prototype` is seen. */
+function nullList() {
+    return ObjectSetPrototypeOf([], null)
+}
+
+/**
+ * The one deep copy of a value that goes to Rust, into objects and arrays with no prototype, so that a `toJSON` that app
+ * code put on `Object.prototype` or `Array.prototype` cannot rewrite what is written. With a `field` it is strict (the
+ * writer of `plainValue`: only JSON values, else `invalid_row`); with no field it is the copy of `ask`, which keeps the
+ * result of `JSON.stringify` as it was: an `undefined`, a function or a symbol is left out of an object and is `null` in
+ * an array, and a value of another kind (a `Date`, a `bigint`) is kept as it is. A value nested deeper than
+ * `MAX_VALUE_DEPTH` (also a cycle) is `invalid_row`.
+ */
+function safeCopy(value, depth, field) {
     if (value === null) return null
     const type = typeof value
     if (type === 'string' || type === 'boolean') return value
     if (type === 'number') {
-        if (!NumberIsFinite(value)) throw invalidRow(field, 'is not a finite number')
+        if (field !== null && !NumberIsFinite(value)) throw invalidRow(field, 'is not a finite number')
         return value
     }
-    if (type === 'object' && ArrayIsArray(value)) {
-        const list = []
-        for (let i = 0; i < value.length; i++) append(list, plainValue(value[i], field))
+    if (type !== 'object') {
+        if (field !== null) throw invalidRow(field, `is ${type === 'undefined' ? 'undefined' : 'a ' + type}`)
+        return value
+    }
+    const isArray = ArrayIsArray(value)
+    if (!isArray && !isPlainObject(value)) {
+        if (field !== null) throw invalidRow(field, 'is not a plain object or an array')
+        return value
+    }
+    if (depth > MAX_VALUE_DEPTH) throw invalidRow(field === null ? 'request' : field, `is nested deeper than ${MAX_VALUE_DEPTH} levels, or has a cycle`)
+    if (isArray) {
+        const list = nullList()
+        for (let i = 0; i < value.length; i++) {
+            const item = safeCopy(value[i], depth + 1, field)
+            append(list, field === null && (item === undefined || typeof item === 'function' || typeof item === 'symbol') ? null : item)
+        }
         return list
     }
-    if (type === 'object') {
-        if (!isPlainObject(value)) throw invalidRow(field, 'is not a plain object or an array')
-        const object = {}
-        const keys = ReflectOwnKeys(value)
-        for (let i = 0; i < keys.length; i++) {
-            if (typeof keys[i] === 'string') defineValue(object, keys[i], plainValue(value[keys[i]], field))
-        }
-        return object
+    const object = { __proto__: null }
+    const keys = ReflectOwnKeys(value)
+    for (let i = 0; i < keys.length; i++) {
+        if (typeof keys[i] !== 'string') continue
+        const item = safeCopy(value[keys[i]], depth + 1, field)
+        if (field === null && (item === undefined || typeof item === 'function' || typeof item === 'symbol')) continue
+        defineValue(object, keys[i], item)
     }
-    throw invalidRow(field, `is ${type === 'undefined' ? 'undefined' : 'a ' + type}`)
+    return object
 }
 
 /** A record for the data core: an object whose values pass the strict writer. */
 function recordValue(name, record) {
     if (!isPlainObject(record)) throw typeError(name, 'the record must be a plain object')
-    const out = {}
+    const out = { __proto__: null }
     const keys = ReflectOwnKeys(record)
     for (let i = 0; i < keys.length; i++) {
         if (typeof keys[i] === 'string') defineValue(out, keys[i], plainValue(record[keys[i]], keys[i]))
@@ -786,11 +785,9 @@ function opValue(name, item) {
  * says that the job run diverged (spec 11.4) makes the ids of the rest of the run random.
  */
 async function ask(message) {
-    // The request itself has no prototype, so that a `toJSON` that the app put on `Object.prototype` cannot rewrite it (its
-    // nested values, a list of ops or a filter, are still the app's to reach: only the flat requests are safe from it).
-    const request = { __proto__: null }
-    const keys = ReflectOwnKeys(message)
-    for (let i = 0; i < keys.length; i++) defineValue(request, keys[i], message[keys[i]])
+    // The request and each value nested in it are copied into objects and arrays with no prototype, so that a `toJSON` that
+    // the app put on `Object.prototype` or `Array.prototype` cannot rewrite them.
+    const request = safeCopy(message, 0, null)
     const answer = JSONParse(await native.request(JSONStringify(request)))
     if (answer.diverged === true) jobRunId = null
     if (answer.error !== undefined) {

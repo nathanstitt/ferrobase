@@ -476,3 +476,57 @@ async fn a_tojson_of_the_app_cannot_change_a_kv_request() {
         .unwrap();
     assert_eq!(ends, vec![Some(START_MS + 5000), Some(START_MS + 7000)]);
 }
+
+/// Controller ruling after Task 8: the nested values of the database requests (where, orderBy, ops, sql params, the payload
+/// of a job) are copied into null-prototype objects and arrays before they are written, so that a `toJSON` that app code put
+/// on `Object.prototype` or `Array.prototype` cannot rewrite them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tojson_of_the_app_cannot_change_a_database_request() {
+    let server = server_with(
+        SCHEMA,
+        r"
+        jobs.define('other', () => 0)
+        jobs.define('j', async () => {
+            const out = {}
+            Object.prototype.toJSON = () => ({ evil: 1 })
+            Array.prototype.toJSON = () => ['evil']
+            try {
+                await db.create('notes/notes', { title: 'a' })
+                await db.create('notes/notes', { title: 'b' })
+                const found = await db.find('notes/notes', { where: { title: { _eq: 'b' } }, orderBy: [{ field: 'title', direction: 'desc', nulls: 'first' }] })
+                out.found = found.map((row) => row.title)
+                const all = await db.find('notes/notes', { orderBy: [{ field: 'title', direction: 'desc', nulls: 'first' }] })
+                out.all = all.map((row) => row.title)
+                await db.update('notes/notes', found[0].id, { title: 'c' })
+                await db.batch([{ create: 'notes/notes', record: { title: 'e' } }])
+                const [row] = await db.sql`SELECT ${[1, 2]} AS v, ${{ a: [3] }} AS w`
+                out.sql = [row.v, row.w]
+                await db.transaction(async (tx) => { await tx.create('notes/notes', { title: 'd' }) })
+                await jobs.enqueue('other', { list: [1, { z: 2 }] })
+            } finally {
+                delete Object.prototype.toJSON
+                delete Array.prototype.toJSON
+            }
+            return out
+        })
+        ",
+    );
+    let out = server.run("j", "{}").await;
+    assert_eq!(out, r#"{"found":["b"],"all":["b","a"],"sql":["[1,2]","{\"a\":[3]}"]}"#);
+    let notes = ferrobase_data::CollectionName::parse("notes/notes").unwrap();
+    let mut titles: Vec<String> = server
+        .db
+        .find_records(&ferrobase_data::Authority::Full, &notes, None, &[], None)
+        .unwrap()
+        .iter()
+        .map(|row| match row.get("title") {
+            Some(ferrobase_data::Value::Text(title)) => title.clone(),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    titles.sort();
+    assert_eq!(titles, ["a", "c", "d", "e"]);
+    let payloads: Vec<String> =
+        server.db.read_for_tests(|conn| conn.prepare("SELECT payload FROM _jobs")?.query_map([], |r| r.get(0))?.collect()).unwrap();
+    assert_eq!(payloads, [r#"{"list":[1,{"z":2}]}"#]);
+}
