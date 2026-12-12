@@ -67,6 +67,29 @@ check "check release refuses an Info.plist with NSAllowsLocalNetworking" \
     "$(no_if ios_network_check release "$DEBUG" 2> /dev/null)"
 check "check debug refuses an Info.plist with no NSAllowsLocalNetworking" \
     "$(no_if ios_network_check debug "$RELEASE" 2> /dev/null)"
+# TLS review of Task 32, item 7: the other ways to allow plain HTTP to the dev server are refused in a release binary.
+ats() { # ats <file> <the inner keys of NSAppTransportSecurity>
+    printf '%s\n' '<?xml version="1.0" encoding="UTF-8"?>' \
+        '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">' \
+        "<plist version=\"1.0\"><dict><key>NSAppTransportSecurity</key><dict>$2</dict></dict></plist>" > "$1"
+}
+exception() { # exception <domain> <key>: an exception domain with <key> true
+    printf '<key>NSExceptionDomains</key><dict><key>%s</key><dict><key>%s</key><true/></dict></dict>' "$1" "$2"
+}
+ats "$WORK/arbitrary.plist" '<key>NSAllowsArbitraryLoads</key><true/>'
+check "check release refuses NSAllowsArbitraryLoads true" "$(no_if ios_network_check release "$WORK/arbitrary.plist" 2> /dev/null)"
+for domain in localhost my-mac.local local 192.168.1.2 10.0.2.2; do
+    ats "$WORK/exception.plist" "$(exception "$domain" NSExceptionAllowsInsecureHTTPLoads)"
+    check "check release refuses NSExceptionAllowsInsecureHTTPLoads for $domain" \
+        "$(no_if ios_network_check release "$WORK/exception.plist" 2> /dev/null)"
+done
+ats "$WORK/exception.plist" "$(exception local NSAllowsLocalNetworking)"
+check "check release refuses NSAllowsLocalNetworking in an exception domain" \
+    "$(no_if ios_network_check release "$WORK/exception.plist" 2> /dev/null)"
+ats "$WORK/exception.plist" "$(exception example.com NSExceptionAllowsInsecureHTTPLoads)"
+check "check release keeps an exception of a public name (not the dev server)" \
+    "$(yes_if ios_network_check release "$WORK/exception.plist" 2> /dev/null)"
+
 check "check refuses a file that is not a plist" "$(no_if ios_network_check release "$WORK/missing.plist" 2> /dev/null)"
 check "an unknown configuration is an error" "$(no_if ios_network_for_config profile "$DEBUG" 2> /dev/null)"
 
