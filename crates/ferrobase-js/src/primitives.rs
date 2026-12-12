@@ -17,7 +17,7 @@ use ferrobase_data::{
 };
 use serde_json::{Map, Value, json};
 
-use crate::{Pool, SessionFor};
+use crate::{Lease, Pool, SessionFor};
 
 /// Where a call is, for the route of its requests and for the writer scope (spec 8.6). It is a state of one call.
 pub(crate) enum CallScope {
@@ -587,20 +587,17 @@ impl Drop for AbandonOnDrop {
     }
 }
 
-/// `db.transaction` (spec 8.5, the lock order of spec 8.2): the server session first, on the blocking pool; then the
-/// command to the writer, whose "begun" the caller awaits. When the call ends first (its future is dropped), the
-/// blocking task drops the handle as soon as the writer gives it, and the writer rolls the transaction back.
+/// `db.transaction` (spec 8.5, the lock order of spec 8.2): the server session first (a wait that holds no thread, spec
+/// 7.5); then the command to the writer, whose "begun" the caller awaits. When the call ends first (its future is
+/// dropped), the blocking task drops the handle as soon as the writer gives it, and the writer rolls the transaction
+/// back.
 async fn begin(outside: &Outside) -> Result<TxHandle, DbError> {
-    let (pool, ends) = (outside.pool.clone(), outside.ends);
-    let session = blocking(move || {
-        let session: Box<dyn HookSession> = match pool.server_session(SessionFor::Transaction, ends) {
-            Ok(Some(lease)) => Box::new(lease),
-            Ok(None) => pool.no_hooks_session(),
-            Err(_) => return Err(busy("transaction")),
-        };
-        Ok(session)
-    })
-    .await?;
+    let pool = &outside.pool;
+    let session: Box<dyn HookSession> = match pool.server_session(SessionFor::Transaction, outside.ends).await {
+        Ok(Some(lease)) => Box::new(lease),
+        Ok(None) => pool.no_hooks_session(),
+        Err(_) => return Err(busy("transaction")),
+    };
     let gone = Gone::new();
     let (flag, database, origin) = (gone.0.clone(), outside.database.clone(), outside.origin.clone());
     let begun = blocking(move || {
@@ -668,7 +665,7 @@ async fn outside_request(outside: &Outside, request: TxRequest, key: Option<JobW
             let claim = AbandonOnDrop(outside.claim.clone());
             let held = claim.0.clone();
             let target = Target { authority, origin, ops, key, run: outside.job.clone(), generated };
-            let written = blocking(move || write(&pool, &database, target, ends, &held)).await;
+            let written = write(pool, database, target, ends, held).await;
             drop(claim);
             written
         }
@@ -744,15 +741,46 @@ fn creates_as_updates(database: &Database, run: &JobRun, ops: &mut [Op], generat
     Ok(())
 }
 
-/// A record write of a call outside a transaction (spec 8.4): a server session when a hook can run; with it and a
-/// user, the guards; then the write. When the call gave `claim` up (it ended), nothing is written: before the session,
-/// before the write, and in the writer's queue. A write of a job run has a key (plan 2, Task 2B): a key that is stored
-/// gives its stored answer with no session and no guard; a refusal of a guard is stored with the key. A key whose
-/// order number holds another write is a divergence (spec 11.4): the write goes out as a new write with no key.
-fn write(pool: &Arc<Pool>, database: &Database, target: Target, ends: Instant, claim: &Arc<WriteClaim>) -> Result<TxReply, DbError> {
+/// A record write of a call outside a transaction (spec 8.4): the reads before the session, on the blocking pool; a
+/// server session when a hook can run (a wait that holds no thread, spec 7.5); with it and a user, the guards, and then
+/// the write, on the blocking pool. When the call gave `claim` up (it ended), nothing is written: before the session,
+/// before the write, and in the writer's queue; a call that ends while its write waits for a session drops this future,
+/// and its place in the line with it. A write of a job run has a key (plan 2, Task 2B): a key that is stored gives its
+/// stored answer with no session and no guard; a refusal of a guard is stored with the key. A key whose order number
+/// holds another write is a divergence (spec 11.4): the write goes out as a new write with no key.
+async fn write(
+    pool: Arc<Pool>,
+    database: Arc<Database>,
+    target: Target,
+    ends: Instant,
+    claim: Arc<WriteClaim>,
+) -> Result<TxReply, DbError> {
+    let read = (database.clone(), claim.clone());
+    let ready = blocking(move || before_session(&read.0, target, &read.1)).await?;
+    let session =
+        if ready.replayed { None } else { pool.server_session(SessionFor::Write(&ready.ops), ends).await.map_err(|_| busy("write"))? };
+    blocking(move || with_session(&pool, &database, ready, session, ends, &claim)).await
+}
+
+/// A record write after the reads of `before_session`: its ops (some creates of a run again can be updates now), its
+/// key (`None` after a divergence), and whether the key is stored (a replay takes no session).
+struct Ready {
+    authority: Authority,
+    origin: Origin,
+    ops: Vec<Op>,
+    key: Option<JobWriteKey>,
+    replayed: bool,
+}
+
+/// The error of a write whose call ended before it ran.
+fn ended() -> DbError {
+    error("hook_timeout", "the call ended before its write ran")
+}
+
+/// The reads of a record write before its server session: the stored answer of its key, and the creates of a run
+/// again (see `write`).
+fn before_session(database: &Database, target: Target, claim: &Arc<WriteClaim>) -> Result<Ready, DbError> {
     let Target { authority, origin, mut ops, key, run, generated } = target;
-    let authority = &authority;
-    let ended = || error("hook_timeout", "the call ended before its write ran");
     if claim.is_gone() {
         return Err(ended());
     }
@@ -760,7 +788,7 @@ fn write(pool: &Arc<Pool>, database: &Database, target: Target, ends: Instant, c
     // and the writer gives its stored answer (the records as they were at the commit). Only this run writes the keys of
     // its job, so the writer finds what this read finds.
     let stored = match &key {
-        Some(key) => database.stored_job_answer(key, authority, &ops).map_err(|cause| DbError::from(&cause))?,
+        Some(key) => database.stored_job_answer(key, &authority, &ops).map_err(|cause| DbError::from(&cause))?,
         None => None,
     };
     let (key, replayed) = match (stored, key, &run) {
@@ -774,7 +802,20 @@ fn write(pool: &Arc<Pool>, database: &Database, target: Target, ends: Instant, c
     if let Some(run) = run.as_ref().filter(|run| run.has_diverged()) {
         creates_as_updates(database, run, &mut ops, &generated)?;
     }
-    let mut session = if replayed { None } else { pool.server_session(SessionFor::Write(&ops), ends).map_err(|_| busy("write"))? };
+    Ok(Ready { authority, origin, ops, key, replayed })
+}
+
+/// The guards (with a session and a user) and the write of a record write, on the blocking pool (see `write`).
+fn with_session(
+    pool: &Arc<Pool>,
+    database: &Database,
+    ready: Ready,
+    mut session: Option<Lease>,
+    ends: Instant,
+    claim: &Arc<WriteClaim>,
+) -> Result<TxReply, DbError> {
+    let Ready { authority, origin, ops, key, .. } = ready;
+    let authority = &authority;
     if let (Some(lease), Authority::User(user)) = (session.as_mut(), authority) {
         let ids: Vec<(CollectionName, RowId)> = ops
             .iter()

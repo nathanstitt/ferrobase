@@ -1743,3 +1743,31 @@ fn an_enqueue_of_a_dropped_call_adds_no_row() {
     server.seed(vec![insert(note("c2", "alice", false, "after"))]);
     assert!(server.job_rows().is_empty(), "an enqueue of a dropped call added its row");
 }
+
+/// Final review of 3a, item 5 (spec 7.5): a write of a call that waits for a server session holds no thread of the
+/// blocking pool. The runtime of the calls has one blocking thread. The test holds the one server session; three jobs
+/// each wait for one to create a note (a `before` hook runs on it), and a fourth job reads, which runs on the blocking
+/// pool. The read ends while the writes wait; then the session is free and the writes end. Mutation: the wait on the
+/// blocking pool (the old `blocking(server_session)`) → the first write holds the one blocking thread, the other writes
+/// never reach the line, and the test fails at the hang guard of `wait_for`.
+#[test]
+fn a_write_that_waits_for_a_server_session_holds_no_blocking_thread() {
+    let owner = test_id("alice");
+    let server = server(&format!(
+        "hooks.before('notes/notes', 'create', () => {{}})
+jobs.define('write', async () => {{ await db.create('notes/notes', {{ owner: '{owner}', private: false, title: 'w' }}) }})
+jobs.define('read', async () => (await db.get('notes/notes', '{}')) === null ? 'none' : 'some')
+",
+        test_id("nothing")
+    ));
+    let held = server.pool.server_session_blocking(ferrobase_js::SessionFor::Transaction, support::far()).unwrap().expect("a session");
+    let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).max_blocking_threads(1).enable_all().build().unwrap();
+    let writes: Vec<_> = (0..3).map(|_| server.job(&runtime, "write", "null")).collect();
+    wait_for(&server.pool, |counts| counts.waiting_server_sessions == 3);
+    assert_eq!(within_guard(&server.job(&runtime, "read", "null"), "the read"), Ok("\"none\"".to_string()));
+    drop(held);
+    for write in &writes {
+        assert_eq!(within_guard(write, "a write"), Ok("null".to_string()));
+    }
+    assert_eq!(server.pool.counts().waiting_server_sessions, 0);
+}

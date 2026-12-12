@@ -116,7 +116,7 @@ fn take_on_thread(pool: &Arc<Pool>, kind: Kind, number: usize, answers: &Sender<
     std::thread::spawn(move || {
         let (answer, lease) = match kind {
             Kind::Client => answer_of(pool.lease().map(Some)),
-            Kind::Server => answer_of(pool.server_session(SessionFor::Transaction, far())),
+            Kind::Server => answer_of(pool.server_session_blocking(SessionFor::Transaction, far())),
         };
         let _ = answers.send((number, answer));
         let _ = released.recv();
@@ -129,12 +129,12 @@ fn take_on_thread(pool: &Arc<Pool>, kind: Kind, number: usize, answers: &Sender<
 /// hang guard.
 fn server_answer(pool: &Arc<Pool>, what: &'static [Op], until: Instant) -> Receiver<Answer> {
     let pool = pool.clone();
-    on_thread(move || answer_of(pool.server_session(SessionFor::Write(what), until)).0)
+    on_thread(move || answer_of(pool.server_session_blocking(SessionFor::Write(what), until)).0)
 }
 
 fn transaction_answer(pool: &Arc<Pool>, until: Instant) -> Receiver<Answer> {
     let pool = pool.clone();
-    on_thread(move || answer_of(pool.server_session(SessionFor::Transaction, until)).0)
+    on_thread(move || answer_of(pool.server_session_blocking(SessionFor::Transaction, until)).0)
 }
 
 fn leaked(ops: Vec<Op>) -> &'static [Op] {
@@ -174,7 +174,7 @@ fn a_write_of_a_collection_with_no_hook_takes_no_session() {
 #[test]
 fn at_most_server_sessions_write_runtimes_serve_calls_of_shared_threads() {
     let (pool, _timer) = gated(settings(2, 1, 10));
-    let first = pool.server_session(SessionFor::Transaction, far());
+    let first = pool.server_session_blocking(SessionFor::Transaction, far());
     let (answer, first) = answer_of(first);
     assert_eq!(answer, Answer::Granted);
     let (answers, answered) = channel();
@@ -301,7 +301,7 @@ fn a_server_session_runs_a_hook_by_its_index_on_its_write_runtime() {
     let mut client = pool.lease().unwrap_or_else(|Busy| panic!("no client lease"));
     assert_eq!(title_of(&mut client), Some(Value::Text("1".to_string())));
     drop(client);
-    let mut server = match pool.server_session(SessionFor::Write(&create_note()), far()) {
+    let mut server = match pool.server_session_blocking(SessionFor::Write(&create_note()), far()) {
         Ok(Some(lease)) => lease,
         Ok(None) => panic!("a create with a before hook took no session"),
         Err(Busy) => panic!("no server session"),
@@ -415,7 +415,7 @@ hooks.before('notes/notes', 'create', () => { __test.mark('inner'); for (;;) {} 
         settings(2, 1, 10),
         &timer,
     );
-    let session = match pool.server_session(SessionFor::Transaction, far()) {
+    let session = match pool.server_session_blocking(SessionFor::Transaction, far()) {
         Ok(Some(lease)) => lease,
         other => panic!("no server session: {:?}", other.map(|lease| lease.is_some())),
     };
@@ -452,10 +452,10 @@ fn a_drop_of_a_server_session_that_races_a_give_up_keeps_the_cap_and_the_counts(
     let wait = Duration::from_millis(1);
     let mut answers = Vec::new();
     for order in ["give-up first", "drop first", "one wake"] {
-        let held = pool.server_session(SessionFor::Transaction, far()).unwrap().unwrap();
+        let held = pool.server_session_blocking(SessionFor::Transaction, far()).unwrap().unwrap();
         let waiter = pool.clone();
         let until = timer.now() + wait;
-        let answer = on_thread(move || waiter.server_session(SessionFor::Transaction, until).map(|lease| lease.is_some()));
+        let answer = on_thread(move || waiter.server_session_blocking(SessionFor::Transaction, until).map(|lease| lease.is_some()));
         pool.wait_for_counts(|counts| counts.waiting_server_sessions == 1);
         match order {
             "give-up first" => {
@@ -504,7 +504,7 @@ fn the_cap_holds_while_many_server_sessions_come_and_go() {
                         pool.wake_limits_for_tests();
                         timer.now() + Duration::from_micros(50)
                     };
-                    match pool.server_session(SessionFor::Transaction, until) {
+                    match pool.server_session_blocking(SessionFor::Transaction, until) {
                         Ok(Some(lease)) => {
                             let held = pool.counts().server_sessions;
                             let mut most = most.lock().unwrap();
@@ -530,11 +530,11 @@ fn the_cap_holds_while_many_server_sessions_come_and_go() {
     // give-up path is forced here, with a held step (review 4 of 3a, item 6): the cap is full, a third session waits for
     // it, and the test moves the timer past the end of that wait.
     let churn_give_ups = give_ups.load(std::sync::atomic::Ordering::SeqCst);
-    let full = [pool.server_session(SessionFor::Transaction, far()), pool.server_session(SessionFor::Transaction, far())];
+    let full = [pool.server_session_blocking(SessionFor::Transaction, far()), pool.server_session_blocking(SessionFor::Transaction, far())];
     assert!(full.iter().all(|session| matches!(session, Ok(Some(_)))), "the cap of 2 is free after the churn");
     let until = timer.now() + Duration::from_millis(1);
     let waiter = pool.clone();
-    let third = on_thread(move || waiter.server_session(SessionFor::Transaction, until).is_err());
+    let third = on_thread(move || waiter.server_session_blocking(SessionFor::Transaction, until).is_err());
     pool.wait_for_counts(|counts| counts.waiting_server_sessions == 1);
     timer.advance(Duration::from_millis(1));
     pool.wake_limits_for_tests();
@@ -549,12 +549,12 @@ fn a_caller_that_panics_with_a_server_session_frees_it() {
     let (pool, _timer) = capped(2, 1);
     let caller = pool.clone();
     let ended = std::thread::spawn(move || {
-        let _lease = caller.server_session(SessionFor::Transaction, far()).unwrap().unwrap();
+        let _lease = caller.server_session_blocking(SessionFor::Transaction, far()).unwrap().unwrap();
         panic!("the caller panics while it holds its server session");
     })
     .join();
     assert!(ended.is_err());
     let counts = pool.counts();
     assert_eq!((counts.server_sessions, counts.free_write), (0, 2), "{counts:?}");
-    assert!(pool.server_session(SessionFor::Transaction, far()).unwrap().is_some());
+    assert!(pool.server_session_blocking(SessionFor::Transaction, far()).unwrap().is_some());
 }

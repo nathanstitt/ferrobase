@@ -911,25 +911,29 @@ impl Pool {
     }
 
     /// A write runtime for the guards and hooks of a write or a transaction that a call on a shared thread makes (spec
-    /// sections 7.5, 8.4 and 8.5). `Ok(None)`: no hook can run, so no runtime is taken. It blocks until `until` at
+    /// sections 7.5, 8.4 and 8.5). `Ok(None)`: no hook can run, so no runtime is taken. It waits until `until` at
     /// most (on the clock of the pool's timer), and `queue_wait` at most. At most `server_sessions` such leases are
     /// held at one time; one beyond that number waits, also when a write runtime is free, and it joins the arrival
     /// order of the queue when one of its kind ends. A waiting server session does not count in `queue_limit`.
     ///
-    /// The caller blocks, so an async caller runs it on its blocking pool. A caller takes its server session before
-    /// its command goes to the writer, and never while its command holds the writer (the lock order of spec 8.2).
+    /// The wait is a future on an event of the queue: it holds no thread (spec 7.5). Only the start of a new thread for
+    /// a slot whose thread ended runs on tokio's blocking pool, as it loads the bundle. A caller takes its server session
+    /// before its command goes to the writer, and never while its command holds the writer (the lock order of spec
+    /// 8.2). A drop of the future while it waits takes its place in the line away.
     ///
     /// # Errors
     ///
     /// `Busy`: `until` is past, the wait ended, the pool is dropped, or the new thread of a slot whose thread ended
     /// did not start.
-    pub fn server_session(self: &Arc<Self>, what: SessionFor<'_>, until: Instant) -> Result<Option<Lease>, Busy> {
+    pub async fn server_session(self: &Arc<Self>, what: SessionFor<'_>, until: Instant) -> Result<Option<Lease>, Busy> {
         // The hooks of the current generation, whatever the generation of the call (spec 7.6; spec 18.1, Q25).
-        let current = self.shared.current();
-        let hooks = &current.registrations.hooks;
-        let needed = match what {
-            SessionFor::Write(ops) => needs_session(hooks, ops),
-            SessionFor::Transaction => transaction_needs_session(hooks),
+        let needed = {
+            let current = self.shared.current();
+            let hooks = &current.registrations.hooks;
+            match what {
+                SessionFor::Write(ops) => needs_session(hooks, ops),
+                SessionFor::Transaction => transaction_needs_session(hooks),
+            }
         };
         if !needed {
             return Ok(None);
@@ -940,7 +944,26 @@ impl Pool {
         if rest.is_zero() {
             return Err(Busy);
         }
-        self.take_lease(Kind::Server, rest.min(self.shared.queue_wait)).map(Some)
+        let shared = self.shared.clone();
+        let grant = shared.queue.take_async(Kind::Server, shared.queue_limit, rest.min(shared.queue_wait), shared.timer.as_ref()).await?;
+        match grant {
+            Grant::Live { .. } => Pool::lease_of(&shared, grant, Kind::Server).map(Some),
+            // A panic of the start is `Busy`, as a start that failed.
+            Grant::Dead { .. } => {
+                tokio::task::spawn_blocking(move || Pool::lease_of(&shared, grant, Kind::Server)).await.map_err(|_| Busy)?.map(Some)
+            }
+        }
+    }
+
+    /// `server_session` for a caller with no async context: it blocks the thread on a runtime of its own. For tests.
+    ///
+    /// # Errors
+    ///
+    /// As `server_session`; also `Busy` when the runtime does not start.
+    #[cfg(feature = "test-support")]
+    pub fn server_session_blocking(self: &Arc<Self>, what: SessionFor<'_>, until: Instant) -> Result<Option<Lease>, Busy> {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|_| Busy)?;
+        runtime.block_on(self.server_session(what, until))
     }
 
     /// A session with the table of the pool and no runtime, for a transaction when `server_session` gave `None`: the
@@ -966,7 +989,14 @@ impl Pool {
     /// not keep the pool alive.
     fn take_lease(&self, kind: Kind, wait: Duration) -> Result<Lease, Busy> {
         let shared = &self.shared;
-        let (slot, thread, generation) = match shared.queue.take(kind, shared.queue_limit, wait, shared.timer.as_ref())? {
+        let grant = shared.queue.take(kind, shared.queue_limit, wait, shared.timer.as_ref())?;
+        Pool::lease_of(shared, grant, kind)
+    }
+
+    /// The lease of `grant` for a session of `kind`. A slot whose thread ended gets a new thread first: a load of the
+    /// bundle, which blocks.
+    fn lease_of(shared: &Arc<Shared>, grant: Grant, kind: Kind) -> Result<Lease, Busy> {
+        let (slot, thread, generation) = match grant {
             Grant::Live { slot, thread, generation } => (slot, thread, generation),
             Grant::Dead { slot, generation } => match shared.restart(&generation) {
                 Ok(thread) => match shared.queue.install(slot, thread) {

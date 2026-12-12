@@ -1,8 +1,10 @@
 //! The queue of the write runtimes (docs/specs/2026-12-06-js-runtime-3-design.md, section 7.5): the slots of the
 //! write runtimes, which of them a session holds, and the sessions that wait for one, in arrival order.
 //!
-//! A session that waits sleeps on a condition variable with the rest of its wait as the limit: an event with a limit,
-//! not a poll. Only the session at the head of the line takes a free slot, so the grants come in arrival order.
+//! A session that waits sleeps on an event with the rest of its wait as the limit, not a poll: a client session (whose
+//! batch holds a blocking thread already) on a condition variable, a server session on a `Notify` in a future that
+//! holds no thread (spec 7.5). Only the session at the head of the line takes a free slot, so the grants come in
+//! arrival order.
 //!
 //! Client sessions and server sessions wait in one line. At most `server_cap` server sessions are in the line or hold
 //! a slot at one time; a server session beyond the cap waits outside the line, with no position in the arrival order,
@@ -207,10 +209,39 @@ pub(crate) struct QueueCounts {
     pub(crate) old: usize,
 }
 
+/// What the first step of a take gave.
+enum Entered<'q> {
+    /// A slot at once.
+    Granted(Grant),
+    /// A ticket in the line or in the wait for the cap, with the lock and the end of the wait (`None`: no end).
+    Waiting { state: MutexGuard<'q, State>, ticket: u64, end: Option<Instant> },
+}
+
+/// A ticket of `Queue::take_async` in the line: a drop of the future while it waits takes the ticket out of the line
+/// (and gives a server session's room in the cap to the next one).
+struct InLine<'q> {
+    queue: &'q Queue,
+    ticket: u64,
+    /// True when `poll` answered: the ticket already left the line.
+    left: bool,
+}
+
+impl Drop for InLine<'_> {
+    fn drop(&mut self) {
+        if !self.left {
+            self.queue.state().leave(self.ticket);
+            self.queue.wake();
+        }
+    }
+}
+
 /// The slots of the write runtimes and the sessions that wait for one.
 pub(crate) struct Queue {
     state: Mutex<State>,
+    /// Wakes the sessions of `take`, which block.
     changed: Condvar,
+    /// Wakes the sessions of `take_async`, which hold no thread.
+    notify: tokio::sync::Notify,
     /// The changes of the pool, for `Pool::wait_for_counts`.
     changes: Arc<Changes>,
     /// Wakes the watchdog of the pool: it logs a count of refusals at the end of its period.
@@ -279,6 +310,7 @@ impl Queue {
                 full: FullLog::default(),
             }),
             changed: Condvar::new(),
+            notify: tokio::sync::Notify::new(),
             changes,
             watch,
         }
@@ -316,6 +348,7 @@ impl Queue {
     /// Wakes the sessions that wait and each wait for the counts.
     fn wake(&self) {
         self.changed.notify_all();
+        self.notify.notify_waiters();
         self.changes.bump();
     }
 
@@ -358,8 +391,74 @@ impl Queue {
     /// within the same `wait`. `Busy` at once when the pool is closed, and for a client session when `limit` client
     /// sessions wait already; `Busy` after the wait. With a held timer (`HookTimer::held`) the wait is on the clock of
     /// `timer`, and no wait ends by real time: a waiting session reads the timer at each wake (`wake_for_tests`).
+    ///
+    /// The caller blocks on a condition variable while it waits: for a client batch, whose sync task holds a blocking
+    /// thread for its whole batch. A server session waits with [`Queue::take_async`], which holds no thread.
     pub(crate) fn take(&self, kind: Kind, limit: usize, wait: Duration, timer: &dyn HookTimer) -> Result<Grant, Busy> {
-        let mut state = self.state();
+        let (mut state, ticket, end) = match self.enter(self.state(), kind, limit, wait, timer)? {
+            Entered::Granted(grant) => return Ok(grant),
+            Entered::Waiting { state, ticket, end } => (state, ticket, end),
+        };
+        let held = ferrobase_data::timer_is_held(timer);
+        loop {
+            if let Some(answer) = self.poll(&mut state, ticket, kind, end, timer) {
+                return answer;
+            }
+            state = match end {
+                // A wait too long for an `Instant` is a wait with no end; a wait on the held timer ends at a wake.
+                None => self.changed.wait(state).unwrap_or_else(PoisonError::into_inner),
+                Some(_) if held => self.changed.wait(state).unwrap_or_else(PoisonError::into_inner),
+                Some(end) => {
+                    let rest = end.saturating_duration_since(Instant::now());
+                    self.changed.wait_timeout(state, rest).unwrap_or_else(PoisonError::into_inner).0
+                }
+            };
+        }
+    }
+
+    /// [`Queue::take`] for a server session, as a future: a session that waits holds no thread (spec 7.5). It waits on
+    /// a `Notify` that each change of the queue wakes, and on the clock of tokio for the end of `wait`. A drop of the
+    /// future while it waits takes its session out of the line.
+    pub(crate) async fn take_async(&self, kind: Kind, limit: usize, wait: Duration, timer: &dyn HookTimer) -> Result<Grant, Busy> {
+        let (ticket, end) = match self.enter(self.state(), kind, limit, wait, timer)? {
+            Entered::Granted(grant) => return Ok(grant),
+            Entered::Waiting { ticket, end, .. } => (ticket, end),
+        };
+        let mut line = InLine { queue: self, ticket, left: false };
+        let held = ferrobase_data::timer_is_held(timer);
+        loop {
+            let notified = self.notify.notified();
+            let mut notified = std::pin::pin!(notified);
+            // Enabled before the state is read: a wake between the read and the await is not lost.
+            notified.as_mut().enable();
+            let answer = self.poll(&mut self.state(), ticket, kind, end, timer);
+            if let Some(answer) = answer {
+                line.left = true;
+                return answer;
+            }
+            match end {
+                Some(end) if !held => {
+                    let at = tokio::time::Instant::from_std(end);
+                    tokio::select! {
+                        () = notified => {}
+                        () = tokio::time::sleep_until(at) => {}
+                    }
+                }
+                _ => notified.await,
+            }
+        }
+    }
+
+    /// The first step of a take, under the lock: a grant at once, a refusal, or a ticket in the line (or in the wait for
+    /// the cap) with the end of its wait.
+    fn enter<'q>(
+        &'q self,
+        mut state: MutexGuard<'q, State>,
+        kind: Kind,
+        limit: usize,
+        wait: Duration,
+        timer: &dyn HookTimer,
+    ) -> Result<Entered<'q>, Busy> {
         // A pool with no server session (one write runtime; review 7 of 3a, item 6) has none to wait for.
         if state.closed || (kind == Kind::Server && state.server_cap == 0) {
             return Err(Busy);
@@ -377,7 +476,7 @@ impl Queue {
                 state.server_held += 1;
             }
             self.wake();
-            return Ok(grant);
+            return Ok(Entered::Granted(grant));
         }
         if kind == Kind::Client && state.clients_waiting() >= limit {
             // A full queue is a `warn` event (spec 12.2, item 5), at most one in each `QUEUE_FULL_LOG_PERIOD` with the
@@ -409,45 +508,37 @@ impl Queue {
         self.wake();
         let held = ferrobase_data::timer_is_held(timer);
         let end = if held { timer.now() } else { Instant::now() }.checked_add(wait);
-        loop {
-            if state.closed {
-                state.leave(ticket);
-                self.wake();
-                return Err(Busy);
-            }
-            if state.waiting.front().is_some_and(|front| front.id == ticket)
-                && let Some(grant) = state.grant()
-            {
-                state.waiting.pop_front();
-                if kind == Kind::Server {
-                    state.server_held += 1;
-                }
-                // The next session of the queue can be at the head now.
-                self.wake();
-                return Ok(grant);
-            }
-            state = match end {
-                // A wait too long for an `Instant` is a wait with no end.
-                None => self.changed.wait(state).unwrap_or_else(PoisonError::into_inner),
-                Some(end) if held => {
-                    if timer.now() >= end {
-                        state.leave(ticket);
-                        self.wake();
-                        return Err(Busy);
-                    }
-                    self.changed.wait(state).unwrap_or_else(PoisonError::into_inner)
-                }
-                Some(end) => {
-                    let rest = end.saturating_duration_since(Instant::now());
-                    if rest.is_zero() {
-                        state.leave(ticket);
-                        self.wake();
-                        return Err(Busy);
-                    }
-                    self.changed.wait_timeout(state, rest).unwrap_or_else(PoisonError::into_inner).0
-                }
-            };
+        Ok(Entered::Waiting { state, ticket, end })
+    }
+
+    /// One look of the session `ticket` at the queue, under the lock: its grant when it is at the head and a slot is
+    /// free; `Busy` when the pool closed or its wait `end` passed (it leaves the line); `None` while it waits. With a
+    /// held timer the end is on the clock of `timer`.
+    fn poll(&self, state: &mut State, ticket: u64, kind: Kind, end: Option<Instant>, timer: &dyn HookTimer) -> Option<Result<Grant, Busy>> {
+        if state.closed {
+            state.leave(ticket);
+            self.wake();
+            return Some(Err(Busy));
         }
+        if state.waiting.front().is_some_and(|front| front.id == ticket)
+            && let Some(grant) = state.grant()
+        {
+            state.waiting.pop_front();
+            if kind == Kind::Server {
+                state.server_held += 1;
+            }
+            // The next session of the queue can be at the head now.
+            self.wake();
+            return Some(Ok(grant));
+        }
+        // A wait too long for an `Instant` is a wait with no end.
+        let now = if ferrobase_data::timer_is_held(timer) { timer.now() } else { Instant::now() };
+        if end.is_some_and(|end| now >= end) {
+            state.leave(ticket);
+            self.wake();
+            return Some(Err(Busy));
+        }
+        None
     }
 
     /// Frees the slot `slot`, which a session of `kind` held; a server session gives its room in the cap to the next
