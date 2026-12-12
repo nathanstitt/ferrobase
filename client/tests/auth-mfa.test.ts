@@ -148,6 +148,14 @@ describe('MFA of a signed-in user', () => {
     })
 })
 
+describe('the wait for a mail', () => {
+    // The wait ends on an event of the server (each mail task ended), not on an event of the file system, which can be
+    // lost: a mail that never comes is an error at once, which names the address.
+    it('a mail that never comes rejects at once and names the address', async () => {
+        await expect(server.lastMail('nobody@example.test', 'otp')).rejects.toThrow(/nobody@example\.test/)
+    })
+})
+
 describe('email OTP', () => {
     it('requestOtp mails a code; verifyOtp signs in; a wrong code is invalid_code', async () => {
         await server.createUser('otto')

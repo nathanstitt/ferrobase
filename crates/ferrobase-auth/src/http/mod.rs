@@ -752,7 +752,14 @@ pub fn api_with_clock(state: HttpState, clock: crate::test_support::ShiftedClock
         let clock = clock.clone();
         async move { Json(serde_json::json!({"now": clock.advance(body.advance_ms)})) }
     });
-    api_with(state, Router::new().route("/_test/clock", route))
+    // `POST /api/auth/_test/mails-settled`: ends when each mail task that started so far has ended, the task of each
+    // R22 request included (`Auth::mails_settled`). A test then reads the capture file once, and waits on no event of
+    // the file system.
+    let mails = post(|axum::extract::State(state): axum::extract::State<HttpState>| async move {
+        state.auth.mails_settled().await;
+        Json(serde_json::json!({}))
+    });
+    api_with(state, Router::new().route("/_test/clock", route).route("/_test/mails-settled", mails))
 }
 
 async fn not_found() -> AuthError {
