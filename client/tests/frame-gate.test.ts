@@ -65,6 +65,23 @@ describe('the frame gate', () => {
         expect(gate.held()).toEqual([])
     })
 
+    // The first `write` of the key property test: Bob's write came before Alice's `hello`, so her `ready` held its
+    // commit, no `commit` frame came to her socket, and the wait for it never ended. A connection whose token source
+    // gives a promise opens its first socket when the token came (1c spec section 25); a drain before that has no socket.
+    it('drain before the first socket of a connection whose token comes later waits for that socket and its hello', async () => {
+        const gate = new FrameGate()
+        let give: (token: string) => void = () => undefined
+        const token = new Promise<string>((resolve) => {
+            give = resolve
+        })
+        const connection = connect({ url: server.wsUrl, auth: () => token, webSocketFactory: gate.factory, pingAfterMs: 1e9 })
+        connections.push(connection)
+        const drained = gate.drain('notes/notes', { title: { _eq: '-barrier-' } })
+        give(await server.tokenFor(testId('alice')))
+        expect(await drained, 'the barrier went after the hello of the first socket and the server answered it').toBe(true)
+        expect(gate.sent.map((held) => held.frame.t)).toEqual(['hello'])
+    })
+
     it('inject gives the client a frame that the server never sent: the answer of a write that waits on the uplink', async () => {
         const gate = new FrameGate({ pass: () => true, holdWrites: true })
         const connection = open(gate)
