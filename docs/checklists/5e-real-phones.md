@@ -1,6 +1,6 @@
 # Part 5e: checklist for real phones and the host trust
 
-Needs these tasks merged first: Task 28 (`--lan` and `--device`), Task 29 (the two listeners and the guard) and Task 35 (the native sign-in, after part 1c). Until part 1c is merged, `ferrobase dev --lan` stops at start with a message that names part 1c: do the lines that need no LAN (part 3 and the release-app line) and leave the others open. The lines marked "after 1c" need the sign-in.
+Needs these tasks merged first: Task 28 (`--lan` and `--device`), Task 29 (the two listeners and the guard) and Task 35 (the native sign-in, after part 1c). Until part 1c is merged, `ferrobase dev --lan` stops at start with a message that names part 1c: do the lines that need no LAN (part 6 and the release-app line of part 9) and leave the others open. The lines marked "after 1c" need the sign-in.
 
 The owner does this list. No automated test does it: a test cannot hold a real phone, the local network prompt of iOS, or the dialog of macOS that asks for your password. Write the date, the phone model and the OS version at the end of each part. A line that fails is a defect: write what you saw.
 
@@ -27,6 +27,7 @@ Use the fixture of the repository (`e2e-native/fixture`) with its debug binaries
 - [ ] The app starts and shows the screen of the fixture. The `ready` line or the log has a `native` event with `state: connected` and `platform: ios`. The event has `fingerprint`, and no `warning`.
 - [ ] Change a text in the fixture's `app/index.tsx`. The new text shows on the phone in about a second, with no reload (the counter keeps its value).
 - [ ] Make a syntax error in the file. The red screen shows with the file and the line. Fix it: the red screen goes and the counter keeps its value.
+- [ ] A deep link with a fragment (B15): with the app running, open `<the app's scheme>://<a route>#section` from Safari or `xcrun simctl openurl` (the same link in `Linking.openURL`). The app opens the route, `Linking.getInitialURL`/the `url` event holds the whole link with `#section`, and the dev socket stays connected (no `native` event with `state: gone`).
 - [ ] A phone that uses another address: take the phone off the `--device` list (start again with no `--device` for it). The app cannot load its bundle (the phone gets 403), and no `bundle` event is written.
 
 ## 4. The Android phone
@@ -39,6 +40,7 @@ Use the fixture of the repository (`e2e-native/fixture`) with its debug binaries
 ## 5. The fingerprint warning
 
 - [ ] Change the native set of the app (for example add a line to `ferrobase.nativeFiles` in the `package.json` of the fixture) while the debug binary is on the phone, and let the phone connect again. The `native` event has a `warning` that says `the debug binary was built for another native set`, the log has the same line, and the phone shows one `console.warn` (a yellow LogBox entry). The app keeps running: build the debug binary again, and the warning is gone. Put the `package.json` back.
+- [ ] Add a path that does not exist to `ferrobase.nativeFiles` (for example `"ios-extra/Missing.plist"`). The fingerprint cannot be computed, so the server writes a warning in its log ("no debug fingerprint computed"), keeps the last good value, and the phone gets no new warning. A path that is wrong is therefore not shown on the phone: read the server log.
 
 ## 6. The trust of the Mac (`ferrobase dev trust`)
 
@@ -48,7 +50,7 @@ No automated test runs this part: it changes the trust settings of your user.
 - [ ] Without the trust: `curl https://localhost:8443/status` fails with a certificate error (exit 60). Safari on the Mac shows a warning for `https://localhost:8443/status`.
 - [ ] Run `ferrobase dev trust` (with no `--udid`, `--serial` or `--all-booted`). The dialog of macOS asks for your password. The output has one line for the host, `ok`, and the fingerprint of the CA. No simulator and no emulator is changed: `xcrun simctl keychain <udid> ...` is not run (look at the output: it has only the host line).
 - [ ] The host trusts the CA for TLS only (`-p ssl`): `curl https://localhost:8443/status` with no `--cacert` gives `200`. Safari on the Mac opens `https://localhost:8443/status` with no warning.
-- [ ] Open Keychain Access: the certificate "Ferrobase development CA" is in the login keychain, and its trust settings say "Secure Sockets Layer (SSL): Always Trust" and no other policy.
+- [ ] Open Keychain Access: the certificate "ferrobase development CA" (this case) is in the login keychain, and its trust settings say "Secure Sockets Layer (SSL): Always Trust" and no other policy.
 - [ ] Run `ferrobase dev trust --remove`. The output has one line for the host. `curl https://localhost:8443/status` fails again with exit 60. The CA directory (`~/Library/Application Support/ferrobase/dev-ca`) does not exist.
 - [ ] A named device: with a booted simulator `<udid>`, `ferrobase dev trust --udid <udid>` installs the CA there and in no other simulator. With a second simulator booted, `--all-booted` is the way to include it: read the output before you use that flag, because it changes each booted simulator and each running emulator. Then `ferrobase dev trust --remove --udid <udid>` and `xcrun simctl keychain <udid> reset` as the output says.
 
@@ -69,7 +71,7 @@ No automated test runs this part: it changes the trust settings of your user.
 
 ## 9. A release app beside the dev server
 
-- [ ] A release binary of the fixture (`e2e-native/build-binaries.sh ios`) is on the simulator or on the phone. Start `ferrobase dev --native ios --port 8081` beside it. Open the release app: it starts from its embedded bundle (the screen shows the label of the embedded bundle), it asks the server for no bundle (the log has no `bundle` event), and `curl -i http://127.0.0.1:8081/ota/v1/production/hbc-99` gives `404` (a dev server serves no update). The release app does not load the dev bundle.
+- [ ] A release binary of the fixture (`e2e-native/build-binaries.sh ios`) is on the simulator or on the phone. Start `ferrobase dev --app e2e-native/fixture --data /tmp/5e-data --native ios --port 8081` beside it. Open the release app: it starts from its embedded bundle (the screen shows the label of the embedded bundle), it asks the server for no bundle (the log has no `bundle` event), and `curl -i http://127.0.0.1:8081/ota/v1/production/hbc-99` gives `404` (a dev server serves no update). The release app does not load the dev bundle.
 
 ## 10. Clean-up
 
