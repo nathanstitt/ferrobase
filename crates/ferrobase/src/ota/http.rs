@@ -656,8 +656,19 @@ fn still_verified(store: &Store, id: &str, verified: &Arc<Verified>) -> Result<A
         let (size, found) = std::fs::File::open(&file)
             .and_then(|mut opened| {
                 use sha2::Digest;
+                use std::io::Read;
+                // `digest` 0.11 hashers do not implement `io::Write`, so the file is read in blocks.
                 let mut hasher = sha2::Sha256::new();
-                let size = std::io::copy(&mut opened, &mut hasher)?;
+                let mut size = 0u64;
+                let mut block = [0u8; 64 * 1024];
+                loop {
+                    let read = opened.read(&mut block)?;
+                    if read == 0 {
+                        break;
+                    }
+                    hasher.update(&block[..read]);
+                    size += u64::try_from(read).unwrap_or(u64::MAX);
+                }
                 Ok((size, hex(&hasher.finalize())))
             })
             .map_err(|error| invalid(format!("{path}: {error}")))?;

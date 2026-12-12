@@ -75,11 +75,21 @@ walkdir = "2"
 clap = { version = "4", features = ["derive"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-sha2 = "0.10"
+sha2 = "0.11"
 # NFC of update paths (already in the lock through `url`).
 icu_normalizer = "2.4"
 # The source hash of Hermes bytecode (already in the lock).
-sha1 = "0.10"
+sha1 = "0.11"
+# The crates of the Web Crypto globals and of `fetch` (part 3b); the lines are the lines of part 1c (fact F43).
+hmac = { version = "0.13", features = ["zeroize"] }
+ed25519-dalek = "3.0.0"
+aes-gcm = "0.11.1"
+reqwest = { version = "=0.13.5", default-features = false, features = ["rustls", "json", "form", "stream"] }
+ipnet = "2.12.3"
+subtle = "2.6.1"
+url = "2.5.9"
+bytes = "1"
+http-body-util = "0.1"
 # A YAML 1.2 parser for `pnpm-workspace.yaml` (the fingerprint and `ota patch`). No `encoding` feature: the file is read as UTF-8 text.
 yaml-rust2 = { version = "0.13", default-features = false }
 # The SWC passes of the native build (the view-config codegen, the Flow strip, the worklets transform,
