@@ -363,7 +363,7 @@ pub(crate) fn start_backend_with(
     settings: &Settings,
     opened: impl FnOnce(&Arc<Database>),
 ) -> Result<Backend, StartFailure> {
-    let timer: Arc<dyn HookTimer> = Arc::new(SystemTimer);
+    let timer = crate::hook_timer(settings);
     // Before the database opens: a bundle that does not load leaves it as it was.
     let pool =
         Pool::start_with_timer(inputs.bundle.clone(), Arc::new(inputs.app.schema.clone()), settings.server_code.pool(), timer.clone())
@@ -767,8 +767,12 @@ mod tests {
         .collect()
     }
 
+    /// A backend whose hook limits are held (`--test-held-limits`): a hook of the example's server code ends by its
+    /// work, never by the speed of the machine (a write failed with `hook_timeout` on a loaded machine).
     fn started(inputs: &BackendInputs, data: &Path) -> Backend {
-        match start_backend(inputs, data, &auth_inputs(data), &crate::Settings::default()) {
+        let settings =
+            crate::Settings { test: crate::TestSeams { held_limits: true, ..crate::TestSeams::default() }, ..crate::Settings::default() };
+        match start_backend(inputs, data, &auth_inputs(data), &settings) {
             Ok(backend) => backend,
             Err(failure) => panic!("the backend did not start: {:#}", failure.into_error()),
         }

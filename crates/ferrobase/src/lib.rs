@@ -1097,6 +1097,19 @@ impl Hangups {
     }
 }
 
+/// The timer of the limits of the pool and of the writer of a backend, for `serve` and `dev`: the real clock, or with
+/// the feature `test-support` the timer of the test seams (one frozen timer for `--test-held-limits`).
+#[cfg_attr(not(feature = "test-support"), expect(unused_variables, reason = "only the test seams read the settings"))]
+pub(crate) fn hook_timer(settings: &Settings) -> Arc<dyn HookTimer> {
+    #[cfg(feature = "test-support")]
+    match (&settings.test.timer, settings.test.held_limits) {
+        (Some(timer), _) => return timer.clone(),
+        (None, true) => return Arc::new(ferrobase_data::FrozenTimer::new()),
+        (None, false) => {}
+    }
+    Arc::new(SystemTimer)
+}
+
 /// The start of `serve`, up to the bound listener: the build, the database, the migrations, the dev users.
 async fn start(
     app_dir: &Path,
@@ -1107,15 +1120,7 @@ async fn start(
     mut settings: Settings,
     auth_timer: Arc<dyn Timer>,
 ) -> anyhow::Result<Started> {
-    // The timer of the limits of the pool and of the writer: one frozen timer for `--test-held-limits`.
-    #[cfg(feature = "test-support")]
-    let timer: Arc<dyn HookTimer> = match (&settings.test.timer, settings.test.held_limits) {
-        (Some(timer), _) => timer.clone(),
-        (None, true) => Arc::new(ferrobase_data::FrozenTimer::new()),
-        (None, false) => Arc::new(SystemTimer),
-    };
-    #[cfg(not(feature = "test-support"))]
-    let timer: Arc<dyn HookTimer> = Arc::new(SystemTimer);
+    let timer = hook_timer(&settings);
     check_data_dir(data, settings.allow_acl)?;
     // First, before anything reads or writes the data directory; held until the process ends.
     let lock = lock_data_dir(data)?;
