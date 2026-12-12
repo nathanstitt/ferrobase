@@ -387,6 +387,131 @@ async function enqueue(name, payload, options) {
     return (await ask(message)).enqueued
 }
 
+// `kv` (plan 3b, rulings 20 and 21): the key-value store of the package. In a transaction (`db.transaction`, a hook) a set
+// or a delete is part of it; outside, it is its own small write. A guard and the load get `unavailable_here`. The
+// request has no prototype and only primitive values, so that no `toJSON` of `Object.prototype` or `Array.prototype`
+// can rewrite it: the value goes as JSON text that `kvJson` writes itself, and the package is not in the request (Rust
+// adds it). Rust checks each limit again.
+const MAX_KV_KEY_BYTES = 512
+const MAX_KV_VALUE_BYTES = 64 * 1024
+const MAX_KV_LIST = 1000
+const MAX_KV_TTL = 30 * 86_400_000
+// Deeper than this is refused as a value that cannot be stored (it also stops a cycle).
+const MAX_KV_DEPTH = 64
+const NumberIsInteger = Number.isInteger
+
+export const kv = ObjectFreeze({
+    get: inCallOnly('kv.get', kvGet),
+    set: inCallOnly('kv.set', kvSet),
+    delete: inCallOnly('kv.delete', kvDelete),
+    list: inCallOnly('kv.list', kvList),
+})
+
+/** The request of a KV operation: `op` is `kv`, `kind` the operation, and each field of `fields` is a primitive. */
+function kvRequest(name, kind, fields) {
+    const request = { __proto__: null, op: 'kv', name, view: openTransactions > 0 ? 'tx' : 'ctx', as: null, kind }
+    const keys = ReflectOwnKeys(fields)
+    for (let i = 0; i < keys.length; i++) defineValue(request, keys[i], fields[keys[i]])
+    return request
+}
+
+/** A text of at most `MAX_KV_KEY_BYTES` bytes with no lone surrogate. */
+function kvTextOk(text) {
+    return typeof text === 'string' && StringToWellFormed(text) === text && utf8Bytes(text) <= MAX_KV_KEY_BYTES
+}
+
+function kvKey(key) {
+    if (typeof key !== 'string' || key.length === 0 || StringToWellFormed(key) !== key || utf8Bytes(key) > MAX_KV_KEY_BYTES) {
+        throw new FerrobaseError('invalid_row', `the key of a KV row must be a text of 1 to ${MAX_KV_KEY_BYTES} bytes of UTF-8`, { field: 'key' })
+    }
+    return key
+}
+
+/**
+ * The JSON text of `value`: null, a boolean, a finite number, a string, an array or a plain object of those. It is
+ * written here, not by `JSON.stringify` over the objects of the app, which would call a `toJSON` of the app.
+ */
+function kvJson(value, depth) {
+    if (value === null) return 'null'
+    const type = typeof value
+    if (type === 'string') return JSONStringify(value)
+    if (type === 'boolean') return value ? 'true' : 'false'
+    if (type === 'number') {
+        if (!NumberIsFinite(value)) throw invalidRow('value', 'is not a finite number')
+        return JSONStringify(value)
+    }
+    if (type !== 'object') throw invalidRow('value', `is ${type === 'undefined' ? 'undefined' : 'a ' + type}`)
+    if (depth > MAX_KV_DEPTH) throw invalidRow('value', `is nested deeper than ${MAX_KV_DEPTH} levels, or has a cycle`)
+    let text = ''
+    if (ArrayIsArray(value)) {
+        for (let i = 0; i < value.length; i++) text += (i === 0 ? '' : ',') + kvJson(value[i], depth + 1)
+        return '[' + text + ']'
+    }
+    if (!isPlainObject(value)) throw invalidRow('value', 'is not a plain object or an array')
+    const keys = ReflectOwnKeys(value)
+    let first = true
+    for (let i = 0; i < keys.length; i++) {
+        if (typeof keys[i] !== 'string') continue
+        text += (first ? '' : ',') + JSONStringify(keys[i]) + ':' + kvJson(value[keys[i]], depth + 1)
+        first = false
+    }
+    return '{' + text + '}'
+}
+
+/** The options of `kv.set` and `kv.list`: an object, or none. */
+function kvOptions(name, options) {
+    if (options !== undefined && (options === null || typeof options !== 'object')) throw typeError(name, 'the options must be an object')
+}
+
+/** `kv.get(key)`: the value, or null when there is no live row. */
+async function kvGet(key) {
+    const answer = await ask(kvRequest('kv.get', 'get', { key: kvKey(key) }))
+    return answer.value === null ? null : JSONParse(answer.value)
+}
+
+/**
+ * `kv.set(key, value, { ttl, ifAbsent })`: true when it set. `ttl` is milliseconds from 1 to 30 days; with `ifAbsent` the
+ * row is set only when no live row has the key.
+ */
+async function kvSet(key, value, options) {
+    kvOptions('kv.set', options)
+    const ttl = options === undefined || options.ttl === undefined ? null : options.ttl
+    if (ttl !== null && (typeof ttl !== 'number' || !NumberIsFinite(ttl) || ttl < 1 || ttl > MAX_KV_TTL)) {
+        throw typeError('kv.set', `the ttl must be a number of milliseconds from 1 to ${MAX_KV_TTL} (30 days)`)
+    }
+    const ifAbsent = options === undefined || options.ifAbsent === undefined ? false : options.ifAbsent
+    if (typeof ifAbsent !== 'boolean') throw typeError('kv.set', 'ifAbsent must be true or false')
+    const checked = kvKey(key)
+    const json = kvJson(value, 0)
+    if (utf8Bytes(json) > MAX_KV_VALUE_BYTES) {
+        throw new FerrobaseError('invalid_row', `the value of a KV row must be JSON of at most ${MAX_KV_VALUE_BYTES} bytes`, { field: 'value' })
+    }
+    const fields = { key: checked, value: json, ttl: ttl === null ? null : ttl - (ttl % 1), ifAbsent }
+    return (await ask(kvRequest('kv.set', 'set', fields))).set
+}
+
+/** `kv.delete(key)`: true when a live row was deleted. */
+async function kvDelete(key) {
+    return (await ask(kvRequest('kv.delete', 'delete', { key: kvKey(key) }))).deleted
+}
+
+/** `kv.list({ prefix, after, limit })`: `[{ key, value }]` in key order; `limit` is 1 to 1,000 (1,000 when it is not given). */
+async function kvList(options) {
+    kvOptions('kv.list', options)
+    const prefix = options === undefined || options.prefix === undefined ? null : options.prefix
+    const after = options === undefined || options.after === undefined ? null : options.after
+    const limit = options === undefined || options.limit === undefined ? MAX_KV_LIST : options.limit
+    if (prefix !== null && !kvTextOk(prefix)) throw typeError('kv.list', `the prefix must be a text of at most ${MAX_KV_KEY_BYTES} bytes`)
+    if (after !== null && !kvTextOk(after)) throw typeError('kv.list', `after must be a text of at most ${MAX_KV_KEY_BYTES} bytes`)
+    if (typeof limit !== 'number' || !NumberIsInteger(limit) || limit < 1 || limit > MAX_KV_LIST) {
+        throw typeError('kv.list', `the limit must be a whole number from 1 to ${MAX_KV_LIST}`)
+    }
+    const answer = await ask(kvRequest('kv.list', 'list', { prefix, after, limit }))
+    const rows = []
+    for (let i = 0; i < answer.keys.length; i++) append(rows, { key: answer.keys[i][0], value: JSONParse(answer.keys[i][1]) })
+    return rows
+}
+
 // The database primitive (spec 6.3 to 6.6). Each database call is one request: a JSON text `{ op, name, view, as,
 // … }` that Rust serves for the call that runs (section 8.6). Rust decides what a request may do from the call that it
 // serves; the view in the text only names the object that made it (`global`: the module's `db`; `ctx`: the `db` of the
@@ -661,7 +786,12 @@ function opValue(name, item) {
  * says that the job run diverged (spec 11.4) makes the ids of the rest of the run random.
  */
 async function ask(message) {
-    const answer = JSONParse(await native.request(JSONStringify(message)))
+    // The request itself has no prototype, so that a `toJSON` that the app put on `Object.prototype` cannot rewrite it (its
+    // nested values, a list of ops or a filter, are still the app's to reach: only the flat requests are safe from it).
+    const request = { __proto__: null }
+    const keys = ReflectOwnKeys(message)
+    for (let i = 0; i < keys.length; i++) defineValue(request, keys[i], message[keys[i]])
+    const answer = JSONParse(await native.request(JSONStringify(request)))
     if (answer.diverged === true) jobRunId = null
     if (answer.error !== undefined) {
         const error = answer.error
@@ -1241,6 +1371,11 @@ if (native.test !== undefined) {
         // A sink of Rust (`Outgoing`) for `readable.pipeTo(sink)`; the test reads the chunks with `Pool::outgoing_chunk_for_tests`.
         async outgoing() {
             return outgoingSink((await ask(sideRequest('test.outgoing', newSideHandle()))).stream)
+        },
+        // request(text): the database request `text`, as it is, with no check of the JS half; a promise of the JSON text of
+        // the answer (a refusal is in the text as `{ error }`, not thrown).
+        request(text) {
+            return native.request(StringConstructor(text))
         },
         wait(name) {
             return native.request('wait:' + StringConstructor(name))

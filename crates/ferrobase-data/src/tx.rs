@@ -85,6 +85,7 @@ impl<'s, 'a, 'f> TxScope<'s, 'a, 'f> {
                 Some(unavailable("a guard cannot write: its database handle is the caller's view"))
             }
             TxRequest::Enqueue(_) => Some(unavailable("jobs.enqueue does not work in a guard: a guard reads only")),
+            TxRequest::Kv(_) => Some(unavailable("a guard reads the request; it cannot read or change KV")),
             // Raw SQL needs full authority (spec section 6.5); a guard's handle is the caller's view.
             TxRequest::Sql { .. } => Some(unavailable("a guard cannot run raw SQL: its database handle is the caller's view")),
             TxRequest::Get { authority, .. } | TxRequest::Find { authority, .. } if !as_caller(authority) => {
@@ -131,6 +132,7 @@ impl<'s, 'a, 'f> TxScope<'s, 'a, 'f> {
             TxRequest::Write { authority, ops } => self.write(&authority, ops, session),
             TxRequest::Sql { text, params } => self.raw(&text, &params),
             TxRequest::Enqueue(job) => self.enqueue(&job),
+            TxRequest::Kv(op) => self.kv(&op),
             // The explicit transaction handles its own end before it calls `serve`: only a hook comes here.
             TxRequest::Commit { .. } | TxRequest::Rollback => unavailable("a hook cannot commit or roll back the transaction of its write"),
         }
@@ -154,6 +156,7 @@ impl<'s, 'a, 'f> TxScope<'s, 'a, 'f> {
         let start = self.w.feed.capture.recorded();
         // The jobs that the hooks of this write enqueue are undone with the savepoint, so their count is too.
         let jobs_before = self.w.batch.jobs_added;
+        let kv_before = self.w.batch.kv_written;
         if let Err(error) = self.w.conn.execute_batch(&format!("SAVEPOINT {NESTED}")) {
             return self.fail(write_storage(error));
         }
@@ -192,6 +195,7 @@ impl<'s, 'a, 'f> TxScope<'s, 'a, 'f> {
         // The capture forgets the changes that the savepoint undid, so that the commit does not send them.
         self.w.feed.capture.truncate(start);
         self.w.batch.jobs_added = jobs_before;
+        self.w.batch.kv_written = kv_before;
         self.w.batch.deleted.read = self.w.batch.deleted.read.min(start);
         if error.is_decided() { TxReply::Failed(DbError::from(&error)) } else { self.fail(error) }
     }
@@ -225,6 +229,22 @@ impl<'s, 'a, 'f> TxScope<'s, 'a, 'f> {
                     self.w.batch.jobs_added += 1;
                 }
                 TxReply::Enqueued(enqueued.id)
+            }
+            Err(error) if error.code == "storage" => self.fail(WriteError::Storage(error.message)),
+            Err(error) => TxReply::Failed(error),
+        }
+    }
+
+    /// A KV operation on the transaction (ruling 20): a set or a delete is part of it and counts in `Batch::kv_written`, so
+    /// the transaction commits for it. A refusal (a limit) leaves the transaction usable; a failure of SQLite is fatal.
+    fn kv(&mut self, op: &crate::kv::KvOp) -> TxReply {
+        let now = self.w.clock.now_ms();
+        match crate::kv::apply_on(self.w.conn, op, now) {
+            Ok(answer) => {
+                if op.writes() {
+                    self.w.batch.kv_written += 1;
+                }
+                TxReply::Kv(answer)
             }
             Err(error) if error.code == "storage" => self.fail(WriteError::Storage(error.message)),
             Err(error) => TxReply::Failed(error),

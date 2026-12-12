@@ -29,6 +29,7 @@ import {
     db,
     hooks,
     jobs,
+    kv,
     log,
     newId,
     reject,
@@ -101,6 +102,12 @@ export async function sectionSix(user: User, id: string, authorId: string, autho
     // 6.7, 6.8
     const fresh: string = newId()
     const jobId: string = await jobs.enqueue('send-notice', { noteId: id }, { delay: 60_000, key: `notice:${id}` })
+    const seen: boolean = await kv.set(`seen:${id}`, { at: 1 }, { ttl: 60_000, ifAbsent: true })
+    const count: { at: number } | null = await kv.get<{ at: number }>(`seen:${id}`)
+    const gone: boolean = await kv.delete(`seen:${id}`)
+    const listed: { key: string; value: number }[] = await kv.list<number>({ prefix: 'seen:', after: 'seen:a', limit: 10 })
+    await kv.list()
+    log.info('notes.kv', 'kv', { seen, gone, listed: listed.length, count: count !== null })
     log.warn('notes.notice', 'the note has no owner', { noteId: id })
     log.debug('notes.notice', 'a step')
     log.info('notes.notice', 'a step')

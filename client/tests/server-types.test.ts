@@ -21,7 +21,7 @@ const client = fileURLToPath(new URL('..', import.meta.url))
 const fixture = join(client, 'tests/fixtures/server')
 const tsc = join(client, 'node_modules/.bin/tsc')
 const shared = ['server/ferrobase-env.d.ts', 'server/ferrobase-fields.ts', 'packages/notes/schema.ts']
-const checked = ['good.ts', 'bad-field.ts', 'bad-order.ts', 'bad-null.ts', 'bad-collection.ts', 'bad-bare-field.ts', 'bad-other-field.ts', 'bad-user-literal.ts']
+const checked = ['good.ts', 'bad-field.ts', 'bad-order.ts', 'bad-null.ts', 'bad-collection.ts', 'bad-bare-field.ts', 'bad-other-field.ts', 'bad-user-literal.ts', 'bad-kv.ts']
 const MARK = '// error here'
 
 const app = mkdtempSync(join(tmpdir(), 'ferrobase-server-types-'))
@@ -106,6 +106,8 @@ describe('the declarations of ferrobase:server', () => {
         ['bad-other-field.ts', 'TS2322', `Property '[filterMark]' is missing in type 'FieldRef<"ordered", string, "notes/authors">'`],
         // A hand-written node of the client's tree has no filter mark, and it is not filter JSON of the collection.
         ['bad-user-literal.ts', 'TS2322', `Property '[filterMark]' is missing in type '{ user: string; }'`],
+        // A ttl that is a text: it is milliseconds.
+        ['bad-kv.ts', 'TS2322', `Type 'string' is not assignable to type 'number'`],
     ]
     for (const [file, code, reason] of refusals) {
         it(`S2 refuses ${file} on its marked line with ${code}`, () => {

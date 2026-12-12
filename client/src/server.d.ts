@@ -235,6 +235,29 @@ declare module 'ferrobase:server' {
         enqueue(name: string, payload: unknown, options?: { readonly delay?: number; readonly key?: string }): Promise<string>
     }
 
+    /**
+     * The key-value store of the package. A key is 1 to 512 bytes of UTF-8; a value is JSON of at most 64 KiB. In a hook or
+     * in `db.transaction` a set or a delete is part of the transaction; outside, it is its own small write. A guard cannot
+     * use it (`unavailable_here`).
+     */
+    export const kv: {
+        /** The value of `key`, or null when no live row has it. */
+        get<T = unknown>(key: string): Promise<T | null>
+        /**
+         * Sets the value of `key`; true when it set. `ttl` is in milliseconds, 1 to 30 days. With `ifAbsent` the row is set
+         * only when no live row has the key (an expired row counts as absent).
+         */
+        set(key: string, value: unknown, options?: { readonly ttl?: number; readonly ifAbsent?: boolean }): Promise<boolean>
+        /** Deletes the row of `key`; true when a live row was deleted. */
+        delete(key: string): Promise<boolean>
+        /** The live rows whose key starts with `prefix` and sorts after `after`, in key order; `limit` is 1 to 1,000 (the default). */
+        list<T = unknown>(options?: {
+            readonly prefix?: string
+            readonly after?: string
+            readonly limit?: number
+        }): Promise<{ key: string; value: T }[]>
+    }
+
     /** The database with full authority. */
     export const db: Db
 

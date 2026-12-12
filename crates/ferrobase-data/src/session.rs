@@ -376,6 +376,9 @@ pub enum TxRequest {
     /// `jobs.enqueue` (spec 11.2): the job is a row of `_jobs` in the transaction, and exists exactly when it commits.
     /// The answer is [`TxReply::Enqueued`]. A guard gets `unavailable_here`.
     Enqueue(crate::jobs::NewJob),
+    /// One KV operation (ruling 20): a set or a delete is a row of `_kv` in the transaction, and exists exactly when it
+    /// commits. The answer is [`TxReply::Kv`]. A guard gets `unavailable_here`.
+    Kv(crate::kv::KvOp),
     /// Ends an explicit transaction ([`crate::TxHandle`]) with its commit: the answer is [`TxReply::Committed`] after
     /// the commit and its publish. The commit survives a crash of the process; a power loss can lose it (spec section
     /// 8.10). A hook gets `unavailable_here`: it cannot end the transaction of its write.
@@ -407,6 +410,8 @@ pub enum TxReply {
     Done,
     /// The answer of `Enqueue`: the id of the job, or of the waiting job with the same name and key.
     Enqueued(String),
+    /// The answer of `Kv`.
+    Kv(crate::kv::KvAnswer),
     /// The answer of `Commit`: the sequence number of the commit. A transaction with no change makes no commit (as
     /// an empty batch): no new number, no stamp and no `on_commit`; the answer is then the current number. The commit
     /// survives a crash of the process; a power loss can lose it (spec section 8.10).

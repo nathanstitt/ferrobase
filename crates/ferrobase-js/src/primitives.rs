@@ -12,8 +12,9 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Instant;
 
 use ferrobase_data::{
-    Authority, CheckOperation, CollectionName, Database, DbError, HookSession, JobCommit, JobWriteKey, NewJob, Op, OrderTerm, Origin, Row,
-    RowId, SqlValue, TxHandle, TxReply, TxRequest, User, Value as RowValue, WriteClaim, WriteKey, condition_from_str,
+    Authority, CheckOperation, CollectionName, Database, DbError, HookSession, JobCommit, JobWriteKey, KvAnswer, KvOp, NewJob, Op,
+    OrderTerm, Origin, Row, RowId, SqlValue, TxHandle, TxReply, TxRequest, User, Value as RowValue, WriteClaim, WriteKey,
+    condition_from_str,
 };
 use serde_json::{Map, Value, json};
 
@@ -367,12 +368,15 @@ fn parse(text: &str) -> Result<Parsed, DbError> {
                 delay_ms,
             }))
         }
+        // `kv.get`, `kv.set`, `kv.delete` and `kv.list` (ruling 20): the JS half checked the limits, and the data core checks
+        // them again. The request names no package: a field `package` is ignored, and the package is the one of the call.
+        "kv" => Request::Data(TxRequest::Kv(kv_of(&message, &name)?)),
         _ => return Err(invalid(&name, "the request names no known operation")),
     };
     // The own key of a write of a job run (plan 2, Task 2B): the JS half checked it. Only a record write and the begin
     // of a transaction have one.
     let key = match (message.get("key"), &request) {
-        (None | Some(Value::Null), _) | (_, Request::Data(TxRequest::Enqueue(_))) => None,
+        (None | Some(Value::Null), _) | (_, Request::Data(TxRequest::Enqueue(_) | TxRequest::Kv(_))) => None,
         (Some(Value::String(key)), Request::Begin | Request::Data(TxRequest::Write { .. })) => {
             Some(WriteKey::parse(key).map_err(|cause| invalid(&name, &format!("the key is not a write key: {cause}")))?)
         }
@@ -385,6 +389,45 @@ fn parse(text: &str) -> Result<Parsed, DbError> {
         (Some(_), _) => return Err(invalid(&name, "only a commit has a result, and a result is JSON text")),
     };
     Ok(Parsed { name, view, request, key, result, generated })
+}
+
+/// The package of the KV rows that server code reaches: sub-project 4 replaces it with the package of the call (ruling 21).
+const APP_PACKAGE: &str = "app";
+
+fn optional_text(message: &Map<String, Value>, key: &str, name: &str) -> Result<Option<String>, DbError> {
+    match message.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(text)) => Ok(Some(text.clone())),
+        Some(_) => Err(invalid(name, &format!("{key} is text"))),
+    }
+}
+
+/// The KV operation of a request `{ op: 'kv', kind, key, value, ttl, ifAbsent, prefix, after, limit }`.
+fn kv_of(message: &Map<String, Value>, name: &str) -> Result<KvOp, DbError> {
+    let package = APP_PACKAGE.to_string();
+    let key = || -> Result<String, DbError> { Ok(text_of(message, "key", name)?.to_string()) };
+    match text_of(message, "kind", name)? {
+        "get" => Ok(KvOp::Get { package, key: key()? }),
+        "delete" => Ok(KvOp::Delete { package, key: key()? }),
+        "set" => {
+            let ttl_ms = match message.get("ttl") {
+                None | Some(Value::Null) => None,
+                Some(ttl) => Some(ttl.as_i64().ok_or_else(|| invalid(name, "a ttl is a whole number"))?),
+            };
+            let if_absent = message.get("ifAbsent").and_then(Value::as_bool).ok_or_else(|| invalid(name, "ifAbsent is true or false"))?;
+            Ok(KvOp::Set { package, key: key()?, value: text_of(message, "value", name)?.to_string(), ttl_ms, if_absent })
+        }
+        "list" => {
+            let limit = message.get("limit").and_then(Value::as_u64).and_then(|limit| usize::try_from(limit).ok());
+            Ok(KvOp::List {
+                package,
+                prefix: optional_text(message, "prefix", name)?.unwrap_or_default(),
+                after: optional_text(message, "after", name)?,
+                limit: limit.ok_or_else(|| invalid(name, "a limit is a whole number"))?,
+            })
+        }
+        _ => Err(invalid(name, "the request names no known kind of KV operation")),
+    }
 }
 
 /// Turns one request of a guard or a hook into a `TxRequest`, or gives the refusal as the answer text. A guard reads
@@ -412,6 +455,9 @@ pub(crate) fn hook_request(scope: &CallScope, request: &str) -> Result<TxRequest
         }
         (CallScope::Guard { user }, _, Request::Data(TxRequest::Find { collection, filter, order, limit, .. })) => {
             Ok(TxRequest::Find { authority: Authority::User(user.clone()), collection, filter, order, limit })
+        }
+        (CallScope::Guard { .. }, _, Request::Data(TxRequest::Kv(_))) => {
+            refuse(unavailable(name, "a guard reads the request; it cannot read or change KV"))
         }
         (CallScope::Guard { .. }, _, Request::Data(_)) => {
             refuse(unavailable(name, "a guard reads as the user of the write; it can only get and find"))
@@ -686,6 +732,22 @@ async fn outside_request(outside: &Outside, request: TxRequest, key: Option<JobW
             drop(claim);
             enqueued
         }
+        TxRequest::Kv(op) => {
+            // A read is on a reader connection; a write is its own small write transaction, with the claim of the request,
+            // as an enqueue is (ruling 20).
+            let claim = AbandonOnDrop(outside.claim.clone());
+            let held = claim.0.clone();
+            #[cfg(feature = "test-support")]
+            let pool = outside.pool.clone();
+            let answered = blocking(move || {
+                #[cfg(feature = "test-support")]
+                pool.note_for_tests("outside:kv");
+                database.kv(op, Some(held)).map(TxReply::Kv)
+            })
+            .await;
+            drop(claim);
+            answered
+        }
         TxRequest::Commit { .. } | TxRequest::Rollback => Err(error("transaction_closed", "the transaction has ended")),
     };
     answer.unwrap_or_else(TxReply::Failed)
@@ -865,11 +927,23 @@ pub(crate) fn reply_text(reply: &TxReply) -> String {
         TxReply::Done => Ok(json!({ "done": true })),
         TxReply::Committed(seq) => Ok(json!({ "committed": seq })),
         TxReply::Enqueued(id) => Ok(json!({ "enqueued": id })),
+        TxReply::Kv(answer) => Ok(kv_answer(answer)),
         TxReply::Failed(refusal) => Ok(error_value(refusal)),
     };
     value
         .unwrap_or_else(|cause| error_value(&error("server_error", format!("the answer cannot be sent to server code: {cause}"))))
         .to_string()
+}
+
+/// The JSON of the answer of a KV operation. A value is JSON text that the data core stored, so it stays text here: the JS
+/// half parses it.
+fn kv_answer(answer: &KvAnswer) -> Value {
+    match answer {
+        KvAnswer::Value(value) => json!({ "value": value }),
+        KvAnswer::Set(done) => json!({ "set": done }),
+        KvAnswer::Deleted(done) => json!({ "deleted": done }),
+        KvAnswer::Keys(rows) => json!({ "keys": rows.iter().map(|(key, value)| json!([key, value])).collect::<Vec<Value>>() }),
+    }
 }
 
 /// The answer text of a refusal.

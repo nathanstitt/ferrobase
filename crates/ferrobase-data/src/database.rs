@@ -1448,12 +1448,14 @@ pub(crate) struct Batch {
     /// The rows that the enqueues of the transaction added to `_jobs`: the transaction commits when it is above 0 (an
     /// enqueue is a change, plan 2 E10), and after its commit the writer wakes the job runner.
     pub(crate) jobs_added: usize,
+    /// The KV writes (a set or a delete) of the transaction: it commits when it is above 0, as for an enqueue.
+    pub(crate) kv_written: usize,
 }
 
 impl Batch {
     /// The state of a new transaction whose commit gets the number `seq`.
     pub(crate) fn new(seq: i64) -> Batch {
-        Batch { seq, deleted: Deleted::default(), clock: HookClock::default(), fatal: None, jobs_added: 0 }
+        Batch { seq, deleted: Deleted::default(), clock: HookClock::default(), fatal: None, jobs_added: 0, kv_written: 0 }
     }
 }
 
@@ -2458,6 +2460,10 @@ fn trim(conn: &mut Connection, now: i64, retention: &Retention) -> rusqlite::Res
     if failed_jobs > 0 {
         tracing::debug!(failed_jobs, "the trim removed failed jobs");
     }
+    let expired_kv = crate::kv::trim_expired(&tx, now)?;
+    if expired_kv > 0 {
+        tracing::debug!(expired_kv, "the trim removed expired key-value rows");
+    }
     let horizon = read_meta(&tx, "horizon")?;
     tx.commit()?;
     tracing::debug!(tombstones = deleted.len(), write_keys, horizon, "trim");
@@ -2634,6 +2640,28 @@ pub(crate) enum WriterCommand {
         span: crate::TraceContext,
         reply: Sender<Result<String, DbError>>,
     },
+    /// A KV write outside a transaction: its own small write transaction on `_kv` only, with no sequence number and no
+    /// `Commit` (ruling 20). `claim` is the claim of the request of a call (spec 8.9).
+    Kv {
+        op: crate::kv::KvOp,
+        claim: Option<Arc<WriteClaim>>,
+        span: crate::TraceContext,
+        reply: Sender<Result<crate::kv::KvAnswer, DbError>>,
+    },
+}
+
+/// The small write transaction of a KV write outside a transaction, as `enqueue_alone`: `begin` of the claim before the
+/// statement, the statement, `commit` of the claim before the commit.
+fn kv_alone(conn: &mut Connection, op: &crate::kv::KvOp, now_ms: i64, claim: Option<&WriteClaim>) -> Result<crate::kv::KvAnswer, DbError> {
+    if claim.is_some_and(|claim| !claim.begin()) {
+        tracing::debug!("the caller of a key-value write ended before the writer reached it; it does not run");
+        return Err(DbError::from(&WriteError::ServerError("the caller ended before the writer reached its key-value write".into())));
+    }
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|error| DbError::from(&write_storage(error)))?;
+    let answer = crate::kv::apply_on(&tx, op, now_ms)?;
+    claim_commit(claim).map_err(|error| DbError::from(&error))?;
+    tx.commit().map_err(|error| DbError::from(&write_storage(error)))?;
+    Ok(answer)
 }
 
 /// The small write transaction of an enqueue outside a transaction: `begin` of the claim before the insert, the insert,
@@ -2849,6 +2877,7 @@ fn open_writer_connection(dir: &Path) -> Result<Connection, OpenError> {
     )
     .map_err(|source| OpenError::Setup { path: path.clone(), source })?;
     conn.execute_batch(crate::jobs::JOBS_DDL).map_err(|source| OpenError::Setup { path: path.clone(), source })?;
+    conn.execute_batch(crate::kv::KV_DDL).map_err(|source| OpenError::Setup { path: path.clone(), source })?;
     conn.execute_batch(crate::search::WRITER_PRAGMAS).map_err(|source| OpenError::Setup { path: path.clone(), source })?;
     conn.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true).map_err(|source| OpenError::Setup { path: path.clone(), source })?;
     // The id is made once, at creation: the OS gives random bytes only when the row is missing. The 8
@@ -3144,6 +3173,17 @@ fn writer_loop(
                     break;
                 }
                 let _ = reply.send(answer.map(|enqueued| enqueued.id));
+            }
+            WriterCommand::Kv { op, claim, span, reply } => {
+                let _entered = span.enter();
+                let now = clock.now_ms();
+                let answer = kv_alone(&mut conn, &op, now, claim.as_deref());
+                if let Err(problem) = close_open_transaction(&conn, "kv") {
+                    tracing::error!(problem = %problem, "the writer connection keeps a transaction open after a key-value write; the writer stops");
+                    died = true;
+                    break;
+                }
+                let _ = reply.send(answer);
             }
             WriterCommand::StoreRefusal { keyed, error, span, reply } => {
                 let _entered = span.enter();
@@ -4024,6 +4064,31 @@ impl Database {
     pub fn enqueue_job(&self, origin: &Origin, job: crate::jobs::NewJob, claim: Option<Arc<WriteClaim>>) -> Result<String, DbError> {
         let (reply, answer) = mpsc::channel();
         let command = WriterCommand::Enqueue { origin: origin.clone(), job, claim, span: crate::TraceContext::capture(), reply };
+        self.writer.send(command).map_err(|_| DbError::from(&writer_gone()))?;
+        answer.recv().map_err(|_| DbError::from(&writer_gone()))?
+    }
+
+    /// One KV operation outside a transaction (ruling 20): a read on a reader connection; a write in its own small
+    /// transaction on `_kv` only, with no sequence number and no `Commit`, with the claim of its request. A row is live
+    /// while its `expires_at` is after the clock of the database.
+    ///
+    /// # Errors
+    ///
+    /// `invalid_row` for a key, a value, a time to live, a limit, a prefix or an after out of its limit; `server_error`
+    /// when the caller ended first; `server_busy` when the writer has stopped; `storage` for a failure of SQLite.
+    pub fn kv(&self, op: crate::kv::KvOp, claim: Option<Arc<WriteClaim>>) -> Result<crate::kv::KvAnswer, DbError> {
+        if !op.writes() {
+            let now = self.clock.now_ms();
+            let mut answer = None;
+            self.with_reader(|conn| {
+                answer = Some(crate::kv::apply_on(conn, &op, now));
+                Ok(())
+            })
+            .map_err(|error| DbError::from(&error))?;
+            return answer.unwrap_or_else(|| Err(DbError::from(&writer_gone())));
+        }
+        let (reply, answer) = mpsc::channel();
+        let command = WriterCommand::Kv { op, claim, span: crate::TraceContext::capture(), reply };
         self.writer.send(command).map_err(|_| DbError::from(&writer_gone()))?;
         answer.recv().map_err(|_| DbError::from(&writer_gone()))?
     }

@@ -15,6 +15,7 @@ pub mod expand;
 pub mod expr;
 mod jobs;
 pub mod keys;
+mod kv;
 pub mod names;
 pub mod order;
 mod raw_sql;
@@ -51,6 +52,7 @@ pub use expand::{
 pub use expr::{Expr, ExprError};
 pub use jobs::{ClaimedJob, JobEnd, MAX_JOB_ERROR, MAX_JOB_PAYLOAD, NewJob};
 pub use keys::{KeyError, KeyField};
+pub use kv::{KvAnswer, KvOp, MAX_KV_KEY_BYTES, MAX_KV_LIST, MAX_KV_TTL_MS, MAX_KV_VALUE_BYTES};
 #[cfg(any(test, feature = "test-support"))]
 pub use names::test_id;
 pub use names::{CollectionName, NameError, PackageName, RowId, UlidMaker, UserId, is_ulid, job_ulid, new_ulid};

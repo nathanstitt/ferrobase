@@ -430,7 +430,7 @@ fn a_registration_from_a_promise_that_settles_after_the_load_throws_unavailable_
 #[test]
 fn each_primitive_throws_unavailable_here_at_load() {
     let (runtime, raw) = start(
-        "import { db, can, authorize, jobs } from 'ferrobase:server'\n\
+        "import { db, can, authorize, jobs, kv } from 'ferrobase:server'\n\
          const codes = []\n\
          const attempt = (run) => { try { run(); codes.push('no error') } catch (error) { codes.push(error.code) } }\n\
          attempt(() => db.get('notes/notes', 'x'))\n\
@@ -438,13 +438,17 @@ fn each_primitive_throws_unavailable_here_at_load() {
          attempt(() => can({ id: 'u', role: 'member' }, 'read', 'notes/notes', {}))\n\
          attempt(() => authorize({ id: 'u', role: 'member' }, 'read', 'notes/notes', {}))\n\
          attempt(() => jobs.enqueue('step', {}))\n\
+         attempt(() => kv.get('k'))\n\
+         attempt(() => kv.set('k', 1))\n\
+         attempt(() => kv.delete('k'))\n\
+         attempt(() => kv.list())\n\
          globalThis.codes = codes.join(',')\n\
-         jobs.define(codes.length === 5 && codes.every((code) => code === 'unavailable_here') ? 'all-unavailable' : 'not-all', () => {})\n",
+         jobs.define(codes.length === 9 && codes.every((code) => code === 'unavailable_here') ? 'all-unavailable' : 'not-all', () => {})\n",
     )
     .unwrap();
     // A job name cannot hold the list of codes (it is at most 64 characters of `[a-z][a-z0-9_.:-]*`), so the list is
     // also in a global.
-    assert_eq!(eval(&runtime, "codes"), "unavailable_here,unavailable_here,unavailable_here,unavailable_here,unavailable_here");
+    assert_eq!(eval(&runtime, "codes"), ["unavailable_here"; 9].join(","));
     assert_eq!(raw.len(), 1);
     assert_eq!(raw[0].job.as_deref(), Some("all-unavailable"));
 }
@@ -512,7 +516,7 @@ fn declared_exports() -> Vec<String> {
 #[test]
 fn the_module_exports_exactly_the_names_that_the_declarations_give() {
     let declared = declared_exports();
-    assert_eq!(declared.len(), 8, "{declared:?}");
+    assert_eq!(declared.len(), 9, "{declared:?}");
     let runtime = runtime("");
     let exported = eval(&runtime, "import('ferrobase:server').then((module) => Object.keys(module).sort().join(','))");
     assert_eq!(exported, declared.join(","));
