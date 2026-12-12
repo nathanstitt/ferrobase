@@ -5,7 +5,7 @@
 //! [`Auth::ended_in`] and [`Auth::after_end`]: the commit, then the ended-session set, then the sockets.
 use data_encoding::{BASE64URL_NOPAD, HEXLOWER};
 use ferrobase_data::{UserId, WriteError};
-use ferrobase_sync::auth::{AuthRefusal, SessionKind};
+use ferrobase_sync::auth::{AuthRefusal, Binding, SessionKind};
 use hmac::{Hmac, Mac as _};
 use rusqlite::{OptionalExtension as _, Transaction, params};
 use serde::{Deserialize, Serialize};
@@ -583,6 +583,13 @@ impl Auth {
     /// `invalid_token` with no token or one that does not verify, `token_expired`, `session_ended`.
     pub async fn bearer(&self, token: Option<&str>) -> AuthResult<Caller> {
         let token = token.ok_or_else(|| AuthError::new("invalid_token", 401, "the route needs Authorization: Bearer <access token>"))?;
+        // A text with the API token prefix is an API token (spec 22): its row is read, on a blocking thread.
+        if crate::api_tokens::parse(&self.settings.api_token_prefix, token).is_some() {
+            let text = Zeroizing::new(token.to_string());
+            let found = self.blocking(move |auth| auth.api_token_check(&text).map_err(|error| refusal(&error))).await?;
+            let Binding::ApiToken(id) = found.binding else { return Err(AuthError::storage("an API token is bound to its id")) };
+            return Ok(Caller { user: found.user.id, session: id, kind: SessionKind::ApiToken, scopes: found.scopes });
+        }
         let now = self.timer.now_ms();
         let verify = || verify_access(&self.keys, token, &self.issuer, &self.audience, self.longest_life_s(), now);
         let claims = match verify() {
@@ -596,7 +603,7 @@ impl Auth {
         self.note_use(&claims.sid, now);
         // The kind of a session never changes, so the token carries it and no row is read (spec 7.1, 9.4).
         let kind = if claims.knd == SessionKind::Impersonation.as_str() { SessionKind::Impersonation } else { SessionKind::User };
-        Ok(Caller { user: UserId::from(claims.sub), session: claims.sid, kind })
+        Ok(Caller { user: UserId::from(claims.sub), session: claims.sid, kind, scopes: None })
     }
 
     /// Loads the signing keys again, on a blocking thread, when `token` names a `kid` that this server does not hold:
@@ -969,6 +976,7 @@ impl Auth {
                             session: session.clone(),
                             superuser: row.get(1)?,
                             role: row.get(2)?,
+                            api_token: false,
                         })
                     },
                 )

@@ -188,8 +188,13 @@ async fn manager_strictly_below() {
     // list, so it is made here). The positive control: `admin` passes on a guest.
     let mut settings = auth.auth().settings().as_ref().clone();
     settings.manager_roles.push("boss".into());
-    let actor =
-        |role: &str| Actor::User { id: UserId::from("actor".to_string()), session: "s".into(), superuser: false, role: role.into() };
+    let actor = |role: &str| Actor::User {
+        id: UserId::from("actor".to_string()),
+        session: "s".into(),
+        superuser: false,
+        role: role.into(),
+        api_token: false,
+    };
     for target_role in ROLES.into_iter().chain(["intern"]) {
         let row = UserRow { id: "target".into(), role: target_role.into(), superuser: false };
         let refused = manage::allow(&settings, &actor("boss"), Some(&row), Act::Change).expect_err("boss acts on nobody");
@@ -444,6 +449,11 @@ async fn deleted_user_leftovers() {
         let user = auth.make_user("member").await;
         let mut held = hold(&auth, auth.sign_in(&user).await).await;
         let mail_tokens = mail_tokens_of(&auth, &user, &held.signed.access_token, n).await;
+        // An API token of the user and its open socket (plan Task 28), made before the TOTP enrolment (R30 needs a
+        // proof with the second factor after it).
+        let api_token = api_token_of(&auth, &held.signed.access_token).await;
+        let (mut token_client, ready) = auth.socket(&api_token).await;
+        assert_eq!(ready["t"], "ready", "{ready}");
         // A pending step of the user (plan Task 25), from a sign-in after a TOTP enrolment.
         let secret = auth.enrol_totp(&user.id).await;
         let pending = pending_step(&auth, &user).await;
@@ -460,6 +470,9 @@ async fn deleted_user_leftovers() {
         auth.user_changes_settled().await;
         let what = if by_route { "R44" } else { "raw SQL" };
         assert_eq!(held.client.close_before_pong().await, Some(4003), "{what}");
+        assert_eq!(token_client.close_before_pong().await, Some(4003), "{what}: the API token's socket");
+        let by_token = auth.http().with_bearer(&api_token).get("/api/auth/me").await;
+        assert_eq!((by_token.status, code(&by_token).as_str()), (401, "invalid_token"), "{what}: {by_token:?}");
         let refresh = auth.http().post("/api/auth/refresh", &json!({"refreshToken": held.signed.refresh_token})).await;
         assert_eq!((refresh.status, code(&refresh).as_str()), (401, "invalid_refresh"), "{what}: {refresh:?}");
         let me = auth.http().with_bearer(&held.signed.access_token).get("/api/auth/me").await;
@@ -491,6 +504,20 @@ async fn deleted_user_leftovers() {
     assert_eq!(me.status, 200, "{me:?}");
     let refresh = auth.http().post("/api/auth/refresh", &json!({"refreshToken": other_signed.refresh_token})).await;
     assert_eq!(refresh.status, 200, "{refresh:?}");
+    // The positive control of the API token: a live user's token works.
+    let other_token = api_token_of(&auth, &auth.sign_in(&other).await.access_token).await;
+    assert_eq!(auth.http().with_bearer(&other_token).get("/api/auth/me").await.status, 200);
+}
+
+/// A new API token with the scope `read`, made by R30 with `access` (a session of the last minutes).
+async fn api_token_of(auth: &TestAuth, access: &str) -> String {
+    let reply = auth
+        .http()
+        .with_bearer(access)
+        .post("/api/auth/tokens", &json!({"name": "a script", "scopes": ["read"], "expiresInDays": 30}))
+        .await;
+    assert_eq!(reply.status, 200, "{reply:?}");
+    reply.json()["token"].as_str().expect("a token").to_string()
 }
 
 /// The pending token of a sign-in of `user`, who has a TOTP enrolment.

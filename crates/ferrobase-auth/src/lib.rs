@@ -8,6 +8,7 @@ compile_error!(
 );
 
 pub mod account;
+pub mod api_tokens;
 pub mod authenticator;
 pub mod control;
 pub mod envfile;

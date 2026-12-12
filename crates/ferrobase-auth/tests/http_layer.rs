@@ -491,6 +491,10 @@ async fn odd_inputs_get_a_code() {
         ("R28", "POST".to_string(), "/mfa/recovery-codes", RouteAuth::Step, LimitClass::G),
         ("R49", "GET".to_string(), "/admin/settings", RouteAuth::Superuser, LimitClass::G),
         ("R50", "PATCH".to_string(), "/admin/settings", RouteAuth::Superuser, LimitClass::G),
+        ("R29", "GET".to_string(), "/tokens", RouteAuth::Bearer, LimitClass::G),
+        ("R30", "POST".to_string(), "/tokens", RouteAuth::Step, LimitClass::G),
+        ("R31", "DELETE".to_string(), "/tokens/{id}", RouteAuth::Bearer, LimitClass::G),
+        ("R32", "POST".to_string(), "/tokens/revoke-all", RouteAuth::Bearer, LimitClass::G),
     ] {
         assert!(routes.contains(&expected), "{expected:?} in {routes:?}");
     }
@@ -830,6 +834,7 @@ async fn odd_inputs_get_a_code() {
     mail_odd_inputs(&auth).await;
     mfa_odd_inputs(&auth).await;
     otp_odd_inputs().await;
+    token_odd_inputs(&auth).await;
     // The positive control: the right input passes, with a ULID id and a bearer.
     let id = ferrobase_data::test_id("alice");
     let reply = auth.http().with_bearer("some-token").post(&format!("{ECHO}/{id}"), &echo_body()).await;
@@ -838,6 +843,68 @@ async fn odd_inputs_get_a_code() {
     assert_eq!(body["id"], id.as_str());
     assert_eq!(body["bearer"], true);
     assert_eq!(body["storedAddress"], "127.0.0.0/24");
+}
+
+/// The part of `odd_inputs_get_a_code` for the routes of Task 28 (R29 to R32), with a user's new session, and the
+/// positive controls.
+async fn token_odd_inputs(auth: &TestAuth) {
+    let json_body = |value: Value| serde_json::to_vec(&value).expect("json");
+    let user = auth.make_user("member").await;
+    let signed = auth.sign_in(&user).await;
+    let long = "n".repeat(10_000);
+    /// What, the method, the path, the body, with the token, the status and the code.
+    type TokenRow = (&'static str, &'static str, String, Vec<u8>, bool, (u16, &'static str));
+    let make =
+        |what, body: Value, status, code| -> TokenRow { (what, "POST", "/api/auth/tokens".into(), json_body(body), true, (status, code)) };
+    let rows: Vec<TokenRow> = vec![
+        ("R29: no bearer", "GET", "/api/auth/tokens".into(), Vec::new(), false, (401, "invalid_token")),
+        make("R30: a JSON array", json!(["a"]), 400, "invalid_request"),
+        make("R30: a name that is a number", json!({"name": 5, "scopes": ["read"]}), 400, "invalid_request"),
+        make("R30: a name of 10 000 characters", json!({"name": long, "scopes": ["read"]}), 400, "invalid_request"),
+        make("R30: an empty name", json!({"name": "", "scopes": ["read"]}), 400, "invalid_request"),
+        make("R30: no scopes", json!({"name": "a"}), 400, "invalid_request"),
+        make("R30: scopes that are text", json!({"name": "a", "scopes": "read"}), 400, "invalid_request"),
+        make("R30: an empty list of scopes", json!({"name": "a", "scopes": []}), 422, "invalid_scope"),
+        make("R30: an unknown scope", json!({"name": "a", "scopes": ["hunter2"]}), 422, "invalid_scope"),
+        make("R30: a scope two times", json!({"name": "a", "scopes": ["read", "read"]}), 422, "invalid_scope"),
+        make("R30: days that are text", json!({"name": "a", "scopes": ["read"], "expiresInDays": "x"}), 400, "invalid_request"),
+        make("R30: negative days", json!({"name": "a", "scopes": ["read"], "expiresInDays": -1}), 400, "invalid_request"),
+        make("R30: too many days", json!({"name": "a", "scopes": ["read"], "expiresInDays": 100_000}), 400, "invalid_request"),
+        make("R30: an unknown field", json!({"name": "a", "scopes": ["read"], "hunter2": 1}), 400, "invalid_request"),
+        (
+            "R30: no bearer",
+            "POST",
+            "/api/auth/tokens".into(),
+            json_body(json!({"name": "a", "scopes": ["read"]})),
+            false,
+            (401, "invalid_token"),
+        ),
+        ("R31: an id that is no token id", "DELETE", "/api/auth/tokens/NOT-AN-ID".into(), Vec::new(), true, (400, "invalid_request")),
+        ("R31: an id of 10 000 characters", "DELETE", format!("/api/auth/tokens/{long}"), Vec::new(), true, (400, "invalid_request")),
+        ("R31: an unknown token", "DELETE", "/api/auth/tokens/abcdefghij12".into(), Vec::new(), true, (404, "not_found")),
+        ("R31: no bearer", "DELETE", "/api/auth/tokens/abcdefghij12".into(), Vec::new(), false, (401, "invalid_token")),
+        ("R32: no bearer", "POST", "/api/auth/tokens/revoke-all".into(), Vec::new(), false, (401, "invalid_token")),
+    ];
+    for (what, method, path, body, with_token, (status, expected)) in rows {
+        let mut client = auth.http();
+        if with_token {
+            client = client.with_bearer(&signed.access_token);
+        }
+        let reply = client.send(method, &path, Some("application/json"), body).await;
+        assert_eq!(reply.status, status, "{what}: {reply:?}");
+        let (code, message, _) = error_of(&reply);
+        assert!(CODES.contains(&code.as_str()), "{what}: {code}");
+        assert_eq!(code, expected, "{what}");
+        assert!(!message.contains("hunter2"), "{what}: the message holds a value: {message}");
+    }
+    // The positive controls.
+    let bearer = auth.http().with_bearer(&signed.access_token);
+    let made = bearer.post("/api/auth/tokens", &json!({"name": "a", "scopes": ["read"], "expiresInDays": 30})).await;
+    assert_eq!(made.status, 200, "{made:?}");
+    let id = made.json()["id"].as_str().expect("an id").to_string();
+    assert_eq!(bearer.get("/api/auth/tokens").await.status, 200);
+    assert_eq!(bearer.send("DELETE", &format!("/api/auth/tokens/{id}"), Some("application/json"), Vec::new()).await.status, 204);
+    assert_eq!(bearer.send("POST", "/api/auth/tokens/revoke-all", Some("application/json"), Vec::new()).await.status, 204);
 }
 
 /// The part of `odd_inputs_get_a_code` for the routes of Task 27 (R22, R23), on a server of its own with OTP on, and

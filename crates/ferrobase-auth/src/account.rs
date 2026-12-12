@@ -163,19 +163,23 @@ impl Auth {
     ///
     /// `session_ended` when the session row is ended or gone, `storage`.
     pub fn me(&self, caller: &Caller) -> AuthResult<MeView> {
-        let (user, session) = (caller.user.to_string(), caller.session.clone());
+        let (user, session, by_token) = (caller.user.to_string(), caller.session.clone(), caller.kind == SessionKind::ApiToken);
         let found = self
             .db
             .auth_read(move |conn| {
                 let Some((user_view, _)) = user_row(conn, &user)? else { return Ok(None) };
-                let Some((kind, mfa, proved_at)) = conn
-                    .query_row(
+                // An API token has no session row: its kind is `api_token`, with no second factor and no proof (spec 22).
+                let row = if by_token {
+                    Some((SessionKind::ApiToken.as_str().to_string(), false, 0))
+                } else {
+                    conn.query_row(
                         "SELECT kind, mfa_at IS NOT NULL, proved_at FROM _sessions WHERE id = ?1 AND user = ?2 AND ended_at IS NULL",
                         params![session, user],
                         |row| Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?, row.get::<_, i64>(2)?)),
                     )
                     .optional()?
-                else {
+                };
+                let Some((kind, mfa, proved_at)) = row else {
                     return Ok(None);
                 };
                 let enrolled: bool =
@@ -196,7 +200,10 @@ impl Auth {
                     .prepare("SELECT subject, provider, created_at FROM _oauth_identities WHERE user = ?1 ORDER BY created_at, subject")?
                     .query_map([&user], |row| Ok(IdentityView { id: row.get(0)?, provider: row.get(1)?, created_at: row.get(2)? }))?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
-                let kind = if kind == SessionKind::Impersonation.as_str() { SessionKind::Impersonation } else { SessionKind::User };
+                let kind = [SessionKind::Impersonation, SessionKind::ApiToken]
+                    .into_iter()
+                    .find(|each| each.as_str() == kind)
+                    .unwrap_or(SessionKind::User);
                 Ok(Some(MeView {
                     user: user_view,
                     session: SessionView { id: session, kind: kind.as_str(), mfa, proved_at },

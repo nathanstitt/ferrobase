@@ -61,12 +61,14 @@ pub enum Actor {
     User {
         /// The user.
         id: UserId,
-        /// The session of the request.
+        /// The session of the request, or the id of its API token when `api_token`.
         session: String,
         /// True for a superuser.
         superuser: bool,
         /// The role.
         role: String,
+        /// True when the request came with an API token (spec 22): `session` is then the token's id.
+        api_token: bool,
     },
     /// The CLI, through the control socket or with no server.
     Cli {
@@ -182,7 +184,8 @@ pub enum SignedIn {
     Pending(PendingAnswer),
 }
 
-/// The caller of a bearer route: the claims of its access token. No database row was read.
+/// The caller of a bearer route: the claims of its access token (no database row was read), or the row of its API
+/// token.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Caller {
     /// The user.
@@ -191,6 +194,8 @@ pub struct Caller {
     pub session: String,
     /// The kind of the session.
     pub kind: SessionKind,
+    /// The scopes of an API token (`session` is then the token's id); `None` for a session.
+    pub scopes: Option<ferrobase_sync::auth::Scopes>,
 }
 
 /// A provider in R1.

@@ -61,6 +61,9 @@ pub(super) async fn caller(state: &HttpState, bearer: &Bearer, route: &str) -> A
     if caller.kind == SessionKind::Impersonation && !impersonation_allowed(route) {
         return Err(AuthError::new("not_allowed", 403, "an impersonation session cannot call this route"));
     }
+    if let Some(scopes) = caller.scopes {
+        super::api_token_allows(route, scopes)?;
+    }
     let user = caller.user.clone();
     state.auth.blocking(move |auth| auth.refuse_disabled(&user)).await?;
     Ok(caller)
@@ -386,6 +389,10 @@ async fn sign_out(
     }
     if let Some(bearer) = bearer {
         match state.auth.bearer(Some(bearer.expose())).await {
+            // An API token has no session to end (spec 22): the guard refuses it first; this is the second check.
+            Ok(caller) if caller.kind == SessionKind::ApiToken => {
+                return Err(AuthError::new("not_allowed", 403, "an API token cannot call this route"));
+            }
             Ok(caller) => {
                 let client = client.clone();
                 state

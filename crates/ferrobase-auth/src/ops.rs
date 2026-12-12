@@ -197,7 +197,7 @@ fn note(tx: &Transaction<'_>, event: &str, user: Option<&str>, actor: &Actor, no
     note_from(tx, event, user, actor, now, detail, &cli_source())
 }
 
-/// [`note`] with the source of a request. A user actor's event also names the actor's session.
+/// [`note`] with the source of a request. A user actor's event also names the actor's session, or its API token.
 pub(crate) fn note_from(
     tx: &Transaction<'_>,
     event: &str,
@@ -207,11 +207,12 @@ pub(crate) fn note_from(
     detail: Value,
     source: &Source,
 ) -> Result<(), WriteError> {
-    let session = match actor {
-        Actor::User { session, .. } => Some(session.as_str()),
-        Actor::Cli { .. } | Actor::System => None,
+    let (session, api_token) = match actor {
+        Actor::User { session, api_token: false, .. } => (Some(session.as_str()), None),
+        Actor::User { session, api_token: true, .. } => (None, Some(session.as_str())),
+        Actor::Cli { .. } | Actor::System => (None, None),
     };
-    let fields = EventFields { at: now, user, actor: Some(actor), session, api_token: None, source, detail };
+    let fields = EventFields { at: now, user, actor: Some(actor), session, api_token, source, detail };
     record_in(tx, event, fields)
 }
 

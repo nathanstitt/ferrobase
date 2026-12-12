@@ -10,7 +10,7 @@ use std::{
 
 use axum::{
     body::{Body, Bytes},
-    extract::{ConnectInfo, FromRequest, FromRequestParts, Path, Request, State},
+    extract::{ConnectInfo, FromRequest, FromRequestParts, MatchedPath, Path, Request, State},
     http::{HeaderMap, HeaderName, Method, header, request::Parts},
     middleware::Next,
     response::{IntoResponse, Response},
@@ -20,12 +20,13 @@ use serde::de::DeserializeOwned;
 use zeroize::Zeroizing;
 
 use super::{
-    HttpState,
+    ApiTokenUse, HttpState, ROUTES,
     address::{client_address, limit_key},
     error::api_headers,
 };
 use crate::{
     AuthError, AuthResult,
+    sessions::refusal,
     throttle::{LimitClass, ThrottleKey},
 };
 
@@ -78,6 +79,8 @@ async fn check(state: &HttpState, mut request: Request) -> AuthResult<Request> {
             return Err(invalid_request(format!("the request has more than one {name} header")));
         }
     }
+    let api_token = api_token_route(state, &request);
+    api_token_policy(state, api_token).await?;
     if request.method() == Method::GET || request.method() == Method::HEAD {
         return Ok(request);
     }
@@ -101,6 +104,40 @@ async fn check(state: &HttpState, mut request: Request) -> AuthResult<Request> {
     // A body past the limit, or one that did not arrive whole: neither is read further.
     let bytes = axum::body::to_bytes(body, BODY_LIMIT).await.map_err(|_| too_large())?;
     Ok(Request::from_parts(parts, Body::from(bytes)))
+}
+
+/// The check of an API token on its route (spec 12.7, 22), before the body is read: on a route of [`ROUTES`] that
+/// reads a bearer, an API token is `not_allowed` where the route's `api_token` column is `No`; else the token is checked
+/// (an unknown, revoked or expired token is `invalid_token`), it needs the scope of the column (`insufficient_scope`),
+/// and the scope `admin` needs a user who is a superuser now (`forbidden`). The route checks the token again.
+async fn api_token_policy(state: &HttpState, found: Option<(Zeroizing<String>, &'static super::RouteInfo)>) -> AuthResult<()> {
+    let Some((text, route)) = found else { return Ok(()) };
+    if route.api_token == ApiTokenUse::No {
+        return super::api_token_allows(route.id, ferrobase_sync::auth::Scopes::default());
+    }
+    let found = state.auth.blocking(move |auth| auth.api_token_find(&text, false).map_err(|error| refusal(&error))).await?;
+    super::api_token_allows(route.id, found.identity.scopes.unwrap_or_default())?;
+    if route.api_token == ApiTokenUse::Admin && !found.superuser {
+        return Err(AuthError::new("forbidden", 403, "the scope admin works only while the user is a superuser"));
+    }
+    Ok(())
+}
+
+/// The API token of `request` and its route of [`ROUTES`] that reads a bearer, or `None`.
+fn api_token_route(state: &HttpState, request: &Request) -> Option<(Zeroizing<String>, &'static super::RouteInfo)> {
+    let text = bearer_text(request.headers())?;
+    crate::api_tokens::parse(&state.settings.api_token_prefix, &text)?;
+    let matched = request.extensions().get::<MatchedPath>()?;
+    let path = matched.as_str().strip_prefix("/api/auth").unwrap_or(matched.as_str());
+    let route = ROUTES.iter().find(|route| route.method == request.method() && route.path == path && route.reads_bearer())?;
+    Some((text, route))
+}
+
+/// The token of `Authorization: Bearer <token>`, or `None` (the [`Bearer`] extractor refuses a header of another form).
+fn bearer_text(headers: &HeaderMap) -> Option<Zeroizing<String>> {
+    let text = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
+    let (scheme, token) = text.split_once(' ')?;
+    scheme.eq_ignore_ascii_case("bearer").then(|| Zeroizing::new(token.trim().to_string()))
 }
 
 /// Each `X-Forwarded-For` header in order, joined with `,`. A header that is not text counts as an entry that is no

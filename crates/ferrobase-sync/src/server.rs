@@ -1456,6 +1456,8 @@ pub(crate) struct Session {
     pub(crate) kind: SessionKind,
     /// The session or the API token of the `hello` token.
     pub(crate) binding: Binding,
+    /// The scopes of an API token; `None` for a session (1c spec section 9.2).
+    pub(crate) scopes: Option<Scopes>,
     /// The highest commit number that this connection has seen or that `ready` covered.
     pub(crate) last_commit: u64,
     /// The sequence number of `ready`. A `since` at or above it came from a frame of this connection, so it
@@ -2028,6 +2030,9 @@ impl Connection {
                 limit: None,
             }];
         }
+        if let Some(refusal) = self.scope_refusal(&message, keys_n) {
+            return vec![refusal];
+        }
         match message {
             ClientMessage::Hello { protocol, token, bundle_id, schema_version, resume } => {
                 let span = Span::current();
@@ -2215,6 +2220,7 @@ impl Connection {
             user,
             kind,
             binding,
+            scopes,
             last_commit: seq,
             ready_seq: seq,
             resumed,
@@ -2279,6 +2285,29 @@ impl Connection {
             AuthRefusal::Storage(_) => None,
         };
         vec![error(code, message, id)]
+    }
+
+    /// The refusal of a frame that the scopes of the connection's API token do not allow (1c spec section 9.2): a `sub`,
+    /// an `agg` or a `keys` needs `read`, and a `write` needs `write`. A `write` gets a `writeResult`, another frame an
+    /// `error` with its id. The connection stays open. A connection of a session has no scopes, and nothing is refused.
+    fn scope_refusal(&self, message: &ClientMessage, keys_n: Option<u64>) -> Option<ServerMessage> {
+        let scopes = self.session.as_ref()?.scopes?;
+        let refused = |scope: &str| format!("the API token of this connection has no scope {scope}");
+        let (id, message) = match message {
+            ClientMessage::Write { id, .. } if !scopes.write => {
+                let message = refused("write");
+                record_failure("insufficient_scope", &message);
+                let body = ErrorBody { code: "insufficient_scope".into(), message };
+                return Some(ServerMessage::WriteResult { id: id.clone(), ok: false, seq: None, error: Some(body) });
+            }
+            ClientMessage::Sub { id, .. } | ClientMessage::Agg { id, .. } | ClientMessage::Keys { sub: id, .. } if !scopes.read => {
+                (id.clone(), refused("read"))
+            }
+            _ => return None,
+        };
+        tracing::debug!(code = "insufficient_scope", "refused");
+        record_failure("insufficient_scope", &message);
+        Some(ServerMessage::Error { code: "insufficient_scope".into(), message, id: Some(id), n: keys_n, supported: None, limit: None })
     }
 
     /// The `token` frame (1c spec section 9.2): a new access token of the connection's session from the

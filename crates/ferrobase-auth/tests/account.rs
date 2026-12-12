@@ -209,7 +209,8 @@ async fn the_actor_comes_from_the_session_row() {
             id: UserId::from(superuser.id.as_str()),
             session: signed.session.clone(),
             superuser: true,
-            role: "member".into()
+            role: "member".into(),
+            api_token: false,
         })
     );
     let member = auth.make_user("guest").await;
@@ -220,7 +221,8 @@ async fn the_actor_comes_from_the_session_row() {
             id: UserId::from(member.id.as_str()),
             session: by_refresh.session.clone(),
             superuser: false,
-            role: "guest".into()
+            role: "guest".into(),
+            api_token: false,
         })
     );
     assert_eq!(auth.auth().actor_of("AAAAAAAAAAAAAAAAAAAAAA").expect("the read"), None, "no such session");

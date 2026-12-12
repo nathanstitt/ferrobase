@@ -85,7 +85,11 @@ fn forbidden() -> AuthError {
 ///
 /// `forbidden` (403).
 pub fn allow(settings: &AuthSettings, actor: &Actor, target: Option<&UserRow>, act: Act<'_>) -> AuthResult<()> {
-    let Actor::User { id, superuser, role, .. } = actor else { return Ok(()) };
+    let Actor::User { id, superuser, role, api_token, .. } = actor else { return Ok(()) };
+    // The scope `admin` of an API token works only while its user is a superuser (spec 22).
+    if *api_token && !*superuser {
+        return Err(forbidden());
+    }
     let own = target.is_some_and(|target| target.id == id.as_str());
     let rank = settings.role_rank(role);
     let manager = rank < settings.roles.len() && settings.manager_roles.iter().any(|each| each == role);
@@ -128,20 +132,24 @@ impl Refusal {
 ///
 /// `session_ended`, `user_disabled`, `storage`.
 pub(crate) fn actor_in(tx: &Connection, actor: &Actor) -> AuthResult<Actor> {
-    let Actor::User { id, session, .. } = actor else { return Ok(actor.clone()) };
-    let found: Option<(String, bool, bool)> = tx
-        .query_row(
-            "SELECT u.role, u.superuser, u.disabled FROM _sessions s JOIN users u ON u.id = s.user \
-             WHERE s.id = ?1 AND s.user = ?2 AND s.ended_at IS NULL",
-            params![session, id.as_str()],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )
-        .optional()
-        .map_err(storage)?;
+    let Actor::User { id, session, api_token, .. } = actor else { return Ok(actor.clone()) };
+    // An API token actor is read again from its token row, which must not be revoked (spec 22).
+    let sql = if *api_token {
+        "SELECT u.role, u.superuser, u.disabled FROM _api_tokens t JOIN users u ON u.id = t.user \
+         WHERE t.id = ?1 AND t.user = ?2 AND t.revoked_at IS NULL"
+    } else {
+        "SELECT u.role, u.superuser, u.disabled FROM _sessions s JOIN users u ON u.id = s.user \
+         WHERE s.id = ?1 AND s.user = ?2 AND s.ended_at IS NULL"
+    };
+    let found: Option<(String, bool, bool)> =
+        tx.query_row(sql, params![session, id.as_str()], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?))).optional().map_err(storage)?;
     match found {
+        None if *api_token => Err(AuthError::new("invalid_token", 401, "the API token ended")),
         None => Err(AuthError::new("session_ended", 401, "the session ended")),
         Some((_, _, true)) => Err(AuthError::new("user_disabled", 403, "the user is disabled")),
-        Some((role, superuser, false)) => Ok(Actor::User { id: id.clone(), session: session.clone(), superuser, role }),
+        Some((role, superuser, false)) => {
+            Ok(Actor::User { id: id.clone(), session: session.clone(), superuser, role, api_token: *api_token })
+        }
     }
 }
 

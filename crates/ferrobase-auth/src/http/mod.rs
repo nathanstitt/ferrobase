@@ -9,6 +9,7 @@ pub mod invite_routes;
 pub mod mfa_routes;
 pub mod otp_routes;
 pub mod session_routes;
+pub mod token_routes;
 
 use std::sync::Arc;
 
@@ -71,6 +72,37 @@ pub struct RouteInfo {
     pub api_token: ApiTokenUse,
     /// When it needs step-up (spec 19.3): a proof of the last [`AuthSettings::step_up_minutes`].
     pub step_up: StepUp,
+}
+
+impl RouteInfo {
+    /// True when the route reads a bearer: the kinds `bearer`, `step`, `manager` and `superuser`, R4 (a bearer, the
+    /// cookie or a body token) and R25 and R26 (a pending step or a bearer).
+    #[must_use]
+    pub fn reads_bearer(&self) -> bool {
+        matches!(self.auth, RouteAuth::Bearer | RouteAuth::Step | RouteAuth::Manager | RouteAuth::Superuser)
+            || ["R4", "R25", "R26"].contains(&self.id)
+    }
+}
+
+/// The check of an API token with `scopes` on the route `route` (an id of [`ROUTES`]; spec 12.7, 22): `not_allowed`
+/// where the route's `api_token` column is `No` (or for an unknown id), `insufficient_scope` when the token lacks the
+/// scope that the column names.
+///
+/// # Errors
+///
+/// `not_allowed`, `insufficient_scope` (403).
+pub(crate) fn api_token_allows(route: &str, scopes: ferrobase_sync::auth::Scopes) -> crate::AuthResult<()> {
+    let column = ROUTES.iter().find(|info| info.id == route).map_or(ApiTokenUse::No, |info| info.api_token);
+    let (has, scope) = match column {
+        ApiTokenUse::No => return Err(AuthError::new("not_allowed", 403, "an API token cannot call this route")),
+        ApiTokenUse::Read => (scopes.read, "read"),
+        ApiTokenUse::Admin => (scopes.admin, "admin"),
+    };
+    if has {
+        Ok(())
+    } else {
+        Err(AuthError::new("insufficient_scope", 403, format!("the route needs an API token with the scope {scope}")))
+    }
 }
 
 /// When a route needs step-up (spec 19.3, the list of the `step` routes). The route checks it; the tests read it.
@@ -496,6 +528,46 @@ pub static ROUTES: &[RouteInfo] = &[
         api_token: ApiTokenUse::No,
         step_up: StepUp::Always,
     },
+    RouteInfo {
+        id: "R29",
+        method: Method::GET,
+        path: "/tokens",
+        auth: RouteAuth::Bearer,
+        limit: LimitClass::G,
+        impersonation: false,
+        api_token: ApiTokenUse::No,
+        step_up: StepUp::No,
+    },
+    RouteInfo {
+        id: "R30",
+        method: Method::POST,
+        path: "/tokens",
+        auth: RouteAuth::Step,
+        limit: LimitClass::G,
+        impersonation: false,
+        api_token: ApiTokenUse::No,
+        step_up: StepUp::Always,
+    },
+    RouteInfo {
+        id: "R31",
+        method: Method::DELETE,
+        path: "/tokens/{id}",
+        auth: RouteAuth::Bearer,
+        limit: LimitClass::G,
+        impersonation: false,
+        api_token: ApiTokenUse::No,
+        step_up: StepUp::No,
+    },
+    RouteInfo {
+        id: "R32",
+        method: Method::POST,
+        path: "/tokens/revoke-all",
+        auth: RouteAuth::Bearer,
+        limit: LimitClass::G,
+        impersonation: false,
+        api_token: ApiTokenUse::No,
+        step_up: StepUp::No,
+    },
 ];
 
 /// What the routes share. The settings, the throttle and the timer are those of [`HttpState::auth`].
@@ -536,6 +608,7 @@ pub(crate) fn router_with(state: HttpState, extra: Router<HttpState>) -> Router 
         .merge(account_routes::routes())
         .merge(mfa_routes::routes())
         .merge(otp_routes::routes())
+        .merge(token_routes::routes())
         .merge(extra)
         .fallback(not_found)
         .layer(middleware::from_fn_with_state(state.clone(), guard::guard))

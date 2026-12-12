@@ -149,6 +149,10 @@ impl Authenticator for AuthAuthenticator {
     /// user row. The role is the one of now. The use counts for `last_used_at` (plan Correction 18).
     fn authenticate(&self, token: &str) -> Result<Identity, AuthRefusal> {
         let auth = &self.0;
+        // A text with the API token prefix is an API token (spec 9.2, 22): its row decides; it never is an access token.
+        if crate::api_tokens::parse(&auth.settings().api_token_prefix, token).is_some() {
+            return auth.api_token_check(token);
+        }
         let now = auth.timer.now_ms();
         let verify = || verify_access(&auth.keys, token, &auth.issuer, &auth.audience, auth.longest_life_s(), now);
         let claims = match verify() {

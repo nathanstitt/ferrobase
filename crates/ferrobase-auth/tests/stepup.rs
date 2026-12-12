@@ -56,6 +56,7 @@ async fn call(client: &HttpClient, id: &str, target: &str, password: &str) -> Re
         "R26" => send("POST", "/api/auth/mfa/enrol/confirm".into(), json!({"code": "000000"})).await,
         "R27" => send("POST", "/api/auth/mfa/disable".into(), json!({})).await,
         "R28" => send("POST", "/api/auth/mfa/recovery-codes".into(), json!({})).await,
+        "R30" => send("POST", "/api/auth/tokens".into(), json!({"name": "a script", "scopes": ["read"], "expiresInDays": 30})).await,
         "R43" => send("PATCH", user, json!({"superuser": true})).await,
         "R44" => send("DELETE", user, json!({})).await,
         "R45" => send("POST", format!("{user}/password-reset"), json!({})).await,
@@ -93,7 +94,7 @@ async fn step_up_each_route() {
             "a new long password of the root".clone_into(&mut password);
         }
     }
-    for id in ["R12", "R17", "R25", "R26", "R27", "R28", "R43", "R44", "R45", "R46", "R50"] {
+    for id in ["R12", "R17", "R25", "R26", "R27", "R28", "R30", "R43", "R44", "R45", "R46", "R50"] {
         assert!(found.contains(&id), "{id} is a step route: {found:?}");
     }
 }

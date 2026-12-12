@@ -15,6 +15,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, patch, post},
 };
+use ferrobase_sync::auth::SessionKind;
 use serde_json::json;
 
 use super::{
@@ -84,12 +85,26 @@ async fn change_settings(State(state): State<HttpState>, bearer: Bearer, JsonBod
 /// a manager or a superuser passes (spec 6). Another caller is `forbidden`.
 async fn admin(state: &HttpState, bearer: &Bearer, route: &str, superuser_only: bool) -> AuthResult<(Caller, Actor)> {
     let caller = caller(state, bearer, route).await?;
-    let session = caller.session.clone();
-    let actor = state
-        .auth
-        .blocking(move |auth| auth.actor_of(&session))
-        .await?
-        .ok_or_else(|| AuthError::new("session_ended", 401, "the session ended"))?;
+    let actor = if caller.kind == SessionKind::ApiToken {
+        // The scope `admin` works only while the user is a superuser (spec 22).
+        let by = caller.clone();
+        let actor = state
+            .auth
+            .blocking(move |auth| auth.api_token_actor(&by))
+            .await?
+            .ok_or_else(|| AuthError::new("invalid_token", 401, "the API token ended"))?;
+        if !matches!(actor, Actor::User { superuser: true, .. }) {
+            return Err(AuthError::new("forbidden", 403, "the scope admin works only while the user is a superuser"));
+        }
+        actor
+    } else {
+        let session = caller.session.clone();
+        state
+            .auth
+            .blocking(move |auth| auth.actor_of(&session))
+            .await?
+            .ok_or_else(|| AuthError::new("session_ended", 401, "the session ended"))?
+    };
     match &actor {
         Actor::User { superuser: false, .. } if superuser_only => {
             Err(AuthError::new("forbidden", 403, "only a superuser can call this route"))
