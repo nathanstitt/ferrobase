@@ -409,7 +409,34 @@ test('sign-out deletes the queue of the origin', async ({ browser }) => {
     await goOffline(alice)
     await add(alice.page, gone)
     await expect(alice.page.getByTestId('queue-entries')).toHaveText('1')
+    // A second connection to the database of the queue, which stays open at `versionchange`: the delete of the sign-out
+    // waits for it, so the sign-out stays in its middle until the test closes this connection. The page shows the
+    // sign-in form only when the sign-out ended; before, a new sign-in would start beside a queue that is not deleted.
+    type Blocker = { queueBlocker?: IDBDatabase; queueDeleteAsked?: boolean }
+    await alice.page.evaluate(
+        () =>
+            new Promise<void>((resolve, reject) => {
+                void indexedDB.databases().then((listed) => {
+                    const name = listed.map((each) => each.name ?? '').find((each) => each.startsWith('ferrobase-queue-'))
+                    if (name === undefined) return reject(new Error('no queue database'))
+                    const req = indexedDB.open(name)
+                    req.onerror = () => reject(req.error)
+                    req.onsuccess = () => {
+                        const blocker = window as unknown as Blocker
+                        blocker.queueBlocker = req.result
+                        req.result.onversionchange = () => {
+                            blocker.queueDeleteAsked = true
+                        }
+                        resolve()
+                    }
+                }, reject)
+            })
+    )
     await alice.page.getByTestId('sign-out').click()
+    await alice.page.waitForFunction(() => (window as unknown as Blocker).queueDeleteAsked === true)
+    await expect(alice.page.getByTestId('sign-in')).toHaveCount(0)
+    await expect(alice.page.getByTestId('signing-out')).toBeVisible()
+    await alice.page.evaluate(() => (window as unknown as Blocker).queueBlocker?.close())
     // `auth.signOut()` deleted the queue (the connection's `onSignOut`), and the page shows the sign-in form.
     await expect(alice.page.getByTestId('sign-in')).toBeVisible()
     const names = await alice.page.evaluate(async () => (await indexedDB.databases()).map((each) => each.name ?? ''))
