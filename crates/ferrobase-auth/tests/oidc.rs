@@ -509,7 +509,7 @@ fn open_flow(auth: &TestAuth, provider: &str, n: u8) {
         .system_write(Vec::new(), move |tx| {
             tx.execute(
                 "INSERT INTO _oauth_flows (state_hash, provider, purpose, nonce, verifier, client_challenge, native, expires_at) \
-                 VALUES (?1, ?2, 'sign_in', 'n', 'v', 'c', 0, 9999999999999)",
+                 VALUES (?1, ?2, 'sign_in', 'n', x'00', 'c', 0, 9999999999999)",
                 rusqlite::params![vec![n; 32], provider],
             )?;
             Ok::<(), ferrobase_data::WriteError>(())

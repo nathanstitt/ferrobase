@@ -1,7 +1,8 @@
 //! Sign-in with an external provider (spec 20): the HTTPS client of the provider requests, OIDC discovery and the keys
-//! of a provider, the checks of an ID token, and the provider rows of R51 to R53. The flow (R34 to R38) comes in Task 33.
+//! of a provider, the checks of an ID token, the provider rows of R51 to R53, and the flow of R34 to R38.
 pub mod client;
 pub mod discovery;
+pub mod flow;
 pub mod id_token;
 pub mod providers;
 

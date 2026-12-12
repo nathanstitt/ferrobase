@@ -47,7 +47,8 @@ pub struct MfaView {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct IdentityView {
-    /// The subject of the identity at its provider.
+    /// The id of the link (R38): 16 bytes of the SHA-256 of the issuer and the subject, in base64url. It is not the
+    /// subject, which is the provider's data.
     pub id: String,
     /// The provider id.
     pub provider: String,
@@ -197,8 +198,17 @@ impl Auth {
                     .optional()?
                     .unwrap_or(false);
                 let identities = conn
-                    .prepare("SELECT subject, provider, created_at FROM _oauth_identities WHERE user = ?1 ORDER BY created_at, subject")?
-                    .query_map([&user], |row| Ok(IdentityView { id: row.get(0)?, provider: row.get(1)?, created_at: row.get(2)? }))?
+                    .prepare(
+                        "SELECT issuer, subject, provider, created_at FROM _oauth_identities WHERE user = ?1 ORDER BY created_at, subject",
+                    )?
+                    .query_map([&user], |row| {
+                        let (issuer, subject): (String, String) = (row.get(0)?, row.get(1)?);
+                        Ok(IdentityView {
+                            id: crate::oidc::flow::identity_id(&issuer, &subject),
+                            provider: row.get(2)?,
+                            created_at: row.get(3)?,
+                        })
+                    })?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
                 let kind = [SessionKind::Impersonation, SessionKind::ApiToken]
                     .into_iter()

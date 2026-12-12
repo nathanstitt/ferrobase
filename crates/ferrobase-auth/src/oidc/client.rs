@@ -107,6 +107,26 @@ impl ProviderHttp {
         self.json_of(request, &url).await
     }
 
+    /// POST of the form `form` to `url` (a token request, RFC 6749 section 4.1.3): the body as JSON, with the rules of
+    /// [`ProviderHttp::get_json`]. With `basic`, the client id and secret go in `Authorization: Basic`, each
+    /// form-encoded first (RFC 6749 section 2.3.1).
+    ///
+    /// # Errors
+    ///
+    /// `provider_error` (the log has the detail, never the secret).
+    pub async fn post_form(&self, url: &Url, form: &[(&str, &str)], basic: Option<(&str, &str)>) -> AuthResult<Value> {
+        if !self.allows(url) {
+            return Err(provider_failed(format!("{url} is not an https URL: a request to a provider is HTTPS only")));
+        }
+        let mut request = self.client.post(url.clone()).header(reqwest::header::ACCEPT, "application/json").form(form);
+        if let Some((id, secret)) = basic {
+            let encode = |text: &str| url::form_urlencoded::byte_serialize(text.as_bytes()).collect::<String>();
+            let secret = zeroize::Zeroizing::new(encode(secret));
+            request = request.basic_auth(encode(id), Some(secret.as_str()));
+        }
+        self.json_of(request, url).await
+    }
+
     /// Sends `request` to `url` within the time limit, and reads its body as JSON within the body limit.
     pub(crate) async fn json_of(&self, request: reqwest::RequestBuilder, url: &Url) -> AuthResult<Value> {
         let work = async {

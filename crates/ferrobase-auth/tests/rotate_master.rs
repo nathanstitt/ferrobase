@@ -12,6 +12,7 @@ use ferrobase_auth::{
     ops,
     schema::PRIVATE_TABLES,
     secrets::{WRAPPED, WrapLabel},
+    test_provider::{Browser, TEST_OAUTH_RETURN, TestProvider, fragment, pkce},
     test_support::{Reply, SettingsPatch, TestAuth, TestEvent},
     totp,
 };
@@ -501,11 +502,12 @@ async fn rotate_master_rewraps_totp() {
 }
 
 /// Plan Task 32 `rotate_master_rewraps_provider_secret`: a client secret stored before `key.rotate_master` opens with
-/// the new key after it, on the same process and after a restart. `WRAPPED` has 5 rows: the plan's count of 4 was
-/// written before the family keys of the sessions joined the list (the ruling after Task 12).
+/// the new key after it, on the same process and after a restart. `WRAPPED` has 6 rows (Task 33 adds the verifiers of
+/// the provider flows): the plan's counts were written before the family keys of the sessions joined the list (the
+/// ruling after Task 12).
 #[tokio::test]
 async fn rotate_master_rewraps_provider_secret() {
-    assert_eq!(WRAPPED.len(), 5);
+    assert_eq!(WRAPPED.len(), 6);
     let provider = WRAPPED.iter().find(|wrapped| wrapped.table == "_oauth_providers").expect("the provider secrets");
     assert_eq!((provider.key_column, provider.value_column, provider.label), ("id", "client_secret", WrapLabel::Oauth));
     let auth = TestAuth::start(SettingsPatch::default()).await;
@@ -520,6 +522,39 @@ async fn rotate_master_rewraps_provider_secret() {
     assert_eq!(auth.auth().provider_secret("gh").expect("the secret").as_str(), marked);
     let auth = auth.restart().await;
     assert_eq!(auth.auth().provider_secret("gh").expect("the secret after a restart").as_str(), marked);
+}
+
+/// Plan Task 33 `rotate_master_keeps_open_flows`: the PKCE verifier of a provider flow is sealed (`WRAPPED`). A flow
+/// that passed R35 before `key.rotate_master` ends with a session after it: R36 opens the verifier with the new key.
+#[tokio::test]
+async fn rotate_master_keeps_open_flows() {
+    let flows = WRAPPED.iter().find(|wrapped| wrapped.table == "_oauth_flows").expect("the flow verifiers");
+    assert_eq!((flows.key_column, flows.value_column, flows.label), ("state_hash", "verifier", WrapLabel::Oauth));
+    let auth = TestAuth::start(SettingsPatch::default().set("auth.urls.oauthReturn", TEST_OAUTH_RETURN)).await;
+    let provider = TestProvider::start().await;
+    auth.use_test_provider(&provider);
+    auth.oidc_provider(&provider, "test").await;
+    let user = auth.make_user("member").await;
+    let signed = auth.sign_in(&user).await;
+    provider.set_person("rotated-subject", json!({}));
+    assert_eq!(auth.oauth_run("test", "link", Some(&signed.access_token), json!({}), json!({})).await.status, 200);
+
+    let (verifier, challenge) = pkce();
+    let started =
+        auth.http().post("/api/auth/oauth/start", &json!({"provider": "test", "purpose": "sign_in", "clientChallenge": challenge})).await;
+    assert_eq!(started.status, 200, "{started:?}");
+    let mut browser = Browser::new();
+    let at_go = browser.server(&auth, started.json()["url"].as_str().expect("the URL")).await;
+    assert_eq!(at_go.status, 302, "{at_go:?}");
+    let rotated = auth.control(&json!({"v": 1, "op": "key.rotate_master"})).await;
+    // The signing key, the family key of the session, the provider secret and the flow's verifier.
+    assert_eq!(result(&rotated)["rewrapped"], 4, "{rotated}");
+    let (_, back) = browser.provider(at_go.header("location").expect("to the provider")).await;
+    let at_callback = browser.server(&auth, &back.expect("back")).await;
+    let code = fragment(at_callback.header("location").expect("a redirect"))["code"].clone();
+    let session = auth.http().post("/api/auth/oauth/exchange", &json!({"code": code, "clientVerifier": verifier})).await;
+    assert_eq!(session.status, 200, "{session:?}");
+    assert_eq!(session.json()["user"]["id"], user.id.as_str());
 }
 
 /// Plan Task 12 `wrapped_list`: the list of wrapped values is not empty, and each row names a private table and two of

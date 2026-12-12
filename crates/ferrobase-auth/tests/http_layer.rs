@@ -499,6 +499,11 @@ async fn odd_inputs_get_a_code() {
         ("R51", "GET".to_string(), "/admin/providers", RouteAuth::Superuser, LimitClass::G),
         ("R52", "PUT".to_string(), "/admin/providers/{id}", RouteAuth::Superuser, LimitClass::G),
         ("R53", "DELETE".to_string(), "/admin/providers/{id}", RouteAuth::Superuser, LimitClass::G),
+        ("R34", "POST".to_string(), "/oauth/start", RouteAuth::None, LimitClass::T),
+        ("R35", "GET".to_string(), "/oauth/go", RouteAuth::None, LimitClass::T),
+        ("R36", "GET".to_string(), "/oauth/callback", RouteAuth::None, LimitClass::T),
+        ("R37", "POST".to_string(), "/oauth/exchange", RouteAuth::None, LimitClass::T),
+        ("R38", "DELETE".to_string(), "/identities/{id}", RouteAuth::Step, LimitClass::G),
     ] {
         assert!(routes.contains(&expected), "{expected:?} in {routes:?}");
     }
@@ -841,6 +846,7 @@ async fn odd_inputs_get_a_code() {
     token_odd_inputs(&auth).await;
     impersonate_odd_inputs(&auth).await;
     provider_odd_inputs(&auth).await;
+    oauth_odd_inputs().await;
     // The positive control: the right input passes, with a ULID id and a bearer.
     let id = ferrobase_data::test_id("alice");
     let reply = auth.http().with_bearer("some-token").post(&format!("{ECHO}/{id}"), &echo_body()).await;
@@ -988,6 +994,194 @@ async fn provider_odd_inputs(auth: &TestAuth) {
     assert_eq!(put.status, 200, "the positive control of R52: {put:?}");
     assert_eq!(root.get("/api/auth/admin/providers").await.status, 200, "the positive control of R51");
     assert_eq!(root.send("DELETE", path, Some("application/json"), Vec::new()).await.status, 204, "the positive control of R53");
+}
+
+/// The part of `odd_inputs_get_a_code` for the routes of Task 33 (R34 to R38), on a server with the return template
+/// and the `oidc` provider `test`, and the positive controls. R35 answers a failure as plain text; R36 answers each
+/// failure as a redirect with `#error=`.
+async fn oauth_odd_inputs() {
+    use ferrobase_auth::test_provider::{Browser, TEST_OAUTH_RETURN, TestProvider, fragment, pkce};
+    let auth = TestAuth::start(SettingsPatch::default().set("auth.urls.oauthReturn", TEST_OAUTH_RETURN)).await;
+    let provider = TestProvider::start().await;
+    auth.use_test_provider(&provider);
+    auth.oidc_provider(&provider, "test").await;
+    let user = auth.make_user("member").await;
+    let signed = auth.sign_in(&user).await;
+    let json_body = |value: Value| serde_json::to_vec(&value).expect("json");
+    let long = "h".repeat(10_000);
+    let challenge = pkce().1;
+    let start = |more: Value| {
+        let mut body = json!({"provider": "test", "purpose": "sign_in", "clientChallenge": challenge});
+        if let (Some(body), Value::Object(more)) = (body.as_object_mut(), more) {
+            body.extend(more);
+        }
+        json_body(body)
+    };
+    let verifier = pkce().0;
+    let (start_path, exchange_path) = ("/api/auth/oauth/start", "/api/auth/oauth/exchange");
+    /// What, the method, the path, the body, with the user's token, the status and the code.
+    type OauthRow = (&'static str, &'static str, String, Vec<u8>, bool, (u16, &'static str));
+    let rows: Vec<OauthRow> = vec![
+        ("R34: a JSON array", "POST", start_path.into(), json_body(json!(["a"])), false, (400, "invalid_request")),
+        (
+            "R34: no provider",
+            "POST",
+            start_path.into(),
+            json_body(json!({"purpose": "sign_in", "clientChallenge": challenge})),
+            false,
+            (400, "invalid_request"),
+        ),
+        (
+            "R34: a provider of 10 000 characters",
+            "POST",
+            start_path.into(),
+            start(json!({"provider": long})),
+            false,
+            (400, "invalid_request"),
+        ),
+        ("R34: an unknown purpose", "POST", start_path.into(), start(json!({"purpose": "hunter2"})), false, (400, "invalid_request")),
+        (
+            "R34: a challenge of 10 000 characters",
+            "POST",
+            start_path.into(),
+            start(json!({"clientChallenge": long})),
+            false,
+            (400, "invalid_request"),
+        ),
+        (
+            "R34: a challenge that is not base64url",
+            "POST",
+            start_path.into(),
+            start(json!({"clientChallenge": "*".repeat(43)})),
+            false,
+            (400, "invalid_request"),
+        ),
+        ("R34: native that is text", "POST", start_path.into(), start(json!({"native": "yes"})), false, (400, "invalid_request")),
+        ("R34: an unknown field", "POST", start_path.into(), start(json!({"hunter2": 1})), false, (400, "invalid_request")),
+        (
+            "R34: an invite token for a sign-in",
+            "POST",
+            start_path.into(),
+            start(json!({"inviteToken": "fb_invite_x"})),
+            false,
+            (400, "invalid_request"),
+        ),
+        ("R34: an invite with no token", "POST", start_path.into(), start(json!({"purpose": "invite"})), false, (400, "invalid_request")),
+        ("R34: a link with no bearer", "POST", start_path.into(), start(json!({"purpose": "link"})), false, (401, "invalid_token")),
+        ("R34: a reauth with no bearer", "POST", start_path.into(), start(json!({"purpose": "reauth"})), false, (401, "invalid_token")),
+        ("R37: a JSON array", "POST", exchange_path.into(), json_body(json!(["a"])), false, (400, "invalid_request")),
+        ("R37: no code", "POST", exchange_path.into(), json_body(json!({"clientVerifier": verifier})), false, (400, "invalid_request")),
+        (
+            "R37: a code that is a number",
+            "POST",
+            exchange_path.into(),
+            json_body(json!({"code": 5, "clientVerifier": verifier})),
+            false,
+            (400, "invalid_request"),
+        ),
+        (
+            "R37: a code of 10 000 characters",
+            "POST",
+            exchange_path.into(),
+            json_body(json!({"code": long, "clientVerifier": verifier})),
+            false,
+            (400, "invalid_request"),
+        ),
+        (
+            "R37: an unknown code",
+            "POST",
+            exchange_path.into(),
+            json_body(json!({"code": "fb_code_hunter2", "clientVerifier": verifier})),
+            false,
+            (400, "invalid_token"),
+        ),
+        (
+            "R37: a short verifier",
+            "POST",
+            exchange_path.into(),
+            json_body(json!({"code": "fb_code_x", "clientVerifier": "abc"})),
+            false,
+            (400, "invalid_request"),
+        ),
+        (
+            "R37: a verifier of 10 000 characters",
+            "POST",
+            exchange_path.into(),
+            json_body(json!({"code": "fb_code_x", "clientVerifier": long})),
+            false,
+            (400, "invalid_request"),
+        ),
+        (
+            "R37: a name of 10 000 characters",
+            "POST",
+            exchange_path.into(),
+            json_body(json!({"code": "fb_code_x", "clientVerifier": verifier, "name": long})),
+            false,
+            (400, "invalid_request"),
+        ),
+        (
+            "R37: an unknown field",
+            "POST",
+            exchange_path.into(),
+            json_body(json!({"code": "fb_code_x", "clientVerifier": verifier, "hunter2": 1})),
+            false,
+            (400, "invalid_request"),
+        ),
+        ("R38: no bearer", "DELETE", format!("/api/auth/identities/{}", "A".repeat(22)), Vec::new(), false, (401, "invalid_token")),
+        ("R38: an id of another form", "DELETE", "/api/auth/identities/hunter2".into(), Vec::new(), true, (400, "invalid_request")),
+        ("R38: an id that is not UTF-8", "DELETE", "/api/auth/identities/%ff".into(), Vec::new(), true, (400, "invalid_request")),
+        ("R38: an unknown id", "DELETE", format!("/api/auth/identities/{}", "A".repeat(22)), Vec::new(), true, (404, "not_found")),
+    ];
+    for (what, method, path, body, with_token, (status, expected)) in rows {
+        let mut client = auth.http();
+        if with_token {
+            client = client.with_bearer(&signed.access_token);
+        }
+        let reply = client.send(method, &path, Some("application/json"), body).await;
+        assert_eq!(reply.status, status, "{what}: {reply:?}");
+        let (code, message, _) = error_of(&reply);
+        assert!(CODES.contains(&code.as_str()), "{what}: {code}");
+        assert_eq!(code, expected, "{what}");
+        assert!(!message.contains("hunter2"), "{what}: the message holds a value: {message}");
+    }
+    // R35: each failure is 400 as plain text, with no value of the request.
+    for (what, path) in [
+        ("R35: no flow", "/api/auth/oauth/go".to_string()),
+        ("R35: a flow of 10 000 characters", format!("/api/auth/oauth/go?flow={long}")),
+        ("R35: an unknown flow", format!("/api/auth/oauth/go?flow={}", "h".repeat(43))),
+        ("R35: a flow that is not UTF-8", "/api/auth/oauth/go?flow=%ff%fe".to_string()),
+        ("R35: a flow two times", format!("/api/auth/oauth/go?flow={0}&flow={0}", "h".repeat(43))),
+    ] {
+        let reply = auth.http().get(&path).await;
+        assert_eq!(reply.status, 400, "{what}: {reply:?}");
+        assert!(reply.header("content-type").is_some_and(|value| value.starts_with("text/plain")), "{what}: {reply:?}");
+        assert!(!String::from_utf8_lossy(&reply.body).contains("hhhh"), "{what}");
+    }
+    // R36: each failure is a redirect to the app with `#error=`.
+    for (what, path) in [
+        ("R36: no state", "/api/auth/oauth/callback?code=x".to_string()),
+        ("R36: a state of 10 000 characters", format!("/api/auth/oauth/callback?code=x&state={long}")),
+        ("R36: a code of 10 000 characters", format!("/api/auth/oauth/callback?code={long}&state={}", "h".repeat(43))),
+        ("R36: a query that is not UTF-8", "/api/auth/oauth/callback?code=%ff&state=%fe".to_string()),
+    ] {
+        let reply = auth.http().get(&path).await;
+        assert_eq!(reply.status, 302, "{what}: {reply:?}");
+        assert_eq!(fragment(reply.header("location").expect("a redirect"))["error"], "invalid_token", "{what}");
+    }
+    // The positive controls: a whole flow, and R38 on a linked identity of a user with a password.
+    provider.set_person("odd-subject", json!({}));
+    let linked = auth.oauth_run("test", "link", Some(&signed.access_token), json!({}), json!({})).await;
+    assert_eq!(linked.status, 200, "{linked:?}");
+    let id = linked.json()["identity"]["id"].as_str().expect("an id").to_string();
+    let mut browser = Browser::new();
+    let (verifier, challenge) = pkce();
+    let started = auth.http().post(start_path, &json!({"provider": "test", "purpose": "sign_in", "clientChallenge": challenge})).await;
+    let code = browser.follow(&auth, started.json()["url"].as_str().expect("the URL")).await["code"].clone();
+    let session = auth.http().post(exchange_path, &json!({"code": code, "clientVerifier": verifier})).await;
+    assert_eq!(session.status, 200, "{session:?}");
+    let path = format!("/api/auth/identities/{id}");
+    let removed = auth.http().with_bearer(&signed.access_token).send("DELETE", &path, Some("application/json"), Vec::new()).await;
+    assert_eq!(removed.status, 204, "{removed:?}");
 }
 
 /// The part of `odd_inputs_get_a_code` for the route of Task 31 (R33), with a superuser's new session, and the positive

@@ -8,6 +8,7 @@ pub mod guard;
 pub mod impersonate_routes;
 pub mod invite_routes;
 pub mod mfa_routes;
+pub mod oauth_routes;
 pub mod otp_routes;
 pub mod session_routes;
 pub mod token_routes;
@@ -77,11 +78,12 @@ pub struct RouteInfo {
 
 impl RouteInfo {
     /// True when the route reads a bearer: the kinds `bearer`, `step`, `manager` and `superuser`, R4 (a bearer, the
-    /// cookie or a body token) and R25 and R26 (a pending step or a bearer).
+    /// cookie or a body token), R25 and R26 (a pending step or a bearer), and R34 and R37 (a bearer for `link` and
+    /// `reauth`).
     #[must_use]
     pub fn reads_bearer(&self) -> bool {
         matches!(self.auth, RouteAuth::Bearer | RouteAuth::Step | RouteAuth::Manager | RouteAuth::Superuser)
-            || ["R4", "R25", "R26"].contains(&self.id)
+            || ["R4", "R25", "R26", "R34", "R37"].contains(&self.id)
     }
 }
 
@@ -117,6 +119,8 @@ pub enum StepUp {
     WithBearer,
     /// At a call whose body has this field (R43 `superuser`).
     Field(&'static str),
+    /// At a call whose body has the field with this text (R34 `purpose` `link`).
+    FieldIs(&'static str, &'static str),
 }
 
 /// The routes of spec 12 that the server has. Each route task adds its rows; the test route of `test-routes` is not
@@ -580,6 +584,57 @@ pub static ROUTES: &[RouteInfo] = &[
         api_token: ApiTokenUse::No,
         step_up: StepUp::Always,
     },
+    // R34 to R37: "none" in the column; R34 and R37 read a bearer for `link` and `reauth` (spec 12.6).
+    RouteInfo {
+        id: "R34",
+        method: Method::POST,
+        path: "/oauth/start",
+        auth: RouteAuth::None,
+        limit: LimitClass::T,
+        impersonation: false,
+        api_token: ApiTokenUse::No,
+        step_up: StepUp::FieldIs("purpose", "link"),
+    },
+    RouteInfo {
+        id: "R35",
+        method: Method::GET,
+        path: "/oauth/go",
+        auth: RouteAuth::None,
+        limit: LimitClass::T,
+        impersonation: false,
+        api_token: ApiTokenUse::No,
+        step_up: StepUp::No,
+    },
+    RouteInfo {
+        id: "R36",
+        method: Method::GET,
+        path: "/oauth/callback",
+        auth: RouteAuth::None,
+        limit: LimitClass::T,
+        impersonation: false,
+        api_token: ApiTokenUse::No,
+        step_up: StepUp::No,
+    },
+    RouteInfo {
+        id: "R37",
+        method: Method::POST,
+        path: "/oauth/exchange",
+        auth: RouteAuth::None,
+        limit: LimitClass::T,
+        impersonation: false,
+        api_token: ApiTokenUse::No,
+        step_up: StepUp::No,
+    },
+    RouteInfo {
+        id: "R38",
+        method: Method::DELETE,
+        path: "/identities/{id}",
+        auth: RouteAuth::Step,
+        limit: LimitClass::G,
+        impersonation: false,
+        api_token: ApiTokenUse::No,
+        step_up: StepUp::Always,
+    },
     RouteInfo {
         id: "R51",
         method: Method::GET,
@@ -653,6 +708,7 @@ pub(crate) fn router_with(state: HttpState, extra: Router<HttpState>) -> Router 
         .merge(otp_routes::routes())
         .merge(token_routes::routes())
         .merge(impersonate_routes::routes())
+        .merge(oauth_routes::routes())
         .merge(extra)
         .fallback(not_found)
         .layer(middleware::from_fn_with_state(state.clone(), guard::guard))

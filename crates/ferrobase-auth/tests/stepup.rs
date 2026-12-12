@@ -7,6 +7,7 @@ use data_encoding::BASE32_NOPAD;
 use ferrobase_auth::{
     http::{ROUTES, StepUp},
     mail::MailKind,
+    test_provider::TEST_OAUTH_RETURN,
     test_support::{HttpClient, Reply, SettingsPatch, TestAuth, TestUser},
     totp,
 };
@@ -69,6 +70,12 @@ async fn call(client: &HttpClient, id: &str, target: &str, password: &str) -> Re
             send("PUT", "/api/auth/admin/providers/gh".into(), body).await
         }
         "R53" => send("DELETE", "/api/auth/admin/providers/gh".into(), json!({})).await,
+        // R34 needs step-up for the purpose `link` only; it reads no provider document.
+        "R34" => {
+            let (_, challenge) = ferrobase_auth::test_provider::pkce();
+            send("POST", "/api/auth/oauth/start".into(), json!({"provider": "gh", "purpose": "link", "clientChallenge": challenge})).await
+        }
+        "R38" => send("DELETE", format!("/api/auth/identities/{}", "A".repeat(22)), json!({})).await,
         other => panic!("the test has no request for the step route {other}"),
     }
 }
@@ -78,11 +85,14 @@ async fn call(client: &HttpClient, id: &str, target: &str, password: &str) -> Re
 /// each manager and superuser check passes, and R8 takes the password alone.
 #[tokio::test]
 async fn step_up_each_route() {
-    let auth = TestAuth::start(SettingsPatch::default()).await;
+    let auth = TestAuth::start(SettingsPatch::default().set("auth.urls.oauthReturn", TEST_OAUTH_RETURN)).await;
     let root = auth.make_superuser().await;
     let mut session = Session::of(&auth, &root).await;
     let mut password = root.password.clone();
     let mut found = Vec::new();
+    // The provider of R34 (R52 changes it, and R53 removes it).
+    let args = json!({"id": "gh", "kind": "github", "clientId": "c0", "clientSecret": "s0"});
+    assert_eq!(auth.control(&json!({"v": 1, "op": "provider.set", "args": args})).await["ok"], true);
     for route in ROUTES.iter().filter(|route| route.step_up != StepUp::No) {
         found.push(route.id);
         let target = auth.make_user("member").await;
@@ -103,10 +113,14 @@ async fn step_up_each_route() {
         match route.id {
             "R52" => assert_eq!(passed.status, 200, "{passed:?}"),
             "R53" => assert_eq!(passed.status, 204, "the row of R52 is deleted: {passed:?}"),
+            "R34" => assert_eq!(passed.status, 200, "{passed:?}"),
+            "R38" => assert_eq!(answer(&passed), (404, "not_found".to_string()), "no such identity: {passed:?}"),
             _ => {}
         }
     }
-    for id in ["R12", "R17", "R25", "R26", "R27", "R28", "R30", "R33", "R43", "R44", "R45", "R46", "R50", "R52", "R53"] {
+    let sign_in = ROUTES.iter().find(|route| route.id == "R34").expect("R34");
+    assert_eq!(sign_in.step_up, StepUp::FieldIs("purpose", "link"), "R34 needs step-up for a link only");
+    for id in ["R12", "R17", "R25", "R26", "R27", "R28", "R30", "R33", "R34", "R38", "R43", "R44", "R45", "R46", "R50", "R52", "R53"] {
         assert!(found.contains(&id), "{id} is a step route: {found:?}");
     }
 }

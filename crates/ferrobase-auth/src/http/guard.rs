@@ -323,6 +323,22 @@ impl<S: Send + Sync> FromRequestParts<S> for SessionIdPath {
     }
 }
 
+/// The id of a link of the path (`/identities/{id}`): 22 characters of base64url (R6, R38). Another text is
+/// `invalid_request`.
+#[derive(Debug, Clone)]
+pub struct IdentityIdPath(pub String);
+
+impl<S: Send + Sync> FromRequestParts<S> for IdentityIdPath {
+    type Rejection = AuthError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        let refused = || invalid_request("the id of the path is not the id of a link");
+        let Path(id) = Path::<String>::from_request_parts(parts, state).await.map_err(|_| refused())?;
+        let fits = id.len() == 22 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+        if fits { Ok(IdentityIdPath(id)) } else { Err(refused()) }
+    }
+}
+
 /// A provider id of the path (`/admin/providers/{id}`): `[a-z][a-z0-9_]{0,31}`. Another text is `invalid_request`.
 #[derive(Debug, Clone)]
 pub struct ProviderIdPath(pub String);

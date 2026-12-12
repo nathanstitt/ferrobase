@@ -11,10 +11,12 @@ use std::{
 
 use axum::{
     Json, Router,
+    body::Bytes,
     extract::State,
-    http::{StatusCode, Uri, header},
+    http::{HeaderMap, StatusCode, Uri, header},
     response::{IntoResponse, Response},
 };
+use ferrobase_data::Clock;
 use ferrobase_sync::time::Timer;
 use jsonwebtoken::{
     Algorithm, EncodingKey, Header,
@@ -98,6 +100,26 @@ struct ProviderState {
     hang: tokio::sync::Notify,
     /// True when `/jwks` answers 500.
     jwks_fails: std::sync::atomic::AtomicBool,
+    /// The person who signs in at the next `/authorize`: the subject and more claims of the ID token.
+    person: Mutex<(String, Value)>,
+    /// The `iss` of the redirect back to the server; `None` sends none.
+    callback_iss: Mutex<Option<String>>,
+    /// The query of each request of `/authorize`, in order.
+    authorize_queries: Mutex<Vec<HashMap<String, String>>>,
+    /// The codes that `/authorize` gave and `/token` did not take yet.
+    grants: Mutex<HashMap<String, Grant>>,
+    /// The clock of the times of an ID token: the server's clock, after [`TestProvider::use_clock`].
+    clock: Mutex<Option<Arc<dyn Clock>>>,
+}
+
+/// What `/authorize` gave a code for.
+struct Grant {
+    client_id: String,
+    redirect_uri: String,
+    nonce: String,
+    challenge: String,
+    subject: String,
+    claims: Value,
 }
 
 /// A test OIDC provider on a free port of 127.0.0.1. Dropping it stops the server.
@@ -127,12 +149,17 @@ impl TestProvider {
         let issuer = format!("http://{address}");
         let state = Arc::new(ProviderState {
             issuer: issuer.clone(),
-            issuer_claim: Mutex::new(issuer),
+            issuer_claim: Mutex::new(issuer.clone()),
             algs: Mutex::new(vec!["EdDSA".to_string()]),
             keys: Mutex::new(vec![TestKey::new("k1")]),
             requests: Mutex::default(),
             hang: tokio::sync::Notify::new(),
             jwks_fails: std::sync::atomic::AtomicBool::new(false),
+            person: Mutex::new(("subject-1".to_string(), json!({}))),
+            callback_iss: Mutex::new(Some(issuer)),
+            authorize_queries: Mutex::default(),
+            grants: Mutex::default(),
+            clock: Mutex::default(),
         });
         let app = Router::new().fallback(answer).with_state(state.clone());
         let task = tokio::spawn(async move {
@@ -203,14 +230,115 @@ impl TestProvider {
     pub fn set_jwks_fails(&self, fails: bool) {
         self.state.jwks_fails.store(fails, std::sync::atomic::Ordering::SeqCst);
     }
+
+    /// The person who signs in at the next `/authorize`: the `sub` of the ID token, and more claims (such as `email`).
+    pub fn set_person(&self, subject: &str, claims: Value) {
+        *self.state.person.lock().unwrap_or_else(PoisonError::into_inner) = (subject.to_string(), claims);
+    }
+
+    /// The `iss` parameter of the redirect back to the server from now on; `None` sends none.
+    pub fn set_callback_iss(&self, iss: Option<&str>) {
+        *self.state.callback_iss.lock().unwrap_or_else(PoisonError::into_inner) = iss.map(ToString::to_string);
+    }
+
+    /// The query of each request of `/authorize` so far, in order.
+    #[must_use]
+    pub fn authorize_queries(&self) -> Vec<HashMap<String, String>> {
+        self.state.authorize_queries.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    /// The clock of the times of each ID token from now on (the server's clock).
+    pub fn use_clock(&self, clock: Arc<dyn Clock>) {
+        *self.state.clock.lock().unwrap_or_else(PoisonError::into_inner) = Some(clock);
+    }
+}
+
+/// The pairs of a query or a form body.
+fn pairs(text: &str) -> HashMap<String, String> {
+    url::form_urlencoded::parse(text.as_bytes()).into_owned().collect()
+}
+
+/// The answer of an error of the OAuth form (RFC 6749, section 5.2).
+fn oauth_error(error: &str) -> Response {
+    (StatusCode::BAD_REQUEST, Json(json!({"error": error}))).into_response()
+}
+
+/// `/authorize`: the person of [`TestProvider::set_person`] signs in at once; a redirect to `redirect_uri` with a code,
+/// the `state` and the `iss`.
+fn authorize(state: &ProviderState, query: &str) -> Response {
+    let query = pairs(query);
+    state.authorize_queries.lock().unwrap_or_else(PoisonError::into_inner).push(query.clone());
+    let field = |name: &str| query.get(name).cloned();
+    let (Some(client_id), Some(redirect_uri), Some(nonce), Some(challenge), Some(flow_state)) =
+        (field("client_id"), field("redirect_uri"), field("nonce"), field("code_challenge"), field("state"))
+    else {
+        return oauth_error("invalid_request");
+    };
+    let code = data_encoding::BASE64URL_NOPAD.encode(&crate::random::bytes::<16>().expect("random bytes"));
+    let (subject, claims) = state.person.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    let mut back = url::Url::parse(&redirect_uri).expect("the redirect URI is a URL");
+    {
+        let mut query = back.query_pairs_mut();
+        query.append_pair("code", &code).append_pair("state", &flow_state);
+        if let Some(iss) = state.callback_iss.lock().unwrap_or_else(PoisonError::into_inner).as_deref() {
+            query.append_pair("iss", iss);
+        }
+    }
+    let grant = Grant { client_id, redirect_uri, nonce, challenge, subject, claims };
+    state.grants.lock().unwrap_or_else(PoisonError::into_inner).insert(code, grant);
+    (StatusCode::FOUND, [(header::LOCATION, back.to_string())]).into_response()
+}
+
+/// `/token`: a code of `/authorize`, one time, with its `redirect_uri`, the PKCE verifier of its challenge and a
+/// client id (in Basic or in the form) gives an ID token, signed with the key that signs.
+fn token(state: &ProviderState, headers: &HeaderMap, body: &[u8]) -> Response {
+    let form = pairs(&String::from_utf8_lossy(body));
+    let Some(grant) = form.get("code").and_then(|code| state.grants.lock().unwrap_or_else(PoisonError::into_inner).remove(code)) else {
+        return oauth_error("invalid_grant");
+    };
+    let verifier = form.get("code_verifier").cloned().unwrap_or_default();
+    let challenge = data_encoding::BASE64URL_NOPAD.encode(&crate::random::sha256(&verifier));
+    let basic_client = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Basic "))
+        .and_then(|value| data_encoding::BASE64.decode(value.as_bytes()).ok())
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+        .and_then(|text| text.split_once(':').map(|(id, _)| pairs(&format!("id={id}")).remove("id").unwrap_or_default()));
+    let client = basic_client.or_else(|| form.get("client_id").cloned());
+    if form.get("grant_type").map(String::as_str) != Some("authorization_code")
+        || form.get("redirect_uri") != Some(&grant.redirect_uri)
+        || challenge != grant.challenge
+        || client.as_deref() != Some(grant.client_id.as_str())
+    {
+        return oauth_error("invalid_grant");
+    }
+    let now = state.clock.lock().unwrap_or_else(PoisonError::into_inner).as_ref().map_or_else(
+        || {
+            let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+            i64::try_from(since.as_secs()).unwrap_or(0)
+        },
+        |clock| clock.now_ms() / 1000,
+    );
+    let mut claims = json!({
+        "iss": state.issuer, "aud": grant.client_id, "sub": grant.subject, "nonce": grant.nonce, "iat": now, "exp": now + 300,
+    });
+    if let (Some(all), Some(more)) = (claims.as_object_mut(), grant.claims.as_object()) {
+        all.extend(more.clone());
+    }
+    let key = state.keys.lock().unwrap_or_else(PoisonError::into_inner).last().cloned().expect("a key");
+    Json(json!({"access_token": "test-access-token", "token_type": "Bearer", "expires_in": 300, "id_token": key.sign(&claims)}))
+        .into_response()
 }
 
 /// Each path of the provider.
-async fn answer(State(state): State<Arc<ProviderState>>, uri: Uri) -> Response {
+async fn answer(State(state): State<Arc<ProviderState>>, uri: Uri, headers: HeaderMap, body: Bytes) -> Response {
     let path = uri.path().to_string();
     *state.requests.lock().unwrap_or_else(PoisonError::into_inner).entry(path.clone()).or_default() += 1;
     let issuer = &state.issuer;
     match path.as_str() {
+        "/authorize" => authorize(&state, uri.query().unwrap_or_default()),
+        "/token" => token(&state, &headers, &body),
         "/.well-known/openid-configuration" => {
             let claim = state.issuer_claim.lock().unwrap_or_else(PoisonError::into_inner).clone();
             let algs = state.algs.lock().unwrap_or_else(PoisonError::into_inner).clone();
@@ -265,4 +393,105 @@ async fn answer(State(state): State<Arc<ProviderState>>, uri: Uri) -> Response {
 fn json_text(bytes: usize) -> Response {
     let body = format!("\"{}\"", "a".repeat(bytes - 2));
     ([(header::CONTENT_TYPE, "application/json")], body).into_response()
+}
+
+/// The return template of a web provider flow in the tests: the public URL of a test server, with the code after `#`.
+pub const TEST_OAUTH_RETURN: &str = "https://app.example.test/oauth#code={token}";
+
+/// A PKCE pair of a client (RFC 7636, S256): the verifier (43 characters) and its challenge.
+#[must_use]
+pub fn pkce() -> (String, String) {
+    let verifier = data_encoding::BASE64URL_NOPAD.encode(&crate::random::bytes::<32>().expect("random bytes"));
+    let challenge = data_encoding::BASE64URL_NOPAD.encode(&crate::random::sha256(&verifier));
+    (verifier, challenge)
+}
+
+/// The pairs of the fragment of `url` (after `#`); empty when it has none.
+#[must_use]
+pub fn fragment(url: &str) -> HashMap<String, String> {
+    url.split_once('#').map(|(_, fragment)| pairs(fragment)).unwrap_or_default()
+}
+
+/// The path and the query of `url`: an absolute URL of the public URL of a test server, or a path as it is.
+fn path_of(url: &str) -> String {
+    match url::Url::parse(url) {
+        Ok(url) => url.query().map_or_else(|| url.path().to_string(), |query| format!("{}?{query}", url.path())),
+        Err(_) => url.to_string(),
+    }
+}
+
+/// A browser of a test: it keeps the cookies of the test server, and follows each redirect by hand, one step at a time.
+#[derive(Debug)]
+pub struct Browser {
+    cookies: Vec<(String, String)>,
+    client: reqwest::Client,
+}
+
+impl Default for Browser {
+    fn default() -> Browser {
+        Browser::new()
+    }
+}
+
+impl Browser {
+    /// A browser with no cookie.
+    #[must_use]
+    pub fn new() -> Browser {
+        let client = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build().expect("an HTTP client");
+        Browser { cookies: Vec::new(), client }
+    }
+
+    /// The `Cookie` header of this browser, if it has a cookie.
+    #[must_use]
+    pub fn cookie_header(&self) -> Option<String> {
+        (!self.cookies.is_empty())
+            .then(|| self.cookies.iter().map(|(name, value)| format!("{name}={value}")).collect::<Vec<_>>().join("; "))
+    }
+
+    /// A GET of `url` on the test server (a URL of its public URL, or a path), with the cookies of this browser. Each
+    /// `Set-Cookie` of the answer is kept (`Max-Age=0` deletes).
+    pub async fn server(&mut self, auth: &crate::test_support::TestAuth, url: &str) -> crate::test_support::Reply {
+        let mut client = auth.http();
+        if let Some(cookie) = self.cookie_header() {
+            client = client.with_cookie(&cookie);
+        }
+        let reply = client.get(&path_of(url)).await;
+        for (name, value) in &reply.headers {
+            if name != "set-cookie" {
+                continue;
+            }
+            let Some((cookie, _)) = value.split_once(';').or(Some((value.as_str(), ""))) else { continue };
+            let Some((key, text)) = cookie.split_once('=') else { continue };
+            self.cookies.retain(|(name, _)| name != key);
+            if !value.contains("Max-Age=0") {
+                self.cookies.push((key.to_string(), text.to_string()));
+            }
+        }
+        reply
+    }
+
+    /// A GET of `url` at the provider: the status and the `Location`.
+    pub async fn provider(&self, url: &str) -> (u16, Option<String>) {
+        let answer = self.client.get(url).send().await.expect("an answer of the provider");
+        let location = answer.headers().get(reqwest::header::LOCATION).and_then(|value| value.to_str().ok()).map(ToString::to_string);
+        (answer.status().as_u16(), location)
+    }
+
+    /// The flow of the URL `go` of R34, step by step: R35 (the cookie; a redirect to the provider), the provider (a
+    /// redirect to R36), and R36. The fragment of the last redirect: `code` or `error`.
+    ///
+    /// # Panics
+    ///
+    /// When a step does not redirect.
+    pub async fn follow(&mut self, auth: &crate::test_support::TestAuth, go: &str) -> HashMap<String, String> {
+        let at_go = self.server(auth, go).await;
+        assert_eq!(at_go.status, 302, "R35: {at_go:?} {}", String::from_utf8_lossy(&at_go.body));
+        let to_provider = at_go.header("location").expect("R35 redirects").to_string();
+        let (status, back) = self.provider(&to_provider).await;
+        assert_eq!(status, 302, "the provider redirects back");
+        let back = back.expect("the provider redirects back");
+        let at_callback = self.server(auth, &back).await;
+        assert_eq!(at_callback.status, 302, "R36: {at_callback:?}");
+        fragment(at_callback.header("location").expect("R36 redirects"))
+    }
 }

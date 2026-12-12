@@ -517,9 +517,48 @@ impl TestAuth {
         &self.auth
     }
 
-    /// The provider requests of this server reach `provider` too (its plain HTTP origin), on the server's clock.
+    /// The provider requests of this server reach `provider` too (its plain HTTP origin), on the server's clock; the
+    /// provider signs its ID tokens with the times of the server's clock.
     pub fn use_test_provider(&self, provider: &crate::test_provider::TestProvider) {
         self.auth.set_provider_http(provider.http(Arc::new(self.clock.clone())));
+        provider.use_clock(Arc::new(self.clock.clone()));
+    }
+
+    /// The `oidc` provider row `id` of `provider` (through the control socket), with the client id `client-<id>`.
+    ///
+    /// # Panics
+    ///
+    /// When the row is not stored.
+    pub async fn oidc_provider(&self, provider: &crate::test_provider::TestProvider, id: &str) {
+        let args = json!({"id": id, "kind": "oidc", "name": id, "issuer": provider.issuer(), "clientId": format!("client-{id}"), "clientSecret": "a test client secret"});
+        let answer = self.control(&json!({"v": 1, "op": "provider.set", "args": args})).await;
+        assert_eq!(answer["ok"], true, "the provider row: {answer}");
+    }
+
+    /// A whole provider flow in a new [`Browser`](crate::test_provider::Browser) with a new PKCE pair: R34 (the body
+    /// `{provider, purpose, clientChallenge}` and the fields of `start`, with `bearer`), R35, the provider, R36, and R37
+    /// (the body `{code, clientVerifier}` and the fields of `exchange`, with `bearer`). The answer of R37.
+    ///
+    /// # Panics
+    ///
+    /// When a step before R37 fails.
+    pub async fn oauth_run(&self, provider: &str, purpose: &str, bearer: Option<&str>, start: Value, exchange: Value) -> Reply {
+        let (verifier, challenge) = crate::test_provider::pkce();
+        let mut body = json!({"provider": provider, "purpose": purpose, "clientChallenge": challenge});
+        merge(&mut body, start);
+        let with_bearer = |client: HttpClient| match bearer {
+            Some(bearer) => client.with_bearer(bearer),
+            None => client,
+        };
+        let started = with_bearer(self.http()).post("/api/auth/oauth/start", &body).await;
+        assert_eq!(started.status, 200, "R34: {started:?}");
+        let go = started.json()["url"].as_str().expect("the URL of R35").to_string();
+        let mut browser = crate::test_provider::Browser::new();
+        let back = browser.follow(self, &go).await;
+        let code = back.get("code").unwrap_or_else(|| panic!("R36 gives a code: {back:?}"));
+        let mut body = json!({"code": code, "clientVerifier": verifier});
+        merge(&mut body, exchange);
+        with_bearer(self.http()).post("/api/auth/oauth/exchange", &body).await
     }
 
     /// Ends when the auth service has handled each `users` change that the writer gave so far (review 15, item 3): a
@@ -930,6 +969,13 @@ fn open_database_with(
         .expect("the users table");
     crate::schema::install(&database).expect("the auth tables");
     database
+}
+
+/// Puts each field of the object `more` into the object `body`.
+fn merge(body: &mut Value, more: Value) {
+    if let (Some(body), Value::Object(more)) = (body.as_object_mut(), more) {
+        body.extend(more);
+    }
 }
 
 /// A raw HTTP/1.1 client of a [`TestAuth`]: one connection for each request.

@@ -106,7 +106,7 @@ CREATE TABLE IF NOT EXISTS "_oauth_identities" (
 CREATE INDEX IF NOT EXISTS "_oauth_identities_user" ON "_oauth_identities" ("user");
 CREATE TABLE IF NOT EXISTS "_oauth_flows" (
     "state_hash" BLOB PRIMARY KEY NOT NULL, "provider" TEXT NOT NULL, "purpose" TEXT NOT NULL, "user" TEXT, "invite_hash" BLOB,
-    "nonce" TEXT NOT NULL, "verifier" TEXT NOT NULL, "browser_hash" BLOB, "client_challenge" TEXT NOT NULL,
+    "nonce" TEXT NOT NULL, "verifier" BLOB NOT NULL, "browser_hash" BLOB, "client_challenge" TEXT NOT NULL,
     "native" INTEGER NOT NULL CHECK ("native" IN (0, 1)), "code_hash" BLOB, "result" TEXT, "expires_at" INTEGER NOT NULL
 ) STRICT;
 CREATE UNIQUE INDEX IF NOT EXISTS "_oauth_flows_code_hash" ON "_oauth_flows" ("code_hash");

@@ -185,11 +185,15 @@ fn find(conn: &Connection, kind: MailTokenKind, token: &str, now: i64) -> AuthRe
     if token.len() > MAX_TOKEN_BYTES || !token.starts_with(kind.prefix()) {
         return Ok(None);
     }
-    let hash = random::sha256(token);
+    find_hash(conn, kind, &random::sha256(token), now)
+}
+
+/// The row of the token whose hash is `hash`, of `kind`, that has not expired at `now`, in `conn`.
+fn find_hash(conn: &Connection, kind: MailTokenKind, hash: &[u8], now: i64) -> AuthResult<Option<TokenRow>> {
     conn.query_row(
         "SELECT user, sent_to, new_email, created_by, created_at, expires_at FROM _auth_tokens \
          WHERE hash = ?1 AND kind = ?2 AND expires_at > ?3",
-        params![hash.as_slice(), kind.as_str(), now],
+        params![hash, kind.as_str(), now],
         |row| {
             Ok(TokenRow {
                 user: row.get(0)?,
@@ -213,6 +217,18 @@ fn find(conn: &Connection, kind: MailTokenKind, token: &str, now: i64) -> AuthRe
 pub fn peek(auth: &Auth, kind: MailTokenKind, token: &str) -> AuthResult<TokenRow> {
     let (token, now) = (Zeroizing::new(token.to_string()), auth.timer.now_ms());
     auth.db.auth_read(move |conn| Ok(find(conn, kind, &token, now))).map_err(storage)??.ok_or_else(invalid_token)
+}
+
+/// The row of the token whose hash is `hash`, of `kind`, in `tx`, which it deletes: the invite of a provider flow,
+/// which keeps the hash of the token and not its text (spec 20.3).
+///
+/// # Errors
+///
+/// `invalid_token` when the token is wrong, used or expired; `storage`.
+pub(crate) fn consume_hash(tx: &Transaction<'_>, kind: MailTokenKind, hash: &[u8], now: i64) -> AuthResult<TokenRow> {
+    let row = find_hash(tx, kind, hash, now)?.ok_or_else(invalid_token)?;
+    tx.execute("DELETE FROM _auth_tokens WHERE hash = ?1", [hash]).map_err(storage)?;
+    Ok(row)
 }
 
 /// The row of `token` of `kind` in `tx`, which it deletes: the use of the token, in the transaction of its change.

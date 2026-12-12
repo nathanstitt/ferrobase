@@ -38,6 +38,14 @@ pub enum FirstFactor<'a> {
         /// The 6 digits of the mail.
         code: &'a str,
     },
+    /// The identity of a provider flow of the purpose `reauth` (R37), for a user with no password (spec 19.3). It
+    /// must be linked to the caller's user.
+    Provider {
+        /// The issuer of the identity.
+        issuer: &'a str,
+        /// The subject of the identity.
+        subject: &'a str,
+    },
 }
 
 impl fmt::Debug for FirstFactor<'_> {
@@ -45,6 +53,7 @@ impl fmt::Debug for FirstFactor<'_> {
         f.write_str(match self {
             Self::Password(_) => "Password(..)",
             Self::Otp { .. } => "Otp(..)",
+            Self::Provider { .. } => "Provider(..)",
         })
     }
 }
@@ -77,6 +86,13 @@ enum Reauthed {
     OtpRefused(bool),
     /// The user is disabled now.
     Disabled,
+    /// The identity of the provider flow is not linked to the caller's user.
+    NotLinked,
+}
+
+/// `forbidden` of a provider proof that is not the caller's (spec 20.3), or of a user who proves with the password.
+pub(crate) fn forbidden_provider() -> AuthError {
+    AuthError::new("forbidden", 403, "the identity of the provider is not this user's, or this user proves with the password")
 }
 
 fn invalid_code() -> AuthError {
@@ -156,7 +172,16 @@ impl Auth {
         // An OTP code of the first factor is checked in the write below, after the check for a second factor, so that a
         // proof with no second factor leaves the code unused (review 27, item 4). `Some(None)`: an id of another form.
         let mut otp: Option<(String, Option<[u8; 32]>)> = None;
+        // The identity of a provider flow, checked in the write: it must be linked to the caller's user.
+        let mut identity: Option<(String, String)> = None;
         match proof.first {
+            FirstFactor::Provider { issuer, subject } => {
+                // A provider flow is the proof of a user with no password only (spec 19.3).
+                if phc.is_some() {
+                    return Err(forbidden_provider());
+                }
+                identity = Some((issuer.to_string(), subject.to_string()));
+            }
             FirstFactor::Password(password) => {
                 let ticket = self.hasher.admit(&QueueKeys { name: Some(name_hash), address: Some(address) })?;
                 if !matches!(self.hasher.verify_with(ticket, password, phc.as_deref()).await?, Verified::Right { .. }) {
@@ -201,6 +226,16 @@ impl Auth {
                         let mut left = None;
                         if enrolled && proved.is_none() {
                             return Ok(Reauthed::NoSecondFactor);
+                        }
+                        if let Some((issuer, subject)) = &identity {
+                            let linked: bool = tx.query_row(
+                                "SELECT EXISTS (SELECT 1 FROM _oauth_identities WHERE issuer = ?1 AND subject = ?2 AND user = ?3)",
+                                params![issuer, subject, id.as_str()],
+                                |row| row.get(0),
+                            )?;
+                            if !linked {
+                                return Ok(Reauthed::NotLinked);
+                            }
                         }
                         if let Some((otp_id, mac)) = &otp {
                             let checked = match mac {
@@ -272,6 +307,7 @@ impl Auth {
             Reauthed::NoSecondFactor => Err(invalid_code()),
             Reauthed::Locked(wait) => Err(limited(wait)),
             Reauthed::Disabled => Err(AuthError::new("user_disabled", 403, "the user is disabled")),
+            Reauthed::NotLinked => Err(forbidden_provider()),
             Reauthed::OtpRefused(counted) => {
                 self.throttle.fail(LimitClass::A, &address_key);
                 if counted {

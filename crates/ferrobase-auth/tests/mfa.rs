@@ -9,6 +9,7 @@ use ferrobase_auth::{
     http::{ROUTES, RouteAuth},
     mail::MailKind,
     recovery,
+    test_provider::{TEST_OAUTH_RETURN, TestProvider},
     test_support::{Reply, SettingsPatch, TestAuth, TestUser},
     totp,
 };
@@ -198,17 +199,33 @@ async fn pending_is_not_a_session() {
     access_of(&verify(&auth, &json!({"pending": pending, "code": fresh_code(&auth, secret.as_slice())})).await);
 }
 
-/// Spec 19.1 and 28 `mfa_no_bypass`: a user with TOTP gets a pending step from the password, OTP and invite paths,
-/// never a session; R3 with no session is refused; the reset flow gives no session and keeps the enrolment. (Task 33
-/// adds the provider.)
+/// Spec 19.1 and 28 `mfa_no_bypass`: a user with TOTP gets a pending step from the password, OTP, provider and invite
+/// paths, never a session; R3 with no session is refused; the reset flow gives no session and keeps the enrolment.
 #[tokio::test]
 async fn mfa_no_bypass() {
-    let auth = TestAuth::start(SettingsPatch::default().set("auth.otp.enabled", "true")).await;
+    let patch = SettingsPatch::default().set("auth.otp.enabled", "true").set("auth.urls.oauthReturn", TEST_OAUTH_RETURN);
+    let auth = TestAuth::start(patch).await;
     let root = auth.make_superuser().await;
     let root_token = auth.sign_in(&root).await.access_token;
     let (user, _secret) = enrolled(&auth).await;
     let (_, purpose) = pending_of(&sign_in(&auth, &user).await);
     assert_eq!(purpose, "mfa_verify", "the password path");
+    let provider = TestProvider::start().await;
+    auth.use_test_provider(&provider);
+    auth.oidc_provider(&provider, "test").await;
+    let (issuer, owner) = (provider.issuer(), user.id.clone());
+    auth.database()
+        .system_write(Vec::new(), move |tx| {
+            tx.execute(
+                "INSERT INTO _oauth_identities (issuer, subject, provider, user, created_at) VALUES (?1, 'mfa-subject', 'test', ?2, 0)",
+                [issuer, owner],
+            )?;
+            Ok::<(), WriteError>(())
+        })
+        .expect("the link");
+    provider.set_person("mfa-subject", json!({}));
+    let (_, purpose) = pending_of(&auth.oauth_run("test", "sign_in", None, json!({}), json!({})).await);
+    assert_eq!(purpose, "mfa_verify", "the provider path");
     let requested = auth.http().post("/api/auth/otp/request", &json!({"email": user.email})).await;
     assert_eq!(requested.status, 200, "{requested:?}");
     let otp_id = requested.json()["otpId"].as_str().expect("an otpId").to_string();
