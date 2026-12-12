@@ -1441,7 +1441,7 @@
         {
             "kind": "compiled",
             "function": [
-                19,
+                20,
                 1
             ],
             "name": "useShownUser",
@@ -1450,11 +1450,20 @@
         {
             "kind": "compiled",
             "function": [
-                23,
+                28,
+                1
+            ],
+            "name": "SigningOut",
+            "memoSlots": 1
+        },
+        {
+            "kind": "compiled",
+            "function": [
+                36,
                 16
             ],
             "name": "Layout",
-            "memoSlots": 7
+            "memoSlots": 8
         }
     ],
     "example/app/index.tsx": [

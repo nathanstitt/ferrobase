@@ -183,13 +183,13 @@
     "example/app/_layout.tsx": {
         "reason": "In a compiled function with no memo cache (the compiler only moves its callbacks out), the crate keeps the return type annotation and Babel removes it; the type has no effect at run time. Not a version gap.",
         "text": {
-            "rust": [7],
-            "babel": [7],
+            "rust": [1, 8],
+            "babel": [1, 8],
             "lines": [
                 "rust: function useShownUser(): string | null {",
                 "babel: function useShownUser() {"
             ],
-            "rust_hash": "b146c287b7ebccfc"
+            "rust_hash": "34f72353c9a7d9db"
         }
     },
     "example/lib/db.ts": {

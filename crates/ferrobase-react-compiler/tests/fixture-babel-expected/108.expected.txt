@@ -1,6 +1,7 @@
 import { c as _c } from "react/compiler-runtime";
 import { Slot, usePathname } from 'one';
 import { useSyncExternalStore } from 'react';
+import { StyleSheet, Text, View } from 'react-native';
 import { auth } from '../lib/auth';
 import { DbContext, dbFor } from '../lib/db';
 import SignIn from './sign-in';
@@ -19,10 +20,26 @@ function shownUser(): string | null {
 function useShownUser() {
   return useSyncExternalStore(auth.subscribe, shownUser);
 }
+const isSigningOut = () => auth.state === 'signingOut';
+
+// While `auth.signOut()` runs, its `onSignOut` listeners delete the queue of the user. The sign-in form shows only
+// after that, so that no sign-in starts beside a queue that is not deleted yet.
+function SigningOut() {
+  const $ = _c(1);
+  let t0;
+  if ($[0] === Symbol.for("react.memo_cache_sentinel")) {
+    t0 = <View style={styles.screen} testID="signing-out"><Text>Signing out</Text></View>;
+    $[0] = t0;
+  } else {
+    t0 = $[0];
+  }
+  return t0;
+}
 export default function Layout() {
-  const $ = _c(7);
+  const $ = _c(8);
   const pathname = usePathname();
   const userId = useShownUser();
+  const signingOut = useSyncExternalStore(auth.subscribe, isSigningOut);
   if (OPEN_PATHS.has(pathname)) {
     let t0;
     if ($[0] === Symbol.for("react.memo_cache_sentinel")) {
@@ -33,38 +50,53 @@ export default function Layout() {
     }
     return t0;
   }
-  if (userId === null) {
+  if (signingOut) {
     let t0;
     if ($[1] === Symbol.for("react.memo_cache_sentinel")) {
-      t0 = <SignIn />;
+      t0 = <SigningOut />;
       $[1] = t0;
     } else {
       t0 = $[1];
     }
     return t0;
   }
+  if (userId === null) {
+    let t0;
+    if ($[2] === Symbol.for("react.memo_cache_sentinel")) {
+      t0 = <SignIn />;
+      $[2] = t0;
+    } else {
+      t0 = $[2];
+    }
+    return t0;
+  }
   let t0;
-  if ($[2] !== userId) {
+  if ($[3] !== userId) {
     t0 = dbFor(userId);
-    $[2] = userId;
-    $[3] = t0;
+    $[3] = userId;
+    $[4] = t0;
   } else {
-    t0 = $[3];
+    t0 = $[4];
   }
   let t1;
-  if ($[4] === Symbol.for("react.memo_cache_sentinel")) {
+  if ($[5] === Symbol.for("react.memo_cache_sentinel")) {
     t1 = <Slot />;
-    $[4] = t1;
+    $[5] = t1;
   } else {
-    t1 = $[4];
+    t1 = $[5];
   }
   let t2;
-  if ($[5] !== t0) {
+  if ($[6] !== t0) {
     t2 = <DbContext value={t0}>{t1}</DbContext>;
-    $[5] = t0;
-    $[6] = t2;
+    $[6] = t0;
+    $[7] = t2;
   } else {
-    t2 = $[6];
+    t2 = $[7];
   }
   return t2;
 }
+const styles = StyleSheet.create({
+  screen: {
+    padding: 16
+  }
+});
