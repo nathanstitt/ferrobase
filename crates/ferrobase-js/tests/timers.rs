@@ -479,3 +479,28 @@ fn op_is_the_first_key_of_each_side_request() {
     assert!(requests.contains(&r#"{"op":"timer","h":1,"at":5000}"#.to_string()), "{requests:?}");
     assert!(requests.contains(&r#"{"op":"cancel","h":1}"#.to_string()), "{requests:?}");
 }
+
+/// The cap: a call keeps 1024 timers in flight; the next `setTimeout` or `setInterval` throws `limit_exceeded`, and a
+/// clear makes room again.
+#[test]
+fn the_1025th_timer_in_flight_throws_limit_exceeded() {
+    let server = server(
+        "jobs.define('cap', () => {
+    const ids = []
+    for (let i = 0; i < 1024; i++) ids.push(setTimeout(() => {}, 100000))
+    const code = (make) => { try { make(); return 'allowed' } catch (error) { return error.code } }
+    const timeout = code(() => setTimeout(() => {}, 1))
+    const interval = code(() => setInterval(() => {}, 1))
+    clearTimeout(ids[0])
+    const afterClear = code(() => setTimeout(() => {}, 1))
+    return { timeout, interval, afterClear }
+})
+",
+    );
+    let runtime = tokio_runtime();
+    let job = server.job(&runtime, "cap");
+    assert_eq!(
+        result(&job, "cap"),
+        serde_json::json!({ "timeout": "limit_exceeded", "interval": "limit_exceeded", "afterClear": "allowed" })
+    );
+}

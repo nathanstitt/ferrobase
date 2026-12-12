@@ -90,9 +90,17 @@ async function runTimer(timer) {
     }
 }
 
+// The most timers that one call keeps in flight (controller ruling): a loop that sets timers with no end would
+// otherwise grow without a bound.
+const MAX_TIMERS_IN_FLIGHT = 1024
+const MapSize = getter(Map.prototype, 'size')
+
 function setTimer(name, run, ms, args, repeat) {
     checkTimers(name)
     if (typeof run !== 'function') throw typeError(name, 'the callback must be a function')
+    if (MapSize(pendingTimers) >= MAX_TIMERS_IN_FLIGHT) {
+        throw new FerrobaseError('limit_exceeded', `${name} does not work here: a call keeps at most ${MAX_TIMERS_IN_FLIGHT} timers in flight`)
+    }
     timerCount += 1
     // An interval of 0 ms would run with no end in a turn of the clock: its period is 1 ms at least.
     const delay = repeat ? maxOne(timerDelay(ms)) : timerDelay(ms)
