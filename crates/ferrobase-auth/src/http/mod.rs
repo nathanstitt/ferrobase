@@ -580,6 +580,37 @@ pub static ROUTES: &[RouteInfo] = &[
         api_token: ApiTokenUse::No,
         step_up: StepUp::Always,
     },
+    RouteInfo {
+        id: "R51",
+        method: Method::GET,
+        path: "/admin/providers",
+        auth: RouteAuth::Superuser,
+        limit: LimitClass::G,
+        impersonation: false,
+        api_token: ApiTokenUse::Admin,
+        step_up: StepUp::No,
+    },
+    // R52 and R53 need step-up, so an API token never calls them (spec 12.7).
+    RouteInfo {
+        id: "R52",
+        method: Method::PUT,
+        path: "/admin/providers/{id}",
+        auth: RouteAuth::Superuser,
+        limit: LimitClass::G,
+        impersonation: false,
+        api_token: ApiTokenUse::No,
+        step_up: StepUp::Always,
+    },
+    RouteInfo {
+        id: "R53",
+        method: Method::DELETE,
+        path: "/admin/providers/{id}",
+        auth: RouteAuth::Superuser,
+        limit: LimitClass::G,
+        impersonation: false,
+        api_token: ApiTokenUse::No,
+        step_up: StepUp::Always,
+    },
 ];
 
 /// What the routes share. The settings, the throttle and the timer are those of [`HttpState::auth`].

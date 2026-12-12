@@ -81,6 +81,12 @@ miniz_oxide = "0.9"
 # The ASCII form (IDNA, UTS 46) of the domain of an email of the auth crate (part 1c, spec section 5.3). `url` uses the
 # same version.
 idna = "=1.1.0"
+# The HTTPS client of the auth crate for the providers (part 1c, spec section 20; fact B18). Redirects are turned off in
+# the code; the time limit is the auth crate's timer, not a reqwest timeout.
+reqwest = { version = "=0.13.5", default-features = false, features = ["rustls", "json", "form"] }
+# The ID token checks of the auth crate (part 1c, spec section 20.3; fact B18): RS256, PS256, ES256 and EdDSA with the
+# RustCrypto crates, and the JWK sets of the providers.
+jsonwebtoken = { version = "=12.0.0", default-features = false, features = ["rust_crypto"] }
 # The SWC passes of the native build (the view-config codegen, the Flow strip, the worklets transform,
 # block scoping): the versions that `swc_react_native_worklets` 0.4.1 uses, as the spike's Cargo.lock
 # has them.

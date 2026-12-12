@@ -366,6 +366,67 @@ async fn cli_password_hash_stdin() {
     assert_eq!(status, 200, "{body}");
 }
 
+/// Spec 26.3 and plan Task 32 `cli_provider`, both paths: `provider set` with `--client-secret-stdin` and with
+/// `--client-secret-file`, `provider list`, `provider remove`. No output holds the secret, and `--client-secret x` is a
+/// usage error that writes nothing.
+#[test]
+fn cli_provider() {
+    let data = tempfile::tempdir().expect("data");
+    let data_arg = data.path().to_str().expect("a path").to_string();
+    let output = exit_output(&mut ferrobase(&[
+        "auth",
+        "provider",
+        "set",
+        "gh",
+        "--data",
+        &data_arg,
+        "--kind",
+        "github",
+        "--client-id",
+        "c1",
+        "--client-secret",
+        "MARKarg",
+    ]));
+    assert_eq!(output.status.code(), Some(2), "a secret as an argument: {}", String::from_utf8_lossy(&output.stderr));
+    assert!(!data.path().join("db").exists(), "nothing was written");
+    let secret_file = tempfile::NamedTempFile::new().expect("a file");
+    std::fs::write(secret_file.path(), "MARKfile-secret\n").expect("the secret file");
+    let file_arg = secret_file.path().to_str().expect("a path").to_string();
+    let check = |data: &Path, path: &str| {
+        let set = ok(&auth(
+            data,
+            &["provider", "set", "gh", "--kind", "github", "--client-id", "c1", "--name", "GitHub", "--client-secret-stdin", "--json"],
+            "MARKstdin-secret\n",
+        ));
+        assert_eq!(
+            (set["id"].as_str(), set["kind"].as_str(), set["name"].as_str()),
+            (Some("gh"), Some("github"), Some("GitHub")),
+            "{path}"
+        );
+        let set = ok(&auth(
+            data,
+            &["provider", "set", "gh2", "--kind", "github", "--client-id", "c2", "--client-secret-file", &file_arg, "--json"],
+            "",
+        ));
+        assert_eq!(set["clientId"], "c2", "{path}");
+        let listed = ok(&auth(data, &["provider", "list", "--json"], ""));
+        let ids: Vec<&str> = listed["providers"].as_array().expect("providers").iter().map(|p| p["id"].as_str().expect("id")).collect();
+        assert_eq!(ids, ["gh", "gh2"], "{path}");
+        assert!(!listed.to_string().contains("MARK"), "{path}: {listed}");
+        assert_eq!(ok(&auth(data, &["provider", "remove", "gh", "--json"], "")), json!({}), "{path}");
+        assert_eq!(failed(&auth(data, &["provider", "remove", "gh", "--json"], "")), "not_found", "{path}");
+        assert_eq!(ok(&auth(data, &["provider", "remove", "gh2", "--json"], "")), json!({}), "{path}");
+        let empty = ok(&auth(data, &["provider", "list", "--json"], ""));
+        assert_eq!(empty["providers"], json!([]), "{path}");
+    };
+    check(data.path(), "the direct path");
+    let bytes: Vec<u8> = database_bytes(data.path()).into_iter().flat_map(|(_, bytes)| bytes).collect();
+    assert!(!bytes.windows(4).any(|window| window == b"MARK"), "a secret in the database file");
+    let server = start_app(Path::new(EXAMPLE), data.path());
+    check(data.path(), "the control socket");
+    drop(server);
+}
+
 /// Spec 26.3 and plan Task 11 `cli_token_beside_server`: `auth token --user` beside a running `serve` goes through the
 /// socket and gives a token that `GET /api/auth/me` accepts.
 #[test]

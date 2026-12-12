@@ -104,7 +104,7 @@ pub struct InviteView {
     pub sign_in_with: &'static str,
     /// The username.
     pub username: Option<String>,
-    /// The providers that can accept the invite (from Task 32).
+    /// The enabled providers, which can accept the invite (Task 33 adds the accept).
     pub providers: Vec<ProviderView>,
 }
 
@@ -322,7 +322,7 @@ impl Auth {
                 SignInWith::Username => "username",
             },
             username: view.username,
-            providers: Vec::new(),
+            providers: self.provider_views()?,
         })
     }
 

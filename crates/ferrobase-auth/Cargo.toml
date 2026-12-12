@@ -45,6 +45,10 @@ unicode-normalization.workspace = true
 miniz_oxide.workspace = true
 # The ASCII form of the domain of an email (spec 5.3).
 idna.workspace = true
+# The requests to a provider (spec 20.3): HTTPS only, no redirect, a body limit, the time limit of the timer.
+reqwest.workspace = true
+# The ID token checks and the JWK sets of the providers (spec 20.3).
+jsonwebtoken.workspace = true
 tempfile = { workspace = true, optional = true }
 ferrobase-migrate = { path = "../ferrobase-migrate", optional = true }
 

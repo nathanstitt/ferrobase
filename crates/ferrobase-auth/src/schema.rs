@@ -96,7 +96,7 @@ CREATE TABLE IF NOT EXISTS "_signing_keys" (
 ) STRICT;
 CREATE TABLE IF NOT EXISTS "_oauth_providers" (
     "id" TEXT PRIMARY KEY NOT NULL, "kind" TEXT NOT NULL, "name" TEXT NOT NULL, "issuer" TEXT NOT NULL, "client_id" TEXT NOT NULL,
-    "client_secret" BLOB NOT NULL, "apple" TEXT, "scopes" TEXT NOT NULL, "enabled" INTEGER NOT NULL, "updated_at" INTEGER NOT NULL
+    "client_secret" BLOB, "apple" TEXT, "scopes" TEXT NOT NULL, "enabled" INTEGER NOT NULL, "updated_at" INTEGER NOT NULL
 ) STRICT;
 CREATE TABLE IF NOT EXISTS "_oauth_identities" (
     "issuer" TEXT NOT NULL, "subject" TEXT NOT NULL, "provider" TEXT NOT NULL, "user" TEXT NOT NULL, "created_at" INTEGER NOT NULL,

@@ -614,10 +614,14 @@ async fn control_ops_list() {
         "session.token",
         "key.rotate",
         "key.rotate_master",
+        "provider.set",
+        "provider.remove",
+        "provider.list",
         "settings.get",
         "settings.set",
         "events.list",
     ];
+    assert_eq!(expected.len(), 19, "the ops of spec 26.2");
     assert_eq!(OPS, expected);
     let auth = TestAuth::start(SettingsPatch::default()).await;
     for op in OPS {
@@ -877,13 +881,25 @@ async fn control_no_secret_in_logs() {
     assert_eq!(set["ok"], true, "{set}");
     let refused = auth.control(&json!({"v": 1, "op": "user.set_password", "args": {"user": user.id, "password": "MARKshort"}})).await;
     assert_eq!(error_code(&refused), "weak_password");
+    // The provider part (plan Task 32): `provider.set` with a client secret, a refused one, and `provider.list`.
+    let provider = json!({"id": "gh", "kind": "github", "clientId": "c1", "clientSecret": "MARKclient-secret-77aa"});
+    let set_provider = auth.control(&json!({"v": 1, "op": "provider.set", "args": provider})).await;
+    assert_eq!(set_provider["ok"], true, "{set_provider}");
+    let bad = json!({"id": "Bad Id", "kind": "github", "clientId": "c1", "clientSecret": "MARKclient-secret-77bb"});
+    let refused_provider = auth.control(&json!({"v": 1, "op": "provider.set", "args": bad})).await;
+    assert_eq!(error_code(&refused_provider), "invalid_request");
+    let listed = auth.control(&json!({"v": 1, "op": "provider.list"})).await;
+    assert_eq!(listed["result"]["providers"][0]["id"], "gh", "{listed}");
     let logged = String::from_utf8(lines.0.lock().expect("lock").clone()).expect("text");
     assert!(logged.contains("user.set_password"), "the op is logged: {logged}");
-    assert!(!logged.contains("MARK"), "a password in the log");
+    assert!(logged.contains("provider.set"), "the op is logged: {logged}");
+    assert!(!logged.contains("MARK"), "a secret in the log");
     let events = format!("{:?}", auth.events());
-    assert!(events.contains("password.set"));
-    assert!(!events.contains("MARK"), "a password in an event");
-    assert!(!refused.to_string().contains("MARK"), "a password in the answer");
+    assert!(events.contains("password.set") && events.contains("provider.changed"));
+    assert!(!events.contains("MARK"), "a secret in an event");
+    for answer in [&refused, &set_provider, &refused_provider, &listed] {
+        assert!(!answer.to_string().contains("MARK"), "a secret in the answer: {answer}");
+    }
 }
 
 /// Fact B13 and plan Task 11, macOS only: the mode of the socket, `peer_cred`, and a path of the test's temporary

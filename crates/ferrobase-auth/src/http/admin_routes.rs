@@ -3,7 +3,8 @@
 //! (`DELETE /admin/users/{id}`), R45 (`POST /admin/users/{id}/password-reset`), R46 (`POST
 //! /admin/users/{id}/mfa-reset`, with step-up), R47 (`POST
 //! /admin/users/{id}/sign-out`), R48 (`GET /admin/events`), and R49 and R50 (`GET` and `PATCH /admin/settings`, the
-//! org settings of spec 24.2; R50 with step-up). Each route
+//! org settings of spec 24.2; R50 with step-up), and R51 to R53 (the provider rows of spec 20.1; R52 and R53 with
+//! step-up). Each route
 //! first requires a manager or a superuser (spec 6); the op then checks the actor on the target
 //! ([`allow`](crate::manage::allow)).
 use std::collections::HashMap;
@@ -13,14 +14,15 @@ use axum::{
     extract::{RawQuery, State},
     http::StatusCode,
     response::{IntoResponse, Response},
-    routing::{get, patch, post},
+    routing::{get, patch, post, put},
 };
 use ferrobase_sync::auth::SessionKind;
 use serde_json::json;
+use zeroize::Zeroizing;
 
 use super::{
     HttpState,
-    guard::{Bearer, ClientInfo, JsonBody, UlidId},
+    guard::{Bearer, ClientInfo, JsonBody, ProviderIdPath, UlidId},
     session_routes::{caller, request_of},
 };
 use crate::{
@@ -29,15 +31,16 @@ use crate::{
     events::EVENTS,
     invite::{InviteAnswer, InviteArgs, SendMail},
     manage::{Act, USERS_PAGE, allow},
+    oidc::providers::{AppleFields, ProviderArgs, ProviderKind, providers_json},
     ops::{UserPatch, settings_get, settings_set, user_delete_from, user_end_sessions_from, user_reset_mfa_from},
-    service::{Actor, Caller},
+    service::{Actor, Auth, Caller},
     sessions::source_of,
 };
 
 /// The most bytes of the user id of the filter of R48.
 const USER_BYTES: usize = 64;
 
-/// The routes R39 to R50.
+/// The routes R39 to R53.
 pub(crate) fn routes() -> Router<HttpState> {
     Router::new()
         .route("/admin/users", get(list_users).post(create_user))
@@ -48,6 +51,68 @@ pub(crate) fn routes() -> Router<HttpState> {
         .route("/admin/users/{id}/sign-out", post(sign_out_user))
         .route("/admin/events", get(events))
         .route("/admin/settings", get(read_settings).patch(change_settings))
+        .route("/admin/providers", get(list_providers))
+        .route("/admin/providers/{id}", put(set_provider).delete(remove_provider))
+}
+
+/// R51: the provider rows, with no secret.
+async fn list_providers(State(state): State<HttpState>, bearer: Bearer) -> AuthResult<Response> {
+    admin(&state, &bearer, "R51", true).await?;
+    let providers = state.auth.blocking(Auth::providers).await?;
+    Ok(Json(providers_json(&providers)?).into_response())
+}
+
+fn secret_text<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<Zeroizing<String>>, D::Error> {
+    <Option<String> as serde::Deserialize>::deserialize(deserializer).map(|text| text.map(Zeroizing::new))
+}
+
+/// The body of R52 (spec 12.7): `name` and `enabled` are required here.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct ProviderBody {
+    kind: ProviderKind,
+    name: String,
+    #[serde(default)]
+    issuer: Option<String>,
+    client_id: String,
+    #[serde(default, deserialize_with = "secret_text")]
+    client_secret: Option<Zeroizing<String>>,
+    #[serde(default)]
+    apple: Option<AppleFields>,
+    #[serde(default)]
+    scopes: Option<String>,
+    enabled: bool,
+}
+
+/// R52: a provider row, with step-up. For `oidc` the discovery document is read before the row is stored.
+async fn set_provider(
+    State(state): State<HttpState>,
+    ProviderIdPath(id): ProviderIdPath,
+    bearer: Bearer,
+    client: ClientInfo,
+    JsonBody(body): JsonBody<ProviderBody>,
+) -> AuthResult<Response> {
+    let (caller, actor) = admin(&state, &bearer, "R52", true).await?;
+    state.auth.blocking(move |auth| auth.require_step_up(&caller)).await?;
+    let ProviderBody { kind, name, issuer, client_id, client_secret, apple, scopes, enabled } = body;
+    let args = ProviderArgs { id, kind, name: Some(name), issuer, client_id, client_secret, apple, scopes, enabled: Some(enabled) };
+    let source = source_of(&request_of(&client));
+    let provider = state.auth.provider_set_from(&actor, args, &source).await?;
+    Ok(Json(provider).into_response())
+}
+
+/// R53: the delete of a provider row and of its identities, with step-up.
+async fn remove_provider(
+    State(state): State<HttpState>,
+    ProviderIdPath(id): ProviderIdPath,
+    bearer: Bearer,
+    client: ClientInfo,
+) -> AuthResult<Response> {
+    let (caller, actor) = admin(&state, &bearer, "R53", true).await?;
+    state.auth.blocking(move |auth| auth.require_step_up(&caller)).await?;
+    let source = source_of(&request_of(&client));
+    state.auth.blocking(move |auth| auth.provider_remove_from(&actor, &id, &source)).await?;
+    Ok(StatusCode::NO_CONTENT.into_response())
 }
 
 /// R49: the org settings (spec 24.2).

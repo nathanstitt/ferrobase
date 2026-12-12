@@ -460,7 +460,7 @@ async fn a_short_new_key_file_is_removed_at_start() {
 #[tokio::test]
 async fn rotate_master_rewraps_totp() {
     let pairs: Vec<(&str, &str)> = WRAPPED.iter().map(|wrapped| (wrapped.table, wrapped.value_column)).collect();
-    assert_eq!(pairs, [("_signing_keys", "secret"), ("_sessions", "family_key"), ("_totp", "secret"), ("_pending", "secret")]);
+    assert!(pairs.starts_with(&[("_signing_keys", "secret"), ("_sessions", "family_key"), ("_totp", "secret"), ("_pending", "secret")]));
     assert!(WRAPPED.iter().filter(|wrapped| wrapped.label == WrapLabel::Totp).count() == 2, "the TOTP sub-key seals both");
     let auth = TestAuth::start(SettingsPatch::default()).await;
     let user = auth.make_user("member").await;
@@ -498,6 +498,28 @@ async fn rotate_master_rewraps_totp() {
         .expect("the pending row");
     let opened = auth.auth().master().wrap_key(WrapLabel::Totp).open("_pending", &bound, &stored).expect("it opens with the new key");
     assert_eq!(opened.as_slice(), pending_secret.as_slice());
+}
+
+/// Plan Task 32 `rotate_master_rewraps_provider_secret`: a client secret stored before `key.rotate_master` opens with
+/// the new key after it, on the same process and after a restart. `WRAPPED` has 5 rows: the plan's count of 4 was
+/// written before the family keys of the sessions joined the list (the ruling after Task 12).
+#[tokio::test]
+async fn rotate_master_rewraps_provider_secret() {
+    assert_eq!(WRAPPED.len(), 5);
+    let provider = WRAPPED.iter().find(|wrapped| wrapped.table == "_oauth_providers").expect("the provider secrets");
+    assert_eq!((provider.key_column, provider.value_column, provider.label), ("id", "client_secret", WrapLabel::Oauth));
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    let marked = "MARKrotated-client-secret";
+    let set = auth
+        .control(&json!({"v": 1, "op": "provider.set", "args": {"id": "gh", "kind": "github", "clientId": "c", "clientSecret": marked}}))
+        .await;
+    result(&set);
+    let rotated = auth.control(&json!({"v": 1, "op": "key.rotate_master"})).await;
+    // The signing key and the provider secret.
+    assert_eq!(result(&rotated)["rewrapped"], 2, "{rotated}");
+    assert_eq!(auth.auth().provider_secret("gh").expect("the secret").as_str(), marked);
+    let auth = auth.restart().await;
+    assert_eq!(auth.auth().provider_secret("gh").expect("the secret after a restart").as_str(), marked);
 }
 
 /// Plan Task 12 `wrapped_list`: the list of wrapped values is not empty, and each row names a private table and two of

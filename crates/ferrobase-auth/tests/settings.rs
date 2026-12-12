@@ -336,6 +336,42 @@ fn secrets_not_in_package_json() {
     assert!(message.contains("clientSecret"), "{message}");
 }
 
+/// Spec 20.1 and 24.1 `provider_secret_sources`: a provider `clientSecret` in `package.json` (at any depth) or in `--set`
+/// stops the start, and the message names the key and never the value. The variable
+/// `FERROBASE_AUTH_PROVIDER_<ID>_CLIENT_SECRET` of the process env or the `.env` file gives the secret of the provider
+/// `<id>`, the process env first; a name whose id is not a provider id stops the start.
+#[test]
+fn provider_secret_sources() {
+    for auth in [
+        json!({ "providers": { "google": { "clientSecret": "MARKs" } } }),
+        json!({ "provider": { "clientSecret": "MARKs" } }),
+        json!({ "clientSecret": "MARKs" }),
+    ] {
+        let message = refused(&sources(&[], &[], &[], package(auth.clone())));
+        assert!(message.contains("clientSecret") && message.contains("package.json"), "{auth}: {message}");
+        assert!(!message.contains("MARK"), "the message holds the secret: {message}");
+    }
+    let message = refused(&sources(&[("auth.providers.google.clientSecret", "MARKs")], &[], &[], Value::Null));
+    assert!(message.contains("clientSecret") && message.contains("--set") && !message.contains("MARK"), "{message}");
+    let loaded = load(&sources(
+        &[],
+        &[("FERROBASE_AUTH_PROVIDER_GOOGLE_CLIENT_SECRET", "from-process")],
+        &[("FERROBASE_AUTH_PROVIDER_GOOGLE_CLIENT_SECRET", "from-file"), ("FERROBASE_AUTH_PROVIDER_MY_IDP_CLIENT_SECRET", "idp")],
+        Value::Null,
+    ));
+    assert_eq!(loaded.provider_secrets.get("google").map(|secret| secret.as_str()), Some("from-process"), "the process env first");
+    assert_eq!(loaded.provider_secrets.get("my_idp").map(|secret| secret.as_str()), Some("idp"));
+    assert_eq!(loaded.provider_secrets.get("other").map(|secret| secret.as_str()), None);
+    assert!(!format!("{loaded:?}").contains("from-process"), "the Debug text holds no secret");
+    assert_eq!(AuthSettings::provider_secret_env("my_idp"), "FERROBASE_AUTH_PROVIDER_MY_IDP_CLIENT_SECRET");
+    for name in ["FERROBASE_AUTH_PROVIDER__CLIENT_SECRET", "FERROBASE_AUTH_PROVIDER_9X_CLIENT_SECRET"] {
+        let message = refused(&sources(&[], &[(name, "MARKs")], &[], Value::Null));
+        assert!(message.contains(name) && !message.contains("MARK"), "{message}");
+    }
+    // The positive control: with no secret anywhere, the settings load.
+    assert!(load(&sources(&[], &[], &[], package(json!({})))).provider_secrets.is_empty());
+}
+
 #[test]
 fn deployment_values_not_in_package_json() {
     for http in [json!({ "publicUrl": "https://other.example.test" }), json!({ "trustedProxy": ["10.0.0.0/8"] })] {

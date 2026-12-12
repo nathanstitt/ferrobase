@@ -5,11 +5,12 @@
 //! the default. A wrong value, an unknown key and an unknown `FERROBASE_AUTH_*` or `FERROBASE_HTTP_*` name stop the
 //! start, with a message that names the key and the source. A secret is never read from `package.json` or `--set`,
 //! and a deployment value (`http.publicUrl`, `http.trustedProxy`) is never read from `package.json`.
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, fmt};
 
 use ipnet::IpNet;
 use serde_json::Value;
 use url::Url;
+use zeroize::Zeroizing;
 
 use crate::{
     error::{AuthError, AuthResult},
@@ -180,6 +181,9 @@ pub struct AuthSettings {
     pub api_tokens_max_per_user: u32,
     /// `http.csp`: the added sources of each directive.
     pub csp: BTreeMap<String, Vec<String>>,
+    /// The client secrets of `FERROBASE_AUTH_PROVIDER_<ID>_CLIENT_SECRET` (spec 20.1): not a setting of spec 24.3, and
+    /// never stored.
+    pub provider_secrets: ProviderSecrets,
 }
 
 /// How a person signs in (`auth.signInWith`).
@@ -352,6 +356,12 @@ impl AuthSettings {
         format!("FERROBASE_{}", words.join("_"))
     }
 
+    /// The variable of the client secret of the provider `id` (spec 20.1): `FERROBASE_AUTH_PROVIDER_<ID>_CLIENT_SECRET`.
+    #[must_use]
+    pub fn provider_secret_env(id: &str) -> String {
+        format!("{PROVIDER_SECRET_PREFIX}{}{PROVIDER_SECRET_SUFFIX}", id.to_ascii_uppercase())
+    }
+
     /// The origin of the public URL, such as `https://app.example.com:8443`.
     #[must_use]
     pub fn public_origin(&self) -> String {
@@ -380,6 +390,7 @@ impl AuthSettings {
     /// deployment value in `package.json`, and a missing public URL.
     pub fn load(sources: &Sources) -> AuthResult<AuthSettings> {
         let raw = collect(sources)?;
+        let provider_secrets = provider_secrets(&sources.env)?;
         let mut parsed: BTreeMap<&'static str, Parsed> = BTreeMap::new();
         // The public URL first: the templates and the issuer name depend on it.
         let public = match raw.get("http.publicUrl") {
@@ -481,6 +492,7 @@ impl AuthSettings {
                 _ => BTreeMap::new(),
             },
             public_url: public,
+            provider_secrets,
         };
         if settings.session_idle_days > settings.session_max_days {
             let source = raw.get("auth.sessionIdleDays").map_or(Source::Default, |(_, source)| source.clone());
@@ -502,6 +514,72 @@ fn setting_of(key: &str) -> Option<&'static SettingKey> {
 
 fn is_secret(key: &str) -> bool {
     key.rsplit('.').next().is_some_and(|last| SECRET_NAMES.contains(&last))
+}
+
+/// The path of the first secret key at `path` or below it in `value`, or `None`.
+fn secret_below(path: &str, value: &Value) -> Option<String> {
+    if is_secret(path) {
+        return Some(path.to_string());
+    }
+    value.as_object()?.iter().find_map(|(name, child)| secret_below(&format!("{path}.{name}"), child))
+}
+
+/// The prefix and the suffix of the variable of a provider's client secret (spec 20.1).
+const PROVIDER_SECRET_PREFIX: &str = "FERROBASE_AUTH_PROVIDER_";
+const PROVIDER_SECRET_SUFFIX: &str = "_CLIENT_SECRET";
+
+/// The client secrets of the providers from the process env and the `.env` file (spec 20.1), by provider id. They win
+/// over a stored secret and are never stored. The `Debug` text has the ids only.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct ProviderSecrets(BTreeMap<String, Zeroizing<String>>);
+
+impl ProviderSecrets {
+    /// The secret of the provider `id`.
+    #[must_use]
+    pub fn get(&self, id: &str) -> Option<&Zeroizing<String>> {
+        self.0.get(id)
+    }
+
+    /// True when no variable gives a secret.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl fmt::Debug for ProviderSecrets {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_list().entries(self.0.keys()).finish()
+    }
+}
+
+/// The provider secrets of `env`. A name of the form of a provider secret whose middle part is not a provider id in
+/// capitals stops the load.
+fn provider_secrets(env: &EnvValues) -> AuthResult<ProviderSecrets> {
+    let mut found = BTreeMap::new();
+    for (name, source) in env.names() {
+        let Some(rest) = name.strip_prefix(PROVIDER_SECRET_PREFIX) else { continue };
+        if !name.ends_with(PROVIDER_SECRET_SUFFIX) {
+            continue;
+        }
+        let place = if source == EnvSource::Process { "the process environment" } else { "the .env file" };
+        let id = rest.strip_suffix(PROVIDER_SECRET_SUFFIX).map(str::to_ascii_lowercase);
+        let fits =
+            id.as_deref().is_some_and(|id| crate::oidc::providers::is_provider_id(id) && rest.bytes().all(|b| !b.is_ascii_lowercase()));
+        let Some(id) = id.filter(|_| fits) else {
+            return Err(AuthError::storage(format!(
+                "{name} of {place} does not name a provider id: the form is {PROVIDER_SECRET_PREFIX}<ID>{PROVIDER_SECRET_SUFFIX}, with the id in capitals ([A-Z][A-Z0-9_]{{0,31}})"
+            )));
+        };
+        if found.contains_key(&id) {
+            continue;
+        }
+        // The process env first.
+        if let Some((value, _)) = env.get(name) {
+            found.insert(id, Zeroizing::new(value.to_string()));
+        }
+    }
+    Ok(ProviderSecrets(found))
 }
 
 /// The value and the source of each key that a source gives, the first source in the order of spec 24.1 winning.
@@ -589,9 +667,10 @@ fn collect(sources: &Sources) -> AuthResult<BTreeMap<&'static str, (Raw, Source)
 
 /// The settings in `ferrobase.auth` of `package.json`: each known key is a leaf, each other object is walked.
 fn package_leaves<'v>(path: &str, value: &'v Value, out: &mut Vec<(&'static SettingKey, &'v Value)>) -> AuthResult<()> {
-    if is_secret(path) {
+    // A secret at any depth is named as a secret, also below an unknown key such as `auth.providers.<id>` (spec 20.1).
+    if let Some(secret) = secret_below(path, value) {
         return Err(AuthError::storage(format!(
-            "package.json ferrobase.{path} is a secret: give it in the environment or the .env file, never in package.json"
+            "package.json ferrobase.{secret} is a secret: give it in the environment or the .env file, never in package.json"
         )));
     }
     if let Some(setting) = setting_of(path) {

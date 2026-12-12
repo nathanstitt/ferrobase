@@ -63,6 +63,12 @@ async fn call(client: &HttpClient, id: &str, target: &str, password: &str) -> Re
         "R46" => send("POST", format!("{user}/mfa-reset"), json!({})).await,
         "R50" => send("PATCH", "/api/auth/admin/settings".into(), json!({"requireMfa": false})).await,
         "R33" => send("POST", "/api/auth/impersonate".into(), json!({"user": target})).await,
+        // A `github` provider: no discovery document to read.
+        "R52" => {
+            let body = json!({"kind": "github", "name": "GitHub", "clientId": "c1", "clientSecret": "s1", "enabled": true});
+            send("PUT", "/api/auth/admin/providers/gh".into(), body).await
+        }
+        "R53" => send("DELETE", "/api/auth/admin/providers/gh".into(), json!({})).await,
         other => panic!("the test has no request for the step route {other}"),
     }
 }
@@ -94,8 +100,13 @@ async fn step_up_each_route() {
             assert_eq!(passed.status, 204, "{passed:?}");
             "a new long password of the root".clone_into(&mut password);
         }
+        match route.id {
+            "R52" => assert_eq!(passed.status, 200, "{passed:?}"),
+            "R53" => assert_eq!(passed.status, 204, "the row of R52 is deleted: {passed:?}"),
+            _ => {}
+        }
     }
-    for id in ["R12", "R17", "R25", "R26", "R27", "R28", "R30", "R33", "R43", "R44", "R45", "R46", "R50"] {
+    for id in ["R12", "R17", "R25", "R26", "R27", "R28", "R30", "R33", "R43", "R44", "R45", "R46", "R50", "R52", "R53"] {
         assert!(found.contains(&id), "{id} is a step route: {found:?}");
     }
 }

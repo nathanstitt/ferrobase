@@ -219,7 +219,7 @@ pub struct ConfigView {
     pub otp: bool,
     /// The fewest characters of a password.
     pub password_min_length: u32,
-    /// The enabled providers (from Task 32).
+    /// The enabled providers.
     pub providers: Vec<ProviderView>,
     /// True while no superuser exists.
     pub setup_required: bool,
@@ -286,6 +286,9 @@ pub struct Auth {
     /// item 4).
     outbox: Arc<crate::mail_queue::MailQueue>,
     data: PathBuf,
+    /// The client of the provider requests (spec 20.3), made at its first use: a command of the CLI that reaches no
+    /// provider makes no TLS client. A test sets one that also reaches the test provider.
+    provider_http: Mutex<Option<Arc<crate::oidc::client::ProviderHttp>>>,
     /// The held step of the tests in R13: before the lookup of the address.
     #[cfg(feature = "test-support")]
     reset_lookup_hold: Mutex<Option<HeldStep>>,
@@ -416,6 +419,7 @@ impl Auth {
             setup,
             outbox: Arc::default(),
             data,
+            provider_http: Mutex::default(),
             #[cfg(feature = "test-support")]
             reset_lookup_hold: Mutex::default(),
             #[cfg(feature = "test-support")]
@@ -483,6 +487,27 @@ impl Auth {
         tokio::task::spawn_blocking(move || work(&auth))
             .await
             .map_err(|error| AuthError::storage(format!("an auth task did not end: {error}")))?
+    }
+
+    /// The client of the provider requests: HTTPS only, on the timer of this service.
+    ///
+    /// # Errors
+    ///
+    /// `storage` when the TLS client cannot be made.
+    pub fn provider_http(&self) -> AuthResult<Arc<crate::oidc::client::ProviderHttp>> {
+        let mut slot = self.provider_http.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(http) = slot.as_ref() {
+            return Ok(http.clone());
+        }
+        let http = Arc::new(crate::oidc::client::ProviderHttp::new(self.timer.clone(), None)?);
+        *slot = Some(http.clone());
+        Ok(http)
+    }
+
+    /// The tests: the client of the provider requests is `http` (one that also reaches the test provider).
+    #[cfg(feature = "test-support")]
+    pub fn set_provider_http(&self, http: crate::oidc::client::ProviderHttp) {
+        *self.provider_http.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(http));
     }
 
     /// The start-time settings.
@@ -984,7 +1009,7 @@ impl Auth {
             },
             otp: self.settings.otp_enabled,
             password_min_length: self.settings.password_min_length,
-            providers: Vec::new(),
+            providers: self.provider_views()?,
             setup_required: superusers == 0,
         })
     }

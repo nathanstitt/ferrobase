@@ -323,6 +323,9 @@ pub const OPS: &[&str] = &[
     "session.token",
     "key.rotate",
     "key.rotate_master",
+    "provider.set",
+    "provider.remove",
+    "provider.list",
     "settings.get",
     "settings.set",
     "events.list",
@@ -413,6 +416,12 @@ struct TokenArgs {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct NoArgs {}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProviderIdArgs {
+    id: String,
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
@@ -542,6 +551,21 @@ async fn run(auth: &Auth, actor: &Actor, request: ControlRequest) -> AuthResult<
             let key = master_key_of(to_env, key.map(Zeroizing::new))?;
             let rotated = auth.blocking(move |auth| ops::key_rotate_master(auth, &actor, key)).await?;
             Ok(json!({"rewrapped": rotated.rewrapped}))
+        }
+        "provider.set" => {
+            let provider: crate::oidc::providers::ProviderArgs = args(&op, given)?;
+            let provider = auth.provider_set(&actor, provider).await?;
+            serde_json::to_value(provider).map_err(|error| AuthError::storage(format!("an answer does not serialize: {error}")))
+        }
+        "provider.remove" => {
+            let ProviderIdArgs { id } = args(&op, given)?;
+            auth.blocking(move |auth| auth.provider_remove(&actor, &id)).await?;
+            Ok(json!({}))
+        }
+        "provider.list" => {
+            let NoArgs {} = args(&op, given)?;
+            let providers = auth.blocking(Auth::providers).await?;
+            crate::oidc::providers::providers_json(&providers)
         }
         "settings.get" => {
             let NoArgs {} = args(&op, given)?;

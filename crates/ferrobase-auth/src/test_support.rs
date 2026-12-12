@@ -70,11 +70,13 @@ pub struct MailHold {
 /// The public URL of a test server when the patch gives none.
 pub const TEST_PUBLIC_URL: &str = "https://app.example.test";
 
-/// The start-time settings of a test server, as flags: (key, value).
+/// The start-time settings of a test server, as flags: (key, value), and the variables of its process environment.
 #[derive(Debug, Clone, Default)]
 pub struct SettingsPatch {
     /// The flags, in order; a later one wins.
     pub flags: Vec<(String, String)>,
+    /// The `FERROBASE_` variables of the process environment of the settings (such as a provider's client secret).
+    pub env: Vec<(String, String)>,
 }
 
 impl SettingsPatch {
@@ -85,12 +87,20 @@ impl SettingsPatch {
         self
     }
 
+    /// The patch with one more variable of the process environment.
+    #[must_use]
+    pub fn env(mut self, name: &str, value: &str) -> SettingsPatch {
+        self.env.push((name.to_string(), value.to_string()));
+        self
+    }
+
     fn settings(&self) -> AuthSettings {
         let mut flags = self.flags.clone();
         if !flags.iter().any(|(key, _)| key == "http.publicUrl") {
             flags.push(("http.publicUrl".to_string(), TEST_PUBLIC_URL.to_string()));
         }
-        let sources = Sources { flags, env: EnvValues::new(Default::default(), Default::default()), package_json: Value::Null };
+        let process = self.env.iter().cloned().collect();
+        let sources = Sources { flags, env: EnvValues::new(process, Default::default()), package_json: Value::Null };
         AuthSettings::load(&sources).unwrap_or_else(|error| panic!("the test settings do not load: {}", error.message))
     }
 }
@@ -195,7 +205,8 @@ pub struct TestAuth {
 pub struct StoppedAuth {
     dir: tempfile::TempDir,
     clock: TestClock,
-    patch: SettingsPatch,
+    /// Boxed: the error of [`StoppedAuth::start`] holds this value and stays small.
+    patch: Box<SettingsPatch>,
     with_test_routes: bool,
     users_made: usize,
     env_key: Option<String>,
@@ -243,7 +254,7 @@ impl StoppedAuth {
     /// When another part does not start: this is a test helper.
     pub async fn start(self) -> Result<TestAuth, (String, StoppedAuth)> {
         let StoppedAuth { dir, clock, patch, with_test_routes, users_made, env_key } = self;
-        match TestAuth::start_in(dir, clock.clone(), patch.clone(), with_test_routes, env_key.clone()).await {
+        match TestAuth::start_in(dir, clock.clone(), (*patch).clone(), with_test_routes, env_key.clone()).await {
             Ok(started) => {
                 started.users_made.store(users_made, Ordering::SeqCst);
                 Ok(started)
@@ -493,7 +504,7 @@ impl TestAuth {
         }
         let dir = self.dir.take().expect("the directory");
         let (clock, patch, with_test_routes, env_key) =
-            (self.clock.clone(), self.patch.clone(), self.with_test_routes, self.env_key.clone());
+            (self.clock.clone(), Box::new(self.patch.clone()), self.with_test_routes, self.env_key.clone());
         let users_made = self.users_made.load(Ordering::SeqCst);
         // The database closes when its last holder goes: this value and the auth service.
         drop(self);
@@ -504,6 +515,11 @@ impl TestAuth {
     #[must_use]
     pub fn auth(&self) -> &Arc<Auth> {
         &self.auth
+    }
+
+    /// The provider requests of this server reach `provider` too (its plain HTTP origin), on the server's clock.
+    pub fn use_test_provider(&self, provider: &crate::test_provider::TestProvider) {
+        self.auth.set_provider_http(provider.http(Arc::new(self.clock.clone())));
     }
 
     /// Ends when the auth service has handled each `users` change that the writer gave so far (review 15, item 3): a

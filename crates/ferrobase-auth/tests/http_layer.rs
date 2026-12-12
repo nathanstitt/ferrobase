@@ -496,6 +496,9 @@ async fn odd_inputs_get_a_code() {
         ("R31", "DELETE".to_string(), "/tokens/{id}", RouteAuth::Bearer, LimitClass::G),
         ("R32", "POST".to_string(), "/tokens/revoke-all", RouteAuth::Bearer, LimitClass::G),
         ("R33", "POST".to_string(), "/impersonate", RouteAuth::Superuser, LimitClass::G),
+        ("R51", "GET".to_string(), "/admin/providers", RouteAuth::Superuser, LimitClass::G),
+        ("R52", "PUT".to_string(), "/admin/providers/{id}", RouteAuth::Superuser, LimitClass::G),
+        ("R53", "DELETE".to_string(), "/admin/providers/{id}", RouteAuth::Superuser, LimitClass::G),
     ] {
         assert!(routes.contains(&expected), "{expected:?} in {routes:?}");
     }
@@ -837,6 +840,7 @@ async fn odd_inputs_get_a_code() {
     otp_odd_inputs().await;
     token_odd_inputs(&auth).await;
     impersonate_odd_inputs(&auth).await;
+    provider_odd_inputs(&auth).await;
     // The positive control: the right input passes, with a ULID id and a bearer.
     let id = ferrobase_data::test_id("alice");
     let reply = auth.http().with_bearer("some-token").post(&format!("{ECHO}/{id}"), &echo_body()).await;
@@ -845,6 +849,145 @@ async fn odd_inputs_get_a_code() {
     assert_eq!(body["id"], id.as_str());
     assert_eq!(body["bearer"], true);
     assert_eq!(body["storedAddress"], "127.0.0.0/24");
+}
+
+/// The part of `odd_inputs_get_a_code` for the routes of Task 32 (R51 to R53), with a superuser's new session (a fresh
+/// proof, so step-up passes), and the positive controls. A `github` provider reads no discovery document.
+async fn provider_odd_inputs(auth: &TestAuth) {
+    let json_body = |value: Value| serde_json::to_vec(&value).expect("json");
+    let root = auth.make_superuser().await;
+    let signed = auth.sign_in(&root).await;
+    let member = auth.make_user("member").await;
+    let member = auth.sign_in(&member).await;
+    let good = || json!({"kind": "github", "name": "GitHub", "clientId": "c1", "clientSecret": "hunter2-secret", "enabled": true});
+    let with = |field: &str, value: Value| {
+        let mut body = good();
+        body[field] = value;
+        body
+    };
+    let path = "/api/auth/admin/providers/gh";
+    /// What, the method, the path, the body, the bearer, the status and the code.
+    type ProviderRow = (&'static str, &'static str, String, Vec<u8>, Option<String>, (u16, &'static str));
+    let root_bearer = Some(signed.access_token.clone());
+    let rows: Vec<ProviderRow> = vec![
+        ("R51: no bearer", "GET", "/api/auth/admin/providers".into(), Vec::new(), None, (401, "invalid_token")),
+        ("R51: a member", "GET", "/api/auth/admin/providers".into(), Vec::new(), Some(member.access_token.clone()), (403, "forbidden")),
+        ("R52: no bearer", "PUT", path.into(), json_body(good()), None, (401, "invalid_token")),
+        ("R52: a member", "PUT", path.into(), json_body(good()), Some(member.access_token.clone()), (403, "forbidden")),
+        ("R52: a JSON array", "PUT", path.into(), json_body(json!(["a"])), root_bearer.clone(), (400, "invalid_request")),
+        ("R52: no kind", "PUT", path.into(), json_body(with("kind", Value::Null)), root_bearer.clone(), (400, "invalid_request")),
+        (
+            "R52: an unknown kind",
+            "PUT",
+            path.into(),
+            json_body(with("kind", json!("hunter2"))),
+            root_bearer.clone(),
+            (400, "invalid_request"),
+        ),
+        (
+            "R52: a name of 10 000 characters",
+            "PUT",
+            path.into(),
+            json_body(with("name", json!("n".repeat(10_000)))),
+            root_bearer.clone(),
+            (400, "invalid_request"),
+        ),
+        (
+            "R52: a clientSecret that is a number",
+            "PUT",
+            path.into(),
+            json_body(with("clientSecret", json!(5))),
+            root_bearer.clone(),
+            (400, "invalid_request"),
+        ),
+        (
+            "R52: a clientId of 10 000 characters",
+            "PUT",
+            path.into(),
+            json_body(with("clientId", json!("c".repeat(10_000)))),
+            root_bearer.clone(),
+            (400, "invalid_request"),
+        ),
+        (
+            "R52: scopes with a control character",
+            "PUT",
+            path.into(),
+            json_body(with("scopes", json!("a\nb"))),
+            root_bearer.clone(),
+            (400, "invalid_request"),
+        ),
+        ("R52: an unknown field", "PUT", path.into(), json_body(with("hunter2", json!(1))), root_bearer.clone(), (400, "invalid_request")),
+        ("R52: no enabled", "PUT", path.into(), json_body(with("enabled", Value::Null)), root_bearer.clone(), (400, "invalid_request")),
+        (
+            "R52: an oidc issuer that is no URL",
+            "PUT",
+            path.into(),
+            json_body(
+                json!({"kind": "oidc", "name": "x", "issuer": "hunter2 not a url", "clientId": "c", "clientSecret": "s", "enabled": true}),
+            ),
+            root_bearer.clone(),
+            (400, "invalid_request"),
+        ),
+        (
+            "R52: an oidc provider with no issuer",
+            "PUT",
+            path.into(),
+            json_body(json!({"kind": "oidc", "name": "x", "clientId": "c", "clientSecret": "s", "enabled": true})),
+            root_bearer.clone(),
+            (400, "invalid_request"),
+        ),
+        (
+            "R52: an id with a capital",
+            "PUT",
+            "/api/auth/admin/providers/Gh".into(),
+            json_body(good()),
+            root_bearer.clone(),
+            (400, "invalid_request"),
+        ),
+        (
+            "R52: an id of 33 characters",
+            "PUT",
+            format!("/api/auth/admin/providers/{}", "g".repeat(33)),
+            json_body(good()),
+            root_bearer.clone(),
+            (400, "invalid_request"),
+        ),
+        (
+            "R52: an id that is not UTF-8",
+            "PUT",
+            "/api/auth/admin/providers/%ff".into(),
+            json_body(good()),
+            root_bearer.clone(),
+            (400, "invalid_request"),
+        ),
+        ("R53: no bearer", "DELETE", path.into(), Vec::new(), None, (401, "invalid_token")),
+        (
+            "R53: an id with a dash",
+            "DELETE",
+            "/api/auth/admin/providers/g-h".into(),
+            Vec::new(),
+            root_bearer.clone(),
+            (400, "invalid_request"),
+        ),
+        ("R53: an unknown id", "DELETE", "/api/auth/admin/providers/nobody".into(), Vec::new(), root_bearer.clone(), (404, "not_found")),
+    ];
+    for (what, method, path, body, bearer, (status, expected)) in rows {
+        let mut client = auth.http();
+        if let Some(bearer) = &bearer {
+            client = client.with_bearer(bearer);
+        }
+        let reply = client.send(method, &path, Some("application/json"), body).await;
+        assert_eq!(reply.status, status, "{what}: {reply:?}");
+        let (code, message, _) = error_of(&reply);
+        assert!(CODES.contains(&code.as_str()), "{what}: {code}");
+        assert_eq!(code, expected, "{what}");
+        assert!(!message.contains("hunter2"), "{what}: the message holds a value: {message}");
+    }
+    let root = auth.http().with_bearer(&signed.access_token);
+    let put = root.send("PUT", path, Some("application/json"), json_body(good())).await;
+    assert_eq!(put.status, 200, "the positive control of R52: {put:?}");
+    assert_eq!(root.get("/api/auth/admin/providers").await.status, 200, "the positive control of R51");
+    assert_eq!(root.send("DELETE", path, Some("application/json"), Vec::new()).await.status, 204, "the positive control of R53");
 }
 
 /// The part of `odd_inputs_get_a_code` for the route of Task 31 (R33), with a superuser's new session, and the positive

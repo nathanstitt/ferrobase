@@ -86,13 +86,15 @@ pub struct Wrapped {
 /// and 33 add theirs. The family key of each session is here, so the reuse of a token from before a rotation is still
 /// detected after it (the ruling after Task 12). The TOTP secrets are here (Task 24): of a complete enrolment
 /// (`_totp`), and of an enrolment step that is not complete (`_pending.secret`, bound to the hash of the pending token,
-/// its user and its purpose: review 24, item 4). The sealed grace pairs of `_sessions` are not here: a rotation erases
+/// its user and its purpose: review 24, item 4). The stored client secret of each provider is here (Task 32; a
+/// secret of the environment is not stored). The sealed grace pairs of `_sessions` are not here: a rotation erases
 /// them.
 pub static WRAPPED: &[Wrapped] = &[
     Wrapped { table: "_signing_keys", key_column: "kid", value_column: "secret", label: WrapLabel::SigningKey, bound_columns: &[] },
     Wrapped { table: "_sessions", key_column: "id", value_column: "family_key", label: WrapLabel::RefreshFamily, bound_columns: &[] },
     Wrapped { table: "_totp", key_column: "user", value_column: "secret", label: WrapLabel::Totp, bound_columns: &[] },
     Wrapped { table: "_pending", key_column: "hash", value_column: "secret", label: WrapLabel::Totp, bound_columns: &["user", "purpose"] },
+    Wrapped { table: "_oauth_providers", key_column: "id", value_column: "client_secret", label: WrapLabel::Oauth, bound_columns: &[] },
 ];
 
 /// The associated data of a row from several parts: each part as its length (4 bytes, big endian) and its bytes, so

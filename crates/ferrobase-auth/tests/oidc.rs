@@ -1,0 +1,389 @@
+//! The provider client (spec 20; plan Task 32): the checks of an ID token, discovery and its cache, the keys of a
+//! provider, the rules of each request to a provider, and the provider rows of R51 to R53. The provider is the test
+//! provider of `test_support`, in the process; no test waits on real time: each wait is on a `TestClock`.
+use std::{sync::Arc, time::Duration};
+
+use data_encoding::BASE64URL_NOPAD;
+use ferrobase_auth::{
+    oidc::{
+        JwkSet,
+        client::ProviderHttp,
+        discovery::{discover, jwks},
+        id_token::{Expected, IdTokenFault, verify},
+    },
+    test_provider::{TestKey, TestProvider},
+    test_support::{Reply, SettingsPatch, TestAuth},
+};
+use ferrobase_sync::{test_support::TestClock, time::Timer};
+use hmac::{Hmac, Mac as _};
+use serde_json::{Value, json};
+use sha2::Sha256;
+
+const MINUTE: Duration = Duration::from_secs(60);
+const DISCOVERY: &str = "/.well-known/openid-configuration";
+const NOW_MS: i64 = 1_700_000_000_000;
+const NOW: i64 = NOW_MS / 1000;
+const ISSUER: &str = "https://id.example.test";
+const CLIENT: &str = "client-1";
+const NONCE: &str = "the-nonce-of-the-flow";
+
+fn code(reply: &Reply) -> String {
+    reply.json()["error"]["code"].as_str().unwrap_or_default().to_string()
+}
+
+/// The claims of a right ID token.
+fn claims() -> Value {
+    json!({"iss": ISSUER, "aud": CLIENT, "sub": "248289761001", "exp": NOW + 300, "iat": NOW, "nonce": NONCE})
+}
+
+/// `claims` with `field` set to `value` (or removed with `Value::Null`).
+fn with(field: &str, value: Value) -> Value {
+    let mut claims = claims();
+    if value.is_null() {
+        claims.as_object_mut().expect("an object").remove(field);
+    } else {
+        claims[field] = value;
+    }
+    claims
+}
+
+fn part(value: &Value) -> String {
+    BASE64URL_NOPAD.encode(value.to_string().as_bytes())
+}
+
+/// Spec 20.3 and 28 `oidc_id_token_checks`: one case for each fault, with a right token as the positive control.
+#[test]
+fn oidc_id_token_checks() {
+    let key = TestKey::new("k1");
+    let keys: JwkSet = TestKey::set(&[&key]);
+    let eddsa = vec!["EdDSA".to_string()];
+    let expected = Expected { issuer: ISSUER, client_id: CLIENT, nonce: NONCE, now: NOW_MS, algs: &eddsa };
+    assert_eq!(verify(&key.sign(&claims()), &keys, &expected), Ok("248289761001".to_string()), "the positive control");
+
+    let forged = TestKey::new("k1").sign(&claims());
+    let none = format!("{}.{}.", part(&json!({"alg": "none", "kid": "k1"})), part(&claims()));
+    let hs256 = {
+        let message = format!("{}.{}", part(&json!({"alg": "HS256", "kid": "k1", "typ": "JWT"})), part(&claims()));
+        let mut mac = <Hmac<Sha256> as hmac::KeyInit>::new_from_slice(&key.public()).expect("a key");
+        mac.update(message.as_bytes());
+        format!("{message}.{}", BASE64URL_NOPAD.encode(&mac.finalize().into_bytes()))
+    };
+    let two = json!([CLIENT, "another-client"]);
+    let mut two_wrong_azp = with("aud", two.clone());
+    two_wrong_azp["azp"] = json!("another-client");
+    let mut two_right_azp = with("aud", two.clone());
+    two_right_azp["azp"] = json!(CLIENT);
+    let cases: Vec<(&str, String, IdTokenFault)> = vec![
+        ("a wrong signature", forged, IdTokenFault::Signature),
+        ("alg none", none, IdTokenFault::Alg),
+        ("HS256 with the public key as the secret", hs256, IdTokenFault::Alg),
+        ("a wrong iss", key.sign(&with("iss", json!("https://other.example.test"))), IdTokenFault::Issuer),
+        ("no iss", key.sign(&with("iss", Value::Null)), IdTokenFault::Issuer),
+        ("aud without the client id", key.sign(&with("aud", json!("another-client"))), IdTokenFault::Audience),
+        ("two audiences and a wrong azp", key.sign(&two_wrong_azp), IdTokenFault::Azp),
+        ("two audiences and no azp", key.sign(&with("aud", two)), IdTokenFault::Azp),
+        ("exp 61 s in the past", key.sign(&with("exp", json!(NOW - 61))), IdTokenFault::Expired),
+        ("no exp", key.sign(&with("exp", Value::Null)), IdTokenFault::Expired),
+        ("iat 11 minutes old", key.sign(&with("iat", json!(NOW - 11 * 60))), IdTokenFault::IssuedAt),
+        ("a wrong nonce", key.sign(&with("nonce", json!("another nonce"))), IdTokenFault::Nonce),
+        ("no nonce", key.sign(&with("nonce", Value::Null)), IdTokenFault::Nonce),
+        ("an empty sub", key.sign(&with("sub", json!(""))), IdTokenFault::Subject),
+        ("a sub of 256 characters", key.sign(&with("sub", json!("s".repeat(256)))), IdTokenFault::Subject),
+        ("three parts that are not base64url", "a*b.c*d.e*f".to_string(), IdTokenFault::Malformed),
+        ("two parts", format!("{}.{}", part(&json!({"alg": "EdDSA"})), part(&claims())), IdTokenFault::Malformed),
+    ];
+    assert!(!cases.is_empty());
+    for (what, token, fault) in cases {
+        assert_eq!(verify(&token, &keys, &expected), Err(fault), "{what}");
+    }
+    let rs256 = vec!["RS256".to_string()];
+    let not_named = Expected { algs: &rs256, ..expected };
+    assert_eq!(verify(&key.sign(&claims()), &keys, &not_named), Err(IdTokenFault::Alg), "an alg that the metadata does not name");
+    // The edges that pass.
+    for (what, claims) in [
+        ("exp 59 s in the past", with("exp", json!(NOW - 59))),
+        ("iat 10 minutes old", with("iat", json!(NOW - 10 * 60))),
+        ("two audiences and the right azp", two_right_azp),
+        ("a sub of 255 characters", with("sub", json!("s".repeat(255)))),
+    ] {
+        assert!(verify(&key.sign(&claims), &keys, &expected).is_ok(), "{what}");
+    }
+}
+
+/// A clock and the client of `provider` with it.
+fn client_of(provider: &TestProvider) -> (TestClock, ProviderHttp) {
+    let clock = TestClock::at(NOW_MS);
+    let timer: Arc<dyn Timer> = Arc::new(clock.clone());
+    (clock.clone(), provider.http(timer))
+}
+
+/// Spec 20.3 `discovery_issuer_must_match`: the `issuer` of the document must equal the row's issuer exactly.
+#[tokio::test]
+async fn discovery_issuer_must_match() {
+    let provider = TestProvider::start().await;
+    let (clock, http) = client_of(&provider);
+    for other in [format!("{}/", provider.issuer()), "https://other.example.test".to_string()] {
+        provider.set_issuer_claim(&other);
+        let refused = discover(&http, &provider.issuer(), &clock).await.expect_err("another issuer");
+        assert_eq!(refused.code, "provider_error", "{other}");
+    }
+    provider.set_issuer_claim(&provider.issuer());
+    let metadata = discover(&http, &provider.issuer(), &clock).await.expect("the positive control");
+    assert_eq!(metadata.issuer, provider.issuer());
+    assert_eq!(metadata.jwks_uri.as_str(), format!("{}/jwks", provider.issuer()));
+    assert_eq!(metadata.id_token_algs, ["EdDSA"]);
+    assert!(metadata.iss_parameter);
+}
+
+/// Spec 20.3 `discovery_cache`: one request in an hour of the clock; the next after it.
+#[tokio::test]
+async fn discovery_cache() {
+    let provider = TestProvider::start().await;
+    let (clock, http) = client_of(&provider);
+    discover(&http, &provider.issuer(), &clock).await.expect("the document");
+    clock.advance(59 * MINUTE);
+    discover(&http, &provider.issuer(), &clock).await.expect("the document");
+    assert_eq!(provider.requests(DISCOVERY), 1, "kept for an hour");
+    clock.advance(MINUTE);
+    discover(&http, &provider.issuer(), &clock).await.expect("the document");
+    assert_eq!(provider.requests(DISCOVERY), 2, "read again after an hour");
+}
+
+/// Spec 20.3 `jwks_refetch_for_unknown_kid`: an unknown `kid` reads the keys one more time, then not again for 5
+/// minutes of the clock; a new key of the provider is found by the read.
+#[tokio::test]
+async fn jwks_refetch_for_unknown_kid() {
+    let provider = TestProvider::start().await;
+    let (clock, http) = client_of(&provider);
+    let metadata = discover(&http, &provider.issuer(), &clock).await.expect("the document");
+    let first = jwks(&http, &metadata, Some(&provider.kid()), &clock).await.expect("the keys");
+    assert!(first.find(&provider.kid()).is_some());
+    assert_eq!(provider.requests("/jwks"), 1);
+    let new = provider.add_key("k2");
+    let found = jwks(&http, &metadata, Some(new.kid()), &clock).await.expect("the keys");
+    assert!(found.find("k2").is_some(), "the read again finds the new key");
+    assert_eq!(provider.requests("/jwks"), 2, "one more request for an unknown kid");
+    for _ in 0..3 {
+        let keys = jwks(&http, &metadata, Some("unknown"), &clock).await.expect("the keys");
+        assert!(keys.find("unknown").is_none());
+    }
+    clock.advance(5 * MINUTE - Duration::from_millis(1));
+    jwks(&http, &metadata, Some("unknown"), &clock).await.expect("the keys");
+    assert_eq!(provider.requests("/jwks"), 2, "no request in the 5 minutes");
+    clock.advance(Duration::from_millis(1));
+    jwks(&http, &metadata, Some("unknown"), &clock).await.expect("the keys");
+    assert_eq!(provider.requests("/jwks"), 3, "one request after 5 minutes");
+    jwks(&http, &metadata, Some("k2"), &clock).await.expect("the keys");
+    assert_eq!(provider.requests("/jwks"), 3, "a known kid makes no request");
+}
+
+/// Spec 20.3 `provider_http_rules`: a redirect is not followed; a body of more than 1 MiB is `provider_error`; an
+/// `http://` URL is refused outside the test provider's origin; a provider that never answers is `provider_error` after
+/// 10 s of the clock.
+#[tokio::test]
+async fn provider_http_rules() {
+    let provider = TestProvider::start().await;
+    let (clock, http) = client_of(&provider);
+    let base = provider.issuer();
+    let fetched = http.get_json(&format!("{base}/jwks")).await.expect("the positive control");
+    assert!(fetched["keys"].is_array());
+    assert_eq!(provider.requests("/jwks"), 1);
+    let redirect = http.get_json(&format!("{base}/redirect")).await.expect_err("a redirect");
+    assert_eq!(redirect.code, "provider_error");
+    assert_eq!(provider.requests("/jwks"), 1, "the redirect was not followed");
+    let big = http.get_json(&format!("{base}/big")).await.expect_err("a big body");
+    assert_eq!(big.code, "provider_error");
+    let just = http.get_json(&format!("{base}/one-mib")).await.expect("a body of 1 MiB is the limit, not past it");
+    assert!(just.is_string());
+    // Another http origin, with this client and with a client that allows no http origin.
+    let plain = ProviderHttp::new(Arc::new(clock.clone()), None).expect("a client");
+    for (client, url) in [(&http, "http://127.0.0.1:9/x".to_string()), (&plain, format!("{base}/jwks"))] {
+        let refused = client.get_json(&url).await.expect_err("http");
+        assert_eq!(refused.code, "provider_error", "{url}");
+    }
+    assert_eq!(provider.requests("/jwks"), 1, "an http URL makes no request");
+    let refused = discover(&plain, &base, &clock).await.expect_err("an http issuer");
+    assert_eq!(refused.code, "provider_error");
+    // A provider that never answers.
+    let waits = clock.waits();
+    let hang = tokio::spawn({
+        let url = format!("{base}/hang");
+        async move { http.get_json(&url).await }
+    });
+    clock.sleeping(waits + 1).await;
+    provider.hang_reached().await;
+    clock.advance(Duration::from_secs(10) - Duration::from_millis(1));
+    assert!(!hang.is_finished(), "not before 10 s");
+    clock.advance(Duration::from_millis(1));
+    let hung = hang.await.expect("the task").expect_err("no answer");
+    assert_eq!(hung.code, "provider_error");
+}
+
+/// A test server with a superuser signed in just now (so a step route passes) and the test provider.
+async fn admin(patch: SettingsPatch) -> (TestAuth, TestProvider, String) {
+    let auth = TestAuth::start(patch).await;
+    let provider = TestProvider::start().await;
+    auth.use_test_provider(&provider);
+    let root = auth.make_superuser().await;
+    let signed = auth.sign_in(&root).await;
+    (auth, provider, signed.access_token)
+}
+
+async fn put(auth: &TestAuth, bearer: &str, id: &str, body: &Value) -> Reply {
+    let bytes = serde_json::to_vec(body).expect("JSON");
+    auth.http().with_bearer(bearer).send("PUT", &format!("/api/auth/admin/providers/{id}"), Some("application/json"), bytes).await
+}
+
+/// The bytes of each file of the database directory, as one text with no secret.
+fn database_text(auth: &TestAuth) -> Vec<u8> {
+    let mut all = Vec::new();
+    for entry in std::fs::read_dir(auth.data_dir().join("db")).expect("the database directory") {
+        let path = entry.expect("an entry").path();
+        if path.is_file() {
+            all.extend(std::fs::read(&path).expect("the file"));
+        }
+    }
+    assert!(!all.is_empty());
+    all
+}
+
+fn holds(haystack: &[u8], needle: &str) -> bool {
+    haystack.windows(needle.len()).any(|window| window == needle.as_bytes())
+}
+
+fn identities(auth: &TestAuth, provider: &str) -> i64 {
+    let provider = provider.to_string();
+    auth.database()
+        .auth_read(move |conn| conn.query_row("SELECT count(*) FROM _oauth_identities WHERE provider = ?1", [provider], |row| row.get(0)))
+        .expect("the identities")
+}
+
+/// Spec 20.1 and 12.7 `provider_rows`: R52 reads the discovery document first, and stores nothing when it fails; R51,
+/// R1 and the control socket never give the secret; the database file holds no secret text; an env secret wins and is
+/// not stored; R53 deletes the provider's identities and its row.
+#[tokio::test]
+async fn provider_rows() {
+    let marked = "MARKclient-secret-9f8e7d6c";
+    let env_marked = "MARKenv-secret-1a2b3c4d";
+    let patch = SettingsPatch::default().env("FERROBASE_AUTH_PROVIDER_ENVP_CLIENT_SECRET", env_marked);
+    let (auth, provider, bearer) = admin(patch).await;
+    let body = json!({"kind": "oidc", "name": "Test ID", "issuer": provider.issuer(), "clientId": CLIENT, "clientSecret": marked, "enabled": true});
+
+    provider.set_issuer_claim("https://other.example.test");
+    let refused = put(&auth, &bearer, "bad", &body).await;
+    assert_eq!((refused.status, code(&refused).as_str()), (502, "provider_error"), "{refused:?}");
+    assert!(!refused.json().to_string().contains("other.example"), "the answer has no detail: {refused:?}");
+    assert_eq!(provider.requests(DISCOVERY), 1, "R52 read the document");
+    provider.set_issuer_claim(&provider.issuer());
+
+    let stored = put(&auth, &bearer, "test", &body).await;
+    assert_eq!(stored.status, 200, "{stored:?}");
+    assert_eq!(provider.requests(DISCOVERY), 2, "R52 reads the document before it stores the row");
+    let view = stored.json();
+    assert_eq!(view["id"], "test");
+    assert_eq!(view["kind"], "oidc");
+    assert_eq!(view["clientId"], CLIENT);
+    assert_eq!(view["scopes"], "openid");
+    assert_eq!(view["enabled"], true);
+    assert!(view.get("clientSecret").is_none());
+
+    let disabled = json!({"kind": "github", "name": "Off", "clientId": "c2", "clientSecret": "s2", "enabled": false});
+    assert_eq!(put(&auth, &bearer, "off", &disabled).await.status, 200);
+    let env_only = json!({"kind": "github", "name": "Env", "clientId": "c3", "enabled": true});
+    assert_eq!(put(&auth, &bearer, "envp", &env_only).await.status, 200, "the env gives the secret");
+    let no_secret = put(&auth, &bearer, "nosecret", &env_only).await;
+    assert_eq!((no_secret.status, code(&no_secret).as_str()), (400, "invalid_request"), "no secret from any source");
+
+    let listed = auth.http().with_bearer(&bearer).get("/api/auth/admin/providers").await;
+    assert_eq!(listed.status, 200, "{listed:?}");
+    let ids: Vec<String> =
+        listed.json()["providers"].as_array().expect("providers").iter().map(|p| p["id"].as_str().expect("id").into()).collect();
+    assert_eq!(ids, ["envp", "off", "test"], "the failed R52 stored nothing");
+    let control = auth.control(&json!({"v": 1, "op": "provider.list"})).await;
+    assert_eq!(control["ok"], true, "{control}");
+    assert_eq!(control["result"]["providers"].as_array().expect("providers").len(), 3);
+    let config = auth.http().get("/api/auth/config").await.json();
+    assert_eq!(
+        config["providers"],
+        json!([{"id": "envp", "kind": "github", "name": "Env"}, {"id": "test", "kind": "oidc", "name": "Test ID"}]),
+        "R1 lists the enabled providers"
+    );
+    for text in [stored.json().to_string(), listed.json().to_string(), control.to_string(), config.to_string()] {
+        assert!(!text.contains("MARK"), "a secret in an answer: {text}");
+    }
+    let db = database_text(&auth);
+    assert!(!holds(&db, marked) && !holds(&db, env_marked), "a secret in the database file");
+
+    assert_eq!(auth.auth().provider_secret("test").expect("the secret").as_str(), marked);
+    assert_eq!(auth.auth().provider_secret("envp").expect("the secret").as_str(), env_marked, "the env secret");
+    let with_body = json!({"kind": "github", "name": "Env", "clientId": "c3", "clientSecret": "MARKbody", "enabled": true});
+    assert_eq!(put(&auth, &bearer, "envp", &with_body).await.status, 200);
+    assert_eq!(auth.auth().provider_secret("envp").expect("the secret").as_str(), env_marked, "the env secret wins");
+    let stored_env: Option<Vec<u8>> = auth
+        .database()
+        .auth_read(|conn| conn.query_row("SELECT client_secret FROM _oauth_providers WHERE id = 'envp'", [], |row| row.get(0)))
+        .expect("the row");
+    assert!(stored_env.is_some(), "a body secret is stored, sealed");
+    let off: Option<Vec<u8>> = auth
+        .database()
+        .auth_read(|conn| conn.query_row("SELECT client_secret FROM _oauth_providers WHERE id = 'off'", [], |row| row.get(0)))
+        .expect("the row");
+    assert!(off.is_some_and(|sealed| !holds(&sealed, "s2")), "sealed");
+
+    // R53: the provider's identities go with it; another provider's stay.
+    auth.database()
+        .system_write(Vec::new(), |tx| {
+            tx.execute(
+                "INSERT INTO _oauth_identities (issuer, subject, provider, user, created_at) VALUES \
+                 ('i', 's1', 'test', 'u1', 1), ('i', 's2', 'test', 'u2', 1), ('j', 's3', 'off', 'u1', 1)",
+                [],
+            )?;
+            Ok::<(), ferrobase_data::WriteError>(())
+        })
+        .expect("the identities");
+    assert_eq!(identities(&auth, "test"), 2);
+    let delete = || {
+        let client = auth.http().with_bearer(&bearer);
+        async move { client.send("DELETE", "/api/auth/admin/providers/test", Some("application/json"), Vec::new()).await }
+    };
+    let removed = delete().await;
+    assert_eq!(removed.status, 204, "{removed:?}");
+    assert_eq!(identities(&auth, "test"), 0, "the identities of the provider are deleted");
+    assert_eq!(identities(&auth, "off"), 1, "another provider's identities stay");
+    let again = delete().await;
+    assert_eq!((again.status, code(&again).as_str()), (404, "not_found"));
+    let missing = auth.auth().provider_secret("test").expect_err("no row");
+    assert_eq!(missing.code, "not_found");
+
+    let events = auth.events();
+    let changed: Vec<_> = events.iter().filter(|event| event.event == "provider.changed").collect();
+    assert_eq!(changed.len(), 4, "{changed:?}");
+    assert!(changed.iter().any(|event| event.detail["provider"] == "test"));
+    assert!(events.iter().any(|event| event.event == "provider.removed" && event.detail["provider"] == "test"));
+    assert!(!format!("{events:?}").contains("MARK"), "a secret in an event");
+
+    // A member is refused.
+    let member = auth.make_user("member").await;
+    let member = auth.sign_in(&member).await;
+    let refused = auth.http().with_bearer(&member.access_token).get("/api/auth/admin/providers").await;
+    assert_eq!((refused.status, code(&refused).as_str()), (403, "forbidden"));
+}
+
+/// Spec 20.1 `microsoft_common_is_refused`: an issuer of Microsoft's `common` (and `organizations`, `consumers`)
+/// endpoints names no tenant, and is refused before any request; a document whose issuer has the placeholder is refused
+/// by the exact check. The positive control: an issuer with a tenant id passes the first check.
+#[tokio::test]
+async fn microsoft_common_is_refused() {
+    let (auth, provider, bearer) = admin(SettingsPatch::default()).await;
+    for tenant in ["common", "organizations", "consumers"] {
+        let body = json!({"kind": "oidc", "name": "MS", "issuer": format!("https://login.microsoftonline.com/{tenant}/v2.0"), "clientId": "c", "clientSecret": "s", "enabled": true});
+        let refused = put(&auth, &bearer, "ms", &body).await;
+        assert_eq!((refused.status, code(&refused).as_str()), (400, "invalid_request"), "{tenant}: {refused:?}");
+    }
+    provider.set_issuer_claim(&format!("{}/{{tenantid}}/v2.0", provider.issuer()));
+    let body = json!({"kind": "oidc", "name": "MS", "issuer": provider.issuer(), "clientId": "c", "clientSecret": "s", "enabled": true});
+    let refused = put(&auth, &bearer, "ms", &body).await;
+    assert_eq!((refused.status, code(&refused).as_str()), (502, "provider_error"), "the placeholder issuer: {refused:?}");
+    provider.set_issuer_claim(&provider.issuer());
+    assert_eq!(put(&auth, &bearer, "ms", &body).await.status, 200, "the positive control");
+}

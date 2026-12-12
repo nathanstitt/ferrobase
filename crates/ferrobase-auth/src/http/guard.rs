@@ -323,6 +323,20 @@ impl<S: Send + Sync> FromRequestParts<S> for SessionIdPath {
     }
 }
 
+/// A provider id of the path (`/admin/providers/{id}`): `[a-z][a-z0-9_]{0,31}`. Another text is `invalid_request`.
+#[derive(Debug, Clone)]
+pub struct ProviderIdPath(pub String);
+
+impl<S: Send + Sync> FromRequestParts<S> for ProviderIdPath {
+    type Rejection = AuthError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        let refused = || invalid_request("the id of the path is not a provider id: a-z, then a-z, 0-9 and '_', at most 32");
+        let Path(id) = Path::<String>::from_request_parts(parts, state).await.map_err(|_| refused())?;
+        if crate::oidc::providers::is_provider_id(&id) { Ok(ProviderIdPath(id)) } else { Err(refused()) }
+    }
+}
+
 /// `invalid_request` when `value` of `field` has more than `max_bytes` bytes. The message names the field and the
 /// limit, not the value.
 ///

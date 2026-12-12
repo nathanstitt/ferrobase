@@ -26,6 +26,7 @@ pub mod mail_tokens;
 pub mod manage;
 pub mod mfa;
 pub mod names;
+pub mod oidc;
 pub mod ops;
 pub mod otp;
 pub mod password;
@@ -38,6 +39,8 @@ pub mod sessions;
 pub mod settings;
 pub mod setup;
 pub mod stepup;
+#[cfg(feature = "test-support")]
+pub mod test_provider;
 #[cfg(feature = "test-support")]
 pub mod test_support;
 pub mod throttle;

@@ -216,6 +216,12 @@ pub enum AuthCommand {
         #[arg(long)]
         yes: bool,
     },
+    /// Set, remove or list the sign-in providers (spec 20.1).
+    Provider {
+        /// Set, remove or list.
+        #[command(subcommand)]
+        command: ProviderCommand,
+    },
     /// Read or change the org settings.
     Settings {
         /// Get or set.
@@ -263,6 +269,57 @@ pub enum SettingsCommand {
     },
 }
 
+/// The commands of `ferrobase auth provider`.
+#[derive(Debug, Subcommand)]
+pub enum ProviderCommand {
+    /// Make or change a provider. For `oidc` the server reads the discovery document of the issuer first. The client
+    /// secret comes from stdin or a file, never from an argument; FERROBASE_AUTH_PROVIDER_<ID>_CLIENT_SECRET of the
+    /// server's environment wins over it.
+    #[command(group(ArgGroup::new("secret").required(true).args(["client_secret_stdin", "client_secret_file"])))]
+    Set {
+        /// The data directory and the output.
+        #[command(flatten)]
+        common: Common,
+        /// The provider id: a-z, then a-z, 0-9 and '_', at most 32 characters.
+        id: String,
+        /// `oidc` or `github`.
+        #[arg(long)]
+        kind: String,
+        /// The issuer URL (oidc), such as https://accounts.google.com.
+        #[arg(long)]
+        issuer: Option<String>,
+        /// The client id at the provider.
+        #[arg(long)]
+        client_id: String,
+        /// Read the client secret from stdin.
+        #[arg(long)]
+        client_secret_stdin: bool,
+        /// Read the client secret from this file.
+        #[arg(long, value_name = "PATH")]
+        client_secret_file: Option<PathBuf>,
+        /// The shown name.
+        #[arg(long)]
+        name: Option<String>,
+        /// The scopes, separated by spaces.
+        #[arg(long)]
+        scopes: Option<String>,
+    },
+    /// Delete a provider and the links of users to it.
+    Remove {
+        /// The data directory and the output.
+        #[command(flatten)]
+        common: Common,
+        /// The provider id.
+        id: String,
+    },
+    /// Print the providers, with no secret.
+    List {
+        /// The data directory and the output.
+        #[command(flatten)]
+        common: Common,
+    },
+}
+
 impl AuthCommand {
     /// True when the command prints one JSON line.
     #[must_use]
@@ -286,7 +343,10 @@ impl AuthCommand {
             | AuthCommand::RotateMasterKey { common, .. }
             | AuthCommand::ResetSecrets { common, .. }
             | AuthCommand::Events { common, .. }
-            | AuthCommand::Settings { command: SettingsCommand::Get { common } | SettingsCommand::Set { common, .. } } => common,
+            | AuthCommand::Settings { command: SettingsCommand::Get { common } | SettingsCommand::Set { common, .. } }
+            | AuthCommand::Provider {
+                command: ProviderCommand::Set { common, .. } | ProviderCommand::Remove { common, .. } | ProviderCommand::List { common },
+            } => common,
         }
     }
 }
@@ -297,6 +357,36 @@ fn read_stdin(what: &str) -> anyhow::Result<Zeroizing<String>> {
     std::io::stdin().read_to_string(&mut text).with_context(|| format!("cannot read the {what} from stdin"))?;
     let trimmed = text.strip_suffix('\n').map_or(text.as_str(), |rest| rest.strip_suffix('\r').unwrap_or(rest));
     Ok(Zeroizing::new(trimmed.to_string()))
+}
+
+/// The secret in the file `path`: all of it, without one line end at the end. The error names the path, never the text.
+fn read_secret_file(path: &Path) -> anyhow::Result<Zeroizing<String>> {
+    let text =
+        Zeroizing::new(std::fs::read_to_string(path).with_context(|| format!("cannot read the client secret file {}", path.display()))?);
+    let trimmed = text.strip_suffix('\n').map_or(text.as_str(), |rest| rest.strip_suffix('\r').unwrap_or(rest));
+    Ok(Zeroizing::new(trimmed.to_string()))
+}
+
+/// The request of a `provider` command, with the client secret of stdin or the file.
+fn provider_request(command: &ProviderCommand) -> anyhow::Result<(String, Value)> {
+    match command {
+        ProviderCommand::Set { id, kind, issuer, client_id, client_secret_stdin, client_secret_file, name, scopes, .. } => {
+            let secret = match (client_secret_stdin, client_secret_file) {
+                (true, _) => read_stdin("client secret")?,
+                (false, Some(path)) => read_secret_file(path)?,
+                (false, None) => return Err(anyhow::anyhow!("give --client-secret-stdin or --client-secret-file")),
+            };
+            let mut args = json!({"id": id, "kind": kind, "clientId": client_id, "clientSecret": secret.as_str()});
+            for (key, value) in [("issuer", issuer), ("name", name), ("scopes", scopes)] {
+                if let Some(value) = value {
+                    args[key] = Value::from(value.as_str());
+                }
+            }
+            Ok(("provider.set".into(), args))
+        }
+        ProviderCommand::Remove { id, .. } => Ok(("provider.remove".into(), json!({"id": id}))),
+        ProviderCommand::List { .. } => Ok(("provider.list".into(), json!({}))),
+    }
 }
 
 /// The op and the arguments of `command`, with the secrets of stdin.
@@ -334,6 +424,7 @@ fn request(command: &AuthCommand) -> anyhow::Result<(String, Value)> {
         // With --to-env, `run` adds the key that it wrote to --key-out.
         AuthCommand::RotateMasterKey { to_env, .. } => Ok(("key.rotate_master".into(), json!({"toEnv": to_env}))),
         AuthCommand::ResetSecrets { .. } => Err(anyhow::anyhow!("reset-secrets is not an op of the control socket")),
+        AuthCommand::Provider { command } => provider_request(command),
         AuthCommand::Settings { command: SettingsCommand::Get { .. } } => Ok(("settings.get".into(), json!({}))),
         AuthCommand::Settings { command: SettingsCommand::Set { key, value, .. } } => {
             let value = serde_json::from_str(value).unwrap_or_else(|_| Value::from(value.as_str()));

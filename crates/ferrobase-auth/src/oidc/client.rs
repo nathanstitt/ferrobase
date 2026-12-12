@@ -1,0 +1,138 @@
+//! The HTTPS client of the requests to a provider (spec 20.3): HTTPS only, no redirect, a time limit of 10 s on the
+//! timer of the server (so a test moves it), and a body limit of 1 MiB. Plain HTTP is allowed only for the one origin
+//! that the client was made with: the test provider of the tests.
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use ferrobase_sync::time::Timer;
+use serde_json::Value;
+use url::Url;
+
+use super::{JwkSet, discovery::Metadata, provider_failed};
+use crate::{AuthError, AuthResult};
+
+/// The time limit of one request to a provider, from the start to the last byte of the body.
+pub const REQUEST_LIMIT: Duration = Duration::from_secs(10);
+
+/// The most bytes of the body of an answer of a provider.
+pub const BODY_LIMIT: usize = 1024 * 1024;
+
+/// A discovery document and when it was read (spec 20.3: kept 1 hour).
+pub(crate) struct CachedMetadata {
+    pub(crate) at: i64,
+    pub(crate) metadata: Arc<Metadata>,
+}
+
+/// A key set, when it was read, and when it was last read again for an unknown `kid` (at most one time in 5 minutes).
+pub(crate) struct CachedKeys {
+    pub(crate) at: i64,
+    pub(crate) refetched_at: Option<i64>,
+    pub(crate) keys: Arc<JwkSet>,
+}
+
+/// The client of the provider requests, with the caches of the documents and the keys of each provider.
+pub struct ProviderHttp {
+    client: reqwest::Client,
+    http_origin: Option<url::Origin>,
+    timer: Arc<dyn Timer>,
+    pub(crate) documents: Mutex<HashMap<String, CachedMetadata>>,
+    pub(crate) keys: Mutex<HashMap<String, CachedKeys>>,
+}
+
+impl std::fmt::Debug for ProviderHttp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProviderHttp").field("http_origin", &self.http_origin).finish_non_exhaustive()
+    }
+}
+
+impl ProviderHttp {
+    /// A client whose time limit runs on `timer`. `http_origin` is the one origin that plain HTTP may reach: the test
+    /// provider's, in tests; `None` in a server.
+    ///
+    /// # Errors
+    ///
+    /// `storage` when the TLS client cannot be made, or `http_origin` is not a URL.
+    pub fn new(timer: Arc<dyn Timer>, http_origin: Option<&str>) -> AuthResult<ProviderHttp> {
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|error| AuthError::storage(format!("the HTTPS client of the providers cannot be made: {error}")))?;
+        let http_origin = match http_origin {
+            Some(text) => Some(
+                Url::parse(text).map_err(|_| AuthError::storage("the plain HTTP origin of the provider client is not a URL"))?.origin(),
+            ),
+            None => None,
+        };
+        Ok(ProviderHttp { client, http_origin, timer, documents: Mutex::default(), keys: Mutex::default() })
+    }
+
+    /// True when a request may go to `url`: HTTPS with a host, or plain HTTP of the one allowed origin.
+    #[must_use]
+    pub fn allows(&self, url: &Url) -> bool {
+        let plain = url.username().is_empty() && url.password().is_none() && url.host_str().is_some();
+        match url.scheme() {
+            "https" => plain,
+            "http" => plain && self.http_origin.as_ref().is_some_and(|origin| *origin == url.origin()),
+            _ => false,
+        }
+    }
+
+    /// `url` parsed and allowed by [`ProviderHttp::allows`].
+    ///
+    /// # Errors
+    ///
+    /// `provider_error` (the log names the URL).
+    pub fn checked_url(&self, text: &str) -> AuthResult<Url> {
+        let url = Url::parse(text).map_err(|error| provider_failed(format!("{text:?} is not a URL: {error}")))?;
+        if !self.allows(&url) {
+            return Err(provider_failed(format!("{url} is not an https URL: a request to a provider is HTTPS only")));
+        }
+        Ok(url)
+    }
+
+    /// GET of `url`: the body as JSON. No redirect is followed; a body of more than [`BODY_LIMIT`] bytes, an answer
+    /// that is not 2xx, and no whole answer in [`REQUEST_LIMIT`] on the timer each fail.
+    ///
+    /// # Errors
+    ///
+    /// `provider_error` (the log has the detail).
+    pub async fn get_json(&self, url: &str) -> AuthResult<Value> {
+        let url = self.checked_url(url)?;
+        let request = self.client.get(url.clone()).header(reqwest::header::ACCEPT, "application/json");
+        self.json_of(request, &url).await
+    }
+
+    /// Sends `request` to `url` within the time limit, and reads its body as JSON within the body limit.
+    pub(crate) async fn json_of(&self, request: reqwest::RequestBuilder, url: &Url) -> AuthResult<Value> {
+        let work = async {
+            let mut response = request.send().await.map_err(|error| format!("no answer: {error}"))?;
+            let status = response.status();
+            if !status.is_success() {
+                return Err(format!("the answer is {status}; a redirect is not followed"));
+            }
+            if response.content_length().is_some_and(|length| length > BODY_LIMIT as u64) {
+                return Err(format!("the body is longer than {BODY_LIMIT} bytes"));
+            }
+            let mut body = Vec::new();
+            while let Some(chunk) = response.chunk().await.map_err(|error| format!("the body broke off: {error}"))? {
+                if body.len() + chunk.len() > BODY_LIMIT {
+                    return Err(format!("the body is longer than {BODY_LIMIT} bytes"));
+                }
+                body.extend_from_slice(&chunk);
+            }
+            serde_json::from_slice::<Value>(&body).map_err(|error| format!("the body is not JSON: {error}"))
+        };
+        // A relative wait of the timer (the ruling of the Task 2 review): a test moves it, and a change of the wall
+        // clock does not stretch it.
+        let limit = self.timer.sleep(REQUEST_LIMIT);
+        let result = tokio::select! {
+            biased;
+            result = work => result,
+            () = limit => Err(format!("no whole answer in {} s", REQUEST_LIMIT.as_secs())),
+        };
+        result.map_err(|detail| provider_failed(format!("{url}: {detail}")))
+    }
+}
