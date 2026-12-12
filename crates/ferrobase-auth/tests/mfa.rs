@@ -874,3 +874,58 @@ async fn control_reset_mfa() {
     let unknown = auth.control(&json!({"v": 1, "op": "user.reset_mfa", "args": {"user": test_id("nobody")}})).await;
     assert_eq!(unknown["error"]["code"], "not_found", "{unknown}");
 }
+
+/// The ruling after Task 26, item 1 (the pending part of Task 26 concern 2): R26 with a pending step reads the count of
+/// its step, matches the code and counts a wrong one in one write, as R26 with a bearer does. So requests at once can
+/// test at most 5 codes of one step. 8 requests with wrong codes are held after their reads, before their write, and
+/// then go on: 5 are `invalid_code` and 3 are `pending_expired`; the right code then fails.
+#[tokio::test]
+async fn pending_enrol_tries_hold_for_requests_at_once() {
+    const HELD: usize = 8;
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    require_mfa(&auth, true).await;
+    let user = auth.make_user("member").await;
+    let (pending, _) = pending_of(&sign_in(&auth, &user).await);
+    let secret = secret_of(&auth.http().post("/api/auth/mfa/enrol/start", &json!({"pending": pending})).await);
+    let (reached, releases) = auth.auth().hold_pending_write(HELD);
+    let wrong = wrong_code(&auth, &secret);
+    let requests: Vec<_> = (0..HELD)
+        .map(|_| {
+            let (http, body) = (auth.http(), json!({"pending": pending, "code": wrong}));
+            tokio::spawn(async move { http.post("/api/auth/mfa/enrol/confirm", &body).await })
+        })
+        .collect();
+    tokio::task::spawn_blocking(move || {
+        for n in 0..HELD {
+            reached.recv().unwrap_or_else(|_| panic!("request {n} did not reach its write"));
+        }
+    })
+    .await
+    .expect("the wait ends");
+    for release in releases {
+        release.send(()).expect("a request waits");
+    }
+    let mut answers = Vec::new();
+    for request in requests {
+        answers.push(refused(&request.await.expect("the request ends")));
+    }
+    let tested = answers.iter().filter(|answer| answer.1 == "invalid_code").count();
+    let ended = answers.iter().filter(|answer| answer.1 == "pending_expired").count();
+    assert_eq!((tested, ended), (5, HELD - 5), "the codes tested: {answers:?}");
+    let late = auth.http().post("/api/auth/mfa/enrol/confirm", &json!({"pending": pending, "code": code_now(&auth, &secret)})).await;
+    assert_eq!(refused(&late), (401, "pending_expired".to_string()), "{late:?}");
+}
+
+/// The ruling after Task 26, item 2: R46 takes no body, as spec 12 shows (as R47). A request with an empty body passes;
+/// `mfa_reset` is the positive control of the route with `{}`.
+#[tokio::test]
+async fn mfa_reset_takes_no_body() {
+    let auth = TestAuth::start(tinycld()).await;
+    let owner = auth.make_user("owner").await;
+    let (target, _, _) = enrolled_with_codes(&auth, "member", false).await;
+    let token = auth.sign_in(&owner).await.access_token;
+    let path = format!("/api/auth/admin/users/{}/mfa-reset", target.id);
+    let done = auth.http().with_bearer(&token).send("POST", &path, Some("application/json"), Vec::new()).await;
+    assert_eq!(done.status, 204, "{done:?}");
+    assert_eq!(mfa_rows(&auth, &target.id), (0, 0));
+}

@@ -552,21 +552,55 @@ impl Auth {
             .blocking(move |auth| auth.db.auth_read(move |conn| pending_in(conn, &hash, now, PendingPurpose::MfaEnrol)).map_err(storage))
             .await?
             .ok_or_else(pending_expired)?;
-        let secret = match &row.secret {
-            Some(sealed) => Some(self.master().wrap_key(WrapLabel::Totp).open(PENDING_TABLE, &pending_row(&hash, &row.user), sealed)?),
-            None => None,
-        };
-        // A wrong code (or no secret: R25 did not run) counts before the 10 hashes of the codes run.
-        let Some(secret) = secret.filter(|secret| totp::matched_step(secret, code, now, None).is_some()) else {
-            self.blocking(move |auth| auth.db.system_write(Vec::new(), move |tx| Ok(wrong_code_in(tx, &hash)?)).map_err(storage)).await?;
-            self.failed_first_factor(&row.user, "totp", json!({"purpose": "enrol"}), source_of(request)).await;
-            return Err(invalid_code());
+        // The step is read again, the code matched and a wrong code counted in one write on the writer, as R26 with a
+        // bearer does (the ruling after Task 26): requests at once see each count before they match, so they test at
+        // most `PENDING_TRIES` codes of one step. A wrong code (or no secret: R25 did not run) counts before the 10
+        // hashes of the codes run.
+        let guess = Zeroizing::new(code.to_string());
+        let matched = self
+            .blocking(move |auth| {
+                auth.pending_write_step();
+                let now = auth.timer.now_ms();
+                // The master key is read on the writer, where a rotation swaps it (plan Correction 22).
+                let service = auth.arc()?;
+                let (_, matched) = auth
+                    .db
+                    .system_write(Vec::new(), move |tx| {
+                        let Some(again) = pending_in(tx, &hash, now, PendingPurpose::MfaEnrol)? else { return Ok(Err(pending_expired())) };
+                        let secret = match &again.secret {
+                            Some(sealed) => Some(
+                                service
+                                    .master()
+                                    .wrap_key(WrapLabel::Totp)
+                                    .open(PENDING_TABLE, &pending_row(&hash, &again.user), sealed)
+                                    .map_err(sealing)?,
+                            ),
+                            None => None,
+                        };
+                        if let Some(secret) = secret.filter(|secret| totp::matched_step(secret, &guess, now, None).is_some()) {
+                            return Ok(Ok((secret, again.secret)));
+                        }
+                        wrong_code_in(tx, &hash)?;
+                        Ok(Err(invalid_code()))
+                    })
+                    .map_err(storage)?;
+                Ok(matched)
+            })
+            .await?;
+        let (secret, sealed) = match matched {
+            Ok(matched) => matched,
+            Err(error) => {
+                if error.code == "invalid_code" {
+                    self.failed_first_factor(&row.user, "totp", json!({"purpose": "enrol"}), source_of(request)).await;
+                }
+                return Err(error);
+            }
         };
         let (codes, rows) = recovery::hash_set(self).await?;
         let user = UserId::from(row.user.clone());
         let new = NewSession { user: &user, kind: SessionKind::User, method: &row.method, mfa: true, request, actor: None };
         let prepared = self.prepare_session(Grant::SecondFactorDone, new)?;
-        let (code, source, sealed) = (Zeroizing::new(code.to_string()), source_of(request), row.secret.clone());
+        let (code, source) = (Zeroizing::new(code.to_string()), source_of(request));
         let (checked, prepared) = self
             .blocking(move |auth| {
                 let now = auth.timer.now_ms();

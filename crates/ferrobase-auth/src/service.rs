@@ -299,6 +299,10 @@ pub struct Auth {
     /// The held steps of the tests in R21: after the checks outside the write, before the write. One for each request.
     #[cfg(feature = "test-support")]
     setup_write_hold: Mutex<Vec<HeldStep>>,
+    /// The held steps of the tests in R26 with a pending step: after the reads outside the write, before the write that
+    /// counts. One for each request.
+    #[cfg(feature = "test-support")]
+    pending_write_hold: Mutex<Vec<HeldStep>>,
     /// Set by a test: the next write of a user change fails.
     #[cfg(feature = "test-support")]
     user_change_failure: std::sync::atomic::AtomicBool,
@@ -390,6 +394,8 @@ impl Auth {
             admin_write_hold: Mutex::default(),
             #[cfg(feature = "test-support")]
             setup_write_hold: Mutex::default(),
+            #[cfg(feature = "test-support")]
+            pending_write_hold: Mutex::default(),
             #[cfg(feature = "test-support")]
             user_change_failure: std::sync::atomic::AtomicBool::new(false),
         });
@@ -584,6 +590,34 @@ impl Auth {
             releases.push(release_tx);
         }
         (reached_rx, releases)
+    }
+
+    /// Holds the next `count` R26 requests with a pending step after their reads outside the write and before the
+    /// write that counts a wrong code. Each request that reaches the step sends one value on the receiver; a send on
+    /// each sender releases one request.
+    #[cfg(feature = "test-support")]
+    pub fn hold_pending_write(&self, count: usize) -> (std::sync::mpsc::Receiver<()>, Vec<std::sync::mpsc::Sender<()>>) {
+        let (reached, reached_rx) = std::sync::mpsc::channel();
+        let mut releases = Vec::with_capacity(count);
+        let mut steps = self.pending_write_hold.lock().unwrap_or_else(PoisonError::into_inner);
+        for _ in 0..count {
+            let (release_tx, release) = std::sync::mpsc::channel();
+            steps.push(HeldStep { reached: reached.clone(), release });
+            releases.push(release_tx);
+        }
+        (reached_rx, releases)
+    }
+
+    /// The step of a test before the write of R26 with a pending step: it waits there when a test holds it.
+    pub(crate) fn pending_write_step(&self) {
+        #[cfg(feature = "test-support")]
+        {
+            // The lock ends before the wait: the other requests must reach their own step.
+            let step = self.pending_write_hold.lock().unwrap_or_else(PoisonError::into_inner).pop();
+            if let Some(step) = step {
+                step.wait();
+            }
+        }
     }
 
     /// Runs `work` (for a mail of `kind`) after the caller's commit, in the mail queue (review 22, item 4). The

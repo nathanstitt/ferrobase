@@ -1306,16 +1306,7 @@ async fn admin_odd_inputs(auth: &TestAuth, bad_bearer: &[(&'static str, Vec<u8>)
             vec![],
             (400, "invalid_request"),
         ),
-        ("R46: a JSON array", "POST", format!("{user}/mfa-reset"), json_body(json!(["a"])), true, vec![], (400, "invalid_request")),
-        (
-            "R46: an unknown field",
-            "POST",
-            format!("{user}/mfa-reset"),
-            json_body(json!({"all": true})),
-            true,
-            vec![],
-            (400, "invalid_request"),
-        ),
+        // R46 takes no body (the ruling after Task 26): a body is not read, as for R47.
         ("R46: an unknown user", "POST", format!("{nobody}/mfa-reset"), json_body(json!({})), true, vec![], (404, "not_found")),
         ("R46: no bearer", "POST", format!("{user}/mfa-reset"), json_body(json!({})), false, vec![], (401, "invalid_token")),
         (

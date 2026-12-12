@@ -245,20 +245,10 @@ async fn delete_user(State(state): State<HttpState>, UlidId(id): UlidId, bearer:
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
-/// An empty body (R46).
-#[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct EmptyBody {}
-
 /// R46: the MFA reset of a user, with step-up (spec 19.4): the enrolment and the recovery codes go and each session of
-/// the user ends. A superuser target needs a superuser; no user resets the own MFA here.
-async fn reset_mfa(
-    State(state): State<HttpState>,
-    UlidId(id): UlidId,
-    bearer: Bearer,
-    client: ClientInfo,
-    JsonBody(EmptyBody {}): JsonBody<EmptyBody>,
-) -> AuthResult<Response> {
+/// the user ends. A superuser target needs a superuser; no user resets the own MFA here. It takes no body (spec 12, as
+/// R47; the ruling after Task 26).
+async fn reset_mfa(State(state): State<HttpState>, UlidId(id): UlidId, bearer: Bearer, client: ClientInfo) -> AuthResult<Response> {
     let (caller, actor) = admin(&state, &bearer, "R46", false).await?;
     state.auth.blocking(move |auth| auth.require_step_up(&caller)).await?;
     let source = source_of(&request_of(&client));
