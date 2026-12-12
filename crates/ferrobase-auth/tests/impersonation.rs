@@ -330,44 +330,91 @@ async fn impersonation_commits_marked() {
     assert_eq!(marks(&auth).len(), 2);
 }
 
-/// Final review of 1c, item 6 (spec 21): an impersonation token is checked against the current row of its actor on
-/// each request and before each frame of its socket. After a disable of the actor, while the user-change worker has not
-/// ended the session yet (it is held here), a request is `session_ended`, and the next frame of the socket gets
-/// `session_ended` and the close 4003. A session whose actor is not a superuser is refused at a request and at `hello`.
-/// The positive control: while the actor is an enabled superuser, the token works and its socket writes.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn impersonation_checks_the_actor_row_each_time() {
-    let auth = TestAuth::start(SettingsPatch::default()).await;
+/// An impersonation session of a superuser on a member, its token and its socket, after a write of the socket that
+/// passes (the positive control), and after the change `sql` of the actor's row. The effect of the change in the
+/// user-change worker fails one time (a test hook), so that the session is not ended by it: only the check of the
+/// actor's row can stop the token.
+async fn acting_after_actor_change(auth: &TestAuth, sql: &'static str) -> (String, Client) {
     let (root, _other_root) = (auth.make_superuser().await, auth.make_superuser().await);
     let target = auth.make_user("member").await;
-    let (_, answer) = started(&auth, &root, &target).await;
+    let (_, answer) = started(auth, &root, &target).await;
     let token = token_of(&answer);
-    let mut client = socket(&auth, &token).await;
-    assert_eq!(me(&auth, &token).await.status, 200, "the actor is an enabled superuser");
+    let mut client = socket(auth, &token).await;
+    assert_eq!(me(auth, &token).await.status, 200, "the actor is an enabled superuser");
     assert_eq!(rename(&mut client, "w1", "0123456789abcdef", "n1").await["ok"], true, "a write of the socket");
-    let (reached, release) = auth.auth().hold_user_change_end();
-    system_sql(&auth, "UPDATE users SET disabled = 1 WHERE id = ?1", &root.id).await;
-    tokio::task::spawn_blocking(move || reached.recv()).await.expect("the wait ends").expect("the worker reached its write");
-    let reply = me(&auth, &token).await;
-    assert_eq!((reply.status, code(&reply).as_str()), (401, "session_ended"), "a request after the disable of the actor");
+    auth.auth().fail_next_user_change();
+    system_sql(auth, sql, &root.id).await;
+    auth.user_changes_settled().await;
+    (token, client)
+}
+
+/// The first answer of a write frame on `client` that is not a commit (the commit of the actor's change reaches each
+/// socket first).
+async fn answer_of_a_write(client: &mut Client) -> Value {
     let row = json!({"id": ferrobase_data::test_id("n2"), "title": "a note"});
     let op = json!({"op": "insert", "collection": "app/notes", "row": row});
     client.send(json!({"t": "write", "id": "w2", "key": "0123456789abcde0", "ops": [op]})).await;
-    // The commit of the disable reaches each socket first.
     let mut frame = client.next().await;
     while frame["t"] == "commit" {
         frame = client.next().await;
     }
-    assert_eq!((&frame["t"], &frame["code"]), (&json!("error"), &json!("session_ended")), "a frame after the disable of the actor");
+    frame
+}
+
+/// Final review of 1c, item 6 (spec 21): after a disable of the actor that the worker has not applied, the next frame
+/// of the impersonation socket gets `session_ended` and the close 4003, and the write does not run.
+#[tokio::test]
+async fn a_socket_frame_after_the_actor_is_disabled_closes_with_4003() {
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    let (_, mut client) = acting_after_actor_change(&auth, "UPDATE users SET disabled = 1 WHERE id = ?1").await;
+    let frame = answer_of_a_write(&mut client).await;
+    assert_eq!((&frame["t"], &frame["code"]), (&json!("error"), &json!("session_ended")), "{frame}");
     assert_eq!(client.close_before_pong().await, Some(4003));
-    release.send(()).expect("the release");
-    auth.user_changes_settled().await;
+}
+
+/// Final review of 1c, item 6 (spec 21): after the actor lost `superuser` (not applied by the worker), the next frame
+/// of the impersonation socket gets `session_ended` and the close 4003, and the write does not run.
+#[tokio::test]
+async fn a_socket_frame_after_the_actor_is_no_superuser_closes_with_4003() {
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    let (_, mut client) = acting_after_actor_change(&auth, "UPDATE users SET superuser = 0 WHERE id = ?1").await;
+    let frame = answer_of_a_write(&mut client).await;
+    assert_eq!((&frame["t"], &frame["code"]), (&json!("error"), &json!("session_ended")), "{frame}");
+    assert_eq!(client.close_before_pong().await, Some(4003));
+}
+
+/// Final review of 1c, item 6 (spec 21): a request with the impersonation token after a disable of the actor (not
+/// applied by the worker) is `session_ended`.
+#[tokio::test]
+async fn a_request_after_the_actor_is_disabled_is_session_ended() {
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    let (token, _client) = acting_after_actor_change(&auth, "UPDATE users SET disabled = 1 WHERE id = ?1").await;
+    let reply = me(&auth, &token).await;
+    assert_eq!((reply.status, code(&reply).as_str()), (401, "session_ended"), "{reply:?}");
+}
+
+/// Final review of 1c, item 6 (spec 21): a request with the impersonation token after the actor lost `superuser` (not
+/// applied by the worker) is `session_ended`.
+#[tokio::test]
+async fn a_request_after_the_actor_is_no_superuser_is_session_ended() {
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    let (token, _client) = acting_after_actor_change(&auth, "UPDATE users SET superuser = 0 WHERE id = ?1").await;
+    let reply = me(&auth, &token).await;
+    assert_eq!((reply.status, code(&reply).as_str()), (401, "session_ended"), "{reply:?}");
+}
+
+/// Final review of 1c, item 6 (spec 21): an impersonation session whose actor is not a superuser is refused at a
+/// request and at `hello`.
+#[tokio::test]
+async fn a_session_whose_actor_is_no_superuser_is_refused() {
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    let target = auth.make_user("member").await;
     let not_a_superuser = auth.make_user("member").await;
     let forged = auth.impersonation_session(&target, &not_a_superuser).await;
     let reply = me(&auth, &forged.access_token).await;
-    assert_eq!((reply.status, code(&reply).as_str()), (401, "session_ended"), "a session whose actor is not a superuser");
+    assert_eq!((reply.status, code(&reply).as_str()), (401, "session_ended"), "a request");
     let (_, refused) = auth.socket(&forged.access_token).await;
-    assert_eq!(refused["code"], "session_ended", "{refused}");
+    assert_eq!(refused["code"], "session_ended", "hello: {refused}");
 }
 
 /// Spec 21 and 23: `impersonation.start` and `impersonation.stop` hold the actor, the target and the reason; the
