@@ -4,7 +4,7 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
 };
 
-use ferrobase_data::{CollectionName, HookError, Hooks, HooksFactory, Row, User, Value};
+use ferrobase_data::{CollectionName, HookError, Hooks, HooksFactory, Row, Value};
 use ferrobase_sync::test_support::{Client, TestServer, start, test_id};
 use serde_json::{Value as Json, json};
 
@@ -58,7 +58,7 @@ fn insert(id: &str, title: &str, owner: &str) -> Json {
 }
 
 fn rows(server: &TestServer) -> usize {
-    let user = User { id: test_id("alice").into(), role: "member".into() };
+    let user = ferrobase_data::test_user(test_id("alice"), "member");
     server.rows_of(&user, "notes/notes", &Json::Null).unwrap().len()
 }
 

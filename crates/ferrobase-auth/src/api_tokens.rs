@@ -4,8 +4,8 @@
 //! text is stored. Each use reads the row, so a revoke, an expiry and a disable are immediate. The routes are R29 to
 //! R32; R5 with `apiTokens` also revokes them.
 use data_encoding::BASE64URL_NOPAD;
-use ferrobase_data::{User, UserId, WriteError};
-use ferrobase_sync::auth::{AuthRefusal, Binding, Identity, Scopes, SessionKind};
+use ferrobase_data::{UserId, WriteError};
+use ferrobase_sync::auth::{AuthRefusal, Binding, Identity, Scopes, SessionKind, session_user};
 use rusqlite::{OptionalExtension as _, Transaction, params};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::json;
@@ -333,7 +333,7 @@ impl Auth {
             self.note_token_use(id, now);
         }
         let identity = Identity {
-            user: User { id: UserId::from(user), role },
+            user: session_user(UserId::from(user), role, SessionKind::ApiToken, false),
             kind: SessionKind::ApiToken,
             mfa: false,
             scopes: Some(scopes_of(&scopes)),

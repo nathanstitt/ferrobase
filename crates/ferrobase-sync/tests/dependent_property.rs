@@ -311,7 +311,7 @@ fn users(case: &Case) -> Vec<User> {
     USERS
         .iter()
         .zip(case.admins)
-        .map(|(name, admin)| User { id: test_id(name).into(), role: if admin { "admin" } else { "member" }.into() })
+        .map(|(name, admin)| ferrobase_data::test_user(test_id(name), if admin { "admin" } else { "member" }))
         .collect()
 }
 

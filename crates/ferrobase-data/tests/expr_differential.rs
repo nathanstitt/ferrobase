@@ -2,8 +2,8 @@
 //!
 //! The row that `eval` gets is the row that the server evaluates: the generated values are stored in
 //! a `STRICT` table and read back through `Value::from_stored`, the conversion of snapshots and of the
-//! change feed. The SQL runs on the same stored row. The trees hold `in` with mixed literals and nulls, and the
-//! user values `id` and `role`.
+//! change feed. The SQL runs on the same stored row. The trees hold `in` with mixed literals and nulls, the
+//! user values `id` and `role`, and the session values `mfa` and `kind` (1c spec section 22a) of a random session.
 //!
 //! A client filter on a collection with field read rules is evaluated on the masked row: a field that
 //! its read rule hides from the user reads as null. `Collection::masked_filter` gives the tree that does
@@ -12,7 +12,8 @@
 use std::collections::BTreeMap;
 
 use ferrobase_data::{
-    Collection, CollectionName, Expr, Field, FieldType, OnDelete, Row, Rules, Scalar, User, Value, test_id, write_condition,
+    Collection, CollectionName, Expr, Field, FieldType, OnDelete, Row, Rules, Scalar, SessionField, SessionKindValue, SessionValues, User,
+    Value, test_id, write_condition,
 };
 use proptest::prelude::*;
 use serde_json::json;
@@ -51,7 +52,22 @@ fn user_ids() -> Vec<String> {
 }
 
 /// The role of the calling user; "draft" and "a" are also texts and enum values, so a comparison with a field can be true.
+/// "user" and "server" are also session kinds, so a role and a kind can be equal.
 const ROLES: &[&str] = &["member", "admin", "draft", "a"];
+
+/// The four session kinds.
+const KINDS: [SessionKindValue; 4] =
+    [SessionKindValue::User, SessionKindValue::ApiToken, SessionKindValue::Impersonation, SessionKindValue::Server];
+
+/// The session values of the calling user: each kind, and `mfa` true or false.
+fn session() -> impl Strategy<Value = SessionValues> {
+    (proptest::sample::select(KINDS.to_vec()), any::<bool>()).prop_map(|(kind, mfa)| SessionValues { kind, mfa })
+}
+
+/// A session value as an operand.
+fn session_operand() -> BoxedStrategy<Expr> {
+    prop_oneof![Just(Expr::Session(SessionField::Mfa)), Just(Expr::Session(SessionField::Kind))].boxed()
+}
 
 const MAX_DATE: i64 = 8_640_000_000_000_000;
 
@@ -118,7 +134,13 @@ fn scalar() -> impl Strategy<Value = Scalar> {
     ]
 }
 
-/// An operand: a field of `fields`, a literal, and with `allow_user` (a rule) a user value; a filter has none.
+/// The text of a session kind as a literal, so that a rule on `session.kind` can be true.
+fn kind_literal() -> BoxedStrategy<Expr> {
+    proptest::sample::select(KINDS.to_vec()).prop_map(|kind| Expr::Value(Scalar::Text(kind.as_str().to_string()))).boxed()
+}
+
+/// An operand: a field of `fields`, a literal, and with `allow_user` (a rule) a user value or a session value; a filter
+/// has none.
 fn operand(fields: &[&'static str], allow_user: bool) -> BoxedStrategy<Expr> {
     let mut options: Vec<(u32, BoxedStrategy<Expr>)> =
         vec![(2, scalar().prop_map(Expr::Value).boxed()), (1, Just(Expr::Value(Scalar::Null)).boxed())];
@@ -128,6 +150,8 @@ fn operand(fields: &[&'static str], allow_user: bool) -> BoxedStrategy<Expr> {
     if allow_user {
         options.push((1, Just(Expr::User("id".to_string())).boxed()));
         options.push((1, Just(Expr::User("role".to_string())).boxed()));
+        options.push((2, session_operand()));
+        options.push((1, kind_literal()));
     }
     proptest::strategy::Union::new_weighted(options).boxed()
 }
@@ -154,8 +178,17 @@ fn in_list(fields: &[&'static str], allow_user: bool) -> BoxedStrategy<Expr> {
             .prop_map(|(operand, literals)| Expr::In(Box::new(operand), literals))
             .boxed();
     }
-    let first = prop_oneof![3 => column, 1 => Just(Expr::User("id".to_string())), 1 => Just(Expr::User("role".to_string()))];
-    (first, proptest::collection::vec(scalar(), 0..=5)).prop_map(|(operand, literals)| Expr::In(Box::new(operand), literals)).boxed()
+    let first = prop_oneof![
+        3 => column,
+        1 => Just(Expr::User("id".to_string())),
+        1 => Just(Expr::User("role".to_string())),
+        1 => session_operand(),
+    ];
+    let literal = prop_oneof![
+        3 => scalar(),
+        1 => proptest::sample::select(KINDS.to_vec()).prop_map(|kind| Scalar::Text(kind.as_str().to_string())),
+    ];
+    (first, proptest::collection::vec(literal, 0..=5)).prop_map(|(operand, literals)| Expr::In(Box::new(operand), literals)).boxed()
 }
 
 /// `IsNull` of a column of `fields`, or with `allow_user` of a user value.
@@ -166,6 +199,7 @@ fn is_null(fields: &[&'static str], allow_user: bool) -> BoxedStrategy<Expr> {
     }
     if allow_user {
         options.push(Just(Expr::User("id".to_string())).boxed());
+        options.push(session_operand());
     }
     proptest::strategy::Union::new(options).prop_map(|operand| Expr::IsNull(Box::new(operand))).boxed()
 }
@@ -231,14 +265,22 @@ struct Table {
     cells: Vec<Scalar>,
     user: String,
     role: String,
+    session: SessionValues,
 }
 
+/// A table whose user has the session of a sign-in with no second factor. The vectors file is made from this
+/// generator: it draws no session, so the file does not change with the session values.
 fn table() -> impl Strategy<Value = Table> {
     let columns = FIELDS.iter().map(|column| cell(column)).collect::<Vec<_>>();
     (columns, proptest::sample::select(user_ids()), proptest::sample::select(ROLES)).prop_map(|(columns, user, role)| {
         let (nullable, cells) = columns.into_iter().unzip();
-        Table { nullable, cells, user, role: role.to_string() }
+        Table { nullable, cells, user, role: role.to_string(), session: SessionValues { kind: SessionKindValue::User, mfa: false } }
     })
+}
+
+/// A table whose user has random session values: each of the four kinds, and `mfa` true or false.
+fn session_table() -> impl Strategy<Value = Table> {
+    (table(), session()).prop_map(|(table, session)| Table { session, ..table })
 }
 
 /// The DDL: `STRICT`, as the generator writes it; a column is `NOT NULL` when it is not nullable.
@@ -289,7 +331,7 @@ fn stored(table: &Table) -> (rusqlite::Connection, Row) {
 }
 
 fn user_of(table: &Table) -> User {
-    User { id: table.user.as_str().into(), role: table.role.clone() }
+    User { id: table.user.as_str().into(), role: table.role.clone(), session: table.session }
 }
 
 /// The three values of `expr` on a row, read through the public `eval`: `Some(true)`, `Some(false)`, and `None` for unknown.
@@ -383,14 +425,29 @@ proptest! {
     /// Spec section 9, proof 2 (the Rust pair): for each tree and each row, with nulls, `eval` and the SQL of
     /// `to_sql` give the same one of three values.
     #[test]
-    fn eval_agrees_with_sqlite_on_each_of_three_values(expr in expr(), table in table()) {
+    fn eval_agrees_with_sqlite_on_each_of_three_values(expr in expr(), table in session_table()) {
         let (from_eval, from_sqlite) = both(&expr, &table);
         prop_assert_eq!(from_sqlite, from_eval, "expr: {:?}", expr);
     }
 
+    /// 1c spec 22a: each session value is the value of the user's session, in `eval` and in SQL (where it is bound):
+    /// `session.mfa` equals the bool and `session.kind` equals the text of the kind; another kind is false.
+    #[test]
+    fn the_session_values_reach_both_evaluators(table in session_table(), other in proptest::sample::select(KINDS.to_vec())) {
+        let session = |field| Box::new(Expr::Session(field));
+        let mfa = Expr::Eq(session(SessionField::Mfa), Box::new(Expr::Value(Scalar::Bool(table.session.mfa))));
+        let kind = Expr::Eq(session(SessionField::Kind), Box::new(Expr::Value(Scalar::Text(table.session.kind.as_str().into()))));
+        let other_kind = Expr::Eq(session(SessionField::Kind), Box::new(Expr::Value(Scalar::Text(other.as_str().into()))));
+        prop_assert_eq!(both(&mfa, &table), (Some(true), Some(true)));
+        prop_assert_eq!(both(&kind, &table), (Some(true), Some(true)));
+        let same = other == table.session.kind;
+        prop_assert_eq!(both(&other_kind, &table), (Some(same), Some(same)));
+        prop_assert_eq!(both(&Expr::IsNull(session(SessionField::Kind)), &table), (Some(false), Some(false)));
+    }
+
     /// Where a result is used (spec 3.2): "true" in Rust is exactly `IS 1` in SQL, and a `WHERE` keeps the same rows.
     #[test]
-    fn a_where_keeps_the_row_exactly_when_eval_is_true(expr in expr(), table in table()) {
+    fn a_where_keeps_the_row_exactly_when_eval_is_true(expr in expr(), table in session_table()) {
         let (db, row) = stored(&table);
         let user = user_of(&table);
         let (sql, params) = expr.to_sql(&user);
@@ -436,7 +493,7 @@ proptest! {
 
     /// `_and`, `_or` and `_not` follow the table of spec 3.1 over the values of their parts.
     #[test]
-    fn and_or_and_not_combine_three_values(parts in proptest::collection::vec(expr(), 0..4), table in table()) {
+    fn and_or_and_not_combine_three_values(parts in proptest::collection::vec(expr(), 0..4), table in session_table()) {
         let (db, row) = stored(&table);
         let user = user_of(&table);
         let values: Vec<Option<bool>> = parts.iter().map(|part| truth(part, &row, &user)).collect();
@@ -458,7 +515,7 @@ proptest! {
     fn a_masked_filter_agrees_with_sqlite_and_with_the_filter_on_the_masked_row(
         filter in tree(false),
         rules in read_rules(),
-        table in table(),
+        table in session_table(),
     ) {
         let collection = collection(&rules);
         let masked = collection.masked_filter(&filter);
@@ -483,7 +540,7 @@ proptest! {
     fn two_rows_that_differ_only_in_a_hidden_field_give_one_answer_to_any_filter(
         filter in tree(false),
         rules in read_rules(),
-        table in table(),
+        table in session_table(),
         other in table(),
         column in 0usize..8,
     ) {
@@ -541,7 +598,7 @@ proptest! {
 fn has_literal(expr: &Expr, test: &dyn Fn(&Scalar) -> bool) -> bool {
     match expr {
         Expr::Value(value) => test(value),
-        Expr::Field(_) | Expr::User(_) | Expr::Masked { .. } | Expr::IsNull(_) => false,
+        Expr::Field(_) | Expr::User(_) | Expr::Session(_) | Expr::Masked { .. } | Expr::IsNull(_) => false,
         Expr::Eq(a, b) | Expr::Ne(a, b) | Expr::Lt(a, b) | Expr::Lte(a, b) | Expr::Gt(a, b) | Expr::Gte(a, b) => {
             has_literal(a, test) || has_literal(b, test)
         }
@@ -574,7 +631,7 @@ proptest! {
     #![proptest_config(ProptestConfig::with_cases(4000))]
 
     #[test]
-    fn a_tree_that_is_true_now_was_true_before(expr in checked_tree(), table in table()) {
+    fn a_tree_that_is_true_now_was_true_before(expr in checked_tree(), table in session_table()) {
         let (_db, row) = stored(&table);
         let user = user_of(&table);
         if expr.eval(&row, &user) {
@@ -584,7 +641,7 @@ proptest! {
 
     /// The step of the proof in spec 3.3: the two engines agree on each tree whose new value is not unknown.
     #[test]
-    fn the_two_engines_agree_where_the_new_value_is_not_unknown(expr in checked_tree(), table in table()) {
+    fn the_two_engines_agree_where_the_new_value_is_not_unknown(expr in checked_tree(), table in session_table()) {
         let (_db, row) = stored(&table);
         let user = user_of(&table);
         if let Some(now) = truth(&expr, &row, &user) {
@@ -632,7 +689,7 @@ fn a_filter_on_a_masked_field_can_match_more_and_shows_no_value() {
     let fields: BTreeMap<String, Field> = [("owner".to_string(), text(None)), ("secret".to_string(), text(Some(rule.clone())))].into();
     let collection = Collection { fields, indexes: Vec::new(), rules: Rules::default(), search: None };
     let row: Row = [("owner".to_string(), Value::Null), ("secret".to_string(), Value::from(Scalar::Text("s".into())))].into();
-    let user = User { id: test_id("alice").as_str().into(), role: "member".into() };
+    let user = ferrobase_data::test_user(test_id("alice"), "member");
     let filter = Expr::IsNull(Box::new(Expr::Field("secret".into())));
 
     // The field was shown before and is hidden now.
@@ -684,7 +741,7 @@ fn client_tree(expr: &Expr) -> Option<serde_json::Value> {
     match expr {
         Expr::Field(name) => Some(json!({ "field": name })),
         Expr::Value(value) if literal_fits(value) => Some(json!({ "value": value })),
-        Expr::Value(_) | Expr::User(_) | Expr::Masked { .. } => None,
+        Expr::Value(_) | Expr::User(_) | Expr::Session(_) | Expr::Masked { .. } => None,
         Expr::Eq(a, b) => pair("eq", a, b),
         Expr::Ne(a, b) => pair("ne", a, b),
         Expr::Lt(a, b) => pair("lt", a, b),
@@ -754,7 +811,9 @@ fn the_vectors_file_holds_what_eval_and_sqlite_give() {
                     Scalar::Text(parent_ids()[0].clone()),
                     Scalar::Text(parent_ids()[0].clone()),
                 ];
-                let table = Table { nullable: vec![false; FIELDS.len()], cells, user: user_ids()[0].clone(), role: ROLES[0].into() };
+                let session = SessionValues { kind: SessionKindValue::User, mfa: false };
+                let table =
+                    Table { nullable: vec![false; FIELDS.len()], cells, user: user_ids()[0].clone(), role: ROLES[0].into(), session };
                 let (db, row) = stored(&table);
                 let user = user_of(&table);
                 let value = truth(&expr, &row, &user);

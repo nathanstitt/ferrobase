@@ -20,6 +20,7 @@ export type OnDelete = 'restrict' | 'cascade' | 'setNull'
 export type RuleExpr =
     | { field: string }
     | { user: string }
+    | { session: SessionKey }
     | { value: Scalar }
     | { other: string }
     | { eq: [RuleExpr, RuleExpr] }
@@ -101,6 +102,27 @@ export type FieldRef<K extends FieldKind = FieldKind, V = unknown> = { readonly 
 /** A field of the other collection, in the condition of `exists`. */
 export type OtherRef<K extends FieldKind = FieldKind> = { readonly other: string; readonly [refKind]?: K }
 export type UserRef = { readonly user: string }
+
+/** The keys of the session values of a rule (spec 1c, section 22a). */
+export type SessionKey = 'mfa' | 'kind'
+/** The kinds of a session, as `session.kind` gives them. `server` is server code that acts as a user. */
+export type SessionKindName = 'user' | 'api_token' | 'impersonation' | 'server'
+/** A value of the session in a rule. `V` (the value type) is for the type system only. */
+export type SessionRef<V = unknown> = { readonly session: SessionKey; readonly [refValue]?: V }
+
+declare const sessionMark: unique symbol
+/**
+ * An expression that reads a session value. A rule can hold it; a filter cannot (the server refuses it), so the
+ * `where` of a filter takes a `FilterExpr`. The mark is a type only: the JSON is the same.
+ */
+export type SessionExpr = RuleExpr & { readonly [sessionMark]: true }
+/** An expression that reads no session value: what the `where` of a filter returns. */
+export type FilterExpr = RuleExpr & { readonly [sessionMark]?: never }
+/** `SessionExpr` when one of the parts `T` reads a session value, else `RuleExpr`. */
+type Marked<T> = [Extract<T, { readonly [sessionMark]: true }>] extends [never] ? RuleExpr : SessionExpr
+/** What a session value can be compared with, apart from a literal of its own type. */
+type SessionPeer = FieldRef<'ordered' | 'equality'> | UserRef | SessionRef
+
 /** An operand of `eq` and `ne`: any field but a json field. */
 export type Operand = Scalar | FieldRef<'ordered' | 'equality'> | UserRef | OtherRef<'ordered' | 'equality'>
 /** An operand of `lt`, `lte`, `gt` and `gte`: no null literal, and only a field whose type has an order. */
@@ -137,6 +159,16 @@ function fieldRef(field: string): FieldRef {
 /** The signed-in user: `user.id` is the operand `{ user: 'id' }` and `user.role` is `{ user: 'role' }`. */
 export const user: { readonly id: UserRef; readonly role: UserRef } = Object.freeze({ id: madeOperand({ user: 'id' }), role: madeOperand({ user: 'role' }) })
 
+/**
+ * The session of the signed-in user (spec 1c, section 22a): `session.mfa` is true when the session proved a second
+ * factor (false for an API token, impersonation and server code), and `session.kind` is `user`, `api_token`,
+ * `impersonation` or `server`. A rule can read them; a filter cannot.
+ */
+export const session: { readonly mfa: SessionRef<boolean>; readonly kind: SessionRef<SessionKindName> } = Object.freeze({
+    mfa: madeOperand({ session: 'mfa' as const }),
+    kind: madeOperand({ session: 'kind' as const }),
+})
+
 function describeValue(value: unknown): string {
     return typeof value === 'object' && value !== null ? 'an object that this module did not make' : typeof value === 'number' ? String(value) : typeof value
 }
@@ -145,7 +177,7 @@ function isLiteral(value: unknown): value is Scalar {
     return value === null || typeof value === 'string' || typeof value === 'boolean' || (typeof value === 'number' && Number.isFinite(value))
 }
 
-function operand(helper: string, value: Operand | OrderedOperand): RuleExpr {
+function operand(helper: string, value: Operand | OrderedOperand | SessionRef): RuleExpr {
     if (isLiteral(value)) {
         return { value }
     }
@@ -153,7 +185,7 @@ function operand(helper: string, value: Operand | OrderedOperand): RuleExpr {
         return value
     }
     throw new Error(
-        `${helper}: an operand must be a string, a finite number, a boolean, null, a field of the row, user.id or user.role; got ${describeValue(value)}`
+        `${helper}: an operand must be a string, a finite number, a boolean, null, a field of the row, user.id, user.role, session.mfa or session.kind; got ${describeValue(value)}`
     )
 }
 
@@ -179,14 +211,30 @@ function made(expr: RuleExpr): RuleExpr {
  * The two operands of a comparison. Two literals are allowed here: a filter folds them (fold.ts), and a rule
  * refuses them in `finishRule`.
  */
-function sides(helper: string, a: Operand | OrderedOperand, b: Operand | OrderedOperand): [RuleExpr, RuleExpr] {
+function sides(helper: string, a: Operand | OrderedOperand | SessionRef, b: Operand | OrderedOperand | SessionRef): [RuleExpr, RuleExpr] {
     return [operand(helper, a), operand(helper, b)]
 }
 
-export function eq(a: Operand, b: Operand): RuleExpr {
+/**
+ * Equal. A session value compares with a literal of its own type, a field, a user value or a session value; the result
+ * is a `SessionExpr`, which a rule takes and a filter does not.
+ *
+ * The plain signature is first, so an argument typed `never` picks it, and again last, so `ReturnType<typeof eq>` is
+ * `RuleExpr`.
+ */
+export function eq(a: Operand, b: Operand): RuleExpr
+export function eq<V>(a: SessionRef<V>, b: NoInfer<V> | SessionPeer): SessionExpr
+export function eq<V>(a: NoInfer<V> | SessionPeer, b: SessionRef<V>): SessionExpr
+export function eq(a: Operand, b: Operand): RuleExpr
+export function eq(a: Operand | SessionRef, b: Operand | SessionRef): RuleExpr {
     return made({ eq: sides('eq', a, b) })
 }
-export function ne(a: Operand, b: Operand): RuleExpr {
+/** Not equal; a session value and the order of the signatures as in `eq`. */
+export function ne(a: Operand, b: Operand): RuleExpr
+export function ne<V>(a: SessionRef<V>, b: NoInfer<V> | SessionPeer): SessionExpr
+export function ne<V>(a: NoInfer<V> | SessionPeer, b: SessionRef<V>): SessionExpr
+export function ne(a: Operand, b: Operand): RuleExpr
+export function ne(a: Operand | SessionRef, b: Operand | SessionRef): RuleExpr {
     return made({ ne: sides('ne', a, b) })
 }
 export function lt(a: OrderedOperand, b: OrderedOperand): RuleExpr {
@@ -201,14 +249,17 @@ export function gt(a: OrderedOperand, b: OrderedOperand): RuleExpr {
 export function gte(a: OrderedOperand, b: OrderedOperand): RuleExpr {
     return made({ gte: sides('gte', a, b) })
 }
-export function and(...exprs: RuleExpr[]): RuleExpr {
-    return made({ and: exprs.map((expr) => expression('and', expr)) })
+/** All parts. A `SessionExpr` when a part reads a session value. */
+export function and<T extends RuleExpr[]>(...exprs: T): Marked<T[number]> {
+    return made({ and: exprs.map((expr) => expression('and', expr)) }) as Marked<T[number]>
 }
-export function or(...exprs: RuleExpr[]): RuleExpr {
-    return made({ or: exprs.map((expr) => expression('or', expr)) })
+/** Any part. A `SessionExpr` when a part reads a session value. */
+export function or<T extends RuleExpr[]>(...exprs: T): Marked<T[number]> {
+    return made({ or: exprs.map((expr) => expression('or', expr)) }) as Marked<T[number]>
 }
-export function not(expr: RuleExpr): RuleExpr {
-    return made({ not: expression('not', expr) })
+/** The negation. A `SessionExpr` when the part reads a session value. */
+export function not<T extends RuleExpr>(expr: T): Marked<T> {
+    return made({ not: expression('not', expr) }) as Marked<T>
 }
 
 /** The most literals that one `inList` can have. */
@@ -218,15 +269,17 @@ const IN_LIST_LIMIT = 100
  * The field equals one of the literals. An empty list is always false. The list cannot hold null: to test for null,
  * use `isNull(x)`. A rule with a null in the list is refused when the schema is compiled.
  *
- * The first argument is a field of the row, or a user value (`user.id`, `user.role`) in a rule:
- * `inList(user.role, ['owner', 'admin'])`. A filter of an aggregate refuses a user value.
+ * The first argument is a field of the row, or a user value (`user.id`, `user.role`) or a session value
+ * (`session.kind`, `session.mfa`) in a rule: `inList(user.role, ['owner', 'admin'])`. A filter of an aggregate
+ * refuses a user value and a session value.
  */
 export function inList<V>(field: FieldRef<'ordered' | 'equality', V>, values: readonly NoInfer<V>[]): RuleExpr
 export function inList(field: UserRef, values: readonly string[]): RuleExpr
-export function inList(field: FieldRef<'ordered' | 'equality'> | UserRef, values: readonly unknown[]): RuleExpr {
-    if (typeof field !== 'object' || field === null || !madeOperands.has(field) || !('field' in field || 'user' in field)) {
+export function inList<V>(field: SessionRef<V>, values: readonly NoInfer<V>[]): SessionExpr
+export function inList(field: FieldRef<'ordered' | 'equality'> | UserRef | SessionRef, values: readonly unknown[]): RuleExpr {
+    if (typeof field !== 'object' || field === null || !madeOperands.has(field) || !('field' in field || 'user' in field || 'session' in field)) {
         throw new Error(
-            `${inRule('inList')}the first argument must be a field of the row or a user value (not a literal or a field of the other collection of an exists)`
+            `${inRule('inList')}the first argument must be a field of the row, a user value or a session value (not a literal or a field of the other collection of an exists)`
         )
     }
     if (!Array.isArray(values)) {
@@ -250,7 +303,9 @@ export function inList(field: FieldRef<'ordered' | 'equality'> | UserRef, values
  * is refused when the schema is compiled, and in a filter such a comparison matches no row. `not(isNull(x))` is
  * "x is not null".
  */
-export function isNull(x: Operand): RuleExpr {
+export function isNull(x: Operand): RuleExpr
+export function isNull(x: SessionRef): SessionExpr
+export function isNull(x: Operand | SessionRef): RuleExpr {
     return made({ isNull: operand('isNull', x) })
 }
 
@@ -638,6 +693,9 @@ function finishRule(walk: RuleWalk, expr: RuleExpr): RuleExpr {
     if ('user' in expr) {
         return { user: expr.user }
     }
+    if ('session' in expr) {
+        return { session: expr.session }
+    }
     if ('value' in expr) {
         return { value: expr.value }
     }
@@ -687,6 +745,9 @@ function finishRule(walk: RuleWalk, expr: RuleExpr): RuleExpr {
             if ('value' in value && value.value === null) {
                 fail('uses exists: a pair cannot hold a null literal: compare with a field of the row or a user value')
             }
+            if ('session' in value) {
+                fail('uses exists: a pair cannot hold a session value')
+            }
             checkField(value, 'eq')
             return [{ other: otherName }, finishRule(walk, value)]
         })
@@ -698,8 +759,8 @@ function finishRule(walk: RuleWalk, expr: RuleExpr): RuleExpr {
             return fail('has a part that is not an expression')
         }
         // Before `checkField`: `isNull(null)` is refused as a literal operand, not as a comparison with null.
-        if (!('field' in operand) && !('user' in operand)) {
-            fail('uses isNull of a value that is not a field or a user value')
+        if (!('field' in operand) && !('user' in operand) && !('session' in operand)) {
+            fail('uses isNull of a value that is not a field, a user value or a session value')
         }
         checkField(operand, 'isNull')
         return { isNull: finishRule(walk, operand) }
@@ -775,7 +836,7 @@ function ruleFields(expr: RuleExpr): string[] {
     if ('field' in expr) {
         return [expr.field]
     }
-    if ('user' in expr || 'value' in expr || 'other' in expr) {
+    if ('user' in expr || 'session' in expr || 'value' in expr || 'other' in expr) {
         return []
     }
     if ('and' in expr) {
@@ -1113,6 +1174,9 @@ function filterOperand(handle: CollectionHandle, operator: string, item: RuleExp
     if ('user' in item) {
         throw unsupportedInFilter(`user.${item.user}`)
     }
+    if ('session' in item) {
+        throw unsupportedInFilter(`session.${item.session}`)
+    }
     throw unsupportedInFilter('a field of another collection')
 }
 
@@ -1151,7 +1215,7 @@ function filterCondition(handle: CollectionHandle, expr: RuleExpr, negated = fal
         const items = Array.from(list, (item: RuleExpr) => filterOperand(handle, 'in', item)).filter((item) => !('value' in item) || item.value !== null)
         return { in: [filterOperand(handle, 'in', field), items] }
     }
-    if ('field' in expr || 'user' in expr || 'value' in expr || 'other' in expr) {
+    if ('field' in expr || 'user' in expr || 'session' in expr || 'value' in expr || 'other' in expr) {
         throw invalidFilter(`collection "${handle.name}": a filter must be a comparison, inList, and, or or not`)
     }
     const [operator, operands] = Object.entries(expr)[0] as [string, [RuleExpr, RuleExpr]]
@@ -1183,7 +1247,7 @@ function filterCondition(handle: CollectionHandle, expr: RuleExpr, negated = fal
  * `or` of none. A null of an `inList` is dropped. A field with a read rule is allowed:
  * the server reads a hidden value as null.
  */
-export function compileFilter<C extends CollectionHandle>(handle: C, where: (row: RowRefs<C>) => RuleExpr): Expr {
+export function compileFilter<C extends CollectionHandle>(handle: C, where: (row: RowRefs<C>) => FilterExpr): Expr {
     if (typeof where !== 'function') {
         throw invalidFilter(`collection "${handle.name}": where must be a function that returns an expression made by ${HELPERS}`)
     }

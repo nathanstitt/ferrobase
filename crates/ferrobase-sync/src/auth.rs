@@ -2,7 +2,7 @@
 //! revoke reaches the sockets ([`Sockets`]). The sync crate has no dependency on the auth tables; the auth crate
 //! implements [`Authenticator`], and the hub implements [`Sockets`] (part 1c, Task 15). [`NoSockets`] stands in where
 //! no hub runs (the CLI with no server).
-use ferrobase_data::{User, UserId};
+use ferrobase_data::{SessionKindValue, SessionValues, User, UserId};
 
 /// The kind of a session (spec 22a, `session.kind`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -26,6 +26,24 @@ impl SessionKind {
             SessionKind::Impersonation => "impersonation",
         }
     }
+
+    /// The value of `session.kind` in a rule. A session is never of the kind `server` (spec 22a).
+    #[must_use]
+    pub fn rule_value(self) -> SessionKindValue {
+        match self {
+            SessionKind::User => SessionKindValue::User,
+            SessionKind::ApiToken => SessionKindValue::ApiToken,
+            SessionKind::Impersonation => SessionKindValue::Impersonation,
+        }
+    }
+}
+
+/// The user of a token as the rules see it: the id, the role, and the session values of `kind` and `mfa` (spec 22a).
+/// `session.mfa` is true only for a session of kind `user` that proved a second factor: false for an API token and
+/// for impersonation.
+#[must_use]
+pub fn session_user(id: UserId, role: String, kind: SessionKind, mfa: bool) -> User {
+    User { id, role, session: SessionValues { kind: kind.rule_value(), mfa: mfa && kind == SessionKind::User } }
 }
 
 /// The scopes of an API token (spec 22).
@@ -62,7 +80,8 @@ pub enum Binding {
 /// Who a token is.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Identity {
-    /// The user and the role.
+    /// The user and the role. Its session values are those of `kind` and `mfa`: the hub sets them from these two
+    /// fields (spec 22a).
     pub user: User,
     /// The kind of the session.
     pub kind: SessionKind,

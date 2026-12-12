@@ -12,7 +12,7 @@ use std::{cell::RefCell, collections::BTreeMap};
 
 use ferrobase_data::{
     Analyzer, CollectionName, Database, Direction, Expr, MAX_SEARCH_OPS, Nulls, Options, OrderTerm, PackageName, QueryError, Row, RowId,
-    Scalar, Schema, SearchSpec, User, Value, Window, WindowEnd, condition_from_str, read_text, test_id,
+    Scalar, Schema, SearchSpec, Value, Window, WindowEnd, condition_from_str, read_text, test_id,
 };
 use proptest::{
     prelude::*,
@@ -392,7 +392,7 @@ fn one_case(case: &Case, stats: &Stats) -> Result<(), String> {
     let allowed: Vec<&str> = collection.fields.keys().map(String::as_str).chain(["_version", "_snippets"]).collect();
 
     for (u, admin) in case.admins.iter().enumerate() {
-        let user = User { id: user_id(u).into(), role: if *admin { "admin" } else { "member" }.into() };
+        let user = ferrobase_data::test_user(user_id(u), if *admin { "admin" } else { "member" });
         let answer = db.search(&user, &notes(), filter.as_ref(), &search, &id_asc(), 1000, MAX_SEARCH_OPS);
         let expected = db.query(&user, &notes(), filter.as_ref());
         // 4. A filter that `query` refuses is refused by `search` with the same error.

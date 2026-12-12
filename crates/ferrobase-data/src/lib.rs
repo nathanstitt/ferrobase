@@ -37,7 +37,7 @@ pub use expand::{
     ExpandError, ExpandLimits, ExpandNode, ExpandPlan, ExpandedSnapshot, Link, MAX_BACK_RELATION_ROWS, MAX_EXPAND_DEPTH,
     MAX_EXPAND_PATH_BYTES, MAX_EXPAND_PATHS, MAX_EXPANDED_BYTES, NodeRows,
 };
-pub use expr::{Expr, ExprError};
+pub use expr::{Expr, ExprError, SessionField};
 pub use guard::{AUTH_SCOPE_FUNCTION, AuthGuard, Denied, explain as explain_denied};
 pub use keys::{KeyError, KeyField};
 #[cfg(any(test, feature = "test-support"))]
@@ -48,7 +48,11 @@ pub use order::{
     effective_filter, window_range,
 };
 pub use rule::{Exists, Operand, ROW_ALIAS, RowRule, RuleTree, UserValue};
-pub use scalar::{MAX_DATE, MAX_INT, MAX_JSON_DEPTH, NotAScalar, Row, Scalar, StoredValueError, User, Value};
+#[cfg(any(test, feature = "test-support"))]
+pub use scalar::test_user;
+pub use scalar::{
+    MAX_DATE, MAX_INT, MAX_JSON_DEPTH, NotAScalar, Row, Scalar, SessionKindValue, SessionValues, StoredValueError, User, Value,
+};
 pub use schema::{Collection, Field, FieldType, FilterSql, Index, OnDelete, Rules, Schema, SchemaError};
 pub use search::{
     Analyzer, CheckedSearch, IndexNames, IndexObjects, MAX_SEARCH_FIELDS, MAX_SEARCH_OPS, MAX_SEARCH_TERMS, MAX_SEARCH_TEXT_BYTES,

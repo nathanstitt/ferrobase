@@ -166,7 +166,7 @@ fn users_database(dir: &Path) -> Database {
 }
 
 fn person(name: &str, role: &str) -> User {
-    User { id: test_id(name).into(), role: role.into() }
+    ferrobase_data::test_user(test_id(name), role)
 }
 
 /// The field names (but `_version`) of each row that `user` reads, by the row's user name.

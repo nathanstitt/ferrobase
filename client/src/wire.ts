@@ -41,6 +41,7 @@ const NULL_PAIR = 'a pair of exists with null has no JSON form'
 
 const FIELD_NAME = /^[a-z][a-z0-9_]*$/
 const USER_KEYS: readonly string[] = ['id', 'role']
+const SESSION_KEYS: readonly string[] = ['mfa', 'kind']
 
 /** For each comparison: its operator, and the operator when the two sides change places. */
 const COMPARISONS: Readonly<Record<string, readonly [string, string]>> = {
@@ -53,7 +54,14 @@ const COMPARISONS: Readonly<Record<string, readonly [string, string]>> = {
 }
 
 /** An operand of a comparison, once its node is checked. */
-type Side = { kind: 'field'; name: string } | { kind: 'user'; key: string } | { kind: 'value'; literal: Scalar }
+type Side =
+    | { kind: 'field'; name: string }
+    | { kind: 'user'; key: string }
+    | { kind: 'session'; key: string }
+    | { kind: 'value'; literal: Scalar }
+
+/** The rank of an operand for the left side of a comparison: a field, then a user value, then a session value, then a literal. */
+const LEFT_RANK: Readonly<Record<Side['kind'], number>> = { field: 0, user: 1, session: 2, value: 3 }
 
 /** The canonical form of a filter. Throws an Error for a tree that has no JSON form. */
 export function toWire(expr: Expr): Condition {
@@ -116,9 +124,9 @@ function writeCondition(node: unknown, rule: boolean): Json {
         case 'not':
             return writeNot(body, rule)
         case 'in':
-            return writeIn(body, '_in')
+            return writeIn(body, '_in', rule)
         case 'isNull':
-            return writeIsNull(body, true)
+            return writeIsNull(body, true, rule)
         case 'exists':
             if (rule) {
                 return writeExists(body)
@@ -129,7 +137,7 @@ function writeCondition(node: unknown, rule: boolean): Json {
             if (operators === undefined) {
                 throw new Error(NOT_VALID)
             }
-            return writeComparison(body, operators[0], operators[1])
+            return writeComparison(body, operators[0], operators[1], rule)
         }
     }
 }
@@ -145,32 +153,32 @@ function writeList(body: unknown, rule: boolean, operator: '_and' | '_or'): Json
 function writeNot(body: unknown, rule: boolean): Json {
     const [key, inner] = nodeOf(body)
     if (key === 'in') {
-        return writeIn(inner, '_nin')
+        return writeIn(inner, '_nin', rule)
     }
     if (key === 'isNull') {
-        return writeIsNull(inner, false)
+        return writeIsNull(inner, false, rule)
     }
     return { _not: writeCondition(body, rule) }
 }
 
-/** `_is_null` of a field or a user value; a literal or a condition as its operand has no JSON form. */
-function writeIsNull(body: unknown, isNull: boolean): Json {
-    const side = sideOf(body)
+/** `_is_null` of a field, a user value or a session value; a literal or a condition as its operand has no JSON form. */
+function writeIsNull(body: unknown, isNull: boolean, rule: boolean): Json {
+    const side = sideOf(body, rule)
     if (side.kind === 'value') {
         throw new Error(NOT_VALID)
     }
     return entry(side, '_is_null', isNull)
 }
 
-function writeIn(body: unknown, operator: '_in' | '_nin'): Json {
+function writeIn(body: unknown, operator: '_in' | '_nin', rule: boolean): Json {
     const [left, list] = twoOf(body)
-    const side = sideOf(left)
+    const side = sideOf(left, rule)
     // A user value in a list is for a rule (the core's manager roles); a filter refuses it before this.
-    if (side.kind !== 'field' && side.kind !== 'user') {
+    if (side.kind === 'value') {
         throw new Error(NOT_VALID)
     }
     const literals = listOf(list, MAX_LITERALS, `an ${operator} list takes at most ${MAX_LITERALS} literals`).map((item) => {
-        const literal = sideOf(item)
+        const literal = sideOf(item, rule)
         if (literal.kind !== 'value') {
             throw new Error(NOT_VALID)
         }
@@ -182,15 +190,18 @@ function writeIn(body: unknown, operator: '_in' | '_nin'): Json {
     return entry(side, operator, literals)
 }
 
-/** A comparison: the field goes left, else the user value; `turned` is the operator when the sides swap. */
-function writeComparison(body: unknown, operator: string, turned: string): Json {
+/**
+ * A comparison: the field goes left, else the user value, else the session value; `turned` is the operator when the
+ * sides swap.
+ */
+function writeComparison(body: unknown, operator: string, turned: string, rule: boolean): Json {
     const [first, second] = twoOf(body)
-    const a = sideOf(first)
-    const b = sideOf(second)
+    const a = sideOf(first, rule)
+    const b = sideOf(second, rule)
     if (a.kind === 'value' && b.kind === 'value') {
         throw new Error(TWO_LITERALS)
     }
-    const keep = a.kind === 'field' || (a.kind === 'user' && b.kind !== 'field')
+    const keep = LEFT_RANK[a.kind] <= LEFT_RANK[b.kind]
     const [left, right, written] = keep ? [a, b, operator] : [b, a, turned]
     if (right.kind === 'value' && right.literal === null) {
         throw new Error(NULL_COMPARISON)
@@ -206,6 +217,8 @@ function entry(left: Side, operator: string, value: unknown): Json {
             return { [left.name]: operators }
         case 'user':
             return { _user: { [left.key]: operators } }
+        case 'session':
+            return { _session: { [left.key]: operators } }
         default:
             throw new Error(NOT_VALID)
     }
@@ -218,19 +231,28 @@ function operand(side: Side): unknown {
             return { _field: side.name }
         case 'user':
             return { _user: side.key }
+        case 'session':
+            return { _session: side.key }
         case 'value':
             return side.literal
     }
 }
 
-/** Checks an operand node: a field with a field name, `id` or `role` of the user, or a literal that JSON can carry. */
-function sideOf(node: unknown): Side {
+/**
+ * Checks an operand node: a field with a field name, `id` or `role` of the user, in a rule `mfa` or `kind` of the
+ * session, or a literal that JSON can carry. A filter and a pair of `_exists` have no session value (the server
+ * refuses it).
+ */
+function sideOf(node: unknown, rule: boolean): Side {
     const [key, body] = nodeOf(node)
     if (key === 'field' && typeof body === 'string' && FIELD_NAME.test(body)) {
         return { kind: 'field', name: body }
     }
     if (key === 'user' && typeof body === 'string' && USER_KEYS.includes(body)) {
         return { kind: 'user', key: body }
+    }
+    if (rule && key === 'session' && typeof body === 'string' && SESSION_KEYS.includes(body)) {
+        return { kind: 'session', key: body }
     }
     if (key === 'value' && isLiteral(body)) {
         return { kind: 'value', literal: body }
@@ -260,7 +282,7 @@ function writeExists(body: unknown): Json {
         if (Object.hasOwn(on, name)) {
             throw new Error(`an exists names the field "${name}" of the other collection twice`)
         }
-        const side = sideOf(pair[1])
+        const side = sideOf(pair[1], false)
         if (side.kind === 'value' && side.literal === null) {
             throw new Error(NULL_PAIR)
         }

@@ -51,7 +51,7 @@ fn no_hooks() -> HooksFactory {
 }
 
 fn alice() -> User {
-    User { id: test_id("alice").into(), role: "member".into() }
+    ferrobase_data::test_user(test_id("alice"), "member")
 }
 
 /// A server whose aggregates run again only after an hour: the tests of part 1 see no `aggChange`.
@@ -865,7 +865,7 @@ async fn a_live_aggregate_past_1000_groups_ends_with_too_many_groups() {
 async fn a_change_of_a_dependency_of_an_exists_rule_changes_the_aggregate() {
     let server = start_with_aggregate_interval(PROJECTS_SCHEMA, no_hooks(), Duration::ZERO).await;
     server.add_user_with_role(&test_id("carol"), "admin");
-    let carol = User { id: test_id("carol").into(), role: "admin".into() };
+    let carol = ferrobase_data::test_user(test_id("carol"), "admin");
     let insert = |collection: &str, row: Value| json!({"op": "insert", "collection": collection, "row": row});
     let note = |id: &str, project: &str, origin: Value| {
         insert("notes/notes", json!({"id": id, "project": project, "title": id, "owner": test_id("carol"), "origin": origin}))
@@ -1114,7 +1114,7 @@ async fn a_rerun_runs_while_every_feed_permit_is_held() {
 async fn a_feed_query_runs_while_every_aggregate_permit_is_held() {
     let server = start_with_aggregate_interval(PROJECTS_SCHEMA, no_hooks(), Duration::ZERO).await;
     server.add_user_with_role(&test_id("carol"), "admin");
-    let carol = User { id: test_id("carol").into(), role: "admin".into() };
+    let carol = ferrobase_data::test_user(test_id("carol"), "admin");
     let insert = |collection: &str, row: Value| json!({"op": "insert", "collection": collection, "row": row});
     let note = |id: &str| {
         insert("notes/notes", json!({"id": id, "project": test_id("p1"), "title": id, "owner": test_id("carol"), "origin": null}))

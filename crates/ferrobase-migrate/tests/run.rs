@@ -862,7 +862,7 @@ fn a_file_that_writes_its_own_ledger_row_fails_up_and_changes_nothing() {
 /// database: afterwards the writer still enforces them, and a client delete still cascades.
 #[test]
 fn after_up_through_the_writer_foreign_keys_are_on_and_a_delete_cascades() {
-    use ferrobase_data::{Database, Op, Options, User, Value};
+    use ferrobase_data::{Database, Op, Options, Value};
     let schema_json = r#"{"formatVersion":5,"collections":{
         "parents":{"fields":{},"indexes":[],"rules":{"read":{},"create":{},"update":{},"delete":{}}},
         "kids":{"fields":{"parent":{"type":"relation","target":"parents","onDelete":"cascade","required":true}},"indexes":[],"rules":{"read":{},"create":{},"update":null,"delete":null}}}}"#;
@@ -880,7 +880,7 @@ fn after_up_through_the_writer_foreign_keys_are_on_and_a_delete_cascades() {
     db.with_writer(move |conn| up(conn, &migrations)).expect("writer").expect("up");
     assert_eq!(db.with_writer(|conn| foreign_keys(conn)).expect("writer"), 1);
 
-    let user = User { id: test_id("alice").into(), role: "member".into() };
+    let user = ferrobase_data::test_user(test_id("alice"), "member");
     // Each value here is the name of an id: the row holds its test id.
     let row = |pairs: &[(&str, &str)]| pairs.iter().map(|(k, v)| (k.to_string(), Value::Text(test_id(v)))).collect();
     let parents = ferrobase_data::CollectionName::parse("notes/parents").expect("name");

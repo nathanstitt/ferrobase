@@ -2,8 +2,8 @@
 //! for the `token` frame. The hub calls both on a blocking thread.
 use std::sync::Arc;
 
-use ferrobase_data::{User, UserId, WriteError};
-use ferrobase_sync::auth::{AuthRefusal, Authenticator, Binding, Identity, SessionKind};
+use ferrobase_data::{UserId, WriteError};
+use ferrobase_sync::auth::{AuthRefusal, Authenticator, Binding, Identity, SessionKind, session_user};
 use rusqlite::OptionalExtension as _;
 use serde_json::json;
 
@@ -185,7 +185,7 @@ impl Authenticator for AuthAuthenticator {
         // the 180 days of a user session. The idle limit moves with each use: the trim ends an idle session.
         let expires_at = Some(row.expires_at);
         Ok(Identity {
-            user: User { id: UserId::from(claims.sub), role },
+            user: session_user(UserId::from(claims.sub), role, kind, row.mfa),
             kind,
             mfa: row.mfa,
             scopes: None,

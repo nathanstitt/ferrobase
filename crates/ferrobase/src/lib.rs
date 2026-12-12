@@ -687,7 +687,7 @@ async fn serve_with(app_dir: &Path, data: &Path, port: u16, settings: Settings, 
     // batch only after the factory has run, so the failure slot is final after it. An empty batch
     // checks no rule, so its user has no id and no role.
     database
-        .write(&User { id: UserId::default(), role: String::new() }, Vec::new())
+        .write(&User::server(UserId::default(), String::new()), Vec::new())
         .map_err(|e| anyhow::anyhow!("the database writer is not ready: {e}"))?;
     if let Some(message) = load_failure.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take() {
         bail!("the server code of {} failed to load: {message}", app.dir.display());

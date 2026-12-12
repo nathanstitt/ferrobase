@@ -670,7 +670,7 @@ impl Run<'_> {
             })
             .collect();
         let frames: Vec<Value> = fitted.iter().flat_map(op_json).collect();
-        let writer = User { id: user_id(user).into(), role: "member".into() };
+        let writer = ferrobase_data::test_user(user_id(user), "member");
         if self.server().write_as(&writer, Value::Array(frames)).is_ok() {
             add(&self.counts.commits);
             for op in &fitted {
@@ -1003,7 +1003,7 @@ async fn run(case: Case, counts: &Counts, since_skew: u64) {
             })
             .collect();
         run.conns.push(Conn {
-            user: User { id: user_id(index).into(), role: "member".into() },
+            user: ferrobase_data::test_user(user_id(index), "member"),
             client: None,
             held: Held::with_deletes(deletes.clone()),
             subs,

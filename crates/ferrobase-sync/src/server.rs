@@ -1445,9 +1445,11 @@ pub(crate) struct Ended {
 /// The parts of an identity that a connection keeps.
 type IdentityParts = (User, SessionKind, bool, Option<Scopes>, Binding, Option<i64>);
 
+/// The session values of the rules come from the kind and the MFA state of the identity (1c spec section 22a), whatever
+/// the authenticator put in `user.session`: the rules and `ready.auth` read one source.
 fn identity_parts(identity: Identity) -> IdentityParts {
     let Identity { user, kind, mfa, scopes, binding, expires_at } = identity;
-    (user, kind, mfa, scopes, binding, expires_at)
+    (crate::auth::session_user(user.id, user.role, kind, mfa), kind, mfa, scopes, binding, expires_at)
 }
 
 /// A wait that ends at the expiry of the connection's identity (an impersonation session).
@@ -3665,6 +3667,9 @@ async fn send_close(socket: &mut Socket, connection: &mut Connection, code: u16,
 /// end of the socket, a failure, or `DRAIN_TIME` (the bound of a socket in the closing budget). The WebSocket layer
 /// answers no `ping` after a close frame. A frame over the limit stops the frame reads; its rest is drained as bytes.
 async fn read_until_client_close(socket: &mut Socket, hub: &Hub) {
+    // Only the probe of the tests reads the hub here.
+    #[cfg(not(feature = "test-support"))]
+    let _ = hub;
     let deadline = tokio::time::Instant::now() + DRAIN_TIME;
     loop {
         match tokio::time::timeout_at(deadline, socket.next()).await {

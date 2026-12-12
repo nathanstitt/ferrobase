@@ -3,7 +3,9 @@
 //!
 //! `tests/fixtures/wire_vectors.json` is shared with the TypeScript client: each vector holds a tree in the
 //! old form (the client's tree form) and its canonical form.
-use ferrobase_data::{Expr, Row, Scalar, User, Value, condition_from_str, test_id, write_condition};
+use ferrobase_data::{
+    Expr, ExprError, Row, Scalar, SessionField, SessionKindValue, SessionValues, User, Value, condition_from_str, test_id, write_condition,
+};
 use proptest::prelude::*;
 
 fn vectors() -> Vec<serde_json::Value> {
@@ -404,6 +406,10 @@ fn a_user() -> impl Strategy<Value = Expr> {
     proptest::sample::select(vec!["id", "role"]).prop_map(|key| Expr::User(key.into()))
 }
 
+fn a_session() -> impl Strategy<Value = Expr> {
+    proptest::sample::select(vec![SessionField::Mfa, SessionField::Kind]).prop_map(Expr::Session)
+}
+
 fn compare(op: u8, a: Expr, b: Expr) -> Expr {
     let (a, b) = (Box::new(a), Box::new(b));
     match op {
@@ -416,19 +422,23 @@ fn compare(op: u8, a: Expr, b: Expr) -> Expr {
     }
 }
 
-/// A comparison in the canonical shape: a field on the left (or a user value when the right is no field),
-/// never two literals, and no null literal. An is-null test is `IsNull` or `Not(IsNull)` of a field or a user value.
+/// A comparison in the canonical shape: a field on the left, else a user value, else a session value (the order of
+/// the left side is field, user value, session value, literal), never two literals, and no null literal. An is-null
+/// test is `IsNull` or `Not(IsNull)` of a field, a user value or a session value.
 fn canonical_comparison() -> impl Strategy<Value = Expr> {
-    let right_of_field = prop_oneof![a_field(), a_user(), literal().prop_map(Expr::Value)];
-    let right_of_user = prop_oneof![a_user(), literal().prop_map(Expr::Value)];
+    let right_of_field = prop_oneof![a_field(), a_user(), a_session(), literal().prop_map(Expr::Value)];
+    let right_of_user = prop_oneof![a_user(), a_session(), literal().prop_map(Expr::Value)];
+    let right_of_session = prop_oneof![a_session(), literal().prop_map(Expr::Value)];
     let with_field = (a_field(), right_of_field, 0u8..6).prop_map(|(a, b, op)| compare(op, a, b));
     let with_user = (a_user(), right_of_user, 0u8..6).prop_map(|(a, b, op)| compare(op, a, b));
-    let is_null = (prop_oneof![a_field(), a_user()], any::<bool>()).prop_map(|(a, negated)| {
+    let with_session = (a_session(), right_of_session, 0u8..6).prop_map(|(a, b, op)| compare(op, a, b));
+    let is_null = (prop_oneof![a_field(), a_user(), a_session()], any::<bool>()).prop_map(|(a, negated)| {
         let is_null = Expr::IsNull(Box::new(a));
         if negated { Expr::Not(Box::new(is_null)) } else { is_null }
     });
-    let in_list = (a_field(), proptest::collection::vec(literal(), 0..5)).prop_map(|(a, literals)| Expr::In(Box::new(a), literals));
-    prop_oneof![3 => with_field, 2 => with_user, 1 => is_null, 1 => in_list]
+    let in_list = (prop_oneof![3 => a_field(), 1 => a_session()], proptest::collection::vec(literal(), 0..5))
+        .prop_map(|(a, literals)| Expr::In(Box::new(a), literals));
+    prop_oneof![3 => with_field, 2 => with_user, 2 => with_session, 1 => is_null, 1 => in_list]
 }
 
 fn canonical_tree() -> impl Strategy<Value = Expr> {
@@ -441,10 +451,13 @@ fn canonical_tree() -> impl Strategy<Value = Expr> {
     })
 }
 
-/// A comparison with the field on the right and a literal or a user value on the left; no null literal.
+/// A comparison with the field on the right and a literal, a user value or a session value on the left, or with a
+/// session value on the right and a literal on the left; no null literal.
 fn turned_comparison() -> impl Strategy<Value = Expr> {
-    let left = prop_oneof![a_user(), literal().prop_map(Expr::Value)];
-    (left, a_field(), 0u8..6).prop_map(|(a, b, op)| compare(op, a, b))
+    let left = prop_oneof![a_user(), a_session(), literal().prop_map(Expr::Value)];
+    let of_field = (left, a_field(), 0u8..6).prop_map(|(a, b, op)| compare(op, a, b));
+    let of_session = (literal().prop_map(Expr::Value), a_session(), 0u8..6).prop_map(|(a, b, op)| compare(op, a, b));
+    prop_oneof![3 => of_field, 1 => of_session]
 }
 
 /// A value of the row: null, a number, a boolean or text, with texts that equal a user's id or role.
@@ -465,8 +478,75 @@ fn row() -> impl Strategy<Value = Row> {
 }
 
 fn the_user() -> impl Strategy<Value = User> {
-    (proptest::sample::select(vec!["alice", "bob"]), proptest::sample::select(vec!["member", "admin", "x"]))
-        .prop_map(|(id, role)| User { id: test_id(id).as_str().into(), role: role.into() })
+    let kinds = vec![SessionKindValue::User, SessionKindValue::ApiToken, SessionKindValue::Impersonation, SessionKindValue::Server];
+    (
+        proptest::sample::select(vec!["alice", "bob"]),
+        proptest::sample::select(vec!["member", "admin", "x"]),
+        proptest::sample::select(kinds),
+        any::<bool>(),
+    )
+        .prop_map(|(id, role, kind, mfa)| User {
+            id: test_id(id).as_str().into(),
+            role: role.into(),
+            session: SessionValues { kind, mfa },
+        })
+}
+
+/// 1c spec 22a: the two spellings of a session value read to the named tree and write back to the same text: as the
+/// left side (`{"_session": {"mfa": {"_eq": true}}}`) and as an operand (`{"a": {"_eq": {"_session": "kind"}}}`).
+#[test]
+fn the_session_values_read_and_write() {
+    let session = |field| Box::new(Expr::Session(field));
+    let cases = [
+        (r#"{"_session":{"mfa":{"_eq":true}}}"#, Expr::Eq(session(SessionField::Mfa), bx(Expr::Value(Scalar::Bool(true))))),
+        (r#"{"_session":{"kind":{"_eq":"user"}}}"#, Expr::Eq(session(SessionField::Kind), text("user"))),
+        (r#"{"a":{"_eq":{"_session":"kind"}}}"#, Expr::Eq(field("a"), session(SessionField::Kind))),
+        (r#"{"_user":{"role":{"_neq":{"_session":"kind"}}}}"#, Expr::Ne(user("role"), session(SessionField::Kind))),
+        (
+            r#"{"_session":{"kind":{"_in":["api_token","impersonation"]}}}"#,
+            Expr::In(session(SessionField::Kind), vec![Scalar::Text("api_token".into()), Scalar::Text("impersonation".into())]),
+        ),
+        (r#"{"_session":{"mfa":{"_is_null":false}}}"#, Expr::Not(bx(Expr::IsNull(session(SessionField::Mfa))))),
+    ];
+    for (json, tree) in cases {
+        assert_eq!(condition_from_str(json), Ok(tree.clone()), "{json}");
+        let written = write_condition(&tree).unwrap_or_else(|e| panic!("{json}: {e}"));
+        assert_eq!(written, serde_json::from_str::<serde_json::Value>(json).unwrap(), "{json}");
+    }
+    // Two session values in one object read as `And` of both, as two user values do; the canonical form is `_and`.
+    let both = Expr::And(vec![
+        Expr::Eq(session(SessionField::Kind), text("user")),
+        Expr::Eq(session(SessionField::Mfa), bx(Expr::Value(Scalar::Bool(true)))),
+    ]);
+    assert_eq!(condition_from_str(r#"{"_session":{"mfa":{"_eq":true},"kind":{"_eq":"user"}}}"#), Ok(both.clone()));
+    let canonical = r#"{"_and":[{"_session":{"kind":{"_eq":"user"}}},{"_session":{"mfa":{"_eq":true}}}]}"#;
+    assert_eq!(write_condition(&both), Ok(serde_json::from_str::<serde_json::Value>(canonical).unwrap()));
+    assert_eq!(condition_from_str(canonical), Ok(both));
+    // A literal on the left of a session value turns, as it does for a user value.
+    let turned = Expr::Eq(bx(Expr::Value(Scalar::Bool(true))), session(SessionField::Mfa));
+    assert_eq!(write_condition(&turned), Ok(serde_json::json!({"_session": {"mfa": {"_eq": true}}})));
+}
+
+/// 1c spec 22a: an unknown session field is refused in each spelling, and a session value in a filter is refused by
+/// the check (the server answers `invalid_expression`, as for `_user`). The positive control: a rule may use it.
+#[test]
+fn an_unknown_session_field_and_a_session_value_in_a_filter_are_refused() {
+    for json in [r#"{"_session":{"verified":{"_eq":true}}}"#, r#"{"_session":"mfa"}"#, r#"{"_session":{}}"#] {
+        assert_refused(json, r#""_session" takes "mfa" or "kind""#);
+    }
+    for json in [r#"{"a":{"_eq":{"_session":"verified"}}}"#, r#"{"a":{"_eq":{"_session":1}}}"#] {
+        assert_refused(json, r#""_session" takes "mfa" or "kind""#);
+    }
+    let fields: std::collections::BTreeMap<String, ferrobase_data::Field> = [(
+        "a".to_string(),
+        ferrobase_data::Field { field_type: ferrobase_data::FieldType::Text, required: false, default: None, read: None, write: None },
+    )]
+    .into();
+    for json in [r#"{"_session":{"mfa":{"_eq":true}}}"#, r#"{"a":{"_eq":{"_session":"kind"}}}"#] {
+        let tree = condition_from_str(json).unwrap();
+        assert_eq!(tree.check(&fields, false), Err(ExprError::SessionNotAllowed), "{json}");
+        assert_eq!(tree.check(&fields, true), Ok(()), "{json}: the positive control");
+    }
 }
 
 #[test]

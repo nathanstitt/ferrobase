@@ -22,11 +22,11 @@ fn no_hooks() -> HooksFactory {
 }
 
 fn carol() -> User {
-    User { id: test_id("carol").into(), role: "admin".into() }
+    ferrobase_data::test_user(test_id("carol"), "admin")
 }
 
 fn member_user(name: &str) -> User {
-    User { id: test_id(name).into(), role: "member".into() }
+    ferrobase_data::test_user(test_id(name), "member")
 }
 
 fn name(short: &str) -> ferrobase_data::CollectionName {

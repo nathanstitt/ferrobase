@@ -376,7 +376,7 @@ async fn every_way_out_of_a_connection_gives_its_places_back_exactly_once() {
     slow.send(json!({"t": "sub", "id": "s1", "collection": "notes/notes", "where": null})).await;
     // The pong comes after the server read the `sub`, which waits for its permit now and makes the task busy.
     assert_eq!(slow.next_ping().await, json!({"t": "pong"}));
-    let alice = ferrobase_data::User { id: test_id("alice").into(), role: "member".into() };
+    let alice = ferrobase_data::test_user(test_id("alice"), "member");
     for index in 0..3 {
         let row = json!({"id": test_id(&format!("n{index}")), "title": "t"});
         server.write_as(&alice, json!([{"op": "insert", "collection": "notes/notes", "row": row}])).unwrap();
@@ -711,7 +711,7 @@ async fn a_client_that_falls_behind_is_closed_with_1013_and_its_queue_is_bounded
     let held = server.hub.hold_sub_permits().await;
     slow.send(json!({"t": "sub", "id": "s1", "collection": "notes/notes", "where": null})).await;
     until("the sub waits", || server.hub.sub_queries().waiting == 1).await;
-    let alice = ferrobase_data::User { id: test_id("alice").into(), role: "member".into() };
+    let alice = ferrobase_data::test_user(test_id("alice"), "member");
     for index in 0..=BUFFER {
         server
             .write_as(

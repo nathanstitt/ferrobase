@@ -26,7 +26,7 @@ import {
     type KindOf,
     type ReadRulesOf,
     type RowRefs,
-    type RuleExpr,
+    type FilterExpr,
     type ValueOf,
 } from './schema.ts'
 
@@ -102,9 +102,10 @@ export interface FerrobaseAggregateOptions<C extends CollectionHandle, G extends
     collection: C
     /**
      * The filter of the aggregate, written with the filter builder of `@ferrobase/client/schema` over the typed row of the
-     * collection. `user` and `exists` are refused at once with `unsupported_expression`.
+     * collection. `user`, `session` and `exists` are refused at once with `unsupported_expression`; `session` is also a
+     * type error.
      */
-    where?: (row: RowRefs<C>) => RuleExpr
+    where?: (row: RowRefs<C>) => FilterExpr
     /** At most two fields. Left out: one group, with the key `[]`. */
     groupBy?: G
     /** One to eight measures, each with a name of its own (`as`) that is not `key` and not a group field. */

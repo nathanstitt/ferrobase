@@ -149,7 +149,7 @@ async fn fingerprint_has_kind_and_mfa() {
     assert_eq!(resume(TestAuthenticator::token_with(&alice, SessionKind::User, false, "f2")).await, true, "the same values");
     assert_eq!(resume(TestAuthenticator::token_with(&alice, SessionKind::User, true, "f3")).await, false, "another MFA state");
     assert_eq!(resume(TestAuthenticator::token_with(&alice, SessionKind::Impersonation, false, "f4")).await, false, "another kind");
-    let user = ferrobase_data::User { id: alice.clone().into(), role: "member".into() };
+    let user = ferrobase_data::test_user(alice.clone(), "member");
     let plain = ferrobase_sync::server::session_fingerprint(1, "v", &user, SessionKind::User, false);
     assert_ne!(plain, ferrobase_sync::server::session_fingerprint(1, "v", &user, SessionKind::User, true));
     assert_ne!(plain, ferrobase_sync::server::session_fingerprint(1, "v", &user, SessionKind::ApiToken, false));

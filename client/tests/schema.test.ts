@@ -27,9 +27,12 @@ import {
     relation,
     MANAGER_ROLES_MARKER,
     type RuleExpr,
+    compileFilter,
+    session,
     text,
     user,
 } from '../src/schema.ts'
+import { FerrobaseError } from '../src/protocol.ts'
 
 /** The read rule of a private field of `users`: the user, or a manager (spec 1c, section 5.1). */
 const PRIVATE = { _or: [{ id: { _eq: { _user: 'id' } } }, { _user: { role: { _in: ['$managerRoles'] } } }] }
@@ -519,7 +522,9 @@ describe('inList and isNull', () => {
         expect(compiled.collections.things?.rules.read).toEqual({ n: { _is_null: true } })
         expect(compiled.collections.things?.rules.update).toEqual({ title: { _is_null: false } })
         expect(compiled.collections.things?.rules.delete).toEqual({ _user: { id: { _is_null: true } } })
-        expect(() => things({ read: () => isNull(null) })).toThrow(/^collection "things": the read rule uses isNull of a value that is not a field or a user value$/)
+        expect(() => things({ read: () => isNull(null) })).toThrow(
+            /^collection "things": the read rule uses isNull of a value that is not a field, a user value or a session value$/
+        )
     })
 })
 
@@ -983,5 +988,73 @@ describe('the JSON form of the compiled schema (format 5)', () => {
             /^collection "n": the a.write rule compares two literals; compare a field or a value of the user$/
         )
         expect(eq(1, 1)).toEqual({ eq: [{ value: 1 }, { value: 1 }] })
+    })
+})
+
+describe('session values in rules (spec 1c, section 22a)', () => {
+    type DocRule = (row: Record<'id' | 'owner' | 'kind' | 'secret', FieldRef<'ordered'>>) => RuleExpr
+    /** One collection `docs` with the given rules (typed wide: the run-time checks are under test). */
+    const docs = (rules: Record<string, DocRule>) =>
+        defineSchema({ docs: collection({ fields: { owner: relation('users'), kind: text(), secret: text() }, rules: rules as never }) })
+
+    it('compiles eq(session.mfa, true) to {"_session": {"mfa": {"_eq": true}}}', () => {
+        const { compiled } = docs({ read: () => eq(session.mfa, true) })
+        expect(compiled.collections.docs?.rules.read).toEqual({ _session: { mfa: { _eq: true } } })
+        expect(compiled.formatVersion).toBe(5)
+    })
+
+    it('compiles the example of the spec, and a session value as the operand of a field', () => {
+        const { compiled } = docs({
+            read: (doc) => and(eq(doc.owner, user.id), eq(session.mfa, true)),
+            update: (doc) => eq(doc.kind, session.kind),
+            delete: () => inList(session.kind, ['user', 'api_token']),
+            create: () => not(isNull(session.kind)),
+        })
+        const rules = compiled.collections.docs?.rules
+        expect(rules?.read).toEqual({ _and: [{ owner: { _eq: { _user: 'id' } } }, { _session: { mfa: { _eq: true } } }] })
+        expect(rules?.update).toEqual({ kind: { _eq: { _session: 'kind' } } })
+        expect(rules?.delete).toEqual({ _session: { kind: { _in: ['user', 'api_token'] } } })
+        expect(rules?.create).toEqual({ _session: { kind: { _is_null: false } } })
+    })
+
+    it('compiles a field rule on session.kind, and a literal on the left turns', () => {
+        const { compiled } = defineSchema({
+            docs: collection({
+                fields: { secret: text() },
+                rules: { read: () => eq('server', session.kind) },
+                fieldRules: { secret: { read: () => ne(session.kind, 'api_token') } },
+            }),
+        })
+        expect(compiled.collections.docs?.rules.read).toEqual({ _session: { kind: { _eq: 'server' } } })
+        expect(compiled.collections.docs?.fields.secret?.read).toEqual({ _session: { kind: { _neq: 'api_token' } } })
+    })
+
+    it('freezes the session marker and refuses one that the module did not make', () => {
+        expect(Object.isFrozen(session)).toBe(true)
+        expect(Object.isFrozen(session.mfa)).toBe(true)
+        expect(Object.isFrozen(session.kind)).toBe(true)
+        expect(() => eq({ session: 'mfa' } as never, true)).toThrow(/eq/)
+    })
+
+    it('refuses a session value in a pair of exists, as the server does', () => {
+        const members = collection({ fields: { kind: text() } })
+        const pair = (m: { kind: FieldRef<'ordered'> }) => eq(m.kind, session.kind as never)
+        expect(() => defineSchema({ members, docs: collection({ fields: { kind: text() }, rules: { read: () => exists(members, pair as never) } }) })).toThrow(
+            /^collection "docs": the read rule uses exists: a pair cannot hold a session value$/
+        )
+    })
+
+    it('refuses a session value in a filter with unsupported_expression; a field of the row is the positive control', () => {
+        const handle = defineSchema({ docs: collection({ fields: { kind: text() } }) }).docs
+        const where = (row: { kind: FieldRef<'ordered'> }) => eq(row.kind, session.kind)
+        let thrown: unknown
+        try {
+            compileFilter(handle, where as never)
+        } catch (error) {
+            thrown = error
+        }
+        expect(thrown instanceof FerrobaseError && thrown.code === 'unsupported_expression').toBe(true)
+        expect(String(thrown)).toMatch(/session\.kind/)
+        expect(compileFilter(handle, (row) => eq(row.kind, 'x'))).toEqual({ eq: [{ field: 'kind' }, { value: 'x' }] })
     })
 })

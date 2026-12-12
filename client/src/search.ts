@@ -9,7 +9,7 @@ import type { CollectionConfig, UtilsRecord } from '@tanstack/db'
 import type { FerrobaseRow } from './collection.ts'
 import type { Connection, SubscriptionHandlers, SubscriptionQuery } from './connection.ts'
 import { type ExpandedNode, FerrobaseError, type OrderTerm, type Row, type SearchSpec, type UntilValue } from './protocol.ts'
-import { type CollectionHandle, compileFilter, type FieldsOf, type KindOf, type RowRefs, type RuleExpr, type SearchFieldsOf } from './schema.ts'
+import { type CollectionHandle, compileFilter, type FieldsOf, type FilterExpr, type KindOf, type RowRefs, type SearchFieldsOf } from './schema.ts'
 
 /** The most bytes of UTF-8 of a search text (spec section 8.1); the server has the same limit. */
 export const MAX_SEARCH_TEXT_BYTES = 256
@@ -125,7 +125,7 @@ export interface FerrobaseSearchOptions<C extends CollectionHandle, S extends Se
     /** The fields to search: 1 or more fields of the index, each one time. Left out: every field of the index. */
     fields?: readonly [SearchFieldsOf<C>, ...SearchFieldsOf<C>[]]
     /** A filter beside the search, with the filter builder of `@ferrobase/client/schema`. */
-    where?: (row: RowRefs<C>) => RuleExpr
+    where?: (row: RowRefs<C>) => FilterExpr
     /** The order of the rows. Default: `id` descending (a ULID: newest first). */
     orderBy?: readonly SearchOrderTerm<C>[]
     /** The most rows (1 to 1000). Default: `DEFAULT_SEARCH_LIMIT`. */

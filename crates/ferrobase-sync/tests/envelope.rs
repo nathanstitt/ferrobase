@@ -317,7 +317,7 @@ async fn the_session_is_the_fingerprint_of_the_database_id_the_schema_version_an
     let server = start_with_schema_version(SCHEMA, no_hooks(), "a-schema-version").await;
     let ready = ready_of(&server, json!({"t": "hello", "protocol": 6, "token": token("alice")})).await;
     assert_eq!(ready["schemaVersion"], "a-schema-version");
-    let user = User { id: UserId::from(test_id("alice")), role: "member".into() };
+    let user = ferrobase_data::test_user(test_id("alice"), "member");
     let expected = session_fingerprint(server.database.database_id().unwrap(), "a-schema-version", &user, SessionKind::User, false);
     assert_eq!(ready["session"], expected.as_str());
 }
@@ -353,7 +353,7 @@ async fn the_session_differs_when_the_role_of_the_user_changes_between_two_conne
 
 #[test]
 fn the_fingerprint_differs_with_each_input() {
-    let alice = User { id: UserId::from(test_id("alice")), role: "member".into() };
+    let alice = ferrobase_data::test_user(test_id("alice"), "member");
     let print = |database: u64, schema: &str, user: &User| session_fingerprint(database, schema, user, SessionKind::User, false);
     let base = print(7, "schema-a", &alice);
     assert!(is_hex32(&base));
@@ -361,7 +361,7 @@ fn the_fingerprint_differs_with_each_input() {
     assert_ne!(base, print(8, "schema-a", &alice));
     assert_ne!(base, print(7, "schema-b", &alice));
     assert_ne!(base, print(7, "schema-a", &User { role: "admin".into(), ..alice.clone() }));
-    assert_ne!(base, print(7, "schema-a", &User { id: UserId::from(test_id("bob")), role: "member".into() }));
+    assert_ne!(base, print(7, "schema-a", &ferrobase_data::test_user(test_id("bob"), "member")));
     assert_ne!(base, session_fingerprint(7, "schema-a", &alice, SessionKind::User, true));
     assert_ne!(base, session_fingerprint(7, "schema-a", &alice, SessionKind::Impersonation, false));
 }
@@ -369,12 +369,12 @@ fn the_fingerprint_differs_with_each_input() {
 /// Each field is length-prefixed, so no split of the same bytes between two fields gives the same input.
 #[test]
 fn a_zero_byte_in_a_field_cannot_move_bytes_between_the_user_id_and_the_role() {
-    let one = User { id: UserId::from("a\0b"), role: "c".into() };
-    let two = User { id: UserId::from("a"), role: "b\0c".into() };
+    let one = ferrobase_data::test_user("a\0b", "c");
+    let two = ferrobase_data::test_user("a", "b\0c");
     let print = |schema: &str, user: &User| session_fingerprint(7, schema, user, SessionKind::User, false);
     assert_ne!(print("schema-a", &one), print("schema-a", &two));
-    let three = User { id: UserId::from("bc"), role: "d".into() };
-    let four = User { id: UserId::from("c"), role: "d".into() };
+    let three = ferrobase_data::test_user("bc", "d");
+    let four = ferrobase_data::test_user("c", "d");
     assert_ne!(print("schema-a", &three), print("schema-ab", &four));
 }
 

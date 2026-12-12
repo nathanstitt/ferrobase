@@ -47,15 +47,15 @@ fn pay() -> CollectionName {
 }
 
 fn alice() -> User {
-    User { id: test_id("alice").into(), role: "member".into() }
+    ferrobase_data::test_user(test_id("alice"), "member")
 }
 
 fn bob() -> User {
-    User { id: test_id("bob").into(), role: "member".into() }
+    ferrobase_data::test_user(test_id("bob"), "member")
 }
 
 fn carol() -> User {
-    User { id: test_id("carol").into(), role: "admin".into() }
+    ferrobase_data::test_user(test_id("carol"), "admin")
 }
 
 fn open_with(dir: &Path, hooks: ferrobase_data::HooksFactory) -> Database {
@@ -379,7 +379,7 @@ fn set_status(collection: &str, id: &str, status: &str) -> Op {
 }
 
 fn worker(id: &str) -> User {
-    User { id: id.into(), role: "worker".into() }
+    ferrobase_data::test_user(id, "worker")
 }
 
 /// For a user who cannot read the stored row, each write-protected field in `set` is checked whatever its

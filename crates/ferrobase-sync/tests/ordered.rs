@@ -85,7 +85,7 @@ async fn serve() -> TestServer {
 }
 
 fn user(id: &str) -> User {
-    User { id: id.into(), role: "member".into() }
+    ferrobase_data::test_user(id, "member")
 }
 
 fn alice() -> User {

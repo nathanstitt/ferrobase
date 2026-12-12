@@ -27,6 +27,9 @@ import {
     relation,
     type RelationSpec,
     type RuleExpr,
+    compileFilter,
+    not,
+    session,
     text,
     user,
 } from '../src/schema.ts'
@@ -420,6 +423,49 @@ describe('part 1b: field rules, inList and exists', () => {
                 rules: { read: (row): RuleExpr => exists(a, (other) => eq(other.key, row.key)) },
             })
             void defineSchema({ tree, a, b })
+        }
+        void unused
+    })
+})
+
+describe('session values (spec 1c, section 22a)', () => {
+    it('types session.mfa as a bool and session.kind as one of the four kinds, in a rule', () => {
+        const unused = () => {
+            const typed = defineSchema({
+                docs: collection({
+                    fields: { owner: relation('users'), kind: text() },
+                    rules: {
+                        read: (doc) => and(eq(doc.owner, user.id), eq(session.mfa, true)),
+                        update: () => or(eq(session.kind, 'api_token'), not(isNull(session.kind)), inList(session.kind, ['user', 'server'])),
+                    },
+                    fieldRules: { kind: { read: () => eq(session.kind, 'impersonation') } },
+                }),
+            })
+            // @ts-expect-error session.mfa is a bool
+            void eq(session.mfa, 'yes')
+            // @ts-expect-error session.kind is one of the four kinds
+            void eq(session.kind, 'admin')
+            // @ts-expect-error session.kind is one of the four kinds
+            void inList(session.kind, ['robot'])
+            // @ts-expect-error session has no other value
+            void session.verified
+            void typed
+        }
+        void unused
+    })
+
+    it('refuses session in a filter builder at compile time; a field of the row is the positive control', () => {
+        const unused = () => {
+            void compileFilter(schema.notes, (n) => eq(n.title, 'x'))
+            void compileFilter(schema.notes, (n) => and(eq(n.title, 'x'), not(eq(n.private, true))))
+            // @ts-expect-error a filter cannot read a session value
+            void compileFilter(schema.notes, () => eq(session.mfa, true))
+            // @ts-expect-error a filter cannot read a session value, also inside and
+            void compileFilter(schema.notes, (n) => and(eq(n.title, 'x'), eq(session.kind, 'user')))
+            // @ts-expect-error a filter cannot read a session value, also inside not and or
+            void compileFilter(schema.notes, (n) => or(eq(n.title, 'x'), not(inList(session.kind, ['user']))))
+            // @ts-expect-error a filter cannot read a session value as the operand of a field
+            void compileFilter(schema.notes, (n) => eq(n.title, session.kind))
         }
         void unused
     })

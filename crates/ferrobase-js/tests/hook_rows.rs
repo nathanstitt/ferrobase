@@ -42,7 +42,7 @@ fn open(dir: &std::path::Path) -> Database {
 }
 
 fn alice() -> User {
-    User { id: test_id("alice").into(), role: "member".into() }
+    ferrobase_data::test_user(test_id("alice"), "member")
 }
 
 fn collection(short: &str) -> CollectionName {

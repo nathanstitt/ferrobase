@@ -828,10 +828,10 @@ app ──R37 {code, clientVerifier}──► server: Session | Pending | {ident
 - **The kind `server` (ruling R-b).** Server code that acts as a user (sub-project 3a: `db.as(user)`, hooks, jobs) has no session. For it, `session.kind` is `server` and `session.mfa` is false. `User` of `ferrobase-data` gets the field `session`, and `User::server(id, role)` makes this value. No connection and no token has the kind `server`: `ready.auth.kind` never holds it. 3a adapts at its merge.
 
 - `@ferrobase/client/schema` exports `session`. As a condition, the compiled form is that of `_user`: `{"_session": {"mfa": {"_eq": true}}}`. Example: `read: (doc) => and(eq(doc.owner, user.id), eq(session.mfa, true))`.
-- The values are valid in a row rule and in a field rule. They are refused in a client filter (`invalid_expression`), as `_user` is.
-- Each value is fixed for the life of a connection. It compiles to SQL as a bound value and to the in-memory check, as `user.role` does. The differential tests get both.
+- The values are valid in a row rule and in a field rule. They are refused in a client filter (`invalid_expression`), as `_user` is. A pair of `_on` in `_exists` cannot hold one (the reader refuses it, and `defineSchema` too). The client types refuse `session` in the `where` of a filter (`FilterExpr`; plan Task 30), and `compileFilter` throws `unsupported_expression`, as for `user`.
+- Each value is fixed for the life of a connection. It compiles to SQL as a bound value and to the in-memory check, as `user.role` does. The differential tests get both. The hub takes the values from the kind and the MFA state of the identity of the token, whatever the authenticator put in `User.session`. `session.mfa` of an impersonation session is false also when its row says that a second factor was proved (`ready.auth.mfa` shows the row's value).
 - Both are in the session fingerprint (section 9.2). A change of `mfa` for a live session closes its sockets with 4004.
-- The compiled schema's `formatVersion` goes from 4 to 5. The binary reads only 5. The number is shared with the other lanes that are not merged (ruling R-a, section 9.1).
+- The compiled schema's `formatVersion` is 5. The binary reads only 5. The number is shared with the other lanes that are not merged (ruling R-a, section 9.1), so `_session` adds no new number (plan Correction 1).
 - `user.verified` is not added.
 
 ## 23. The audit log (D29)

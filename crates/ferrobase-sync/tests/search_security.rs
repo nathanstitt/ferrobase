@@ -20,7 +20,7 @@ fn no_hooks() -> HooksFactory {
 }
 
 fn bob() -> User {
-    User { id: test_id("bob").into(), role: "member".into() }
+    ferrobase_data::test_user(test_id("bob"), "member")
 }
 
 /// A server with the projects `p1` and `p2`.

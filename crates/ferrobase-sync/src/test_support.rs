@@ -28,7 +28,7 @@ use tokio::{
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async_with_config, tungstenite::Message};
 
 use crate::{
-    auth::{AuthRefusal, Authenticator, Binding, Identity, Scopes, SessionKind},
+    auth::{AuthRefusal, Authenticator, Binding, Identity, Scopes, SessionKind, session_user},
     limits::{HubConfig, Limits},
     protocol::PROTOCOL_VERSION,
     server::{Hub, router},
@@ -123,7 +123,7 @@ impl TestAuthenticator {
         let database = self.database.lock().unwrap_or_else(std::sync::PoisonError::into_inner).upgrade();
         let Some(database) = database else { return Err(AuthRefusal::Storage("the test authenticator has no database".into())) };
         let users = CollectionName::parse("users").map_err(|failure| AuthRefusal::Storage(failure.to_string()))?;
-        let lookup = User { id: user.into(), role: String::new() };
+        let lookup = User::server(user.into(), String::new());
         let own = Expr::Eq(Box::new(Expr::Field("id".into())), Box::new(Expr::Value(Scalar::Text(user.to_string()))));
         let snapshot = database.query(&lookup, &users, Some(&own)).map_err(|failure| AuthRefusal::Storage(failure.to_string()))?;
         Ok(snapshot.rows.into_iter().next().and_then(|mut row| match row.remove("role") {
@@ -150,7 +150,7 @@ impl Authenticator for TestAuthenticator {
             SessionKind::ApiToken => (Some(Scopes { read: true, write: true, admin: false }), Binding::ApiToken(token.to_string())),
             SessionKind::User | SessionKind::Impersonation => (None, Binding::Session(token.to_string())),
         };
-        Ok(Identity { user: User { id: user.into(), role }, kind, mfa, scopes, binding, expires_at: None })
+        Ok(Identity { user: session_user(user.into(), role, kind, mfa), kind, mfa, scopes, binding, expires_at: None })
     }
 
     fn access_token(&self, binding: &Binding) -> Result<(String, i64), AuthRefusal> {

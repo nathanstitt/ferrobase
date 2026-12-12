@@ -3740,7 +3740,7 @@ mod tests {
     }
 
     fn member() -> User {
-        User { id: crate::test_id("alice").into(), role: "member".into() }
+        crate::scalar::test_user(crate::test_id("alice"), "member")
     }
 
     #[test]

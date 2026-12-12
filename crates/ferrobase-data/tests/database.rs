@@ -73,7 +73,7 @@ pub fn open(dir: &Path) -> Database {
 }
 
 fn alice() -> User {
-    User { id: test_id("alice").into(), role: "member".into() }
+    ferrobase_data::test_user(test_id("alice"), "member")
 }
 
 #[test]
@@ -241,7 +241,7 @@ fn insert(id: &str, title: &str, private: bool, owner: &str) -> Op {
 }
 
 fn bob() -> User {
-    User { id: test_id("bob").into(), role: "member".into() }
+    ferrobase_data::test_user(test_id("bob"), "member")
 }
 
 /// Opens a database that records each commit.
@@ -723,7 +723,7 @@ fn a_nocase_column_still_compares_by_bytes_in_a_query() {
     let (db, _) = open_notes_table(dir.path(), NOCASE_MIGRATION);
     db.write(&alice(), vec![insert(&test_id("n1"), "B", true, &test_id("alice"))]).unwrap();
     // The read rule is `private = false OR owner = user.id`: the id in lower case is not the id.
-    let lower = User { id: test_id("alice").to_lowercase().into(), role: "member".into() };
+    let lower = ferrobase_data::test_user(test_id("alice").to_lowercase(), "member");
     assert_eq!(db.query(&lower, &notes(), None).unwrap().rows.len(), 0);
     let title = |op: fn(Box<Expr>, Box<Expr>) -> Expr, value: &str| {
         op(Box::new(Expr::Field("title".into())), Box::new(Expr::Value(Scalar::Text(value.into()))))
@@ -1958,7 +1958,7 @@ fn team(collection: &str) -> CollectionName {
 }
 
 fn root() -> User {
-    User { id: test_id("root").into(), role: "admin".into() }
+    ferrobase_data::test_user(test_id("root"), "admin")
 }
 
 /// A database with projects p1 and p2, and alice a member of p1 (m_alice).

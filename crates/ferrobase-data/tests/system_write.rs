@@ -9,7 +9,7 @@ use ferrobase_data::{Op, User, Value, WriteError};
 use rusqlite::OptionalExtension;
 
 fn alice() -> User {
-    User { id: id("alice").into(), role: "member".into() }
+    ferrobase_data::test_user(id("alice"), "member")
 }
 
 fn count(db: &ferrobase_data::Database, sql: &'static str) -> i64 {
