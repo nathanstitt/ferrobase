@@ -225,13 +225,17 @@ fn each_dropped_shadow_table_differs_and_the_repair_makes_the_index_again() {
 }
 
 /// Bytes that are not the engine's: the blocks of the index, and the record that describes their structure (the
-/// block with id 10 in FTS5's data table).
+/// block with id 10 in FTS5's data table). The bytes are fixed, so each run checks the same index. The structure
+/// record has a cookie of 0, 1 level, 1 segment, a write counter of 0, and a level with no segment to merge and
+/// 2147483647 segments: FTS5 reserves memory for that count before it compares it with the count of segments.
 #[test]
 fn garbage_blocks_and_a_garbage_structure_record_differ_and_the_repair_makes_the_index_again() {
     let data = &engine().names(NOTES).shadow_tables[0];
-    for (case, condition) in [("blocks", r#""id" > 10"#), ("structure", r#""id" = 10"#)] {
+    let blocks = format!("X'{}'", "A5".repeat(40));
+    let cases = [("blocks", r#""id" > 10"#, blocks.as_str()), ("structure", r#""id" = 10"#, "X'000000000101000087FFFFFF7F'")];
+    for (case, condition, bytes) in cases {
         let fixture = fixture();
-        fixture.sql(&format!(r#"UPDATE "{data}" SET "block" = randomblob(40) WHERE {condition};"#));
+        fixture.sql(&format!(r#"UPDATE "{data}" SET "block" = {bytes} WHERE {condition};"#));
         let check = fixture.reindex(&["--check"]);
         assert_eq!(
             (check.code, check.stdout.as_str()),
