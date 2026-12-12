@@ -189,7 +189,7 @@
                 "rust: function useShownUser(): string | null {",
                 "babel: function useShownUser() {"
             ],
-            "rust_hash": "24683cc6945d198c"
+            "rust_hash": "b146c287b7ebccfc"
         }
     },
     "example/lib/db.ts": {

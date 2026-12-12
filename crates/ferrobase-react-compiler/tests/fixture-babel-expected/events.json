@@ -1411,7 +1411,7 @@
         {
             "kind": "compiled",
             "function": [
-                18,
+                19,
                 1
             ],
             "name": "useShownUser",
@@ -1420,7 +1420,7 @@
         {
             "kind": "compiled",
             "function": [
-                22,
+                23,
                 16
             ],
             "name": "Layout",
@@ -1661,6 +1661,44 @@
             ],
             "name": "NotesScreen",
             "memoSlots": 101
+        }
+    ],
+    "example/app/invite.tsx": [
+        {
+            "kind": "compiled",
+            "function": [
+                28,
+                1
+            ],
+            "name": "useInviteToken",
+            "memoSlots": 1
+        },
+        {
+            "kind": "compiled",
+            "function": [
+                39,
+                1
+            ],
+            "name": "useAcceptInvite",
+            "memoSlots": 10
+        },
+        {
+            "kind": "compiled",
+            "function": [
+                65,
+                1
+            ],
+            "name": "Problem",
+            "memoSlots": 2
+        },
+        {
+            "kind": "compiled",
+            "function": [
+                75,
+                16
+            ],
+            "name": "Invite",
+            "memoSlots": 18
         }
     ],
     "example/app/memo.tsx": [

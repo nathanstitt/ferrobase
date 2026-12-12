@@ -105,6 +105,7 @@ e2e-native/fixture/lib/platform.web.ts
 e2e-native/fixture/lib/render-log.ts
 example/app/_layout.tsx
 example/app/index.tsx
+example/app/invite.tsx
 example/app/memo.tsx
 example/app/sign-in.tsx
 example/lib/auth.ts
