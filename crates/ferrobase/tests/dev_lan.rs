@@ -288,7 +288,9 @@ async fn the_secret_rules_hold_on_the_lan_listener() {
 }
 
 /// What a socket does after a `hello`: the first frame (`Some(text)`), the close code (`Err(Some(code))`), or the end.
-async fn first_answer(socket: &mut tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>) -> Result<String, Option<u16>> {
+async fn first_answer(
+    socket: &mut tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
+) -> Result<String, Option<u16>> {
     loop {
         match tokio::time::timeout(HANG_GUARD, socket.next()).await.expect("no answer within the hang guard") {
             Some(Ok(Message::Close(close))) => return Err(close.map(|close| u16::from(close.code))),

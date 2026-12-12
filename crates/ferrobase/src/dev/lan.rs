@@ -130,7 +130,9 @@ impl Lan {
         let mut warnings = Vec::new();
         for device in &self.devices {
             if *device == self.address {
-                warnings.push(format!("--device {device} is the address of this listener (--lan): no phone has it, so no phone can connect from it"));
+                warnings.push(format!(
+                    "--device {device} is the address of this listener (--lan): no phone has it, so no phone can connect from it"
+                ));
             } else if device.is_ipv4() != self.address.is_ipv4() {
                 warnings.push(format!(
                     "--device {device} is of the other IP family than --lan {}: a phone reaches this listener by its own family only",
@@ -141,7 +143,8 @@ impl Lan {
             if let IpAddr::V4(v4) = device {
                 match v4.octets()[3] {
                     0 => warnings.push(format!("--device {device} ends in .0: it looks like the network address of a subnet, not a phone")),
-                    255 => warnings.push(format!("--device {device} ends in .255: it looks like the broadcast address of a subnet, not a phone")),
+                    255 => warnings
+                        .push(format!("--device {device} ends in .255: it looks like the broadcast address of a subnet, not a phone")),
                     _ => {}
                 }
             }
@@ -283,7 +286,9 @@ mod tests {
     fn odd_devices_get_a_warning_and_stay_accepted() {
         let lan = |devices: &[&str]| parse(Some("192.168.1.2"), &texts(devices), false).unwrap().unwrap();
         assert!(lan(&["192.168.1.7"]).warnings().is_empty());
-        for (device, word) in [("192.168.1.0", "network"), ("192.168.1.255", "broadcast"), ("192.168.1.2", "this listener"), ("fd00::7", "family")] {
+        for (device, word) in
+            [("192.168.1.0", "network"), ("192.168.1.255", "broadcast"), ("192.168.1.2", "this listener"), ("fd00::7", "family")]
+        {
             let warnings = lan(&[device]).warnings();
             assert_eq!(warnings.len(), 1, "{device}: {warnings:?}");
             assert!(warnings[0].contains(word) && warnings[0].contains(device), "{device}: {warnings:?}");
