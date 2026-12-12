@@ -616,3 +616,47 @@ async fn a_live_session_has_its_connection_in_the_index() {
     assert_eq!(ready["t"], "ready", "{ready}");
     assert_eq!(auth.hub().session_connections(&signed.session), 1);
 }
+
+/// The secret of an R25 answer of `bearer`, and the R26 of its code now: the enrolment of the acting session.
+async fn enrol_with(scene: &Scene, token: &str) -> Vec<u8> {
+    let bearer = scene.auth.http().with_bearer(token);
+    let started = bearer.post("/api/auth/mfa/enrol/start", &json!({})).await;
+    assert_eq!(started.status, 200, "{started:?}");
+    let secret = data_encoding::BASE32_NOPAD.decode(started.json()["secret"].as_str().expect("secret").as_bytes()).expect("base32");
+    let step = u64::try_from(scene.auth.clock().now_ms().div_euclid(30_000)).expect("a step");
+    let code = format!("{:06}", ferrobase_auth::totp::code_at(&secret, step));
+    let done = bearer.post("/api/auth/mfa/enrol/confirm", &json!({"code": code})).await;
+    assert_eq!(done.status, 200, "{done:?}");
+    secret
+}
+
+/// Spec 18 and 29a, MFA enabled by the user (R26): the acting session's socket closes with 4004 and the session stays;
+/// the new `ready.auth.mfa` is true. A's other session stays open.
+#[tokio::test]
+async fn revoke_mfa_enabled() {
+    let mut scene = Scene::start(SettingsPatch::default()).await;
+    let token = scene.a1.signed.access_token.clone();
+    enrol_with(&scene, &token).await;
+    assert_revoked(&mut scene, a1, 4004, false).await;
+    let (_client, ready) = Client::connect_with_token(scene.auth.port(), &token).await;
+    assert_eq!((ready["t"].as_str(), &ready["auth"]["mfa"]), (Some("ready"), &json!(true)), "{ready}");
+    assert_open(&mut scene, a2).await;
+}
+
+/// Spec 29a, MFA disabled by the user (R27): the acting session's socket closes with 4004; the new `ready.auth.mfa` is
+/// false.
+#[tokio::test]
+async fn revoke_mfa_disabled() {
+    let mut scene = Scene::start(SettingsPatch::default()).await;
+    let token = scene.a1.signed.access_token.clone();
+    enrol_with(&scene, &token).await;
+    assert_revoked(&mut scene, a1, 4004, false).await;
+    let (mut client, ready) = Client::connect_with_token(scene.auth.port(), &token).await;
+    assert_eq!(ready["auth"]["mfa"], true, "{ready}");
+    let off = scene.auth.http().with_bearer(&token).post("/api/auth/mfa/disable", &json!({})).await;
+    assert_eq!(off.status, 204, "{off:?}");
+    assert_eq!(client.close_before_pong().await, Some(4004));
+    let (_client, ready) = Client::connect_with_token(scene.auth.port(), &token).await;
+    assert_eq!((ready["t"].as_str(), &ready["auth"]["mfa"]), (Some("ready"), &json!(false)), "{ready}");
+    assert_open(&mut scene, a2).await;
+}

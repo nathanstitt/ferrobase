@@ -1,21 +1,658 @@
-//! The step after a first factor (spec 19; decision P12). This module is the only place that builds
-//! [`Grant::FirstFactorDone`]. Task 25 adds the pending step and the policy: then a user with a second factor, or with
-//! "require MFA" on, gets a pending step here and no session.
-use ferrobase_data::UserId;
+//! The step after a first factor and the MFA policy (spec 18, 19; decision P12). This module is the only place that
+//! builds the grants of a sign-in by a factor: the first factor when no second factor is necessary, and the second
+//! factor of a pending step. After a correct first factor, a user with a complete TOTP enrolment gets a pending step
+//! `mfa_verify`, else a user gets a pending step `mfa_enrol` while the org setting `requireMfa` is on, else a session;
+//! the decision and its write are one transaction. A pending step is a row of `_pending`, not a session: only R24 to R26
+//! take its token, each for its purpose, and 5 wrong codes end it.
+use std::fmt;
+
+use data_encoding::BASE32_NOPAD;
+use ferrobase_data::{UserId, WriteError};
 use ferrobase_sync::auth::SessionKind;
+use rusqlite::{OptionalExtension as _, Transaction, params};
+use serde::Serialize;
+use serde_json::{Value, json};
+use subtle::ConstantTimeEq as _;
+use zeroize::Zeroizing;
 
 use crate::{
-    AuthResult,
-    service::{Auth, Request, SignedIn},
-    sessions::{Grant, NewSession},
+    AuthError, AuthResult,
+    events::{EventFields, Source, record_in},
+    mail::MailKind,
+    random, recovery,
+    secrets::{WrapLabel, row_parts},
+    service::{Auth, Caller, PendingAnswer, PendingPurpose, Request, SessionAnswer, SignedIn},
+    sessions::{Grant, NewSession, Started, source_of, storage, user_row},
+    throttle::{LimitClass, ThrottleKey},
+    totp,
 };
 
-/// The result of a correct first factor of `user` with `method`: a session (no second factor exists before Task 24).
+/// The prefix of a pending token (spec 7).
+pub const PENDING_PREFIX: &str = "fb_mfa_";
+
+/// The length of a pending token: the prefix and 32 random bytes in base64url.
+pub const PENDING_TOKEN_BYTES: usize = PENDING_PREFIX.len() + 43;
+
+/// The wrong codes that end a pending step (spec 14.2, class P).
+pub const PENDING_TRIES: i64 = 5;
+
+/// The table of the pending steps: also the table name in the associated data of a sealed enrolment secret.
+const PENDING_TABLE: &str = "_pending";
+
+/// A second factor (spec 18): a TOTP code, or a recovery code.
+#[derive(Clone, Copy)]
+pub enum SecondFactor<'a> {
+    /// Six digits of TOTP.
+    Totp(&'a str),
+    /// A recovery code, `N-XXXXX-XXXXX` or another form of it.
+    Recovery(&'a str),
+}
+
+impl fmt::Debug for SecondFactor<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Totp(_) => "Totp(..)",
+            Self::Recovery(_) => "Recovery(..)",
+        })
+    }
+}
+
+/// Who enrols (R25, R26): the token of a pending step `mfa_enrol`, or the caller of a session.
+#[derive(Clone, Copy)]
+pub enum EnrolWho<'a> {
+    /// A pending step.
+    Pending(&'a str),
+    /// A session.
+    Caller(&'a Caller),
+}
+
+/// The answer of R25: the new secret in base32, and its `otpauth://` URL. It is shown one time.
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EnrolStart {
+    /// The secret, base32 with no padding.
+    pub secret: String,
+    /// The `otpauth://totp/…` URL of spec 18.
+    pub otpauth_url: String,
+}
+
+impl fmt::Debug for EnrolStart {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EnrolStart").finish_non_exhaustive()
+    }
+}
+
+/// The answer of R26.
+pub enum EnrolDone {
+    /// With a pending step: the session, and the 10 recovery codes.
+    Session {
+        /// The session.
+        session: Box<SessionAnswer>,
+        /// The recovery codes, shown one time.
+        recovery_codes: Vec<String>,
+    },
+    /// With a session: the 10 recovery codes.
+    Codes(Vec<String>),
+}
+
+impl fmt::Debug for EnrolDone {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Session { .. } => "EnrolDone::Session(..)",
+            Self::Codes(_) => "EnrolDone::Codes(..)",
+        })
+    }
+}
+
+fn pending_expired() -> AuthError {
+    AuthError::new("pending_expired", 401, "the pending step is unknown, expired or used up; sign in again")
+}
+
+fn invalid_code() -> AuthError {
+    AuthError::new("invalid_code", 401, "the code is wrong, used or expired")
+}
+
+fn already_enrolled() -> AuthError {
+    AuthError::new("already_enrolled", 409, "the user has a complete TOTP enrolment")
+}
+
+fn reauth_second_factor() -> AuthError {
+    AuthError::new("reauth_required", 403, "the route needs a proof of the second factor in the last minutes; call /reauth")
+}
+
+fn sealing(error: AuthError) -> WriteError {
+    WriteError::Storage(error.message)
+}
+
+/// The text of `purpose` in `_pending.purpose`.
+fn purpose_text(purpose: PendingPurpose) -> &'static str {
+    match purpose {
+        PendingPurpose::MfaVerify => "mfa_verify",
+        PendingPurpose::MfaEnrol => "mfa_enrol",
+    }
+}
+
+/// The hash of a pending token. A text that is not of the form of a pending token is an unknown step.
+fn pending_hash(token: &str) -> AuthResult<[u8; 32]> {
+    if !token.starts_with(PENDING_PREFIX) || token.len() > PENDING_TOKEN_BYTES {
+        return Err(pending_expired());
+    }
+    Ok(random::sha256(token))
+}
+
+/// The associated data of the sealed secret of an enrolment step: its hash, its user and its purpose (review 24, item 4).
+fn pending_row(hash: &[u8], user: &str) -> Vec<u8> {
+    row_parts(&[hash, user.as_bytes(), purpose_text(PendingPurpose::MfaEnrol).as_bytes()])
+}
+
+/// A row of `_pending` that did not expire.
+struct PendingRow {
+    user: String,
+    method: String,
+    secret: Option<Vec<u8>>,
+}
+
+/// The pending step of `hash` at `now`, when it exists, did not expire, and has the purpose `purpose`.
+fn pending_in(conn: &rusqlite::Connection, hash: &[u8], now: i64, purpose: PendingPurpose) -> rusqlite::Result<Option<PendingRow>> {
+    conn.query_row(
+        "SELECT user, method, secret FROM _pending WHERE hash = ?1 AND expires_at > ?2 AND purpose = ?3",
+        params![hash, now, purpose_text(purpose)],
+        |row| Ok(PendingRow { user: row.get(0)?, method: row.get(1)?, secret: row.get(2)? }),
+    )
+    .optional()
+}
+
+/// One wrong code of the pending step `hash`: the count goes up, and the 5th ends the step (class P).
+fn wrong_code_in(tx: &Transaction<'_>, hash: &[u8]) -> rusqlite::Result<()> {
+    tx.execute("UPDATE _pending SET tries = tries + 1 WHERE hash = ?1", [hash])?;
+    tx.execute("DELETE FROM _pending WHERE hash = ?1 AND tries >= ?2", params![hash, PENDING_TRIES])?;
+    Ok(())
+}
+
+/// True when `user` has a complete TOTP enrolment.
+fn enrolled_in(conn: &rusqlite::Connection, user: &str) -> rusqlite::Result<bool> {
+    conn.query_row("SELECT EXISTS (SELECT 1 FROM _totp WHERE user = ?1 AND confirmed_at IS NOT NULL)", [user], |row| row.get(0))
+}
+
+/// The pending step that a correct first factor of `user` needs (spec 19.1): `mfa_verify` with a complete enrolment,
+/// else `mfa_enrol` while `requireMfa` is on, else none.
+fn purpose_in(tx: &rusqlite::Connection, user: &str) -> rusqlite::Result<Option<PendingPurpose>> {
+    if enrolled_in(tx, user)? {
+        return Ok(Some(PendingPurpose::MfaVerify));
+    }
+    Ok(require_mfa_in(tx)?.then_some(PendingPurpose::MfaEnrol))
+}
+
+/// The org setting `requireMfa` (spec 19.2), read in the caller's transaction.
+fn require_mfa_in(tx: &rusqlite::Connection) -> rusqlite::Result<bool> {
+    let value: Option<String> = tx.query_row("SELECT value FROM _settings WHERE key = 'requireMfa'", [], |row| row.get(0)).optional()?;
+    Ok(value.as_deref() == Some("true"))
+}
+
+/// True when the last proof of the session `caller` had the second factor (review 24, item 2): its `mfa_at` is set and
+/// not older than its `proved_at`. A sign-in through R24 or R26 sets both; a step-up with the password only (R8) sets
+/// `proved_at` alone.
+fn second_factor_proof_in(tx: &rusqlite::Connection, caller: &Caller) -> rusqlite::Result<bool> {
+    let found: Option<(Option<i64>, i64)> = tx
+        .query_row(
+            "SELECT mfa_at, proved_at FROM _sessions WHERE id = ?1 AND user = ?2 AND ended_at IS NULL",
+            params![caller.session, caller.user.as_str()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    Ok(found.is_some_and(|(mfa_at, proved_at)| mfa_at.is_some_and(|mfa_at| mfa_at >= proved_at)))
+}
+
+/// The refusal of R28 for `caller`, if any: no complete enrolment, or no proof of the second factor.
+fn new_codes_refusal(conn: &rusqlite::Connection, caller: &Caller) -> rusqlite::Result<Option<AuthError>> {
+    if !enrolled_in(conn, caller.user.as_str())? {
+        return Ok(Some(AuthError::new("not_found", 404, "the user has no TOTP enrolment")));
+    }
+    Ok((!second_factor_proof_in(conn, caller)?).then(reauth_second_factor))
+}
+
+/// What [`after_first_factor`] decided in its transaction.
+enum Decided {
+    Session(Started),
+    Pending(PendingPurpose, i64),
+}
+
+/// The result of a correct first factor of `user` with `method` (spec 19.1; decision P12): a pending step when the
+/// user has a complete TOTP enrolment (`mfa_verify`) or `requireMfa` is on (`mfa_enrol`), else a session. The decision
+/// and its row are one transaction, so an enrolment that completes at the same time cannot be skipped. Each sign-in
+/// path calls it; none skips it.
 ///
 /// # Errors
 ///
-/// The errors of [`Auth::start_session`].
+/// `invalid_credentials` when the user is gone, `user_disabled`, `storage`.
 pub(crate) fn after_first_factor(auth: &Auth, user: &UserId, method: &str, request: &Request<'_>) -> AuthResult<SignedIn> {
-    auth.start_session(Grant::FirstFactorDone, NewSession { user, kind: SessionKind::User, method, mfa: false, request, actor: None })
-        .map(SignedIn::Session)
+    let new = NewSession { user, kind: SessionKind::User, method, mfa: false, request, actor: None };
+    let prepared = auth.prepare_session(Grant::FirstFactorDone, new)?;
+    let token = random::token(PENDING_PREFIX)?;
+    let hash = random::sha256(&token);
+    let now = auth.timer.now_ms();
+    let until = |minutes: u32| now.saturating_add(i64::from(minutes) * 60_000);
+    let (verify_until, enrol_until) = (until(auth.settings.mfa_verify_minutes), until(auth.settings.mfa_enrol_minutes));
+    let method = method.to_string();
+    let (_, (decided, prepared)) = auth
+        .db
+        .system_write(Vec::new(), move |tx| {
+            let Some(purpose) = purpose_in(tx, prepared.user())? else {
+                let started = prepared.insert(tx)?;
+                return Ok((Decided::Session(started), prepared));
+            };
+            match user_row(tx, prepared.user())? {
+                None => return Ok((Decided::Session(Started::Gone), prepared)),
+                Some((_, true)) => return Ok((Decided::Session(Started::Disabled), prepared)),
+                Some(_) => {}
+            }
+            let expires_at = if purpose == PendingPurpose::MfaVerify { verify_until } else { enrol_until };
+            tx.execute(
+                "INSERT INTO _pending (hash, user, purpose, method, tries, secret, created_at, expires_at) \
+                 VALUES (?1, ?2, ?3, ?4, 0, NULL, ?5, ?6)",
+                params![hash.as_slice(), prepared.user(), purpose_text(purpose), method, now, expires_at],
+            )?;
+            Ok((Decided::Pending(purpose, expires_at), prepared))
+        })
+        .map_err(storage)?;
+    match decided {
+        Decided::Session(started) => prepared.finish(started).map(SignedIn::Session),
+        Decided::Pending(purpose, expires_at) => Ok(SignedIn::Pending(PendingAnswer { token: token.to_string(), purpose, expires_at })),
+    }
+}
+
+/// What a check of a second factor found in its transaction.
+enum Checked {
+    /// The step is gone, expired, of another purpose, of another user, or its secret changed.
+    Expired,
+    /// The user is disabled; nothing changed.
+    Disabled,
+    /// A wrong code; it counted.
+    Wrong,
+    /// The session started; with a recovery code, true.
+    Done(Started, bool),
+}
+
+/// A recovery code that [`recovery::check`] found right: its index and its hash, to mark in the transaction.
+type RecoveryRow = Option<(i64, String)>;
+
+impl Auth {
+    /// R24 (spec 19.1): the second factor of a pending step `mfa_verify`. A right TOTP code (its step is marked) or a
+    /// recovery code (its row is marked, with the event `mfa.recovery_used` and a notice mail) ends the step and starts
+    /// the session with `mfa_at`, in one transaction. A wrong code counts, and the 5th ends the step (class P); each is
+    /// the event `sign_in.failed`. A wrong code, a recovery code whose index has no row and a used one give one answer.
+    ///
+    /// # Errors
+    ///
+    /// `pending_expired`, `invalid_code`, `user_disabled`, `busy`, `storage`.
+    pub async fn mfa_verify(&self, pending: &str, proof: SecondFactor<'_>, request: &Request<'_>) -> AuthResult<SessionAnswer> {
+        let hash = pending_hash(pending)?;
+        let now = self.timer.now_ms();
+        let row = self
+            .blocking(move |auth| auth.db.auth_read(move |conn| pending_in(conn, &hash, now, PendingPurpose::MfaVerify)).map_err(storage))
+            .await?
+            .ok_or_else(pending_expired)?;
+        let user = UserId::from(row.user.clone());
+        let (code, recovery): (Option<Zeroizing<String>>, Option<RecoveryRow>) = match proof {
+            SecondFactor::Totp(code) => (Some(Zeroizing::new(code.to_string())), None),
+            SecondFactor::Recovery(code) => (None, Some(recovery::check(self, &user, code).await?)),
+        };
+        let method = if code.is_some() { "totp" } else { "recovery_code" };
+        let new = NewSession { user: &user, kind: SessionKind::User, method: &row.method, mfa: true, request, actor: None };
+        let prepared = self.prepare_session(Grant::SecondFactorDone, new)?;
+        let source = source_of(request);
+        let (checked, prepared) = self
+            .blocking(move |auth| {
+                let now = auth.timer.now_ms();
+                // The master key is read on the writer, where a rotation swaps it (plan Correction 22).
+                let service = auth.arc()?;
+                auth.db
+                    .system_write(Vec::new(), move |tx| {
+                        let user = UserId::from(prepared.user().to_string());
+                        if pending_in(tx, &hash, now, PendingPurpose::MfaVerify)?.is_none_or(|again| again.user != user.as_str()) {
+                            return Ok((Checked::Expired, prepared));
+                        }
+                        match user_row(tx, user.as_str())? {
+                            None => return Ok((Checked::Expired, prepared)),
+                            Some((_, true)) => return Ok((Checked::Disabled, prepared)),
+                            Some(_) => {}
+                        }
+                        let right = match (&code, &recovery) {
+                            (Some(code), _) => {
+                                let master = service.master();
+                                totp::verify_and_mark(tx, master.wrap_key(WrapLabel::Totp), &user, code, now).map_err(sealing)?
+                            }
+                            (None, Some(Some((index, stored)))) => recovery::mark_in(tx, user.as_str(), *index, stored, now)?,
+                            (None, _) => false,
+                        };
+                        if !right {
+                            wrong_code_in(tx, &hash)?;
+                            return Ok((Checked::Wrong, prepared));
+                        }
+                        tx.execute("DELETE FROM _pending WHERE hash = ?1", [hash.as_slice()])?;
+                        let started = prepared.insert(tx)?;
+                        let recovered = recovery.is_some();
+                        if recovered {
+                            let left = recovery::left_in(tx, user.as_str())?;
+                            let fields = EventFields {
+                                at: now,
+                                user: Some(user.as_str()),
+                                actor: None,
+                                session: Some(prepared.id()),
+                                api_token: None,
+                                source: &source,
+                                detail: json!({"codesLeft": left}),
+                            };
+                            record_in(tx, "mfa.recovery_used", fields)?;
+                        }
+                        Ok((Checked::Done(started, recovered), prepared))
+                    })
+                    .map(|(_, done)| done)
+                    .map_err(storage)
+            })
+            .await?;
+        match checked {
+            Checked::Expired => Err(pending_expired()),
+            Checked::Disabled => prepared.finish(Started::Disabled),
+            Checked::Wrong => {
+                self.failed_first_factor(&row.user, method, json!({"purpose": "mfa"}), source_of(request)).await;
+                Err(invalid_code())
+            }
+            Checked::Done(started, recovered) => {
+                let answer = prepared.finish(started)?;
+                if recovered && let Some(email) = &answer.user.email {
+                    self.send_mail(self.notice_mail(MailKind::RecoveryUsed, email));
+                }
+                Ok(answer)
+            }
+        }
+    }
+
+    /// R25 (spec 18): a new secret for an enrolment. With a pending step `mfa_enrol`, it is kept sealed in the step's
+    /// row, bound to its hash, user and purpose; with a session (the route checks step-up), in a `_totp` row with
+    /// `confirmed_at` null, and the count of wrong codes of R26 starts again. A user with a complete enrolment gets
+    /// `already_enrolled`.
+    ///
+    /// # Errors
+    ///
+    /// `pending_expired`, `already_enrolled`, `storage`.
+    pub fn mfa_enrol_start(&self, who: EnrolWho<'_>) -> AuthResult<EnrolStart> {
+        let secret = totp::new_secret()?;
+        let now = self.timer.now_ms();
+        let auth = self.arc()?;
+        let kept = secret.clone();
+        let user = match who {
+            EnrolWho::Pending(token) => {
+                let hash = pending_hash(token)?;
+                let (_, found) = self
+                    .db
+                    .system_write(Vec::new(), move |tx| {
+                        let Some(row) = pending_in(tx, &hash, now, PendingPurpose::MfaEnrol)? else { return Ok(Err(pending_expired())) };
+                        if enrolled_in(tx, &row.user)? {
+                            return Ok(Err(already_enrolled()));
+                        }
+                        let master = auth.master();
+                        let sealed = master
+                            .wrap_key(WrapLabel::Totp)
+                            .seal(PENDING_TABLE, &pending_row(&hash, &row.user), kept.as_slice())
+                            .map_err(sealing)?;
+                        tx.execute("UPDATE _pending SET secret = ?1 WHERE hash = ?2", params![sealed, hash.as_slice()])?;
+                        Ok(Ok(row.user))
+                    })
+                    .map_err(storage)?;
+                found?
+            }
+            EnrolWho::Caller(caller) => {
+                let user = caller.user.clone();
+                let (_, stored) = self
+                    .db
+                    .system_write(Vec::new(), move |tx| {
+                        let master = auth.master();
+                        Ok(totp::store(tx, master.wrap_key(WrapLabel::Totp), &user, kept.as_slice(), None))
+                    })
+                    .map_err(storage)?;
+                stored?;
+                self.throttle.clear(LimitClass::P, &enrol_key(&caller.user));
+                caller.user.to_string()
+            }
+        };
+        let view = self.user_view(&user)?;
+        let account = view.email.or(view.username).unwrap_or(user);
+        Ok(EnrolStart {
+            secret: BASE32_NOPAD.encode(secret.as_slice()),
+            otpauth_url: totp::otpauth_url(&self.settings.issuer_name, &account, secret.as_slice()),
+        })
+    }
+
+    /// R26 (spec 18): one right code completes the enrolment, with the code's step as `last_step`, and gives 10
+    /// recovery codes, with the event `mfa.enabled`. With a pending step `mfa_enrol`, the step ends and the session
+    /// starts with `mfa_at`. With a session, its `mfa_at` is set and its sockets close with 4004 (spec 29a). A wrong
+    /// code counts, and the 5th ends the step (class P; review 24, item 3).
+    ///
+    /// # Errors
+    ///
+    /// `pending_expired`, `invalid_code`, `already_enrolled`, `user_disabled`, `busy`, `storage`.
+    pub async fn mfa_enrol_confirm(&self, who: EnrolWho<'_>, code: &str, request: &Request<'_>) -> AuthResult<EnrolDone> {
+        match who {
+            EnrolWho::Pending(token) => self.enrol_confirm_pending(token, code, request).await,
+            EnrolWho::Caller(caller) => self.enrol_confirm_session(caller, code).await.map(EnrolDone::Codes),
+        }
+    }
+
+    /// R26 with a pending step.
+    async fn enrol_confirm_pending(&self, token: &str, code: &str, request: &Request<'_>) -> AuthResult<EnrolDone> {
+        let hash = pending_hash(token)?;
+        let now = self.timer.now_ms();
+        let row = self
+            .blocking(move |auth| auth.db.auth_read(move |conn| pending_in(conn, &hash, now, PendingPurpose::MfaEnrol)).map_err(storage))
+            .await?
+            .ok_or_else(pending_expired)?;
+        let secret = match &row.secret {
+            Some(sealed) => Some(self.master().wrap_key(WrapLabel::Totp).open(PENDING_TABLE, &pending_row(&hash, &row.user), sealed)?),
+            None => None,
+        };
+        // A wrong code (or no secret: R25 did not run) counts before the 10 hashes of the codes run.
+        let Some(secret) = secret.filter(|secret| totp::matched_step(secret, code, now, None).is_some()) else {
+            self.blocking(move |auth| auth.db.system_write(Vec::new(), move |tx| Ok(wrong_code_in(tx, &hash)?)).map_err(storage)).await?;
+            self.failed_first_factor(&row.user, "totp", json!({"purpose": "enrol"}), source_of(request)).await;
+            return Err(invalid_code());
+        };
+        let (codes, rows) = recovery::hash_set(self).await?;
+        let user = UserId::from(row.user.clone());
+        let new = NewSession { user: &user, kind: SessionKind::User, method: &row.method, mfa: true, request, actor: None };
+        let prepared = self.prepare_session(Grant::SecondFactorDone, new)?;
+        let (code, source, sealed) = (Zeroizing::new(code.to_string()), source_of(request), row.secret.clone());
+        let (checked, prepared) = self
+            .blocking(move |auth| {
+                let now = auth.timer.now_ms();
+                // The master key is read on the writer, where a rotation swaps it (plan Correction 22).
+                let service = auth.arc()?;
+                auth.db
+                    .system_write(Vec::new(), move |tx| {
+                        let user = UserId::from(prepared.user().to_string());
+                        let again = pending_in(tx, &hash, now, PendingPurpose::MfaEnrol)?;
+                        // The same step with the same secret: R25 did not run again in the meantime.
+                        if again.is_none_or(|again| again.user != user.as_str() || again.secret != sealed) {
+                            return Ok((Checked::Expired, prepared));
+                        }
+                        match user_row(tx, user.as_str())? {
+                            None => return Ok((Checked::Expired, prepared)),
+                            Some((_, true)) => return Ok((Checked::Disabled, prepared)),
+                            Some(_) => {}
+                        }
+                        let master = service.master();
+                        if !totp::confirm(tx, master.wrap_key(WrapLabel::Totp), &user, &secret, &code, now).map_err(sealing)? {
+                            wrong_code_in(tx, &hash)?;
+                            return Ok((Checked::Wrong, prepared));
+                        }
+                        recovery::write_set_in(tx, user.as_str(), &rows)?;
+                        tx.execute("DELETE FROM _pending WHERE hash = ?1", [hash.as_slice()])?;
+                        let started = prepared.insert(tx)?;
+                        mfa_event(tx, "mfa.enabled", user.as_str(), Some(prepared.id()), &source, now)?;
+                        Ok((Checked::Done(started, false), prepared))
+                    })
+                    .map(|(_, done)| done)
+                    .map_err(storage)
+            })
+            .await?;
+        match checked {
+            Checked::Expired => Err(pending_expired()),
+            Checked::Disabled => Err(prepared.finish(Started::Disabled).err().unwrap_or_else(pending_expired)),
+            Checked::Wrong => Err(invalid_code()),
+            Checked::Done(started, _) => Ok(EnrolDone::Session { session: Box::new(prepared.finish(started)?), recovery_codes: codes }),
+        }
+    }
+
+    /// R26 with a session: the enrolment of R25 completes; the session's `mfa_at` is set and its sockets close with
+    /// 4004. The wrong codes count in class P for the user; the 5th ends the step (the enrolment that is not complete
+    /// goes).
+    async fn enrol_confirm_session(&self, caller: &Caller, code: &str) -> AuthResult<Vec<String>> {
+        let key = enrol_key(&caller.user);
+        let now = self.timer.now_ms();
+        let user = caller.user.clone();
+        let secret = self
+            .blocking(move |auth| {
+                let master = auth.master();
+                auth.db
+                    .auth_read(move |conn| Ok(totp::unconfirmed_secret(conn, master.wrap_key(WrapLabel::Totp), &user)))
+                    .map_err(storage)?
+            })
+            .await?
+            .ok_or_else(pending_expired)?;
+        if totp::matched_step(&secret, code, now, None).is_none() {
+            self.throttle.fail(LimitClass::P, &key);
+            if self.throttle.check(LimitClass::P, &key).is_err() {
+                let user = caller.user.to_string();
+                self.blocking(move |auth| {
+                    auth.db
+                        .system_write(Vec::new(), move |tx| {
+                            Ok(tx.execute("DELETE FROM _totp WHERE user = ?1 AND confirmed_at IS NULL", [user])?)
+                        })
+                        .map_err(storage)
+                })
+                .await?;
+                self.throttle.clear(LimitClass::P, &key);
+            }
+            return Err(invalid_code());
+        }
+        let (codes, rows) = recovery::hash_set(self).await?;
+        let (session_caller, code) = (caller.clone(), Zeroizing::new(code.to_string()));
+        let done = self
+            .blocking(move |auth| {
+                let now = auth.timer.now_ms();
+                // The master key is read on the writer, where a rotation swaps it (plan Correction 22).
+                let service = auth.arc()?;
+                auth.db
+                    .system_write(Vec::new(), move |tx| {
+                        let master = service.master();
+                        let key = master.wrap_key(WrapLabel::Totp);
+                        let user = &session_caller.user;
+                        // The same enrolment step: R25 did not run again in the meantime.
+                        let same = totp::unconfirmed_secret(tx, key, user)
+                            .map_err(sealing)?
+                            .is_some_and(|again| bool::from(again.as_slice().ct_eq(secret.as_slice())));
+                        if !same || !totp::confirm(tx, key, user, &secret, &code, now).map_err(sealing)? {
+                            return Ok(false);
+                        }
+                        recovery::write_set_in(tx, user.as_str(), &rows)?;
+                        tx.execute(
+                            "UPDATE _sessions SET mfa_at = ?1 WHERE id = ?2 AND user = ?3 AND ended_at IS NULL",
+                            params![now, session_caller.session, user.as_str()],
+                        )?;
+                        mfa_event(tx, "mfa.enabled", user.as_str(), Some(&session_caller.session), &Source::default(), now)?;
+                        Ok(true)
+                    })
+                    .map(|(_, done)| done)
+                    .map_err(storage)
+            })
+            .await?;
+        if !done {
+            return Err(invalid_code());
+        }
+        self.throttle.clear(LimitClass::P, &key);
+        // `session.mfa` changed: the session's sockets connect again (spec 18, 22a, 29a).
+        self.sockets.refresh_sessions(std::slice::from_ref(&caller.session));
+        Ok(codes)
+    }
+
+    /// R27 (spec 19.2): the caller removes the own enrolment and recovery codes, with the event `mfa.disabled`. The
+    /// route checks step-up; the last proof must also have had the second factor (review 24, item 2). With
+    /// `requireMfa` on, it is `mfa_required`. The session's `mfa_at` goes and its sockets close with 4004 (spec 29a).
+    ///
+    /// # Errors
+    ///
+    /// `mfa_required`, `reauth_required`, `storage`.
+    pub fn mfa_disable(&self, caller: &Caller) -> AuthResult<()> {
+        let (now, session_caller) = (self.timer.now_ms(), caller.clone());
+        let (_, done) = self
+            .db
+            .system_write(Vec::new(), move |tx| {
+                if require_mfa_in(tx)? {
+                    return Ok(Err(AuthError::new("mfa_required", 403, "the org requires a second factor; it cannot be removed")));
+                }
+                let user = session_caller.user.as_str();
+                let enrolled = enrolled_in(tx, user)?;
+                if enrolled && !second_factor_proof_in(tx, &session_caller)? {
+                    return Ok(Err(reauth_second_factor()));
+                }
+                tx.execute("DELETE FROM _totp WHERE user = ?1", [user])?;
+                tx.execute("DELETE FROM _recovery_codes WHERE user = ?1", [user])?;
+                tx.execute("UPDATE _sessions SET mfa_at = NULL WHERE id = ?1 AND user = ?2", params![session_caller.session, user])?;
+                if enrolled {
+                    mfa_event(tx, "mfa.disabled", user, Some(&session_caller.session), &Source::default(), now)?;
+                }
+                Ok(Ok(()))
+            })
+            .map_err(storage)?;
+        done?;
+        self.sockets.refresh_sessions(std::slice::from_ref(&caller.session));
+        Ok(())
+    }
+
+    /// R28 (spec 18): a new set of 10 recovery codes for the caller; the old set goes, with the event
+    /// `mfa.recovery_regenerated`. The route checks step-up; the last proof must also have had the second factor
+    /// (review 24, item 2).
+    ///
+    /// # Errors
+    ///
+    /// `not_found` with no complete enrolment, `reauth_required`, `busy`, `storage`.
+    pub async fn mfa_new_recovery_codes(&self, caller: &Caller) -> AuthResult<Vec<String>> {
+        let first = caller.clone();
+        let refused = self.blocking(move |auth| auth.db.auth_read(move |conn| new_codes_refusal(conn, &first)).map_err(storage)).await?;
+        if let Some(error) = refused {
+            return Err(error);
+        }
+        let (codes, rows) = recovery::hash_set(self).await?;
+        let session_caller = caller.clone();
+        self.blocking(move |auth| {
+            let now = auth.timer.now_ms();
+            let (_, refused) = auth
+                .db
+                .system_write(Vec::new(), move |tx| {
+                    if let Some(error) = new_codes_refusal(tx, &session_caller)? {
+                        return Ok(Some(error));
+                    }
+                    let user = session_caller.user.as_str();
+                    recovery::write_set_in(tx, user, &rows)?;
+                    mfa_event(tx, "mfa.recovery_regenerated", user, Some(&session_caller.session), &Source::default(), now)?;
+                    Ok(None)
+                })
+                .map_err(storage)?;
+            refused.map_or(Ok(()), Err)
+        })
+        .await?;
+        Ok(codes)
+    }
+}
+
+/// The class P counter of the enrolment of `user` in a session (R26 with a bearer).
+fn enrol_key(user: &UserId) -> ThrottleKey {
+    ThrottleKey::Pending(random::sha256(&format!("enrol {user}")))
+}
+
+/// Writes an MFA event of `user`, with no detail.
+fn mfa_event(tx: &Transaction<'_>, event: &str, user: &str, session: Option<&str>, source: &Source, now: i64) -> Result<(), WriteError> {
+    let fields =
+        EventFields { at: now, user: Some(user), actor: None, session, api_token: None, source, detail: Value::Object(Default::default()) };
+    record_in(tx, event, fields)
 }

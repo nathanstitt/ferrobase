@@ -1,7 +1,8 @@
 //! The admin routes of spec 12.7 that manage users: R39 (`GET /admin/users`), R40 (`POST /admin/users`), R41 and R42
 //! (`POST` and `DELETE /admin/users/{id}/invite`), R43 (`PATCH /admin/users/{id}`), R44
 //! (`DELETE /admin/users/{id}`), R45 (`POST /admin/users/{id}/password-reset`), R47 (`POST
-//! /admin/users/{id}/sign-out`) and R48 (`GET /admin/events`). Each route
+//! /admin/users/{id}/sign-out`), R48 (`GET /admin/events`), and R49 and R50 (`GET` and `PATCH /admin/settings`, the
+//! org settings of spec 24.2; R50 with step-up). Each route
 //! first requires a manager or a superuser (spec 6); the op then checks the actor on the target
 //! ([`allow`](crate::manage::allow)).
 use std::collections::HashMap;
@@ -26,7 +27,7 @@ use crate::{
     events::EVENTS,
     invite::{InviteAnswer, InviteArgs, SendMail},
     manage::{Act, USERS_PAGE, allow},
-    ops::{UserPatch, user_delete_from, user_end_sessions_from},
+    ops::{UserPatch, settings_get, settings_set, user_delete_from, user_end_sessions_from},
     service::{Actor, Caller},
     sessions::source_of,
 };
@@ -43,6 +44,38 @@ pub(crate) fn routes() -> Router<HttpState> {
         .route("/admin/users/{id}/password-reset", post(reset_link))
         .route("/admin/users/{id}/sign-out", post(sign_out_user))
         .route("/admin/events", get(events))
+        .route("/admin/settings", get(read_settings).patch(change_settings))
+}
+
+/// R49: the org settings (spec 24.2).
+async fn read_settings(State(state): State<HttpState>, bearer: Bearer) -> AuthResult<Response> {
+    admin(&state, &bearer, "R49", true).await?;
+    let settings = state.auth.blocking(settings_get).await?;
+    Ok(Json(settings).into_response())
+}
+
+/// The body of R50.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct SettingsBody {
+    #[serde(default)]
+    require_mfa: Option<bool>,
+}
+
+/// R50: a change of the org settings, with step-up; each change writes its event and has effect at once.
+async fn change_settings(State(state): State<HttpState>, bearer: Bearer, JsonBody(body): JsonBody<SettingsBody>) -> AuthResult<Response> {
+    let (caller, actor) = admin(&state, &bearer, "R50", true).await?;
+    let settings = state
+        .auth
+        .blocking(move |auth| {
+            auth.require_step_up(&caller)?;
+            if let Some(on) = body.require_mfa {
+                settings_set(auth, &actor, "requireMfa", json!(on))?;
+            }
+            settings_get(auth)
+        })
+        .await?;
+    Ok(Json(settings).into_response())
 }
 
 /// The caller of `route` and its actor, read from the session row. `superuser_only` requires a superuser (R48); else

@@ -77,19 +77,37 @@ pub struct Wrapped {
     pub value_column: &'static str,
     /// The sub-key of the values.
     pub label: WrapLabel,
+    /// More columns of the row that the associated data binds, after the key. With none, the associated data is the
+    /// key as it is; with some, it is [`row_parts`] of the key and these columns, in this order.
+    pub bound_columns: &'static [&'static str],
 }
 
 /// Each wrapped value that a master key rotation opens with the old key and seals with the new one (spec 10). Tasks 32
 /// and 33 add theirs. The family key of each session is here, so the reuse of a token from before a rotation is still
 /// detected after it (the ruling after Task 12). The TOTP secrets are here (Task 24): of a complete enrolment
-/// (`_totp`), and of an enrolment step that is not complete (`_pending.secret`, keyed by the hash of the pending token).
-/// The sealed grace pairs of `_sessions` are not here: a rotation erases them.
+/// (`_totp`), and of an enrolment step that is not complete (`_pending.secret`, bound to the hash of the pending token,
+/// its user and its purpose: review 24, item 4). The sealed grace pairs of `_sessions` are not here: a rotation erases
+/// them.
 pub static WRAPPED: &[Wrapped] = &[
-    Wrapped { table: "_signing_keys", key_column: "kid", value_column: "secret", label: WrapLabel::SigningKey },
-    Wrapped { table: "_sessions", key_column: "id", value_column: "family_key", label: WrapLabel::RefreshFamily },
-    Wrapped { table: "_totp", key_column: "user", value_column: "secret", label: WrapLabel::Totp },
-    Wrapped { table: "_pending", key_column: "hash", value_column: "secret", label: WrapLabel::Totp },
+    Wrapped { table: "_signing_keys", key_column: "kid", value_column: "secret", label: WrapLabel::SigningKey, bound_columns: &[] },
+    Wrapped { table: "_sessions", key_column: "id", value_column: "family_key", label: WrapLabel::RefreshFamily, bound_columns: &[] },
+    Wrapped { table: "_totp", key_column: "user", value_column: "secret", label: WrapLabel::Totp, bound_columns: &[] },
+    Wrapped { table: "_pending", key_column: "hash", value_column: "secret", label: WrapLabel::Totp, bound_columns: &["user", "purpose"] },
 ];
+
+/// The associated data of a row from several parts: each part as its length (4 bytes, big endian) and its bytes, so
+/// that no two lists of parts give the same bytes.
+#[must_use]
+pub fn row_parts(parts: &[&[u8]]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(parts.iter().map(|part| part.len() + 4).sum());
+    for part in parts {
+        // A part longer than 4 GiB does not occur (a hash, an id, a purpose); its length is cut to the bound.
+        let length = u32::try_from(part.len()).unwrap_or(u32::MAX);
+        out.extend_from_slice(&length.to_be_bytes());
+        out.extend_from_slice(part);
+    }
+    out
+}
 
 /// The bytes of a row key as associated data: the text or the blob as it is.
 fn key_bytes(value: &rusqlite::types::Value) -> AuthResult<Vec<u8>> {
@@ -111,15 +129,29 @@ pub fn rewrap_all(tx: &rusqlite::Transaction<'_>, old: &MasterKey, new: &MasterK
     let failed = |error: rusqlite::Error| AuthError::storage(format!("the wrapped values cannot be read or written: {error}"));
     let mut count = 0;
     for wrapped in WRAPPED {
-        let Wrapped { table, key_column, value_column, label } = *wrapped;
-        let select = format!("SELECT \"{key_column}\", \"{value_column}\" FROM \"{table}\" WHERE \"{value_column}\" IS NOT NULL");
-        let rows: Vec<(rusqlite::types::Value, Vec<u8>)> = tx
+        let Wrapped { table, key_column, value_column, label, bound_columns } = *wrapped;
+        let bound: String = bound_columns.iter().map(|column| format!(", \"{column}\"")).collect();
+        let select = format!("SELECT \"{key_column}\", \"{value_column}\"{bound} FROM \"{table}\" WHERE \"{value_column}\" IS NOT NULL");
+        type Found = (rusqlite::types::Value, Vec<u8>, Vec<rusqlite::types::Value>);
+        let rows: Vec<Found> = tx
             .prepare(&select)
-            .and_then(|mut statement| statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?.collect())
+            .and_then(|mut statement| {
+                statement
+                    .query_map([], |row| {
+                        let extra = (0..bound_columns.len()).map(|n| row.get(n + 2)).collect::<rusqlite::Result<Vec<_>>>()?;
+                        Ok((row.get(0)?, row.get(1)?, extra))
+                    })?
+                    .collect()
+            })
             .map_err(failed)?;
         let update = format!("UPDATE \"{table}\" SET \"{value_column}\" = ?1 WHERE \"{key_column}\" = ?2");
-        for (key, sealed) in rows {
-            let row = key_bytes(&key)?;
+        for (key, sealed, extra) in rows {
+            let row = if extra.is_empty() {
+                key_bytes(&key)?
+            } else {
+                let parts = std::iter::once(&key).chain(&extra).map(key_bytes).collect::<AuthResult<Vec<_>>>()?;
+                row_parts(&parts.iter().map(Vec::as_slice).collect::<Vec<_>>())
+            };
             let plain = old.wrap_key(label).open(table, &row, &sealed)?;
             let resealed = new.wrap_key(label).seal(table, &row, &plain)?;
             tx.execute(&update, rusqlite::params![resealed, key]).map_err(failed)?;

@@ -22,7 +22,7 @@ pub mod mail;
 mod mail_queue;
 pub mod mail_tokens;
 pub mod manage;
-mod mfa;
+pub mod mfa;
 pub mod names;
 pub mod ops;
 pub mod password;

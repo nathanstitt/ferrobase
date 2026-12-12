@@ -6,6 +6,7 @@ pub mod admin_routes;
 pub mod error;
 pub mod guard;
 pub mod invite_routes;
+pub mod mfa_routes;
 pub mod session_routes;
 
 use std::sync::Arc;
@@ -345,6 +346,72 @@ pub static ROUTES: &[RouteInfo] = &[
         impersonation: false,
         api_token: ApiTokenUse::Admin,
     },
+    RouteInfo {
+        id: "R24",
+        method: Method::POST,
+        path: "/mfa/verify",
+        auth: RouteAuth::Pending,
+        limit: LimitClass::P,
+        impersonation: false,
+        api_token: ApiTokenUse::No,
+    },
+    // R25 also takes a bearer with step-up, in place of a pending step.
+    RouteInfo {
+        id: "R25",
+        method: Method::POST,
+        path: "/mfa/enrol/start",
+        auth: RouteAuth::Pending,
+        limit: LimitClass::P,
+        impersonation: false,
+        api_token: ApiTokenUse::No,
+    },
+    // R26 also takes a bearer, in place of a pending step.
+    RouteInfo {
+        id: "R26",
+        method: Method::POST,
+        path: "/mfa/enrol/confirm",
+        auth: RouteAuth::Pending,
+        limit: LimitClass::P,
+        impersonation: false,
+        api_token: ApiTokenUse::No,
+    },
+    RouteInfo {
+        id: "R27",
+        method: Method::POST,
+        path: "/mfa/disable",
+        auth: RouteAuth::Step,
+        limit: LimitClass::G,
+        impersonation: false,
+        api_token: ApiTokenUse::No,
+    },
+    RouteInfo {
+        id: "R28",
+        method: Method::POST,
+        path: "/mfa/recovery-codes",
+        auth: RouteAuth::Step,
+        limit: LimitClass::G,
+        impersonation: false,
+        api_token: ApiTokenUse::No,
+    },
+    RouteInfo {
+        id: "R49",
+        method: Method::GET,
+        path: "/admin/settings",
+        auth: RouteAuth::Superuser,
+        limit: LimitClass::G,
+        impersonation: false,
+        api_token: ApiTokenUse::Admin,
+    },
+    // R50 also needs step-up, so an API token never calls it (spec 12.7).
+    RouteInfo {
+        id: "R50",
+        method: Method::PATCH,
+        path: "/admin/settings",
+        auth: RouteAuth::Superuser,
+        limit: LimitClass::G,
+        impersonation: false,
+        api_token: ApiTokenUse::No,
+    },
 ];
 
 /// What the routes share. The settings, the throttle and the timer are those of [`HttpState::auth`].
@@ -383,6 +450,7 @@ pub(crate) fn router_with(state: HttpState, extra: Router<HttpState>) -> Router 
         .merge(admin_routes::routes())
         .merge(invite_routes::routes())
         .merge(account_routes::routes())
+        .merge(mfa_routes::routes())
         .merge(extra)
         .fallback(not_found)
         .layer(middleware::from_fn_with_state(state.clone(), guard::guard))

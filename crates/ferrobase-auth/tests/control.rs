@@ -794,6 +794,26 @@ async fn control_settings() {
     }
 }
 
+/// Spec 28 `control_settings_set` (the second half, plan Task 25): `settings.set requireMfa true` beside the server;
+/// the next sign-in of a user with no enrolment answers `mfa_enrol`. The positive control: before the change, and
+/// after `settings.set requireMfa false`, the sign-in answers a session.
+#[tokio::test]
+async fn control_settings_set() {
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    let user = auth.make_user("member").await;
+    let (client, body) = (auth.http(), json!({"name": user.email, "password": user.password}));
+    let sign_in = || client.post("/api/auth/sign-in", &body);
+    assert!(sign_in().await.json()["accessToken"].is_string(), "a session before the change");
+    let set = auth.control(&json!({"v": 1, "op": "settings.set", "args": {"key": "requireMfa", "value": true}})).await;
+    assert_eq!(result(&set), &json!({"key": "requireMfa", "value": true}));
+    let answer = sign_in().await.json();
+    assert_eq!(answer["pending"]["purpose"], "mfa_enrol", "{answer}");
+    assert!(answer.get("accessToken").is_none(), "{answer}");
+    let set = auth.control(&json!({"v": 1, "op": "settings.set", "args": {"key": "requireMfa", "value": false}})).await;
+    assert_eq!(result(&set), &json!({"key": "requireMfa", "value": false}));
+    assert!(sign_in().await.json()["accessToken"].is_string(), "a session after the setting goes off");
+}
+
 /// Spec 26.2 and plan Task 11 `control_password_hash`: `user.create` with `passwordHash` of an Argon2id PHC text: the
 /// user signs in with that password; a bcrypt text is refused.
 #[tokio::test]

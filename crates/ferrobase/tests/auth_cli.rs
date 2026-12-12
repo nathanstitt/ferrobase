@@ -142,11 +142,43 @@ fn cli_without_server() {
     assert!(data.path().join("control.sock").exists(), "the server made the control socket");
     let (status, body) = post(&format!("{}/api/auth/sign-in", server.url), &json!({"name": "carol@example.test", "password": PASSWORD}));
     assert_eq!(status, 200, "{body}");
-    let (status, me) = get_with(&format!("{}/api/auth/me", server.url), body["accessToken"].as_str().expect("accessToken"));
-    assert_eq!(status, 200, "{me}");
-    assert_eq!(me["mfa"]["required"], true, "the org setting of the CLI");
+    // The org setting of the CLI: carol has no enrolment, so she must enrol (spec 19.1, rule 2).
+    assert_eq!(body["pending"]["purpose"], "mfa_enrol", "{body}");
     let (status, body) = post(&format!("{}/api/auth/sign-in", server.url), &json!({"name": "alice@example.test", "password": PASSWORD}));
     assert_eq!((status, body["error"]["code"].as_str()), (403, Some("user_disabled")));
+}
+
+/// Spec 26.3 `cli_settings` (plan Task 25), both paths: `auth settings set` and `settings get` with no server, then
+/// beside a server through the control socket; each change has effect at the next sign-in and writes the event
+/// `mfa.required_changed` with the actor `cli`.
+#[test]
+fn cli_settings() {
+    let data = tempfile::tempdir().expect("data");
+    create(data.path(), "alice@example.test", "member");
+    assert_eq!(ok(&auth(data.path(), &["settings", "get", "--json"], "")), json!({"requireMfa": false}));
+    assert_eq!(
+        ok(&auth(data.path(), &["settings", "set", "requireMfa", "true", "--json"], "")),
+        json!({"key": "requireMfa", "value": true})
+    );
+    assert_eq!(ok(&auth(data.path(), &["settings", "get", "--json"], "")), json!({"requireMfa": true}), "the direct path");
+    assert_eq!(failed(&auth(data.path(), &["settings", "set", "requireMfa", "yes", "--json"], "")), "invalid_request");
+    let server = start_app(Path::new(EXAMPLE), data.path());
+    let sign_in = || post(&format!("{}/api/auth/sign-in", server.url), &json!({"name": "alice@example.test", "password": PASSWORD}));
+    let (status, body) = sign_in();
+    assert_eq!((status, &body["pending"]["purpose"]), (200, &json!("mfa_enrol")), "{body}");
+    assert_eq!(ok(&auth(data.path(), &["settings", "get", "--json"], "")), json!({"requireMfa": true}), "through the socket");
+    assert_eq!(
+        ok(&auth(data.path(), &["settings", "set", "requireMfa", "false", "--json"], "")),
+        json!({"key": "requireMfa", "value": false})
+    );
+    assert_eq!(ok(&auth(data.path(), &["settings", "get", "--json"], "")), json!({"requireMfa": false}));
+    let (status, body) = sign_in();
+    assert_eq!(status, 200, "{body}");
+    assert!(body["accessToken"].is_string(), "a session once the setting is off: {body}");
+    let events = ok(&auth(data.path(), &["events", "--event", "mfa.required_changed", "--json"], ""));
+    let rows = events["events"].as_array().expect("events");
+    assert_eq!(rows.len(), 2, "{events}");
+    assert!(rows.iter().all(|row| row["actor"] == "cli"), "{events}");
 }
 
 /// Spec 26.1 and spec 28 `cli_lock_held_no_socket`: a process holds the lock and has no socket; the command exits 1

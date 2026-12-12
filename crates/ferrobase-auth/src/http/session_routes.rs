@@ -211,12 +211,26 @@ fn clear_cookie() -> HeaderValue {
 }
 
 /// The answer of a session: the refresh token in the cookie for a browser, in the body for another client.
-pub(super) fn session_response(mut answer: SessionAnswer, browser: bool, idle_days: u32) -> Response {
-    if !browser {
-        return Json(answer).into_response();
+pub(super) fn session_response(answer: SessionAnswer, browser: bool, idle_days: u32) -> Response {
+    session_response_with(answer, browser, idle_days, None)
+}
+
+/// [`session_response`] with one more field of the body (R26: `recoveryCodes`).
+pub(super) fn session_response_with(
+    mut answer: SessionAnswer,
+    browser: bool,
+    idle_days: u32,
+    extra: Option<(&'static str, serde_json::Value)>,
+) -> Response {
+    let token = if browser { answer.refresh_token.take().map(Zeroizing::new) } else { None };
+    let mut body = match serde_json::to_value(&answer) {
+        Ok(body) => body,
+        Err(error) => return AuthError::storage(format!("a session answer does not serialize: {error}")).into_response(),
+    };
+    if let (Some((name, value)), Some(object)) = (extra, body.as_object_mut()) {
+        object.insert(name.to_string(), value);
     }
-    let token = answer.refresh_token.take().map(Zeroizing::new);
-    let mut response = Json(answer).into_response();
+    let mut response = Json(body).into_response();
     if let Some(cookie) = token.as_deref().and_then(|token| set_cookie(token, u64::from(idle_days) * 24 * 60 * 60)) {
         response.headers_mut().insert(header::SET_COOKIE, cookie);
     }

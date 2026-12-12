@@ -467,13 +467,15 @@ async fn rotate_master_rewraps_totp() {
     let secret = auth.enrol_totp(&user.id).await;
     let (service, user_id, pending_secret) = (auth.auth().clone(), user.id.clone(), [7_u8; 20]);
     let hash = vec![1_u8; 32];
-    let row = hash.clone();
+    // The step's secret is bound to its hash, its user and its purpose (review 24, item 4).
+    let bound = ferrobase_auth::secrets::row_parts(&[&hash, user.id.as_bytes(), b"mfa_enrol"]);
+    let (row, seal_bound) = (hash.clone(), bound.clone());
     auth.database()
         .system_write(Vec::new(), move |tx| {
             let sealed = service
                 .master()
                 .wrap_key(WrapLabel::Totp)
-                .seal("_pending", &row, &pending_secret)
+                .seal("_pending", &seal_bound, &pending_secret)
                 .map_err(|error| WriteError::Storage(error.message))?;
             tx.execute(
                 "INSERT INTO _pending (hash, user, purpose, method, tries, secret, created_at, expires_at) \
@@ -494,7 +496,7 @@ async fn rotate_master_rewraps_totp() {
         .database()
         .auth_read(move |conn| conn.query_row("SELECT secret FROM _pending WHERE hash = ?1", [read], |row| row.get(0)))
         .expect("the pending row");
-    let opened = auth.auth().master().wrap_key(WrapLabel::Totp).open("_pending", &hash, &stored).expect("it opens with the new key");
+    let opened = auth.auth().master().wrap_key(WrapLabel::Totp).open("_pending", &bound, &stored).expect("it opens with the new key");
     assert_eq!(opened.as_slice(), pending_secret.as_slice());
 }
 
@@ -511,7 +513,7 @@ async fn wrapped_list() {
             .database()
             .auth_read(move |conn| conn.prepare("SELECT name FROM pragma_table_info(?1)")?.query_map([table], |row| row.get(0))?.collect())
             .expect("the columns");
-        for column in [wrapped.key_column, wrapped.value_column] {
+        for column in [wrapped.key_column, wrapped.value_column].iter().chain(wrapped.bound_columns) {
             assert!(columns.iter().any(|name| name == column), "{}.{column} does not exist: {columns:?}", wrapped.table);
         }
     }

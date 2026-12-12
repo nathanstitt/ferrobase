@@ -11,7 +11,7 @@ use rusqlite::{OptionalExtension as _, Transaction, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::Sha256;
-use std::sync::PoisonError;
+use std::sync::{Arc, PoisonError};
 use subtle::ConstantTimeEq as _;
 
 use zeroize::{Zeroize as _, Zeroizing};
@@ -107,11 +107,13 @@ impl KidReloads {
 }
 
 /// What a first factor or another grant gives to [`Auth::start_session`] (decision P12). Later tasks add the other
-/// grants (a second factor, setup, the CLI, impersonation).
+/// grants (impersonation).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Grant {
     /// The first factor is correct and no second factor is necessary. Only `mfa.rs` builds it.
     FirstFactorDone,
+    /// A pending step ended with a correct second factor (R24) or a complete enrolment (R26). Only `mfa.rs` builds it.
+    SecondFactorDone,
     /// `ferrobase auth token` (spec 26.3): the CLI, whose authority is the data directory. Only `ops.rs` builds it.
     Cli,
     /// R21 made the first superuser with the setup token (spec 16.2). Only `setup.rs` builds it.
@@ -122,8 +124,133 @@ impl Grant {
     /// The event that a session of this grant writes at its start (spec 23).
     fn event(self) -> &'static str {
         match self {
-            Grant::FirstFactorDone | Grant::Setup => "sign_in",
-            Grant::Cli => "token.cli",
+            Self::Cli => "token.cli",
+            Self::FirstFactorDone | Self::SecondFactorDone | Self::Setup => "sign_in",
+        }
+    }
+
+    /// The detail of the event of [`Grant::event`] for the session `id`.
+    fn detail(self, method: &str, mfa: bool, id: &str) -> Value {
+        match self {
+            Self::Cli => json!({"session": id}),
+            Self::FirstFactorDone | Self::SecondFactorDone | Self::Setup => json!({"method": method, "mfa": mfa}),
+        }
+    }
+}
+
+/// A session that is ready to be written: its id, its tokens and its row (decision P12). [`Auth::prepare_session`]
+/// makes it, [`Prepared::insert`] writes it in a transaction of the caller, and [`Prepared::answer`] gives the answer.
+/// The pending step uses it to decide and to start a session in one transaction (spec 19.1).
+pub(crate) struct Prepared {
+    service: Arc<Auth>,
+    id: String,
+    user: String,
+    kind: SessionKind,
+    method: String,
+    mfa: bool,
+    now: i64,
+    family: Zeroizing<[u8; FAMILY_KEY_BYTES]>,
+    refresh: Zeroizing<String>,
+    hash: [u8; 32],
+    access_token: String,
+    expires_at: i64,
+    max: i64,
+    source: Source,
+    event: &'static str,
+    detail: Value,
+    actor: Option<Actor>,
+}
+
+/// What [`Prepared::insert`] found.
+pub(crate) enum Started {
+    /// The user is gone.
+    Gone,
+    /// The user is disabled.
+    Disabled,
+    /// The session row is written; the user's view.
+    Live(UserView),
+}
+
+impl Prepared {
+    /// The user of the session.
+    pub(crate) fn user(&self) -> &str {
+        &self.user
+    }
+
+    /// The id of the session.
+    pub(crate) fn id(&self) -> &str {
+        &self.id
+    }
+
+    /// Writes the session row and its event in `tx`, when the user exists and is not disabled. The family key is
+    /// sealed here, on the writer, where a master key rotation swaps the key (spec 10).
+    pub(crate) fn insert(&self, tx: &Transaction<'_>) -> Result<Started, WriteError> {
+        let Some((user, disabled)) = user_row(tx, &self.user)? else { return Ok(Started::Gone) };
+        if disabled {
+            return Ok(Started::Disabled);
+        }
+        let sealed_family = self
+            .service
+            .master()
+            .wrap_key(WrapLabel::RefreshFamily)
+            .seal(SESSIONS, self.id.as_bytes(), self.family.as_slice())
+            .map_err(|error| WriteError::Storage(error.message))?;
+        let seq = next_session_seq(tx)?;
+        tx.execute(
+            "INSERT INTO _sessions (id, user, kind, method, created_at, last_used_at, proved_at, mfa_at, refresh_hash, \
+             expires_at, user_agent, ip, tokens_until, family_key, seq) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+            params![
+                self.id,
+                self.user,
+                self.kind.as_str(),
+                self.method,
+                self.now,
+                self.mfa.then_some(self.now),
+                self.hash.as_slice(),
+                self.max,
+                self.source.user_agent,
+                self.source.ip,
+                self.expires_at,
+                sealed_family,
+                seq
+            ],
+        )?;
+        let fields = EventFields {
+            at: self.now,
+            user: Some(&self.user),
+            actor: self.actor.as_ref(),
+            session: Some(&self.id),
+            api_token: None,
+            source: &self.source,
+            detail: self.detail.clone(),
+        };
+        record_in(tx, self.event, fields)?;
+        Ok(Started::Live(user))
+    }
+
+    /// The session answer, after the commit of [`Prepared::insert`].
+    pub(crate) fn answer(self, user: UserView) -> SessionAnswer {
+        SessionAnswer {
+            access_token: self.access_token,
+            expires_at: self.expires_at,
+            refresh_token: Some(self.refresh.to_string()),
+            user,
+            session: SessionView { id: self.id, kind: self.kind.as_str(), mfa: self.mfa, proved_at: self.now },
+        }
+    }
+
+    /// The answer of what [`Prepared::insert`] found: the session, or `invalid_credentials` when the user is gone and
+    /// `user_disabled`.
+    ///
+    /// # Errors
+    ///
+    /// `invalid_credentials`, `user_disabled`.
+    pub(crate) fn finish(self, started: Started) -> AuthResult<SessionAnswer> {
+        match started {
+            Started::Gone => Err(invalid_credentials()),
+            Started::Disabled => Err(user_disabled()),
+            Started::Live(user) => Ok(self.answer(user)),
         }
     }
 }
@@ -353,6 +480,10 @@ impl Auth {
     /// is checked against the same clock, so a clock that goes back keeps the entry longer, never shorter (the ruling
     /// after Task 9, and review 9 item 4).
     pub(crate) fn ended_in(&self, tx: &Transaction<'_>, which: Which<'_>, reason: &str, now: i64) -> rusqlite::Result<Ended> {
+        // An end of each session of a user also ends the user's pending steps (spec 19.1, 29a), whoever calls it.
+        if let Which::AllOf(user) = which {
+            tx.execute("DELETE FROM _pending WHERE user = ?1", [user.as_str()])?;
+        }
         let live = select_live(tx, which)?;
         let mut ended = Vec::with_capacity(live.len());
         for (id, user, tokens_until) in live {
@@ -523,89 +654,48 @@ impl Auth {
     ///
     /// `invalid_credentials` when the user is gone; `user_disabled`; `storage`.
     pub(crate) fn start_session(&self, grant: Grant, new: NewSession<'_>) -> AuthResult<SessionAnswer> {
+        let prepared = self.prepare_session(grant, new)?;
+        let (_, (started, prepared)) = self
+            .db
+            .system_write(Vec::new(), move |tx| {
+                let started = prepared.insert(tx)?;
+                Ok((started, prepared))
+            })
+            .map_err(storage)?;
+        prepared.finish(started)
+    }
+
+    /// The id, the tokens and the row of a new session of `grant` (decision P12), for [`Prepared::insert`] in a
+    /// transaction of the caller.
+    ///
+    /// # Errors
+    ///
+    /// `storage` when the operating system gives no random bytes, or the service stopped.
+    pub(crate) fn prepare_session(&self, grant: Grant, new: NewSession<'_>) -> AuthResult<Prepared> {
         let now = self.timer.now_ms();
         let id = BASE64URL_NOPAD.encode(&random::bytes::<16>()?);
-        let (event, actor) = (grant.event(), new.actor.cloned());
-        let detail = match grant {
-            Grant::FirstFactorDone | Grant::Setup => json!({"method": new.method, "mfa": new.mfa}),
-            Grant::Cli => json!({"session": id}),
-        };
-        let service = self.arc()?;
         let family = Zeroizing::new(random::bytes::<FAMILY_KEY_BYTES>()?);
         let (refresh, hash) = new_refresh(family.as_slice(), &id, 0)?;
         let (access_token, expires_at) = self.access_token_of(new.user.as_str(), &id, new.kind, now);
         let max_ms = i64::from(self.settings.session_max_days) * 24 * 60 * 60 * 1000;
-        let source = source_of(new.request);
-        let row = (
-            id.clone(),
-            new.user.to_string(),
-            new.kind.as_str(),
-            new.method.to_string(),
-            new.mfa.then_some(now),
-            now.saturating_add(max_ms),
-            source.clone(),
-            detail,
-        );
-        let (_, found) = self
-            .db
-            .system_write(Vec::new(), move |tx| {
-                let (id, user_id, kind, method, mfa_at, max, source, detail) = row;
-                let Some((user, disabled)) = user_row(tx, &user_id)? else { return Ok(None) };
-                if disabled {
-                    return Ok(Some(Err(())));
-                }
-                // Sealed on the writer: a master key rotation swaps the key there, so the sealed key always fits the
-                // committed check value (spec 10).
-                let sealed_family = service
-                    .master()
-                    .wrap_key(WrapLabel::RefreshFamily)
-                    .seal(SESSIONS, id.as_bytes(), family.as_slice())
-                    .map_err(|error| WriteError::Storage(error.message))?;
-                let seq = next_session_seq(tx)?;
-                tx.execute(
-                    "INSERT INTO _sessions (id, user, kind, method, created_at, last_used_at, proved_at, mfa_at, refresh_hash, \
-                     expires_at, user_agent, ip, tokens_until, family_key, seq) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
-                    params![
-                        id,
-                        user_id,
-                        kind,
-                        method,
-                        now,
-                        mfa_at,
-                        hash.as_slice(),
-                        max,
-                        source.user_agent,
-                        source.ip,
-                        expires_at,
-                        sealed_family,
-                        seq
-                    ],
-                )?;
-                let fields = EventFields {
-                    at: now,
-                    user: Some(&user_id),
-                    actor: actor.as_ref(),
-                    session: Some(&id),
-                    api_token: None,
-                    source: &source,
-                    detail,
-                };
-                record_in(tx, event, fields)?;
-                Ok(Some(Ok(user)))
-            })
-            .map_err(storage)?;
-        let user = match found {
-            None => return Err(invalid_credentials()),
-            Some(Err(())) => return Err(user_disabled()),
-            Some(Ok(user)) => user,
-        };
-        Ok(SessionAnswer {
+        Ok(Prepared {
+            service: self.arc()?,
+            detail: grant.detail(new.method, new.mfa, &id),
+            event: grant.event(),
+            user: new.user.to_string(),
+            kind: new.kind,
+            method: new.method.to_string(),
+            mfa: new.mfa,
+            now,
+            family,
+            refresh,
+            hash,
             access_token,
             expires_at,
-            refresh_token: Some(refresh.to_string()),
-            user,
-            session: SessionView { id, kind: new.kind.as_str(), mfa: new.mfa, proved_at: now },
+            max: now.saturating_add(max_ms),
+            source: source_of(new.request),
+            actor: new.actor.cloned(),
+            id,
         })
     }
 

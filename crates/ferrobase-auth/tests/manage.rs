@@ -8,7 +8,7 @@ use ferrobase_auth::{
     manage::{self, ACTS_BY_ROUTE, Act, UserRow},
     test_support::{NewTestUser, Reply, SettingsPatch, Signed, TestAuth, TestUser},
 };
-use ferrobase_data::{UserId, WriteError};
+use ferrobase_data::{Clock as _, UserId, WriteError};
 use ferrobase_sync::test_support::Client;
 use serde_json::{Value, json};
 
@@ -442,6 +442,9 @@ async fn deleted_user_leftovers() {
         let user = auth.make_user("member").await;
         let mut held = hold(&auth, auth.sign_in(&user).await).await;
         let mail_tokens = mail_tokens_of(&auth, &user, &held.signed.access_token, n).await;
+        // A pending step of the user (plan Task 25), from a sign-in after a TOTP enrolment.
+        let secret = auth.enrol_totp(&user.id).await;
+        let pending = pending_step(&auth, &user).await;
         if by_route {
             let reply = delete(&auth, &token, &user.id).await;
             assert_eq!(reply.status, 204, "{reply:?}");
@@ -464,7 +467,16 @@ async fn deleted_user_leftovers() {
             let reply = auth.http().post(path, body).await;
             assert_eq!((reply.status, code(&reply).as_str()), (400, "invalid_token"), "{what} {path}: {reply:?}");
         }
+        let verify =
+            auth.http().post("/api/auth/mfa/verify", &json!({"pending": pending, "code": totp_now(&auth, secret.as_slice())})).await;
+        assert_eq!((verify.status, code(&verify).as_str()), (401, "pending_expired"), "{what}: {verify:?}");
     }
+    // The positive control of the pending step: a live user's step gives a session.
+    let live = auth.make_user("member").await;
+    let secret = auth.enrol_totp(&live.id).await;
+    let pending = pending_step(&auth, &live).await;
+    let verify = auth.http().post("/api/auth/mfa/verify", &json!({"pending": pending, "code": totp_now(&auth, secret.as_slice())})).await;
+    assert_eq!(verify.status, 200, "{verify:?}");
     // The positive control of the mail tokens: a live user's tokens work. One user for each kind: a use of R14 or R18
     // ends the other open tokens of its user (review 22, item 1).
     for kind in 0..3 {
@@ -477,6 +489,19 @@ async fn deleted_user_leftovers() {
     assert_eq!(me.status, 200, "{me:?}");
     let refresh = auth.http().post("/api/auth/refresh", &json!({"refreshToken": other_signed.refresh_token})).await;
     assert_eq!(refresh.status, 200, "{refresh:?}");
+}
+
+/// The pending token of a sign-in of `user`, who has a TOTP enrolment.
+async fn pending_step(auth: &TestAuth, user: &TestUser) -> String {
+    let reply = auth.http().post("/api/auth/sign-in", &json!({"name": user.email, "password": user.password})).await;
+    let body = reply.json();
+    body["pending"]["token"].as_str().unwrap_or_else(|| panic!("no pending step: {body}")).to_string()
+}
+
+/// The TOTP code of `secret` at the server's time now.
+fn totp_now(auth: &TestAuth, secret: &[u8]) -> String {
+    let step = u64::try_from(auth.clock().now_ms().div_euclid(30_000)).expect("a step");
+    format!("{:06}", ferrobase_auth::totp::code_at(secret, step))
 }
 
 /// A reset, a verification and an email change token of `user` (R13, R15, R17, with `access` of a new sign-in), each

@@ -41,6 +41,21 @@ fn random_body() -> AuthResult<Zeroizing<String>> {
 ///
 /// `busy` when the hash queue is full, `storage`.
 pub async fn make_set(auth: &Auth, user: &UserId) -> AuthResult<Vec<String>> {
+    let (codes, rows) = hash_set(auth).await?;
+    let user = user.to_string();
+    auth.blocking(move |auth| auth.database().system_write(Vec::new(), move |tx| write_set_in(tx, &user, &rows)).map_err(storage)).await?;
+    Ok(codes)
+}
+
+/// The hashed rows of a new set: the index and the PHC text of each code.
+pub(crate) type SetRows = Vec<(i64, String)>;
+
+/// A new set of 10 codes, as `N-XXXXX-XXXXX`, and its rows: the 10 hashes run through the hash queue.
+///
+/// # Errors
+///
+/// `busy` when the hash queue is full, `storage`.
+pub(crate) async fn hash_set(auth: &Auth) -> AuthResult<(Vec<String>, SetRows)> {
     let mut codes = Vec::with_capacity(CODES);
     let mut rows = Vec::with_capacity(CODES);
     for index in 0..CODES {
@@ -49,23 +64,16 @@ pub async fn make_set(auth: &Auth, user: &UserId) -> AuthResult<Vec<String>> {
         codes.push(format!("{index}-{}-{}", &body[..5], &body[5..]));
         rows.push((i64::try_from(index).map_err(storage)?, hash));
     }
-    let user = user.to_string();
-    auth.blocking(move |auth| {
-        auth.database()
-            .system_write(Vec::new(), move |tx| {
-                tx.execute("DELETE FROM _recovery_codes WHERE user = ?1", [&user])?;
-                for (index, hash) in &rows {
-                    tx.execute(
-                        "INSERT INTO _recovery_codes (user, idx, hash, used_at) VALUES (?1, ?2, ?3, NULL)",
-                        params![user, index, hash],
-                    )?;
-                }
-                Ok(())
-            })
-            .map_err(storage)
-    })
-    .await?;
-    Ok(codes)
+    Ok((codes, rows))
+}
+
+/// Replaces the set of `user` with `rows` in `tx`.
+pub(crate) fn write_set_in(tx: &rusqlite::Transaction<'_>, user: &str, rows: &SetRows) -> Result<(), ferrobase_data::WriteError> {
+    tx.execute("DELETE FROM _recovery_codes WHERE user = ?1", [user])?;
+    for (index, hash) in rows {
+        tx.execute("INSERT INTO _recovery_codes (user, idx, hash, used_at) VALUES (?1, ?2, ?3, NULL)", params![user, index, hash])?;
+    }
+    Ok(())
 }
 
 /// The index and the characters of `input`: made upper case, with `-` and spaces removed. The index is the first
@@ -88,6 +96,24 @@ fn parse(input: &str) -> (Option<i64>, Zeroizing<String>) {
 ///
 /// `busy` when the hash queue is full, `storage`.
 pub async fn use_code(auth: &Auth, user: &UserId, input: &str) -> AuthResult<bool> {
+    let Some((index, hash)) = check(auth, user, input).await? else { return Ok(false) };
+    let (user, now) = (user.to_string(), auth.timer().now_ms());
+    auth.blocking(move |auth| {
+        auth.database()
+            .system_write(Vec::new(), move |tx| Ok(mark_in(tx, &user, index, &hash, now)?))
+            .map(|(_, used)| used)
+            .map_err(storage)
+    })
+    .await
+}
+
+/// The row that a correct code of `user` selects (its index and its stored hash), or `None` for a code that does not
+/// fit. Exactly one hash runs, as [`use_code`] says. The row is not marked: [`mark_in`] marks it in the caller's write.
+///
+/// # Errors
+///
+/// `busy` when the hash queue is full, `storage`.
+pub(crate) async fn check(auth: &Auth, user: &UserId, input: &str) -> AuthResult<Option<(i64, String)>> {
     let (index, body) = parse(input);
     let well_formed = body.chars().count() == CHARACTERS;
     let stored: Option<(i64, String)> = match index.filter(|_| well_formed) {
@@ -110,21 +136,25 @@ pub async fn use_code(auth: &Auth, user: &UserId, input: &str) -> AuthResult<boo
     // A text of another length cannot match; it still runs one hash, of an empty text, so the cost is the same.
     let checked: &str = if well_formed { &body } else { "" };
     let verified = auth.hasher().verify(checked, stored.as_ref().map(|(_, hash)| hash.as_str())).await?;
-    let (Verified::Right { .. }, Some((index, hash))) = (verified, stored) else { return Ok(false) };
-    let (user, now) = (user.to_string(), auth.timer().now_ms());
-    auth.blocking(move |auth| {
-        auth.database()
-            .system_write(Vec::new(), move |tx| {
-                tx.execute(
-                    "UPDATE _recovery_codes SET used_at = ?1 WHERE user = ?2 AND idx = ?3 AND hash = ?4 AND used_at IS NULL",
-                    params![now, user, index, hash],
-                )
-                .map_err(Into::into)
-            })
-            .map(|(_, changed)| changed == 1)
-            .map_err(storage)
-    })
-    .await
+    match (verified, stored) {
+        (Verified::Right { .. }, Some(row)) => Ok(Some(row)),
+        _ => Ok(None),
+    }
+}
+
+/// Marks the row of [`check`] used at `now` in `tx`, when it is still unused and of the same set, so two uses at once
+/// cannot both pass. Returns true when it marked the row.
+pub(crate) fn mark_in(tx: &rusqlite::Transaction<'_>, user: &str, index: i64, hash: &str, now: i64) -> rusqlite::Result<bool> {
+    let changed = tx.execute(
+        "UPDATE _recovery_codes SET used_at = ?1 WHERE user = ?2 AND idx = ?3 AND hash = ?4 AND used_at IS NULL",
+        params![now, user, index, hash],
+    )?;
+    Ok(changed == 1)
+}
+
+/// The count of the unused recovery codes of `user`, in `tx`.
+pub(crate) fn left_in(tx: &rusqlite::Connection, user: &str) -> rusqlite::Result<i64> {
+    tx.query_row("SELECT count(*) FROM _recovery_codes WHERE user = ?1 AND used_at IS NULL", [user], |row| row.get(0))
 }
 
 /// The count of the unused recovery codes of `user`.

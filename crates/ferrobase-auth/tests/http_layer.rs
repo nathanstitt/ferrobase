@@ -481,6 +481,13 @@ async fn odd_inputs_get_a_code() {
         ("R44", "DELETE".to_string(), "/admin/users/{id}", RouteAuth::Manager, LimitClass::G),
         ("R47", "POST".to_string(), "/admin/users/{id}/sign-out", RouteAuth::Manager, LimitClass::G),
         ("R48", "GET".to_string(), "/admin/events", RouteAuth::Superuser, LimitClass::G),
+        ("R24", "POST".to_string(), "/mfa/verify", RouteAuth::Pending, LimitClass::P),
+        ("R25", "POST".to_string(), "/mfa/enrol/start", RouteAuth::Pending, LimitClass::P),
+        ("R26", "POST".to_string(), "/mfa/enrol/confirm", RouteAuth::Pending, LimitClass::P),
+        ("R27", "POST".to_string(), "/mfa/disable", RouteAuth::Step, LimitClass::G),
+        ("R28", "POST".to_string(), "/mfa/recovery-codes", RouteAuth::Step, LimitClass::G),
+        ("R49", "GET".to_string(), "/admin/settings", RouteAuth::Superuser, LimitClass::G),
+        ("R50", "PATCH".to_string(), "/admin/settings", RouteAuth::Superuser, LimitClass::G),
     ] {
         assert!(routes.contains(&expected), "{expected:?} in {routes:?}");
     }
@@ -799,6 +806,7 @@ async fn odd_inputs_get_a_code() {
     admin_odd_inputs(&auth, &bad_bearer).await;
     invite_odd_inputs(&auth).await;
     mail_odd_inputs(&auth).await;
+    mfa_odd_inputs(&auth).await;
     // The positive control: the right input passes, with a ULID id and a bearer.
     let id = ferrobase_data::test_id("alice");
     let reply = auth.http().with_bearer("some-token").post(&format!("{ECHO}/{id}"), &echo_body()).await;
@@ -978,6 +986,136 @@ async fn invite_odd_inputs(auth: &TestAuth) {
     );
     let revoked = admin.send("DELETE", &format!("/api/auth/admin/users/{other}/invite"), Some("application/json"), Vec::new()).await;
     assert_eq!(revoked.status, 204, "R42: {revoked:?}");
+}
+
+/// The part of `odd_inputs_get_a_code` for the routes of Task 25 (R24 to R28, R49, R50), and the positive controls.
+async fn mfa_odd_inputs(auth: &TestAuth) {
+    let json_body = |value: Value| serde_json::to_vec(&value).expect("json");
+    let user = auth.make_user("member").await;
+    let user_token = auth.sign_in(&user).await.access_token;
+    let root = auth.make_superuser().await;
+    let root_token = auth.sign_in(&root).await.access_token;
+    let long = "t".repeat(10_000);
+    let unknown = format!("fb_mfa_{}", "A".repeat(43));
+    let (user_bearer, root_bearer) = (Some(user_token.as_str()), Some(root_token.as_str()));
+    /// What, the method, the path, the body, the bearer, the status and the code.
+    type MfaRow = (&'static str, &'static str, &'static str, Vec<u8>, Option<String>, (u16, &'static str));
+    let r = |what, method, path, value: Value, bearer: Option<&str>, expected| -> MfaRow {
+        (what, method, path, json_body(value), bearer.map(str::to_string), expected)
+    };
+    let rows = vec![
+        r("R24: a JSON array", "POST", "/api/auth/mfa/verify", json!(["a"]), None, (400, "invalid_request")),
+        r(
+            "R24: a pending that is a number",
+            "POST",
+            "/api/auth/mfa/verify",
+            json!({"pending": 5, "code": "1"}),
+            None,
+            (400, "invalid_request"),
+        ),
+        r(
+            "R24: a pending of 10 000 characters",
+            "POST",
+            "/api/auth/mfa/verify",
+            json!({"pending": long, "code": "1"}),
+            None,
+            (400, "invalid_request"),
+        ),
+        r("R24: no code", "POST", "/api/auth/mfa/verify", json!({"pending": unknown}), None, (400, "invalid_request")),
+        r(
+            "R24: a code and a recovery code",
+            "POST",
+            "/api/auth/mfa/verify",
+            json!({"pending": unknown, "code": "123456", "recoveryCode": "1-AAAAA-AAAAA"}),
+            None,
+            (400, "invalid_request"),
+        ),
+        r(
+            "R24: a code of 10 000 characters",
+            "POST",
+            "/api/auth/mfa/verify",
+            json!({"pending": unknown, "code": long}),
+            None,
+            (400, "invalid_request"),
+        ),
+        r(
+            "R24: an unknown field",
+            "POST",
+            "/api/auth/mfa/verify",
+            json!({"pending": unknown, "code": "1", "hunter2": 1}),
+            None,
+            (400, "invalid_request"),
+        ),
+        r(
+            "R24: an unknown step",
+            "POST",
+            "/api/auth/mfa/verify",
+            json!({"pending": unknown, "code": "123456"}),
+            None,
+            (401, "pending_expired"),
+        ),
+        r(
+            "R24: a step that is no token",
+            "POST",
+            "/api/auth/mfa/verify",
+            json!({"pending": "hunter2", "code": "123456"}),
+            None,
+            (401, "pending_expired"),
+        ),
+        r("R25: a pending that is a number", "POST", "/api/auth/mfa/enrol/start", json!({"pending": 5}), None, (400, "invalid_request")),
+        r("R25: no pending and no bearer", "POST", "/api/auth/mfa/enrol/start", json!({}), None, (401, "invalid_token")),
+        r("R25: an unknown step", "POST", "/api/auth/mfa/enrol/start", json!({"pending": unknown}), None, (401, "pending_expired")),
+        r("R26: no code", "POST", "/api/auth/mfa/enrol/confirm", json!({"pending": unknown}), None, (400, "invalid_request")),
+        r("R26: a code that is a number", "POST", "/api/auth/mfa/enrol/confirm", json!({"code": 5}), user_bearer, (400, "invalid_request")),
+        r("R26: no pending and no bearer", "POST", "/api/auth/mfa/enrol/confirm", json!({"code": "123456"}), None, (401, "invalid_token")),
+        r(
+            "R26: an unknown step",
+            "POST",
+            "/api/auth/mfa/enrol/confirm",
+            json!({"pending": unknown, "code": "123456"}),
+            None,
+            (401, "pending_expired"),
+        ),
+        r("R27: a JSON array", "POST", "/api/auth/mfa/disable", json!([1]), user_bearer, (400, "invalid_request")),
+        r("R27: no bearer", "POST", "/api/auth/mfa/disable", json!({}), None, (401, "invalid_token")),
+        r("R28: an unknown field", "POST", "/api/auth/mfa/recovery-codes", json!({"hunter2": 1}), user_bearer, (400, "invalid_request")),
+        r("R28: no bearer", "POST", "/api/auth/mfa/recovery-codes", json!({}), None, (401, "invalid_token")),
+        r("R28: no enrolment", "POST", "/api/auth/mfa/recovery-codes", json!({}), user_bearer, (404, "not_found")),
+        r("R49: no bearer", "GET", "/api/auth/admin/settings", Value::Null, None, (401, "invalid_token")),
+        r("R49: a member", "GET", "/api/auth/admin/settings", Value::Null, user_bearer, (403, "forbidden")),
+        r(
+            "R50: requireMfa that is text",
+            "PATCH",
+            "/api/auth/admin/settings",
+            json!({"requireMfa": "yes"}),
+            root_bearer,
+            (400, "invalid_request"),
+        ),
+        r("R50: an unknown field", "PATCH", "/api/auth/admin/settings", json!({"hunter2": true}), root_bearer, (400, "invalid_request")),
+        r("R50: no bearer", "PATCH", "/api/auth/admin/settings", json!({"requireMfa": true}), None, (401, "invalid_token")),
+    ];
+    assert!(!rows.is_empty());
+    for (what, method, path, body, bearer, (status, expected)) in rows {
+        let mut client = auth.http();
+        if let Some(token) = &bearer {
+            client = client.with_bearer(token);
+        }
+        let body = if method == "GET" { Vec::new() } else { body };
+        let reply = client.send(method, path, Some("application/json"), body).await;
+        assert_eq!(reply.status, status, "{what}: {reply:?}");
+        let (code, message, _) = error_of(&reply);
+        assert!(CODES.contains(&code.as_str()), "{what}: {code}");
+        assert_eq!(code, expected, "{what}");
+        assert!(!message.contains("hunter2"), "{what}: the message holds a value: {message}");
+    }
+    // The positive controls: R49 and R50 of a superuser, R25 with a bearer.
+    let read = auth.http().with_bearer(&root_token).get("/api/auth/admin/settings").await;
+    assert_eq!(read.status, 200, "{read:?}");
+    let body = json_body(json!({"requireMfa": false}));
+    let set = auth.http().with_bearer(&root_token).send("PATCH", "/api/auth/admin/settings", Some("application/json"), body).await;
+    assert_eq!(set.status, 200, "{set:?}");
+    let started = auth.http().with_bearer(&user_token).post("/api/auth/mfa/enrol/start", &json!({})).await;
+    assert_eq!(started.status, 200, "{started:?}");
 }
 
 /// The part of `odd_inputs_get_a_code` for the routes of Task 22 (R12 to R18, R45), with a user's token (and a
