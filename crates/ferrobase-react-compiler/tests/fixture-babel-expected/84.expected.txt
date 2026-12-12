@@ -1,10 +1,20 @@
 import { c as _c } from "react/compiler-runtime";
 import '../global.css';
+import { opensScreens, type UpdateState } from '@ferrobase/client/updates';
 import { Link, Slot } from 'one';
 import { useEffect, useState } from 'react';
 import { Pressable, Text, View } from 'react-native';
-import { log, logStart } from '../lib/app-log';
+import { failMode, log, logStart } from '../lib/app-log';
+import { stateMessage, stateText, useUpdateGate } from '../lib/ota';
 logStart();
+
+// The bundles T and H of the flow `ota` (e2e-native/run.sh, Task 20): a JavaScript error, or a JavaScript thread that
+// never ends, before the root layout commits (so before One's launch proof). Other builds have no fail mode.
+if (failMode === 'throw') throw new Error('fixture: throw before the root layout');
+if (failMode === 'hang') {
+  log('hang');
+  for (;;) {}
+}
 
 // The step mark of the native e2e runner (e2e-native/run.sh), on every screen. A tap renders mark <n>; its effect
 // writes `[fixture] mark <n>` and only then shows `mark:<n>`. React runs the pending effects of earlier renders
@@ -71,50 +81,202 @@ function MarkButton() {
   }
   return t6;
 }
+
+/** What the shell shows in place of the screens: the screens, a message of the updates module, or (during the gate) nothing. */
 function _temp(n) {
   return n + 1;
 }
-export default function Layout() {
-  const $ = _c(5);
-  let t0;
+type Content = {
+  kind: 'screens';
+} | {
+  kind: 'message';
+  text: string;
+} | {
+  kind: 'wait';
+};
+function contentOf(state: UpdateState | undefined): Content {
+  if (!state) return {
+    kind: 'wait'
+  };
+  if (state.status === 'disabled' || opensScreens(state)) return {
+    kind: 'screens'
+  };
+  return {
+    kind: 'message',
+    text: stateMessage(state)
+  };
+}
+function Message(t0) {
+  const $ = _c(4);
+  const {
+    text
+  } = t0;
   let t1;
-  let t2;
   if ($[0] === Symbol.for("react.memo_cache_sentinel")) {
-    t0 = {
-      flex: 1
+    t1 = {
+      flex: 1,
+      alignItems: "center",
+      justifyContent: "center",
+      padding: 24
     };
-    t1 = <Slot />;
-    t2 = <MarkButton />;
-    $[0] = t0;
-    $[1] = t1;
-    $[2] = t2;
+    $[0] = t1;
   } else {
-    t0 = $[0];
-    t1 = $[1];
-    t2 = $[2];
+    t1 = $[0];
+  }
+  let t2;
+  if ($[1] === Symbol.for("react.memo_cache_sentinel")) {
+    t2 = {
+      fontSize: 16,
+      color: "#111827",
+      textAlign: "center"
+    };
+    $[1] = t2;
+  } else {
+    t2 = $[1];
   }
   let t3;
+  if ($[2] !== text) {
+    t3 = <View testID="ota-message" style={t1}><Text style={t2}>{text}</Text></View>;
+    $[2] = text;
+    $[3] = t3;
+  } else {
+    t3 = $[3];
+  }
+  return t3;
+}
+function Body(t0) {
+  const $ = _c(4);
+  const {
+    content
+  } = t0;
+  if (content.kind === "screens") {
+    let t1;
+    if ($[0] === Symbol.for("react.memo_cache_sentinel")) {
+      t1 = <Slot />;
+      $[0] = t1;
+    } else {
+      t1 = $[0];
+    }
+    return t1;
+  }
+  if (content.kind === "message") {
+    let t1;
+    if ($[1] !== content.text) {
+      t1 = <Message text={content.text} />;
+      $[1] = content.text;
+      $[2] = t1;
+    } else {
+      t1 = $[2];
+    }
+    return t1;
+  }
+  let t1;
   if ($[3] === Symbol.for("react.memo_cache_sentinel")) {
-    t3 = {
+    t1 = <View style={{
+      flex: 1
+    }} />;
+    $[3] = t1;
+  } else {
+    t1 = $[3];
+  }
+  return t1;
+}
+export default function Layout() {
+  const $ = _c(16);
+  const state = useUpdateGate();
+  let t0;
+  if ($[0] !== state) {
+    t0 = contentOf(state);
+    $[0] = state;
+    $[1] = t0;
+  } else {
+    t0 = $[1];
+  }
+  const content = t0;
+  let t1;
+  if ($[2] === Symbol.for("react.memo_cache_sentinel")) {
+    t1 = {
+      flex: 1
+    };
+    $[2] = t1;
+  } else {
+    t1 = $[2];
+  }
+  let t2;
+  if ($[3] !== content) {
+    t2 = <Body content={content} />;
+    $[3] = content;
+    $[4] = t2;
+  } else {
+    t2 = $[4];
+  }
+  let t3;
+  if ($[5] === Symbol.for("react.memo_cache_sentinel")) {
+    t3 = <MarkButton />;
+    $[5] = t3;
+  } else {
+    t3 = $[5];
+  }
+  let t4;
+  if ($[6] === Symbol.for("react.memo_cache_sentinel")) {
+    t4 = {
       position: "absolute",
       top: 56,
       left: 8,
       padding: 6,
       backgroundColor: "#e5e7eb"
     };
-    $[3] = t3;
+    $[6] = t4;
   } else {
-    t3 = $[3];
+    t4 = $[6];
   }
-  let t4;
-  if ($[4] === Symbol.for("react.memo_cache_sentinel")) {
-    t4 = <View nativeID="MARKER_LAYOUT" style={t0}>{t1}{t2}<Link testID="go-dev" href="/dev" style={t3}><Text style={{
-          fontSize: 10,
-          color: "#111827"
-        }}>dev</Text></Link></View>;
-    $[4] = t4;
+  let t5;
+  if ($[7] === Symbol.for("react.memo_cache_sentinel")) {
+    t5 = <Link testID="go-dev" href="/dev" style={t4}><Text style={{
+        fontSize: 10,
+        color: "#111827"
+      }}>dev</Text></Link>;
+    $[7] = t5;
   } else {
-    t4 = $[4];
+    t5 = $[7];
   }
-  return t4;
+  let t6;
+  if ($[8] === Symbol.for("react.memo_cache_sentinel")) {
+    t6 = {
+      position: "absolute",
+      bottom: 8,
+      left: 8,
+      fontSize: 10,
+      color: "#111827"
+    };
+    $[8] = t6;
+  } else {
+    t6 = $[8];
+  }
+  let t7;
+  if ($[9] !== state) {
+    t7 = stateText(state);
+    $[9] = state;
+    $[10] = t7;
+  } else {
+    t7 = $[10];
+  }
+  let t8;
+  if ($[11] !== t7) {
+    t8 = <Text testID="ota-state" style={t6}>{t7}</Text>;
+    $[11] = t7;
+    $[12] = t8;
+  } else {
+    t8 = $[12];
+  }
+  let t9;
+  if ($[13] !== t2 || $[14] !== t8) {
+    t9 = <View nativeID="MARKER_LAYOUT" style={t1}>{t2}{t3}{t5}{t8}</View>;
+    $[13] = t2;
+    $[14] = t8;
+    $[15] = t9;
+  } else {
+    t9 = $[15];
+  }
+  return t9;
 }

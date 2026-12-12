@@ -1271,6 +1271,23 @@ impl Client {
         }
     }
 
+    /// After the close frame: ends the close handshake and reads the TCP stream until the server closes it. The server
+    /// frees the places of the connection before it closes the socket (`serve`), so after this a new connection finds
+    /// them free. Panics when the stream does not end within `HANG_GUARD`.
+    pub async fn wait_tcp_end(&mut self) {
+        use tokio::io::AsyncReadExt;
+        // Sends the reply to the server's close frame, if it is not sent yet; the stream is closed by the peer then.
+        let _ = futures_util::SinkExt::close(&mut self.socket).await;
+        let MaybeTlsStream::Plain(stream) = self.socket.get_mut() else { panic!("the test client has a plain socket") };
+        let mut buffer = [0u8; 1024];
+        loop {
+            let read = tokio::time::timeout(HANG_GUARD, stream.read(&mut buffer)).await.expect("the server did not close the TCP stream");
+            if matches!(read, Ok(0) | Err(_)) {
+                return;
+            }
+        }
+    }
+
     /// Reads until the server closes the socket and returns the number of messages read before it.
     /// Panics when nothing comes within `HANG_GUARD`.
     pub async fn read_until_closed(&mut self) -> usize {

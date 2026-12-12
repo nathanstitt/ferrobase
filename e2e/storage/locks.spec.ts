@@ -1,5 +1,6 @@
 import { readdirSync, readFileSync } from 'node:fs'
-import { type BrowserContext, type BrowserServer, expect, type Page, test } from '@playwright/test'
+import { type BrowserContext, expect, type Page, test } from '@playwright/test'
+import { chromiumWithCache, MadeForTest } from './made-for-test'
 import { type StoragePage, startStoragePage } from './serve'
 
 // Spike S3 of the sync 2c plan (docs/plans/2026-12-07-sync-2c-offline.md, Task 3): the facts of Web Locks and
@@ -260,18 +261,13 @@ test.describe('with the back/forward cache of Chromium on', () => {
     // a graceful close (also with one plain page and no lock); when it passes 10 s, its "Teardown watchdog" records a
     // crash dump and ends the process with exit code 2. Under load that took up to 30 s, the whole test budget. No test
     // here reads the browser's own shutdown, and its profile is a temporary directory, which `kill()` also deletes.
-    let launched: BrowserServer
+    const made = new MadeForTest<BrowserContext>()
     let context: BrowserContext
     test.beforeEach(async ({ playwright }) => {
-        launched = await playwright.chromium.launchServer({ channel: 'chromium', ignoreDefaultArgs: ['--disable-back-forward-cache'] })
-        const browser = await playwright.chromium.connect(launched.wsEndpoint())
-        context = await browser.newContext()
+        await made.make(() => chromiumWithCache(playwright.chromium))
+        context = made.value
     })
-    test.afterEach(async () => {
-        // The context closes its pages (each releases its locks), then the process ends.
-        await context.close()
-        await launched.kill()
-    })
+    test.afterEach(() => made.close())
 
     /** The reasons that Chromium gives to the DevTools protocol when it does not restore `page` from the cache. */
     async function notUsedReasons(page: Page): Promise<string[]> {

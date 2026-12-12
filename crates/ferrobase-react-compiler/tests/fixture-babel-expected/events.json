@@ -1094,7 +1094,7 @@
         {
             "kind": "compiled",
             "function": [
-                13,
+                23,
                 1
             ],
             "name": "MarkButton",
@@ -1103,11 +1103,29 @@
         {
             "kind": "compiled",
             "function": [
-                32,
+                51,
+                1
+            ],
+            "name": "Message",
+            "memoSlots": 4
+        },
+        {
+            "kind": "compiled",
+            "function": [
+                59,
+                1
+            ],
+            "name": "Body",
+            "memoSlots": 4
+        },
+        {
+            "kind": "compiled",
+            "function": [
+                65,
                 16
             ],
             "name": "Layout",
-            "memoSlots": 5
+            "memoSlots": 16
         }
     ],
     "e2e-native/fixture/app/assets.tsx": [
@@ -1145,7 +1163,7 @@
         {
             "kind": "compiled",
             "function": [
-                20,
+                25,
                 1
             ],
             "name": "Counter",
@@ -1154,7 +1172,7 @@
         {
             "kind": "compiled",
             "function": [
-                40,
+                45,
                 1
             ],
             "name": "Pad",
@@ -1163,7 +1181,25 @@
         {
             "kind": "compiled",
             "function": [
-                48,
+                69,
+                1
+            ],
+            "name": "ThrowButton",
+            "memoSlots": 5
+        },
+        {
+            "kind": "compiled",
+            "function": [
+                104,
+                1
+            ],
+            "name": "TlsButton",
+            "memoSlots": 5
+        },
+        {
+            "kind": "compiled",
+            "function": [
+                122,
                 1
             ],
             "name": "Routes",
@@ -1172,7 +1208,7 @@
         {
             "kind": "compiled",
             "function": [
-                54,
+                128,
                 1
             ],
             "name": "Notes",
@@ -1181,7 +1217,7 @@
         {
             "kind": "compiled",
             "function": [
-                66,
+                140,
                 16
             ],
             "name": "DevLab",
@@ -1463,6 +1499,18 @@
         }
     ],
     "e2e-native/fixture/lib/lazy.ts": [],
+    "e2e-native/fixture/lib/ota-test-hooks.ts": [],
+    "e2e-native/fixture/lib/ota.ts": [
+        {
+            "kind": "compiled",
+            "function": [
+                52,
+                8
+            ],
+            "name": "useUpdateGate",
+            "memoSlots": 2
+        }
+    ],
     "e2e-native/fixture/lib/platform.native.ts": [],
     "e2e-native/fixture/lib/platform.web.ts": [],
     "e2e-native/fixture/lib/render-log.ts": [],

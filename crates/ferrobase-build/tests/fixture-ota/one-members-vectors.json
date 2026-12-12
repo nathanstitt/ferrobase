@@ -1,0 +1,3290 @@
+{
+  "one": "2.24.0",
+  "oxcParser": "0.112.0",
+  "cases": [
+    {
+      "name": "a namespace read",
+      "file": "app/a.tsx",
+      "code": "import { One } from 'one'\nexport const p = One.Location.getCurrentPositionAsync\n",
+      "output": "import { One } from 'one'\nimport { Location as __one_member_0 } from \"<one>/dist/esm/platform/location/index.native.js\";\n\nexport const p = __one_member_0.getCurrentPositionAsync\n",
+      "escapes": []
+    },
+    {
+      "name": "two namespaces and one twice",
+      "file": "app/a.tsx",
+      "code": "import { One } from 'one'\nexport const a = [One.Print, One.Network, One.Print.printAsync]\n",
+      "output": "import { One } from 'one'\nimport { Print as __one_member_0 } from \"<one>/dist/esm/platform/print/index.native.js\";\nimport { Network as __one_member_1 } from \"<one>/dist/esm/platform/network/index.native.js\";\n\nexport const a = [__one_member_0, __one_member_1, __one_member_0.printAsync]\n",
+      "escapes": []
+    },
+    {
+      "name": "a member of a platform namespace",
+      "file": "app/a.tsx",
+      "code": "import { One } from 'one'\nexport const m = One.iOS.CameraView\n",
+      "output": "import { One } from 'one'\nimport { CameraView as __one_member_0 } from \"<one>/dist/esm/platform/camera/index.native.js\";\n\nexport const m = __one_member_0\n",
+      "escapes": []
+    },
+    {
+      "name": "a spread member of a platform namespace",
+      "file": "app/a.tsx",
+      "code": "import { One } from 'one'\nexport const m = One.iOS.Map\n",
+      "output": "import { One } from 'one'\nimport { Map as __one_member_0 } from \"<one>/dist/esm/platform/mapControls.native.js\";\n\nexport const m = __one_member_0\n",
+      "escapes": []
+    },
+    {
+      "name": "UI and its members",
+      "file": "app/a.tsx",
+      "code": "import { One } from 'one'\nexport const a = [One.UI.Fonts, One.UI.SafeArea.View, One.UI.VStack]\n",
+      "output": "import { One } from 'one'\nimport { Fonts as __one_member_0 } from \"<one>/dist/esm/platform/fonts/index.native.js\";\nimport { SafeAreaView as __one_member_1 } from \"<one>/dist/esm/safe-area-context/SafeAreaView.native.js\";\n\nexport const a = [__one_member_0, __one_member_1, One.UI.VStack]\n",
+      "escapes": [
+        "One.UI.VStack",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "an Android member",
+      "file": "app/a.tsx",
+      "code": "import { One } from 'one'\nexport const a = One.Android.Menu\n",
+      "output": "import { One } from 'one'\nimport { Menu as __one_member_0 } from \"<one>/dist/esm/platform/index.native.js\";\n\nexport const a = __one_member_0\n",
+      "escapes": []
+    },
+    {
+      "name": "a renamed One",
+      "file": "app/a.tsx",
+      "code": "import { One as O } from 'one'\nexport const a = O.Haptics.impactAsync\n",
+      "output": "import { One as O } from 'one'\nimport { Haptics as __one_member_0 } from \"<one>/dist/esm/platform/haptics/index.native.js\";\n\nexport const a = __one_member_0.impactAsync\n",
+      "escapes": []
+    },
+    {
+      "name": "a namespace import",
+      "file": "app/a.tsx",
+      "code": "import * as N from 'one'\nexport const a = [N.One.Clipboard, N.Link]\n",
+      "output": "import * as N from 'one'\nimport { Clipboard as __one_member_0 } from \"<one>/dist/esm/platform/clipboard/index.native.js\";\n\nexport const a = [__one_member_0, N.Link]\n",
+      "escapes": [
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "a JSX member",
+      "file": "app/a.tsx",
+      "code": "import { One } from 'one'\nexport default function A() { return <One.iOS.CameraView /> }\n",
+      "output": "import { One } from 'one'\nimport { CameraView as __one_member_0 } from \"<one>/dist/esm/platform/camera/index.native.js\";\n\nexport default function A() { return <__one_member_0 /> }\n",
+      "escapes": []
+    },
+    {
+      "name": "a JSX member of a namespace import",
+      "file": "app/a.tsx",
+      "code": "import * as N from 'one'\nexport default function A() { return <N.One.UI.VStack /> }\n",
+      "output": null,
+      "escapes": [
+        "One.UI.VStack",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "a getter of One",
+      "file": "app/a.tsx",
+      "code": "import { One } from 'one'\nexport const p = One.platform\n",
+      "output": "import { One } from 'one'\nimport { currentPlatform as __one_member_0 } from \"<one>/dist/esm/one-platform.native.js\";\n\nexport const p = (__one_member_0())\n",
+      "escapes": []
+    },
+    {
+      "name": "a function of Open",
+      "file": "app/a.tsx",
+      "code": "import { One } from 'one'\nexport const f = One.openURL\n",
+      "output": "import { One } from 'one'\nimport { Open as __one_member_0 } from \"<one>/dist/esm/platform/open/index.native.js\";\n\nexport const f = __one_member_0.openURL\n",
+      "escapes": []
+    },
+    {
+      "name": "One alone",
+      "file": "app/a.tsx",
+      "code": "import { One } from 'one'\nexport const o = One\n",
+      "output": null,
+      "escapes": [
+        "One read at 43",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "a computed read",
+      "file": "app/a.tsx",
+      "code": "import { One } from 'one'\nexport const o = One['Location']\n",
+      "output": null,
+      "escapes": [
+        "One read at 43",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "an unknown member",
+      "file": "app/a.tsx",
+      "code": "import { One } from 'one'\nexport const o = One.Teleport\n",
+      "output": null,
+      "escapes": [
+        "One.Teleport",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "a module alias",
+      "file": "app/a.tsx",
+      "code": "import { One } from 'one'\nconst Swift = One.iOS\nexport const a = [Swift.CameraView, Swift.Map]\n",
+      "output": "import { One } from 'one'\nimport { CameraView as __one_member_0 } from \"<one>/dist/esm/platform/camera/index.native.js\";\nimport { Map as __one_member_1 } from \"<one>/dist/esm/platform/mapControls.native.js\";\n\nconst Swift = void 0\nexport const a = [__one_member_0, __one_member_1]\n",
+      "escapes": []
+    },
+    {
+      "name": "a module alias of a namespace",
+      "file": "app/a.tsx",
+      "code": "import { One } from 'one'\nconst L = One.Location\nexport const a = L.getCurrentPositionAsync\n",
+      "output": "import { One } from 'one'\nimport { Location as __one_member_0 } from \"<one>/dist/esm/platform/location/index.native.js\";\n\nconst L = __one_member_0\nexport const a = L.getCurrentPositionAsync\n",
+      "escapes": []
+    },
+    {
+      "name": "a let alias is a read",
+      "file": "app/a.tsx",
+      "code": "import { One } from 'one'\nlet L = One.Location\nexport const a = L\n",
+      "output": "import { One } from 'one'\nimport { Location as __one_member_0 } from \"<one>/dist/esm/platform/location/index.native.js\";\n\nlet L = __one_member_0\nexport const a = L\n",
+      "escapes": []
+    },
+    {
+      "name": "a shadowing parameter",
+      "file": "app/a.tsx",
+      "code": "import { One } from 'one'\nexport function f(One: any) { return One.Location }\n",
+      "output": null,
+      "escapes": [
+        "shadowed One",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "a shadowing catch",
+      "file": "app/a.tsx",
+      "code": "import { One } from 'one'\ntry {} catch (One) {}\nexport const a = One.Print\n",
+      "output": null,
+      "escapes": [
+        "shadowed One",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "a write",
+      "file": "app/a.tsx",
+      "code": "import { One } from 'one'\n;(One as any).x = 1\nexport const a = One.Print\n",
+      "output": "import { One } from 'one'\n;\nimport { Print as __one_member_0 } from \"<one>/dist/esm/platform/print/index.native.js\";\n(One as any).x = 1\nexport const a = __one_member_0\n",
+      "escapes": [
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "an update and a delete",
+      "file": "src/a.js",
+      "code": "import { One } from 'one'\nOne.x++\ndelete One.y\n",
+      "output": null,
+      "escapes": [
+        "One written at 26",
+        "One written at 34",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "a type read",
+      "file": "app/a.tsx",
+      "code": "import { One } from 'one'\nexport type L = typeof One.Location\nexport const a = One.Print\n",
+      "output": "import { One } from 'one'\nimport { Print as __one_member_0 } from \"<one>/dist/esm/platform/print/index.native.js\";\n\nexport type L = typeof One.Location\nexport const a = __one_member_0\n",
+      "escapes": []
+    },
+    {
+      "name": "an object key and a method",
+      "file": "app/a.tsx",
+      "code": "import { One } from 'one'\nexport const o = { One: 1, Location: One.Location, m() { return One.Print } }\n",
+      "output": "import { One } from 'one'\nimport { Location as __one_member_0 } from \"<one>/dist/esm/platform/location/index.native.js\";\nimport { Print as __one_member_1 } from \"<one>/dist/esm/platform/print/index.native.js\";\n\nexport const o = { One: 1, Location: __one_member_0, m() { return __one_member_1 } }\n",
+      "escapes": []
+    },
+    {
+      "name": "an optional chain",
+      "file": "app/a.tsx",
+      "code": "import { One } from 'one'\nexport const a = One?.Location\n",
+      "output": "import { One } from 'one'\nimport { Location as __one_member_0 } from \"<one>/dist/esm/platform/location/index.native.js\";\n\nexport const a = __one_member_0\n",
+      "escapes": []
+    },
+    {
+      "name": "a dynamic import",
+      "file": "src/a.js",
+      "code": "export const p = import('one')\n",
+      "output": null,
+      "escapes": [
+        "dynamic or re-exported one"
+      ]
+    },
+    {
+      "name": "a require",
+      "file": "src/a.js",
+      "code": "const o = require('one')\nexport const a = o.One.Print\n",
+      "output": null,
+      "escapes": [
+        "dynamic or re-exported one"
+      ]
+    },
+    {
+      "name": "a re-export of One",
+      "file": "src/a.ts",
+      "code": "export { One } from 'one'\n",
+      "output": null,
+      "escapes": [
+        "dynamic or re-exported one"
+      ]
+    },
+    {
+      "name": "an export star",
+      "file": "src/a.ts",
+      "code": "export * from 'one'\n",
+      "output": null,
+      "escapes": [
+        "dynamic or re-exported one"
+      ]
+    },
+    {
+      "name": "a type import of One",
+      "file": "app/a.tsx",
+      "code": "import type { One } from 'one'\nexport type O = typeof One\n",
+      "output": null,
+      "escapes": []
+    },
+    {
+      "name": "no root",
+      "file": "app/a.tsx",
+      "code": "import { Link } from 'one'\nexport const l = Link\n",
+      "output": null,
+      "escapes": []
+    },
+    {
+      "name": "a parse error",
+      "file": "app/a.tsx",
+      "code": "import { One } from 'one'\nexport const a = One.Print(\n",
+      "output": null,
+      "escapes": [
+        "parse error"
+      ]
+    },
+    {
+      "name": "an alias name that the source has",
+      "file": "app/a.tsx",
+      "code": "import { One } from 'one'\nconst __one_member_0 = 1\nexport const a = [One.Print, __one_member_0]\n",
+      "output": "import { One } from 'one'\nimport { Print as __one_member_0_ } from \"<one>/dist/esm/platform/print/index.native.js\";\n\nconst __one_member_0 = 1\nexport const a = [__one_member_0_, __one_member_0]\n",
+      "escapes": []
+    },
+    {
+      "name": "a label and an export of One",
+      "file": "app/a.tsx",
+      "code": "import { One } from 'one'\nOne: for (;;) break One\nexport { One }\n",
+      "output": null,
+      "escapes": [
+        "One read at 26",
+        "One read at 46",
+        "One read at 59",
+        "One read at 59",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "a call of a namespace member",
+      "file": "app/a.tsx",
+      "code": "import { One } from 'one'\nexport const f = () => One.Clipboard.setStringAsync('x')\n",
+      "output": "import { One } from 'one'\nimport { Clipboard as __one_member_0 } from \"<one>/dist/esm/platform/clipboard/index.native.js\";\n\nexport const f = () => __one_member_0.setStringAsync('x')\n",
+      "escapes": []
+    },
+    {
+      "name": "the Updates namespace",
+      "file": "app/a.tsx",
+      "code": "import { One } from 'one'\nexport const u = One.Updates.check\n",
+      "output": "import { One } from 'one'\nimport { Updates as __one_member_0 } from \"<one>/dist/esm/platform/updates/index.native.js\";\n\nexport const u = __one_member_0.check\n",
+      "escapes": []
+    },
+    {
+      "name": "two imports and an import after",
+      "file": "app/a.tsx",
+      "code": "import React from 'react'\nimport { One } from 'one'\nimport { View } from 'react-native'\nexport const a = [One.Print, React, View]\n",
+      "output": "import React from 'react'\nimport { One } from 'one'\nimport { View } from 'react-native'\nimport { Print as __one_member_0 } from \"<one>/dist/esm/platform/print/index.native.js\";\n\nexport const a = [__one_member_0, React, View]\n",
+      "escapes": []
+    },
+    {
+      "name": "a text with characters of two UTF-16 units",
+      "file": "app/a.tsx",
+      "code": "import { One } from 'one'\nconst s = '😀'\nexport const a = [One.Print, s, One]\n",
+      "output": "import { One } from 'one'\nimport { Print as __one_member_0 } from \"<one>/dist/esm/platform/print/index.native.js\";\n\nconst s = '😀'\nexport const a = [__one_member_0, s, One]\n",
+      "escapes": [
+        "One read at 73",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "X class field",
+      "file": "app/a.tsx",
+      "code": "import { One } from 'one'\nexport class A { c = One.Print; static m = One.Location.getCurrentPositionAsync }\n",
+      "output": "import { One } from 'one'\nimport { Print as __one_member_0 } from \"<one>/dist/esm/platform/print/index.native.js\";\nimport { Location as __one_member_1 } from \"<one>/dist/esm/platform/location/index.native.js\";\n\nexport class A { c = __one_member_0; static m = __one_member_1.getCurrentPositionAsync }\n",
+      "escapes": []
+    },
+    {
+      "name": "X with statement",
+      "file": "src/a.js",
+      "code": "import { One } from 'one'\nwith (One) { Print }\n",
+      "output": null,
+      "escapes": [
+        "parse error"
+      ]
+    },
+    {
+      "name": "X eval",
+      "file": "src/a.js",
+      "code": "import { One } from 'one'\nexport const c = [eval('One.Print'), One.Location]\n",
+      "output": "import { One } from 'one'\nimport { Location as __one_member_0 } from \"<one>/dist/esm/platform/location/index.native.js\";\n\nexport const c = [eval('One.Print'), __one_member_0]\n",
+      "escapes": []
+    },
+    {
+      "name": "X computed constant key",
+      "file": "app/a.tsx",
+      "code": "import { One } from 'one'\nconst k = 'Print'\nexport const c = One[k]\n",
+      "output": null,
+      "escapes": [
+        "One read at 61",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "X optional chain deeper",
+      "file": "app/a.tsx",
+      "code": "import { One } from 'one'\nexport const c = One.Location?.getCurrentPositionAsync?.()\n",
+      "output": "import { One } from 'one'\nimport { Location as __one_member_0 } from \"<one>/dist/esm/platform/location/index.native.js\";\n\nexport const c = __one_member_0?.getCurrentPositionAsync?.()\n",
+      "escapes": []
+    },
+    {
+      "name": "X optional chain on iOS",
+      "file": "app/a.tsx",
+      "code": "import { One } from 'one'\nexport const c = One.iOS?.Map\n",
+      "output": "import { One } from 'one'\nimport { Map as __one_member_0 } from \"<one>/dist/esm/platform/mapControls.native.js\";\n\nexport const c = __one_member_0\n",
+      "escapes": []
+    },
+    {
+      "name": "X export default as from one",
+      "file": "src/a.ts",
+      "code": "export { default as X } from 'one'\n",
+      "output": null,
+      "escapes": []
+    },
+    {
+      "name": "X namespace passed",
+      "file": "app/a.tsx",
+      "code": "import * as N from 'one'\nexport const c = [use(N), N.One.Print]\n",
+      "output": "import * as N from 'one'\nimport { Print as __one_member_0 } from \"<one>/dist/esm/platform/print/index.native.js\";\n\nexport const c = [use(N), __one_member_0]\n",
+      "escapes": [
+        "One read at 47",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "X JSX deep member",
+      "file": "app/a.tsx",
+      "code": "import { One } from 'one'\nexport default function A() { return <One.iOS.Map.Marker /> }\n",
+      "output": "import { One } from 'one'\nimport { Map as __one_member_0 } from \"<one>/dist/esm/platform/mapControls.native.js\";\n\nexport default function A() { return <__one_member_0.Marker /> }\n",
+      "escapes": []
+    },
+    {
+      "name": "X JSX closing member",
+      "file": "app/a.tsx",
+      "code": "import { One } from 'one'\nexport default function A() { return <One.iOS.CameraView>x</One.iOS.CameraView> }\n",
+      "output": "import { One } from 'one'\nimport { CameraView as __one_member_0 } from \"<one>/dist/esm/platform/camera/index.native.js\";\n\nexport default function A() { return <__one_member_0>x</__one_member_0> }\n",
+      "escapes": []
+    },
+    {
+      "name": "X JSX UI SafeArea",
+      "file": "app/a.tsx",
+      "code": "import { One } from 'one'\nexport default function A() { return <One.UI.SafeArea.View /> }\n",
+      "output": "import { One } from 'one'\nimport { SafeAreaView as __one_member_0 } from \"<one>/dist/esm/safe-area-context/SafeAreaView.native.js\";\n\nexport default function A() { return <__one_member_0 /> }\n",
+      "escapes": []
+    },
+    {
+      "name": "X import type then value",
+      "file": "app/a.tsx",
+      "code": "import type { One } from 'one'\nexport const c = One.Print\n",
+      "output": null,
+      "escapes": []
+    },
+    {
+      "name": "X inline type specifier",
+      "file": "app/a.tsx",
+      "code": "import { type One } from 'one'\nexport const c = One.Print\n",
+      "output": null,
+      "escapes": []
+    },
+    {
+      "name": "X inline type specifier with value import",
+      "file": "app/a.tsx",
+      "code": "import { type One, Link } from 'one'\nexport type P = typeof One.Print\nexport const l = Link\n",
+      "output": null,
+      "escapes": []
+    },
+    {
+      "name": "X satisfies",
+      "file": "app/a.tsx",
+      "code": "import { One } from 'one'\nexport const c = (One satisfies object).Print\nexport const d = One.Location satisfies unknown\n",
+      "output": "import { One } from 'one'\nimport { Location as __one_member_0 } from \"<one>/dist/esm/platform/location/index.native.js\";\n\nexport const c = (One satisfies object).Print\nexport const d = __one_member_0 satisfies unknown\n",
+      "escapes": [
+        "One read at 44",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "X as const wrapper",
+      "file": "app/a.tsx",
+      "code": "import { One } from 'one'\nexport const c = (One as any).Print\n",
+      "output": null,
+      "escapes": [
+        "One read at 44",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "X non-null",
+      "file": "app/a.tsx",
+      "code": "import { One } from 'one'\nexport const c = One!.Print\n",
+      "output": null,
+      "escapes": [
+        "One read at 43",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "X decorator member",
+      "file": "src/a.ts",
+      "code": "import { One } from 'one'\n@One.Print\nexport class X {}\n",
+      "output": "import { One } from 'one'\nimport { Print as __one_member_0 } from \"<one>/dist/esm/platform/print/index.native.js\";\n\n@__one_member_0\nexport class X {}\n",
+      "escapes": []
+    },
+    {
+      "name": "X decorator call",
+      "file": "src/a.ts",
+      "code": "import { One } from 'one'\nexport class X { @One.Location.watch() m() {} }\n",
+      "output": null,
+      "escapes": []
+    },
+    {
+      "name": "X call this",
+      "file": "app/a.tsx",
+      "code": "import { One } from 'one'\nexport const c = One.Print.printAsync()\n",
+      "output": "import { One } from 'one'\nimport { Print as __one_member_0 } from \"<one>/dist/esm/platform/print/index.native.js\";\n\nexport const c = __one_member_0.printAsync()\n",
+      "escapes": []
+    },
+    {
+      "name": "X call bare namespace function",
+      "file": "app/a.tsx",
+      "code": "import { One } from 'one'\nexport const c = One.openURL('x')\n",
+      "output": "import { One } from 'one'\nimport { Open as __one_member_0 } from \"<one>/dist/esm/platform/open/index.native.js\";\n\nexport const c = __one_member_0.openURL('x')\n",
+      "escapes": []
+    },
+    {
+      "name": "X getter called repeatedly",
+      "file": "app/a.tsx",
+      "code": "import { One } from 'one'\nexport const f = () => [One.platform, One.platform]\n",
+      "output": "import { One } from 'one'\nimport { currentPlatform as __one_member_0 } from \"<one>/dist/esm/one-platform.native.js\";\n\nexport const f = () => [(__one_member_0()), (__one_member_0())]\n",
+      "escapes": []
+    },
+    {
+      "name": "X tagged template on member",
+      "file": "app/a.tsx",
+      "code": "import { One } from 'one'\nexport const c = One.Print`x`\n",
+      "output": "import { One } from 'one'\nimport { Print as __one_member_0 } from \"<one>/dist/esm/platform/print/index.native.js\";\n\nexport const c = __one_member_0`x`\n",
+      "escapes": []
+    },
+    {
+      "name": "X in operator",
+      "file": "app/a.tsx",
+      "code": "import { One } from 'one'\nexport const c = ['Print' in One, One.Print]\n",
+      "output": "import { One } from 'one'\nimport { Print as __one_member_0 } from \"<one>/dist/esm/platform/print/index.native.js\";\n\nexport const c = ['Print' in One, __one_member_0]\n",
+      "escapes": [
+        "One read at 55",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "X typeof member",
+      "file": "app/a.tsx",
+      "code": "import { One } from 'one'\nexport const c = typeof One.Print\n",
+      "output": "import { One } from 'one'\nimport { Print as __one_member_0 } from \"<one>/dist/esm/platform/print/index.native.js\";\n\nexport const c = typeof __one_member_0\n",
+      "escapes": []
+    },
+    {
+      "name": "X delete member member",
+      "file": "app/a.tsx",
+      "code": "import { One } from 'one'\ndelete One.Print.x\n",
+      "output": null,
+      "escapes": [
+        "One written at 26",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "X assign member member",
+      "file": "app/a.tsx",
+      "code": "import { One } from 'one'\nOne.Print.x = 1\nexport const c = One.Print\n",
+      "output": "import { One } from 'one'\nimport { Print as __one_member_0 } from \"<one>/dist/esm/platform/print/index.native.js\";\n\nOne.Print.x = 1\nexport const c = __one_member_0\n",
+      "escapes": [
+        "One written at 26",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "X assign iOS member",
+      "file": "app/a.tsx",
+      "code": "import { One } from 'one'\nOne.iOS.Map = null\nexport const c = One.iOS.Map\n",
+      "output": "import { One } from 'one'\nimport { Map as __one_member_0 } from \"<one>/dist/esm/platform/mapControls.native.js\";\n\nOne.iOS.Map = null\nexport const c = __one_member_0\n",
+      "escapes": [
+        "One written at 26",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "X compound assign",
+      "file": "app/a.tsx",
+      "code": "import { One } from 'one'\nOne.Print += 1\n",
+      "output": null,
+      "escapes": [
+        "One written at 26",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "X destructure assign target",
+      "file": "app/a.tsx",
+      "code": "import { One } from 'one'\n;({ a: One.Print } = {})\n",
+      "output": null,
+      "escapes": [
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "X for of target",
+      "file": "app/a.tsx",
+      "code": "import { One } from 'one'\nfor (One.Print of []) {}\n",
+      "output": "import { One } from 'one'\nimport { Print as __one_member_0 } from \"<one>/dist/esm/platform/print/index.native.js\";\n\nfor (__one_member_0 of []) {}\n",
+      "escapes": []
+    },
+    {
+      "name": "X spread",
+      "file": "app/a.tsx",
+      "code": "import { One } from 'one'\nexport const o = { ...One.iOS }\n",
+      "output": null,
+      "escapes": [
+        "One.iOS",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "X shadow by let in block",
+      "file": "app/a.tsx",
+      "code": "import { One } from 'one'\n{ let One = { Print: 1 }; console.log(One.Print) }\nexport const c = One.Location\n",
+      "output": null,
+      "escapes": [
+        "shadowed One",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "X shadow by function decl",
+      "file": "app/a.tsx",
+      "code": "import { One } from 'one'\nexport function f() { function One() {} return One.Print }\n",
+      "output": null,
+      "escapes": [
+        "shadowed One",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "X shadow by class decl",
+      "file": "app/a.tsx",
+      "code": "import { One } from 'one'\nexport function f() { class One { static Print = 1 } return One.Print }\n",
+      "output": null,
+      "escapes": [
+        "shadowed One",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "X shadow by var hoisted",
+      "file": "app/a.tsx",
+      "code": "import { One } from 'one'\nexport function f() { const p = One.Print; var One = { Print: 2 }; return p }\n",
+      "output": null,
+      "escapes": [
+        "shadowed One",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "X shadow by import alias name",
+      "file": "app/a.tsx",
+      "code": "import { One } from 'one'\nexport function f(__one_member_0) { return [One.Print, __one_member_0] }\n",
+      "output": "import { One } from 'one'\nimport { Print as __one_member_0_ } from \"<one>/dist/esm/platform/print/index.native.js\";\n\nexport function f(__one_member_0) { return [__one_member_0_, __one_member_0] }\n",
+      "escapes": []
+    },
+    {
+      "name": "X alias used in nested fn that shadows",
+      "file": "app/a.tsx",
+      "code": "import { One } from 'one'\nconst L = One.Location\nexport function f(L) { return L.x }\nexport const g = L.getCurrentPositionAsync\n",
+      "output": "import { One } from 'one'\nimport { Location as __one_member_0 } from \"<one>/dist/esm/platform/location/index.native.js\";\n\nconst L = __one_member_0\nexport function f(L) { return L.x }\nexport const g = L.getCurrentPositionAsync\n",
+      "escapes": []
+    },
+    {
+      "name": "X alias exported",
+      "file": "app/a.tsx",
+      "code": "import { One } from 'one'\nexport const L = One.Location\n",
+      "output": "import { One } from 'one'\nimport { Location as __one_member_0 } from \"<one>/dist/esm/platform/location/index.native.js\";\n\nexport const L = __one_member_0\n",
+      "escapes": []
+    },
+    {
+      "name": "X alias in export list",
+      "file": "app/a.tsx",
+      "code": "import { One } from 'one'\nconst L = One.Location\nexport { L }\n",
+      "output": "import { One } from 'one'\nimport { Location as __one_member_0 } from \"<one>/dist/esm/platform/location/index.native.js\";\n\nconst L = __one_member_0\nexport { L }\n",
+      "escapes": []
+    },
+    {
+      "name": "X alias destructured",
+      "file": "app/a.tsx",
+      "code": "import { One } from 'one'\nconst { Print } = One\nexport const c = Print\n",
+      "output": null,
+      "escapes": [
+        "One read at 44",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "X alias from iOS read later",
+      "file": "app/a.tsx",
+      "code": "import { One } from 'one'\nexport const f = () => S.Map\nconst S = One.iOS\n",
+      "output": "import { One } from 'one'\nimport { Map as __one_member_0 } from \"<one>/dist/esm/platform/mapControls.native.js\";\n\nexport const f = () => __one_member_0\nconst S = void 0\n",
+      "escapes": []
+    },
+    {
+      "name": "X alias reassigned elsewhere",
+      "file": "app/a.tsx",
+      "code": "import { One } from 'one'\nconst S = One.iOS\nexport const f = () => S\n",
+      "output": "import { One } from 'one'\n\nconst S = One.iOS\nexport const f = () => S\n",
+      "escapes": [
+        "One read at 67",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "X Updates write",
+      "file": "app/a.tsx",
+      "code": "import { One } from 'one'\nOne.Updates.check = () => null\nexport const u = One.Updates.check\n",
+      "output": "import { One } from 'one'\nimport { Updates as __one_member_0 } from \"<one>/dist/esm/platform/updates/index.native.js\";\n\nOne.Updates.check = () => null\nexport const u = __one_member_0.check\n",
+      "escapes": [
+        "One written at 26",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "X second import of one",
+      "file": "app/a.tsx",
+      "code": "import { Link } from 'one'\nimport { One } from 'one'\nexport const c = [One.Print, Link]\n",
+      "output": "import { Link } from 'one'\nimport { One } from 'one'\nimport { Print as __one_member_0 } from \"<one>/dist/esm/platform/print/index.native.js\";\n\nexport const c = [__one_member_0, Link]\n",
+      "escapes": []
+    },
+    {
+      "name": "X import one default and named",
+      "file": "app/a.tsx",
+      "code": "import D, { One } from 'one'\nexport const c = [One.Print, D]\n",
+      "output": "import D, { One } from 'one'\nimport { Print as __one_member_0 } from \"<one>/dist/esm/platform/print/index.native.js\";\n\nexport const c = [__one_member_0, D]\n",
+      "escapes": []
+    },
+    {
+      "name": "X export from and named",
+      "file": "app/a.tsx",
+      "code": "import { One } from 'one'\nexport { Link } from 'one'\nexport const c = One.Print\n",
+      "output": "import { One } from 'one'\nimport { Print as __one_member_0 } from \"<one>/dist/esm/platform/print/index.native.js\";\n\nexport { Link } from 'one'\nexport const c = __one_member_0\n",
+      "escapes": []
+    },
+    {
+      "name": "X side effect import of one",
+      "file": "app/a.tsx",
+      "code": "import 'one'\nimport { One } from 'one'\nexport const c = One.Print\n",
+      "output": "import 'one'\nimport { One } from 'one'\nimport { Print as __one_member_0 } from \"<one>/dist/esm/platform/print/index.native.js\";\n\nexport const c = __one_member_0\n",
+      "escapes": []
+    },
+    {
+      "name": "X directive first",
+      "file": "app/a.tsx",
+      "code": "'use strict'\nimport { One } from 'one'\nexport const c = One.Print\n",
+      "output": "'use strict'\nimport { One } from 'one'\nimport { Print as __one_member_0 } from \"<one>/dist/esm/platform/print/index.native.js\";\n\nexport const c = __one_member_0\n",
+      "escapes": []
+    },
+    {
+      "name": "X hashbang",
+      "file": "src/a.js",
+      "code": "#!/usr/bin/env node\nimport { One } from 'one'\nexport const c = One.Print\n",
+      "output": "#!/usr/bin/env node\nimport { One } from 'one'\nimport { Print as __one_member_0 } from \"<one>/dist/esm/platform/print/index.native.js\";\n\nexport const c = __one_member_0\n",
+      "escapes": []
+    },
+    {
+      "name": "X import after use",
+      "file": "app/a.tsx",
+      "code": "export const c = () => One.Print\nimport { One } from 'one'\n",
+      "output": "export const c = () => __one_member_0\nimport { One } from 'one'\nimport { Print as __one_member_0 } from \"<one>/dist/esm/platform/print/index.native.js\";\n\n",
+      "escapes": []
+    },
+    {
+      "name": "X unicode escape ident",
+      "file": "app/a.tsx",
+      "code": "import { One } from 'one'\nexport const c = One.\\u0050rint\n",
+      "output": "import { One } from 'one'\nimport { Print as __one_member_0 } from \"<one>/dist/esm/platform/print/index.native.js\";\n\nexport const c = __one_member_0\n",
+      "escapes": []
+    },
+    {
+      "name": "X unicode escape binding",
+      "file": "app/a.tsx",
+      "code": "import { One } from 'one'\nexport const c = \\u004Fne.Print\n",
+      "output": "import { One } from 'one'\nimport { Print as __one_member_0 } from \"<one>/dist/esm/platform/print/index.native.js\";\n\nexport const c = __one_member_0\n",
+      "escapes": []
+    },
+    {
+      "name": "X comment inside member",
+      "file": "app/a.tsx",
+      "code": "import { One } from 'one'\nexport const c = One /* a */ . /* b */ Print\n",
+      "output": "import { One } from 'one'\nimport { Print as __one_member_0 } from \"<one>/dist/esm/platform/print/index.native.js\";\n\nexport const c = __one_member_0\n",
+      "escapes": []
+    },
+    {
+      "name": "X newline member",
+      "file": "app/a.tsx",
+      "code": "import { One } from 'one'\nexport const c = One\n  .Print\n",
+      "output": "import { One } from 'one'\nimport { Print as __one_member_0 } from \"<one>/dist/esm/platform/print/index.native.js\";\n\nexport const c = __one_member_0\n",
+      "escapes": []
+    },
+    {
+      "name": "X ASI hazard",
+      "file": "app/a.tsx",
+      "code": "import { One } from 'one'\nconst x = 1\nOne.Print\n(x)\n",
+      "output": "import { One } from 'one'\nimport { Print as __one_member_0 } from \"<one>/dist/esm/platform/print/index.native.js\";\n\nconst x = 1\n__one_member_0\n(x)\n",
+      "escapes": []
+    },
+    {
+      "name": "X arrow concise member",
+      "file": "app/a.tsx",
+      "code": "import { One } from 'one'\nexport const f = () => One.Location\n",
+      "output": "import { One } from 'one'\nimport { Location as __one_member_0 } from \"<one>/dist/esm/platform/location/index.native.js\";\n\nexport const f = () => __one_member_0\n",
+      "escapes": []
+    },
+    {
+      "name": "X shorthand of alias",
+      "file": "app/a.tsx",
+      "code": "import { One } from 'one'\nconst L = One.Location\nexport const o = { L }\n",
+      "output": "import { One } from 'one'\nimport { Location as __one_member_0 } from \"<one>/dist/esm/platform/location/index.native.js\";\n\nconst L = __one_member_0\nexport const o = { L }\n",
+      "escapes": []
+    },
+    {
+      "name": "X template literal member",
+      "file": "app/a.tsx",
+      "code": "import { One } from 'one'\nexport const c = One[`Print`]\n",
+      "output": null,
+      "escapes": [
+        "One read at 43",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "X string member",
+      "file": "app/a.tsx",
+      "code": "import { One } from 'one'\nexport const c = One['Print']\n",
+      "output": null,
+      "escapes": [
+        "One read at 43",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "X new of member",
+      "file": "app/a.tsx",
+      "code": "import { One } from 'one'\nexport const c = new One.Print()\n",
+      "output": "import { One } from 'one'\nimport { Print as __one_member_0 } from \"<one>/dist/esm/platform/print/index.native.js\";\n\nexport const c = new __one_member_0()\n",
+      "escapes": []
+    },
+    {
+      "name": "X typeof One in type and value",
+      "file": "app/a.tsx",
+      "code": "import { One } from 'one'\nexport const c: typeof One.Print = One.Print\n",
+      "output": "import { One } from 'one'\nimport { Print as __one_member_0 } from \"<one>/dist/esm/platform/print/index.native.js\";\n\nexport const c: typeof One.Print = __one_member_0\n",
+      "escapes": []
+    },
+    {
+      "name": "X enum member name One",
+      "file": "app/a.tsx",
+      "code": "import { One } from 'one'\nenum E { One = 1 }\nexport const c = [E.One, One.Print]\n",
+      "output": "import { One } from 'one'\nimport { Print as __one_member_0 } from \"<one>/dist/esm/platform/print/index.native.js\";\n\nenum E { One = 1 }\nexport const c = [E.One, __one_member_0]\n",
+      "escapes": [
+        "One read at 35",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "X namespace TS",
+      "file": "app/a.tsx",
+      "code": "import { One } from 'one'\nnamespace NS { export const p = One.Print }\nexport const c = NS.p\n",
+      "output": "import { One } from 'one'\nimport { Print as __one_member_0 } from \"<one>/dist/esm/platform/print/index.native.js\";\n\nnamespace NS { export const p = __one_member_0 }\nexport const c = NS.p\n",
+      "escapes": []
+    },
+    {
+      "name": "X label same name",
+      "file": "app/a.tsx",
+      "code": "import { One } from 'one'\nx: for (;;) { break x }\nexport const c = One.Print\n",
+      "output": "import { One } from 'one'\nimport { Print as __one_member_0 } from \"<one>/dist/esm/platform/print/index.native.js\";\n\nx: for (;;) { break x }\nexport const c = __one_member_0\n",
+      "escapes": []
+    },
+    {
+      "name": "X object method name One",
+      "file": "app/a.tsx",
+      "code": "import { One } from 'one'\nexport const o = { One() { return 1 }, p: One.Print }\n",
+      "output": "import { One } from 'one'\nimport { Print as __one_member_0 } from \"<one>/dist/esm/platform/print/index.native.js\";\n\nexport const o = { One() { return 1 }, p: __one_member_0 }\n",
+      "escapes": []
+    },
+    {
+      "name": "X member property named One",
+      "file": "app/a.tsx",
+      "code": "import { One } from 'one'\nexport const o = [x.One.Print, One.Print]\n",
+      "output": "import { One } from 'one'\nimport { Print as __one_member_0 } from \"<one>/dist/esm/platform/print/index.native.js\";\n\nexport const o = [x.One.Print, __one_member_0]\n",
+      "escapes": []
+    },
+    {
+      "name": "X JSX attribute name One",
+      "file": "app/a.tsx",
+      "code": "import { One } from 'one'\nexport default function A() { return <div One={1} p={One.Print} /> }\n",
+      "output": "import { One } from 'one'\nimport { Print as __one_member_0 } from \"<one>/dist/esm/platform/print/index.native.js\";\n\nexport default function A() { return <div One={1} p={__one_member_0} /> }\n",
+      "escapes": []
+    },
+    {
+      "name": "X async generator",
+      "file": "app/a.tsx",
+      "code": "import { One } from 'one'\nexport async function* g() { yield One.Print; await One.Location }\n",
+      "output": "import { One } from 'one'\nimport { Print as __one_member_0 } from \"<one>/dist/esm/platform/print/index.native.js\";\nimport { Location as __one_member_1 } from \"<one>/dist/esm/platform/location/index.native.js\";\n\nexport async function* g() { yield __one_member_0; await __one_member_1 }\n",
+      "escapes": []
+    },
+    {
+      "name": "X class extends member",
+      "file": "app/a.tsx",
+      "code": "import { One } from 'one'\nexport class A extends One.Print {}\n",
+      "output": "import { One } from 'one'\nimport { Print as __one_member_0 } from \"<one>/dist/esm/platform/print/index.native.js\";\n\nexport class A extends __one_member_0 {}\n",
+      "escapes": []
+    },
+    {
+      "name": "X default param member",
+      "file": "app/a.tsx",
+      "code": "import { One } from 'one'\nexport function f(p = One.Print) { return p }\n",
+      "output": "import { One } from 'one'\nimport { Print as __one_member_0 } from \"<one>/dist/esm/platform/print/index.native.js\";\n\nexport function f(p = __one_member_0) { return p }\n",
+      "escapes": []
+    },
+    {
+      "name": "X default param shadow",
+      "file": "app/a.tsx",
+      "code": "import { One } from 'one'\nexport function f(p = One.Print, One) { return p }\n",
+      "output": null,
+      "escapes": [
+        "shadowed One",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "X catch param destructure shadow",
+      "file": "app/a.tsx",
+      "code": "import { One } from 'one'\ntry {} catch ({ One }) { One.Print }\nexport const c = One.Location\n",
+      "output": null,
+      "escapes": [
+        "shadowed One",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "X with on other object",
+      "file": "src/a.js",
+      "code": "import { One } from 'one'\nwith ({}) { One.Print }\n",
+      "output": null,
+      "escapes": [
+        "parse error"
+      ]
+    },
+    {
+      "name": "a parameter decorator of a method",
+      "file": "src/a.ts",
+      "code": "import { One } from 'one'\nexport class X { m(@One.Print a: any) { return One.Location } }\n",
+      "output": "import { One } from 'one'\nimport { Location as __one_member_0 } from \"<one>/dist/esm/platform/location/index.native.js\";\n\nexport class X { m(@One.Print a: any) { return __one_member_0 } }\n",
+      "escapes": []
+    },
+    {
+      "name": "a parameter decorator of a computed method",
+      "file": "src/a.ts",
+      "code": "import { One } from 'one'\nconst k = 'm'\nexport class X { [k](@One.Print a: any) { return One.Location } }\n",
+      "output": "import { One } from 'one'\nimport { Location as __one_member_0 } from \"<one>/dist/esm/platform/location/index.native.js\";\n\nconst k = 'm'\nexport class X { [k](@One.Print a: any) { return __one_member_0 } }\n",
+      "escapes": []
+    },
+    {
+      "name": "a parameter decorator of a constructor",
+      "file": "src/a.ts",
+      "code": "import { One } from 'one'\nexport class X { constructor(@One a: any) {} }\nexport const c = One.Print\n",
+      "output": "import { One } from 'one'\nimport { Print as __one_member_0 } from \"<one>/dist/esm/platform/print/index.native.js\";\n\nexport class X { constructor(@One a: any) {} }\nexport const c = __one_member_0\n",
+      "escapes": []
+    },
+    {
+      "name": "a parameter decorator with a default value",
+      "file": "src/a.ts",
+      "code": "import { One } from 'one'\nexport class X { m(@One.Print a = 1) {} }\n",
+      "output": "import { One } from 'one'\nimport { Print as __one_member_0 } from \"<one>/dist/esm/platform/print/index.native.js\";\n\nexport class X { m(@__one_member_0 a = 1) {} }\n",
+      "escapes": []
+    },
+    {
+      "name": "a parameter decorator of a parameter property",
+      "file": "src/a.ts",
+      "code": "import { One } from 'one'\nexport class X { constructor(@One.Print private a: any) {} }\n",
+      "output": "import { One } from 'one'\nimport { Print as __one_member_0 } from \"<one>/dist/esm/platform/print/index.native.js\";\n\nexport class X { constructor(@__one_member_0 private a: any) {} }\n",
+      "escapes": []
+    },
+    {
+      "name": "a parameter decorator of an abstract method",
+      "file": "src/a.ts",
+      "code": "import { One } from 'one'\nexport abstract class X { abstract m(@One.Print a: any): void }\nexport const c = One.Location\n",
+      "output": "import { One } from 'one'\nimport { Location as __one_member_0 } from \"<one>/dist/esm/platform/location/index.native.js\";\n\nexport abstract class X { abstract m(@One.Print a: any): void }\nexport const c = __one_member_0\n",
+      "escapes": []
+    },
+    {
+      "name": "destructured import: app/r.tsx",
+      "file": "app/r.tsx",
+      "code": "import { useAudioPlayer } from 'one'\nexport const c = useAudioPlayer\nexport default function R() { return null }\n",
+      "output": null,
+      "escapes": []
+    },
+    {
+      "name": "renamed import: app/r.tsx",
+      "file": "app/r.tsx",
+      "code": "import { useAudioPlayer as C } from 'one'\nexport const c = C\nexport default function R() { return null }\n",
+      "output": null,
+      "escapes": []
+    },
+    {
+      "name": "renamed One: app/r.tsx",
+      "file": "app/r.tsx",
+      "code": "import { One as O } from 'one'\nexport const c = O.iOS.Camera\nexport default function R() { return null }\n",
+      "output": null,
+      "escapes": [
+        "One.iOS.Camera",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "namespace import: app/r.tsx",
+      "file": "app/r.tsx",
+      "code": "import * as N from 'one'\nexport const c = N.One.Camera\nexport default function R() { return null }\n",
+      "output": null,
+      "escapes": [
+        "One.Camera",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "dynamic import awaited: app/r.tsx",
+      "file": "app/r.tsx",
+      "code": "export async function f() { const m = await import('one'); return m.One.Camera }\nexport default function R() { return null }\n",
+      "output": null,
+      "escapes": [
+        "dynamic or re-exported one"
+      ]
+    },
+    {
+      "name": "dynamic import then: app/r.tsx",
+      "file": "app/r.tsx",
+      "code": "export const f = () => import('one').then(m => m.One.Camera)\nexport default function R() { return null }\n",
+      "output": null,
+      "escapes": [
+        "dynamic or re-exported one"
+      ]
+    },
+    {
+      "name": "dynamic import handed on: app/r.tsx",
+      "file": "app/r.tsx",
+      "code": "export const f = (g: any) => import('one').then(g)\nexport default function R() { return null }\n",
+      "output": null,
+      "escapes": [
+        "dynamic or re-exported one"
+      ]
+    },
+    {
+      "name": "re-export star through an app module: src/o.ts",
+      "file": "src/o.ts",
+      "code": "export * from 'one'\n",
+      "output": null,
+      "escapes": [
+        "dynamic or re-exported one"
+      ]
+    },
+    {
+      "name": "re-export named through an app module: src/o.ts",
+      "file": "src/o.ts",
+      "code": "export { useAudioPlayer } from 'one'\n",
+      "output": null,
+      "escapes": []
+    },
+    {
+      "name": "re-export One through an app module: src/o.ts",
+      "file": "src/o.ts",
+      "code": "export { One } from 'one'\n",
+      "output": null,
+      "escapes": [
+        "dynamic or re-exported one"
+      ]
+    },
+    {
+      "name": "namespace handed to another module: app/r.tsx",
+      "file": "app/r.tsx",
+      "code": "import { One } from 'one'\nimport { use } from '../src/use'\nexport const c = use(One)\nexport default function R() { return null }\n",
+      "output": null,
+      "escapes": [
+        "One read at 80",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "computed read: app/r.tsx",
+      "file": "app/r.tsx",
+      "code": "import { One } from 'one'\nconst k = 'Cam' + 'era'\nexport const c = (One as any)[k]\nexport default function R() { return null }\n",
+      "output": null,
+      "escapes": [
+        "One read at 68",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "lazy component: src/cam.tsx",
+      "file": "src/cam.tsx",
+      "code": "import { One } from 'one'\nexport default function Cam() { return One.Camera ? null : null }\n",
+      "output": null,
+      "escapes": [
+        "One.Camera",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "lazy route: app/_layout.tsx",
+      "file": "app/_layout.tsx",
+      "code": "import { Slot } from 'one'\nexport default function Layout() { return <Slot /> }\n",
+      "output": null,
+      "escapes": []
+    },
+    {
+      "name": "lazy route: app/map.tsx",
+      "file": "app/map.tsx",
+      "code": "import { One } from 'one'\nexport default function MapRoute() { return <One.iOS.Map /> }\n",
+      "output": "import { One } from 'one'\nimport { Map as __one_member_0 } from \"<one>/dist/esm/platform/mapControls.native.js\";\n\nexport default function MapRoute() { return <__one_member_0 /> }\n",
+      "escapes": []
+    },
+    {
+      "name": "name after a comment in a list: app/r.tsx",
+      "file": "app/r.tsx",
+      "code": "import { Link, /* x */ useAudioPlayer } from 'one'\nexport const c = [Link, useAudioPlayer]\nexport default function R() { return null }\n",
+      "output": null,
+      "escapes": []
+    },
+    {
+      "name": "name after a line comment in a list: app/r.tsx",
+      "file": "app/r.tsx",
+      "code": "import {\n    Link, // x\n    useAudioPlayer,\n} from 'one'\nexport const c = [Link, useAudioPlayer]\nexport default function R() { return null }\n",
+      "output": null,
+      "escapes": []
+    },
+    {
+      "name": "destructure from One with a comment: app/r.tsx",
+      "file": "app/r.tsx",
+      "code": "import { One } from 'one'\nconst { Link, /* x */ Camera } = One as any\nexport const c = [Link, Camera]\nexport default function R() { return null }\n",
+      "output": null,
+      "escapes": [
+        "One read at 59",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "name after a comment after a dot: app/r.tsx",
+      "file": "app/r.tsx",
+      "code": "import { One } from 'one'\nexport const c = One./* x */Camera\nexport default function R() { return null }\n",
+      "output": null,
+      "escapes": [
+        "One.Camera",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "name in a comment: app/r.tsx",
+      "file": "app/r.tsx",
+      "code": "import { Link } from 'one'\n// see One.Camera\nexport const l = Link\nexport default function R() { return null }\n",
+      "output": null,
+      "escapes": []
+    },
+    {
+      "name": "name in a plain string: app/r.tsx",
+      "file": "app/r.tsx",
+      "code": "import { Link } from 'one'\nexport const label = 'Camera'\nexport const l = Link\nexport default function R() { return null }\n",
+      "output": null,
+      "escapes": []
+    },
+    {
+      "name": "unrelated object key: app/r.tsx",
+      "file": "app/r.tsx",
+      "code": "import { Link } from 'one'\nexport const t = { Camera: 1 }\nexport const l = Link\nexport default function R() { return null }\n",
+      "output": null,
+      "escapes": []
+    },
+    {
+      "name": "same-named import from another package: app/r.tsx",
+      "file": "app/r.tsx",
+      "code": "import { Link } from 'one'\nimport { Audio, WebView } from '../src/audio'\nexport const a = [Audio, WebView, Link]\nexport default function R() { return null }\n",
+      "output": null,
+      "escapes": []
+    },
+    {
+      "name": "all: a module that does not parse names one: app/r.tsx",
+      "file": "app/r.tsx",
+      "code": "import { One } from 'one'\nexport const c = One.Camera(\n",
+      "output": null,
+      "escapes": [
+        "parse error"
+      ]
+    },
+    {
+      "name": "all: a computed key in a destructuring of One: app/r.tsx",
+      "file": "app/r.tsx",
+      "code": "import { One } from 'one'\nconst k = 'Camera'\nconst { [k]: c } = One\nexport { c }\nexport default function R() { return null }\n",
+      "output": null,
+      "escapes": [
+        "One read at 64",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "all: an array pattern of One: app/r.tsx",
+      "file": "app/r.tsx",
+      "code": "import { One } from 'one'\nconst [c] = One as any\nexport { c }\nexport default function R() { return null }\n",
+      "output": null,
+      "escapes": [
+        "One read at 38",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "all: a computed key in an assignment pattern of One: app/r.tsx",
+      "file": "app/r.tsx",
+      "code": "import { One } from 'one'\nlet c\nconst k = 'Camera'\n;({ [k]: c } = One)\nexport { c }\nexport default function R() { return null }\n",
+      "output": null,
+      "escapes": [
+        "One read at 66",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "all: an array assignment of require: src/x.js",
+      "file": "src/x.js",
+      "code": "let a\n;[a] = require('one')\nexport { a }\n",
+      "output": null,
+      "escapes": [
+        "dynamic or re-exported one"
+      ]
+    },
+    {
+      "name": "all: export star from one: src/o.ts",
+      "file": "src/o.ts",
+      "code": "export * from 'one'\n",
+      "output": null,
+      "escapes": [
+        "dynamic or re-exported one"
+      ]
+    },
+    {
+      "name": "all: export star as from one: src/o.ts",
+      "file": "src/o.ts",
+      "code": "export * as o from 'one'\n",
+      "output": null,
+      "escapes": [
+        "dynamic or re-exported one"
+      ]
+    },
+    {
+      "name": "all: export of the namespace: src/o.ts",
+      "file": "src/o.ts",
+      "code": "import { One } from 'one'\nexport { One }\n",
+      "output": null,
+      "escapes": [
+        "One read at 35",
+        "One read at 35",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "all: export of an alias: src/o.ts",
+      "file": "src/o.ts",
+      "code": "import * as o from 'one'\nconst a = o\nexport { a as b }\n",
+      "output": null,
+      "escapes": [
+        "One read at 35",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "all: a computed read of the module: src/o.ts",
+      "file": "src/o.ts",
+      "code": "import * as o from 'one'\nexport const f = (k: string) => (o as any)[k]\n",
+      "output": null,
+      "escapes": [
+        "One read at 58",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "all: One passed to a call: app/r.tsx",
+      "file": "app/r.tsx",
+      "code": "import { One } from 'one'\nconsole.log(One)\nexport default function R() { return null }\n",
+      "output": null,
+      "escapes": [
+        "One read at 38",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "all: One returned: app/r.tsx",
+      "file": "app/r.tsx",
+      "code": "import { One } from 'one'\nexport function f() { return One }\nexport default function R() { return null }\n",
+      "output": null,
+      "escapes": [
+        "One read at 55",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "all: One in an array: app/r.tsx",
+      "file": "app/r.tsx",
+      "code": "import { One } from 'one'\nexport const a = [One]\nexport default function R() { return null }\n",
+      "output": null,
+      "escapes": [
+        "One read at 44",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "all: One as a shorthand property: app/r.tsx",
+      "file": "app/r.tsx",
+      "code": "import { One } from 'one'\nexport const a = { One }\nexport default function R() { return null }\n",
+      "output": null,
+      "escapes": [
+        "One read at 45",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "all: One as the default export: src/o.ts",
+      "file": "src/o.ts",
+      "code": "import { One } from 'one'\nexport default One\n",
+      "output": null,
+      "escapes": [
+        "One read at 41",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "all: One as an arrow body: src/o.ts",
+      "file": "src/o.ts",
+      "code": "import { One } from 'one'\nexport const f = () => One\n",
+      "output": null,
+      "escapes": [
+        "One read at 49",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "all: One in a condition: src/o.ts",
+      "file": "src/o.ts",
+      "code": "import { One } from 'one'\nexport const f = (x: boolean) => (x ? One : null)\n",
+      "output": null,
+      "escapes": [
+        "One read at 64",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "all: One in a template: src/o.ts",
+      "file": "src/o.ts",
+      "code": "import { One } from 'one'\nexport const t = `${One}`\n",
+      "output": null,
+      "escapes": [
+        "One read at 46",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "all: One spread into JSX: app/r.tsx",
+      "file": "app/r.tsx",
+      "code": "import { One } from 'one'\nexport default function R() { return <div {...One} /> }\n",
+      "output": null,
+      "escapes": [
+        "One read at 72",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "all: One as a JSX value: app/r.tsx",
+      "file": "app/r.tsx",
+      "code": "import { One } from 'one'\nexport default function R() { return <div x={One} /> }\n",
+      "output": null,
+      "escapes": [
+        "One read at 71",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "all: a parameter named like the binding: src/o.ts",
+      "file": "src/o.ts",
+      "code": "import { One } from 'one'\nexport function f(One: number) { return 1 }\n",
+      "output": null,
+      "escapes": [
+        "shadowed One",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "all: a default value of One: src/o.ts",
+      "file": "src/o.ts",
+      "code": "import { One } from 'one'\nexport function f(a = One) { return a }\n",
+      "output": null,
+      "escapes": [
+        "One read at 48",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "all: a destructuring default of One: src/o.ts",
+      "file": "src/o.ts",
+      "code": "import { One } from 'one'\nconst { a = One } = {} as any\nexport { a }\n",
+      "output": null,
+      "escapes": [
+        "One read at 38",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "all: an instantiation of One: src/o.ts",
+      "file": "src/o.ts",
+      "code": "import { One } from 'one'\nexport const x = One<number>\n",
+      "output": null,
+      "escapes": [
+        "One read at 43",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "an instantiation of a wrapped One: src/o.ts",
+      "file": "src/o.ts",
+      "code": "import { One } from 'one'\nexport const x = (One as any)<number>\n",
+      "output": null,
+      "escapes": [
+        "One read at 44",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "all: a label named like the binding: src/o.ts",
+      "file": "src/o.ts",
+      "code": "import { One } from 'one'\nOne: for (;;) { break One }\n",
+      "output": null,
+      "escapes": [
+        "One read at 26",
+        "One read at 48"
+      ]
+    },
+    {
+      "name": "all: a class that extends the binding: src/o.ts",
+      "file": "src/o.ts",
+      "code": "import { One } from 'one'\nexport class X extends One {}\n",
+      "output": null,
+      "escapes": [
+        "One read at 49",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "a class that extends a wrapped binding: src/o.ts",
+      "file": "src/o.ts",
+      "code": "import { One } from 'one'\nexport class X extends (One as any) {}\n",
+      "output": null,
+      "escapes": [
+        "One read at 50",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "an import-equals of one is all (patch): src/o.ts",
+      "file": "src/o.ts",
+      "code": "import One = require('one')\nexport = One\n",
+      "output": null,
+      "escapes": [
+        "dynamic or re-exported one"
+      ]
+    },
+    {
+      "name": "all: TypeScript export assignment of the binding: src/o.ts",
+      "file": "src/o.ts",
+      "code": "import * as o from 'one'\nexport = o\n",
+      "output": null,
+      "escapes": [
+        "One read at 34",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "all: a decorator of the binding: src/o.ts",
+      "file": "src/o.ts",
+      "code": "import { One } from 'one'\n@One\nexport class X {}\n",
+      "output": null,
+      "escapes": [
+        "One read at 27",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "a decorator of a class member is read (patch): src/o.ts",
+      "file": "src/o.ts",
+      "code": "import { One } from 'one'\nexport class X { @One mapStyle = 1 }\n",
+      "output": null,
+      "escapes": []
+    },
+    {
+      "name": "a wrapped binding and a member in for-of heads: src/o.ts",
+      "file": "src/o.ts",
+      "code": "import { One } from 'one'\nfor (const a of One as any) {}\nfor (One.x of []) {}\n",
+      "output": null,
+      "escapes": [
+        "One read at 42",
+        "One.x",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "all: the binding in a for-of head: src/x.js",
+      "file": "src/x.js",
+      "code": "import { One } from 'one'\nfor (const a of One) {}\n",
+      "output": null,
+      "escapes": [
+        "One read at 42",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "all: an update of the binding: src/x.js",
+      "file": "src/x.js",
+      "code": "import { One } from 'one'\nOne++\n",
+      "output": null,
+      "escapes": [
+        "One written at 26",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "an update of a wrapped binding: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\n;(One as any)++\n",
+      "output": null,
+      "escapes": [
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "all: new.target with a binding named target: src/x.js",
+      "file": "src/x.js",
+      "code": "import { One as target } from 'one'\nexport function F() { return new.target }\n",
+      "output": null,
+      "escapes": [
+        "One read at 69",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "all: a require call passed on: src/x.js",
+      "file": "src/x.js",
+      "code": "use(require('one'))\n",
+      "output": null,
+      "escapes": [
+        "dynamic or re-exported one"
+      ]
+    },
+    {
+      "name": "all: import of one passed on: src/x.js",
+      "file": "src/x.js",
+      "code": "export const p = import('one')\n",
+      "output": null,
+      "escapes": [
+        "dynamic or re-exported one"
+      ]
+    },
+    {
+      "name": "all: an awaited import of one in parentheses: src/x.js",
+      "file": "src/x.js",
+      "code": "export async function f() { return (await (import('one'))).One }\n",
+      "output": null,
+      "escapes": [
+        "dynamic or re-exported one"
+      ]
+    },
+    {
+      "name": "all: import.meta with a binding named meta: src/x.js",
+      "file": "src/x.js",
+      "code": "import { One as meta } from 'one'\nexport const u = import.meta.url\n",
+      "output": null,
+      "escapes": [
+        "One read at 58",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "a binding and a require as statements: src/x.js",
+      "file": "src/x.js",
+      "code": "import { One } from 'one'\nOne\n;(One)\nrequire('one')\nrequire?.('one/native')\n",
+      "output": null,
+      "escapes": [
+        "dynamic or re-exported one",
+        "One read at 26",
+        "One read at 32",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "an awaited import as a statement: src/x.js",
+      "file": "src/x.js",
+      "code": "export async function f() { await import('one') }\n",
+      "output": null,
+      "escapes": [
+        "dynamic or re-exported one"
+      ]
+    },
+    {
+      "name": "a binding in a sequence: src/x.js",
+      "file": "src/x.js",
+      "code": "import { One } from 'one'\n;(0, One)\n",
+      "output": null,
+      "escapes": [
+        "One read at 31",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "a compound assignment of the binding: src/x.js",
+      "file": "src/x.js",
+      "code": "import { One } from 'one'\nlet a = 1\na += One\n",
+      "output": null,
+      "escapes": [
+        "One read at 41",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "an assignment of a member to the binding: src/x.js",
+      "file": "src/x.js",
+      "code": "import { One } from 'one'\nconst o = {}\no.x = One\n",
+      "output": null,
+      "escapes": [
+        "One read at 45",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "an accessor and a private field: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nexport class A { accessor mapStyle = 1; #widget = 2; static { this.#widget } }\n",
+      "output": null,
+      "escapes": []
+    },
+    {
+      "name": "an optional call of a member: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nexport const a = One.iOS?.Camera?.()\n",
+      "output": null,
+      "escapes": [
+        "One.iOS.Camera",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "default import: app/r.tsx",
+      "file": "app/r.tsx",
+      "code": "import O from 'one'\nexport const c = O.iOS.Camera\nexport default function R() { return null }\n",
+      "output": null,
+      "escapes": []
+    },
+    {
+      "name": "type-only import: src/t.ts",
+      "file": "src/t.ts",
+      "code": "import type { Camera } from 'one'\nexport type C = Camera\n",
+      "output": null,
+      "escapes": []
+    },
+    {
+      "name": "string import name: src/t.ts",
+      "file": "src/t.ts",
+      "code": "import { 'useAudioPlayer' as p } from 'one'\nexport const c = p\n",
+      "output": null,
+      "escapes": []
+    },
+    {
+      "name": "re-export of a renamed name: src/t.ts",
+      "file": "src/t.ts",
+      "code": "export { Camera as C, default as D } from 'one'\n",
+      "output": null,
+      "escapes": []
+    },
+    {
+      "name": "require of one: src/x.js",
+      "file": "src/x.js",
+      "code": "const { One } = require('one')\nexport const c = One.iOS.Map\n",
+      "output": null,
+      "escapes": [
+        "dynamic or re-exported one"
+      ]
+    },
+    {
+      "name": "require with a template is all (patch): src/x.js",
+      "file": "src/x.js",
+      "code": "const o = require(`one`)\nexport const c = o.One.Camera\n",
+      "output": null,
+      "escapes": [
+        "dynamic or re-exported one"
+      ]
+    },
+    {
+      "name": "awaited import destructured: src/x.js",
+      "file": "src/x.js",
+      "code": "export async function f() { const { One: { Camera } } = await import('one'); return Camera }\n",
+      "output": null,
+      "escapes": [
+        "dynamic or re-exported one"
+      ]
+    },
+    {
+      "name": "alias after use: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nexport function f() { return a.iOS.Map }\nconst a = One\n",
+      "output": null,
+      "escapes": [
+        "One read at 77",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "alias of an alias: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nconst a = One\nconst b = a\nexport const m = b.UI.Map\n",
+      "output": null,
+      "escapes": [
+        "One read at 36",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "assignment alias: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nlet a: any\na = One\nexport const m = a.Android.Location\n",
+      "output": null,
+      "escapes": [
+        "One read at 41",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "assignment pattern of One: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nlet Camera: any\n;({ Camera } = One)\nexport { Camera }\n",
+      "output": null,
+      "escapes": [
+        "One read at 57",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "optional chain: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nexport const c = One?.iOS?.Camera\n",
+      "output": null,
+      "escapes": [
+        "One.iOS.Camera",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "TypeScript wrappers: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nexport const a = (One as any).Camera\nexport const b = (One satisfies object).iOS.Map\nexport const d = One!.Location\nexport const e = (<any>One).Video\n",
+      "output": null,
+      "escapes": [
+        "One read at 44",
+        "One read at 81",
+        "One read at 128",
+        "One read at 165",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "string and template member reads: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nexport const a = One['Camera']\nexport const b = One[`Map`]\n",
+      "output": null,
+      "escapes": [
+        "One read at 43",
+        "One read at 74",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "template member read with a value: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nconst x = 'era'\nexport const a = One[`Cam${x}`]\n",
+      "output": null,
+      "escapes": [
+        "One read at 59",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "JSX member of One: app/r.tsx",
+      "file": "app/r.tsx",
+      "code": "import { One } from 'one'\nexport default function R() { return <One.iOS.Map><One.UI.Camera /></One.iOS.Map> }\n",
+      "output": "import { One } from 'one'\nimport { Map as __one_member_0 } from \"<one>/dist/esm/platform/mapControls.native.js\";\n\nexport default function R() { return <__one_member_0><One.UI.Camera /></__one_member_0> }\n",
+      "escapes": [
+        "One.UI.Camera",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "JSX member of a namespace import: app/r.tsx",
+      "file": "app/r.tsx",
+      "code": "import * as N from 'one'\nexport default function R() { return <N.One.Video /> }\n",
+      "output": null,
+      "escapes": [
+        "One.Video",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "JSX of the binding alone is all (patch): app/r.tsx",
+      "file": "app/r.tsx",
+      "code": "import { One } from 'one'\nexport default function R() { return <One /> }\n",
+      "output": null,
+      "escapes": [
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "a key word in a type only: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nexport type T = { widget: typeof One }\nexport interface I { mapStyle: number }\n",
+      "output": null,
+      "escapes": []
+    },
+    {
+      "name": "X class field reads One: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nexport class A { c = One.iOS.Camera; static m = One.iOS.Map }\n",
+      "output": "import { One } from 'one'\nimport { Map as __one_member_0 } from \"<one>/dist/esm/platform/mapControls.native.js\";\n\nexport class A { c = One.iOS.Camera; static m = __one_member_0 }\n",
+      "escapes": [
+        "One.iOS.Camera",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "X with statement: src/x.js",
+      "file": "src/x.js",
+      "code": "const o = require('one')\nwith (o.One) { Camera }\n",
+      "output": null,
+      "escapes": [
+        "dynamic or re-exported one"
+      ]
+    },
+    {
+      "name": "X with statement script import: src/x.js",
+      "file": "src/x.js",
+      "code": "import { One } from 'one'\nwith (One) { Camera }\n",
+      "output": null,
+      "escapes": [
+        "parse error"
+      ]
+    },
+    {
+      "name": "X eval: src/x.js",
+      "file": "src/x.js",
+      "code": "import { One } from 'one'\nexport const c = eval('One.Camera')\n",
+      "output": null,
+      "escapes": []
+    },
+    {
+      "name": "X indirect eval: src/x.js",
+      "file": "src/x.js",
+      "code": "import { One } from 'one'\nexport const c = (0, eval)('1')\nexport const d = One.Location\n",
+      "output": "import { One } from 'one'\nimport { Location as __one_member_0 } from \"<one>/dist/esm/platform/location/index.native.js\";\n\nexport const c = (0, eval)('1')\nexport const d = __one_member_0\n",
+      "escapes": []
+    },
+    {
+      "name": "X computed constant key: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nconst k = 'Camera'\nexport const c = One[k]\n",
+      "output": null,
+      "escapes": [
+        "One read at 62",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "X computed const in nested: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nconst k = 'Map' as const\nexport const c = One.iOS[k]\n",
+      "output": null,
+      "escapes": [
+        "One.iOS",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "X numeric computed: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nexport const c = One.iOS[0]\n",
+      "output": null,
+      "escapes": [
+        "One.iOS",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "X optional chain through re-export: src/o.ts",
+      "file": "src/o.ts",
+      "code": "export { One } from 'one'\n",
+      "output": null,
+      "escapes": [
+        "dynamic or re-exported one"
+      ]
+    },
+    {
+      "name": "X export default as from one: src/o.ts",
+      "file": "src/o.ts",
+      "code": "export { default as X } from 'one'\n",
+      "output": null,
+      "escapes": []
+    },
+    {
+      "name": "X export default as used: src/o.ts",
+      "file": "src/o.ts",
+      "code": "export { default as X } from 'one'\n",
+      "output": null,
+      "escapes": []
+    },
+    {
+      "name": "X namespace passed to function: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import * as N from 'one'\nimport { use } from './u'\nexport const c = use(N)\n",
+      "output": null,
+      "escapes": [
+        "One read at 72",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "X namespace member passed to function: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import * as N from 'one'\nimport { use } from './u'\nexport const c = use(N.One.iOS)\n",
+      "output": null,
+      "escapes": [
+        "One.iOS",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "X JSX deep member: app/r.tsx",
+      "file": "app/r.tsx",
+      "code": "import { One } from 'one'\nexport default function R() { return <One.iOS.Map.Marker /> }\n",
+      "output": "import { One } from 'one'\nimport { Map as __one_member_0 } from \"<one>/dist/esm/platform/mapControls.native.js\";\n\nexport default function R() { return <__one_member_0.Marker /> }\n",
+      "escapes": []
+    },
+    {
+      "name": "X JSX closing member: app/r.tsx",
+      "file": "app/r.tsx",
+      "code": "import * as N from 'one'\nexport default function R() { return <N.One.iOS.Map>x</N.One.iOS.Map> }\n",
+      "output": "import * as N from 'one'\nimport { Map as __one_member_0 } from \"<one>/dist/esm/platform/mapControls.native.js\";\n\nexport default function R() { return <__one_member_0>x</__one_member_0> }\n",
+      "escapes": []
+    },
+    {
+      "name": "X import type then typeof: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import type { One } from 'one'\nexport type C = typeof One.iOS.Camera\n",
+      "output": null,
+      "escapes": []
+    },
+    {
+      "name": "X inline type specifier: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { type One, Link } from 'one'\nexport type C = typeof One.Location\nexport const l = Link\n",
+      "output": null,
+      "escapes": []
+    },
+    {
+      "name": "X export type re-export: src/x.ts",
+      "file": "src/x.ts",
+      "code": "export type { One } from 'one'\n",
+      "output": null,
+      "escapes": []
+    },
+    {
+      "name": "X import type namespace: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import type * as N from 'one'\nexport type C = N.One\n",
+      "output": null,
+      "escapes": []
+    },
+    {
+      "name": "X satisfies: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nexport const c = (One satisfies object).iOS.Camera\nexport const d = One.Location satisfies unknown\n",
+      "output": "import { One } from 'one'\nimport { Location as __one_member_0 } from \"<one>/dist/esm/platform/location/index.native.js\";\n\nexport const c = (One satisfies object).iOS.Camera\nexport const d = __one_member_0 satisfies unknown\n",
+      "escapes": [
+        "One read at 44",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "X satisfies binding alone: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nexport const c = One satisfies object\n",
+      "output": null,
+      "escapes": [
+        "One read at 43",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "X decorator member: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\n@One.Print\nexport class X {}\n",
+      "output": "import { One } from 'one'\nimport { Print as __one_member_0 } from \"<one>/dist/esm/platform/print/index.native.js\";\n\n@__one_member_0\nexport class X {}\n",
+      "escapes": []
+    },
+    {
+      "name": "X decorator call on member: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nexport class X { @One.Camera() m() {} }\n",
+      "output": null,
+      "escapes": []
+    },
+    {
+      "name": "X decorator binding on member: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nexport class X { @One m() {} }\n",
+      "output": null,
+      "escapes": []
+    },
+    {
+      "name": "X decorator binding on param: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nexport class X { m(@One a: any) {} }\n",
+      "output": null,
+      "escapes": []
+    },
+    {
+      "name": "X decorator binding on accessor: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nexport class X { @One accessor a = 1 }\n",
+      "output": null,
+      "escapes": [
+        "One read at 44",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "X tagged template: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nexport const c = One`x`\n",
+      "output": null,
+      "escapes": [
+        "One read at 43",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "X in operator: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nexport const c = 'Camera' in One\n",
+      "output": null,
+      "escapes": [
+        "One read at 55",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "X typeof binding: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nexport const c = typeof One\n",
+      "output": null,
+      "escapes": [
+        "One read at 50",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "X Object.keys: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nexport const c = Object.keys(One)\n",
+      "output": null,
+      "escapes": [
+        "One read at 55",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "X for in: src/x.js",
+      "file": "src/x.js",
+      "code": "import { One } from 'one'\nfor (const k in One) {}\n",
+      "output": null,
+      "escapes": [
+        "One read at 42",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "X spread into object: src/x.js",
+      "file": "src/x.js",
+      "code": "import { One } from 'one'\nexport const o = { ...One }\n",
+      "output": null,
+      "escapes": [
+        "One read at 48",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "X spread member: src/x.js",
+      "file": "src/x.js",
+      "code": "import { One } from 'one'\nexport const o = { ...One.iOS }\n",
+      "output": null,
+      "escapes": [
+        "One.iOS",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "X rest destructure: src/x.js",
+      "file": "src/x.js",
+      "code": "import { One } from 'one'\nconst { Camera, ...rest } = One\nexport { Camera, rest }\n",
+      "output": null,
+      "escapes": [
+        "One read at 54",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "X nested destructure iOS: src/x.js",
+      "file": "src/x.js",
+      "code": "import { One } from 'one'\nconst { iOS: { Map } } = One\nexport { Map }\n",
+      "output": null,
+      "escapes": [
+        "One read at 51",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "X call with this: src/x.js",
+      "file": "src/x.js",
+      "code": "import { One } from 'one'\nexport const c = One.Location.getCurrentPositionAsync.call(One)\n",
+      "output": "import { One } from 'one'\nimport { Location as __one_member_0 } from \"<one>/dist/esm/platform/location/index.native.js\";\n\nexport const c = __one_member_0.getCurrentPositionAsync.call(One)\n",
+      "escapes": [
+        "One read at 85",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "X comma alias: src/x.js",
+      "file": "src/x.js",
+      "code": "import { One } from 'one'\nlet a\nexport const c = (a = One, a.Camera)\n",
+      "output": null,
+      "escapes": [
+        "One read at 54",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "X logical alias: src/x.js",
+      "file": "src/x.js",
+      "code": "import { One } from 'one'\nconst a = One || {}\nexport const c = a.Camera\n",
+      "output": null,
+      "escapes": [
+        "One read at 36",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "X var alias redeclared: src/x.js",
+      "file": "src/x.js",
+      "code": "import { One } from 'one'\nvar a = One\nvar a = {}\nexport const c = a.Camera\n",
+      "output": null,
+      "escapes": [
+        "One read at 34",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "X shadow then outer read: src/x.js",
+      "file": "src/x.js",
+      "code": "import { One } from 'one'\nfunction f(One) { return One }\nexport const c = f(1)\nexport const d = One.Location\n",
+      "output": null,
+      "escapes": [
+        "shadowed One",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "X require.resolve: src/x.js",
+      "file": "src/x.js",
+      "code": "export const p = require.resolve('one')\n",
+      "output": null,
+      "escapes": []
+    },
+    {
+      "name": "X export from then import binding: src/x.ts",
+      "file": "src/x.ts",
+      "code": "export { One } from 'one'\nimport { One } from 'one'\nexport const c = One.Location\n",
+      "output": "export { One } from 'one'\nimport { One } from 'one'\nimport { Location as __one_member_0 } from \"<one>/dist/esm/platform/location/index.native.js\";\n\nexport const c = __one_member_0\n",
+      "escapes": [
+        "dynamic or re-exported one",
+        "One read at 9",
+        "One read at 9",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "X arguments: src/x.js",
+      "file": "src/x.js",
+      "code": "import { One } from 'one'\nexport function f() { return arguments[0] }\nexport const c = One.Location\n",
+      "output": "import { One } from 'one'\nimport { Location as __one_member_0 } from \"<one>/dist/esm/platform/location/index.native.js\";\n\nexport function f() { return arguments[0] }\nexport const c = __one_member_0\n",
+      "escapes": []
+    },
+    {
+      "name": "hand-off: a re-export of One read in another module: src/o.ts",
+      "file": "src/o.ts",
+      "code": "export { One } from 'one'\n",
+      "output": null,
+      "escapes": [
+        "dynamic or re-exported one"
+      ]
+    },
+    {
+      "name": "hand-off: a re-export of One as default: src/o.ts",
+      "file": "src/o.ts",
+      "code": "export { One as default } from 'one'\n",
+      "output": null,
+      "escapes": [
+        "dynamic or re-exported one"
+      ]
+    },
+    {
+      "name": "hand-off: a re-export of a name that is no namespace: src/o.ts",
+      "file": "src/o.ts",
+      "code": "export { Link } from 'one'\n",
+      "output": null,
+      "escapes": []
+    },
+    {
+      "name": "hand-off: a platform namespace in a call: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nimport { use } from './u'\nexport const c = use(One.iOS)\n",
+      "output": null,
+      "escapes": [
+        "One.iOS",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "hand-off: One of a namespace import in a call: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import * as N from 'one'\nimport { use } from './u'\nexport const c = use(N.One)\n",
+      "output": null,
+      "escapes": [
+        "One.",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "hand-off: a platform namespace in an object spread: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nexport const o = ({ ...One.iOS })\n",
+      "output": null,
+      "escapes": [
+        "One.iOS",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "hand-off: a platform namespace exported: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nexport default One.iOS\n",
+      "output": null,
+      "escapes": [
+        "One.iOS",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "hand-off: a platform namespace in a condition: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nexport const s = Math.random() ? One.iOS : null\n",
+      "output": null,
+      "escapes": [
+        "One.iOS",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "hand-off: a platform namespace returned: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nexport function f() { return One.UI }\n",
+      "output": null,
+      "escapes": [
+        "One.UI",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "hand-off: One in parentheses in a call: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nimport { use } from './u'\nexport const c = use((One))\n",
+      "output": null,
+      "escapes": [
+        "One read at 74",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "hand-off: an awaited import in a call: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { use } from './u'\nexport async function f() { return use(await import('one')) }\n",
+      "output": null,
+      "escapes": [
+        "dynamic or re-exported one"
+      ]
+    },
+    {
+      "name": "hand-off: a platform namespace as a JSX value: app/r.tsx",
+      "file": "app/r.tsx",
+      "code": "import { One } from 'one'\nexport default function R() { return <View s={One.iOS} /> }\n",
+      "output": null,
+      "escapes": [
+        "One.iOS",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "hand-off: a member decorator call: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nexport class X { @One.Camera() m() {} }\n",
+      "output": null,
+      "escapes": []
+    },
+    {
+      "name": "hand-off: a field decorator: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nexport class X { @One.iOS.Map f = 1 }\n",
+      "output": null,
+      "escapes": []
+    },
+    {
+      "name": "hand-off: a parameter decorator: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nexport class X { m(@One.Camera() a: any) {} }\n",
+      "output": null,
+      "escapes": []
+    },
+    {
+      "name": "hand-off: a parameter decorator of One: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nexport class X { constructor(@One a: any) {} }\n",
+      "output": null,
+      "escapes": []
+    },
+    {
+      "name": "hand-off: an update of a platform namespace: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\n;(One.iOS as any)++\n",
+      "output": null,
+      "escapes": [
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "hand-off: a platform namespace as a for-of target: src/x.js",
+      "file": "src/x.js",
+      "code": "import { One } from 'one'\nfor (One.iOS of []) {}\n",
+      "output": null,
+      "escapes": [
+        "One.iOS",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "not a hand-off: an assignment to a platform namespace: src/x.js",
+      "file": "src/x.js",
+      "code": "import { One } from 'one'\nOne.iOS = {};\n[One.UI] = [];\n",
+      "output": null,
+      "escapes": [
+        "One written at 26",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "not a hand-off: reads and aliases: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nconst S = One.iOS\nexport const a = [S.Map, (One.iOS).Camera, One.iOS!.Map]\nexport async function f() { const m = await import('one'); return m.One.Location }\n",
+      "output": "import { One } from 'one'\nimport { Map as __one_member_0 } from \"<one>/dist/esm/platform/mapControls.native.js\";\n\nconst S = One.iOS\nexport const a = [__one_member_0, (One.iOS).Camera, One.iOS!.Map]\nexport async function f() { const m = await import('one'); return m.One.Location }\n",
+      "escapes": [
+        "dynamic or re-exported one",
+        "One.iOS",
+        "One.iOS",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "closed: an exported alias of One: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nexport const O = One\n",
+      "output": null,
+      "escapes": [
+        "One read at 43",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "closed: an exported alias of a platform namespace: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nexport const I = One.iOS\n",
+      "output": null,
+      "escapes": [
+        "One.iOS",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "closed: an exported let assigned later: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nexport let O: any\nO = One\n",
+      "output": null,
+      "escapes": [
+        "One read at 48",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "closed: an exported destructure: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nexport const { iOS } = One\n",
+      "output": null,
+      "escapes": [
+        "One read at 49",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "closed: an exported destructure of a platform: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nexport const { Camera } = One.iOS\n",
+      "output": null,
+      "escapes": [
+        "One.iOS",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "closed: an exported namespace that holds an alias: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nexport namespace NS { export const O = One }\n",
+      "output": null,
+      "escapes": [
+        "One read at 65",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "closed: an exported alias of a namespace import: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import * as N from 'one'\nexport const M = N\n",
+      "output": null,
+      "escapes": [
+        "One read at 42",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "closed: an alias exported by a specifier: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nconst I = One.iOS\nexport { I }\n",
+      "output": "import { One } from 'one'\n\nconst I = One.iOS\nexport { I }\n",
+      "escapes": [
+        "One read at 53",
+        "One read at 53",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "closed: an alias exported as default: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nconst I = One.iOS\nexport default I\n",
+      "output": "import { One } from 'one'\n\nconst I = One.iOS\nexport default I\n",
+      "escapes": [
+        "One read at 59",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "closed: export import of a namespace member: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import * as N from 'one'\nexport import O = N.One\n",
+      "output": null,
+      "escapes": [
+        "One read at 43",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "closed: import equals require: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import O = require('one')\nexport const c = O.One.Location\n",
+      "output": null,
+      "escapes": [
+        "dynamic or re-exported one"
+      ]
+    },
+    {
+      "name": "closed: require of a template: src/x.js",
+      "file": "src/x.js",
+      "code": "const o = require(`one`)\nexport const c = o.One.Location\n",
+      "output": null,
+      "escapes": [
+        "dynamic or re-exported one"
+      ]
+    },
+    {
+      "name": "closed: a namespace as a JSX element: app/r.tsx",
+      "file": "app/r.tsx",
+      "code": "import { One } from 'one'\nexport default function R() { return <One.iOS /> }\n",
+      "output": null,
+      "escapes": [
+        "One.iOS",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "closed: One as a JSX element: app/r.tsx",
+      "file": "app/r.tsx",
+      "code": "import { One } from 'one'\nexport default function R() { return <One /> }\n",
+      "output": null,
+      "escapes": [
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "closed: a value passed: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nimport { use } from './u'\nuse(One)\n",
+      "output": null,
+      "escapes": [
+        "One read at 56",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "closed: a value returned: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nexport const f = () => One.iOS\n",
+      "output": null,
+      "escapes": [
+        "One.iOS",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "closed: a decorator of One: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\n@One\nexport class X {}\n",
+      "output": null,
+      "escapes": [
+        "One read at 27",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "closed: a default parameter: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nexport function f(n = One.iOS) { return n }\n",
+      "output": null,
+      "escapes": [
+        "One.iOS",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "closed: a class field value: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nexport class X { s = One.iOS }\n",
+      "output": null,
+      "escapes": [
+        "One.iOS",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "closed: an array element: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nexport const a = [One.iOS]\n",
+      "output": null,
+      "escapes": [
+        "One.iOS",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "closed: an object value: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nexport const a = { s: One.iOS }\n",
+      "output": null,
+      "escapes": [
+        "One.iOS",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "closed: a template element: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nexport const a = `${One}`\n",
+      "output": null,
+      "escapes": [
+        "One read at 46",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "closed: a namespace in a sequence: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nexport const a = (0, One.iOS)\n",
+      "output": null,
+      "escapes": [
+        "One.iOS",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "closed: reads, aliases and a destructure (all by the rewrite guard, review 13): src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nconst I = One.iOS\nconst { Location } = One\nlet U: any\nU = One.UI\nOne.iOS;\nexport const a = [I.Map, Location, U.UiMap, One.iOS.Camera, One['Audio']]\n",
+      "output": "import { One } from 'one'\nimport { Map as __one_member_0 } from \"<one>/dist/esm/platform/mapControls.native.js\";\n\nconst I = One.iOS\nconst { Location } = One\nlet U: any\nU = One.UI\nOne.iOS;\nexport const a = [__one_member_0, Location, U.UiMap, One.iOS.Camera, One['Audio']]\n",
+      "escapes": [
+        "One read at 65",
+        "One.UI",
+        "One.iOS",
+        "One.iOS.Camera",
+        "One read at 160",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "tight: a static read of a name that is no group: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nexport const a = [One.UI.VStack, One.Print]\n",
+      "output": "import { One } from 'one'\nimport { Print as __one_member_0 } from \"<one>/dist/esm/platform/print/index.native.js\";\n\nexport const a = [One.UI.VStack, __one_member_0]\n",
+      "escapes": [
+        "One.UI.VStack",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "tight: a JSX member that is no group: app/r.tsx",
+      "file": "app/r.tsx",
+      "code": "import { One } from 'one'\nexport default function R() { return <One.UI.VStack /> }\n",
+      "output": null,
+      "escapes": [
+        "One.UI.VStack",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "tight: a member of a namespace import that is no group: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import * as N from 'one'\nexport const l = N.Link\n",
+      "output": null,
+      "escapes": [
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "tight: an assignment as a statement is an alias: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nlet a: any\na = One\nexport const c = a.iOS.Camera\n",
+      "output": null,
+      "escapes": [
+        "One read at 41",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "tight: an awaited import is safe: src/x.ts",
+      "file": "src/x.ts",
+      "code": "export async function f() { const m = await import('one'); return m.One.iOS.Camera }\n",
+      "output": null,
+      "escapes": [
+        "dynamic or re-exported one"
+      ]
+    },
+    {
+      "name": "tight: require called directly is safe: src/x.js",
+      "file": "src/x.js",
+      "code": "const o = require('one')\nexport const c = o.One.iOS.Camera\n",
+      "output": null,
+      "escapes": [
+        "dynamic or re-exported one"
+      ]
+    },
+    {
+      "name": "R13 alias reassigned then exported fn: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nlet a: any = 1\na = One\nexport const f = () => a\n",
+      "output": null,
+      "escapes": [
+        "One read at 45",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "R13 alias reassigned to other then read: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nlet a: any = One\na = {}\nexport const f = () => a.iOS.Camera\n",
+      "output": null,
+      "escapes": [
+        "One read at 39",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "R13 alias captured in exported closure: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nconst a = One\nexport const f = () => a\n",
+      "output": null,
+      "escapes": [
+        "One read at 36",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "R13 alias in object: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nconst a = One\nexport const o = { a }\n",
+      "output": null,
+      "escapes": [
+        "One read at 36",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "R13 alias in array: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nconst a = One\nexport const o = [a]\n",
+      "output": null,
+      "escapes": [
+        "One read at 36",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "R13 alias in Map: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nconst a = One\nexport const m = new Map([['k', a]])\n",
+      "output": null,
+      "escapes": [
+        "One read at 36",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "R13 alias passed to fn: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nconst a = One\nexport const r = String(a)\n",
+      "output": null,
+      "escapes": [
+        "One read at 36",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "R13 this via call: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nfunction f(this: any) { return this.iOS.Camera }\nexport const r = f.call(One)\n",
+      "output": null,
+      "escapes": [
+        "One read at 99",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "R13 this via bind of alias: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nconst a = One.iOS\nfunction f(this: any) { return this.Camera }\nexport const g = f.bind(a)\n",
+      "output": "import { One } from 'one'\n\nconst a = One.iOS\nfunction f(this: any) { return this.Camera }\nexport const g = f.bind(a)\n",
+      "escapes": [
+        "One read at 113",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "R13 with: src/x.js",
+      "file": "src/x.js",
+      "code": "import { One } from 'one'\nwith (One) { iOS }\n",
+      "output": null,
+      "escapes": [
+        "parse error"
+      ]
+    },
+    {
+      "name": "R13 globalThis assign: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\n(globalThis as any).o = One\n",
+      "output": null,
+      "escapes": [
+        "One read at 50",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "R13 globalThis assign alias: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nconst a = One\n;(globalThis as any).o = a\n",
+      "output": null,
+      "escapes": [
+        "One read at 36",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "R13 exported getter: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nexport const o = { get x() { return One } }\n",
+      "output": null,
+      "escapes": [
+        "One read at 62",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "R13 default export object: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nexport default { One }\n",
+      "output": null,
+      "escapes": [
+        "One read at 43",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "R13 default export object alias: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nconst a = One\nexport default { a }\n",
+      "output": null,
+      "escapes": [
+        "One read at 36",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "R13 dynamic prop on alias: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nconst a: any = One\nconst k = 'iOS'\nexport const x = a[k]\n",
+      "output": null,
+      "escapes": [
+        "One read at 41",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "R13 assignment as value in declarator: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nlet a: any\nexport const b = (a = One)\n",
+      "output": null,
+      "escapes": [
+        "One read at 59",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "R13 assignment as call argument: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nlet a: any\nexport const r = String(a = One)\n",
+      "output": null,
+      "escapes": [
+        "One read at 65",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "R13 assignment as value, platform: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nlet a: any\nexport const b = (a = One.iOS)\n",
+      "output": null,
+      "escapes": [
+        "One.iOS",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "R13 chained assignment: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nlet a: any, b: any\nb = a = One\nexport const f = () => b\n",
+      "output": null,
+      "escapes": [
+        "One read at 53",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "R13 assignment returned: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nlet a: any\nexport function f() { return (a = One) }\n",
+      "output": null,
+      "escapes": [
+        "One read at 71",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "R13 await of namespace exported: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nexport const b = await One\n",
+      "output": null,
+      "escapes": [
+        "One read at 49",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "R13 await of namespace as argument: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nexport const r = String(await One)\n",
+      "output": null,
+      "escapes": [
+        "One read at 56",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "R13 await of platform: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nexport const b = await One.iOS\n",
+      "output": null,
+      "escapes": [
+        "One.iOS",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "R13 await alias then read: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nconst b: any = await One\nexport const f = () => b.iOS.Camera\n",
+      "output": null,
+      "escapes": [
+        "One read at 47",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "R13 valueOf on platform: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nexport const p = One.iOS.valueOf()\n",
+      "output": null,
+      "escapes": [
+        "One.iOS.valueOf",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "R13 valueOf then read: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nexport const p = (One.valueOf() as any).iOS.Camera\n",
+      "output": null,
+      "escapes": [
+        "One.valueOf",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "R13 constructor read: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nexport const k = One.constructor\n",
+      "output": null,
+      "escapes": [
+        "One.constructor",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "R13 template dynamic import: src/x.ts",
+      "file": "src/x.ts",
+      "code": "export const f = () => import(`one`).then((m) => m.One.iOS.Camera)\n",
+      "output": null,
+      "escapes": [
+        "dynamic or re-exported one"
+      ]
+    },
+    {
+      "name": "R13 template dynamic import awaited: src/x.ts",
+      "file": "src/x.ts",
+      "code": "export async function f() { const m = await import(`one`); return m }\n",
+      "output": null,
+      "escapes": [
+        "dynamic or re-exported one"
+      ]
+    },
+    {
+      "name": "R13 require alias: src/x.js",
+      "file": "src/x.js",
+      "code": "const r = require\nexport const m = r('one')\n",
+      "output": null,
+      "escapes": []
+    },
+    {
+      "name": "R13 module.require: src/x.js",
+      "file": "src/x.js",
+      "code": "export const m = module.require('one')\n",
+      "output": null,
+      "escapes": [
+        "dynamic or re-exported one"
+      ]
+    },
+    {
+      "name": "R13 require.call: src/x.js",
+      "file": "src/x.js",
+      "code": "export const m = require.call(null, 'one')\n",
+      "output": null,
+      "escapes": []
+    },
+    {
+      "name": "R13 sloppy global assign in script: src/x.js",
+      "file": "src/x.js",
+      "code": "const o = require('one')\nleaked = o.One\n",
+      "output": null,
+      "escapes": [
+        "dynamic or re-exported one"
+      ]
+    },
+    {
+      "name": "R13 yield: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nexport function* g() { yield One }\n",
+      "output": null,
+      "escapes": [
+        "One read at 55",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "R13 comma in declarator: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nexport const b = (0, One)\n",
+      "output": null,
+      "escapes": [
+        "One read at 47",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "R13 logical or: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nexport const b = One || null\n",
+      "output": null,
+      "escapes": [
+        "One read at 43",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "R13 ternary: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nexport const b = true ? One : null\n",
+      "output": null,
+      "escapes": [
+        "One read at 50",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "R13 for of over alias: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nfor (const x of [One]) {}\n",
+      "output": null,
+      "escapes": [
+        "One read at 43",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "R13 for in: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nfor (const k in One) {}\n",
+      "output": null,
+      "escapes": [
+        "One read at 42",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "R13 instanceof: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nexport const b = {} instanceof (One as any)\n",
+      "output": null,
+      "escapes": [
+        "One read at 58",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "R13 optional call of alias: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nconst a: any = One\nexport const r = a?.()\n",
+      "output": null,
+      "escapes": [
+        "One read at 41",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "R13 import meta hot accept: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nexport const r = One.iOS.Camera\n",
+      "output": null,
+      "escapes": [
+        "One.iOS.Camera",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "R13 class static block: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nexport class K { static { (globalThis as any).x = One } }\n",
+      "output": null,
+      "escapes": [
+        "One read at 76",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "R13 assignment pattern default: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nexport const f = ({ a = One }: any) => a\n",
+      "output": null,
+      "escapes": [
+        "One read at 50",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "R13 param default: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nexport const f = (a = One) => a\n",
+      "output": null,
+      "escapes": [
+        "One read at 48",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "R13 for declarator init: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nfor (let a = One; ; ) { (globalThis as any).x = a; break }\n",
+      "output": null,
+      "escapes": [
+        "One read at 39",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "R13 for declarator init, member: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nexport let y: any\nfor (let a = One; ; ) { y = a; break }\n",
+      "output": null,
+      "escapes": [
+        "One read at 57",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "R13 assign to exported let after alias: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nexport let y: any\nconst a = One\ny = a\n",
+      "output": null,
+      "escapes": [
+        "One read at 54",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "R13 assign to other local then export list: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nlet y: any\nconst a = One\ny = a\nexport { y }\n",
+      "output": null,
+      "escapes": [
+        "One read at 47",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "R13 export function reassigned: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nexport function f() {}\n// @ts-ignore\nf = One\n",
+      "output": null,
+      "escapes": [
+        "One read at 67",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "R13 export class reassigned: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nexport class K {}\n// @ts-ignore\nK = One\n",
+      "output": null,
+      "escapes": [
+        "One read at 62",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "R13 logical assign: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nlet a: any\na ??= One\nexport const f = () => a\n",
+      "output": null,
+      "escapes": [
+        "One read at 43",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "R13 assignment in seq stmt: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nlet a: any, b: any\n;(a = One), (b = 1)\nexport const f = () => a\n",
+      "output": null,
+      "escapes": [
+        "One read at 51",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "R13 alias then await in arg: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nconst a = One\nexport const r = String(await a)\n",
+      "output": null,
+      "escapes": [
+        "One read at 36",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "R13 paren await: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nexport const b = (await (One))\n",
+      "output": null,
+      "escapes": [
+        "One read at 51",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "R13 satisfies await: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nexport const b = (await One) as any\n",
+      "output": null,
+      "escapes": [
+        "One read at 50",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "R13 namespace default member: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import * as N from 'one'\nexport const d = (N as any).default\n",
+      "output": null,
+      "escapes": [
+        "One read at 43",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "R13b Updates read: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nexport const u = One.Updates.check\n",
+      "output": "import { One } from 'one'\nimport { Updates as __one_member_0 } from \"<one>/dist/esm/platform/updates/index.native.js\";\n\nexport const u = __one_member_0.check\n",
+      "escapes": []
+    },
+    {
+      "name": "R13b FileSystem read: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nexport const f = One.FileSystem\n",
+      "output": "import { One } from 'one'\nimport { FileSystem as __one_member_0 } from \"<one>/dist/esm/platform/file-system/index.native.js\";\n\nexport const f = __one_member_0\n",
+      "escapes": []
+    },
+    {
+      "name": "R13b Updates and FileSystem as in the fixture: lib/x.ts",
+      "file": "lib/x.ts",
+      "code": "import { One } from 'one'\nexport const go = async () => { await One.Updates.check(); return One.FileSystem.documentDirectory }\n",
+      "output": "import { One } from 'one'\nimport { Updates as __one_member_0 } from \"<one>/dist/esm/platform/updates/index.native.js\";\nimport { FileSystem as __one_member_1 } from \"<one>/dist/esm/platform/file-system/index.native.js\";\n\nexport const go = async () => { await __one_member_0.check(); return __one_member_1.documentDirectory }\n",
+      "escapes": []
+    },
+    {
+      "name": "R13b member that One lacks: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nexport const n = One.NotAMember\n",
+      "output": null,
+      "escapes": [
+        "One.NotAMember",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "R13b toString: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nexport const s = One.toString()\n",
+      "output": null,
+      "escapes": [
+        "One.toString",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "R13b valueOf: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nexport const v = One.valueOf()\n",
+      "output": null,
+      "escapes": [
+        "One.valueOf",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "R13b iOS member that One lacks: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nexport const n = One.iOS.NotAMember\n",
+      "output": null,
+      "escapes": [
+        "One.iOS.NotAMember",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "R13b JSX of Updates: app/x.tsx",
+      "file": "app/x.tsx",
+      "code": "import { One } from 'one'\nexport const X = () => <One.Updates />\n",
+      "output": "import { One } from 'one'\nimport { Updates as __one_member_0 } from \"<one>/dist/esm/platform/updates/index.native.js\";\n\nexport const X = () => <__one_member_0 />\n",
+      "escapes": []
+    }
+  ]
+}

@@ -244,7 +244,8 @@ pub(crate) fn start_backend_with(
     settings: &Settings,
     opened: impl FnOnce(&Arc<Database>),
 ) -> Result<Backend, StartFailure> {
-    let Settings { retention, sync } = settings;
+    // The native side is `serve`'s, before the backend starts (`ota::release_at_start`).
+    let Settings { retention, sync, native: _ } = settings;
     let limits = Limits {
         max_connections: sync.max_connections,
         max_connections_per_user: sync.max_connections_per_user,

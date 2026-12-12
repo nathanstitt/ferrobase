@@ -1,14 +1,20 @@
 #!/usr/bin/env python3
 """assert-log.py — the app log checks of e2e-native/run.sh (port of spike/tools/q6-assert.py).
 
-  assert-log.py wait <file> <after line> <regex> <pid>
+  assert-log.py wait <file> <after line> <regex> <pid> [<stop regex>] [--guard=<seconds>]
       Waits until a line after line number <after line> (counted from 1) of a file that a process <pid> writes
       matches <regex>, and prints its line number (exit 0). The wait is on events (kqueue: the file grows, the
-      process ends), with no time limit; exit 1 when the process ends first. (The emulator's boot line.)
+      process ends); exit 1 when the process ends first, exit 2 when a line matches the stop regex first. With no
+      guard there is no time limit. --guard is a hang guard for a wait on a reader that can lose a line (the live
+      device log): exit 4, with the regex that no line matched, when no event gave a result in that time. It is
+      not a time limit of a check. (The emulator's boot line; the hang line of the OTA spike.)
   assert-log.py window <dump file> <previous marker> <end marker> <out file>
       Cuts a step's window from a read of the device log: the app messages after the last line that contains the
       previous marker, up to the first line after it that contains the end marker (both as fixed text). Exit 6 when
       the previous marker is not in the dump (lines were lost), 7 when the end marker is not after it.
+  assert-log.py oslog-decode <file> <out file>
+      The bytes of a read of the iOS log store (`log show`): each octal escape \\ooo (a backslash is \\134) is the
+      byte that the app wrote.
   assert-log.py check <step> <messages file> <check>...
       Checks one step's messages. Prints one line for each check (`  ok   <step>: ...` or `  FAIL <step>: ...`;
       `asset-scale` prints three); exit 0 when all pass, 3 when one fails. Any other exit (a Python error exits 1)
@@ -26,6 +32,14 @@ Checks:
   count:<n>:<regex>                    exactly n messages match
   order:<regex1>|<regex2>|...          messages match in this order
   every:<regex>::<regex2>              there is a message that matches regex, and every that matches regex also matches regex2
+  last:<regex>::<regex2>               there is a message that matches regex, and the last one also matches regex2
+  refusal-json:<status>:<key>=<value>  exactly one line `[fixture-ota] error code=E_UPDATES_REFUSED message=<JSON>`;
+                                       the JSON is {"status": <status>, "body": <text>}, and the body is JSON with
+                                       key == value (the launcher's refusal, design 5c section 10, change 4)
+  refusal-body:<status>:<file>         the same line, and the body is the text of <file>
+  error:<code>:<regex>                 a line `[fixture-ota] error code=<code> …` whose message matches regex
+  (the message of an error line is inline, `message=<text>`, or in parts: `parts=<n>`, then the n lines
+  `[fixture-ota] error-part <i> <text>`; the device logs cut a long line)
   asset-scale:<ios|android>            the scale that React Native picked for `pixel` is the first of 1, 2, 3 that is
                                        not below the pixel ratio (else 3), the loaded file is that scale's file
                                        (10 × scale pixels square), and the URI names it (iOS `pixel@<s>x.png`,
@@ -36,6 +50,7 @@ import os
 import re
 import select
 import sys
+import time
 
 TAG = re.compile(r'(\[fixture[a-z-]*\] |Q6 )')
 
@@ -50,15 +65,22 @@ def read_lines(path):
         return handle.read().split('\n')[:-1]  # the last part has no line feed yet
 
 
-def wait_for(path, pids, test):
+class HangGuard(Exception):
+    """The hang guard of `wait` ended the wait: no event gave a result in its time."""
+
+
+def wait_for(path, pids, test, guard=None):
     """Calls test(lines) at each change of the file until it gives a result. Returns (result, None), or
-    (None, pid) when one of the processes `pids` ends first (the file is read one more time then)."""
+    (None, pid) when one of the processes `pids` ends first (the file is read one more time then). With `guard`
+    (seconds), raises HangGuard when neither comes in that time: a guard against a hang, not a time limit of a
+    check (the caller's failure names the event that did not come)."""
     queue = select.kqueue()
     fd = os.open(path, os.O_RDONLY)
     try:
         queue.control([select.kevent(fd, select.KQ_FILTER_VNODE, select.KQ_EV_ADD | select.KQ_EV_CLEAR,
                                      select.KQ_NOTE_WRITE | select.KQ_NOTE_EXTEND)], 0)
         ended = None
+        deadline = None if guard is None else time.monotonic() + guard
         for pid in pids:
             try:
                 queue.control([select.kevent(pid, select.KQ_FILTER_PROC, select.KQ_EV_ADD | select.KQ_EV_ONESHOT,
@@ -71,8 +93,17 @@ def wait_for(path, pids, test):
                 return result, None
             if ended is not None:
                 return None, ended
-            # Blocks until the file grows or a process ends; no time limit.
-            for event in queue.control(None, 4):
+            # Blocks until the file grows or a process ends; with a guard, at most until the guard's end.
+            if guard is None:
+                events = queue.control(None, 4)
+            else:
+                left = deadline - time.monotonic()
+                events = queue.control(None, 4, left) if left > 0 else []
+                if not events:
+                    if test(read_lines(path)) is None:
+                        raise HangGuard()
+                    continue
+            for event in events:
                 if event.filter == select.KQ_FILTER_PROC:
                     ended = event.ident
     finally:
@@ -80,18 +111,42 @@ def wait_for(path, pids, test):
         queue.close()
 
 
-def cmd_wait(path, after, pattern, pid):
+# The exit of `wait` when a line matches the stop pattern before a line matches the pattern.
+WAIT_STOPPED = 2
+
+
+# The exit of `wait` when its hang guard ended it.
+WAIT_GUARD = 4
+
+
+def cmd_wait(path, after, pattern, pid, stop=None, guard=None):
     after = int(after)
     regex = re.compile(pattern)
+    stop_regex = re.compile(stop) if stop else None
 
     def test(lines):
-        return next((n for n in range(after + 1, len(lines) + 1) if regex.search(lines[n - 1])), None)
+        for n in range(after + 1, len(lines) + 1):
+            if regex.search(lines[n - 1]):
+                return ('found', n)
+            if stop_regex and stop_regex.search(lines[n - 1]):
+                return ('stopped', lines[n - 1])
+        return None
 
-    found, _ = wait_for(path, [int(pid)], test)
+    try:
+        found, _ = wait_for(path, [int(pid)], test, guard)
+    except HangGuard:
+        print(f'hang guard: no line matched /{pattern}/ in {guard:g} s, and the process {pid} still runs',
+              file=sys.stderr)
+        sys.exit(WAIT_GUARD)
     if found is None:
         print(f'the process {pid} ended before a line matched /{pattern}/', file=sys.stderr)
         sys.exit(1)
-    print(found)
+    kind, value = found
+    if kind == 'stopped':
+        print(f'a line matched the stop pattern /{stop}/ before a line matched /{pattern}/: {value[:200]}',
+              file=sys.stderr)
+        sys.exit(WAIT_STOPPED)
+    print(value)
 
 
 # The exit codes of `window`.
@@ -111,6 +166,80 @@ def cmd_window(path, previous, end, out):
     with open(out, 'w', encoding='utf-8') as handle:
         handle.writelines(message(line) + '\n' for line in lines[start + 1:stop])
     print(stop - start - 1)
+
+
+REFUSAL = '[fixture-ota] error code=E_UPDATES_REFUSED '
+PARTS = re.compile(r'^parts=(\d+)$')
+
+
+def message_text(lines, at, rest):
+    """The message of an error line: `message=<text>` inline, or `parts=<n>` and then the lines
+    `[fixture-ota] error-part <i> <text>` for i = 1..n, the next n part lines of the app (the device logs cut a long
+    line: os_log near 1 KB, logcat near 4 KB; the OTA spike app wrote a long message in parts). None when the
+    parts are not complete or not in order."""
+    if rest.startswith('message='):
+        return rest[len('message='):]
+    count = PARTS.match(rest)
+    if not count:
+        return None
+    want = int(count.group(1))
+    parts = [l for l in lines[at + 1:] if l.startswith('[fixture-ota] error-part ')][:want]
+    text = ''
+    for number, part in enumerate(parts, 1):
+        prefix = f'[fixture-ota] error-part {number} '
+        if not part.startswith(prefix):
+            return None
+        text += part[len(prefix):]
+    return text if len(parts) == want else None
+
+
+def refusal(lines, status, kind, expected):
+    """The one refusal line of the app (E_UPDATES_REFUSED): its message is the JSON {"status", "body"} of the
+    launcher (design 5c, section 10, change 4), inline or in parts (message_text). refusal-json: the body is JSON
+    with key == value (expected `key=value`). refusal-body: the body is the text of the file `expected`. Returns
+    (ok, text)."""
+    found = [(n, l) for n, l in enumerate(lines) if l.startswith(REFUSAL)]
+    if len(found) != 1:
+        return False, f'{kind}: {len(found)} refusal lines (want 1)'
+    at, line = found[0]
+    text = message_text(lines, at, line[len(REFUSAL):])
+    if text is None:
+        return False, f'{kind}: the message is not complete (its parts are missing or out of order): {line[:160]}'
+    try:
+        message = json.loads(text)
+    except ValueError as error:
+        return False, f'{kind}: the message is not JSON ({error})'
+    if not isinstance(message, dict) or sorted(message) != ['body', 'status']:
+        return False, f'{kind}: the message is not {{"status", "body"}}: {text[:160]}'
+    if message['status'] != status or not isinstance(message['body'], str):
+        return False, f'{kind}: status {message["status"]!r} (want {status}), body {type(message["body"]).__name__}'
+    body = message['body']
+    if kind == 'refusal-json':
+        key, _, value = expected.partition('=')
+        try:
+            parsed = json.loads(body)
+        except ValueError as error:
+            return False, f'refusal-json: the body is not JSON ({error}): {body[:160]}'
+        got = parsed.get(key) if isinstance(parsed, dict) else None
+        return got == value, f'refusal-json: status {status}, body.{key} = {json.dumps(got)} (want {json.dumps(value)})'
+    with open(expected, encoding='utf-8') as handle:
+        want = handle.read()
+    size = len(body.encode('utf-8'))
+    return body == want, (f'refusal-body: status {status}, the body is {size} bytes'
+                          f' (want the {len(want.encode("utf-8"))} bytes of {os.path.basename(expected)})')
+
+
+OSLOG_ESCAPE = re.compile(rb'\\([0-7]{3})')
+
+
+def cmd_oslog_decode(source, out):
+    """`log show` and `log stream` of macOS write a backslash as \\134 and some other bytes as octal escapes (a
+    backslash of the message is always escaped, so each \\ooo is one byte). The decoded file has the bytes that the
+    app wrote."""
+    with open(source, 'rb') as handle:
+        data = handle.read()
+    with open(out, 'wb') as handle:
+        handle.write(OSLOG_ESCAPE.sub(lambda m: bytes([int(m.group(1), 8)]), data))
 
 
 def pick_scale(ratio):
@@ -166,6 +295,22 @@ def cmd_check(step, path, checks):
             chosen = [l for l in lines if re.search(select_pattern, l)]
             bad = next((l for l in chosen if not re.search(must, l)), None)
             report(bool(chosen) and bad is None, f'{len(chosen)} lines /{select_pattern}/ all match /{must}/' + (f' (not: {bad[:160]})' if bad else ''))
+        elif kind == 'last':
+            select_pattern, _, must = rest.partition('::')
+            chosen = [l for l in lines if re.search(select_pattern, l)]
+            ok = bool(chosen) and re.search(must, chosen[-1]) is not None
+            report(ok, f'the last line /{select_pattern}/ matches /{must}/'
+                   + (f' (last: {chosen[-1][:160]})' if chosen else ' (no such line)'))
+        elif kind == 'error':
+            code, _, pattern = rest.partition(':')
+            prefix = f'[fixture-ota] error code={code} '
+            texts = [message_text(lines, n, l[len(prefix):]) for n, l in enumerate(lines) if l.startswith(prefix)]
+            hit = next((t for t in texts if t is not None and re.search(pattern, t)), None)
+            report(hit is not None, f'an error {code} whose message matches /{pattern}/'
+                   + (f' -> {hit[:160]}' if hit else f' ({len(texts)} lines of {code})'))
+        elif kind in ('refusal-json', 'refusal-body'):
+            status, _, expected = rest.partition(':')
+            report(*refusal(lines, int(status), kind, expected))
         elif kind == 'asset-scale':
             resolve = next((l for l in lines if l.startswith('[fixture-assets] resolve pixel ')), None)
             load = next((l for l in lines if l.startswith('[fixture-assets] load pixel ')), None)
@@ -193,11 +338,14 @@ CHECK_FAILED = 3
 def main():
     command, *args = sys.argv[1:]
     if command == 'wait':
-        cmd_wait(*args)
+        guards = [float(a[len('--guard='):]) for a in args if a.startswith('--guard=')]
+        cmd_wait(*[a for a in args if not a.startswith('--guard=')], guard=guards[-1] if guards else None)
     elif command == 'window':
         cmd_window(*args)
     elif command == 'check':
         sys.exit(cmd_check(args[0], args[1], args[2:]))
+    elif command == 'oslog-decode':
+        cmd_oslog_decode(*args)
     else:
         print(__doc__, file=sys.stderr)
         sys.exit(2)

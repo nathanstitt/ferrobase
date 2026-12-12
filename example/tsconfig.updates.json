@@ -1,0 +1,14 @@
+{
+    "extends": "./tsconfig.json",
+    "compilerOptions": {
+        "rootDir": "..",
+        "paths": {
+            "~/*": ["./*"],
+            "@tanstack/db": ["./node_modules/@tanstack/db"],
+            "one": ["./node_modules/one"],
+            "react-native": ["./node_modules/react-native"]
+        }
+    },
+    "files": ["../client/src/updates.native.ts"],
+    "include": []
+}

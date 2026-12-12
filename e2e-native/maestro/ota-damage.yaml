@@ -1,0 +1,22 @@
+# The first flow of the step ota-damaged of e2e-native/run.sh: stop the app and start it with the link
+# ferrobasefixture:///?damage=1 (a test hook, fixture/lib/ota-test-hooks.ts: it writes the text `damaged` over the
+# launch file of the update that runs, and logs `[fixture-ota] damaged <id>`), and wait until the updates module says
+# `current` (the hook ran before the gate). No mark: the next flow of the step starts the app again.
+appId: ${APP_ID}
+---
+- stopApp
+- openLink: "ferrobasefixture:///?damage=1"
+# iOS asks "Open in <app>?" for a custom URL scheme; Android opens the app directly.
+- extendedWaitUntil:
+    visible: "Open|ota:.*"
+    timeout: 15000
+- runFlow:
+    when:
+        visible: "Open"
+    commands:
+        - tapOn: "Open"
+- extendedWaitUntil:
+    visible:
+        id: "ota-state"
+        text: "ota:current"
+    timeout: 15000

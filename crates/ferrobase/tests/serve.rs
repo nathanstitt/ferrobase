@@ -1142,7 +1142,8 @@ async fn the_connection_limits_of_the_flags_are_in_force_and_ready_tells_the_fra
     a3.send(json!({"t": "hello", "protocol": 6, "userId": test_id("alice")})).await;
     assert_eq!(a3.next().await["code"], "too_many_connections");
     assert_eq!(a3.read_close().await.map(|(code, _)| code), Some(1013));
-    drop(a3);
+    // The event that a3's place is free: the server frees it before it closes the TCP stream.
+    a3.wait_tcp_end().await;
     // alice holds 2 sockets; with bob's, the total limit of 3 is reached: the next upgrade gets 503.
     let _b1 = Client::connect(port, &test_id("bob")).await;
     assert_eq!(Client::try_connect_raw(port, None).await.map(|_| ()), Err(503));

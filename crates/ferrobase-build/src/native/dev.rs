@@ -493,6 +493,7 @@ impl Core {
             react_compiler: options.react_compiler,
             cache: options.cache.clone(),
             watch: options.watch.clone(),
+            known_bytecode: Vec::new(),
         };
         let (css_entries, styles, resolutions) = (Arc::default(), Arc::default(), Arc::default());
         let inputs = NativeInputs {
@@ -511,13 +512,14 @@ impl Core {
             mode: NativeMode::Dev { fast_refresh },
             refresh_runtime: runtime.as_deref().filter(|_| fast_refresh),
             maps: options.maps,
+            link_files: None,
         };
         let step = match react_compiler {
             Setting::On => Ok(Arc::new(Step::new(&app, options.maps, Build::NativeDev, cache.clone())?.watched(&options.watch))),
             Setting::Off(state) => Err(state),
         };
         let findings = Findings::default();
-        let plugin = plugin(&inputs, step.as_ref().ok().cloned(), &findings)?;
+        let plugin = plugin(&inputs, step.as_ref().ok().cloned(), &findings, None)?;
         // The dev build always shims a missing export: a second bundle run, as the production build does, is not
         // possible inside one engine (as on the web, `crate::dev`).
         let bundler_options = bundler_options(&inputs, true);

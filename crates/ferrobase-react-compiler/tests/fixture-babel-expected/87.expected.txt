@@ -1,18 +1,23 @@
 import { c as _c } from "react/compiler-runtime";
 // The dev lab of the native dev runner (e2e-native/run-dev.sh). The runner changes the files of its copy of this app
 // while the app runs, and checks the log lines below and the text on the screen:
-//  - DEV_LAB_TEXT_A, the count of the counter and the line `dev-lab mounted <n>`: a hot update keeps the count and
-//    makes no new mount; a reload makes a new mount;
+//  - the text of `dev-text`, the count of the counter and the line `dev-lab mounted <n>`: a hot update keeps the count;
+//    a reload starts the app again (a new start line);
 //  - the helper value (lib/dev-helper.ts), which a component that imports it shows;
-//  - the padding box: its class changes the size that onLayout reports (`dev-pad w=<n>`);
+//  - the padding box: its class changes the place of its child, which onLayout reports (`dev-pad <y>`: the top padding);
 //  - the routes of the app, from the sitemap (the flow route adds one);
-//  - the notes of the dev server (package notes), and a button that adds one.
-import { newId } from '@ferrobase/client';
+//  - the notes of the dev server (package notes), and a button that adds one;
+//  - the button `dev-throw`: the stack of an error is symbolicated by the dev server (`dev-stack <file>:<line>`);
+//  - the button `dev-tls` (e2e-native/trust-check.sh): a fetch of `/status` over TLS from the host of the bundle
+//    origin on the TLS port of the run (`dev-tls <status>` or `dev-tls-failed`).
+import { devServerUrl, newId } from '@ferrobase/client';
 import { useSitemap } from 'one';
 import { useEffect, useState } from 'react';
 import { type LayoutChangeEvent, Pressable, Text, View } from 'react-native';
+import parseErrorStack from 'react-native/Libraries/Core/Devtools/parseErrorStack';
+import symbolicateStackTrace from 'react-native/Libraries/Core/Devtools/symbolicateStackTrace';
 import { log } from '../lib/app-log';
-import { helperValue } from '../lib/dev-helper';
+import { helperValue, throwDeviceError } from '../lib/dev-helper';
 import { useDevNotes } from '../lib/dev-notes';
 type DevGlobal = {
   __devLabMounts?: number;
@@ -57,21 +62,147 @@ function mounted() {
   log(`dev-lab mounted ${dev.__devLabMounts}`);
 }
 function logPad(event: LayoutChangeEvent) {
-  log(`dev-pad w=${Math.round(event.nativeEvent.layout.width)}`);
+  log(`dev-pad ${Math.round(event.nativeEvent.layout.y)}`);
 }
 function Pad() {
   const $ = _c(1);
   let t0;
   if ($[0] === Symbol.for("react.memo_cache_sentinel")) {
-    t0 = <View testID="dev-pad" className="p-4 bg-amber-300" onLayout={logPad}><View style={{
+    t0 = <View testID="dev-pad" className="p-4 bg-amber-300"><View style={{
         width: 40,
         height: 8
-      }} /></View>;
+      }} onLayout={logPad} /></View>;
     $[0] = t0;
   } else {
     t0 = $[0];
   }
   return t0;
+}
+
+// The place of the first frame of the error of lib/dev-helper.ts, after React Native's own symbolication (a POST to
+// `/symbolicate` of the dev server): `<file>:<line>`.
+async function thrownPlace() {
+  try {
+    throwDeviceError();
+  } catch (error) {
+    try {
+      const {
+        stack
+      } = await symbolicateStackTrace(parseErrorStack(String((error as Error).stack)));
+      return `${stack[0]?.file}:${stack[0]?.lineNumber}`;
+    } catch (failure) {
+      return `failed ${String(failure)}`;
+    }
+  }
+  return 'no error';
+}
+function ThrowButton() {
+  const $ = _c(5);
+  const [place, setPlace] = useState("");
+  let t0;
+  if ($[0] === Symbol.for("react.memo_cache_sentinel")) {
+    t0 = async () => {
+      const found = await thrownPlace();
+      log(`dev-stack ${found}`);
+      setPlace(found);
+    };
+    $[0] = t0;
+  } else {
+    t0 = $[0];
+  }
+  const symbolicate = t0;
+  let t1;
+  if ($[1] === Symbol.for("react.memo_cache_sentinel")) {
+    t1 = {
+      alignItems: "center",
+      gap: 4
+    };
+    $[1] = t1;
+  } else {
+    t1 = $[1];
+  }
+  let t2;
+  if ($[2] === Symbol.for("react.memo_cache_sentinel")) {
+    t2 = <Pressable testID="dev-throw" role="button" onPress={symbolicate} style={{
+      padding: 8,
+      backgroundColor: "#e5e7eb"
+    }}><Text>Throw</Text></Pressable>;
+    $[2] = t2;
+  } else {
+    t2 = $[2];
+  }
+  const t3 = `stack:${place}`;
+  let t4;
+  if ($[3] !== t3) {
+    t4 = <View style={t1}>{t2}<Text testID="dev-stack">{t3}</Text></View>;
+    $[3] = t3;
+    $[4] = t4;
+  } else {
+    t4 = $[4];
+  }
+  return t4;
+}
+
+// The TLS port of the run (a public env value, inlined) on the host of the bundle origin: the device trusts the server
+// certificate only when the development CA is in its trust store.
+function tlsStatusUrl(): string {
+  const origin = devServerUrl()?.http ?? 'http://localhost';
+  const host = origin.replace(/^https?:\/\//, '').replace(/:\d+$/, '');
+  return `https://${host}:${String(process.env.FERROBASE_PUBLIC_E2E_TLS_PORT)}/status`;
+}
+async function tlsResult(): Promise<string> {
+  try {
+    const response = await fetch(tlsStatusUrl());
+    return `dev-tls ${response.status}`;
+  } catch {
+    return 'dev-tls-failed';
+  }
+}
+function TlsButton() {
+  const $ = _c(5);
+  const [result, setResult] = useState("");
+  let t0;
+  if ($[0] === Symbol.for("react.memo_cache_sentinel")) {
+    t0 = async () => {
+      const found = await tlsResult();
+      log(found);
+      setResult(found);
+    };
+    $[0] = t0;
+  } else {
+    t0 = $[0];
+  }
+  const check = t0;
+  let t1;
+  if ($[1] === Symbol.for("react.memo_cache_sentinel")) {
+    t1 = {
+      alignItems: "center",
+      gap: 4
+    };
+    $[1] = t1;
+  } else {
+    t1 = $[1];
+  }
+  let t2;
+  if ($[2] === Symbol.for("react.memo_cache_sentinel")) {
+    t2 = <Pressable testID="dev-tls" role="button" onPress={check} style={{
+      padding: 8,
+      backgroundColor: "#e5e7eb"
+    }}><Text>TLS</Text></Pressable>;
+    $[2] = t2;
+  } else {
+    t2 = $[2];
+  }
+  const t3 = `tls:${result}`;
+  let t4;
+  if ($[3] !== t3) {
+    t4 = <View style={t1}>{t2}<Text testID="dev-tls-result">{t3}</Text></View>;
+    $[3] = t3;
+    $[4] = t4;
+  } else {
+    t4 = $[4];
+  }
+  return t4;
 }
 function Routes() {
   const $ = _c(10);
@@ -200,7 +331,7 @@ export default function DevLab() {
       alignItems: "center",
       paddingTop: 100,
       gap: 10
-    }}><Text>Dev lab</Text><Counter /><Text testID="dev-text">DEV_LAB_TEXT_A</Text><Text testID="dev-helper">{`helper:${helperValue}`}</Text><Pad /><Routes /><Notes /></View>;
+    }}><Text>Dev lab</Text><Counter /><TlsButton /><Text testID="dev-text">DEV_LAB_TEXT_A</Text><Text testID="dev-helper">{`helper:${helperValue}`}</Text><Pad /><ThrowButton /><Routes /><Notes /></View>;
     $[1] = t1;
   } else {
     t1 = $[1];

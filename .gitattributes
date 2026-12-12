@@ -10,3 +10,5 @@ crates/ferrobase-react-compiler/Cargo.toml -text
 crates/ferrobase-build/src/react_compiler.rs -text
 crates/ferrobase-build/src/react_compiler/cache.rs -text
 crates/ferrobase-build/src/native/worklet_sites.rs -text
+# The OTA manifest test compares these bytes with update_manifest_json (crates/ferrobase-build/tests/ota_update.rs).
+crates/ferrobase-build/tests/fixture-ota/manifest.expected.json -text

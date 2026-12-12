@@ -16,11 +16,14 @@ anyhow.workspace = true
 tokio.workspace = true
 axum.workspace = true
 clap.workspace = true
-serde_json.workspace = true
-# The JSON events of `ferrobase dev`.
+# The stream of blocks of an asset answer below `/ota/v1` (`ota::http`), and the body of the multipart bundle answer of
+# `ferrobase dev`.
+futures-util.workspace = true
+# The update store's `index.json` (`ota::store`) and the JSON events of `ferrobase dev`.
 serde.workspace = true
 # The source maps that `/symbolicate` reads (the version that `ferrobase-build` pins).
 oxc_sourcemap.workspace = true
+serde_json.workspace = true
 ferrobase-data = { path = "../ferrobase-data" }
 # The random session id of `ferrobase dev` (the version that `ferrobase-data` pins; no new crate).
 getrandom = { version = "=0.3.4", features = ["std"] }
@@ -31,8 +34,6 @@ ferrobase-migrate = { path = "../ferrobase-migrate" }
 rusqlite.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
-# The body of the multipart bundle answer of `ferrobase dev` (a stream; already a dev-dependency and a dependency of axum).
-futures-util.workspace = true
 # `build-native` writes the embedded Hermes compiler to a temporary directory for the command.
 tempfile.workspace = true
 # The file watcher of `ferrobase dev`, its event kinds, and the patterns of the directories that it does not watch.

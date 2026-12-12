@@ -1217,6 +1217,12 @@ async fn read_manifest_refuses_a_missing_file_an_extra_file_and_a_file_that_is_n
         let error = read_manifest(&dir).unwrap_err();
         assert!(matches!(&error, ManifestError::Unlisted { file, manifest: "build.json" } if file == extra), "{extra}: {error}");
         std::fs::remove_file(dir.join(extra)).unwrap();
+        if extra == "assets/deep/er/extra.js" {
+            // The empty directories that are left are no part of the output either.
+            let error = read_manifest(&dir).unwrap_err();
+            assert!(matches!(&error, ManifestError::Unlisted { file, .. } if file == "assets/deep/er/"), "{error}");
+            std::fs::remove_dir_all(dir.join("assets/deep")).unwrap();
+        }
     }
     // A symlink in place of a listed file.
     std::fs::remove_file(dir.join(&entry)).unwrap();

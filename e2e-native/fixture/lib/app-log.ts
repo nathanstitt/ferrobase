@@ -16,17 +16,23 @@ export const unsetEnv = String(process.env.FIXTURE_NOT_SET)
 // another value. A build without the value (build-binaries.sh) logs `undefined`.
 const buildNonce = String(process.env.FERROBASE_PUBLIC_E2E_NONCE)
 
+// The bundles of the flow `ota` (e2e-native/run.sh, Task 20): the label names the bundle in the start line (E, A, B,
+// …; `undefined` in the other builds), and the fail mode makes app/_layout.tsx throw or hang before the root layout.
+const buildLabel = String(process.env.FERROBASE_PUBLIC_E2E_LABEL)
+export const failMode = String(process.env.FERROBASE_PUBLIC_E2E_FAIL)
+
 let started = false
-// One line at each start of a JS context. On an embedded launch, updateId is the `id` of the embedded manifest,
-// which build-binaries.sh and run.sh set to the bundle id of `ferrobase build-native`. `at` is the device's clock in
-// ms: the dev runner compares it with the time of the bundle request on the server (fact N5).
+// One line at each start of a JS context. On an embedded launch, updateId is the `id` of the embedded manifest: the
+// update id of the bundle (`ferrobase ota embed`, in build-binaries.sh and in the copy of run.sh). `at` is the
+// device's clock in ms: the dev runner compares it with the time of the bundle request on the server (fact N5).
 export function logStart() {
     if (started) return
     started = true
     const u = One.Updates
     log(
         `start updateId=${String(u.updateId)} embedded=${String(u.isEmbeddedLaunch)} ` +
-            `runtimeVersion=${String(u.runtimeVersion)} hbc=${String(bytecodeVersion)} at=${Date.now()} nonce=${buildNonce}`,
+            `runtimeVersion=${String(u.runtimeVersion)} hbc=${String(bytecodeVersion)} at=${Date.now()} ` +
+            `nonce=${buildNonce} label=${buildLabel}`,
     )
     log(`env FIXTURE_NOT_SET=${unsetEnv}`)
 }

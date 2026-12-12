@@ -2,8 +2,8 @@
 # build-native's codegen wrote (without it they fail: spike Q1). Each shows ok:<name> or err:<name>.
 appId: ${APP_ID}
 ---
-- launchApp:
-    clearState: true
+- clearState
+- runFlow: open.yaml
 - tapOn:
     id: "go-native-views"
 - extendedWaitUntil:
