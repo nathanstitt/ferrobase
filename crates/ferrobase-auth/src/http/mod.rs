@@ -710,6 +710,9 @@ pub(crate) fn router_with(state: HttpState, extra: Router<HttpState>) -> Router 
         .merge(impersonate_routes::routes())
         .merge(oauth_routes::routes())
         .merge(extra)
+        // A method that the path does not have is no route either: 404 `not_found` as JSON, not an empty 405 (spec 11:
+        // each answer is JSON; plan Task 36).
+        .method_not_allowed_fallback(no_such_method)
         .fallback(not_found)
         .layer(middleware::from_fn_with_state(state.clone(), guard::guard))
         .with_state(state)
@@ -754,4 +757,9 @@ pub fn api_with_clock(state: HttpState, clock: crate::test_support::ShiftedClock
 
 async fn not_found() -> AuthError {
     AuthError::new("not_found", 404, "no route has this path")
+}
+
+/// The answer to a method that the route's path does not have.
+async fn no_such_method() -> AuthError {
+    AuthError::new("not_found", 404, "no route has this method and path")
 }

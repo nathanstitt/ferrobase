@@ -838,6 +838,7 @@ async fn odd_inputs_get_a_code() {
     }
     let path = format!("/api/auth/sessions/{}", signed.session);
     assert_eq!(bearer.send("DELETE", &path, Some("application/json"), Vec::new()).await.status, 204);
+    config_odd_inputs(&auth).await;
     admin_odd_inputs(&auth, &bad_bearer).await;
     invite_odd_inputs(&auth).await;
     mail_odd_inputs(&auth).await;
@@ -855,6 +856,42 @@ async fn odd_inputs_get_a_code() {
     assert_eq!(body["id"], id.as_str());
     assert_eq!(body["bearer"], true);
     assert_eq!(body["storedAddress"], "127.0.0.0/24");
+}
+
+/// The part of `odd_inputs_get_a_code` for R1 (plan Task 36: each route has a row). R1 reads no input: odd input
+/// that it may ignore gets the config, and another method gets a code of spec 11.3, never a 500.
+async fn config_odd_inputs(auth: &TestAuth) {
+    /// The label, the method, the path, the body, the headers, and the status with the code of an error.
+    type ConfigRow = (&'static str, &'static str, &'static str, Vec<u8>, Vec<(&'static str, Vec<u8>)>, (u16, &'static str));
+    let rows: Vec<ConfigRow> = vec![
+        ("R1: a User-Agent of 10 KiB", "GET", "/api/auth/config", Vec::new(), vec![("User-Agent", vec![b'u'; 10 * 1024])], (200, "")),
+        (
+            "R1: an Authorization header that is not UTF-8",
+            "GET",
+            "/api/auth/config",
+            Vec::new(),
+            vec![("Authorization", b"Bearer \xff\xfe".to_vec())],
+            (200, ""),
+        ),
+        ("R1: an unknown parameter", "GET", "/api/auth/config?x=%ff", Vec::new(), vec![], (200, "")),
+        ("R1: a body that is a JSON array", "GET", "/api/auth/config", b"[1]".to_vec(), vec![], (200, "")),
+        ("R1: another method", "POST", "/api/auth/config", b"{}".to_vec(), vec![], (404, "not_found")),
+    ];
+    for (what, method, path, body, headers, (status, expected)) in rows {
+        let mut client = auth.http();
+        for (name, value) in &headers {
+            client = client.with_header(name, value);
+        }
+        let reply = client.send(method, path, Some("application/json"), body).await;
+        assert_eq!(reply.status, status, "{what}: {reply:?}");
+        if status == 200 {
+            assert!(reply.json()["passwordMinLength"].is_number(), "{what}: the config: {reply:?}");
+        } else {
+            let (code, _, _) = error_of(&reply);
+            assert!(CODES.contains(&code.as_str()), "{what}: {code}");
+            assert_eq!(code, expected, "{what}");
+        }
+    }
 }
 
 /// The part of `odd_inputs_get_a_code` for the routes of Task 32 (R51 to R53), with a superuser's new session (a fresh

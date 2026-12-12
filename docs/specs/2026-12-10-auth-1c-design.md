@@ -351,7 +351,7 @@ Encryption at rest is XChaCha20-Poly1305 with a random nonce of 24 bytes. The ta
 
 ## 11. The HTTP layer
 
-- The router of `/api/auth` comes before the static site. Each other path below `/api/` answers 404 JSON, not the SPA fallback.
+- The router of `/api/auth` comes before the static site. Each other path below `/api/` answers 404 JSON, not the SPA fallback. A method that the path of a route does not have answers 404 `not_found` JSON too, not an empty 405 (plan Task 36).
 - Each answer is JSON with `Cache-Control: no-store` and `X-Content-Type-Options: nosniff`. An answer with no body is 204. A request body has at most 64 KiB (413 `too_large`).
 - A success has the fields that section 12 names. An error is:
 

@@ -137,4 +137,20 @@ describe('auth.admin', () => {
         expect(await root.admin.updateSettings({ requireMfa: false })).toEqual({ requireMfa: false })
         expect(await codeOf(member.admin.updateSettings({ requireMfa: false }))).toBe('forbidden')
     })
+
+    it('providers, setProvider and removeProvider: a github row (plan Task 36)', async () => {
+        const args = { kind: 'github', name: 'GitHub', clientId: 'client-gh', clientSecret: 'a client secret', enabled: true } as const
+        expect(await codeOf(member.admin.setProvider('gh', args))).toBe('forbidden')
+        const set = await root.admin.setProvider('gh', args)
+        expect(set).toEqual({ id: 'gh', kind: 'github', name: 'GitHub', issuer: 'https://github.com', clientId: 'client-gh', scopes: '', enabled: true })
+        const off = await root.admin.setProvider('gh', { ...args, enabled: false }, { force: true })
+        expect(off.enabled).toBe(false)
+        expect((await root.admin.providers()).map((row) => row.id)).toEqual(['gh'])
+        expect(JSON.stringify(await root.admin.providers())).not.toContain('a client secret')
+        expect(await codeOf(member.admin.providers())).toBe('forbidden')
+        expect(await codeOf(member.admin.removeProvider('gh'))).toBe('forbidden')
+        await root.admin.removeProvider('gh', { force: true })
+        expect(await root.admin.providers()).toEqual([])
+        expect(await codeOf(root.admin.removeProvider('gh'))).toBe('not_found')
+    })
 })

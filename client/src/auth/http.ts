@@ -240,9 +240,40 @@ export interface OrgSettings {
     requireMfa: boolean
 }
 
+/** A provider row of R51 and R52, with no secret. */
+export interface ProviderRow {
+    id: string
+    kind: 'oidc' | 'github'
+    name: string
+    issuer: string
+    clientId: string
+    scopes: string
+    enabled: boolean
+}
+
+/** The body of R52. A field that is left out keeps its stored value, but `name` and `enabled` are required. */
+export interface ProviderArgs {
+    kind: 'oidc' | 'github'
+    name: string
+    /** Required for `oidc`; for `github` absent or `https://github.com`. */
+    issuer?: string
+    clientId: string
+    /** Stored encrypted; the variable of the environment wins over it. */
+    clientSecret?: string
+    /** Apple's team id and key id (the secret is then the team's key). */
+    apple?: { teamId: string; keyId: string }
+    scopes?: string
+    enabled: boolean
+}
+
+/** `force`: R52 and R53 may end the only sign-in method of a user (1c spec section 20.2). */
+export interface ProviderForce {
+    force?: boolean
+}
+
 /** One request to a route. */
 export interface RouteRequest {
-    method: 'GET' | 'POST' | 'PATCH' | 'DELETE'
+    method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE'
     /** The path below `/api/auth`, with its query. */
     path: string
     body?: unknown

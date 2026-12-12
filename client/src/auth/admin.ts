@@ -12,6 +12,9 @@ import type {
     IssuedInvite,
     IssuedReset,
     OrgSettings,
+    ProviderArgs,
+    ProviderForce,
+    ProviderRow,
     RouteRequest,
     SendMail,
     UserView,
@@ -58,11 +61,20 @@ export interface AdminHelpers {
     settings(): Promise<OrgSettings>
     /** R50: a change of the org settings, with a fresh proof (a superuser only). */
     updateSettings(patch: Partial<OrgSettings>): Promise<OrgSettings>
+    /** R51: the provider rows, with no secret (a superuser only). */
+    providers(): Promise<ProviderRow[]>
+    /** R52: sets a provider row, with a fresh proof (a superuser only). `force` lets a disable, a new issuer or a new
+     * kind end the only sign-in method of a user. */
+    setProvider(id: string, args: ProviderArgs, options?: ProviderForce): Promise<ProviderRow>
+    /** R53: removes a provider row and its links, with a fresh proof (a superuser only). `force` lets it end the only
+     * sign-in method of a user. */
+    removeProvider(id: string, options?: ProviderForce): Promise<void>
 }
 
 /** The helpers over `authed`, the bearer call of the auth object. */
 export function adminHelpers(authed: (request: RouteRequest) => Promise<unknown>): AdminHelpers {
     const user = (id: string) => `/admin/users/${encodeURIComponent(id)}`
+    const provider = (id: string) => `/admin/providers/${encodeURIComponent(id)}`
     const withQuery = (path: string, query: Record<string, string | number | undefined>) => {
         const params = new URLSearchParams()
         for (const [name, value] of Object.entries(query)) {
@@ -118,6 +130,20 @@ export function adminHelpers(authed: (request: RouteRequest) => Promise<unknown>
         },
         async updateSettings(patch) {
             return settingsOf(await authed({ method: 'PATCH', path: '/admin/settings', body: patch }))
+        },
+        async providers() {
+            const answer = await authed({ method: 'GET', path: '/admin/providers' })
+            if (!isObject(answer) || !Array.isArray(answer.providers)) throw malformed('provider list')
+            return answer.providers as ProviderRow[]
+        },
+        async setProvider(id, args, options = {}) {
+            const path = withQuery(provider(id), { force: options.force === true ? 'true' : undefined })
+            const answer = await authed({ method: 'PUT', path, body: args })
+            if (!isObject(answer) || typeof answer.id !== 'string') throw malformed('provider')
+            return answer as unknown as ProviderRow
+        },
+        async removeProvider(id, options = {}) {
+            await authed({ method: 'DELETE', path: withQuery(provider(id), { force: options.force === true ? 'true' : undefined }) })
         },
     }
 }
