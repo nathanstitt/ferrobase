@@ -524,17 +524,27 @@ async fn email_change_dies_at_a_password_reset() {
 }
 
 /// Review 22, item 1: each event that changes the trust in an account deletes each open mail token of the user (reset,
-/// verify, email change, invite): R12, R14, a disable, R5, the CLI's password set and R18. R45 deletes only the verify
-/// token (the ruling after Task 23): it keeps its own new token and the user's own pending email change. The positive
-/// control: the three tokens are there before each event.
+/// verify, email change, invite): R12, R14, a disable, R5, the CLI's password set, R45 (which keeps only its own new
+/// token), R18, and (review 23, item 1) R47, the CLI's end-sessions, an R43 role change, a superuser removal and R10.
+/// The positive control: the three tokens are there before each event.
 #[tokio::test]
 async fn trust_changes_end_open_mail_tokens() {
     let auth = TestAuth::start(tinycld()).await;
     let owner = auth.make_user("owner").await;
-    let owner_token = auth.sign_in(&owner).await.access_token;
-    let events = ["R12", "R14", "disable", "R5", "set-password", "R45", "R18"];
+    // Another superuser, so that the superuser removal is not refused as the last one.
+    auth.make_superuser().await;
+    let cli = Actor::Cli { uid: 0 };
+    let events = ["R12", "R14", "disable", "R5", "set-password", "R45", "R18", "R47", "end-sessions", "role", "superuser-off", "R10"];
     for (n, event) in events.iter().enumerate() {
+        // Class M counts 30 requests of one client address in 15 minutes: each round starts in a new window, with a new
+        // access token of the owner.
+        auth.clock().advance(Duration::from_secs(16 * 60));
+        let owner_token = auth.sign_in(&owner).await.access_token;
         let user = user_with_email(&auth, "member", &format!("trust{n}@example.test")).await;
+        if *event == "superuser-off" {
+            let granted = ferrobase_auth::ops::user_set_superuser(auth.auth(), &cli, &user.id, true);
+            assert!(granted.is_ok(), "{granted:?}");
+        }
         let signed = auth.sign_in(&user).await;
         let bearer = auth.http().with_bearer(&signed.access_token);
         assert_eq!(bearer.post("/api/auth/email/verify/request", &json!({})).await.status, 202);
@@ -568,20 +578,49 @@ async fn trust_changes_end_open_mail_tokens() {
             "R45" => {
                 assert_eq!(reset_link(&auth, &owner_token, &user.id, &json!({})).await.status, 200);
                 assert_eq!(token_rows(&auth, &user.id, "reset").len(), 1, "R45's own token");
-                // The ruling after Task 23: R45 deletes only the open verify token. The user's own pending email
-                // change stays; the reset that R45 starts (R14) ends it.
-                assert_eq!(token_rows(&auth, &user.id, "verify").len(), 0, "R45 deletes the verify token");
-                assert_eq!(token_rows(&auth, &user.id, "email_change").len(), 1, "R45 keeps the user's email change");
-                2
+                // Review 23, item 0: R45 is an admin act for a user who may have lost the account, so a pending email
+                // change of a thief goes.
+                assert_eq!(token_rows(&auth, &user.id, "email_change").len(), 0, "R45 deletes the email change");
+                1
+            }
+            "R18" => {
+                assert_eq!(auth.http().post("/api/auth/email/change/confirm", &json!({"token": change})).await.status, 204);
+                0
+            }
+            "R47" => {
+                let ended =
+                    auth.http().with_bearer(&owner_token).post(&format!("/api/auth/admin/users/{}/sign-out", user.id), &json!({})).await;
+                assert_eq!(ended.status, 204, "{ended:?}");
+                0
+            }
+            "end-sessions" => {
+                let ended = ferrobase_auth::ops::user_end_sessions(auth.auth(), &cli, &user.id);
+                assert!(ended.is_ok(), "{ended:?}");
+                0
+            }
+            "role" => {
+                let body = serde_json::to_vec(&json!({"role": "guest"})).expect("JSON");
+                let path = format!("/api/auth/admin/users/{}", user.id);
+                let changed = auth.http().with_bearer(&owner_token).send("PATCH", &path, Some("application/json"), body).await;
+                assert_eq!(changed.status, 200, "{changed:?}");
+                0
+            }
+            "superuser-off" => {
+                let removed = ferrobase_auth::ops::user_set_superuser(auth.auth(), &cli, &user.id, false);
+                assert!(removed.is_ok(), "{removed:?}");
+                0
             }
             _ => {
-                assert_eq!(auth.http().post("/api/auth/email/change/confirm", &json!({"token": change})).await.status, 204);
+                let path = format!("/api/auth/sessions/{}", signed.session);
+                let ended = bearer.send("DELETE", &path, Some("application/json"), b"{}".to_vec()).await;
+                assert_eq!(ended.status, 204, "{ended:?}");
                 0
             }
         };
         assert_eq!(open_tokens(&auth, &user.id), left, "{event}: the open tokens after it");
     }
     // An invite token goes with a disable too.
+    let owner_token = auth.sign_in(&owner).await.access_token;
     let id = test_id("trustinvited");
     let body = json!({"id": id, "email": "trust.invited@example.test", "role": "member"});
     let invited = auth.http().with_bearer(&owner_token).post("/api/auth/admin/users", &body).await;
@@ -589,6 +628,28 @@ async fn trust_changes_end_open_mail_tokens() {
     assert_eq!(open_tokens(&auth, &id), 1, "the invite token");
     set_disabled(&auth, &owner_token, &id, true).await;
     assert_eq!(open_tokens(&auth, &id), 0, "the disable deletes the invite token");
+}
+
+/// Review 23, item 1 (probe P8a): a thief starts an email change (R17); the owner's manager ends the user's sessions
+/// (R47); the thief's R18 is then `invalid_token` and the address stays. The control: an R17 after R47 confirms.
+#[tokio::test]
+async fn email_change_dies_at_an_admin_sign_out() {
+    let auth = TestAuth::start(tinycld()).await;
+    let owner = auth.make_user("owner").await;
+    let owner_token = auth.sign_in(&owner).await.access_token;
+    let user = user_with_email(&auth, "member", "held@example.test").await;
+    let thief = auth.http().with_bearer(&auth.sign_in(&user).await.access_token);
+    assert_eq!(thief.post("/api/auth/email/change/request", &json!({"email": "thief@example.test"})).await.status, 202);
+    let change = mailed_token(&auth, "thief@example.test", MailKind::EmailChange, "fb_email_").await;
+    let ended = auth.http().with_bearer(&owner_token).post(&format!("/api/auth/admin/users/{}/sign-out", user.id), &json!({})).await;
+    assert_eq!(ended.status, 204, "{ended:?}");
+    let refused = auth.http().post("/api/auth/email/change/confirm", &json!({"token": change})).await;
+    assert_eq!((refused.status, code(&refused).as_str()), (400, "invalid_token"), "{refused:?}");
+    assert_eq!(user_text(&auth, "SELECT email FROM users WHERE id = ?1", &user.id).as_deref(), Some("held@example.test"));
+    let owner_again = auth.http().with_bearer(&auth.sign_in(&user).await.access_token);
+    assert_eq!(owner_again.post("/api/auth/email/change/request", &json!({"email": "moved.held@example.test"})).await.status, 202);
+    let fresh = mailed_token(&auth, "moved.held@example.test", MailKind::EmailChange, "fb_email_").await;
+    assert_eq!(auth.http().post("/api/auth/email/change/confirm", &json!({"token": fresh})).await.status, 204, "the control");
 }
 
 /// Review 22, item 2: R14 compares the address of an R13 token with the user's address now, as R16 does: a reset token
@@ -641,6 +702,8 @@ async fn a_hanging_mailer_fills_a_capped_queue() {
     }
     assert!(!auth.events().iter().any(|event| event.event == "mail.dropped"), "no drop below the cap");
     auth.auth().send_test_mail("over@example.test");
+    // The event of a drop is written on the blocking pool, not on the caller's thread (review 23, item 2).
+    auth.mail_events_settled().await;
     let dropped: Vec<_> = auth.events().into_iter().filter(|event| event.event == "mail.dropped").collect();
     assert_eq!(dropped.len(), 1, "{dropped:?}");
     assert_eq!(dropped[0].detail["kind"], "password_changed");
@@ -688,6 +751,52 @@ async fn queued_mails_are_dropped_at_shutdown() {
     drop(reached);
     let mails = auth.mails().await;
     assert_eq!(mails.len(), MAIL_WORKERS, "the held mails went: {mails:?}");
+}
+
+/// Review 23, item 2 (probe P9): R13 checks class M before it queues its job, so a flood of throttled requests takes no
+/// place in the queue: with each worker held, 150 requests for one address (3 pass class M) drop no job, and a mail
+/// after them is queued, not dropped. The control: the requests still answer 202.
+#[tokio::test]
+async fn throttled_resets_take_no_queue_place() {
+    let auth = TestAuth::start(tinycld()).await;
+    let hold = auth.hold_mails();
+    for n in 0..MAIL_WORKERS {
+        auth.auth().send_test_mail(&format!("worker{n}@example.test"));
+    }
+    let reached = hold.reached;
+    let reached = tokio::task::spawn_blocking(move || {
+        for _ in 0..MAIL_WORKERS {
+            reached.recv().expect("a worker reached the mailer");
+        }
+        reached
+    })
+    .await
+    .expect("the wait ends");
+    for _ in 0..(MAIL_QUEUE + 50) {
+        assert_eq!(reset_request(&auth, "nobody@example.test").await.status, 202);
+    }
+    auth.auth().send_test_mail("legit@example.test");
+    auth.mail_events_settled().await;
+    let dropped: Vec<_> = auth.events().into_iter().filter(|event| event.event == "mail.dropped").collect();
+    assert!(dropped.is_empty(), "{} jobs were dropped", dropped.len());
+    drop(hold.release);
+    drop(reached);
+    let mails = auth.mails().await;
+    assert!(mails.iter().any(|mail| mail.to == "legit@example.test"), "the mail after the flood went");
+}
+
+/// Review 23, item 3: a mail job that panics writes the event `mail.failed` with its kind. The worker goes on: a mail
+/// after it goes (the control).
+#[tokio::test]
+async fn a_panicking_mail_job_is_a_failure() {
+    let auth = TestAuth::start(tinycld()).await;
+    auth.auth().queue_panicking_mail_job();
+    auth.auth().send_test_mail("after.panic@example.test");
+    let mails = auth.mails().await;
+    let failed: Vec<_> = auth.events().into_iter().filter(|event| event.event == "mail.failed").collect();
+    assert_eq!(failed.len(), 1, "{failed:?}");
+    assert_eq!(failed[0].detail["kind"], "password_changed");
+    assert!(mails.iter().any(|mail| mail.to == "after.panic@example.test"), "the worker goes on");
 }
 
 /// Spec 15.1 (the ruling after Task 22): a mail that the mailer refuses is one warning line with the kind of the mail,

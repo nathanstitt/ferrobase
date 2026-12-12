@@ -334,6 +334,9 @@ impl Auth {
             set.insert("superuser".into(), DataValue::Bool(on));
             notes.push(("user.superuser_changed", json!({"old": old.superuser, "new": on})));
         }
+        // A role change and a superuser removal change the trust in the account: each open mail token goes (review
+        // 23, item 1). A disable deletes them in its trigger.
+        let trust_changed = set.contains_key("role") || (patch.superuser == Some(false) && old.superuser);
         let disable = patch.disabled.filter(|on| *on != old_disabled);
         if let Some(on) = disable {
             set.insert("disabled".into(), DataValue::Bool(on));
@@ -359,6 +362,9 @@ impl Auth {
                     Some(true) => auth.end_all_in(tx, &ferrobase_data::UserId::from(target.clone()), "disabled", now)?,
                     _ => Vec::new(),
                 };
+                if trust_changed {
+                    crate::mail_tokens::revoke_all(tx, &target)?;
+                }
                 for (event, detail) in notes {
                     note_from(tx, event, Some(&target), &actor, now, detail, &source)?;
                 }
@@ -662,6 +668,8 @@ pub(crate) fn user_end_sessions_from(auth: &Auth, actor: &Actor, id: &str, sourc
         .db
         .system_write_checked(first, Vec::new(), move |tx| {
             let ended = service.end_all_in(tx, &ferrobase_data::UserId::from(id.clone()), "sign_out_all", now)?;
+            // Each open mail token goes, as in R5 (review 23, item 1).
+            crate::mail_tokens::revoke_all(tx, &id)?;
             note_from(tx, "sign_out.all", Some(&id), &actor, now, json!({"apiTokens": false}), &source)?;
             Ok(ended)
         })

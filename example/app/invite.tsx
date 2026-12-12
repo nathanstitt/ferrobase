@@ -1,5 +1,5 @@
 import { useRouter } from 'one'
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { Pressable, StyleSheet, Text, TextInput, View } from 'react-native'
 import { auth } from '../lib/auth'
 
@@ -14,15 +14,35 @@ function inviteToken(): string | null {
     return auth.tokenFromLocation(globalThis.location?.hash ?? '')
 }
 
+/** Takes the fragment out of the address bar, and keeps the router's history state. */
+function removeFragment() {
+    const location = globalThis.location
+    if (location === undefined || location.hash === '') return
+    globalThis.history?.replaceState(globalThis.history.state, '', location.pathname + location.search)
+}
+
+// The token is read one time, when the page loads, and kept in memory only: the page then takes it out of the address
+// bar, so that it is not in the history, a bookmark or a copied address (review 23, item 4). The router writes its first
+// address (with the fragment) in an effect of its own, which runs after the effects of the page in the same commit; so
+// the page removes the fragment in a task after that commit.
+function useInviteToken(): string | null {
+    const [token] = useState(inviteToken)
+    useEffect(() => {
+        const task = setTimeout(removeFragment, 0)
+        return () => clearTimeout(task)
+    }, [])
+    return token
+}
+
 // The form's state and its submit: R20 through `auth.acceptInvite`. The user is then signed in, and the notes page
 // shows. A pending step (a second factor) is not in this example: the page says so.
 function useAcceptInvite() {
     const router = useRouter()
+    const token = useInviteToken()
     const [name, setName] = useState('')
     const [password, setPassword] = useState('')
     const [problem, setProblem] = useState('')
     const submit = () => {
-        const token = inviteToken()
         if (token === null) {
             setProblem('The link has no invite token')
             return

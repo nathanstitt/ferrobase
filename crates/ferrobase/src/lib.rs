@@ -753,13 +753,16 @@ async fn serve_with(app_dir: &Path, data: &Path, port: u16, settings: Settings, 
         tokio::net::TcpListener::bind(("127.0.0.1", port)).await.with_context(|| format!("cannot listen on 127.0.0.1:{port}"))?;
     let url = format!("http://127.0.0.1:{}", listener.local_addr()?.port());
     tracing::info!(%url, "listening");
+    // The signal handlers are in place before the ready line: a SIGTERM just after that line stops the server cleanly,
+    // and never ends the process by the default action of the signal.
+    let stop = stop_signal();
     let ready = serde_json::json!({"event": "ready", "url": url, "seq": seq, "buildId": build_id});
     print!("{}", build_command::json_line(&ready));
     std::io::stdout().flush()?;
     let app = http::app_router(hub, api(auth_http), site).into_make_service_with_connect_info::<std::net::SocketAddr>();
     tokio::select! {
         served = axum::serve(ferrobase_sync::server::listener(listener), app) => served?,
-        () = stop_signal() => tracing::info!("stop signal: the server stops"),
+        () = stop => tracing::info!("stop signal: the server stops"),
     }
     // A clean exit removes the socket file.
     control.stop().await;
@@ -805,22 +808,32 @@ async fn start_control(auth: Arc<Auth>, data: &Path) -> anyhow::Result<Control> 
     }
 }
 
-/// Ends at SIGINT or SIGTERM: the server then stops and removes its control socket.
-async fn stop_signal() {
-    let terminate = async {
-        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
-            Ok(mut signal) => {
-                signal.recv().await;
-            }
-            Err(error) => {
-                tracing::warn!(%error, "SIGTERM cannot be caught; the server stops on SIGINT only");
-                std::future::pending::<()>().await;
-            }
+/// A future that ends at SIGINT or SIGTERM: the server then stops and removes its control socket. The handlers are
+/// registered when this function is called, not at the first poll of the future, so a signal that comes between the
+/// call and the first poll is not lost.
+fn stop_signal() -> impl std::future::Future<Output = ()> {
+    use tokio::signal::unix::{Signal, SignalKind, signal};
+    let handler = |kind: SignalKind, name: &'static str| match signal(kind) {
+        Ok(stream) => Some(stream),
+        Err(error) => {
+            tracing::warn!(%error, signal = name, "the signal cannot be caught");
+            None
         }
     };
-    tokio::select! {
-        _ = tokio::signal::ctrl_c() => {},
-        () = terminate => {},
+    let (interrupt, terminate) = (handler(SignalKind::interrupt(), "SIGINT"), handler(SignalKind::terminate(), "SIGTERM"));
+    async fn wait(stream: Option<Signal>) {
+        match stream {
+            Some(mut stream) => {
+                stream.recv().await;
+            }
+            None => std::future::pending::<()>().await,
+        }
+    }
+    async move {
+        tokio::select! {
+            () = wait(interrupt) => {},
+            () = wait(terminate) => {},
+        }
     }
 }
 

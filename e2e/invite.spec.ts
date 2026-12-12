@@ -40,6 +40,8 @@ test('an invited person accepts and is signed in', async ({ browser }) => {
     const page = await (await contexts.newContext(browser)).newPage()
     await page.goto(link)
     await expect(page.getByTestId('invite')).toBeVisible()
+    // Review 23, item 4: the page takes the token out of the address bar at load and keeps it in memory only.
+    await expect(page).toHaveURL(new RegExp(`^http://127\\.0\\.0\\.1:${port}/invite$`))
     await page.getByTestId('invite-name').fill('Invited Person')
     await page.getByTestId('invite-password').fill('an invited person password 1')
     await page.getByTestId('invite-submit').click()

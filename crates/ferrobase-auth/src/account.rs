@@ -317,7 +317,9 @@ impl Auth {
             return Err(not_found());
         }
         let actor = self.actor_of(&caller.session)?.unwrap_or(Actor::System);
-        if self.sign_out_session(session, &actor, request)? == 0 {
+        // An end of a session by its owner is a change of trust (a lost device): each open mail token goes (review 23,
+        // item 1).
+        if self.sign_out_session_revoking(session, &actor, request, Some(caller.user.to_string()))? == 0 {
             return Err(not_found());
         }
         Ok(())
@@ -553,16 +555,22 @@ impl Auth {
 
     /// R13 (spec 14.1, 15.4): a reset token for the user of `email`, by mail. The answer does not wait: this function
     /// returns before the lookup, which runs in a task after it, with the row write and the mail. The receiver fires
-    /// when that task ends. Class M counts the request by the client address and by the address first; past a limit the
-    /// task sends no mail (the answer stays the same). A token is made only for a user who exists, is not disabled and
+    /// when that task ends. Class M counts the request by the client address and by the address first; past a limit no
+    /// task runs and no mail goes (the answer stays the same), and the receiver fires at once. A token is made only for a user who exists, is not disabled and
     /// has accepted the invite. Any spelling of the address with the same normal form finds the user.
     pub fn password_reset_request(&self, email: &str, request: &Request<'_>) -> oneshot::Receiver<()> {
         let normal = names::email(email).ok();
         let allowed = self.mail_limit(request.ip, normal.as_deref()).is_ok();
+        // A request that class M stops, or an address that is not valid, puts no job in the mail queue, so a flood
+        // takes no place there (review 23, item 2). The answer does not wait in either case.
+        let Some(email) = normal.filter(|_| allowed) else {
+            let (done, receiver) = oneshot::channel();
+            let _ = done.send(());
+            return receiver;
+        };
         let source = source_of(request);
         self.after_commit(MailKind::Reset, move |auth| {
             auth.reset_lookup_step();
-            let Some(email) = normal.filter(|_| allowed) else { return };
             if let Err(error) = auth.reset_for_address(&email, &source) {
                 tracing::warn!(code = error.code, "a reset request failed");
             }
@@ -714,10 +722,10 @@ impl Auth {
         let (_, issued) = self
             .db
             .system_write_checked(first, Vec::new(), move |tx| {
-                // A reset link of a manager deletes only the open verify token (the ruling after Task 23). Its own token
-                // replaces an older reset token. The user's own pending email change stays: the reset that this link
-                // starts (R14) ends it, so an email change of a thief does not outlive the reset.
-                mail_tokens::revoke(tx, MailTokenKind::Verify, &id).map_err(|error| kept.refuse(error))?;
+                // A reset by a manager is an admin act for a user who may have lost the account, so it changes the
+                // trust in the account: each other open mail token goes (review 22, item 1; review 23, item 0), so
+                // that an email change of a thief does not outlive it.
+                mail_tokens::revoke_all(tx, &id)?;
                 let new = NewToken { kind: MailTokenKind::Reset, user: &id, sent_to: &sent_to, new_email: None, created_by: &actor };
                 let issued = mail_tokens::issue(tx, new, now, &settings).map_err(|error| kept.refuse(error))?;
                 let detail = json!({"sendMail": send_mail, "sendTo": send_to});

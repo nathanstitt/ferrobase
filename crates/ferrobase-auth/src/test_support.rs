@@ -524,6 +524,12 @@ impl TestAuth {
         self.mailer.last()
     }
 
+    /// Ends when each event of a mail that was dropped over the cap of the queue is written (review 23, item 2): a test
+    /// that holds the workers cannot wait with [`TestAuth::mails`].
+    pub async fn mail_events_settled(&self) {
+        self.auth.mail_events_settled().await;
+    }
+
     /// With `true`, the mailer refuses each mail after this call (spec 15.1: a failed mail is one warning).
     pub fn fail_mails(&self, on: bool) {
         self.mail_fails.store(on, Ordering::SeqCst);

@@ -383,6 +383,19 @@ impl Auth {
     ///
     /// `storage` on a database error; nothing ended then.
     pub fn end_sessions(&self, which: Which<'_>, reason: &str, actor: &Actor, note: Option<Note>) -> AuthResult<usize> {
+        self.end_sessions_revoking(which, reason, actor, note, None)
+    }
+
+    /// [`Auth::end_sessions`], and with `revoke_mail_of` each open mail token of that user goes in the same transaction
+    /// (spec 15.3).
+    fn end_sessions_revoking(
+        &self,
+        which: Which<'_>,
+        reason: &str,
+        actor: &Actor,
+        note: Option<Note>,
+        revoke_mail_of: Option<String>,
+    ) -> AuthResult<usize> {
         let auth = self.arc()?;
         let now = self.timer.now_ms();
         let which = owned_which(which);
@@ -391,6 +404,9 @@ impl Auth {
             .db
             .system_write(Vec::new(), move |tx| {
                 let ended = auth.ended_in(tx, which.borrow(), &reason, now)?;
+                if let Some(user) = revoke_mail_of.filter(|_| !ended.is_empty()) {
+                    crate::mail_tokens::revoke_all(tx, &user)?;
+                }
                 if let Some(note) = note {
                     write_note(tx, note, &ended, &actor, now)?;
                 }
@@ -820,6 +836,18 @@ impl Auth {
     ///
     /// `storage`.
     pub fn sign_out_session(&self, session: &str, actor: &Actor, request: &Request<'_>) -> AuthResult<usize> {
+        self.sign_out_session_revoking(session, actor, request, None)
+    }
+
+    /// [`Auth::sign_out_session`]; with `revoke_mail_of`, each open mail token of that user goes in the transaction of
+    /// the end (R10: an end of a session by its owner, review 23 item 1).
+    pub(crate) fn sign_out_session_revoking(
+        &self,
+        session: &str,
+        actor: &Actor,
+        request: &Request<'_>,
+        revoke_mail_of: Option<String>,
+    ) -> AuthResult<usize> {
         let note = Note {
             event: "sign_out",
             user: None,
@@ -828,7 +856,7 @@ impl Auth {
             detail: json!({}),
             always: false,
         };
-        let ended = self.end_sessions(Which::One(session), "sign_out", actor, Some(note))?;
+        let ended = self.end_sessions_revoking(Which::One(session), "sign_out", actor, Some(note), revoke_mail_of)?;
         self.end_sessions(Which::StartedBy(session), "sign_out", actor, None)?;
         Ok(ended)
     }

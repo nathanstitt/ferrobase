@@ -595,7 +595,22 @@ impl Auth {
             Ok(receiver) => receiver,
             Err(crate::mail_queue::Refused::Full(receiver)) => {
                 tracing::warn!(?kind, "a mail was dropped: the mail queue is full");
-                self.mail_event("mail.dropped", kind);
+                // The write of the event must not block the caller, which can be a task of the runtime (an async
+                // route): it runs on the blocking pool (review 23, item 2). With no runtime the caller is a thread of
+                // its own, and the write runs there.
+                let write = crate::mail_queue::MailQueue::event_write(&self.outbox);
+                match (tokio::runtime::Handle::try_current(), self.arc()) {
+                    (Ok(runtime), Ok(auth)) => {
+                        runtime.spawn_blocking(move || {
+                            let _write = write;
+                            auth.mail_event("mail.dropped", kind);
+                        });
+                    }
+                    _ => {
+                        let _write = write;
+                        self.mail_event("mail.dropped", kind);
+                    }
+                }
                 receiver
             }
             Err(crate::mail_queue::Refused::Closed(receiver)) => {
@@ -607,7 +622,7 @@ impl Auth {
 
     /// Writes the event `event` (`mail.dropped` or `mail.failed`) with the kind of the mail and no address. A failure
     /// of the write is a warning.
-    fn mail_event(&self, event: &'static str, kind: MailKind) {
+    pub(crate) fn mail_event(&self, event: &'static str, kind: MailKind) {
         let now = self.timer.now_ms();
         let written = self.db.system_write(Vec::new(), move |tx| {
             let source = Source::default();
@@ -636,6 +651,17 @@ impl Auth {
     #[cfg(feature = "test-support")]
     pub fn send_test_mail(&self, to: &str) {
         self.send_mail(self.notice_mail(crate::mail::MailKind::PasswordChanged, to));
+    }
+
+    /// Puts a job that panics in the mail queue, for a mail of the kind `PasswordChanged`: a test of the queue.
+    #[cfg(feature = "test-support")]
+    pub fn queue_panicking_mail_job(&self) {
+        self.after_commit(crate::mail::MailKind::PasswordChanged, |_| panic!("a mail job of a test panics"));
+    }
+
+    /// Ends when each event write of a mail that was dropped over the cap has ended (review 23, item 2).
+    pub async fn mail_events_settled(&self) {
+        self.outbox.events_settled().await;
     }
 
     /// Closes the mail queue: each mail that waits for a worker is dropped and logged; a mail after it is dropped.

@@ -246,8 +246,9 @@ fn setup_token_on_stderr() {
     // The line is written before the ready line: it is in the pipe now. The server stops, and stderr ends.
     let stopped = Command::new("/bin/kill").args(["-TERM", &child.id().to_string()]).status().expect("kill");
     assert!(stopped.success());
-    assert!(child.wait().expect("the exit").success());
+    let exit = child.wait().expect("the exit");
     let lines = lines.join().expect("the stderr lines");
+    assert!(exit.success(), "{exit:?}: {lines:?}");
     assert!(!lines.is_empty());
     let prefix = ferrobase_auth::setup::SETUP_LINE_PREFIX;
     let setup: Vec<&String> = lines.iter().filter(|line| line.starts_with(prefix)).collect();

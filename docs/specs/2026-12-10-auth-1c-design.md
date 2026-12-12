@@ -609,8 +609,21 @@ pub trait Mailer: Send + Sync { fn send(&self, mail: Mail) -> Result<(), MailErr
 - A new token of a kind for a user replaces the older one (the unique index `(user, kind)`).
 - A use deletes the row in the same transaction as the change. A second use is `invalid_token`.
 - `sent_to` records the address that got the mail.
-- **A change of trust ends each open mail token (review 22, item 1).** Each event that changes the trust in an account deletes each open mail token of the user (reset, verify, email change, invite), in the transaction of the change: a password change (R12), a reset (R14), the CLI's `set-password`, a disable (a trigger, so each path, raw SQL too), R5, an email change (R18), and the MFA reset (R46 and `reset-mfa`, from plan Task 26). So an email change that a thief started does not outlive the owner's reset.
-- **R45 is not such an event (the ruling after Task 23; the owner can veto).** A manager's reset link deletes only the user's open `verify` token, in its transaction; its own token replaces an older `reset` token. The user's own pending email change stays: the link only starts a reset, and the reset (R14) ends the email change.
+- **A change of trust ends each open mail token (review 22, item 1; review 23, item 1).** Each event that changes the trust in an account deletes each open mail token of the user (reset, verify, email change, invite), in the transaction of the change. The full list:
+  1. a password change (R12);
+  2. a reset (R14);
+  3. the CLI's `set-password`;
+  4. a disable (a trigger, so each path, raw SQL too);
+  5. a sign-out everywhere by the user (R5);
+  6. an end of the user's sessions by a manager (R47) or by the CLI (`end-sessions`);
+  7. an end of one session by its owner (R10);
+  8. a role change (R43 and the CLI's `set-role`);
+  9. a superuser removal (R43 and the CLI's `set-superuser --off`);
+  10. a manager's reset link (R45, which then makes its own token: an admin act for a user who may have lost the account; review 23, item 0);
+  11. an email change (R18);
+  12. the MFA reset (R46 and `reset-mfa`, from plan Task 26).
+
+  So an email change that a thief started does not outlive the owner's reset or an admin's act. A sign-out of one session by R4, a rename and a grant of `superuser` are not on the list.
 
 ### 15.4 Effects
 

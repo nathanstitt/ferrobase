@@ -52,6 +52,19 @@ pub(crate) struct MailQueue {
     started: AtomicU64,
     ended: AtomicU64,
     changed: tokio::sync::Notify,
+    events_started: AtomicU64,
+    events_ended: AtomicU64,
+}
+
+/// One event write of a dropped job, on the blocking pool (review 23, item 2). Its drop counts its end, also by a
+/// panic, so that [`MailQueue::events_settled`] never hangs.
+pub(crate) struct EventWrite(Arc<MailQueue>);
+
+impl Drop for EventWrite {
+    fn drop(&mut self) {
+        self.0.events_ended.fetch_add(1, Ordering::SeqCst);
+        self.0.changed.notify_waiters();
+    }
 }
 
 /// Counts the end of a job when it is dropped, also by a panic, so that [`MailQueue::settled`] never hangs.
@@ -94,9 +107,10 @@ impl MailQueue {
                 tracing::warn!(?kind, "a mail was dropped at shutdown");
                 continue;
             };
-            // A panic of one job does not stop the worker.
+            // A panic of one job does not stop the worker, and is the event `mail.failed` (review 23, item 3).
             if std::panic::catch_unwind(AssertUnwindSafe(|| work(&auth))).is_err() {
                 tracing::warn!(?kind, "a mail job failed with a panic");
+                auth.mail_event("mail.failed", kind);
             }
         }
     }
@@ -147,6 +161,26 @@ impl MailQueue {
             let _end = JobEnd { queue: self, done: Some(done) };
         }
         count
+    }
+
+    /// Counts the start of an event write of a dropped job; the end is the drop of the value.
+    pub(crate) fn event_write(queue: &Arc<MailQueue>) -> EventWrite {
+        queue.events_started.fetch_add(1, Ordering::SeqCst);
+        EventWrite(queue.clone())
+    }
+
+    /// Ends when each event write of [`MailQueue::event_write`] that started so far has ended.
+    pub(crate) async fn events_settled(&self) {
+        loop {
+            let changed = self.changed.notified();
+            tokio::pin!(changed);
+            // Registered before the counts are read, so an end between the read and the wait is not lost.
+            changed.as_mut().enable();
+            if self.events_ended.load(Ordering::SeqCst) >= self.events_started.load(Ordering::SeqCst) {
+                return;
+            }
+            changed.await;
+        }
     }
 
     fn end(&self) {
