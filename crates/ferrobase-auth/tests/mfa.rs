@@ -688,6 +688,41 @@ async fn wrong_second_factor_codes_lock_the_sign_in() {
     assert_eq!(counter, 0, "a right second factor clears the counter");
 }
 
+/// Review 27, item 3 (probe Q3): while the user is locked, a wrong recovery code still counts: in `_pending.tries` on
+/// R24 (the 5th ends the step), and in class A on R8. So the lock bounds the recovery-code guesses too. The positive
+/// control of R24: before the 5th wrong code, the right recovery code would pass (`a_recovery_code_opens_the_second_factor_lock`).
+#[tokio::test]
+async fn wrong_recovery_codes_count_while_locked() {
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    let (user, secret) = enrolled(&auth).await;
+    let codes = recovery::make_set(auth.auth(), &UserId::from(user.id.clone())).await.expect("a set");
+    let access = session_with_totp(&auth, &user, secret.as_slice()).await;
+    let kept = pending_of(&sign_in(&auth, &user).await).0;
+    for _ in 0..2 {
+        let (pending, _) = pending_of(&sign_in(&auth, &user).await);
+        for _ in 0..5 {
+            verify(&auth, &json!({"pending": pending, "code": wrong_code(&auth, secret.as_slice())})).await;
+        }
+    }
+    assert_eq!(refused(&sign_in(&auth, &user).await).0, 429, "locked");
+    let index = &codes[0][..1];
+    for n in 0..5 {
+        let guess = format!("{index}-AAAAA-{n:05}");
+        assert_eq!(refused(&verify(&auth, &json!({"pending": kept, "recoveryCode": guess})).await).0, 429, "guess {n}");
+    }
+    let right = verify(&auth, &json!({"pending": kept, "recoveryCode": codes[0]})).await;
+    assert_eq!(refused(&right), (401, "pending_expired".to_string()), "5 wrong recovery codes ended the step");
+
+    let bearer = auth.http().with_bearer(&access);
+    for n in 0..10 {
+        let guess = format!("{index}-BBBBB-{n:05}");
+        let reply = bearer.post("/api/auth/reauth", &json!({"password": user.password, "recoveryCode": guess})).await;
+        assert_eq!(reply.status, 429, "R8 guess {n}: {reply:?}");
+    }
+    let right = bearer.post("/api/auth/reauth", &json!({"password": user.password, "recoveryCode": codes[1]})).await;
+    assert_eq!(refused(&right).0, 429, "class A counted the wrong recovery codes of R8: {right:?}");
+}
+
 /// Review 25, item 2 (probe P2): the wrong codes of R26 with a bearer are in `_totp.tries`, so a restart does not reset
 /// them: 4 wrong codes, a restart, and the 5th wrong code end the enrolment. R26 with a bearer needs step-up, as R25.
 #[tokio::test]

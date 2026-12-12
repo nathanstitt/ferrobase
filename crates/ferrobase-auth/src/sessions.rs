@@ -1102,67 +1102,11 @@ impl Auth {
     /// so a restart or a success that clears the throttle does not lift it. Past the bound, one row
     /// `sign_in.failed_suppressed` of the window counts each further failure in its detail (review 10, item 2), so no
     /// failure goes unrecorded. A failure to write is a log line: the answer does not change.
-    pub(crate) async fn failed_first_factor(&self, user: &str, method: &str, mut detail: Value, source: Source) {
-        if let Value::Object(map) = &mut detail {
-            map.insert("method".into(), Value::from(method));
-        }
-        let user = user.to_string();
-        let limit = i64::from(self.settings.throttle_account_failures);
-        let window_ms = i64::from(self.settings.throttle_window_minutes) * 60 * 1000;
-        let now = self.timer.now_ms();
+    pub(crate) async fn failed_first_factor(&self, user: &str, method: &str, detail: Value, source: Source) {
+        let (user, method, now, bound) = (user.to_string(), method.to_string(), self.timer.now_ms(), self.failure_bound());
         let written = self
             .blocking(move |auth| {
-                auth.db
-                    .system_write(Vec::new(), move |tx| {
-                        let recent: i64 = tx.query_row(
-                            "SELECT count(*) FROM _auth_events WHERE user = ?1 AND event = 'sign_in.failed' AND at > ?2",
-                            params![user, now.saturating_sub(window_ms)],
-                            |row| row.get(0),
-                        )?;
-                        if recent >= limit {
-                            // Past the bound, one row of the window counts each further failure (review 10, item 2).
-                            let counted: Option<i64> = tx
-                                .query_row(
-                                    "SELECT id FROM _auth_events WHERE user = ?1 AND event = 'sign_in.failed_suppressed' AND at > ?2 \
-                                     ORDER BY id DESC LIMIT 1",
-                                    params![user, now.saturating_sub(window_ms)],
-                                    |row| row.get(0),
-                                )
-                                .optional()?;
-                            if let Some(id) = counted {
-                                tx.execute(
-                                    "UPDATE _auth_events SET detail = json_set(detail, '$.count', coalesce(detail ->> '$.count', 0) + 1) \
-                                     WHERE id = ?1",
-                                    [id],
-                                )?;
-                                return Ok(());
-                            }
-                            if let Value::Object(map) = &mut detail {
-                                map.insert("count".into(), Value::from(1));
-                            }
-                            let fields = EventFields {
-                                at: now,
-                                user: Some(&user),
-                                actor: None,
-                                session: None,
-                                api_token: None,
-                                source: &source,
-                                detail,
-                            };
-                            return record_in(tx, "sign_in.failed_suppressed", fields);
-                        }
-                        let fields = EventFields {
-                            at: now,
-                            user: Some(&user),
-                            actor: None,
-                            session: None,
-                            api_token: None,
-                            source: &source,
-                            detail,
-                        };
-                        record_in(tx, "sign_in.failed", fields)
-                    })
-                    .map_err(storage)
+                auth.db.system_write(Vec::new(), move |tx| bound.record_in(tx, &user, &method, detail, &source, now)).map_err(storage)
             })
             .await;
         if let Err(error) = written {
@@ -1170,6 +1114,72 @@ impl Auth {
         }
     }
 
+    /// The bound of the events of failed sign-ins (`auth.throttle.accountFailures` in the window of class A).
+    pub(crate) fn failure_bound(&self) -> FailureBound {
+        FailureBound {
+            limit: i64::from(self.settings.throttle_account_failures),
+            window_ms: i64::from(self.settings.throttle_window_minutes) * 60 * 1000,
+        }
+    }
+}
+
+/// The bound of the events of failed sign-ins of one user in a window (see [`Auth::failed_first_factor`]).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct FailureBound {
+    limit: i64,
+    window_ms: i64,
+}
+
+impl FailureBound {
+    /// The write of [`Auth::failed_first_factor`] in `tx`, for a caller that writes the event in its own transaction
+    /// (R23, review 27, item 1).
+    pub(crate) fn record_in(
+        self,
+        tx: &rusqlite::Transaction<'_>,
+        user: &str,
+        method: &str,
+        mut detail: Value,
+        source: &Source,
+        now: i64,
+    ) -> Result<(), WriteError> {
+        if let Value::Object(map) = &mut detail {
+            map.insert("method".into(), Value::from(method));
+        }
+        let FailureBound { limit, window_ms } = self;
+        let recent: i64 = tx.query_row(
+            "SELECT count(*) FROM _auth_events WHERE user = ?1 AND event = 'sign_in.failed' AND at > ?2",
+            params![user, now.saturating_sub(window_ms)],
+            |row| row.get(0),
+        )?;
+        let mut event = "sign_in.failed";
+        if recent >= limit {
+            // Past the bound, one row of the window counts each further failure (review 10, item 2).
+            let counted: Option<i64> = tx
+                .query_row(
+                    "SELECT id FROM _auth_events WHERE user = ?1 AND event = 'sign_in.failed_suppressed' AND at > ?2 \
+                     ORDER BY id DESC LIMIT 1",
+                    params![user, now.saturating_sub(window_ms)],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if let Some(id) = counted {
+                tx.execute(
+                    "UPDATE _auth_events SET detail = json_set(detail, '$.count', coalesce(detail ->> '$.count', 0) + 1) WHERE id = ?1",
+                    [id],
+                )?;
+                return Ok(());
+            }
+            if let Value::Object(map) = &mut detail {
+                map.insert("count".into(), Value::from(1));
+            }
+            event = "sign_in.failed_suppressed";
+        }
+        let fields = EventFields { at: now, user: Some(user), actor: None, session: None, api_token: None, source, detail };
+        record_in(tx, event, fields)
+    }
+}
+
+impl Auth {
     /// Stores a new hash of `password` with the current parameters (spec 13). A failure is a log line: the sign-in
     /// goes on with the old text.
     async fn rehash(&self, user: &str, password: &str, keys: QueueKeys) {

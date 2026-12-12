@@ -316,8 +316,12 @@ pub(crate) enum SecondFactorCheck {
     Right,
     /// The factor is wrong; it counted.
     Wrong,
-    /// The wrong codes of the user are at the limit: the wait in milliseconds. Nothing was checked.
+    /// The wrong codes of the user are at the limit: the wait in milliseconds. A TOTP code was not checked.
     Locked(i64),
+    /// The wrong codes of the user are at the limit, and the factor is a wrong recovery code: the wait in milliseconds.
+    /// The caller counts it in the step or in class A, so the lock bounds the recovery-code guesses too (review 27,
+    /// item 3).
+    LockedWrong(i64),
 }
 
 /// The limit of the wrong second-factor codes of one user (review 25, item 1): the account limit of class A and its
@@ -370,11 +374,14 @@ pub(crate) fn check_second_factor(
     limit: SecondFactorLimit,
 ) -> Result<SecondFactorCheck, WriteError> {
     // A right recovery code is still checked while the user is locked (review 26, item 3): its Argon2 hash bounds the
-    // guesses (50 bits), and it is the owner's way out. A TOTP code and a wrong recovery code stay locked.
-    if let Some(wait) = limit.wait_in(tx, user.as_str(), now).map_err(sealing)?
-        && !matches!(proved, Proved::Recovery(Some(_)))
-    {
-        return Ok(SecondFactorCheck::Locked(wait));
+    // guesses (50 bits), and it is the owner's way out. A TOTP code and a wrong recovery code stay locked; a wrong
+    // recovery code still counts at the caller (review 27, item 3).
+    if let Some(wait) = limit.wait_in(tx, user.as_str(), now).map_err(sealing)? {
+        match proved {
+            Proved::Recovery(Some(_)) => {}
+            Proved::Recovery(None) => return Ok(SecondFactorCheck::LockedWrong(wait)),
+            Proved::Totp(_) => return Ok(SecondFactorCheck::Locked(wait)),
+        }
     }
     let right = match proved {
         Proved::Totp(code) => totp::verify_and_mark(tx, key, user, code, now).map_err(sealing)?,
@@ -433,6 +440,10 @@ impl Auth {
                         match check_second_factor(tx, master.wrap_key(WrapLabel::Totp), &user, &proved, now, limit)? {
                             SecondFactorCheck::Right => {}
                             SecondFactorCheck::Locked(wait) => return Ok((Checked::Locked(wait), prepared)),
+                            SecondFactorCheck::LockedWrong(wait) => {
+                                wrong_code_in(tx, &hash)?;
+                                return Ok((Checked::Locked(wait), prepared));
+                            }
                             SecondFactorCheck::Wrong => {
                                 wrong_code_in(tx, &hash)?;
                                 return Ok((Checked::Wrong, prepared));

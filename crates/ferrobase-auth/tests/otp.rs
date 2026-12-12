@@ -101,8 +101,9 @@ async fn otp_off_by_default() {
 
 /// Spec 14.1 and 28 `otp_request_answers_equal`: a known and an unknown address get answers of one form (the same
 /// status, fields and expiry); the answer comes before the lookup (a held lookup does not hold the answer); for an
-/// unknown address `_otp` has no row with its id. The mail limit does not change the answer, and the 4th request in an
-/// hour for one address sends no mail. An odd spelling of the address gets the mail.
+/// unknown address the row of its id has no user. The mail limit does not change the answer, and the 4th request in an
+/// hour for one address sends no mail. An odd spelling of the address gets the mail. (Review 27, item 1: an unknown
+/// address gets a row with no user, so that R23 does the same work for it.)
 #[tokio::test]
 async fn otp_request_answers_equal() {
     let auth = TestAuth::start(otp_on()).await;
@@ -123,9 +124,15 @@ async fn otp_request_answers_equal() {
     assert_eq!(fields(&known), fields(&unknown), "the same fields");
     assert_ne!(known_id, unknown_id);
     auth.auth().mails_settled().await;
-    let rows: Vec<String> =
-        auth.database().auth_read(|conn| conn.prepare("SELECT id FROM _otp")?.query_map([], |row| row.get(0))?.collect()).expect("a read");
-    assert_eq!(rows, vec![known_id], "a row for the known address only");
+    // Review 27, item 1: each request stores a row; the row of an unknown address has no user and no code was mailed.
+    let mut rows: Vec<(String, Option<String>)> = auth
+        .database()
+        .auth_read(|conn| conn.prepare("SELECT id, user FROM _otp")?.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?.collect())
+        .expect("a read");
+    rows.sort();
+    let mut expected = vec![(known_id, Some(alice.id.clone())), (unknown_id, None)];
+    expected.sort();
+    assert_eq!(rows, expected, "a row for each request");
     assert_eq!(otp_mails(&auth, &alice.email).await.len(), 1);
     assert!(auth.mails().await.iter().all(|mail| mail.to != "nobody@example.com"));
     for n in 2..=4 {
@@ -377,4 +384,147 @@ async fn a_trust_change_ends_the_live_otp_code() {
     assert_eq!(answer(&verify(&auth, &held_id, &held_code).await), (401, "invalid_code".to_string()), "the code before the disable");
     let (again_id, again_code) = code_for(&auth, &other).await;
     assert_eq!(verify(&auth, &again_id, &again_code).await.status, 200, "the positive control");
+}
+
+/// R2 with `name` and a wrong password.
+async fn wrong_sign_in(auth: &TestAuth, name: &str) -> Reply {
+    auth.http().post("/api/auth/sign-in", &json!({"name": name, "password": "a wrong password of no user 1"})).await
+}
+
+/// Review 27, item 1 (probe Q1): R23 counts the name of the row's address in class A as R2 does: in the map of known
+/// names for an address of a user, in the map of unknown names for another address. So after 10 R2 failures for the
+/// address, a wrong R23 code answers the same for a user's address and for an unknown one. The positive control: with
+/// no R2 failures, both answer `invalid_code`.
+#[tokio::test]
+async fn otp_verify_counts_the_name_as_sign_in_does() {
+    let mut answers = Vec::new();
+    for known in [true, false] {
+        let auth = TestAuth::start(otp_on()).await;
+        let user = auth.make_user("member").await;
+        let email = if known { user.email.clone() } else { "nobody.here@example.com".to_string() };
+        let (id, _) = issued(&request(&auth, &email).await);
+        auth.auth().mails_settled().await;
+        assert_eq!(answer(&verify(&auth, &id, "000000").await), (401, "invalid_code".to_string()), "known {known}: the control");
+        for _ in 0..10 {
+            wrong_sign_in(&auth, &email).await;
+        }
+        answers.push(answer(&verify(&auth, &id, "000001").await));
+    }
+    assert_eq!(answers[0], answers[1], "the same answer for a known and an unknown address");
+    assert_eq!(answers[0], (429, "rate_limited".to_string()));
+}
+
+/// Review 27, item 1 (probe Q1b): with R22 and R23 only, 3 rows (the class M limit) of 5 wrong codes give the same
+/// answers for a user's address and for an unknown one: the 11th wrong code reaches the account limit in both cases.
+#[tokio::test]
+async fn otp_verify_answers_equal_with_otp_only() {
+    let mut seen = Vec::new();
+    for known in [true, false] {
+        let auth = TestAuth::start(otp_on()).await;
+        let user = auth.make_user("member").await;
+        let email = if known { user.email.clone() } else { "nobody.here@example.com".to_string() };
+        let mut answers = Vec::new();
+        for _ in 0..3 {
+            let (id, _) = issued(&request(&auth, &email).await);
+            auth.auth().mails_settled().await;
+            for guess in 0..5 {
+                answers.push(answer(&verify(&auth, &id, &format!("{:06}", 900_000 + guess)).await));
+            }
+        }
+        seen.push(answers);
+    }
+    assert!(!seen[0].is_empty());
+    assert_eq!(seen[0], seen[1], "the same answers for a known and an unknown address");
+    assert_eq!(seen[0][10], (429, "rate_limited".to_string()), "the account limit holds: {:?}", seen[0]);
+}
+
+/// Review 27, item 1 (probe Q2): a wrong R23 code does the same database work for a user's address and for an unknown
+/// one: the same steps in the same order (counted by the server, not by time).
+#[tokio::test]
+async fn otp_verify_does_equal_work() {
+    let mut steps = Vec::new();
+    for known in [true, false] {
+        let auth = TestAuth::start(otp_on()).await;
+        let user = auth.make_user("member").await;
+        let email = if known { user.email.clone() } else { "nobody.here@example.com".to_string() };
+        let (id, _) = issued(&request(&auth, &email).await);
+        auth.auth().mails_settled().await;
+        auth.auth().take_otp_steps();
+        assert_eq!(answer(&verify(&auth, &id, "000000").await), (401, "invalid_code".to_string()));
+        steps.push(auth.auth().take_otp_steps());
+    }
+    assert!(!steps[0].is_empty(), "the steps are counted");
+    assert_eq!(steps[0], steps[1], "the same work for a known and an unknown address");
+}
+
+/// Review 27, item 2 (probe Q4): R12, R5, and a disable then an enable by raw SQL each end the live OTP code. The
+/// positive control: a new code after the change signs in.
+#[tokio::test]
+async fn otp_code_ends_with_each_trust_change() {
+    for change in ["R12", "R5", "disable"] {
+        let auth = TestAuth::start(otp_on()).await;
+        let user = auth.make_user("member").await;
+        let token = auth.sign_in(&user).await.access_token;
+        let (id, code) = code_for(&auth, &user).await;
+        let bearer = auth.http().with_bearer(&token);
+        match change {
+            "R12" => {
+                assert_eq!(
+                    bearer.post("/api/auth/password/change", &json!({"password": "a brand new long password 42"})).await.status,
+                    204
+                );
+            }
+            "R5" => assert_eq!(bearer.post("/api/auth/sign-out-all", &json!({})).await.status, 204),
+            _ => {
+                let uid = user.id.clone();
+                auth.database()
+                    .system_write(Vec::new(), move |tx| {
+                        tx.execute("UPDATE users SET disabled = 1 WHERE id = ?1", [&uid])?;
+                        tx.execute("UPDATE users SET disabled = 0 WHERE id = ?1", [&uid])?;
+                        Ok::<(), ferrobase_data::WriteError>(())
+                    })
+                    .expect("the disable and the enable");
+                auth.user_changes_settled().await;
+            }
+        }
+        assert_eq!(answer(&verify(&auth, &id, &code).await), (401, "invalid_code".to_string()), "{change}");
+        let (id, code) = code_for(&auth, &user).await;
+        assert_eq!(verify(&auth, &id, &code).await.status, 200, "{change}: the positive control");
+    }
+}
+
+/// Review 27, item 5: R23 checks a disabled user before it uses the code: the answer is `user_disabled` and the row
+/// stays. (A disable deletes the row; the test puts it back, as a disable between the request and the check would leave
+/// it.) The positive control: after the enable, the same code signs in.
+#[tokio::test]
+async fn otp_of_a_disabled_user_stays_unused() {
+    let auth = TestAuth::start(otp_on()).await;
+    let user = auth.make_user("member").await;
+    let (id, code) = code_for(&auth, &user).await;
+    let uid = user.id.clone();
+    auth.database()
+        .system_write(Vec::new(), move |tx| {
+            let row: (String, Vec<u8>, i64, Vec<u8>, i64, i64) =
+                tx.query_row("SELECT id, code_mac, tries, name_key, known, expires_at FROM _otp WHERE user = ?1", [&uid], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?))
+                })?;
+            tx.execute("UPDATE users SET disabled = 1 WHERE id = ?1", [&uid])?;
+            tx.execute(
+                "INSERT INTO _otp (id, user, code_mac, tries, name_key, known, expires_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                rusqlite::params![row.0, uid, row.1, row.2, row.3, row.4, row.5],
+            )?;
+            Ok::<(), ferrobase_data::WriteError>(())
+        })
+        .expect("the disable");
+    auth.user_changes_settled().await;
+    assert_eq!(answer(&verify(&auth, &id, &code).await), (403, "user_disabled".to_string()));
+    assert_eq!(otp_rows(&auth, &user.id), 1, "the code stays unused");
+    let uid = user.id.clone();
+    auth.database()
+        .system_write(Vec::new(), move |tx| {
+            tx.execute("UPDATE users SET disabled = 0 WHERE id = ?1", [&uid])?;
+            Ok::<(), ferrobase_data::WriteError>(())
+        })
+        .expect("the enable");
+    assert_eq!(verify(&auth, &id, &code).await.status, 200, "the positive control");
 }

@@ -16,7 +16,7 @@ use crate::{
     http::address::limit_key,
     mail::MailKind,
     mfa::{Proved, SecondFactor, SecondFactorCheck, check_second_factor},
-    otp::OtpCheck,
+    otp::{OtpCheck, check_in},
     password::{QueueKeys, Verified},
     recovery,
     secrets::{MacLabel, WrapLabel},
@@ -70,6 +70,12 @@ enum Reauthed {
     Wrong,
     /// The wrong second-factor codes of the user are at the limit: the wait in milliseconds.
     Locked(i64),
+    /// As `Locked`, and the factor was a wrong recovery code: it counts in class A (review 27, item 3).
+    LockedWrong(i64),
+    /// The OTP code of the first factor is not right; true when it was a wrong code of the caller's row (it counted).
+    OtpRefused(bool),
+    /// The user is disabled now.
+    Disabled,
 }
 
 fn invalid_code() -> AuthError {
@@ -146,6 +152,9 @@ impl Auth {
         let (address_key, name_key) = (ThrottleKey::Address(address), ThrottleKey::Name(name_hash));
         self.throttle.check(LimitClass::A, &address_key)?;
         self.throttle.check(LimitClass::A, &name_key)?;
+        // An OTP code of the first factor is checked in the write below, after the check for a second factor, so that a
+        // proof with no second factor leaves the code unused (review 27, item 4). `Some(None)`: an id of another form.
+        let mut otp: Option<(String, Option<[u8; 32]>)> = None;
         match proof.first {
             FirstFactor::Password(password) => {
                 let ticket = self.hasher.admit(&QueueKeys { name: Some(name_hash), address: Some(address) })?;
@@ -162,16 +171,7 @@ impl Auth {
                 if !self.settings.otp_enabled || phc.is_some() {
                     return Err(AuthError::new("invalid_code", 401, "this user proves with the password, not with a code"));
                 }
-                let (id, guess, owner) = (otp_id.to_string(), zeroize::Zeroizing::new(code.to_string()), user.clone());
-                let checked = self.blocking(move |auth| auth.otp_check(&id, &guess, Some(&owner))).await?;
-                if !matches!(checked, OtpCheck::Right(_)) {
-                    self.throttle.fail(LimitClass::A, &address_key);
-                    if matches!(checked, OtpCheck::Wrong(_)) {
-                        self.throttle.fail(LimitClass::A, &name_key);
-                        self.failed_first_factor(&user, "otp", json!({"purpose": "reauth"}), source_of(request)).await;
-                    }
-                    return Err(invalid_code());
-                }
+                otp = Some((otp_id.to_string(), self.otp_mac(otp_id, code)));
             }
         }
         let id = UserId::from(user.clone());
@@ -198,13 +198,28 @@ impl Auth {
                         let enrolled =
                             crate::totp::confirmed(tx, &id).map_err(|error| ferrobase_data::WriteError::Storage(error.message))?;
                         let mut left = None;
-                        if enrolled {
-                            let Some(proved) = &proved else { return Ok(Reauthed::NoSecondFactor) };
+                        if enrolled && proved.is_none() {
+                            return Ok(Reauthed::NoSecondFactor);
+                        }
+                        if let Some((otp_id, mac)) = &otp {
+                            let checked = match mac {
+                                Some(mac) => check_in(tx, otp_id, mac, Some(id.as_str()), now)?,
+                                None => OtpCheck::Unknown,
+                            };
+                            match checked {
+                                OtpCheck::Right(_) => {}
+                                OtpCheck::Disabled => return Ok(Reauthed::Disabled),
+                                OtpCheck::Wrong(_) => return Ok(Reauthed::OtpRefused(true)),
+                                OtpCheck::Unknown => return Ok(Reauthed::OtpRefused(false)),
+                            }
+                        }
+                        if let (true, Some(proved)) = (enrolled, &proved) {
                             let master = service.master();
                             match check_second_factor(tx, master.wrap_key(WrapLabel::Totp), &id, proved, now, limit)? {
                                 SecondFactorCheck::Right => {}
                                 SecondFactorCheck::Wrong => return Ok(Reauthed::Wrong),
                                 SecondFactorCheck::Locked(wait) => return Ok(Reauthed::Locked(wait)),
+                                SecondFactorCheck::LockedWrong(wait) => return Ok(Reauthed::LockedWrong(wait)),
                             }
                             if proved.is_recovery() {
                                 let codes_left = recovery::left_in(tx, id.as_str())?;
@@ -245,6 +260,21 @@ impl Auth {
             Reauthed::Ended => Err(session_ended()),
             Reauthed::NoSecondFactor => Err(invalid_code()),
             Reauthed::Locked(wait) => Err(limited(wait)),
+            Reauthed::Disabled => Err(AuthError::new("user_disabled", 403, "the user is disabled")),
+            Reauthed::OtpRefused(counted) => {
+                self.throttle.fail(LimitClass::A, &address_key);
+                if counted {
+                    self.throttle.fail(LimitClass::A, &name_key);
+                    self.failed_first_factor(&user, "otp", json!({"purpose": "reauth"}), source_of(request)).await;
+                }
+                Err(invalid_code())
+            }
+            Reauthed::LockedWrong(wait) => {
+                self.throttle.fail(LimitClass::A, &address_key);
+                self.throttle.fail(LimitClass::A, &name_key);
+                self.failed_first_factor(&user, "recovery_code", json!({"purpose": "reauth"}), source_of(request)).await;
+                Err(limited(wait))
+            }
             Reauthed::Wrong => {
                 self.throttle.fail(LimitClass::A, &address_key);
                 self.throttle.fail(LimitClass::A, &name_key);

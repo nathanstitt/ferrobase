@@ -351,6 +351,44 @@ async fn step_up_with_otp() {
     assert_eq!(signed.status, 200, "the code stays for a sign-in: {signed:?}");
 }
 
+/// Review 27, item 4 (probe Q5): R8 with an OTP code and no second factor, for a user with TOTP, is `invalid_code`
+/// before the code is used: the code stays. The positive control: R8 with the same OTP code and the TOTP code makes a
+/// proof.
+#[tokio::test]
+async fn reauth_with_otp_and_no_second_factor_keeps_the_code() {
+    let auth = TestAuth::start(SettingsPatch::default().set("auth.otp.enabled", "true")).await;
+    let user = auth.make_user_with(ferrobase_auth::test_support::NewTestUser { password: None, ..Default::default() }).await;
+    let (id, now) = (user.id.clone(), auth.clock().now_ms());
+    auth.database()
+        .system_write(Vec::new(), move |tx| {
+            tx.execute(
+                "INSERT INTO _oauth_identities (issuer, subject, provider, user, created_at) \
+                 VALUES ('https://issuer.example.test', 'subject-2', 'test', ?1, ?2)",
+                rusqlite::params![id, now],
+            )?;
+            Ok::<(), ferrobase_data::WriteError>(())
+        })
+        .expect("the identity");
+    let secret = auth.enrol_totp(&user.id).await;
+    let totp_now = |auth: &TestAuth| {
+        let step = u64::try_from(auth.clock().now_ms().div_euclid(30_000)).expect("a step");
+        format!("{:06}", totp::code_at(secret.as_slice(), step))
+    };
+    let (otp_id, code) = otp_code(&auth, &user.email).await;
+    let pending = auth.http().post("/api/auth/otp/verify", &json!({"otpId": otp_id, "code": code})).await;
+    let pending = pending.json()["pending"]["token"].as_str().expect("a pending step").to_string();
+    auth.clock().advance(Duration::from_secs(30));
+    let signed = auth.http().post("/api/auth/mfa/verify", &json!({"pending": pending, "code": totp_now(&auth)})).await;
+    assert_eq!(signed.status, 200, "{signed:?}");
+    let client = auth.http().with_bearer(signed.json()["accessToken"].as_str().expect("an access token"));
+    let (otp_id, code) = otp_code(&auth, &user.email).await;
+    let refused = client.post("/api/auth/reauth", &json!({"otpId": otp_id, "code": code})).await;
+    assert_eq!(answer(&refused), (401, "invalid_code".to_string()), "no second factor");
+    auth.clock().advance(Duration::from_secs(30));
+    let proved = client.post("/api/auth/reauth", &json!({"otpId": otp_id, "code": code, "totp": totp_now(&auth)})).await;
+    assert_eq!(proved.status, 200, "the code stayed, and with the second factor it proves: {proved:?}");
+}
+
 /// Spec 19.3 and 28: a refresh does not renew the proof. After 11 minutes and a refresh, a `step` route is
 /// `reauth_required`; the positive control: R8 then makes a proof and the route passes.
 #[tokio::test]

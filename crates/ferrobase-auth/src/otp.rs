@@ -17,6 +17,7 @@ use zeroize::Zeroizing;
 
 use crate::{
     AuthError, AuthResult,
+    events::Source,
     http::address::limit_key,
     mail::{Mail, MailKind, text_for},
     manage::Refusal,
@@ -53,10 +54,13 @@ pub struct OtpIssued {
 pub(crate) enum OtpCheck {
     /// No live row has the id (or the row is of another user than the one asked for).
     Unknown,
-    /// A wrong code of the row of this user; it counted, and the 5th deleted the row.
-    Wrong(String),
+    /// A wrong code of a row; it counted, and the 5th deleted the row. The user of the row, or `None` for the row of an
+    /// address that is not a user's (review 27, item 1).
+    Wrong(Option<String>),
     /// The right code of this user; the row is deleted.
     Right(String),
+    /// The right code of a user who is disabled now; the row stays, so the code is not used (review 27, item 5).
+    Disabled,
 }
 
 impl fmt::Debug for OtpCheck {
@@ -65,8 +69,18 @@ impl fmt::Debug for OtpCheck {
             Self::Unknown => "Unknown",
             Self::Wrong(_) => "Wrong(..)",
             Self::Right(_) => "Right(..)",
+            Self::Disabled => "Disabled",
         })
     }
+}
+
+/// What R22 gives its task for the row: the id, the class A name of the address (its form for the sign-in mode, and
+/// its keyed hash), and the end.
+struct OtpRow<'a> {
+    otp_id: &'a str,
+    name_form: Option<&'a str>,
+    name_key: [u8; 32],
+    expires_at: i64,
 }
 
 fn invalid_code() -> AuthError {
@@ -97,21 +111,32 @@ fn code_mac(auth: &Auth, otp_id: &str, code: &str) -> [u8; 32] {
 }
 
 /// Checks `code` for the row `otp_id` in `tx`. The read of the row, the match and the count of a wrong code are one
-/// write, so requests at once test at most [`OTP_TRIES`] codes of one row. A right code deletes the row. With `owner`,
-/// a row of another user is [`OtpCheck::Unknown`] and does not count.
+/// write, so requests at once test at most [`OTP_TRIES`] codes of one row. A right code deletes the row, but a right
+/// code of a user who is disabled now leaves it ([`OtpCheck::Disabled`], review 27, item 5). With `owner`, a row of
+/// another user (or of no user) is [`OtpCheck::Unknown`] and does not count. The row of an address that is not a user's
+/// holds a random hash that no code matches, and counts as any row.
 pub(crate) fn check_in(tx: &Transaction<'_>, otp_id: &str, mac: &[u8; 32], owner: Option<&str>, now: i64) -> rusqlite::Result<OtpCheck> {
-    let row: Option<(String, Vec<u8>)> = tx
+    let row: Option<(Option<String>, Vec<u8>)> = tx
         .query_row("SELECT user, code_mac FROM _otp WHERE id = ?1 AND expires_at > ?2", params![otp_id, now], |row| {
             Ok((row.get(0)?, row.get(1)?))
         })
         .optional()?;
     let Some((user, stored)) = row else { return Ok(OtpCheck::Unknown) };
-    if owner.is_some_and(|owner| owner != user) {
+    if owner.is_some_and(|owner| user.as_deref() != Some(owner)) {
         return Ok(OtpCheck::Unknown);
     }
-    if bool::from(stored.as_slice().ct_eq(mac.as_slice())) {
-        tx.execute("DELETE FROM _otp WHERE id = ?1", [otp_id])?;
-        return Ok(OtpCheck::Right(user));
+    if let Some(user) = &user
+        && bool::from(stored.as_slice().ct_eq(mac.as_slice()))
+    {
+        let disabled: Option<bool> = tx.query_row("SELECT disabled FROM users WHERE id = ?1", [user], |row| row.get(0)).optional()?;
+        return match disabled {
+            Some(false) => {
+                tx.execute("DELETE FROM _otp WHERE id = ?1", [otp_id])?;
+                Ok(OtpCheck::Right(user.clone()))
+            }
+            Some(true) => Ok(OtpCheck::Disabled),
+            None => Ok(OtpCheck::Unknown),
+        };
     }
     tx.execute("UPDATE _otp SET tries = tries + 1 WHERE id = ?1", [otp_id])?;
     tx.execute("DELETE FROM _otp WHERE id = ?1 AND tries >= ?2", params![otp_id, OTP_TRIES])?;
@@ -124,11 +149,23 @@ fn well_formed(otp_id: &str, code: &str) -> bool {
 }
 
 impl Auth {
+    /// The class A name of `text` as R2 reads it: the normal form for the sign-in mode (an email or a username), or
+    /// the plain normal form of a text that is neither; and its keyed hash, the key of the throttle maps.
+    fn sign_in_name(&self, text: &str) -> (Option<String>, [u8; 32]) {
+        let form = match self.settings.sign_in_with {
+            SignInWith::Email => names::email(text).ok(),
+            SignInWith::Username => names::username(text).ok(),
+        };
+        let key_text = form.clone().unwrap_or_else(|| names::normal(text));
+        (form, self.master().mac_key(MacLabel::Throttle).mac(&[b"name", key_text.as_bytes()]))
+    }
+
     /// R22 (spec 14.1, 17): a new `otpId` and its end, made before any read of the user, and a receiver that fires
-    /// when the task after the answer ends. Class M counts the request by the client address and by the address first;
-    /// past a limit no task runs and no mail goes (the answer stays the same). The task stores a code for a user who
-    /// exists, is not disabled and has accepted the invite (a new code replaces the old row), and mails it; for an
-    /// unknown address no row gets the id. The route checks that OTP is on.
+    /// when the task after the answer ends. Class M counts the request by the client address and by the address first.
+    /// The task stores a row for each request (review 27, item 1): for a user who exists, is not disabled and has
+    /// accepted the invite, inside the limits, a code (a new code replaces the old row) that it mails; else a row with
+    /// no user, a random hash that no code matches, and no mail. Each row holds the class A name of the address, so R23
+    /// does the same work for each address. The route checks that OTP is on.
     ///
     /// # Errors
     ///
@@ -139,44 +176,66 @@ impl Auth {
         let issued = OtpIssued { otp_id: otp_id.clone(), expires_at: now.saturating_add(i64::from(self.settings.otp_minutes) * 60_000) };
         let normal = names::email(email).ok();
         let allowed = self.mail_limit(request.ip, normal.as_deref()).is_ok();
-        let Some(email) = normal.filter(|_| allowed) else {
-            let (done, receiver) = oneshot::channel();
-            let _ = done.send(());
-            return Ok((issued, receiver));
-        };
+        let mail_to = normal.filter(|_| allowed);
+        let (form, name_key) = self.sign_in_name(email);
         let expires_at = issued.expires_at;
         let receiver = self.after_commit(MailKind::Otp, move |auth| {
             auth.otp_lookup_step();
-            if let Err(error) = auth.otp_for_address(&email, &otp_id, expires_at) {
+            let row = OtpRow { otp_id: &otp_id, name_form: form.as_deref(), name_key, expires_at };
+            if let Err(error) = auth.otp_for_address(mail_to.as_deref(), &row) {
                 tracing::warn!(code = error.code, "an OTP request failed");
             }
         });
         Ok((issued, receiver))
     }
 
-    /// The lookup, the row and the mail of R22 for the normal form `email`.
-    fn otp_for_address(&self, email: &str, otp_id: &str, expires_at: i64) -> AuthResult<()> {
+    /// The lookup, the row and the mail of R22. `mail_to` is the normal form of the address when a mail may go.
+    fn otp_for_address(&self, mail_to: Option<&str>, row: &OtpRow<'_>) -> AuthResult<()> {
         let code = new_code()?;
-        let mac = code_mac(self, otp_id, &code);
-        let (email, otp_id) = (email.to_string(), otp_id.to_string());
+        let mac = code_mac(self, row.otp_id, &code);
+        let no_code = random::bytes::<32>()?;
+        let by_email = self.settings.sign_in_with == SignInWith::Email;
+        let (mail_to, otp_id, form) = (mail_to.map(str::to_string), row.otp_id.to_string(), row.name_form.map(str::to_string));
+        let (name_key, expires_at) = (row.name_key, row.expires_at);
         let (_, found) = self
             .db
             .system_write(Vec::new(), move |tx| {
-                let user: Option<(String, String)> = tx
-                    .query_row(
-                        "SELECT u.id, u.email FROM _credentials c JOIN users u ON u.id = c.user \
-                         WHERE c.email = ?1 AND u.disabled = 0 AND u.email IS NOT NULL \
-                         AND (c.password IS NOT NULL OR EXISTS (SELECT 1 FROM _oauth_identities WHERE user = u.id))",
-                        [&email],
-                        |row| Ok((row.get(0)?, row.get(1)?)),
-                    )
-                    .optional()?;
-                let Some((user, to)) = user else { return Ok(None) };
+                // Known as R2 reads it: a credentials row with the name, whatever the state of the user.
+                let known: bool = match &form {
+                    Some(form) => {
+                        let sql = if by_email {
+                            "SELECT EXISTS (SELECT 1 FROM _credentials WHERE email = ?1)"
+                        } else {
+                            "SELECT EXISTS (SELECT 1 FROM _credentials WHERE username = ?1)"
+                        };
+                        tx.query_row(sql, [form], |row| row.get(0))?
+                    }
+                    None => false,
+                };
+                let user: Option<(String, String)> = match &mail_to {
+                    Some(email) => tx
+                        .query_row(
+                            "SELECT u.id, u.email FROM _credentials c JOIN users u ON u.id = c.user \
+                             WHERE c.email = ?1 AND u.disabled = 0 AND u.email IS NOT NULL \
+                             AND (c.password IS NOT NULL OR EXISTS (SELECT 1 FROM _oauth_identities WHERE user = u.id))",
+                            [email],
+                            |row| Ok((row.get(0)?, row.get(1)?)),
+                        )
+                        .optional()?,
+                    None => None,
+                };
+                let Some((user, to)) = user else {
+                    tx.execute(
+                        "INSERT INTO _otp (id, user, code_mac, tries, name_key, known, expires_at) VALUES (?1, NULL, ?2, 0, ?3, ?4, ?5)",
+                        params![otp_id, no_code.as_slice(), name_key.as_slice(), known, expires_at],
+                    )?;
+                    return Ok(None);
+                };
                 // One live code for each user: a new request replaces the old row (spec 17).
                 tx.execute("DELETE FROM _otp WHERE user = ?1", [&user])?;
                 tx.execute(
-                    "INSERT INTO _otp (id, user, code_mac, tries, expires_at) VALUES (?1, ?2, ?3, 0, ?4)",
-                    params![otp_id, user, mac.as_slice(), expires_at],
+                    "INSERT INTO _otp (id, user, code_mac, tries, name_key, known, expires_at) VALUES (?1, ?2, ?3, 0, ?4, ?5, ?6)",
+                    params![otp_id, user, mac.as_slice(), name_key.as_slice(), known, expires_at],
                 )?;
                 Ok(Some(to))
             })
@@ -188,43 +247,37 @@ impl Auth {
         Ok(())
     }
 
-    /// The check of an OTP code on the writer: [`check_in`] with the keyed hash of the code. A text that has not the
-    /// form of an id or a code is [`OtpCheck::Unknown`] with no read.
-    pub(crate) fn otp_check(&self, otp_id: &str, code: &str, owner: Option<&str>) -> AuthResult<OtpCheck> {
-        if otp_id.len() != OTP_ID_LENGTH {
-            return Ok(OtpCheck::Unknown);
-        }
-        // A code that is not 6 digits matches no row, but it counts as a wrong code of a row that exists.
-        let mac = code_mac(self, otp_id, if well_formed(otp_id, code) { code } else { "" });
-        let (now, otp_id, owner) = (self.timer.now_ms(), otp_id.to_string(), owner.map(str::to_string));
-        let (_, checked) =
-            self.db.system_write(Vec::new(), move |tx| Ok(check_in(tx, &otp_id, &mac, owner.as_deref(), now)?)).map_err(storage)?;
+    /// The keyed hash of `code` for the row `otp_id`, or `None` for a text that has not the form of an id. A code that
+    /// is not 6 digits matches no row, but it counts as a wrong code of a row that exists.
+    pub(crate) fn otp_mac(&self, otp_id: &str, code: &str) -> Option<[u8; 32]> {
+        (otp_id.len() == OTP_ID_LENGTH).then(|| code_mac(self, otp_id, if well_formed(otp_id, code) { code } else { "" }))
+    }
+
+    /// The write of R23: [`check_in`], and for a wrong code of a user's row the event `sign_in.failed` in the same
+    /// transaction (review 27, item 1).
+    fn otp_check_for_sign_in(&self, otp_id: &str, code: &str, source: Source) -> AuthResult<OtpCheck> {
+        let Some(mac) = self.otp_mac(otp_id, code) else { return Ok(OtpCheck::Unknown) };
+        let (now, otp_id, bound) = (self.timer.now_ms(), otp_id.to_string(), self.failure_bound());
+        let (_, checked) = self
+            .db
+            .system_write(Vec::new(), move |tx| {
+                let checked = check_in(tx, &otp_id, &mac, None, now)?;
+                if let OtpCheck::Wrong(Some(user)) = &checked {
+                    bound.record_in(tx, user, "otp", json!({}), &source, now)?;
+                }
+                Ok(checked)
+            })
+            .map_err(storage)?;
         Ok(checked)
     }
 
-    /// The account key of class A of `user`: the keyed hash of its sign-in name, as R2 and R8 count it.
-    pub(crate) fn account_key(&self, user: &str) -> AuthResult<ThrottleKey> {
-        let by_email = self.settings.sign_in_with == SignInWith::Email;
-        let id = user.to_string();
-        let name: Option<String> = self
-            .db
-            .auth_read(move |conn| {
-                let sql = if by_email {
-                    "SELECT email FROM _credentials WHERE user = ?1"
-                } else {
-                    "SELECT username FROM _credentials WHERE user = ?1"
-                };
-                conn.query_row(sql, [id], |row| row.get(0)).optional().map(Option::flatten)
-            })
-            .map_err(storage)?;
-        let text = name.unwrap_or_else(|| user.to_string());
-        Ok(ThrottleKey::Name(self.master().mac_key(MacLabel::Throttle).mac(&[b"name", text.as_bytes()])))
-    }
-
     /// R23 (spec 17, 19.1): the sign-in with the code of R22. Class A counts a failure by the client address, and a
-    /// wrong code of a known row also by the user's account name, with the event `sign_in.failed`. A right code deletes
-    /// the row and sets `email_verified` in one write, then [`mfa::after_first_factor`](crate::mfa) gives a session or a
-    /// pending step. An unknown, used or expired code and an unknown id give one answer.
+    /// wrong code of a row also by the class A name of the row's address, in the map of known or of unknown names as R2
+    /// counts it (review 27, item 1). A wrong code of a user's row is the event `sign_in.failed`. The work is the same
+    /// for each address: one read of the row, then one write that checks and counts. A right code deletes the row
+    /// (unless the user is disabled now: then the row stays), sets `email_verified`, and then
+    /// [`mfa::after_first_factor`](crate::mfa) gives a session or a pending step. An unknown, used or expired code and
+    /// an unknown id give one answer.
     ///
     /// # Errors
     ///
@@ -242,41 +295,43 @@ impl Auth {
         }
         let address_key = ThrottleKey::Address(limit_key(request.ip));
         self.throttle.check(LimitClass::A, &address_key)?;
-        // The account counter of the row's user is checked before the match, as R2 checks it before the hash.
+        // The name counter of the row is checked before the match, as R2 checks it before the hash.
         let (id, now) = (otp_id.to_string(), self.timer.now_ms());
-        let owner: Option<String> = self
+        self.otp_step("row_read");
+        let name: Option<(Vec<u8>, bool)> = self
             .blocking(move |auth| {
                 auth.db
                     .auth_read(move |conn| {
-                        conn.query_row("SELECT user FROM _otp WHERE id = ?1 AND expires_at > ?2", params![id, now], |row| row.get(0))
-                            .optional()
+                        conn.query_row("SELECT name_key, known FROM _otp WHERE id = ?1 AND expires_at > ?2", params![id, now], |row| {
+                            Ok((row.get(0)?, row.get(1)?))
+                        })
+                        .optional()
                     })
                     .map_err(storage)
             })
             .await?;
-        let name_key = match &owner {
-            Some(user) => {
-                let user = user.clone();
-                let key = self.blocking(move |auth| auth.account_key(&user)).await?;
-                self.throttle.check(LimitClass::A, &key)?;
-                Some(key)
-            }
-            None => None,
-        };
-        let (id, guess) = (otp_id.to_string(), Zeroizing::new(code.to_string()));
-        let checked = self.blocking(move |auth| auth.otp_check(&id, &guess, None)).await?;
+        let name_key = name.and_then(|(hash, known)| {
+            let hash = <[u8; 32]>::try_from(hash.as_slice()).ok()?;
+            Some(if known { ThrottleKey::Name(hash) } else { ThrottleKey::UnknownName(hash) })
+        });
+        if let Some(key) = &name_key {
+            self.throttle.check(LimitClass::A, key)?;
+        }
+        let (id, guess, source) = (otp_id.to_string(), Zeroizing::new(code.to_string()), source_of(request));
+        self.otp_step("check_write");
+        let checked = self.blocking(move |auth| auth.otp_check_for_sign_in(&id, &guess, source)).await?;
         let user = match checked {
             OtpCheck::Right(user) => user,
+            OtpCheck::Disabled => return Err(user_disabled()),
             OtpCheck::Unknown => {
                 self.throttle.fail(LimitClass::A, &address_key);
                 return Err(invalid_code());
             }
-            OtpCheck::Wrong(user) => {
+            OtpCheck::Wrong(_) => {
                 self.throttle.fail(LimitClass::A, &address_key);
                 if let Some(key) = &name_key {
                     self.throttle.fail(LimitClass::A, key);
                 }
-                self.failed_first_factor(&user, "otp", json!({}), source_of(request)).await;
                 return Err(invalid_code());
             }
         };

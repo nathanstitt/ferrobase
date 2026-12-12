@@ -309,6 +309,9 @@ pub struct Auth {
     /// The held step of the tests in R22: in its task after the answer, before the lookup.
     #[cfg(feature = "test-support")]
     otp_lookup_hold: Mutex<Option<HeldStep>>,
+    /// The database steps of R23, in their order, for the tests of equal work (review 27, item 1).
+    #[cfg(feature = "test-support")]
+    otp_steps: Mutex<Vec<&'static str>>,
     /// Set by a test: the next write of a user change fails.
     #[cfg(feature = "test-support")]
     user_change_failure: std::sync::atomic::AtomicBool,
@@ -406,6 +409,8 @@ impl Auth {
             enrol_finish_hold: Mutex::default(),
             #[cfg(feature = "test-support")]
             otp_lookup_hold: Mutex::default(),
+            #[cfg(feature = "test-support")]
+            otp_steps: Mutex::default(),
             #[cfg(feature = "test-support")]
             user_change_failure: std::sync::atomic::AtomicBool::new(false),
         });
@@ -659,6 +664,20 @@ impl Auth {
         let (release_tx, release) = std::sync::mpsc::channel();
         *self.otp_lookup_hold.lock().unwrap_or_else(PoisonError::into_inner) = Some(HeldStep { reached, release });
         (reached_rx, release_tx)
+    }
+
+    /// The database steps of R23 since the last call, in their order, and a new empty list (review 27, item 1).
+    #[cfg(feature = "test-support")]
+    pub fn take_otp_steps(&self) -> Vec<&'static str> {
+        std::mem::take(&mut *self.otp_steps.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    /// Notes one database step of R23 for [`Auth::take_otp_steps`]; nothing outside the tests.
+    pub(crate) fn otp_step(&self, step: &'static str) {
+        #[cfg(feature = "test-support")]
+        self.otp_steps.lock().unwrap_or_else(PoisonError::into_inner).push(step);
+        #[cfg(not(feature = "test-support"))]
+        let _ = step;
     }
 
     /// The step of a test before the lookup of R22: it waits there when a test holds it.

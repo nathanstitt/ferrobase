@@ -68,8 +68,8 @@ CREATE TABLE IF NOT EXISTS "_pending" (
 CREATE INDEX IF NOT EXISTS "_pending_user" ON "_pending" ("user");
 CREATE INDEX IF NOT EXISTS "_pending_expires_at" ON "_pending" ("expires_at");
 CREATE TABLE IF NOT EXISTS "_otp" (
-    "id" TEXT PRIMARY KEY NOT NULL, "user" TEXT NOT NULL, "code_mac" BLOB NOT NULL, "tries" INTEGER NOT NULL,
-    "expires_at" INTEGER NOT NULL
+    "id" TEXT PRIMARY KEY NOT NULL, "user" TEXT, "code_mac" BLOB NOT NULL, "tries" INTEGER NOT NULL,
+    "name_key" BLOB NOT NULL, "known" INTEGER NOT NULL, "expires_at" INTEGER NOT NULL
 ) STRICT;
 CREATE UNIQUE INDEX IF NOT EXISTS "_otp_user" ON "_otp" ("user");
 CREATE INDEX IF NOT EXISTS "_otp_expires_at" ON "_otp" ("expires_at");
