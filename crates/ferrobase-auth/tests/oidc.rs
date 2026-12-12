@@ -464,8 +464,12 @@ async fn provider_remove_needs_force_for_an_only_method() {
     let control = auth.control(&json!({"v": 1, "op": "provider.remove", "args": {"id": "gh"}})).await;
     assert_eq!(control["error"]["code"], "last_sign_in_method", "{control}");
 
+    let only_token = session_of(&auth, &only.id).await;
+    assert_eq!(auth.http().with_bearer(&only_token).get("/api/auth/me").await.status, 200, "the positive control");
     let forced = delete("?force=true").await;
     assert_eq!(forced.status, 204, "{forced:?}");
+    // Review 33, item 4: the forced remove ends the sessions of the users that it marks.
+    assert_eq!(auth.http().with_bearer(&only_token).get("/api/auth/me").await.status, 401, "the session ended");
     assert_eq!(identities(&auth, "gh"), 0);
     let removed = auth.events().into_iter().find(|event| event.event == "provider.removed").expect("the event");
     assert_eq!((removed.detail["forced"].clone(), removed.detail["onlyMethod"].clone()), (json!(true), json!(2)), "{removed:?}");
@@ -492,6 +496,97 @@ async fn provider_remove_needs_force_for_an_only_method() {
     assert_eq!(control["error"]["code"], "last_sign_in_method", "{control}");
     let control = auth.control(&json!({"v": 1, "op": "provider.remove", "args": {"id": "gh2", "force": true}})).await;
     assert_eq!(control["ok"], true, "{control}");
+}
+
+/// A session of `user` from the control socket (no password needed): its access token.
+async fn session_of(auth: &TestAuth, user: &str) -> String {
+    let token = auth.control(&json!({"v": 1, "op": "session.token", "args": {"user": user}})).await;
+    token["result"]["accessToken"].as_str().unwrap_or_else(|| panic!("a session: {token}")).to_string()
+}
+
+/// `_credentials.lost_method_at` of `user`.
+fn lost_method_at(auth: &TestAuth, user: &str) -> Option<i64> {
+    let user = user.to_string();
+    auth.database()
+        .auth_read(move |conn| conn.query_row("SELECT lost_method_at FROM _credentials WHERE user = ?1", [user], |row| row.get(0)))
+        .expect("the credentials row")
+}
+
+/// The open mail tokens of `user`.
+fn mail_tokens(auth: &TestAuth, user: &str) -> i64 {
+    let user = user.to_string();
+    auth.database()
+        .auth_read(move |conn| conn.query_row("SELECT count(*) FROM _auth_tokens WHERE user = ?1", [user], |row| row.get(0)))
+        .expect("the mail tokens")
+}
+
+/// Review 33, items 1, 2 and 4 (P9, P12, P13). A provider change that ends the only sign-in method of a user (a
+/// disable, or a new issuer) takes the guard of R53: `last_sign_in_method` unless `force`. Only an identity of an
+/// ENABLED provider is another method. A forced change, and a forced R53, is a change of trust for each user that it
+/// marks with `lost_method_at`: the user's sessions end and the open mail tokens go. The positive controls: a
+/// disable that ends no user's only method, and a change that keeps the method, need no `force`; a user with a
+/// password keeps the session.
+#[tokio::test]
+async fn provider_change_that_ends_an_only_method_needs_force() {
+    let (auth, provider, bearer) = admin(SettingsPatch::default()).await;
+    for id in ["gh", "gh2", "gh3"] {
+        let body = json!({"kind": "github", "name": id, "clientId": "c", "clientSecret": "s", "enabled": true});
+        assert_eq!(put(&auth, &bearer, id, &body).await.status, 200);
+    }
+    let no_password = || ferrobase_auth::test_support::NewTestUser { password: None, ..Default::default() };
+    let with_password = auth.make_user("member").await;
+    let only = auth.make_user_with(no_password()).await;
+    let two = auth.make_user_with(no_password()).await;
+    let gh = "https://github.com";
+    link(&auth, &[(gh, "1", "gh", &with_password.id), (gh, "2", "gh", &only.id), (gh, "3", "gh", &two.id), (gh, "33", "gh3", &two.id)]);
+    let set = |id: &str, enabled: bool, query: &str| {
+        let body = json!({"kind": "github", "name": id, "clientId": "c", "enabled": enabled});
+        let (auth, bearer, path) = (&auth, &bearer, format!("{id}{query}"));
+        async move { put(auth, bearer, &path, &body).await }
+    };
+
+    // gh3 is not the only method of `two` (gh is enabled): its disable needs no force.
+    assert_eq!(set("gh3", false, "").await.status, 200, "the positive control of a disable");
+    // Item 2: the identity of the disabled gh3 is no method, so R53 of gh now counts `two`.
+    let refused =
+        auth.http().with_bearer(&bearer).send("DELETE", "/api/auth/admin/providers/gh", Some("application/json"), Vec::new()).await;
+    assert_eq!((refused.status, code(&refused).as_str()), (409, "last_sign_in_method"), "{refused:?}");
+    assert!(refused.json()["error"]["message"].as_str().unwrap_or_default().contains(" 2 "), "{refused:?}");
+
+    // Item 1: the disable of gh, by R52 and by the control socket, and a new issuer, are refused.
+    let refused = set("gh", false, "").await;
+    assert_eq!((refused.status, code(&refused).as_str()), (409, "last_sign_in_method"), "a disable: {refused:?}");
+    let control = auth
+        .control(&json!({"v": 1, "op": "provider.set", "args": {"id": "gh", "kind": "github", "clientId": "c", "enabled": false}}))
+        .await;
+    assert_eq!(control["error"]["code"], "last_sign_in_method", "{control}");
+    let reissued = json!({"id": "gh", "kind": "oidc", "issuer": provider.issuer(), "clientId": "c"});
+    let control = auth.control(&json!({"v": 1, "op": "provider.set", "args": reissued})).await;
+    assert_eq!(control["error"]["code"], "last_sign_in_method", "a new issuer: {control}");
+    let listed = auth.http().with_bearer(&bearer).get("/api/auth/admin/providers").await.json();
+    let gh_row = listed["providers"].as_array().expect("providers").iter().find(|row| row["id"] == "gh").expect("gh").clone();
+    assert_eq!((gh_row["enabled"].clone(), gh_row["issuer"].clone()), (json!(true), json!(gh)), "nothing changed: {gh_row}");
+    assert_eq!(set("gh", true, "").await.status, 200, "the positive control: a change that keeps the method");
+
+    // Item 4: a forced disable is a change of trust for each user that it marks.
+    let (only_token, two_token, kept_token) =
+        (session_of(&auth, &only.id).await, session_of(&auth, &two.id).await, session_of(&auth, &with_password.id).await);
+    let asked = auth.http().post("/api/auth/password/reset/request", &json!({"email": only.email})).await;
+    assert_eq!(asked.status, 202, "{asked:?}");
+    auth.mails().await;
+    assert_eq!(mail_tokens(&auth, &only.id), 1, "an open reset token");
+    assert_eq!(set("gh", false, "?force=true").await.status, 200, "a forced disable");
+    let now = ferrobase_data::Clock::now_ms(auth.clock());
+    assert_eq!((lost_method_at(&auth, &only.id), lost_method_at(&auth, &two.id)), (Some(now), Some(now)));
+    assert_eq!(lost_method_at(&auth, &with_password.id), None, "a user with a password keeps a method");
+    for (token, who) in [(&only_token, "only"), (&two_token, "two")] {
+        let me = auth.http().with_bearer(token).get("/api/auth/me").await;
+        assert_eq!(me.status, 401, "{who}: the session ended: {me:?}");
+    }
+    assert_eq!(auth.http().with_bearer(&kept_token).get("/api/auth/me").await.status, 200, "the user with a password");
+    assert_eq!(mail_tokens(&auth, &only.id), 0, "the open mail tokens went");
+    let changed = auth.events().into_iter().rev().find(|event| event.event == "provider.changed").expect("the event");
+    assert_eq!((changed.detail["forced"].clone(), changed.detail["onlyMethod"].clone()), (json!(true), json!(2)), "{changed:?}");
 }
 
 /// The count of the open flows of `provider`.

@@ -37,7 +37,7 @@ use crate::{
     secrets::WrapLabel,
     service::{Auth, Caller, Request, SignedIn},
     sessions::{source_of, storage, user_row},
-    stepup::{FirstFactor, Proof, ReauthProof, forbidden_provider},
+    stepup::{FirstFactor, Proof, ReauthProof},
 };
 
 /// The flow cookie of R35 (spec 20.3).
@@ -467,8 +467,7 @@ impl Auth {
     /// # Errors
     ///
     /// `invalid_request`, `invalid_token` (the invite; 401 with no caller for `link` and `reauth`), `not_found` (the
-    /// provider), `not_configured` (no return template), `not_allowed`, `user_disabled`, `forbidden` (a `reauth` of a
-    /// user with a password), `storage`.
+    /// provider), `not_configured` (no return template), `not_allowed`, `user_disabled`, `storage`.
     pub fn oauth_start(&self, caller: Option<&Caller>, args: OauthStart) -> AuthResult<String> {
         let OauthStart { provider, purpose, client_challenge, native, invite_token } = args;
         if !is_provider_id(&provider) {
@@ -516,13 +515,6 @@ impl Auth {
                         None => return Err(kept.refuse(AuthError::new("session_ended", 401, "the session ended"))),
                         Some((_, true)) => return Err(kept.refuse(AuthError::new("user_disabled", 403, "the user is disabled"))),
                         Some(_) => {}
-                    }
-                    let has_password: bool = tx
-                        .query_row("SELECT password IS NOT NULL FROM _credentials WHERE user = ?1", [user], |row| row.get(0))
-                        .optional()?
-                        .unwrap_or(false);
-                    if purpose == FlowPurpose::Reauth && has_password {
-                        return Err(kept.refuse(forbidden_provider()));
                     }
                 }
                 // Sealed on the writer with the key of this moment (plan Correction 22): a rotation cannot miss it.
@@ -968,7 +960,14 @@ impl Auth {
                     .query_row("SELECT password IS NOT NULL FROM _credentials WHERE user = ?1", [&user], |row| row.get(0))
                     .optional()?
                     .unwrap_or(false);
-                if !has_password && links.len() <= 1 {
+                // Only a link of an ENABLED provider is another sign-in method (review 33, item 2).
+                let others: i64 = tx.query_row(
+                    "SELECT count(*) FROM _oauth_identities i JOIN _oauth_providers p ON p.id = i.provider \
+                     WHERE i.user = ?1 AND p.enabled = 1 AND NOT (i.issuer = ?2 AND i.subject = ?3)",
+                    [&user, &issuer, &subject],
+                    |row| row.get(0),
+                )?;
+                if !has_password && others == 0 {
                     return Err(kept.refuse(AuthError::new(
                         "last_sign_in_method",
                         409,

@@ -423,6 +423,9 @@ fn cli_provider() {
         assert_eq!(run(with(&["--disabled"]))["enabled"], false, "{path}");
         assert_eq!(run(with(&[]))["enabled"], false, "{path}: a new secret keeps it off");
         assert_eq!(run(with(&["--enabled"]))["enabled"], true, "{path}");
+        // Review 33, item 1: `provider set --force` (a disable that ends an only method needs it).
+        assert_eq!(run(with(&["--disabled", "--force"]))["enabled"], false, "{path}");
+        assert_eq!(run(with(&["--enabled"]))["enabled"], true, "{path}");
         let listed = ok(&auth(data, &["provider", "list", "--json"], ""));
         let ids: Vec<&str> = listed["providers"].as_array().expect("providers").iter().map(|p| p["id"].as_str().expect("id")).collect();
         assert_eq!(ids, ["gh", "gh2"], "{path}");

@@ -310,6 +310,10 @@ pub enum ProviderCommand {
         /// Users cannot sign in with the provider.
         #[arg(long)]
         disabled: bool,
+        /// Disable the provider or change its issuer also when it is the only sign-in method of a user. Such a user
+        /// keeps the account, the user's sessions end, and the user gets a password by the mail password reset.
+        #[arg(long)]
+        force: bool,
     },
     /// Delete a provider and the links of users to it. It is refused when the provider is the only sign-in method of a
     /// user, unless --force.
@@ -393,6 +397,7 @@ fn provider_request(command: &ProviderCommand) -> anyhow::Result<(String, Value)
             scopes,
             enabled,
             disabled,
+            force,
             ..
         } => {
             let secret = match (client_secret_stdin, client_secret_file) {
@@ -408,6 +413,9 @@ fn provider_request(command: &ProviderCommand) -> anyhow::Result<(String, Value)
             }
             if *enabled || *disabled {
                 args["enabled"] = Value::Bool(*enabled);
+            }
+            if *force {
+                args["force"] = Value::Bool(true);
             }
             Ok(("provider.set".into(), args))
         }

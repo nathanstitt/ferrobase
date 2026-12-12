@@ -4,7 +4,8 @@
 //! sealed with the master key's sub-key `ferrobase/1/wrap/oauth`). No answer, log line or event holds a secret.
 use std::fmt;
 
-use rusqlite::{OptionalExtension as _, params};
+use ferrobase_data::{UserId, WriteError};
+use rusqlite::{OptionalExtension as _, Transaction, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use url::Url;
@@ -14,11 +15,12 @@ use super::{apple, discovery::discover, id_token::ALGORITHMS, provider_failed};
 use crate::{
     AuthError, AuthResult,
     events::Source,
+    mail_tokens,
     manage::{Refusal, actor_in},
     ops::note_from,
     secrets::WrapLabel,
     service::{Actor, Auth, ProviderView},
-    sessions::storage,
+    sessions::{Ended, storage},
 };
 
 /// The table of the rows.
@@ -130,6 +132,10 @@ pub struct ProviderArgs {
     /// True when absent.
     #[serde(default)]
     pub enabled: Option<bool>,
+    /// A disable, or a new issuer, of a provider that is the only sign-in method of a user is refused unless `force`
+    /// (review 33, item 1), as R53.
+    #[serde(default)]
+    pub force: bool,
 }
 
 impl fmt::Debug for ProviderArgs {
@@ -210,6 +216,8 @@ struct Checked {
     scopes: Option<String>,
     /// `None`: the stored value, else true.
     enabled: Option<bool>,
+    /// A disable or a new issuer may end the only sign-in method of a user (review 33, item 1).
+    force: bool,
 }
 
 /// The stored fields of a row that [`Auth::provider_set`] keeps when the args leave them out.
@@ -220,6 +228,7 @@ struct Stored {
     scopes: String,
     enabled: bool,
     apple: Option<String>,
+    issuer: String,
 }
 
 /// The default scopes of a kind: `openid` for `oidc`, none for `github`.
@@ -231,7 +240,7 @@ fn default_scopes(kind: ProviderKind) -> String {
 }
 
 fn check(args: ProviderArgs) -> AuthResult<Checked> {
-    let ProviderArgs { id, kind, name, issuer, client_id, client_secret, apple, scopes, enabled } = args;
+    let ProviderArgs { id, kind, name, issuer, client_id, client_secret, apple, scopes, enabled, force } = args;
     if !is_provider_id(&id) {
         return Err(invalid("the provider id is a-z, then a-z, 0-9 and '_', at most 32 characters"));
     }
@@ -273,7 +282,7 @@ fn check(args: ProviderArgs) -> AuthResult<Checked> {
         }
         None => None,
     };
-    Ok(Checked { id, kind, name, issuer, client_id, secret: client_secret, apple, scopes, enabled })
+    Ok(Checked { id, kind, name, issuer, client_id, secret: client_secret, apple, scopes, enabled, force })
 }
 
 /// The row of `row` as a [`Provider`].
@@ -290,10 +299,60 @@ fn into_provider(
 const COLUMNS: &str = "id, kind, name, issuer, client_id, scopes, enabled";
 
 /// The users for whom the provider `?1` is the only sign-in method: an identity of it, no password, and no identity of
-/// another provider. A constant text; the provider is bound.
+/// another ENABLED provider (review 33, item 2: a link of a disabled provider signs nobody in). A constant text; the
+/// provider is bound.
 const ONLY_METHOD_USERS: &str = "SELECT DISTINCT i.user FROM _oauth_identities i WHERE i.provider = ?1 \
      AND NOT EXISTS (SELECT 1 FROM _credentials c WHERE c.user = i.user AND c.password IS NOT NULL) \
-     AND NOT EXISTS (SELECT 1 FROM _oauth_identities o WHERE o.user = i.user AND o.provider <> ?1)";
+     AND NOT EXISTS (SELECT 1 FROM _oauth_identities o JOIN _oauth_providers p ON p.id = o.provider \
+     WHERE o.user = i.user AND o.provider <> ?1 AND p.enabled = 1)";
+
+/// Why [`lose_only_method`] failed.
+enum Lost {
+    /// The refusal of the caller.
+    Refused(AuthError),
+    /// A database error.
+    Write(WriteError),
+}
+
+impl From<rusqlite::Error> for Lost {
+    fn from(error: rusqlite::Error) -> Lost {
+        Lost::Write(error.into())
+    }
+}
+
+impl From<WriteError> for Lost {
+    fn from(error: WriteError) -> Lost {
+        Lost::Write(error)
+    }
+}
+
+/// The guard of a change that ends the provider `id` as a sign-in method (R53, `provider.remove`, and a disable or a
+/// new issuer by `provider.set`), in `tx`. When the provider is the only sign-in method of a user, it is refused with
+/// `last_sign_in_method` and the count, unless `force`. With `force` each such user is marked in
+/// `_credentials.lost_method_at` (so R13 sends the reset mail), and it is a change of trust (spec 15.3; review 33,
+/// item 4): the user's sessions and pending steps end, and each open mail token goes. The count and the ended
+/// sessions; the caller gives them to [`Auth::after_end`] after the commit.
+fn lose_only_method(auth: &Auth, tx: &Transaction<'_>, id: &str, force: bool, now: i64) -> Result<(i64, Ended), Lost> {
+    let users: Vec<String> = tx.prepare(ONLY_METHOD_USERS)?.query_map([id], |row| row.get(0))?.collect::<rusqlite::Result<_>>()?;
+    let only = i64::try_from(users.len()).unwrap_or(i64::MAX);
+    if only > 0 && !force {
+        return Err(Lost::Refused(AuthError::new(
+            "last_sign_in_method",
+            409,
+            format!(
+                "the provider {id} is the only sign-in method of {only} users; change or remove it with force, and each of them \
+                 can get a password by the mail password reset"
+            ),
+        )));
+    }
+    let mut ended = Vec::new();
+    for user in &users {
+        tx.execute("UPDATE _credentials SET lost_method_at = ?2 WHERE user = ?1", params![user, now])?;
+        ended.extend(auth.end_all_in(tx, &UserId::from(user.clone()), "lost_method", now)?);
+        mail_tokens::revoke_all(tx, user)?;
+    }
+    Ok((only, ended))
+}
 
 impl Auth {
     /// `provider.set` and R52: checks the row; for `oidc` reads the discovery document (spec 20.1), whose issuer must
@@ -341,10 +400,10 @@ impl Auth {
             let written = service.db.system_write(Vec::new(), move |tx| {
                 let actor = actor_in(tx, &actor, now).map_err(|error| kept.refuse(error))?;
                 superuser_only(&actor).map_err(|error| kept.refuse(error))?;
-                let Checked { id, kind, name, issuer, client_id, secret, apple, scopes, enabled } = checked;
+                let Checked { id, kind, name, issuer, client_id, secret, apple, scopes, enabled, force } = checked;
                 let existing: Option<Stored> = tx
                     .query_row(
-                        "SELECT name, client_secret IS NOT NULL, kind, scopes, enabled, apple FROM _oauth_providers WHERE id = ?1",
+                        "SELECT name, client_secret IS NOT NULL, kind, scopes, enabled, apple, issuer FROM _oauth_providers WHERE id = ?1",
                         [&id],
                         |row| {
                             Ok(Stored {
@@ -354,6 +413,7 @@ impl Auth {
                                 scopes: row.get(3)?,
                                 enabled: row.get(4)?,
                                 apple: row.get(5)?,
+                                issuer: row.get(6)?,
                             })
                         },
                     )
@@ -370,6 +430,17 @@ impl Auth {
                 let scopes = scopes.or_else(|| same_kind.map(|stored| stored.scopes.clone())).unwrap_or_else(|| default_scopes(kind));
                 let apple = apple.or_else(|| same_kind.and_then(|stored| stored.apple.clone()));
                 let enabled = enabled.or_else(|| existing.as_ref().map(|stored| stored.enabled)).unwrap_or(true);
+                // A disable, or a new issuer (its links then name the old one), ends the method of each user whose only
+                // sign-in method the provider is: the guard of R53 (review 33, item 1).
+                let ends_method = existing.as_ref().is_some_and(|stored| (stored.enabled && !enabled) || stored.issuer != issuer);
+                let (only, ended) = if ends_method {
+                    lose_only_method(&auth, tx, &id, force, now).map_err(|error| match error {
+                        Lost::Refused(error) => kept.refuse(error),
+                        Lost::Write(error) => error,
+                    })?
+                } else {
+                    (0, Vec::new())
+                };
                 let name = name.or_else(|| existing.map(|stored| stored.name)).unwrap_or_else(|| id.clone());
                 if let Some(apple) = &apple {
                     // Apple sends the code in the query only for the scope `openid` (spec 20.1).
@@ -402,10 +473,13 @@ impl Auth {
                      apple = excluded.apple, scopes = excluded.scopes, enabled = excluded.enabled, updated_at = excluded.updated_at",
                     params![id, kind.text(), name, issuer, client_id, sealed, apple, scopes, enabled, now],
                 )?;
-                note_from(tx, "provider.changed", None, &actor, now, json!({"provider": id}), &source)?;
-                Ok(Provider { id, kind, name, issuer, client_id, scopes, enabled })
+                let detail = json!({"provider": id, "forced": force, "onlyMethod": only});
+                note_from(tx, "provider.changed", None, &actor, now, detail, &source)?;
+                Ok((Provider { id, kind, name, issuer, client_id, scopes, enabled }, ended))
             });
-            written.map(|(_, provider)| provider).map_err(|error| refusal.or(error, storage))
+            let (_, (provider, ended)) = written.map_err(|error| refusal.or(error, storage))?;
+            service.after_end(ended);
+            Ok(provider)
         })
         .await
     }
@@ -437,7 +511,9 @@ impl Auth {
         let refusal = Refusal::default();
         let kept = refusal.clone();
         let (actor, id, source, now) = (actor.clone(), id.to_string(), source.clone(), self.timer.now_ms());
-        self.db
+        let auth = self.arc()?;
+        let (_, ended) = self
+            .db
             .system_write(Vec::new(), move |tx| {
                 let actor = actor_in(tx, &actor, now).map_err(|error| kept.refuse(error))?;
                 superuser_only(&actor).map_err(|error| kept.refuse(error))?;
@@ -445,26 +521,20 @@ impl Auth {
                 if !exists {
                     return Err(kept.refuse(not_found()));
                 }
-                let only: i64 = tx.query_row(&format!("SELECT count(*) FROM ({ONLY_METHOD_USERS})"), [&id], |row| row.get(0))?;
-                if only > 0 && !force {
-                    return Err(kept.refuse(AuthError::new(
-                        "last_sign_in_method",
-                        409,
-                        format!(
-                            "the provider {id} is the only sign-in method of {only} users; remove it with force, and each of them \
-                             can get a password by the mail password reset"
-                        ),
-                    )));
-                }
-                tx.execute(&format!("UPDATE _credentials SET lost_method_at = ?2 WHERE user IN ({ONLY_METHOD_USERS})"), params![id, now])?;
+                let (only, ended) = lose_only_method(&auth, tx, &id, force, now).map_err(|error| match error {
+                    Lost::Refused(error) => kept.refuse(error),
+                    Lost::Write(error) => error,
+                })?;
                 tx.execute("DELETE FROM _oauth_providers WHERE id = ?1", [&id])?;
                 let identities = tx.execute("DELETE FROM _oauth_identities WHERE provider = ?1", [&id])?;
                 tx.execute("DELETE FROM _oauth_flows WHERE provider = ?1", [&id])?;
                 let detail = json!({"provider": id, "identities": identities, "forced": force, "onlyMethod": only});
-                note_from(tx, "provider.removed", None, &actor, now, detail, &source)
+                note_from(tx, "provider.removed", None, &actor, now, detail, &source)?;
+                Ok(ended)
             })
-            .map(|_| ())
-            .map_err(|error| refusal.or(error, storage))
+            .map_err(|error| refusal.or(error, storage))?;
+        self.after_end(ended);
+        Ok(())
     }
 
     /// Each provider row, in id order, with no secret (R51, `provider.list`).

@@ -84,18 +84,30 @@ struct ProviderBody {
     enabled: bool,
 }
 
-/// R52: a provider row, with step-up. For `oidc` the discovery document is read before the row is stored.
+/// The query `force` of R52 and R53: `true`, or `false` / none.
+fn force_of(query: Option<&str>) -> AuthResult<bool> {
+    match query_of(query, &["force"])?.get("force").map(String::as_str) {
+        None | Some("false") => Ok(false),
+        Some("true") => Ok(true),
+        Some(_) => Err(invalid("force must be true or false")),
+    }
+}
+
+/// R52: a provider row, with step-up. For `oidc` the discovery document is read before the row is stored. The query
+/// `force=true` lets a disable or a new issuer end the only sign-in method of a user (review 33, item 1), as R53.
 async fn set_provider(
     State(state): State<HttpState>,
     ProviderIdPath(id): ProviderIdPath,
     bearer: Bearer,
     client: ClientInfo,
+    RawQuery(query): RawQuery,
     JsonBody(body): JsonBody<ProviderBody>,
 ) -> AuthResult<Response> {
+    let force = force_of(query.as_deref())?;
     let (caller, actor) = admin(&state, &bearer, "R52", true).await?;
     state.auth.blocking(move |auth| auth.require_step_up(&caller)).await?;
     let ProviderBody { kind, name, issuer, client_id, client_secret, apple, scopes, enabled } = body;
-    let args = ProviderArgs { id, kind, name: Some(name), issuer, client_id, client_secret, apple, scopes, enabled: Some(enabled) };
+    let args = ProviderArgs { id, kind, name: Some(name), issuer, client_id, client_secret, apple, scopes, enabled: Some(enabled), force };
     let source = source_of(&request_of(&client));
     let provider = state.auth.provider_set_from(&actor, args, &source).await?;
     Ok(Json(provider).into_response())
@@ -110,11 +122,7 @@ async fn remove_provider(
     client: ClientInfo,
     RawQuery(query): RawQuery,
 ) -> AuthResult<Response> {
-    let force = match query_of(query.as_deref(), &["force"])?.get("force").map(String::as_str) {
-        None | Some("false") => false,
-        Some("true") => true,
-        Some(_) => return Err(invalid("force must be true or false")),
-    };
+    let force = force_of(query.as_deref())?;
     let (caller, actor) = admin(&state, &bearer, "R53", true).await?;
     state.auth.blocking(move |auth| auth.require_step_up(&caller)).await?;
     let source = source_of(&request_of(&client));

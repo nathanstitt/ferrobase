@@ -371,8 +371,9 @@ async fn invite_with_provider() {
 }
 
 /// Spec 19.3 `reauth_with_provider`: a user with no password proves again with the provider flow (purpose `reauth`);
-/// the proof opens a `step` route that a proof of 11 minutes did not. A user with a password proves with the password
-/// (`forbidden` for the provider).
+/// the proof opens a `step` route that a proof of 11 minutes did not. Review 33, item 3 (P11): a user who also has a
+/// password can prove with a linked provider too (a provider sign-in gives a fresh proof anyway); an identity that is
+/// not the caller's is `forbidden`.
 #[tokio::test]
 async fn reauth_with_provider() {
     let (auth, provider) = start().await;
@@ -395,14 +396,20 @@ async fn reauth_with_provider() {
 
     let with_password = auth.make_user("member").await;
     let with_password = auth.sign_in(&with_password).await;
-    let (_, challenge) = pkce();
-    let refused = oauth_start(
-        &auth,
-        Some(&with_password.access_token),
-        &json!({"provider": PROVIDER, "purpose": "reauth", "clientChallenge": challenge}),
-    )
-    .await;
-    assert_eq!(answer(&refused), (403, "forbidden".to_string()), "a user with a password: {refused:?}");
+    provider.set_person("password-user-reauth", json!({}));
+    let linked = auth.oauth_run(PROVIDER, "link", Some(&with_password.access_token), json!({}), json!({})).await;
+    assert_eq!(linked.status, 200, "{linked:?}");
+    auth.clock().advance(11 * MINUTE);
+    let renewed = auth.http().post("/api/auth/refresh", &json!({"refreshToken": with_password.refresh_token})).await.json();
+    let bearer = renewed["accessToken"].as_str().expect("an access token").to_string();
+    assert_eq!(answer(&create(bearer.clone()).await), (403, "reauth_required".to_string()));
+    provider.set_person("not-this-users-subject", json!({}));
+    let refused = auth.oauth_run(PROVIDER, "reauth", Some(&bearer), json!({}), json!({})).await;
+    assert_eq!(answer(&refused), (403, "forbidden".to_string()), "another identity: {refused:?}");
+    provider.set_person("password-user-reauth", json!({}));
+    let proved = auth.oauth_run(PROVIDER, "reauth", Some(&bearer), json!({}), json!({})).await;
+    assert_eq!(proved.status, 200, "a user with a password and a linked provider: {proved:?}");
+    assert_eq!(create(bearer).await.status, 200, "the step route takes the new proof");
 }
 
 /// Spec 20.2 `unlink_last_method`: R38 refuses to remove the last sign-in method of a user with no password
@@ -439,6 +446,38 @@ async fn unlink_last_method() {
         .send("DELETE", &format!("/api/auth/identities/{only}"), Some("application/json"), Vec::new())
         .await;
     assert_eq!(removed.status, 204, "a user with a password: {removed:?}");
+}
+
+/// Review 33, item 2 (P13): R38 counts only an identity of an ENABLED provider as another sign-in method. With the
+/// other identity's provider disabled, the last link of an enabled provider stays; after the other provider is enabled
+/// again, the link goes.
+#[tokio::test]
+async fn unlink_counts_only_enabled_providers() {
+    let (auth, provider) = start().await;
+    let (_, session) = invited_by_provider(&auth, &provider, "enabled-subject").await;
+    let bearer = session["accessToken"].as_str().expect("an access token").to_string();
+    auth.oidc_provider(&provider, "other").await;
+    provider.set_person("other-subject", json!({}));
+    assert_eq!(auth.oauth_run("other", "link", Some(&bearer), json!({}), json!({})).await.status, 200);
+    let set_other = |enabled: bool| {
+        let args = json!({"id": "other", "kind": "oidc", "issuer": provider.issuer(), "clientId": "client-other", "enabled": enabled});
+        let auth = &auth;
+        async move { auth.control(&json!({"v": 1, "op": "provider.set", "args": args})).await }
+    };
+    let off = set_other(false).await;
+    assert_eq!(off["ok"], true, "{off}");
+    let first = identities(&auth, &bearer).await.iter().find(|link| link["provider"] == PROVIDER).expect("the link")["id"]
+        .as_str()
+        .expect("an id")
+        .to_string();
+    let unlink = || {
+        let client = auth.http().with_bearer(&bearer);
+        let path = format!("/api/auth/identities/{first}");
+        async move { client.send("DELETE", &path, Some("application/json"), Vec::new()).await }
+    };
+    assert_eq!(answer(&unlink().await), (409, "last_sign_in_method".to_string()), "the other provider is disabled");
+    assert_eq!(set_other(true).await["ok"], true);
+    assert_eq!(unlink().await.status, 204, "the positive control: the other provider is enabled");
 }
 
 /// Spec 20.1 `disabled_provider_is_not_found`: R34 with a disabled provider, or with an unknown one, is `not_found`.

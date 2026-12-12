@@ -38,8 +38,8 @@ pub enum FirstFactor<'a> {
         /// The 6 digits of the mail.
         code: &'a str,
     },
-    /// The identity of a provider flow of the purpose `reauth` (R37), for a user with no password (spec 19.3). It
-    /// must be linked to the caller's user.
+    /// The identity of a provider flow of the purpose `reauth` (R37; spec 19.3). It must be linked to the caller's
+    /// user, with or without a password (review 33, item 3).
     Provider {
         /// The issuer of the identity.
         issuer: &'a str,
@@ -90,9 +90,9 @@ enum Reauthed {
     NotLinked,
 }
 
-/// `forbidden` of a provider proof that is not the caller's (spec 20.3), or of a user who proves with the password.
+/// `forbidden` of a provider proof that is not the caller's (spec 20.3).
 pub(crate) fn forbidden_provider() -> AuthError {
-    AuthError::new("forbidden", 403, "the identity of the provider is not this user's, or this user proves with the password")
+    AuthError::new("forbidden", 403, "the identity of the provider is not this user's")
 }
 
 fn invalid_code() -> AuthError {
@@ -176,10 +176,8 @@ impl Auth {
         let mut identity: Option<(String, String)> = None;
         match proof.first {
             FirstFactor::Provider { issuer, subject } => {
-                // A provider flow is the proof of a user with no password only (spec 19.3).
-                if phc.is_some() {
-                    return Err(forbidden_provider());
-                }
+                // Also a user with a password may prove with a linked provider (review 33, item 3): a provider sign-in
+                // gives a fresh session, so a refusal here bounds nothing.
                 identity = Some((issuer.to_string(), subject.to_string()));
             }
             FirstFactor::Password(password) => {
