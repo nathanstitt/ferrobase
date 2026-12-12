@@ -524,8 +524,9 @@ async fn email_change_dies_at_a_password_reset() {
 }
 
 /// Review 22, item 1: each event that changes the trust in an account deletes each open mail token of the user (reset,
-/// verify, email change, invite): R12, R14, a disable, R5, the CLI's password set, R45 (which keeps only its own new
-/// token) and R18. The positive control: the three tokens are there before each event.
+/// verify, email change, invite): R12, R14, a disable, R5, the CLI's password set and R18. R45 deletes only the verify
+/// token (the ruling after Task 23): it keeps its own new token and the user's own pending email change. The positive
+/// control: the three tokens are there before each event.
 #[tokio::test]
 async fn trust_changes_end_open_mail_tokens() {
     let auth = TestAuth::start(tinycld()).await;
@@ -567,7 +568,11 @@ async fn trust_changes_end_open_mail_tokens() {
             "R45" => {
                 assert_eq!(reset_link(&auth, &owner_token, &user.id, &json!({})).await.status, 200);
                 assert_eq!(token_rows(&auth, &user.id, "reset").len(), 1, "R45's own token");
-                1
+                // The ruling after Task 23: R45 deletes only the open verify token. The user's own pending email
+                // change stays; the reset that R45 starts (R14) ends it.
+                assert_eq!(token_rows(&auth, &user.id, "verify").len(), 0, "R45 deletes the verify token");
+                assert_eq!(token_rows(&auth, &user.id, "email_change").len(), 1, "R45 keeps the user's email change");
+                2
             }
             _ => {
                 assert_eq!(auth.http().post("/api/auth/email/change/confirm", &json!({"token": change})).await.status, 204);

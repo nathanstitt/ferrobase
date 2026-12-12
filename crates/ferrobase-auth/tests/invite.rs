@@ -578,3 +578,25 @@ async fn invite_accept_refuses_a_disabled_user() {
     let accepted = accept(&auth, &invite_token).await;
     assert_eq!(accepted.status, 200, "{accepted:?}");
 }
+
+/// The ruling after Task 23 (spec 26.3): the CLI's `set-password` on an invited user is an admin act. It sets the
+/// password, so the user is active with no R20, and the invite token goes (a change of trust, spec 15.3). The control:
+/// before the command, the user cannot sign in and the token is live.
+#[tokio::test]
+async fn cli_set_password_activates_an_invited_user() {
+    let auth = TestAuth::start(tinycld()).await;
+    let token = owner(&auth).await;
+    let invite_token = invited(&auth, &token, "cliset", "member").await;
+    let id = test_id("cliset");
+    let before = sign_in(&auth, "cliset").await;
+    assert_eq!((before.status, code(&before).as_str()), (401, "invalid_credentials"), "{before:?}");
+    assert_eq!(inspect(&auth, &invite_token).await.status, 200, "the invite token is live");
+    let cli = ferrobase_auth::Actor::Cli { uid: 0 };
+    let set = ferrobase_auth::ops::user_set_password(auth.auth(), &cli, &id, PASSWORD).await;
+    assert!(set.is_ok(), "{set:?}");
+    let after = sign_in(&auth, "cliset").await;
+    assert_eq!(after.status, 200, "{after:?}");
+    let gone = inspect(&auth, &invite_token).await;
+    assert_eq!((gone.status, code(&gone).as_str()), (400, "invalid_token"), "{gone:?}");
+    assert!(auth.events().iter().any(|event| event.event == "password.set" && event.user.as_deref() == Some(id.as_str())));
+}

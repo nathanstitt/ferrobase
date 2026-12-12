@@ -609,7 +609,8 @@ pub trait Mailer: Send + Sync { fn send(&self, mail: Mail) -> Result<(), MailErr
 - A new token of a kind for a user replaces the older one (the unique index `(user, kind)`).
 - A use deletes the row in the same transaction as the change. A second use is `invalid_token`.
 - `sent_to` records the address that got the mail.
-- **A change of trust ends each open mail token (review 22, item 1).** Each event that changes the trust in an account deletes each open mail token of the user (reset, verify, email change, invite), in the transaction of the change: a password change (R12), a reset (R14), the CLI's `set-password`, a disable (a trigger, so each path, raw SQL too), R5, a manager's reset link (R45, which then makes its own token), an email change (R18), and the MFA reset (R46 and `reset-mfa`, from plan Task 26). So an email change that a thief started does not outlive the owner's reset.
+- **A change of trust ends each open mail token (review 22, item 1).** Each event that changes the trust in an account deletes each open mail token of the user (reset, verify, email change, invite), in the transaction of the change: a password change (R12), a reset (R14), the CLI's `set-password`, a disable (a trigger, so each path, raw SQL too), R5, an email change (R18), and the MFA reset (R46 and `reset-mfa`, from plan Task 26). So an email change that a thief started does not outlive the owner's reset.
+- **R45 is not such an event (the ruling after Task 23; the owner can veto).** A manager's reset link deletes only the user's open `verify` token, in its transaction; its own token replaces an older `reset` token. The user's own pending email change stays: the link only starts a reset, and the reset (R14) ends the email change.
 
 ### 15.4 Effects
 
@@ -620,7 +621,7 @@ pub trait Mailer: Send + Sync { fn send(&self, mail: Mail) -> Result<(), MailErr
 - A disable deletes the reset token (section 15.3). R14 also refuses a user who is disabled now (a disable that came after R14 read the token) with `user_disabled`. The check runs inside the write transaction, before any write: the password does not change, and the token stays unused (the ruling after Task 22).
 - R14 compares the `sent_to` of a token of R13 with the user's address now, as R16 does: after an email change, a reset token of the old address is `invalid_token` (review 22, item 2). A token of R45 is not compared: its `sendTo` can be another address by design, and R18 deletes it.
 - A manager can make a reset link for a user below the own role (section 6) (R45), with step-up. A superuser target needs a superuser actor. The event `password.reset_link` records the actor. `sendTo` sends the mail to another address than the user's.
-- R45 refuses an invited user (no password and no provider identity) with `conflict`, inside its write transaction. Only R20 makes an invited user active, so R14 can never make one active (the ruling after Task 22).
+- R45 refuses an invited user (no password and no provider identity) with `conflict`, inside its write transaction. Only R20 makes an invited user active through a route, so R14 can never make one active (the ruling after Task 22). The CLI's `set-password` on an invited user is an admin act: it sets the password, so the user becomes active with no R20, and it deletes the invite token (the ruling after Task 23; section 26.3).
 
 **Email verification (R15, R16).** R15 sends a token to the user's address. R16 sets `email_verified`. Sign-in does not require a verified address. See question 5 for the state after an invite.
 
@@ -1023,7 +1024,7 @@ Each command takes `--data <dir>` and `--json`, and never prompts. The direct pa
 | Command | Does | Mode |
 |---|---|---|
 | `ferrobase auth create-user --email <a> --role <r> [--id <ulid>] [--name <n>] [--username <u>] [--superuser] (--password-stdin \| --password-hash-stdin \| --invite)` | Makes a user. `--password-hash-stdin` takes an Argon2id PHC text. `--invite` prints an invite token and link. It is idempotent: a user with this email and the same values is success; other values are an error with no change (N7) | Both |
-| `ferrobase auth set-password --user <id or email> --password-stdin` | Sets the password and ends the user's sessions | Both |
+| `ferrobase auth set-password --user <id or email> --password-stdin` | Sets the password, ends the user's sessions and deletes the user's open mail tokens. On an invited user it is an admin act: the user becomes active with no R20 (the ruling after Task 23) | Both |
 | `ferrobase auth set-role --user <u> --role <r>`; `set-superuser --user <u> (--on \| --off)`; `disable --user <u>`; `enable --user <u>`; `delete-user --user <u>` | The user operations of R43 and R44, with the actor `cli` | Both |
 | `ferrobase auth reset-mfa --user <u>` | Deletes the TOTP enrolment and the recovery codes, also of a superuser; ends the sessions | Both |
 | `ferrobase auth end-sessions --user <u>` | Ends each session of the user | Both |

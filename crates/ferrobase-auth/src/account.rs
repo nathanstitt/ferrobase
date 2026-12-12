@@ -714,9 +714,10 @@ impl Auth {
         let (_, issued) = self
             .db
             .system_write_checked(first, Vec::new(), move |tx| {
-                // A reset by a manager changes the trust in the account: each other open mail token goes (review 22,
-                // item 1), so that an email change of a thief does not outlive it.
-                mail_tokens::revoke_all(tx, &id)?;
+                // A reset link of a manager deletes only the open verify token (the ruling after Task 23). Its own token
+                // replaces an older reset token. The user's own pending email change stays: the reset that this link
+                // starts (R14) ends it, so an email change of a thief does not outlive the reset.
+                mail_tokens::revoke(tx, MailTokenKind::Verify, &id).map_err(|error| kept.refuse(error))?;
                 let new = NewToken { kind: MailTokenKind::Reset, user: &id, sent_to: &sent_to, new_email: None, created_by: &actor };
                 let issued = mail_tokens::issue(tx, new, now, &settings).map_err(|error| kept.refuse(error))?;
                 let detail = json!({"sendMail": send_mail, "sendTo": send_to});
