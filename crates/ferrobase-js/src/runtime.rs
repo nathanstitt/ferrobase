@@ -172,8 +172,9 @@ pub(crate) struct Control {
     pub(crate) kept: AtomicUsize,
     /// The loads of the bundle on the thread.
     pub(crate) loads: AtomicU64,
-    /// The memory limit of one call: the bytes of the answers that may wait for a call in the mailbox (the M5 ruling):
-    /// the limit of a call runtime on a shared thread, of the runtime on a write thread.
+    /// The memory limit of one call: the bytes that Rust may hold for a call, the answers that wait in the mailbox (the
+    /// M5 ruling) and the texts of its requests that are not answered yet (the part-1 ruling; final review of 3a, item
+    /// 3): the limit of a call runtime on a shared thread, of the runtime on a write thread.
     answer_limit: usize,
     state: Mutex<ControlState>,
     /// The reloads of the write runtime that started (feature `test-support`): a test waits for one before it moves
@@ -222,9 +223,14 @@ struct ControlState {
     /// The primitive requests that the JS of the turn that runs made: the call, the request and its text. They go to
     /// their callers at the end of the turn, when the engine knows that their call still lives (spec 7.3).
     outbox: Vec<(u64, u64, String)>,
-    /// The bytes of the answers that wait in the mailbox for each call.
+    /// The bytes that Rust holds for each call: the answers that wait in the mailbox, and the texts of its requests that
+    /// are not answered yet.
     queued: HashMap<u64, usize>,
-    /// The calls whose queued answers went over `answer_limit`: each ends `OutOfMemory`, and gets no more answers.
+    /// The bytes of the text of each request (call, request) that is not answered yet: they leave `queued` with its
+    /// answer.
+    requests: HashMap<(u64, u64), usize>,
+    /// The calls whose bytes in Rust went over `answer_limit`: each ends `OutOfMemory`, and gets no more answers and
+    /// sends no more requests.
     over: HashSet<u64>,
     /// The gates of `__test.block`.
     #[cfg(feature = "test-support")]
@@ -253,7 +259,12 @@ impl Control {
     /// Counts an answer of `bytes` for the call `call` that goes to the mailbox. False when the call is over the limit
     /// (now or before): the answer is not queued, and the call ends `OutOfMemory`.
     fn queue_answer(&self, call: u64, bytes: usize) -> bool {
-        let mut state = self.state();
+        self.count_bytes(&mut self.state(), call, bytes)
+    }
+
+    /// Adds `bytes` to the bytes that Rust holds for the call `call`. False when the call is over the limit (now or
+    /// before): the caller drops what it would have held.
+    fn count_bytes(&self, state: &mut ControlState, call: u64, bytes: usize) -> bool {
         if state.over.contains(&call) {
             return false;
         }
@@ -261,10 +272,24 @@ impl Control {
         *queued = queued.saturating_add(bytes);
         if *queued > self.answer_limit {
             state.queued.remove(&call);
+            state.requests.retain(|(of, _), _| *of != call);
             state.over.insert(call);
             return false;
         }
         true
+    }
+
+    /// The request `request` of the call `call` got its answer: the bytes of its text leave the count of the call.
+    fn answered(&self, call: u64, request: u64) {
+        let mut state = self.state();
+        if let Some(bytes) = state.requests.remove(&(call, request))
+            && let Some(queued) = state.queued.get_mut(&call)
+        {
+            *queued = queued.saturating_sub(bytes);
+            if *queued == 0 {
+                state.queued.remove(&call);
+            }
+        }
     }
 
     /// The thread took an answer of `bytes` of the call `call` from the mailbox.
@@ -287,6 +312,7 @@ impl Control {
     pub(crate) fn forget_answers(&self, call: u64) {
         let mut state = self.state();
         state.queued.remove(&call);
+        state.requests.retain(|(of, _), _| *of != call);
         state.over.remove(&call);
     }
 
@@ -300,9 +326,18 @@ impl Control {
         self.state().senders.get(&call).is_some_and(|sender| sender.send(event))
     }
 
-    /// Keeps a primitive request of the turn that runs, for `take_outbox`.
-    fn queue_request(&self, call: u64, request: u64, text: String) {
-        self.state().outbox.push((call, request, text));
+    /// Keeps a primitive request of the turn that runs, for `take_outbox`. Its text counts against the memory limit of
+    /// its call until its answer (`answered`). False when the call is over the limit (now or before): the text is
+    /// dropped, and the call ends `OutOfMemory` (the interrupt handler fires while its JS runs; else at the end of the
+    /// turn).
+    fn queue_request(&self, call: u64, request: u64, text: String) -> bool {
+        let mut state = self.state();
+        if !self.count_bytes(&mut state, call, text.len()) {
+            return false;
+        }
+        state.requests.insert((call, request), text.len());
+        state.outbox.push((call, request, text));
+        true
     }
 
     /// The primitive requests that the turn made, in order.
@@ -584,6 +619,8 @@ impl RuntimeThread {
     ///
     /// The thread ended.
     pub fn answer(&self, call: u64, request: u64, text: String) -> Result<(), ThreadGone> {
+        // The text of the request leaves the count of the call, and its answer comes in.
+        self.control.answered(call, request);
         if self.control.queue_answer(call, text.len()) {
             self.message(Message::Answer { call, request, text })
         } else {
@@ -1080,9 +1117,13 @@ impl State {
             return Err(native_error("request", "a primitive does not work while the entry module loads"));
         }
         let (call, request) = self.new_request("request")?;
+        // The text counts against the memory limit of the call while Rust holds it (final review of 3a, item 3). Over
+        // the limit it is dropped here, and the call ends `OutOfMemory`.
+        if !self.control.queue_request(call, request, text) {
+            return Err(native_error("request", "the call is over its memory limit"));
+        }
         let (promise, resolve, reject) = ctx.promise()?;
         self.requests.borrow_mut().insert((call, request), (Persistent::save(ctx, resolve), Persistent::save(ctx, reject)));
-        self.control.queue_request(call, request, text);
         Ok(promise)
     }
 

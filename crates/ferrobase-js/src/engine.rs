@@ -874,8 +874,21 @@ impl Engine {
         self.control.set_running(None);
         for (call, request, text) in self.control.take_outbox() {
             let open = self.calls.contains_key(&call) && self.unit_of(call).is_some_and(|unit| unit.state.has_request(call, request));
-            if open {
+            // The requests of a call that went over its memory limit are dropped (final review of 3a, item 3).
+            if open && !self.control.is_over(call) {
                 self.control.send(call, CallEvent::Request { request, text });
+            }
+        }
+        if flow == Flow::Stop {
+            return flow;
+        }
+        // A call that went over its memory limit in the turn, and that the interrupt handler did not stop before its JS
+        // ended, ends `OutOfMemory` now.
+        let mut over: Vec<u64> = self.calls.keys().copied().filter(|call| self.control.is_over(*call)).collect();
+        over.sort_unstable();
+        for call in over {
+            if self.finish(call, CallEnd::OutOfMemory).await == Flow::Stop {
+                return Flow::Stop;
             }
         }
         flow
@@ -977,7 +990,9 @@ impl Engine {
         };
         // An out-of-memory error that rejected a promise that nothing handles (a promise reaction at the limit) ends
         // the call as out of memory. A call that caught the `null` form itself handled it, and keeps its own end.
-        end.map(|end| if unit.state.out_of_memory_unhandled() { CallEnd::OutOfMemory } else { end })
+        // A call whose bytes in Rust went over its memory limit (its answers or its request texts) ends as out of
+        // memory too, also when it ended by the error of its last request.
+        end.map(|end| if unit.state.out_of_memory_unhandled() || self.control.is_over(id) { CallEnd::OutOfMemory } else { end })
     }
 
     /// Ends the call `id` with `end` (`finish_one`). On a write runtime, an end that makes the runtime again (a

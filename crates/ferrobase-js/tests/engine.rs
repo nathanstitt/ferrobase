@@ -248,6 +248,52 @@ fn the_memory_limit_ends_only_its_call() {
     assert_eq!(thread.kept(), 0);
 }
 
+/// Final review of 3a, item 3 (the part-1 ruling): the texts of the requests that JS queues to Rust count against the
+/// memory limit of the call (16 MiB) until their answers. A call that queues 100 texts of 4 MiB in one turn (the
+/// review's probe) ends `OutOfMemory`, and Rust holds at most the limit of its texts: the caller gets fewer than 16 MiB
+/// of requests. The second call sends the same requests one at a time, each answered before the next: it ends `done`.
+/// Mutation: no count of the request texts → the caller gets 100 requests (400 MiB), and the call waits for answers.
+#[test]
+fn request_texts_that_queue_count_against_the_memory_limit_of_the_call() {
+    let body = code(
+        "jobs.define('flood', async () => {\n\
+           const s = 'x'.repeat(4 << 20)\n\
+           const all = []\n\
+           for (let i = 0; i < 100; i++) all.push(__test.wait(s))\n\
+           await Promise.all(all)\n\
+         })\n\
+         jobs.define('steady', async () => {\n\
+           const s = 'x'.repeat(4 << 20)\n\
+           for (let i = 0; i < 8; i++) await __test.wait(s)\n\
+           return 'steady'\n\
+         })\n",
+    );
+    let RuntimeKind::Shared { call_memory_bytes, .. } = shared() else { unreachable!() };
+    let timer = TestTimer::new();
+    let thread = start(&body, shared(), timer.clone());
+    let mut driver = Driver::new(timer);
+    driver.begin(&thread, 1, job(0));
+    driver.started(1);
+    let mut held = 0usize;
+    let end = loop {
+        match driver.next(1) {
+            Some(CallEvent::Request { text, .. }) => held += text.len(),
+            Some(CallEvent::Ended(end)) => break end,
+            other => panic!("unexpected {other:?} after {held} bytes of requests"),
+        }
+    };
+    assert_eq!(end, CallEnd::OutOfMemory);
+    assert!(held <= call_memory_bytes, "Rust got {held} bytes of requests of one call; the limit is {call_memory_bytes}");
+    driver.begin(&thread, 2, job(1));
+    driver.started(2);
+    for _ in 0..8 {
+        let (request, text) = driver.request(2);
+        assert_eq!(text.len(), (4 << 20) + "wait:".len());
+        thread.answer(2, request, "null".to_string()).unwrap();
+    }
+    assert_eq!(driver.ended(2), done("\"steady\""));
+}
+
 #[test]
 fn a_call_that_can_never_end_fails_at_once_while_another_call_waits() {
     let body = code(
