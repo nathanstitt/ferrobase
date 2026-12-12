@@ -2,6 +2,7 @@ import { onTestFinished, vi } from 'vitest'
 import { createAuth } from '../src/auth/index.ts'
 import { keysOf, memoryStorage } from '../src/auth/storage.ts'
 import { type ConnectBase, type Connection, connect } from '../src/connection.ts'
+import type { WriteQueue } from '../src/queue.ts'
 
 /** What `connectAs` needs of a test server: its URLs, and an access token of a user (`ferrobase auth token`). */
 export interface TokenServer {
@@ -196,4 +197,16 @@ export function untilChanged(collections: readonly Changing[], check: () => bool
             subscriptions.push(collection.subscribeChanges(done, { includeInitialState: true }))
         }
     })
+}
+
+/**
+ * Resolves when `synced()` is true (at once, or at the change of `view` after which it is true) and then `queue` holds
+ * no entry and no overlay (`whenIdle`). The rows of the server are in the collection before the overlay of a write goes
+ * (sync 2c spec section 9, "The end of an overlay", and the answers table: an `ok` with a stored number ends the overlay
+ * when the resumed subscriptions are in), so the synced rows alone do not say that the overlays ended: in the tick of a
+ * snapshot that carries a write, the overlay still shows over the server's row.
+ */
+export async function untilServerShown(view: Changing, queue: WriteQueue, synced: () => boolean): Promise<void> {
+    await untilChanged([view], synced)
+    await queue.whenIdle()
 }

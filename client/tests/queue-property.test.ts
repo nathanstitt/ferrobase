@@ -9,10 +9,9 @@
 // At the end every gate releases and both queues hold no entry. Then: (1) the server's rows equal the union of the
 // models' rows; (2) the refused writes of each client are the entries that its model refuses, each key one time, and the
 // keys with an `ok` are the accepted entries, each one time, with one `seq`; (3) each client's collection equals a new
-// client's read, with no optimistic state; (4) each store holds no entry; then both queues become idle (`whenIdle`: no
-// overlay is left; the waits before the checks do not wait for the overlays, so a defect there fails check 3, not a
-// time-out). Invariant 5 holds at every frame and after
-// every step: when no storage step runs, no collection holds a committed sync transaction back (the hold of fact S1.0
+// client's read, with no optimistic state, after its synced rows equal that read and its queue is idle (`whenIdle`: no
+// overlay is left; the server's row comes before the overlay goes, spec section 9, so the synced rows alone do not show
+// the end of an overlay); (4) each store holds no entry. Invariant 5 holds at every frame and after every step: when no storage step runs, no collection holds a committed sync transaction back (the hold of fact S1.0
 // never lasts longer than a storage step). This covers the rulings of the group review of Tasks 11 to 14 and its
 // follow-up: the order over socket closes and restarts (the overtaken rule, `heldFor`), and marks only at send (an
 // entry that waits is never refused as `unknown_outcome`).
@@ -44,7 +43,7 @@ import type { WriteQueue } from '../src/queue.ts'
 import type { NewEntry, QueueStorage, QueueStore, StoredEntry } from '../src/queue-storage.ts'
 import { type Faults, faulty } from './faulty-storage.ts'
 import { FrameGate } from './frame-gate.ts'
-import { connectAs, mounted, testId, untilChanged } from './helpers.ts'
+import { connectAs, mounted, testId, untilServerShown } from './helpers.ts'
 import { startServer, type TestServer } from './server.ts'
 
 const SEEDS = Array.from({ length: 40 }, (_, index) => 7000 + index)
@@ -839,12 +838,14 @@ describe('the property of the offline queue against the real server', () => {
                 expect(sorted([...okText.values()]), `check 2: the keys with an ok of ${client.user} are its accepted entries, each one time`).toEqual(sorted(model.accepted))
                 // 3. The client's collection equals the new client's read, with no optimistic state.
                 const notes = client.current.notes
-                // The stream may still bring the last changes of the other user. The wait is for the synced rows (the shown
-                // ones with no optimistic state), so that an overlay that never ends fails the assertions below, not a time-out.
+                // The stream may still bring the last changes of the other user. The wait is for the synced rows, and then
+                // for the end of the overlays (`whenIdle`): the server's row is in the collection before the overlay of its
+                // write goes (spec section 9), so a snapshot that carries a write shows the synced rows while its overlay
+                // still shows. An overlay that never ends hangs at this wait, with its name.
                 const synced = () => allIds.every((id) => (notes.base.get(id)?.title ?? null) === (serverRows.get(id) ?? null))
                 // The wait listens to the mounted query of the run, not to the collection: a subscription to the collection
                 // loads every row of it (a `sub` with no `where`), and its end removes the rows that only it held.
-                await at(`the synced rows of ${client.user} equal the server's`, untilChanged([client.current.view], synced))
+                await at(`the synced rows of ${client.user} equal the server's, and no overlay is left`, untilServerShown(client.current.view, client.current.queue, synced))
                 for (const id of allIds) {
                     expect(notes.get(id)?.$hasPendingWrites ?? false, `check 3: ${id} of ${client.user} has no pending write`).toBe(false)
                     expect(notes.has(id), `check 3: ${id} of ${client.user}: shown equals synced`).toBe(notes.base.has(id))
@@ -856,8 +857,6 @@ describe('the property of the offline queue against the real server', () => {
                 probe.close()
                 expect(left, `check 4: the store of ${client.user} holds no entry`).toBe(0)
             }
-            // Every overlay ended (check 3), so the queues are idle.
-            await at('whenIdle of both clients', Promise.all(clients.map((client) => client.current.queue.whenIdle())))
         } catch (error) {
             writeLog = null
             const message = error instanceof Error ? error.message : String(error)

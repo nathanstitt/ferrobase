@@ -4,7 +4,7 @@
 // No test waits on time; the rows that say so use fake timers. A test that hangs fails at vitest's time-out with the
 // name of its wait (`at`).
 
-import { createLiveQueryCollection, createTransaction, eq, type Transaction } from '@tanstack/db'
+import { createLiveQueryCollection, createTransaction, eq, inArray, type Transaction } from '@tanstack/db'
 import { afterEach, beforeEach, describe, expect, it, onTestFailed, vi } from 'vitest'
 import schema from '../../example/packages/notes/schema.ts'
 import { writeMutations } from '../src/collection.ts'
@@ -14,7 +14,7 @@ import { MAX_QUEUE_BYTES, transientDelay, type WriteQueue } from '../src/queue.t
 import type { QueueStorage, QueueStore } from '../src/queue-storage.ts'
 import { type FakeSocket, fakeSockets, fakeToken, readyFor } from './fake-socket.ts'
 import { faulty } from './faulty-storage.ts'
-import { mounted, testId, untilChanged } from './helpers.ts'
+import { mounted, testId, untilChanged, untilServerShown } from './helpers.ts'
 import { authOf, newEntry, observed, pending, seed, storedEntries, URL, USER } from './queue-kit.ts'
 
 /** A row of `notes/notes` as the server sends it. A type alias, so that it is a `Row`. */
@@ -639,6 +639,49 @@ describe('the overlay of a queued write', () => {
         expect(rowIn(query, a.id)).toMatchObject({ $hasPendingWrites: true })
         changeOf(socket, 'insert', a, 5)
         await at('answered', opened.queue.answered(transaction))
+        expect(rowIn(query, a.id)).toMatchObject({ _version: 1, $hasPendingWrites: false })
+    })
+
+    // The interleaving of seed 7002 of the property test: the socket closes after the `ok` of a write and before its
+    // `commit`, so the write is carried. The snapshot of the next socket brings the server's row first, and the overlay
+    // goes after it ("ok with a stored number": the overlay goes when the resumed subscriptions are in). So the rows of the
+    // server alone do not show that the overlay ended; `untilServerShown` waits for both.
+    it('a carried write: the snapshot of the next socket shows the server row under the overlay, and the overlay goes after it', async () => {
+        vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+        const opened = openedWithNotes(memoryQueue())
+        const a = noteRow('a', 'alice')
+        // A query of the ids of the run, as the property test mounts it: a key subscription.
+        const b = noteRow('b', 'bob')
+        const query = mounted(createLiveQueryCollection((q) => q.from({ note: opened.notes }).where(({ note }) => inArray(note.id, [a.id, b.id]))))
+        const first = socketAt(opened.sockets, 0)
+        await snapshotOf(first, [])
+        opened.notes.insert(insertOf(a))
+        ok(first, await writeFrame(first, 0), 2)
+        first.fireClose()
+        vi.advanceTimersByTime(1000)
+        const second = socketAt(opened.sockets, 1)
+        second.fireOpen()
+        second.receive(readyFor(second, 3))
+        const sub = await at('the sub frame after the reconnect', second.sentFrame((frame) => frame.t === 'sub'))
+        // The row `b` of another user in the same snapshot changes the query in the tick of the snapshot (the row `a` shows
+        // the same values under the overlay and makes no event).
+        const synced = () => [a, b].every((row) => opened.notes.base.get(row.id)?.title === row.title)
+        const atSynced: unknown[] = []
+        const shownSynced = untilChanged([query], () => {
+            const ready = synced()
+            if (ready) atSynced.push(opened.notes.get(a.id)?.$hasPendingWrites)
+            return ready
+        })
+        // The state that a reaction to the wait sees when it resolves: the next step of a test after the wait.
+        const atShown: unknown[] = []
+        const shown = untilServerShown(query, opened.queue, synced).then(() => {
+            atShown.push(opened.notes.get(a.id)?.$hasPendingWrites)
+        })
+        second.receive({ t: 'snapshot', sub: sub.id, rows: [a, b], seq: 3, expanded: [] })
+        await at('the server rows', shownSynced)
+        await at('the server rows shown with no overlay', shown)
+        expect(atSynced, 'the server row is in the collection before the overlay goes').toEqual([true])
+        expect(atShown, 'when the wait resolves, the overlay has ended').toEqual([false])
         expect(rowIn(query, a.id)).toMatchObject({ _version: 1, $hasPendingWrites: false })
     })
 
