@@ -86,6 +86,8 @@ fn oidc_id_token_checks() {
         ("exp 61 s in the past", key.sign(&with("exp", json!(NOW - 61))), IdTokenFault::Expired),
         ("no exp", key.sign(&with("exp", Value::Null)), IdTokenFault::Expired),
         ("iat 11 minutes old", key.sign(&with("iat", json!(NOW - 11 * 60))), IdTokenFault::IssuedAt),
+        ("iat 61 s in the future", key.sign(&with("iat", json!(NOW + 61))), IdTokenFault::IssuedAt),
+        ("one audience and the azp of another client", key.sign(&with("azp", json!("another-client"))), IdTokenFault::Azp),
         ("a wrong nonce", key.sign(&with("nonce", json!("another nonce"))), IdTokenFault::Nonce),
         ("no nonce", key.sign(&with("nonce", Value::Null)), IdTokenFault::Nonce),
         ("an empty sub", key.sign(&with("sub", json!(""))), IdTokenFault::Subject),
@@ -100,8 +102,15 @@ fn oidc_id_token_checks() {
     let rs256 = vec!["RS256".to_string()];
     let not_named = Expected { algs: &rs256, ..expected };
     assert_eq!(verify(&key.sign(&claims()), &keys, &not_named), Err(IdTokenFault::Alg), "an alg that the metadata does not name");
+    // A key whose JWK names another algorithm than the header (review 32, item 4: M5).
+    let mut labelled = key.jwk();
+    labelled.common.key_algorithm = Some(jsonwebtoken::jwk::KeyAlgorithm::ES256);
+    let labelled = JwkSet { keys: vec![labelled] };
+    assert_eq!(verify(&key.sign(&claims()), &labelled, &expected), Err(IdTokenFault::Alg), "the JWK names another alg");
     // The edges that pass.
     for (what, claims) in [
+        ("iat 59 s in the future", with("iat", json!(NOW + 59))),
+        ("one audience and the azp of the client", with("azp", json!(CLIENT))),
         ("exp 59 s in the past", with("exp", json!(NOW - 59))),
         ("iat 10 minutes old", with("iat", json!(NOW - 10 * 60))),
         ("two audiences and the right azp", two_right_azp),
@@ -178,6 +187,32 @@ async fn jwks_refetch_for_unknown_kid() {
     assert_eq!(provider.requests("/jwks"), 3, "a known kid makes no request");
 }
 
+/// Review 32, item 3: a read of the keys for an unknown `kid` is one at a time for each provider, and the others take
+/// its result; a failed read counts as a read, so a failing provider is not asked again for each token in 5 minutes.
+#[tokio::test]
+async fn jwks_refetch_is_single_flight() {
+    let provider = TestProvider::start().await;
+    let (clock, http) = client_of(&provider);
+    let metadata = discover(&http, &provider.issuer(), &clock).await.expect("the document");
+    jwks(&http, &metadata, Some(&provider.kid()), &clock).await.expect("the keys");
+    assert_eq!(provider.requests("/jwks"), 1);
+    provider.add_key("k2");
+    let (first, second) = tokio::join!(jwks(&http, &metadata, Some("k2"), &clock), jwks(&http, &metadata, Some("k2"), &clock));
+    assert!(first.expect("the keys").find("k2").is_some() && second.expect("the keys").find("k2").is_some());
+    assert_eq!(provider.requests("/jwks"), 2, "two unknown kids at once make one request");
+
+    clock.advance(5 * MINUTE);
+    provider.set_jwks_fails(true);
+    let failed = jwks(&http, &metadata, Some("k3"), &clock).await.expect_err("the read fails");
+    assert_eq!(failed.code, "provider_error");
+    assert_eq!(provider.requests("/jwks"), 3);
+    for _ in 0..3 {
+        let kept = jwks(&http, &metadata, Some("k4"), &clock).await.expect("the kept keys");
+        assert!(kept.find("k2").is_some());
+    }
+    assert_eq!(provider.requests("/jwks"), 3, "a failed read counts: no request in the 5 minutes");
+}
+
 /// Spec 20.3 `provider_http_rules`: a redirect is not followed; a body of more than 1 MiB is `provider_error`; an
 /// `http://` URL is refused outside the test provider's origin; a provider that never answers is `provider_error` after
 /// 10 s of the clock.
@@ -194,6 +229,9 @@ async fn provider_http_rules() {
     assert_eq!(provider.requests("/jwks"), 1, "the redirect was not followed");
     let big = http.get_json(&format!("{base}/big")).await.expect_err("a big body");
     assert_eq!(big.code, "provider_error");
+    // Review 32, item 4 (M7): a body of chunks with no Content-Length is cut at the limit too.
+    let streamed = http.get_json(&format!("{base}/big-stream")).await.expect_err("a big streamed body");
+    assert_eq!(streamed.code, "provider_error");
     let just = http.get_json(&format!("{base}/one-mib")).await.expect("a body of 1 MiB is the limit, not past it");
     assert!(just.is_string());
     // Another http origin, with this client and with a client that allows no http origin.
@@ -454,6 +492,101 @@ async fn provider_remove_needs_force_for_an_only_method() {
     assert_eq!(control["error"]["code"], "last_sign_in_method", "{control}");
     let control = auth.control(&json!({"v": 1, "op": "provider.remove", "args": {"id": "gh2", "force": true}})).await;
     assert_eq!(control["ok"], true, "{control}");
+}
+
+/// The count of the open flows of `provider`.
+fn flows(auth: &TestAuth, provider: &str) -> i64 {
+    let provider = provider.to_string();
+    auth.database()
+        .auth_read(move |conn| conn.query_row("SELECT count(*) FROM _oauth_flows WHERE provider = ?1", [provider], |row| row.get(0)))
+        .expect("the flows")
+}
+
+/// Writes one open flow of `provider`.
+fn open_flow(auth: &TestAuth, provider: &str, n: u8) {
+    let provider = provider.to_string();
+    auth.database()
+        .system_write(Vec::new(), move |tx| {
+            tx.execute(
+                "INSERT INTO _oauth_flows (state_hash, provider, purpose, nonce, verifier, client_challenge, native, expires_at) \
+                 VALUES (?1, ?2, 'sign_in', 'n', 'v', 'c', 0, 9999999999999)",
+                rusqlite::params![vec![n; 32], provider],
+            )?;
+            Ok::<(), ferrobase_data::WriteError>(())
+        })
+        .expect("a flow");
+}
+
+/// Review 32, items 1 and 2 (P7, P8, M13): `provider.set` keeps the stored `enabled`, `scopes` and `apple` when the
+/// args leave them out, so a new secret does not turn a provider on again; a change of a provider and its remove each
+/// delete its open flows, and the flows of another provider stay.
+#[tokio::test]
+async fn provider_set_keeps_fields_and_ends_flows() {
+    let (auth, _provider, _bearer) = admin(SettingsPatch::default()).await;
+    let set = |args: Value| {
+        let auth = &auth;
+        async move { auth.control(&json!({"v": 1, "op": "provider.set", "args": args})).await }
+    };
+    let off =
+        set(json!({"id": "gh", "kind": "github", "clientId": "c", "clientSecret": "s", "enabled": false, "scopes": "read:user"})).await;
+    assert_eq!(off["ok"], true, "{off}");
+    assert_eq!(set(json!({"id": "other", "kind": "github", "clientId": "c", "clientSecret": "s"})).await["ok"], true);
+    open_flow(&auth, "gh", 1);
+    open_flow(&auth, "other", 2);
+    let again = set(json!({"id": "gh", "kind": "github", "clientId": "c", "clientSecret": "s2"})).await;
+    assert_eq!((again["result"]["enabled"].clone(), again["result"]["scopes"].clone()), (json!(false), json!("read:user")), "{again}");
+    let config = auth.http().get("/api/auth/config").await.json();
+    assert_eq!(config["providers"], json!([{"id": "other", "kind": "github", "name": "other"}]), "still off: {config}");
+    assert_eq!((flows(&auth, "gh"), flows(&auth, "other")), (0, 1), "a change ends the provider's open flows");
+    let on = set(json!({"id": "gh", "kind": "github", "clientId": "c", "enabled": true})).await;
+    assert_eq!(on["result"]["enabled"], true, "{on}");
+    open_flow(&auth, "gh", 3);
+    let removed = auth.control(&json!({"v": 1, "op": "provider.remove", "args": {"id": "gh"}})).await;
+    assert_eq!(removed["ok"], true, "{removed}");
+    assert_eq!((flows(&auth, "gh"), flows(&auth, "other")), (0, 1), "a remove ends the provider's open flows");
+}
+
+/// Review 32, item 4 (M14): the provider ops check the actor again inside the write. An actor value that says
+/// superuser for a user who is not one is `forbidden`. The positive control: the same with a superuser.
+#[tokio::test]
+async fn provider_ops_check_the_superuser_in_the_write() {
+    let (auth, _provider, _bearer) = admin(SettingsPatch::default()).await;
+    let member = auth.make_user("member").await;
+    let signed = auth.sign_in(&member).await;
+    let claimed = ferrobase_auth::Actor::User {
+        id: member.id.clone().into(),
+        session: signed.session.clone(),
+        superuser: true,
+        role: "member".to_string(),
+        api_token: false,
+    };
+    let args = |id: &str| {
+        serde_json::from_value::<ferrobase_auth::oidc::providers::ProviderArgs>(
+            json!({"id": id, "kind": "github", "clientId": "c", "clientSecret": "s"}),
+        )
+        .expect("the args")
+    };
+    let refused = auth.auth().provider_set(&claimed, args("gh")).await.expect_err("not a superuser");
+    assert_eq!(refused.code, "forbidden");
+    assert_eq!(
+        auth.control(&json!({"v": 1, "op": "provider.set", "args": {"id": "gh", "kind": "github", "clientId": "c", "clientSecret": "s"}}))
+            .await["ok"],
+        true
+    );
+    let refused = auth.auth().provider_remove(&claimed, "gh", false).expect_err("not a superuser");
+    assert_eq!(refused.code, "forbidden");
+    assert_eq!(auth.auth().providers().expect("the rows").len(), 1, "the row stays");
+}
+
+/// Review 32, item 5: an `oidc` issuer that the client may not reach (plain HTTP) is `invalid_request` before any
+/// request. The positive control: the test provider's own origin.
+#[tokio::test]
+async fn an_http_issuer_is_invalid_request() {
+    let (auth, provider, bearer) = admin(SettingsPatch::default()).await;
+    let body = |issuer: &str| json!({"kind": "oidc", "name": "x", "issuer": issuer, "clientId": "c", "clientSecret": "s", "enabled": true});
+    let refused = put(&auth, &bearer, "plain", &body("http://id.example.test")).await;
+    assert_eq!((refused.status, code(&refused).as_str()), (400, "invalid_request"), "{refused:?}");
+    assert_eq!(put(&auth, &bearer, "plain", &body(&provider.issuer())).await.status, 200);
 }
 
 /// Spec 20.1 `microsoft_common_is_refused`: an issuer of Microsoft's `common` (and `organizations`, `consumers`)

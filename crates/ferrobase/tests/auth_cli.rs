@@ -409,6 +409,20 @@ fn cli_provider() {
             "",
         ));
         assert_eq!(set["clientId"], "c2", "{path}");
+        // Review 32, item 1: `--disabled` and `--enabled`; a set with neither keeps the stored state.
+        let secret = ["--client-secret-file", file_arg.as_str(), "--json"];
+        let with = |more: &[&str]| -> Vec<String> {
+            ["provider", "set", "gh2", "--kind", "github", "--client-id", "c2"]
+                .iter()
+                .chain(more)
+                .chain(&secret)
+                .map(ToString::to_string)
+                .collect()
+        };
+        let run = |args: Vec<String>| ok(&auth(data, &args.iter().map(String::as_str).collect::<Vec<_>>(), ""));
+        assert_eq!(run(with(&["--disabled"]))["enabled"], false, "{path}");
+        assert_eq!(run(with(&[]))["enabled"], false, "{path}: a new secret keeps it off");
+        assert_eq!(run(with(&["--enabled"]))["enabled"], true, "{path}");
         let listed = ok(&auth(data, &["provider", "list", "--json"], ""));
         let ids: Vec<&str> = listed["providers"].as_array().expect("providers").iter().map(|p| p["id"].as_str().expect("id")).collect();
         assert_eq!(ids, ["gh", "gh2"], "{path}");

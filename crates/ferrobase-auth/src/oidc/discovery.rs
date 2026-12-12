@@ -95,6 +95,24 @@ pub async fn discover(http: &ProviderHttp, issuer: &str, clock: &dyn Clock) -> A
     Ok(metadata)
 }
 
+/// What the cache of the key set at `place` gives for `kid` at `now`.
+enum Kept {
+    /// The kept set: it is fresh, and it has `kid` or may not be read again yet.
+    Use(Arc<JwkSet>),
+    /// The kept set is fresh but lacks `kid`, and a read again is allowed.
+    ReadAgain,
+    /// No fresh set.
+    None,
+}
+
+fn kept_keys(http: &ProviderHttp, place: &str, kid: Option<&str>, now: i64) -> Kept {
+    let cache = http.keys.lock().unwrap_or_else(PoisonError::into_inner);
+    let Some(cached) = cache.get(place).filter(|cached| fresh(cached.at, now, KEEP_MS)) else { return Kept::None };
+    let known = kid.is_none_or(|kid| cached.keys.find(kid).is_some());
+    let may_read = cached.refetched_at.is_none_or(|at| !fresh(at, now, REFETCH_MS));
+    if known || !may_read { Kept::Use(cached.keys.clone()) } else { Kept::ReadAgain }
+}
+
 /// The key set of `metadata`. A fresh set is used as it is, unless `kid` is not in it: then the set is read again, at
 /// most one time in [`REFETCH_MS`]. A key that the server cannot read is left out of the set.
 ///
@@ -102,22 +120,32 @@ pub async fn discover(http: &ProviderHttp, issuer: &str, clock: &dyn Clock) -> A
 ///
 /// `provider_error`: the request failed, or the answer has no list `keys`.
 pub async fn jwks(http: &ProviderHttp, metadata: &Metadata, kid: Option<&str>, clock: &dyn Clock) -> AuthResult<Arc<JwkSet>> {
-    let now = clock.now_ms();
     let place = metadata.jwks_uri.as_str().to_string();
-    let mut refetch = false;
-    if let Some(cached) = http.keys.lock().unwrap_or_else(PoisonError::into_inner).get(&place)
-        && fresh(cached.at, now, KEEP_MS)
-    {
-        let known = kid.is_none_or(|kid| cached.keys.find(kid).is_some());
-        let may_read = cached.refetched_at.is_none_or(|at| !fresh(at, now, REFETCH_MS));
-        if known || !may_read {
-            return Ok(cached.keys.clone());
-        }
-        refetch = true;
+    if let Kept::Use(keys) = kept_keys(http, &place, kid, clock.now_ms()) {
+        return Ok(keys);
     }
-    let body = http.get_json(&place).await?;
-    let Some(entries) = body.get("keys").and_then(serde_json::Value::as_array) else {
-        return Err(provider_failed(format!("the key set {place} has no list keys")));
+    // One read of a key set at a time (review 32, item 3): a caller that waited takes the result of the read before it.
+    let gate = http.key_reads.lock().unwrap_or_else(PoisonError::into_inner).entry(place.clone()).or_default().clone();
+    let _held = gate.lock().await;
+    let now = clock.now_ms();
+    let refetch = match kept_keys(http, &place, kid, now) {
+        Kept::Use(keys) => return Ok(keys),
+        Kept::ReadAgain => true,
+        Kept::None => false,
+    };
+    let read = http.get_json(&place).await.and_then(|body| match body.get("keys").and_then(serde_json::Value::as_array) {
+        Some(entries) => Ok(entries.clone()),
+        None => Err(provider_failed(format!("the key set {place} has no list keys"))),
+    });
+    let entries = match read {
+        Ok(entries) => entries,
+        Err(error) => {
+            // A failed read counts as a read: a failing provider is not asked again for each token.
+            if refetch && let Some(cached) = http.keys.lock().unwrap_or_else(PoisonError::into_inner).get_mut(&place) {
+                cached.refetched_at = Some(now);
+            }
+            return Err(error);
+        }
     };
     // A key of a type that the server does not read is left out: the provider may publish more kinds of keys.
     let keys = entries.iter().filter_map(|entry| serde_json::from_value(entry.clone()).ok()).collect();

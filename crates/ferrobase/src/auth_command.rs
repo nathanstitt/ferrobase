@@ -303,6 +303,13 @@ pub enum ProviderCommand {
         /// The scopes, separated by spaces.
         #[arg(long)]
         scopes: Option<String>,
+        /// Users can sign in with the provider. With neither --enabled nor --disabled, a new provider is enabled and a
+        /// stored one keeps its state.
+        #[arg(long, conflicts_with = "disabled")]
+        enabled: bool,
+        /// Users cannot sign in with the provider.
+        #[arg(long)]
+        disabled: bool,
     },
     /// Delete a provider and the links of users to it. It is refused when the provider is the only sign-in method of a
     /// user, unless --force.
@@ -375,7 +382,19 @@ fn read_secret_file(path: &Path) -> anyhow::Result<Zeroizing<String>> {
 /// The request of a `provider` command, with the client secret of stdin or the file.
 fn provider_request(command: &ProviderCommand) -> anyhow::Result<(String, Value)> {
     match command {
-        ProviderCommand::Set { id, kind, issuer, client_id, client_secret_stdin, client_secret_file, name, scopes, .. } => {
+        ProviderCommand::Set {
+            id,
+            kind,
+            issuer,
+            client_id,
+            client_secret_stdin,
+            client_secret_file,
+            name,
+            scopes,
+            enabled,
+            disabled,
+            ..
+        } => {
             let secret = match (client_secret_stdin, client_secret_file) {
                 (true, _) => read_stdin("client secret")?,
                 (false, Some(path)) => read_secret_file(path)?,
@@ -386,6 +405,9 @@ fn provider_request(command: &ProviderCommand) -> anyhow::Result<(String, Value)
                 if let Some(value) = value {
                     args[key] = Value::from(value.as_str());
                 }
+            }
+            if *enabled || *disabled {
+                args["enabled"] = Value::Bool(*enabled);
             }
             Ok(("provider.set".into(), args))
         }
@@ -497,7 +519,7 @@ pub async fn run(command: AuthCommand) -> anyhow::Result<Outcome> {
             Err(answer) => return Ok(outcome(&command, &answer, common.json)),
         }
     }
-    let line = json!({"v": control::VERSION, "op": op, "args": args});
+    let mut line = json!({"v": control::VERSION, "op": op, "args": args});
     // True when the op may have run with no answer back: the socket failed after the request could be sent.
     let mut answer_lost = false;
     let mut answer = match control::reach(&common.data) {
@@ -518,10 +540,22 @@ pub async fn run(command: AuthCommand) -> anyhow::Result<Outcome> {
         }
         Err(error) => failure(error.code, &error.message),
     };
+    scrub_secrets(&mut line);
     if let Some(path) = key_out_written {
         tell_key_out_fate(&mut answer, path, answer_lost);
     }
     Ok(outcome(&command, &answer, common.json))
+}
+
+/// Takes each secret out of the args of the request `line` and erases its text (review 32, item 5): the request goes
+/// out as a zeroized line, and the copy in the JSON value goes the same way.
+fn scrub_secrets(line: &mut Value) {
+    let Some(args) = line.get_mut("args").and_then(Value::as_object_mut) else { return };
+    for key in ["clientSecret", "password", "passwordHash", "key"] {
+        if let Some(Value::String(text)) = args.remove(key) {
+            drop(Zeroizing::new(text));
+        }
+    }
 }
 
 /// Adds to a failed answer of `rotate-master-key --to-env` what the `--key-out` file is now (review 13, item 3). The

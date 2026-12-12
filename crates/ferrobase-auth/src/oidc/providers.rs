@@ -203,9 +203,30 @@ struct Checked {
     issuer: String,
     client_id: String,
     secret: Option<Zeroizing<String>>,
+    /// `None`: the stored value (review 32, item 1).
     apple: Option<String>,
+    /// `None`: the stored value, else the default of the kind.
+    scopes: Option<String>,
+    /// `None`: the stored value, else true.
+    enabled: Option<bool>,
+}
+
+/// The stored fields of a row that [`Auth::provider_set`] keeps when the args leave them out.
+struct Stored {
+    name: String,
+    secret: bool,
+    kind: String,
     scopes: String,
     enabled: bool,
+    apple: Option<String>,
+}
+
+/// The default scopes of a kind: `openid` for `oidc`, none for `github`.
+fn default_scopes(kind: ProviderKind) -> String {
+    match kind {
+        ProviderKind::Oidc => "openid".to_string(),
+        ProviderKind::Github => String::new(),
+    }
 }
 
 fn check(args: ProviderArgs) -> AuthResult<Checked> {
@@ -235,14 +256,11 @@ fn check(args: ProviderArgs) -> AuthResult<Checked> {
         (ProviderKind::Github, Some(issuer)) if issuer == GITHUB_ISSUER => issuer,
         (ProviderKind::Github, Some(_)) => return Err(invalid(format!("a github provider has the fixed issuer {GITHUB_ISSUER}"))),
     };
-    let scopes = match (kind, scopes) {
-        (_, Some(scopes)) => scopes,
-        (ProviderKind::Oidc, None) => "openid".to_string(),
-        (ProviderKind::Github, None) => String::new(),
-    };
-    check_scopes(&scopes)?;
-    if kind == ProviderKind::Oidc && !scopes.split(' ').any(|scope| scope == "openid") {
-        return Err(invalid("the scopes of an oidc provider must have openid"));
+    if let Some(scopes) = &scopes {
+        check_scopes(scopes)?;
+        if kind == ProviderKind::Oidc && !scopes.split(' ').any(|scope| scope == "openid") {
+            return Err(invalid("the scopes of an oidc provider must have openid"));
+        }
     }
     let apple = match apple {
         Some(fields) => {
@@ -254,7 +272,7 @@ fn check(args: ProviderArgs) -> AuthResult<Checked> {
         }
         None => None,
     };
-    Ok(Checked { id, kind, name, issuer, client_id, secret: client_secret, apple, scopes, enabled: enabled.unwrap_or(true) })
+    Ok(Checked { id, kind, name, issuer, client_id, secret: client_secret, apple, scopes, enabled })
 }
 
 /// The row of `row` as a [`Provider`].
@@ -299,6 +317,11 @@ impl Auth {
         let checked = check(args)?;
         if checked.kind == ProviderKind::Oidc {
             let http = self.provider_http()?;
+            // An issuer that the client may not reach (plain HTTP) is the caller's error, before any request (review 32,
+            // item 5).
+            if !Url::parse(&checked.issuer).is_ok_and(|url| http.allows(&url)) {
+                return Err(invalid("issuer must be an https URL"));
+            }
             let metadata = discover(&http, &checked.issuer, self.timer.as_ref()).await?;
             if !metadata.id_token_algs.iter().any(|alg| ALGORITHMS.contains(&alg.as_str())) {
                 return Err(provider_failed(format!(
@@ -317,18 +340,37 @@ impl Auth {
                 let actor = actor_in(tx, &actor, now).map_err(|error| kept.refuse(error))?;
                 superuser_only(&actor).map_err(|error| kept.refuse(error))?;
                 let Checked { id, kind, name, issuer, client_id, secret, apple, scopes, enabled } = checked;
-                let existing: Option<(String, bool)> = tx
-                    .query_row("SELECT name, client_secret IS NOT NULL FROM _oauth_providers WHERE id = ?1", [&id], |row| {
-                        Ok((row.get(0)?, row.get(1)?))
-                    })
+                let existing: Option<Stored> = tx
+                    .query_row(
+                        "SELECT name, client_secret IS NOT NULL, kind, scopes, enabled, apple FROM _oauth_providers WHERE id = ?1",
+                        [&id],
+                        |row| {
+                            Ok(Stored {
+                                name: row.get(0)?,
+                                secret: row.get(1)?,
+                                kind: row.get(2)?,
+                                scopes: row.get(3)?,
+                                enabled: row.get(4)?,
+                                apple: row.get(5)?,
+                            })
+                        },
+                    )
                     .optional()?;
-                if secret.is_none() && !env_secret && !existing.as_ref().is_some_and(|(_, stored)| *stored) {
+                if secret.is_none() && !env_secret && !existing.as_ref().is_some_and(|stored| stored.secret) {
                     let variable = crate::settings::AuthSettings::provider_secret_env(&id);
                     return Err(kept.refuse(invalid(format!(
                         "the provider {id} has no client secret: give clientSecret, or set {variable} in the environment"
                     ))));
                 }
-                let name = name.or_else(|| existing.map(|(name, _)| name)).unwrap_or_else(|| id.clone());
+                // A field that the args leave out keeps its stored value (review 32, item 1): a new secret does not turn
+                // a provider on again. A change of the kind takes the defaults of the new kind.
+                let same_kind = existing.as_ref().filter(|stored| stored.kind == kind.text());
+                let scopes = scopes.or_else(|| same_kind.map(|stored| stored.scopes.clone())).unwrap_or_else(|| default_scopes(kind));
+                let apple = apple.or_else(|| same_kind.and_then(|stored| stored.apple.clone()));
+                let enabled = enabled.or_else(|| existing.as_ref().map(|stored| stored.enabled)).unwrap_or(true);
+                let name = name.or_else(|| existing.map(|stored| stored.name)).unwrap_or_else(|| id.clone());
+                // A change of a provider ends its open flows (review 32, item 2): a flow keeps the old row's values.
+                tx.execute("DELETE FROM _oauth_flows WHERE provider = ?1", [&id])?;
                 // Sealed on the writer with the key of this moment (plan Correction 22): a rotation cannot miss it.
                 let sealed = match &secret {
                     Some(secret) => Some(

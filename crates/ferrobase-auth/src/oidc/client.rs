@@ -40,6 +40,8 @@ pub struct ProviderHttp {
     timer: Arc<dyn Timer>,
     pub(crate) documents: Mutex<HashMap<String, CachedMetadata>>,
     pub(crate) keys: Mutex<HashMap<String, CachedKeys>>,
+    /// One lock for each key set: one read of it at a time; the others wait and take its result (review 32, item 3).
+    pub(crate) key_reads: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 impl std::fmt::Debug for ProviderHttp {
@@ -66,7 +68,7 @@ impl ProviderHttp {
             ),
             None => None,
         };
-        Ok(ProviderHttp { client, http_origin, timer, documents: Mutex::default(), keys: Mutex::default() })
+        Ok(ProviderHttp { client, http_origin, timer, documents: Mutex::default(), keys: Mutex::default(), key_reads: Mutex::default() })
     }
 
     /// True when a request may go to `url`: HTTPS with a host, or plain HTTP of the one allowed origin.

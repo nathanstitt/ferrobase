@@ -96,6 +96,8 @@ struct ProviderState {
     keys: Mutex<Vec<TestKey>>,
     requests: Mutex<HashMap<String, usize>>,
     hang: tokio::sync::Notify,
+    /// True when `/jwks` answers 500.
+    jwks_fails: std::sync::atomic::AtomicBool,
 }
 
 /// A test OIDC provider on a free port of 127.0.0.1. Dropping it stops the server.
@@ -130,6 +132,7 @@ impl TestProvider {
             keys: Mutex::new(vec![TestKey::new("k1")]),
             requests: Mutex::default(),
             hang: tokio::sync::Notify::new(),
+            jwks_fails: std::sync::atomic::AtomicBool::new(false),
         });
         let app = Router::new().fallback(answer).with_state(state.clone());
         let task = tokio::spawn(async move {
@@ -195,6 +198,11 @@ impl TestProvider {
     pub async fn hang_reached(&self) {
         self.state.hang.notified().await;
     }
+
+    /// From now on `/jwks` answers 500 when `fails`.
+    pub fn set_jwks_fails(&self, fails: bool) {
+        self.state.jwks_fails.store(fails, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 /// Each path of the provider.
@@ -218,6 +226,23 @@ async fn answer(State(state): State<Arc<ProviderState>>, uri: Uri) -> Response {
                 "token_endpoint_auth_methods_supported": ["client_secret_basic", "client_secret_post"],
             }))
             .into_response()
+        }
+        "/jwks" if state.jwks_fails.load(std::sync::atomic::Ordering::SeqCst) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        // A JSON string of more than 1 MiB in chunks, with no Content-Length.
+        "/big-stream" => {
+            let last = BODY_LIMIT / 4096;
+            let chunks = (0..=last).map(move |n| {
+                let mut chunk = vec![b'a'; 4096];
+                if n == 0 {
+                    chunk[0] = b'"';
+                }
+                if n == last {
+                    chunk[4095] = b'"';
+                }
+                Ok::<_, std::io::Error>(axum::body::Bytes::from(chunk))
+            });
+            ([(header::CONTENT_TYPE, "application/json")], axum::body::Body::from_stream(futures_util::stream::iter(chunks)))
+                .into_response()
         }
         "/jwks" => {
             let keys: Vec<TestKey> = state.keys.lock().unwrap_or_else(PoisonError::into_inner).clone();
