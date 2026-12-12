@@ -940,9 +940,11 @@ impl DevSession {
         let lock = Arc::new(lock_data_dir(&data)?);
         tracing::info!(data = %data.display(), "data directory locked");
         // The public URL of dev is its own address unless `--public-url` gave one (1c spec 24: the origin of the cookie
-        // and of the checks of the auth routes).
+        // and of the checks of the auth routes). Port 0 (a free port) is not known yet and is not a port of an origin:
+        // the URL then has no port. A local origin may open a socket on any port.
         if !settings.auth.flags.iter().any(|(key, _)| key == "http.publicUrl") {
-            settings.auth.flags.push(("http.publicUrl".to_string(), format!("http://127.0.0.1:{port}")));
+            let url = if port == 0 { "http://127.0.0.1".to_string() } else { format!("http://127.0.0.1:{port}") };
+            settings.auth.flags.push(("http.publicUrl".to_string(), url));
         }
         let timer: Arc<dyn ferrobase_sync::time::Timer> = Arc::new(ferrobase_sync::time::SystemTimer);
         let auth = Arc::new(crate::auth_start(&app, &data, None, &settings.auth, timer, &mut settings.sync.allowed_origins)?);

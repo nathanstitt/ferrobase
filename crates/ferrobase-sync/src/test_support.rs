@@ -136,7 +136,8 @@ impl TestAuthenticator {
         let users = CollectionName::parse("users").map_err(|failure| AuthRefusal::Storage(failure.to_string()))?;
         let lookup = User::server(user.into(), String::new());
         let own = Expr::Eq(Box::new(Expr::Field("id".into())), Box::new(Expr::Value(Scalar::Text(user.to_string()))));
-        let snapshot = database.query(&lookup, &users, Some(&own)).map_err(|failure| AuthRefusal::Storage(failure.to_string()))?;
+        let snapshot =
+            database.query(&lookup, &users, Some(&own)).map_err(|failure| AuthRefusal::of_read("the user cannot be read", &failure))?;
         Ok(snapshot.rows.into_iter().next().and_then(|mut row| match row.remove("role") {
             Some(ferrobase_data::Value::Text(role)) => Some(role),
             _ => None,

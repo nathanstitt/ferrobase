@@ -3607,9 +3607,12 @@ fn writer_loop(
                     }
                     (Ok(()), Err(error)) => Err(WriterError::Columns(error)),
                 };
-                // The closure may have set another authorizer, or none: the chain is set again, with the guard when the
-                // auth crate gave it (spec 5.5 of 1c; the chain of 3a).
-                crate::guard::install_chain(&conn, guard, &scope);
+                // The closure may have set another authorizer, or none: once the auth crate gave the guard, the chain is
+                // set again with the guard as its layer (spec 5.5 of 1c; the chain of 3a). With no guard the chain stays
+                // as the closures left it: a layer that a closure installed stays for later statements.
+                if guard.is_some() {
+                    crate::guard::install_chain(&conn, guard, &scope);
+                }
                 // Raw SQL makes no commit, so the changes of `users` that its triggers wrote go now (ruling R-f).
                 changes_after(&conn, Auth { guard: guard.as_ref(), scope: &scope, again: &again }, mark, &*on_user_changes);
                 let _ = done.send(status);

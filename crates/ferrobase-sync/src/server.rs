@@ -2559,9 +2559,14 @@ impl Connection {
             AuthRefusal::TokenExpired => "the access token expired: get a new token".to_string(),
             AuthRefusal::SessionEnded => "the session ended: sign in again".to_string(),
             AuthRefusal::UserDisabled => "the user is disabled".to_string(),
+            // The detail of a failed read goes to the log only (review M2 of 3a): the client gets a fixed message.
             AuthRefusal::Storage(message) => {
                 tracing::error!(error = %message, "the token cannot be checked");
-                return vec![error("storage", message.clone(), id)];
+                return vec![error("storage", HELLO_STORAGE_MESSAGE, id)];
+            }
+            AuthRefusal::Busy => {
+                tracing::warn!("a stop round stopped the read of a token; the client gets server_busy");
+                return vec![error("server_busy", HELLO_BUSY_MESSAGE, id)];
             }
         };
         tracing::debug!(code, "refused");
@@ -2569,7 +2574,7 @@ impl Connection {
         self.close_with = match refusal {
             AuthRefusal::InvalidToken | AuthRefusal::TokenExpired => Some((CLOSE_AUTH, code)),
             AuthRefusal::SessionEnded | AuthRefusal::UserDisabled => Some((CLOSE_SESSION_ENDED, code)),
-            AuthRefusal::Storage(_) => None,
+            AuthRefusal::Storage(_) | AuthRefusal::Busy => None,
         };
         vec![error(code, message, id)]
     }

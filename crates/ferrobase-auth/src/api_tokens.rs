@@ -319,7 +319,7 @@ impl Auth {
                 )
                 .optional()
             })
-            .map_err(|error| AuthRefusal::Storage(format!("the API token cannot be read: {error}")))?;
+            .map_err(|error| AuthRefusal::of_read("the API token cannot be read", &error))?;
         let Some((hash, user, scopes, expires_at, revoked, last_used_at, account)) = row else { return Err(AuthRefusal::InvalidToken) };
         let expected = random::sha256(text);
         if !bool::from(expected.as_slice().ct_eq(hash.as_slice())) || revoked || expires_at.is_some_and(|end| end <= now) {

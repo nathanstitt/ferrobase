@@ -740,7 +740,8 @@ mod tests {
             username: None,
             role: "member".into(),
             superuser: false,
-            password: None,
+            // The user needs one way in; the test signs it in with a session of the system, not with the password.
+            password: Some("the password of the user of a backend test".into()),
             password_hash: None,
             invite: None,
         };

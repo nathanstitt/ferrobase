@@ -172,7 +172,7 @@ impl Authenticator for AuthAuthenticator {
         let row = auth
             .db
             .auth_read(move |conn| read_session(conn, &sid))
-            .map_err(|error| AuthRefusal::Storage(format!("the session cannot be read: {error}")))?;
+            .map_err(|error| AuthRefusal::of_read("the session cannot be read", &error))?;
         let Some(row) = row else { return Err(AuthRefusal::InvalidToken) };
         if row.user != claims.sub || row.kind != claims.knd {
             return Err(AuthRefusal::InvalidToken);

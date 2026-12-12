@@ -5,5 +5,5 @@ import type { Address, Fields } from 'ferrobase:server'
 export const fields = {
     'notes/items': fieldRefs('notes/items', ['id', 'title', 'n', 'done', 'owner', 'secret', 'note']),
     'notes/members': fieldRefs('notes/members', ['id', 'user', 'item']),
-    users: fieldRefs('users', ['id', 'role']),
+    users: fieldRefs('users', ['id', 'name', 'role', 'email', 'username', 'email_verified', 'disabled', 'superuser']),
 } as unknown as { readonly [A in Address]: Fields<A> }

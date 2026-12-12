@@ -109,8 +109,10 @@ pub enum AuthRefusal {
     SessionEnded,
     /// The user is disabled (`user_disabled`).
     UserDisabled,
-    /// A database error (`storage`).
+    /// A database error (`storage`). The text is for the log only; the client gets a fixed message.
     Storage(String),
+    /// A read that a stop round of the WAL ceiling stopped (`server_busy`, spec 8.10 of 3a): the client connects again.
+    Busy,
 }
 
 impl AuthRefusal {
@@ -123,6 +125,17 @@ impl AuthRefusal {
             AuthRefusal::SessionEnded => "session_ended",
             AuthRefusal::UserDisabled => "user_disabled",
             AuthRefusal::Storage(_) => "storage",
+            AuthRefusal::Busy => "server_busy",
+        }
+    }
+
+    /// The refusal of a read of the database for a token that failed with `error`: [`AuthRefusal::Busy`] for a read that
+    /// a stop round stopped, else [`AuthRefusal::Storage`] with `what` and the error.
+    #[must_use]
+    pub fn of_read(what: &str, error: &ferrobase_data::QueryError) -> AuthRefusal {
+        match error {
+            ferrobase_data::QueryError::Stopped => AuthRefusal::Busy,
+            other => AuthRefusal::Storage(format!("{what}: {other}")),
         }
     }
 }

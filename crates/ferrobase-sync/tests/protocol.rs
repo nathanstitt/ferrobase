@@ -823,7 +823,7 @@ async fn a_hello_whose_read_a_stop_round_stopped_gets_server_busy_with_a_fixed_m
     for script in [&[true][..], &[false, true]] {
         server.database.script_reads_for_tests(script);
         let mut client = Client::connect_raw(server.port).await;
-        let error = hello_error(&mut client, &test_id("alice")).await;
+        let error = hello_error(&mut client, &token("alice")).await;
         assert_eq!(
             (error["t"].as_str(), error["code"].as_str(), error["message"].as_str()),
             (Some("error"), Some("server_busy"), Some("the server is busy; connect again")),
@@ -831,7 +831,7 @@ async fn a_hello_whose_read_a_stop_round_stopped_gets_server_busy_with_a_fixed_m
         );
     }
     let mut client = Client::connect_raw(server.port).await;
-    assert_eq!(hello_error(&mut client, &test_id("alice")).await["t"], "ready");
+    assert_eq!(hello_error(&mut client, &token("alice")).await["t"], "ready");
 }
 
 #[tokio::test]
@@ -952,9 +952,9 @@ async fn a_client_cannot_insert_update_or_delete_a_user() {
     ];
     for (n, ops) in attempts.into_iter().enumerate() {
         let result = alice.write(&format!("w{n}"), ops).await;
-        // Bob's row is one that alice cannot read: its delete is `not_found` (no existence oracle).
-        let code = if n == 5 { "not_found" } else { "rule_denied" };
-        assert_eq!((result["ok"].clone(), result["error"]["code"].clone()), (json!(false), json!(code)), "{n}: {result}");
+        // Each signed-in user reads the id and the name of each row of `users` (the core schema of 1c), so a delete of
+        // Bob's row is `rule_denied` too: the row exists for alice.
+        assert_eq!((result["ok"].clone(), result["error"]["code"].clone()), (json!(false), json!("rule_denied")), "{n}: {result}");
     }
     alice.send(json!({"t": "sub", "id": "s1", "collection": "users", "where": null})).await;
     let snapshot = alice.next().await;

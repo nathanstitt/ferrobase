@@ -36,7 +36,7 @@ import type { Address, Fields } from 'ferrobase:server'
 export const fields = {
     'notes/authors': fieldRefs('notes/authors', ['id', 'name', 'user', 'note_count']),
     'notes/notes': fieldRefs('notes/notes', ['id', 'title', 'private', 'owner', 'author']),
-    users: fieldRefs('users', ['id', 'role']),
+    users: fieldRefs('users', ['id', 'name', 'role', 'email', 'username', 'email_verified', 'disabled', 'superuser']),
 } as unknown as { readonly [A in Address]: Fields<A> }
 ";
 

@@ -367,6 +367,12 @@ pub(crate) fn refusal(refusal: &AuthRefusal) -> AuthError {
         AuthRefusal::SessionEnded => AuthError::new("session_ended", 401, "the session ended"),
         AuthRefusal::UserDisabled => user_disabled(),
         AuthRefusal::Storage(message) => AuthError::storage(message.clone()),
+        // A read that a stop round of the WAL ceiling stopped: the caller tries again.
+        AuthRefusal::Busy => {
+            let mut error = AuthError::new("busy", 503, "the server is busy; try again");
+            error.retry_after = Some(1);
+            error
+        }
     }
 }
 

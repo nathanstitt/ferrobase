@@ -109,6 +109,9 @@ pub const ALLOWED_SQL_FUNCTIONS: &[&str] = &[
     "date",
     "datetime",
     "dense_rank",
+    // The scope flag of the guard of part 1c (`guard::AUTH_SCOPE_FUNCTION`): it reads only the flag, which is 0 for each
+    // raw statement. The insert trigger of `users` calls it, so a raw insert of a user is judged by that trigger.
+    "ferrobase_auth_scope",
     "first_value",
     "format",
     "fts5_get_locale",
