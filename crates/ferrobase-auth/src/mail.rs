@@ -28,6 +28,14 @@ pub const MAIL_WORKERS: usize = 2;
 /// The most mails that wait in the queue for a worker; one more is dropped, with the event `mail.dropped`.
 pub const MAIL_QUEUE: usize = 100;
 
+/// The most R22 tasks (the lookup and the row) that run on the blocking pool at one time (the ruling after Task 29).
+/// A request over it gets the same answer and no task.
+pub const OTP_LOOKUPS: usize = 32;
+
+/// The most R22 tasks of one client address (its limit key) at one time, so that one client cannot take each place
+/// of [`OTP_LOOKUPS`] and stop the mail of a user (review 28, item 1).
+pub const OTP_LOOKUPS_PER_CLIENT: usize = 4;
+
 /// What a mail is for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]

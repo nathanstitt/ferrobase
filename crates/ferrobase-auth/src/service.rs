@@ -314,6 +314,9 @@ pub struct Auth {
     /// The held step of the tests in R22: in its task after the answer, before the lookup.
     #[cfg(feature = "test-support")]
     otp_lookup_hold: Mutex<Option<HeldStep>>,
+    /// The gate of the tests in R22: while it is set, each task stops before the lookup until the test drops it.
+    #[cfg(feature = "test-support")]
+    otp_lookup_gate: Mutex<Option<Arc<HeldGate>>>,
     /// The database steps of R23, in their order, for the tests of equal work (review 27, item 1).
     #[cfg(feature = "test-support")]
     otp_steps: Mutex<Vec<&'static str>>,
@@ -342,6 +345,23 @@ impl HeldStep {
     pub(crate) fn wait(self) {
         let _ = self.reached.send(());
         let _ = self.release.recv();
+    }
+}
+
+/// A gate that a test holds for many tasks: each task says that it reached the gate, then waits until the test drops
+/// the release. A dropped release opens the gate for each task, also for a task that comes later.
+#[cfg(feature = "test-support")]
+pub(crate) struct HeldGate {
+    reached: Mutex<std::sync::mpsc::Sender<()>>,
+    release: Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+#[cfg(feature = "test-support")]
+impl HeldGate {
+    /// Says that the gate is reached, and waits for the release.
+    fn wait(&self) {
+        let _ = self.reached.lock().unwrap_or_else(PoisonError::into_inner).send(());
+        let _ = self.release.lock().unwrap_or_else(PoisonError::into_inner).recv();
     }
 }
 
@@ -414,6 +434,8 @@ impl Auth {
             enrol_finish_hold: Mutex::default(),
             #[cfg(feature = "test-support")]
             otp_lookup_hold: Mutex::default(),
+            #[cfg(feature = "test-support")]
+            otp_lookup_gate: Mutex::default(),
             #[cfg(feature = "test-support")]
             otp_steps: Mutex::default(),
             #[cfg(feature = "test-support")]
@@ -671,6 +693,24 @@ impl Auth {
         (reached_rx, release_tx)
     }
 
+    /// Holds each task of R22 before its lookup, until the test drops the second value. The first value gets one
+    /// message for each task that reached the gate.
+    #[cfg(feature = "test-support")]
+    pub fn hold_otp_lookups(&self) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+        let (reached, reached_rx) = std::sync::mpsc::channel();
+        let (release_tx, release) = std::sync::mpsc::channel();
+        let gate = HeldGate { reached: Mutex::new(reached), release: Mutex::new(release) };
+        *self.otp_lookup_gate.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(gate));
+        (reached_rx, release_tx)
+    }
+
+    /// The counts of the R22 tasks so far: the tasks that started on the blocking pool, and the requests that got no
+    /// task because [`crate::mail::OTP_LOOKUPS`] tasks ran (the ruling after Task 29).
+    #[cfg(feature = "test-support")]
+    pub fn otp_lookup_counts(&self) -> (u64, u64) {
+        self.outbox.lookup_counts()
+    }
+
     /// The database steps of R23 since the last call, in their order, and a new empty list (review 27, item 1).
     #[cfg(feature = "test-support")]
     pub fn take_otp_steps(&self) -> Vec<&'static str> {
@@ -689,6 +729,10 @@ impl Auth {
     pub(crate) fn otp_lookup_step(&self) {
         #[cfg(feature = "test-support")]
         {
+            let gate = self.otp_lookup_gate.lock().unwrap_or_else(PoisonError::into_inner).clone();
+            if let Some(gate) = gate {
+                gate.wait();
+            }
             let step = self.otp_lookup_hold.lock().unwrap_or_else(PoisonError::into_inner).take();
             if let Some(step) = step {
                 step.wait();
@@ -805,11 +849,23 @@ impl Auth {
 
     /// Runs `work` (the lookup and the row of R22) after the answer, on the blocking pool and outside the mail queue
     /// (the ruling after Task 28): only a real send enters the queue, so a flood of addresses of no user cannot fill
-    /// it. Class G bounds the requests of one client. With no runtime, `work` runs on the caller's thread. The
-    /// receiver fires when `work` ends, also when it panics.
-    pub(crate) fn after_answer(&self, work: impl FnOnce(&Auth) + Send + 'static) -> tokio::sync::oneshot::Receiver<()> {
+    /// it. Class G bounds the requests of one client. At most [`crate::mail::OTP_LOOKUPS`] tasks run at one time, and
+    /// at most [`crate::mail::OTP_LOOKUPS_PER_CLIENT`] of the client address `ip` (the ruling after Task 29): over a
+    /// bound, `work` does not run and the request keeps its answer, so the answer does not show the bound. With no
+    /// runtime, `work` runs on the caller's thread. The receiver fires when `work` ends, also when it panics, or at once
+    /// when `work` does not run.
+    pub(crate) fn after_answer(
+        &self,
+        ip: std::net::IpAddr,
+        work: impl FnOnce(&Auth) + Send + 'static,
+    ) -> tokio::sync::oneshot::Receiver<()> {
         let (done, receiver) = tokio::sync::oneshot::channel();
-        let lookup = crate::mail_queue::MailQueue::lookup(&self.outbox);
+        let client = crate::http::address::limit_key(ip);
+        let Some(lookup) = crate::mail_queue::MailQueue::lookup(&self.outbox, client) else {
+            tracing::warn!("an OTP request got no task: the bound of the lookups is reached");
+            let _ = done.send(());
+            return receiver;
+        };
         match (tokio::runtime::Handle::try_current(), self.arc()) {
             (Ok(runtime), Ok(auth)) => {
                 runtime.spawn_blocking(move || {

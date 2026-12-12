@@ -4,7 +4,7 @@
 use std::time::Duration;
 
 use ferrobase_auth::{
-    mail::{MAIL_QUEUE, MAIL_WORKERS, MailKind},
+    mail::{MAIL_QUEUE, MAIL_WORKERS, MailKind, OTP_LOOKUPS, OTP_LOOKUPS_PER_CLIENT},
     secrets::MacLabel,
     test_support::{Reply, SettingsPatch, TestAuth, TestUser},
     totp,
@@ -522,9 +522,74 @@ async fn an_otp_flood_keeps_the_mail_of_a_user() {
     assert!(otp_mails(&auth, &late.email).await.is_empty(), "the client past its class M limit sends no mail");
 }
 
+/// The R22 answer without its `otpId`: the part that must be equal for each request at one time.
+fn answer_form(reply: &Reply) -> Value {
+    let mut body = reply.json();
+    issued(reply);
+    if let Some(fields) = body.as_object_mut() {
+        fields.remove("otpId");
+    }
+    body
+}
+
+/// Waits until `count` more R22 tasks reached the gate of `TestAuth::hold_otp_lookups`.
+async fn reach(reached: std::sync::mpsc::Receiver<()>, count: usize) -> std::sync::mpsc::Receiver<()> {
+    tokio::task::spawn_blocking(move || {
+        for _ in 0..count {
+            reached.recv().expect("a task reached the gate");
+        }
+        reached
+    })
+    .await
+    .expect("the wait ends")
+}
+
+/// The ruling after Task 29: at most `OTP_LOOKUPS` R22 tasks run on the blocking pool at one time, and at most
+/// `OTP_LOOKUPS_PER_CLIENT` of one client address, so that one client cannot take the tasks of the others (review 28,
+/// item 1). While the tasks are held, each request over a bound gets the same answer (status, fields, end) and no
+/// task; the counters show it. The positive control: after the release, a new request gets its task and its row.
+#[tokio::test]
+async fn otp_lookups_are_bounded() {
+    let auth = TestAuth::start(otp_on().set("http.trustedProxy", "127.0.0.1/32")).await;
+    let (reached, release) = auth.auth().hold_otp_lookups();
+    let ask = |client: String| {
+        let auth = &auth;
+        async move { answer_form(&request_from(auth, &client, "nobody@example.test").await) }
+    };
+    let form = ask("198.51.100.1".to_string()).await;
+    for _ in 1..OTP_LOOKUPS_PER_CLIENT {
+        assert_eq!(ask("198.51.100.1".to_string()).await, form);
+    }
+    let reached = reach(reached, OTP_LOOKUPS_PER_CLIENT).await;
+    assert_eq!(ask("198.51.100.1".to_string()).await, form, "the same answer over the share of a client");
+    let share = u64::try_from(OTP_LOOKUPS_PER_CLIENT).expect("a count");
+    assert_eq!(auth.auth().otp_lookup_counts(), (share, 1), "(tasks, requests with no task): one client over its share");
+    for n in 0..OTP_LOOKUPS - OTP_LOOKUPS_PER_CLIENT {
+        assert_eq!(ask(format!("198.51.101.{n}")).await, form);
+    }
+    let reached = reach(reached, OTP_LOOKUPS - OTP_LOOKUPS_PER_CLIENT).await;
+    let over = 8;
+    for n in 0..over {
+        assert_eq!(ask(format!("198.51.102.{n}")).await, form, "the same answer over the bound");
+    }
+    let bound = u64::try_from(OTP_LOOKUPS).expect("a count");
+    assert_eq!(auth.auth().otp_lookup_counts(), (bound, 1 + over), "(tasks, requests with no task) over the bound");
+    drop(release);
+    drop(reached);
+    auth.auth().otp_requests_settled().await;
+    let rows =
+        || auth.database().auth_read(|conn| conn.query_row("SELECT count(*) FROM _otp", [], |row| row.get::<_, i64>(0))).expect("a read");
+    assert_eq!(rows(), i64::try_from(OTP_LOOKUPS).expect("a count"), "a row for each task, none for a request with no task");
+    assert_eq!(ask("198.51.100.1".to_string()).await, form);
+    auth.auth().otp_requests_settled().await;
+    assert_eq!(auth.auth().otp_lookup_counts(), (bound + 1, 1 + over), "the positive control: a task after the release");
+    assert_eq!(rows(), i64::try_from(OTP_LOOKUPS + 1).expect("a count"));
+}
+
 /// The ruling after Task 28: R22 stores the row of an unknown address with no mail job, so a flood of unknown
 /// addresses takes no place in the mail queue. With each mail worker held, each R22 of the flood stores its row, no
-/// job is dropped, and a mail after the flood goes when the workers are free.
+/// job is dropped, and a mail after the flood goes when the workers are free. Each request waits for the task of the one
+/// before it, so that no request meets the bound of the lookups (the ruling after Task 29; `otp_lookups_are_bounded`).
 #[tokio::test]
 async fn unknown_otp_requests_take_no_queue_place() {
     let auth = TestAuth::start(otp_on()).await;
@@ -544,8 +609,9 @@ async fn unknown_otp_requests_take_no_queue_place() {
     let flood = MAIL_QUEUE + 50;
     for _ in 0..flood {
         issued(&request(&auth, "nobody@example.test").await);
+        auth.auth().otp_requests_settled().await;
     }
-    auth.auth().otp_requests_settled().await;
+    assert_eq!(auth.auth().otp_lookup_counts().1, 0, "no request met the bound of the lookups");
     let rows: i64 = auth
         .database()
         .auth_read(|conn| conn.query_row("SELECT count(*) FROM _otp WHERE user IS NULL", [], |row| row.get(0)))

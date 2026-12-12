@@ -6,7 +6,7 @@
 //! The workers hold the service only while a job runs (a `Weak`), so a queue that waits does not keep the service, and
 //! its database, open.
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     panic::AssertUnwindSafe,
     sync::{
         Arc, Condvar, Mutex, PoisonError, Weak,
@@ -14,9 +14,11 @@ use std::{
     },
 };
 
+use ipnet::IpNet;
+
 use crate::{
     AuthError, AuthResult,
-    mail::{MAIL_QUEUE, MAIL_WORKERS, MailKind},
+    mail::{MAIL_QUEUE, MAIL_WORKERS, MailKind, OTP_LOOKUPS, OTP_LOOKUPS_PER_CLIENT},
     service::Auth,
 };
 
@@ -56,16 +58,42 @@ pub(crate) struct MailQueue {
     events_ended: AtomicU64,
     lookups_started: AtomicU64,
     lookups_ended: AtomicU64,
+    /// The R22 requests that got no task because a bound of the lookups was reached (the ruling after Task 29).
+    lookups_refused: AtomicU64,
+    /// The permits of the R22 tasks that run now (the ruling after Task 29).
+    lookups_running: Mutex<Permits>,
+}
+
+/// The permits of a semaphore of at most [`OTP_LOOKUPS`] with a share of at most [`OTP_LOOKUPS_PER_CLIENT`] for each
+/// client key. The map holds only the keys with a running task, so it has at most [`OTP_LOOKUPS`] entries.
+#[derive(Default)]
+struct Permits {
+    total: usize,
+    clients: HashMap<IpNet, usize>,
 }
 
 /// One lookup of R22 on the blocking pool, outside the queue (the ruling after Task 28): only a real send takes a place
-/// in the queue. Its drop counts its end, also by a panic, so that [`MailQueue::lookups_settled`] never hangs.
-pub(crate) struct Lookup(Arc<MailQueue>);
+/// in the queue. It holds one permit of the lookups (the ruling after Task 29). Its drop gives the permit back and counts
+/// its end, also by a panic, so that [`MailQueue::lookups_settled`] never hangs.
+pub(crate) struct Lookup {
+    queue: Arc<MailQueue>,
+    client: IpNet,
+}
 
 impl Drop for Lookup {
     fn drop(&mut self) {
-        self.0.lookups_ended.fetch_add(1, Ordering::SeqCst);
-        self.0.changed.notify_waiters();
+        {
+            let mut permits = self.queue.lookups_running.lock().unwrap_or_else(PoisonError::into_inner);
+            permits.total = permits.total.saturating_sub(1);
+            if let Some(count) = permits.clients.get_mut(&self.client) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    permits.clients.remove(&self.client);
+                }
+            }
+        }
+        self.queue.lookups_ended.fetch_add(1, Ordering::SeqCst);
+        self.queue.changed.notify_waiters();
     }
 }
 
@@ -187,10 +215,28 @@ impl MailQueue {
         self.counts_settled(&self.events_started, &self.events_ended).await;
     }
 
-    /// Counts the start of a lookup of R22; the end is the drop of the value.
-    pub(crate) fn lookup(queue: &Arc<MailQueue>) -> Lookup {
+    /// Takes a permit for a lookup of R22 of the client key `client` and counts its start; the end is the drop of the
+    /// value. `None` when [`OTP_LOOKUPS`] lookups run, or [`OTP_LOOKUPS_PER_CLIENT`] of `client`: the request gets no
+    /// task (the ruling after Task 29).
+    pub(crate) fn lookup(queue: &Arc<MailQueue>, client: IpNet) -> Option<Lookup> {
+        {
+            let mut permits = queue.lookups_running.lock().unwrap_or_else(PoisonError::into_inner);
+            let of_client = permits.clients.get(&client).copied().unwrap_or(0);
+            if permits.total >= OTP_LOOKUPS || of_client >= OTP_LOOKUPS_PER_CLIENT {
+                queue.lookups_refused.fetch_add(1, Ordering::SeqCst);
+                return None;
+            }
+            permits.total += 1;
+            permits.clients.insert(client, of_client + 1);
+        }
         queue.lookups_started.fetch_add(1, Ordering::SeqCst);
-        Lookup(queue.clone())
+        Some(Lookup { queue: queue.clone(), client })
+    }
+
+    /// The lookups that started so far, and the requests that got no lookup task.
+    #[cfg(feature = "test-support")]
+    pub(crate) fn lookup_counts(&self) -> (u64, u64) {
+        (self.lookups_started.load(Ordering::SeqCst), self.lookups_refused.load(Ordering::SeqCst))
     }
 
     /// Ends when each lookup of [`MailQueue::lookup`] that started so far has ended.

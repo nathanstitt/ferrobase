@@ -180,7 +180,7 @@ impl Auth {
         let mail_to = normal.filter(|_| allowed);
         let (form, name_key) = self.sign_in_name(email);
         let expires_at = issued.expires_at;
-        let receiver = self.after_answer(move |auth| {
+        let receiver = self.after_answer(request.ip, move |auth| {
             auth.otp_lookup_step();
             let row = OtpRow { otp_id: &otp_id, name_form: form.as_deref(), name_key, expires_at };
             if let Err(error) = auth.otp_for_address(mail_to.as_deref(), &row) {
