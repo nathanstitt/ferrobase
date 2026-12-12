@@ -552,9 +552,14 @@ fn a_call_that_did_not_start_is_at_the_head_when_its_thread_ends() {
     pool.open_for_tests("b");
     assert_eq!(job_result(&a, "A"), Ok("\"a\"".to_string()));
     assert_eq!(job_result(&w, "W"), Ok("\"b\"".to_string()));
-    let requests = pool.requests_for_tests();
-    let at = |text: &str| requests.iter().position(|seen| seen == text);
-    assert!(at("wait:a") < at("wait:b"), "W started before A: {requests:?}");
+    // Spec 7.5 orders the places: A takes its new place (at the head) before W takes one. It does not order the JS of
+    // two calls that both hold places: each caller sends its begin to the thread from its own task, so W's JS can start
+    // first (final review of 3a, item 4: the old check read the order of `wait:a` and `wait:b`, and failed 1 in 40).
+    let seen = pool.requests_for_tests();
+    let grants: Vec<&str> = seen.iter().filter(|text| text.starts_with("place:")).map(String::as_str).collect();
+    assert_eq!(grants, ["place:Job", "place:Job", "place:Job:head", "place:Job"], "the grants of X, A, A again and W: {seen:?}");
+    let at = |text: &str| seen.iter().position(|request| request == text);
+    println!("the JS of A started first: {}", at("wait:a") < at("wait:b"));
 }
 
 #[test]

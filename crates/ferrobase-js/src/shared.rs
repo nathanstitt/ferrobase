@@ -726,6 +726,10 @@ async fn wait_for_place<'a>(shared: &'a Arc<Shared>, class: Class, mut waiting: 
                 state.next_place += 1;
                 state.unstarted.insert(id, (slot, class));
                 let generation = state.slots[slot].generation.clone();
+                // The order of the grants, which spec 7.5 sets (the JS of two calls with places can start in either
+                // order), for a test.
+                #[cfg(feature = "test-support")]
+                state.tests.seen.push(format!("place:{class:?}{}", if head { ":head" } else { "" }));
                 drop(state);
                 drop(waiting);
                 shared.changes.bump();
