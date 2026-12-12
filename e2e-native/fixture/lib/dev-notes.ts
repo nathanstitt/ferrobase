@@ -2,20 +2,30 @@
 // Its own module: a hot update of the lab does not run it again, so the one sync socket stays (the client's `connect`
 // is in this module, which a component change never reaches).
 import { type Connection, connect, newId, type Row } from '@ferrobase/client'
+import { createAuth, memoryStorage } from '@ferrobase/client/auth'
 import { useEffect, useRef, useState } from 'react'
 import { log } from './app-log'
 import { serverUrl } from './server-url'
 
-// Alice of the dev server (`--dev-user` of the runner).
+// Alice of the dev server, whom the runner (e2e-native/run-dev.sh) makes with `ferrobase auth create-user` before the
+// start. The lab signs in as her with her password, as an app does (part 1c).
 const USER_ID = '0616C696365000000000000000'
+const EMAIL = 'alice@example.test'
+const PASSWORD = 'alice example password 1'
 
 export function useDevNotes() {
     const connection = useRef<Connection | null>(null)
     const [rows, setRows] = useState(0)
     useEffect(() => {
+        const url = serverUrl()
+        const auth = createAuth({ url: url.replace(/^ws/, 'http').replace(/\/ws$/, ''), storage: memoryStorage() })
+        auth.signIn(EMAIL, PASSWORD).then(
+            () => log('dev-notes signed in'),
+            (error: unknown) => log(`dev-notes error sign-in ${String(error)}`)
+        )
         const made = connect({
-            url: serverUrl(),
-            userId: USER_ID,
+            url,
+            auth,
             onProtocolError: (error) => log(`dev-notes error ${error.code} ${error.message}`),
         })
         connection.current = made

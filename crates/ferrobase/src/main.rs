@@ -731,8 +731,7 @@ impl Command {
     /// A refused value; `Ok(None)` for a command with no `--lan`.
     fn lan(&self) -> Result<Option<ferrobase::dev::lan::Lan>, ferrobase::dev::lan::LanError> {
         let Command::Dev { command: None, run } = self else { return Ok(None) };
-        // `dev` has no unverified-user mode since part 1c; Task 35 removes this parameter.
-        let lan = ferrobase::dev::lan::parse(run.lan.as_deref(), &run.device, false)?;
+        let lan = ferrobase::dev::lan::parse(run.lan.as_deref(), &run.device)?;
         if let Some(lan) = &lan {
             ferrobase::dev::lan::check_ours(lan)?;
         }

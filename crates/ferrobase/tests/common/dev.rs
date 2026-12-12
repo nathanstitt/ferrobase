@@ -49,6 +49,8 @@ pub struct Harness {
     pub web_only: bool,
     /// The router of the session, for a request with no listener ([`Harness::request`]).
     pub router: axum::Router,
+    /// The router of `/api/` alone, with no guard of a listener before it (the rule of a native sign-in).
+    pub api: axum::Router,
     /// The test hooks of the native engines (5e).
     pub native_hooks: NativeHooks,
     /// The `/message` and `/hot` sockets of the session (5e).
@@ -493,6 +495,7 @@ impl Harness {
         let kept = session.kept();
         let ready = session.ready(&format!("http://127.0.0.1:{port}"));
         let router = session.router();
+        let api = session.api_router_for_tests().await.expect("a backend runs after the start");
         let served = router.clone();
         let server = tokio::spawn(async move {
             let _ = axum::serve(listener, served.into_make_service_with_connect_info::<std::net::SocketAddr>()).await;
@@ -519,6 +522,7 @@ impl Harness {
             kept,
             web_only: false,
             router,
+            api,
             native_hooks,
             stock,
             dirs,

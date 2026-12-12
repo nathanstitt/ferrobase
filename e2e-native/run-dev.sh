@@ -48,8 +48,11 @@ FIXTURE="$HERE/fixture"
 RUN="$HERE/out/run-dev-$PLATFORM"
 FB="$REPO/target/release/ferrobase"
 APP_ID=org.ferrobase.e2e.fixture
-# Alice, the user of the dev server (`--dev-user`) and of the lab's connection.
+# Alice, the user of the dev server and of the lab's connection: made with `ferrobase auth create-user` before each
+# start (part 1c: the server makes no user), and signed in with her password by the lab (fixture/lib/dev-notes.ts).
 USER_ID=0616C696365000000000000000
+USER_EMAIL=alice@example.test
+USER_PASSWORD='alice example password 1'
 ASSERT=(python3 -I "$HERE/lib/assert-log.py")
 # A dev bundle on Android can end a console.error line with the text "Error Stack:" (and the stack on the lines after it).
 STACK='( Error Stack:)?'
@@ -228,8 +231,14 @@ flow_begin() {
     CHANGED_FILES=()
     NONCE=$(uuidgen | tr 'A-Z' 'a-z')
     stream_open "$D/stream"
+    printf '%s\n' "$USER_PASSWORD" | "$FB" auth create-user --data "$D/data" --app "$APPDIR" --public-url http://127.0.0.1:8081 \
+        --id "$USER_ID" --email "$USER_EMAIL" --role member --name Alice --password-stdin > /dev/null 2> "$D/create-user.err" || {
+        record FAIL "$FLOW: ferrobase auth create-user failed: $(cat "$D/create-user.err")"
+        flow_end
+        return 1
+    }
     stream_server "$D/server.jsonl" env FERROBASE_PUBLIC_E2E_NONCE="$NONCE" "$FB" dev --app "$APPDIR" --data "$D/data" \
-        --insecure-dev-auth --port 8081 --dev-user "$USER_ID" --native "$PLATFORM"
+        --port 8081 --native "$PLATFORM"
     if ! wait_event '.event == "ready"'; then
         record FAIL "$FLOW: the dev server did not start: $WAIT_FAILURE"
         flow_end
@@ -556,7 +565,7 @@ flow_server() {
     maestro dev-server.yaml reloaded
     local url
     url=$(jq -r 'select(.event == "ready") | .url' "$D/server.jsonl" | head -1)
-    if node "$HERE/lib/second-client.mjs" "ws://${url#http://}/ws" "$USER_ID" "second client" > "$D/second.json" 2>&1; then
+    if node "$HERE/lib/second-client.mjs" "ws://${url#http://}/ws" "$USER_ID" "$USER_EMAIL" "$USER_PASSWORD" "second client" > "$D/second.json" 2>&1; then
         record ok "server: a second client wrote a note: $(cat "$D/second.json")"
     else
         record FAIL "server: the second client failed: $(cat "$D/second.json")"

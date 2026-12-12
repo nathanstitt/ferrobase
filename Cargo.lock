@@ -1437,6 +1437,7 @@ dependencies = [
  "subtle",
  "tempfile",
  "tokio",
+ "tower",
  "tracing",
  "tracing-subscriber",
  "unicode-normalization",

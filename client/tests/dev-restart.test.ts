@@ -7,7 +7,7 @@
 // one that CI gives the client job) on a copy of `e2e/fixture-dev`. Each wait is a line of the server, a frame of a
 // `FrameGate`, a queue event, a storage step or a snapshot; no timer.
 
-import { type ChildProcess, spawn } from 'node:child_process'
+import { type ChildProcess, execFileSync, spawn } from 'node:child_process'
 import { cpSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
@@ -16,10 +16,10 @@ import { DatabaseSync } from 'node:sqlite'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 // The fields of the notes collection of `e2e/fixture-dev` are those of the example's (the example adds a search spec).
 import schema from '../../example/packages/notes/schema.ts'
-import { type Connection, connect, createFerrobaseCollection, type QueueStorage, type RefusedWrite } from '../src/index.ts'
+import { type Connection, createFerrobaseCollection, type QueueStorage, type RefusedWrite } from '../src/index.ts'
 import { sqlQueue } from '../src/sqlite-queue.ts'
 import { FrameGate } from './frame-gate.ts'
-import { testId } from './helpers.ts'
+import { connectAs, testId } from './helpers.ts'
 import { nodeSqliteDriver } from './node-sqlite-driver.ts'
 
 const repo = resolve(import.meta.dirname, '../..')
@@ -37,7 +37,10 @@ type DevEvent = Record<string, unknown>
 /** `ferrobase dev` on a copy of the fixture: its sync url, the copy, and the `backend` lines that a test waits for. */
 interface DevServer {
     app: string
+    url: string
     wsUrl: string
+    /** An access token of the user, from `ferrobase auth token` (the control socket of the running server). */
+    tokenFor(userId: string, fresh?: boolean): Promise<string>
     /** The next `backend` line after this call. Make it before the file changes. It rejects when the server ends. */
     nextBackend(): Promise<DevEvent>
     stop(): Promise<void>
@@ -67,7 +70,16 @@ async function startDev(work: string): Promise<DevServer> {
     // As e2e/start-server.sh: PATH is one empty directory, so no JS runtime is in reach of the server.
     const emptyPath = join(work, 'path')
     mkdirSync(emptyPath)
-    const args = ['dev', '--app', app, '--data', join(work, 'data'), '--port', '0', '--insecure-dev-auth', '--dev-user', testId('alice'), '--dev-user', testId('bob')]
+    const data = join(work, 'data')
+    mkdirSync(data)
+    // Since part 1c the server makes no user: alice and bob are made before the start, as the client tests do.
+    for (const name of ['alice', 'bob']) {
+        execFileSync(binary, ['auth', 'create-user', '--email', `${name}@example.test`, '--role', 'member', '--id', testId(name), '--name', name, '--password-stdin', '--data', data, '--app', app, '--public-url', 'http://localhost', '--json'], {
+            input: 'correct horse battery staple 41\n',
+            env: { HOME: process.env.HOME, PATH: emptyPath },
+        })
+    }
+    const args = ['dev', '--app', app, '--data', data, '--port', '0']
     const child = spawn(binary, args, { env: { HOME: process.env.HOME, PATH: emptyPath }, stdio: ['ignore', 'pipe', 'pipe'] })
     running.add(child)
     let log = ''
@@ -109,6 +121,14 @@ async function startDev(work: string): Promise<DevServer> {
     }
     return {
         app,
+        url,
+        tokenFor: async (userId) => {
+            const answer = JSON.parse(execFileSync(binary, ['auth', 'token', '--user', userId, '--data', data, '--json'], { env: { HOME: process.env.HOME, PATH: emptyPath } }).toString()) as {
+                result?: { accessToken?: string }
+            }
+            if (typeof answer.result?.accessToken !== 'string') throw new Error(`ferrobase auth token gave no access token for ${userId}`)
+            return answer.result.accessToken
+        },
         wsUrl: `${url.replace(/^http/, 'ws')}/ws`,
         nextBackend: () => new Promise((resolveEvent, rejectEvent) => waiters.push({ resolve: resolveEvent, reject: rejectEvent })),
         stop,
@@ -201,7 +221,7 @@ describe('a store of an old schema after a backend restart of dev', () => {
     ) {
         const gate = new FrameGate({ holdWrites: true })
         const queue = closing(sqlQueue(nodeSqliteDriver(store)))
-        const first = connect({ url: server.wsUrl, userId: testId('alice'), webSocketFactory: gate.factory, pingAfterMs: 1e9, queue: queue.storage })
+        const first = connectAs(server, testId('alice'), { webSocketFactory: gate.factory, pingAfterMs: 1e9, queue: queue.storage })
         connections.push(first)
         const notes = createFerrobaseCollection({ connection: first, package: 'notes', collection: schema.notes })
         await gate.next((frame) => frame.t === 'ready')
@@ -243,7 +263,7 @@ describe('a store of an old schema after a backend restart of dev', () => {
         let passing = false
         const gate = new FrameGate({ pass: () => passing })
         const queue = closing(sqlQueue(nodeSqliteDriver(store)))
-        const connection = connect({ url: server.wsUrl, userId: testId('alice'), webSocketFactory: gate.factory, pingAfterMs: 1e9, queue: queue.storage })
+        const connection = connectAs(server, testId('alice'), { webSocketFactory: gate.factory, pingAfterMs: 1e9, queue: queue.storage })
         connections.push(connection)
         createFerrobaseCollection({ connection, package: 'notes', collection: schema.notes })
         const writeQueue = connection.queue
@@ -265,7 +285,7 @@ describe('a store of an old schema after a backend restart of dev', () => {
 
     /** The ids of the notes of the server: the snapshot of a new subscription of bob (a connection with no queue). */
     function serverNotes(): Promise<string[]> {
-        const bob = connect({ url: server.wsUrl, userId: testId('bob'), pingAfterMs: 1e9 })
+        const bob = connectAs(server, testId('bob'), { pingAfterMs: 1e9 })
         connections.push(bob)
         return new Promise((resolveIds, rejectIds) => {
             bob.subscribe(

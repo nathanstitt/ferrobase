@@ -120,8 +120,11 @@ LogBox shows the source file and line of an error, not a place in the bundle. Th
 The server chooses the bundle for a request by the address of the phone that asks: it uses the last bundle that this address loaded (for a request with a `platform`, the last bundle of that platform). Two simulators of one platform on one Mac have the same address, so the later load wins, and a frame of the other can map to a wrong line until that app loads its bundle again.
 
 ```bash
-./target/release/ferrobase dev --app example --data /tmp/ferrobase-dev --insecure-dev-auth --port 8081 --native ios --native android
+printf '%s\n' 'alice example password 1' | ./target/release/ferrobase auth create-user --data /tmp/ferrobase-dev --app example --public-url http://127.0.0.1:8081 --id 0616C696365000000000000000 --email alice@example.test --role member --name Alice --password-stdin
+./target/release/ferrobase dev --app example --data /tmp/ferrobase-dev --port 8081 --native ios --native android
 ```
+
+Sign-in in `dev` is the sign-in of `serve` (part 1c): make a user with `ferrobase auth create-user` before the start, and sign in through the client. The public URL is `--public-url`; the default is the loopback URL of the listener. Over plain HTTP, `dev` signs in a native client (a request with no `Origin`) only from this host and from the devices of `--lan`; a native sign-in from another address is `403 insecure_transport`. A browser follows the rule of `serve`: over plain HTTP it signs in only when the public URL is a loopback host, else use `--tls` with an `https` public URL.
 
 The `ready` line has an `addresses` list. Each device uses the address of its kind:
 
@@ -139,7 +142,7 @@ The `ready` line has an `addresses` list. Each device uses the address of its ki
 ./target/release/ferrobase dev device --port 8081 --ios-bundle-id org.example.app
 ```
 
-`dev device` sets up each running device, and then ends. It needs no `--app`, `--data` or `--insecure-dev-auth`. It is the only dev command that starts a program (`adb` and `xcrun`, with an argument list and no shell).
+`dev device` sets up each running device, and then ends. It needs no `--app` or `--data`. It is the only dev command that starts a program (`adb` and `xcrun`, with an argument list and no shell).
 
 - Android: for each device that `adb devices` gives in the state `device`, `adb -s <serial> reverse tcp:<port> tcp:<port>`.
 - iOS: for each booted simulator, `xcrun simctl spawn <udid> defaults write <bundle id> RCT_jsLocation localhost:<port>`. The bundle id is `--ios-bundle-id`, else the key `"ferrobase": { "iosBundleId": "…" }` of the `package.json` of `--app`. With neither, the simulators are skipped and the output says why.
@@ -149,7 +152,7 @@ The `ready` line has an `addresses` list. Each device uses the address of its ki
 #### Dev TLS
 
 ```bash
-./target/release/ferrobase dev --app ./my-app --data ./data --insecure-dev-auth --tls [--tls-port 8443]
+./target/release/ferrobase dev --app ./my-app --data ./data --tls [--tls-port 8443] [--public-url https://localhost:8443]
 ```
 
 - `--tls` adds an HTTPS and WSS listener beside each HTTP listener: `127.0.0.1:<tls port>`, and with `--lan` also `<lan address>:<tls port>`. `--tls-port` is 8443 by default; 0 is a free port. `--tls-port` with no `--tls` is a usage error.

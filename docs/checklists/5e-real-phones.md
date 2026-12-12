@@ -16,7 +16,7 @@ Use the fixture of the repository (`e2e-native/fixture`) with its debug binaries
 
 ## 2. The LAN listener and the guard
 
-- [ ] Start: `ferrobase dev --app e2e-native/fixture --data /tmp/5e-data --native ios --native android --port 8081 --lan <the Mac's address> --device <iPhone address> --device <Android address>` (after 1c: with no `--insecure-dev-auth`). The `ready` line has `addresses` with the target `lan` (`http://<the Mac's address>:8081`). The log has no warning about the `--device` addresses.
+- [ ] Start: `ferrobase dev --app e2e-native/fixture --data /tmp/5e-data --native ios --native android --port 8081 --lan <the Mac's address> --device <iPhone address> --device <Android address>` (first make the test user with `ferrobase auth create-user --data /tmp/5e-data --app e2e-native/fixture --public-url http://127.0.0.1:8081 --id 0616C696365000000000000000 --email alice@example.test --role member --name Alice --password-stdin`; `dev` has no unverified-user mode since part 1c, and the lab of the fixture signs in as that user). The `ready` line has `addresses` with the target `lan` (`http://<the Mac's address>:8081`). The log has no warning about the `--device` addresses.
 - [ ] From the second machine (its address is not in `--device`): `curl -i http://<the Mac's address>:8081/status` gives `403`. The same for `curl -i "http://<the Mac's address>:8081/index.bundle?platform=ios"`. The server log has no `bundle` event for it.
 - [ ] From the Mac: `curl http://127.0.0.1:8081/status` gives `packager-status:running`.
 
@@ -27,7 +27,7 @@ Use the fixture of the repository (`e2e-native/fixture`) with its debug binaries
 - [ ] The app starts and shows the screen of the fixture. The `ready` line or the log has a `native` event with `state: connected` and `platform: ios`. The event has `fingerprint`, and no `warning`.
 - [ ] Change a text in the fixture's `app/index.tsx`. The new text shows on the phone in about a second, with no reload (the counter keeps its value).
 - [ ] Make a syntax error in the file. The red screen shows with the file and the line. Fix it: the red screen goes and the counter keeps its value.
-- [ ] A deep link with a fragment (B15): with the app running, open `<the app's scheme>://<a route>#section` from Safari or `xcrun simctl openurl` (the same link in `Linking.openURL`). The app opens the route, `Linking.getInitialURL`/the `url` event holds the whole link with `#section`, and the dev socket stays connected (no `native` event with `state: gone`).
+- [ ] A deep link with a fragment (B15; part 1c did NOT check `Linking.openURL` on the iOS simulator or the Android emulator, or a deep link with a fragment, so this item is that check, made by hand): with the app running, open `<the app's scheme>://<a route>#section` from Safari or `xcrun simctl openurl` (the same link in `Linking.openURL`). The app opens the route, `Linking.getInitialURL`/the `url` event holds the whole link with `#section`, and the dev socket stays connected (no `native` event with `state: gone`).
 - [ ] A phone that uses another address: take the phone off the `--device` list (start again with no `--device` for it). The app cannot load its bundle (the phone gets 403), and no `bundle` event is written.
 
 ## 4. The Android phone

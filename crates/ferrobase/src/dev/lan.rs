@@ -44,11 +44,6 @@ pub enum LanError {
     /// More than [`MAX_DEVICES`] different `--device` addresses.
     #[error("--device: at most 16 addresses")]
     TooMany,
-    /// `--lan` with `--insecure-dev-auth`.
-    #[error(
-        "--lan cannot be used with --insecure-dev-auth: an unverified user id must not be reachable from a network. The LAN listener needs sign-in (part 1c)"
-    )]
-    InsecureAuth,
 }
 
 /// The most `--device` addresses.
@@ -77,7 +72,7 @@ fn is_link_local_v6(text: &str) -> bool {
 /// # Errors
 ///
 /// The first [`LanError`] that the values give, except `NotOurs` (see [`check_ours`]).
-pub fn parse(lan: Option<&str>, devices: &[String], insecure_dev_auth: bool) -> Result<Option<Lan>, LanError> {
+pub fn parse(lan: Option<&str>, devices: &[String]) -> Result<Option<Lan>, LanError> {
     let Some(lan) = lan else {
         return if devices.is_empty() { Ok(None) } else { Err(LanError::NoLan) };
     };
@@ -105,10 +100,6 @@ pub fn parse(lan: Option<&str>, devices: &[String], insecure_dev_auth: bool) -> 
     }
     if listed.len() > MAX_DEVICES {
         return Err(LanError::TooMany);
-    }
-    // Last: the binary always has `--insecure-dev-auth` until part 1c, so each other refusal must show first.
-    if insecure_dev_auth {
-        return Err(LanError::InsecureAuth);
     }
     Ok(Some(Lan { address, devices: listed }))
 }
@@ -235,32 +226,30 @@ mod tests {
 
     #[test]
     fn no_flag_is_no_lan() {
-        assert_eq!(parse(None, &[], false), Ok(None));
-        // `--insecure-dev-auth` alone is no LAN listener.
-        assert_eq!(parse(None, &[], true), Ok(None));
+        assert_eq!(parse(None, &[]), Ok(None));
     }
 
     #[test]
     fn lan_with_no_device_is_refused() {
-        assert_eq!(parse(Some("192.168.1.2"), &[], false), Err(LanError::NoDevice));
+        assert_eq!(parse(Some("192.168.1.2"), &[]), Err(LanError::NoDevice));
     }
 
     #[test]
     fn device_with_no_lan_is_refused() {
-        assert_eq!(parse(None, &texts(&["192.168.1.7"]), false), Err(LanError::NoLan));
+        assert_eq!(parse(None, &texts(&["192.168.1.7"])), Err(LanError::NoLan));
     }
 
     #[test]
     fn lan_must_be_an_ip_address_not_a_name() {
         for text in ["localhost", "my-mac.local", "", "192.168.1", "192.168.1.2:80", "192.168.1.2/24", " 192.168.1.2"] {
-            assert_eq!(parse(Some(text), &texts(&["192.168.1.7"]), false), Err(LanError::NotAnAddress(text.to_string())), "{text}");
+            assert_eq!(parse(Some(text), &texts(&["192.168.1.7"])), Err(LanError::NotAnAddress(text.to_string())), "{text}");
         }
     }
 
     #[test]
     fn lan_must_be_private_never_wildcard_loopback_or_public() {
         for text in ["0.0.0.0", "::", "127.0.0.1", "::1", "8.8.8.8", "100.64.0.1", "2001:db8::1", "::ffff:8.8.8.8"] {
-            assert_eq!(parse(Some(text), &texts(&["192.168.1.7"]), false), Err(LanError::NotPrivate(ip(text))), "{text}");
+            assert_eq!(parse(Some(text), &texts(&["192.168.1.7"])), Err(LanError::NotPrivate(ip(text))), "{text}");
         }
     }
 
@@ -269,29 +258,29 @@ mod tests {
     #[test]
     fn a_link_local_ipv6_lan_address_is_refused_with_its_own_message() {
         for text in ["fe80::1", "fe80::1%en0", "fe80::1%1", "febf::1"] {
-            assert_eq!(parse(Some(text), &texts(&["192.168.1.7"]), false), Err(LanError::LinkLocal(text.to_string())), "{text}");
+            assert_eq!(parse(Some(text), &texts(&["192.168.1.7"])), Err(LanError::LinkLocal(text.to_string())), "{text}");
         }
         let message = LanError::LinkLocal("fe80::1".into()).to_string();
         assert!(message.contains("link-local") && message.contains("scope"), "{message}");
-        assert!(parse(Some("169.254.3.4"), &texts(&["192.168.1.7"]), false).is_ok());
+        assert!(parse(Some("169.254.3.4"), &texts(&["192.168.1.7"])).is_ok());
     }
 
     /// A `--device` with a scope id gets the true reason: the scope, not the range.
     #[test]
     fn a_device_with_a_scope_id_is_refused_for_its_scope() {
         for text in ["fe80::7%en0", "fe80::7%1", "fd00::7%en0"] {
-            assert_eq!(parse(Some("192.168.1.2"), &texts(&[text]), false), Err(LanError::ScopedDevice(text.to_string())), "{text}");
+            assert_eq!(parse(Some("192.168.1.2"), &texts(&[text])), Err(LanError::ScopedDevice(text.to_string())), "{text}");
         }
         let message = LanError::ScopedDevice("fe80::7%en0".into()).to_string();
         assert!(message.contains("scope") && !message.contains("not a private"), "{message}");
         // A link-local device with no scope is a device.
-        assert_eq!(parse(Some("192.168.1.2"), &texts(&["fe80::7"]), false).unwrap().unwrap().devices, [ip("fe80::7")]);
+        assert_eq!(parse(Some("192.168.1.2"), &texts(&["fe80::7"])).unwrap().unwrap().devices, [ip("fe80::7")]);
     }
 
     /// INFO: these are accepted, with a warning each.
     #[test]
     fn odd_devices_get_a_warning_and_stay_accepted() {
-        let lan = |devices: &[&str]| parse(Some("192.168.1.2"), &texts(devices), false).unwrap().unwrap();
+        let lan = |devices: &[&str]| parse(Some("192.168.1.2"), &texts(devices)).unwrap().unwrap();
         assert!(lan(&["192.168.1.7"]).warnings().is_empty());
         for (device, word) in
             [("192.168.1.0", "network"), ("192.168.1.255", "broadcast"), ("192.168.1.2", "this listener"), ("fd00::7", "family")]
@@ -301,49 +290,39 @@ mod tests {
             assert!(warnings[0].contains(word) && warnings[0].contains(device), "{device}: {warnings:?}");
         }
         // The other family: an IPv6 --lan with an IPv4 device.
-        let v6 = parse(Some("fd00::2"), &texts(&["192.168.1.7"]), false).unwrap().unwrap();
+        let v6 = parse(Some("fd00::2"), &texts(&["192.168.1.7"])).unwrap().unwrap();
         assert!(v6.warnings()[0].contains("family"), "{:?}", v6.warnings());
     }
 
     #[test]
     fn a_device_must_be_private_or_link_local() {
         for text in ["8.8.8.8", "0.0.0.0", "127.0.0.1", "device.local", "", "192.168.1.7/32", "::1"] {
-            assert_eq!(
-                parse(Some("192.168.1.2"), &texts(&["192.168.1.7", text]), false),
-                Err(LanError::BadDevice(text.to_string())),
-                "{text}"
-            );
+            assert_eq!(parse(Some("192.168.1.2"), &texts(&["192.168.1.7", text])), Err(LanError::BadDevice(text.to_string())), "{text}");
         }
     }
 
     #[test]
     fn more_than_sixteen_devices_are_refused() {
         let many = |count: u8| (1..=count).map(|n| format!("192.168.1.{n}")).collect::<Vec<_>>();
-        assert_eq!(parse(Some("192.168.1.200"), &many(17), false), Err(LanError::TooMany));
-        let lan = parse(Some("192.168.1.200"), &many(16), false).unwrap().unwrap();
+        assert_eq!(parse(Some("192.168.1.200"), &many(17)), Err(LanError::TooMany));
+        let lan = parse(Some("192.168.1.200"), &many(16)).unwrap().unwrap();
         assert_eq!(lan.devices.len(), MAX_DEVICES);
-        let lan = parse(Some("192.168.1.200"), &many(1), false).unwrap().unwrap();
+        let lan = parse(Some("192.168.1.200"), &many(1)).unwrap().unwrap();
         assert_eq!(lan, Lan { address: ip("192.168.1.200"), devices: vec![ip("192.168.1.1")] });
     }
 
+    /// A good pair starts a LAN listener: nothing else (no flag of an unverified user id) can refuse it any more.
     #[test]
-    fn insecure_dev_auth_with_a_good_lan_is_refused() {
-        assert_eq!(parse(Some("192.168.1.2"), &texts(&["192.168.1.7"]), true), Err(LanError::InsecureAuth));
-    }
-
-    /// Each other refusal comes before `InsecureAuth`: the binary always has `--insecure-dev-auth`, so the developer
-    /// sees the first thing to change.
-    #[test]
-    fn the_other_refusals_come_before_the_auth_refusal() {
-        assert_eq!(parse(Some("192.168.1.2"), &[], true), Err(LanError::NoDevice));
-        assert_eq!(parse(None, &texts(&["192.168.1.7"]), true), Err(LanError::NoLan));
-        assert_eq!(parse(Some("8.8.8.8"), &texts(&["192.168.1.7"]), true), Err(LanError::NotPrivate(ip("8.8.8.8"))));
+    fn a_good_lan_and_device_are_accepted() {
+        assert_eq!(
+            parse(Some("192.168.1.2"), &texts(&["192.168.1.7"])),
+            Ok(Some(Lan { address: ip("192.168.1.2"), devices: vec![ip("192.168.1.7")] }))
+        );
     }
 
     #[test]
     fn a_device_can_be_given_two_times_and_is_one_entry() {
-        let lan =
-            parse(Some("192.168.1.2"), &texts(&["192.168.1.7", "192.168.1.7", "::ffff:192.168.1.7", "fd00::7"]), false).unwrap().unwrap();
+        let lan = parse(Some("192.168.1.2"), &texts(&["192.168.1.7", "192.168.1.7", "::ffff:192.168.1.7", "fd00::7"])).unwrap().unwrap();
         assert_eq!(lan.devices, [ip("192.168.1.7"), ip("fd00::7")]);
     }
 

@@ -736,6 +736,23 @@ fn the_listeners_are_loopback_and_the_lan_address_only() {
     assert!(log.iter().any(|text| text.contains(&line)), "{}", log.join("\n"));
 }
 
+/// After part 1c a `--lan` start needs no flag of an unverified user id: the server starts with the LAN listener and its
+/// auth routes answer (`/api/auth/config` says that a first superuser is still to be made).
+#[cfg(unix)]
+#[test]
+fn lan_starts_with_sign_in() {
+    let lan = private_address();
+    let (_dir, app, data) = dev::copy_native_app(&[]);
+    let lan_text = lan.to_string();
+    let server = start_dev_command(lan_command(&app, &data, "0", &["--lan", &lan_text, "--device", "10.9.9.9"]));
+    let port = server.port();
+    assert_eq!(server.ready["lanUrl"], format!("http://{lan}:{port}"), "{}", server.ready);
+    let (status, body) = raw(port, &get_head(port, "/api/auth/config"));
+    assert_eq!(status, 200, "{body}");
+    let config: Value = serde_json::from_str(body.trim()).unwrap_or_else(|_| panic!("not JSON: {body:?}"));
+    assert_eq!(config["setupRequired"], true, "{config}");
+}
+
 /// A `--lan` address that no socket can take on the port is a start failure that names it (exit 1).
 #[cfg(unix)]
 #[test]

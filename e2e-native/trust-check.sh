@@ -184,9 +184,14 @@ trap cleanup EXIT
 echo "== the dev server with --tls"
 NONCE=$(uuidgen | tr 'A-Z' 'a-z')
 stream_open "$RUN/stream"
+# Alice (part 1c: the server makes no user); the lab of the fixture signs in as her.
+mkdir -p "$RUN/data"
+printf '%s\n' 'alice example password 1' | "$FB" auth create-user --data "$RUN/data" --app "$FIXTURE" --public-url "http://127.0.0.1:$PORT" \
+    --id "$USER_ID" --email alice@example.test --role member --name Alice --password-stdin > /dev/null 2> "$RUN/create-user.err" \
+    || fail_setup "ferrobase auth create-user failed: $(cat "$RUN/create-user.err")"
 stream_server "$RUN/server.jsonl" env FERROBASE_DEV_CA_DIR="$CA_DIR" FERROBASE_PUBLIC_E2E_TLS_PORT="$TLS_PORT" \
-    FERROBASE_PUBLIC_E2E_NONCE="$NONCE" "$FB" dev --app "$FIXTURE" --data "$RUN/data" --insecure-dev-auth --port "$PORT" \
-    --dev-user "$USER_ID" --native "$PLATFORM" --tls --tls-port "$TLS_PORT"
+    FERROBASE_PUBLIC_E2E_NONCE="$NONCE" "$FB" dev --app "$FIXTURE" --data "$RUN/data" --port "$PORT" \
+    --native "$PLATFORM" --tls --tls-port "$TLS_PORT"
 wait_event '.event == "ready"' || fail_setup "the dev server did not start: $WAIT_FAILURE ($(tail -3 "$RUN/server.jsonl.err" | tr '\n' ' '))"
 [ -f "$CA" ] || fail_setup "dev --tls made no CA in $CA_DIR"
 

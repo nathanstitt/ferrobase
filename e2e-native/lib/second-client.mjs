@@ -1,5 +1,5 @@
-// second-client.mjs <ws url> <user id> <title> — a second client of the dev server for the flow server of
-// e2e-native/run-dev.sh: it connects, inserts one note into `notes/notes`, prints the server's answer (one JSON line)
+// second-client.mjs <ws url> <user id> <email> <password> <title> — a second client of the dev server for the flow
+// server of e2e-native/run-dev.sh: it signs in (`POST /api/auth/sign-in`, a native client sends no Origin), connects, inserts one note into `notes/notes`, prints the server's answer (one JSON line)
 // and ends. Exit 0: the server stored the note; 1: the server refused it or the socket ended first.
 // A plain WebSocket and the wire frames of the protocol (client/src/protocol.ts): no import of the client, which is
 // TypeScript for the bundlers.
@@ -20,10 +20,21 @@ function ulid() {
     return time + random
 }
 
-const [url, userId, title] = process.argv.slice(2)
-if (!url || !userId || !title) {
-    console.error('usage: second-client.mjs <ws url> <user id> <title>')
+const [url, userId, email, password, title] = process.argv.slice(2)
+if (!url || !userId || !email || !password || !title) {
+    console.error('usage: second-client.mjs <ws url> <user id> <email> <password> <title>')
     process.exit(2)
+}
+
+const signIn = await fetch(`${url.replace(/^ws/, 'http').replace(/\/ws$/, '')}/api/auth/sign-in`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ name: email, password }),
+})
+const signed = await signIn.json()
+if (!signIn.ok || typeof signed.accessToken !== 'string') {
+    console.log(JSON.stringify({ t: 'sign-in-failed', status: signIn.status, body: signed }))
+    process.exit(1)
 }
 
 const socket = new WebSocket(url)
@@ -34,7 +45,7 @@ const done = (code, line) => {
     process.exitCode = code
     socket.close()
 }
-socket.addEventListener('open', () => socket.send(JSON.stringify({ t: 'hello', protocol: PROTOCOL, userId })))
+socket.addEventListener('open', () => socket.send(JSON.stringify({ t: 'hello', protocol: PROTOCOL, token: signed.accessToken })))
 socket.addEventListener('message', (event) => {
     const frame = JSON.parse(String(event.data))
     if (frame.t === 'ready') {

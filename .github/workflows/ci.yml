@@ -207,24 +207,6 @@ jobs:
                       echo "error: the linker warned about __eh_frame; see .cargo/config.toml" >&2
                       exit 1
                   fi
-            # The flag `--test-allow-lan-with-dev-auth` lets the LAN listener start with the unverified user id of
-            # `--insecure-dev-auth`. It exists only in a build with the feature `test-support`; a Rust test cannot prove
-            # that a release build has no such flag (the tests turn the feature on), so this step does.
-            - name: The release binary has no test-only flag
-              run: |
-                  if target/release/ferrobase dev --help | grep -q -- '--test-allow-lan-with-dev-auth'; then
-                      echo "error: the release binary lists the test-only flag" >&2
-                      exit 1
-                  fi
-                  set +e
-                  target/release/ferrobase dev --app . --data . --insecure-dev-auth --test-allow-lan-with-dev-auth 2> usage.txt
-                  code=$?
-                  set -e
-                  cat usage.txt
-                  if [ "$code" != 2 ] || ! grep -q -- '--test-allow-lan-with-dev-auth' usage.txt; then
-                      echo "error: the release binary does not refuse the test-only flag as an unknown argument (exit $code)" >&2
-                      exit 1
-                  fi
             # The binary of the product, for the client and browser tests of this platform, and the test binary of the
             # client's auth tests, each with its SHA-256. A job that downloads them checks each binary against its file:
             # a download step once ended with success but did not finish (no digest line), and the server then exited

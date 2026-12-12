@@ -42,7 +42,7 @@ Section 23 has the full "later" list. The main items:
 - **Web dev mode (5d, branch `web-dev-5d`).** `DevSession` with one loop, the change source, the merge, the classes, the event stream and the backend procedure (`crates/ferrobase/src/dev/session.rs`); `DevWeb` over `rolldown_dev::DevEngine` 1.3.2 (`crates/ferrobase-build/src/dev.rs`); the dev socket and its frames (`dev/frames.rs`, `dev/clients.rs`); the site in memory (`dev/site.rs`); the guard (`dev/guard.rs`); the runtime part of the dev client, which uses no `window` and no `document` (`crates/ferrobase-build/src/dev/runtime.js`). Stage 1 of 5d is built. Stage 2 (Fast Refresh) is in work.
 - **The native e2e runner (5b).** `e2e-native/run.sh` uses release binaries only and has no lock. `e2e-native/build-binaries.sh` builds a release binary in about 7 min (iOS) and 9 min (Android).
 - **The fixture's Android network config** permits clear text only to `10.0.2.2` and `localhost` (`e2e-native/fixture/e2e-network/network_security_config.xml`).
-- **OTA (5c)** is on `main` and merged into this branch (the fingerprint warning of Task 36 uses it); **auth (1c)** is not on `main`. Updates are off in a debug binary (5c, fact F12). 1c removes `--insecure-dev-auth`.
+- **OTA (5c)** is on `main` and merged into this branch (the fingerprint warning of Task 36 uses it); **auth (1c)** is on `main` and merged into this branch (Task 35). Updates are off in a debug binary (5c, fact F12). 1c removed `--insecure-dev-auth`.
 
 ## 4. Facts that are proved
 
@@ -383,12 +383,7 @@ Decision F1: the procedure of 5d spec 15 with no change.
 
 Decision F2. An unverified user id must never be reachable from a network.
 
-### Before part 1c is merged
-
-- `ferrobase dev` needs `--insecure-dev-auth` (5d D30).
-- `--lan` together with `--insecure-dev-auth` is a usage error. So the command does not open a LAN listener before part 1c is merged (section 28, question 1). The code and the tests of stage 4 exist; the tests start the session in the process.
-
-### After part 1c is merged
+### Since part 1c (merged; Task 35)
 
 - `ferrobase dev` has no `--insecure-dev-auth` and no `--dev-user`. Sign-in is real. Test users come from `ferrobase auth create-user`.
 - `--public-url` is the loopback URL of the listener by default. Another value is necessary for a browser on the LAN (with `--tls`) and for a provider (OAuth) flow, whose redirect URI is the public URL.
@@ -460,7 +455,7 @@ Each security property has one named test. The file is in `crates/ferrobase/` un
 | S6 | A native payload with no secret header gets 403 | `tests/dev_native_socket.rs::a_native_payload_needs_the_secret` |
 | S7 | The secret is only in the head line of a native bundle: not in an event, a log line, a frame, a map, a web file or an error answer | `tests/dev_native.rs::the_secret_is_only_in_the_head_line` |
 | S8 | The secret is new for each start and comes from the random source of the system | `src/dev/secret.rs::two_secrets_differ_and_have_256_bits` |
-| S9 | `--lan` with `--insecure-dev-auth` is refused; `--lan` with no `--device` is refused; `0.0.0.0`, a public address and a name are refused | `tests/dev_command.rs::the_lan_flags_that_are_refused` |
+| S9 | `--lan` with no `--device` is refused; `0.0.0.0`, a public address and a name are refused | `tests/dev_command.rs::the_lan_flags_that_are_refused` |
 | S10 | The listener binds only the named addresses | `tests/dev_command.rs::the_listeners_are_loopback_and_the_lan_address_only` (needs a private address on an interface, which CI gives the Linux and macOS runners; `cfg(unix)`: **not built on Windows**) |
 | S11 | `/symbolicate` reads no file by a name from the request, refuses a body over 1 MiB, and gives source lines only for a file inside the app that is not hidden | `tests/dev_symbolicate.rs::a_frame_cannot_name_a_file_to_read` |
 | S12 | A `log` frame cannot write a control character to the terminal | `src/dev/native_log.rs::control_characters_are_escaped` |
@@ -542,7 +537,7 @@ Out of part 5e (decision G2). Each item names where it can go.
 | `--app <dir>`, `--data <dir>` | `dev` | Required | As 5d | 5d |
 | `--port <n>` | `dev` | 8080 | The port of each HTTP listener; 0 is a free port | 5d |
 | `--no-fast-refresh`, `--watch-poll` | `dev` | Off | As 5d; `--no-fast-refresh` is for each engine | 5d |
-| `--insecure-dev-auth`, `--dev-user <ID[:ROLE]>` | `dev` | Required until 1c | As 5d. Not with `--lan`. Removed after 1c | 5d |
+| `--public-url <url>` | `dev` | The loopback URL of the listener | As `serve` (1c). Removed in Task 35: `--insecure-dev-auth` and `--dev-user` | 1c |
 | `--native <ios\|android>` | `dev` | None | One native engine for the platform; can be given two times | 1 |
 | `--lan <address>` | `dev` | None | One more listener on this private address of the machine | 4 |
 | `--device <IP>` | `dev` | None | A peer address that the LAN listener accepts; 1 to 16 times; required with `--lan` | 4 |
