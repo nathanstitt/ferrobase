@@ -11,10 +11,11 @@ use std::{
 use ferrobase_auth::{
     ops,
     schema::PRIVATE_TABLES,
-    secrets::WRAPPED,
+    secrets::{WRAPPED, WrapLabel},
     test_support::{Reply, SettingsPatch, TestAuth, TestEvent},
+    totp,
 };
-use ferrobase_data::WriteError;
+use ferrobase_data::{Clock as _, WriteError};
 use hmac::{Hmac, Mac as _};
 use serde_json::{Value, json};
 use sha2::Sha256;
@@ -451,6 +452,50 @@ async fn a_short_new_key_file_is_removed_at_start() {
         assert_eq!(std::fs::read(auth.data_dir().join("secret.key")).expect("the key file"), old_key);
         assert_eq!(whoami(&auth, &auth.sign_in(&user).await.access_token).await.status, 200);
     }
+}
+
+/// Plan Task 24 `rotate_master_rewraps_totp`: after `key.rotate_master`, a code of an enrolment made before the
+/// rotation passes `verify_and_mark`, and the TOTP secret of an open enrolment step (`_pending.secret`) opens with the
+/// new key. `WRAPPED` has the signing keys, the family keys, `_totp.secret` and `_pending.secret`.
+#[tokio::test]
+async fn rotate_master_rewraps_totp() {
+    let pairs: Vec<(&str, &str)> = WRAPPED.iter().map(|wrapped| (wrapped.table, wrapped.value_column)).collect();
+    assert_eq!(pairs, [("_signing_keys", "secret"), ("_sessions", "family_key"), ("_totp", "secret"), ("_pending", "secret")]);
+    assert!(WRAPPED.iter().filter(|wrapped| wrapped.label == WrapLabel::Totp).count() == 2, "the TOTP sub-key seals both");
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    let user = auth.make_user("member").await;
+    let secret = auth.enrol_totp(&user.id).await;
+    let (service, user_id, pending_secret) = (auth.auth().clone(), user.id.clone(), [7_u8; 20]);
+    let hash = vec![1_u8; 32];
+    let row = hash.clone();
+    auth.database()
+        .system_write(Vec::new(), move |tx| {
+            let sealed = service
+                .master()
+                .wrap_key(WrapLabel::Totp)
+                .seal("_pending", &row, &pending_secret)
+                .map_err(|error| WriteError::Storage(error.message))?;
+            tx.execute(
+                "INSERT INTO _pending (hash, user, purpose, method, tries, secret, created_at, expires_at) \
+                 VALUES (?1, ?2, 'mfa_enrol', 'password', 0, ?3, 1, 9999999999999)",
+                rusqlite::params![row, user_id, sealed],
+            )?;
+            Ok::<(), WriteError>(())
+        })
+        .expect("an open enrolment step");
+    let rotated = auth.control(&json!({"v": 1, "op": "key.rotate_master"})).await;
+    // The signing key, the enrolment and the enrolment step (no session: the user did not sign in).
+    assert_eq!(result(&rotated)["rewrapped"], 3, "{rotated}");
+    let now = auth.clock().now_ms();
+    let code = format!("{:06}", totp::code_at(secret.as_slice(), u64::try_from(now / 30_000).expect("a step")));
+    assert!(auth.totp_verify(&user.id, &code, now).await, "a code of the enrolment from before the rotation");
+    let read = hash.clone();
+    let stored: Vec<u8> = auth
+        .database()
+        .auth_read(move |conn| conn.query_row("SELECT secret FROM _pending WHERE hash = ?1", [read], |row| row.get(0)))
+        .expect("the pending row");
+    let opened = auth.auth().master().wrap_key(WrapLabel::Totp).open("_pending", &hash, &stored).expect("it opens with the new key");
+    assert_eq!(opened.as_slice(), pending_secret.as_slice());
 }
 
 /// Plan Task 12 `wrapped_list`: the list of wrapped values is not empty, and each row names a private table and two of

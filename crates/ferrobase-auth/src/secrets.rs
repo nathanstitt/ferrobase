@@ -79,13 +79,16 @@ pub struct Wrapped {
     pub label: WrapLabel,
 }
 
-/// Each wrapped value that a master key rotation opens with the old key and seals with the new one (spec 10). Tasks 24,
-/// 32 and 33 add theirs. The family key of each session is here, so the reuse of a token from before a rotation is
-/// still detected after it (the ruling after Task 12). The sealed grace pairs of `_sessions` are not here: a rotation
-/// erases them.
+/// Each wrapped value that a master key rotation opens with the old key and seals with the new one (spec 10). Tasks 32
+/// and 33 add theirs. The family key of each session is here, so the reuse of a token from before a rotation is still
+/// detected after it (the ruling after Task 12). The TOTP secrets are here (Task 24): of a complete enrolment
+/// (`_totp`), and of an enrolment step that is not complete (`_pending.secret`, keyed by the hash of the pending token).
+/// The sealed grace pairs of `_sessions` are not here: a rotation erases them.
 pub static WRAPPED: &[Wrapped] = &[
     Wrapped { table: "_signing_keys", key_column: "kid", value_column: "secret", label: WrapLabel::SigningKey },
     Wrapped { table: "_sessions", key_column: "id", value_column: "family_key", label: WrapLabel::RefreshFamily },
+    Wrapped { table: "_totp", key_column: "user", value_column: "secret", label: WrapLabel::Totp },
+    Wrapped { table: "_pending", key_column: "hash", value_column: "secret", label: WrapLabel::Totp },
 ];
 
 /// The bytes of a row key as associated data: the text or the blob as it is.

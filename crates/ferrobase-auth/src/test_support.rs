@@ -710,6 +710,51 @@ impl TestAuth {
         &self.database
     }
 
+    /// A complete TOTP enrolment of `user` with a new secret, sealed on the writer with the current master key (plan
+    /// Correction 22). Returns the secret.
+    ///
+    /// # Panics
+    ///
+    /// When the secret cannot be made or the write fails.
+    pub async fn enrol_totp(&self, user: &str) -> zeroize::Zeroizing<[u8; 20]> {
+        let secret = crate::totp::new_secret().expect("a new secret");
+        let (auth, user, kept, now) =
+            (self.auth.clone(), ferrobase_data::UserId::from(user.to_string()), secret.clone(), self.clock.now_ms());
+        tokio::task::spawn_blocking(move || {
+            let database = auth.database().clone();
+            database.system_write(Vec::new(), move |tx| {
+                let master = auth.master();
+                crate::totp::store(tx, master.wrap_key(crate::secrets::WrapLabel::Totp), &user, kept.as_slice(), Some(now))
+                    .map_err(|error| ferrobase_data::WriteError::Storage(error.message))
+            })
+        })
+        .await
+        .expect("the write ends")
+        .expect("the enrolment is written");
+        secret
+    }
+
+    /// [`crate::totp::verify_and_mark`] of `code` for `user` at `now`, in one write transaction on the writer.
+    ///
+    /// # Panics
+    ///
+    /// When the write fails.
+    pub async fn totp_verify(&self, user: &str, code: &str, now: i64) -> bool {
+        let (auth, user, code) = (self.auth.clone(), ferrobase_data::UserId::from(user.to_string()), code.to_string());
+        tokio::task::spawn_blocking(move || {
+            let database = auth.database().clone();
+            database.system_write(Vec::new(), move |tx| {
+                let master = auth.master();
+                crate::totp::verify_and_mark(tx, master.wrap_key(crate::secrets::WrapLabel::Totp), &user, &code, now)
+                    .map_err(|error| ferrobase_data::WriteError::Storage(error.message))
+            })
+        })
+        .await
+        .expect("the write ends")
+        .expect("the check runs")
+        .1
+    }
+
     /// Each row of `_auth_events`, the oldest first.
     ///
     /// # Panics

@@ -27,6 +27,7 @@ pub mod names;
 pub mod ops;
 pub mod password;
 pub mod random;
+pub mod recovery;
 pub mod schema;
 pub mod secrets;
 pub mod service;
@@ -38,6 +39,7 @@ pub mod stepup;
 pub mod test_support;
 pub mod throttle;
 pub mod token;
+pub mod totp;
 pub mod trim;
 pub mod user_changes;
 

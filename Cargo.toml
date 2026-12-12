@@ -62,6 +62,8 @@ argon2 = "=0.6.0"
 ed25519-dalek = { version = "=3.0.0", features = ["zeroize"] }
 hkdf = "0.13"
 hmac = { version = "0.13", features = ["zeroize"] }
+# TOTP of the auth crate (part 1c, spec section 18): RFC 6238 requires HMAC-SHA-1.
+sha1 = "0.11"
 chacha20poly1305 = { version = "0.11", features = ["zeroize"] }
 subtle = "2.6"
 zeroize = { version = "1.9", features = ["derive"] }
