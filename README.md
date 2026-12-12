@@ -60,7 +60,7 @@ Then open http://127.0.0.1:8080/. The dev server watches the files of the app an
 
 There is no `--host`, `--prebuilt`, `--source-maps` or `--allow-origin`. Source maps are always on. React Compiler follows the key `"ferrobase": { "reactCompiler": false }` of `package.json`, as `serve` does. The dev server holds the lock of the data directory, as `serve` does. It writes nothing into the app directory: the web output stays in memory.
 
-Exit codes: never 0. SIGINT (Ctrl-C) and SIGTERM stop the server in order: the sockets close (each sync socket with the code 1001, "going away"; a backend restart closes them with 1012), the backend stops, and the database closes cleanly. The stop starts at once: the server takes no new connection, and a build that runs is cancelled. The exit code is then 130 (SIGINT) or 143 (SIGTERM), from the first signal. A second signal during a stop that takes long exits at once with the code of the first signal, after a last attempt (at most 1 s) to close the database. 1: a failure at start that is not a build error of the app (a locked data directory, a port in use), or a stop that did not end. 2: a usage error. A build error of the app does not stop the server.
+Exit codes: never 0. SIGINT (Ctrl-C) and SIGTERM stop the server in this order: the sockets close (each sync socket with the code 1001, "going away"; a backend restart closes them with 1012), the job runner stops, the database closes cleanly, and the pool of the server code ends. The stop does not wait for a job or an `after` run: a job run that the stop cuts stays `running`, and the next start runs it again. The stop starts at once: the server takes no new connection, and a build that runs is cancelled. The exit code is then 130 (SIGINT) or 143 (SIGTERM), from the first signal. A second signal during a stop that takes long exits at once with the code of the first signal, after a last attempt (at most 1 s) to close the database. 1: a failure at start that is not a build error of the app (a locked data directory, a port in use), or a stop that did not end. 2: a usage error. A build error of the app does not stop the server.
 
 ### Events
 
@@ -132,7 +132,7 @@ The overlay of the kinds `build` and `backend` covers the page; the bar of the k
 
 A change of the server code (each file under `server/`, and each file that `server/index.ts` imports), of `schema.ts`, or of a migration file runs the checks of `serve` and starts the backend again in the process. The page and the port stay; each sync client connects again and resumes.
 
-The backend of `dev` is the backend of `serve`: the pool of the server code (its hooks and its `after` hooks), the job runner, the database and the sync hub. Each load checks the server code as `build` does, and as `build` it writes nothing in the app: when the schemas change, run `ferrobase types --app <dir>` (a stale `server/ferrobase-fields.ts` that server code imports is the error `server_fields_stale`). A restart stops the job runner, closes the database, and starts a new pool and a new runner; a job that a restart cut stays `running` and the new runner runs it again, as after a stop of `serve`. `dev` uses the defaults of the server-code settings of `serve`, and it does not reload on `SIGHUP`: a change of a file starts the backend again.
+The backend of `dev` is the backend of `serve`: the pool of the server code (its hooks and its `after` hooks), the job runner, the database and the sync hub. Each load checks the server code as `build` does, and as `build` it writes nothing in the app: when the schemas change, run `ferrobase types --app <dir>` (a stale `server/ferrobase-fields.ts` that server code imports is the error `server_fields_stale`). A restart first stops the old backend, in this order: each sync socket closes with 1012, the job runner stops, the database closes, and the old pool ends. Then the new backend starts: a new pool loads the server code, the database opens and migrates, and a new runner starts. A job that a restart cut stays `running` and the new runner runs it again, as after a stop of `serve`. `dev` uses the defaults of the server-code settings of `serve`, and it does not reload on `SIGHUP`: a change of a file starts the backend again.
 
 | Change | Backend | Page |
 |---|---|---|
@@ -1651,7 +1651,7 @@ Each limit is a flag of `serve`. A value that is not valid is refused at the sta
 | Memory of all call runtimes of one shared thread | 2 GiB | `--shared-thread-memory-mb` |
 | JS of one call with no `await`, on a shared thread | 1 s | `--shared-turn-limit-ms` |
 | Idle runtimes kept on a shared thread | 0 | `--shared-idle-runtimes` |
-| Write runtimes that `after` hooks and jobs hold at one time | Half of the write runtimes, at least 1 | `--server-sessions` |
+| Write runtimes that `after` hooks and jobs hold at one time | Half of the write runtimes, at least 1, and always below the write runtimes: 0 with `--write-runtimes 1`. A given value must be below `--write-runtimes`. With 0, server code that has jobs or `after` hooks does not start | `--server-sessions` |
 | `after` runs at one time | Half of the places of the shared threads | `--after-hook-concurrency` |
 | Load of the bundle in one runtime | 5 s | `--runtime-load-limit-ms` |
 | `before` hooks of one record | 100 ms | `--hook-limit-ms` |
@@ -1672,7 +1672,7 @@ Each limit is a flag of `serve`. A value that is not valid is refused at the sta
 
 When a hook passes its limit, the client write gets `hook_timeout`. When a write cannot get a write runtime in time, it gets `server_busy`, and the client sends it again. The memory limit ends the call: a hook gives `server_error`, and a job run fails. Part "The memory limit of server code is not exact" says what the limit counts.
 
-The other codes of a call in server code are `unavailable_here` (the call does not work in this place: at load, in a transaction for `fetch`, or `sql` on `db.as(user)`), `forbidden_sql` (the authorizer refused a raw statement), `unknown_job` (`jobs.enqueue` of a name that no `jobs.define` made) and `transaction_closed` (a call on a `tx` after its transaction ended).
+The other codes of a call in server code are `unavailable_here` (the call does not work in this place: at load, `sql` on `db.as(user)`, and `fetch` and the timers, which throw it everywhere in part 3a), `forbidden_sql` (the authorizer refused a raw statement), `unknown_job` (`jobs.enqueue` of a name that no `jobs.define` made) and `transaction_closed` (a call on a `tx` after its transaction ended).
 
 ### Jobs
 
@@ -1712,7 +1712,7 @@ hooks.after('notes/notes', 'create', async ({ record }) => {
 ### Authority and raw SQL
 
 - `db` has full authority: no row rule and no field rule applies. `db.as(user)` has the authority of that user.
-- Raw SQL (`db.sql`) has no rule and no validation, and a raw write runs no hook. It still feeds subscriptions. The authorizer of SQLite refuses `CREATE`, `DROP`, `ALTER`, `PRAGMA`, `ATTACH`, a write to a table whose name starts with `_`, and an update of `_seq` and `_version` (`forbidden_sql`). Raw SQL needs full authority: `db.as(user)` has no `sql`.
+- Raw SQL (`db.sql`) has no rule and no validation, and a raw write runs no hook. It still feeds subscriptions. The authorizer of SQLite refuses `CREATE`, `DROP`, `ALTER`, `PRAGMA`, `ATTACH`, `VACUUM`, a write to a table whose name starts with `_`, a read of a table whose name starts with `_auth`, and an update of `id`, `_seq` and `_version` in any table (`forbidden_sql`). A new id is a delete and a create. Raw SQL needs full authority: `db.as(user)` has no `sql`.
 - Server code is trusted. It is not a sandbox against the author of the app.
 
 ### What part 3a does not have
@@ -1742,7 +1742,7 @@ What an app author can see differently on the two kinds:
 | A record write with hooks | Runs on the same runtime, on the open transaction | Waits for a write runtime; can throw `server_busy` |
 | The hooks of that write | See the module state of the caller's runtime | Never see the caller's module state |
 | `db.transaction` | Not applicable (the hook is in a transaction) | Works; a loop of another call on the thread can make it time out |
-| `fetch`, timers (3b) | Throw | Work outside a transaction |
+| `fetch`, timers (3b) | Throw `unavailable_here` | Throw `unavailable_here` in part 3a; part 3b makes them work outside a transaction |
 
 ### The writer and the disk
 

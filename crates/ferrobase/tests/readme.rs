@@ -460,8 +460,9 @@ fn copy_tree(from: &Path, to: &Path) {
 }
 
 /// The documents of the repository: each `.md` file outside the plans and the specs (which keep their history), and
-/// outside what no commit holds (build output, installed packages, the notes of a working copy). A walk of the tree, not
-/// `git ls-files`: a copy of the repository with no `.git` (the build machine of the lanes) is checked too.
+/// outside build output, installed packages and the directories whose name starts with `.` (the tools of a working
+/// copy and of an editor, not documents of the product). A walk of the tree, not `git ls-files`: a copy of the
+/// repository with no `.git` (the build machine of the lanes) is checked too.
 fn documents() -> Vec<String> {
     let root = Path::new(ROOT).canonicalize().unwrap();
     walkdir::WalkDir::new(&root)
@@ -469,8 +470,8 @@ fn documents() -> Vec<String> {
         .filter_entry(|entry| {
             let name = entry.file_name().to_string_lossy();
             let relative = entry.path().strip_prefix(&root).unwrap_or(entry.path()).to_string_lossy().replace('\\', "/");
-            !matches!(name.as_ref(), "target" | "node_modules" | ".git" | ".superpowers")
-                && !matches!(relative.as_str(), "docs/plans" | "docs/specs")
+            let hidden = entry.depth() > 0 && entry.file_type().is_dir() && name.starts_with('.');
+            !hidden && !matches!(name.as_ref(), "target" | "node_modules") && !matches!(relative.as_str(), "docs/plans" | "docs/specs")
         })
         .filter_map(Result::ok)
         .filter(|entry| entry.file_type().is_file() && entry.path().extension().is_some_and(|ext| ext == "md"))
