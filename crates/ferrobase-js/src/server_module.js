@@ -70,6 +70,10 @@ const TypedArrayByteLength = getter(TypedArrayPrototype, 'byteLength')
 const DataViewBuffer = getter(DataView.prototype, 'buffer')
 const DataViewByteOffset = getter(DataView.prototype, 'byteOffset')
 const DataViewByteLength = getter(DataView.prototype, 'byteLength')
+// The raw getters of `DataView`: Rust reads the window of a `DataView` through them (`js_bytes_to_vec`), not through the
+// properties that server code can replace.
+const dataViewGetter = (key) => ReflectGetOwnPropertyDescriptor(DataView.prototype, key).get
+native.setViewGetters(dataViewGetter('buffer'), dataViewGetter('byteOffset'), dataViewGetter('byteLength'))
 const ArrayBufferByteLength = getter(ArrayBuffer.prototype, 'byteLength')
 const SharedArrayBufferByteLength = getter(SharedArrayBuffer.prototype, 'byteLength')
 // The engine keeps these two in the context: a data property that server code puts in their place does not change

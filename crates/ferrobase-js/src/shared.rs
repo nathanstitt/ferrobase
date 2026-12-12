@@ -1302,6 +1302,8 @@ impl Place {
         match side_kind(&text) {
             #[cfg(feature = "test-support")]
             Some(SideKind::TestEcho) => self.serve(call, request, &text, bytes),
+            // The call is over its memory limit and ends `OutOfMemory`: no side request of it starts.
+            Some(_) if self.thread.runtime().as_ref().is_some_and(|runtime| runtime.call_over(call)) => {}
             Some(kind) if in_transaction && kind.waits_on_a_peer() => side.answer_now(request, refused_in_transaction(kind)),
             Some(_) => side.start(request, &text, bytes, context),
             None => self.serve(call, request, &text, bytes),

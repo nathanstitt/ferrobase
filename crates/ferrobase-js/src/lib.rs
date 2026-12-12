@@ -42,7 +42,7 @@ mod table;
 mod trace;
 mod watchdog;
 
-pub use bytes::js_bytes_to_vec;
+pub use bytes::{DataViewGetters, js_bytes_to_vec};
 pub use call::{CallEnd, CallEvent, CallStart, CallTarget, EventSink, RuntimeKind, ThreadGone, TimeoutOf};
 pub use error::LoadError;
 pub use jobs::{JobSettings, Jobs};

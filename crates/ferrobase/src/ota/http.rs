@@ -662,7 +662,12 @@ fn still_verified(store: &Store, id: &str, verified: &Arc<Verified>) -> Result<A
                 let mut size = 0u64;
                 let mut block = [0u8; 64 * 1024];
                 loop {
-                    let read = opened.read(&mut block)?;
+                    let read = match opened.read(&mut block) {
+                        Ok(read) => read,
+                        // `io::copy` retries an interrupted read; so does this loop.
+                        Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(error) => return Err(error),
+                    };
                     if read == 0 {
                         break;
                     }

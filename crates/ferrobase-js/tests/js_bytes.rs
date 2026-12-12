@@ -1,14 +1,58 @@
 //! `js_bytes_to_vec` (ruling 38, fact F48): the bytes of a JS buffer or view, copied into a `Vec`.
-use ferrobase_js::js_bytes_to_vec;
+use ferrobase_js::{DataViewGetters, js_bytes_to_vec};
 use rquickjs::{Context, Runtime, Value};
 
+/// The bytes of the value of `script`, with the getters taken before the script ran, as the runtime takes them.
 fn bytes_of(script: &str) -> Option<Vec<u8>> {
+    bytes_and_pending(script).0
+}
+
+/// As `bytes_of`, and whether an exception is pending in the context after the call.
+fn bytes_and_pending(script: &str) -> (Option<Vec<u8>>, bool) {
     let runtime = Runtime::new().unwrap();
     let context = Context::full(&runtime).unwrap();
     context.with(|ctx| {
+        let views = DataViewGetters::capture(&ctx).unwrap();
         let value: Value = ctx.eval(script).unwrap();
-        js_bytes_to_vec(&value)
+        let bytes = js_bytes_to_vec(&value, &views);
+        (bytes, ctx.has_exception())
     })
+}
+
+#[test]
+fn no_exception_stays_pending_after_a_copy() {
+    let whole = "const whole = new Uint8Array([0, 1, 2, 3, 4, 5, 6, 7]);";
+    for script in [
+        format!("{whole} whole"),
+        format!("{whole} whole.buffer"),
+        format!("{whole} new DataView(whole.buffer, 5, 2)"),
+        "({})".to_string(),
+        "'text'".to_string(),
+        "const v = new Uint8Array([1, 2]); v.buffer.transfer(); v".to_string(),
+        "const b = new ArrayBuffer(8, { maxByteLength: 8 }); const v = new Uint8Array(b, 2, 4); b.resize(3); v".to_string(),
+        "const b = new ArrayBuffer(2); new DataView(b); b.transfer(); new DataView(new ArrayBuffer(1))".to_string(),
+    ] {
+        assert!(!bytes_and_pending(&script).1, "an exception is pending after {script}");
+    }
+}
+
+#[test]
+fn a_view_out_of_bounds_on_a_shrunk_resizable_buffer_gives_none() {
+    let script = "const b = new ArrayBuffer(8, { maxByteLength: 8 }); const v = new Uint8Array(b, 2, 4); b.resize(3); v";
+    assert_eq!(bytes_of(script), None);
+}
+
+#[test]
+fn replaced_intrinsics_change_no_window_and_make_no_bytes_of_a_plain_object() {
+    let whole = "const whole = new Uint8Array([0, 1, 2, 3, 4, 5, 6, 7]);";
+    let getter = "Object.defineProperty(DataView.prototype, 'byteOffset', { get() { return 0 } });";
+    assert_eq!(bytes_of(&format!("{whole} {getter} new DataView(whole.buffer, 5, 2)")), Some(vec![5, 6]));
+    let reflect = "Reflect.get = (target, key) => (key === 'buffer' ? whole.buffer : key === 'byteOffset' ? 1 : 3);";
+    assert_eq!(bytes_of(&format!("{whole} {reflect} new DataView(whole.buffer, 5, 2)")), Some(vec![5, 6]));
+    assert_eq!(bytes_of(&format!("{whole} {reflect} ({{}})")), None);
+    let global = "globalThis.DataView = { prototype: { get buffer() { return whole.buffer }, get byteOffset() { return 6 }, get byteLength() { return 2 } } };";
+    assert_eq!(bytes_of(&format!("{whole} {global} ({{}})")), None);
+    assert_eq!(bytes_of(&format!("{whole} const view = new DataView(whole.buffer, 5, 2); {global} view")), Some(vec![5, 6]));
 }
 
 #[test]

@@ -5,7 +5,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
-use ferrobase_js::js_bytes_to_vec;
+use ferrobase_js::{DataViewGetters, js_bytes_to_vec};
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use rquickjs::{ArrayBuffer, AsyncContext, AsyncRuntime, Context, Ctx, Function, Persistent, Promise, Runtime, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -114,8 +114,7 @@ fn bytes_cross_a_native_function_and_count_against_the_limit() {
         let context = AsyncContext::full(&runtime).await.unwrap();
         let (taken, made): (Vec<u8>, Vec<u8>) = context
             .with(|ctx| {
-                let take = Function::new(ctx.clone(), |view: Value<'_>| js_bytes_to_vec(&view)).unwrap();
-                ctx.globals().set("take", take).unwrap();
+                ctx.globals().set("take", take_bytes(&ctx)).unwrap();
                 set_make(&ctx);
                 let taken = ctx.eval("take(new Uint8Array([0, 1, 2, 3, 4, 5]).subarray(2, 5))").unwrap();
                 let made = ctx.eval("Array.from(new Uint8Array(make()))").unwrap();
@@ -125,6 +124,12 @@ fn bytes_cross_a_native_function_and_count_against_the_limit() {
         assert_eq!(taken, [2, 3, 4]);
         assert_eq!(made, [9, 8, 7]);
     });
+    fn take_bytes<'js>(ctx: &Ctx<'js>) -> Function<'js> {
+        // The getters are taken at each call, not kept in the closure: a JS value held by a function of the global object
+        // is a cycle that the drop of the runtime finds. This script is not hostile.
+        Function::new(ctx.clone(), |ctx: Ctx<'js>, view: Value<'js>| js_bytes_to_vec(&view, &DataViewGetters::capture(&ctx).unwrap()))
+            .unwrap()
+    }
     fn make<'js>(ctx: &Ctx<'js>, copy: bool, size: usize) -> rquickjs::Result<ArrayBuffer<'js>> {
         if copy { ArrayBuffer::new_copy(ctx.clone(), vec![7u8; size]) } else { ArrayBuffer::new(ctx.clone(), vec![7u8; size]) }
     }

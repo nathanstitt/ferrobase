@@ -906,6 +906,8 @@ pub(crate) struct State {
     requests: RefCell<Requests>,
     /// The entry function of the calls, which `ferrobase:server` gives at its load.
     entry: RefCell<Option<Persistent<Function<'static>>>>,
+    /// The original getters of `DataView.prototype`, taken before any script ran (`set_natives`).
+    views: RefCell<Option<crate::bytes::SavedGetters>>,
     /// The maker of the ids of `newId()`: they go up within the runtime.
     ids: RefCell<ferrobase_data::UlidMaker>,
     control: Arc<Control>,
@@ -990,6 +992,7 @@ impl State {
             next_request: Cell::new(0),
             requests: RefCell::default(),
             entry: RefCell::default(),
+            views: RefCell::default(),
             ids: RefCell::default(),
             control,
         }
@@ -1150,9 +1153,10 @@ impl State {
         let bytes = if view.is_undefined() || view.is_null() {
             None
         } else {
-            let copied = crate::js_bytes_to_vec(&view).ok_or_else(|| {
-                native_error("requestBytes", "the buffer is not an ArrayBuffer, a typed array or a DataView, or it is detached")
-            })?;
+            let not_bytes =
+                || native_error("requestBytes", "the buffer is not an ArrayBuffer, a typed array or a DataView, or it is detached");
+            let views = self.views.borrow().as_ref().and_then(|saved| saved.restore(ctx)).ok_or_else(not_bytes)?;
+            let copied = crate::js_bytes_to_vec(&view, &views).ok_or_else(not_bytes)?;
             Some(::bytes::Bytes::from(copied))
         };
         self.send_request(ctx, "requestBytes", text, bytes, true)
@@ -1226,6 +1230,8 @@ impl State {
         drop(requests);
         let entry = self.entry.borrow_mut().take();
         drop(entry);
+        let views = self.views.borrow_mut().take();
+        drop(views);
     }
 }
 
@@ -1256,6 +1262,16 @@ fn random_bytes(ctx: Ctx<'_>, count: usize) -> rquickjs::Result<ArrayBuffer<'_>>
 /// Sets the global `__ferrobaseNative`, which the module `ferrobase:server` takes and removes.
 pub(crate) fn set_natives<'js>(ctx: &Ctx<'js>, state: &Rc<State>) -> rquickjs::Result<()> {
     let natives = Object::new(ctx.clone())?;
+    // The original getters of `DataView.prototype`, which `ferrobase:server` gives before any script of the app runs:
+    // `js_bytes_to_vec` reads a `DataView` only through these. (No JS runs here: a cut in this load must not fail it.)
+    let views = state.clone();
+    natives.set(
+        "setViewGetters",
+        Function::new(ctx.clone(), move |ctx: Ctx<'js>, buffer: Function<'js>, offset: Function<'js>, length: Function<'js>| {
+            let getters = crate::bytes::DataViewGetters::new(buffer, offset, length);
+            views.views.borrow_mut().get_or_insert_with(|| getters.save(&ctx));
+        })?,
+    )?;
     let registrations = state.clone();
     natives.set("register", Function::new(ctx.clone(), move |record: Object<'_>| registrations.register(&record))?)?;
     let log = state.clone();

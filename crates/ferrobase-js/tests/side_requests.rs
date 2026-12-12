@@ -182,7 +182,17 @@ jobs.define('window', async () => {
     const [, b] = await __test.echoBytes(new DataView(whole.buffer, 5, 2))
     const [, c] = await __test.echoBytes(whole.buffer)
     const [, d] = await __test.echoBytes(undefined)
-    return [Array.from(new Uint8Array(a)), Array.from(new Uint8Array(b)), Array.from(new Uint8Array(c)), d === null || d.byteLength === 0]
+    return [Array.from(new Uint8Array(a)), Array.from(new Uint8Array(b)), Array.from(new Uint8Array(c)), d === null]
+})
+jobs.define('replaced', async () => {
+    const whole = new Uint8Array([0, 1, 2, 3, 4, 5, 6, 7])
+    const view = new DataView(whole.buffer, 5, 2)
+    Object.defineProperty(DataView.prototype, 'byteOffset', { get() { return 0 } })
+    Reflect.get = () => whole.buffer
+    const [, a] = await __test.echoBytes(view)
+    let plain
+    try { await __test.echoBytes({}); plain = 'sent' } catch (error) { plain = 'refused' }
+    return [Array.from(new Uint8Array(a)), plain]
 })
 ",
         shared_settings(1, 4),
@@ -192,6 +202,9 @@ jobs.define('window', async () => {
     assert_eq!(json(&echoed.unwrap()), serde_json::json!({ "same": true, "isBuffer": true, "text": "{\"echo\":true}" }));
     let window = spawn_job_result(&runtime, &pool, "window");
     assert_eq!(json(&window.unwrap()), serde_json::json!([[2, 3, 4], [5, 6], [0, 1, 2, 3, 4, 5, 6, 7], true]));
+    // A script that replaces the getters or `Reflect.get` changes no window, and a plain object is no body.
+    let replaced = spawn_job_result(&runtime, &pool, "replaced");
+    assert_eq!(json(&replaced.unwrap()), serde_json::json!([[5, 6], "refused"]));
 }
 
 fn spawn_job_result(runtime: &tokio::runtime::Runtime, pool: &Arc<Pool>, name: &str) -> Result<String, CallError> {
