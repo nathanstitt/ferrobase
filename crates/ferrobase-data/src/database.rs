@@ -5369,12 +5369,21 @@ impl Database {
     /// of `user` with the hash of `ops`, so that the same key gives the same answer with no guard call. Returns the
     /// answer that the key holds after it: the refusal (as [`WriteError::Stored`]), or the answer of a write with the
     /// key that came first. A refusal that is not a decision about the ops (`server_error`, `hook_timeout`,
-    /// `server_busy`, `storage`) is not stored, and is the answer as it is.
+    /// `server_busy`, `storage`) is not stored: the key is read again, and the answer is the stored answer of a write with
+    /// the key that came first (a twin on another connection that committed while the guards ran), else the refusal as it
+    /// is. So a committed write is never refused (final review of 3a, item 6).
     ///
     /// # Errors
     ///
     /// The answer of the key, as above.
     pub fn store_refusal_for(&self, user: &User, key: &WriteKey, ops: &[Op], error: &WriteError) -> Result<Written, WriteError> {
+        if !error.is_decided() {
+            return match self.stored_answer(user, key, ops) {
+                Ok(Some(answer)) => answer,
+                // No stored answer, or a failed read: the refusal answers this write, and a resend reads the key again.
+                Ok(None) | Err(_) => Err(error.clone()),
+            };
+        }
         self.send_keyed_refusal(Keyed { user: user.clone(), key: key.clone(), hash: payload_hash(ops) }, error)
     }
 

@@ -1630,12 +1630,13 @@ fn op_ids(ops: &[Op]) -> Vec<(CollectionName, RowId)> {
         .collect()
 }
 
-/// A client batch under its write key, with the server code (spec section 8.4): the session first (it can wait for a
-/// write runtime), then, with a session, the stored answer of a repeat, the `old` records and the guards, and last the
-/// write with the session. The lock order is a write runtime, then the writer: the session exists before the command
-/// goes to the writer. A refusal of a guard that is a decision about the ops is stored with the key.
+/// A client batch under its write key, with the server code (spec section 8.4): the stored answer of a repeat first,
+/// then the session (it can wait for a write runtime), then, with a session, the `old` records and the guards, and last
+/// the write with the session. The lock order is a write runtime, then the writer: the session exists before the
+/// command goes to the writer. A refusal of a guard that is a decision about the ops is stored with the key.
 ///
-/// `server_busy` (no write runtime in time, or a read of the `old` records that the writer stopped) is not stored.
+/// `server_busy` (no write runtime in time, or a read of the `old` records that the writer stopped) is not stored. A
+/// refusal that is not stored is the answer only when the key still holds no answer (`Database::store_refusal_for`).
 fn write_batch(
     database: &Database,
     code: &dyn ServerCode,
@@ -1644,12 +1645,16 @@ fn write_batch(
     ops: Vec<Op>,
     request_id: String,
 ) -> Result<Written, WriteError> {
-    let mut session = code.session(&ops).map_err(|_| WriteError::Busy)?;
+    // A repeat gets the stored answer, and takes no session and runs no guard and no hook: a full pool never refuses the
+    // resend of a committed write (final review of 3a, item 1). A replayed key has no records.
+    if let Some(answer) = database.stored_answer(user, key, &ops).map_err(read_failure)? {
+        return answer;
+    }
+    // A twin of the write can commit the key while this one waits for a write runtime.
+    let Ok(mut session) = code.session(&ops) else {
+        return database.store_refusal_for(user, key, &ops, &WriteError::Busy);
+    };
     if let Some(held) = session.as_mut() {
-        // A repeat gets the stored answer and runs no guard and no hook. A replayed key has no records.
-        if let Some(answer) = database.stored_answer(user, key, &ops).map_err(read_failure)? {
-            return answer;
-        }
         let stored = database.stored_rows(user, &op_ids(&ops)).map_err(read_failure)?;
         // An insert has no `old` record; an update or a delete of a row that the batch makes, or that the user cannot
         // read, gets `None` from `stored_rows`.

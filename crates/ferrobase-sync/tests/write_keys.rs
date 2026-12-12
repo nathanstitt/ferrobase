@@ -1,14 +1,14 @@
 //! Idempotent writes over the protocol (spec section 9): the key of a `write` makes a repeat apply once.
 use std::sync::{
-    Arc,
-    atomic::{AtomicUsize, Ordering},
+    Arc, Mutex,
+    atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
 use std::time::Instant;
 
 use ferrobase_data::{
-    Busy, CollectionName, HookCall, HookError, HookInput, HookReply, HookSession, HookTable, Op, Operation, Row, ServerCode, TxServer,
-    User, Value, WriteError,
+    Busy, CollectionName, Database, HookCall, HookError, HookInput, HookReply, HookSession, HookTable, Op, Operation, Row, ServerCode,
+    TxServer, User, Value, WriteError, WriteKey,
 };
 use ferrobase_sync::test_support::{Client, TestServer, start_with_server_code, test_id};
 use serde_json::{Value as Json, json};
@@ -219,4 +219,73 @@ async fn a_key_that_does_not_fit_or_is_missing_is_invalid_message() {
     let missing = result_of(&mut alice, "nokey").await;
     assert_eq!(missing["error"]["code"], "invalid_message", "{missing}");
     assert_eq!((rows(&server), calls.load(Ordering::SeqCst)), (0, 0));
+}
+
+/// Scripted server code whose pool can be full (`busy`: each session is `Busy`), and whose guard can lose a race: with
+/// `racer` set, the guard first commits the same key itself (another connection of the user that was faster), then
+/// fails with an error that is not a decision (`server_error`).
+#[derive(Default)]
+struct Racing {
+    busy: AtomicBool,
+    racer: Mutex<Option<Arc<Database>>>,
+}
+
+/// A session of `Racing`: no hook.
+struct EmptySession(HookTable);
+
+impl HookSession for EmptySession {
+    fn table(&self) -> &HookTable {
+        &self.0
+    }
+
+    fn call(&mut self, _call: HookCall, _tx: &mut dyn TxServer, _deadline: Instant) -> Result<HookReply, HookError> {
+        Ok(HookReply::Done)
+    }
+}
+
+impl ServerCode for Racing {
+    fn session(&self, _ops: &[Op]) -> Result<Option<Box<dyn HookSession>>, Busy> {
+        if self.busy.load(Ordering::SeqCst) {
+            return Err(Busy);
+        }
+        Ok(Some(Box::new(EmptySession(HookTable::default()))))
+    }
+
+    fn guard(&self, _session: &mut dyn HookSession, user: &User, _id: &str, ops: &[Op], _old: &[Option<Row>]) -> Result<(), WriteError> {
+        let racer = self.racer.lock().unwrap().take();
+        if let Some(database) = racer {
+            database.write_keyed(user, &WriteKey::parse(KEY).unwrap(), ops.to_vec()).unwrap();
+            return Err(WriteError::ServerError("the guard failed after the twin committed".into()));
+        }
+        Ok(())
+    }
+}
+
+/// Final review of 3a, item 1: the resend of a committed write gets its stored answer also when no write runtime is
+/// free. The stored answer is read before the session; a full pool used to answer `server_busy` first.
+#[tokio::test]
+async fn the_resend_of_a_committed_write_gets_its_answer_when_the_pool_is_full() {
+    let code = Arc::new(Racing::default());
+    let server = start_with_server_code(SCHEMA, code.clone()).await;
+    let mut alice = Client::connect(server.port, &test_id("alice")).await;
+    let first = alice.write_keyed("w1", KEY, insert(&test_id("n1"), "a", &test_id("alice"))).await;
+    assert_eq!(first["seq"], 1, "{first}");
+    code.busy.store(true, Ordering::SeqCst);
+    let repeat = alice.write_keyed("w2", KEY, insert(&test_id("n1"), "a", &test_id("alice"))).await;
+    assert_eq!((repeat["ok"].as_bool(), repeat["seq"].as_u64()), (Some(true), Some(1)), "{repeat}");
+    assert_eq!(rows(&server), 1);
+}
+
+/// Final review of 3a, item 6: a guard error that is not a decision, after a twin of the write committed the same key,
+/// is not the answer: the key is read again, and the committed write gets its stored answer. A committed write is
+/// never refused.
+#[tokio::test]
+async fn a_guard_error_after_the_twin_committed_gives_the_stored_answer() {
+    let code = Arc::new(Racing::default());
+    let server = start_with_server_code(SCHEMA, code.clone()).await;
+    *code.racer.lock().unwrap() = Some(server.database.clone());
+    let mut alice = Client::connect(server.port, &test_id("alice")).await;
+    let result = alice.write_keyed("w1", KEY, insert(&test_id("n1"), "a", &test_id("alice"))).await;
+    assert_eq!((result["ok"].as_bool(), result["seq"].as_u64()), (Some(true), Some(1)), "{result}");
+    assert_eq!(rows(&server), 1);
 }
