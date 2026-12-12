@@ -20,7 +20,7 @@ use ferrobase_auth::{
     manage::ACTS_BY_ROUTE,
     ops,
     secrets::WRAPPED,
-    test_provider::{Browser, TEST_OAUTH_RETURN, TestProvider, fragment, pkce},
+    test_provider::{Browser, TEST_OAUTH_RETURN, TestEcKey, TestProvider, fragment, pkce},
     test_support::{HttpClient, Reply, SettingsPatch, Signed, TestAuth},
     totp,
 };
@@ -250,7 +250,13 @@ fn log_lines() -> &'static Lines {
         let lines = Lines::default();
         let writer = lines.clone();
         let subscriber =
-            tracing_subscriber::fmt().with_writer(move || writer.clone()).with_ansi(false).with_max_level(tracing::Level::TRACE).finish();
+            // No time on a line: a time is a run of digits that could hold a code of 6 digits by chance.
+            tracing_subscriber::fmt()
+                .with_writer(move || writer.clone())
+                .with_ansi(false)
+                .without_time()
+                .with_max_level(tracing::Level::TRACE)
+                .finish();
         tracing::subscriber::set_global_default(subscriber).expect("one subscriber for the process");
         lines
     })
@@ -316,6 +322,21 @@ impl Seen {
         body
     }
 
+    /// Keeps the master key `bytes` in each text form that a log line could take: hex, base64 and base32.
+    fn key(&mut self, bytes: &[u8]) {
+        assert_eq!(bytes.len(), 32, "a master key of 32 bytes");
+        for text in [
+            data_encoding::HEXLOWER.encode(bytes),
+            data_encoding::HEXUPPER.encode(bytes),
+            data_encoding::BASE64.encode(bytes),
+            data_encoding::BASE64URL_NOPAD.encode(bytes),
+            BASE32_NOPAD.encode(bytes),
+            format!("{bytes:?}"),
+        ] {
+            self.secret(&text);
+        }
+    }
+
     /// Keeps the tokens of a session answer.
     fn session(&mut self, body: &Value) {
         for field in ["accessToken", "refreshToken"] {
@@ -324,6 +345,21 @@ impl Seen {
             }
         }
     }
+}
+
+/// A `link` flow of `provider` for the user of `bearer`: R34, the browser to R36, then R37. The client verifier and the
+/// provider code are kept as secrets. The answer of R37.
+async fn provider_flow(seen: &mut Seen, auth: &TestAuth, bearer: &HttpClient, provider: &str) -> Reply {
+    let (verifier, challenge) = pkce();
+    seen.secret(&verifier);
+    let started =
+        seen.post(bearer, "/api/auth/oauth/start", json!({"provider": provider, "purpose": "link", "clientChallenge": challenge})).await;
+    assert_eq!(started.status, 200, "R34: {started:?}");
+    let go = started.json()["url"].as_str().expect("the URL of R35").to_string();
+    let back = Browser::new().follow(auth, &go).await;
+    let code = back.get("code").unwrap_or_else(|| panic!("R36 gives a code: {back:?}")).clone();
+    seen.secret(&code);
+    seen.post(bearer, "/api/auth/oauth/exchange", json!({"code": code, "clientVerifier": verifier})).await
 }
 
 fn access(body: &Value) -> String {
@@ -501,6 +537,7 @@ async fn scripted_run() -> (TestAuth, Seen) {
     seen.secret(&secret_text);
     let secret = BASE32_NOPAD.decode(secret_text.as_bytes()).expect("base32");
     let code = code_now(&auth, &secret);
+    seen.secret(&code);
     let enrolled = seen.post(&bearer, "/api/auth/mfa/enrol/confirm", json!({"code": code})).await;
     assert_eq!(enrolled.status, 200, "{enrolled:?}");
     let codes: Vec<String> =
@@ -586,18 +623,43 @@ async fn scripted_run() -> (TestAuth, Seen) {
     seen.control(&auth, "provider.set", args).await;
     provider.set_person("marked-subject", json!({}));
     let member = seen.sign_in(&auth, &email, CLI_PASSWORD).await;
-    let linked = auth.oauth_run("test", "link", Some(&access(&member)), json!({}), json!({})).await;
-    seen.keep(&linked);
-    assert_eq!(linked.status, 200, "{linked:?}");
     let bearer = http.clone().with_bearer(&access(&member));
+    // The flow by hand (review 36, item 7): the provider code of R36 and the client verifier are secrets too.
+    let linked = provider_flow(&mut seen, &auth, &bearer, "test").await;
+    assert_eq!(linked.status, 200, "{linked:?}");
     let me = seen.send(&bearer, "GET", "/api/auth/me", Value::Null).await.json();
     let identity = me["identities"][0]["id"].as_str().unwrap_or_else(|| panic!("a link: {me}")).to_string();
     assert_eq!(seen.send(&bearer, "DELETE", &format!("/api/auth/identities/{identity}"), Value::Null).await.status, 204);
     seen.control(&auth, "provider.remove", json!({"id": "test"})).await;
 
-    // The key rotations (key.rotated, key.master_rotated).
+    // An Apple provider (review 36, item 7): its stored secret is the team's `.p8` key, and the client secret of each
+    // token request is a JWT that the server signs with it. Each line of the key's PEM body and each JWT is a secret.
+    let key = TestEcKey::new();
+    for line in key.pem().lines().filter(|line| !line.starts_with("-----")) {
+        seen.secret(line);
+    }
+    let apple = json!({
+        "id": "apple", "kind": "oidc", "name": "Apple", "issuer": provider.issuer(), "clientId": "com.example.marked",
+        "clientSecret": key.pem().as_str(), "apple": {"teamId": "TEAM123456", "keyId": "KEY7654321"},
+    });
+    seen.control(&auth, "provider.set", apple).await;
+    let linked = provider_flow(&mut seen, &auth, &bearer, "apple").await;
+    assert_eq!(linked.status, 200, "{linked:?}");
+    seen.control(&auth, "provider.remove", json!({"id": "apple"})).await;
+    let (id_tokens, client_secrets) = (provider.id_tokens(), provider.token_secrets());
+    assert_eq!((id_tokens.len(), client_secrets.len()), (2, 2), "two token requests");
+    assert!(client_secrets.iter().any(|secret| secret.matches('.').count() == 2), "the Apple client secret is a JWT");
+    for secret in id_tokens.iter().chain(&client_secrets) {
+        seen.secret(secret);
+    }
+
+    // The key rotations (key.rotated, key.master_rotated). The master key before and after is a secret (review 36, item
+    // 7), in each text form that a log could take.
     seen.control(&auth, "key.rotate", json!({})).await;
+    let key_file = auth.data_dir().join("secret.key");
+    seen.key(&std::fs::read(&key_file).expect("the master key"));
     seen.control(&auth, "key.rotate_master", json!({})).await;
+    seen.key(&std::fs::read(&key_file).expect("the new master key"));
 
     // The mailer refuses a mail (mail.failed); a full queue drops one (mail.dropped).
     auth.fail_mails(true);
@@ -665,6 +727,15 @@ async fn events_table_is_the_spec() {
     assert!(missing.is_empty() && extra.is_empty(), "not written by the run: {missing:?}; not in EVENTS: {extra:?}");
 }
 
+/// True when `text` holds `secret`. A code of digits only (TOTP, OTP) counts only as a whole run of digits, so that a
+/// longer number (a time, a sequence number) that holds the same 6 digits is no leak.
+fn holds(text: &str, secret: &str) -> bool {
+    if secret.bytes().all(|b| b.is_ascii_digit()) {
+        return text.split(|c: char| !c.is_ascii_digit()).any(|run| run == secret);
+    }
+    text.contains(secret)
+}
+
 /// Spec 28 `no_secret_in_logs` (the whole version): the scripted run with marked values. No log line, no event row, no
 /// error body and no answer of the control socket holds a marked value, a token, a code or a secret that the run gave
 /// in or got out.
@@ -683,11 +754,11 @@ async fn no_secret_in_logs() {
     let given = [CLI_PASSWORD, CLIENT_SECRET];
     for secret in &seen.secrets {
         for row in &events {
-            assert!(!row.contains(secret.as_str()), "a secret in an event row: {row}");
+            assert!(!holds(row, secret), "a secret in an event row: {row}");
         }
-        assert!(!logged.contains(secret.as_str()), "a secret in the log: {secret}");
+        assert!(!holds(&logged, secret), "a secret in the log: {secret}");
         for body in &seen.errors {
-            assert!(!body.contains(secret.as_str()), "a secret in an error body: {body}");
+            assert!(!holds(body, secret), "a secret in an error body: {body}");
         }
     }
     for value in given {

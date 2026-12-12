@@ -170,6 +170,8 @@ struct ProviderState {
     clock: Mutex<Option<Arc<dyn Clock>>>,
     /// The client secret of each request of `/token`, in order.
     token_secrets: Mutex<Vec<String>>,
+    /// The ID token of each answer of the OIDC `/token`, in order.
+    id_tokens: Mutex<Vec<String>>,
     /// The answer of the GitHub-like `/user`.
     github_user: Mutex<Value>,
     /// The access tokens that the GitHub-like `/login/oauth/access_token` gave, in order.
@@ -225,6 +227,7 @@ impl TestProvider {
             grants: Mutex::default(),
             clock: Mutex::default(),
             token_secrets: Mutex::default(),
+            id_tokens: Mutex::default(),
             github_user: Mutex::new(json!({"id": 1, "login": "octocat"})),
             github_tokens: Mutex::default(),
         });
@@ -269,6 +272,12 @@ impl TestProvider {
     #[must_use]
     pub fn token_secrets(&self) -> Vec<String> {
         self.state.token_secrets.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    /// The ID token of each answer of the OIDC `/token` so far.
+    #[must_use]
+    pub fn id_tokens(&self) -> Vec<String> {
+        self.state.id_tokens.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }
 
     /// The `issuer` that the discovery document names from now on.
@@ -429,8 +438,9 @@ fn token(state: &ProviderState, headers: &HeaderMap, body: &[u8]) -> Response {
         all.extend(more.clone());
     }
     let key = state.keys.lock().unwrap_or_else(PoisonError::into_inner).last().cloned().expect("a key");
-    Json(json!({"access_token": "test-access-token", "token_type": "Bearer", "expires_in": 300, "id_token": key.sign(&claims)}))
-        .into_response()
+    let id_token = key.sign(&claims);
+    state.id_tokens.lock().unwrap_or_else(PoisonError::into_inner).push(id_token.clone());
+    Json(json!({"access_token": "test-access-token", "token_type": "Bearer", "expires_in": 300, "id_token": id_token})).into_response()
 }
 
 /// The GitHub-like `/login/oauth/authorize`: a redirect to `redirect_uri` with a code and the `state`, and no `iss`
