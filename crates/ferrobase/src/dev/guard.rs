@@ -18,6 +18,10 @@ pub struct Lists {
     /// `Some`: only these peer addresses pass (a LAN listener). `None`: only loopback peers pass, 127.0.0.0/8 and `::1`
     /// (the loopback listener; Review 14, item 4: the guard holds also with a wrong bind).
     pub peers: Option<Vec<IpAddr>>,
+    /// True for the plain HTTP LAN listener, which serves phones only: no web `hello` and no web payload (review of
+    /// Task 29). The device list guards it; the session secret does not stop a device that takes a listed address.
+    /// Its TLS twin also serves a web client (a browser on a listed device, decision D4; ruling 1 into Task 33).
+    pub phones_only: bool,
 }
 
 impl Lists {
@@ -28,14 +32,7 @@ impl Lists {
         if android {
             hosts.push(EMULATOR_HOST.to_string());
         }
-        Lists { port, hosts, peers: None }
-    }
-
-    /// True for a LAN listener, which serves phones only: no web `hello` and no web payload (review of Task 29). The
-    /// device list guards it; the session secret does not stop a device that takes a listed address.
-    #[must_use]
-    pub fn phones_only(&self) -> bool {
-        self.peers.is_some()
+        Lists { port, hosts, peers: None, phones_only: false }
     }
 
     /// The origins that the sync upgrade accepts for this listener: `http://<host>:<port>` and `https://<host>:<port>`
@@ -46,8 +43,10 @@ impl Lists {
     }
 
     /// Whether `peer` may connect: a loopback peer on a listener with no list; else a peer of the list. An IPv4-mapped
-    /// IPv6 address (a dual-stack socket) is its IPv4 address, on both sides.
-    fn admits(&self, peer: IpAddr) -> bool {
+    /// IPv6 address (a dual-stack socket) is its IPv4 address, on both sides. The TLS listener applies it when it
+    /// accepts a connection, before the handshake; [`check`] applies it to each request.
+    #[must_use]
+    pub fn admits(&self, peer: IpAddr) -> bool {
         match &self.peers {
             None => peer.to_canonical().is_loopback(),
             Some(peers) => peers.iter().any(|listed| listed.to_canonical() == peer.to_canonical()),
@@ -215,7 +214,7 @@ mod tests {
 
     /// The lists of a LAN listener (spec 13).
     fn lan() -> Lists {
-        Lists { port: PORT, hosts: vec!["192.168.1.2".into()], peers: Some(vec![ip("192.168.1.7"), ip("fd00::7")]) }
+        Lists { port: PORT, hosts: vec!["192.168.1.2".into()], peers: Some(vec![ip("192.168.1.7"), ip("fd00::7")]), phones_only: true }
     }
 
     /// Spec 13: on a LAN listener the peer must be in the `--device` list, before any other check; then the checks of
@@ -262,7 +261,7 @@ mod tests {
             assert_eq!(check(&map, &lists, peer), Err(StatusCode::FORBIDDEN), "Origin: {origin}");
         }
         // An IPv6 LAN address is a host in brackets.
-        let v6 = Lists { port: PORT, hosts: vec!["[fd00::2]".into()], peers: Some(vec![ip("fd00::7")]) };
+        let v6 = Lists { port: PORT, hosts: vec!["[fd00::2]".into()], peers: Some(vec![ip("fd00::7")]), phones_only: true };
         assert_eq!(check(&with_host("[fd00::2]:4320"), &v6, ip("fd00::7")), Ok(()));
         assert_eq!(check(&with_host("[fd00::3]:4320"), &v6, ip("fd00::7")), Err(StatusCode::FORBIDDEN));
     }
@@ -321,7 +320,7 @@ mod tests {
     fn the_loopback_lists() {
         assert_eq!(
             Lists::loopback(PORT, false),
-            Lists { port: PORT, hosts: vec!["localhost".into(), "127.0.0.1".into(), "[::1]".into()], peers: None }
+            Lists { port: PORT, hosts: vec!["localhost".into(), "127.0.0.1".into(), "[::1]".into()], peers: None, phones_only: false }
         );
         assert_eq!(Lists::loopback(PORT, true).hosts, ["localhost", "127.0.0.1", "[::1]", "10.0.2.2"]);
     }

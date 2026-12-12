@@ -152,14 +152,21 @@ impl Lan {
         warnings
     }
 
-    /// The lists of the LAN listener for `port`.
+    /// The lists of the plain HTTP LAN listener for `port`: phones only.
     #[must_use]
     pub fn lists(&self, port: u16) -> guard::Lists {
         let host = match self.address {
             IpAddr::V4(v4) => v4.to_string(),
             IpAddr::V6(v6) => format!("[{v6}]"),
         };
-        guard::Lists { port, hosts: vec![host], peers: Some(self.devices.clone()) }
+        guard::Lists { port, hosts: vec![host], peers: Some(self.devices.clone()), phones_only: true }
+    }
+
+    /// The lists of the TLS twin of the LAN listener for `port`: the same devices, host and origin, and also a web
+    /// client (a browser on a listed device: decision D4, ruling 1 into Task 33).
+    #[must_use]
+    pub fn tls_lists(&self, port: u16) -> guard::Lists {
+        guard::Lists { phones_only: false, ..self.lists(port) }
     }
 }
 

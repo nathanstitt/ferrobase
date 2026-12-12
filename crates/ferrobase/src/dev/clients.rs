@@ -355,7 +355,7 @@ impl Clients {
             return StatusCode::SERVICE_UNAVAILABLE.into_response();
         };
         let mark = self.hello_mark();
-        let phones_only = lists.phones_only();
+        let phones_only = lists.phones_only;
         upgrade.max_message_size(MAX_CLIENT_FRAME).max_frame_size(MAX_CLIENT_FRAME).on_upgrade(move |socket| async move {
             self.serve(socket, mark, phones_only).await;
             drop(slot);

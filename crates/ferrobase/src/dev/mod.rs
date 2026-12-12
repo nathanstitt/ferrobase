@@ -344,7 +344,7 @@ pub async fn dev(args: DevArgs) -> anyhow::Result<Stopped> {
     if let Some(tls) = &tls_start {
         tracing::info!(url = %format!("https://127.0.0.1:{}", tls.loopback.1.port()), "listening with TLS");
         if let Some((_, lan_addr)) = &tls.lan {
-            tracing::info!("the LAN listener {lan_addr} (TLS) answers only the same devices");
+            tracing::info!("the LAN listener {lan_addr} (TLS) answers only the same devices, also a browser on them");
         }
     }
     tokio::spawn(print_events(events));
@@ -360,13 +360,16 @@ pub async fn dev(args: DevArgs) -> anyhow::Result<Stopped> {
     if let (Some(lan), Some((tcp, lan_addr))) = (&lan, lan_tcp) {
         add(serve_until_stop(ferrobase_sync::server::listener(tcp), lan_addr, stop.clone(), session.router_for(lan.lists(port))));
     }
-    // Each HTTPS twin has the lists of its HTTP twin with the TLS port (spec 13 of 5e).
+    // Each HTTPS twin has the lists of its HTTP twin with the TLS port (spec 13 of 5e); the TLS twin of the LAN listener
+    // also serves a web client of a listed device (decision D4). The listener applies the peers before the handshake.
     if let Some(TlsStart { config, loopback: (tcp, tls_addr), lan: lan_tls, .. }) = tls_start {
         let lists = session.loopback_lists_on(tls_addr.port());
-        add(serve_until_stop(tls::TlsListener::with_config(tcp, config.clone()), tls_addr, stop.clone(), session.router_for(lists)));
+        let listener = tls::TlsListener::with_config(tcp, config.clone(), lists.clone());
+        add(serve_until_stop(listener, tls_addr, stop.clone(), session.router_for(lists)));
         if let (Some(lan), Some((tcp, lan_addr))) = (&lan, lan_tls) {
-            let lists = lan.lists(lan_addr.port());
-            add(serve_until_stop(tls::TlsListener::with_config(tcp, config), lan_addr, stop.clone(), session.router_for(lists)));
+            let lists = lan.tls_lists(lan_addr.port());
+            let listener = tls::TlsListener::with_config(tcp, config, lists.clone());
+            add(serve_until_stop(listener, lan_addr, stop.clone(), session.router_for(lists)));
         }
     }
     drop(stop);

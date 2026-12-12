@@ -12,7 +12,10 @@ use tokio::{
 };
 use tokio_rustls::{TlsAcceptor, server::TlsStream};
 
-use super::ca::{CA_WARN_DAYS, DevCa, ServerCertificate, server_names};
+use super::{
+    ca::{CA_WARN_DAYS, DevCa, ServerCertificate, server_names},
+    guard::Lists,
+};
 
 /// The port of each HTTPS listener when `--tls-port` is not given.
 pub const DEFAULT_TLS_PORT: u16 = 8443;
@@ -52,30 +55,35 @@ pub fn server_config(certificate: ServerCertificate) -> Result<Arc<ServerConfig>
     Ok(Arc::new(config))
 }
 
-/// A listener that gives TLS streams. The handshake of one connection does not hold the accept of the next.
+/// A listener that gives TLS streams. The handshake of one connection does not hold the accept of the next. A peer
+/// that the lists of the listener do not admit is dropped when it is accepted, before the handshake (ruling 2 into
+/// Task 33), so it holds no place of the queue.
 pub struct TlsListener {
     addr: Option<SocketAddr>,
     acceptor: TlsAcceptor,
     /// The TCP listener until the first accept; then the task that accepts owns it.
     tcp: Option<TcpListener>,
+    /// The lists of the listener: the peers that get a handshake.
+    lists: Lists,
     ready: mpsc::Receiver<(TlsStream<TcpStream>, SocketAddr)>,
     sender: mpsc::Sender<(TlsStream<TcpStream>, SocketAddr)>,
 }
 
 impl TlsListener {
-    /// A listener on `tcp` with the server certificate `certificate`.
+    /// A listener on `tcp` with the server certificate `certificate`, for the peers of `lists`.
     ///
     /// # Errors
     /// The certificate or the key is refused by rustls.
-    pub fn new(tcp: TcpListener, certificate: ServerCertificate) -> Result<TlsListener, rustls::Error> {
-        Ok(TlsListener::with_config(tcp, server_config(certificate)?))
+    pub fn new(tcp: TcpListener, certificate: ServerCertificate, lists: Lists) -> Result<TlsListener, rustls::Error> {
+        Ok(TlsListener::with_config(tcp, server_config(certificate)?, lists))
     }
 
-    /// A listener on `tcp` with a config of [`server_config`] (one config for the listeners of a session).
+    /// A listener on `tcp` with a config of [`server_config`] (one config for the listeners of a session), for the
+    /// peers of `lists`.
     #[must_use]
-    pub fn with_config(tcp: TcpListener, config: Arc<ServerConfig>) -> TlsListener {
+    pub fn with_config(tcp: TcpListener, config: Arc<ServerConfig>, lists: Lists) -> TlsListener {
         let (sender, ready) = mpsc::channel(READY_QUEUE);
-        TlsListener { addr: tcp.local_addr().ok(), acceptor: TlsAcceptor::from(config), tcp: Some(tcp), ready, sender }
+        TlsListener { addr: tcp.local_addr().ok(), acceptor: TlsAcceptor::from(config), tcp: Some(tcp), lists, ready, sender }
     }
 }
 
@@ -85,7 +93,7 @@ impl axum::serve::Listener for TlsListener {
 
     async fn accept(&mut self) -> (Self::Io, Self::Addr) {
         if let Some(tcp) = self.tcp.take() {
-            tokio::spawn(accept_loop(tcp, self.acceptor.clone(), self.sender.clone()));
+            tokio::spawn(accept_loop(tcp, self.acceptor.clone(), self.lists.clone(), self.sender.clone()));
         }
         match self.ready.recv().await {
             Some(ready) => ready,
@@ -100,8 +108,9 @@ impl axum::serve::Listener for TlsListener {
 }
 
 /// Accepts TCP connections until the listener is dropped, and starts one task for each handshake. A place in the
-/// queue is taken before the accept, so the accept waits while the queue is full.
-async fn accept_loop(mut tcp: TcpListener, acceptor: TlsAcceptor, sender: mpsc::Sender<(TlsStream<TcpStream>, SocketAddr)>) {
+/// queue is taken before the accept, so the accept waits while the queue is full. A peer that `lists` does not admit
+/// is closed at once: it gets no handshake and keeps no place.
+async fn accept_loop(mut tcp: TcpListener, acceptor: TlsAcceptor, lists: Lists, sender: mpsc::Sender<(TlsStream<TcpStream>, SocketAddr)>) {
     loop {
         let permit = tokio::select! {
             () = sender.closed() => return,
@@ -110,10 +119,17 @@ async fn accept_loop(mut tcp: TcpListener, acceptor: TlsAcceptor, sender: mpsc::
                 Err(_) => return,
             },
         };
-        let (stream, peer) = tokio::select! {
-            () = sender.closed() => return,
-            // axum's accept of a TCP listener logs and retries the errors of `accept`.
-            accepted = axum::serve::Listener::accept(&mut tcp) => accepted,
+        let (stream, peer) = loop {
+            let (stream, peer) = tokio::select! {
+                () = sender.closed() => return,
+                // axum's accept of a TCP listener logs and retries the errors of `accept`.
+                accepted = axum::serve::Listener::accept(&mut tcp) => accepted,
+            };
+            if lists.admits(peer.ip()) {
+                break (stream, peer);
+            }
+            tracing::debug!(%peer, "a TLS connection of a peer that is not listed is closed before the handshake");
+            drop(stream);
         };
         if let Err(error) = stream.set_nodelay(true) {
             tracing::debug!(%error, "cannot set TCP_NODELAY on a TLS connection");

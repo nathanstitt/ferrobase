@@ -8,6 +8,8 @@ mod dev;
 
 use std::{collections::BTreeSet, path::Path, sync::Arc};
 
+use futures_util::SinkExt;
+
 use dev::{Harness, copy_app, copy_native_app, repo};
 use ferrobase::dev::{
     ca::DevCa,
@@ -169,7 +171,7 @@ async fn the_server_config_has_tls_1_2_and_1_3_only() {
     let (_, certificate) = prepare(&ca_dir.path().join("dev-ca"), None, time::OffsetDateTime::now_utc()).unwrap();
     let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = tcp.local_addr().unwrap().port();
-    let mut listener = TlsListener::new(tcp, certificate).unwrap();
+    let mut listener = TlsListener::new(tcp, certificate, ferrobase::dev::guard::Lists::loopback(port, false)).unwrap();
     let server = tokio::spawn(async move {
         loop {
             let (stream, _) = axum::serve::Listener::accept(&mut listener).await;
@@ -268,11 +270,90 @@ async fn the_tls_twin_of_the_lan_listener_has_its_devices_host_and_origin() {
     let other = h.tls_port.unwrap();
     assert_eq!(ask(format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: https://localhost:{other}")).await, 403);
     h.stop().await;
-    // A peer that is not a device gets 403, also with the right host.
-    let (h, ca) = start_with(false, lan(&["10.9.9.9"])).await;
+}
+
+/// The options of a session with a "LAN" listener on `127.0.0.1` (in process, as in `dev_lan.rs`) and these devices.
+fn lan_of(devices: &[&str]) -> impl FnOnce(&mut ferrobase::dev::session::SessionOptions) + use<> {
+    let devices: Vec<std::net::IpAddr> = devices.iter().map(|device| device.parse().unwrap()).collect();
+    move |options: &mut ferrobase::dev::session::SessionOptions| {
+        options.lan = Some(ferrobase::dev::lan::Lan { address: "127.0.0.1".parse().unwrap(), devices });
+    }
+}
+
+/// Ruling 2 into Task 33: the TLS twin of a LAN listener checks the peer when it accepts the connection, before the
+/// handshake. A peer that is not a device gets no handshake (so it holds no place of the handshake queue) and no 403.
+#[tokio::test]
+async fn a_peer_that_is_not_listed_is_dropped_before_the_tls_handshake() {
+    let (h, ca) = start_with(false, lan_of(&["10.9.9.9"])).await;
     let port = h.lan_tls_port.unwrap();
-    assert_eq!(https(&trusting(&ca), port, "127.0.0.1", &format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}")).await.0, 403);
+    let refused = handshake(&trusting(&ca), port, "127.0.0.1").await;
+    assert!(refused.is_err(), "a peer that is not listed got a TLS handshake (and then the 403 of the guard)");
+    // A connection that sends nothing is closed at once: no handshake waits for it.
+    let mut silent = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let mut byte = [0u8; 1];
+    let read = tokio::time::timeout(HANG_GUARD, silent.read(&mut byte)).await.expect("the connection was not closed");
+    assert!(matches!(read, Ok(0) | Err(_)), "{read:?}");
+    // The loopback twin is not changed: its peer is a loopback address.
+    assert_eq!(get(&trusting(&ca), h.tls_port.unwrap(), "/").await.0, 200);
     h.stop().await;
+}
+
+/// Ruling 1 into Task 33 (decision D4: TLS is for a browser on the LAN): the TLS twin of a LAN listener serves a web
+/// client of a listed device, a web `hello` and a web payload. The plain HTTP LAN listener stays phones only.
+#[tokio::test]
+async fn the_lan_tls_twin_serves_a_web_client_and_the_plain_lan_listener_does_not() {
+    let (h, ca) = start_with(false, lan_of(&["127.0.0.1"])).await;
+    let (tls, plain) = (h.lan_tls_port.unwrap(), h.lan_port.unwrap());
+    let (session, build) = h.page_meta().await;
+    let hello = serde_json::json!({ "t": "hello", "client": h.new_client(), "session": session, "build": build }).to_string();
+    // A web `hello` over WSS on the TLS twin, with the origin of a page of that twin.
+    let stream = handshake(&trusting(&ca), tls, "127.0.0.1").await.unwrap();
+    let mut request =
+        tokio_tungstenite::tungstenite::client::IntoClientRequest::into_client_request(format!("wss://127.0.0.1:{tls}/__ferrobase/dev/ws"))
+            .unwrap();
+    request.headers_mut().insert("origin", format!("https://127.0.0.1:{tls}").parse().unwrap());
+    let (mut socket, _) =
+        tokio::time::timeout(HANG_GUARD, tokio_tungstenite::client_async(request, stream)).await.expect("no upgrade").unwrap();
+    socket.send(tokio_tungstenite::tungstenite::Message::text(hello.clone())).await.unwrap();
+    let first = first_text(&mut socket).await;
+    assert!(first.is_some(), "the web hello was refused on the TLS twin of the LAN listener");
+    // The same `hello` on the plain LAN listener is closed with no frame.
+    let (mut socket, _) = tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{plain}/__ferrobase/dev/ws")).await.unwrap();
+    socket.send(tokio_tungstenite::tungstenite::Message::text(hello)).await.unwrap();
+    assert_eq!(first_text(&mut socket).await, None, "a web hello got a frame on the plain LAN listener");
+    // A web payload: the path of the web engine with no such file is 404 on the TLS twin (as on loopback) and 403 on
+    // the plain LAN listener.
+    let payload = "/__ferrobase/dev/payload/1/x";
+    let on_tls = https(&trusting(&ca), tls, "127.0.0.1", &format!("GET {payload} HTTP/1.1\r\nHost: 127.0.0.1:{tls}")).await.0;
+    assert_eq!(on_tls, 404, "a web payload on the TLS twin of the LAN listener");
+    let on_plain = plain_status(plain, &format!("GET {payload} HTTP/1.1\r\nHost: 127.0.0.1:{plain}")).await;
+    assert_eq!(on_plain, 403, "a web payload on the plain LAN listener");
+    h.stop().await;
+}
+
+/// The status of a plain HTTP request of the text `head` (no end line) to `port`.
+async fn plain_status(port: u16, head: &str) -> u16 {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    stream.write_all(format!("{head}\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+    let mut answer = Vec::new();
+    tokio::time::timeout(HANG_GUARD, stream.read_to_end(&mut answer)).await.expect("no answer within the hang guard").unwrap();
+    let text = String::from_utf8_lossy(&answer).to_string();
+    text.split(' ').nth(1).unwrap_or_else(|| panic!("no status: {text:?}")).parse().unwrap()
+}
+
+/// The first text frame of `socket`, or `None` when the server closes it first.
+async fn first_text<S>(socket: &mut tokio_tungstenite::WebSocketStream<S>) -> Option<String>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    use futures_util::StreamExt;
+    loop {
+        match tokio::time::timeout(HANG_GUARD, socket.next()).await.expect("no answer within the hang guard") {
+            Some(Ok(tokio_tungstenite::tungstenite::Message::Text(text))) => return Some(text.to_string()),
+            Some(Ok(tokio_tungstenite::tungstenite::Message::Close(_)) | Err(_)) | None => return None,
+            Some(Ok(_)) => {}
+        }
+    }
 }
 
 /// Ruling 1 into Task 32: a start with `--tls` and a LAN address outside the name constraints of the CA stops with a

@@ -285,7 +285,7 @@ The guard of 5d spec 17 stays. Its lists now come from the listener that took th
 | Response headers | `Cross-Origin-Resource-Policy: same-origin`, `X-Content-Type-Options: nosniff`, no `Access-Control-Allow-Origin` | The same |
 | The session secret | For `hello` of a native client and for native payloads | The same, and no web `hello` and no web payload at all (phones only) |
 
-- The TLS listeners of section 14 have the same lists, with their own port.
+- The TLS listeners of section 14 have the same lists, with their own port. One difference (ruling 1 into Task 33, from decision D4: TLS is for a browser on the LAN): the TLS twin of the LAN listener also serves a web client of a listed device (a web `hello` and web payloads); the plain HTTP LAN listener stays phones only. A TLS listener checks the peer when it accepts the connection, before the handshake (ruling 2 into Task 33): a peer that is not listed is closed at once and holds no place of the handshake queue.
 - The sync upgrade (`/ws`) of `dev` accepts the origins of the same lists, because React Native on Android sends an `Origin` (fact P7). It also has the peer check on the LAN listener: the guard is a layer before each route.
 - `10.0.2.2` as a `Host` on the loopback listener: a browser page cannot set `Host`, and a DNS name that points at the loopback address has its own name as `Host`. So the entry does not open the server to a page.
 

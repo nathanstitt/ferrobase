@@ -990,7 +990,7 @@ impl DevSession {
         // The HTTPS listeners have the lists of their HTTP twins with the TLS port (spec 13 of 5e).
         let tls_lists = tls.iter().flat_map(|tls| {
             let loopback = Lists { port: tls.port, ..lists.clone() };
-            std::iter::once(loopback).chain(lan.as_ref().map(|lan| lan.lists(tls.port)))
+            std::iter::once(loopback).chain(lan.as_ref().map(|lan| lan.tls_lists(tls.port)))
         });
         let listeners: Vec<Lists> = std::iter::once(lists.clone()).chain(lan_lists.clone()).chain(tls_lists).collect();
         settings.sync.allowed_origins = guard::sync_origins_of(&listeners)
@@ -1287,7 +1287,7 @@ impl DevSession {
                 let site = shared.site.clone();
                 let secret = shared.secret.clone();
                 let native = shared.native.clone();
-                let phones_only = lists.phones_only();
+                let phones_only = lists.phones_only;
                 move |ConnectInfo(peer): ConnectInfo<SocketAddr>, method: Method, uri: Uri, headers: HeaderMap| {
                     let site = site.clone();
                     let secret = secret.clone();
@@ -1339,9 +1339,16 @@ impl DevSession {
         Lists { port, ..(*self.shared.lists).clone() }
     }
 
-    /// Serves the router of `lists` on the HTTPS listener `listener` (a test hook).
+    /// Serves the router of `lists` on an HTTPS listener on `tcp` with `config` and the same lists, as `dev --tls` does
+    /// (a test hook).
     #[cfg(feature = "test-support")]
-    pub fn serve_tls_on(&self, listener: super::tls::TlsListener, lists: Lists) -> tokio::task::JoinHandle<()> {
+    pub fn serve_tls_on(
+        &self,
+        tcp: tokio::net::TcpListener,
+        config: Arc<rustls::ServerConfig>,
+        lists: Lists,
+    ) -> tokio::task::JoinHandle<()> {
+        let listener = super::tls::TlsListener::with_config(tcp, config, lists.clone());
         let router = self.router_for(lists);
         let listener = axum::serve::ListenerExt::tap_io(listener, |_| {});
         tokio::spawn(async move {

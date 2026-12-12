@@ -470,16 +470,17 @@ impl Harness {
         let config = certificate.map(|certificate| ferrobase::dev::tls::server_config(certificate).unwrap());
         let tls_server = tls_listener.zip(config.clone()).map(|(tcp, config)| {
             let lists = session.loopback_lists_on(tcp.local_addr().unwrap().port());
-            session.serve_tls_on(ferrobase::dev::tls::TlsListener::with_config(tcp, config), lists)
+            session.serve_tls_on(tcp, config, lists)
         });
-        // With `options.lan` too, the HTTPS twin of the "LAN" listener: a third loopback port with the LAN lists.
+        // With `options.lan` too, the HTTPS twin of the "LAN" listener: a third loopback port with the lists of the TLS
+        // twin of the LAN listener.
         let mut lan_tls_port = None;
         let lan_tls_server = match (config, &lan) {
             (Some(config), Some(lan)) => {
                 let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
                 let port = tcp.local_addr().unwrap().port();
                 lan_tls_port = Some(port);
-                Some(session.serve_tls_on(ferrobase::dev::tls::TlsListener::with_config(tcp, config), lan.lists(port)))
+                Some(session.serve_tls_on(tcp, config, lan.tls_lists(port)))
             }
             _ => None,
         };
