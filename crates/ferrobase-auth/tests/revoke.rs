@@ -661,6 +661,58 @@ async fn revoke_mfa_disabled() {
     assert_open(&mut scene, a2).await;
 }
 
+/// R8 with the second factor of `secret` by the session of `token`, with the code of the next step.
+async fn reauth_with_totp(scene: &Scene, token: &str, secret: &[u8]) -> Reply {
+    scene.auth.clock().advance(Duration::from_secs(30));
+    let step = u64::try_from(scene.auth.clock().now_ms().div_euclid(30_000)).expect("a step");
+    let code = format!("{:06}", ferrobase_auth::totp::code_at(secret, step));
+    scene.auth.http().with_bearer(token).post("/api/auth/reauth", &json!({"password": scene.a.password, "totp": code})).await
+}
+
+/// Review 30, item 2: R8 with the second factor in a session whose `session.mfa` was false makes it true, so the
+/// session's sockets close with 4004 (spec 22a: each change of a session's MFA state), and the new `ready.auth.mfa` is
+/// true. A second R8 with the second factor changes nothing, and the socket stays open.
+#[tokio::test]
+async fn revoke_step_up_with_the_second_factor() {
+    let mut scene = Scene::start(SettingsPatch::default()).await;
+    let secret = enrol_with(&scene, &scene.a1.signed.access_token.clone()).await;
+    assert_revoked(&mut scene, a1, 4004, false).await;
+    assert_open(&mut scene, a2).await;
+    let token = scene.a2.signed.access_token.clone();
+    assert_eq!(reauth_with_totp(&scene, &token, &secret).await.status, 200);
+    assert_revoked(&mut scene, a2, 4004, false).await;
+    let (client, ready) = Client::connect_with_token(scene.auth.port(), &token).await;
+    assert_eq!((ready["t"].as_str(), &ready["auth"]["mfa"]), (Some("ready"), &json!(true)), "{ready}");
+    scene.a2.client = client;
+    assert_eq!(reauth_with_totp(&scene, &token, &secret).await.status, 200);
+    assert_open(&mut scene, a2).await;
+}
+
+/// Review 30, item 1: `session.mfa` means "this session proved a factor that the user still has". R27 in one session
+/// ends the MFA state of each session of the user: each socket of a session that had it closes with 4004, the sessions
+/// stay signed in (spec 29a), and a new `hello` of the other session says `mfa` false.
+#[tokio::test]
+async fn revoke_mfa_disabled_in_each_session() {
+    let mut scene = Scene::start(SettingsPatch::default()).await;
+    let acting = scene.a1.signed.access_token.clone();
+    let secret = enrol_with(&scene, &acting).await;
+    assert_revoked(&mut scene, a1, 4004, false).await;
+    let other = scene.a2.signed.access_token.clone();
+    assert_eq!(reauth_with_totp(&scene, &other, &secret).await.status, 200);
+    assert_revoked(&mut scene, a2, 4004, false).await;
+    let (client, ready) = Client::connect_with_token(scene.auth.port(), &other).await;
+    assert_eq!(ready["auth"]["mfa"], true, "{ready}");
+    scene.a2.client = client;
+    let off = scene.auth.http().with_bearer(&acting).post("/api/auth/mfa/disable", &json!({})).await;
+    assert_eq!(off.status, 204, "{off:?}");
+    assert_revoked(&mut scene, a2, 4004, false).await;
+    let (_client, ready) = Client::connect_with_token(scene.auth.port(), &other).await;
+    assert_eq!((ready["t"].as_str(), &ready["auth"]["mfa"]), (Some("ready"), &json!(false)), "{ready}");
+    let me = scene.auth.http().with_bearer(&other).get("/api/auth/me").await;
+    assert_eq!((me.status, &me.json()["session"]["mfa"]), (200, &json!(false)), "the session stays, with no MFA: {me:?}");
+    assert_open(&mut scene, b).await;
+}
+
 /// Spec 29a, the MFA reset by a superuser (R46): each session of A ends and each of its sockets closes with 4003; B's
 /// socket stays open.
 #[tokio::test]

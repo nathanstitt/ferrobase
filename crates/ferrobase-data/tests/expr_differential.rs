@@ -157,6 +157,9 @@ fn operand(fields: &[&'static str], allow_user: bool) -> BoxedStrategy<Expr> {
 }
 
 fn comparison(op: u8, a: Expr, b: Expr) -> Expr {
+    // A session value has no order (review 30, item 3): `check` refuses `_lt` and the others with one, so a tree with
+    // one gets `_eq` or `_neq`.
+    let op = if matches!(a, Expr::Session(_)) || matches!(b, Expr::Session(_)) { op % 2 } else { op };
     let (a, b) = (Box::new(a), Box::new(b));
     match op {
         0 => Expr::Eq(a, b),

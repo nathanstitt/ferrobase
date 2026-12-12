@@ -586,6 +586,31 @@ async fn otp_lookups_are_bounded() {
     assert_eq!(rows(), i64::try_from(OTP_LOOKUPS + 1).expect("a count"));
 }
 
+/// Review 30, item 4: a flood of refused R22 requests writes one log line for each window of class M, not one for each
+/// request; the first refusal of the next window writes one more line.
+#[tokio::test]
+async fn refused_otp_requests_log_one_line_for_each_window() {
+    let auth = TestAuth::start(otp_on().set("http.trustedProxy", "127.0.0.1/32")).await;
+    let (reached, release) = auth.auth().hold_otp_lookups();
+    for n in 0..OTP_LOOKUPS {
+        request_from(&auth, &format!("198.51.101.{n}"), "nobody@example.test").await;
+    }
+    let reached = reach(reached, OTP_LOOKUPS).await;
+    assert_eq!(auth.auth().otp_refusal_lines(), 0, "no refusal yet");
+    let over = 20;
+    for n in 0..over {
+        request_from(&auth, &format!("198.51.102.{n}"), "nobody@example.test").await;
+    }
+    assert_eq!(auth.auth().otp_lookup_counts().1, over, "each request over the bound is refused");
+    assert_eq!(auth.auth().otp_refusal_lines(), 1, "one line for the window");
+    auth.clock().advance(16 * MINUTE);
+    request_from(&auth, "198.51.103.1", "nobody@example.test").await;
+    assert_eq!(auth.auth().otp_refusal_lines(), 2, "the next window writes its first line");
+    drop(release);
+    drop(reached);
+    auth.auth().otp_requests_settled().await;
+}
+
 /// The ruling after Task 28: R22 stores the row of an unknown address with no mail job, so a flood of unknown
 /// addresses takes no place in the mail queue. With each mail worker held, each R22 of the flood stores its row, no
 /// job is dropped, and a mail after the flood goes when the workers are free. Each request waits for the task of the one

@@ -27,6 +27,7 @@ import {
     relation,
     MANAGER_ROLES_MARKER,
     type RuleExpr,
+    type AnyRuleExpr,
     compileFilter,
     session,
     text,
@@ -992,7 +993,7 @@ describe('the JSON form of the compiled schema (format 5)', () => {
 })
 
 describe('session values in rules (spec 1c, section 22a)', () => {
-    type DocRule = (row: Record<'id' | 'owner' | 'kind' | 'secret', FieldRef<'ordered'>>) => RuleExpr
+    type DocRule = (row: Record<'id' | 'owner' | 'kind' | 'secret', FieldRef<'ordered'>>) => AnyRuleExpr
     /** One collection `docs` with the given rules (typed wide: the run-time checks are under test). */
     const docs = (rules: Record<string, DocRule>) =>
         defineSchema({ docs: collection({ fields: { owner: relation('users'), kind: text(), secret: text() }, rules: rules as never }) })

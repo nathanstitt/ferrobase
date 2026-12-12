@@ -736,7 +736,8 @@ impl Auth {
 
     /// R27 (spec 19.2): the caller removes the own enrolment and recovery codes, with the event `mfa.disabled`. The
     /// route checks step-up; the last proof must also have had the second factor (review 24, item 2). With
-    /// `requireMfa` on, it is `mfa_required`. The session's `mfa_at` goes and its sockets close with 4004 (spec 29a).
+    /// `requireMfa` on, it is `mfa_required`. The `mfa_at` of each session of the user goes, and the sockets of each
+    /// session that had it and of the acting session close with 4004 (spec 29a; review 30, item 1).
     ///
     /// # Errors
     ///
@@ -756,15 +757,26 @@ impl Auth {
                 }
                 tx.execute("DELETE FROM _totp WHERE user = ?1", [user])?;
                 tx.execute("DELETE FROM _recovery_codes WHERE user = ?1", [user])?;
+                // `session.mfa` means "this session proved a factor that the user still has" (review 30, item 1): the
+                // MFA state of each session of the user goes, not only of the acting session.
+                let changed: Vec<String> = tx
+                    .prepare("UPDATE _sessions SET mfa_at = NULL WHERE user = ?1 AND mfa_at IS NOT NULL AND ended_at IS NULL RETURNING id")?
+                    .query_map([user], |row| row.get(0))?
+                    .collect::<rusqlite::Result<_>>()?;
                 tx.execute("UPDATE _sessions SET mfa_at = NULL WHERE id = ?1 AND user = ?2", params![session_caller.session, user])?;
                 if enrolled {
                     mfa_event(tx, "mfa.disabled", user, Some(&session_caller.session), &Source::default(), now)?;
                 }
-                Ok(Ok(()))
+                Ok(Ok(changed))
             })
             .map_err(storage)?;
-        done?;
-        self.sockets.refresh_sessions(std::slice::from_ref(&caller.session));
+        let mut changed = done?;
+        if !changed.contains(&caller.session) {
+            changed.push(caller.session.clone());
+        }
+        // Each session whose MFA state changed connects again with 4004, and the acting session; the sessions stay
+        // (spec 29a).
+        self.sockets.refresh_sessions(&changed);
         Ok(())
     }
 

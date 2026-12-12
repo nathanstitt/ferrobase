@@ -62,6 +62,11 @@ pub(crate) struct MailQueue {
     lookups_refused: AtomicU64,
     /// The permits of the R22 tasks that run now (the ruling after Task 29).
     lookups_running: Mutex<Permits>,
+    /// The window of the log lines of refused R22 requests (review 30, item 4): its start, and the refusals after its
+    /// first line.
+    refusal_window: Mutex<Option<(i64, u64)>>,
+    /// The log lines of refused R22 requests so far (a test seam).
+    refusal_lines: AtomicU64,
 }
 
 /// The permits of a semaphore of at most [`OTP_LOOKUPS`] with a share of at most [`OTP_LOOKUPS_PER_CLIENT`] for each
@@ -231,6 +236,31 @@ impl MailQueue {
         }
         queue.lookups_started.fetch_add(1, Ordering::SeqCst);
         Some(Lookup { queue: queue.clone(), client })
+    }
+
+    /// Counts a refused R22 request at `now` (review 30, item 4): a flood must not flood the log. The first refusal of
+    /// a window of `window_ms` gives `Some(n)`, with `n` the further refusals of the window before it: the caller writes
+    /// one line. Each other refusal of the window is counted and gives `None`. A clock that went back starts a window.
+    pub(crate) fn note_refusal(&self, now: i64, window_ms: i64) -> Option<u64> {
+        let mut window = self.refusal_window.lock().unwrap_or_else(PoisonError::into_inner);
+        match window.as_mut() {
+            Some((start, count)) if now >= *start && now < start.saturating_add(window_ms) => {
+                *count += 1;
+                None
+            }
+            _ => {
+                let before = window.map_or(0, |(_, count)| count);
+                *window = Some((now, 0));
+                self.refusal_lines.fetch_add(1, Ordering::SeqCst);
+                Some(before)
+            }
+        }
+    }
+
+    /// The log lines of refused R22 requests so far.
+    #[cfg(feature = "test-support")]
+    pub(crate) fn refusal_lines(&self) -> u64 {
+        self.refusal_lines.load(Ordering::SeqCst)
     }
 
     /// The lookups that started so far, and the requests that got no lookup task.

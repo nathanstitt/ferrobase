@@ -711,6 +711,12 @@ impl Auth {
         self.outbox.lookup_counts()
     }
 
+    /// The log lines of refused R22 requests so far (review 30, item 4).
+    #[cfg(feature = "test-support")]
+    pub fn otp_refusal_lines(&self) -> u64 {
+        self.outbox.refusal_lines()
+    }
+
     /// The database steps of R23 since the last call, in their order, and a new empty list (review 27, item 1).
     #[cfg(feature = "test-support")]
     pub fn take_otp_steps(&self) -> Vec<&'static str> {
@@ -862,7 +868,15 @@ impl Auth {
         let (done, receiver) = tokio::sync::oneshot::channel();
         let client = crate::http::address::limit_key(ip);
         let Some(lookup) = crate::mail_queue::MailQueue::lookup(&self.outbox, client) else {
-            tracing::warn!("an OTP request got no task: the bound of the lookups is reached");
+            // One line for each window of the throttle (review 30, item 4): a flood must not flood the log. The line
+            // gives the count of the refusals of the window before it.
+            let window_ms = i64::from(self.settings.throttle_window_minutes) * 60 * 1000;
+            if let Some(before) = self.outbox.note_refusal(self.timer.now_ms(), window_ms) {
+                tracing::warn!(
+                    refused_in_the_window_before = before,
+                    "an OTP request got no task: the bound of the lookups is reached; the next refusals of this window are counted"
+                );
+            }
             let _ = done.send(());
             return receiver;
         };

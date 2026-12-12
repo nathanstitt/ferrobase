@@ -547,6 +547,20 @@ fn an_unknown_session_field_and_a_session_value_in_a_filter_are_refused() {
         assert_eq!(tree.check(&fields, false), Err(ExprError::SessionNotAllowed), "{json}");
         assert_eq!(tree.check(&fields, true), Ok(()), "{json}: the positive control");
     }
+    // Review 30, item 3: a session value has no order; the client types give no ordering overload, and the server
+    // refuses one, so both sides agree. `_neq`, `_in` and an ordering of a field are the positive controls.
+    for (json, operator) in [
+        (r#"{"_session":{"kind":{"_lt":"z"}}}"#, "_lt"),
+        (r#"{"_session":{"mfa":{"_gte":true}}}"#, "_gte"),
+        (r#"{"a":{"_gt":{"_session":"kind"}}}"#, "_gt"),
+        (r#"{"a":{"_lte":{"_session":"kind"}}}"#, "_lte"),
+    ] {
+        let tree = condition_from_str(json).unwrap();
+        assert_eq!(tree.check(&fields, true), Err(ExprError::SessionOrdering { operator: operator.into() }), "{json}");
+    }
+    for json in [r#"{"_session":{"kind":{"_neq":"user"}}}"#, r#"{"_session":{"kind":{"_in":["user"]}}}"#, r#"{"a":{"_lt":"z"}}"#] {
+        assert_eq!(condition_from_str(json).unwrap().check(&fields, true), Ok(()), "{json}: the positive control");
+    }
 }
 
 #[test]

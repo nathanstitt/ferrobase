@@ -60,8 +60,9 @@ pub struct ReauthProof<'a> {
 
 /// What the write of R8 found.
 enum Reauthed {
-    /// The proof is made; with a recovery code, the count of the codes left.
-    Proved(Option<i64>),
+    /// The proof is made; with a recovery code, the count of the codes left; true when the session's MFA state became
+    /// true (its sockets then connect again: review 30, item 2).
+    Proved(Option<i64>, bool),
     /// The session ended.
     Ended,
     /// The user has TOTP and the proof has no second factor.
@@ -237,19 +238,29 @@ impl Auth {
                             }
                         }
                         // A proof with the second factor sets `mfa_at` too: the last proof had both factors.
+                        let mfa_was: Option<Option<i64>> = tx
+                            .query_row("SELECT mfa_at FROM _sessions WHERE id = ?1 AND user = ?2", params![session, id.as_str()], |row| {
+                                row.get(0)
+                            })
+                            .optional()?;
+                        let mfa_changed = enrolled && matches!(mfa_was, Some(None));
                         tx.execute(
                             "UPDATE _sessions SET proved_at = ?1, mfa_at = CASE WHEN ?4 THEN ?1 ELSE mfa_at END \
                              WHERE id = ?2 AND user = ?3 AND ended_at IS NULL",
                             params![now, session, id.as_str(), enrolled],
                         )?;
-                        Ok(Reauthed::Proved(left))
+                        Ok(Reauthed::Proved(left, mfa_changed))
                     })
                     .map(|(_, outcome)| outcome)
                     .map_err(storage)
             })
             .await?;
         match outcome {
-            Reauthed::Proved(left) => {
+            Reauthed::Proved(left, mfa_changed) => {
+                if mfa_changed {
+                    // `session.mfa` changed: the session's sockets connect again (spec 22a; review 30, item 2).
+                    self.sockets.refresh_sessions(std::slice::from_ref(&caller.session));
+                }
                 if left.is_some()
                     && let Some(email) = self.user_view(&user).ok().and_then(|view| view.email)
                 {

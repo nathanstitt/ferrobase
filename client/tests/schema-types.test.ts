@@ -27,6 +27,8 @@ import {
     relation,
     type RelationSpec,
     type RuleExpr,
+    type FilterExpr,
+    type SessionExpr,
     compileFilter,
     not,
     session,
@@ -466,6 +468,27 @@ describe('session values (spec 1c, section 22a)', () => {
             void compileFilter(schema.notes, (n) => or(eq(n.title, 'x'), not(inList(session.kind, ['user']))))
             // @ts-expect-error a filter cannot read a session value as the operand of a field
             void compileFilter(schema.notes, (n) => eq(n.title, session.kind))
+        }
+        void unused
+    })
+
+    it('keeps the session mark when a value is widened (review 30, item 3)', () => {
+        const unused = () => {
+            // @ts-expect-error a session expression is not a RuleExpr: the mark cannot be lost by a widening
+            const wide: RuleExpr = eq(session.mfa, true)
+            void compileFilter(schema.notes, () => wide)
+            // @ts-expect-error a session expression is not a RuleExpr, also in an array
+            const parts: RuleExpr[] = [eq(session.kind, 'user')]
+            void compileFilter(schema.notes, () => and(...parts))
+            // @ts-expect-error a session expression is not a FilterExpr
+            const filter: FilterExpr = eq(session.kind, 'user')
+            void filter
+            // @ts-expect-error no ordering on a session value
+            void lt(session.kind, 'z')
+            // The positive controls: a rule part holds either; a plain expression is a RuleExpr and a FilterExpr.
+            const part: RuleExpr | SessionExpr = eq(session.mfa, true)
+            const plain: FilterExpr = eq(user.id, 'x')
+            void and(part, plain)
         }
         void unused
     })

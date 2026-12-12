@@ -20,7 +20,7 @@
 //   a rule (section 7.2).
 
 import type { Expr, Scalar } from './protocol.ts'
-import type { RuleExpr } from './schema.ts'
+import type { RuleTree } from './schema.ts'
 
 declare const conditionBrand: unique symbol
 
@@ -69,7 +69,7 @@ export function toWire(expr: Expr): Condition {
 }
 
 /** The canonical form of a rule: `toWire`, and `exists` with its `{ other }` pairs as `_exists`. */
-export function ruleToWire(rule: RuleExpr): Condition {
+export function ruleToWire(rule: RuleTree): Condition {
     return writeCondition(rule, true) as Condition
 }
 

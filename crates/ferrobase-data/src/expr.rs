@@ -146,6 +146,13 @@ pub enum ExprError {
     /// A session value (`_session`) in a filter: only rules may use one.
     #[error("a filter cannot use a session value")]
     SessionNotAllowed,
+    /// An ordering operator (`_lt`, `_lte`, `_gt`, `_gte`) with a session value: a session value has `_eq`, `_neq`,
+    /// `_in` and `_is_null` only (review 30, item 3; the client types agree).
+    #[error("a session value cannot be compared with \"{operator}\"; it has \"_eq\", \"_neq\", \"_in\" and \"_is_null\" only")]
+    SessionOrdering {
+        /// The operator.
+        operator: String,
+    },
     /// A user value other than `id` and `role`.
     #[error("unknown user value \"{0}\"; a rule can use \"id\" and \"role\"")]
     UnknownUserValue(String),
@@ -501,6 +508,18 @@ impl Expr {
             Expr::Eq(a, b) | Expr::Ne(a, b) | Expr::Lt(a, b) | Expr::Lte(a, b) | Expr::Gt(a, b) | Expr::Gte(a, b) => {
                 if !(a.is_operand() && b.is_operand()) {
                     return Err(ExprError::NotAnOperand);
+                }
+                let ordering = match self {
+                    Expr::Lt(..) => Some("_lt"),
+                    Expr::Lte(..) => Some("_lte"),
+                    Expr::Gt(..) => Some("_gt"),
+                    Expr::Gte(..) => Some("_gte"),
+                    _ => None,
+                };
+                if let Some(operator) = ordering
+                    && (matches!(**a, Expr::Session(_)) || matches!(**b, Expr::Session(_)))
+                {
+                    return Err(ExprError::SessionOrdering { operator: operator.into() });
                 }
                 a.check_operand()?;
                 b.check_operand()
