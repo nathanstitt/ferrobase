@@ -1217,7 +1217,7 @@
             "rust": [6, 15],
             "babel": [6, 15],
             "lines": ["babel: stored;"],
-            "rust_hash": "f5a06fb1431164dd"
+            "rust_hash": "fd1cc308dd7b1753"
         }
     }
 }
