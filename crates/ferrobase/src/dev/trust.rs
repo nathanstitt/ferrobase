@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use anyhow::Context;
 
 use super::{
-    ca::{CERT_FILE, DevCa},
+    ca::{DevCa, write_install_file},
     device::{
         DeviceResult, Output, Runner, failure, failure_message, is_device_id, note, parse_adb_devices, parse_simctl, printable, run_checked,
     },
@@ -241,19 +241,22 @@ pub fn trust(
     runner: &dyn Runner,
     now: time::OffsetDateTime,
 ) -> anyhow::Result<Vec<DeviceResult>> {
-    let file = dir.join(CERT_FILE);
     let mut fingerprint = None;
-    if args.remove {
-        // An ended CA or one of an older form is removed too: `load` would refuse it, and the removal is its fix.
-        let is_dir = std::fs::symlink_metadata(dir).is_ok_and(|meta| meta.is_dir());
-        let has_file = std::fs::symlink_metadata(&file).is_ok_and(|meta| meta.is_file());
-        if !(is_dir && has_file) {
+    // The programs get the checked bytes in a private file (Trust review, items 1 to 3), not the file `ca.pem`.
+    let file = if args.remove {
+        // An ended CA or one of an older form is removed too: `load` would refuse it, and the removal is its fix. A
+        // `ca.pem` that is not the certificate of our CA, or a directory that others can open, is an error: no trust
+        // store changes and nothing is deleted.
+        let Some(pem) = DevCa::removable_pem(dir).context("the development CA")? else {
             DevCa::remove(dir).with_context(|| format!("the CA directory {}", dir.display()))?;
             return Ok(vec![note("host", "remove", format!("no development CA in {}: nothing to remove", dir.display()))]);
-        }
+        };
+        write_install_file(dir, &pem).context("the development CA")?
     } else {
-        fingerprint = Some(DevCa::load_or_create(dir, now).context("the development CA")?.fingerprint());
-    }
+        let ca = DevCa::load_or_create(dir, now).context("the development CA")?;
+        fingerprint = Some(ca.fingerprint());
+        ca.write_install_file(dir).context("the development CA")?
+    };
     let pem = file.to_str().with_context(|| format!("the path {} is not UTF-8", file.display()))?;
     let mut host = host(args.remove, macos, login_keychain, pem, runner);
     // TLS review, item 1: a phone gets the CA over plain HTTP; the user compares this value on the phone.
@@ -281,7 +284,7 @@ mod tests {
 
     use super::{
         super::{
-            ca::DevCa,
+            ca::{DevCa, INSTALL_FILE},
             device::{
                 exit_code,
                 fake::{FakeRunner, call, failed, ok},
@@ -318,6 +321,29 @@ mod tests {
             assert!(results.iter().all(|r| r.platform == "host"), "{results:?}");
         }
         assert!(runner.calls().iter().all(|c| c[0] == "security"), "{:?}", runner.calls());
+    }
+
+    /// Trust review, items 1 and 3: a `ca.pem` that is more than our certificate, or not our CA, reaches no program,
+    /// and a directory that other users can open is refused.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_that_is_not_our_ca_reaches_no_program() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_parent, dir) = ca_dir("dev-ca");
+        let ca = DevCa::load_or_create(&dir, now()).unwrap();
+        let runner = FakeRunner::with(ADB, SIMCTL);
+        let padded = format!("{}-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n", ca.cert_pem());
+        std::fs::write(dir.join("ca.pem"), padded).unwrap();
+        for args in [install(), remove()] {
+            assert!(trust(&args, &dir, true, Path::new(KEYCHAIN), &runner, now()).is_err());
+        }
+        std::fs::write(dir.join("ca.pem"), "not our CA").unwrap();
+        assert!(trust(&remove(), &dir, true, Path::new(KEYCHAIN), &runner, now()).is_err());
+        std::fs::write(dir.join("ca.pem"), ca.cert_pem()).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(trust(&remove(), &dir, true, Path::new(KEYCHAIN), &runner, now()).is_err());
+        assert!(runner.calls().is_empty(), "{:?}", runner.calls());
+        assert!(dir.join("ca.key").exists(), "a refused removal deleted the CA");
     }
 
     #[test]
@@ -360,7 +386,7 @@ mod tests {
     }
 
     fn pem_of(dir: &Path) -> String {
-        dir.join("ca.pem").to_str().unwrap().to_string()
+        dir.join(INSTALL_FILE).to_str().unwrap().to_string()
     }
 
     #[test]

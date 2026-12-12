@@ -927,7 +927,8 @@ fn dev_trust_changes_only_the_named_devices() {
     };
     let output = run(&[]);
     assert_eq!(output.status.code(), Some(0), "{}", String::from_utf8_lossy(&output.stderr));
-    let pem = ca.join("ca.pem").display().to_string();
+    // The programs get the private copy of the checked certificate (Trust review, item 1), not `ca.pem`.
+    let pem = ca.join("ca.install.pem").display().to_string();
     let calls = recorded(&record);
     for udid in ["BBBB-2222", "CCCC-3333"] {
         assert!(calls.iter().any(|line| line == &format!("xcrun simctl keychain {udid} add-root-cert {pem}")), "{udid}: {calls:?}");
@@ -983,7 +984,8 @@ fn dev_trust_json_with_stand_in_programs() {
     assert_eq!(mode(&ca), 0o700);
     assert_eq!(mode(&ca.join("ca.key")), 0o600);
     assert!(ca.join("ca.pem").is_file());
-    let pem = ca.join("ca.pem").display().to_string();
+    assert_eq!(mode(&ca.join("ca.install.pem")), 0o600);
+    let pem = ca.join("ca.install.pem").display().to_string();
     let calls = std::fs::read_to_string(&record).unwrap();
     if cfg!(target_os = "macos") {
         let keychain = dir.path().join("Library/Keychains/login.keychain-db");

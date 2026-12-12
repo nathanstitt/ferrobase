@@ -991,7 +991,7 @@ async fn run(command: Command, lan: Option<ferrobase::dev::lan::Lan>) -> anyhow:
         Command::Dev { command: Some(DevCommand::Trust { remove, udid, serial, all_booted, json }), .. } => {
             let home = std::env::home_dir().context("the home directory of this user is not known")?;
             let macos = cfg!(target_os = "macos");
-            let dir = ferrobase::dev::ca::ca_dir(|name| std::env::var(name).ok(), &home, macos);
+            let dir = ferrobase::dev::ca::ca_dir(|name| std::env::var(name).ok(), &home, macos)?;
             // Always the login keychain of the user: no flag and no test seam changes it (spec 21 of 5e).
             let keychain = ferrobase::dev::trust::login_keychain(&home);
             let args = ferrobase::dev::trust::TrustArgs { remove, json, udids: udid, serials: serial, all_booted };

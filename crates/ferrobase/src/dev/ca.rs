@@ -32,6 +32,9 @@ pub const SERVER_DAYS: i64 = 90;
 pub const CA_WARN_DAYS: i64 = 30;
 
 const KEY_FILE: &str = "ca.key";
+/// The copy of the CA certificate that `ferrobase dev trust` gives to `security`, `simctl` and `adb`: the certificate
+/// that was checked, encoded again, in a private file of the private CA directory (Trust review, item 1).
+pub const INSTALL_FILE: &str = "ca.install.pem";
 /// The file of the CA certificate in the CA directory (the file that `ferrobase dev trust` installs).
 pub const CERT_FILE: &str = "ca.pem";
 /// A CA file is a few hundred bytes; a larger file is not read into memory.
@@ -52,21 +55,29 @@ const PERMITTED_IPS: [(IpAddr, u8); 8] = [
 
 /// The directory of the CA: `FERROBASE_DEV_CA_DIR`, else `<config>/ferrobase/dev-ca` (spec 14). `<config>` is
 /// `~/Library/Application Support` on macOS, else `$XDG_CONFIG_HOME` (when it is an absolute path) or `~/.config`.
-pub fn ca_dir(env: impl Fn(&str) -> Option<String>, home: &Path, macos: bool) -> PathBuf {
+///
+/// # Errors
+/// `FERROBASE_DEV_CA_DIR` is not an absolute path: a relative path depends on the directory of the process, and a path
+/// that starts with `-` would go to a program as an option (Trust review, item 4).
+pub fn ca_dir(env: impl Fn(&str) -> Option<String>, home: &Path, macos: bool) -> Result<PathBuf, CaError> {
     if let Some(dir) = env("FERROBASE_DEV_CA_DIR").filter(|dir| !dir.is_empty()) {
-        return PathBuf::from(dir);
+        let dir = PathBuf::from(dir);
+        return if dir.is_absolute() { Ok(dir) } else { Err(CaError::RelativeDir(dir)) };
     }
     let config = if macos {
         home.join("Library").join("Application Support")
     } else {
         env("XDG_CONFIG_HOME").map(PathBuf::from).filter(|dir| dir.has_root()).unwrap_or_else(|| home.join(".config"))
     };
-    config.join("ferrobase").join("dev-ca")
+    Ok(config.join("ferrobase").join("dev-ca"))
 }
 
 /// An error of the development CA. No variant holds key material.
 #[derive(Debug, thiserror::Error)]
 pub enum CaError {
+    /// `FERROBASE_DEV_CA_DIR` is a relative path.
+    #[error("FERROBASE_DEV_CA_DIR ({}) must be an absolute path", .0.display())]
+    RelativeDir(PathBuf),
     /// The key file has a mode that gives other users access.
     #[error("the key file {0} can be read by other users (mode {1:o}); it must be 0600")]
     KeyNotPrivate(PathBuf, u32),
@@ -178,7 +189,7 @@ impl DevCa {
 
     fn from_pem(dir: &Path, cert_pem: &str, key_pem: &str, now: OffsetDateTime) -> Result<DevCa, CaError> {
         let key = KeyPair::from_pem(key_pem).map_err(|_| unreadable(dir, "ca.key is not a key"))?;
-        let cert_der = CertificateDer::from_pem_slice(cert_pem.as_bytes()).map_err(|_| unreadable(dir, "ca.pem is not a certificate"))?;
+        let cert_der = only_certificate(cert_pem).ok_or_else(|| unreadable(dir, "ca.pem is not exactly one certificate"))?;
         let not_after = {
             let (rest, cert) =
                 x509_parser::parse_x509_certificate(&cert_der).map_err(|_| unreadable(dir, "ca.pem is not a certificate"))?;
@@ -212,7 +223,42 @@ impl DevCa {
             return Err(CaError::Ended(dir.to_path_buf(), day(not_after)));
         }
         let issuer = Issuer::from_ca_cert_der(&cert_der, key).map_err(|_| unreadable(dir, "ca.pem is not a CA"))?;
-        Ok(DevCa { cert_pem: cert_pem.to_string(), cert_der, issuer, not_after })
+        // The text that this CA gives out is the checked certificate encoded again, not the text of the file.
+        Ok(DevCa { cert_pem: pem_of_der(&cert_der), cert_der, issuer, not_after })
+    }
+
+    /// Writes [`INSTALL_FILE`] in `dir` (mode 0600, in the private directory) with the PEM of this CA, in place of an
+    /// older file, and gives its path. The installers read these bytes, which this CA checked: no later change of
+    /// `ca.pem` reaches them.
+    ///
+    /// # Errors
+    /// `dir` is not a private directory of this user, or the file cannot be written.
+    pub fn write_install_file(&self, dir: &Path) -> Result<PathBuf, CaError> {
+        write_install_file(dir, &self.cert_pem)
+    }
+
+    /// For `dev trust --remove`: the PEM of the CA in `dir`, when `ca.pem` is one certificate of the form of our CA (a
+    /// CA with our name; also one that ended or is of an older form, which [`DevCa::load`] refuses). `Ok(None)`: the
+    /// directory has no `ca.pem`.
+    ///
+    /// # Errors
+    /// The directory is a link, belongs to another user or can be opened by other users, or `ca.pem` is not one
+    /// certificate of our CA: nothing is removed from a trust store then.
+    pub fn removable_pem(dir: &Path) -> Result<Option<String>, CaError> {
+        check_parents(dir)?;
+        if !check_dir(dir)? {
+            return Ok(None);
+        }
+        let Some(text) = read_file(&dir.join(CERT_FILE), false)? else { return Ok(None) };
+        let der = only_certificate(&text).ok_or_else(|| unreadable(dir, "ca.pem is not exactly one certificate"))?;
+        let (rest, cert) =
+            x509_parser::parse_x509_certificate(&der).map_err(|_| unreadable(dir, "ca.pem is not a certificate"))?;
+        let ours = cert.subject().iter_common_name().any(|name| name.as_str().is_ok_and(|name| name == CA_NAME));
+        let is_ca = cert.basic_constraints().ok().flatten().is_some_and(|basic| basic.value.ca);
+        if !rest.is_empty() || !ours || !is_ca {
+            return Err(unreadable(dir, "ca.pem is not the certificate of the development CA"));
+        }
+        Ok(Some(pem_of_der(&der)))
     }
 
     /// The certificate of the CA as PEM text (not the key).
@@ -296,18 +342,18 @@ impl DevCa {
         // is deleted.
         for entry in fs::read_dir(dir)? {
             let name = entry?.file_name();
-            if name != KEY_FILE && name != CERT_FILE {
+            if name != KEY_FILE && name != CERT_FILE && name != INSTALL_FILE {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
                     format!(
-                        "the CA directory {} holds other files than ca.key and ca.pem (for example {}): nothing is deleted",
+                        "the CA directory {} holds other files than ca.key, ca.pem and ca.install.pem (for example {}): nothing is deleted",
                         dir.display(),
                         name.to_string_lossy()
                     ),
                 ));
             }
         }
-        for file in [KEY_FILE, CERT_FILE] {
+        for file in [KEY_FILE, CERT_FILE, INSTALL_FILE] {
             match fs::remove_file(dir.join(file)) {
                 Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
                 _ => {}
@@ -487,6 +533,60 @@ fn distinguished_name(common_name: &str) -> DistinguishedName {
     name
 }
 
+/// The common name of the development CA.
+const CA_NAME: &str = "ferrobase development CA";
+
+/// The certificate of `text`, when `text` is exactly one CERTIFICATE block with nothing else but white space around it
+/// (no other block, no comment). A file that holds more is not the CA that this program made.
+fn only_certificate(text: &str) -> Option<CertificateDer<'static>> {
+    const BEGIN: &str = "-----BEGIN CERTIFICATE-----";
+    const END: &str = "-----END CERTIFICATE-----";
+    let body = text.trim();
+    if !body.starts_with(BEGIN) || !body.ends_with(END) || body.matches("-----BEGIN ").count() != 1 || body.matches("-----END ").count() != 1
+    {
+        return None;
+    }
+    CertificateDer::from_pem_slice(body.as_bytes()).ok()
+}
+
+/// `der` as one PEM block: lines of 64 characters, `\n` line ends.
+fn pem_of_der(der: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut base64 = String::with_capacity(der.len().div_ceil(3) * 4);
+    for chunk in der.chunks(3) {
+        let bits = chunk.iter().enumerate().fold(0u32, |bits, (index, byte)| bits | (u32::from(*byte) << (16 - 8 * index)));
+        for index in 0..4 {
+            if index <= chunk.len() {
+                base64.push(char::from(ALPHABET[((bits >> (18 - 6 * index)) & 63) as usize]));
+            } else {
+                base64.push('=');
+            }
+        }
+    }
+    let mut pem = String::from("-----BEGIN CERTIFICATE-----\n");
+    for line in base64.as_bytes().chunks(64) {
+        pem.push_str(&String::from_utf8_lossy(line));
+        pem.push('\n');
+    }
+    pem.push_str("-----END CERTIFICATE-----\n");
+    pem
+}
+
+/// Writes [`INSTALL_FILE`] in the private directory `dir`: the older file (or link) is removed first, and the new file
+/// is created with `O_EXCL` and the mode 0600.
+pub(super) fn write_install_file(dir: &Path, pem: &str) -> Result<PathBuf, CaError> {
+    if !check_dir(dir)? {
+        return Err(unreadable(dir, "the directory does not exist"));
+    }
+    let path = dir.join(INSTALL_FILE);
+    match fs::remove_file(&path) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),
+        _ => {}
+    }
+    write_new(&path, pem.as_bytes(), 0o600)?;
+    Ok(path)
+}
+
 /// `notBefore` is one day before `now` (a device clock that is a little behind); `notAfter - notBefore` is `days`.
 fn validity(now: OffsetDateTime, days: i64) -> (OffsetDateTime, OffsetDateTime) {
     let not_before = now - Duration::days(1);
@@ -507,7 +607,7 @@ fn make_ca(now: OffsetDateTime) -> Result<(String, String), CaError> {
 /// The fields of the certificate of a CA made at `now`.
 fn ca_params(now: OffsetDateTime) -> CertificateParams {
     let mut params = CertificateParams::default();
-    params.distinguished_name = distinguished_name("ferrobase development CA");
+    params.distinguished_name = distinguished_name(CA_NAME);
     params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
     params.key_usages = vec![KeyUsagePurpose::KeyCertSign];
     // A platform that applies the EKU of a CA to its leaves (Apple, Windows, Firefox) then accepts only TLS servers
@@ -1215,27 +1315,132 @@ mod tests {
     #[test]
     fn ca_dir_takes_the_env_value_first() {
         let env = |name: &str| (name == "FERROBASE_DEV_CA_DIR").then(|| "/tmp/my-ca".to_string());
-        assert_eq!(ca_dir(env, Path::new("/home/u"), true), PathBuf::from("/tmp/my-ca"));
-        assert_eq!(ca_dir(env, Path::new("/home/u"), false), PathBuf::from("/tmp/my-ca"));
+        assert_eq!(ca_dir(env, Path::new("/home/u"), true).unwrap(), PathBuf::from("/tmp/my-ca"));
+        assert_eq!(ca_dir(env, Path::new("/home/u"), false).unwrap(), PathBuf::from("/tmp/my-ca"));
         let empty = |name: &str| (name == "FERROBASE_DEV_CA_DIR").then(String::new);
-        assert_eq!(ca_dir(empty, Path::new("/home/u"), false), PathBuf::from("/home/u/.config/ferrobase/dev-ca"));
+        assert_eq!(ca_dir(empty, Path::new("/home/u"), false).unwrap(), PathBuf::from("/home/u/.config/ferrobase/dev-ca"));
+    }
+
+    /// Trust review, item 4: a relative `FERROBASE_DEV_CA_DIR` (also one that starts with `-`) is refused.
+    #[test]
+    fn a_relative_ca_dir_from_the_env_is_refused() {
+        for value in ["dev-ca", "./dev-ca", "-p", "../x"] {
+            let env = |name: &str| (name == "FERROBASE_DEV_CA_DIR").then(|| value.to_string());
+            let error = ca_dir(env, Path::new("/home/u"), false).unwrap_err();
+            assert!(matches!(error, CaError::RelativeDir(_)), "{value}: {error:?}");
+            assert!(error.to_string().contains("absolute"), "{error}");
+        }
+    }
+
+    /// Trust review, item 1: the install file holds the PEM that was checked, with the mode 0600, and replaces an older
+    /// file or a link at its place; `remove` deletes it with the CA.
+    #[cfg(unix)]
+    #[test]
+    fn the_install_file_is_private_and_holds_the_checked_pem() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let (dir, ca) = ca_in(&tmp);
+        let elsewhere = tmp.path().join("elsewhere");
+        std::fs::write(&elsewhere, "unchanged").unwrap();
+        std::os::unix::fs::symlink(&elsewhere, dir.join(INSTALL_FILE)).unwrap();
+        let path = ca.write_install_file(&dir).unwrap();
+        assert_eq!(path, dir.join(INSTALL_FILE));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), ca.cert_pem());
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(std::fs::read_to_string(&elsewhere).unwrap(), "unchanged", "the link was followed");
+        ca.write_install_file(&dir).unwrap();
+        DevCa::remove(&dir).unwrap();
+        assert!(!dir.exists());
+    }
+
+    /// Trust review, items 1 and 3: the removal reads `ca.pem` only when it is one certificate with our name, also when
+    /// the CA ended; a directory that other users can open is refused.
+    #[cfg(unix)]
+    #[test]
+    fn the_removal_reads_only_a_certificate_of_our_ca_in_a_private_directory() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let (dir, ca) = ca_in(&tmp);
+        assert_eq!(DevCa::removable_pem(&dir).unwrap().as_deref(), Some(ca.cert_pem()));
+        // An ended CA is still ours.
+        assert!(DevCa::load(&dir, now() + days(800)).is_err());
+        assert_eq!(DevCa::removable_pem(&dir).unwrap().as_deref(), Some(ca.cert_pem()));
+        let foreign = {
+            let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+            let mut params = ca_params(now());
+            params.distinguished_name = distinguished_name("another CA");
+            params.self_signed(&key).unwrap().pem()
+        };
+        for text in ["not our CA".to_string(), foreign, format!("{}{}", ca.cert_pem(), ca.cert_pem())] {
+            std::fs::write(dir.join("ca.pem"), &text).unwrap();
+            assert!(matches!(DevCa::removable_pem(&dir), Err(CaError::Unreadable(..))), "{text:?}");
+        }
+        std::fs::write(dir.join("ca.pem"), ca.cert_pem()).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(matches!(DevCa::removable_pem(&dir), Err(CaError::DirNotPrivate(..))));
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::remove_file(dir.join("ca.pem")).unwrap();
+        assert_eq!(DevCa::removable_pem(&dir).unwrap(), None);
+        assert_eq!(DevCa::removable_pem(&tmp.path().join("none")).unwrap(), None);
     }
 
     #[test]
     fn ca_dir_on_macos_is_in_application_support() {
         let env = |name: &str| (name == "XDG_CONFIG_HOME").then(|| "/x".to_string());
-        assert_eq!(ca_dir(env, Path::new("/Users/u"), true), PathBuf::from("/Users/u/Library/Application Support/ferrobase/dev-ca"));
+        assert_eq!(
+            ca_dir(env, Path::new("/Users/u"), true).unwrap(),
+            PathBuf::from("/Users/u/Library/Application Support/ferrobase/dev-ca")
+        );
     }
 
     #[test]
     fn ca_dir_on_linux_is_in_the_config_directory() {
         let xdg = |name: &str| (name == "XDG_CONFIG_HOME").then(|| "/x/config".to_string());
-        assert_eq!(ca_dir(xdg, Path::new("/home/u"), false), PathBuf::from("/x/config/ferrobase/dev-ca"));
+        assert_eq!(ca_dir(xdg, Path::new("/home/u"), false).unwrap(), PathBuf::from("/x/config/ferrobase/dev-ca"));
         let none = |_: &str| None;
-        assert_eq!(ca_dir(none, Path::new("/home/u"), false), PathBuf::from("/home/u/.config/ferrobase/dev-ca"));
+        assert_eq!(ca_dir(none, Path::new("/home/u"), false).unwrap(), PathBuf::from("/home/u/.config/ferrobase/dev-ca"));
         // The XDG specification: a relative path is not valid and is ignored.
         let relative = |name: &str| (name == "XDG_CONFIG_HOME").then(|| "config".to_string());
-        assert_eq!(ca_dir(relative, Path::new("/home/u"), false), PathBuf::from("/home/u/.config/ferrobase/dev-ca"));
+        assert_eq!(ca_dir(relative, Path::new("/home/u"), false).unwrap(), PathBuf::from("/home/u/.config/ferrobase/dev-ca"));
+    }
+
+    /// Trust review, item 1: `ca.pem` is exactly one CERTIFICATE block. Another block (another root, a key) or any text
+    /// around it is refused, because `dev trust` and the CA download would otherwise hand it out with our CA.
+    #[test]
+    fn a_ca_file_with_more_than_the_one_certificate_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (dir, ca) = ca_in(&tmp);
+        let one = ca.cert_pem().to_string();
+        let other = {
+            let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+            (ca_params(now()).self_signed(&key).unwrap().pem(), key.serialize_pem())
+        };
+        let texts = [
+            format!("{one}{}", other.0),
+            format!("{one}{}", other.1),
+            format!("{}{one}", other.1),
+            format!("{one}trailing text\n"),
+            format!("a comment\n{one}"),
+            format!("{one}-----BEGIN CERTIFICATE-----\n"),
+        ];
+        for text in texts {
+            std::fs::write(dir.join("ca.pem"), &text).unwrap();
+            let error = DevCa::load(&dir, now()).map(|_| ()).unwrap_err();
+            assert!(matches!(error, CaError::Unreadable(..)), "{text:?} gave {error:?}");
+        }
+    }
+
+    /// Trust review, item 1: the text that the CA gives out is the certificate encoded again, not the text of the file.
+    #[test]
+    fn the_pem_of_the_ca_is_the_certificate_encoded_again() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (dir, ca) = ca_in(&tmp);
+        let canonical = ca.cert_pem().to_string();
+        let padded = format!("\r\n\r\n{}\r\n\r\n", canonical.trim_end().replace('\n', "\r\n"));
+        std::fs::write(dir.join("ca.pem"), padded).unwrap();
+        let loaded = DevCa::load(&dir, now()).unwrap().unwrap();
+        assert_eq!(loaded.cert_pem(), canonical);
+        assert_eq!(CertificateDer::from_pem_slice(loaded.cert_pem().as_bytes()).unwrap(), *loaded.cert_der());
     }
 
     #[test]

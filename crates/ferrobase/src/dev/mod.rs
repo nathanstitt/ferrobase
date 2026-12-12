@@ -176,7 +176,7 @@ struct TlsStart {
 /// `port` (0: a free port; the LAN twin takes the port that the loopback twin got).
 async fn start_tls(port: u16, lan: Option<&lan::Lan>) -> anyhow::Result<TlsStart> {
     let home = std::env::home_dir().context("--tls: the home directory of this user is not known")?;
-    let dir = ca::ca_dir(|name| std::env::var(name).ok(), &home, cfg!(target_os = "macos"));
+    let dir = ca::ca_dir(|name| std::env::var(name).ok(), &home, cfg!(target_os = "macos"))?;
     let (ca, certificate) = tls::prepare(&dir, lan.map(|lan| lan.address), time::OffsetDateTime::now_utc())?;
     let config = tls::server_config(certificate).context("--tls: rustls refuses the server certificate")?;
     let tcp = tokio::net::TcpListener::bind(("127.0.0.1", port)).await.with_context(|| format!("cannot listen on 127.0.0.1:{port}"))?;
