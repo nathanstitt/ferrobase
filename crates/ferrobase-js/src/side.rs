@@ -158,7 +158,22 @@ pub(crate) struct Incoming {
     pub(crate) seen: u64,
     /// The task that fills the stream, if there is one (a fetch answer): the end of the stream ends the task, and so
     /// closes the connection and frees its permit.
-    pump: Option<tokio::task::AbortHandle>,
+    pump: Option<(tokio::task::AbortHandle, Arc<Permits>)>,
+}
+
+/// The permits of a fetch (one of its call, one of the process) while its answer body is open. They are freed when the
+/// body ends (the task that fills the stream calls `release` before it closes the stream), and when the stream is
+/// dropped (a cancel, or the end of the call): in both cases before anyone sees the stream end.
+pub(crate) struct Permits(Mutex<Vec<tokio::sync::OwnedSemaphorePermit>>);
+
+impl Permits {
+    pub(crate) fn new(permits: Vec<tokio::sync::OwnedSemaphorePermit>) -> Arc<Permits> {
+        Arc::new(Permits(Mutex::new(permits)))
+    }
+
+    pub(crate) fn release(&self) {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).clear();
+    }
 }
 
 impl Incoming {
@@ -167,17 +182,19 @@ impl Incoming {
         Incoming { chunks, limit, seen: 0, pump: None }
     }
 
-    /// The same stream, with the task that fills it: it is aborted when the stream is dropped.
-    pub(crate) fn pumped_by(mut self, pump: tokio::task::AbortHandle) -> Incoming {
-        self.pump = Some(pump);
+    /// The same stream, with the task that fills it and the permits that the task frees at its end: the task is aborted
+    /// and the permits are freed when the stream is dropped.
+    pub(crate) fn pumped_by(mut self, pump: tokio::task::AbortHandle, permits: Arc<Permits>) -> Incoming {
+        self.pump = Some((pump, permits));
         self
     }
 }
 
 impl Drop for Incoming {
     fn drop(&mut self) {
-        if let Some(pump) = &self.pump {
+        if let Some((pump, permits)) = &self.pump {
             pump.abort();
+            permits.release();
         }
     }
 }
@@ -266,6 +283,14 @@ fn error_answer(code: &str) -> String {
     format!(r#"{{"error":{{"code":"{code}"}}}}"#)
 }
 
+/// The most streams that the JS writes that one call keeps open (`body.outgoing`).
+pub(crate) const MAX_OUTGOING_STREAMS: usize = 16;
+
+/// The answer text of an error with a message.
+pub(crate) fn error_message(code: &str, message: &str) -> String {
+    serde_json::json!({ "error": { "code": code, "message": message } }).to_string()
+}
+
 /// The streams of the body of a call, by their id (a number that Rust makes, from 1).
 #[derive(Default, Clone)]
 pub(crate) struct StreamTable {
@@ -304,12 +329,16 @@ impl StreamTable {
         id
     }
 
-    /// Makes a stream that the JS writes, and keeps its consumer end for [`StreamTable::take_body`]; the id.
-    fn new_outgoing(&self) -> u64 {
+    /// Makes a stream that the JS writes, and keeps its consumer end for [`StreamTable::take_body`]; the id. `None` when
+    /// the call already has `MAX_OUTGOING_STREAMS` such streams: their channels are outside the memory of the call.
+    fn new_outgoing(&self) -> Option<u64> {
+        if self.streams().outgoing.len() >= MAX_OUTGOING_STREAMS {
+            return None;
+        }
         let (outgoing, body) = outgoing_channel();
         let id = self.add_outgoing(outgoing);
         self.streams().bodies.insert(id, body);
-        id
+        Some(id)
     }
 
     /// The consumer end of the stream `id` of `new_outgoing`; `None` when it was taken or never made.
@@ -413,8 +442,14 @@ impl Side {
             Some(SideKind::BodyWrite) => self.body_write(request, text, bytes, context),
             Some(SideKind::Fetch) => self.fetch(request, text, bytes, context),
             Some(SideKind::BodyOutgoing) => {
-                let stream = context.streams.new_outgoing();
-                self.answer_now(request, format!(r#"{{"stream":{stream}}}"#));
+                let answer = match context.streams.new_outgoing() {
+                    Some(stream) => format!(r#"{{"stream":{stream}}}"#),
+                    None => error_message(
+                        "limit_exceeded",
+                        &format!("a call keeps at most {MAX_OUTGOING_STREAMS} streams that a fetch body or an answer writes"),
+                    ),
+                };
+                self.answer_now(request, answer);
             }
             Some(SideKind::Respond) => {
                 self.answer_now(request, unavailable_here("respond does not work here yet: Task 12 adds it".to_string()));
@@ -462,15 +497,21 @@ impl Side {
             self.answer_now(request, unavailable_here("a fetch request has an integer h".to_string()));
             return;
         };
-        let prepared = match fetch::Prepared::new(&json, bytes, &context.streams) {
-            Ok(prepared) => prepared,
+        // A call has at most `per_call` fetches open (in flight, or with a body that is not at its end). The one past the
+        // cap is refused at once: it must not wait for a permit that its own call holds.
+        let prepared = fetch::Prepared::new(&json, bytes, &context.streams);
+        let permit = match prepared.and_then(|prepared| fetch::call_permit(&context.fetches).map(|permit| (prepared, permit))) {
+            Ok(both) => both,
             Err(failure) => {
                 self.answer_now(request, failure.answer());
                 return;
             }
         };
-        let (egress, calls, streams) = (context.egress.clone(), context.fetches.clone(), context.streams.clone());
-        let (work, handle) = abortable(async move { fetch::run(&egress, prepared, &calls, &streams).await });
+        let (egress, streams) = (context.egress.clone(), context.streams.clone());
+        let (work, handle) = abortable(async move {
+            let (prepared, permit) = permit;
+            fetch::run(&egress, prepared, permit, &streams).await
+        });
         self.reads.insert(h, (request, handle));
         self.read_handles.insert(request, h);
         self.running.push(Box::pin(async move {
@@ -699,5 +740,22 @@ mod tests {
             sizes,
             [(done.clone(), Some(CHUNK_BYTES)), (done, Some(100_000 - CHUNK_BYTES)), (too_large.clone(), None), (too_large, None)]
         );
+    }
+
+    /// A call keeps at most `MAX_OUTGOING_STREAMS` streams that it writes; the next `body.outgoing` is `limit_exceeded`.
+    #[tokio::test]
+    async fn a_call_keeps_a_bounded_number_of_outgoing_streams() {
+        let context = context();
+        let mut side = Side::default();
+        for request in 1..=u64::try_from(MAX_OUTGOING_STREAMS + 1).unwrap() {
+            side.start(request, r#"{"op":"body.outgoing","h":1}"#, None, &context);
+        }
+        let mut answers = Vec::new();
+        while let Some(Some((_, text, _))) = side.next().now_or_never() {
+            answers.push(text);
+        }
+        assert_eq!(answers.len(), MAX_OUTGOING_STREAMS + 1);
+        assert!(answers[..MAX_OUTGOING_STREAMS].iter().all(|text| text.starts_with(r#"{"stream":"#)), "{answers:?}");
+        assert!(answers[MAX_OUTGOING_STREAMS].contains("limit_exceeded"), "{answers:?}");
     }
 }

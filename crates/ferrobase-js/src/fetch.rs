@@ -13,11 +13,11 @@ use std::time::Instant;
 use ::bytes::Bytes;
 use reqwest::header::{AUTHORIZATION, COOKIE, HeaderMap, HeaderName, HeaderValue, LOCATION, USER_AGENT};
 use reqwest::{Method, StatusCode};
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use url::{Host, Url};
 
 use crate::egress::{EGRESS_REFUSED, Egress, EgressRefused};
-use crate::side::{Incoming, OutgoingBody, StreamError, StreamTable};
+use crate::side::{Incoming, OutgoingBody, Permits, StreamError, StreamTable};
 
 /// The most redirects that one fetch follows.
 const MAX_REDIRECTS: usize = 20;
@@ -121,16 +121,7 @@ impl Prepared {
     pub(crate) fn new(json: &serde_json::Value, bytes: Option<Bytes>, streams: &StreamTable) -> Result<Prepared, Failure> {
         let text = |field: &str| json.get(field).and_then(serde_json::Value::as_str);
         let invalid = |what: &str| Failure::new("invalid_request", format!("the fetch request has no valid {what}"));
-        let method = Method::from_bytes(text("method").ok_or_else(|| invalid("method"))?.as_bytes()).map_err(|_| invalid("method"))?;
-        let url = Url::parse(text("url").ok_or_else(|| invalid("url"))?).map_err(|_| invalid("url"))?;
-        check_scheme(&url)?;
-        let headers = parse_headers(text("headers").unwrap_or(""))?;
-        let redirect = match text("redirect") {
-            Some("follow") => Redirect::Follow,
-            Some("manual") => Redirect::Manual,
-            Some("error") => Redirect::Error,
-            _ => return Err(invalid("redirect")),
-        };
+        // The body stream is taken first: a request that a later check refuses drops it, and does not leave it in the table.
         let body = match json.get("body") {
             Some(serde_json::Value::String(kind)) if kind == "none" => Body::None,
             Some(serde_json::Value::String(kind)) if kind == "bytes" => Body::Bytes(bytes.unwrap_or_default()),
@@ -139,6 +130,20 @@ impl Prepared {
                 Body::Stream(stream.ok_or_else(|| invalid("body stream"))?)
             }
             _ => return Err(invalid("body")),
+        };
+        let method = Method::from_bytes(text("method").ok_or_else(|| invalid("method"))?.as_bytes()).map_err(|_| invalid("method"))?;
+        let url = Url::parse(text("url").ok_or_else(|| invalid("url"))?).map_err(|_| invalid("url"))?;
+        check_scheme(&url)?;
+        // The Fetch standard refuses a URL with credentials; reqwest would turn them into an Authorization header.
+        if !url.username().is_empty() || url.password().is_some() {
+            return Err(Failure::new("credentials_refused", "fetch does not take a URL with a user name or a password: use a header"));
+        }
+        let headers = parse_headers(text("headers").unwrap_or(""))?;
+        let redirect = match text("redirect") {
+            Some("follow") => Redirect::Follow,
+            Some("manual") => Redirect::Manual,
+            Some("error") => Redirect::Error,
+            _ => return Err(invalid("redirect")),
         };
         Ok(Prepared { method, url, headers, body, redirect })
     }
@@ -258,38 +263,48 @@ fn header_pairs(headers: &HeaderMap) -> Vec<[String; 2]> {
         .collect()
 }
 
-/// The body of an answer as a stream of the call. A task fills it and keeps the connection and its permit until the
-/// body ends or the stream is dropped (the end of the call included).
-fn answer_body(response: reqwest::Response, connection: tokio::sync::OwnedSemaphorePermit) -> Incoming {
+/// The body of an answer as a stream of the call. A task fills it and keeps the connection and the permits until the
+/// body ends (they are freed before the stream shows its end or its error) or the stream is dropped (a cancel, the end of
+/// the call).
+fn answer_body(response: reqwest::Response, permits: Arc<Permits>) -> Incoming {
     let (sender, chunks) = tokio::sync::mpsc::channel(ANSWER_CHUNKS);
+    let held = permits.clone();
     let task = tokio::spawn(async move {
-        let _connection = connection;
         let mut response = response;
-        loop {
+        let failure = loop {
             match response.chunk().await {
                 Ok(Some(chunk)) => {
                     if sender.send(Ok(chunk)).await.is_err() {
-                        break;
+                        break None;
                     }
                 }
-                Ok(None) => break,
-                Err(_) => {
-                    let _ = sender.send(Err(StreamError::Cut)).await;
-                    break;
-                }
+                Ok(None) => break None,
+                Err(_) => break Some(StreamError::Cut),
             }
+        };
+        held.release();
+        if let Some(failure) = failure {
+            let _ = sender.send(Err(failure)).await;
         }
     });
-    Incoming::new(chunks, u64::MAX).pumped_by(task.abort_handle())
+    Incoming::new(chunks, u64::MAX).pumped_by(task.abort_handle(), permits)
 }
 
-/// Serves one fetch: the answer text of the side request. It waits for a permit of the call and one of the process.
-/// Its future is dropped at the end of the call and by a `cancel`, and then the request ends.
-pub(crate) async fn run(egress: &Egress, prepared: Prepared, calls: &Semaphore, streams: &StreamTable) -> String {
+/// The permit of one fetch of a call. A call has `per_call` of them; the one past the cap is refused at once with
+/// `limit_exceeded`, because only the call itself can free a permit (by reading a body to its end or cancelling it).
+pub(crate) fn call_permit(calls: &Arc<Semaphore>) -> Result<OwnedSemaphorePermit, Failure> {
+    calls.clone().try_acquire_owned().map_err(|_| {
+        Failure::new("limit_exceeded", "a call has too many fetches open: read each body to its end or cancel it before the next fetch")
+    })
+}
+
+/// Serves one fetch, which holds `call` (a permit of its call): the answer text of the side request. It waits for a
+/// permit of the process. Its future is dropped at the end of the call and by a `cancel`, and then the request ends.
+pub(crate) async fn run(egress: &Egress, prepared: Prepared, call: OwnedSemaphorePermit, streams: &StreamTable) -> String {
     let started = Instant::now();
     let (method, scheme, host) =
         (prepared.method.to_string(), prepared.url.scheme().to_string(), prepared.url.host_str().unwrap_or("").to_string());
-    let outcome = answer(egress, prepared, calls, streams).await;
+    let outcome = answer(egress, prepared, call, streams).await;
     let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     let status = match &outcome {
         Ok((status, _)) => *status,
@@ -303,17 +318,18 @@ pub(crate) async fn run(egress: &Egress, prepared: Prepared, calls: &Semaphore, 
     }
 }
 
-async fn answer(egress: &Egress, prepared: Prepared, calls: &Semaphore, streams: &StreamTable) -> Result<(u16, String), Failure> {
+async fn answer(egress: &Egress, prepared: Prepared, call: OwnedSemaphorePermit, streams: &StreamTable) -> Result<(u16, String), Failure> {
     let closed = |_| Failure::new("unavailable_here", "fetch does not work here: the limits of fetch were closed");
-    // The permit of the call ends when the headers come; the permit of the connection stays until the body ends.
-    let _call = calls.acquire().await.map_err(closed)?;
+    // The wait for a process permit ends with the future: at the end of the call, which is its deadline at the latest.
     let connection = egress.connections().clone().acquire_owned().await.map_err(closed)?;
     let Done { response, url, redirected } = exchange(egress, prepared).await?;
     let status = response.status();
-    let (method_has_no_body, headers) =
+    let (answer_has_no_body, headers) =
         (status.as_u16() == 204 || status.as_u16() == 205 || status.as_u16() == 304, header_pairs(response.headers()));
     let text = status.canonical_reason().unwrap_or("").to_string();
-    let body = if method_has_no_body { None } else { Some(streams.add_incoming(answer_body(response, connection))) };
+    // Both permits go with the body, or are freed here when the answer has none.
+    let body =
+        if answer_has_no_body { None } else { Some(streams.add_incoming(answer_body(response, Permits::new(vec![call, connection])))) };
     let answer = serde_json::json!({
         "status": status.as_u16(),
         "statusText": text,

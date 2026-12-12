@@ -66,6 +66,8 @@ const REFUSED: &[&str] = &[
     // 6to4, unique-local, link-local, site-local and multicast.
     "::/128",
     "::1/128",
+    // IPv4-translated (`::ffff:0:a.b.c.d`, RFC 2765): refused whole, as it is not an address of a host.
+    "::ffff:0:0:0/96",
     "100::/64",
     "64:ff9b:1::/48",
     "2001::/32",
@@ -279,6 +281,7 @@ mod tests {
             "::ffff:169.254.169.254",
             "::127.0.0.1",
             "::10.0.0.1",
+            "::ffff:0:808:808",
             "64:ff9b::7f00:1",
             "64:ff9b::a9fe:a9fe",
         ];

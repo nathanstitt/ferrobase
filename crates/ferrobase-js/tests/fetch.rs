@@ -74,6 +74,7 @@ struct Server {
     _dir: tempfile::TempDir,
     db: Arc<Database>,
     pool: Arc<Pool>,
+    timer: Arc<TestTimer>,
 }
 
 fn server(body: &str, egress: EgressSettings) -> Server {
@@ -105,7 +106,7 @@ fn server(body: &str, egress: EgressSettings) -> Server {
     db.with_writer(move |conn| conn.execute_batch(&ddl)).unwrap().unwrap();
     let db = Arc::new(db);
     pool.attach(db.clone());
-    Server { _dir: dir, db, pool }
+    Server { _dir: dir, db, pool, timer }
 }
 
 impl Server {
@@ -627,15 +628,18 @@ fn a_redirect_to_another_origin_drops_the_credentials() {
 // W7, W8: the permits and the abort.
 
 #[test]
-fn the_ninth_fetch_of_a_call_waits_for_a_permit() {
+fn the_ninth_fetch_of_a_call_is_refused_at_once_and_a_finished_fetch_frees_its_permit() {
     let runtime = tokio_runtime();
     let (port, site) = serve(&runtime);
     let server = server(
         &code(
             "jobs.define('w7', async () => {
     const all = []
-    for (let i = 0; i < 9; i++) all.push(fetch('http://127.0.0.1:$PORT/hold?n=' + i).then((res) => res.status))
-    return await Promise.all(all)
+    for (let i = 0; i < 8; i++) all.push(fetch('http://127.0.0.1:$PORT/hold?n=' + i).then(async (res) => (await res.text(), res.status)))
+    const ninth = await failed(() => fetch('http://127.0.0.1:$PORT/hold?n=8'))
+    const statuses = await Promise.all(all)
+    const tenth = await fetch('http://127.0.0.1:$PORT/hold?n=9')
+    return { ninth, statuses, tenth: tenth.status }
 })",
             &[("$PORT", port)],
         ),
@@ -643,12 +647,112 @@ fn the_ninth_fetch_of_a_call_waits_for_a_permit() {
     );
     let job = server.job(&runtime, "w7");
     site.wait_for("8 requests in flight", |data| (data.holding == 8).then_some(()));
-    // One gate opens: the first fetch ends, its permit goes to the ninth, which only then arrives.
-    site.open_gate(1);
-    site.wait_for("the ninth request", |data| (data.seen.len() == 9).then_some(()));
-    site.open_gate(8);
-    assert_eq!(result(&job, "w7"), serde_json::json!([200, 200, 200, 200, 200, 200, 200, 200, 200]));
+    site.open_gate(9);
+    let got = result(&job, "w7");
+    assert_eq!((got["ninth"]["name"].as_str(), got["ninth"]["code"].as_str()), (Some("FerrobaseError"), Some("limit_exceeded")), "{got}");
+    assert_eq!(got["statuses"], serde_json::json!(vec![200; 8]));
+    assert_eq!(got["tenth"], 200, "the permits of the finished fetches are free");
+    assert_eq!(site.requests_for("/hold").len(), 9, "the refused fetch sent no request");
     assert_eq!(site.data.lock().unwrap().max_holding, 8, "never more than 8 at one time");
+}
+
+/// Controller ruling (review I1): a call keeps its permit until the body is read to its end, cancelled, or dropped at
+/// the end of the call. A call that leaves bodies unread and fetches again is refused with `limit_exceeded`; it does not
+/// hang.
+#[test]
+fn unread_bodies_hold_the_permits_of_their_call() {
+    let runtime = tokio_runtime();
+    let (port, _site) = serve(&runtime);
+    let server = server(
+        &code(
+            "jobs.define('unread', async () => {
+    const kept = []
+    for (let i = 0; i < 8; i++) kept.push(await fetch('http://127.0.0.1:$PORT/big/20'))
+    return await failed(() => fetch('http://127.0.0.1:$PORT/hello'))
+})",
+            &[("$PORT", port)],
+        ),
+        loopback(),
+    );
+    let got = result(&server.job(&runtime, "unread"), "unread");
+    assert_eq!((got["name"].as_str(), got["code"].as_str()), (Some("FerrobaseError"), Some("limit_exceeded")), "{got}");
+}
+
+#[test]
+fn reading_or_cancelling_a_body_frees_its_permit() {
+    let runtime = tokio_runtime();
+    let (port, _site) = serve(&runtime);
+    let server = server(
+        &code(
+            "jobs.define('free', async () => {
+    const out = {}
+    const big = await fetch('http://127.0.0.1:$PORT/big/20')
+    out.held = (await failed(() => fetch('http://127.0.0.1:$PORT/hello'))).code
+    await big.body.cancel()
+    const read = await fetch('http://127.0.0.1:$PORT/hello')
+    out.afterCancel = await read.text()
+    const again = await fetch('http://127.0.0.1:$PORT/hello')
+    out.afterRead = await again.text()
+    const second = await fetch('http://127.0.0.1:$PORT/big/20')
+    const reader = second.body.getReader()
+    let total = 0
+    for (;;) {
+        const step = await reader.read()
+        if (step.done) break
+        total += step.value.length
+    }
+    out.total = total
+    out.afterBig = (await fetch('http://127.0.0.1:$PORT/hello')).status
+    return out
+})",
+            &[("$PORT", port)],
+        ),
+        EgressSettings { per_call: 1, ..loopback() },
+    );
+    let got = result(&server.job(&runtime, "free"), "free");
+    assert_eq!(
+        got,
+        serde_json::json!({ "held": "limit_exceeded", "afterCancel": "hello", "afterRead": "hello", "total": 20 * 1024 * 1024, "afterBig": 200 })
+    );
+}
+
+/// Controller ruling: the bodies of one call hold process permits only until that call ends, and a fetch that waits for a
+/// process permit ends at the deadline of its call.
+#[test]
+fn a_wait_for_a_process_permit_ends_with_the_other_call_or_at_the_deadline() {
+    let runtime = tokio_runtime();
+    let (port, _site) = serve(&runtime);
+    let server = server(
+        &code(
+            "jobs.define('holder', async () => {
+    const kept = [await fetch('http://127.0.0.1:$PORT/big/20')]
+    __test.mark('holder-ready')
+    await __test.wait('release')
+    return kept.length
+})
+jobs.define('waiter', async () => (await fetch('http://127.0.0.1:$PORT/hello')).status)
+jobs.define('self', async () => {
+    await fetch('http://127.0.0.1:$PORT/big/20')
+    return (await fetch('http://127.0.0.1:$PORT/hello')).status
+})",
+            &[("$PORT", port)],
+        ),
+        EgressSettings { connections: 1, ..loopback() },
+    );
+    let holder = server.job(&runtime, "holder");
+    server.pool.wait_for_request_for_tests("mark:holder-ready");
+    let waiter = server.job(&runtime, "waiter");
+    server.pool.wait_for_requests_containing_for_tests("/hello", 1);
+    // The waiter holds no permit; it gets the connection when the call of the holder ends and drops its body.
+    server.pool.open_for_tests("release");
+    assert_eq!(within_guard(&holder, "the holder"), Ok("1".to_string()));
+    assert_eq!(within_guard(&waiter, "the waiter"), Ok("200".to_string()));
+    // A call that waits for a permit that only it holds ends at its own deadline.
+    let own = server.job(&runtime, "self");
+    server.pool.wait_for_requests_containing_for_tests("/hello", 2);
+    server.timer.advance(std::time::Duration::from_secs(11));
+    server.pool.wake_limits_for_tests();
+    assert_eq!(within_guard(&own, "the end of the call"), Err(CallError::Timeout(ferrobase_js::TimeoutOf::Call)));
 }
 
 #[test]
@@ -837,6 +941,22 @@ fn a_scheme_that_is_not_http_is_refused() {
     assert_eq!(result(&server.job(&runtime, "w11"), "w11"), serde_json::json!(vec!["scheme_refused"; 5]));
 }
 
+/// Review M2: the Fetch standard refuses a URL with credentials; the request is not sent.
+#[test]
+fn a_url_with_credentials_is_refused() {
+    let runtime = tokio_runtime();
+    let (port, site) = serve(&runtime);
+    let server = server(
+        &code(
+            "jobs.define('creds', async () => (await failed(() => fetch('http://user:pass@127.0.0.1:$PORT/hello'))).cause)",
+            &[("$PORT", port)],
+        ),
+        loopback(),
+    );
+    assert_eq!(result(&server.job(&runtime, "creds"), "creds"), "credentials_refused");
+    assert!(site.seen().is_empty());
+}
+
 #[test]
 fn forbidden_request_headers_are_dropped() {
     let runtime = tokio_runtime();
@@ -914,7 +1034,8 @@ fn a_tojson_of_the_app_cannot_change_a_request() {
     Array.prototype.toJSON = () => ['evil']
     try {
         const res = await fetch('http://127.0.0.1:$PORT/echo', { method: 'POST', headers: { 'x-one': 'a', 'x-two': 'b' }, body: 'abc' })
-        return [res.status, await res.text()]
+        const streamed = await fetch('http://127.0.0.1:$PORT/echo', { method: 'POST', redirect: 'manual', body: new ReadableStream({ start(c) { c.enqueue(new TextEncoder().encode('xyz')); c.close() } }) })
+        return [res.status, await res.text(), await streamed.text()]
     } finally {
         delete Object.prototype.toJSON
         delete Array.prototype.toJSON
@@ -924,7 +1045,7 @@ fn a_tojson_of_the_app_cannot_change_a_request() {
         ),
         loopback(),
     );
-    assert_eq!(result(&server.job(&runtime, "tojson"), "tojson"), serde_json::json!([200, "abc"]));
+    assert_eq!(result(&server.job(&runtime, "tojson"), "tojson"), serde_json::json!([200, "abc", "xyz"]));
     let seen = &site.requests_for("/echo")[0];
     assert_eq!((seen.method.as_str(), seen.header("x-one"), seen.header("x-two")), ("POST", Some("a"), Some("b")));
 }

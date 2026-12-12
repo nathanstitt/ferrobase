@@ -7,9 +7,12 @@
 // A stream body is written to an `Outgoing` stream that Rust makes first (`body.outgoing`); a body that is cut aborts the
 // HTTP request in Rust. An abort of the signal sends `cancel` with the handle of the fetch.
 
-/** The refusal of Rust as the error of `fetch`: a `TypeError` whose `cause` has the code. `unavailable_here` stays. */
+/**
+ * The refusal of Rust as the error of `fetch`: a `TypeError` whose `cause` has the code. `unavailable_here` and
+ * `limit_exceeded` (too many fetches open in the call: read or cancel a body first) stay `FerrobaseError`s.
+ */
 function fetchFailure(error) {
-    if (error.code === 'unavailable_here') return new FerrobaseError(error.code, error.message)
+    if (error.code === 'unavailable_here' || error.code === 'limit_exceeded') return new FerrobaseError(error.code, error.message)
     const failure = new TypeErrorConstructor(`fetch failed: ${error.message}`)
     defineValue(failure, 'cause', new FerrobaseError(error.code, error.message))
     return failure
