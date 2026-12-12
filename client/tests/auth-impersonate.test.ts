@@ -89,6 +89,11 @@ describe('impersonation', () => {
         expect(connection.auth?.kind).toBe('user')
         expect(recorded.count('/api/auth/sign-in')).toBe(signIns)
         expect(recorded.count('/api/auth/sign-out')).toBe(1)
+        // Review 31, item 1: in a browser the stop must not send the superuser's refresh cookie.
+        const stop = recorded.requests.find((request) => request.path === '/api/auth/sign-out')
+        expect(stop?.credentials).toBe('omit')
+        // The positive control: the other routes send it.
+        expect(recorded.requests.find((request) => request.path === '/api/auth/sign-in')?.credentials).toBe('include')
         // The own session goes on: a route of the root still answers.
         expect((await auth.listSessions()).length).toBeGreaterThan(0)
     })

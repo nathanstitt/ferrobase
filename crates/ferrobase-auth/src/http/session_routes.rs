@@ -377,6 +377,25 @@ async fn sign_out(
     JsonBody(body): JsonBody<TokenBody>,
 ) -> AuthResult<Response> {
     cookie_needs_origin(&headers, REFRESH_COOKIE)?;
+    // The bearer first: R4 with an impersonation bearer ends only the impersonation session (review 31, item 1). A
+    // browser also sends the superuser's own refresh cookie with it; that cookie is not read and not cleared.
+    let verified = match &bearer {
+        Some(bearer) => Some(state.auth.bearer(Some(bearer.expose())).await),
+        None => None,
+    };
+    if let Some(Ok(caller)) = &verified
+        && caller.kind == SessionKind::Impersonation
+    {
+        let (caller, client) = (caller.clone(), client.clone());
+        state
+            .auth
+            .blocking(move |auth| {
+                let actor = auth.actor_of(&caller.session)?.unwrap_or(Actor::System);
+                auth.sign_out_session(&caller.session, &actor, &request_of(&client))
+            })
+            .await?;
+        return Ok(StatusCode::NO_CONTENT.into_response());
+    }
     // Each credential of the request ends its session (review 9, item 6): the bearer, the cookie and the body token.
     let tokens: Vec<Zeroizing<String>> = cookie_token(&headers).into_iter().chain(body.token()).collect();
     for token in &tokens {
@@ -387,8 +406,8 @@ async fn sign_out(
         let client = client.clone();
         ended |= state.auth.blocking(move |auth| auth.sign_out_refresh(&token, &request_of(&client))).await?;
     }
-    if let Some(bearer) = bearer {
-        match state.auth.bearer(Some(bearer.expose())).await {
+    if let Some(verified) = verified {
+        match verified {
             // An API token has no session to end (spec 22): the guard refuses it first; this is the second check.
             Ok(caller) if caller.kind == SessionKind::ApiToken => {
                 return Err(AuthError::new("not_allowed", 403, "an API token cannot call this route"));

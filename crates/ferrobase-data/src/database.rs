@@ -1375,6 +1375,13 @@ fn write_batch(
     auth: Auth<'_>,
 ) -> Result<(Applied, Vec<UserChange>), WriteError> {
     let Run { user, ops, at, key, mark } = run;
+    // A write of an impersonation session always has its mark, and only such a write has one (review 31, item 2): so no
+    // path (a route, server code, a job) can write as the target with no record of the actor.
+    match (user.session.kind == crate::SessionKindValue::Impersonation, mark.is_some()) {
+        (true, false) => return Err(WriteError::Storage("a write of an impersonation session needs its commit mark".into())),
+        (false, true) => return Err(WriteError::Storage("a commit mark goes only with a write of an impersonation session".into())),
+        _ => {}
+    }
     // A mark is checked before the batch runs: it needs the guard (the marks table), and it is of the batch's user.
     let marks_table = match (mark, auth.guard) {
         (None, _) => None,

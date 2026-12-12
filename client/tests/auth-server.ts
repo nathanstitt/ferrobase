@@ -306,6 +306,8 @@ export interface Recorded {
     method: string
     path: string
     status: number
+    /** The `credentials` of the request (`include` sends the refresh cookie in a browser). */
+    credentials: RequestCredentials | undefined
 }
 
 /**
@@ -323,7 +325,7 @@ export function recordingFetch(): { fetch: typeof fetch; requests: Recorded[]; c
             await held
         }
         const response = await fetch(input, init)
-        requests.push({ method: init?.method ?? 'GET', path: url.pathname, status: response.status })
+        requests.push({ method: init?.method ?? 'GET', path: url.pathname, status: response.status, credentials: init?.credentials })
         return response
     }
     return {

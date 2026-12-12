@@ -28,6 +28,9 @@ const TABLE: &str = "_signing_keys";
 /// How long a retired key verifies: 60 minutes, the life of an impersonation token.
 pub const RETIRED_LIFE_MS: i64 = 60 * 60 * 1000;
 
+// The longest impersonation session cannot outlive a retired key (review 31, item 3).
+const _: () = assert!(RETIRED_LIFE_MS >= crate::settings::IMPERSONATION_MAX_MINUTES as i64 * 60 * 1000);
+
 /// One row of `_signing_keys`.
 struct Row {
     kid: String,

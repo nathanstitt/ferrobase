@@ -101,7 +101,8 @@ export function impersonation(context: ImpersonationContext): Impersonation {
             const ending = live
             if (ending === null) return
             drop()
-            await context.route({ method: 'POST', path: '/sign-out', body: {}, bearer: ending.accessToken })
+            // No cookie (review 31, item 1): in a browser the cookie is the superuser's own session, which goes on.
+            await context.route({ method: 'POST', path: '/sign-out', body: {}, bearer: ending.accessToken, credentials: 'omit' })
         },
         token() {
             if (live === null) return null

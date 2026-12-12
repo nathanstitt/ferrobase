@@ -96,6 +96,11 @@ const CSP_DIRECTIVES: [&str; 9] =
 /// The last part of a key that names a secret: such a key is refused in `package.json` and `--set`.
 const SECRET_NAMES: [&str; 2] = ["secretKey", "clientSecret"];
 
+/// The largest value of `auth.impersonation.minutes`. A retired signing key verifies for at least this time
+/// ([`RETIRED_LIFE_MS`](crate::keys::RETIRED_LIFE_MS); review 31, item 3), so an impersonation token never outlives
+/// the key that signed it.
+pub const IMPERSONATION_MAX_MINUTES: u32 = 60;
+
 /// The typed settings of `serve`: one field for each start-time key of spec 24.3.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AuthSettings {
@@ -332,7 +337,7 @@ impl AuthSettings {
         int("auth.mfa.verifyMinutes", "5", 1, 60),
         int("auth.mfa.enrolMinutes", "15", 1, 60),
         int("auth.stepUpMinutes", "10", 1, 60),
-        int("auth.impersonation.minutes", "60", 1, 60),
+        int("auth.impersonation.minutes", "60", 1, IMPERSONATION_MAX_MINUTES),
         key("auth.impersonation.notice", SettingKind::Bool, "true"),
         int("auth.apiTokens.defaultDays", "90", 1, 3650),
         int("auth.apiTokens.maxPerUser", "50", 1, 1000),

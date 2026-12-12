@@ -240,6 +240,8 @@ export interface RouteRequest {
     path: string
     body?: unknown
     bearer?: string
+    /** `omit`: the request does not send the refresh cookie (the stop of an impersonation). The default sends it. */
+    credentials?: 'omit'
 }
 
 function isObject(value: unknown): value is Record<string, unknown> {
@@ -265,7 +267,7 @@ export async function callRoute(fetcher: typeof fetch, base: string, request: Ro
             method: request.method,
             headers,
             // A browser sends and keeps the refresh cookie (1c spec section 7.2); other clients have none.
-            credentials: 'include',
+            credentials: request.credentials ?? 'include',
             signal: controller.signal,
             ...(request.body === undefined ? {} : { body: JSON.stringify(request.body) }),
         })

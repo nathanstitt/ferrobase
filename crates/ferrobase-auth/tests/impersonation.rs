@@ -372,16 +372,73 @@ async fn impersonation_token_survives_key_rotation_for_its_life() {
     let target = auth.make_user("member").await;
     let (_, answer) = started(&auth, &root, &target).await;
     let token = token_of(&answer);
+    // The rotation comes 1 ms after the start (review 31, item 3): the retired key verifies 1 ms past the token's
+    // `exp`, so the refusal at the end is the token's own expiry, not a key that stopped.
+    auth.clock().advance(Duration::from_millis(1));
     let rotated = auth.control(&json!({"v": 1, "op": "key.rotate"})).await;
     assert_eq!(rotated["ok"], true, "{rotated}");
     auth.clock().advance(59 * MINUTE);
     let reply = me(&auth, &token).await;
     assert_eq!(reply.status, 200, "59 minutes after the start, after a rotation: {reply:?}");
-    auth.clock().advance(MINUTE);
-    // At 60 minutes the token is past its `exp`, and the retired key no longer verifies: either refusal ends it.
+    auth.clock().advance(MINUTE - Duration::from_millis(1));
     let reply = me(&auth, &token).await;
-    assert_eq!(reply.status, 401, "{reply:?}");
-    assert!(["token_expired", "invalid_token"].contains(&code(&reply).as_str()), "{reply:?}");
+    assert_eq!((reply.status, code(&reply).as_str()), (401, "token_expired"), "{reply:?}");
+}
+
+/// Review 31, item 3: the retired key lives at least as long as the longest impersonation session that the settings
+/// allow, so a token of such a session never outlives the key that signed it.
+#[test]
+fn the_retired_key_outlives_the_longest_impersonation() {
+    let longest = i64::from(ferrobase_auth::settings::IMPERSONATION_MAX_MINUTES) * 60_000;
+    assert!(ferrobase_auth::keys::RETIRED_LIFE_MS >= longest);
+    let refused = ferrobase_auth::settings::AuthSettings::load(&ferrobase_auth::settings::Sources {
+        flags: vec![
+            ("http.publicUrl".into(), "https://app.example.test".into()),
+            ("auth.impersonation.minutes".into(), (ferrobase_auth::settings::IMPERSONATION_MAX_MINUTES + 1).to_string()),
+        ],
+        ..Default::default()
+    });
+    assert!(refused.is_err(), "a cap above the retired key's life is refused");
+}
+
+/// Review 31, item 1 (probe P3): in a browser, R4 with the impersonation bearer also carries the superuser's refresh
+/// cookie. It ends only the impersonation session: the cookie is not read and not cleared, and the superuser's
+/// session goes on.
+#[tokio::test]
+async fn stop_in_a_browser_keeps_the_superusers_session() {
+    use ferrobase_auth::test_support::TEST_PUBLIC_URL;
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    let root = auth.make_superuser().await;
+    let target = auth.make_user("member").await;
+    let signed =
+        auth.http().with_origin(TEST_PUBLIC_URL).post("/api/auth/sign-in", &json!({"name": root.email, "password": root.password})).await;
+    assert_eq!(signed.status, 200, "{signed:?}");
+    let cookie = signed.header("set-cookie").expect("a cookie").split(';').next().expect("the pair").to_string();
+    let own = signed.json()["accessToken"].as_str().expect("accessToken").to_string();
+    let started = impersonate(&auth, &own, &target.id).await;
+    assert_eq!(started.status, 200, "{started:?}");
+    let token = token_of(&started.json());
+    let stop =
+        auth.http().with_origin(TEST_PUBLIC_URL).with_cookie(&cookie).with_bearer(&token).post("/api/auth/sign-out", &json!({})).await;
+    assert_eq!(stop.status, 204, "{stop:?}");
+    assert_eq!(stop.header("set-cookie"), None, "the superuser's cookie is not cleared");
+    assert_eq!(me(&auth, &token).await.status, 401, "the impersonation ended");
+    assert_eq!(me(&auth, &own).await.status, 200, "the superuser's session goes on");
+    let refresh = auth.http().with_origin(TEST_PUBLIC_URL).with_cookie(&cookie).post("/api/auth/refresh", &json!({})).await;
+    assert_eq!(refresh.status, 200, "the superuser's cookie still refreshes: {refresh:?}");
+    // The positive control: R4 with the superuser's own bearer and the cookie ends the session and clears the cookie.
+    let refresh_cookie = refresh.header("set-cookie").expect("a new cookie").split(';').next().expect("the pair").to_string();
+    let own = refresh.json()["accessToken"].as_str().expect("accessToken").to_string();
+    let out = auth
+        .http()
+        .with_origin(TEST_PUBLIC_URL)
+        .with_cookie(&refresh_cookie)
+        .with_bearer(&own)
+        .post("/api/auth/sign-out", &json!({}))
+        .await;
+    assert_eq!(out.status, 204, "{out:?}");
+    assert!(out.header("set-cookie").is_some(), "the own sign-out clears the cookie");
+    assert_eq!(me(&auth, &own).await.status, 401);
 }
 
 /// Spec 21 and 22a: `ready.auth` of an impersonation session is `{kind: "impersonation", mfa: false}`, also for an

@@ -221,7 +221,9 @@ fn a_marked_batch_writes_its_mark_in_its_transaction() {
     let dir = tempfile::tempdir().unwrap();
     let (db, _) = open(dir.path(), true);
     with_alice(&db);
-    let alice = ferrobase_data::test_user(id("alice").as_str(), "member");
+    let plain_alice = ferrobase_data::test_user(id("alice").as_str(), "member");
+    // A mark goes only with a user of an impersonation session (review 31, item 2).
+    let alice = impersonating(&plain_alice);
     let mark = ferrobase_data::CommitMark { session: "s1".into(), actor: id("root").into(), user: id("alice").into() };
     let note = |n: &str| {
         let row = auth_fixture::row(&[
@@ -233,7 +235,7 @@ fn a_marked_batch_writes_its_mark_in_its_transaction() {
     };
     let key = |text: &str| ferrobase_data::WriteKey::parse(text).unwrap();
     let marked = db.write_keyed_marked(&alice, &key("0123456789abcde1"), note("n1"), Some(mark.clone())).unwrap();
-    let plain = db.write_keyed(&alice, &key("0123456789abcde2"), note("n2")).unwrap();
+    let plain = db.write_keyed(&plain_alice, &key("0123456789abcde2"), note("n2")).unwrap();
     let again = db.write_keyed_marked(&alice, &key("0123456789abcde1"), note("n1"), Some(mark.clone())).unwrap();
     assert_eq!(again, marked, "a replay of the key");
     assert!(plain > marked);
@@ -255,4 +257,49 @@ fn a_marked_batch_writes_its_mark_in_its_transaction() {
     let unguarded = bare.write_keyed_marked(&alice, &key("0123456789abcde5"), note("n5"), Some(mark));
     assert!(matches!(unguarded, Err(ferrobase_data::WriteError::Storage(_))), "a mark needs the guard: {unguarded:?}");
     assert_eq!(count(&bare), 0);
+}
+
+/// `user` as the user of an impersonation session.
+fn impersonating(user: &ferrobase_data::User) -> ferrobase_data::User {
+    ferrobase_data::User {
+        session: ferrobase_data::SessionValues { kind: ferrobase_data::SessionKindValue::Impersonation, mfa: false },
+        ..user.clone()
+    }
+}
+
+/// Review 31, item 2 (probe P5): the data layer refuses a write of an impersonation user with no mark, by each write
+/// function, and a mark with a user of any other kind. Nothing is stored. The positive control: the marked write of the
+/// impersonation user, and the unmarked write of the plain user.
+#[test]
+fn an_impersonation_write_needs_its_mark() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, _) = open(dir.path(), true);
+    with_alice(&db);
+    let plain = ferrobase_data::test_user(id("alice").as_str(), "member");
+    let acting = impersonating(&plain);
+    let mark = ferrobase_data::CommitMark { session: "s1".into(), actor: id("root").into(), user: id("alice").into() };
+    let note = |n: &str| {
+        let row = auth_fixture::row(&[
+            ("id", auth_fixture::text(&id(n))),
+            ("title", auth_fixture::text("t")),
+            ("owner", auth_fixture::text(&id("alice"))),
+        ]);
+        vec![ferrobase_data::Op::Insert { collection: auth_fixture::notes(), row }]
+    };
+    let key = |text: &str| ferrobase_data::WriteKey::parse(text).unwrap();
+    let count =
+        |db: &Database| db.reader_read(|conn| conn.query_row("SELECT count(*) FROM app_notes", [], |r| r.get::<_, i64>(0))).unwrap();
+    let refusals = [
+        ("write, no mark", db.write(&acting, note("n1"))),
+        ("write_keyed, no mark", db.write_keyed(&acting, &key("0123456789abcde1"), note("n2"))),
+        ("write_keyed_marked, no mark", db.write_keyed_marked(&acting, &key("0123456789abcde2"), note("n3"), None)),
+        ("a mark on a plain user", db.write_keyed_marked(&plain, &key("0123456789abcde3"), note("n4"), Some(mark.clone()))),
+    ];
+    for (what, refused) in refusals {
+        assert!(matches!(refused, Err(ferrobase_data::WriteError::Storage(_))), "{what}: {refused:?}");
+    }
+    assert_eq!(count(&db), 0, "nothing was stored");
+    db.write_keyed_marked(&acting, &key("0123456789abcde4"), note("n5"), Some(mark)).expect("the marked write");
+    db.write(&plain, note("n6")).expect("the plain write");
+    assert_eq!(count(&db), 2);
 }
