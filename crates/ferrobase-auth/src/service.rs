@@ -303,6 +303,9 @@ pub struct Auth {
     /// counts. One for each request.
     #[cfg(feature = "test-support")]
     pending_write_hold: Mutex<Vec<HeldStep>>,
+    /// The held step of the tests in R26: after the match and the hashes of the recovery codes, before the last write.
+    #[cfg(feature = "test-support")]
+    enrol_finish_hold: Mutex<Option<HeldStep>>,
     /// Set by a test: the next write of a user change fails.
     #[cfg(feature = "test-support")]
     user_change_failure: std::sync::atomic::AtomicBool,
@@ -396,6 +399,8 @@ impl Auth {
             setup_write_hold: Mutex::default(),
             #[cfg(feature = "test-support")]
             pending_write_hold: Mutex::default(),
+            #[cfg(feature = "test-support")]
+            enrol_finish_hold: Mutex::default(),
             #[cfg(feature = "test-support")]
             user_change_failure: std::sync::atomic::AtomicBool::new(false),
         });
@@ -614,6 +619,27 @@ impl Auth {
         {
             // The lock ends before the wait: the other requests must reach their own step.
             let step = self.pending_write_hold.lock().unwrap_or_else(PoisonError::into_inner).pop();
+            if let Some(step) = step {
+                step.wait();
+            }
+        }
+    }
+
+    /// Holds the next R26 (either path) after its match and the hashes of its recovery codes, before its last write.
+    /// The first value says that the request reached that step; a send on the second releases it.
+    #[cfg(feature = "test-support")]
+    pub fn hold_enrol_finish(&self) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+        let (reached, reached_rx) = std::sync::mpsc::channel();
+        let (release_tx, release) = std::sync::mpsc::channel();
+        *self.enrol_finish_hold.lock().unwrap_or_else(PoisonError::into_inner) = Some(HeldStep { reached, release });
+        (reached_rx, release_tx)
+    }
+
+    /// The step of a test before the last write of R26: it waits there when a test holds it.
+    pub(crate) fn enrol_finish_step(&self) {
+        #[cfg(feature = "test-support")]
+        {
+            let step = self.enrol_finish_hold.lock().unwrap_or_else(PoisonError::into_inner).take();
             if let Some(step) = step {
                 step.wait();
             }

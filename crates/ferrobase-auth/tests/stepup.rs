@@ -3,6 +3,7 @@
 //! real time: the server's clock is a `TestClock`.
 use std::time::Duration;
 
+use data_encoding::BASE32_NOPAD;
 use ferrobase_auth::{
     http::{ROUTES, StepUp},
     mail::MailKind,
@@ -198,6 +199,95 @@ async fn step_up_codes_count_in_the_lock() {
     let client = session.client(&auth).await;
     let right = client.post("/api/auth/reauth", &json!({"password": user.password, "totp": fresh_code(&auth, secret.as_slice())})).await;
     assert_eq!(right.status, 200, "{right:?}");
+}
+
+/// Review 26, item 1 (probe P5): for a user with TOTP, each `step` route needs a proof that had the second factor, not
+/// only R27 and R28. Session A has a proof of the password only; session B enrols TOTP with R26. Then R12 and R17 from A
+/// are `reauth_required`, and R26 set A's `proved_at` to 0. The same holds for a user whose enrolment came by another
+/// path (no R26 cleared the proof). The positive control: R8 with the password and a TOTP code, then R12 passes.
+#[tokio::test]
+async fn step_routes_need_the_second_factor_after_an_enrolment() {
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    let user = auth.make_user("member").await;
+    let a_signed = auth.sign_in(&user).await;
+    let a = auth.http().with_bearer(&a_signed.access_token);
+    let b = auth.http().with_bearer(&auth.sign_in(&user).await.access_token);
+    let started = b.post("/api/auth/mfa/enrol/start", &json!({})).await;
+    let secret = BASE32_NOPAD.decode(started.json()["secret"].as_str().expect("a secret").as_bytes()).expect("base32");
+    let step = u64::try_from(auth.clock().now_ms().div_euclid(30_000)).expect("a step");
+    let done = b.post("/api/auth/mfa/enrol/confirm", &json!({"code": format!("{:06}", totp::code_at(&secret, step))})).await;
+    assert_eq!(done.status, 200, "{done:?}");
+    let session = a_signed.session.clone();
+    let proved_at: i64 = auth
+        .database()
+        .auth_read(move |conn| conn.query_row("SELECT proved_at FROM _sessions WHERE id = ?1", [session], |row| row.get(0)))
+        .expect("a read");
+    assert_eq!(proved_at, 0, "R26 cleared the proof of the other session");
+    let routes = [
+        ("R12", "/api/auth/password/change", json!({"password": "a brand new long password 42"})),
+        ("R17", "/api/auth/email/change/request", json!({"email": "moved.a@example.test"})),
+    ];
+    for (what, path, body) in &routes {
+        assert_eq!(answer(&a.post(path, body).await), (403, "reauth_required".to_string()), "{what} from session A");
+    }
+
+    let other = auth.make_user("member").await;
+    let other_client = auth.http().with_bearer(&auth.sign_in(&other).await.access_token);
+    auth.enrol_totp(&other.id).await;
+    for (what, path, body) in &routes {
+        let reply = other_client.post(path, body).await;
+        assert_eq!(answer(&reply), (403, "reauth_required".to_string()), "{what}: an enrolment of another path");
+    }
+
+    let proved = a.post("/api/auth/reauth", &json!({"password": user.password, "totp": fresh_code(&auth, &secret)})).await;
+    assert_eq!(proved.status, 200, "{proved:?}");
+    let changed = a.post("/api/auth/password/change", &json!({"password": "a brand new long password 42"})).await;
+    assert_eq!(changed.status, 204, "{changed:?}");
+}
+
+/// Review 26, item 3 (probe P1): while the wrong second-factor codes of a user are at the limit, a TOTP code is not
+/// checked, but a right recovery code is (its own Argon2 hash bounds the guesses: 50 bits), and it clears the lock. R2
+/// then answers in the form of a class A limit, so the answer does not show that the user has TOTP. The lock comes from
+/// two pending steps with 5 wrong codes each (R24 does not count in the class A maps).
+#[tokio::test]
+async fn a_recovery_code_opens_the_second_factor_lock() {
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    let user = auth.make_user("member").await;
+    let secret = auth.enrol_totp(&user.id).await;
+    let codes = ferrobase_auth::recovery::make_set(auth.auth(), &UserId::from(user.id.clone())).await.expect("the codes");
+    let mut session = session_with_totp(&auth, &user, secret.as_slice()).await;
+    let sign_in = || {
+        let (http, body) = (auth.http(), json!({"name": user.email, "password": user.password}));
+        async move { http.post("/api/auth/sign-in", &body).await }
+    };
+    for _ in 0..2 {
+        let pending = sign_in().await.json()["pending"]["token"].as_str().expect("a pending step").to_string();
+        for _ in 0..5 {
+            let wrong = json!({"pending": pending, "code": wrong_code(&auth, secret.as_slice())});
+            assert_eq!(answer(&auth.http().post("/api/auth/mfa/verify", &wrong).await), (401, "invalid_code".to_string()));
+        }
+    }
+    let locked = sign_in().await;
+    assert_eq!(answer(&locked), (429, "rate_limited".to_string()), "{locked:?}");
+    let body = locked.json();
+    assert!(body["error"]["retryAfter"].as_u64().is_some() || locked.header("retry-after").is_some(), "{locked:?}");
+    let keys: Vec<&String> = body["error"].as_object().expect("an error").keys().collect();
+    let other = auth.make_user("member").await;
+    let mut class_a = None;
+    for _ in 0..11 {
+        class_a = Some(auth.http().post("/api/auth/sign-in", &json!({"name": other.email, "password": "not the password"})).await);
+    }
+    let class_a = class_a.expect("an answer");
+    assert_eq!(answer(&class_a), (429, "rate_limited".to_string()), "{class_a:?}");
+    assert_eq!(class_a.json()["error"].as_object().expect("an error").keys().collect::<Vec<_>>(), keys, "the same form");
+
+    let client = session.client(&auth).await;
+    let totp = client.post("/api/auth/reauth", &json!({"password": user.password, "totp": fresh_code(&auth, secret.as_slice())})).await;
+    assert_eq!(answer(&totp), (429, "rate_limited".to_string()), "a TOTP code stays locked: {totp:?}");
+    let recovered = client.post("/api/auth/reauth", &json!({"password": user.password, "recoveryCode": codes[0]})).await;
+    assert_eq!(recovered.status, 200, "a right recovery code is checked while locked: {recovered:?}");
+    let open = sign_in().await;
+    assert!(open.json()["pending"]["token"].as_str().is_some(), "the lock is cleared: {open:?}");
 }
 
 /// Spec 19.3 and 28: a refresh does not renew the proof. After 11 minutes and a refresh, a `step` route is

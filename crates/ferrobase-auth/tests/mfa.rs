@@ -916,6 +916,46 @@ async fn pending_enrol_tries_hold_for_requests_at_once() {
     assert_eq!(refused(&late), (401, "pending_expired".to_string()), "{late:?}");
 }
 
+/// Review 26, item 2: a right R26 code whose step or enrolment ended between its match and its last write gets the
+/// answer of a code after the end (`pending_expired`), so the answers do not show which code matched. The right code is
+/// held before its last write; 5 wrong codes then end the step (or the enrolment); the right code then goes on. Both
+/// paths: a pending step and a bearer.
+#[tokio::test]
+async fn a_right_code_that_lost_its_step_shows_nothing() {
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    let user = auth.make_user("member").await;
+    let bearer = auth.http().with_bearer(&auth.sign_in(&user).await.access_token);
+    require_mfa(&auth, true).await;
+    let enrol_user = auth.make_user("member").await;
+    let (pending, _) = pending_of(&sign_in(&auth, &enrol_user).await);
+    for path in ["bearer", "pending"] {
+        let (client, extra) = match path {
+            "bearer" => (bearer.clone(), json!({})),
+            _ => (auth.http(), json!({"pending": pending})),
+        };
+        let started = client.post("/api/auth/mfa/enrol/start", &extra).await;
+        let secret = secret_of(&started);
+        let body = |code: String| {
+            let mut body = extra.clone();
+            body["code"] = Value::from(code);
+            body
+        };
+        let (reached, release) = auth.auth().hold_enrol_finish();
+        let right = {
+            let (client, body) = (client.clone(), body(code_now(&auth, &secret)));
+            tokio::spawn(async move { client.post("/api/auth/mfa/enrol/confirm", &body).await })
+        };
+        tokio::task::spawn_blocking(move || reached.recv()).await.expect("the wait ends").expect("the right code was matched");
+        for n in 1..=5 {
+            let wrong = client.post("/api/auth/mfa/enrol/confirm", &body(wrong_code(&auth, &secret))).await;
+            assert_eq!(refused(&wrong), (401, "invalid_code".to_string()), "{path}: wrong code {n}");
+        }
+        release.send(()).expect("the right code waits");
+        let late = right.await.expect("the request ends");
+        assert_eq!(refused(&late), (401, "pending_expired".to_string()), "{path}: {late:?}");
+    }
+}
+
 /// The ruling after Task 26, item 2: R46 takes no body, as spec 12 shows (as R47). A request with an empty body passes;
 /// `mfa_reset` is the positive control of the route with `{}`.
 #[tokio::test]

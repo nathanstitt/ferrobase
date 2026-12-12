@@ -357,7 +357,8 @@ impl Auth {
 }
 
 /// Checks the second factor of `user` in `tx`, on the writer (R24 and R8). First the count of the user's wrong codes:
-/// at the limit, nothing is checked and the answer is `Locked` (review 25, item 1). Then a TOTP code is checked and its
+/// at the limit, nothing is checked and the answer is `Locked` (review 25, item 1), but for a right recovery code
+/// (review 26, item 3). Then a TOTP code is checked and its
 /// step marked ([`totp::verify_and_mark`]), or the row of a recovery code is marked ([`recovery::mark_in`]). A wrong
 /// factor counts; a right one clears the count. `key` is the TOTP sub-key, read on the writer (plan Correction 22).
 pub(crate) fn check_second_factor(
@@ -368,7 +369,11 @@ pub(crate) fn check_second_factor(
     now: i64,
     limit: SecondFactorLimit,
 ) -> Result<SecondFactorCheck, WriteError> {
-    if let Some(wait) = limit.wait_in(tx, user.as_str(), now).map_err(sealing)? {
+    // A right recovery code is still checked while the user is locked (review 26, item 3): its Argon2 hash bounds the
+    // guesses (50 bits), and it is the owner's way out. A TOTP code and a wrong recovery code stay locked.
+    if let Some(wait) = limit.wait_in(tx, user.as_str(), now).map_err(sealing)?
+        && !matches!(proved, Proved::Recovery(Some(_)))
+    {
         return Ok(SecondFactorCheck::Locked(wait));
     }
     let right = match proved {
@@ -603,6 +608,7 @@ impl Auth {
         let (code, source) = (Zeroizing::new(code.to_string()), source_of(request));
         let (checked, prepared) = self
             .blocking(move |auth| {
+                auth.enrol_finish_step();
                 let now = auth.timer.now_ms();
                 // The master key is read on the writer, where a rotation swaps it (plan Correction 22).
                 let service = auth.arc()?;
@@ -626,6 +632,7 @@ impl Auth {
                         }
                         recovery::write_set_in(tx, user.as_str(), &rows)?;
                         tx.execute("DELETE FROM _pending WHERE hash = ?1", [hash.as_slice()])?;
+                        clear_other_proofs(tx, user.as_str(), None)?;
                         let started = prepared.insert(tx)?;
                         mfa_event(tx, "mfa.enabled", user.as_str(), Some(prepared.id()), &source, now)?;
                         Ok((Checked::Done(started, false), prepared))
@@ -651,6 +658,7 @@ impl Auth {
         let (user, guess) = (caller.user.clone(), Zeroizing::new(code.to_string()));
         let secret = self
             .blocking(move |auth| {
+                auth.pending_write_step();
                 let now = auth.timer.now_ms();
                 let service = auth.arc()?;
                 let (_, matched) = auth
@@ -673,6 +681,7 @@ impl Auth {
         let (session_caller, code) = (caller.clone(), Zeroizing::new(code.to_string()));
         let done = self
             .blocking(move |auth| {
+                auth.enrol_finish_step();
                 let now = auth.timer.now_ms();
                 // The master key is read on the writer, where a rotation swaps it (plan Correction 22).
                 let service = auth.arc()?;
@@ -685,23 +694,29 @@ impl Auth {
                         let same = totp::pending_enrolment(tx, key, user, now).map_err(sealing)?.is_some_and(|again| {
                             again.tries < PENDING_TRIES && bool::from(again.secret.as_slice().ct_eq(secret.as_slice()))
                         });
-                        if !same || !totp::confirm(tx, key, user, &secret, &code, now).map_err(sealing)? {
-                            return Ok(false);
+                        // An enrolment that ended after the match gets the answer of a code after the end, so the
+                        // answers do not show which code matched (review 26, item 2).
+                        if !same {
+                            return Ok(Some(pending_expired()));
+                        }
+                        if !totp::confirm(tx, key, user, &secret, &code, now).map_err(sealing)? {
+                            return Ok(Some(invalid_code()));
                         }
                         recovery::write_set_in(tx, user.as_str(), &rows)?;
                         tx.execute(
                             "UPDATE _sessions SET mfa_at = ?1 WHERE id = ?2 AND user = ?3 AND ended_at IS NULL",
                             params![now, session_caller.session, user.as_str()],
                         )?;
+                        clear_other_proofs(tx, user.as_str(), Some(&session_caller.session))?;
                         mfa_event(tx, "mfa.enabled", user.as_str(), Some(&session_caller.session), &Source::default(), now)?;
-                        Ok(true)
+                        Ok(None)
                     })
-                    .map(|(_, done)| done)
+                    .map(|(_, refused)| refused)
                     .map_err(storage)
             })
             .await?;
-        if !done {
-            return Err(invalid_code());
+        if let Some(error) = done {
+            return Err(error);
         }
         // `session.mfa` changed: the session's sockets connect again (spec 18, 22a, 29a).
         self.sockets.refresh_sessions(std::slice::from_ref(&caller.session));
@@ -776,6 +791,13 @@ impl Auth {
         .await?;
         Ok(codes)
     }
+}
+
+/// Review 26, item 1: a completed enrolment ends the step-up proof of each other live session of `user` (`proved_at`
+/// becomes 0, a proof that no `step` route takes), so a session that proved only the password before the enrolment
+/// proves again with both factors. `keep` is the session that completed the enrolment.
+fn clear_other_proofs(tx: &Transaction<'_>, user: &str, keep: Option<&str>) -> rusqlite::Result<usize> {
+    tx.execute("UPDATE _sessions SET proved_at = 0 WHERE user = ?1 AND ended_at IS NULL AND (?2 IS NULL OR id <> ?2)", params![user, keep])
 }
 
 /// Writes an MFA event of `user`, with no detail.

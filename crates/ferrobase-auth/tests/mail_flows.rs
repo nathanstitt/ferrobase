@@ -294,6 +294,15 @@ async fn password_change() {
     let user = auth.make_user("member").await;
     let (s1, s2) = (auth.sign_in(&user).await, auth.sign_in(&user).await);
     second_factor_rows(&auth, &user.id).await;
+    // The rows above are an enrolment, so a step route of s1 needs a proof of both factors (review 26, item 1): s1
+    // gets one, as R8 with a TOTP code would make it.
+    let session = s1.session.clone();
+    auth.database()
+        .system_write(Vec::new(), move |tx| {
+            tx.execute("UPDATE _sessions SET mfa_at = proved_at WHERE id = ?1", [session])?;
+            Ok::<(), WriteError>(())
+        })
+        .expect("the proof of s1");
     let change = |access: String, password: &'static str| {
         let http = auth.http().with_bearer(&access);
         async move { http.post("/api/auth/password/change", &json!({"password": password})).await }

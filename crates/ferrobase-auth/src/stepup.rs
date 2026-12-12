@@ -235,18 +235,29 @@ impl Auth {
             return Err(AuthError::new("reauth_required", 403, "this kind of session has no proof of the user"));
         }
         let (session, user) = (caller.session.clone(), caller.user.to_string());
-        let proved_at: Option<i64> = self
+        let found: Option<(i64, Option<i64>, bool)> = self
             .db
             .auth_read(move |conn| {
                 conn.query_row(
-                    "SELECT proved_at FROM _sessions WHERE id = ?1 AND user = ?2 AND ended_at IS NULL",
+                    "SELECT proved_at, mfa_at, \
+                     EXISTS (SELECT 1 FROM _totp WHERE user = ?2 AND confirmed_at IS NOT NULL) \
+                     FROM _sessions WHERE id = ?1 AND user = ?2 AND ended_at IS NULL",
                     params![session, user],
-                    |row| row.get(0),
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
                 )
                 .optional()
             })
             .map_err(storage)?;
-        let proved_at = proved_at.ok_or_else(session_ended)?;
+        let (proved_at, mfa_at, enrolled) = found.ok_or_else(session_ended)?;
+        // For a user with TOTP, the last proof must have had the second factor too, on each `step` route (review 26,
+        // item 1): a proof of the password only, from before the enrolment, is no proof.
+        if enrolled && mfa_at.is_none_or(|mfa_at| mfa_at < proved_at) {
+            return Err(AuthError::new(
+                "reauth_required",
+                403,
+                "the route needs a proof of the second factor in the last minutes; call /reauth",
+            ));
+        }
         // A proof "in the future" (the clock went back after it) is no proof: its age is never negative (review 10,
         // item 5).
         let age = self.timer.now_ms().saturating_sub(proved_at);
