@@ -274,12 +274,12 @@ struct DevRunArgs {
     #[arg(long, value_name = "ios|android", value_parser = parse_platform)]
     native: Vec<ferrobase_build::Platform>,
     /// Also listen on this address of the machine (a private IP address, never 0.0.0.0 and no IPv6 link-local), on the
-    /// same port, for a phone on the LAN. Needs --device. The listener serves phones only and answers 403 to each peer
-    /// that is not a --device.
+    /// same port, for a phone on the LAN. Needs one or more devices. The listener serves phones only and answers 403 to each peer
+    /// that is not a listed device.
     #[arg(long, value_name = "ADDRESS")]
     lan: Option<String>,
     /// A phone that the LAN listener answers (a private or link-local IP address). Give it once for each device, at
-    /// most 16. Only with --lan.
+    /// most 16. Only with a LAN address.
     #[arg(long, value_name = "IP")]
     device: Vec<String>,
     /// Lets `--lan` start with `--insecure-dev-auth`, for the in-process tests of the LAN listener. This flag exists only

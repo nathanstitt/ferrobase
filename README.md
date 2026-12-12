@@ -606,7 +606,7 @@ JAVA_HOME=<JDK 17> ANDROID_HOME=<Android SDK> e2e-native/run.sh android
 
 #### The network config of your debug binary
 
-A phone on the LAN loads its bundle from `ferrobase dev --lan <address> --device <phone IP>` over plain HTTP, and a dev TLS certificate (`ferrobase dev trust`) is a user CA. A debug binary needs a native network config for both. The fixture shows it, and an app can copy it for its debug build type only:
+A phone on the LAN loads its bundle over plain HTTP from the second listener of `ferrobase dev`: `--lan <address>` (a private IP address of this machine; no IPv6 link-local address) with one `--device <IP>` for each phone (at most 16). A dev TLS certificate (`ferrobase dev trust`) is a user CA. A debug binary needs a native network config for both. The fixture shows it, and an app can copy it for its debug build type only:
 
 - Android: `e2e-native/fixture/e2e-network/debug/network_security_config.xml` (clear text to each host, system and user CAs) goes to `android/app/src/debug/res/xml/network_security_config.xml`, and `e2e-native/fixture/e2e-network/debug/AndroidManifest.xml` (`android:networkSecurityConfig` with `tools:replace`) goes to `android/app/src/debug/AndroidManifest.xml`. `build-binaries.sh <platform> debug` copies both. The release build type keeps its own file and never gets these. Do not list the debug files in `ferrobase.nativeFiles`: they are no input of the release fingerprint.
 - WARNING: a release binary with the debug file ships with clear text on and trusts user CAs. `build-binaries.sh android` checks the APK: the debug APK must have the debug config, and the release APK must not (`e2e-native/lib/android-network-config.py check-debug|check-release`). A check command for apps comes with sub-project 7.
