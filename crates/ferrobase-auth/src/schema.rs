@@ -42,7 +42,8 @@ pub const PRIVATE_TABLES: &[&str] = &[
 /// The tables, each `STRICT`, and their indexes (spec 5.2). Times are milliseconds.
 const TABLES: &str = r#"
 CREATE TABLE IF NOT EXISTS "_credentials" (
-    "user" TEXT PRIMARY KEY NOT NULL, "email" TEXT, "username" TEXT, "password" TEXT, "password_at" INTEGER NOT NULL
+    "user" TEXT PRIMARY KEY NOT NULL, "email" TEXT, "username" TEXT, "password" TEXT, "password_at" INTEGER NOT NULL,
+    "lost_method_at" INTEGER
 ) STRICT;
 CREATE UNIQUE INDEX IF NOT EXISTS "_credentials_email" ON "_credentials" ("email");
 CREATE UNIQUE INDEX IF NOT EXISTS "_credentials_username" ON "_credentials" ("username");

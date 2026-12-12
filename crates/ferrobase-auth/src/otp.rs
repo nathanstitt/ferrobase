@@ -218,7 +218,8 @@ impl Auth {
                         .query_row(
                             "SELECT u.id, u.email FROM _credentials c JOIN users u ON u.id = c.user \
                              WHERE c.email = ?1 AND u.disabled = 0 AND u.email IS NOT NULL \
-                             AND (c.password IS NOT NULL OR EXISTS (SELECT 1 FROM _oauth_identities WHERE user = u.id))",
+                             AND (c.password IS NOT NULL OR c.lost_method_at IS NOT NULL \
+                             OR EXISTS (SELECT 1 FROM _oauth_identities WHERE user = u.id))",
                             [email],
                             |row| Ok((row.get(0)?, row.get(1)?)),
                         )

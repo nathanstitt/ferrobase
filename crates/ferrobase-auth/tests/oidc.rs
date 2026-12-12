@@ -5,6 +5,7 @@ use std::{sync::Arc, time::Duration};
 
 use data_encoding::BASE64URL_NOPAD;
 use ferrobase_auth::{
+    mail::MailKind,
     oidc::{
         JwkSet,
         client::ProviderHttp,
@@ -330,17 +331,10 @@ async fn provider_rows() {
         .expect("the row");
     assert!(off.is_some_and(|sealed| !holds(&sealed, "s2")), "sealed");
 
-    // R53: the provider's identities go with it; another provider's stay.
-    auth.database()
-        .system_write(Vec::new(), |tx| {
-            tx.execute(
-                "INSERT INTO _oauth_identities (issuer, subject, provider, user, created_at) VALUES \
-                 ('i', 's1', 'test', 'u1', 1), ('i', 's2', 'test', 'u2', 1), ('j', 's3', 'off', 'u1', 1)",
-                [],
-            )?;
-            Ok::<(), ferrobase_data::WriteError>(())
-        })
-        .expect("the identities");
+    // R53: the provider's identities go with it; another provider's stay. Each user has a password, so the provider
+    // is no user's only sign-in method.
+    let (u1, u2) = (auth.make_user("member").await, auth.make_user("member").await);
+    link(&auth, &[("i", "s1", "test", &u1.id), ("i", "s2", "test", &u2.id), ("j", "s3", "off", &u1.id)]);
     assert_eq!(identities(&auth, "test"), 2);
     let delete = || {
         let client = auth.http().with_bearer(&bearer);
@@ -367,6 +361,99 @@ async fn provider_rows() {
     let member = auth.sign_in(&member).await;
     let refused = auth.http().with_bearer(&member.access_token).get("/api/auth/admin/providers").await;
     assert_eq!((refused.status, code(&refused).as_str()), (403, "forbidden"));
+}
+
+/// Writes the identities `(issuer, subject, provider, user)`.
+fn link(auth: &TestAuth, rows: &[(&str, &str, &str, &str)]) {
+    let rows: Vec<[String; 4]> = rows
+        .iter()
+        .map(|(issuer, subject, provider, user)| [(*issuer).into(), (*subject).into(), (*provider).into(), (*user).into()])
+        .collect();
+    auth.database()
+        .system_write(Vec::new(), move |tx| {
+            for row in &rows {
+                tx.execute(
+                    "INSERT INTO _oauth_identities (issuer, subject, provider, user, created_at) VALUES (?1, ?2, ?3, ?4, 1)",
+                    rusqlite::params_from_iter(row.iter()),
+                )?;
+            }
+            Ok::<(), ferrobase_data::WriteError>(())
+        })
+        .expect("the identities");
+}
+
+/// The ruling after Task 32: R53 and `provider.remove` refuse to remove a provider that is the only sign-in method of
+/// a user (no password and no identity of another provider), with `last_sign_in_method` and the count of such users,
+/// unless the request says `force`. With `force` the users keep their accounts, and the mail password reset gives each
+/// a password. The positive controls: a user with a password, or with an identity of another provider, does not count.
+#[tokio::test]
+async fn provider_remove_needs_force_for_an_only_method() {
+    let (auth, _provider, bearer) = admin(SettingsPatch::default()).await;
+    for id in ["gh", "gh2"] {
+        let body = json!({"kind": "github", "name": id, "clientId": "c", "clientSecret": "s", "enabled": true});
+        assert_eq!(put(&auth, &bearer, id, &body).await.status, 200);
+    }
+    let no_password = || ferrobase_auth::test_support::NewTestUser { password: None, ..Default::default() };
+    let with_password = auth.make_user("member").await;
+    let only = auth.make_user_with(no_password()).await;
+    let two = auth.make_user_with(no_password()).await;
+    let only_too = auth.make_user_with(no_password()).await;
+    let gh = "https://github.com";
+    link(
+        &auth,
+        &[
+            (gh, "1", "gh", &with_password.id),
+            (gh, "2", "gh", &only.id),
+            (gh, "3", "gh", &two.id),
+            ("https://other.test", "3", "gh2", &two.id),
+            (gh, "4", "gh", &only_too.id),
+        ],
+    );
+    let delete = |query: &'static str| {
+        let client = auth.http().with_bearer(&bearer);
+        async move { client.send("DELETE", &format!("/api/auth/admin/providers/gh{query}"), Some("application/json"), Vec::new()).await }
+    };
+    for query in ["", "?force=false"] {
+        let refused = delete(query).await;
+        assert_eq!(refused.status, 409, "{query}: {refused:?}");
+        assert_eq!(code(&refused), "last_sign_in_method", "{query}");
+        let message = refused.json()["error"]["message"].as_str().unwrap_or_default().to_string();
+        assert!(message.contains(" 2 "), "the message names the count: {message}");
+        assert_eq!(identities(&auth, "gh"), 4, "{query}: nothing is deleted");
+    }
+    let bad = delete("?force=yes").await;
+    assert_eq!((bad.status, code(&bad).as_str()), (400, "invalid_request"), "{bad:?}");
+    let control = auth.control(&json!({"v": 1, "op": "provider.remove", "args": {"id": "gh"}})).await;
+    assert_eq!(control["error"]["code"], "last_sign_in_method", "{control}");
+
+    let forced = delete("?force=true").await;
+    assert_eq!(forced.status, 204, "{forced:?}");
+    assert_eq!(identities(&auth, "gh"), 0);
+    let removed = auth.events().into_iter().find(|event| event.event == "provider.removed").expect("the event");
+    assert_eq!((removed.detail["forced"].clone(), removed.detail["onlyMethod"].clone()), (json!(true), json!(2)), "{removed:?}");
+
+    // The users keep their accounts, and each can get a password by the mail reset.
+    let users = auth.http().with_bearer(&bearer).get("/api/auth/admin/users").await.json();
+    let state =
+        |id: &str| users["users"].as_array().expect("users").iter().find(|user| user["id"] == id).expect("the user")["state"].clone();
+    assert_eq!(state(&only.id), "active", "{users}");
+    let asked = auth.http().post("/api/auth/password/reset/request", &json!({"email": only.email})).await;
+    assert_eq!(asked.status, 202, "{asked:?}");
+    let mails = auth.mails().await;
+    let mail = mails.iter().find(|mail| mail.to == only.email && mail.kind == MailKind::Reset).expect("a reset mail");
+    let start = mail.text.find("fb_reset_").expect("a token");
+    let token: String = mail.text[start..].chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-').collect();
+    let password = "a new long password after the removal";
+    let confirmed = auth.http().post("/api/auth/password/reset/confirm", &json!({"token": token, "password": password})).await;
+    assert_eq!(confirmed.status, 204, "{confirmed:?}");
+    let signed = auth.http().post("/api/auth/sign-in", &json!({"name": only.email, "password": password})).await;
+    assert_eq!(signed.status, 200, "{signed:?}");
+
+    // `two` now has gh2 only: the control socket refuses, then takes `force`.
+    let control = auth.control(&json!({"v": 1, "op": "provider.remove", "args": {"id": "gh2"}})).await;
+    assert_eq!(control["error"]["code"], "last_sign_in_method", "{control}");
+    let control = auth.control(&json!({"v": 1, "op": "provider.remove", "args": {"id": "gh2", "force": true}})).await;
+    assert_eq!(control["ok"], true, "{control}");
 }
 
 /// Spec 20.1 `microsoft_common_is_refused`: an issuer of Microsoft's `common` (and `organizations`, `consumers`)

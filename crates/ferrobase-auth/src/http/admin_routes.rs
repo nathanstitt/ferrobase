@@ -101,17 +101,24 @@ async fn set_provider(
     Ok(Json(provider).into_response())
 }
 
-/// R53: the delete of a provider row and of its identities, with step-up.
+/// R53: the delete of a provider row and of its identities, with step-up. The query `force=true` removes a provider
+/// that is the only sign-in method of a user (the ruling after Task 32).
 async fn remove_provider(
     State(state): State<HttpState>,
     ProviderIdPath(id): ProviderIdPath,
     bearer: Bearer,
     client: ClientInfo,
+    RawQuery(query): RawQuery,
 ) -> AuthResult<Response> {
+    let force = match query_of(query.as_deref(), &["force"])?.get("force").map(String::as_str) {
+        None | Some("false") => false,
+        Some("true") => true,
+        Some(_) => return Err(invalid("force must be true or false")),
+    };
     let (caller, actor) = admin(&state, &bearer, "R53", true).await?;
     state.auth.blocking(move |auth| auth.require_step_up(&caller)).await?;
     let source = source_of(&request_of(&client));
-    state.auth.blocking(move |auth| auth.provider_remove_from(&actor, &id, &source)).await?;
+    state.auth.blocking(move |auth| auth.provider_remove_from(&actor, &id, force, &source)).await?;
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 

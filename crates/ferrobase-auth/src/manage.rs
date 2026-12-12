@@ -228,8 +228,8 @@ pub struct AdminUserView {
     pub disabled: bool,
     /// True when the email is verified.
     pub email_verified: bool,
-    /// `disabled`; `invited` (no password and no provider identity: the user cannot sign in yet, spec 16.1); else
-    /// `active`.
+    /// `disabled`; `invited` (no password, no provider identity and no mark of a forced provider remove: the user did
+    /// not accept the invite, spec 16.1); else `active`.
     pub state: &'static str,
     /// True when the user has a confirmed TOTP enrolment.
     pub mfa_enrolled: bool,
@@ -291,7 +291,7 @@ impl Auth {
             .auth_read(move |conn| {
                 conn.prepare(
                     "SELECT u.id, u.name, u.email, u.username, u.role, u.superuser, u.disabled, u.email_verified, \
-                     coalesce((SELECT password IS NOT NULL FROM _credentials WHERE user = u.id), 0) \
+                     coalesce((SELECT password IS NOT NULL OR lost_method_at IS NOT NULL FROM _credentials WHERE user = u.id), 0) \
                        OR EXISTS (SELECT 1 FROM _oauth_identities WHERE user = u.id), \
                      EXISTS (SELECT 1 FROM _totp WHERE user = u.id AND confirmed_at IS NOT NULL), \
                      (SELECT max(created_at) FROM _sessions WHERE user = u.id AND kind = 'user' AND method <> 'cli') \

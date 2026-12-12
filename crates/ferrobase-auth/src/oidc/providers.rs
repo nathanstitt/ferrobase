@@ -270,6 +270,12 @@ fn into_provider(
 
 const COLUMNS: &str = "id, kind, name, issuer, client_id, scopes, enabled";
 
+/// The users for whom the provider `?1` is the only sign-in method: an identity of it, no password, and no identity of
+/// another provider. A constant text; the provider is bound.
+const ONLY_METHOD_USERS: &str = "SELECT DISTINCT i.user FROM _oauth_identities i WHERE i.provider = ?1 \
+     AND NOT EXISTS (SELECT 1 FROM _credentials c WHERE c.user = i.user AND c.password IS NOT NULL) \
+     AND NOT EXISTS (SELECT 1 FROM _oauth_identities o WHERE o.user = i.user AND o.provider <> ?1)";
+
 impl Auth {
     /// `provider.set` and R52: checks the row; for `oidc` reads the discovery document (spec 20.1), whose issuer must
     /// be the row's and whose algorithms must have one that the server accepts; then stores the row and the event
@@ -350,13 +356,17 @@ impl Auth {
     }
 
     /// `provider.remove` and R53: deletes the row, the identities of the provider and its open flows, with the event
-    /// `provider.removed`, in one write.
+    /// `provider.removed`, in one write. When the provider is the only sign-in method of a user (no password and no
+    /// identity of another provider), the remove is refused unless `force` (the ruling after Task 32); with `force`
+    /// such a user keeps the account, is marked in `_credentials.lost_method_at`, and so gets a password by the mail
+    /// reset (R13).
     ///
     /// # Errors
     ///
-    /// `forbidden` (a user who is not a superuser), `not_found`, `invalid_request` (an id of another form), `storage`.
-    pub fn provider_remove(&self, actor: &Actor, id: &str) -> AuthResult<()> {
-        self.provider_remove_from(actor, id, &Source::default())
+    /// `forbidden` (a user who is not a superuser), `not_found`, `invalid_request` (an id of another form),
+    /// `last_sign_in_method` (409, with the count of such users, when not `force`), `storage`.
+    pub fn provider_remove(&self, actor: &Actor, id: &str, force: bool) -> AuthResult<()> {
+        self.provider_remove_from(actor, id, force, &Source::default())
     }
 
     /// [`Auth::provider_remove`] with the source of a request.
@@ -364,7 +374,7 @@ impl Auth {
     /// # Errors
     ///
     /// As [`Auth::provider_remove`].
-    pub fn provider_remove_from(&self, actor: &Actor, id: &str, source: &Source) -> AuthResult<()> {
+    pub fn provider_remove_from(&self, actor: &Actor, id: &str, force: bool, source: &Source) -> AuthResult<()> {
         superuser_only(actor)?;
         if !is_provider_id(id) {
             return Err(invalid("the provider id is a-z, then a-z, 0-9 and '_', at most 32 characters"));
@@ -376,12 +386,27 @@ impl Auth {
             .system_write(Vec::new(), move |tx| {
                 let actor = actor_in(tx, &actor, now).map_err(|error| kept.refuse(error))?;
                 superuser_only(&actor).map_err(|error| kept.refuse(error))?;
-                if tx.execute("DELETE FROM _oauth_providers WHERE id = ?1", [&id])? == 0 {
+                let exists: bool = tx.query_row("SELECT EXISTS (SELECT 1 FROM _oauth_providers WHERE id = ?1)", [&id], |row| row.get(0))?;
+                if !exists {
                     return Err(kept.refuse(not_found()));
                 }
+                let only: i64 = tx.query_row(&format!("SELECT count(*) FROM ({ONLY_METHOD_USERS})"), [&id], |row| row.get(0))?;
+                if only > 0 && !force {
+                    return Err(kept.refuse(AuthError::new(
+                        "last_sign_in_method",
+                        409,
+                        format!(
+                            "the provider {id} is the only sign-in method of {only} users; remove it with force, and each of them \
+                             can get a password by the mail password reset"
+                        ),
+                    )));
+                }
+                tx.execute(&format!("UPDATE _credentials SET lost_method_at = ?2 WHERE user IN ({ONLY_METHOD_USERS})"), params![id, now])?;
+                tx.execute("DELETE FROM _oauth_providers WHERE id = ?1", [&id])?;
                 let identities = tx.execute("DELETE FROM _oauth_identities WHERE provider = ?1", [&id])?;
                 tx.execute("DELETE FROM _oauth_flows WHERE provider = ?1", [&id])?;
-                note_from(tx, "provider.removed", None, &actor, now, json!({"provider": id, "identities": identities}), &source)
+                let detail = json!({"provider": id, "identities": identities, "forced": force, "onlyMethod": only});
+                note_from(tx, "provider.removed", None, &actor, now, detail, &source)
             })
             .map(|_| ())
             .map_err(|error| refusal.or(error, storage))

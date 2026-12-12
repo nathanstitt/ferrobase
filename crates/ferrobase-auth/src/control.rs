@@ -419,8 +419,11 @@ struct NoArgs {}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ProviderIdArgs {
+struct ProviderRemoveArgs {
     id: String,
+    /// Removes a provider that is the only sign-in method of a user (the ruling after Task 32).
+    #[serde(default)]
+    force: bool,
 }
 
 #[derive(Deserialize)]
@@ -558,8 +561,8 @@ async fn run(auth: &Auth, actor: &Actor, request: ControlRequest) -> AuthResult<
             serde_json::to_value(provider).map_err(|error| AuthError::storage(format!("an answer does not serialize: {error}")))
         }
         "provider.remove" => {
-            let ProviderIdArgs { id } = args(&op, given)?;
-            auth.blocking(move |auth| auth.provider_remove(&actor, &id)).await?;
+            let ProviderRemoveArgs { id, force } = args(&op, given)?;
+            auth.blocking(move |auth| auth.provider_remove(&actor, &id, force)).await?;
             Ok(json!({}))
         }
         "provider.list" => {

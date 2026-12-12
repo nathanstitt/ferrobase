@@ -100,7 +100,7 @@ Ruling R-g: `install` checks each of its objects at each start. A trigger that i
 
 | Table | Columns | Keys and indexes |
 |---|---|---|
-| `_credentials` | `user` (cascade), `email` (text, null), `username` (text, null), `password` (PHC text, null), `password_at` | PK `user`; unique `email`; unique `username` |
+| `_credentials` | `user` (cascade), `email` (text, null), `username` (text, null), `password` (PHC text, null), `password_at`, `lost_method_at` (null: the time a forced R53 removed the user's only sign-in method; such a user is not "invited", so R13 reaches the user; the ruling after Task 32) | PK `user`; unique `email`; unique `username` |
 | `_sessions` | `id` (22 characters: 16 random bytes in base64url), `user` (text, no foreign key), `kind` (`user` or `impersonation`), `actor` (null), `actor_session` (null), `method`, `created_at`, `last_used_at`, `proved_at`, `mfa_at` (null), `refresh_hash` (blob, null), `prev_hash` (blob, null), `prev_until` (null), `expires_at`, `ended_at` (null), `ended_reason` (null), `user_agent` (at most 256 characters), `ip` (cut), `grace_pair` (blob, null: the pair of tokens of the last rotation, encrypted, until `prev_until`; section 8), `tokens_until` (the latest `exp` of an access token of the session, in milliseconds; section 9.4), `grace_replays` (the replays of the previous token in this grace time; 0 at each rotation; section 8), `generation` (the generation of the current refresh token; section 8), `family_key` (blob, null: 32 random bytes, encrypted with the sub-key `ferrobase/1/wrap/refresh-family`; the secret of each generation of the session's refresh token comes from it; erased when the session ends; sealed again at a master key rotation; section 8), `seq` (the number of the session sequence `_session_seq` at its start) | PK `id`; unique `refresh_hash`; index `prev_hash`; index `(user, ended_at)`; index `ended_at`; index `actor_session`; index `prev_until` where `grace_pair` is not null |
 | `_auth_tokens` | `hash` (blob), `kind` (`reset`, `verify`, `email_change`, `invite`), `user` (cascade), `sent_to`, `new_email` (null), `created_by` (null), `created_at`, `expires_at` | PK `hash`; unique `(user, kind)`; index `expires_at` |
 | `_pending` | `hash` (blob), `user` (cascade), `purpose` (`mfa_verify`, `mfa_enrol`), `method`, `tries`, `secret` (blob, null: the TOTP secret of an enrolment that is not complete), `created_at`, `expires_at` | PK `hash`; index `user`; index `expires_at` |
@@ -523,7 +523,7 @@ An API token can call these routes only with the scope `admin`, and never a rout
 | R50 | PATCH `/admin/settings` | superuser, step | `{requireMfa?}` | `{requireMfa}` | `forbidden` | G |
 | R51 | GET `/admin/providers` | superuser | | `{providers: [{id, kind, name, issuer, clientId, scopes, enabled}]}`. No secret | `forbidden` | G |
 | R52 | PUT `/admin/providers/:id` | superuser, step | `{kind, name, issuer?, clientId, clientSecret?, apple?, scopes?, enabled}` | The provider, with no secret. For `oidc` the server reads the discovery document before it stores the row | `forbidden`, `provider_error`, `invalid_request` | G |
-| R53 | DELETE `/admin/providers/:id` | superuser, step | | 204. The identities of the provider are deleted | `forbidden`, `not_found` | G |
+| R53 | DELETE `/admin/providers/:id?force=` | superuser, step | | 204. The identities of the provider are deleted. When the provider is the only sign-in method of a user (no password and no identity of another provider), the request needs `force=true`; such a user keeps the account, gets `lost_method_at`, and gets a password by the mail reset (the ruling after Task 32) | `forbidden`, `not_found`, `last_sign_in_method` (with the count of such users) | G |
 
 There are 53 routes.
 
@@ -656,7 +656,7 @@ pub trait Mailer: Send + Sync { fn send(&self, mail: Mail) -> Result<(), MailErr
 
 - There is no open sign-up. A manager makes a user with R40. The body has the user id, which the client makes (`newId()`), so that the app can write rows that point to the user in the same moment.
 - R40 makes the `users` row at once, with the role, and a `_credentials` row with no password. The role must be one that the manager can give (section 6). The answer holds the invite token and the link. `sendMail: true` also sends the mail.
-- A user who has not accepted cannot sign in: there is no password and no provider identity.
+- A user who has not accepted cannot sign in: there is no password and no provider identity. "Invited" is a user with no password, no provider identity and no `lost_method_at` (the ruling after Task 32: a user whose only provider a forced R53 removed is not invited, so R13 and R45 reach the user).
 - R19 lets the app's accept page show the address and the methods. R20 sets the name and the password, deletes the token, and signs the user in. It sets `email_verified` only when the invite was sent by mail to the user's own address (`sendMail: true` and no `sendTo`); see question 5. The MFA policy applies (section 19): with "require MFA", R20 answers a pending step for enrolment.
 - An invite can be accepted with a provider in place of a password (section 20). Such a user has no password until the user sets one with R12.
 - R41 makes a new token and ends the old one. `sendTo` sends the mail to another address and does not change the user's address. R42 ends the token; the user row stays, and a manager can delete it with R44.
@@ -1033,7 +1033,7 @@ Production cannot stop to change a user or a setting (the owner's answer). So ea
 | `key.rotate` | | `{kid}` |
 | `key.rotate_master` | `{toEnv?, key?}`: `key` (base64url of 32 bytes) is required with `toEnv` and refused without it | `{rewrapped}`: the count of values; never a key |
 | `provider.set` | `{id, kind, name?, issuer?, clientId, clientSecret?, apple?, scopes?, enabled?}` | The provider, with no secret |
-| `provider.remove` | `{id}` | `{}` |
+| `provider.remove` | `{id, force?}` | `{}`. As R53: `last_sign_in_method` unless `force` when the provider is the only sign-in method of a user |
 | `provider.list` | | `{providers}` |
 | `settings.get` | | `{requireMfa}` |
 | `settings.set` | `{key, value}` | `{key, value}` |
@@ -1059,7 +1059,7 @@ Each command takes `--data <dir>` and `--json`, and never prompts. The direct pa
 | `ferrobase auth rotate-key` | Section 10 | Both |
 | `ferrobase auth rotate-master-key [--to-env --key-out <file>]` | Section 10 | Both |
 | `ferrobase auth reset-secrets --yes` | Section 10 | Stopped server only |
-| `ferrobase auth provider set <id> --kind <oidc\|github> [--issuer <url>] --client-id <id> (--client-secret-stdin \| --client-secret-file <path>) [--name <n>] [--scopes <s>]`; `provider remove <id>`; `provider list` | The provider rows of R51 to R53 | Both |
+| `ferrobase auth provider set <id> --kind <oidc\|github> [--issuer <url>] --client-id <id> (--client-secret-stdin \| --client-secret-file <path>) [--name <n>] [--scopes <s>]`; `provider remove <id> [--force]`; `provider list` | The provider rows of R51 to R53 | Both |
 | `ferrobase auth settings get`; `settings set <key> <value>` | The org settings of section 24.2 | Both |
 | `ferrobase auth events [--user <u>] [--event <e>] [--since <time>] [--limit <n>]` | Reads `_auth_events` | Both |
 | `ferrobase serve` | New: `--public-url`, `--trusted-proxy`, `--env-file`, `--set`. Removed: `--insecure-dev-auth`, `--dev-user` | |

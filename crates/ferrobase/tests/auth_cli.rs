@@ -415,7 +415,8 @@ fn cli_provider() {
         assert!(!listed.to_string().contains("MARK"), "{path}: {listed}");
         assert_eq!(ok(&auth(data, &["provider", "remove", "gh", "--json"], "")), json!({}), "{path}");
         assert_eq!(failed(&auth(data, &["provider", "remove", "gh", "--json"], "")), "not_found", "{path}");
-        assert_eq!(ok(&auth(data, &["provider", "remove", "gh2", "--json"], "")), json!({}), "{path}");
+        // `--force` removes a provider that is the only sign-in method of a user (the ruling after Task 32).
+        assert_eq!(ok(&auth(data, &["provider", "remove", "gh2", "--force", "--json"], "")), json!({}), "{path}");
         let empty = ok(&auth(data, &["provider", "list", "--json"], ""));
         assert_eq!(empty["providers"], json!([]), "{path}");
     };

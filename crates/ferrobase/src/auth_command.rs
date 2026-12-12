@@ -304,13 +304,18 @@ pub enum ProviderCommand {
         #[arg(long)]
         scopes: Option<String>,
     },
-    /// Delete a provider and the links of users to it.
+    /// Delete a provider and the links of users to it. It is refused when the provider is the only sign-in method of a
+    /// user, unless --force.
     Remove {
         /// The data directory and the output.
         #[command(flatten)]
         common: Common,
         /// The provider id.
         id: String,
+        /// Remove the provider also when it is the only sign-in method of a user. Such a user keeps the account and
+        /// gets a password by the mail password reset.
+        #[arg(long)]
+        force: bool,
     },
     /// Print the providers, with no secret.
     List {
@@ -384,7 +389,7 @@ fn provider_request(command: &ProviderCommand) -> anyhow::Result<(String, Value)
             }
             Ok(("provider.set".into(), args))
         }
-        ProviderCommand::Remove { id, .. } => Ok(("provider.remove".into(), json!({"id": id}))),
+        ProviderCommand::Remove { id, force, .. } => Ok(("provider.remove".into(), json!({"id": id, "force": force}))),
         ProviderCommand::List { .. } => Ok(("provider.list".into(), json!({}))),
     }
 }
