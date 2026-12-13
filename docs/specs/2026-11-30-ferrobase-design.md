@@ -158,7 +158,7 @@ Part 1b built this section; its spec is `docs/specs/2026-12-01-data-core-1b-rule
 
 Part 1c built this section; its spec is `docs/specs/2026-12-10-auth-1c-design.md`, and the crate is `ferrobase-auth`.
 
-- Users are in the core table `users`, with a role (`user.role`), the flag `superuser`, `disabled`, an email and an optional username. The secrets (password hashes, sessions, TOTP, tokens, keys) are in 17 private tables, which server code and rules cannot read or write. The last enabled superuser cannot be removed (a trigger, on each write path).
+- Users are in the core table `users`, with a role (`user.role`), the flag `superuser`, `disabled`, an email and an optional username. The secrets (password hashes, sessions, TOTP, tokens, keys) are in 18 private tables, which server code and rules cannot read or write. The last enabled superuser cannot be removed (a trigger, on each write path).
 - Methods: a password (Argon2id, 19 MiB, at most `auth.hashConcurrency` hashes at a time), an email OTP code, and a provider: a generic OIDC issuer (Google, Microsoft with one tenant, Apple) and GitHub. A provider links by (issuer, subject) only and never makes a user. TOTP with recovery codes is the second factor; the org setting `requireMfa` makes it necessary. Superuser impersonation, with a record of each commit.
 - Tokens: access tokens of 10 minutes (EdDSA JWT) and refresh tokens that change at each use; a reuse ends the session. On web the refresh token is an HttpOnly `__Host-` cookie; on native it is in the OS key store through `react-native-keychain`.
 - The WebSocket `hello` carries an access token or an API token; a `hello` with no token is refused. A client renews its token over the open socket with a `token` frame. The end of a session (a sign-out, a disable, a delete, a reset, a reuse) closes its sockets with 4003, and a change of the role or of the session's MFA closes them with 4004.
@@ -186,8 +186,8 @@ Built (part 1d, `docs/specs/2026-12-07-data-core-1d-fts-design.md`).
 - **Cron and jobs:** a persistent job table, retries, a time limit for each job. They are built in sub-project 3: jobs in part 3a, cron in part 3b.
 - **Backups:** SQLite online backup, to local disk or S3. The backup before a migration is database-only. Scheduled backups include files and Yjs data.
 - **TLS:** built-in ACME for HTTPS and for listener certificates.
-- **Configuration:** a file and env.
-- **Secrets:** in the database, encrypted with a key from env.
+- **Configuration:** a TOML file and env, with one key for each setting (spec `docs/specs/2026-12-12-services-1e-design.md`, section 5).
+- **Secrets:** in the database, encrypted with a key from env (spec `docs/specs/2026-12-12-services-1e-design.md`, section 5.5).
 
 ## 5. Sync protocol
 
@@ -621,7 +621,7 @@ Sub-project 1 is built in five parts. Each part has its own spec, plan and build
 | 1b | Full rules and validation: `inList`, `user.role`, `exists` on other tables, field read and write rules (`@request` moved to 1c, which dropped it for `session.mfa` and `session.kind`) | 1a | built |
 | 1c | Auth: password, tokens, refresh, flows, MFA, OAuth, API tokens, first-run setup | 1a, 1b | built (`docs/specs/2026-12-10-auth-1c-design.md`; not proved: real Safari, `Linking` and a deep link on a simulator or a phone, a real provider) |
 | 1d | FTS5 behind the engine interface | 1a | built |
-| 1e | Other services: files, email, push, backups, ACME, configuration, secrets, and the delivery of logs to SQLite and to Sentry (jobs are in part 3a, cron is in part 3b). Spec `docs/specs/2026-12-12-services-1e-design.md`: eight sub-parts, 1e-1 configuration and secrets, 1e-2 files, 1e-3 email, 1e-4 log delivery, 1e-5 S3 and thumbnails, 1e-6 backups, 1e-7 push, 1e-8 TLS | 1a, 1c; 3a and 3b for the primitives of server code and for cron | design; plan of 1e-1: `docs/plans/2026-12-12-services-1e-config.md` |
+| 1e | Other services: files, email, push, backups, ACME, configuration, secrets, and the delivery of logs to SQLite and to Sentry (jobs are in part 3a, cron is in part 3b). Spec `docs/specs/2026-12-12-services-1e-design.md`: eight sub-parts, 1e-1 configuration and secrets (1e-1 built), 1e-2 files, 1e-3 email, 1e-4 log delivery, 1e-5 S3 and thumbnails, 1e-6 backups, 1e-7 push, 1e-8 TLS | 1a, 1c; 3a and 3b for the primitives of server code and for cron | design; plan of 1e-1: `docs/plans/2026-12-12-services-1e-config.md` |
 
 Sub-project 3 is built in three parts. Each part has its own spec, plan and build. The spec of the shape of all three and of part 3a is `docs/specs/2026-12-06-js-runtime-3-design.md`.
 

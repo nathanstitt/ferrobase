@@ -942,7 +942,7 @@ The spans of today have short names (`write`, `connection`, `web_build`). Part 3
 
 ## 13. Limits and settings
 
-Each limit is a field of a new `ServerCodeSettings` in `Settings` (`crates/ferrobase/src/lib.rs`) and a flag of `serve`. The configuration file of part 1e will read the same names. The type is not named `RuntimeSettings`: `ferrobase_js::RuntimeSettings` (the limits of one runtime) has that name, and two public types with one name in two crates are a source of wrong imports.
+Each limit is a field of a new `ServerCodeSettings` in `Settings` (`crates/ferrobase/src/lib.rs`) and a flag of `serve`. The configuration file of part 1e-1 reads the same names: each flag is also the key `serverCode.<name>` (`--write-runtimes` is `serverCode.writeRuntimes`). The type is not named `RuntimeSettings`: `ferrobase_js::RuntimeSettings` (the limits of one runtime) has that name, and two public types with one name in two crates are a source of wrong imports.
 
 | Setting | Default | Flag |
 |---|---|---|

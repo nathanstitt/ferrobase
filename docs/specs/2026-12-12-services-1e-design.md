@@ -1,7 +1,7 @@
 # Data core, part 1e: other services: design
 
 Date: 2026-12-12
-Status: design. No sub-part is built. The plan of sub-part 1e-1 is `docs/plans/2026-12-12-services-1e-config.md`, with its facts in `docs/plans/2026-12-12-services-1e-config-facts.md`.
+Status: design. Sub-part 1e-1 (configuration and secrets) is built (see section 5.8, "Changes made during the build"). The other sub-parts are not built. The plan of sub-part 1e-1 is `docs/plans/2026-12-12-services-1e-config.md`, with its facts in `docs/plans/2026-12-12-services-1e-config-facts.md`.
 Parent: `docs/specs/2026-11-30-ferrobase-design.md`, section 4 ("Other services"), section 6 ("Logging, debugging, and tests"), section 10 ("Operations") and the 1e row of section 12. Builds on part 1a, part 1c (`docs/specs/2026-12-10-auth-1c-design.md`: the `Mailer`, the master key, the HKDF labels, the private `_` tables, the settings reader, the control socket), part 3a (`docs/specs/2026-12-06-js-runtime-3-design.md`: jobs, `log`, the settings of section 13) and part 3b (`docs/plans/2026-12-12-js-runtime-3b.md`, rulings 29 and 33).
 
 The owner was away when this spec was written and asked for the design to be decided. Each decision is a ruling in section 12, with its reason and its cost. Section 13 lists the decisions that are hard to reverse. The owner can veto each ruling.
@@ -85,7 +85,7 @@ A key gets its value from the first source that has it:
 ### 5.3 The configuration file
 
 - The path is `--config <path>`, else `<data>/ferrobase.toml` when it exists. With no file, the source is empty. A `--config` path that does not exist stops the start.
-- TOML 1.0. A table is a section; a dotted key is a key: `[serverCode] writeRuntimes = 4` and `serverCode.writeRuntimes = 4` are the same. Key names are the camel-case names of the registry.
+- TOML 1.1 (`toml` 1.2.3 reads TOML 1.1; for example, an inline table can span lines). A table is a section; a dotted key is a key: `[serverCode] writeRuntimes = 4` and `serverCode.writeRuntimes = 4` are the same. Key names are the camel-case names of the registry.
 - A value has the TOML type of its key: an integer, a boolean, a string, or an array of strings. A string is also accepted for an integer key, as in the env.
 - A key whose value is JSON in the env (`http.csp`) is one TOML string that holds the same JSON. A TOML table below such a key (`[http.csp]`) is refused, with a message that names the key and says "give it as one JSON string" (ruling 36).
 - An unknown key, a wrong type and a secret key stop the start, with the path of the file and the key.
@@ -183,6 +183,27 @@ impl Secrets {
 | A reset removes them | `reset_secrets_deletes_secrets` and `a_database_with_only_secrets_keeps_its_key` | `_secrets` is not in `KEYED_TABLES` |
 | A change reaches a watcher | `secret_change_is_seen`: a watcher gets a new generation after `set` through the socket | Services keep an old credential |
 | No value in a log | `secret_values_never_logged`: the log lines of a set, a get and a failure hold no value | A log leaks a credential |
+
+### 5.8 Changes made during the build
+
+Sub-part 1e-1 is built. The build changed these points of the text above.
+
+- **`Secrets` signatures.** Each method that reads or writes the database takes the `&Auth` of the server: `get(&self, auth, key)`, `set(&self, auth, actor, key, value)` (it gives the `SecretView` of the stored row, not `()`), `remove(&self, auth, actor, key)`, `list(&self, auth)`. `changes()` takes no argument. The watch channel holds a generation number (`u64`), not a value, so it holds no secret.
+- **`updated_by`.** The column holds `cli` for each CLI actor (the event detail of a CLI actor also has the `uid` of the process). It holds a user id for a user actor.
+- **Env hides a stored value.** An env value with no text counts as set, as for a provider secret of 1c, and it hides the stored value. `SecretView` has the field `empty`, and `hiddenBy` names the source that hides the stored value. With no server running, `hiddenBy` comes from the environment of the command, which can differ from the environment of the server.
+- **Stale rows.** `list` also shows a stored row whose key is no longer a secret key of the server, marked `unknown` with no value. `remove` accepts such a key only when a row exists. `reset-secrets` still deletes each row and names the keys.
+- **`remove`.** A `remove` of a key with no row gives `{"removed": false}` and writes no event.
+- **Control socket line.** The limit of one request line is `6 * 65 536 + 4096` bytes, so that a value of 65 536 bytes of control characters (escaped in JSON) fits.
+- **Reads on the direct path.** `list` with no server opens the database read-only and immutable. When a `-wal` file exists, it reads the frames with a connection that does no checkpoint at close. It makes no file and takes no lock. A `set` or `remove` on a data directory that does not exist is refused before anything is made. `config show` notes on stderr that `--data` does not exist (exit 0).
+- **Stored secrets in `config show`.** `config show` reads the stored secrets through `secret.list` (the socket when a server runs, else the offline read). For each key it prints `the database (set <time> by <actor>)` (UTC, RFC 3339), the env source, or `not set`, and marks a stored value that an env value hides. When the list cannot be read, it prints the other keys and ends with exit 1 and the error.
+- **Hidden flag.** `--ota-allow-plain-js` is a hidden test flag, so it stays a flag only (section 5.1).
+- **Test binary.** `ferrobase-test` has a `config` command with the registry of the test keys. Its only secret key is `probe.secret` (the section `probe`); the shipped binary has no secret key until 1e-3. Its tests need the feature `test-support`.
+- **Key given two times (ruling 40).** The refusal applies to each flag of `serve` and of server code, also for a key that repeats (a dropped `--set` value is worse than a refusal).
+- **`dev`.** `ferrobase dev` reads no configuration file and refuses `--set` of a key that `serve` has and `dev` has not (ruling 12).
+- **Secret refusal.** A secret key in a flag, in `--set` or in the file stops the start with the message of 1c (the key, the env name and `ferrobase config secret set`), before the other checks.
+- **One read.** `serve` reads the layers one time at start and passes them to auth, so a change of a file between two reads cannot split the versions.
+- **Events.** `secret.set` and `secret.removed` joined the event list of 1c section 23.
+- **Keys of 3b.** Part 3b was not merged when the build ended. The branch that merges second adds the 3b keys: `serverCode.migrationStepLimitMs`, `routes.calls`, `routes.waitMs`, `routes.bodyLimitMb`, `routes.streamLimitMb`, `routes.streamLimitMs`, `fetch.allowCidr` (repeat), `fetch.calls` and `fetch.connections` (each a deployment key; ruling 14). The test `s7_each_flag_of_server_code_is_a_key` of `serve_settings.rs`, which ties the flags of server code to the key list, turns red at that merge until the keys are added. The counts then change: `serverCode.` becomes 26 in `s3_the_registry_holds_each_flag_of_serve_once`, and the line count of `x1_show_prints_each_key_with_its_source` in `config_cli.rs` becomes 87.
 
 ## 6. Sub-part 1e-2: files
 
