@@ -8,7 +8,7 @@ use std::{
 
 use ferrobase_auth::{
     Actor,
-    config_secrets::{MAX_SECRET_BYTES, SecretSource, list_offline},
+    config_secrets::{MAX_SECRET_BYTES, SecretSource, list_offline, list_offline_for},
     control,
     test_support::{NewTestUser, SettingsPatch, TestAuth},
 };
@@ -292,4 +292,34 @@ async fn s10_users_as_actors() {
         .auth_read(|conn| conn.query_row("SELECT updated_by FROM _secrets WHERE key = 'probe.secret'", [], |row| row.get(0)))
         .expect("the row");
     assert_eq!(by, user.id);
+}
+
+/// S11: a stored row whose key is no longer a secret key of the server is listed (marked unknown, no value) and can be
+/// removed, so a stale secret goes with no full reset. A key with no row stays refused.
+#[tokio::test]
+async fn s11_a_stale_row_is_listed_and_removed() {
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    let secrets = auth.auth().secrets();
+    auth.database()
+        .system_write(Vec::new(), |tx| {
+            tx.execute("INSERT INTO _secrets (key, value, updated_at, updated_by) VALUES ('old.key', x'0102', 7, 'cli')", [])?;
+            Ok::<(), ferrobase_data::WriteError>(())
+        })
+        .expect("a stale row");
+    secrets.set(auth.auth(), &cli(), KEY, value(STORED)).expect("a set");
+    let listed = secrets.list(auth.auth()).expect("a list");
+    let stale = listed.iter().find(|view| view.key == "old.key").expect("the stale row is listed");
+    assert_eq!((stale.unknown, stale.source, stale.updated_at, stale.hidden_by), (true, Some(SecretSource::Database), Some(7), None));
+    assert!(listed.iter().filter(|view| view.key != "old.key").all(|view| !view.unknown), "a real key is not unknown");
+    assert_eq!(serde_json::to_value(stale).expect("JSON")["unknown"], true);
+    // The offline list marks it too, from the keys it is given.
+    let offline = list_offline_for(auth.data_dir(), &[KEY]).expect("the offline list");
+    assert_eq!(offline.iter().map(|view| (view.key.as_str(), view.unknown)).collect::<Vec<_>>(), [("old.key", true), (KEY, false)]);
+    let mut changes = secrets.changes();
+    let before = *changes.borrow_and_update();
+    assert!(secrets.remove(auth.auth(), &cli(), "old.key").expect("a remove of a stale row"));
+    assert_eq!(*changes.borrow_and_update(), before + 1);
+    assert_eq!(event_details(&auth, "secret.removed"), [json!({"key": "old.key"})]);
+    assert_eq!(secrets.remove(auth.auth(), &cli(), "old.key").expect_err("no row, no key").code, "invalid_request");
+    assert!(secrets.list(auth.auth()).expect("a list").iter().all(|view| view.key != "old.key"));
 }

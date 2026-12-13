@@ -23,6 +23,7 @@ use ferrobase_auth::{
     secrets::{EnvValues, MasterKey},
     settings::AuthSettings,
 };
+use ferrobase_config::Registry;
 use ferrobase_data::{Database, Options, PackageName, Schema};
 use ferrobase_sync::{auth::NoSockets, time::SystemTimer};
 use serde_json::{Value, json};
@@ -372,7 +373,7 @@ impl AuthCommand {
 }
 
 /// The secret on stdin: all of it, without one line end at the end.
-fn read_stdin(what: &str) -> anyhow::Result<Zeroizing<String>> {
+pub(crate) fn read_stdin(what: &str) -> anyhow::Result<Zeroizing<String>> {
     let mut text = Zeroizing::new(String::new());
     std::io::stdin().read_to_string(&mut text).with_context(|| format!("cannot read the {what} from stdin"))?;
     let trimmed = text.strip_suffix('\n').map_or(text.as_str(), |rest| rest.strip_suffix('\r').unwrap_or(rest));
@@ -380,9 +381,8 @@ fn read_stdin(what: &str) -> anyhow::Result<Zeroizing<String>> {
 }
 
 /// The secret in the file `path`: all of it, without one line end at the end. The error names the path, never the text.
-fn read_secret_file(path: &Path) -> anyhow::Result<Zeroizing<String>> {
-    let text =
-        Zeroizing::new(std::fs::read_to_string(path).with_context(|| format!("cannot read the client secret file {}", path.display()))?);
+pub(crate) fn read_secret_file(path: &Path, what: &str) -> anyhow::Result<Zeroizing<String>> {
+    let text = Zeroizing::new(std::fs::read_to_string(path).with_context(|| format!("cannot read the {what} {}", path.display()))?);
     let trimmed = text.strip_suffix('\n').map_or(text.as_str(), |rest| rest.strip_suffix('\r').unwrap_or(rest));
     Ok(Zeroizing::new(trimmed.to_string()))
 }
@@ -406,7 +406,7 @@ fn provider_request(command: &ProviderCommand) -> anyhow::Result<(String, Value)
         } => {
             let secret = match (client_secret_stdin, client_secret_file) {
                 (true, _) => read_stdin("client secret")?,
-                (false, Some(path)) => read_secret_file(path)?,
+                (false, Some(path)) => read_secret_file(path, "client secret file")?,
                 (false, None) => return Err(anyhow::anyhow!("give --client-secret-stdin or --client-secret-file")),
             };
             let mut args = json!({"id": id, "kind": kind, "clientId": client_id, "clientSecret": secret.as_str()});
@@ -489,8 +489,30 @@ fn request(command: &AuthCommand) -> anyhow::Result<(String, Value)> {
 }
 
 /// The answer of an error that the CLI makes itself.
-fn failure(code: &str, message: &str) -> Value {
+pub(crate) fn failure(code: &str, message: &str) -> Value {
     json!({"ok": false, "error": {"code": code, "message": message}})
+}
+
+/// The checks of a command that can make the lock file or the database: before them (review 11, item 2) the data
+/// directory is made private. The CLI warns about an ACL; `serve` refuses to start unless `--allow-acl` (review 12,
+/// item 6). A check that failed counts as an ACL (review 13, item 4).
+///
+/// # Errors
+///
+/// The answer of the command when the directory cannot be made private.
+pub(crate) fn secure_data(data: &Path) -> Result<(), Value> {
+    if let Err(error) = crate::secure_data_dir(data) {
+        return Err(failure("storage", &format!("{error:#}")));
+    }
+    let acl = crate::acl_findings(data);
+    if !acl.is_empty() {
+        tracing::warn!(
+            paths = %crate::describe_acl_findings(&acl),
+            "an extended access control list is on these paths of the data directory, or cannot be ruled out: it can let \
+             other users read the password hashes or the key file; a server does not start with it unless --allow-acl"
+        );
+    }
+    Ok(())
 }
 
 /// Runs `command` (spec 26.1): through the socket, directly, or not at all.
@@ -500,19 +522,8 @@ fn failure(code: &str, message: &str) -> Value {
 /// A secret that cannot be read from stdin. Each other failure is an answer of the socket's form, with exit code 1.
 pub async fn run(command: AuthCommand) -> anyhow::Result<Outcome> {
     let common = command.common().clone();
-    // Before the lock file or the database can be made (review 11, item 2).
-    if let Err(error) = crate::secure_data_dir(&common.data) {
-        return Ok(outcome(&command, &failure("storage", &format!("{error:#}")), common.json));
-    }
-    // The CLI warns; `serve` refuses to start unless `--allow-acl` (review 12, item 6). A check that failed counts as
-    // an ACL (review 13, item 4).
-    let acl = crate::acl_findings(&common.data);
-    if !acl.is_empty() {
-        tracing::warn!(
-            paths = %crate::describe_acl_findings(&acl),
-            "an extended access control list is on these paths of the data directory, or cannot be ruled out: it can let \
-             other users read the password hashes or the key file; a server does not start with it unless --allow-acl"
-        );
+    if let Err(answer) = secure_data(&common.data) {
+        return Ok(outcome(&command, &answer, common.json));
     }
     if let AuthCommand::ResetSecrets { yes, .. } = &command {
         let answer = reset_secrets(&common, *yes).await;
@@ -532,14 +543,68 @@ pub async fn run(command: AuthCommand) -> anyhow::Result<Outcome> {
         }
     }
     let mut line = json!({"v": control::VERSION, "op": op, "args": args});
-    // True when the op may have run with no answer back: the socket failed after the request could be sent.
+    let inputs = match crate::serve_settings::registry() {
+        Ok(registry) => DirectInputs::new(&common.app, &common.public_url, &common.env_file, &common.config, registry),
+        Err(error) => return Ok(outcome(&command, &failure("storage", &error.message), common.json)),
+    };
+    let (mut answer, answer_lost) = send(&common.data, &line, &inputs).await;
+    scrub_secrets(&mut line);
+    if let Some(path) = key_out_written {
+        tell_key_out_fate(&mut answer, path, answer_lost);
+    }
+    Ok(outcome(&command, &answer, common.json))
+}
+
+/// What the direct path (no server) needs beyond the data directory: the flags that give the settings of auth, and the
+/// registry of the binary (so the secret keys are those of the binary that runs: `ferrobase-test` has the test keys).
+pub(crate) struct DirectInputs {
+    /// The app directory, for the `package.json` settings.
+    pub app: Option<PathBuf>,
+    /// The public URL.
+    pub public_url: Option<String>,
+    /// The `.env` file.
+    pub env_file: Option<PathBuf>,
+    /// The configuration file.
+    pub config: Option<PathBuf>,
+    /// The secret keys of `registry`.
+    pub secret_keys: Vec<&'static str>,
+    registry: Registry,
+}
+
+impl DirectInputs {
+    pub(crate) fn new(
+        app: &Option<PathBuf>,
+        public_url: &Option<String>,
+        env_file: &Option<PathBuf>,
+        config: &Option<PathBuf>,
+        registry: Registry,
+    ) -> DirectInputs {
+        DirectInputs {
+            app: app.clone(),
+            public_url: public_url.clone(),
+            env_file: env_file.clone(),
+            config: config.clone(),
+            secret_keys: registry.secret_keys().collect(),
+            registry,
+        }
+    }
+}
+
+/// Sends the request `line` to the server on `data` through its socket, or runs it directly under the lock of the data
+/// directory when no server runs (spec 26.1). The bool is true when the op may have run with no answer back: the socket
+/// failed after the request could be sent. `secret.list` makes no file and takes no lock: with no server it reads the
+/// keys and times from the database (spec ruling 38).
+pub(crate) async fn send(data: &Path, line: &Value, inputs: &DirectInputs) -> (Value, bool) {
+    if line["op"] == "secret.list" {
+        return send_list(data, line, inputs).await;
+    }
     let mut answer_lost = false;
-    let mut answer = match control::reach(&common.data) {
-        Ok(Reach::Socket(stream)) => control::call(stream, &line).await.unwrap_or_else(|error| {
+    let answer = match control::reach(data) {
+        Ok(Reach::Socket(stream)) => control::call(stream, line).await.unwrap_or_else(|error| {
             answer_lost = true;
             failure(error.code, &error.message)
         }),
-        Ok(Reach::Direct(lock)) => match direct(&common, &line, lock).await {
+        Ok(Reach::Direct(lock)) => match direct(data, inputs, line, lock).await {
             Ok(answer) => answer,
             Err(error) => failure("storage", &format!("{error:#}")),
         },
@@ -552,18 +617,29 @@ pub async fn run(command: AuthCommand) -> anyhow::Result<Outcome> {
         }
         Err(error) => failure(error.code, &error.message),
     };
-    scrub_secrets(&mut line);
-    if let Some(path) = key_out_written {
-        tell_key_out_fate(&mut answer, path, answer_lost);
+    (answer, answer_lost)
+}
+
+/// `secret.list`: the socket of a running server, else the offline read.
+async fn send_list(data: &Path, line: &Value, inputs: &DirectInputs) -> (Value, bool) {
+    match control::reach_socket(data) {
+        Ok(Some(stream)) => match control::call(stream, line).await {
+            Ok(answer) => (answer, false),
+            Err(error) => (failure(error.code, &error.message), true),
+        },
+        Ok(None) => match ferrobase_auth::config_secrets::list_offline_for(data, &inputs.secret_keys) {
+            Ok(secrets) => (json!({"ok": true, "result": {"secrets": secrets}}), false),
+            Err(error) => (failure(error.code, &error.message), false),
+        },
+        Err(error) => (failure(error.code, &error.message), false),
     }
-    Ok(outcome(&command, &answer, common.json))
 }
 
 /// Takes each secret out of the args of the request `line` and erases its text (review 32, item 5): the request goes
 /// out as a zeroized line, and the copy in the JSON value goes the same way.
-fn scrub_secrets(line: &mut Value) {
+pub(crate) fn scrub_secrets(line: &mut Value) {
     let Some(args) = line.get_mut("args").and_then(Value::as_object_mut) else { return };
-    for key in ["clientSecret", "password", "passwordHash", "key"] {
+    for key in ["clientSecret", "password", "passwordHash", "key", "value"] {
         if let Some(Value::String(text)) = args.remove(key) {
             drop(Zeroizing::new(text));
         }
@@ -645,7 +721,9 @@ async fn reset_secrets(common: &Common, yes: bool) -> Value {
 /// The work of `reset-secrets` under the lock.
 async fn reset_directly(common: &Common) -> anyhow::Result<Value> {
     let data = common.data.as_path();
-    let (settings, env) = match direct_settings(common)? {
+    let registry = crate::serve_settings::registry()?;
+    let inputs = DirectInputs::new(&common.app, &common.public_url, &common.env_file, &common.config, registry);
+    let (settings, env) = match direct_settings(data, &inputs)? {
         Ok(loaded) => loaded,
         Err(answer) => return Ok(answer),
     };
@@ -725,18 +803,17 @@ fn outcome(command: &AuthCommand, answer: &Value, json: bool) -> Outcome {
 /// `Auth` with no sockets, and the same `dispatch` as the socket with the actor `cli`. The next start reads the result.
 /// The settings of the direct path: the flags of `common`, the environment, the `.env` file and `--app`. A settings
 /// error keeps its code (review 11, item 6): a missing public URL is `invalid_request`.
-fn direct_settings(common: &Common) -> anyhow::Result<Result<(AuthSettings, EnvValues), Value>> {
+fn direct_settings(data: &Path, inputs: &DirectInputs) -> anyhow::Result<Result<(AuthSettings, EnvValues), Value>> {
     let start = AuthStart {
-        flags: common.public_url.iter().map(|url| ("http.publicUrl".to_string(), url.clone())).collect(),
+        flags: inputs.public_url.iter().map(|url| ("http.publicUrl".to_string(), url.clone())).collect(),
         set: Vec::new(),
-        env_file: common.env_file.clone(),
-        config: common.config.clone(),
+        env_file: inputs.env_file.clone(),
+        config: inputs.config.clone(),
         no_config: false,
     };
-    let registry = crate::serve_settings::registry()?;
-    match crate::load_auth_settings_of(common.app.as_deref(), &common.data, None, &start, &registry) {
+    match crate::load_auth_settings_of(inputs.app.as_deref(), data, None, &start, &inputs.registry) {
         Ok(loaded) => {
-            if common.app.is_none() {
+            if inputs.app.is_none() {
                 tracing::warn!("no --app: this command uses the default password rules and roles, not those of the app's package.json");
             }
             Ok(Ok(loaded))
@@ -748,16 +825,15 @@ fn direct_settings(common: &Common) -> anyhow::Result<Result<(AuthSettings, EnvV
     }
 }
 
-async fn direct(common: &Common, line: &Value, lock: std::fs::File) -> anyhow::Result<Value> {
-    let data = common.data.as_path();
-    let (settings, env) = match direct_settings(common)? {
+async fn direct(data: &Path, inputs: &DirectInputs, line: &Value, lock: std::fs::File) -> anyhow::Result<Value> {
+    let (settings, env) = match direct_settings(data, inputs)? {
         Ok(loaded) => loaded,
         Err(answer) => return Ok(answer),
     };
     ferrobase_auth::secrets::remove_stale_key_files(data).map_err(|error| anyhow::anyhow!(error.message))?;
     let (master, source) = MasterKey::load(data, &env).map_err(|error| anyhow::anyhow!(error.message))?;
     // The env stays until `AuthParts` is built: the secrets service keeps the values of the secret keys.
-    let secret_keys = crate::serve_settings::registry()?.secret_keys().collect();
+    let secret_keys = inputs.secret_keys.clone();
     // The user changes that a stop left, and those of this command, reach the same handler as in `serve` (review 15,
     // item 1).
     let user_changes = UserChanges::new();

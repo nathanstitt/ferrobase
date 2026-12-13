@@ -60,6 +60,9 @@ pub struct SecretView {
     pub updated_by: Option<String>,
     /// The source that hides the stored value, when one does.
     pub hidden_by: Option<SecretSource>,
+    /// True for a stored row whose key is not a secret key of this server (a key that a change took away): it can only
+    /// be removed.
+    pub unknown: bool,
 }
 
 /// The stored configuration secrets, and the env values of the same keys.
@@ -166,9 +169,11 @@ impl Secrets {
     ///
     /// # Errors
     ///
-    /// `invalid_request` for a key that is not a secret key; `forbidden` for a user who is not a superuser; `storage`.
+    /// `invalid_request` for a key that is not a secret key and has no stored row (a row of a key that the server does not
+    /// read any more can be removed: it is the only way to clear it); `forbidden` for a user who is not a superuser;
+    /// `storage`.
     pub fn remove(&self, auth: &Auth, actor: &Actor, key: &str) -> AuthResult<bool> {
-        self.check_key(key)?;
+        let not_a_key = self.check_key(key).err();
         superuser_only(actor)?;
         let refusal = Refusal::default();
         let kept = refusal.clone();
@@ -176,6 +181,12 @@ impl Secrets {
         let written = auth.db.system_write(Vec::new(), move |tx| {
             let actor = actor_in(tx, &actor, now).map_err(|error| kept.refuse(error))?;
             superuser_only(&actor).map_err(|error| kept.refuse(error))?;
+            if let Some(error) = not_a_key {
+                let stored: bool = tx.query_row("SELECT EXISTS (SELECT 1 FROM _secrets WHERE key = ?1)", [&name], |row| row.get(0))?;
+                if !stored {
+                    return Err(kept.refuse(error));
+                }
+            }
             let gone = tx.execute("DELETE FROM _secrets WHERE key = ?1", [&name])? > 0;
             if gone {
                 note_from(tx, "secret.removed", None, &actor, now, json!({"key": name}), &Source::default())?;
@@ -191,7 +202,8 @@ impl Secrets {
         Ok(gone)
     }
 
-    /// Each secret key of the server with its source, in key order. A value is never in a view.
+    /// Each secret key of the server with its source, and each stored row of a key that the server does not read (marked
+    /// `unknown`), in key order. A value is never in a view.
     ///
     /// # Errors
     ///
@@ -205,7 +217,17 @@ impl Secrets {
                     .collect()
             })
             .map_err(|error| AuthError::storage(format!("the stored secrets cannot be read: {error}")))?;
-        Ok(self.keys.iter().map(|key| self.view(key, rows.get(*key))).collect())
+        let mut views: Vec<SecretView> = self.keys.iter().map(|key| self.view(key, rows.get(*key))).collect();
+        views.extend(rows.iter().filter(|(key, _)| !self.keys.contains(key.as_str())).map(|(key, row)| SecretView {
+            key: key.clone(),
+            source: Some(SecretSource::Database),
+            updated_at: Some(row.0),
+            updated_by: Some(row.1.clone()),
+            hidden_by: None,
+            unknown: true,
+        }));
+        views.sort_by(|a, b| a.key.cmp(&b.key));
+        Ok(views)
     }
 
     /// A receiver of the generation: it grows at each change of a stored value, so a reader of a secret reads it
@@ -223,6 +245,7 @@ impl Secrets {
             updated_at: row.map(|(at, _)| *at),
             updated_by: row.map(|(_, by)| by.clone()),
             hidden_by: row.and(env),
+            unknown: false,
         }
     }
 
@@ -240,6 +263,19 @@ impl fmt::Debug for Secrets {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Secrets").field("keys", &self.keys).field("env", &self.env.keys()).finish()
     }
+}
+
+/// [`list_offline`], with a row marked `unknown` when its key is not in `keys` (the secret keys of the server).
+///
+/// # Errors
+///
+/// As [`list_offline`].
+pub fn list_offline_for(data: &Path, keys: &[&str]) -> AuthResult<Vec<SecretView>> {
+    let mut views = list_offline(data)?;
+    for view in &mut views {
+        view.unknown = !keys.contains(&view.key.as_str());
+    }
+    Ok(views)
 }
 
 /// The keys and times of `_secrets` with no master key and no write (spec ruling 38): a read-only (`query_only`)
@@ -279,6 +315,7 @@ pub fn list_offline(data: &Path) -> AuthResult<Vec<SecretView>> {
                         updated_at: Some(row.get(1)?),
                         updated_by: Some(row.get(2)?),
                         hidden_by: None,
+                        unknown: false,
                     })
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()

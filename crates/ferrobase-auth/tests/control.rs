@@ -620,8 +620,11 @@ async fn control_ops_list() {
         "settings.get",
         "settings.set",
         "events.list",
+        "secret.set",
+        "secret.remove",
+        "secret.list",
     ];
-    assert_eq!(expected.len(), 19, "the ops of spec 26.2");
+    assert_eq!(expected.len(), 22, "the ops of spec 26.2");
     assert_eq!(OPS, expected);
     let auth = TestAuth::start(SettingsPatch::default()).await;
     for op in OPS {
@@ -900,6 +903,41 @@ async fn control_no_secret_in_logs() {
     for answer in [&refused, &set_provider, &refused_provider, &listed] {
         assert!(!answer.to_string().contains("MARK"), "a secret in the answer: {answer}");
     }
+}
+
+/// X5 (spec 5.7 `secret_change_is_seen`): a `secret.set` through the socket reaches the watch of the service, and neither
+/// the answer nor a log line holds the value; `secret.list` and `secret.remove` answer by the spec.
+#[tokio::test]
+async fn a_set_through_the_socket_is_seen() {
+    let lines = log_lines();
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    let marker = "fb-marker-socket-7c28";
+    let mut changes = auth.auth().secrets().changes();
+    let before = *changes.borrow_and_update();
+    let set = auth.control(&json!({"v": 1, "op": "secret.set", "args": {"key": "probe.secret", "value": marker}})).await;
+    assert_eq!(result(&set)["key"], "probe.secret", "{set}");
+    assert_eq!(set["result"]["source"], "database", "{set}");
+    tokio::time::timeout(ferrobase_sync::test_support::HANG_GUARD, changes.changed()).await.expect("the change arrives").expect("sender");
+    assert_eq!(*changes.borrow_and_update(), before + 1);
+    let (plain, _) = auth.auth().secrets().get(auth.auth(), "probe.secret").expect("a read").expect("a value");
+    assert_eq!(plain.as_str(), marker);
+    let listed = auth.control(&json!({"v": 1, "op": "secret.list"})).await;
+    let secrets = result(&listed)["secrets"].as_array().expect("a list");
+    assert!(secrets.iter().any(|entry| entry["key"] == "probe.secret" && entry["source"] == "database"), "{listed}");
+    // An unknown field and a missing value are refused, and the value of a refused request stays out of the answer.
+    let extra = auth.control(&json!({"v": 1, "op": "secret.set", "args": {"key": "probe.secret", "value": marker, "more": 1}})).await;
+    assert_eq!(error_code(&extra), "invalid_request");
+    let typo = auth.control(&json!({"v": 1, "op": "secret.set", "args": {"key": "probe.secrte", "value": marker}})).await;
+    assert_eq!(error_code(&typo), "invalid_request");
+    let removed = auth.control(&json!({"v": 1, "op": "secret.remove", "args": {"key": "probe.secret"}})).await;
+    assert_eq!(result(&removed), &json!({"removed": true}));
+    let logged = String::from_utf8(lines.0.lock().expect("lock").clone()).expect("text");
+    assert!(logged.contains("secret.set"), "the op is logged: {logged}");
+    assert!(!logged.contains(marker), "the value is in a log line");
+    for answer in [&set, &listed, &extra, &typo, &removed] {
+        assert!(!answer.to_string().contains(marker), "the value is in an answer: {answer}");
+    }
+    assert!(!format!("{:?}", auth.events()).contains(marker), "the value is in an event");
 }
 
 /// Fact B13 and plan Task 11, macOS only: the mode of the socket, `peer_cred`, and a path of the test's temporary

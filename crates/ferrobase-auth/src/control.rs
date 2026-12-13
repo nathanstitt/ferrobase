@@ -329,6 +329,9 @@ pub const OPS: &[&str] = &[
     "settings.get",
     "settings.set",
     "events.list",
+    "secret.set",
+    "secret.remove",
+    "secret.list",
 ];
 
 /// How long the accept loop waits, after an accept error with no free descriptor and no reserve, before it tries the
@@ -411,6 +414,20 @@ struct TokenArgs {
     user: String,
     #[serde(default)]
     refresh: bool,
+}
+
+/// No `Debug`: `value` is a secret.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SecretSetArgs {
+    key: String,
+    value: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SecretRemoveArgs {
+    key: String,
 }
 
 #[derive(Deserialize)]
@@ -582,6 +599,22 @@ async fn run(auth: &Auth, actor: &Actor, request: ControlRequest) -> AuthResult<
             let filter: ops::EventFilter = args(&op, given)?;
             let events = auth.blocking(move |auth| ops::events_list(auth, filter)).await?;
             Ok(json!({"events": events}))
+        }
+        "secret.set" => {
+            let SecretSetArgs { key, value } = args(&op, given)?;
+            let value = Zeroizing::new(value);
+            let view = auth.blocking(move |auth| auth.secrets().set(auth, &actor, &key, value)).await?;
+            serde_json::to_value(view).map_err(|error| AuthError::storage(format!("an answer does not serialize: {error}")))
+        }
+        "secret.remove" => {
+            let SecretRemoveArgs { key } = args(&op, given)?;
+            let removed = auth.blocking(move |auth| auth.secrets().remove(auth, &actor, &key)).await?;
+            Ok(json!({"removed": removed}))
+        }
+        "secret.list" => {
+            let NoArgs {} = args(&op, given)?;
+            let secrets = auth.blocking(|auth| auth.secrets().list(auth)).await?;
+            Ok(json!({"secrets": secrets}))
         }
         _ => Err(AuthError::new("unknown_op", 400, "this server has no such op")),
     }
@@ -995,6 +1028,41 @@ pub enum Reach {
     },
 }
 
+/// A connection to the control socket of the server on `data`, or `None` when no server listens. It makes no file and
+/// takes no lock: a command that must write nothing (`config secret list`, spec ruling 38) uses it in place of [`reach`].
+///
+/// # Errors
+///
+/// `storage` when the socket is a link or cannot be read.
+pub fn reach_socket(data: &Path) -> AuthResult<Option<std::os::unix::net::UnixStream>> {
+    connect_socket(data, &short_dirs())
+}
+
+fn connect_socket(data: &Path, dirs: &[PathBuf]) -> AuthResult<Option<std::os::unix::net::UnixStream>> {
+    use std::os::unix::fs::FileTypeExt as _;
+    // The pointer is read at each try: a server that is starting writes it after its bind.
+    let Some(socket) = socket_path_with(data, dirs)? else { return Ok(None) };
+    // A link is refused: the CLI must not send a request, which can hold a password, to another place. A file that
+    // is not a socket is what a crash left: no server listens (review 11, item 4).
+    match std::fs::symlink_metadata(&socket) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(AuthError::storage(format!(
+                "{} is a symbolic link, not the control socket of a server: remove it",
+                socket.display()
+            )));
+        }
+        Ok(meta) if !meta.file_type().is_socket() => return Ok(None),
+        Ok(_) => {}
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(AuthError::storage(format!("cannot read {}: {error}", socket.display()))),
+    }
+    match std::os::unix::net::UnixStream::connect(&socket) {
+        Ok(stream) => Ok(Some(stream)),
+        Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused) => Ok(None),
+        Err(error) => Err(AuthError::storage(format!("cannot connect to {}: {error}", socket.display()))),
+    }
+}
+
 /// The order of spec 26.1: connect to `<data>/control.sock` (or to the socket that the pointer file names, for a long
 /// data path: [`socket_path`]); when there is no socket file or nothing listens, take the lock `<data>/lock`; when the
 /// lock is held, try the socket one more time (a server that is starting), else [`Reach::Unreachable`] with the cause
@@ -1014,30 +1082,7 @@ pub fn reach(data: &Path) -> AuthResult<Reach> {
 ///
 /// As [`reach`].
 pub fn reach_with(data: &Path, dirs: &[PathBuf]) -> AuthResult<Reach> {
-    use std::os::unix::fs::FileTypeExt as _;
-    let connect = || {
-        // The pointer is read at each try: a server that is starting writes it after its bind.
-        let Some(socket) = socket_path_with(data, dirs)? else { return Ok(None) };
-        // A link is refused: the CLI must not send a request, which can hold a password, to another place. A file that
-        // is not a socket is what a crash left: no server listens (review 11, item 4).
-        match std::fs::symlink_metadata(&socket) {
-            Ok(meta) if meta.file_type().is_symlink() => {
-                return Err(AuthError::storage(format!(
-                    "{} is a symbolic link, not the control socket of a server: remove it",
-                    socket.display()
-                )));
-            }
-            Ok(meta) if !meta.file_type().is_socket() => return Ok(None),
-            Ok(_) => {}
-            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(AuthError::storage(format!("cannot read {}: {error}", socket.display()))),
-        }
-        match std::os::unix::net::UnixStream::connect(&socket) {
-            Ok(stream) => Ok(Some(stream)),
-            Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused) => Ok(None),
-            Err(error) => Err(AuthError::storage(format!("cannot connect to {}: {error}", socket.display()))),
-        }
-    };
+    let connect = || connect_socket(data, dirs);
     if let Some(stream) = connect()? {
         return Ok(Reach::Socket(stream));
     }

@@ -43,6 +43,11 @@ enum Command {
         #[arg(long)]
         test_provider: bool,
     },
+    /// `ferrobase config`, with the registry of the test keys (`probe.secret`): the shipped binary has none of them.
+    Config {
+        #[command(subcommand)]
+        command: ferrobase::config_command::ConfigCommand,
+    },
 }
 
 /// One `--set KEY=VALUE`.
@@ -59,8 +64,23 @@ fn init_tracing() {
     tracing_subscriber::fmt().with_writer(std::io::stderr).with_ansi(false).with_env_filter(filter).init();
 }
 
-async fn run(command: Command) -> anyhow::Result<()> {
-    let Command::Serve { app, data, port, public_url, set, aggregate_interval_ms, test_provider } = command;
+/// The registry of the shipped binary and the test keys: for `serve` and for `config`.
+fn registry() -> anyhow::Result<ferrobase_config::Registry> {
+    Ok(ferrobase::serve_settings::registry_with(ferrobase_config::test_keys())?)
+}
+
+async fn run(command: Command) -> anyhow::Result<u8> {
+    let (app, data, port, public_url, set, aggregate_interval_ms, test_provider) = match command {
+        Command::Serve { app, data, port, public_url, set, aggregate_interval_ms, test_provider } => {
+            (app, data, port, public_url, set, aggregate_interval_ms, test_provider)
+        }
+        Command::Config { command } => {
+            let outcome = ferrobase::config_command::run(command, registry()?).await?;
+            print!("{}", outcome.stdout);
+            eprint!("{}", outcome.stderr);
+            return Ok(outcome.code);
+        }
+    };
     // It lives as long as the server: dropping it stops it.
     let provider = if test_provider {
         let provider = ferrobase_auth::test_provider::TestProvider::start().await;
@@ -82,9 +102,10 @@ async fn run(command: Command) -> anyhow::Result<()> {
         sync,
         auth: ferrobase::AuthStart { flags, set, ..Default::default() },
         allow_acl: false,
+        registry: Some(registry()?),
         ..ferrobase::Settings::default()
     };
-    ferrobase::serve_for_tests(&app, &data, port, settings, provider.as_ref()).await
+    ferrobase::serve_for_tests(&app, &data, port, settings, provider.as_ref()).await.map(|()| 0)
 }
 
 fn main() -> ExitCode {
@@ -96,7 +117,7 @@ fn main() -> ExitCode {
     let result = tokio::runtime::Runtime::new().map_err(anyhow::Error::from).and_then(|runtime| runtime.block_on(run(cli.command)));
     let _ = std::io::stdout().flush();
     match result {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(code) => ExitCode::from(code),
         Err(error) => {
             eprintln!("error: {error:#}");
             ExitCode::FAILURE

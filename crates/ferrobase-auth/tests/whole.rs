@@ -162,13 +162,13 @@ fn spec_events() -> BTreeSet<String> {
     section(&spec, "## 23.", "## 24.").iter().filter(|line| line.starts_with("| `")).flat_map(|line| quoted(&cells(line)[0])).collect()
 }
 
-/// Spec 26.2 and plan Task 36 `ops_table_is_the_spec`: `OPS` equals the 19 ops of spec 26.2.
+/// Spec 26.2 and plan Task 36 `ops_table_is_the_spec`: `OPS` equals the 22 ops of spec 26.2.
 #[test]
 fn ops_table_is_the_spec() {
     let spec = spec();
     let rows = section(&spec, "### 26.2", "### 26.3");
     let names: BTreeSet<String> = rows.iter().filter(|line| line.starts_with("| `")).flat_map(|line| quoted(&cells(line)[0])).collect();
-    assert_eq!(names.len(), 19, "spec 26.2 has 19 ops: {names:?}");
+    assert_eq!(names.len(), 22, "spec 26.2 has 22 ops: {names:?}");
     let code: BTreeSet<String> = OPS.iter().map(ToString::to_string).collect();
     assert_eq!(OPS.len(), code.len(), "no op two times");
     assert_eq!(code, names, "OPS and spec 26.2");

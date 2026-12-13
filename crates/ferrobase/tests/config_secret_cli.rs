@@ -1,0 +1,151 @@
+//! `ferrobase config secret` (Task 10 of part 1e-1), with the test binary `ferrobase-test` (it has the test key
+//! `probe.secret`) and with the shipped binary `ferrobase` (it has none). No test sleeps.
+use std::{
+    io::Write as _,
+    os::unix::fs::PermissionsExt as _,
+    path::Path,
+    process::{Command, Output, Stdio},
+};
+
+use serde_json::{Value, json};
+
+#[allow(dead_code, reason = "this binary uses a part of the helpers")]
+mod common;
+use common::{EXAMPLE, ferrobase, ferrobase_test, start_test_server};
+
+const MARKER: &str = "fb-marker-stored-7c27";
+const URL: &str = "https://a.example";
+
+/// Runs `command` with `stdin` as its standard input.
+fn run(mut command: Command, stdin: &str) -> Output {
+    let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().expect("spawn");
+    child.stdin.take().expect("stdin").write_all(stdin.as_bytes()).expect("write stdin");
+    child.wait_with_output().expect("output")
+}
+
+/// `ferrobase-test config secret <args> --data <data> --public-url <URL> --json`.
+fn secret(data: &Path, args: &[&str], stdin: &str) -> Output {
+    let mut command = ferrobase_test(&["config", "secret"]);
+    command.args(args).args(["--data", data.to_str().expect("path"), "--public-url", URL, "--json"]);
+    run(command, stdin)
+}
+
+fn answer(output: &Output) -> Value {
+    serde_json::from_slice(&output.stdout).unwrap_or_else(|_| panic!("no JSON: {}", String::from_utf8_lossy(&output.stdout)))
+}
+
+fn text(output: &Output) -> String {
+    format!("{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr))
+}
+
+/// X1: a set with no server stores a sealed row; no file of the database holds the value.
+#[test]
+fn cli_secret_without_server() {
+    let data = tempfile::tempdir().expect("data");
+    let stdin = format!("{MARKER}\n");
+    let set = secret(data.path(), &["set", "probe.secret", "--value-stdin"], &stdin);
+    assert_eq!(set.status.code(), Some(0), "{}", text(&set));
+    assert_eq!(answer(&set)["ok"], true);
+    let listed = secret(data.path(), &["list"], "");
+    assert_eq!(listed.status.code(), Some(0), "{}", text(&listed));
+    let secrets = answer(&listed)["result"]["secrets"].as_array().expect("a list").clone();
+    assert_eq!(secrets.len(), 1, "{secrets:?}");
+    assert_eq!((secrets[0]["key"].as_str(), secrets[0]["source"].as_str()), (Some("probe.secret"), Some("database")));
+    assert!(!text(&set).contains(MARKER) && !text(&listed).contains(MARKER));
+    let mut files = 0;
+    for entry in std::fs::read_dir(data.path().join("db")).expect("the database directory") {
+        let bytes = std::fs::read(entry.expect("entry").path()).expect("a file");
+        files += 1;
+        assert!(!bytes.windows(MARKER.len()).any(|window| window == MARKER.as_bytes()), "a database file holds the value");
+    }
+    assert!(files > 0, "the database files were read");
+    // The twin: the check sees the marker where it is.
+    assert!(stdin.as_bytes().windows(MARKER.len()).any(|window| window == MARKER.as_bytes()));
+}
+
+/// X2: through the socket of a running server.
+#[test]
+fn cli_secret_beside_server() {
+    let data = tempfile::tempdir().expect("data");
+    let _server = start_test_server(Path::new(EXAMPLE), data.path());
+    let set = secret(data.path(), &["set", "probe.secret", "--value-stdin"], &format!("{MARKER}\n"));
+    assert_eq!(set.status.code(), Some(0), "{}", text(&set));
+    let listed = answer(&secret(data.path(), &["list"], ""));
+    let entry = listed["result"]["secrets"].as_array().expect("a list").iter().find(|entry| entry["key"] == "probe.secret").cloned();
+    assert_eq!(entry.expect("the entry")["source"], "database", "{listed}");
+    assert_eq!(answer(&secret(data.path(), &["remove", "probe.secret"], ""))["result"], json!({"removed": true}));
+    assert_eq!(answer(&secret(data.path(), &["remove", "probe.secret"], ""))["result"], json!({"removed": false}));
+}
+
+/// X3: a value is never an argument, and no output holds it.
+#[test]
+fn the_value_is_never_an_argument_or_in_output() {
+    let data = tempfile::tempdir().expect("data");
+    let usage = secret(data.path(), &["set", "probe.secret", MARKER], "");
+    assert_eq!(usage.status.code(), Some(2), "{}", text(&usage));
+    assert!(!data.path().join("db").exists(), "a usage error makes nothing");
+    let none = secret(data.path(), &["set", "probe.secret"], "");
+    assert_eq!(none.status.code(), Some(2), "one of --value-stdin and --value-file is needed: {}", text(&none));
+    let file = data.path().join("value.txt");
+    std::fs::write(&file, format!("{MARKER}\n")).expect("the value file");
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).expect("mode");
+    let set = secret(data.path(), &["set", "probe.secret", "--value-file", file.to_str().expect("path")], "");
+    assert_eq!(set.status.code(), Some(0), "{}", text(&set));
+    let listed = secret(data.path(), &["list"], "");
+    assert!(!text(&set).contains(MARKER) && !text(&listed).contains(MARKER));
+    assert!(!text(&set).contains("readable"), "a private file gets no warning: {}", text(&set));
+    // The twin: the value is the one in the file, with its line end removed.
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).expect("mode");
+    let warned = secret(data.path(), &["set", "probe.secret", "--value-file", file.to_str().expect("path")], "");
+    assert_eq!(warned.status.code(), Some(0), "{}", text(&warned));
+    assert!(String::from_utf8_lossy(&warned.stderr).contains("readable"), "a file that others read is warned: {}", text(&warned));
+    assert!(!text(&warned).contains(MARKER));
+}
+
+/// X4: a key that nothing reads is refused with the list of keys.
+#[test]
+fn an_unknown_key() {
+    let data = tempfile::tempdir().expect("data");
+    let output = secret(data.path(), &["set", "nope.key", "--value-stdin"], &format!("{MARKER}\n"));
+    assert_eq!(output.status.code(), Some(1), "{}", text(&output));
+    let failed = answer(&output);
+    assert_eq!(failed["error"]["code"], "invalid_request", "{failed}");
+    assert!(failed["error"]["message"].as_str().expect("message").contains("probe.secret"), "{failed}");
+    assert!(!text(&output).contains(MARKER));
+    let rows = secret(data.path(), &["list"], "");
+    assert_eq!(answer(&rows)["result"]["secrets"], json!([]), "no row was written");
+}
+
+/// X6: the shipped binary has no test key.
+#[test]
+fn the_shipped_binary_has_no_test_key() {
+    let data = tempfile::tempdir().expect("data");
+    let mut command = ferrobase(&["config", "secret", "set", "probe.secret", "--value-stdin", "--public-url", URL, "--json"]);
+    command.args(["--data", data.path().to_str().expect("path")]);
+    let output = run(command, &format!("{MARKER}\n"));
+    assert_eq!(output.status.code(), Some(1), "{}", text(&output));
+    assert_eq!(answer(&output)["error"]["code"], "invalid_request");
+    assert!(!text(&output).contains(MARKER));
+}
+
+/// A stored row whose key the server does not read any more is listed as unknown, and removed by its key.
+#[test]
+fn a_stale_row_is_listed_and_removed() {
+    let data = tempfile::tempdir().expect("data");
+    assert_eq!(secret(data.path(), &["set", "probe.secret", "--value-stdin"], &format!("{MARKER}\n")).status.code(), Some(0));
+    {
+        let conn =
+            ferrobase_data::connection::open_with_flags(data.path().join("db/data.sqlite"), rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
+                .expect("the database");
+        conn.execute("INSERT INTO _secrets (key, value, updated_at, updated_by) VALUES ('old.key', x'0102', 7, 'cli')", []).expect("a row");
+    }
+    let listed = answer(&secret(data.path(), &["list"], ""));
+    let secrets = listed["result"]["secrets"].as_array().expect("a list").clone();
+    let find = |key: &str| secrets.iter().find(|entry| entry["key"] == key).cloned().unwrap_or_else(|| panic!("no {key}: {listed}"));
+    assert_eq!((find("old.key")["unknown"].clone(), find("probe.secret")["unknown"].clone()), (json!(true), json!(false)));
+    assert_eq!(answer(&secret(data.path(), &["remove", "old.key"], ""))["result"], json!({"removed": true}));
+    let after = answer(&secret(data.path(), &["list"], ""));
+    assert!(after["result"]["secrets"].as_array().expect("a list").iter().all(|entry| entry["key"] != "old.key"), "{after}");
+    // A key that is neither registered nor stored is still refused.
+    assert_eq!(answer(&secret(data.path(), &["remove", "old.key"], ""))["error"]["code"], "invalid_request");
+}

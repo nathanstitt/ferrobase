@@ -1045,6 +1045,9 @@ Production cannot stop to change a user or a setting (the owner's answer). So ea
 | `settings.get` | | `{requireMfa}` |
 | `settings.set` | `{key, value}` | `{key, value}` |
 | `events.list` | `{user?, event?, since?, limit?}` | `{events}` |
+| `secret.set` | `{key, value}` (part 1e-1; `value` is scrubbed from the request line the CLI keeps) | `{key, source, updatedAt, updatedBy, hiddenBy, unknown}`; never the value |
+| `secret.remove` | `{key}`: a registered key, or a key that has a stored row | `{removed}` |
+| `secret.list` | | `{secrets}`: each secret key, and each stored row of a key that the server does not read (`unknown`); never a value |
 
 - `user` is an id or an email. The checks of the routes apply, except the check of the actor: the password rules, the name rules, `conflict`, `invalid_role`, and the last-superuser guard.
 - **Errors.** The socket's own codes: `invalid_request` (not one line of JSON, a missing field), `unsupported_version` (`v` is not 1), `unknown_op`, `too_large`, `timeout`, `forbidden` (the uid of the peer). An op answers the codes of section 11.3 that fit it (`not_found`, `conflict`, `weak_password`, `invalid_email`, `invalid_username`, `invalid_role`, `last_superuser`, `busy`, `provider_error`, `storage`), and `key.rotate_master` with `toEnv` has `key_marker_failed` (section 10). The CLI has more, which it makes itself: `server_unreachable`, `server_running` (`reset-secrets` beside a server) and `forbidden` (a socket whose server has another uid).

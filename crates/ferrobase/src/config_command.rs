@@ -3,14 +3,20 @@
 //! `show` changes nothing on disk (spec ruling 38): it makes no data directory and no key file, and opens no database.
 //! It reads the layers as `serve` does, checks them, and prints each key of the registry with its value and its source.
 //! A secret is named with its source and its text is never read here.
-use std::{collections::BTreeSet, path::PathBuf};
+use std::{
+    collections::BTreeSet,
+    os::unix::fs::PermissionsExt as _,
+    path::{Path, PathBuf},
+};
 
 use ferrobase_auth::settings::{AuthSettings, SettingKind};
 use ferrobase_config::{KeySpec, Layers, Place, Raw, Registry, Source};
 use serde_json::{Value, json};
+use zeroize::Zeroizing;
 
 use crate::{
     AuthStart, ServerCodeFlags, ServerCodeSettings,
+    auth_command::{DirectInputs, failure as answer_failure, read_secret_file, read_stdin, scrub_secrets, secure_data, send},
     build_command::{json_line, printable_lines},
     migrate::Outcome,
     serve_settings::{self, ServeGiven, ServeValues},
@@ -25,6 +31,50 @@ pub enum ConfigCommand {
     /// on stderr. With --json stdout holds `{"keys": [{key, value, source}]}`, or `{"ok": false, "error": {code,
     /// message}}`.
     Show {
+        /// The flags of the command.
+        #[command(flatten)]
+        common: ConfigCommon,
+    },
+    /// The stored secrets: the values of the secret keys that no env gives. A value comes from stdin or a file, never
+    /// from an argument, and is never printed. Through the control socket when a server runs on --data, else directly
+    /// (`list` reads the keys and times with no master key and writes nothing). Exit 0: done. Exit 1: an error. Exit 2:
+    /// a usage error.
+    Secret {
+        /// The secret command.
+        #[command(subcommand)]
+        command: SecretCommand,
+    },
+}
+
+/// The commands of `ferrobase config secret`.
+#[derive(Debug, Clone, clap::Subcommand)]
+pub enum SecretCommand {
+    /// Store the value of a secret key. The value is one of stdin (one trailing line feed is removed) and a file.
+    #[command(group(clap::ArgGroup::new("value").required(true).multiple(false).args(["value_stdin", "value_file"])))]
+    Set {
+        /// The flags of the command.
+        #[command(flatten)]
+        common: ConfigCommon,
+        /// The key, such as `mail.smtpPassword`.
+        key: String,
+        /// Read the value from stdin.
+        #[arg(long)]
+        value_stdin: bool,
+        /// Read the value from this file; a warning when the group or others can read it.
+        #[arg(long, value_name = "PATH")]
+        value_file: Option<PathBuf>,
+    },
+    /// Remove the stored value of a key. `{"removed": true}` when a row went.
+    Remove {
+        /// The flags of the command.
+        #[command(flatten)]
+        common: ConfigCommon,
+        /// The key.
+        key: String,
+    },
+    /// List each secret key with its source, and the keys and times of the stored rows; never a value. A stored row
+    /// whose key the server does not read any more is marked unknown.
+    List {
         /// The flags of the command.
         #[command(flatten)]
         common: ConfigCommon,
@@ -76,8 +126,107 @@ enum Entry {
 /// # Errors
 /// None: each failure of a load is in the outcome.
 pub async fn run(command: ConfigCommand, registry: Registry) -> anyhow::Result<Outcome> {
-    let ConfigCommand::Show { common } = command;
-    Ok(match entries(&common, &registry) {
+    match command {
+        ConfigCommand::Show { common } => Ok(show(&common, &registry)),
+        ConfigCommand::Secret { command } => Ok(secret(command, registry).await),
+    }
+}
+
+/// `config secret`: one request of the control socket (or the direct path), then its answer as text or JSON. The value of
+/// a `set` is read into `Zeroizing`, goes in the request line only, and the line is scrubbed after the send. It is never
+/// printed.
+async fn secret(command: SecretCommand, registry: Registry) -> Outcome {
+    let (common, wrote) = match &command {
+        SecretCommand::Set { common, .. } | SecretCommand::Remove { common, .. } => (common, true),
+        SecretCommand::List { common } => (common, false),
+    };
+    let answer = secret_answer(&command, common, registry, wrote).await;
+    let ok = answer["ok"] == true;
+    if common.json {
+        return Outcome { code: u8::from(!ok), stdout: json_line(&answer), stderr: String::new() };
+    }
+    if !ok {
+        let (code, message) = (answer["error"]["code"].as_str().unwrap_or("storage"), answer["error"]["message"].as_str().unwrap_or(""));
+        return Outcome { code: 1, stdout: String::new(), stderr: format!("error: {code}: {}\n", printable_lines(message)) };
+    }
+    Outcome { code: 0, stdout: secret_text(&command, &answer["result"]), stderr: String::new() }
+}
+
+async fn secret_answer(command: &SecretCommand, common: &ConfigCommon, registry: Registry, wrote: bool) -> Value {
+    let mut line = match secret_request(command) {
+        Ok(line) => line,
+        Err(error) => return answer_failure("invalid_request", &format!("{error:#}")),
+    };
+    // Before the lock file or the database can be made; a `list` makes nothing.
+    if wrote && let Err(answer) = secure_data(&common.data) {
+        scrub_secrets(&mut line);
+        return answer;
+    }
+    let inputs = DirectInputs::new(&common.app, &common.public_url, &common.env_file, &common.config, registry);
+    let (answer, _lost) = send(&common.data, &line, &inputs).await;
+    scrub_secrets(&mut line);
+    answer
+}
+
+/// The request line of a secret command. A value comes from stdin or from a file, never from an argument.
+fn secret_request(command: &SecretCommand) -> anyhow::Result<Value> {
+    let (op, args) = match command {
+        SecretCommand::Set { key, value_stdin, value_file, .. } => {
+            let value: Zeroizing<String> = match value_file {
+                Some(path) if !*value_stdin => {
+                    let value = read_secret_file(path, "secret value file")?;
+                    warn_if_shared(path);
+                    value
+                }
+                _ => read_stdin("secret value")?,
+            };
+            ("secret.set", json!({"key": key, "value": value.as_str()}))
+        }
+        SecretCommand::Remove { key, .. } => ("secret.remove", json!({"key": key})),
+        SecretCommand::List { .. } => ("secret.list", json!({})),
+    };
+    Ok(json!({"v": ferrobase_auth::control::VERSION, "op": op, "args": args}))
+}
+
+/// One `warn` line when the group or others can read the file that holds a secret value.
+fn warn_if_shared(path: &Path) {
+    if std::fs::metadata(path).is_ok_and(|meta| meta.permissions().mode() & 0o077 != 0) {
+        tracing::warn!(path = %path.display(), "the secret value file is readable by its group or others: keep it private, and remove it after use");
+    }
+}
+
+/// The text of a successful secret command.
+fn secret_text(command: &SecretCommand, result: &Value) -> String {
+    match command {
+        SecretCommand::Set { key, .. } => format!("stored the secret {}\n", printable_lines(key)),
+        SecretCommand::Remove { key, .. } if result["removed"] == true => format!("removed the secret {}\n", printable_lines(key)),
+        SecretCommand::Remove { key, .. } => format!("no stored value for {}\n", printable_lines(key)),
+        SecretCommand::List { .. } => {
+            result["secrets"].as_array().map(|secrets| secrets.iter().map(secret_line).collect()).unwrap_or_default()
+        }
+    }
+}
+
+/// `<key>: <source>` with the time and the writer of the stored value, what hides it, and a mark for an unknown key.
+fn secret_line(secret: &Value) -> String {
+    let text = |field: &str| secret[field].as_str().map(printable_lines);
+    let mut line =
+        format!("{}: {}", printable_lines(secret["key"].as_str().unwrap_or("")), text("source").unwrap_or_else(|| "not set".into()));
+    if let (Some(at), Some(by)) = (secret["updatedAt"].as_i64(), text("updatedBy")) {
+        line.push_str(&format!("  # stored at {at} (ms) by {by}"));
+    }
+    if let Some(hidden) = text("hiddenBy") {
+        line.push_str(&format!("; the stored value is hidden by {hidden}"));
+    }
+    if secret["unknown"] == true {
+        line.push_str("; unknown: the server does not read this key, remove it");
+    }
+    line.push('\n');
+    line
+}
+
+fn show(common: &ConfigCommon, registry: &Registry) -> Outcome {
+    match entries(common, registry) {
         Ok(entries) => {
             // Exit 0 and read-only still: the defaults of a typo in `--data` look like a live configuration.
             let stderr = if common.data.exists() {
@@ -91,7 +240,7 @@ pub async fn run(command: ConfigCommand, registry: Registry) -> anyhow::Result<O
             Outcome { code: 0, stdout: render(&entries, common.json), stderr }
         }
         Err(error) => failure(&error, common.json),
-    })
+    }
 }
 
 fn failure(error: &anyhow::Error, json: bool) -> Outcome {
