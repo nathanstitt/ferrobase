@@ -9,6 +9,10 @@ fn sender() -> Sender {
     Sender::new("Acme <noreply@a.example>", None).expect("sender")
 }
 
+fn long_address(last_label: usize) -> String {
+    format!("{}@{}.{}.{}", "a".repeat(64), "b".repeat(63), "b".repeat(63), "c".repeat(last_label))
+}
+
 fn mail(subject: &str, text: &str, html: Option<&str>) -> OutgoingMail {
     OutgoingMail {
         to: parse_address("ann@b.example").expect("to"),
@@ -82,10 +86,13 @@ fn m5_sizes() {
     let subject = "s".repeat(513);
     assert_eq!(build(&sender, &mail(&subject, "b", None), ID).unwrap_err(), MessageError::Subject);
     assert_eq!(build(&sender, &mail("", "b", None), ID).unwrap_err(), MessageError::Subject);
-    let local = "a".repeat(MAX_ADDRESS_BYTES + 1 - "@b.example".len());
-    let address = format!("{local}@b.example");
-    assert_eq!(address.len(), MAX_ADDRESS_BYTES + 1);
-    assert_eq!(parse_address(&address).unwrap_err(), MessageError::Address);
+    // Each part is inside the limits of `lettre` (64-byte local part, 63-byte labels): only our own length check refuses it.
+    let long = long_address(62);
+    assert_eq!(long.len(), MAX_ADDRESS_BYTES + 1);
+    assert_eq!(parse_address(&long).unwrap_err(), MessageError::Address);
+    let edge_address = long_address(61);
+    assert_eq!(edge_address.len(), MAX_ADDRESS_BYTES);
+    assert!(parse_address(&edge_address).is_ok());
     // The twin: the limits themselves are accepted.
     let edge = "x".repeat(MIB);
     assert!(build(&sender, &mail(&"s".repeat(512), &edge, None), ID).is_ok());
@@ -124,4 +131,57 @@ fn m7_errors_hold_no_value() {
     let sender_debug = format!("{:?}", sender());
     assert!(sender_debug.contains("a.example"), "{sender_debug}");
     assert!(!sender_debug.contains("noreply") && !sender_debug.contains("Acme"), "{sender_debug}");
+}
+
+#[test]
+fn m8_an_address_is_ascii_without_hidden_characters() {
+    for text in [
+        "ännä@b.example",
+        "ann@bücher.example",
+        "a\u{200b}nn@b.example",
+        "a\u{200d}nn@b.example",
+        "a\u{feff}nn@b.example",
+        "ann@b\u{202e}.example",
+        "a\u{2066}nn@b.example",
+    ] {
+        assert_eq!(parse_address(text).unwrap_err(), MessageError::Address, "{text:?}");
+    }
+    // The twin: an IDN domain in punycode is accepted.
+    assert!(parse_address("ann@xn--bcher-kva.example").is_ok());
+}
+
+#[test]
+fn m9_build_checks_an_address_that_did_not_come_from_parse_address() {
+    use std::str::FromStr;
+    let unchecked = lettre::Address::from_str(&long_address(63)).expect("lettre accepts it");
+    let mut to_long = mail("Hi", "b", None);
+    to_long.to = unchecked.clone();
+    assert_eq!(build(&sender(), &to_long, ID).unwrap_err(), MessageError::Address);
+    let mut reply_long = mail("Hi", "b", None);
+    reply_long.reply_to = Some(unchecked);
+    assert_eq!(build(&sender(), &reply_long, ID).unwrap_err(), MessageError::Address);
+    let mut non_ascii = mail("Hi", "b", None);
+    non_ascii.to = lettre::Address::from_str("ännä@b.example").expect("lettre accepts it");
+    assert_eq!(build(&sender(), &non_ascii, ID).unwrap_err(), MessageError::Address);
+}
+
+#[test]
+fn m10_the_message_id_hex_keeps_order_and_padding() {
+    let id: [u8; 16] = std::array::from_fn(|i| u8::try_from(i).expect("small"));
+    let message = build(&sender(), &mail("Hi", "b", None), id).expect("builds");
+    let text = String::from_utf8(message.formatted()).expect("utf-8");
+    assert!(text.contains("Message-ID: <000102030405060708090a0b0c0d0e0f@a.example>"), "{text}");
+}
+
+#[test]
+fn m11_a_name_and_a_subject_refuse_hidden_characters() {
+    let hidden = ['\u{202a}', '\u{202e}', '\u{2066}', '\u{2069}', '\u{200b}', '\u{200d}', '\u{feff}'];
+    for c in hidden {
+        assert_eq!(parse_mailbox(&format!("Ac{c}me <noreply@a.example>")).unwrap_err(), MessageError::Name, "{c:?}");
+        let err = build(&sender(), &mail(&format!("a{c}b"), "b", None), ID).unwrap_err();
+        assert_eq!(err, MessageError::Subject, "{c:?}");
+    }
+    // The twin: a name and a subject with accents build.
+    assert!(parse_mailbox("Café <noreply@a.example>").is_ok());
+    assert!(build(&sender(), &mail("Réunion", "b", None), ID).is_ok());
 }

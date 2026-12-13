@@ -40,7 +40,8 @@ pub fn parse_address(text: &str) -> Result<Address, MessageError> {
         return Err(MessageError::Address);
     }
     // `is_whitespace` covers the line breaks U+0085, U+2028 and U+2029; `is_control` covers U+0000 to U+001F and U+007F.
-    let refused = |c: char| c.is_control() || c.is_whitespace() || "<>,;\"()".contains(c);
+    // ASCII only (no SMTPUTF8): an IDN domain is given in punycode, and no zero-width or bidi character can get in.
+    let refused = |c: char| !c.is_ascii() || c.is_control() || c.is_whitespace() || "<>,;\"()".contains(c);
     if text.chars().any(refused) {
         return Err(MessageError::Address);
     }
@@ -65,16 +66,27 @@ pub fn parse_mailbox(text: &str) -> Result<Mailbox, MessageError> {
     Ok(Mailbox::new(Some(name.to_owned()), address))
 }
 
-fn is_line_break(c: char) -> bool {
-    c.is_control() || matches!(c, '\u{2028}' | '\u{2029}')
+/// A character that a header text must not hold: a control character, a line or paragraph separator, a zero-width
+/// character or a bidi control (the last two hide or reorder text). The subject check of the templates shares it.
+pub(crate) fn hidden_in_header(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{2028}' | '\u{2029}' | '\u{200b}'..='\u{200d}' | '\u{feff}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+        )
 }
 
 fn name_is_valid(name: &str) -> bool {
-    (1..=MAX_NAME_BYTES).contains(&name.len()) && !name.chars().any(|c| is_line_break(c) || matches!(c, '"' | '<' | '>'))
+    (1..=MAX_NAME_BYTES).contains(&name.len()) && !name.chars().any(|c| hidden_in_header(c) || matches!(c, '"' | '<' | '>'))
 }
 
 fn subject_is_valid(subject: &str) -> bool {
-    (1..=MAX_SUBJECT_BYTES).contains(&subject.len()) && !subject.chars().any(is_line_break)
+    (1..=MAX_SUBJECT_BYTES).contains(&subject.len()) && !subject.chars().any(hidden_in_header)
+}
+
+/// An address that `lettre` built without our checks (`Address::new`, `from_str`) goes through them again.
+fn recheck(address: &Address) -> Result<(), MessageError> {
+    parse_address(address.as_ref()).map(|_| ())
 }
 
 fn hex(bytes: &[u8; 16]) -> String {
@@ -146,6 +158,9 @@ pub fn build(sender: &Sender, mail: &OutgoingMail, id: [u8; 16]) -> Result<lettr
     if mail.text.len() > MAX_PART_BYTES || html_len > MAX_PART_BYTES {
         return Err(MessageError::TooLarge);
     }
+    // The fields of `OutgoingMail` are public: a caller can set an address that skipped `parse_address`.
+    recheck(&mail.to)?;
+    mail.reply_to.as_ref().map_or(Ok(()), recheck)?;
     let reply_to = mail.reply_to.clone().or_else(|| sender.reply_to.clone());
     let mut builder = lettre::Message::builder()
         .from(sender.from.clone())

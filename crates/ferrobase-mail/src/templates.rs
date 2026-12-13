@@ -137,10 +137,9 @@ fn file_error(path: &Path, message: &str) -> TemplateError {
     TemplateError::File { path: path.to_path_buf(), message: message.to_owned() }
 }
 
-/// A character that a subject must not hold: a control character, a line or paragraph separator, or a zero-width
-/// character (it hides text or splits a line in some readers).
+/// A character that a subject must not hold (the check of the message builder).
 fn invisible_in_subject(c: char) -> bool {
-    c.is_control() || matches!(c, '\u{2028}' | '\u{2029}' | '\u{200b}'..='\u{200d}' | '\u{feff}')
+    crate::message::hidden_in_header(c)
 }
 
 /// The fault of a render, from the kind of the error of `minijinja` only: its text can quote a value (ruling 6).
