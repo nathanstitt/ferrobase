@@ -5,8 +5,9 @@ use std::{collections::BTreeMap, os::unix::fs::PermissionsExt, path::Path};
 use ferrobase_auth::{
     envfile,
     secrets::EnvValues,
-    settings::{AuthSettings, SignInWith, Sources},
+    settings::{AuthSettings, SignInWith},
 };
+use ferrobase_config::Layers;
 use serde_json::{Value, json};
 
 const PUBLIC: &str = "https://app.example.test";
@@ -19,19 +20,24 @@ fn map(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
     pairs.iter().map(|(key, value)| ((*key).to_string(), (*value).to_string())).collect()
 }
 
-/// Sources with the public URL as a flag, and the given others.
-fn sources(more_flags: &[(&str, &str)], process: &[(&str, &str)], file: &[(&str, &str)], package_json: Value) -> Sources {
+/// Layers with the public URL as a flag, and the given others. `file` is the `.env` file.
+fn layers(more_flags: &[(&str, &str)], process: &[(&str, &str)], file: &[(&str, &str)], package_json: Value) -> Layers {
     let mut all = flags(&[("http.publicUrl", PUBLIC)]);
     all.extend(flags(more_flags));
-    Sources { flags: all, env: EnvValues::new(map(process), map(file)), package_json }
+    bare(all, EnvValues::new(map(process), map(file)), package_json)
 }
 
-fn load(sources: &Sources) -> AuthSettings {
-    AuthSettings::load(sources).unwrap_or_else(|error| panic!("the settings do not load: {}", error.message))
+/// Layers of exactly the given flags, env and `package.json`.
+fn bare(flags: Vec<(String, String)>, env: EnvValues, package_json: Value) -> Layers {
+    Layers { flags, flag_names: AuthSettings::flag_names(), env, file: None, package_json }
 }
 
-fn refused(sources: &Sources) -> String {
-    match AuthSettings::load(sources) {
+fn load(layers: &Layers) -> AuthSettings {
+    AuthSettings::load(layers, &AuthSettings::test_registry()).unwrap_or_else(|error| panic!("the settings do not load: {}", error.message))
+}
+
+fn refused(layers: &Layers) -> String {
+    match AuthSettings::load(layers, &AuthSettings::test_registry()) {
         Ok(_) => panic!("the settings were taken"),
         Err(error) => error.message,
     }
@@ -46,31 +52,28 @@ fn settings_precedence() {
     let key = "auth.passwordMinLength";
     let env = "FERROBASE_AUTH_PASSWORD_MIN_LENGTH";
     let pkg = package(json!({ "passwordMinLength": 17 }));
-    let all = sources(&[(key, "20")], &[(env, "19")], &[(env, "18")], pkg.clone());
+    let all = layers(&[(key, "20")], &[(env, "19")], &[(env, "18")], pkg.clone());
     assert_eq!(load(&all).password_min_length, 20, "the flag wins");
-    let no_flag = sources(&[], &[(env, "19")], &[(env, "18")], pkg.clone());
+    let no_flag = layers(&[], &[(env, "19")], &[(env, "18")], pkg.clone());
     assert_eq!(load(&no_flag).password_min_length, 19, "the process env wins over the .env file");
-    let no_process = sources(&[], &[], &[(env, "18")], pkg.clone());
+    let no_process = layers(&[], &[], &[(env, "18")], pkg.clone());
     assert_eq!(load(&no_process).password_min_length, 18, "the .env file wins over package.json");
-    let only_package = sources(&[], &[], &[], pkg);
+    let only_package = layers(&[], &[], &[], pkg);
     assert_eq!(load(&only_package).password_min_length, 17, "package.json wins over the default");
-    assert_eq!(load(&sources(&[], &[], &[], Value::Null)).password_min_length, 12, "the default");
+    assert_eq!(load(&layers(&[], &[], &[], Value::Null)).password_min_length, 12, "the default");
     // A list from each source.
-    let roles = sources(&[], &[("FERROBASE_AUTH_ROLES", "owner, admin,member")], &[], package(json!({ "roles": ["x"] })));
+    let roles = layers(&[], &[("FERROBASE_AUTH_ROLES", "owner, admin,member")], &[], package(json!({ "roles": ["x"] })));
     assert_eq!(load(&roles).roles, ["owner", "admin", "member"]);
-    assert_eq!(load(&sources(&[], &[], &[], package(json!({ "roles": ["owner", "member"] })))).roles, ["owner", "member"]);
+    assert_eq!(load(&layers(&[], &[], &[], package(json!({ "roles": ["owner", "member"] })))).roles, ["owner", "member"]);
     // The public URL from the environment, when no flag gives it.
-    let from_env = Sources {
-        flags: Vec::new(),
-        env: EnvValues::new(map(&[("FERROBASE_HTTP_PUBLIC_URL", "https://env.example.test")]), BTreeMap::new()),
-        package_json: Value::Null,
-    };
+    let from_env =
+        bare(Vec::new(), EnvValues::new(map(&[("FERROBASE_HTTP_PUBLIC_URL", "https://env.example.test")]), BTreeMap::new()), Value::Null);
     assert_eq!(load(&from_env).public_url.as_str(), "https://env.example.test/");
 }
 
 #[test]
 fn the_public_url_is_required_and_is_an_origin() {
-    let none = Sources { flags: Vec::new(), env: EnvValues::default(), package_json: Value::Null };
+    let none = bare(Vec::new(), EnvValues::default(), Value::Null);
     let message = refused(&none);
     assert!(message.contains("--public-url") && message.contains("FERROBASE_HTTP_PUBLIC_URL"), "{message}");
     for bad in [
@@ -80,15 +83,14 @@ fn the_public_url_is_required_and_is_an_origin() {
         "https://app.example.test/?q=1",
         "https://u@app.example.test",
     ] {
-        let sources = Sources { flags: flags(&[("http.publicUrl", bad)]), env: EnvValues::default(), package_json: Value::Null };
-        let message = refused(&sources);
+        let layers = bare(flags(&[("http.publicUrl", bad)]), EnvValues::default(), Value::Null);
+        let message = refused(&layers);
         assert!(message.contains("http.publicUrl") && message.contains("--public-url"), "{bad}: {message}");
     }
     for good in ["https://app.example.test", "https://app.example.test/", "http://localhost:4200", "https://app.example.test:8443"] {
-        let sources = Sources { flags: flags(&[("http.publicUrl", good)]), env: EnvValues::default(), package_json: Value::Null };
-        load(&sources);
+        load(&bare(flags(&[("http.publicUrl", good)]), EnvValues::default(), Value::Null));
     }
-    let settings = load(&sources(&[], &[], &[], Value::Null));
+    let settings = load(&layers(&[], &[], &[], Value::Null));
     assert_eq!(settings.public_origin(), "https://app.example.test");
     assert_eq!(settings.issuer_name, "app.example.test", "the issuer name defaults to the host of the public URL");
 }
@@ -149,13 +151,13 @@ fn settings_env_names() {
     }
     // An unknown name of the two sections stops the load and is named, from each env source.
     for name in ["FERROBASE_AUTH_X", "FERROBASE_HTTP_X"] {
-        for source in [sources(&[], &[(name, "1")], &[], Value::Null), sources(&[], &[], &[(name, "1")], Value::Null)] {
+        for source in [layers(&[], &[(name, "1")], &[], Value::Null), layers(&[], &[], &[(name, "1")], Value::Null)] {
             let message = refused(&source);
             assert!(message.contains(name), "{message}");
         }
     }
     // The positive control: a provider secret and a name of another section are not settings and stop nothing.
-    load(&sources(&[], &[("FERROBASE_AUTH_PROVIDER_GOOGLE_CLIENT_SECRET", "s"), ("FERROBASE_OTHER", "1")], &[], Value::Null));
+    load(&layers(&[], &[("FERROBASE_AUTH_PROVIDER_GOOGLE_CLIENT_SECRET", "s"), ("FERROBASE_OTHER", "1")], &[], Value::Null));
 }
 
 #[test]
@@ -212,7 +214,7 @@ fn settings_defaults() {
         assert_eq!((setting.key, setting.default), (*key, *default), "row {row}");
         assert_eq!(setting.from_package_json, !key.starts_with("http.") || *key == "http.csp", "row {row}: package.json");
     }
-    let s = load(&sources(&[], &[], &[], Value::Null));
+    let s = load(&layers(&[], &[], &[], Value::Null));
     assert!(s.trusted_proxies.is_empty());
     assert_eq!(s.sign_in_with, SignInWith::Email);
     assert_eq!(
@@ -264,39 +266,39 @@ fn settings_bounds() {
     ];
     for (key, bad, good) in cases {
         // From a flag: the message names the key and the flag.
-        let message = refused(&sources(&[(key, bad)], &[], &[], Value::Null));
+        let message = refused(&layers(&[(key, bad)], &[], &[], Value::Null));
         assert!(message.contains(key) && message.contains("--set"), "{key}={bad}: {message}");
-        load(&sources(&[(key, good)], &[], &[], Value::Null));
+        load(&layers(&[(key, good)], &[], &[], Value::Null));
         // From the process env: the message names the variable.
         let name = AuthSettings::env_name(key);
-        let message = refused(&sources(&[], &[(&name, bad)], &[], Value::Null));
+        let message = refused(&layers(&[], &[(&name, bad)], &[], Value::Null));
         assert!(message.contains(key) && message.contains(&name) && message.contains("process"), "{key}={bad}: {message}");
-        load(&sources(&[], &[(&name, good)], &[], Value::Null));
+        load(&layers(&[], &[(&name, good)], &[], Value::Null));
     }
     // From package.json: the message names the place in package.json.
-    let message = refused(&sources(&[], &[], &[], package(json!({ "otp": { "minutes": 11 } }))));
+    let message = refused(&layers(&[], &[], &[], package(json!({ "otp": { "minutes": 11 } }))));
     assert!(message.contains("auth.otp.minutes") && message.contains("package.json"), "{message}");
-    load(&sources(&[], &[], &[], package(json!({ "otp": { "minutes": 10 } }))));
+    load(&layers(&[], &[], &[], package(json!({ "otp": { "minutes": 10 } }))));
     // A native return template needs a scheme with a period.
     let key = "auth.urls.oauthReturnNative";
-    let message = refused(&sources(&[(key, "myapp:/oauth#code={token}")], &[], &[], Value::Null));
+    let message = refused(&layers(&[(key, "myapp:/oauth#code={token}")], &[], &[], Value::Null));
     assert!(message.contains(key), "{message}");
-    load(&sources(&[(key, "com.example.app:/oauth#code={token}")], &[], &[], Value::Null));
+    load(&layers(&[(key, "com.example.app:/oauth#code={token}")], &[], &[], Value::Null));
     // A mail template has the origin of the public URL.
-    let message = refused(&sources(&[("auth.urls.invite", "https://evil.example.test/i#t={token}")], &[], &[], Value::Null));
+    let message = refused(&layers(&[("auth.urls.invite", "https://evil.example.test/i#t={token}")], &[], &[], Value::Null));
     assert!(message.contains("auth.urls.invite"), "{message}");
-    load(&sources(&[("auth.urls.invite", "https://app.example.test/i#t={token}")], &[], &[], Value::Null));
+    load(&layers(&[("auth.urls.invite", "https://app.example.test/i#t={token}")], &[], &[], Value::Null));
     // An unknown key, from --set and from package.json.
-    let message = refused(&sources(&[("auth.nope", "1")], &[], &[], Value::Null));
+    let message = refused(&layers(&[("auth.nope", "1")], &[], &[], Value::Null));
     assert!(message.contains("auth.nope"), "{message}");
-    let message = refused(&sources(&[], &[], &[], package(json!({ "nope": 1 }))));
+    let message = refused(&layers(&[], &[], &[], package(json!({ "nope": 1 }))));
     assert!(message.contains("auth.nope") && message.contains("package.json"), "{message}");
     // The first role must be one of the roles; so must each manager role.
-    let message = refused(&sources(&[("auth.roles", "owner,member"), ("auth.firstRole", "admin")], &[], &[], Value::Null));
+    let message = refused(&layers(&[("auth.roles", "owner,member"), ("auth.firstRole", "admin")], &[], &[], Value::Null));
     assert!(message.contains("auth.firstRole"), "{message}");
-    let message = refused(&sources(&[("auth.roles", "owner,member"), ("auth.managerRoles", "admin")], &[], &[], Value::Null));
+    let message = refused(&layers(&[("auth.roles", "owner,member"), ("auth.managerRoles", "admin")], &[], &[], Value::Null));
     assert!(message.contains("auth.managerRoles"), "{message}");
-    let settings = load(&sources(
+    let settings = load(&layers(
         &[("auth.roles", "owner,admin,member"), ("auth.firstRole", "owner"), ("auth.managerRoles", "owner,admin")],
         &[],
         &[],
@@ -305,11 +307,11 @@ fn settings_bounds() {
     assert_eq!((settings.first_role.as_str(), settings.manager_roles.len()), ("owner", 2));
     assert_eq!((settings.role_rank("owner"), settings.role_rank("member"), settings.role_rank("guest")), (0, 2, 3));
     // A key given two times by flags is refused; a list key takes each.
-    let message = refused(&sources(&[("auth.otp.minutes", "5"), ("auth.otp.minutes", "6")], &[], &[], Value::Null));
+    let message = refused(&layers(&[("auth.otp.minutes", "5"), ("auth.otp.minutes", "6")], &[], &[], Value::Null));
     assert!(message.contains("auth.otp.minutes"), "{message}");
-    let proxies = load(&sources(&[("http.trustedProxy", "10.0.0.0/8"), ("http.trustedProxy", "fd00::/8")], &[], &[], Value::Null));
+    let proxies = load(&layers(&[("http.trustedProxy", "10.0.0.0/8"), ("http.trustedProxy", "fd00::/8")], &[], &[], Value::Null));
     assert_eq!(proxies.trusted_proxies.len(), 2);
-    let message = refused(&sources(&[("http.trustedProxy", "10.0.0.0/33")], &[], &[], Value::Null));
+    let message = refused(&layers(&[("http.trustedProxy", "10.0.0.0/33")], &[], &[], Value::Null));
     assert!(message.contains("--trusted-proxy"), "{message}");
     // The content security policy: no unsafe script source, and no change of the fixed directives.
     for bad in [
@@ -318,21 +320,21 @@ fn settings_bounds() {
         json!({ "frame-ancestors": ["https://x"] }),
         json!({ "img-src": "x" }),
     ] {
-        let message = refused(&sources(&[], &[], &[], json!({ "ferrobase": { "http": { "csp": bad } } })));
+        let message = refused(&layers(&[], &[], &[], json!({ "ferrobase": { "http": { "csp": bad } } })));
         assert!(message.contains("http.csp"), "{message}");
     }
-    let csp = load(&sources(&[], &[], &[], json!({ "ferrobase": { "http": { "csp": { "img-src": ["https://images.example.test"] } } } })));
+    let csp = load(&layers(&[], &[], &[], json!({ "ferrobase": { "http": { "csp": { "img-src": ["https://images.example.test"] } } } })));
     assert_eq!(csp.csp["img-src"], ["https://images.example.test"]);
 }
 
 #[test]
 fn secrets_not_in_package_json() {
-    let message = refused(&sources(&[], &[], &[], package(json!({ "secretKey": "x" }))));
+    let message = refused(&layers(&[], &[], &[], package(json!({ "secretKey": "x" }))));
     assert!(message.contains("secretKey") && message.contains("package.json"), "{message}");
     assert!(!message.contains("\"x\""), "the message holds the secret: {message}");
-    let message = refused(&sources(&[("secretKey", "x")], &[], &[], Value::Null));
+    let message = refused(&layers(&[("secretKey", "x")], &[], &[], Value::Null));
     assert!(message.contains("secretKey") && message.contains("--set"), "{message}");
-    let message = refused(&sources(&[("auth.provider.google.clientSecret", "x")], &[], &[], Value::Null));
+    let message = refused(&layers(&[("auth.provider.google.clientSecret", "x")], &[], &[], Value::Null));
     assert!(message.contains("clientSecret"), "{message}");
 }
 
@@ -347,13 +349,13 @@ fn provider_secret_sources() {
         json!({ "provider": { "clientSecret": "MARKs" } }),
         json!({ "clientSecret": "MARKs" }),
     ] {
-        let message = refused(&sources(&[], &[], &[], package(auth.clone())));
+        let message = refused(&layers(&[], &[], &[], package(auth.clone())));
         assert!(message.contains("clientSecret") && message.contains("package.json"), "{auth}: {message}");
         assert!(!message.contains("MARK"), "the message holds the secret: {message}");
     }
-    let message = refused(&sources(&[("auth.providers.google.clientSecret", "MARKs")], &[], &[], Value::Null));
+    let message = refused(&layers(&[("auth.providers.google.clientSecret", "MARKs")], &[], &[], Value::Null));
     assert!(message.contains("clientSecret") && message.contains("--set") && !message.contains("MARK"), "{message}");
-    let loaded = load(&sources(
+    let loaded = load(&layers(
         &[],
         &[("FERROBASE_AUTH_PROVIDER_GOOGLE_CLIENT_SECRET", "from-process")],
         &[("FERROBASE_AUTH_PROVIDER_GOOGLE_CLIENT_SECRET", "from-file"), ("FERROBASE_AUTH_PROVIDER_MY_IDP_CLIENT_SECRET", "idp")],
@@ -365,21 +367,21 @@ fn provider_secret_sources() {
     assert!(!format!("{loaded:?}").contains("from-process"), "the Debug text holds no secret");
     assert_eq!(AuthSettings::provider_secret_env("my_idp"), "FERROBASE_AUTH_PROVIDER_MY_IDP_CLIENT_SECRET");
     for name in ["FERROBASE_AUTH_PROVIDER__CLIENT_SECRET", "FERROBASE_AUTH_PROVIDER_9X_CLIENT_SECRET"] {
-        let message = refused(&sources(&[], &[(name, "MARKs")], &[], Value::Null));
+        let message = refused(&layers(&[], &[(name, "MARKs")], &[], Value::Null));
         assert!(message.contains(name) && !message.contains("MARK"), "{message}");
     }
     // The positive control: with no secret anywhere, the settings load.
-    assert!(load(&sources(&[], &[], &[], package(json!({})))).provider_secrets.is_empty());
+    assert!(load(&layers(&[], &[], &[], package(json!({})))).provider_secrets.is_empty());
 }
 
 #[test]
 fn deployment_values_not_in_package_json() {
     for http in [json!({ "publicUrl": "https://other.example.test" }), json!({ "trustedProxy": ["10.0.0.0/8"] })] {
-        let message = refused(&sources(&[], &[], &[], json!({ "ferrobase": { "http": http } })));
+        let message = refused(&layers(&[], &[], &[], json!({ "ferrobase": { "http": http } })));
         assert!(message.contains("package.json") && message.contains("http."), "{message}");
     }
     // The positive control: http.csp may be in package.json.
-    load(&sources(&[], &[], &[], json!({ "ferrobase": { "http": { "csp": {} } } })));
+    load(&layers(&[], &[], &[], json!({ "ferrobase": { "http": { "csp": {} } } })));
 }
 
 fn write(path: &Path, text: &str, mode: u32) {
@@ -431,8 +433,8 @@ fn env_file_rules() {
 // ---- The settings review of Task 4 ----
 
 /// A CSP for `script-src` with the one source `item`, in package.json.
-fn script_src(item: &str) -> Sources {
-    sources(&[], &[], &[], json!({ "ferrobase": { "http": { "csp": { "script-src": [item] } } } }))
+fn script_src(item: &str) -> Layers {
+    layers(&[], &[], &[], json!({ "ferrobase": { "http": { "csp": { "script-src": [item] } } } }))
 }
 
 /// Settings review 1: CSP keywords have no case, and `script-src` takes only `'self'`, hashes and https hosts.
@@ -467,7 +469,7 @@ fn csp_script_src_takes_only_self_hashes_and_https_hosts() {
         assert_eq!(settings.csp["script-src"], [item], "{item}");
     }
     // Another directive keeps its wider sources.
-    let images = load(&sources(&[], &[], &[], json!({ "ferrobase": { "http": { "csp": { "img-src": ["data:", "https:"] } } } })));
+    let images = load(&layers(&[], &[], &[], json!({ "ferrobase": { "http": { "csp": { "img-src": ["data:", "https:"] } } } })));
     assert_eq!(images.csp["img-src"], ["data:", "https:"]);
 }
 
@@ -477,7 +479,7 @@ fn csp_sources_with_control_characters_or_separators_are_refused() {
     for item in ["https://a.example.test\u{7}", "https://a.example.test\u{7f}", "'self'\"", "https://a.example.test;", "https://a,b"] {
         for directive in ["img-src", "script-src"] {
             let package = json!({ "ferrobase": { "http": { "csp": { directive: [item] } } } });
-            let message = refused(&sources(&[], &[], &[], package));
+            let message = refused(&layers(&[], &[], &[], package));
             assert!(message.contains("http.csp"), "{directive} {item:?}: {message}");
         }
     }
@@ -491,13 +493,13 @@ fn csp_sources_are_printable_ascii_only() {
     {
         for directive in ["img-src", "script-src"] {
             let package = json!({ "ferrobase": { "http": { "csp": { directive: [item] } } } });
-            let message = refused(&sources(&[], &[], &[], package));
+            let message = refused(&layers(&[], &[], &[], package));
             assert!(message.contains("http.csp"), "{directive} {item:?}: {message}");
         }
     }
     // The positive control: a printable ASCII source.
     let package = json!({ "ferrobase": { "http": { "csp": { "img-src": ["https://cdn.example.test/"] } } } });
-    assert_eq!(load(&sources(&[], &[], &[], package)).csp["img-src"], ["https://cdn.example.test/"]);
+    assert_eq!(load(&layers(&[], &[], &[], package)).csp["img-src"], ["https://cdn.example.test/"]);
 }
 
 /// Settings review 4: each template and URL is stored as the URL parser gives it, and refuses user info, control
@@ -505,10 +507,10 @@ fn csp_sources_are_printable_ascii_only() {
 #[test]
 fn templates_and_urls_are_stored_parsed_and_refuse_odd_text() {
     let key = "auth.urls.reset";
-    let settings = load(&sources(&[(key, "HTTPS://APP.example.test/reset#token={token}")], &[], &[], Value::Null));
+    let settings = load(&layers(&[(key, "HTTPS://APP.example.test/reset#token={token}")], &[], &[], Value::Null));
     assert_eq!(settings.urls.reset.as_deref(), Some("https://app.example.test/reset#token={token}"));
     let native = "auth.urls.oauthReturnNative";
-    let settings = load(&sources(&[(native, "com.example.app:/oauth#code={token}")], &[], &[], Value::Null));
+    let settings = load(&layers(&[(native, "com.example.app:/oauth#code={token}")], &[], &[], Value::Null));
     assert_eq!(settings.urls.oauth_return_native.as_deref(), Some("com.example.app:/oauth#code={token}"));
     for bad in [
         "https://u:p@app.example.test/reset#token={token}",
@@ -518,18 +520,17 @@ fn templates_and_urls_are_stored_parsed_and_refuse_odd_text() {
         "https://app.example.test\\reset#token={token}",
         "https://app.example.test/reset#token={token}\n",
     ] {
-        let message = refused(&sources(&[(key, bad)], &[], &[], Value::Null));
+        let message = refused(&layers(&[(key, bad)], &[], &[], Value::Null));
         assert!(message.contains(key), "{bad:?}: {message}");
     }
     for bad in
         ["com.example.app://u@x/oauth#code={token}", "com.example.app:/o\\auth#code={token}", "com.example.app:/o\tauth#code={token}"]
     {
-        let message = refused(&sources(&[(native, bad)], &[], &[], Value::Null));
+        let message = refused(&layers(&[(native, bad)], &[], &[], Value::Null));
         assert!(message.contains(native), "{bad:?}: {message}");
     }
     for bad in ["https://app.example.test\\", "https://app.exa\tmple.test", "https://app.example.test\u{0}"] {
-        let sources = Sources { flags: flags(&[("http.publicUrl", bad)]), env: EnvValues::default(), package_json: Value::Null };
-        let message = refused(&sources);
+        let message = refused(&bare(flags(&[("http.publicUrl", bad)]), EnvValues::default(), Value::Null));
         assert!(message.contains("http.publicUrl"), "{bad:?}: {message}");
     }
 }
@@ -538,29 +539,29 @@ fn templates_and_urls_are_stored_parsed_and_refuse_odd_text() {
 #[test]
 fn the_issuer_name_refuses_control_characters() {
     for bad in ["Example\u{1b}[31m", "Exa\nmple", "Example\u{7f}", "Ex\u{85}ample"] {
-        let message = refused(&sources(&[("auth.issuerName", bad)], &[], &[], Value::Null));
+        let message = refused(&layers(&[("auth.issuerName", bad)], &[], &[], Value::Null));
         assert!(message.contains("auth.issuerName"), "{bad:?}: {message}");
     }
-    assert_eq!(load(&sources(&[("auth.issuerName", "Example Notes")], &[], &[], Value::Null)).issuer_name, "Example Notes");
+    assert_eq!(load(&layers(&[("auth.issuerName", "Example Notes")], &[], &[], Value::Null)).issuer_name, "Example Notes");
 }
 
 /// Settings review 10: a trusted proxy range that holds each address is named for the warning at start, and an
 /// unknown key under `ferrobase` of package.json stops the load.
 #[test]
 fn open_proxy_ranges_are_named_and_unknown_package_keys_are_refused() {
-    let wide = load(&sources(
+    let wide = load(&layers(
         &[("http.trustedProxy", "0.0.0.0/0"), ("http.trustedProxy", "::/0"), ("http.trustedProxy", "10.0.0.0/8")],
         &[],
         &[],
         Value::Null,
     ));
     assert_eq!(wide.open_trusted_proxies(), ["0.0.0.0/0", "::/0"]);
-    assert!(load(&sources(&[("http.trustedProxy", "10.0.0.0/8")], &[], &[], Value::Null)).open_trusted_proxies().is_empty());
-    let message = refused(&sources(&[], &[], &[], json!({ "ferrobase": { "nope": 1 } })));
+    assert!(load(&layers(&[("http.trustedProxy", "10.0.0.0/8")], &[], &[], Value::Null)).open_trusted_proxies().is_empty());
+    let message = refused(&layers(&[], &[], &[], json!({ "ferrobase": { "nope": 1 } })));
     assert!(message.contains("package.json") && message.contains("ferrobase.nope"), "{message}");
     // The positive control: the keys that other parts of Ferrobase read.
     let known = json!({ "ferrobase": { "auth": {}, "http": {}, "reactCompiler": false, "nativeAppName": "Notes", "nativeFiles": {} } });
-    load(&sources(&[], &[], &[], known));
+    load(&layers(&[], &[], &[], known));
 }
 
 /// Settings review 9: the `.env` file is opened one time and checked on the open file, as the key file is: no
@@ -621,14 +622,60 @@ fn apple_key_on_one_line_of_the_env_file() {
     let file = data.join(".env");
     write(&file, &format!("FERROBASE_AUTH_PROVIDER_APPLE_CLIENT_SECRET=\"{one_line}\"\n"), 0o600);
     let read = envfile::read(&file, &app, None).expect("the file is read");
-    let settings = load(&Sources {
-        flags: flags(&[("http.publicUrl", PUBLIC)]),
-        env: EnvValues::new(BTreeMap::new(), read),
-        package_json: Value::Null,
-    });
+    let settings = load(&bare(flags(&[("http.publicUrl", PUBLIC)]), EnvValues::new(BTreeMap::new(), read), Value::Null));
     let secret = settings.provider_secrets.get("apple").expect("the secret of the provider apple");
     assert_eq!(secret.as_str(), one_line, "the value as it is in the file");
     let signed = ferrobase_auth::oidc::apple::client_secret("TEAM123456", "KEY7654321", "com.example.app.web", secret, 1_700_000_000_000)
         .expect("the key of one line signs");
     assert_eq!(signed.split('.').count(), 3);
+}
+
+/// A configuration file with `text`, mode 0600.
+fn config_file(dir: &Path, text: &str) -> ferrobase_config::ConfigFile {
+    let path = dir.join("ferrobase.toml");
+    std::fs::write(&path, text).unwrap();
+    std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+    ferrobase_config::ConfigFile::read(&path).unwrap()
+}
+
+#[test]
+fn the_configuration_file_is_between_dotenv_and_package_json() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut layers = layers(&[], &[], &[], package(json!({"passwordMinLength": 30})));
+    layers.flags.retain(|(key, _)| key != "http.publicUrl");
+    layers.file = Some(config_file(dir.path(), "[auth]\npasswordMinLength = 20\n[http]\npublicUrl = \"https://file.example\"\n"));
+    let settings = load(&layers);
+    assert_eq!(settings.password_min_length, 20);
+    assert_eq!(settings.public_url.as_str(), "https://file.example/");
+    layers.env = EnvValues::new(map(&[]), map(&[("FERROBASE_AUTH_PASSWORD_MIN_LENGTH", "25")]));
+    assert_eq!(load(&layers).password_min_length, 25);
+}
+
+#[test]
+fn a_secret_of_auth_in_the_file_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut layers = layers(&[], &[], &[], Value::Null);
+    layers.file = Some(config_file(dir.path(), "[auth.providers.google]\nclientSecret = \"fb-marker-client-secret-7c22\"\n"));
+    let message = refused(&layers);
+    assert!(message.contains("auth.providers.google.clientSecret") && !message.contains("fb-marker-client-secret-7c22"), "{message}");
+    assert!(message.contains("ferrobase.toml"), "{message}");
+}
+
+#[test]
+fn the_csp_in_the_file_is_one_json_string() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut layers = layers(&[], &[], &[], Value::Null);
+    layers.file = Some(config_file(dir.path(), "[http]\ncsp = '{\"img-src\": [\"https://img.example\"]}'\n"));
+    assert_eq!(load(&layers).csp["img-src"], vec!["https://img.example".to_string()]);
+}
+
+#[test]
+fn a_list_of_the_file_for_a_key_of_one_value_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut layers = layers(&[], &[], &[], Value::Null);
+    layers.file = Some(config_file(dir.path(), "[auth]\nsignInWith = [\"email\", \"username\"]\n"));
+    let message = refused(&layers);
+    assert!(message.contains("auth.signInWith") && message.contains("one value"), "{message}");
+    layers.file = Some(config_file(dir.path(), "[auth]\nroles = [\"owner\", \"member\"]\n"));
+    assert_eq!(load(&layers).roles, ["owner", "member"], "the twin: a list key takes an array");
 }

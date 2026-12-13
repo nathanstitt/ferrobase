@@ -1,12 +1,14 @@
 //! The start-time settings of `serve` (spec section 24).
 //!
-//! A setting comes from the first source that has it: a flag of `serve` (`--public-url`, `--trusted-proxy`, or
-//! `--set <key>=<value>`), the process env, the `.env` file, the key `"ferrobase"` of the app's `package.json`, then
-//! the default. A wrong value, an unknown key and an unknown `FERROBASE_AUTH_*` or `FERROBASE_HTTP_*` name stop the
-//! start, with a message that names the key and the source. A secret is never read from `package.json` or `--set`,
-//! and a deployment value (`http.publicUrl`, `http.trustedProxy`) is never read from `package.json`.
+//! A setting comes from the first layer that has it (`ferrobase-config`, spec 5.2): a flag of `serve` (`--public-url`,
+//! `--trusted-proxy`, or `--set <key>=<value>`), the process env, the `.env` file, the configuration file, the key
+//! `"ferrobase"` of the app's `package.json`, then the default. A wrong value, an unknown key and an unknown
+//! `FERROBASE_AUTH_*` or `FERROBASE_HTTP_*` name stop the start, with a message that names the key and the source. A
+//! secret is never read from `package.json`, the configuration file or `--set`, and a deployment value
+//! (`http.publicUrl`, `http.trustedProxy`) is never read from `package.json`.
 use std::{collections::BTreeMap, fmt};
 
+use ferrobase_config::{KeySpec, Layers, Place, Raw, Registry, Source};
 use ipnet::IpNet;
 use serde_json::Value;
 use url::Url;
@@ -17,18 +19,6 @@ use crate::{
     links::Template,
     secrets::{EnvSource, EnvValues},
 };
-
-/// The sources of the settings.
-#[derive(Debug, Clone, Default)]
-pub struct Sources {
-    /// The flags of `serve`, as (key, value): `--public-url` is `http.publicUrl`, `--trusted-proxy` is
-    /// `http.trustedProxy` (one pair for each), and `--set key=value` is (key, value).
-    pub flags: Vec<(String, String)>,
-    /// The `FERROBASE_` values of the process env and of the `.env` file.
-    pub env: EnvValues,
-    /// The app's `package.json`, or `Null` when it has none.
-    pub package_json: Value,
-}
 
 /// The type and the rule of a setting's value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -214,38 +204,6 @@ pub struct AuthUrls {
     pub oauth_return_native: Option<Template>,
 }
 
-/// Where a value came from.
-#[derive(Debug, Clone)]
-enum Source {
-    Flag(&'static str),
-    Env(String, EnvSource),
-    Package(&'static str),
-    Default,
-}
-
-impl Source {
-    fn describe(&self) -> String {
-        match self {
-            Source::Flag("http.publicUrl") => "the flag --public-url".to_string(),
-            Source::Flag("http.trustedProxy") => "the flag --trusted-proxy".to_string(),
-            Source::Flag(key) => format!("the flag --set {key}"),
-            Source::Env(name, EnvSource::Process) => format!("{name} of the process environment"),
-            Source::Env(name, EnvSource::File) => format!("{name} of the .env file"),
-            Source::Package(key) => format!("package.json ferrobase.{key}"),
-            Source::Default => "the default".to_string(),
-        }
-    }
-}
-
-/// A value as a source gives it.
-#[derive(Debug, Clone)]
-enum Raw {
-    /// The text of a flag, of the env or of the default; or the texts of a repeated flag.
-    Texts(Vec<String>),
-    /// A value of `package.json`.
-    Json(Value),
-}
-
 /// A parsed value.
 #[derive(Debug, Clone)]
 enum Parsed {
@@ -260,7 +218,7 @@ enum Parsed {
 }
 
 fn problem(key: &str, source: &Source, what: impl std::fmt::Display) -> AuthError {
-    AuthError::storage(format!("the setting {key} ({}): {what}", source.describe()))
+    AuthError::storage(format!("the setting {key} ({}): {what}", source.describe(key)))
 }
 
 /// True for a role name: `[a-z][a-z0-9_]*`, at most 32 characters.
@@ -358,13 +316,46 @@ impl AuthSettings {
     /// `storage`, with a message that names the key and the source: a value of a wrong type or out of its range, an
     /// unknown key, an unknown `FERROBASE_AUTH_*` or `FERROBASE_HTTP_*` name, a secret in `package.json` or `--set`, a
     /// deployment value in `package.json`, and a missing public URL.
-    pub fn load(sources: &Sources) -> AuthResult<AuthSettings> {
-        let raw = collect(sources)?;
-        let provider_secrets = provider_secrets(&sources.env)?;
+    pub fn load(layers: &Layers, registry: &Registry) -> AuthResult<AuthSettings> {
+        check_secret_names(layers)?;
+        check_package_shape(&layers.package_json)?;
+        layers.check(registry).map_err(|error| AuthError::storage(error.message))?;
+        let raw = |key: &str| layers.raw(registry, key);
+        Self::from_raw(&raw, provider_secrets(&layers.env)?)
+    }
+
+    /// The `KeySpec` of each key of [`Self::KEYS`].
+    pub fn key_specs() -> impl Iterator<Item = KeySpec> {
+        Self::KEYS.iter().map(|setting| KeySpec {
+            key: setting.key,
+            place: if setting.from_package_json { Place::Start } else { Place::Deployment },
+            repeat: setting.key == "http.trustedProxy",
+        })
+    }
+
+    /// The named flags of `serve` for the keys of auth, by key: the layers name the flag in a message.
+    #[must_use]
+    pub fn flag_names() -> BTreeMap<String, String> {
+        [("http.publicUrl", "--public-url"), ("http.trustedProxy", "--trusted-proxy")]
+            .into_iter()
+            .map(|(key, flag)| (key.to_string(), flag.to_string()))
+            .collect()
+    }
+
+    /// The registry of the keys of auth and the family of the provider secrets.
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn test_registry() -> Registry {
+        let mut registry = Registry::new(Self::key_specs()).unwrap_or_else(|error| panic!("{}", error.message));
+        registry.allow_env_family(PROVIDER_SECRET_PREFIX, PROVIDER_SECRET_SUFFIX);
+        registry
+    }
+
+    fn from_raw(raw: &dyn Fn(&str) -> Option<(Raw, Source)>, provider_secrets: ProviderSecrets) -> AuthResult<AuthSettings> {
         let mut parsed: BTreeMap<&'static str, Parsed> = BTreeMap::new();
         // The public URL first: the templates and the issuer name depend on it.
-        let public = match raw.get("http.publicUrl") {
-            Some((value, source)) => parse_public_url(value, source)?,
+        let public = match raw("http.publicUrl") {
+            Some((value, source)) => parse_public_url(&value, &source)?,
             None => {
                 // A missing input of the operator, not a storage failure (review 11, item 6).
                 return Err(AuthError::new(
@@ -379,8 +370,8 @@ impl AuthSettings {
             if setting.key == "http.publicUrl" {
                 continue;
             }
-            let (value, source) = match raw.get(setting.key) {
-                Some((value, source)) => (value.clone(), source.clone()),
+            let (value, source) = match raw(setting.key) {
+                Some(found) => found,
                 None => {
                     (Raw::Texts(if setting.default.is_empty() { Vec::new() } else { vec![setting.default.to_string()] }), Source::Default)
                 }
@@ -465,7 +456,7 @@ impl AuthSettings {
             provider_secrets,
         };
         if settings.session_idle_days > settings.session_max_days {
-            let source = raw.get("auth.sessionIdleDays").map_or(Source::Default, |(_, source)| source.clone());
+            let source = raw("auth.sessionIdleDays").map_or(Source::Default, |(_, source)| source);
             return Err(problem("auth.sessionIdleDays", &source, "is above auth.sessionMaxDays"));
         }
         Ok(settings)
@@ -482,6 +473,30 @@ fn setting_of(key: &str) -> Option<&'static SettingKey> {
     AuthSettings::KEYS.iter().find(|setting| setting.key == key)
 }
 
+/// Refuses a key of a flag, of the configuration file or of `package.json` whose last part names a secret, also below
+/// an unknown key such as `auth.providers.<id>` (spec 20.1). It runs before the checks of the layers, which would name
+/// an unknown key first. The messages name the key and the source, never the value.
+fn check_secret_names(layers: &Layers) -> AuthResult<()> {
+    for (name, _) in &layers.flags {
+        if is_secret(name) {
+            let source = Source::Flag(format!("--set {name}"));
+            return Err(AuthError::storage(format!(
+                "the setting {name} ({}) is a secret: give it in the environment or the .env file, not on the command line",
+                source.describe(name)
+            )));
+        }
+    }
+    let secret_in_file = layers.file.as_ref().and_then(|file| file.entries().keys().find(|name| is_secret(name)).map(|name| (file, name)));
+    if let Some((file, name)) = secret_in_file {
+        let source = Source::File(file.path().to_path_buf());
+        return Err(AuthError::storage(format!(
+            "the setting {name} ({}) is a secret: give it in the environment or the .env file, not in the configuration file",
+            source.describe(name)
+        )));
+    }
+    Ok(())
+}
+
 fn is_secret(key: &str) -> bool {
     key.rsplit('.').next().is_some_and(|last| SECRET_NAMES.contains(&last))
 }
@@ -495,8 +510,9 @@ fn secret_below(path: &str, value: &Value) -> Option<String> {
 }
 
 /// The prefix and the suffix of the variable of a provider's client secret (spec 20.1).
-const PROVIDER_SECRET_PREFIX: &str = "FERROBASE_AUTH_PROVIDER_";
-const PROVIDER_SECRET_SUFFIX: &str = "_CLIENT_SECRET";
+pub const PROVIDER_SECRET_PREFIX: &str = "FERROBASE_AUTH_PROVIDER_";
+/// See [`PROVIDER_SECRET_PREFIX`].
+pub const PROVIDER_SECRET_SUFFIX: &str = "_CLIENT_SECRET";
 
 /// The client secrets of the providers from the process env and the `.env` file (spec 20.1), by provider id. They win
 /// over a stored secret and are never stored. The `Debug` text has the ids only.
@@ -552,53 +568,14 @@ fn provider_secrets(env: &EnvValues) -> AuthResult<ProviderSecrets> {
     Ok(ProviderSecrets(found))
 }
 
-/// The value and the source of each key that a source gives, the first source in the order of spec 24.1 winning.
 /// The keys of `"ferrobase"` in an app's `package.json`: the settings (`auth`, `http`) and the build's options
 /// (`reactCompiler`, `nativeAppName`, `nativeFiles`). A new key of the build goes here too.
 const PACKAGE_KEYS: [&str; 5] = ["auth", "http", "reactCompiler", "nativeAppName", "nativeFiles"];
 
-fn collect(sources: &Sources) -> AuthResult<BTreeMap<&'static str, (Raw, Source)>> {
-    let mut found: BTreeMap<&'static str, (Raw, Source)> = BTreeMap::new();
-    // 1. The flags.
-    let mut flags: BTreeMap<&'static str, Vec<String>> = BTreeMap::new();
-    for (name, value) in &sources.flags {
-        if is_secret(name) {
-            return Err(AuthError::storage(format!(
-                "the setting {name} (the flag --set {name}) is a secret: give it in the environment or the .env file, not on the command line"
-            )));
-        }
-        let Some(setting) = setting_of(name) else {
-            return Err(AuthError::storage(format!("the setting {name} (the flag --set {name}) is not a known setting")));
-        };
-        let values = flags.entry(setting.key).or_default();
-        values.push(value.clone());
-        if values.len() > 1 && setting.kind != SettingKind::Cidrs {
-            return Err(problem(setting.key, &Source::Flag(setting.key), "is given more than one time"));
-        }
-    }
-    for (key, values) in flags {
-        found.insert(key, (Raw::Texts(values), Source::Flag(key)));
-    }
-    // 2 and 3. The process env, then the `.env` file. An unknown name of the two sections stops the load.
-    for (name, source) in sources.env.names() {
-        let ours = name.starts_with("FERROBASE_AUTH_") || name.starts_with("FERROBASE_HTTP_");
-        let provider_secret = name.starts_with("FERROBASE_AUTH_PROVIDER_") && name.ends_with("_CLIENT_SECRET");
-        if ours && !provider_secret && !AuthSettings::KEYS.iter().any(|setting| AuthSettings::env_name(setting.key) == name) {
-            let place = if source == EnvSource::Process { "the process environment" } else { "the .env file" };
-            return Err(AuthError::storage(format!("{name} of {place} is not a known setting")));
-        }
-    }
-    for setting in AuthSettings::KEYS {
-        if found.contains_key(setting.key) {
-            continue;
-        }
-        let name = AuthSettings::env_name(setting.key);
-        if let Some((value, source)) = sources.env.get(&name) {
-            found.insert(setting.key, (Raw::Texts(vec![value.to_string()]), Source::Env(name, source)));
-        }
-    }
-    // 4. package.json.
-    let Some(ferrobase) = sources.package_json.get("ferrobase") else { return Ok(found) };
+/// The shape of `"ferrobase"` in `package.json`: a key that no part of Ferrobase reads, a secret at any depth and an
+/// unknown setting are refused. The layers read the values; the places of the keys (a deployment value) are theirs.
+fn check_package_shape(package_json: &Value) -> AuthResult<()> {
+    let Some(ferrobase) = package_json.get("ferrobase") else { return Ok(()) };
     // Each key that a part of Ferrobase reads; another key is a mistake, such as a setting in the wrong place.
     if let Some(unknown) = ferrobase.as_object().and_then(|keys| keys.keys().find(|key| !PACKAGE_KEYS.contains(&key.as_str()))) {
         return Err(AuthError::storage(format!(
@@ -607,52 +584,36 @@ fn collect(sources: &Sources) -> AuthResult<BTreeMap<&'static str, (Raw, Source)
         )));
     }
     if let Some(auth) = ferrobase.get("auth") {
-        let mut leaves = Vec::new();
-        package_leaves("auth", auth, &mut leaves)?;
-        for (setting, value) in leaves {
-            found.entry(setting.key).or_insert((Raw::Json(value.clone()), Source::Package(setting.key)));
-        }
+        package_leaves("auth", auth)?;
     }
     if let Some(http) = ferrobase.get("http") {
         let Some(fields) = http.as_object() else {
             return Err(AuthError::storage("package.json ferrobase.http must be an object"));
         };
-        for (name, value) in fields {
+        for name in fields.keys() {
             let path = format!("http.{name}");
-            match setting_of(&path) {
-                Some(setting) if setting.from_package_json => {
-                    found.entry(setting.key).or_insert((Raw::Json(value.clone()), Source::Package(setting.key)));
-                }
-                Some(_) => {
-                    return Err(AuthError::storage(format!(
-                        "package.json ferrobase.{path} is a deployment value: give it with a flag of serve or in the environment"
-                    )));
-                }
-                None => return Err(AuthError::storage(format!("package.json ferrobase.{path} is not a known setting"))),
+            if setting_of(&path).is_none() {
+                return Err(AuthError::storage(format!("package.json ferrobase.{path} is not a known setting")));
             }
         }
     }
-    Ok(found)
+    Ok(())
 }
 
 /// The settings in `ferrobase.auth` of `package.json`: each known key is a leaf, each other object is walked.
-fn package_leaves<'v>(path: &str, value: &'v Value, out: &mut Vec<(&'static SettingKey, &'v Value)>) -> AuthResult<()> {
+fn package_leaves(path: &str, value: &Value) -> AuthResult<()> {
     // A secret at any depth is named as a secret, also below an unknown key such as `auth.providers.<id>` (spec 20.1).
     if let Some(secret) = secret_below(path, value) {
         return Err(AuthError::storage(format!(
             "package.json ferrobase.{secret} is a secret: give it in the environment or the .env file, never in package.json"
         )));
     }
-    if let Some(setting) = setting_of(path) {
-        out.push((setting, value));
+    if setting_of(path).is_some() {
         return Ok(());
     }
     match value.as_object() {
         Some(fields) if path == "auth" || AuthSettings::KEYS.iter().any(|setting| setting.key.starts_with(&format!("{path}."))) => {
-            for (name, child) in fields {
-                package_leaves(&format!("{path}.{name}"), child, out)?;
-            }
-            Ok(())
+            fields.iter().try_for_each(|(name, child)| package_leaves(&format!("{path}.{name}"), child))
         }
         _ => Err(AuthError::storage(format!("the setting {path} (package.json ferrobase.{path}) is not a known setting"))),
     }
@@ -692,6 +653,7 @@ fn parse_public_url(raw: &Raw, source: &Source) -> AuthResult<Url> {
 /// The one text of a value that is not a list.
 fn one_text(key: &str, raw: &Raw, source: &Source) -> AuthResult<String> {
     match raw {
+        Raw::Texts(texts) if texts.len() > 1 => Err(problem(key, source, "takes one value, not a list")),
         Raw::Texts(texts) => Ok(texts.first().cloned().unwrap_or_default()),
         Raw::Json(Value::String(text)) => Ok(text.clone()),
         Raw::Json(Value::Number(number)) => Ok(number.to_string()),
@@ -844,6 +806,7 @@ fn script_source_ok(item: &str) -> bool {
 
 fn parse_csp(key: &str, raw: &Raw, source: &Source) -> AuthResult<BTreeMap<String, Vec<String>>> {
     let value = match raw {
+        Raw::Texts(texts) if texts.len() > 1 => return Err(problem(key, source, "takes one JSON string, not a list")),
         Raw::Texts(texts) => {
             let text = texts.first().map_or("{}", String::as_str);
             serde_json::from_str::<Value>(text).map_err(|_| problem(key, source, "must be a JSON object"))?

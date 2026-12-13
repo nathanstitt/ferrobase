@@ -353,12 +353,13 @@ fn cli_password_from_stdin_only() {
 #[tokio::test(flavor = "multi_thread")]
 async fn cli_password_hash_stdin() {
     let data = tempfile::tempdir().expect("data");
-    let settings = ferrobase_auth::settings::AuthSettings::load(&ferrobase_auth::settings::Sources {
+    let layers = ferrobase_config::Layers {
         flags: vec![("http.publicUrl".into(), PUBLIC_URL.into())],
-        env: ferrobase_auth::secrets::EnvValues::default(),
-        package_json: Value::Null,
-    })
-    .expect("the settings");
+        flag_names: ferrobase_auth::settings::AuthSettings::flag_names(),
+        ..Default::default()
+    };
+    let settings = ferrobase_auth::settings::AuthSettings::load(&layers, &ferrobase_auth::settings::AuthSettings::test_registry())
+        .expect("the settings");
     let hasher = ferrobase_auth::password::Hasher::new(&settings).expect("a hasher");
     let phc = hasher.hash(PASSWORD).await.expect("a hash");
     let created = ok(&auth(

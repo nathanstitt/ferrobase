@@ -46,9 +46,10 @@ use ferrobase_auth::{
     Auth,
     http::HttpState,
     secrets::EnvValues,
-    settings::{AuthSettings, Sources},
+    settings::{AuthSettings, PROVIDER_SECRET_PREFIX, PROVIDER_SECRET_SUFFIX},
 };
 use ferrobase_build::{BuildOptions, SourceMaps};
+use ferrobase_config::{Layers, Registry};
 use ferrobase_data::{Database, HookTimer, SystemTimer};
 use ferrobase_js::{Bundle, Jobs, Pool};
 use ferrobase_sync::{
@@ -220,10 +221,18 @@ pub(crate) fn load_auth_settings_of(
             Err(error) => return Err(anyhow::Error::new(error).context(format!("cannot read {}", package_path.display()))),
         },
     };
-    let sources = Sources { flags: start.flags.clone(), env: EnvValues::new(process, file), package_json };
+    let layers = Layers {
+        flags: start.flags.clone(),
+        flag_names: AuthSettings::flag_names(),
+        env: EnvValues::new(process, file),
+        file: None,
+        package_json,
+    };
+    let mut registry = Registry::new(AuthSettings::key_specs()).map_err(anyhow::Error::new)?;
+    registry.allow_env_family(PROVIDER_SECRET_PREFIX, PROVIDER_SECRET_SUFFIX);
     // The error keeps its code, so that the CLI can answer it (review 11, item 6).
-    let settings = AuthSettings::load(&sources).map_err(anyhow::Error::new)?;
-    Ok((settings, sources.env))
+    let settings = AuthSettings::load(&layers, &registry).map_err(anyhow::Error::new)?;
+    Ok((settings, layers.env))
 }
 
 /// [`secure_data_dir_as`] for the effective user of this process. `serve`, `dev` and the direct path of `ferrobase

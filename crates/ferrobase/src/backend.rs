@@ -725,12 +725,13 @@ mod tests {
     fn auth_inputs(data: &Path) -> AuthInputs {
         let key = [("FERROBASE_SECRET_KEY".to_string(), "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY".to_string())];
         let env = EnvValues::new(key.into_iter().collect(), std::collections::BTreeMap::new());
-        let sources = ferrobase_auth::settings::Sources {
+        let layers = ferrobase_config::Layers {
             flags: vec![("http.publicUrl".to_string(), "http://localhost".to_string())],
+            flag_names: AuthSettings::flag_names(),
             env: env.clone(),
-            package_json: serde_json::Value::Null,
+            ..Default::default()
         };
-        let settings = AuthSettings::load(&sources).unwrap();
+        let settings = AuthSettings::load(&layers, &AuthSettings::test_registry()).unwrap();
         let master = MasterKey::load(data, &env).unwrap();
         AuthInputs::new(data, settings, env, master, Arc::new(ferrobase_sync::time::SystemTimer))
     }

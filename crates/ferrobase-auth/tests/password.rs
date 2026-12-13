@@ -12,19 +12,18 @@ use ferrobase_auth::{
     AuthError,
     names::{email, normal, username},
     password::{Hasher, MAX_PASSWORD_BYTES, QueueKeys, Ticket, UserNames, Verified, common_passwords},
-    secrets::EnvValues,
-    settings::{AuthSettings, Sources},
+    settings::AuthSettings,
 };
+use ferrobase_config::Layers;
 use ipnet::IpNet;
-use serde_json::Value;
 use unicode_normalization::UnicodeNormalization;
 
 /// The settings with the given flags.
 fn settings_with(flags: &[(&str, &str)]) -> AuthSettings {
     let mut all = vec![("http.publicUrl".to_string(), "https://app.example.test".to_string())];
     all.extend(flags.iter().map(|(key, value)| ((*key).to_string(), (*value).to_string())));
-    let sources = Sources { flags: all, env: EnvValues::new(Default::default(), Default::default()), package_json: Value::Null };
-    AuthSettings::load(&sources).expect("settings")
+    let layers = Layers { flags: all, flag_names: AuthSettings::flag_names(), ..Default::default() };
+    AuthSettings::load(&layers, &AuthSettings::test_registry()).expect("settings")
 }
 
 fn hasher() -> Hasher {
