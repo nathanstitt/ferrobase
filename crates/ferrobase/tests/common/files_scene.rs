@@ -8,6 +8,7 @@ use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use axum::Router;
 use axum::body::Body;
@@ -18,8 +19,9 @@ use ferrobase::files_http::{FileService, MasterFileKey, router};
 use ferrobase::routes_http::{AuthRouteCaller, RouteCaller};
 use ferrobase_auth::http::PlainHttpPeers;
 use ferrobase_auth::test_support::{SettingsPatch, TestAuth};
-use ferrobase_data::Clock;
 use ferrobase_data::files::Files;
+use ferrobase_data::scalar::test_user;
+use ferrobase_data::{Clock, CollectionName, Op, Row, RowId, Value as Cell, test_id};
 use ferrobase_sync::test_support::HANG_GUARD;
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, mpsc};
@@ -83,6 +85,7 @@ pub struct Scene {
     waits: Mutex<mpsc::UnboundedReceiver<i64>>,
     settings: FileSettings,
     clock: Arc<dyn Clock>,
+    notes: AtomicU32,
 }
 
 /// Waits for `future`; a future that does not end in `HANG_GUARD` fails the test.
@@ -155,7 +158,7 @@ impl Scene {
         let current = files.clone();
         let service =
             FileService::new(Box::new(move || Some(current.clone())), Arc::new(AuthRouteCaller::of(auth.auth())), &settings, clock.clone());
-        Scene { auth, files, router: router(Arc::new(service)), waits: Mutex::new(waits), settings, clock }
+        Scene { auth, files, router: router(Arc::new(service)), waits: Mutex::new(waits), settings, clock, notes: AtomicU32::new(1) }
     }
 
     /// A second router over the same files and clock, with another caller source and rule of plain HTTP.
@@ -244,6 +247,60 @@ impl Scene {
             .unwrap_or_else(|error| panic!("the temp directory does not read: {error}"))
             .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
             .collect()
+    }
+
+    /// A new id of a record: fixed names in order, so no random input.
+    fn next_record(&self) -> RowId {
+        RowId::from(test_id(&format!("note{}", self.notes.fetch_add(1, Ordering::Relaxed))))
+    }
+
+    fn write_as(&self, user: &str, ops: Vec<Op>) {
+        self.auth
+            .database()
+            .write(&test_user(user.to_string(), "member"), ops)
+            .unwrap_or_else(|error| panic!("the write failed: {error:?}"));
+    }
+
+    fn holder_row(&self, collection: &str, id: &RowId, user: &str, field: &str, file: &str) -> Op {
+        let mut row = Row::new();
+        row.insert("id".into(), Cell::Text(id.to_string()));
+        row.insert("owner".into(), Cell::Text(user.to_string()));
+        if collection == "notes" {
+            for name in ["doc", "photo", "secret"] {
+                row.insert(name.into(), Cell::Null);
+            }
+        } else {
+            row.insert("doc".into(), Cell::Null);
+        }
+        row.insert(field.into(), Cell::Text(file.to_string()));
+        Op::Insert { collection: CollectionName::parse(&format!("app/{collection}")).unwrap(), row }
+    }
+
+    /// Writes a note of `user` whose `field` holds `file`, as `user`; gives the id of the note.
+    pub fn attach(&self, user: &str, field: &str, file: &str) -> RowId {
+        let id = self.next_record();
+        self.write_as(user, vec![self.holder_row("notes", &id, user, field, file)]);
+        id
+    }
+
+    /// [`Scene::attach`] into the field `doc` of a record of `private_notes` (its read rule is `owner == user`).
+    pub fn attach_private(&self, user: &str, file: &str) -> RowId {
+        let id = self.next_record();
+        self.write_as(user, vec![self.holder_row("private_notes", &id, user, "doc", file)]);
+        id
+    }
+
+    /// Sets `field` of the note `note` to `file`, as `user`: the file that it held before is replaced.
+    pub fn replace(&self, user: &str, note: &RowId, field: &str, file: &str) {
+        let mut set = Row::new();
+        set.insert(field.into(), Cell::Text(file.to_string()));
+        let op = Op::Update { collection: CollectionName::parse("app/notes").unwrap(), id: note.clone(), set };
+        self.write_as(user, vec![op]);
+    }
+
+    /// Deletes the note `note`, as `user`.
+    pub fn delete_note(&self, user: &str, note: &RowId) {
+        self.write_as(user, vec![Op::Delete { collection: CollectionName::parse("app/notes").unwrap(), id: note.clone() }]);
     }
 
     /// A member with a session: the user id and the access token.

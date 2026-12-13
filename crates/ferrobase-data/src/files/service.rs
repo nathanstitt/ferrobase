@@ -409,6 +409,12 @@ impl Files {
         &self.origin
     }
 
+    /// The database that holds the rows of the files: the download route reads the records that hold a file with it.
+    #[must_use]
+    pub fn database(&self) -> &Arc<Database> {
+        &self.database
+    }
+
     /// The clock of the database, in milliseconds.
     #[must_use]
     pub fn now_ms(&self) -> i64 {

@@ -784,7 +784,7 @@ fn head_answer(status: u16, headers: Vec<(String, String)>, body: RouteResponseB
 /// hyper reads in one pass would lose the chunk (and the head, when no chunk went out before). The `Pending` before the
 /// cut lets hyper write what it holds. A client that reads slower than the route writes can still lose what the socket
 /// did not take before the cut.
-fn streamed(mut chunks: mpsc::Receiver<Result<Bytes, io::Error>>) -> Body {
+pub(crate) fn streamed(mut chunks: mpsc::Receiver<Result<Bytes, io::Error>>) -> Body {
     let mut cut: Option<io::Error> = None;
     let frames = futures_util::stream::poll_fn(move |context| {
         if let Some(error) = cut.take() {

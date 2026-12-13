@@ -14,29 +14,36 @@ use std::time::Duration;
 
 use axum::Router;
 use axum::body::Body;
-use axum::extract::{ConnectInfo, Request, State};
-use axum::http::header::{AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE, ORIGIN};
-use axum::http::{HeaderMap, HeaderValue};
+use axum::extract::{ConnectInfo, Path, Request, State};
+use axum::http::header::{
+    ACCEPT_RANGES, AUTHORIZATION, CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_SECURITY_POLICY, CONTENT_TYPE,
+    ETAG, IF_NONE_MATCH, ORIGIN, RANGE, X_CONTENT_TYPE_OPTIONS,
+};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::Response;
-use axum::routing::post;
+use axum::routing::{get, post};
 use bytes::Bytes;
 use ferrobase_auth::http::guard::{INSECURE_TRANSPORT, forwarded_for};
 use ferrobase_auth::http::{PlainHttpPeers, TlsTransport};
 use ferrobase_auth::secrets::MacLabel;
 use ferrobase_auth::service::Auth;
-use ferrobase_data::files::{FileUrlKey, Files, PutError, PutFile, check_name};
-use ferrobase_data::{Clock, DbError};
+use ferrobase_data::files::{ByteRange, FilePlace, FileRecord, FileUrlKey, Files, PutError, PutFile, UrlRefusal, check_name, inline_type};
+use ferrobase_data::{Clock, Database, DbError, QueryError, User, Value, is_ulid};
 use ferrobase_js::CHUNK_BYTES;
 use futures_util::StreamExt;
 use http_body_util::BodyStream;
-use percent_encoding::percent_decode_str;
+use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 use serde_json::json;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::file_settings::FileSettings;
 use crate::routes_http::{
     RouteCaller, bearer, before, busy, caller_with, closing, drain_later_with, drain_with, error_answer, master_mac, refuse, refused,
+    streamed,
 };
+
+/// The chunks of a download that wait for the connection.
+const DOWNLOAD_CHUNKS: usize = 4;
 
 /// The chunks of an upload body that wait for the files service: the HTTP side reads ahead by at most this many.
 const UPLOAD_CHUNKS: usize = 4;
@@ -145,7 +152,11 @@ impl FileService {
 
 /// `POST /api/files`.
 pub fn router(service: Arc<FileService>) -> Router {
-    Router::new().route("/api/files", post(upload)).with_state(service).layer(axum::middleware::map_response(crate::routes_http::finish))
+    Router::new()
+        .route("/api/files", post(upload))
+        .route("/api/files/{id}", get(download))
+        .with_state(service)
+        .layer(axum::middleware::map_response(crate::routes_http::finish))
 }
 
 async fn upload(State(service): State<Arc<FileService>>, ConnectInfo(peer): ConnectInfo<SocketAddr>, request: Request) -> Response {
@@ -253,6 +264,324 @@ async fn answer(service: &Arc<FileService>, parts: &axum::http::request::Parts, 
             error_answer(500, &error, None)
         }
     }
+}
+
+/// The one answer for a file that does not exist, a file the caller may not read, and an id that is no id.
+fn not_found() -> Response {
+    refuse(404, "not_found", "no such file")
+}
+
+fn server_error(prefix: &str) -> Response {
+    let request = format!("{prefix}-{}", NEXT_UPLOAD.fetch_add(1, Ordering::Relaxed));
+    let error = json!({ "code": "server_error", "message": "the server could not read the file", "requestId": request });
+    error_answer(500, &error, None)
+}
+
+/// Whether `user` may read the file of `record` (plan ruling 19): an unattached file is read by its owner only. An
+/// attached file is read by a caller for whom the read rule of the record gives the record, with the field that holds
+/// the file (a field whose read rule is not true for the caller is dropped from the row, so it hides the file).
+///
+/// A reference whose field starts with `!` is the mark of a replaced file, never a holder.
+///
+/// # Errors
+/// The read of the record failed.
+pub(crate) async fn can_read(database: &Arc<Database>, user: &User, record: &FileRecord) -> Result<bool, QueryError> {
+    let Some(place) = record.place.as_ref() else {
+        return Ok(record.owner.as_ref() == Some(&user.id));
+    };
+    if is_mark(place) {
+        return Ok(false);
+    }
+    let (database, user, place, file) = (database.clone(), user.clone(), place.clone(), record.id.clone());
+    let held = tokio::task::spawn_blocking(move || {
+        let snapshot = database.query_ids(&user, &place.collection, None, std::slice::from_ref(&place.record))?;
+        Ok(snapshot.rows.first().and_then(|row| row.get(&place.field)) == Some(&Value::Text(file)))
+    })
+    .await;
+    // A task that panicked or was cancelled is a refusal, never a grant.
+    held.unwrap_or(Ok(false))
+}
+
+fn is_mark(place: &FilePlace) -> bool {
+    place.field.starts_with('!')
+}
+
+/// How the caller got to the file.
+enum Access {
+    Bearer,
+    /// A signed URL with its end in milliseconds.
+    Signed(i64),
+    /// No bearer and no signature.
+    Anonymous,
+}
+
+/// The `exp` and `sig` of a query, when it has both.
+fn signature_of(query: Option<&str>) -> Option<(String, String)> {
+    let (mut exp, mut sig) = (None, None);
+    for pair in query?.split('&') {
+        let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
+        let decoded = || percent_decode_str(value).decode_utf8_lossy().into_owned();
+        match name {
+            "exp" if exp.is_none() => exp = Some(decoded()),
+            "sig" if sig.is_none() => sig = Some(decoded()),
+            _ => {}
+        }
+    }
+    exp.zip(sig)
+}
+
+/// `GET` and `HEAD /api/files/{id}`.
+async fn download(
+    State(service): State<Arc<FileService>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Path(id): Path<String>,
+    request: Request,
+) -> Response {
+    let (parts, _) = request.into_parts();
+    let head = parts.method == Method::HEAD;
+    let mut response = serve(&service, &parts, peer.ip(), &id, head).await;
+    if head {
+        *response.body_mut() = Body::empty();
+    }
+    response
+}
+
+async fn serve(service: &Arc<FileService>, parts: &axum::http::request::Parts, peer: IpAddr, id: &str, head: bool) -> Response {
+    let headers = &parts.headers;
+    if let Err(refusal) = service.caller.admit(peer, forwarded_for(headers).as_deref()) {
+        return refused(&refusal);
+    }
+    if !is_ulid(id) {
+        return not_found();
+    }
+    let Some(files) = (service.files)() else { return busy() };
+    let (record, access) = match signature_of(parts.uri.query()) {
+        Some((exp, sig)) => {
+            let end = match files.check_signature(id, &exp, &sig) {
+                Ok(end) => end,
+                Err(UrlRefusal::Expired) => return refuse(403, "url_expired", "the signed URL has ended"),
+                Err(UrlRefusal::Invalid) => return refuse(403, "invalid_signature", "the signed URL is not valid"),
+            };
+            match row_of(&files, id).await {
+                Ok(Some(record)) => (record, Access::Signed(end)),
+                Ok(None) => return not_found(),
+                Err(response) => return *response,
+            }
+        }
+        None => match bearer_read(service, parts, peer, &files, id).await {
+            Ok(found) => found,
+            Err(response) => return *response,
+        },
+    };
+    send(&files, &record, access, headers, head).await
+}
+
+/// The row of the file for a caller with a bearer or with none. The refusals are the answers.
+async fn bearer_read(
+    service: &Arc<FileService>,
+    parts: &axum::http::request::Parts,
+    peer: IpAddr,
+    files: &Arc<Files>,
+    id: &str,
+) -> Result<(FileRecord, Access), Box<Response>> {
+    let headers = &parts.headers;
+    // A bearer must not cross a plain HTTP link from a peer that the rule of `dev` does not allow, as for an upload.
+    let tls = parts.extensions.get::<TlsTransport>().is_some();
+    if headers.contains_key(AUTHORIZATION) && !service.plain_http.allows(peer, tls, headers.contains_key(ORIGIN)) {
+        return Err(Box::new(refuse(403, "insecure_transport", INSECURE_TRANSPORT)));
+    }
+    let Some(token) = bearer(headers)? else {
+        let record = row_of(files, id).await?.ok_or_else(|| Box::new(not_found()))?;
+        // No bearer and no signature: only a file that a public field holds.
+        return if record.public && held(&record) { Ok((record, Access::Anonymous)) } else { Err(Box::new(not_found())) };
+    };
+    let identity = caller_with(service.caller.as_ref(), &token, &parts.method).await?;
+    let record = row_of(files, id).await?.ok_or_else(|| Box::new(not_found()))?;
+    if record.public && held(&record) {
+        return Ok((record, Access::Bearer));
+    }
+    match can_read(files.database(), &identity.user, &record).await {
+        Ok(true) => Ok((record, Access::Bearer)),
+        Ok(false) => Err(Box::new(not_found())),
+        Err(error) => {
+            tracing::error!(file = %id, %error, "the record that holds a file could not be read");
+            Err(Box::new(server_error("download")))
+        }
+    }
+}
+
+/// Whether a record holds the file (a mark of a replace does not).
+fn held(record: &FileRecord) -> bool {
+    record.place.as_ref().is_some_and(|place| !is_mark(place))
+}
+
+/// The row of a file, read on a blocking thread.
+async fn row_of(files: &Arc<Files>, id: &str) -> Result<Option<FileRecord>, Box<Response>> {
+    let (files, file) = (files.clone(), id.to_string());
+    match tokio::task::spawn_blocking(move || files.get(&file)).await {
+        Ok(Ok(record)) => Ok(record),
+        Ok(Err(error)) => {
+            tracing::error!(file = %id, code = error.code, "the row of a file could not be read");
+            Err(Box::new(server_error("download")))
+        }
+        Err(_) => Err(Box::new(server_error("download"))),
+    }
+}
+
+/// The most seconds of a cache life: one year.
+const YEAR_SECONDS: i64 = 31_536_000;
+
+fn cache_control(record: &FileRecord, access: &Access, now_ms: i64) -> String {
+    if record.public && held(record) {
+        return format!("public, max-age={YEAR_SECONDS}, immutable");
+    }
+    match access {
+        // The end has no upper bound in the check, so the math saturates and the life is capped.
+        Access::Signed(end) => format!("private, max-age={}", (end.saturating_sub(now_ms).max(0) / 1000).min(YEAR_SECONDS)),
+        Access::Bearer | Access::Anonymous => "private, no-cache".to_string(),
+    }
+}
+
+/// The characters of a name that `filename*` keeps as they are.
+const NAME_SET: &AsciiSet = &NON_ALPHANUMERIC.remove(b'-').remove(b'.').remove(b'_').remove(b'~');
+
+/// `Content-Disposition` (plan rulings 15 and 16): the list of inline types decides, and the name goes as `filename*`
+/// with an ASCII `filename` whose other bytes are `_`.
+fn disposition(record: &FileRecord) -> String {
+    let kind = if inline_type(&record.file_type) { "inline" } else { "attachment" };
+    let ascii: String = record
+        .name
+        .bytes()
+        .map(|byte| if byte.is_ascii_alphanumeric() || b" .-_".contains(&byte) { char::from(byte) } else { '_' })
+        .collect();
+    format!("{kind}; filename=\"{ascii}\"; filename*=UTF-8''{}", utf8_percent_encode(&record.name, NAME_SET))
+}
+
+/// What a `Range` header asks.
+#[derive(Debug, PartialEq, Eq)]
+enum Asked {
+    /// No range, a list of ranges, or a text that does not parse: the whole file.
+    Whole,
+    /// One range in the file: first and last byte.
+    One(u64, u64),
+    /// A range that starts at or after the end.
+    Unsatisfiable,
+}
+
+/// A decimal number of digits only; a number too large for `u64` is the largest.
+fn number(text: &str) -> Option<u64> {
+    (!text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit())).then(|| text.parse().unwrap_or(u64::MAX))
+}
+
+fn asked(header: Option<&str>, size: u64) -> Asked {
+    let Some(spec) = header.and_then(|text| text.trim().strip_prefix("bytes=")) else { return Asked::Whole };
+    // RFC 9110 lets a server ignore a list of ranges.
+    if spec.contains(',') {
+        return Asked::Whole;
+    }
+    let Some((first, last)) = spec.split_once('-') else { return Asked::Whole };
+    let (first, last) = (first.trim(), last.trim());
+    match (number(first), number(last)) {
+        (None, Some(count)) if first.is_empty() => {
+            if count == 0 || size == 0 {
+                Asked::Unsatisfiable
+            } else {
+                Asked::One(size.saturating_sub(count), size - 1)
+            }
+        }
+        (Some(start), None) if last.is_empty() => {
+            if start >= size {
+                Asked::Unsatisfiable
+            } else {
+                Asked::One(start, size - 1)
+            }
+        }
+        (Some(start), Some(end)) if start <= end => {
+            if start >= size {
+                Asked::Unsatisfiable
+            } else {
+                Asked::One(start, end.min(size - 1))
+            }
+        }
+        _ => Asked::Whole,
+    }
+}
+
+/// Whether `If-None-Match` holds the tag (a weak tag matches too, RFC 9110 13.1.2).
+fn tag_matches(header: Option<&str>, etag: &str) -> bool {
+    header.is_some_and(|text| text.split(',').map(str::trim).any(|tag| tag == "*" || tag.strip_prefix("W/").unwrap_or(tag) == etag))
+}
+
+fn header_value(text: &str) -> HeaderValue {
+    HeaderValue::from_str(text).unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"))
+}
+
+/// The answer for a file the caller may read: 304, 416, 206 or 200, with the headers that stop a browser from running
+/// the content.
+async fn send(files: &Arc<Files>, record: &FileRecord, access: Access, headers: &HeaderMap, head: bool) -> Response {
+    let etag = format!("\"{}\"", record.hash);
+    let cache = cache_control(record, &access, files.now_ms());
+    let mut response = Response::new(Body::empty());
+    let out = response.headers_mut();
+    out.insert(ETAG, header_value(&etag));
+    out.insert(CACHE_CONTROL, header_value(&cache));
+    out.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    if tag_matches(headers.get(IF_NONE_MATCH).and_then(|value| value.to_str().ok()), &etag) {
+        *response.status_mut() = StatusCode::NOT_MODIFIED;
+        return response;
+    }
+    let size = record.size;
+    let range = headers.get(RANGE).and_then(|value| value.to_str().ok());
+    let (status, first, length) = match asked(range, size) {
+        // The 416 comes before any open of the blob.
+        Asked::Unsatisfiable => {
+            let mut refusal = refuse(416, "range_not_satisfiable", "the range starts after the end of the file");
+            refusal.headers_mut().insert(CONTENT_RANGE, header_value(&format!("bytes */{size}")));
+            return refusal;
+        }
+        Asked::One(start, end) => {
+            out.insert(CONTENT_RANGE, header_value(&format!("bytes {start}-{end}/{size}")));
+            (StatusCode::PARTIAL_CONTENT, start, end - start + 1)
+        }
+        Asked::Whole => (StatusCode::OK, 0, size),
+    };
+    out.insert(CONTENT_TYPE, header_value(&record.file_type));
+    out.insert(CONTENT_LENGTH, HeaderValue::from(length));
+    out.insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    out.insert(CONTENT_SECURITY_POLICY, HeaderValue::from_static("sandbox; default-src 'none'"));
+    out.insert(CONTENT_DISPOSITION, header_value(&disposition(record)));
+    *response.status_mut() = status;
+    if head {
+        return response;
+    }
+    let byte_range = (status == StatusCode::PARTIAL_CONTENT).then_some(ByteRange { start: first, len: length });
+    let mut stream = match files.open_blob(record, byte_range).await {
+        Ok(stream) => stream,
+        Err(error) => {
+            tracing::error!(file = %record.id, hash = %record.hash, kind = ?error.kind(), "the blob of a file row cannot be opened");
+            return server_error("download");
+        }
+    };
+    let (sender, chunks) = mpsc::channel(DOWNLOAD_CHUNKS);
+    tokio::spawn(async move {
+        loop {
+            match stream.next_chunk().await {
+                Ok(Some(chunk)) => {
+                    // The reader is gone: stop.
+                    if sender.send(Ok(chunk)).await.is_err() {
+                        return;
+                    }
+                }
+                Ok(None) => return,
+                Err(error) => {
+                    let _ = sender.send(Err(error)).await;
+                    return;
+                }
+            }
+        }
+    });
+    *response.body_mut() = streamed(chunks);
+    response
 }
 
 fn too_large(limit: u64) -> Response {
