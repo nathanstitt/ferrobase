@@ -12,6 +12,7 @@ pub mod config_command;
 pub mod core_package;
 pub mod data_command;
 pub mod dev;
+pub mod file_settings;
 pub mod files_http;
 pub mod fingerprint_command;
 pub mod hermesc;
@@ -148,6 +149,8 @@ pub struct Settings {
     pub storage: StorageSettings,
     /// The pool, the hooks and the jobs (spec section 13).
     pub server_code: ServerCodeSettings,
+    /// The limits of files (`files.*`).
+    pub files: file_settings::FileSettings,
     /// The native bundles of `serve` and the update store.
     pub native: NativeServe,
     /// Set only by `ferrobase test-server`: the shifted clock of the writer, and the control routes (`test_server`).

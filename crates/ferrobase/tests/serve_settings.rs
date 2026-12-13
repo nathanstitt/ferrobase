@@ -64,9 +64,28 @@ fn s3_the_registry_holds_each_flag_of_serve_once() {
     let keys: Vec<_> = registry.keys().map(|spec| spec.key).collect();
     assert_eq!(keys.iter().filter(|key| key.starts_with("serverCode.")).count(), 26);
     assert_eq!(keys.iter().filter(|key| key.starts_with("routes.") || key.starts_with("fetch.")).count(), 8);
-    assert_eq!(keys.len(), 44 + 26 + 8 + 9);
+    assert_eq!(keys.iter().filter(|key| key.starts_with("files.")).count(), 5);
+    assert_eq!(keys.len(), 44 + 26 + 8 + 9 + 5);
     assert!(registry.spec("serverCode.jobRetryBaseMs").is_some());
     assert_eq!(registry.secret_keys().count(), 0, "the shipped registry has no test key");
+}
+
+#[test]
+fn s8_the_keys_of_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let start = config(dir.path(), "[files]\nmaxUploadMb = 5\nuploadsPerUser = 2\n");
+    let registry = serve_settings::registry().unwrap();
+    let layers = serve_settings::layers(dir.path(), None, None, &start).unwrap();
+    layers.check(&registry).unwrap();
+    let files = ferrobase::file_settings::FileSettings::resolve(&layers, &registry).unwrap();
+    assert_eq!(files.max_upload_mb, 5);
+    assert_eq!(files.uploads_per_user, 2);
+    assert_eq!((files.url_minutes, files.unattached_hours, files.uploads), (60, 24, 64));
+    assert_eq!(files.limits().max_upload_bytes, 5 * 1024 * 1024);
+    let wrong = config(dir.path(), "[files]\nuploads = 4\nuploadsPerUser = 8\n");
+    let layers = serve_settings::layers(dir.path(), None, None, &wrong).unwrap();
+    let error = format!("{:#}", ferrobase::file_settings::FileSettings::resolve(&layers, &registry).unwrap_err());
+    assert!(error.contains("files.uploadsPerUser") && error.contains("ferrobase.toml"), "{error}");
 }
 
 #[test]
