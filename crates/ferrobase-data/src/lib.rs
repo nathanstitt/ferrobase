@@ -10,15 +10,18 @@ mod authority;
 pub mod authorizer;
 mod capture;
 pub mod connection;
+mod cron;
 pub mod database;
 pub mod expand;
 pub mod expr;
 pub mod guard;
 mod jobs;
 pub mod keys;
+mod kv;
 pub mod names;
 pub mod order;
 mod raw_sql;
+mod route_codes;
 pub mod rule;
 mod rule_sql;
 pub mod scalar;
@@ -26,6 +29,7 @@ pub mod schema;
 pub mod search;
 mod server_read;
 mod session;
+mod shifted_clock;
 mod stamp;
 mod trace;
 mod tx;
@@ -37,12 +41,13 @@ pub use aggregate::{
     MAX_MEASURE_NAME_BYTES, MAX_MEASURES, Measure, group_bytes,
 };
 pub use authority::{Authority, CheckOperation};
+pub use cron::CronRow;
 pub use database::{
     Change, Clock, Commit, CommitMark, DEFAULT_FAILED_JOB_RETENTION, DEFAULT_TOMBSTONE_RETENTION, DEFAULT_WAL_CEILING,
     DEFAULT_WRITE_KEY_RETENTION, Database, DatabaseIdError, Delta, Durability, HookTimer, MAX_DELTA_ENTRIES, MAX_SNAPSHOT_ROWS, OldRow, Op,
     OpenError, Options, QueryError, RequestFault, Resume, ResumeRefusal, Snapshot, SystemClock, SystemTimer, TRIM_INTERVAL, TrimReport,
     UserChange, WriteClaim, WriteError, WriterEnd, WriterError, WriterPanicked, WriterWatch, database_file, replace_database_id,
-    timer_is_held,
+    replace_database_id_in, timer_is_held,
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use database::{FrozenTimer, TestClock};
@@ -54,6 +59,7 @@ pub use expr::{Expr, ExprError, SessionField};
 pub use guard::{AUTH_SCOPE_FUNCTION, AuthGuard, Denied, explain as explain_denied};
 pub use jobs::{ClaimedJob, JobEnd, MAX_JOB_ERROR, MAX_JOB_PAYLOAD, NewJob};
 pub use keys::{KeyError, KeyField};
+pub use kv::{KvAnswer, KvOp, MAX_KV_KEY_BYTES, MAX_KV_LIST, MAX_KV_LIST_BYTES, MAX_KV_TTL_MS, MAX_KV_VALUE_BYTES};
 #[cfg(any(test, feature = "test-support"))]
 pub use names::test_id;
 pub use names::{CollectionName, NameError, PackageName, RowId, UlidMaker, UserId, is_ulid, job_ulid, new_ulid};
@@ -61,7 +67,8 @@ pub use order::{
     Direction, Extent, MAX_LIMIT, MAX_ORDER_TERMS, Nulls, OrderError, OrderTerm, OrderedSnapshot, Window, WindowEnd, compare_rows,
     effective_filter, window_range,
 };
-pub use raw_sql::{ALLOWED_SQL_FUNCTIONS, DENIED_SQL_FUNCTIONS, MAX_SQL_RESULT_BYTES, MAX_SQL_TEXT_BYTES, SqlRow, SqlValue};
+pub use raw_sql::{ALLOWED_SQL_FUNCTIONS, DENIED_SQL_FUNCTIONS, MAX_SQL_RESULT_BYTES, MAX_SQL_TEXT_BYTES, SqlRow, SqlValue, run_unstamped};
+pub use route_codes::{MAX_CODE_TRIES, Redeemed, mac_eq};
 pub use rule::{Exists, Operand, ROW_ALIAS, RowRule, RuleTree, UserValue};
 #[cfg(any(test, feature = "test-support"))]
 pub use scalar::test_user;
@@ -79,6 +86,7 @@ pub use session::{
     Busy, DbError, HookCall, HookError, HookInput, HookKind, HookLimits, HookReply, HookSession, HookTable, JobCommit, Limit, NoServerCode,
     Operation, Origin, RecordChange, ServerCode, TxReply, TxRequest, TxServer, Written, write_error,
 };
+pub use shifted_clock::ShiftedClock;
 pub use trace::{Entered, TraceContext};
 pub use tx::TxHandle;
 pub use wire::{Json, condition_from_str, read_condition, write_condition};

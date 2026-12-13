@@ -171,12 +171,17 @@ fn patch_acts(change: bool, role: Option<&str>, superuser: bool) -> Vec<Act<'_>>
     acts
 }
 
-/// The rule of a role (spec 5.1): `[a-z][a-z0-9_]*`, at most 32 characters.
-pub(crate) fn check_role(role: &str) -> AuthResult<()> {
+/// The rule of a role (spec 5.1): `[a-z][a-z0-9_]*`, at most 32 characters, and one of `auth.roles`. Only a write of a role
+/// asks it: a user who holds a role that a later setting removed still signs in and is read (`role_rank` puts it below
+/// each listed role), and a change of another field of that user does not name the role.
+pub(crate) fn check_role(settings: &crate::settings::AuthSettings, role: &str) -> AuthResult<()> {
     let mut chars = role.chars();
     let first = chars.next().is_some_and(|c| c.is_ascii_lowercase());
     if !first || role.len() > 32 || !chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_') {
         return Err(AuthError::new("invalid_role", 422, "a role is a-z, then a-z, 0-9 and '_', at most 32 characters"));
+    }
+    if !settings.roles.iter().any(|each| each == role) {
+        return Err(AuthError::new("invalid_role", 422, format!("{role:?} is not one of auth.roles: {}", settings.roles.join(", "))));
     }
     Ok(())
 }
@@ -308,7 +313,7 @@ impl Auth {
             check_name(name)?;
         }
         if let Some(role) = &patch.role {
-            check_role(role)?;
+            check_role(&self.settings, role)?;
         }
         // The acts of the patch, checked here and again inside the write (review 20, item 1).
         let given_role = patch.role.clone();
@@ -430,7 +435,7 @@ pub async fn user_create(auth: &Auth, actor: &Actor, args: UserCreate) -> AuthRe
     if let Some(name) = &args.name {
         check_name(name)?;
     }
-    check_role(&args.role)?;
+    check_role(&auth.settings, &args.role)?;
     allow(&auth.settings, actor, None, Act::Invite { role: &args.role })?;
     if args.superuser {
         allow(&auth.settings, actor, None, Act::SetSuperuser)?;
@@ -604,7 +609,7 @@ pub async fn user_set_password(auth: &Auth, actor: &Actor, user: &str, password:
 ///
 /// `invalid_role`, `not_found`, `storage`.
 pub fn user_set_role(auth: &Auth, actor: &Actor, user: &str, role: &str) -> AuthResult<UserView> {
-    check_role(role)?;
+    check_role(&auth.settings, role)?;
     let patch = UserPatch { role: Some(role.to_string()), ..UserPatch::default() };
     auth.change_user(actor, user, &patch).map(|(view, _)| view)
 }

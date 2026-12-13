@@ -256,15 +256,26 @@ mod tests {
     }
 
     /// TLS review, item 6: a connection that sends nothing is closed at [`HANDSHAKE_LIMIT`], on the clock of tokio
-    /// (paused: it moves only when every task waits). With no limit, the read waits until `HANG_GUARD` and fails.
-    #[tokio::test(start_paused = true)]
+    /// (paused: it moves only when every task waits). With no limit, the read waits until `HANG_GUARD` and fails. The
+    /// clock is paused only after the handshake task has started: a clock that is paused at the start jumps to
+    /// `HANG_GUARD` while the accept loop is still not running (a flake that depends on the load of the machine).
+    #[tokio::test]
     async fn a_handshake_that_does_not_end_is_closed_at_the_limit() {
         let (mut listener, port, _) = listener("127.0.0.1:0", None).await;
+        let handshakes = listener.handshakes.clone();
         let server = tokio::spawn(async move {
             let _ = listener.accept().await;
         });
-        let start = tokio::time::Instant::now();
         let mut silent = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        tokio::time::timeout(HANG_GUARD, async {
+            while handshakes.load(Ordering::Relaxed) == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the handshake did not start");
+        tokio::time::pause();
+        let start = tokio::time::Instant::now();
         let closed = tokio::time::timeout(HANG_GUARD, until_closed(&mut silent)).await;
         assert!(closed.is_ok(), "the connection was not closed: the handshake has no limit");
         assert!(start.elapsed() >= HANDSHAKE_LIMIT, "closed before the limit: {:?}", start.elapsed());

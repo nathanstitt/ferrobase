@@ -158,6 +158,12 @@ pub trait Clock: Send + Sync {
     /// The current time in milliseconds since the Unix epoch. It can go back; the trim stays correct.
     fn now_ms(&self) -> i64;
 
+    /// True when server code reads this clock as `Date` (the shifted clock of `test-server`). The clocks of `serve` and
+    /// `dev` give false: `Date` there is the clock of the system.
+    fn drives_date(&self) -> bool {
+        false
+    }
+
     /// Resolves when the time of this clock is at `at_ms` or later (the `run_at` of the next job; spec 11.3).
     fn sleep_until(&self, at_ms: i64) -> Pin<Box<dyn Future<Output = ()> + Send>>;
 }
@@ -1508,12 +1514,14 @@ pub(crate) struct Batch {
     /// The rows that the enqueues of the transaction added to `_jobs`: the transaction commits when it is above 0 (an
     /// enqueue is a change, plan 2 E10), and after its commit the writer wakes the job runner.
     pub(crate) jobs_added: usize,
+    /// The KV writes (a set or a delete) of the transaction: it commits when it is above 0, as for an enqueue.
+    pub(crate) kv_written: usize,
 }
 
 impl Batch {
     /// The state of a new transaction whose commit gets the number `seq`.
     pub(crate) fn new(seq: i64) -> Batch {
-        Batch { seq, deleted: Deleted::default(), clock: HookClock::default(), fatal: None, jobs_added: 0 }
+        Batch { seq, deleted: Deleted::default(), clock: HookClock::default(), fatal: None, jobs_added: 0, kv_written: 0 }
     }
 }
 
@@ -2715,6 +2723,14 @@ fn trim(conn: &mut Connection, now: i64, retention: &Retention) -> rusqlite::Res
     if failed_jobs > 0 {
         tracing::debug!(failed_jobs, "the trim removed failed jobs");
     }
+    let expired_kv = crate::kv::trim_expired(&tx, now)?;
+    if expired_kv > 0 {
+        tracing::debug!(expired_kv, "the trim removed expired key-value rows");
+    }
+    let ended_codes = crate::route_codes::trim(&tx, now)?;
+    if ended_codes > 0 {
+        tracing::debug!(ended_codes, "the trim removed ended route codes");
+    }
     let horizon = read_meta(&tx, "horizon")?;
     tx.commit()?;
     tracing::debug!(tombstones = deleted.len(), write_keys, horizon, "trim");
@@ -2906,6 +2922,70 @@ pub(crate) enum WriterCommand {
         span: crate::TraceContext,
         reply: Sender<Result<String, DbError>>,
     },
+    /// A KV write outside a transaction: its own small write transaction on `_kv` only, with no sequence number and no
+    /// `Commit` (ruling 20). `claim` is the claim of the request of a call (spec 8.9).
+    Kv {
+        op: crate::kv::KvOp,
+        claim: Option<Arc<WriteClaim>>,
+        span: crate::TraceContext,
+        reply: Sender<Result<crate::kv::KvAnswer, DbError>>,
+    },
+    /// An issue or a redeem of a one-time code (ruling 23): its own small write transaction on `_route_codes` only, with
+    /// no sequence number and no `Commit`. `claim` is the claim of the request of a call (spec 8.9).
+    Code {
+        op: crate::route_codes::CodeOp,
+        claim: Option<Arc<WriteClaim>>,
+        span: crate::TraceContext,
+        reply: Sender<Result<crate::route_codes::CodeAnswer, DbError>>,
+    },
+    /// A change of the schedule table (ruling 22): its own small write transaction on `_cron` (and `_jobs` for a fire),
+    /// with no sequence number and no `Commit`.
+    Cron {
+        op: crate::cron::CronOp,
+        span: crate::TraceContext,
+        reply: Sender<Result<crate::cron::CronAnswer, DbError>>,
+    },
+}
+
+/// The small write transaction of a schedule change, as `kv_alone` without a claim: no caller waits on a schedule.
+fn cron_alone(conn: &mut Connection, op: &crate::cron::CronOp, now_ms: i64) -> Result<crate::cron::CronAnswer, DbError> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|error| DbError::from(&write_storage(error)))?;
+    let answer = crate::cron::apply_on(&tx, op, now_ms)?;
+    tx.commit().map_err(|error| DbError::from(&write_storage(error)))?;
+    Ok(answer)
+}
+
+/// The small write transaction of a KV write outside a transaction, as `enqueue_alone`: `begin` of the claim before the
+/// statement, the statement, `commit` of the claim before the commit.
+fn kv_alone(conn: &mut Connection, op: &crate::kv::KvOp, now_ms: i64, claim: Option<&WriteClaim>) -> Result<crate::kv::KvAnswer, DbError> {
+    if claim.is_some_and(|claim| !claim.begin()) {
+        tracing::debug!("the caller of a key-value write ended before the writer reached it; it does not run");
+        return Err(DbError::from(&WriteError::ServerError("the caller ended before the writer reached its key-value write".into())));
+    }
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|error| DbError::from(&write_storage(error)))?;
+    let answer = crate::kv::apply_on(&tx, op, now_ms)?;
+    claim_commit(claim).map_err(|error| DbError::from(&error))?;
+    tx.commit().map_err(|error| DbError::from(&write_storage(error)))?;
+    Ok(answer)
+}
+
+/// The small write transaction of an issue or a redeem of a code, as `kv_alone`. A redeem that gives `Invalid` still
+/// commits: a wrong try raised `tries`.
+fn code_alone(
+    conn: &mut Connection,
+    op: &crate::route_codes::CodeOp,
+    now_ms: i64,
+    claim: Option<&WriteClaim>,
+) -> Result<crate::route_codes::CodeAnswer, DbError> {
+    if claim.is_some_and(|claim| !claim.begin()) {
+        tracing::debug!("the caller of a code write ended before the writer reached it; it does not run");
+        return Err(DbError::from(&WriteError::ServerError("the caller ended before the writer reached its code write".into())));
+    }
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|error| DbError::from(&write_storage(error)))?;
+    let answer = crate::route_codes::apply_on(&tx, op, now_ms)?;
+    claim_commit(claim).map_err(|error| DbError::from(&error))?;
+    tx.commit().map_err(|error| DbError::from(&write_storage(error)))?;
+    Ok(answer)
 }
 
 /// The small write transaction of an enqueue outside a transaction: `begin` of the claim before the insert, the insert,
@@ -3135,6 +3215,9 @@ fn open_writer_connection(dir: &Path, scope: &ScopeFlag) -> Result<Connection, O
     )
     .map_err(|source| OpenError::Setup { path: path.clone(), source })?;
     conn.execute_batch(crate::jobs::JOBS_DDL).map_err(|source| OpenError::Setup { path: path.clone(), source })?;
+    conn.execute_batch(crate::kv::KV_DDL).map_err(|source| OpenError::Setup { path: path.clone(), source })?;
+    conn.execute_batch(crate::route_codes::ROUTE_CODES_DDL).map_err(|source| OpenError::Setup { path: path.clone(), source })?;
+    conn.execute_batch(crate::cron::CRON_DDL).map_err(|source| OpenError::Setup { path: path.clone(), source })?;
     conn.execute_batch(crate::search::WRITER_PRAGMAS).map_err(|source| OpenError::Setup { path: path.clone(), source })?;
     conn.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true).map_err(|source| OpenError::Setup { path: path.clone(), source })?;
     // The id is made once, at creation: the OS gives random bytes only when the row is missing. The 8
@@ -3468,6 +3551,42 @@ fn writer_loop(
                     break;
                 }
                 let _ = reply.send(answer.map(|enqueued| enqueued.id));
+            }
+            WriterCommand::Kv { op, claim, span, reply } => {
+                let _entered = span.enter();
+                let now = clock.now_ms();
+                let answer = kv_alone(&mut conn, &op, now, claim.as_deref());
+                if let Err(problem) = close_open_transaction(&conn, "kv") {
+                    tracing::error!(problem = %problem, "the writer connection keeps a transaction open after a key-value write; the writer stops");
+                    died = true;
+                    break;
+                }
+                let _ = reply.send(answer);
+            }
+            WriterCommand::Code { op, claim, span, reply } => {
+                let _entered = span.enter();
+                let now = clock.now_ms();
+                let answer = code_alone(&mut conn, &op, now, claim.as_deref());
+                if let Err(problem) = close_open_transaction(&conn, "code") {
+                    tracing::error!(problem = %problem, "the writer connection keeps a transaction open after a code write; the writer stops");
+                    died = true;
+                    break;
+                }
+                let _ = reply.send(answer);
+            }
+            WriterCommand::Cron { op, span, reply } => {
+                let _entered = span.enter();
+                let now = clock.now_ms();
+                let answer = cron_alone(&mut conn, &op, now);
+                if matches!(answer, Ok(crate::cron::CronAnswer::Fired(true))) {
+                    tools.wake_jobs(1);
+                }
+                if let Err(problem) = close_open_transaction(&conn, "cron") {
+                    tracing::error!(problem = %problem, "the writer connection keeps a transaction open after a schedule change; the writer stops");
+                    died = true;
+                    break;
+                }
+                let _ = reply.send(answer);
             }
             WriterCommand::StoreRefusal { keyed, error, span, reply } => {
                 let _entered = span.enter();
@@ -4052,6 +4171,148 @@ impl Expander<'_> {
     }
 }
 
+/// The definition of `collection` in `schema`, or `UnknownCollection`.
+fn definition_in<'a>(schema: &'a Schema, collection: &CollectionName) -> Result<&'a Collection, QueryError> {
+    schema.collections.get(collection).ok_or_else(|| QueryError::UnknownCollection(collection.clone()))
+}
+
+/// Checks that each node of `plan` fits `schema` with `root` as its root: its collection exists,
+/// its parent comes before it, and its link is a relation field with no read rule, of the parent's
+/// collection to the node's (forward) or of the node's collection to the parent's (back), and a back
+/// field is the first column of an index. So the SQL of a node names only fields of the schema, no
+/// link value that a field rule hides drives a node, and no node scans a table. Only
+/// `Schema::expand_plan` makes a plan, so a plan of another root is the one refusal that a caller can
+/// cause; a parent at or after its node is a fault of the server (`QueryError::Internal`).
+fn check_plan_in(schema: &Schema, root: &CollectionName, plan: &ExpandPlan) -> Result<(), QueryError> {
+    for (index, node) in plan.nodes.iter().enumerate() {
+        let parent = match node.parent {
+            None => root,
+            Some(parent) if parent < index => &plan.nodes[parent].collection,
+            Some(_) => {
+                return Err(QueryError::Internal(format!("the node \"{}\" of an expand plan comes before its parent", node.path)));
+            }
+        };
+        let target = definition_in(schema, &node.collection)?;
+        match &node.link {
+            Link::Forward { field } => check_link_field(definition_in(schema, parent)?, field, Some(&node.collection), &node.path)?,
+            Link::Back { field } => {
+                check_link_field(target, field, Some(parent), &node.path)?;
+                check_back_index(target, &node.collection, field, &node.path)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The checked plan and the condition of each node for `authority`, for `Expander::read`. With a user, a node of a
+/// dependent collection gets no condition: it is left out. With full authority no rule applies, so no node is.
+fn expander_in<'a>(
+    schema: &'a Schema,
+    authority: &Authority,
+    root: &CollectionName,
+    plan: &'a ExpandPlan,
+    only: Option<&'a BTreeSet<String>>,
+    limits: ExpandLimits,
+) -> Result<Expander<'a>, QueryError> {
+    check_plan_in(schema, root, plan)?;
+    // The nodes have no filter and the id order: the condition is the read rule over the table.
+    let conditions = plan
+        .nodes
+        .iter()
+        .map(|node| {
+            if matches!(authority, Authority::User(_)) && schema.is_dependent(&node.collection) {
+                return Ok(None);
+            }
+            condition_in(schema, definition_in(schema, &node.collection)?, authority, &node.collection, None, CheckedOrder::ID).map(Some)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(Expander { plan, conditions, only, limits })
+}
+
+/// The nodes of `plan` for `rows` of `root` as `authority` reads them, on `conn` (a reader's transaction, or the open
+/// transaction of the writer): `Database::expand_rows` for a connection and a schema. Each node's rows pass the read rule
+/// of the node's own collection and are projected with its field rules, so a row that the user cannot read is in no node
+/// and gives no link to a deeper one.
+pub(crate) fn expand_on(
+    conn: &Connection,
+    schema: &Schema,
+    authority: &Authority,
+    root: &CollectionName,
+    rows: &[Row],
+    plan: &ExpandPlan,
+    limits: ExpandLimits,
+) -> Result<Vec<NodeRows>, QueryError> {
+    let nodes = expander_in(schema, authority, root, plan, None, limits)?.read(conn, authority, rows)?;
+    let (node_rows, capped) = node_counts(&nodes);
+    tracing::debug!(collection = %root, rows = rows.len(), nodes = nodes.len(), left_out = plan.nodes.len() - nodes.len(), node_rows, capped, "expanded rows");
+    Ok(nodes)
+}
+
+/// The groups of an aggregate of `collection` for `authority`, on `conn`: `Database::query_aggregate` for a connection and a
+/// schema. The read rule of the collection is in the one statement, so a row that the rule hides is never counted, summed,
+/// or compared, and no group exists for it. Nothing in an error holds a value of a row.
+pub(crate) fn aggregate_on(
+    conn: &Connection,
+    schema: &Schema,
+    authority: &Authority,
+    collection: &CollectionName,
+    filter: Option<&Expr>,
+    query: &AggregateQuery,
+) -> Result<AggregateSnapshot, QueryError> {
+    let definition = definition_in(schema, collection)?;
+    let aggregate = definition.checked_aggregate(query).map_err(QueryError::InvalidAggregate)?;
+    if let Some(filter) = filter {
+        definition.check_filter_for(filter, authority).map_err(QueryError::InvalidExpression)?;
+    }
+    let condition = condition_in(schema, definition, authority, collection, filter, CheckedOrder::ID)?;
+    let text = aggregate.statement(&condition.source, &condition.sql);
+    let mut params = condition.params.clone();
+    params.push(Scalar::Int(i64::try_from(MAX_GROUPS + 1).map_err(storage)?));
+    // The first read of the transaction fixes its snapshot; the groups come from the same one.
+    let seq = read_seq(conn)?;
+    let overflowed = |error: rusqlite::Error| match &error {
+        rusqlite::Error::SqliteFailure(_, Some(message)) if message == "integer overflow" => match aggregate.int_sum_measure() {
+            Some(measure) => QueryError::AggregateOverflow { measure },
+            None => storage(error),
+        },
+        _ => storage(error),
+    };
+    let mut statement = conn.prepare(&text).map_err(storage)?;
+    let mut rows = statement.query(rusqlite::params_from_iter(params.iter())).map_err(overflowed)?;
+    let (mut groups, mut overflow, mut bytes) = (Vec::new(), None, 0_usize);
+    while let Some(raw) = rows.next().map_err(overflowed)? {
+        let (group, overflowed) = aggregate.group(raw)?;
+        overflow = overflow.or(overflowed);
+        // The groups as the JSON array of a frame: each group and a comma, counted as they come, so that
+        // reading stops at the cap.
+        let budget = MAX_AGGREGATE_BYTES.saturating_sub(bytes);
+        let Some(size) = group_bytes(&group, budget) else {
+            return Err(QueryError::AggregateTooLarge { limit: MAX_AGGREGATE_BYTES });
+        };
+        bytes = bytes.saturating_add(size).saturating_add(1);
+        groups.push(group);
+    }
+    let dependent = schema.is_dependent(collection);
+    if groups.len() > MAX_GROUPS {
+        tracing::debug!(collection = %collection, dependent, limit = MAX_GROUPS, "an aggregate has too many groups");
+        return Err(QueryError::TooManyGroups { limit: MAX_GROUPS });
+    }
+    if let Some(measure) = overflow {
+        tracing::debug!(collection = %collection, dependent, measure = %measure, "an aggregate overflows");
+        return Err(QueryError::AggregateOverflow { measure });
+    }
+    tracing::debug!(
+        collection = %collection,
+        dependent,
+        group_fields = query.group_by.len(),
+        measures = query.measures.len(),
+        groups = groups.len(),
+        seq,
+        "aggregate query"
+    );
+    Ok(AggregateSnapshot { groups, seq })
+}
+
 /// What the checks of an ordered query give (`Database::ordered_read`), for its read in a transaction
 /// (`Database::read_window`).
 struct OrderedRead<'a> {
@@ -4268,8 +4529,17 @@ pub fn replace_database_id(conn: &mut Connection) -> Result<(u64, u64), Database
     Ok(ids)
 }
 
-/// The body of [`replace_database_id`], inside the caller's transaction: the old id and the new one.
-fn replace_id_in(tx: &rusqlite::Transaction<'_>) -> Result<(u64, u64), DatabaseIdError> {
+/// The body of [`replace_database_id`], inside the caller's open transaction: the old id and the new one. The migration
+/// runner calls it in the transaction of a migration with a data step, so the id and the migration commit together.
+///
+/// # Errors
+///
+/// As [`replace_database_id`].
+pub fn replace_database_id_in(tx: &Connection) -> Result<(u64, u64), DatabaseIdError> {
+    replace_id_in(tx)
+}
+
+fn replace_id_in(tx: &Connection) -> Result<(u64, u64), DatabaseIdError> {
     let old: i64 = tx.query_row("SELECT value FROM _meta WHERE key = 'database_id'", [], |r| r.get(0)).map_err(DatabaseIdError::Storage)?;
     let new = loop {
         let candidate = random_database_id().map_err(DatabaseIdError::Random)?;
@@ -4432,6 +4702,152 @@ impl Database {
     pub fn enqueue_job(&self, origin: &Origin, job: crate::jobs::NewJob, claim: Option<Arc<WriteClaim>>) -> Result<String, DbError> {
         let (reply, answer) = mpsc::channel();
         let command = WriterCommand::Enqueue { origin: origin.clone(), job, claim, span: crate::TraceContext::capture(), reply };
+        self.writer.send(command).map_err(|_| DbError::from(&writer_gone()))?;
+        answer.recv().map_err(|_| DbError::from(&writer_gone()))?
+    }
+
+    /// One KV operation outside a transaction (ruling 20): a read on a reader connection; a write in its own small
+    /// transaction on `_kv` only, with no sequence number and no `Commit`, with the claim of its request. A row is live
+    /// while its `expires_at` is after the clock of the database.
+    ///
+    /// # Errors
+    ///
+    /// `invalid_row` for a key, a value, a time to live, a limit, a prefix or an after out of its limit; `server_error`
+    /// when the caller ended first; `server_busy` when the writer has stopped; `storage` for a failure of SQLite.
+    pub fn kv(&self, op: crate::kv::KvOp, claim: Option<Arc<WriteClaim>>) -> Result<crate::kv::KvAnswer, DbError> {
+        if !op.writes() {
+            let now = self.clock.now_ms();
+            let mut answer = None;
+            self.with_reader(|conn| {
+                answer = Some(crate::kv::apply_on(conn, &op, now));
+                Ok(())
+            })
+            .map_err(|error| DbError::from(&error))?;
+            return answer.unwrap_or_else(|| Err(DbError::from(&writer_gone())));
+        }
+        let (reply, answer) = mpsc::channel();
+        let command = WriterCommand::Kv { op, claim, span: crate::TraceContext::capture(), reply };
+        self.writer.send(command).map_err(|_| DbError::from(&writer_gone()))?;
+        answer.recv().map_err(|_| DbError::from(&writer_gone()))?
+    }
+
+    /// Stores a one-time code (ruling 23): `mac` is the keyed hash of the code, never the code. Its own small write
+    /// transaction on `_route_codes` only, with no sequence number and no `Commit`, with the claim of its request.
+    ///
+    /// # Errors
+    ///
+    /// `server_error` when the caller ended first; `server_busy` when the writer has stopped; `storage` for a failure of
+    /// SQLite (also an `id` that the package already has).
+    #[expect(clippy::too_many_arguments, reason = "each argument is one field of the stored code, and the claim of its request")]
+    pub fn code_issue(
+        &self,
+        package: &str,
+        id: &str,
+        purpose: &str,
+        subject: &str,
+        mac: [u8; 32],
+        expires_at: i64,
+        claim: Option<Arc<WriteClaim>>,
+    ) -> Result<(), DbError> {
+        let op = crate::route_codes::CodeOp::Issue {
+            package: package.to_string(),
+            id: id.to_string(),
+            purpose: purpose.to_string(),
+            subject: subject.to_string(),
+            mac: zeroize::Zeroizing::new(mac),
+            expires_at,
+        };
+        self.code_command(op, claim).map(|_| ())
+    }
+
+    /// In one writer transaction: reads the row of `(package, id)`; when it is live (not used, not expired, fewer than
+    /// [`crate::MAX_CODE_TRIES`] wrong tries) and its purpose is `purpose`, compares `mac` with the stored one in constant
+    /// time; a match sets `used_at` and gives the subject; a mismatch raises `tries` and gives `Invalid`. Each other case
+    /// gives `Invalid` and changes nothing. The writer serializes two redeems of one code, so one of them wins.
+    ///
+    /// # Errors
+    ///
+    /// As [`Database::code_issue`].
+    pub fn code_redeem(
+        &self,
+        package: &str,
+        id: &str,
+        purpose: &str,
+        mac: [u8; 32],
+        claim: Option<Arc<WriteClaim>>,
+    ) -> Result<crate::route_codes::Redeemed, DbError> {
+        let op = crate::route_codes::CodeOp::Redeem {
+            package: package.to_string(),
+            id: id.to_string(),
+            purpose: purpose.to_string(),
+            mac: zeroize::Zeroizing::new(mac),
+        };
+        match self.code_command(op, claim)? {
+            crate::route_codes::CodeAnswer::Redeemed(answer) => Ok(answer),
+            crate::route_codes::CodeAnswer::Issued => Err(DbError::from(&writer_gone())),
+        }
+    }
+
+    fn code_command(
+        &self,
+        op: crate::route_codes::CodeOp,
+        claim: Option<Arc<WriteClaim>>,
+    ) -> Result<crate::route_codes::CodeAnswer, DbError> {
+        let (reply, answer) = mpsc::channel();
+        let command = WriterCommand::Code { op, claim, span: crate::TraceContext::capture(), reply };
+        self.writer.send(command).map_err(|_| DbError::from(&writer_gone()))?;
+        answer.recv().map_err(|_| DbError::from(&writer_gone()))?
+    }
+
+    /// The schedules of `package`, by name (ruling 22), read on a reader connection.
+    ///
+    /// # Errors
+    ///
+    /// `storage` for a failure of SQLite; `server_busy` when the writer has stopped.
+    pub fn cron_rows(&self, package: &str) -> Result<Vec<crate::cron::CronRow>, DbError> {
+        let mut answer = None;
+        self.with_reader(|conn| {
+            answer = Some(crate::cron::rows_on(conn, package));
+            Ok(())
+        })
+        .map_err(|error| DbError::from(&error))?;
+        answer.unwrap_or_else(|| Err(DbError::from(&writer_gone())))
+    }
+
+    /// Makes the rows of `package` hold exactly `schedules` (by name): a new name gets `next_at` from `first`; a name
+    /// whose spec, job or payload changed gets a new `next_at` from `first`; a name that `schedules` does not have is
+    /// deleted. The rows of another package do not change. Each element is a row and its `first`; the `next_at` of the
+    /// row itself is not read. The answer is the rows of the package after the change.
+    ///
+    /// # Errors
+    ///
+    /// `server_busy` when the writer has stopped; `storage` for a failure of SQLite.
+    pub fn cron_sync(&self, package: &str, schedules: Vec<(crate::cron::CronRow, i64)>) -> Result<Vec<crate::cron::CronRow>, DbError> {
+        let op = crate::cron::CronOp::Sync { package: package.to_string(), schedules };
+        match self.cron_command(op)? {
+            crate::cron::CronAnswer::Rows(rows) => Ok(rows),
+            other => Err(DbError::from(&write_storage(format!("a schedule sync got the answer {other:?}")))),
+        }
+    }
+
+    /// In one transaction: enqueues the job of `name` with the key `cron:<name>:<due>` and sets `next_at` to `next`,
+    /// only when the row still has `next_at == due` (a swap between can have changed it). Gives true when it enqueued.
+    /// A job that it added wakes the runner (`job_wake`).
+    ///
+    /// # Errors
+    ///
+    /// `server_busy` when the writer has stopped; `storage` for a failure of SQLite.
+    pub fn cron_fire(&self, package: &str, name: &str, due: i64, next: i64, origin: &Origin) -> Result<bool, DbError> {
+        let op = crate::cron::CronOp::Fire { package: package.to_string(), name: name.to_string(), due, next, origin: origin.clone() };
+        match self.cron_command(op)? {
+            crate::cron::CronAnswer::Fired(fired) => Ok(fired),
+            other => Err(DbError::from(&write_storage(format!("a schedule fire got the answer {other:?}")))),
+        }
+    }
+
+    fn cron_command(&self, op: crate::cron::CronOp) -> Result<crate::cron::CronAnswer, DbError> {
+        let (reply, answer) = mpsc::channel();
+        let command = WriterCommand::Cron { op, span: crate::TraceContext::capture(), reply };
         self.writer.send(command).map_err(|_| DbError::from(&writer_gone()))?;
         answer.recv().map_err(|_| DbError::from(&writer_gone()))?
     }
@@ -5140,62 +5556,8 @@ impl Database {
         filter: Option<&Expr>,
         query: &AggregateQuery,
     ) -> Result<AggregateSnapshot, QueryError> {
-        let definition = self.definition(collection)?;
-        let aggregate = definition.checked_aggregate(query).map_err(QueryError::InvalidAggregate)?;
-        let authority = &Authority::User(user.clone());
-        if let Some(filter) = filter {
-            definition.check_filter_for(filter, authority).map_err(QueryError::InvalidExpression)?;
-        }
-        let condition = self.condition(definition, authority, collection, filter, CheckedOrder::ID)?;
-        let text = aggregate.statement(&condition.source, &condition.sql);
-        let mut params = condition.params.clone();
-        params.push(Scalar::Int(i64::try_from(MAX_GROUPS + 1).map_err(storage)?));
-        let (groups, overflow, seq) = self.with_reader(|conn| {
-            // The first read of the transaction fixes its snapshot; the groups come from the same one.
-            let seq = read_seq(conn)?;
-            let overflowed = |error: rusqlite::Error| match &error {
-                rusqlite::Error::SqliteFailure(_, Some(message)) if message == "integer overflow" => match aggregate.int_sum_measure() {
-                    Some(measure) => QueryError::AggregateOverflow { measure },
-                    None => storage(error),
-                },
-                _ => storage(error),
-            };
-            let mut statement = conn.prepare(&text).map_err(storage)?;
-            let mut rows = statement.query(rusqlite::params_from_iter(params.iter())).map_err(overflowed)?;
-            let (mut groups, mut overflow, mut bytes) = (Vec::new(), None, 0_usize);
-            while let Some(raw) = rows.next().map_err(overflowed)? {
-                let (group, overflowed) = aggregate.group(raw)?;
-                overflow = overflow.or(overflowed);
-                // The groups as the JSON array of a frame: each group and a comma, counted as they come, so that
-                // reading stops at the cap.
-                let budget = MAX_AGGREGATE_BYTES.saturating_sub(bytes);
-                let Some(size) = group_bytes(&group, budget) else {
-                    return Ok(Err(QueryError::AggregateTooLarge { limit: MAX_AGGREGATE_BYTES }));
-                };
-                bytes = bytes.saturating_add(size).saturating_add(1);
-                groups.push(group);
-            }
-            Ok(Ok((groups, overflow, seq)))
-        })??;
-        let dependent = self.schema.is_dependent(collection);
-        if groups.len() > MAX_GROUPS {
-            tracing::debug!(collection = %collection, dependent, limit = MAX_GROUPS, "an aggregate has too many groups");
-            return Err(QueryError::TooManyGroups { limit: MAX_GROUPS });
-        }
-        if let Some(measure) = overflow {
-            tracing::debug!(collection = %collection, dependent, measure = %measure, "an aggregate overflows");
-            return Err(QueryError::AggregateOverflow { measure });
-        }
-        tracing::debug!(
-            collection = %collection,
-            dependent,
-            group_fields = query.group_by.len(),
-            measures = query.measures.len(),
-            groups = groups.len(),
-            seq,
-            "aggregate query"
-        );
-        Ok(AggregateSnapshot { groups, seq })
+        let authority = Authority::User(user.clone());
+        self.with_reader(|conn| aggregate_on(conn, &self.schema, &authority, collection, filter, query))
     }
 
     /// The rows among `ids` that the read rule lets `user` see and that match `filter`, with the
@@ -5360,19 +5722,7 @@ impl Database {
         only: Option<&'a BTreeSet<String>>,
         limits: ExpandLimits,
     ) -> Result<Expander<'a>, QueryError> {
-        self.check_plan(root, plan)?;
-        // The nodes have no filter and the id order: the condition is the read rule over the table.
-        let conditions = plan
-            .nodes
-            .iter()
-            .map(|node| {
-                if self.schema.is_dependent(&node.collection) {
-                    return Ok(None);
-                }
-                self.condition(self.definition(&node.collection)?, authority, &node.collection, None, CheckedOrder::ID).map(Some)
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(Expander { plan, conditions, only, limits })
+        expander_in(&self.schema, authority, root, plan, only, limits)
     }
 
     /// The condition of a key read (spec section 9.1): the read rule of the key's collection AND
@@ -5437,34 +5787,6 @@ impl Database {
         });
         log_keys(key, values, answer.as_ref().map(|answer| (answer.rows.len(), answer.seq)));
         answer
-    }
-
-    /// Checks that each node of `plan` fits the schema with `root` as its root: its collection exists,
-    /// its parent comes before it, and its link is a relation field with no read rule, of the parent's
-    /// collection to the node's (forward) or of the node's collection to the parent's (back), and a back
-    /// field is the first column of an index. So the SQL of a node names only fields of the schema, no
-    /// link value that a field rule hides drives a node, and no node scans a table. Only
-    /// `Schema::expand_plan` makes a plan, so a plan of another root is the one refusal that a caller can
-    /// cause; a parent at or after its node is a fault of the server (`QueryError::Internal`).
-    fn check_plan(&self, root: &CollectionName, plan: &ExpandPlan) -> Result<(), QueryError> {
-        for (index, node) in plan.nodes.iter().enumerate() {
-            let parent = match node.parent {
-                None => root,
-                Some(parent) if parent < index => &plan.nodes[parent].collection,
-                Some(_) => {
-                    return Err(QueryError::Internal(format!("the node \"{}\" of an expand plan comes before its parent", node.path)));
-                }
-            };
-            let target = self.definition(&node.collection)?;
-            match &node.link {
-                Link::Forward { field } => check_link_field(self.definition(parent)?, field, Some(&node.collection), &node.path)?,
-                Link::Back { field } => {
-                    check_link_field(target, field, Some(parent), &node.path)?;
-                    check_back_index(target, &node.collection, field, &node.path)?;
-                }
-            }
-        }
-        Ok(())
     }
 
     /// What changed for a subscription (the client's `filter`, no window) after `since` (spec section 8):

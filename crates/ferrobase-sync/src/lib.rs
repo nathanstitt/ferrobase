@@ -3,6 +3,7 @@
 mod aggregates;
 pub mod auth;
 mod expand;
+pub mod head_timeout;
 mod keys;
 pub mod limits;
 pub mod matching;

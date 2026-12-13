@@ -1,6 +1,7 @@
-import { hooks, jobs, log, reject } from 'ferrobase:server'
+import { hooks, jobs, kv, log, reject } from 'ferrobase:server'
 import { and, eq } from '@ferrobase/client/filter'
 import { fields } from './ferrobase-fields'
+import './routes'
 
 const author = fields['notes/authors']
 const note = fields['notes/notes']
@@ -44,9 +45,14 @@ hooks.after('notes/notes', 'create', ({ record, seq }) => {
     log.info('notes.created', 'a note was created', { id: record.id, seq })
 })
 
-jobs.define<{ author: string }>('note-digest', async ({ payload, db }) => {
-    const notes = await db.find('notes/notes', { where: eq(note.author, payload.author) })
-    log.info('notes.digest', 'the digest of an author', { author: payload.author, notes: notes.length })
+// The digest of an author (enqueued when an author is made), and the daily run of the schedule in `routes.ts` (no author).
+// Both set the time of the run; a route reads it (`GET /digest/last`).
+jobs.define<{ author: string | null }>('note-digest', async ({ payload, db }) => {
+    if (payload.author !== null) {
+        const notes = await db.find('notes/notes', { where: eq(note.author, payload.author) })
+        log.info('notes.digest', 'the digest of an author', { author: payload.author, notes: notes.length })
+    }
+    await kv.set('digest:last', Date.now())
 })
 
 hooks.before('notes/authors', 'create', async ({ record }) => {

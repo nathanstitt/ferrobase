@@ -4,7 +4,7 @@
 //! A shared thread has `places` places: one call runtime each. The free places of a thread are its places less its
 //! calls and less the runtimes that the engine kept aside on it. A call takes the thread with the fewest calls that has
 //! a free place; a call that finds none waits on a `Notify` of the pool (an event, not a poll).
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::pin::Pin;
 #[cfg(feature = "test-support")]
 use std::sync::mpsc::Sender;
@@ -13,8 +13,12 @@ use std::time::{Duration, Instant};
 
 use ferrobase_data::{Origin, WriteClaim};
 
+use crate::RouteChannels;
 use crate::pool::{Generation, Shared, same_table};
 use crate::primitives::{CallScope, JobRun, Outside, is_primitive, serve_outside};
+#[cfg(feature = "test-support")]
+use crate::side::SideKind;
+use crate::side::{Side, SideContext, StreamTable, refused_in_transaction, side_kind};
 use crate::{
     CallEnd, CallEvent, CallStart, CallTarget, EventSink, LoadError, RawRegistration, Registrations, RuntimeKind, RuntimeSettings,
     RuntimeThread, TimeoutOf, TraceContext,
@@ -27,6 +31,11 @@ pub enum Class {
     After,
     /// A job step: no cap here (the job runner has its permit).
     Job,
+    /// A route call: at most `PoolSettings::route_calls` at one time.
+    Route,
+    /// A call of a route with `stream`: a route call that also counts against `PoolSettings::stream_route_calls` (a
+    /// quarter of the route calls, at least 1), so that streams cannot take the places of the normal routes.
+    StreamRoute,
 }
 
 impl Class {
@@ -35,12 +44,19 @@ impl Class {
         match self {
             Class::After => 0,
             Class::Job => 1,
+            Class::Route => 2,
+            Class::StreamRoute => 3,
         }
+    }
+
+    /// True for a route call, of a normal route or of a `stream` route.
+    fn is_route(self) -> bool {
+        matches!(self, Class::Route | Class::StreamRoute)
     }
 }
 
 /// The function of a top-level call.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum TopTarget {
     /// An `after` hook, by its index in the table of the generation of the place: an `after` run never leaves the
     /// generation of its commit, so the index stays valid for each attempt.
@@ -53,6 +69,12 @@ pub enum TopTarget {
     Job {
         /// The name of `jobs.define`.
         name: String,
+    },
+    /// A route function: the entry that the request matched. The attempt compares it with the entry at its index in the
+    /// table of the generation of its place, and fails closed on any difference (ruling 31).
+    Route {
+        /// The entry of the match: method, pattern, `public`, `stream` and the index of the registration.
+        entry: crate::RouteEntry,
     },
 }
 
@@ -71,6 +93,8 @@ pub struct TopCall {
     /// The id of the job (`_jobs.id`) of a job run: each write of the run has a key from it and its order number in the
     /// attempt (plan 2, Task 2B). `None` for a call that is not a job run.
     pub job: Option<String>,
+    /// The body, the head sender and the caller of a route call; `None` for each other call.
+    pub route: Option<Arc<RouteChannels>>,
 }
 
 /// Why a top-level call failed.
@@ -80,6 +104,10 @@ pub enum CallError {
     Thrown {
         /// The code of a `FerrobaseError`.
         code: Option<String>,
+        /// The reason of a `FerrobaseError`.
+        reason: Option<String>,
+        /// The field of a `FerrobaseError`.
+        field: Option<String>,
         /// The message of the thrown value.
         message: String,
         /// The stack of the thrown value; empty when it has none.
@@ -140,7 +168,9 @@ fn result_of(end: CallEnd, generation: &Generation) -> Result<String, CallError>
     match end {
         CallEnd::Done { result, .. } => Ok(result),
         CallEnd::Floating(inner) => result_of(*inner, generation),
-        CallEnd::Thrown { code, message, stack, .. } => Err(CallError::Thrown { code, message, stack: generation.map_stack(&stack) }),
+        CallEnd::Thrown { code, reason, field, message, stack } => {
+            Err(CallError::Thrown { code, reason, field, message, stack: generation.map_stack(&stack) })
+        }
         CallEnd::OutOfMemory => Err(CallError::OutOfMemory),
         CallEnd::Timeout(of) => Err(CallError::Timeout(of)),
         CallEnd::NeverEnds => Err(CallError::NeverEnds),
@@ -282,11 +312,15 @@ struct State {
     slots: Slots,
     /// The callers of `place` that wait.
     waiting: usize,
-    /// The calls of each class (`After`, `Job`) that wait to start again, at the head of their class: their thread
-    /// ended before it started them.
-    head: [usize; 2],
+    /// The calls of each class (`After`, `Job`, `Route`, `StreamRoute`) that wait to start again, at the head of their
+    /// class: their thread ended before it started them.
+    head: [usize; 4],
     /// The places that `after` runs hold.
     after: usize,
+    /// The places that route calls hold (`Route` and `StreamRoute`).
+    route: usize,
+    /// The places that calls of `stream` routes hold.
+    route_stream: usize,
     /// The id of the next place.
     next_place: u64,
     /// The places whose call has not started (no `Started` event seen yet): their slot and class.
@@ -305,6 +339,17 @@ struct State {
     tests: TestRequests,
 }
 
+/// A request that the test server holds until the test opens its gate.
+#[cfg(feature = "test-support")]
+struct HeldRequest {
+    gate: String,
+    thread: Arc<SharedThread>,
+    call: u64,
+    request: u64,
+    text: String,
+    bytes: Option<bytes::Bytes>,
+}
+
 /// What the test server of the shared calls holds.
 #[cfg(feature = "test-support")]
 #[derive(Default)]
@@ -313,8 +358,9 @@ struct TestRequests {
     seen: Vec<String>,
     /// The names of `__test.wait(name)` that the test opened.
     opened: HashSet<String>,
-    /// The requests `wait:<name>` that wait for their gate: the name, the thread, the call and the request.
-    pending: Vec<(String, Arc<SharedThread>, u64, u64)>,
+    /// The requests `wait:<name>` and the `test.echo` with a `hold` that wait for their gate: the name, the thread, the
+    /// call, the request, and the answer (its text and its bytes).
+    pending: Vec<HeldRequest>,
     /// True when the test steps the wait of a restart helper between two loads (`Pool::pace_restarts_for_tests`).
     paced: bool,
     /// The steps that the test gave and that no helper took yet.
@@ -338,6 +384,13 @@ struct TestRequests {
     hold_ends: bool,
     /// The attempts that stop there now.
     held_ends: usize,
+    /// The receiver of the last `Outgoing` that `__test.outgoing()` made: the test reads the chunks that the JS wrote.
+    outgoing: Option<crate::side::OutgoingBody>,
+    /// The `body.write` requests (call, request) that wait for their answer (`track_write`).
+    writes: HashSet<(u64, u64)>,
+    /// The senders of the `Incoming` streams that `__test.incoming(chunks, { open: true })` made: kept so that the stream
+    /// does not end.
+    incoming_open: Vec<tokio::sync::mpsc::Sender<Result<bytes::Bytes, crate::side::StreamError>>>,
 }
 
 /// The test counts of the shared threads (feature `test-support`).
@@ -376,6 +429,10 @@ pub(crate) struct Threads {
     places: usize,
     /// The places that `after` runs take at most.
     after_calls: usize,
+    /// The places that route calls take at most.
+    route_calls: usize,
+    /// The places that calls of `stream` routes take at most.
+    stream_calls: usize,
     /// How a new thread starts.
     start: ThreadStart,
 }
@@ -395,7 +452,7 @@ impl Threads {
         threads: Vec<RuntimeThread>,
         generation: &Arc<Generation>,
         places: usize,
-        after_calls: usize,
+        (after_calls, route_calls, stream_calls): (usize, usize, usize),
         start: ThreadStart,
     ) -> Threads {
         let mut slots = Slots::default();
@@ -406,8 +463,10 @@ impl Threads {
             state: Mutex::new(State {
                 slots,
                 waiting: 0,
-                head: [0, 0],
+                head: [0, 0, 0, 0],
                 after: 0,
+                route: 0,
+                route_stream: 0,
                 next_place: 0,
                 unstarted: HashMap::new(),
                 reserved: HashSet::new(),
@@ -423,6 +482,8 @@ impl Threads {
             limits: tokio::sync::Notify::new(),
             places,
             after_calls,
+            route_calls,
+            stream_calls,
             start,
         }
     }
@@ -524,6 +585,12 @@ impl Threads {
         if class == Class::After && state.after >= self.after_calls {
             return None;
         }
+        if class.is_route() && state.route >= self.route_calls {
+            return None;
+        }
+        if class == Class::StreamRoute && state.route_stream >= self.stream_calls {
+            return None;
+        }
         let mut best: Option<(usize, usize)> = None;
         for (index, slot) in state.slots.iter() {
             let wanted = match only {
@@ -595,6 +662,12 @@ impl Drop for Place {
             state.slots.forget_done();
             if self.class == Class::After {
                 state.after = state.after.saturating_sub(1);
+            }
+            if self.class.is_route() {
+                state.route = state.route.saturating_sub(1);
+            }
+            if self.class == Class::StreamRoute {
+                state.route_stream = state.route_stream.saturating_sub(1);
             }
             state.unstarted.remove(&self.id);
             // A count at the head that no wait took over (the future of the call was dropped) is given back.
@@ -721,6 +794,12 @@ async fn wait_for_place<'a>(shared: &'a Arc<Shared>, class: Class, mut waiting: 
                 state.slots[slot].calls += 1;
                 if class == Class::After {
                     state.after += 1;
+                }
+                if class.is_route() {
+                    state.route += 1;
+                }
+                if class == Class::StreamRoute {
+                    state.route_stream += 1;
                 }
                 let id = state.next_place;
                 state.next_place += 1;
@@ -1000,6 +1079,21 @@ pub(crate) fn start_shared(shared: &Shared, generation: &Generation) -> Result<R
 /// The longest span of a deadline that never comes: about a hundred years.
 const NEVER: Duration = Duration::from_secs(100 * 365 * 24 * 3600);
 
+/// True when `text` is a request of the database primitive: a JSON object that is not a side request.
+fn is_database(text: &str) -> bool {
+    is_primitive(text) && side_kind(text).is_none()
+}
+
+/// True for a request that the call serves while a request of the database primitive waits: a side request, and in a
+/// build with the feature `test-support` the note `mark:<name>` (an event that no one answers, so no order holds it).
+fn is_at_once(text: &str) -> bool {
+    #[cfg(feature = "test-support")]
+    if text.starts_with("mark:") {
+        return true;
+    }
+    side_kind(text).is_some()
+}
+
 /// A deadline that never comes: the latest instant after `from` that the platform holds, up to `NEVER` after it.
 fn never_after(from: Instant) -> Instant {
     let mut span = NEVER;
@@ -1078,9 +1172,9 @@ impl Place {
                             Waiting::count(&shared, &mut state, class, true)
                         }
                     };
-                    // An `after` run stays on the generation of its commit (the ruling after review 6 of 3a); a job goes
-                    // to the current generation.
-                    let only = (class == Class::After).then_some(self.generation.number);
+                    // An `after` run stays on the generation of its commit (the ruling after review 6 of 3a), and a route
+                    // call on the generation whose table it matched (ruling 31); a job goes to the current generation.
+                    let only = (class == Class::After || class.is_route()).then_some(self.generation.number);
                     drop(self);
                     let next = async {
                         #[cfg(feature = "test-support")]
@@ -1110,8 +1204,19 @@ impl Place {
                 Some(index) => CallTarget::Job { index: *index },
                 None => return Attempt::Ended(Err(CallError::UnknownJob(name.clone()))),
             },
+            // The entry is of the table that the request matched. The table of this place must have the same entry at
+            // the same index (method, pattern, `public`, `stream`), else the call fails: it must never run another
+            // function than the one that the request matched.
+            TopTarget::Route { entry } => {
+                let held = self.generation.registrations.all.get(entry.index).and_then(|registration| registration.route.as_ref());
+                if held != Some(entry) {
+                    return Attempt::Ended(Err(CallError::UnknownJob(format!("route {} {}", entry.method.as_str(), entry.pattern.text()))));
+                }
+                CallTarget::Route { index: entry.index }
+            }
         };
         let id = shared.call_id();
+        let clock = self.database_clock();
         // The engine sends the events of the call to this future's tokio channel: no thread waits for them.
         let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
         let start = CallStart {
@@ -1124,6 +1229,7 @@ impl Place {
             events: EventSink::Tokio(sender),
             // The caller polls `run` in the span of the call (`ferrobase.after`, `ferrobase.job`).
             trace: TraceContext::capture(),
+            clock: clock.clone(),
         };
         let begun = match self.thread.runtime().as_ref() {
             Some(runtime) => runtime.begin(start).is_ok(),
@@ -1141,28 +1247,70 @@ impl Place {
         // The writes of a job run count from 0 in each attempt (plan 2, Task 2B): an attempt whose thread ended before
         // the call started made no write.
         let job = call.job.clone().map(JobRun::new);
+        // The side requests of the call that are in flight (ruling 11). Declared after `guard`, so that its drop (the
+        // futures in flight) comes before the cut of the call, and no side answer reaches a call after its end.
+        let mut side = Side::default();
+        let context = self.side_context(deadline, clock);
+        // The events that came while a request of the database primitive waited, and that the call serves after it:
+        // the database requests of one call keep their order (fact F2).
+        let mut later: VecDeque<CallEvent> = VecDeque::new();
         loop {
-            tokio::select! {
-                event = events.recv() => match event {
-                    Some(CallEvent::Started) => {
-                        started = true;
-                        self.started();
+            let next = match later.pop_front() {
+                Some(event) => Some(event),
+                None => tokio::select! {
+                    event = events.recv() => event,
+                    Some(answer) = side.next() => {
+                        self.answer_side(id, answer);
+                        continue;
                     }
-                    Some(CallEvent::Request { text, .. })
-                        if is_primitive(&text) && self.thread.runtime().as_ref().is_some_and(|runtime| runtime.call_over(id)) =>
-                    {
-                        // The answers of the call went over its memory limit (the M5 ruling): it ends `OutOfMemory`, and
-                        // no more of its requests is served.
+                    () = limit.as_mut() => {
+                        side.clear();
+                        guard.armed = false;
+                        if let Some(runtime) = self.thread.runtime().as_ref() {
+                            let _ = runtime.cut(id);
+                        }
+                        return Attempt::Ended(Err(CallError::Timeout(TimeoutOf::Call)));
                     }
-                    Some(CallEvent::Request { request, text }) if is_primitive(&text) => {
-                        // The limit of the call also ends a request that waits (for a write runtime, the writer or a
-                        // read). A record write that the writer has begun is the exception: no write commits after the
-                        // end of its call (spec 8.9), so the end waits for its answer; the hook limits bound the wait.
-                        let claim = WriteClaim::new();
-                        let primitive = self.primitive(&mut scope, call, deadline, &text, (claim.clone(), job.clone()));
-                        let mut primitive = std::pin::pin!(primitive);
-                        let answer = tokio::select! {
-                            answer = primitive.as_mut() => answer,
+                },
+            };
+            match next {
+                Some(CallEvent::Started) => {
+                    started = true;
+                    self.started();
+                    if let Some(route) = &call.route {
+                        route.start(&context.streams, &context.head);
+                    }
+                }
+                Some(CallEvent::Request { text, .. })
+                    if is_database(&text) && self.thread.runtime().as_ref().is_some_and(|runtime| runtime.call_over(id)) =>
+                {
+                    // The answers of the call went over its memory limit (the M5 ruling): it ends `OutOfMemory`, and
+                    // no more of its requests is served.
+                }
+                Some(CallEvent::Request { request, text, .. }) if is_database(&text) => {
+                    // The limit of the call also ends a request that waits (for a write runtime, the writer or a
+                    // read). A record write that the writer has begun is the exception: no write commits after the
+                    // end of its call (spec 8.9), so the end waits for its answer; the hook limits bound the wait.
+                    let claim = WriteClaim::new();
+                    // The scope for the side requests that come during the wait: the scope that the call had when it
+                    // sent this request.
+                    let in_transaction = matches!(scope, CallScope::InTransaction { .. });
+                    let primitive = self.primitive(&mut scope, call, deadline, &text, (claim.clone(), job.clone()));
+                    let mut primitive = std::pin::pin!(primitive);
+                    let mut closed = false;
+                    let answer = loop {
+                        tokio::select! {
+                            answer = primitive.as_mut() => break answer,
+                            // A side request (and a note of a test, which is no request) is served now: a database request
+                            // that waits holds none of them. The other events wait their turn, in order.
+                            event = events.recv(), if !closed => match event {
+                                Some(CallEvent::Request { request, text, bytes }) if is_at_once(&text) => {
+                                    self.serve_at_once(id, &mut side, &context, in_transaction, (request, text, bytes));
+                                }
+                                Some(event) => later.push_back(event),
+                                None => closed = true,
+                            },
+                            Some(answer) = side.next() => self.answer_side(id, answer),
                             () = limit.as_mut() => {
                                 if !claim.give_up() {
                                     #[cfg(feature = "test-support")]
@@ -1170,49 +1318,116 @@ impl Place {
                                     tracing::debug!(call = id, "the end of a call waits for the answer of a write that the writer began");
                                     let _ = primitive.as_mut().await;
                                 }
+                                side.clear();
                                 guard.armed = false;
                                 if let Some(runtime) = self.thread.runtime().as_ref() {
                                     let _ = runtime.cut(id);
                                 }
                                 return Attempt::Ended(Err(CallError::Timeout(TimeoutOf::Call)));
                             }
-                        };
-                        if let Some(runtime) = self.thread.runtime().as_ref() {
-                            let _ = runtime.answer(id, request, answer);
                         }
-                    }
-                    Some(CallEvent::Request { request, text }) => self.serve(id, request, &text),
-                    Some(CallEvent::Ended(end)) => {
-                        guard.armed = false;
-                        if let CallEnd::Recreated(reason) = end {
-                            thread_ended(shared, self.slot, &self.thread, reason);
-                        }
-                        return Attempt::Ended(result_of(end, &self.generation));
-                    }
-                    None => {
-                        guard.armed = false;
-                        #[cfg(feature = "test-support")]
-                        shared.threads.hold_end(&shared.changes).await;
-                        thread_ended(shared, self.slot, &self.thread, "thread_ended");
-                        if !started {
-                            return Attempt::NotStarted;
-                        }
-                        return Attempt::Ended(Err(match self.thread.end() {
-                            Some(ThreadEnd::Abandoned { running }) if running == id => CallError::Abandoned,
-                            Some(ThreadEnd::Abandoned { .. }) => CallError::Recreated("thread_abandoned"),
-                            None => CallError::Recreated("thread_ended"),
-                        }));
-                    }
-                },
-                () = limit.as_mut() => {
-                    guard.armed = false;
+                    };
                     if let Some(runtime) = self.thread.runtime().as_ref() {
-                        let _ = runtime.cut(id);
+                        let _ = runtime.answer(id, request, answer);
                     }
-                    return Attempt::Ended(Err(CallError::Timeout(TimeoutOf::Call)));
+                }
+                Some(CallEvent::Request { request, text, bytes }) => {
+                    let in_transaction = matches!(scope, CallScope::InTransaction { .. });
+                    self.serve_at_once(id, &mut side, &context, in_transaction, (request, text, bytes));
+                }
+                Some(CallEvent::Ended(end)) => {
+                    guard.armed = false;
+                    if let CallEnd::Recreated(reason) = end {
+                        thread_ended(shared, self.slot, &self.thread, reason);
+                    }
+                    return Attempt::Ended(result_of(end, &self.generation));
+                }
+                None => {
+                    guard.armed = false;
+                    #[cfg(feature = "test-support")]
+                    shared.threads.hold_end(&shared.changes).await;
+                    thread_ended(shared, self.slot, &self.thread, "thread_ended");
+                    if !started {
+                        return Attempt::NotStarted;
+                    }
+                    return Attempt::Ended(Err(match self.thread.end() {
+                        Some(ThreadEnd::Abandoned { running }) if running == id => CallError::Abandoned,
+                        Some(ThreadEnd::Abandoned { .. }) => CallError::Recreated("thread_abandoned"),
+                        None => CallError::Recreated("thread_ended"),
+                    }));
                 }
             }
         }
+    }
+
+    /// An answer of a side request goes to its call. No answer comes after the end of the attempt: `Side::clear` drops
+    /// each side request in flight first, and an answer to an ended call is dropped by the thread.
+    fn answer_side(&self, call: u64, (request, text, bytes): (u64, String, Option<bytes::Bytes>)) {
+        #[cfg(feature = "test-support")]
+        self.shared.threads.note_write_answer(call, request, &self.shared.changes);
+        if let Some(runtime) = self.thread.runtime().as_ref() {
+            let _ = runtime.answer_bytes(call, request, text, bytes);
+        }
+    }
+
+    /// Serves a request that is not a request of the database primitive, at once: a side request starts (or is refused
+    /// in the writer scope: ruling 34); any other request is a request of `__test`.
+    fn serve_at_once(
+        &self,
+        call: u64,
+        side: &mut Side,
+        context: &SideContext,
+        in_transaction: bool,
+        (request, text, bytes): (u64, String, Option<bytes::Bytes>),
+    ) {
+        // The test server records each side request (a `test.echo` is recorded by `serve`).
+        #[cfg(feature = "test-support")]
+        if matches!(side_kind(&text), Some(kind) if kind != SideKind::TestEcho) {
+            self.shared.threads.note_for_tests(&text, &self.shared.changes);
+        }
+        #[cfg(feature = "test-support")]
+        if side_kind(&text) == Some(SideKind::BodyWrite) {
+            self.shared.threads.track_write(call, request);
+        }
+        match side_kind(&text) {
+            #[cfg(feature = "test-support")]
+            Some(SideKind::TestEcho) => self.serve(call, request, &text, bytes),
+            #[cfg(feature = "test-support")]
+            Some(kind @ (SideKind::TestIncoming | SideKind::TestOutgoing)) => {
+                let answer = self.shared.threads.test_stream(kind, &text, &context.streams);
+                side.answer_now(request, answer);
+            }
+            // The call is over its memory limit and ends `OutOfMemory`: no side request of it starts.
+            Some(_) if self.thread.runtime().as_ref().is_some_and(|runtime| runtime.call_over(call)) => {}
+            Some(kind) if in_transaction && kind.waits_on_a_peer() => side.answer_now(request, refused_in_transaction(kind)),
+            Some(_) => side.start(request, &text, bytes, context),
+            None => self.serve(call, request, &text, bytes),
+        }
+    }
+
+    /// What the side requests of an attempt of this place use.
+    fn side_context(&self, ends: Instant, clock: Option<Arc<dyn ferrobase_data::Clock>>) -> SideContext {
+        SideContext {
+            clock,
+            pool: self.shared.pool.get().cloned().unwrap_or_default(),
+            ends,
+            streams: StreamTable::default(),
+            fetches: Arc::new(tokio::sync::Semaphore::new(self.shared.egress.per_call())),
+            egress: self.shared.egress.clone(),
+            head: crate::route_call::HeadSlot::default(),
+        }
+    }
+
+    /// The clock of the database that is attached to the pool; `None` before an attach. It is the clock itself, not the
+    /// database or the pool, that an attempt keeps: the pool `Arc` taken here is dropped at once, on a helper thread when
+    /// it is the last one (its drop joins the threads; see `primitive`).
+    fn database_clock(&self) -> Option<Arc<dyn ferrobase_data::Clock>> {
+        let pool = self.shared.pool.get().and_then(Weak::upgrade)?;
+        let clock = pool.database().map(|database| database.clock());
+        if Arc::strong_count(&pool) == 1 {
+            drop_later(&self.shared, pool);
+        }
+        clock
     }
 
     /// The call of the place has started: it is no longer a call that a thread end puts back at the head. A count at the
@@ -1256,7 +1471,8 @@ impl Place {
             Ok(database) => database,
             Err(answer) => return answer,
         };
-        let outside = Outside { database, pool, origin: call.origin.clone(), ends, claim, job };
+        let route = call.route.as_ref().map(|route| route.scope());
+        let outside = Outside { database, pool, origin: call.origin.clone(), ends, claim, job, route };
         let answer = serve_outside(scope, &outside, text).await;
         // This `Arc` of the pool can be the last one, and this future can run on the runtime of the watchdog's thread
         // (an `after` run): the drop of the pool joins the threads of the pool, so it goes to a helper thread.
@@ -1270,29 +1486,48 @@ impl Place {
     /// Serves one request of `__test` of the call `call`: in a build with the feature `test-support` the test server of
     /// the pool records it and answers `wait:<name>` when the test opened `name`; else the request gets a server error
     /// (only the database primitive makes requests there).
-    fn serve(&self, call: u64, request: u64, text: &str) {
+    ///
+    /// A `test.echo` request (`__test.echoBytes`) is answered with the bytes that it carried, or with `answer_bytes`
+    /// zero bytes when its text has that number; when its text has `hold`, the answer waits for the gate of that name.
+    fn serve(&self, call: u64, request: u64, text: &str, bytes: Option<::bytes::Bytes>) {
         #[cfg(feature = "test-support")]
         {
-            let answer_now = {
+            // The gate that the answer waits for, the answer text and the answer bytes; `None` for a request that the
+            // test server only records.
+            let answer = match text.strip_prefix("wait:") {
+                Some(name) => Some((Some(name.to_string()), "null".to_string(), None)),
+                None if side_kind(text) == Some(SideKind::TestEcho) => {
+                    let options: serde_json::Value = serde_json::from_str(text).unwrap_or_default();
+                    let echoed = match options["answer_bytes"].as_u64().and_then(|size| usize::try_from(size).ok()) {
+                        Some(size) => Some(::bytes::Bytes::from(vec![0_u8; size])),
+                        None => bytes,
+                    };
+                    Some((options["hold"].as_str().map(str::to_string), r#"{"echo":true}"#.to_string(), echoed))
+                }
+                None => None,
+            };
+            let answered = {
                 let mut state = self.shared.threads.state();
                 state.tests.seen.push(text.to_string());
-                match text.strip_prefix("wait:") {
-                    Some(name) if state.tests.opened.contains(name) => true,
-                    Some(name) => {
-                        state.tests.pending.push((name.to_string(), self.thread.clone(), call, request));
-                        false
+                match answer {
+                    Some((Some(gate), text, bytes)) if !state.tests.opened.contains(&gate) => {
+                        state.tests.pending.push(HeldRequest { gate, thread: self.thread.clone(), call, request, text, bytes });
+                        None
                     }
-                    None => false,
+                    Some((_, text, bytes)) => Some((text, bytes)),
+                    None => None,
                 }
             };
             self.shared.changes.bump();
-            if answer_now && let Some(runtime) = self.thread.runtime().as_ref() {
-                let _ = runtime.answer(call, request, "null".to_string());
+            if let Some((text, bytes)) = answered
+                && let Some(runtime) = self.thread.runtime().as_ref()
+            {
+                let _ = runtime.answer_bytes(call, request, text, bytes);
             }
         }
         #[cfg(not(feature = "test-support"))]
         {
-            let _ = text;
+            let _ = (text, bytes);
             let reply = r#"{"error":{"code":"server_error","message":"a request of a call is not a request of the database primitive","field":null,"reason":null}}"#;
             if let Some(runtime) = self.thread.runtime().as_ref() {
                 let _ = runtime.answer(call, request, reply.to_string());
@@ -1304,18 +1539,19 @@ impl Place {
 /// The test functions of the shared threads (feature `test-support`).
 #[cfg(feature = "test-support")]
 impl Threads {
-    /// Opens the gate `name`: each request `wait:<name>` gets its answer, now and later.
+    /// Opens the gate `name`: each request `wait:<name>` and each `test.echo` held at `name` gets its answer, now and
+    /// later.
     pub(crate) fn open(&self, name: &str) {
-        let pending: Vec<(Arc<SharedThread>, u64, u64)> = {
+        let pending: Vec<HeldRequest> = {
             let mut state = self.state();
             state.tests.opened.insert(name.to_string());
-            let (open, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut state.tests.pending).into_iter().partition(|(of, ..)| of == name);
+            let (open, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut state.tests.pending).into_iter().partition(|held| held.gate == name);
             state.tests.pending = rest;
-            open.into_iter().map(|(_, thread, call, request)| (thread, call, request)).collect()
+            open
         };
-        for (thread, call, request) in pending {
+        for HeldRequest { thread, call, request, text, bytes, .. } in pending {
             if let Some(runtime) = thread.runtime().as_ref() {
-                let _ = runtime.answer(call, request, "null".to_string());
+                let _ = runtime.answer_bytes(call, request, text, bytes);
             }
         }
     }
@@ -1470,6 +1706,76 @@ impl Threads {
     /// The text of each request of the calls so far.
     pub(crate) fn seen(&self) -> Vec<String> {
         self.state().tests.seen.clone()
+    }
+
+    /// Takes the receiver of the last test `Outgoing` (the test reads it, then puts it back).
+    pub(crate) fn take_outgoing(&self) -> Option<crate::side::OutgoingBody> {
+        self.state().tests.outgoing.take()
+    }
+
+    /// Keeps `body` as the consumer of the last test `Outgoing`.
+    pub(crate) fn keep_outgoing(&self, body: crate::side::OutgoingBody) {
+        self.state().tests.outgoing = Some(body);
+    }
+
+    /// Remembers the `body.write` request `request` of `call`: its answer is recorded as `answer:body.write`, so a test
+    /// sees the order of the answer and of its own steps (the back-pressure of an `Outgoing`).
+    pub(crate) fn track_write(&self, call: u64, request: u64) {
+        self.state().tests.writes.insert((call, request));
+    }
+
+    /// Records `answer:body.write` when `request` of `call` is a tracked `body.write`.
+    pub(crate) fn note_write_answer(&self, call: u64, request: u64, changes: &crate::queue::Changes) {
+        let tracked = self.state().tests.writes.remove(&(call, request));
+        if tracked {
+            self.note_for_tests("answer:body.write", changes);
+        }
+    }
+
+    /// The sender of the last test `Incoming` that stays open.
+    pub(crate) fn last_incoming_open(&self) -> Option<tokio::sync::mpsc::Sender<Result<bytes::Bytes, crate::side::StreamError>>> {
+        self.state().tests.incoming_open.last().cloned()
+    }
+
+    /// Keeps the sender of a test `Incoming` that stays open.
+    pub(crate) fn keep_incoming_open(&self, sender: tokio::sync::mpsc::Sender<Result<bytes::Bytes, crate::side::StreamError>>) {
+        self.state().tests.incoming_open.push(sender);
+    }
+
+    /// The answer of `test.incoming` and `test.outgoing`: `{ "stream": id }` of a new stream of `streams`.
+    ///
+    /// `test.incoming` has `chunks`: each one a number (that many bytes, `i % 251` at index `i`), a string (its UTF-8
+    /// bytes) or `{ "error": "cut" | "aborted" }` (the error that ends the stream); and `limit` (bytes) and `open` (the
+    /// stream does not end after its chunks). `test.outgoing` makes a channel of `OUTGOING_CHUNKS` chunks, whose receiver
+    /// the test reads with `Pool::outgoing_chunk_for_tests`.
+    pub(crate) fn test_stream(&self, kind: SideKind, text: &str, streams: &StreamTable) -> String {
+        use crate::side::{Incoming, StreamError, outgoing_channel};
+        let id = if kind == SideKind::TestOutgoing {
+            let (outgoing, body) = outgoing_channel();
+            self.keep_outgoing(body);
+            streams.add_outgoing(outgoing)
+        } else {
+            let spec: serde_json::Value = serde_json::from_str(text).unwrap_or_default();
+            let chunks = spec["chunks"].as_array().cloned().unwrap_or_default();
+            let (sender, receiver) = tokio::sync::mpsc::channel(chunks.len() + 1);
+            for chunk in &chunks {
+                let item = match (chunk.as_u64(), chunk.as_str(), chunk["error"].as_str()) {
+                    (Some(size), _, _) => {
+                        Ok(::bytes::Bytes::from((0..size).map(|i| u8::try_from(i % 251).unwrap_or(0)).collect::<Vec<u8>>()))
+                    }
+                    (_, Some(text), _) => Ok(::bytes::Bytes::from(text.to_string())),
+                    (_, _, Some("aborted")) => Err(StreamError::Aborted),
+                    _ => Err(StreamError::Cut),
+                };
+                let _ = sender.try_send(item);
+            }
+            if spec["open"].as_bool() == Some(true) {
+                self.keep_incoming_open(sender);
+            }
+            let limit = spec["limit"].as_u64().unwrap_or(u64::MAX);
+            streams.add_incoming(Incoming::new(receiver, limit))
+        };
+        format!(r#"{{"stream":{id}}}"#)
     }
 
     /// The places that calls hold on each thread.

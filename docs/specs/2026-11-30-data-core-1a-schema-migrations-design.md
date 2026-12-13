@@ -29,7 +29,7 @@ This document is the spec for part 1a only.
 - New rule operators, field rules, `exists`. The rule language stays as in the thin slice (part 1b).
 - Auth. `--insecure-dev-auth` stays (part 1c).
 - FTS fields (part 1d). The `file` field type (part 1e).
-- The TypeScript data step of a migration. It needs a database primitive in the JS runtime (sub-project 3). The file format keeps a place for it (section 7).
+- The TypeScript data step of a migration. It needs a database primitive in the JS runtime (sub-project 3). It is built in part 3b (`docs/specs/2026-12-06-js-runtime-3-design.md`, section 22, ruling 2, Task 10b): a data step is a file `NNNN_<name>.data.ts` beside the SQL file of the same name. The SQL file format does not change.
 - The guard "DDL outside a migration is rejected". Nothing in 1a can run raw SQL except a migration. Sub-project 3 adds the guard with the database primitive.
 - A relation to a table of another package. It needs `peerVersions` (sub-project 4). In 1a a relation points to a core table or to a collection of the same package.
 - Package install, upgrade, downgrade and uninstall (sub-project 4). 1a gives them the `up` and `down` operations.
@@ -183,7 +183,7 @@ ALTER TABLE "notes_notes" ADD COLUMN "pinned" INTEGER NOT NULL DEFAULT 0 CONSTRA
 ALTER TABLE "notes_notes" DROP COLUMN "pinned";
 ```
 
-The header line reserves the format number. A later format adds the TypeScript data step.
+The header line reserves the format number. The TypeScript data step (part 3b) does not change the format: it is a separate file, `NNNN_<name>.data.ts`, beside the SQL file. The checksum of a migration that has a data step covers both files.
 
 A hand-written migration uses the same format. A migration with no `-- down` section is valid; `migrate down` stops at it with an error that names the file.
 

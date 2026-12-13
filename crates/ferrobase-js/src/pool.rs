@@ -14,14 +14,16 @@ use ferrobase_data::{
 };
 
 use crate::after::{self, Backlog};
+use crate::egress::{Egress, EgressSettings};
 use crate::lease::{Lease, NoRuntime};
 use crate::queue::{Changes, Grant, Kind, Queue};
 use crate::shared::{self, ThreadStart, Threads};
 #[cfg(feature = "test-support")]
 use crate::shared::{CallError, SharedTestCounts, TopCall};
+use crate::tokens::TokenKey;
 use crate::watchdog;
 use crate::{Bundle, LoadError, RawRegistration, Registrations, RuntimeKind, RuntimeSettings, RuntimeThread, StackMap};
-use crate::{Class, Place};
+use crate::{Class, Place, RouteLookup};
 
 /// One MiB.
 const MIB: usize = 1024 * 1024;
@@ -65,8 +67,12 @@ pub struct PoolSettings {
     pub after_backlog: usize,
     /// The `after` runs at one time: half of the places of the shared threads, at least 1.
     pub after_calls: usize,
+    /// The route calls at one time: half of the places of the shared threads, at least 1.
+    pub route_calls: usize,
     /// `guard` is the limit of the guards of one op; `transaction` is the limit of the guards of one batch.
     pub guard_limits: HookLimits,
+    /// The limits of `fetch`: the open ranges, the fetches of one call, the connections of the process.
+    pub egress: EgressSettings,
 }
 
 impl Default for PoolSettings {
@@ -88,14 +94,29 @@ impl Default for PoolSettings {
             server_sessions: default_server_sessions(write_runtimes),
             after_backlog: 10_000,
             after_calls: 1,
+            route_calls: 1,
             guard_limits: HookLimits::default(),
+            egress: EgressSettings::default(),
         };
-        settings.after_calls = (shared_threads.saturating_mul(settings.places_of_a_thread()) / 2).max(1);
+        settings.after_calls = settings.half_of_the_places();
+        settings.route_calls = settings.half_of_the_places();
         settings
     }
 }
 
 impl PoolSettings {
+    /// The calls of `stream` routes at one time: a quarter of `route_calls`, at least 1.
+    #[must_use]
+    pub fn stream_route_calls(&self) -> usize {
+        (self.route_calls / 4).max(1)
+    }
+
+    /// Half of the places of the shared threads, at least 1: the default of `after_calls` and of `route_calls`.
+    #[must_use]
+    pub fn half_of_the_places(&self) -> usize {
+        (self.shared_threads.saturating_mul(self.places_of_a_thread()) / 2).max(1)
+    }
+
     /// The calls at one time on one shared thread: `shared_thread_memory_bytes / shared_call_memory_bytes`
     /// (128 with the defaults). 0 when the total is below the memory of one call: `Pool::start` refuses that.
     #[must_use]
@@ -116,6 +137,9 @@ impl PoolSettings {
                 "server_sessions ({}) is not below write_runtimes ({}): one write runtime must stay free for the writes of clients",
                 self.server_sessions, self.write_runtimes
             ));
+        }
+        if self.egress.per_call == 0 || self.egress.connections == 0 {
+            return Some("fetch_calls and fetch_connections must be above 0: no fetch could ever start".to_string());
         }
         if self.shared_threads > 0 && self.places_of_a_thread() == 0 {
             return Some(format!(
@@ -152,6 +176,20 @@ impl PoolError {
             PoolError::Settings(_) => "settings",
         }
     }
+}
+
+/// What the consumer of a test `Outgoing` sees next (`Pool::outgoing_event_for_tests`).
+#[cfg(feature = "test-support")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OutgoingEvent {
+    /// A chunk of the body.
+    Chunk(Vec<u8>),
+    /// The body ended complete: its writer wrote the end.
+    Complete,
+    /// The body was cut: its writer aborted or did not end it.
+    Cut,
+    /// Nothing came in [`WAIT_GUARD`].
+    Waiting,
 }
 
 /// The state of the pool, for tests and for the log.
@@ -205,6 +243,39 @@ pub(crate) struct Generation {
     pub(crate) holds: AtomicUsize,
 }
 
+/// A hold on a generation (`Generation::holds`) for a matched route request: until it is dropped, the threads of the
+/// generation stay, even when a swap makes it old and they are idle.
+pub struct RouteHold {
+    shared: Arc<Shared>,
+    generation: Arc<Generation>,
+}
+
+impl RouteHold {
+    /// The number of the generation that is held.
+    #[must_use]
+    pub fn generation(&self) -> u64 {
+        self.generation.number
+    }
+}
+
+impl std::fmt::Debug for RouteHold {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_struct("RouteHold").field("generation", &self.generation.number).finish()
+    }
+}
+
+impl PartialEq for RouteHold {
+    fn eq(&self, other: &RouteHold) -> bool {
+        self.generation.number == other.generation.number
+    }
+}
+
+impl Drop for RouteHold {
+    fn drop(&mut self) {
+        self.shared.release(&self.generation);
+    }
+}
+
 impl Generation {
     /// `stack` mapped through the source map of the bundle (spec 12.3).
     pub(crate) fn map_stack(&self, stack: &str) -> String {
@@ -254,6 +325,8 @@ pub(crate) struct Shared {
     pub(crate) changes: Arc<Changes>,
     /// Wakes the watchdog: at each start of a turn of a thread of the pool, at a new thread, and at the drop.
     pub(crate) watch: Arc<tokio::sync::Notify>,
+    /// The number of the current generation, set after each swap (`Pool::swapped`): the scheduler of the cron waits on it.
+    swaps: tokio::sync::watch::Sender<u64>,
     /// True after the drop of the pool: the watchdog ends.
     pub(crate) stopped: AtomicBool,
     /// The pool, for the primitives of the calls on the shared threads (the server sessions, the guards and the
@@ -261,6 +334,8 @@ pub(crate) struct Shared {
     pub(crate) pool: OnceLock<Weak<Pool>>,
     /// The `after` runs that wait or run.
     pub(crate) after: Backlog,
+    /// The HTTP client of `fetch` and its limits: one for the pool.
+    pub(crate) egress: Arc<Egress>,
 }
 
 /// A failed load with the stack of its throw mapped through `map`.
@@ -405,7 +480,9 @@ fn load(
     if tables.iter().any(|raw| !same_table(raw, &table)) {
         return Err(LoadError::RegistrationDiffers.into());
     }
-    let registrations = Arc::new(Registrations::check_mapped(table.clone(), schema, stacks.as_deref())?);
+    let mut checked = Registrations::check_mapped(table.clone(), schema, stacks.as_deref())?;
+    checked.routes.set_generation(number);
+    let registrations = Arc::new(checked);
     if let Some(refusal) = sessions_refusal(settings, &registrations) {
         return Err(PoolError::Settings(refusal));
     }
@@ -439,6 +516,11 @@ pub struct Pool {
     guard_limits: HookLimits,
     call_limit: Duration,
     database: Mutex<Option<Arc<Database>>>,
+    /// The key of tokens and codes (`attach_token_key`).
+    token_key: Mutex<Option<Arc<dyn TokenKey>>>,
+    /// The scripted bytes of the next codes (`script_code_bytes_for_tests`).
+    #[cfg(feature = "test-support")]
+    code_bytes: Mutex<Option<std::collections::VecDeque<u8>>>,
     /// Gets the name of the thread of the drop of the pool (`drop_thread_for_tests`).
     #[cfg(feature = "test-support")]
     drop_thread: Mutex<Option<std::sync::mpsc::Sender<String>>>,
@@ -474,6 +556,7 @@ impl Pool {
         }
         let dispatch = tracing::dispatcher::get_default(Clone::clone);
         let Loaded { write, shared: shared_threads, generation } = load(bundle, &schema, &settings, &timer, &dispatch, 0)?;
+        let egress = Arc::new(Egress::new(&settings.egress)?);
         let watch = Arc::new(tokio::sync::Notify::new());
         for thread in write.iter().chain(&shared_threads) {
             thread.on_turn(watch.clone());
@@ -487,7 +570,7 @@ impl Pool {
                 shared_threads,
                 &generation,
                 settings.places_of_a_thread(),
-                settings.after_calls,
+                (settings.after_calls, settings.route_calls, settings.stream_route_calls()),
                 shared_start(&settings),
             ),
             generations: Mutex::new(vec![Arc::downgrade(&generation)]),
@@ -498,9 +581,11 @@ impl Pool {
             queue_wait: settings.queue_wait,
             changes,
             watch,
+            swaps: tokio::sync::watch::Sender::new(0),
             stopped: AtomicBool::new(false),
             pool: OnceLock::new(),
             after: Backlog::new(settings.after_backlog, settings.call_limit),
+            egress,
         });
         watchdog::spawn(&shared).map_err(PoolError::Spawn)?;
         let pool = Arc::new(Pool {
@@ -511,6 +596,9 @@ impl Pool {
             guard_limits: settings.guard_limits,
             call_limit: settings.call_limit,
             database: Mutex::new(None),
+            token_key: Mutex::new(None),
+            #[cfg(feature = "test-support")]
+            code_bytes: Mutex::new(None),
             #[cfg(feature = "test-support")]
             drop_thread: Mutex::new(None),
         });
@@ -590,6 +678,7 @@ impl Pool {
         shared.threads.wake();
         shared.changes.bump();
         shared.watch.notify_one();
+        shared.swaps.send_replace(number);
         Ok(())
     }
 
@@ -607,6 +696,13 @@ impl Pool {
     /// The number of the current generation.
     pub(crate) fn current_generation(&self) -> u64 {
         self.shared.current().number
+    }
+
+    /// A receiver that changes after each swap, with the number of the new generation. A registration table that a
+    /// reader took after a change is the table of that generation or of a later one.
+    #[must_use]
+    pub fn swapped(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.shared.swaps.subscribe()
     }
 
     /// The number of the current generation (0 at the start) and its build id.
@@ -663,6 +759,7 @@ impl Pool {
             origin: ferrobase_data::Origin { request_id: "test".to_string(), caller: None, depth: 0, chain: Vec::new(), mark: None },
             limit: self.call_limit,
             job: id.map(str::to_string),
+            route: None,
         };
         place.run(call).await
     }
@@ -692,8 +789,47 @@ impl Pool {
 
     /// Records `text` with the requests of the calls: a step of the pool that a test waits for.
     #[cfg(feature = "test-support")]
-    pub(crate) fn note_for_tests(&self, text: &str) {
+    pub fn note_for_tests(&self, text: &str) {
         self.shared.threads.note_for_tests(text, &self.shared.changes);
+    }
+
+    /// Waits until the receiver of the last open `Incoming` of `__test.incoming(chunks, { open: true })` is dropped:
+    /// true when it was (the call released the stream), false when it was not in [`WAIT_GUARD`].
+    ///
+    /// # Panics
+    ///
+    /// No open `Incoming` was made, or the runtime of the wait did not start.
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn incoming_released_for_tests(&self) -> bool {
+        let Some(sender) = self.shared.threads.last_incoming_open() else {
+            panic!("incoming_released_for_tests: no open Incoming was made")
+        };
+        match tokio::runtime::Builder::new_current_thread().enable_time().build() {
+            Ok(runtime) => runtime.block_on(async { tokio::time::timeout(WAIT_GUARD, sender.closed()).await }).is_ok(),
+            Err(error) => panic!("incoming_released_for_tests: no runtime: {error}"),
+        }
+    }
+
+    /// The next event of the last `Outgoing` of `__test.outgoing()`, as its consumer sees it. It waits for the event.
+    ///
+    /// # Panics
+    ///
+    /// No `Outgoing` was made, or the runtime of the wait did not start.
+    #[cfg(feature = "test-support")]
+    pub fn outgoing_event_for_tests(&self) -> OutgoingEvent {
+        let Some(mut body) = self.shared.threads.take_outgoing() else { panic!("outgoing_event_for_tests: no Outgoing was made") };
+        let waited = match tokio::runtime::Builder::new_current_thread().enable_time().build() {
+            Ok(runtime) => runtime.block_on(async { tokio::time::timeout(WAIT_GUARD, body.next()).await }),
+            Err(error) => panic!("outgoing_event_for_tests: no runtime: {error}"),
+        };
+        self.shared.threads.keep_outgoing(body);
+        match waited {
+            Err(_) => OutgoingEvent::Waiting,
+            Ok(Some(Ok(bytes))) => OutgoingEvent::Chunk(bytes.to_vec()),
+            Ok(Some(Err(_))) => OutgoingEvent::Cut,
+            Ok(None) => OutgoingEvent::Complete,
+        }
     }
 
     /// The text of each request of the shared calls so far.
@@ -738,6 +874,19 @@ impl Pool {
             "wait_for_requests_for_tests: the shared calls made the request {text} {} times, not {count}, in {WAIT_GUARD:?}",
             made()
         );
+    }
+
+    /// Blocks until the text of `count` requests of the shared calls holds `part`, in all. For the requests whose handle
+    /// (`h`) the test does not know: `"op":"timer"`.
+    ///
+    /// # Panics
+    ///
+    /// The requests did not come in [`WAIT_GUARD`].
+    #[cfg(feature = "test-support")]
+    pub fn wait_for_requests_containing_for_tests(&self, part: &str, count: usize) {
+        let made = || self.shared.threads.seen().iter().filter(|seen| seen.contains(part)).count();
+        let reached = self.shared.changes.wait_until(|| made() >= count, WAIT_GUARD);
+        assert!(reached, "wait_for_requests_containing_for_tests: {} requests hold {part}, not {count}, in {WAIT_GUARD:?}", made());
     }
 
     /// The gate `name` of `__test.block(name)` on the shared thread of the slot `slot`.
@@ -886,11 +1035,77 @@ impl Pool {
         *self.database.lock().unwrap_or_else(PoisonError::into_inner) = Some(database);
     }
 
+    /// Gives the pool the key of `tokens` and `codes` (ruling 23). With no key attached, each of the four throws
+    /// `unavailable_here` (ruling 35).
+    pub fn attach_token_key(&self, key: Arc<dyn TokenKey>) {
+        *self.token_key.lock().unwrap_or_else(PoisonError::into_inner) = Some(key);
+    }
+
+    /// The attached key of tokens and codes.
+    pub(crate) fn token_key(&self) -> Option<Arc<dyn TokenKey>> {
+        self.token_key.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    /// The digits of a new code: the random bytes of the system, or, in a test that scripted bytes, those bytes.
+    pub(crate) fn new_code(&self, digits: usize) -> std::io::Result<zeroize::Zeroizing<String>> {
+        #[cfg(feature = "test-support")]
+        if let Some(script) = self.code_bytes.lock().unwrap_or_else(PoisonError::into_inner).as_mut() {
+            return crate::tokens::make_code(script, digits);
+        }
+        crate::tokens::make_code(&mut crate::tokens::SystemBytes::new(), digits)
+    }
+
+    /// Makes the next codes of `codes.issue` from `bytes` (by the rule of `digit_of`), not from random bytes, so that a
+    /// test knows the code that it searches for.
+    #[cfg(feature = "test-support")]
+    pub fn script_code_bytes_for_tests(&self, bytes: &[u8]) {
+        *self.code_bytes.lock().unwrap_or_else(PoisonError::into_inner) = Some(bytes.iter().copied().collect());
+    }
+
     /// The registration table of the current generation. A call that starts later can run on a later generation: it
     /// takes the table of its own runtime (`Place::registrations`).
     #[must_use]
     pub fn registrations(&self) -> Arc<Registrations> {
         self.shared.current().registrations.clone()
+    }
+
+    /// The route of `method` and `path` in the table of the current generation (`RouteTable::find`). The match carries
+    /// the number of that generation, which the table itself names, so the table and the number are one value. It also
+    /// holds the generation (`Generation::holds`) until `route` takes a place: a swap in between does not end the idle
+    /// threads that the call needs.
+    #[must_use]
+    pub fn find_route(&self, method: &str, path: &str) -> RouteLookup {
+        // The hold is counted under the lock of the current generation: a swap cannot install a new one between the read
+        // and the count, so it sees the hold (`Shared::release` reads the count after a swap).
+        let generation = {
+            let current = self.shared.current_locked();
+            let generation = current.clone();
+            Shared::hold(&generation);
+            generation
+        };
+        let hold = Arc::new(RouteHold { shared: self.shared.clone(), generation });
+        match hold.generation.registrations.routes.find(method, path) {
+            RouteLookup::Found(mut found) => {
+                found.hold = Some(hold);
+                RouteLookup::Found(found)
+            }
+            other => other,
+        }
+    }
+
+    /// Waits for a place of `class` on a thread of the generation `generation`, old or current. `None` when the pool
+    /// ends or no thread of that generation is left (ruling 31: the call never runs on another table).
+    pub(crate) async fn place_in(self: &Arc<Self>, class: Class, generation: u64) -> Option<Place> {
+        match shared::place_of(&self.shared, class, generation).await {
+            shared::PlaceWait::Place(place) => Some(place),
+            shared::PlaceWait::Closed | shared::PlaceWait::Gone => None,
+        }
+    }
+
+    /// The route calls at one time (`PoolSettings::route_calls`): the HTTP side caps the bytes that wait for a place by it.
+    #[must_use]
+    pub fn route_calls(&self) -> usize {
+        self.settings.route_calls
     }
 
     /// The limit of an `after` hook run and of a job step (`PoolSettings::call_limit`): the `limit` of their `TopCall`.
@@ -1197,6 +1412,11 @@ impl Pool {
         if ferrobase_data::timer_is_held(self.shared.timer.as_ref()) { self.shared.timer.now() } else { Instant::now() }
     }
 
+    /// True when the timer of the pool is held (a test): no wait of the pool ends by the wall clock.
+    pub(crate) fn timer_is_held(&self) -> bool {
+        ferrobase_data::timer_is_held(self.shared.timer.as_ref())
+    }
+
     /// The guards of `ServerCode::guard`; `call_end` (on the clock of `session_now`) also ends the guards of the batch.
     fn guard_ending(
         &self,
@@ -1302,8 +1522,12 @@ impl TxServer for Reader<'_> {
                 Ok(record) => TxReply::Record(record),
                 Err(error) => TxReply::Failed(DbError::from(&error)),
             },
-            TxRequest::Find { collection, filter, order, limit, .. } => {
-                match database.find_records(&authority, &collection, filter.as_ref(), &order, limit) {
+            TxRequest::Find { collection, filter, order, limit, expand, .. } => {
+                let found = match &expand {
+                    Some(plan) => database.find_records_expanded(&authority, &collection, filter.as_ref(), &order, limit, plan),
+                    None => database.find_records(&authority, &collection, filter.as_ref(), &order, limit),
+                };
+                match found {
                     Ok(records) => TxReply::Records(records),
                     Err(error) => TxReply::Failed(DbError::from(&error)),
                 }
@@ -1313,7 +1537,7 @@ impl TxServer for Reader<'_> {
     }
 }
 
-/// True when two raw tables are the same. `attempts` is compared by its bits, so that two NaN values are the same.
+/// True when two raw tables are the same. `attempts`, `public` and `stream` are compared by their bits, so that two NaN values are the same.
 pub(crate) fn same_table(left: &[RawRegistration], right: &[RawRegistration]) -> bool {
     left.len() == right.len()
         && left.iter().zip(right).all(|(left, right)| {
@@ -1321,9 +1545,72 @@ pub(crate) fn same_table(left: &[RawRegistration], right: &[RawRegistration]) ->
                 && left.collection == right.collection
                 && left.operation == right.operation
                 && left.job == right.job
+                && left.name == right.name
+                && left.spec == right.spec
+                && left.payload == right.payload
                 && left.attempts.map(f64::to_bits) == right.attempts.map(f64::to_bits)
+                && left.method == right.method
+                && left.path == right.path
+                && left.public.map(f64::to_bits) == right.public.map(f64::to_bits)
+                && left.stream.map(f64::to_bits) == right.stream.map(f64::to_bits)
                 && left.function == right.function
                 && left.position == right.position
                 && left.too_long == right.too_long
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::same_table;
+    use crate::table::{RawRegistration, RegistrationKind};
+
+    fn route() -> RawRegistration {
+        RawRegistration {
+            kind: RegistrationKind::Route,
+            collection: None,
+            operation: None,
+            job: None,
+            name: None,
+            spec: None,
+            payload: None,
+            attempts: None,
+            method: Some("GET".to_string()),
+            path: Some("/a".to_string()),
+            public: Some(1.0),
+            stream: Some(0.0),
+            function: true,
+            position: "server/index.js:1:1".to_string(),
+            too_long: None,
+        }
+    }
+
+    /// RT9: two loads that differ in one field of a route are not the same table (`registration_differs`), also in the
+    /// options that decide who may call it.
+    #[test]
+    fn a_table_that_differs_in_one_route_field_is_not_the_same() {
+        let base = route();
+        let variants: Vec<(&str, RawRegistration)> = vec![
+            ("public", RawRegistration { public: Some(0.0), ..route() }),
+            ("public none", RawRegistration { public: None, ..route() }),
+            ("public nan", RawRegistration { public: Some(f64::NAN), ..route() }),
+            ("stream", RawRegistration { stream: Some(1.0), ..route() }),
+            ("stream none", RawRegistration { stream: None, ..route() }),
+            ("method", RawRegistration { method: Some("POST".to_string()), ..route() }),
+            ("path", RawRegistration { path: Some("/b".to_string()), ..route() }),
+            ("function", RawRegistration { function: false, ..route() }),
+            ("position", RawRegistration { position: "server/index.js:2:1".to_string(), ..route() }),
+        ];
+        for (field, other) in variants {
+            assert!(!same_table(std::slice::from_ref(&base), std::slice::from_ref(&other)), "{field}");
+            assert!(!same_table(std::slice::from_ref(&other), std::slice::from_ref(&base)), "{field}");
+        }
+        assert!(!same_table(std::slice::from_ref(&base), &[base.clone(), base.clone()]));
+    }
+
+    #[test]
+    fn an_identical_table_is_the_same_also_with_nan() {
+        let nan = RawRegistration { public: Some(f64::NAN), stream: Some(f64::NAN), ..route() };
+        assert!(same_table(std::slice::from_ref(&nan), std::slice::from_ref(&nan.clone())));
+        assert!(same_table(&[route()], &[route()]));
+    }
 }

@@ -408,10 +408,17 @@ pub enum MacLabel {
     /// The keyed hash of an unknown sign-in name in a log line (review 10, item 8): a log line never holds a value
     /// that also keys the throttle maps.
     LogName,
+    /// The MAC of a signed token of a public route (`tokens.sign`, plan 3b ruling 23). A master key rotation makes each
+    /// token invalid, as it does for OTP codes: nothing is stored under this key.
+    RouteToken,
+    /// The keyed hash of a one-time code of a public route (`codes.issue`, plan 3b ruling 23). A master key rotation makes
+    /// each live code invalid, as it does for OTP codes (their stored hash is not sealed again).
+    RouteCode,
 }
 
 impl MacLabel {
-    const ALL: [MacLabel; 4] = [MacLabel::Code, MacLabel::Throttle, MacLabel::FileUrl, MacLabel::LogName];
+    const ALL: [MacLabel; 6] =
+        [MacLabel::Code, MacLabel::Throttle, MacLabel::FileUrl, MacLabel::LogName, MacLabel::RouteToken, MacLabel::RouteCode];
 
     fn index(self) -> usize {
         match self {
@@ -419,6 +426,8 @@ impl MacLabel {
             MacLabel::Throttle => 1,
             MacLabel::FileUrl => 2,
             MacLabel::LogName => 3,
+            MacLabel::RouteToken => 4,
+            MacLabel::RouteCode => 5,
         }
     }
 
@@ -430,6 +439,8 @@ impl MacLabel {
             MacLabel::Throttle => "ferrobase/1/mac/throttle",
             MacLabel::FileUrl => "ferrobase/1/sign/file-url",
             MacLabel::LogName => "ferrobase/1/mac/log-name",
+            MacLabel::RouteToken => "ferrobase/1/mac/route-token",
+            MacLabel::RouteCode => "ferrobase/1/mac/route-code",
         }
     }
 }
@@ -1125,4 +1136,29 @@ fn has_keyed_rows(conn: &rusqlite::Connection) -> rusqlite::Result<bool> {
         }
     }
     Ok(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MacLabel, MasterKey};
+
+    /// K4: the two route labels (3b, ruling 23) are in the label table, follow the naming of the other MAC labels, and give
+    /// a key that no other label gives, from one master key.
+    #[test]
+    fn the_two_labels_are_in_the_label_table_and_differ_from_each_other_label() {
+        assert!(MacLabel::ALL.contains(&MacLabel::RouteToken) && MacLabel::ALL.contains(&MacLabel::RouteCode));
+        assert_eq!(MacLabel::RouteToken.text(), "ferrobase/1/mac/route-token");
+        assert_eq!(MacLabel::RouteCode.text(), "ferrobase/1/mac/route-code");
+        for (index, label) in MacLabel::ALL.iter().enumerate() {
+            assert_eq!(label.index(), index, "{label:?}: the index is the place in the table");
+        }
+        let master = MasterKey::from_bytes(&[9; 32]).expect("a master key");
+        let macs: Vec<([u8; 32], &str)> = MacLabel::ALL.iter().map(|label| (master.mac_key(*label).mac(&[b"x"]), label.text())).collect();
+        for (index, (mac, text)) in macs.iter().enumerate() {
+            for (other_mac, other_text) in &macs[index + 1..] {
+                assert_ne!(text, other_text, "two labels have one text");
+                assert_ne!(mac, other_mac, "{text} and {other_text} give one sub-key");
+            }
+        }
+    }
 }

@@ -1169,17 +1169,24 @@ pub fn router(hub: Arc<Hub>) -> Router {
 /// until the peer acknowledges the one before it, and a peer that delays its acknowledgement (Linux: up to 40 ms)
 /// holds that frame for the whole delay: a client waits about 40 ms for a frame that was ready at once.
 ///
-/// The type is named (not `impl Listener`) so that axum's `ConnectInfo<SocketAddr>` works with it: the auth guard reads
-/// the peer address.
-pub fn listener(tcp: tokio::net::TcpListener) -> axum::serve::TapIo<tokio::net::TcpListener, fn(&mut tokio::net::TcpStream)> {
-    axum::serve::ListenerExt::tap_io(tcp, no_delay as fn(&mut tokio::net::TcpStream))
+/// The first head of each connection must be complete in [`crate::head_timeout::HEAD_TIMEOUT`] (a client that sends a
+/// head a byte at a time cannot hold a connection for ever).
+///
+/// The type is named (not `impl Listener`) and is a `TapIo`, so that axum's `ConnectInfo<SocketAddr>` works with it: the
+/// auth guard and the throttle of routes read the peer address.
+pub fn listener(tcp: tokio::net::TcpListener) -> Served {
+    axum::serve::ListenerExt::tap_io(
+        crate::head_timeout::HeadTimeoutListener::new(crate::head_timeout::nodelay(tcp), crate::head_timeout::HEAD_TIMEOUT),
+        keep_socket as fn(&mut crate::head_timeout::HeadTimeoutIo<tokio::net::TcpStream>),
+    )
 }
 
-fn no_delay(socket: &mut tokio::net::TcpStream) {
-    if let Err(error) = socket.set_nodelay(true) {
-        tracing::warn!(%error, "cannot set TCP_NODELAY on an accepted socket: its frames can wait for an acknowledgement");
-    }
-}
+/// The type of [`listener`].
+pub type Served =
+    axum::serve::TapIo<crate::head_timeout::HeadTimeoutListener, fn(&mut crate::head_timeout::HeadTimeoutIo<tokio::net::TcpStream>)>;
+
+/// `TapIo` is there for the `ConnectInfo` of axum; the socket needs no change here.
+fn keep_socket(_socket: &mut crate::head_timeout::HeadTimeoutIo<tokio::net::TcpStream>) {}
 
 /// Browsers do not apply the same-origin policy to WebSockets, so without this check any web page
 /// that a developer opens could connect to the local server (which has no authentication yet) and

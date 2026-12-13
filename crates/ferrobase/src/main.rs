@@ -276,6 +276,23 @@ enum Command {
         #[arg(long, hide = true)]
         ota_allow_plain_js: bool,
     },
+    /// Serve the app for the tests of the app (`@ferrobase/client/testing` starts it).
+    ///
+    /// It is `serve` on 127.0.0.1 with a free port, a temporary data directory that it makes and removes at its end (there
+    /// is no option for a data directory), a clock that tests move, and the control routes below `/_test/`: they
+    /// answer only a loopback peer that sends JSON to this server's own host. Stdout has one ready line,
+    /// `{"event":"ready","url":...,"buildId":...}`. It stops at the end of its stdin, at SIGTERM and at SIGINT.
+    TestServer {
+        /// The app directory.
+        #[arg(long)]
+        app: PathBuf,
+        /// Serve the web app and load the server bundle from this directory (made by `ferrobase build`), and build none.
+        #[arg(long, value_name = "DIR")]
+        prebuilt: Option<PathBuf>,
+        /// The limits of routes and of `fetch`, as for `serve`.
+        #[command(flatten)]
+        routes: ferrobase::RouteFlags,
+    },
     /// Serve the app for development, and build it again when a file changes.
     ///
     /// The server listens on 127.0.0.1 only. It watches the app's files, builds only what changed, keeps the web
@@ -527,6 +544,9 @@ struct DevRunArgs {
     /// The port of each HTTPS listener (0 is a free port). Only with --tls.
     #[arg(long, value_name = "N", requires = "tls")]
     tls_port: Option<u16>,
+    /// The limits of routes and of `fetch`, as for `serve`.
+    #[command(flatten)]
+    routes: ferrobase::RouteFlags,
 }
 
 #[derive(Subcommand)]
@@ -761,6 +781,7 @@ impl Command {
             | Command::Data { .. }
             | Command::Fingerprint { .. }
             | Command::Types { .. }
+            | Command::TestServer { .. }
             | Command::Ota { .. }
             | Command::Config { .. }
             | Command::Auth { .. } => "warn",
@@ -955,7 +976,7 @@ fn main() -> ExitCode {
         // `serve` tries again at its start, and fails there when it cannot catch the signal.
         tracing::warn!(error = %error, "the first step could not catch SIGHUP");
     }
-    if !matches!(cli.command, Command::Serve { .. }) {
+    if !matches!(cli.command, Command::Serve { .. } | Command::TestServer { .. }) {
         runtime.spawn(ferrobase::ignore_hangups());
     }
     let json = cli.command.json();
@@ -1154,6 +1175,7 @@ async fn run(command: Command, lan: Option<ferrobase::dev::lan::Lan>) -> anyhow:
                 storage: values.storage,
                 server_code: server_code.settings_with_sources(&filled)?,
                 native,
+                harness: None,
                 auth: start,
                 registry: Some(registry),
                 layers: Some(layers),
@@ -1169,6 +1191,10 @@ async fn run(command: Command, lan: Option<ferrobase::dev::lan::Lan>) -> anyhow:
                 },
             };
             ferrobase::serve(&app, &data, values.port, values.source_maps, prebuilt.as_deref(), settings).await.map(done)
+        }
+        Command::TestServer { app, prebuilt, routes } => {
+            let server_code = routes.settings()?;
+            ferrobase::test_server::run(ferrobase::test_server::TestServerArgs { app, prebuilt, server_code }).await.map(done)
         }
         Command::Dev { command: Some(DevCommand::Device { app, port, platform, ios_bundle_id, json }), .. } => {
             let args = ferrobase::dev::device::DeviceArgs { app, port, platforms: platform, ios_bundle_id, json };
@@ -1208,13 +1234,14 @@ async fn run(command: Command, lan: Option<ferrobase::dev::lan::Lan>) -> anyhow:
                 native,
                 tls,
                 tls_port,
+                routes,
                 ..
             } = run;
             let (Some(app), Some(data)) = (app, data) else { bail!("--app and --data are required") };
             let mut flags: Vec<(String, String)> = Vec::new();
             flags.extend(public_url.map(|url| ("http.publicUrl".to_string(), url)));
             let auth = ferrobase::AuthStart { flags, set, env_file, config: None, no_config: true };
-            let settings = ferrobase::Settings { auth, allow_acl, ..ferrobase::Settings::default() };
+            let settings = ferrobase::Settings { auth, allow_acl, server_code: routes.settings()?, ..ferrobase::Settings::default() };
             let args = ferrobase::dev::DevArgs {
                 app,
                 data,
@@ -1240,7 +1267,7 @@ async fn run(command: Command, lan: Option<ferrobase::dev::lan::Lan>) -> anyhow:
             }
             MigrateCommand::Check { app, package, json } => migrate::check(&app, package.as_deref(), json).await,
             MigrateCommand::Status { app, data, json } => migrate::status(&app, &data, json),
-            MigrateCommand::Down { app, data, package, to, json } => migrate::down(&app, &data, &package, &to, json),
+            MigrateCommand::Down { app, data, package, to, json } => migrate::down(&app, &data, &package, &to, json).await,
         },
         Command::Data { command: DataCommand::NewId { data, json } } => ferrobase::data_command::new_id(&data, json),
         Command::Data { command: DataCommand::Reindex { app, data, collection, check, json } } => {

@@ -21,8 +21,9 @@ use serde_json::{Map, Value, json};
 use crate::pool::{Generation, Shared};
 #[cfg(not(feature = "test-support"))]
 use crate::primitives::error_text;
-use crate::primitives::{CallScope, hook_request, is_primitive, reply_text};
+use crate::primitives::{CallScope, hook_request, is_primitive, reply_text, secret_in_lease};
 use crate::queue::Kind;
+use crate::side::{refused_in_hook, side_kind};
 use crate::trace::{Outcome, PACKAGE, record_end};
 use crate::{CallEnd, CallEvent, CallStart, CallTarget, EventSink, RuntimeThread, ThreadGone, TimeoutOf, TraceContext};
 
@@ -77,8 +78,21 @@ impl Lease {
     /// Serves one request of a hook: its text as a `TxRequest`, on `tx`; the reply as text. What the request may do
     /// comes from `scope`, the kind of the call that made it, not from the text (spec 8.6).
     fn serve(&mut self, text: &str, tx: &mut dyn TxServer, scope: &CallScope) -> String {
+        // A hook holds a write runtime: no side request (fetch, a timer, a body stream) works in it.
+        if side_kind(text).is_some() {
+            return refused_in_hook();
+        }
+        // A token or a code request needs the key of the pool and the clock, not the transaction of the write.
+        if is_primitive(text) {
+            let pool = self.shared.pool.get().and_then(Weak::upgrade);
+            if let Some(answer) = pool.and_then(|pool| secret_in_lease(scope, text, &pool)) {
+                return answer;
+            }
+        }
         let request = if is_primitive(text) {
-            hook_request(scope, text)
+            // The schema plans an `expand`. The pool is attached to the database before any call.
+            let database = self.shared.pool.get().and_then(Weak::upgrade).and_then(|pool| pool.database());
+            hook_request(scope, text, database.as_ref().map(|database| database.schema()))
         } else {
             // A request of `__test` (feature `test-support`): a gate of the test, or a `Sql` request with the text
             // (`wait:<name>`, `mark:<name>`), which the transaction server of a test reads. With no test functions,
@@ -132,7 +146,7 @@ impl Lease {
                     // The answers of the call went over its memory limit (the M5 ruling): it ends `OutOfMemory`, and
                     // no more of its requests is served.
                 }
-                Ok(CallEvent::Request { request, text }) => {
+                Ok(CallEvent::Request { request, text, .. }) => {
                     let reply = self.serve(&text, tx, scope);
                     // A thread that ended disconnects the events too: the next wait sees it.
                     let _ = self.on_thread(|thread| thread.answer(id, request, reply));
@@ -233,27 +247,53 @@ impl Lease {
     /// The call, and the outcome of its span when the result alone does not give it (a time-out of a turn or a load, a
     /// thread that ended).
     fn call_now(&mut self, call: HookCall, tx: &mut dyn TxServer, deadline: Instant) -> (Result<HookReply, HookError>, Option<Outcome>) {
+        let input = match input_text(&call) {
+            Ok(input) => input,
+            Err(error) => return (Err(HookError::Failed(format!("the input of the hook cannot be sent: {error}"))), None),
+        };
+        // A guard reads as the user of its write: the scope carries that user, and each read of the guard takes it.
+        let scope = match &call.input {
+            HookInput::Guard { user, .. } => CallScope::Guard { user: user.clone() },
+            _ => CallScope::Hook,
+        };
+        let target = CallTarget::Hook { kind: call.kind, index: call.index };
+        let (ended, outcome) = self.drive(target, input, call.origin.clone(), &scope, tx, deadline);
+        let result = ended.and_then(|end| result_of(call.kind, call.operation, end, &self.generation));
+        (result, outcome)
+    }
+
+    /// One top-level call of `target` with the context `input` (JSON text), served by `tx` on the calling thread until its
+    /// end or `deadline`. The `deadline` is on the real clock; with a held timer (`HookTimer::held`) it is on the timer's
+    /// clock. It is the body of `HookSession::call` for each kind of target: the end of the call, and the outcome of its
+    /// span when the result alone does not give it.
+    fn drive(
+        &mut self,
+        target: CallTarget,
+        input: String,
+        origin: ferrobase_data::Origin,
+        scope: &CallScope,
+        tx: &mut dyn TxServer,
+        deadline: Instant,
+    ) -> (Result<CallEnd, HookError>, Option<Outcome>) {
         let held = ferrobase_data::timer_is_held(self.shared.timer.as_ref());
         let now = if held { self.shared.timer.now() } else { Instant::now() };
         if now >= deadline {
             return (Err(HookError::Timeout), None);
         }
         let call_deadline = if held { deadline } else { self.shared.timer.now() + deadline.saturating_duration_since(Instant::now()) };
-        let input = match input_text(&call) {
-            Ok(input) => input,
-            Err(error) => return (Err(HookError::Failed(format!("the input of the hook cannot be sent: {error}"))), None),
-        };
         let id = self.shared.call_id();
         let (sender, events) = std::sync::mpsc::channel();
         let start = CallStart {
             id,
             parent: self.active.last().copied(),
-            target: CallTarget::Hook { kind: call.kind, index: call.index },
+            target,
             input,
-            origin: call.origin.clone(),
+            origin,
             deadline: call_deadline,
             events: EventSink::Std(sender),
             trace: TraceContext::capture(),
+            // A hook holds a write runtime: it has no timers.
+            clock: None,
         };
         let thread_ended = Some(Outcome { outcome: "recreated", reason: Some("thread_ended") });
         if self.on_thread(|thread| thread.begin(start)).is_err() {
@@ -263,12 +303,7 @@ impl Lease {
         // A panic of the transaction server (the writer catches it: it fails only its batch) must not leave the call
         // waiting in the engine with its runtime: the engine reads no deadline of a call that waits. So an unwind
         // cuts the call, and the lease forgets it, before the panic goes on.
-        // A guard reads as the user of its write: the scope carries that user, and each read of the guard takes it.
-        let scope = match &call.input {
-            HookInput::Guard { user, .. } => CallScope::Guard { user: user.clone() },
-            _ => CallScope::Hook,
-        };
-        let waited = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.run(id, &events, tx, deadline, &scope)));
+        let waited = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.run(id, &events, tx, deadline, scope)));
         self.active.pop();
         let waited = match waited {
             Ok(waited) => waited,
@@ -287,7 +322,7 @@ impl Lease {
                     CallEnd::Timeout(of) => Some(Outcome { outcome: "timeout", reason: Some(timeout_reason(*of)) }),
                     _ => None,
                 };
-                (result_of(call.kind, call.operation, end, &self.generation), outcome)
+                (Ok(end), outcome)
             }
             Waited::Deadline => {
                 let _ = self.on_thread(|thread| thread.cut(id));
@@ -298,6 +333,56 @@ impl Lease {
                 (Err(HookError::Failed("the runtime thread of the session ended".to_string())), thread_ended)
             }
         }
+    }
+}
+
+impl Lease {
+    /// One top-level call of `target` with the context `input`, served by `tx` on the calling thread until its end or
+    /// `deadline` (the body of `HookSession::call`, for a target that is not a hook): the data step of a migration. The
+    /// requests of the call are those of a data step (`CallScope::DataStep`). The `deadline` is as for `call`: on the
+    /// real clock, or on the clock of a held timer (see [`Lease::deadline_after`]). The result is the JSON text that the
+    /// function returned.
+    ///
+    /// # Errors
+    ///
+    /// `HookError::Threw` (with the stack mapped through the source map) or `HookError::Failed` for a throw,
+    /// `HookError::Timeout` at the deadline, `HookError::OutOfMemory`, and `HookError::Failed` for the other ends.
+    pub fn call_target(
+        &mut self,
+        target: CallTarget,
+        input: String,
+        tx: &mut dyn TxServer,
+        deadline: Instant,
+    ) -> Result<String, HookError> {
+        let origin = ferrobase_data::Origin { request_id: "migration".to_string(), caller: None, depth: 0, chain: Vec::new(), mark: None };
+        let started = Instant::now();
+        let span = tracing::debug_span!("ferrobase.migration_step", package = PACKAGE, build_id = self.generation.build_id());
+        let (ended, outcome) = span.in_scope(|| self.drive(target, input, origin, &CallScope::DataStep, tx, deadline));
+        let outcome = match (&ended, outcome) {
+            (_, Some(outcome)) => outcome,
+            (Ok(_), None) => Outcome::OK,
+            (Err(HookError::Timeout), None) => Outcome { outcome: "timeout", reason: Some("call") },
+            (Err(HookError::OutOfMemory), None) => Outcome { outcome: "out_of_memory", reason: None },
+            (Err(_), None) => Outcome::ERROR,
+        };
+        record_end(&span, started, outcome);
+        ended.and_then(|end| match end_of(&end) {
+            CallEnd::Done { result, .. } => Ok(result.clone()),
+            _ => result_of(HookKind::BeforeCommit, None, end, &self.generation).map(|_| String::new()),
+        })
+    }
+
+    /// The timer of the pool: the clock of the deadline of `deadline_after`, for the work that a call serves on its own.
+    #[must_use]
+    pub fn timer(&self) -> Arc<dyn ferrobase_data::HookTimer> {
+        self.shared.timer.clone()
+    }
+
+    /// The deadline of a call of `limit` from now, as `call` and `call_target` take it: on the real clock, or on the
+    /// clock of the timer of the pool when that timer is held (tests only).
+    #[must_use]
+    pub fn deadline_after(&self, limit: Duration) -> Instant {
+        if ferrobase_data::timer_is_held(self.shared.timer.as_ref()) { self.shared.timer.now() + limit } else { Instant::now() + limit }
     }
 }
 

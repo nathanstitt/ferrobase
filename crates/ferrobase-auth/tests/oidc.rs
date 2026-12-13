@@ -327,7 +327,7 @@ async fn provider_rows() {
     assert_eq!(view["enabled"], true);
     assert!(view.get("clientSecret").is_none());
 
-    let disabled = json!({"kind": "github", "name": "Off", "clientId": "c2", "clientSecret": "s2", "enabled": false});
+    let disabled = json!({"kind": "github", "name": "Off", "clientId": "c2", "clientSecret": "MARKoff-provider-secret", "enabled": false});
     assert_eq!(put(&auth, &bearer, "off", &disabled).await.status, 200);
     let env_only = json!({"kind": "github", "name": "Env", "clientId": "c3", "enabled": true});
     assert_eq!(put(&auth, &bearer, "envp", &env_only).await.status, 200, "the env gives the secret");
@@ -368,7 +368,8 @@ async fn provider_rows() {
         .database()
         .auth_read(|conn| conn.query_row("SELECT client_secret FROM _oauth_providers WHERE id = 'off'", [], |row| row.get(0)))
         .expect("the row");
-    assert!(off.is_some_and(|sealed| !holds(&sealed, "s2")), "sealed");
+    // The marker is long, so random sealed bytes cannot hold it by chance (a 2-byte secret did, about 1 run in 1000).
+    assert!(off.is_some_and(|sealed| !holds(&sealed, "MARKoff-provider-secret")), "sealed");
 
     // R53: the provider's identities go with it; another provider's stay. Each user has a password, so the provider
     // is no user's only sign-in method.

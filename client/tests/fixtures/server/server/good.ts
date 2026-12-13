@@ -10,6 +10,7 @@ import {
     type BeforeDeleteContext,
     type BeforeUpdateContext,
     type Change,
+    type DataStep,
     type Db,
     type GuardCreateContext,
     type GuardDeleteContext,
@@ -26,10 +27,13 @@ import {
     type Where,
     authorize,
     can,
+    cron,
     db,
     hooks,
     jobs,
+    kv,
     log,
+    routes,
     newId,
     reject,
 } from 'ferrobase:server'
@@ -91,6 +95,16 @@ export async function sectionSix(user: User, id: string, authorId: string, autho
     // 6.6
     const visible = await db.as(user).find('notes/notes', { where: eq(note.private, false) })
     await db.as(user).update('notes/notes', id, { title: 'Jam' })
+    const expanded = await db.as(user).find('notes/notes', { expand: ['author', 'comments_via_note.author'], limit: 5 })
+    const related: Record<string, unknown> | undefined = expanded[0]?.expand
+    const groups = await db.as(user).aggregate('notes/notes', {
+        where: eq(note.private, false),
+        groupBy: ['owner'],
+        measures: [{ fn: 'count', as: 'n' }, { fn: 'sum', field: 'count', as: 'total' }],
+    })
+    const everyone = await db.aggregate('notes/notes', { measures: [{ fn: 'max', field: 'due', as: 'last' }] })
+    const firstValue: string | number | boolean | null = groups[0]?.values.n ?? null
+    const firstGroup: readonly (string | number | boolean | null)[] = everyone[0]?.group ?? []
     const showDelete: boolean = await can(user, 'delete', 'notes/notes', stored)
     const showRead: boolean = await can(user, 'read', 'notes/notes', stored)
     const mayCreate: boolean = await can(user, 'create', 'notes/notes', draft)
@@ -102,6 +116,12 @@ export async function sectionSix(user: User, id: string, authorId: string, autho
     // 6.7, 6.8
     const fresh: string = newId()
     const jobId: string = await jobs.enqueue('send-notice', { noteId: id }, { delay: 60_000, key: `notice:${id}` })
+    const seen: boolean = await kv.set(`seen:${id}`, { at: 1 }, { ttl: 60_000, ifAbsent: true })
+    const count: { at: number } | null = await kv.get<{ at: number }>(`seen:${id}`)
+    const gone: boolean = await kv.delete(`seen:${id}`)
+    const listed: { key: string; value: number }[] = await kv.list<number>({ prefix: 'seen:', after: 'seen:a', limit: 10 })
+    await kv.list()
+    log.info('notes.kv', 'kv', { seen, gone, listed: listed.length, count: count !== null })
     log.warn('notes.notice', 'the note has no owner', { noteId: id })
     log.debug('notes.notice', 'a step')
     log.info('notes.notice', 'a step')
@@ -122,7 +142,7 @@ export async function sectionSix(user: User, id: string, authorId: string, autho
 
     const where: Where<'notes/notes'> = eq(note.owner, user.id)
     const operations: BatchOperation[] = [{ delete: 'notes/notes', id }]
-    log.info('notes.counts', 'done', { one, notes, made, next, page, number, totals, visible, showDelete, showRead, mayCreate, mayUpdate, fresh, jobId, where, operations, values, order })
+    log.info('notes.counts', 'done', { related, firstValue, firstGroup, one, notes, made, next, page, number, totals, visible, showDelete, showRead, mayCreate, mayUpdate, fresh, jobId, where, operations, values, order })
 }
 
 // 6.1 and section 9: one context type for each kind and operation.
@@ -185,3 +205,36 @@ jobs.define('send-notice', async ({ payload, job, db }: JobContext<{ noteId: str
 jobs.define<{ step: number }>('import-step', async ({ payload }) => {
     await jobs.enqueue('import-step', { step: payload.step + 1 })
 }, { attempts: 3 })
+cron.schedule('nightly-import', '0 3 * * *', 'import-step', { payload: { step: 1 } })
+cron.schedule('weekday-notice', '*/15 9-17 * * mon-fri', 'send-notice')
+
+// Routes: a route with no `public` option has a user; a public one may have none.
+routes.get('/notes/:id', async (request, ctx) => {
+    const note = await ctx.db.get('notes/notes', ctx.params.id ?? '')
+    log.info('notes.route', 'read', { user: ctx.user.id, url: request.url, route: ctx.route })
+    return Response.json(note)
+})
+routes.post(
+    '/notes',
+    async (request, { user, admin }) => {
+        await admin.db.create('notes/notes', { title: user.id, ...((await request.json()) as { owner: string }) } as New<'notes/notes'>)
+        return new Response(null, { status: 201 })
+    },
+    { stream: true }
+)
+routes.get('/ping', (_request, ctx) => new Response(ctx.user === null ? 'anonymous' : ctx.user.id), { public: true })
+routes.delete('/notes/:id/old', () => new Response(null, { status: 204 }), { public: false })
+routes.put('/files/*path', () => new Response('ok'))
+routes.patch('/flag', (_request, ctx) => new Response(ctx.user?.id ?? ''), { public: Math.random() > 0.5 })
+
+// A data step of a migration: `sql` only, with the package and the migration.
+export const step = {
+    async up({ sql, log: stepLog, newId, package: name, migration }) {
+        const rows = await sql<{ id: string }>`SELECT id FROM notes_notes WHERE title = ${name}`
+        for (const row of rows) await sql`UPDATE notes_notes SET title = ${newId()} WHERE id = ${row.id}`
+        stepLog.info('notes.step', 'ran', { migration, count: rows.length })
+    },
+    async down({ sql }) {
+        await sql`DELETE FROM notes_notes`
+    },
+} satisfies DataStep

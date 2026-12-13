@@ -21,6 +21,9 @@ getrandom = { version = "=0.3.4", features = ["std"] }
 # The wake of the job runner (`Database::job_wake`, a `watch` channel; plan 2, E1). Already in the build of each crate
 # that uses the data core.
 tokio.workspace = true
+# `mac_eq`, the one constant-time compare of a MAC (ruling 37), and the wipe of the hash of a code.
+subtle.workspace = true
+zeroize.workspace = true
 
 [dev-dependencies]
 ferrobase-data = { path = ".", features = ["test-support"] }

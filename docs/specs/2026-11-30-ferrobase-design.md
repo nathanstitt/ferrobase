@@ -130,7 +130,7 @@ Part 1a built this section; its spec is `docs/specs/2026-11-30-data-core-1a-sche
 - Client types are inferred from the TypeScript schema directly. There are no generated type files for the client. Server code has one generated declaration file, `<app>/server/ferrobase-env.d.ts`, which lists the app's schemas, with a companion module of field references for filters; the row types are still inferred (part 3a).
 - A package owns only its own tables. The runner refuses a package migration that changes a core table. To extend a core table (for example `users`), a package makes its own table with a foreign key.
 - A package can reference (foreign key) core tables and its own tables. References to the tables of packages in its `peerVersions` wait for sub-project 4.
-- The TypeScript data step of a migration and the guard that rejects DDL outside a migration wait for sub-project 3, which adds the database primitive.
+- The TypeScript data step of a migration is built (part 3b): a `.data.ts` file beside the SQL file, run inside the migration transaction (`docs/specs/2026-12-06-js-runtime-3-design.md`, section 22, ruling 2). The guard that rejects DDL outside a migration is built in part 3a (the authorizer of raw SQL).
 
 ### Access rules
 
@@ -276,7 +276,7 @@ A rule can read other tables (for example, "the user is a member of this project
 
 - The build pipeline bundles each package's server code into one ES module. A package can use npm modules that are pure JavaScript (sub-project 3 confirmed this).
 - `ferrobase build` writes the server bundle into the build output, under the same build id as the web build, and `serve --prebuilt` loads it from there (part 3a; part 5a wrote and loaded the web output only).
-- Globals: the WinterTC minimum common API (`fetch`, `URL`, `TextEncoder`/`TextDecoder`, `crypto.getRandomValues`, `crypto.subtle`, timers, `Request`/`Response`, `AbortController`). No Node APIs. The globals come in part 3b; part 3a has `TextEncoder`/`TextDecoder` and `crypto.getRandomValues`, and has `fetch` and the timers as functions that throw. `fetch` and the timers always throw while a transaction is open.
+- Globals: a subset of the WinterTC minimum common API (the owner accepted the subset on 2026-12-12): `fetch`, `Request`, `Response`, `Headers`, `ReadableStream`, `Blob`, `URL`, `URLSearchParams`, `AbortController`, `AbortSignal`, `Event`, `EventTarget`, `DOMException`, `TextEncoder`/`TextDecoder`, timers, `structuredClone`, `atob`, `btoa`, `crypto.getRandomValues` and `crypto.subtle` (digests, HMAC, AES-GCM and Ed25519 only). Not built, and each one an addition later: `WritableStream`, `TransformStream`, byte streams, `CompressionStream`, `FormData`, `File`, `WebSocket`, `EventSource`, `navigator`, `performance`, and the `crypto.subtle` algorithms RSA and ECDSA. No Node APIs. The globals are built in part 3b (the list and its details: `docs/specs/2026-12-06-js-runtime-3-design.md`, section 22, rulings 15 and 16). `fetch` and the timers always throw while a transaction is open.
 - A server dependency that needs Node built-ins or native addons does not work: the build gives a clear error. A dependency that has an install script and no native addon gets a build warning; the build runs no install script. There are no Node polyfills.
 
 ### Extension points
@@ -306,7 +306,7 @@ A rule can read other tables (for example, "the user is a member of this project
 
 - A `log` API that writes structured logs and sends warnings and errors to Sentry. Part 3a writes `tracing` events to stderr; Sentry and the log table in SQLite come with part 1e.
 - Logs show source-mapped stack traces. There is no debugger in v1.
-- A test harness that starts the server in-process with a temporary database, so a package can test its hooks and routes.
+- A test harness that starts the server as a child process of the test (`ferrobase test-server`), with a temporary database, so a package can test its hooks and routes. The server is a Rust binary, and no Node add-on is allowed, so it cannot run in the process of Node (part 3b, ruling 25).
 
 ## 7. Package system
 
@@ -628,7 +628,7 @@ Sub-project 3 is built in three parts. Each part has its own spec, plan and buil
 | Part | Contents | Depends on | State |
 |---|---|---|---|
 | 3a | Runtime pool, the server bundle, limits, the database primitive, record hooks (`guard`, `before`, `beforeCommit`, `after`), jobs, `log` | 1b, 5a | |
-| 3b | HTTP routes (also public routes with a token or a one-time code, upload and download), `fetch` and the other WinterTC globals, KV, cron, the test harness | 3a; 1c for the caller of a route; 1e for files | |
+| 3b | HTTP routes (also public routes with a token or a one-time code, upload and download), `fetch` and a subset of the WinterTC globals, KV, cron, the test harness, the TypeScript data step of a migration | 3a; 1c for the caller of a route; 1e for files | built (`docs/specs/2026-12-06-js-runtime-3-design.md`, section 22; plans `docs/plans/2026-12-12-js-runtime-3b.md` and `docs/plans/2026-12-12-js-runtime-3b-part2.md`). Proved: the rulings of section 22.1, by Rust and client tests, and the routes, the harness and the cron example against the example app. Not proved: a real public network for `fetch` (CI uses local servers), TLS of `fetch` against a public certificate chain, a load test of routes, time zones of cron (UTC only), files (part 1e) |
 | 3c | Registries and listeners | 3a, 3b | |
 
 ### Spike results (sub-project 0)

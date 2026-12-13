@@ -254,6 +254,12 @@ pub enum ExpandError {
         /// The relation field of the child collection.
         field: String,
     },
+    /// A collection of the read has a field named `expand`, the key under which `db.find` gives the related records.
+    #[error("the collection \"{collection}\" has a field named \"expand\", which db.find uses for the related records")]
+    ReservedField {
+        /// The collection with the field.
+        collection: CollectionName,
+    },
 }
 
 /// A segment read against one collection: the collection of its rows and how they relate to the parent's.

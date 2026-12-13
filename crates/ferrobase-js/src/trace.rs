@@ -36,6 +36,26 @@ impl Outcome {
     }
 }
 
+/// The span of a route call (ruling 30): `info`, with the method, the pattern of the route (never the values of the
+/// path), the id of the request and the user. `status` is recorded at the head of the answer; `duration_us`, `outcome`
+/// and `reason` at the end of the call.
+pub(crate) fn route_span(method: &str, route: &str, request_id: &str, user: Option<&str>, build_id: &str) -> tracing::Span {
+    tracing::info_span!(
+        "ferrobase.route",
+        package = PACKAGE,
+        kind = "route",
+        method,
+        route,
+        request_id,
+        user.id = user,
+        build_id,
+        status = tracing::field::Empty,
+        duration_us = tracing::field::Empty,
+        outcome = tracing::field::Empty,
+        reason = tracing::field::Empty,
+    )
+}
+
 /// Records the end of a call on its span: `duration_us` from `started`, `outcome`, and `reason` when there is one.
 pub(crate) fn record_end(span: &tracing::Span, started: Instant, outcome: Outcome) {
     let duration_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);

@@ -22,9 +22,10 @@ use std::{
 
 use anyhow::{Context, bail};
 use ferrobase_data::{PackageName, Schema, connection};
+use ferrobase_js::PoolDataSteps;
 use ferrobase_migrate::{
-    Decisions, Down, GenerateError, Migration, MigrationFile, Needed, PackageMigrations, Shape, compare, generate_part, read_shape, render,
-    up, wanted_shape,
+    Decisions, Down, GenerateError, Migration, MigrationFile, Needed, PackageMigrations, Shape, SkipDataSteps, compare, down_with,
+    generate_part, read_shape, render, up_with, wanted_shape,
 };
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{Value, json};
@@ -32,6 +33,7 @@ use serde_json::{Value, json};
 use crate::{
     app::{Package, packages},
     core_package,
+    server_code_settings::ServerCodeSettings,
 };
 
 /// The exit code of `migrate generate` when a change needs a decision flag.
@@ -143,15 +145,16 @@ impl Current {
     fn build(package: &PackageMigrations) -> anyhow::Result<Current> {
         let mut conn = connection::open_in_memory().context("cannot open an in-memory database")?;
         let core = core_package::migrations();
-        up(&mut conn, std::slice::from_ref(&core))?;
+        // The shape is what the SQL makes: a data step writes rows, not tables, so it is not run here.
+        up_with(&mut conn, std::slice::from_ref(&core), &mut SkipDataSteps)?;
         let core_shape = read_shape(&conn).context("cannot read the tables of the core migrations")?;
-        up(&mut conn, &[core, package.clone()])?;
+        up_with(&mut conn, &[core, package.clone()], &mut SkipDataSteps)?;
         Ok(Current { conn, core: core_shape })
     }
 
     /// Runs the files of `package` that are not applied yet.
     fn apply(&mut self, package: &PackageMigrations) -> anyhow::Result<()> {
-        up(&mut self.conn, &[core_package::migrations(), package.clone()])?;
+        up_with(&mut self.conn, &[core_package::migrations(), package.clone()], &mut SkipDataSteps)?;
         Ok(())
     }
 
@@ -472,10 +475,24 @@ pub fn status(app: &Path, data: &Path, json: bool) -> anyhow::Result<Outcome> {
             let _ = writeln!(text, "  applied  {}  {at}  checksum: {checksum}", item.name);
             applied.push(json!({"name": item.name, "appliedAt": at, "checksum": checksum}));
         }
+        let data_steps: Vec<String> = migrations.files.iter().filter(|file| file.data.is_some()).map(MigrationFile::data_name).collect();
         for name in &status.pending {
-            let _ = writeln!(text, "  pending  {name}");
+            let step = migrations.files.iter().find(|file| &file.name == name && file.data.is_some());
+            match step {
+                Some(file) => {
+                    let _ = writeln!(text, "  pending  {name}  (data step: {})", file.data_name());
+                }
+                None => {
+                    let _ = writeln!(text, "  pending  {name}");
+                }
+            }
         }
-        packages_json.push(json!({"package": status.package.as_str(), "applied": applied, "pending": status.pending}));
+        packages_json.push(json!({
+            "package": status.package.as_str(),
+            "applied": applied,
+            "pending": status.pending,
+            "dataSteps": data_steps,
+        }));
     }
     let stdout = if json { document(&json!({"status": "ok", "packages": packages_json})) } else { text };
     Ok(Outcome::success(stdout))
@@ -488,6 +505,17 @@ fn sorted(all: &[PackageMigrations]) -> Vec<&PackageMigrations> {
     sorted
 }
 
+/// The pool of the data steps of `migrate down`: the server code of the app, built and loaded as `serve` loads it, with
+/// no database. It has two write runtimes and a server session, because the pool refuses a bundle with jobs or `after`
+/// hooks when it has none (as `backend::check_load`).
+async fn steps_pool(app: &Path) -> anyhow::Result<std::sync::Arc<ferrobase_js::Pool>> {
+    let app = crate::app::App::load(app, &[]).await?;
+    let mut read = BTreeSet::new();
+    let bundle = crate::backend::build_server(&app, &mut read).await?;
+    let settings = ferrobase_js::PoolSettings { write_runtimes: 2, server_sessions: 1, shared_threads: 1, ..Default::default() };
+    crate::backend::start_pool(bundle, app.schema.clone(), settings, std::sync::Arc::new(ferrobase_data::SystemTimer)).await
+}
+
 /// Reverses the applied migrations of a package that come after `to` (a file name with or without
 /// `.sql`, or `none` for all of them). It takes the data-directory lock, as `serve` does.
 ///
@@ -496,7 +524,7 @@ fn sorted(all: &[PackageMigrations]) -> Vec<&PackageMigrations> {
 /// The core package or a package that is not there, a data directory with no database or that a
 /// server holds, a target that is not applied, a migration with no down section, and a down step
 /// that fails (then nothing is changed).
-pub fn down(app: &Path, data: &Path, package: &str, to: &str, json: bool) -> anyhow::Result<Outcome> {
+pub async fn down(app: &Path, data: &Path, package: &str, to: &str, json: bool) -> anyhow::Result<Outcome> {
     let package = find_package(app, package)?;
     let file = database_file(data)?;
     let _lock = crate::lock_data_dir(data)?;
@@ -505,8 +533,22 @@ pub fn down(app: &Path, data: &Path, package: &str, to: &str, json: bool) -> any
         .with_context(|| format!("cannot open {}", file.display()))?;
     // No pragma here: `ferrobase_migrate::down` writes only in the runner's transaction procedure, which turns
     // recursive triggers on (test: `the_connection_of_down_has_recursive_triggers_on`).
-    let target = if to == "none" { None } else { Some(to) };
-    let reversed = ferrobase_migrate::down(&mut conn, &migrations, target)?;
+    let target = if to == "none" { None } else { Some(to.to_string()) };
+    let reversed = if migrations.files.iter().any(|file| file.data.is_some()) {
+        let pool = steps_pool(app).await?;
+        let limit = ServerCodeSettings::default().migration_step_limit;
+        // The runner waits for the lease of a runtime: it runs on a blocking thread, and so does the drop of the pool.
+        tokio::task::spawn_blocking(move || {
+            let mut steps = PoolDataSteps { pool, limit };
+            let reversed = down_with(&mut conn, &migrations, target.as_deref(), &mut steps);
+            drop(steps);
+            reversed
+        })
+        .await
+        .context("the data steps of the migrations did not end")??
+    } else {
+        ferrobase_migrate::down(&mut conn, &migrations, target.as_deref())?
+    };
     if json {
         let names: Vec<&str> = reversed.iter().map(|item| item.name.as_str()).collect();
         let value = json!({"status": "reversed", "package": package.name.as_str(), "reversed": names});

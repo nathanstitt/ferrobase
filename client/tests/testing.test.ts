@@ -1,0 +1,188 @@
+import { execFileSync, spawn } from 'node:child_process'
+import { once } from 'node:events'
+import { chmodSync, cpSync, mkdtempSync, readdirSync, rmSync, symlinkSync, watch, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join, resolve } from 'node:path'
+import { afterAll, afterEach, beforeAll, expect, it } from 'vitest'
+import { startServer, type TestServer } from '../src/testing.ts'
+import { startServer as startServe } from './server.ts'
+
+const repo = resolve(import.meta.dirname, '../..')
+const binary = join(repo, 'target/release/ferrobase')
+
+// The app of these tests: a copy of the example copy of tests/global-setup.ts (its `kinds` package has the collection that
+// the harness code writes), with the server code of the harness fixture over `server/index.ts`, its types and its web build.
+let root = ''
+let app = ''
+let web = ''
+
+beforeAll(() => {
+    process.env.FERROBASE_BIN = binary
+    root = mkdtempSync(join(tmpdir(), 'ferrobase-harness-'))
+    app = join(root, 'app')
+    web = join(root, 'web')
+    const source = process.env.FERROBASE_TEST_APP
+    if (source === undefined) throw new Error('FERROBASE_TEST_APP is not set: run the tests with vitest')
+    cpSync(source, app, { recursive: true, filter: (path) => !path.endsWith('/node_modules') })
+    symlinkSync(join(source, 'node_modules'), join(app, 'node_modules'))
+    cpSync(join(import.meta.dirname, 'fixtures/harness/server/index.ts'), join(app, 'server/index.ts'))
+    execFileSync(binary, ['types', '--app', app], { stdio: ['ignore', 'ignore', 'inherit'] })
+    execFileSync(binary, ['build', '--app', app, '--out', web], { stdio: ['ignore', 'ignore', 'inherit'] })
+})
+
+afterAll(() => {
+    rmSync(root, { recursive: true, force: true })
+})
+
+const started: TestServer[] = []
+
+async function start(): Promise<TestServer> {
+    const server = await startServer({ app, prebuilt: web })
+    started.push(server)
+    return server
+}
+
+afterEach(async () => {
+    for (const server of started.splice(0)) await server.stop()
+})
+
+async function mark(server: TestServer, name: string): Promise<unknown> {
+    const response = await server.fetch(`/api/app/mark/${name}`)
+    const body: unknown = await response.json()
+    return typeof body === 'object' && body !== null && 'value' in body ? body.value : undefined
+}
+
+it('startServer gives a url and a public route answers', async () => {
+    const server = await start()
+    expect(server.url).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/)
+    const response = await server.fetch('/api/app/ping')
+    expect(response.status).toBe(200)
+    expect(await response.json()).toEqual({ pong: true })
+})
+
+it('jobs.idle waits for a delayed job after clock.advance', async () => {
+    const server = await start()
+    const queued = await server.fetch('/api/app/later/j1', { method: 'POST' })
+    expect(await queued.json()).toEqual({ queued: true })
+    await server.jobs.idle()
+    expect(await mark(server, 'j1')).toBeNull()
+    const before = await server.clock.advance(0)
+    const after = await server.clock.advance(60_000)
+    expect(after).toBeGreaterThanOrEqual(before + 60_000)
+    await server.jobs.idle()
+    expect(await mark(server, 'j1')).toBe('done')
+})
+
+// The requests that the test sends while the gate of the hook is closed (a count, not a time).
+const PROBES_WHILE_GATED = 200
+
+it('hooks.settled waits for an after hook', async () => {
+    const server = await start()
+    const written = await server.fetch('/api/app/write/w1', { method: 'POST' })
+    expect(await written.json()).toEqual({ written: true })
+    // The hook is running (and waits at its gate, which only the test opens) once it has set its `started` mark.
+    while ((await mark(server, 'started-w1')) === null) {
+        // Not yet.
+    }
+    let answered = false
+    const settled = server.hooks.settled().then(() => {
+        answered = true
+    })
+    for (let probe = 0; probe < PROBES_WHILE_GATED; probe++) await mark(server, 'started-w1')
+    expect(answered, 'settled answered while the hook waits at its gate').toBe(false)
+    const opened = await server.fetch('/api/app/open/w1', { method: 'POST' })
+    expect(await opened.json()).toEqual({ opened: true })
+    await settled
+    expect(await mark(server, 'w1')).toBe('done')
+})
+
+it('a server that the test leaves running gets SIGTERM at the exit of the test process and removes its data directory', async () => {
+    const tmp = mkdtempSync(join(tmpdir(), 'ferrobase-leave-'))
+    try {
+        // The script starts a server and ends its process when the test writes a line; the script does not stop the server.
+        const script = spawn(process.execPath, [join(import.meta.dirname, 'fixtures/harness/leave-running.ts'), app, web], {
+            env: { ...process.env, TMPDIR: tmp },
+            stdio: ['pipe', 'pipe', 'inherit'],
+        })
+        await once(script.stdout, 'data')
+        // The server has made its data directory in `tmp`. The watch starts before the script ends, so that no event is lost.
+        expect(readdirSync(tmp).length).toBeGreaterThan(0)
+        const emptied = new Promise<void>((resolveEmptied) => {
+            const watcher = watch(tmp, () => {
+                if (readdirSync(tmp).length === 0) {
+                    watcher.close()
+                    resolveEmptied()
+                }
+            })
+        })
+        const ended = once(script, 'exit')
+        script.stdin.end('go\n')
+        await ended
+        // The server is an orphan now: its removal of the directory is the only event that says it ended its work.
+        await emptied
+        expect(readdirSync(tmp)).toEqual([])
+    } finally {
+        rmSync(tmp, { recursive: true, force: true })
+    }
+})
+
+it('stop rejects when the server exits with a failure, with what it wrote to stderr', async () => {
+    const stub = join(root, 'failing-server.sh')
+    writeFileSync(stub, '#!/bin/sh\necho \'{"event":"ready","url":"http://127.0.0.1:1"}\'\ncat > /dev/null\necho boom >&2\nexit 3\n')
+    chmodSync(stub, 0o755)
+    const real = process.env.FERROBASE_BIN
+    process.env.FERROBASE_BIN = stub
+    try {
+        const server = await startServer({ app })
+        await expect(server.stop()).rejects.toThrow(/code 3.*boom/s)
+    } finally {
+        process.env.FERROBASE_BIN = real
+    }
+})
+
+it('signIn gives a fetch that reaches a private route as that user', async () => {
+    const server = await start()
+    expect((await server.fetch('/api/app/whoami')).status).toBe(401)
+    const member = await server.signIn()
+    expect(member.id).toMatch(/^[0-9A-Z]{26}$/)
+    const answer = await member.fetch('/api/app/whoami')
+    expect(answer.status).toBe(200)
+    expect(await answer.json()).toEqual({ id: member.id, role: 'member' })
+    // Each call is a new user, and the role is the one asked for.
+    const admin = await server.signIn({ role: 'admin' })
+    expect(admin.id).not.toBe(member.id)
+    expect(await (await admin.fetch('/api/app/whoami')).json()).toEqual({ id: admin.id, role: 'admin' })
+    // The fetch keeps the other headers of the caller.
+    const withHeader = await member.fetch('/api/app/whoami', { headers: { Accept: 'application/json' } })
+    expect(withHeader.status).toBe(200)
+})
+
+it('signIn of a role that is not a role name rejects with the answer of the server', async () => {
+    const server = await start()
+    await expect(server.signIn({ role: 'Not A Role' })).rejects.toThrow(/\/_test\/user answered 422.*invalid_role/s)
+})
+
+it('serve has no /_test/user', async () => {
+    const served = await startServe()
+    try {
+        const answer = await fetch(`${served.url}/_test/user`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ role: 'member', superuser: true }),
+        })
+        expect(answer.status).toBe(405)
+    } finally {
+        await served.stop()
+    }
+})
+
+it('stop ends the child', async () => {
+    const server = await start()
+    await server.stop()
+    // The port is closed: the child is gone.
+    await expect(server.fetch('/api/app/ping')).rejects.toThrow()
+})
+
+it('a child that exits before its ready line rejects with its stderr', async () => {
+    await expect(startServer({ app: join(root, 'no-such-app') })).rejects.toThrow(/no-such-app/)
+})

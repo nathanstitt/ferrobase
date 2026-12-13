@@ -1,0 +1,187 @@
+//! The natives of the web script (`web/url.js`): the parse and the setters of a URL, and the form text of a query.
+//! They are the `url` crate. It rejects a few hosts that the WHATWG standard keeps (an invalid punycode label after
+//! numeric labels, fact F51), so this is not full conformance with the standard for such hosts.
+
+use rquickjs::{Ctx, Function, Object, Value};
+use url::Url;
+
+/// The longest text that `urlParse` and `urlSet` take, in bytes: a longer one is not a URL of this server. It keeps one
+/// call of server code from making the parser copy without a bound.
+const MAX_URL_BYTES: usize = 1024 * 1024;
+
+/// The parts of `url` as the object of `native.urlParse`.
+fn parts<'js>(ctx: &Ctx<'js>, url: &Url) -> rquickjs::Result<Object<'js>> {
+    let object = Object::new(ctx.clone())?;
+    let hostname = url.host_str().unwrap_or("");
+    let port = url.port().map(|port| port.to_string()).unwrap_or_default();
+    let host = if port.is_empty() { hostname.to_string() } else { format!("{hostname}:{port}") };
+    let search = url.query().filter(|query| !query.is_empty()).map(|query| format!("?{query}")).unwrap_or_default();
+    let hash = url.fragment().filter(|fragment| !fragment.is_empty()).map(|fragment| format!("#{fragment}")).unwrap_or_default();
+    object.set("href", url.as_str())?;
+    object.set("protocol", format!("{}:", url.scheme()))?;
+    object.set("username", url.username())?;
+    object.set("password", url.password().unwrap_or(""))?;
+    object.set("host", host)?;
+    object.set("hostname", hostname)?;
+    object.set("port", port)?;
+    object.set("pathname", url.path())?;
+    object.set("search", search)?;
+    object.set("hash", hash)?;
+    object.set("origin", url.origin().ascii_serialization())?;
+    Ok(object)
+}
+
+/// The URL of `input` against `base` (a string, or `undefined` for none), or `None`.
+fn parse(input: &str, base: &Value<'_>) -> Option<Url> {
+    if input.len() > MAX_URL_BYTES {
+        return None;
+    }
+    match base.as_string() {
+        None => Url::parse(input).ok(),
+        Some(base) => {
+            let base = base.to_string().ok()?;
+            if base.len() > MAX_URL_BYTES {
+                return None;
+            }
+            Url::parse(&base).ok()?.join(input).ok()
+        }
+    }
+}
+
+/// The host and the port of the text that a `host` setter gets: `name`, `name:port`, `[::1]` or `[::1]:port`.
+fn split_host(value: &str) -> (&str, Option<&str>) {
+    let name_end =
+        if value.starts_with('[') { value.find(']').map_or(value.len(), |end| end + 1) } else { value.find(':').unwrap_or(value.len()) };
+    let (name, rest) = value.split_at(name_end);
+    (name, rest.strip_prefix(':'))
+}
+
+/// The port that a `port` setter takes from `value`: the digits at its start, and none when it has none or too many.
+fn port_of(value: &str) -> Option<u16> {
+    let digits: String = value.chars().take_while(char::is_ascii_digit).collect();
+    digits.parse().ok()
+}
+
+/// Applies the setter of `part` to `url`. A value that the standard ignores changes nothing.
+fn apply(url: &mut Url, part: &str, value: &str) {
+    match part {
+        "protocol" => {
+            let scheme = value.split(':').next().unwrap_or("");
+            let _ = url.set_scheme(scheme);
+        }
+        "username" => {
+            let _ = url.set_username(value);
+        }
+        "password" => {
+            let _ = url.set_password(if value.is_empty() { None } else { Some(value) });
+        }
+        "host" => {
+            if url.cannot_be_a_base() {
+                return;
+            }
+            let (name, port) = split_host(value);
+            if url.set_host(if name.is_empty() { None } else { Some(name) }).is_err() {
+                return;
+            }
+            if let Some(port) = port.and_then(port_of) {
+                let _ = url.set_port(Some(port));
+            }
+        }
+        "hostname" => {
+            if !url.cannot_be_a_base() {
+                let _ = url.set_host(if value.is_empty() { None } else { Some(value) });
+            }
+        }
+        "port" => {
+            if value.is_empty() {
+                let _ = url.set_port(None);
+            } else if let Some(port) = port_of(value) {
+                let _ = url.set_port(Some(port));
+            }
+        }
+        "pathname" => {
+            if !url.cannot_be_a_base() {
+                url.set_path(value);
+            }
+        }
+        "search" => {
+            let query = value.strip_prefix('?').unwrap_or(value);
+            url.set_query(if query.is_empty() { None } else { Some(query) });
+        }
+        "hash" => {
+            let fragment = value.strip_prefix('#').unwrap_or(value);
+            url.set_fragment(if fragment.is_empty() { None } else { Some(fragment) });
+        }
+        _ => {}
+    }
+}
+
+/// Sets `native.urlParse`, `native.urlSet`, `native.formDecode` and `native.formEncode` on the object `natives`.
+///
+/// - `urlParse(input, base)`: the parts `{ href, protocol, username, password, host, hostname, port, pathname, search,
+///   hash, origin }`, or `null` when `input` is not a URL (`base` is a string, or `undefined`).
+/// - `urlSet(href, part, value)`: the href after the setter of `part` (the href does not change when the standard ignores
+///   the value).
+/// - `formDecode(text)`: the flat list `[name, value, name, value, ...]` of `application/x-www-form-urlencoded` text.
+/// - `formEncode(list)`: the text of such a flat list.
+pub(crate) fn set_web_natives<'js>(ctx: &Ctx<'js>, natives: &Object<'js>) -> rquickjs::Result<()> {
+    natives.set(
+        "urlParse",
+        Function::new(ctx.clone(), |ctx: Ctx<'js>, input: String, base: Value<'js>| -> rquickjs::Result<Value<'js>> {
+            match parse(&input, &base) {
+                Some(url) => Ok(parts(&ctx, &url)?.into_value()),
+                None => Ok(Value::new_null(ctx)),
+            }
+        })?,
+    )?;
+    natives.set(
+        "urlSet",
+        Function::new(ctx.clone(), |href: String, part: String, value: String| -> String {
+            match Url::parse(&href) {
+                Ok(mut url) if value.len() <= MAX_URL_BYTES => {
+                    apply(&mut url, &part, &value);
+                    url.into()
+                }
+                _ => href,
+            }
+        })?,
+    )?;
+    natives.set(
+        "formDecode",
+        Function::new(ctx.clone(), |text: String| -> Vec<String> {
+            url::form_urlencoded::parse(text.as_bytes()).flat_map(|(name, value)| [name.into_owned(), value.into_owned()]).collect()
+        })?,
+    )?;
+    natives.set(
+        "formEncode",
+        Function::new(ctx.clone(), |list: Vec<String>| -> String {
+            let mut serializer = url::form_urlencoded::Serializer::new(String::new());
+            let (pairs, _) = list.as_chunks::<2>();
+            for [name, value] in pairs {
+                serializer.append_pair(name, value);
+            }
+            serializer.finish()
+        })?,
+    )?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{port_of, split_host};
+
+    #[test]
+    fn a_host_setter_text_splits_into_name_and_port() {
+        assert_eq!(split_host("a.example:81"), ("a.example", Some("81")));
+        assert_eq!(split_host("a.example"), ("a.example", None));
+        assert_eq!(split_host("[::1]:8080"), ("[::1]", Some("8080")));
+        assert_eq!(split_host("[::1]"), ("[::1]", None));
+    }
+
+    #[test]
+    fn a_port_setter_text_keeps_its_leading_digits() {
+        assert_eq!(port_of("8080abc"), Some(8080));
+        assert_eq!(port_of("abc"), None);
+        assert_eq!(port_of("70000"), None);
+    }
+}

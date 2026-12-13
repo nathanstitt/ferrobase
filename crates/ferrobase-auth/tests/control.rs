@@ -639,7 +639,7 @@ async fn control_ops_list() {
 /// the uid, and answers the count of the sessions that it ended.
 #[tokio::test]
 async fn control_user_ops() {
-    let auth = TestAuth::start(SettingsPatch::default()).await;
+    let auth = TestAuth::start(SettingsPatch::default().set("auth.roles", "admin,member")).await;
     let _keep = auth.make_superuser().await;
     let uid = own_uid();
     let password = "a long password of the cli user";

@@ -705,6 +705,24 @@ pub enum PlainHttpPeers {
     LoopbackAnd(Vec<std::net::IpAddr>),
 }
 
+impl PlainHttpPeers {
+    /// True when a request from the socket peer `peer` may go on: `tls` is true when the listener put the
+    /// [`TlsTransport`] marker on it, `has_origin` when it has an `Origin` header. The one rule of `/api/auth` and of the
+    /// routes of an app.
+    #[must_use]
+    pub fn allows(&self, peer: std::net::IpAddr, tls: bool, has_origin: bool) -> bool {
+        let PlainHttpPeers::LoopbackAnd(listed) = self else { return true };
+        if tls {
+            return true;
+        }
+        let peer = peer.to_canonical();
+        if peer.is_loopback() {
+            return true;
+        }
+        !has_origin && listed.iter().any(|device| device.to_canonical() == peer)
+    }
+}
+
 impl HttpState {
     /// The state of `auth` and `hub`.
     #[must_use]
@@ -784,9 +802,13 @@ pub fn api_with_clock(state: HttpState, clock: crate::test_support::ShiftedClock
         advance_ms: i64,
     }
 
+    // A negative number moves the clock back.
     let route = post(move |guard::JsonBody(body): guard::JsonBody<Advance>| {
         let clock = clock.clone();
-        async move { Json(serde_json::json!({"now": clock.advance(body.advance_ms)})) }
+        async move {
+            use ferrobase_data::Clock as _;
+            Json(serde_json::json!({"now": clock.set(clock.now_ms().saturating_add(body.advance_ms))}))
+        }
     });
     // `POST /api/auth/_test/mails-settled`: ends when each mail task that started so far has ended, the task of each
     // R22 request included (`Auth::mails_settled`). A test then reads the capture file once, and waits on no event of

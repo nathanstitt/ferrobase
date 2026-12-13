@@ -21,6 +21,7 @@ pub mod migrate;
 pub mod ota;
 pub mod ota_command;
 mod reload;
+pub mod routes_http;
 mod schema;
 pub mod schema_version;
 pub mod serve_settings;
@@ -30,6 +31,7 @@ mod static_files;
 pub mod test_hooks;
 #[cfg(feature = "test-support")]
 pub mod test_log;
+pub mod test_server;
 pub mod types_command;
 
 use std::{
@@ -48,7 +50,7 @@ use ferrobase_auth::{Auth, http::HttpState, secrets::EnvValues, settings::AuthSe
 use ferrobase_build::{BuildOptions, SourceMaps};
 use ferrobase_config::{Layers, Registry};
 use ferrobase_data::{Database, HookTimer, SystemTimer};
-use ferrobase_js::{Bundle, Jobs, Pool};
+use ferrobase_js::{Bundle, Cron, Jobs, Pool};
 use ferrobase_sync::{
     limits::{AllowedOrigin, Limits},
     server::Hub,
@@ -56,8 +58,10 @@ use ferrobase_sync::{
 };
 pub use schema::load_schema;
 pub use server_code_settings::{
-    FilledFrom, LogFormat, MAX_AFTER_HOOK_BACKLOG, MAX_AFTER_HOOK_CONCURRENCY, MAX_IDLE_RUNTIMES, MAX_JOB_CONCURRENCY,
-    MAX_RUNTIME_QUEUE_LIMIT, MAX_SHARED_THREADS, MAX_WRITE_RUNTIMES, ServerCodeFlags, ServerCodeSettings,
+    FilledFrom, LogFormat, MAX_AFTER_HOOK_BACKLOG, MAX_AFTER_HOOK_CONCURRENCY, MAX_FETCH_CALLS, MAX_FETCH_CONNECTIONS,
+    MAX_IDLE_RUNTIMES, MAX_JOB_CONCURRENCY, MAX_ROUTE_BODY_LIMIT_MB, MAX_ROUTE_CALLS, MAX_ROUTE_STREAM_LIMIT_MB,
+    MAX_ROUTE_STREAM_LIMIT_MS, MAX_ROUTE_WAIT_MS, MAX_RUNTIME_QUEUE_LIMIT, MAX_SHARED_THREADS, MAX_WRITE_RUNTIMES, RouteFlags,
+    ServerCodeFlags, ServerCodeSettings,
 };
 use sha2::Digest;
 use static_files::StaticSite;
@@ -146,6 +150,8 @@ pub struct Settings {
     pub server_code: ServerCodeSettings,
     /// The native bundles of `serve` and the update store.
     pub native: NativeServe,
+    /// Set only by `ferrobase test-server`: the shifted clock of the writer, and the control routes (`test_server`).
+    pub harness: Option<test_server::Harness>,
     /// The flags of the start-time settings and the `.env` file.
     pub auth: AuthStart,
     /// The registry of the keys that the start checks: the caller's, or [`serve_settings::registry`] when `None`.
@@ -867,6 +873,8 @@ where
     K: Future<Output = ()>,
 {
     let Serve { app_dir, data, port, source_maps, prebuilt, settings, auth } = serve;
+    let harness = settings.harness.clone();
+    let route_settings = settings.server_code.routes();
     let AuthServe { timer: auth_timer, api, opened } = auth;
     #[cfg(feature = "test-support")]
     let (kill_writer, hold_job_ends, panic_at_stop) = (settings.test.kill_writer, settings.test.hold_job_ends, settings.test.panic_at_stop);
@@ -882,7 +890,7 @@ where
         None => Hangups::new().context("cannot catch SIGHUP")?,
     };
     let start = start(app_dir, data, port, source_maps, prebuilt, settings, auth_timer);
-    let Started { lock: _lock, database, hub, site, listener, seq, build_id, pool: _pool, jobs, reloader, ota, updates, auth, control } = tokio::select! {
+    let Started { lock: _lock, database, hub, site, listener, seq, build_id, pool, jobs, cron, reloader, ota, updates, auth, control } = tokio::select! {
         started = start => started?,
         signal = &mut stop => {
             // The start future is dropped here, and with it the database: its drop is the orderly stop of the
@@ -896,6 +904,7 @@ where
             bail!("kept_runtimes_full: the engine kept more runtimes than its bound; the server stopped in order");
         }
     };
+    let listener_port = listener.local_addr()?.port();
     opened(&auth);
     // While no superuser exists: the setup token of this start (1c spec 16.2), on stderr directly and never through the
     // logger, so it is not in Sentry or in the log database.
@@ -904,7 +913,7 @@ where
     }
     let mail = auth.clone();
     let auth_http = HttpState::new(auth, hub.clone());
-    let url = format!("http://127.0.0.1:{}", listener.local_addr()?.port());
+    let url = format!("http://127.0.0.1:{listener_port}");
     tracing::info!(%url, "listening");
     let mut line = serde_json::json!({"event": "ready", "url": url, "seq": seq, "buildId": build_id});
     if let Some(updates) = updates {
@@ -944,8 +953,35 @@ where
             tracing::info!(event = "job_ends_released", "the held job runs go on");
         });
     }
-    // The auth guard reads the peer address (`ConnectInfo`).
-    let router = http::app_router(hub.clone(), api(auth_http), site, ota).into_make_service_with_connect_info::<std::net::SocketAddr>();
+    // The control routes of `ferrobase test-server`, and no other command (ruling 26).
+    let harness_control = harness.map(|harness| {
+        let running = test_server::Running {
+            pool: pool.clone(),
+            jobs: Arc::downgrade(&jobs),
+            cron: Arc::downgrade(&cron),
+            clock: harness.clock,
+            auth: mail.clone(),
+        };
+        test_server::control_router(Arc::new(running), listener_port)
+    });
+    // The caller of a route is the identity of 1c's authenticator, and `request.url` has the public origin.
+    let routes = routes_http::router(Arc::new(routes_http::RouteService::new(
+        Box::new({
+            let pool = pool.clone();
+            move || Some(pool.clone())
+        }),
+        Arc::new(routes_http::AuthRouteCaller::of(&mail)),
+        route_settings,
+        mail.settings().public_origin(),
+        Arc::new(ferrobase_data::SystemClock),
+    )));
+    let routes = match harness_control {
+        Some(control) => routes.merge(control),
+        None => routes,
+    };
+    // The auth guard and the throttle of routes read the peer address (`ConnectInfo`).
+    let router =
+        http::app_router(hub.clone(), api(auth_http), routes, site, ota).into_make_service_with_connect_info::<std::net::SocketAddr>();
     let served = axum::serve(ferrobase_sync::server::listener(listener), router).into_future();
     tokio::pin!(served);
     tokio::pin!(writer_end);
@@ -993,6 +1029,7 @@ where
     mail.close_mail();
     drop(mail);
     drop(hub);
+    drop(cron);
     drop(jobs);
     tokio::task::spawn_blocking(move || database.close())
         .await
@@ -1029,6 +1066,8 @@ struct Started {
     pool: Arc<Pool>,
     /// The job runner: its drop stops it, before the database closes.
     jobs: Arc<Jobs>,
+    /// The scheduler of the cron: its drop stops it, before the job runner.
+    cron: Arc<Cron>,
     hub: Arc<Hub>,
     /// The web files; a reload replaces them.
     site: Arc<static_files::Site>,
@@ -1209,7 +1248,7 @@ async fn start(
         let _ = tokio::io::AsyncBufReadExt::read_line(&mut tokio::io::BufReader::new(tokio::io::stdin()), &mut line).await;
     }
     let reload_settings = auth_inputs.settings.clone();
-    let backend::Backend { hub, database, pool, jobs, schema_version: version, ledger, seq, auth } =
+    let backend::Backend { hub, database, pool, jobs, cron, schema_version: version, ledger, seq, auth } =
         backend::finish_backend(opened, &inputs, &auth_inputs).map_err(StartFailure::into_error)?;
     // The control socket (1c spec 26.2), under the lock and before the HTTP listener: the CLI changes users and settings
     // through it while the server runs.
@@ -1230,12 +1269,20 @@ async fn start(
 
     let listener =
         tokio::net::TcpListener::bind(("127.0.0.1", port)).await.with_context(|| format!("cannot listen on 127.0.0.1:{port}"))?;
-    Ok(Started { lock, database, pool, jobs, hub, site, listener, seq, build_id, reloader, ota, updates, auth, control })
+    Ok(Started { lock, database, pool, jobs, cron, hub, site, listener, seq, build_id, reloader, ota, updates, auth, control })
 }
 
 /// One `info` event with the settings of server code that the start gives to the pool, the writer and the job runner.
 fn log_server_code_settings(settings: &ServerCodeSettings) {
     let ms = |time: Duration| u64::try_from(time.as_millis()).unwrap_or(u64::MAX);
+    for (range, reaches) in settings.sensitive_ranges() {
+        tracing::warn!(
+            event = "fetch_allow_cidr_sensitive",
+            range = %range,
+            reaches,
+            "a range of --fetch-allow-cidr reaches addresses that hold secrets of the host: server code can read them"
+        );
+    }
     tracing::info!(
         event = "server_code_settings",
         write_runtimes = settings.write_runtimes,
@@ -1254,6 +1301,7 @@ fn log_server_code_settings(settings: &ServerCodeSettings) {
         guard_limit_ms = ms(settings.guard_limit),
         call_limit_ms = ms(settings.call_limit),
         transaction_limit_ms = ms(settings.transaction_limit),
+        migration_step_limit_ms = ms(settings.migration_step_limit),
         hook_depth = settings.hook_depth,
         runtime_queue_limit = settings.runtime_queue_limit,
         runtime_queue_wait_ms = ms(settings.runtime_queue_wait),
@@ -1263,6 +1311,14 @@ fn log_server_code_settings(settings: &ServerCodeSettings) {
         job_retry_base_ms = ms(settings.job_retry_base),
         job_retry_max_ms = ms(settings.job_retry_max),
         failed_job_retention_s = settings.failed_job_retention.as_secs(),
+        route_calls = settings.route_calls,
+        route_wait_ms = ms(settings.route_wait),
+        route_body_limit_mb = settings.route_body_limit_mb,
+        route_stream_limit_mb = settings.route_stream_limit_mb,
+        route_stream_limit_ms = ms(settings.route_stream_limit),
+        fetch_allow_cidr = %settings.fetch_allow_cidr.iter().map(ToString::to_string).collect::<Vec<_>>().join(","),
+        fetch_calls = settings.fetch_calls,
+        fetch_connections = settings.fetch_connections,
         "the settings of server code"
     );
 }
@@ -1272,7 +1328,7 @@ fn log_server_code_settings(settings: &ServerCodeSettings) {
 /// # Errors
 ///
 /// A signal handler that cannot be installed.
-fn stop_signal() -> std::io::Result<impl std::future::Future<Output = &'static str>> {
+pub(crate) fn stop_signal() -> std::io::Result<impl std::future::Future<Output = &'static str>> {
     #[cfg(unix)]
     {
         use tokio::signal::unix::{SignalKind, signal};

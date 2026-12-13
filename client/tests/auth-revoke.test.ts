@@ -19,7 +19,8 @@ let bob: string
 const connections: Connection[] = []
 
 beforeAll(async () => {
-    server = await startAuthServer()
+    // `editor` is the role that the set-role test gives.
+    server = await startAuthServer({ set: ['auth.roles=editor,member'] })
     alice = await server.createUser('alice')
     bob = await server.createUser('bob')
 })

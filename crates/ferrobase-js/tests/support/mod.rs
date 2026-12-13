@@ -128,6 +128,7 @@ impl Driver {
             events: events.into(),
             // The context of the test thread: the events of the turns of the call go to its capture.
             trace: ferrobase_js::TraceContext::capture(),
+            clock: None,
         }
     }
 
@@ -176,7 +177,7 @@ impl Driver {
     /// Reads a `Request` of the call `id` and gives its id and text.
     pub fn request(&mut self, id: u64) -> (u64, String) {
         match self.next(id) {
-            Some(CallEvent::Request { request, text }) => (request, text),
+            Some(CallEvent::Request { request, text, .. }) => (request, text),
             other => panic!("call {id}: expected a request, got {other:?}"),
         }
     }
@@ -677,6 +678,7 @@ pub fn job_call(pool: &Pool, name: &str, limit: Duration) -> TopCall {
         origin: Origin { request_id: format!("job-{name}"), caller: None, depth: 0, chain: Vec::new(), mark: None },
         limit,
         job: None,
+        route: None,
     }
 }
 

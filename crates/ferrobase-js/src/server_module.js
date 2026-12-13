@@ -70,6 +70,10 @@ const TypedArrayByteLength = getter(TypedArrayPrototype, 'byteLength')
 const DataViewBuffer = getter(DataView.prototype, 'buffer')
 const DataViewByteOffset = getter(DataView.prototype, 'byteOffset')
 const DataViewByteLength = getter(DataView.prototype, 'byteLength')
+// The raw getters of `DataView`: Rust reads the window of a `DataView` through them (`js_bytes_to_vec`), not through the
+// properties that server code can replace.
+const dataViewGetter = (key) => ReflectGetOwnPropertyDescriptor(DataView.prototype, key).get
+native.setViewGetters(dataViewGetter('buffer'), dataViewGetter('byteOffset'), dataViewGetter('byteLength'))
 const ArrayBufferByteLength = getter(ArrayBuffer.prototype, 'byteLength')
 const SharedArrayBufferByteLength = getter(SharedArrayBuffer.prototype, 'byteLength')
 // The engine keeps these two in the context: a data property that server code puts in their place does not change
@@ -114,6 +118,8 @@ const MAX_ADDRESS_UNITS = 256
 const MAX_OPERATION_UNITS = 16
 const MAX_JOB_UNITS = 64
 const MAX_POSITION_UNITS = 512
+const MAX_CRON_SPEC_UNITS = 256
+const MAX_CRON_PAYLOAD_UNITS = 256 * 1024
 
 // The longest text of one log field, in UTF-16 units. Rust also cuts each field to 8 KiB of UTF-8.
 const MAX_LOG_UNITS = 8 * 1024
@@ -177,13 +183,20 @@ function putText(record, key, value, limit) {
     record[key] = value
 }
 
-function register(kind, name, collection, operation, job, attempts, run) {
+function register(kind, name, collection, operation, job, attempts, run, cronName, cronSpec, cronPayload, method, path, isPublic, isStream) {
     const record = {
         __proto__: null,
         kind,
         collection: null,
         operation: null,
         job: null,
+        name: null,
+        spec: null,
+        payload: null,
+        method: null,
+        path: null,
+        public: isPublic === undefined ? null : isPublic,
+        stream: isStream === undefined ? null : isStream,
         attempts,
         function: typeof run === 'function',
         position: callerPosition(),
@@ -191,12 +204,31 @@ function register(kind, name, collection, operation, job, attempts, run) {
     }
     putText(record, 'collection', collection, MAX_ADDRESS_UNITS)
     putText(record, 'operation', operation, MAX_OPERATION_UNITS)
-    putText(record, 'job', job, MAX_JOB_UNITS)
+    // The key of a data step, `<package>/<file stem>`, is longer than a job name.
+    putText(record, 'job', job, kind === 'migrationStep' ? MAX_ADDRESS_UNITS : MAX_JOB_UNITS)
+    putText(record, 'name', cronName, MAX_JOB_UNITS)
+    putText(record, 'spec', cronSpec, MAX_CRON_SPEC_UNITS)
+    putText(record, 'payload', cronPayload, MAX_CRON_PAYLOAD_UNITS)
+    putText(record, 'method', method, MAX_OPERATION_UNITS)
+    putText(record, 'path', path, MAX_ADDRESS_UNITS)
     const index = native.register(record)
     if (index === -1) throw unavailable(name, 'a registration works only while the entry module loads')
     if (index === -2) throw new RangeErrorConstructor(`${name}: the bundle makes too many registrations`)
     MapSet(table, index, { __proto__: null, kind, operation, run })
     if (kind === 'job' && typeof job === 'string') MapSet(jobNames, job, true)
+}
+
+/**
+ * The hidden registration of a data step of a migration (ruling 2 of part 3b): the entry that the build generates calls it
+ * for each `NNNN_<name>.data.ts` file, with the key `<package>/<file stem>` and the `up` and `down` of the default export.
+ * It is not in `server.d.ts`: app code does not call it, and a call after the load throws `unavailable_here`.
+ */
+export function __registerMigrationStep(key, up, down) {
+    if (typeof up !== 'function') {
+        throw new TypeErrorConstructor(`the data step ${StringConstructor(key)} has no function \`up\``)
+    }
+    register('migrationStep', 'a data step', null, 'up', key, null, up)
+    if (typeof down === 'function') register('migrationStep', 'a data step', null, 'down', key, null, down)
 }
 
 /** The `attempts` option as Rust reads it: null when it is not given, NaN when it cannot be a number of attempts. */
@@ -319,6 +351,74 @@ export const jobs = ObjectFreeze({
     enqueue: inCallOnly('jobs.enqueue', enqueue),
 })
 
+/**
+ * The JSON text of the payload of `cron.schedule` (`null` when there is none). It is the text that `jobs.enqueue` would
+ * send for the payload: `plainValue` makes a copy with no prototype, so no `toJSON` of `Object.prototype` or
+ * `Array.prototype` can change it. The load fails for a payload that is not JSON.
+ */
+function cronPayloadText(options) {
+    if (options !== undefined && (options === null || typeof options !== 'object')) {
+        throw typeError('cron.schedule', 'the options must be an object')
+    }
+    const payload = options === undefined ? undefined : ownOption('cron.schedule', options, 'payload')
+    if (payload === undefined) return 'null'
+    try {
+        // `JSON.stringify` first: it refuses a cycle and a `bigint`, on which the strict writer would recurse or pass.
+        JSONStringify(payload)
+        const text = JSONStringify(plainValue(payload, 'payload'))
+        if (typeof text === 'string') return text
+    } catch {}
+    throw new FerrobaseError('invalid_row', 'cron.schedule: the payload must be JSON')
+}
+
+// `cron.schedule(name, spec, job, { payload })` (ruling 22): at the load only. Rust parses the schedule and checks the
+// name, the job (it must be defined) and the payload after the load, and names the position of the call in a refusal.
+export const cron = ObjectFreeze({
+    schedule(name, spec, job, options) {
+        register('cron', 'cron.schedule', null, null, job, null, null, name, spec, cronPayloadText(options))
+    },
+})
+
+/**
+ * A boolean option of a route as Rust reads it: null when it is not given, 1 or 0, NaN for another value. The key is an
+ * own data property only (`ownOption`), so `Object.prototype.public = true` is no option.
+ */
+function routeFlag(name, options, key) {
+    const value = ownOption(name, options, key)
+    if (value === undefined) return null
+    if (typeof value !== 'boolean') return NaN
+    return value ? 1 : 0
+}
+
+/** `routes.<method>(path, run, options)` (rulings 4 and 5): at the load only. Rust parses the path and checks the rest. */
+function routeRegister(method, path, run, options) {
+    const name = `routes.${StringToLowerCase(method)}`
+    if (options !== undefined && (options === null || typeof options !== 'object')) {
+        throw typeError(name, 'the options must be an object')
+    }
+    const isPublic = options === undefined ? null : routeFlag(name, options, 'public')
+    const isStream = options === undefined ? null : routeFlag(name, options, 'stream')
+    register('route', name, null, null, null, null, run, null, null, null, method, path, isPublic, isStream)
+}
+
+export const routes = ObjectFreeze({
+    get(path, run, options) {
+        routeRegister('GET', path, run, options)
+    },
+    post(path, run, options) {
+        routeRegister('POST', path, run, options)
+    },
+    put(path, run, options) {
+        routeRegister('PUT', path, run, options)
+    },
+    patch(path, run, options) {
+        routeRegister('PATCH', path, run, options)
+    },
+    delete(path, run, options) {
+        routeRegister('DELETE', path, run, options)
+    },
+})
+
 // `jobs.enqueue` (spec 6.8 and 11.2; plan 2, E4).
 const MAX_JOB_DELAY = 30 * 86_400_000
 const MAX_JOB_KEY_BYTES = 255
@@ -383,6 +483,249 @@ async function enqueue(name, payload, options) {
     return (await ask(message)).enqueued
 }
 
+// `kv` (plan 3b, rulings 20 and 21): the key-value store of the package. In a transaction (`db.transaction`, a hook) a set
+// or a delete is part of it; outside, it is its own small write. A guard and the load get `unavailable_here`. The
+// request has no prototype and only primitive values, so that no `toJSON` of `Object.prototype` or `Array.prototype`
+// can rewrite it: the value goes as JSON text of `plainValue`'s copy, and the package is not in the request (Rust adds it).
+// Rust checks each limit again.
+const MAX_KV_KEY_BYTES = 512
+const MAX_KV_VALUE_BYTES = 64 * 1024
+const MAX_KV_LIST = 1000
+const MAX_KV_TTL = 30 * 86_400_000
+// Deeper than this is refused as a value that cannot be stored (it also stops a cycle).
+const MAX_VALUE_DEPTH = 64
+const NumberIsInteger = Number.isInteger
+const ObjectSetPrototypeOf = Object.setPrototypeOf
+
+export const kv = ObjectFreeze({
+    get: inCallOnly('kv.get', kvGet),
+    set: inCallOnly('kv.set', kvSet),
+    delete: inCallOnly('kv.delete', kvDelete),
+    list: inCallOnly('kv.list', kvList),
+})
+
+/** The request of a KV operation: `op` is `kv`, `kind` the operation, and each field of `fields` is a primitive. */
+function kvRequest(name, kind, fields) {
+    const request = { __proto__: null, op: 'kv', name, view: openTransactions > 0 ? 'tx' : 'ctx', as: null, kind }
+    const keys = ReflectOwnKeys(fields)
+    for (let i = 0; i < keys.length; i++) defineValue(request, keys[i], fields[keys[i]])
+    return request
+}
+
+/** A text of at most `MAX_KV_KEY_BYTES` bytes with no lone surrogate. */
+function kvTextOk(text) {
+    return typeof text === 'string' && StringToWellFormed(text) === text && utf8Bytes(text) <= MAX_KV_KEY_BYTES
+}
+
+function kvKey(key) {
+    if (typeof key !== 'string' || key.length === 0 || StringToWellFormed(key) !== key || utf8Bytes(key) > MAX_KV_KEY_BYTES) {
+        throw new FerrobaseError('invalid_row', `the key of a KV row must be a text of 1 to ${MAX_KV_KEY_BYTES} bytes of UTF-8`, { field: 'key' })
+    }
+    return key
+}
+
+/** The options of `kv.set` and `kv.list`: an object, or none. */
+function kvOptions(name, options) {
+    if (options !== undefined && (options === null || typeof options !== 'object')) throw typeError(name, 'the options must be an object')
+}
+
+/** `kv.get(key)`: the value, or null when there is no live row. */
+async function kvGet(key) {
+    const answer = await ask(kvRequest('kv.get', 'get', { key: kvKey(key) }))
+    return answer.value === null ? null : JSONParse(answer.value)
+}
+
+/**
+ * `kv.set(key, value, { ttl, ifAbsent })`: true when it set. `ttl` is milliseconds from 1 to 30 days; with `ifAbsent` the
+ * row is set only when no live row has the key.
+ */
+async function kvSet(key, value, options) {
+    kvOptions('kv.set', options)
+    const ttl = options === undefined || options.ttl === undefined ? null : options.ttl
+    if (ttl !== null && (typeof ttl !== 'number' || !NumberIsFinite(ttl) || ttl < 1 || ttl > MAX_KV_TTL)) {
+        throw typeError('kv.set', `the ttl must be a number of milliseconds from 1 to ${MAX_KV_TTL} (30 days)`)
+    }
+    const ifAbsent = options === undefined || options.ifAbsent === undefined ? false : options.ifAbsent
+    if (typeof ifAbsent !== 'boolean') throw typeError('kv.set', 'ifAbsent must be true or false')
+    const checked = kvKey(key)
+    const json = JSONStringify(plainValue(value, 'value'))
+    if (utf8Bytes(json) > MAX_KV_VALUE_BYTES) {
+        throw new FerrobaseError('invalid_row', `the value of a KV row must be JSON of at most ${MAX_KV_VALUE_BYTES} bytes`, { field: 'value' })
+    }
+    const fields = { key: checked, value: json, ttl: ttl === null ? null : ttl - (ttl % 1), ifAbsent }
+    return (await ask(kvRequest('kv.set', 'set', fields))).set
+}
+
+/** `kv.delete(key)`: true when a live row was deleted. */
+async function kvDelete(key) {
+    return (await ask(kvRequest('kv.delete', 'delete', { key: kvKey(key) }))).deleted
+}
+
+/**
+ * `kv.list({ prefix, after, limit })`: a page `[{ key, value }]` in key order; `limit` is 1 to 1,000 (1,000 when it is not
+ * given). A page stops once its keys and values hold 4 MiB (it has at least one row): its `more` is true when a live row
+ * is left, and its `cursor` is the last key, for the `after` of the next page.
+ */
+async function kvList(options) {
+    kvOptions('kv.list', options)
+    const prefix = options === undefined || options.prefix === undefined ? null : options.prefix
+    const after = options === undefined || options.after === undefined ? null : options.after
+    const limit = options === undefined || options.limit === undefined ? MAX_KV_LIST : options.limit
+    if (prefix !== null && !kvTextOk(prefix)) throw typeError('kv.list', `the prefix must be a text of at most ${MAX_KV_KEY_BYTES} bytes`)
+    if (after !== null && !kvTextOk(after)) throw typeError('kv.list', `after must be a text of at most ${MAX_KV_KEY_BYTES} bytes`)
+    if (typeof limit !== 'number' || !NumberIsInteger(limit) || limit < 1 || limit > MAX_KV_LIST) {
+        throw typeError('kv.list', `the limit must be a whole number from 1 to ${MAX_KV_LIST}`)
+    }
+    const answer = await ask(kvRequest('kv.list', 'list', { prefix, after, limit }))
+    const rows = []
+    for (let i = 0; i < answer.keys.length; i++) append(rows, { key: answer.keys[i][0], value: JSONParse(answer.keys[i][1]) })
+    // The page: `more` says that a live row is left, and `cursor` (the last key) is the `after` of the next page.
+    const cursor = rows.length === 0 ? null : rows[rows.length - 1].key
+    ReflectDefineProperty(rows, 'more', { __proto__: null, value: answer.more === true, enumerable: false })
+    ReflectDefineProperty(rows, 'cursor', { __proto__: null, value: cursor, enumerable: false })
+    return rows
+}
+
+// `tokens` and `codes` (plan 3b, ruling 23): signed tokens that need no table, and one-time codes that a table holds as keyed
+// hashes. Rust makes the MACs, the digits and the id: the key never comes into this module. A token works in a transaction
+// and a hook; a code works outside a transaction only (Rust refuses it in the others); neither works in a guard or at the
+// load. Each request has no prototype and only primitive values, as `kv`'s. The options are own data properties only
+// (`ownOption`), so `Object.prototype.ttl = 1` is no option. Rust checks each limit again.
+const MAX_TOKEN_BYTES = 4096
+const MAX_TOKEN_PURPOSE_BYTES = 64
+const MAX_TOKEN_SUBJECT_BYTES = 256
+const MAX_TOKEN_DATA_BYTES = 2048
+const MIN_TOKEN_TTL = 1000
+const MAX_TOKEN_TTL = 30 * 86_400_000
+const MAX_CODE_TTL = 3_600_000
+const MIN_CODE_DIGITS = 6
+const MAX_CODE_DIGITS = 10
+const MAX_CODE_ID_BYTES = 64
+const TOKEN_PURPOSE = /^[a-z0-9_.:-]+$/
+const CODE_DIGITS = /^[0-9]+$/
+// The same texts as Rust's: a token or a code that is not right says nothing of why.
+const INVALID_TOKEN = 'the token is not valid'
+const INVALID_CODE = 'the code is not valid'
+
+export const tokens = ObjectFreeze({
+    sign: inCallOnly('tokens.sign', tokenSign),
+    verify: inCallOnly('tokens.verify', tokenVerify),
+})
+
+export const codes = ObjectFreeze({
+    issue: inCallOnly('codes.issue', codeIssue),
+    redeem: inCallOnly('codes.redeem', codeRedeem),
+})
+
+/** The request of `tokens` or `codes`: `op` names the operation, and each field of `fields` is a primitive. */
+function secretRequest(name, op, fields) {
+    const request = { __proto__: null, op, name, view: openTransactions > 0 ? 'tx' : 'ctx', as: null }
+    const keys = ReflectOwnKeys(fields)
+    for (let i = 0; i < keys.length; i++) defineValue(request, keys[i], fields[keys[i]])
+    return request
+}
+
+/** The options object of a call: an object, else `TypeError`. */
+function secretOptions(name, options) {
+    if (options === undefined || options === null || typeof options !== 'object') throw typeError(name, 'the options must be an object')
+}
+
+function secretPurpose(name, options) {
+    const purpose = ownOption(name, options, 'purpose')
+    if (typeof purpose !== 'string' || purpose.length === 0 || purpose.length > MAX_TOKEN_PURPOSE_BYTES || !RegExpTest(TOKEN_PURPOSE, purpose)) {
+        throw typeError(name, `the purpose must be a text of 1 to ${MAX_TOKEN_PURPOSE_BYTES} characters of a-z, 0-9, _ . : -`)
+    }
+    return purpose
+}
+
+function secretSubject(name, options) {
+    const subject = ownOption(name, options, 'subject')
+    if (typeof subject !== 'string' || subject.length === 0 || StringToWellFormed(subject) !== subject || utf8Bytes(subject) > MAX_TOKEN_SUBJECT_BYTES) {
+        throw typeError(name, `the subject must be a text of 1 to ${MAX_TOKEN_SUBJECT_BYTES} bytes of UTF-8`)
+    }
+    return subject
+}
+
+/** The ttl in whole milliseconds, from 1 second to `most`. */
+function secretTtl(name, options, most, label) {
+    const ttl = ownOption(name, options, 'ttl')
+    if (typeof ttl !== 'number' || !NumberIsFinite(ttl) || ttl < MIN_TOKEN_TTL || ttl > most) {
+        throw typeError(name, `the ttl must be a number of milliseconds from 1 second to ${label}`)
+    }
+    return ttl - (ttl % 1)
+}
+
+/** `tokens.sign({ purpose, subject, data, ttl })`: the text of a signed token, which ends `ttl` milliseconds from now. */
+async function tokenSign(options) {
+    const name = 'tokens.sign'
+    secretOptions(name, options)
+    const purpose = secretPurpose(name, options)
+    const subject = secretSubject(name, options)
+    const ttl = secretTtl(name, options, MAX_TOKEN_TTL, '30 days')
+    const given = ownOption(name, options, 'data')
+    let data = 'null'
+    if (given !== undefined) {
+        try {
+            // `JSON.stringify` first: it refuses a cycle and a `bigint`, on which the strict writer would recurse or pass.
+            JSONStringify(given)
+            data = JSONStringify(plainValue(given, 'data'))
+        } catch {
+            throw typeError(name, 'the data must be JSON')
+        }
+        if (typeof data !== 'string' || utf8Bytes(data) > MAX_TOKEN_DATA_BYTES) {
+            throw typeError(name, `the data must be JSON of at most ${MAX_TOKEN_DATA_BYTES} bytes`)
+        }
+    }
+    return (await ask(secretRequest(name, 'token.sign', { purpose, subject, data, ttl }))).token
+}
+
+/**
+ * `tokens.verify(text, { purpose })`: `{ subject, data, expiresAt }`, or `invalid_token` (one fixed message for each cause)
+ * or `token_expired`. A text of more than 4 KiB is `invalid_token` before any request.
+ */
+async function tokenVerify(text, options) {
+    const name = 'tokens.verify'
+    secretOptions(name, options)
+    const purpose = secretPurpose(name, options)
+    // A header or query value that is missing reads as `null`: that is a bad token from the client, not a fault of the app.
+    if (typeof text !== 'string' || utf8Bytes(text) > MAX_TOKEN_BYTES || StringToWellFormed(text) !== text) throw new FerrobaseError('invalid_token', INVALID_TOKEN)
+    const answer = await ask(secretRequest(name, 'token.verify', { text, purpose }))
+    return { subject: answer.subject, data: answer.data, expiresAt: answer.expiresAt }
+}
+
+/** `codes.issue({ purpose, subject, ttl, digits })`: `{ id, code }`; `ttl` is 1 second to 1 hour, `digits` 6 to 10 (6). */
+async function codeIssue(options) {
+    const name = 'codes.issue'
+    secretOptions(name, options)
+    const purpose = secretPurpose(name, options)
+    const subject = secretSubject(name, options)
+    const ttl = secretTtl(name, options, MAX_CODE_TTL, '1 hour')
+    const given = ownOption(name, options, 'digits')
+    const digits = given === undefined ? MIN_CODE_DIGITS : given
+    if (typeof digits !== 'number' || !NumberIsInteger(digits) || digits < MIN_CODE_DIGITS || digits > MAX_CODE_DIGITS) {
+        throw typeError(name, `the digits must be a whole number from ${MIN_CODE_DIGITS} to ${MAX_CODE_DIGITS}`)
+    }
+    const answer = await ask(secretRequest(name, 'code.issue', { purpose, subject, ttl, digits }))
+    return { id: answer.id, code: answer.code }
+}
+
+/**
+ * `codes.redeem({ id, code, purpose })`: the subject of the code, once; `invalid_code` (one fixed message) for each other
+ * case. A code that is not 6 to 10 digits is `invalid_code` before any request.
+ */
+async function codeRedeem(options) {
+    const name = 'codes.redeem'
+    secretOptions(name, options)
+    const purpose = secretPurpose(name, options)
+    const id = ownOption(name, options, 'id')
+    const code = ownOption(name, options, 'code')
+    // A missing query value reads as `null`: that is a bad code from the client, not a fault of the app.
+    if (typeof id !== 'string' || typeof code !== 'string') throw new FerrobaseError('invalid_code', INVALID_CODE)
+    const shaped = code.length >= MIN_CODE_DIGITS && code.length <= MAX_CODE_DIGITS && RegExpTest(CODE_DIGITS, code)
+    if (!shaped || id.length > MAX_CODE_ID_BYTES || StringToWellFormed(id) !== id) throw new FerrobaseError('invalid_code', INVALID_CODE)
+    return (await ask(secretRequest(name, 'code.redeem', { id, code, purpose }))).subject
+}
+
 // The database primitive (spec 6.3 to 6.6). Each database call is one request: a JSON text `{ op, name, view, as,
 // … }` that Rust serves for the call that runs (section 8.6). Rust decides what a request may do from the call that it
 // serves; the view in the text only names the object that made it (`global`: the module's `db`; `ctx`: the `db` of the
@@ -397,10 +740,40 @@ const ReflectOwnKeys = Reflect.ownKeys
 const NumberIsFinite = Number.isFinite
 const OPERATIONS = ObjectFreeze(['read', 'create', 'update', 'delete'])
 const HOLDS_THE_WRITER = 'db is not available while a transaction is open: use ctx.db or tx; the call holds the single writer'
+const IN_A_ROUTE = 'in a route use ctx.db, which acts for the caller, or ctx.admin.db, which has full authority'
 
 // The transactions of the call that are open. A call on a shared thread has a runtime of its own, so this count is
 // the call's own (its writer scope).
 let openTransactions = 0
+
+// The kind of the call that ran last in this runtime: `guard`, `before`, `beforeCommit`, `after` or `job`. A write
+// runtime holds hooks only, a shared runtime holds `after` and `job` calls only, so this is the kind of the running call.
+let callKind = null
+
+// The handle of a side request (plan 3b, ruling 11) is new in the runtime. A side request is `{ op, h, ...fields }` with
+// `op` first: Rust tells a side request from a database request by the prefix `{"op":"<op>"` of its text (`side_kind`).
+let sideHandles = 0
+
+function newSideHandle() {
+    sideHandles += 1
+    return sideHandles
+}
+
+/**
+ * The one builder of a side request: `op` and `h` are the first two keys, whatever the order of `fields`. The request
+ * has no prototype, so that a `toJSON` that app code put on `Object.prototype` cannot rewrite it; its values are
+ * primitives (a field that is an array or an object would be reachable by `Array.prototype.toJSON`).
+ */
+function sideRequest(op, h, fields) {
+    const request = { __proto__: null, op, h }
+    if (fields !== undefined) {
+        const keys = ReflectOwnKeys(fields)
+        for (let i = 0; i < keys.length; i++) {
+            if (keys[i] !== 'op' && keys[i] !== 'h') defineValue(request, keys[i], fields[keys[i]])
+        }
+    }
+    return request
+}
 
 // True while the call is a job run (a job with a job id): only its writes have keys (plan 2, Task 2B). `runCall` sets
 // it for each call of the runtime.
@@ -508,34 +881,63 @@ function isPlainObject(value) {
  * `Map`) throws `invalid_row` with the field.
  */
 function plainValue(value, field) {
+    return safeCopy(value, 0, field)
+}
+
+/** An array with no prototype: `JSON.stringify` still writes it as an array, and no `toJSON` of `Array.prototype` is seen. */
+function nullList() {
+    return ObjectSetPrototypeOf([], null)
+}
+
+/**
+ * The one deep copy of a value that goes to Rust, into objects and arrays with no prototype, so that a `toJSON` that app
+ * code put on `Object.prototype` or `Array.prototype` cannot rewrite what is written. With a `field` it is strict (the
+ * writer of `plainValue`: only JSON values, else `invalid_row`); with no field it is the copy of `ask`, which keeps the
+ * result of `JSON.stringify` as it was: an `undefined`, a function or a symbol is left out of an object and is `null` in
+ * an array, and a value of another kind (a `Date`, a `bigint`) is kept as it is. A value nested deeper than
+ * `MAX_VALUE_DEPTH` (also a cycle) is `invalid_row`.
+ */
+function safeCopy(value, depth, field) {
     if (value === null) return null
     const type = typeof value
     if (type === 'string' || type === 'boolean') return value
     if (type === 'number') {
-        if (!NumberIsFinite(value)) throw invalidRow(field, 'is not a finite number')
+        if (field !== null && !NumberIsFinite(value)) throw invalidRow(field, 'is not a finite number')
         return value
     }
-    if (type === 'object' && ArrayIsArray(value)) {
-        const list = []
-        for (let i = 0; i < value.length; i++) append(list, plainValue(value[i], field))
+    if (type !== 'object') {
+        if (field !== null) throw invalidRow(field, `is ${type === 'undefined' ? 'undefined' : 'a ' + type}`)
+        return value
+    }
+    const isArray = ArrayIsArray(value)
+    if (!isArray && !isPlainObject(value)) {
+        if (field !== null) throw invalidRow(field, 'is not a plain object or an array')
+        return value
+    }
+    if (depth > MAX_VALUE_DEPTH) throw invalidRow(field === null ? 'request' : field, `is nested deeper than ${MAX_VALUE_DEPTH} levels, or has a cycle`)
+    if (isArray) {
+        const list = nullList()
+        for (let i = 0; i < value.length; i++) {
+            const item = safeCopy(value[i], depth + 1, field)
+            append(list, field === null && (item === undefined || typeof item === 'function' || typeof item === 'symbol') ? null : item)
+        }
         return list
     }
-    if (type === 'object') {
-        if (!isPlainObject(value)) throw invalidRow(field, 'is not a plain object or an array')
-        const object = {}
-        const keys = ReflectOwnKeys(value)
-        for (let i = 0; i < keys.length; i++) {
-            if (typeof keys[i] === 'string') defineValue(object, keys[i], plainValue(value[keys[i]], field))
-        }
-        return object
+    const object = { __proto__: null }
+    const keys = ReflectOwnKeys(value)
+    for (let i = 0; i < keys.length; i++) {
+        if (typeof keys[i] !== 'string') continue
+        const item = safeCopy(value[keys[i]], depth + 1, field)
+        if (field === null && (item === undefined || typeof item === 'function' || typeof item === 'symbol')) continue
+        defineValue(object, keys[i], item)
     }
-    throw invalidRow(field, `is ${type === 'undefined' ? 'undefined' : 'a ' + type}`)
+    return object
 }
 
 /** A record for the data core: an object whose values pass the strict writer. */
 function recordValue(name, record) {
     if (!isPlainObject(record)) throw typeError(name, 'the record must be a plain object')
-    const out = {}
+    const out = { __proto__: null }
     const keys = ReflectOwnKeys(record)
     for (let i = 0; i < keys.length; i++) {
         if (typeof keys[i] === 'string') defineValue(out, keys[i], plainValue(record[keys[i]], keys[i]))
@@ -596,20 +998,55 @@ function whereValue(name, collection, where) {
     return plainValue(where, 'where')
 }
 
+/**
+ * The value of the own data property `key` of `options`, or `undefined`. A property that app code put on a prototype
+ * (`Object.prototype.expand = ...`) is not an option, and an accessor is refused: its getter would run app code at a
+ * point where the request is half made.
+ */
+function ownOption(name, options, key) {
+    const descriptor = ReflectGetOwnPropertyDescriptor(options, key)
+    if (descriptor === undefined) return undefined
+    if (ReflectGetOwnPropertyDescriptor(descriptor, 'value') === undefined) throw typeError(name, `${key} must be a data property`)
+    return descriptor.value
+}
+
+/** The `where` of the options of a read, as the JSON of the request, or null for none. */
+function whereOption(name, collection, options) {
+    const where = ownOption(name, options, 'where')
+    return where === undefined || where === null ? null : whereValue(name, collection, where)
+}
+
+/** A list option (`orderBy`, `expand`, `groupBy`, `measures`) as plain JSON, or null when it is not given. */
+function listOption(name, options, key, nullAllowed) {
+    const list = ownOption(name, options, key)
+    if (list === undefined || (nullAllowed && list === null)) return null
+    if (!ArrayIsArray(list)) throw typeError(name, `${key} must be an array`)
+    return plainValue(list, key)
+}
+
 function findOptions(name, collection, options) {
-    const out = { where: null, orderBy: null, limit: null }
+    const out = { where: null, orderBy: null, limit: null, expand: null }
     if (options === undefined || options === null) return out
     if (typeof options !== 'object') throw typeError(name, 'the options must be an object')
-    if (options.where !== undefined && options.where !== null) out.where = whereValue(name, collection, options.where)
-    if (options.orderBy !== undefined) {
-        if (!ArrayIsArray(options.orderBy)) throw typeError(name, 'orderBy must be an array')
-        out.orderBy = plainValue(options.orderBy, 'orderBy')
-    }
-    if (options.limit !== undefined) {
-        if (typeof options.limit !== 'number' || !NumberIsFinite(options.limit)) throw typeError(name, 'limit must be a number')
-        out.limit = options.limit
+    out.where = whereOption(name, collection, options)
+    out.orderBy = listOption(name, options, 'orderBy', false)
+    out.expand = listOption(name, options, 'expand', true)
+    const limit = ownOption(name, options, 'limit')
+    if (limit !== undefined) {
+        if (typeof limit !== 'number' || !NumberIsFinite(limit)) throw typeError(name, 'limit must be a number')
+        out.limit = limit
     }
     return out
+}
+
+/** The options of `db.aggregate`: `where`, `groupBy` and `measures`, as the `agg` frame has them. */
+function aggregateOptions(name, collection, options) {
+    if (options === null || typeof options !== 'object') throw typeError(name, 'the options must be an object')
+    return {
+        where: whereOption(name, collection, options),
+        groupBy: listOption(name, options, 'groupBy', true),
+        measures: listOption(name, options, 'measures', true),
+    }
 }
 
 function opValue(name, item) {
@@ -628,7 +1065,10 @@ function opValue(name, item) {
  * says that the job run diverged (spec 11.4) makes the ids of the rest of the run random.
  */
 async function ask(message) {
-    const answer = JSONParse(await native.request(JSONStringify(message)))
+    // The request and each value nested in it are copied into objects and arrays with no prototype, so that a `toJSON` that
+    // the app put on `Object.prototype` or `Array.prototype` cannot rewrite them.
+    const request = safeCopy(message, 0, null)
+    const answer = JSONParse(await native.request(JSONStringify(request)))
     if (answer.diverged === true) jobRunId = null
     if (answer.error !== undefined) {
         const error = answer.error
@@ -642,7 +1082,9 @@ async function ask(message) {
 
 /** Throws before anything when the module's `db` is used while a transaction of the call is open (spec 8.6). */
 function checkScope(name, view) {
-    if (view === 'global' && openTransactions > 0) throw unavailable(name, HOLDS_THE_WRITER)
+    // A route acts for its caller (`ctx.db`) or with full authority (`ctx.admin.db`): the module's `db` has no place in it.
+    if (view === 'global' && callKind === 'route') throw unavailable(name, IN_A_ROUTE)
+    if ((view === 'global' || view === 'route' || view === 'admin') && openTransactions > 0) throw unavailable(name, HOLDS_THE_WRITER)
 }
 
 /** The value of a bound parameter of `sql`: an array or a plain object binds as its JSON text. */
@@ -680,7 +1122,7 @@ function sqlRequest(name, strings, values) {
  * names the functions in messages (`db` or `tx`).
  */
 function makeView(view, as, prefix) {
-    const name = (fn) => `${prefix}${as === null ? '' : '.as(user)'}.${fn}`
+    const name = (fn) => `${prefix}${as === null || view === 'route' ? '' : '.as(user)'}.${fn}`
     const request = (fn, op, fields) => {
         const message = { op, name: name(fn), view, as }
         const keys = ReflectOwnKeys(fields)
@@ -706,6 +1148,13 @@ function makeView(view, as, prefix) {
             const fields = findOptions(name('find'), collection, options)
             defineValue(fields, 'collection', collection)
             return (await request('find', 'find', fields)).records
+        },
+        async aggregate(collection, options) {
+            checkScope(name('aggregate'), view)
+            collectionArg(name('aggregate'), collection)
+            const fields = aggregateOptions(name('aggregate'), collection, options)
+            defineValue(fields, 'collection', collection)
+            return (await request('aggregate', 'aggregate', fields)).groups
         },
         async create(collection, record, options) {
             checkScope(name('create'), view)
@@ -740,7 +1189,10 @@ function makeView(view, as, prefix) {
     if (as === null) {
         defineValue(functions, 'as', (user) => makeView(view, userArg(`${prefix}.as`, user), prefix))
     }
-    if (view === 'global' && as === null) defineValue(functions, 'transaction', transaction)
+    // `ctx.db` of a route (`route`, `as` is the caller) has a transaction that acts for the caller; `ctx.admin.db` (`admin`)
+    // has the one of the global `db`.
+    if ((view === 'global' || view === 'admin') && as === null) defineValue(functions, 'transaction', transactionOf(view, null, `${prefix}.transaction`))
+    if (view === 'route') defineValue(functions, 'transaction', transactionOf(view, as, `${prefix}.transaction`))
     const guarded = {}
     const keys = ReflectOwnKeys(functions)
     for (let i = 0; i < keys.length; i++) defineValue(guarded, keys[i], inCallOnly(name(keys[i]), functions[keys[i]]))
@@ -766,34 +1218,39 @@ const txDb = makeView('tx', null, 'tx')
  * key holds an answer, `run` does not run again, and the result is the JSON value of `run`'s result in the run that
  * committed (spec 11.4). So in a job run the result of `run` must be JSON: the commit stores it with the key.
  */
-async function transaction(run, options) {
-    if (typeof run !== 'function') throw typeError('db.transaction', 'the argument must be a function')
-    checkScope('db.transaction', 'global')
-    const key = writeKeyOption('db.transaction', 'global', options)
-    // The transaction takes its order number as the first run did, also when its key holds an answer.
-    const scope = writeScope('global', key)
-    const begun = await ask({ op: 'begin', name: 'db.transaction', view: 'global', as: null, key })
-    if (begun.replayed !== undefined) return JSONParse(begun.replayed)
-    openTransactions++
-    txScope = scope
-    txIndex = 0
-    let result
-    let stored = null
-    try {
-        result = await run(txDb)
-        if (jobRun) stored = storedResult(result)
-    } catch (error) {
+function transactionOf(view, caller, fullName) {
+    // The handle of the callback: for `ctx.db` of a route it acts for the caller, and Rust holds each request of it to that
+    // user (the transaction is bound to the caller at its begin).
+    const handle = () => (caller === null ? txDb : txDb.as(caller))
+    return async function (run, options) {
+        if (typeof run !== 'function') throw typeError(fullName, 'the argument must be a function')
+        checkScope(fullName, view)
+        const key = writeKeyOption(fullName, view, options)
+        // The transaction takes its order number as the first run did, also when its key holds an answer.
+        const scope = writeScope(view, key)
+        const begun = await ask({ op: 'begin', name: fullName, view, as: caller, key })
+        if (begun.replayed !== undefined) return JSONParse(begun.replayed)
+        openTransactions++
+        txScope = scope
+        txIndex = 0
+        let result
+        let stored = null
+        try {
+            result = await run(handle())
+            if (jobRun) stored = storedResult(result)
+        } catch (error) {
+            openTransactions--
+            txScope = null
+            try {
+                await ask({ op: 'rollback', name: 'tx.rollback', view: 'tx', as: null })
+            } catch {}
+            throw error
+        }
         openTransactions--
         txScope = null
-        try {
-            await ask({ op: 'rollback', name: 'tx.rollback', view: 'tx', as: null })
-        } catch {}
-        throw error
+        await ask({ op: 'commit', name: 'tx.commit', view: 'tx', as: null, result: stored })
+        return result
     }
-    openTransactions--
-    txScope = null
-    await ask({ op: 'commit', name: 'tx.commit', view: 'tx', as: null, result: stored })
-    return result
 }
 
 /** The JSON text of the result of the callback of a `db.transaction` of a job run, which its key stores. */
@@ -864,8 +1321,25 @@ const guardDb = (() => {
 /** The `db` of a `before` or `beforeCommit` hook: the transaction of its write. */
 const hookDb = makeView('ctx', null, 'db')
 
+/** The `sql` of a data step: the one tagged template, served on the connection of the migration. */
+const stepSql = makeView('ctx', null, 'ctx').sql
+
+/** The `db` that a route call gets in place of the module's: each function throws `unavailable_here`. */
+const routeStubDb = (() => {
+    const names = ['get', 'find', 'aggregate', 'create', 'update', 'delete', 'batch', 'sql', 'as', 'transaction']
+    const stub = {}
+    for (let i = 0; i < names.length; i++) {
+        const name = `db.${names[i]}`
+        defineValue(stub, names[i], () => {
+            throw unavailable(name, IN_A_ROUTE)
+        })
+    }
+    return ObjectFreeze(stub)
+})()
+
 /** The `db` of the context of a call of `kind`. */
 function dbFor(kind) {
+    if (kind === 'route') return routeStubDb
     if (kind === 'guard') return guardDb
     if (kind === 'before' || kind === 'beforeCommit') return hookDb
     return db
@@ -890,11 +1364,24 @@ async function runCall(kind, index, input) {
     jobRun = kind === 'job' && context.job !== null && typeof context.job === 'object' && typeof context.job.id === 'string'
     jobRunId = jobRun ? context.job.id : null
     runIds = new MapConstructor()
+    callKind = kind
+    resetTimers()
     nextOrder = 0
     newIdCount = 0
     txScope = null
     txIndex = 0
-    defineValue(context, 'db', dbFor(kind))
+    // A route has its own context (`ctx.db` acts for the caller; `ctx.admin.db` has full authority) and answers with a
+    // `Response`: `web/route.js`. The module's `db` has no place in it, so `dbFor('route')` gives an object that throws.
+    if (kind === 'route') return runRoute(entry, context)
+    if (kind === 'migrationStep') {
+        // A data step has `sql` only: no record API (it checks the current schema, which the migration does not have yet),
+        // no `db`, no `kv`, no `jobs.enqueue`.
+        defineValue(context, 'sql', stepSql)
+        defineValue(context, 'log', log)
+        defineValue(context, 'newId', newId)
+    } else {
+        defineValue(context, 'db', dbFor(kind))
+    }
     const value = await entry.run(context)
     const result = JSONStringify(value)
     let record = null
@@ -1154,22 +1641,11 @@ class TextDecoder {
     }
 }
 
-function unavailableGlobal(name) {
-    return function () {
-        throw unavailable(name, 'part 3a of the server has no network and no timers')
-    }
-}
-
 const globals = [
     ['console', console],
     ['crypto', crypto],
     ['TextEncoder', TextEncoder],
     ['TextDecoder', TextDecoder],
-    ['fetch', unavailableGlobal('fetch')],
-    ['setTimeout', unavailableGlobal('setTimeout')],
-    ['setInterval', unavailableGlobal('setInterval')],
-    ['clearTimeout', unavailableGlobal('clearTimeout')],
-    ['clearInterval', unavailableGlobal('clearInterval')],
 ]
 
 for (let i = 0; i < globals.length; i++) {
@@ -1179,6 +1655,28 @@ for (let i = 0; i < globals.length; i++) {
 // A high-resolution clock is not in the list of section 6.7: `Date` is the clock of server code.
 delete globalThis.performance
 
+// `Date.now()`, `new Date()` and `Date()` read `native.dateNow()`: the clock of the call when it drives `Date` (the shifted
+// clock of `test-server`), else the time of the system, so `serve` and `dev` see no change. Each intrinsic is taken here,
+// before app code runs, so that app code cannot change what the proxy calls.
+{
+    const NativeDate = Date
+    const construct = Reflect.construct
+    const apply = Reflect.apply
+    const get = Reflect.get
+    const dateToString = NativeDate.prototype.toString
+    const dateNow = native.dateNow
+    const now = () => dateNow()
+    const ShiftedDate = new Proxy(NativeDate, {
+        __proto__: null,
+        construct: (target, args, newTarget) => construct(target, args.length === 0 ? [dateNow()] : args, newTarget),
+        // `Date()` called as a function gives the text of the time now and ignores its arguments.
+        apply: (target) => apply(dateToString, construct(target, [dateNow()]), []),
+        get: (target, key, receiver) => (key === 'now' ? now : get(target, key, receiver)),
+    })
+    ReflectDefineProperty(NativeDate.prototype, 'constructor', { __proto__: null, value: ShiftedDate, writable: true, configurable: true, enumerable: false })
+    ReflectDefineProperty(globalThis, 'Date', { __proto__: null, value: ShiftedDate, writable: true, configurable: true, enumerable: false })
+}
+
 // The test-only object `__test` (feature `test-support`). Its functions work at a load too.
 // - wait(name): a request with the text `wait:<name>` that the test answers; a promise of the answer.
 // - mark(name): the event `Request` with the text `mark:<name>`; nothing awaits an answer, and no request stays open.
@@ -1187,9 +1685,46 @@ delete globalThis.performance
 // - flag(name): true while the test sets the flag `name`.
 // - panic(): a panic in a native function.
 // - leak(): keeps a JS value of the runtime in Rust, in a cell that the drop of the runtime does not clear.
+// - side(op, fields): the side request `{ op, h, ...fields }` (`h` is `fields.h`, or a handle that is new in the
+//   runtime); a promise of the JSON text of its answer, or a throw of the `FerrobaseError` of its refusal.
+// - echoBytes(view, { hold, answerBytes }): the request `{ op: 'test.echo', h }` with the bytes of `view` (`undefined`
+//   for none) through `native.requestBytes`; the test server answers with the same bytes, or `answerBytes` zero bytes,
+//   after the gate `hold` opens. A promise of `[text, ArrayBuffer | null]`.
 if (native.test !== undefined) {
     const test = native.test
     const testObject = ObjectFreeze({
+        async side(op, fields) {
+            // A test names the handle that a `cancel` ends (`h` of `fields`); else the handle is new.
+            const h = fields !== undefined && typeof fields.h === 'number' ? fields.h : newSideHandle()
+            return JSONStringify(await ask(sideRequest(StringConstructor(op), h, fields)))
+        },
+        echoBytes(view, options) {
+            const fields = {}
+            if (options !== undefined && options.hold !== undefined) fields.hold = StringConstructor(options.hold)
+            if (options !== undefined && options.answerBytes !== undefined) fields.answer_bytes = options.answerBytes
+            return native.requestBytes(JSONStringify(sideRequest('test.echo', newSideHandle(), fields)), view)
+        },
+        // A stream that Rust backs (`Incoming`) with the given chunks: a number (that many bytes), a string, or
+        // `{ error: 'cut' }`; `options` has `limit` (bytes) and `open` (the stream does not end after its chunks).
+        async incoming(chunks, options) {
+            const fields = { chunks }
+            if (options !== undefined && options.limit !== undefined) fields.limit = options.limit
+            if (options !== undefined && options.open === true) fields.open = true
+            return incomingStream((await ask(sideRequest('test.incoming', newSideHandle(), fields))).stream)
+        },
+        // A sink of Rust (`Outgoing`) for `readable.pipeTo(sink)`; the test reads the chunks with `Pool::outgoing_chunk_for_tests`.
+        async outgoing() {
+            return outgoingSink((await ask(sideRequest('test.outgoing', newSideHandle()))).stream)
+        },
+        // request(text): the database request `text`, as it is, with no check of the JS half; a promise of the JSON text of
+        // the answer (a refusal is in the text as `{ error }`, not thrown).
+        request(text) {
+            return native.request(StringConstructor(text))
+        },
+        // fail(code, message, { field, reason }): the `FerrobaseError` with that code, for a test of the error map of a route.
+        fail(code, message, options) {
+            return new FerrobaseError(StringConstructor(code), StringConstructor(message), options)
+        },
         wait(name) {
             return native.request('wait:' + StringConstructor(name))
         },

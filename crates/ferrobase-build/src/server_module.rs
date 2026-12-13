@@ -90,6 +90,13 @@ impl ServerCode {
 /// The entry of an app with no `server/index.ts`: an empty module.
 const EMPTY_ENTRY: &str = "virtual:ferrobase-server-empty";
 const EMPTY_ENTRY_RESOLVED: &str = "\0virtual:ferrobase-server-empty";
+/// The entry of an app with data steps of migrations: it imports `server/index.ts` (when it exists), then each data step
+/// file in package and file order, and registers each step with the hidden function of `ferrobase:server`.
+const GENERATED_ENTRY: &str = "virtual:ferrobase-server-entry";
+const GENERATED_ENTRY_RESOLVED: &str = "\0virtual:ferrobase-server-entry";
+/// The end of the name of a data step file, and the directory of the migrations of a package.
+const DATA_STEP_SUFFIX: &str = ".data.ts";
+const MIGRATIONS_DIR: &str = "migrations";
 /// The source map of the module of the empty entry: version 3, with no source.
 const EMPTY_MAP: &str = r#"{"version":3,"sources":[],"names":[],"mappings":""}"#;
 
@@ -130,6 +137,8 @@ struct ServerModulePlugin {
     seen: Arc<Mutex<Seen>>,
     /// What the bundle read (`schema_bundle::read_files`), for the watch of the dev session.
     reads: Arc<Reads>,
+    /// The text of the generated entry, when the app has data steps.
+    generated: Option<String>,
 }
 
 /// The names that a relative import of the field module can end in: the file with no extension, or with the extension
@@ -202,10 +211,19 @@ impl Plugin for ServerModulePlugin {
         if specifier == EMPTY_ENTRY {
             return Ok(Some(HookResolveIdOutput::from_id(EMPTY_ENTRY_RESOLVED)));
         }
+        if specifier == GENERATED_ENTRY {
+            return Ok(Some(HookResolveIdOutput::from_id(GENERATED_ENTRY_RESOLVED)));
+        }
         if specifier == SERVER_MODULE {
             return Self::external(SERVER_MODULE);
         }
         let Some(importer) = args.importer else { return Ok(None) };
+        if importer == GENERATED_ENTRY_RESOLVED {
+            // The imports of the generated entry are the canonical paths of files that the build has checked already
+            // (`check_app_read`): `server/index.ts` and the data steps.
+            self.seen().edges.entry(importer.to_string()).or_default().insert(specifier.to_string());
+            return Ok(Some(HookResolveIdOutput::from_id(specifier)));
+        }
         if importer.starts_with('\0') {
             anyhow::bail!("{}", unknown_virtual(importer, specifier));
         }
@@ -275,6 +293,11 @@ impl Plugin for ServerModulePlugin {
     }
 
     async fn load(&self, _ctx: SharedLoadPluginContext, args: &HookLoadArgs<'_>) -> HookLoadReturn {
+        if args.id == GENERATED_ENTRY_RESOLVED
+            && let Some(code) = &self.generated
+        {
+            return Ok(Some(HookLoadOutput { code: code.clone().into(), ..Default::default() }));
+        }
         if args.id != EMPTY_ENTRY_RESOLVED {
             self.reads.load(args.id);
             return Ok(None);
@@ -324,6 +347,197 @@ fn schema_files(app: &Path) -> Result<BTreeSet<PathBuf>, BuildError> {
     Ok(files)
 }
 
+/// A data step of a migration: `packages/<package>/migrations/NNNN_<name>.data.ts`.
+struct DataStepFile {
+    /// `<package>/<file stem>`: the key under which the step registers.
+    key: String,
+    /// The canonical path of the file.
+    path: PathBuf,
+}
+
+/// The data steps of the app, in package and file order, each read and checked for its shape.
+fn data_steps(app: &Path) -> Result<Vec<DataStepFile>, BuildError> {
+    let mut steps = Vec::new();
+    for (package, dir) in crate::schema_bundle::package_dirs(app)? {
+        let migrations = dir.join(MIGRATIONS_DIR);
+        if !migrations.is_dir() {
+            continue;
+        }
+        let mut names: Vec<String> = std::fs::read_dir(&migrations)
+            .map_err(io("read", &migrations))?
+            .filter_map(|entry| entry.ok().map(|entry| entry.file_name().to_string_lossy().into_owned()))
+            .filter(|name| name.ends_with(DATA_STEP_SUFFIX))
+            .collect();
+        names.sort();
+        for name in names {
+            let file = migrations.join(&name);
+            let shown = display(app, &file);
+            let stem = name.strip_suffix(DATA_STEP_SUFFIX).unwrap_or(&name);
+            // The rule of `PackageMigrations::from_dir`, so that a misnamed step fails the build and not the start.
+            if !is_migration_stem(stem) {
+                return Err(BuildError::MigrationStepShape {
+                    file: shown,
+                    reason: "the name is not NNNN_<name>.data.ts (four digits, then a name of a-z, 0-9 and _)".to_string(),
+                });
+            }
+            let path = check_app_read(app, &file).map_err(|refusal| BuildError::FileRefused {
+                importer: shown.clone(),
+                import: shown.clone(),
+                path: refusal.path,
+                reason: refusal.reason,
+            })?;
+            let text = std::fs::read_to_string(&path).map_err(io("read", &path))?;
+            check_step_shape(&shown, &text)?;
+            steps.push(DataStepFile { key: format!("{package}/{stem}"), path });
+        }
+    }
+    Ok(steps)
+}
+
+/// Whether `stem` is `NNNN_<name>`: four digits, `_`, and a name of a-z, 0-9 and `_` (the rule of the migration files).
+fn is_migration_stem(stem: &str) -> bool {
+    let Some((digits, name)) = stem.split_at_checked(4) else {
+        return false;
+    };
+    let Some(name) = name.strip_prefix('_') else {
+        return false;
+    };
+    digits.bytes().all(|b| b.is_ascii_digit())
+        && !name.is_empty()
+        && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+}
+
+/// The text of the generated entry: `server/index.ts` first, so that its registrations come first, then each data step,
+/// then the registration of each step with the hidden function of `ferrobase:server`.
+fn generated_entry(index: Option<&str>, steps: &[DataStepFile]) -> String {
+    let quoted = |text: &str| serde_json::to_string(text).unwrap_or_else(|_| "\"\"".to_string());
+    let mut code = String::new();
+    if let Some(index) = index {
+        code.push_str(&format!("import {};\n", quoted(index)));
+    }
+    for (number, step) in steps.iter().enumerate() {
+        code.push_str(&format!("import * as step{number} from {};\n", quoted(&step.path.to_string_lossy())));
+    }
+    code.push_str(&format!("import {{ __registerMigrationStep }} from {};\n", quoted(SERVER_MODULE)));
+    for (number, step) in steps.iter().enumerate() {
+        code.push_str(&format!("__registerMigrationStep({}, step{number}.default?.up, step{number}.default?.down);\n", quoted(&step.key)));
+    }
+    code
+}
+
+/// What the default export of a data step is, as far as the text tells.
+enum Export<'a> {
+    /// An object with this `up` property (`None`: no `up`, and no spread that could bring one).
+    Object(Option<&'a Expression<'a>>),
+    /// A value that is not an object (a literal, a function, a class).
+    NotAnObject(&'static str),
+    /// Something that the text does not settle (a call, an import, a spread): the load checks it.
+    Unknown,
+}
+
+/// The default export `expression`, through the type wrappers of TypeScript and the const that an identifier names.
+fn export_of<'a>(expression: &'a Expression<'a>, consts: &BTreeMap<&'a str, &'a Expression<'a>>, depth: u8) -> Export<'a> {
+    use oxc::ast::ast::{ObjectPropertyKind, PropertyKey};
+    match expression.get_inner_expression() {
+        Expression::ObjectExpression(object) => {
+            let mut up = None;
+            for property in &object.properties {
+                match property {
+                    ObjectPropertyKind::SpreadProperty(_) => return Export::Unknown,
+                    ObjectPropertyKind::ObjectProperty(property) => {
+                        let named = match &property.key {
+                            PropertyKey::StaticIdentifier(name) => Some(name.name.as_str()),
+                            PropertyKey::StringLiteral(text) => text.value.as_str(),
+                            _ => None,
+                        };
+                        if named == Some("up") {
+                            up = Some(&property.value);
+                        }
+                    }
+                }
+            }
+            Export::Object(up)
+        }
+        Expression::Identifier(name) if depth < 8 => match consts.get(name.name.as_str()) {
+            Some(value) => export_of(value, consts, depth + 1),
+            None => Export::Unknown,
+        },
+        Expression::StringLiteral(_)
+        | Expression::NumericLiteral(_)
+        | Expression::BooleanLiteral(_)
+        | Expression::NullLiteral(_)
+        | Expression::BigIntLiteral(_)
+        | Expression::TemplateLiteral(_)
+        | Expression::ArrayExpression(_) => Export::NotAnObject("the default export is not an object"),
+        Expression::FunctionExpression(_) | Expression::ArrowFunctionExpression(_) | Expression::ClassExpression(_) => {
+            Export::NotAnObject("the default export is a function or a class, and a data step is an object with `up`")
+        }
+        _ => Export::Unknown,
+    }
+}
+
+/// True for a value that is certainly not a function.
+fn is_no_function(value: &Expression<'_>) -> bool {
+    matches!(
+        value.get_inner_expression(),
+        Expression::StringLiteral(_)
+            | Expression::NumericLiteral(_)
+            | Expression::BooleanLiteral(_)
+            | Expression::NullLiteral(_)
+            | Expression::BigIntLiteral(_)
+            | Expression::TemplateLiteral(_)
+            | Expression::ArrayExpression(_)
+            | Expression::ObjectExpression(_)
+    )
+}
+
+/// The check `migration_step_shape`: the default export of the data step `name` is an object with a function `up`. It
+/// reads the text only: a form that it cannot settle (an import, a call) passes, and the load of the bundle checks it
+/// (`__registerMigrationStep`). A file that does not parse is left to the bundler, which reports the error.
+fn check_step_shape(name: &str, text: &str) -> Result<(), BuildError> {
+    use oxc::ast::ast::{BindingPattern, ExportDefaultDeclarationKind, Statement};
+    let allocator = Allocator::default();
+    let parsed = Parser::new(&allocator, text, SourceType::ts()).parse();
+    if !parsed.diagnostics.is_empty() {
+        return Ok(());
+    }
+    let shape = |reason: &str| BuildError::MigrationStepShape { file: name.to_string(), reason: reason.to_string() };
+    let mut consts: BTreeMap<&str, &Expression<'_>> = BTreeMap::new();
+    let mut default = None;
+    for statement in &parsed.program.body {
+        match statement {
+            Statement::VariableDeclaration(declaration) => {
+                for declarator in &declaration.declarations {
+                    if let (BindingPattern::BindingIdentifier(id), Some(init)) = (&declarator.id, &declarator.init) {
+                        consts.insert(id.name.as_str(), init);
+                    }
+                }
+            }
+            Statement::ExportDefaultDeclaration(export) => default = Some(&export.declaration),
+            _ => {}
+        }
+    }
+    let Some(declaration) = default else {
+        return Err(shape("it has no default export, which must be an object with a function `up`"));
+    };
+    let expression = match declaration {
+        ExportDefaultDeclarationKind::FunctionDeclaration(_) | ExportDefaultDeclarationKind::ClassDeclaration(_) => {
+            return Err(shape("the default export is a function or a class, and a data step is an object with `up`"));
+        }
+        ExportDefaultDeclarationKind::TSInterfaceDeclaration(_) => return Err(shape("it has no default export")),
+        other => match other.as_expression() {
+            Some(expression) => expression,
+            None => return Ok(()),
+        },
+    };
+    match export_of(expression, &consts, 0) {
+        Export::Object(Some(up)) if is_no_function(up) => Err(shape("the `up` of the default export is not a function")),
+        Export::Object(None) => Err(shape("the default export has no function `up`")),
+        Export::NotAnObject(reason) => Err(shape(reason)),
+        Export::Object(Some(_)) | Export::Unknown => Ok(()),
+    }
+}
+
 /// The first import chain from the entry to a module for which `found` is true: a walk of the graph in breadth
 /// order, each importer's imports in the order of their names, so the chain is one of the shortest and does not
 /// depend on the order in which Rolldown resolved the imports. Each file as an error names it.
@@ -339,7 +553,13 @@ fn import_chain(app: &Path, edges: &BTreeMap<String, BTreeSet<String>>, entry: &
                 chain.push(up);
                 at = up;
             }
-            return chain.into_iter().rev().map(|id| module_name(app, Path::new(id))).collect();
+            // The generated entry is no file of the app: a chain starts at the first file that it imports.
+            return chain
+                .into_iter()
+                .rev()
+                .filter(|id| *id != GENERATED_ENTRY_RESOLVED)
+                .map(|id| module_name(app, Path::new(id)))
+                .collect();
         }
         let mut next: Vec<&str> = edges.get(id).map(|set| set.iter().map(String::as_str).collect()).unwrap_or_default();
         next.sort_by_cached_key(|id| module_name(app, Path::new(id)));
@@ -457,22 +677,37 @@ async fn build_in_span(
     watched: &mut Vec<String>,
 ) -> Result<ServerModule, BuildError> {
     let index = app.join("server/index.ts");
-    let entry = if index.is_file() {
+    let index_entry = if index.is_file() {
         let canonical = check_app_read(app, &index).map_err(|refusal| BuildError::FileRefused {
             importer: "server/index.ts".into(),
             import: "server/index.ts".into(),
             path: refusal.path,
             reason: refusal.reason,
         })?;
-        canonical.to_string_lossy().into_owned()
+        Some(canonical.to_string_lossy().into_owned())
     } else {
-        EMPTY_ENTRY.to_string()
+        None
     };
+    let steps = data_steps(app)?;
+    // With data steps the entry is generated; its imports are the roots of the import chains.
+    let generated = (!steps.is_empty()).then(|| generated_entry(index_entry.as_deref(), &steps));
+    let entry = match (&generated, index_entry) {
+        (Some(_), _) => GENERATED_ENTRY.to_string(),
+        (None, Some(index)) => index,
+        (None, None) => EMPTY_ENTRY.to_string(),
+    };
+    let root = if generated.is_some() { GENERATED_ENTRY_RESOLVED.to_string() } else { entry.clone() };
     let seen = Arc::new(Mutex::new(Seen::default()));
     let tsconfig = Tsconfig::load(app)?;
     let tsconfig_option = tsconfig.as_ref().map_or(TsConfig::Auto(false), |t| TsConfig::Manual(t.file().to_path_buf()));
-    let plugin =
-        ServerModulePlugin { app: app.to_path_buf(), tsconfig, schema_files: schema_files(app)?, seen: seen.clone(), reads: reads.clone() };
+    let plugin = ServerModulePlugin {
+        app: app.to_path_buf(),
+        tsconfig,
+        schema_files: schema_files(app)?,
+        seen: seen.clone(),
+        reads: reads.clone(),
+        generated,
+    };
     let options = BundlerOptions {
         // Only the app's own tsconfig (as in the web build): none above the app, so that the bytes do not depend on
         // the directories around the app. Its `paths` apply to server code, as `tsc` reads them (spec 5.2).
@@ -547,12 +782,12 @@ async fn build_in_span(
     seen.builtins.retain(|(importer, _)| bundled.contains(importer));
     seen.addon_imports.retain(|importer| bundled.contains(importer));
     seen.externals.retain(|(importer, _)| bundled.contains(importer));
-    let warnings = npm_checks(app, &entry, &seen, &bundled)?;
+    let warnings = npm_checks(app, &root, &seen, &bundled)?;
     let (fatal, other): (Vec<_>, Vec<_>) = output.warnings.iter().partition(|w| FATAL_WARNINGS.contains(&w.kind().to_string().as_str()));
     if !fatal.is_empty() {
         return Err(bundle_error(&fatal, app));
     }
-    let require_warnings = output_imports(app, &entry, &seen, &chunk.code, &source_locator(&chunk.code, chunk.map.as_ref()))?;
+    let require_warnings = output_imports(app, &root, &seen, &chunk.code, &source_locator(&chunk.code, chunk.map.as_ref()))?;
     let map = match &chunk.map {
         Some(map) => map.to_json_string(),
         // Rolldown makes no map for a module with no mapped source; the empty entry still gets its map (spec 5.4).

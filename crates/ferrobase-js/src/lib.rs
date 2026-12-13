@@ -24,29 +24,54 @@
 //! process ends. Only a patch of the engine or a runtime in a separate process closes the class; the owner decides.
 
 mod after;
+mod bytes;
 mod call;
+mod cron;
+mod cron_spec;
+mod egress;
 mod engine;
 mod error;
+mod fetch;
 mod jobs;
 mod lease;
+mod migration_step;
 mod pool;
 mod primitives;
 mod pure;
 mod queue;
+mod route_call;
+mod routes;
 mod runtime;
 mod shared;
+mod side;
 mod stack;
 mod table;
+mod tokens;
 mod trace;
 mod watchdog;
+mod web;
+mod web_crypto;
+mod web_natives;
 
+pub use bytes::{DataViewGetters, js_bytes_to_vec};
 pub use call::{CallEnd, CallEvent, CallStart, CallTarget, EventSink, RuntimeKind, ThreadGone, TimeoutOf};
+pub use cron::Cron;
+pub use cron_spec::{CronError, CronSpec};
+pub use egress::EgressSettings;
 pub use error::LoadError;
 pub use jobs::{JobSettings, Jobs};
 pub use lease::Lease;
-pub use pool::{Pool, PoolCounts, PoolError, PoolSettings, SessionFor, WAIT_GUARD, default_server_sessions};
+pub use migration_step::PoolDataSteps;
+#[cfg(feature = "test-support")]
+pub use pool::OutgoingEvent;
+pub use pool::{Pool, PoolCounts, PoolError, PoolSettings, RouteHold, SessionFor, WAIT_GUARD, default_server_sessions};
 pub use pure::{MAX_RESULT_BYTES, evaluate_pure};
 pub use queue::QUEUE_FULL_LOG_PERIOD;
+pub use route_call::{
+    BodyEnd, CallerCheck, CallerGone, Recheck, RouteBody, RouteChannels, RouteIdentity, RouteLimits, RouteRequest, RouteResponse,
+    RouteResponseBody, RouteScopes,
+};
+pub use routes::{MAX_ROUTE_PATH_BYTES, MAX_ROUTE_SEGMENTS, RouteEntry, RouteLookup, RouteMatch, RouteMethod, RoutePattern, RouteTable};
 pub use runtime::{
     LOG_BUDGET_BYTES, MAX_KEPT_RUNTIMES, MAX_LOG_TEXT_BYTES, RuntimeSettings, RuntimeThread, THREAD_GRACE, abandoned_threads,
     kept_runtimes, kept_runtimes_full,
@@ -54,11 +79,13 @@ pub use runtime::{
 #[cfg(feature = "test-support")]
 pub use shared::SharedTestCounts;
 pub use shared::{CallError, Class, Place, TopCall, TopTarget};
+pub use side::CHUNK_BYTES;
 pub use stack::{MAX_MAP_BYTES, StackMap};
 pub use table::{
-    Bundle, MAX_ADDRESS_BYTES, MAX_JOB_ATTEMPTS, MAX_JOB_NAME_BYTES, MAX_OPERATION_BYTES, MAX_POSITION_BYTES, MAX_REGISTRATIONS,
-    RawRegistration, Registration, RegistrationKind, Registrations,
+    Bundle, CronEntry, MAX_ADDRESS_BYTES, MAX_CRON_SPEC_BYTES, MAX_JOB_ATTEMPTS, MAX_JOB_NAME_BYTES, MAX_OPERATION_BYTES,
+    MAX_POSITION_BYTES, MAX_REGISTRATIONS, RawRegistration, Registration, RegistrationKind, Registrations,
 };
+pub use tokens::{ByteSource, TokenKey, digit_of, make_code};
 pub use trace::TraceContext;
 
 use std::time::Duration;

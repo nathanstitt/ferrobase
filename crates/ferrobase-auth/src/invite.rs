@@ -147,7 +147,7 @@ impl Auth {
         if let Some(name) = &args.name {
             check_name(name)?;
         }
-        check_role(&args.role)?;
+        check_role(&self.settings, &args.role)?;
         if !ferrobase_data::is_ulid(&args.id) {
             return Err(invalid_request("id must be a ULID"));
         }

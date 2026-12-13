@@ -55,6 +55,11 @@ pub struct Built {
 }
 
 impl Built {
+    /// The bundle that the pool runs (to swap the pool to a copy of it).
+    pub fn bundle(&self) -> Bundle {
+        self.bundle.clone()
+    }
+
     /// An orderly stop and a start of the same data directory with the same bundle: the job runner, the pool and the
     /// server go, and the database closes in order, so it keeps its id. A client must have dropped its socket first.
     /// The clock of the jobs and the clock of the limits go on. The gates and the counts of the pool start again.

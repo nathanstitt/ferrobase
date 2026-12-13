@@ -332,6 +332,12 @@ fn set_server_natives(ctx: &Ctx<'_>, table: &Rc<RefCell<Vec<String>>>) {
     natives.set("log", Function::new(ctx.clone(), || {}).unwrap()).unwrap();
     natives.set("randomBytes", Function::new(ctx.clone(), |length: usize| vec![0_u8; length]).unwrap()).unwrap();
     natives.set("setEntry", Function::new(ctx.clone(), |_entry: Function<'_>| {}).unwrap()).unwrap();
+    natives
+        .set(
+            "setViewGetters",
+            Function::new(ctx.clone(), |_buffer: Function<'_>, _offset: Function<'_>, _length: Function<'_>| {}).unwrap(),
+        )
+        .unwrap();
     ctx.globals().set("__ferrobaseNative", natives).unwrap();
 }
 
