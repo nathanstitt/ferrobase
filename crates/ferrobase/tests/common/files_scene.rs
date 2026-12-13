@@ -232,6 +232,32 @@ impl Scene {
         Held { sender, answer }
     }
 
+    /// Starts a `POST /api/files/sign` of `token` whose body sends a part and then waits, and returns when the route waits
+    /// for the rest of the body.
+    pub async fn hold_sign(&self, token: &str) -> Held {
+        let (sender, chunks) = mpsc::channel::<Result<Bytes, io::Error>>(8);
+        let stream = futures_util::stream::unfold(chunks, |mut chunks| async move { chunks.recv().await.map(|item| (item, chunks)) });
+        let request = Request::builder()
+            .method("POST")
+            .uri("/api/files/sign")
+            .header("authorization", format!("Bearer {token}"))
+            .header("content-type", "application/json")
+            .body(Body::from_stream(stream))
+            .unwrap();
+        let mut waits = self.waits.lock().await;
+        while waits.try_recv().is_ok() {}
+        let router = self.router.clone();
+        let answer = tokio::spawn(async move { send_to(&router, request).await });
+        sender.send(Ok(Bytes::from_static(b"{\"ids\":["))).await.unwrap();
+        loop {
+            let wait = guard("the wait of the route for the body", waits.recv()).await.expect("the clock lives");
+            if wait == IDLE_MS {
+                break;
+            }
+        }
+        Held { sender, answer }
+    }
+
     /// The count of rows of `_files`.
     pub fn file_rows(&self) -> i64 {
         self.auth

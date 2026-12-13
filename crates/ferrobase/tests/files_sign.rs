@@ -177,6 +177,64 @@ async fn a_url_after_the_access_ends() {
     assert!(answer["urls"].as_object().unwrap().is_empty(), "{answer}");
 }
 
+/// The keys of the `urls` of an answer, in the order of the answer.
+fn ordered(answer: &Value) -> Vec<String> {
+    answer["urls"].as_object().unwrap().keys().cloned().collect()
+}
+
+#[tokio::test]
+async fn ids_that_are_no_texts_are_refused_and_duplicates_count_once() {
+    let scene = Scene::start(FileSettings::default()).await;
+    let (a_id, a) = scene.member().await;
+    let (status, body) = sign_raw(&scene, Some(&a), json!({ "ids": [1] }).to_string()).await;
+    assert_eq!((status, code(&body)), (400, "invalid_request"));
+
+    let one = upload_id(&scene, &a, "one.txt", b"one").await;
+    let two = upload_id(&scene, &a, "two.txt", b"two").await;
+    scene.attach(&a_id, "doc", &one);
+    scene.attach(&a_id, "photo", &two);
+    // The keys follow the request, after the duplicates are removed, in each run.
+    for _ in 0..3 {
+        let (status, answer) = sign(&scene, &a, &[&two, &one, &two, &one]).await;
+        assert_eq!(status, 200, "{answer}");
+        assert_eq!(ordered(&answer), vec![two.clone(), one.clone()]);
+    }
+    let (_, answer) = sign(&scene, &a, &[&one, &two]).await;
+    assert_eq!(ordered(&answer), vec![one, two]);
+}
+
+/// An impersonation session reads as its target: it signs what the target may read and nothing hidden from the target.
+/// (A file with the mark of a replace, a place field that starts with `!`, cannot be reached over HTTP: only the write
+/// path of the database makes it, and the route skips it with the same `is_mark` as the download.)
+#[tokio::test]
+async fn an_impersonation_session_signs_as_its_target() {
+    let scene = Scene::start(FileSettings::default()).await;
+    let (a_id, a) = scene.member().await;
+    let target = scene.auth.make_user("member").await;
+    let actor = scene.auth.make_superuser().await;
+    let acting = scene.auth.impersonation_session(&target, &actor).await;
+    let shared = upload_id(&scene, &a, "shared.txt", b"shared").await;
+    let hidden = upload_id(&scene, &a, "hidden.txt", b"hidden").await;
+    scene.attach(&a_id, "doc", &shared);
+    scene.attach_private(&a_id, &hidden);
+    let (status, answer) = sign(&scene, &acting.access_token, &[&shared, &hidden]).await;
+    assert_eq!(status, 200, "{answer}");
+    assert_eq!(keys(&answer), sorted(vec![&shared]));
+}
+
+#[tokio::test]
+async fn a_body_that_stops_ends_after_the_wait() {
+    let scene = Scene::start(FileSettings::default()).await;
+    let (_, token) = scene.member().await;
+    let held = scene.hold_sign(&token).await;
+    scene.auth.clock().advance(std::time::Duration::from_millis(files_scene::IDLE_MS.unsigned_abs()));
+    let (status, body) = held.answer().await;
+    assert_eq!((status, code(&body)), (408, "request_timeout"));
+    // The twin: a whole body in time is read.
+    let (status, body) = sign(&scene, &token, &[&test_id("twin")]).await;
+    assert_eq!(status, 200, "{body}");
+}
+
 #[tokio::test]
 async fn the_end_follows_the_setting() {
     let scene = Scene::start(FileSettings { url_minutes: 5, ..FileSettings::default() }).await;

@@ -328,11 +328,20 @@ async fn sign_answer(service: &Arc<FileService>, parts: &axum::http::request::Pa
         Ok(identity) => identity,
         Err(refusal) => return *refusal,
     };
-    let Some(files) = (service.files)() else { return busy() };
+    // A declared length over the limit is refused with the body still in `body`, so that `finish_unread` drains it.
+    let declared = headers.get(CONTENT_LENGTH).and_then(|value| value.to_str().ok()).and_then(|text| text.parse::<u64>().ok());
+    if declared.is_some_and(|length| length > SIGN_BODY_BYTES as u64) {
+        return refuse(400, "invalid_request", "the request body is too large");
+    }
     let Some(body) = body.take() else { return refuse(400, "invalid_request", "the request has no body") };
-    let Ok(bytes) = axum::body::to_bytes(body, SIGN_BODY_BYTES).await else {
-        return closing(refuse(400, "invalid_request", "the request body is too large or cannot be read"));
+    // A client that stops sending holds a connection: the read has the time limit of a frame of an upload.
+    let bytes = match before(service.clock.as_ref(), IDLE, axum::body::to_bytes(body, SIGN_BODY_BYTES)).await {
+        None => return closing(refuse(408, "request_timeout", "the body did not arrive in time")),
+        Some(Err(_)) => return closing(refuse(400, "invalid_request", "the request body is too large or cannot be read")),
+        Some(Ok(bytes)) => bytes,
     };
+    // The files service is taken after the body, so that a slow body does not hold an old service.
+    let Some(files) = (service.files)() else { return busy() };
     let ids = match serde_json::from_slice::<SignRequest>(&bytes) {
         Ok(request) if (1..=SIGN_IDS).contains(&request.ids.len()) => request.ids,
         Ok(_) => return refuse(400, "invalid_request", "send 1 to 100 ids"),
@@ -375,43 +384,53 @@ struct Held {
 /// missing file and a file that the user may not read are all left out, so the answer does not tell them apart. The
 /// records are read for each collection in one `query_ids`.
 fn signed_urls(files: &Files, user: &User, ids: &[String], end: i64) -> Result<serde_json::Map<String, serde_json::Value>, String> {
-    let mut urls = serde_json::Map::new();
+    let mut signed: HashMap<String, serde_json::Value> = HashMap::new();
     let mut pending: HashMap<CollectionName, Vec<Held>> = HashMap::new();
     let mut seen = HashSet::new();
+    let mut order = Vec::new();
     for id in ids.iter().filter(|id| is_ulid(id) && seen.insert(id.as_str())) {
+        order.push(id.as_str());
         let record = files.get(id).map_err(|error| format!("the row of a file could not be read: {}", error.code))?;
         let Some(record) = record else { continue };
-        let Some(place) = record.place else {
+        let Some(place) = record.place.as_ref() else {
             if record.owner.as_ref() == Some(&user.id) {
-                urls.insert(record.id.clone(), url_of(files, &record.id, Some(end))?);
+                signed.insert(record.id.clone(), url_of(files, &record.id, Some(end))?);
             }
             continue;
         };
-        if place.field.starts_with('!') {
+        if is_mark(place) {
             continue;
         }
         if record.public {
-            urls.insert(record.id.clone(), url_of(files, &record.id, None)?);
+            signed.insert(record.id.clone(), url_of(files, &record.id, None)?);
             continue;
         }
-        pending.entry(place.collection).or_default().push(Held { file: record.id, record: place.record.to_string(), field: place.field });
+        let held = Held { file: record.id.clone(), record: place.record.to_string(), field: place.field.clone() };
+        pending.entry(place.collection.clone()).or_default().push(held);
     }
     for (collection, held) in pending {
         let records: Vec<RowId> = held.iter().map(|held| RowId::from(held.record.clone())).collect();
-        let snapshot = files
-            .database()
-            .query_ids(user, &collection, None, &records)
-            .map_err(|error| format!("the records that hold files could not be read: {error}"))?;
+        let snapshot = match files.database().query_ids(user, &collection, None, &records) {
+            Ok(snapshot) => snapshot,
+            // A place in a collection that no longer exists cannot be read: its files are left out, as hidden files are.
+            Err(QueryError::UnknownCollection(_)) => continue,
+            Err(error) => return Err(format!("the records that hold files could not be read: {error}")),
+        };
         let rows: HashMap<String, &ferrobase_data::Row> =
             snapshot.rows.iter().filter_map(|row| Some((text_of(row.get("id")?)?, row))).collect();
         for held in held {
-            let holds = rows.get(&held.record).and_then(|row| row.get(&held.field)) == Some(&Value::Text(held.file.clone()));
-            if holds {
-                urls.insert(held.file.clone(), url_of(files, &held.file, Some(end))?);
+            if rows.get(&held.record).is_some_and(|row| holds(row, &held.field, &held.file)) {
+                signed.insert(held.file.clone(), url_of(files, &held.file, Some(end))?);
             }
         }
     }
-    Ok(urls)
+    // The keys follow the request, so the answer is the same in each run.
+    Ok(order.into_iter().filter_map(|id| signed.remove(id).map(|url| (id.to_string(), url))).collect())
+}
+
+/// Whether the row of a record holds `file` in `field`: a field that the caller may not read is not in the row.
+fn holds(row: &ferrobase_data::Row, field: &str, file: &str) -> bool {
+    matches!(row.get(field), Some(Value::Text(text)) if text == file)
 }
 
 fn text_of(value: &Value) -> Option<String> {
@@ -457,7 +476,7 @@ pub(crate) async fn can_read(database: &Arc<Database>, user: &User, record: &Fil
     let (database, user, place, file) = (database.clone(), user.clone(), place.clone(), record.id.clone());
     let held = tokio::task::spawn_blocking(move || {
         let snapshot = database.query_ids(&user, &place.collection, None, std::slice::from_ref(&place.record))?;
-        Ok(snapshot.rows.first().and_then(|row| row.get(&place.field)) == Some(&Value::Text(file)))
+        Ok(snapshot.rows.first().is_some_and(|row| holds(row, &place.field, &file)))
     })
     .await;
     // A task that panicked or was cancelled is a fault (500), never a grant and never a silent 404.
