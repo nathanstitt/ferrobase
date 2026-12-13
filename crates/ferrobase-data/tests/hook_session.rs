@@ -17,9 +17,9 @@ use std::{
 };
 
 use ferrobase_data::{
-    Authority, CollectionName, Commit, Database, DbError, HookCall, HookError, HookInput, HookKind, HookLimits, HookReply, HookSession,
-    HookTable, Limit, Op, OpenError, Operation, Options, Origin, PackageName, RequestFault, Row, Schema, TxReply, TxRequest, User, Value,
-    WriteError, WriteKey, Written, test_id,
+    AggregateFn, AggregateQuery, Authority, CollectionName, Commit, Database, DbError, HookCall, HookError, HookInput, HookKind,
+    HookLimits, HookReply, HookSession, HookTable, Limit, Measure, Op, OpenError, Operation, Options, Origin, PackageName, RequestFault,
+    Row, Schema, TxReply, TxRequest, User, Value, WriteError, WriteKey, Written, test_id,
 };
 use scripted::{Script, Scripted, Seen, keeps, never_ends, record_of};
 use timer::TestTimer;
@@ -883,6 +883,47 @@ fn a_guard_cannot_write_and_reads_only_as_its_caller() {
     }
     assert!(matches!(replies[4], TxReply::Records(_)), "{:?}", replies[4]);
     assert_eq!(state(&fx).authors.len(), 1, "the guard's write ran nowhere");
+}
+
+/// A guard aggregates only as its caller: another authority, also full authority, is `unavailable_here` (the same arm as
+/// `get` and `find`).
+#[test]
+fn a_guard_aggregates_only_as_its_caller() {
+    let fx = open();
+    let replies: Arc<Mutex<Vec<TxReply>>> = Arc::default();
+    let sink = replies.clone();
+    let guard = script(move |call, tx, session, _| {
+        let HookInput::Guard { user, .. } = &call.input else { panic!("a guard call") };
+        let aggregate = |authority| TxRequest::Aggregate {
+            authority,
+            collection: name("notes"),
+            filter: None,
+            query: AggregateQuery {
+                group_by: Vec::new(),
+                measures: vec![Measure { function: AggregateFn::Count, field: None, name: "n".to_string() }],
+            },
+        };
+        let mut replies = sink.lock().unwrap();
+        replies.push(tx.serve(aggregate(Authority::Full), session));
+        replies.push(tx.serve(aggregate(Authority::User(User { id: test_id("mallory").into(), role: "admin".into() })), session));
+        replies.push(tx.serve(aggregate(Authority::User(user.clone())), session));
+        Ok(HookReply::Done)
+    });
+    let outer = script(|call, tx, session, _| {
+        let reply = tx.serve(TxRequest::Write { authority: as_alice(), ops: vec![note("inner", "inner")] }, session);
+        assert!(matches!(reply, TxReply::Written(_)), "{reply:?}");
+        Ok(HookReply::Record(record_of(call).unwrap()))
+    });
+    let mut table = before(&[("authors", Operation::Create, &[0])]);
+    table.guard.insert((name("notes"), Operation::Create), vec![1]);
+    let (session, _) = Scripted::boxed(table, vec![outer, guard]);
+    write(&fx, vec![author("a")], session).unwrap();
+    let replies = replies.lock().unwrap();
+    assert_eq!(replies.len(), 3);
+    for reply in &replies[..2] {
+        assert!(matches!(reply, TxReply::Failed(DbError { code: "unavailable_here", .. })), "{reply:?}");
+    }
+    assert!(matches!(replies[2], TxReply::Groups(_)), "{:?}", replies[2]);
 }
 
 #[test]

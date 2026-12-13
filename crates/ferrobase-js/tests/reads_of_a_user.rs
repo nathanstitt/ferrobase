@@ -57,6 +57,14 @@ const SCHEMA: &str = r#"{
                 "create": {}, "update": {}, "delete": {}
             }
         },
+        "boxes": {
+            "fields": {
+                "expand": { "type": "text", "required": false },
+                "author": { "type": "relation", "target": "authors", "onDelete": "setNull", "required": false }
+            },
+            "indexes": [],
+            "rules": { "read": {}, "create": {}, "update": {}, "delete": {} }
+        },
         "comments": {
             "fields": {
                 "body": { "type": "text", "required": true },
@@ -480,6 +488,23 @@ fn a_bad_expand_or_aggregate_has_the_code_of_its_frame() {
             "TypeError",
         ]))
     );
+}
+
+#[test]
+fn a_collection_with_a_field_named_expand_is_refused_and_not_overwritten() {
+    let server = server(
+        "jobs.define('reserved', async ({ payload }) => {
+    await db.create('notes/boxes', { id: payload.ids.n9, expand: 'stored', author: payload.ids.a1 })
+    const plain = await db.find('notes/boxes')
+    const out = [plain[0].expand]
+    for (const run of [() => db.find('notes/boxes', { expand: ['author'] }), () => db.as(payload.alice).find('notes/boxes', { expand: ['author'] })]) {
+        try { await run() } catch (error) { out.push(error.code) }
+    }
+    return out
+})
+",
+    );
+    assert_eq!(server.ran("reserved"), Ok(json!(["stored", "invalid_expand", "invalid_expand"])));
 }
 
 // ---- The options are read as own data, and a changed prototype does not rewrite them ----

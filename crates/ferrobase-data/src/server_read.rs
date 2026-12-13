@@ -2,6 +2,8 @@
 //! authority or with the rules of a user. Each read gets its condition from `Database::condition`, the one
 //! code path of the read rule (spec section 10.2): the rule is in the SQL `WHERE` of the one statement, so
 //! a row that the rule refuses is never read, never counted toward a limit, and never matched by a filter.
+use std::collections::{HashMap, HashSet};
+
 use rusqlite::Connection;
 
 use crate::{
@@ -33,15 +35,47 @@ fn check_reserved(schema: &Schema, root: &CollectionName, plan: &ExpandPlan) -> 
 /// What a node of the plan gives for the rows that it was read for, by index in the plan.
 struct Related<'a> {
     plan: &'a ExpandPlan,
-    nodes: Vec<Option<&'a NodeRows>>,
+    nodes: Vec<Option<Indexed<'a>>>,
+}
+
+/// The rows of one node, indexed once, so that the object of each parent row costs no search of the node's rows.
+enum Indexed<'a> {
+    /// The rows by id.
+    Forward(HashMap<&'a str, &'a Row>),
+    /// The rows by the value of the link field, each list in the id order of the node's rows; and the capped parents.
+    Back { children: HashMap<&'a str, Vec<&'a Row>>, capped: HashSet<&'a str> },
+}
+
+fn text_of<'a>(row: &'a Row, field: &str) -> Option<&'a str> {
+    match row.get(field) {
+        Some(Value::Text(text)) => Some(text.as_str()),
+        _ => None,
+    }
+}
+
+impl<'a> Indexed<'a> {
+    fn new(link: &Link, read: &'a NodeRows) -> Indexed<'a> {
+        match link {
+            Link::Forward { .. } => Indexed::Forward(read.rows.iter().filter_map(|row| Some((text_of(row, "id")?, row))).collect()),
+            Link::Back { field } => {
+                let mut children: HashMap<&str, Vec<&Row>> = HashMap::new();
+                for row in &read.rows {
+                    if let Some(parent) = text_of(row, field) {
+                        children.entry(parent).or_default().push(row);
+                    }
+                }
+                Indexed::Back { children, capped: read.capped.iter().map(RowId::as_str).collect() }
+            }
+        }
+    }
 }
 
 impl Related<'_> {
     fn new<'a>(plan: &'a ExpandPlan, nodes: &'a [NodeRows]) -> Related<'a> {
-        let mut by_index: Vec<Option<&NodeRows>> = vec![None; plan.nodes().len()];
-        for node in nodes {
-            if let Some(slot) = by_index.get_mut(node.node) {
-                *slot = Some(node);
+        let mut by_index: Vec<Option<Indexed<'a>>> = plan.nodes().iter().map(|_| None).collect();
+        for read in nodes {
+            if let (Some(slot), Some(node)) = (by_index.get_mut(read.node), plan.nodes().get(read.node)) {
+                *slot = Some(Indexed::new(&node.link, read));
             }
         }
         Related { plan, nodes: by_index }
@@ -55,30 +89,28 @@ impl Related<'_> {
     fn of(&self, parent: Option<usize>, parent_row: &Row) -> Result<serde_json::Map<String, serde_json::Value>, QueryError> {
         let mut object = serde_json::Map::new();
         for (index, node) in self.plan.children(parent) {
-            let Some(read) = self.nodes.get(index).copied().flatten() else {
+            let Some(indexed) = self.nodes.get(index).and_then(Option::as_ref) else {
                 continue;
             };
             let key = node.path.rsplit('.').next().unwrap_or(&node.path).to_string();
-            match &node.link {
-                Link::Forward { field } => {
-                    let Some(Value::Text(target)) = parent_row.get(field) else {
-                        continue;
-                    };
-                    if let Some(related) = read.rows.iter().find(|row| matches!(row.get("id"), Some(Value::Text(id)) if id == target)) {
+            match (indexed, &node.link) {
+                (Indexed::Forward(rows), Link::Forward { field }) => {
+                    if let Some(related) = text_of(parent_row, field).and_then(|target| rows.get(target)) {
                         object.insert(key, self.record(index, related)?);
                     }
                 }
-                Link::Back { field } => {
-                    let Some(Value::Text(parent_id)) = parent_row.get("id") else {
+                (Indexed::Back { children, capped }, Link::Back { .. }) => {
+                    let Some(parent_id) = text_of(parent_row, "id") else {
                         continue;
                     };
-                    if read.capped.iter().any(|capped| capped.as_str() == parent_id) {
+                    if capped.contains(parent_id) {
                         continue;
                     }
-                    let children = read.rows.iter().filter(|row| matches!(row.get(field), Some(Value::Text(id)) if id == parent_id));
-                    let list = children.map(|child| self.record(index, child)).collect::<Result<Vec<_>, _>>()?;
+                    let list = children.get(parent_id).map_or(&[][..], Vec::as_slice);
+                    let list = list.iter().map(|child| self.record(index, child)).collect::<Result<Vec<_>, _>>()?;
                     object.insert(key, serde_json::Value::Array(list));
                 }
+                _ => {}
             }
         }
         Ok(object)
@@ -290,5 +322,61 @@ impl Database {
                 })
                 .collect()
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::expand::ExpandNode;
+
+    const ROOTS: usize = 20_000;
+
+    fn row(fields: &[(&str, String)]) -> Row {
+        fields.iter().map(|(key, value)| ((*key).to_string(), Value::Text(value.clone()))).collect()
+    }
+
+    fn node(path: &str, collection: &str, link: Link) -> ExpandNode {
+        ExpandNode { path: path.into(), parent: None, collection: CollectionName::parse(collection).unwrap(), link }
+    }
+
+    /// The object of each of many roots holds the right related rows: a forward node by id, a back list in the id order of
+    /// the node's rows, a capped parent with no key, and a parent with no child with an empty list. The builder indexes
+    /// each node once, so the roots do not search the node's rows.
+    #[test]
+    fn the_expand_object_of_many_roots_has_each_roots_own_related_rows() {
+        let plan = ExpandPlan {
+            nodes: vec![
+                node("author", "app/authors", Link::Forward { field: "author".into() }),
+                node("comments_via_note", "app/comments", Link::Back { field: "note".into() }),
+            ],
+        };
+        let id = |prefix: &str, number: usize| format!("{prefix}{number:06}");
+        let roots: Vec<Row> = (0..ROOTS).map(|n| row(&[("id", id("n", n)), ("author", id("a", n))])).collect();
+        let authors = NodeRows { node: 0, rows: (0..ROOTS).map(|n| row(&[("id", id("a", n))])).collect(), capped: Vec::new() };
+        // Two comments for each root but the last (none) and the first (capped); in id order.
+        let comments: Vec<Row> = (1..ROOTS - 1)
+            .flat_map(|n| (0..2).map(move |c| (n, c)))
+            .map(|(n, c)| row(&[("id", format!("c{n:06}{c}")), ("note", id("n", n))]))
+            .collect();
+        let capped = vec![RowId::from(id("n", 0))];
+        let nodes = [authors, NodeRows { node: 1, rows: comments, capped }];
+        let related = Related::new(&plan, &nodes);
+        for (n, root) in roots.iter().enumerate() {
+            let object = related.of(None, root).unwrap();
+            let author = object.get("author").and_then(|author| author.get("id")).and_then(serde_json::Value::as_str);
+            assert_eq!(author, Some(id("a", n).as_str()), "the author of root {n}");
+            let list: Option<Vec<&str>> = object
+                .get("comments_via_note")
+                .and_then(serde_json::Value::as_array)
+                .map(|list| list.iter().filter_map(|comment| comment.get("id").and_then(serde_json::Value::as_str)).collect());
+            let expected = match n {
+                0 => None,
+                n if n == ROOTS - 1 => Some(Vec::new()),
+                n => Some(vec![format!("c{n:06}0"), format!("c{n:06}1")]),
+            };
+            let expected: Option<Vec<&str>> = expected.as_ref().map(|list| list.iter().map(String::as_str).collect());
+            assert_eq!(list, expected, "the comments of root {n}");
+        }
     }
 }
