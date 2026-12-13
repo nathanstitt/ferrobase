@@ -137,6 +137,12 @@ fn file_error(path: &Path, message: &str) -> TemplateError {
     TemplateError::File { path: path.to_path_buf(), message: message.to_owned() }
 }
 
+/// A character that a subject must not hold: a control character, a line or paragraph separator, or a zero-width
+/// character (it hides text or splits a line in some readers).
+fn invisible_in_subject(c: char) -> bool {
+    c.is_control() || matches!(c, '\u{2028}' | '\u{2029}' | '\u{200b}'..='\u{200d}' | '\u{feff}')
+}
+
 /// The fault of a render, from the kind of the error of `minijinja` only: its text can quote a value (ruling 6).
 fn fault_of(error: &minijinja::Error) -> RenderFault {
     match error.kind() {
@@ -162,6 +168,19 @@ struct Part {
     path: PathBuf,
 }
 
+/// True when the open file is the file that the first check (without following a link) saw: a link or a file that
+/// replaces the entry between the check and the open has another device or inode.
+fn same_file(checked: &std::fs::Metadata, opened: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    checked.dev() == opened.dev() && checked.ino() == opened.ino()
+}
+
+/// A file that an editor or the system leaves beside the templates: a dot file (`.DS_Store`, a swap file) or a backup
+/// (`x~`). It is no template, and it does not stop the load.
+fn is_stray(path: &Path) -> bool {
+    path.file_name().and_then(|name| name.to_str()).is_some_and(|name| name.starts_with('.') || name.ends_with('~'))
+}
+
 /// Reads one entry of `mail/`. The size is checked before the read, on the open file (not on a path that can change),
 /// and the read has a limit of its own.
 fn read_part(path: &Path) -> Result<Part, TemplateError> {
@@ -182,7 +201,7 @@ fn read_part(path: &Path) -> Result<Part, TemplateError> {
     }
     let file = std::fs::File::open(path).map_err(|_| file_error(path, "the file cannot be read"))?;
     let meta = file.metadata().map_err(|_| file_error(path, "the file cannot be read"))?;
-    if !meta.is_file() {
+    if !meta.is_file() || !same_file(&kind, &meta) {
         return Err(file_error(path, "only a regular file is a template (no link and no directory)"));
     }
     if meta.len() > MAX_TEMPLATE_BYTES {
@@ -194,6 +213,9 @@ fn read_part(path: &Path) -> Result<Part, TemplateError> {
         return Err(file_error(path, "the file is larger than 64 KiB"));
     }
     let text = String::from_utf8(bytes).map_err(|_| file_error(path, "the file is not UTF-8 text"))?;
+    if !html && text.contains("\r\n") {
+        return Err(file_error(path, "the file uses CRLF line ends: save it with LF line ends"));
+    }
     Ok(Part { name: stem.to_owned(), html, text, path: path.to_path_buf() })
 }
 
@@ -207,10 +229,14 @@ fn entries_of(dir: &Path) -> Result<Vec<PathBuf>, TemplateError> {
     let mut entries = Vec::new();
     for entry in listing {
         let entry = entry.map_err(|_| file_error(dir, "the directory cannot be read"))?;
+        let path = entry.path();
+        if is_stray(&path) {
+            continue;
+        }
         if entries.len() >= MAX_TEMPLATE_FILES {
             return Err(file_error(dir, "the directory holds more than 128 files"));
         }
-        entries.push(entry.path());
+        entries.push(path);
     }
     entries.sort();
     Ok(entries)
@@ -278,7 +304,7 @@ impl Templates {
 
     fn add_text(&mut self, name: &str, subject: &str, body: &str) -> Result<(), TemplateError> {
         let subject_name = format!("{name}.subject");
-        self.env.add_template_owned(subject_name.clone(), subject.to_owned()).map_err(|e| syntax_error(&subject_name, 1, &e))?;
+        self.env.add_template_owned(subject_name.clone(), subject.to_owned()).map_err(|e| syntax_error(&subject_name, 0, &e))?;
         let text_name = format!("{name}.txt");
         self.env.add_template_owned(text_name.clone(), body.to_owned()).map_err(|e| syntax_error(&text_name, 2, &e))?;
         self.names.insert(name.to_owned());
@@ -312,7 +338,7 @@ impl Templates {
             template.render(&context).map_err(|e| failed(fault_of(&e)))
         };
         let subject = part("subject")?;
-        if subject.is_empty() || subject.len() > MAX_SUBJECT_BYTES || subject.chars().any(char::is_control) {
+        if subject.trim().is_empty() || subject.len() > MAX_SUBJECT_BYTES || subject.chars().any(invisible_in_subject) {
             return Err(failed(RenderFault::Subject));
         }
         let text = part("txt")?;

@@ -104,11 +104,6 @@ fn t6_file_rules() {
     assert!(big.len() as u64 > MAX_TEMPLATE_BYTES);
     file_error_ends_with(load(&[("welcome.txt", &big)]).unwrap_err(), "welcome.txt");
 
-    let (root, dir) = app(&[]);
-    std::fs::write(root.path().join("target.txt"), good).unwrap();
-    std::os::unix::fs::symlink(root.path().join("target.txt"), dir.join("welcome.txt")).unwrap();
-    file_error_ends_with(Templates::load(Some(&dir), &[]).unwrap_err(), "welcome.txt");
-
     let (_root, dir) = app(&[]);
     std::fs::create_dir(dir.join("welcome.txt")).unwrap();
     file_error_ends_with(Templates::load(Some(&dir), &[]).unwrap_err(), "welcome.txt");
@@ -119,6 +114,63 @@ fn t6_file_rules() {
     let missing = Templates::load(Some(Path::new("/nonexistent-ferrobase-mail-dir/mail")), &fixed).unwrap();
     assert!(missing.is_fixed("reset"));
     assert!(Templates::load(None, &fixed).unwrap().has("reset"));
+}
+
+#[cfg(unix)]
+#[test]
+fn t6_a_symbolic_link_is_refused() {
+    let (root, dir) = app(&[]);
+    std::fs::write(root.path().join("target.txt"), "Subject: s\n\nbody").unwrap();
+    std::os::unix::fs::symlink(root.path().join("target.txt"), dir.join("welcome.txt")).unwrap();
+    file_error_ends_with(Templates::load(Some(&dir), &[]).unwrap_err(), "welcome.txt");
+}
+
+#[test]
+fn t6_crlf_has_its_own_message() {
+    match load(&[("welcome.txt", "Subject: s\r\n\r\nbody")]).unwrap_err() {
+        TemplateError::File { message, .. } => assert!(message.contains("CRLF"), "{message}"),
+        other => panic!("expected a file error, got {other:?}"),
+    }
+}
+
+#[test]
+fn t6_stray_files_are_skipped() {
+    let strays = [".DS_Store", ".welcome.txt.swp", ".x.swo", "welcome.txt~", ".hidden"];
+    let mut files = vec![("welcome.txt", "Subject: s\n\nbody")];
+    files.extend(strays.iter().map(|name| (*name, "junk")));
+    let templates = load(&files).unwrap();
+    assert!(templates.has("welcome"));
+    // The twin: a visible file of another kind still stops the load.
+    file_error_ends_with(load(&[("notes.md", "x")]).unwrap_err(), "notes.md");
+}
+
+fn syntax_at(files: &[(&str, &str)]) -> (String, usize) {
+    match load(files).unwrap_err() {
+        TemplateError::Syntax { name, line, .. } => (name, line),
+        other => panic!("expected a syntax error, got {other:?}"),
+    }
+}
+
+#[test]
+fn t3_a_syntax_error_names_the_line_of_the_file() {
+    assert_eq!(syntax_at(&[("w.txt", "Subject: {{ x \n\nbody")]), ("w.subject".to_owned(), 1));
+    assert_eq!(syntax_at(&[("w.txt", "Subject: s\n\n{{ x")]), ("w.txt".to_owned(), 3));
+    assert_eq!(syntax_at(&[("w.txt", "Subject: s\n\nline\n{{ x")]), ("w.txt".to_owned(), 4));
+    assert_eq!(syntax_at(&[("w.txt", "Subject: s\n\nb"), ("w.html", "<p>\n{{ x")]), ("w.html".to_owned(), 2));
+}
+
+#[test]
+fn t4_allocation_fuel_stops_a_large_text() {
+    for body in [
+        "{{ 'x' * 100000000 }}",
+        "{% set ns = namespace(s='xxxxxxxx') %}{% for i in range(40) %}{% set ns.s = ns.s ~ ns.s %}{% endfor %}{{ ns.s }}",
+    ] {
+        let fault = fault_of(render_body(body, &json!({})));
+        assert!(matches!(fault, RenderFault::OutOfFuel | RenderFault::Other), "{body}: {fault}");
+        assert_ne!(fault, RenderFault::Undefined);
+    }
+    // The twin: a small repeat renders.
+    assert_eq!(render_body("{{ 'x' * 5 }}", &json!({})).unwrap().text, "xxxxx");
 }
 
 #[test]
@@ -147,7 +199,21 @@ fn t7_a_fixed_template_is_replaced_and_checked() {
 fn t8_subject_and_size_rules() {
     let templates = load(&[("welcome.txt", "Subject: {{ s }}\n\n{{ big }}")]).unwrap();
     let with = |s: &str, big: &str| templates.render("welcome", &json!({"s": s, "big": big}));
-    for bad in ["a\r\nBcc: x@y.example", "a\nb", "a\tb", "", &"a".repeat(513)] {
+    for bad in [
+        "a\r\nBcc: x@y.example",
+        "a\nb",
+        "a\tb",
+        "",
+        " ",
+        " \u{a0} ",
+        "a\u{2028}b",
+        "a\u{2029}b",
+        "a\u{200b}b",
+        "a\u{200c}b",
+        "a\u{200d}b",
+        "a\u{feff}b",
+        &"a".repeat(513),
+    ] {
         assert_eq!(fault_of(with(bad, "")), RenderFault::Subject, "{bad:?}");
     }
     assert_eq!(fault_of(with("ok", &"x".repeat(1024 * 1024 + 1))), RenderFault::TooLarge);
