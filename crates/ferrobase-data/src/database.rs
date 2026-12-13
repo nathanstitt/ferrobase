@@ -2945,6 +2945,21 @@ pub(crate) enum WriterCommand {
         span: crate::TraceContext,
         reply: Sender<Result<crate::cron::CronAnswer, DbError>>,
     },
+    /// A write on the tables of files: its own small write transaction on `_files`, `_file_refs` and `_file_trash` only,
+    /// with no sequence number and no `Commit`.
+    Files {
+        op: crate::files::FilesOp,
+        span: crate::TraceContext,
+        reply: Sender<Result<crate::files::FilesAnswer, DbError>>,
+    },
+}
+
+/// The small write transaction of a write on the tables of files, as `cron_alone`.
+fn files_alone(conn: &mut Connection, op: &crate::files::FilesOp, now_ms: i64) -> Result<crate::files::FilesAnswer, DbError> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|error| DbError::from(&write_storage(error)))?;
+    let answer = crate::files::apply_on(&tx, op, now_ms)?;
+    tx.commit().map_err(|error| DbError::from(&write_storage(error)))?;
+    Ok(answer)
 }
 
 /// The small write transaction of a schedule change, as `kv_alone` without a claim: no caller waits on a schedule.
@@ -3218,6 +3233,7 @@ fn open_writer_connection(dir: &Path, scope: &ScopeFlag) -> Result<Connection, O
     conn.execute_batch(crate::kv::KV_DDL).map_err(|source| OpenError::Setup { path: path.clone(), source })?;
     conn.execute_batch(crate::route_codes::ROUTE_CODES_DDL).map_err(|source| OpenError::Setup { path: path.clone(), source })?;
     conn.execute_batch(crate::cron::CRON_DDL).map_err(|source| OpenError::Setup { path: path.clone(), source })?;
+    conn.execute_batch(crate::files::FILES_DDL).map_err(|source| OpenError::Setup { path: path.clone(), source })?;
     conn.execute_batch(crate::search::WRITER_PRAGMAS).map_err(|source| OpenError::Setup { path: path.clone(), source })?;
     conn.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true).map_err(|source| OpenError::Setup { path: path.clone(), source })?;
     // The id is made once, at creation: the OS gives random bytes only when the row is missing. The 8
@@ -3583,6 +3599,17 @@ fn writer_loop(
                 }
                 if let Err(problem) = close_open_transaction(&conn, "cron") {
                     tracing::error!(problem = %problem, "the writer connection keeps a transaction open after a schedule change; the writer stops");
+                    died = true;
+                    break;
+                }
+                let _ = reply.send(answer);
+            }
+            WriterCommand::Files { op, span, reply } => {
+                let _entered = span.enter();
+                let now = clock.now_ms();
+                let answer = files_alone(&mut conn, &op, now);
+                if let Err(problem) = close_open_transaction(&conn, "files") {
+                    tracing::error!(problem = %problem, "the writer connection keeps a transaction open after a write on the files; the writer stops");
                     died = true;
                     break;
                 }
@@ -4843,6 +4870,31 @@ impl Database {
             crate::cron::CronAnswer::Fired(fired) => Ok(fired),
             other => Err(DbError::from(&write_storage(format!("a schedule fire got the answer {other:?}")))),
         }
+    }
+
+    /// One operation on the private tables of files (`_files`, `_file_refs`, `_file_trash`). A write op is its own small
+    /// write transaction with no sequence number and no `Commit`; a read op runs on a reader.
+    ///
+    /// # Errors
+    ///
+    /// `not_found` when `DeleteUnattached` has no row; `conflict` when the file is attached; `invalid_row` for a hash
+    /// that is not 64 lower-case hex characters, or a size above `i64::MAX`; `storage` for a failure of SQLite;
+    /// `server_busy` when the writer has stopped.
+    pub fn files(&self, op: crate::files::FilesOp) -> Result<crate::files::FilesAnswer, DbError> {
+        if !op.writes() {
+            let now = self.clock.now_ms();
+            let mut answer = None;
+            self.with_reader(|conn| {
+                answer = Some(crate::files::apply_on(conn, &op, now));
+                Ok(())
+            })
+            .map_err(|error| DbError::from(&error))?;
+            return answer.unwrap_or_else(|| Err(DbError::from(&writer_gone())));
+        }
+        let (reply, answer) = mpsc::channel();
+        let command = WriterCommand::Files { op, span: crate::TraceContext::capture(), reply };
+        self.writer.send(command).map_err(|_| DbError::from(&writer_gone()))?;
+        answer.recv().map_err(|_| DbError::from(&writer_gone()))?
     }
 
     fn cron_command(&self, op: crate::cron::CronOp) -> Result<crate::cron::CronAnswer, DbError> {

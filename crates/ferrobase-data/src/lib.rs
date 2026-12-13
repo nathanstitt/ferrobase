@@ -14,6 +14,7 @@ mod cron;
 pub mod database;
 pub mod expand;
 pub mod expr;
+pub mod files;
 pub mod guard;
 mod jobs;
 pub mod keys;
