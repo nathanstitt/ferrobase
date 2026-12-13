@@ -62,8 +62,9 @@ fn s2_a_wrong_value_names_the_key_and_the_file() {
 fn s3_the_registry_holds_each_flag_of_serve_once() {
     let registry = serve_settings::registry().unwrap();
     let keys: Vec<_> = registry.keys().map(|spec| spec.key).collect();
-    assert_eq!(keys.iter().filter(|key| key.starts_with("serverCode.")).count(), 25);
-    assert_eq!(keys.len(), 44 + 25 + 9);
+    assert_eq!(keys.iter().filter(|key| key.starts_with("serverCode.")).count(), 26);
+    assert_eq!(keys.iter().filter(|key| key.starts_with("routes.") || key.starts_with("fetch.")).count(), 8);
+    assert_eq!(keys.len(), 44 + 26 + 8 + 9);
     assert!(registry.spec("serverCode.jobRetryBaseMs").is_some());
     assert_eq!(registry.secret_keys().count(), 0, "the shipped registry has no test key");
 }
@@ -133,6 +134,11 @@ fn s8_a_secret_in_a_flag_or_the_file_has_the_text_of_a_secret() {
 }
 
 /// A `ServerCodeFlags` of the command line `--<flag> 1` for each flag.
+/// A value that the flag takes: 1, and a range for the list of `--fetch-allow-cidr`.
+fn value_of_flag(flag: &str) -> &'static str {
+    if flag == "fetch-allow-cidr" { "10.0.0.0/8" } else { "1" }
+}
+
 fn all_flags_given() -> ferrobase::ServerCodeFlags {
     use clap::{Args as _, FromArgMatches as _};
     let command = ferrobase::ServerCodeFlags::augment_args(clap::Command::new("t"));
@@ -140,7 +146,7 @@ fn all_flags_given() -> ferrobase::ServerCodeFlags {
     let mut args = vec!["t".to_string()];
     for flag in flags {
         args.push(format!("--{flag}"));
-        args.push("1".to_string());
+        args.push(value_of_flag(&flag).to_string());
     }
     let matches = command.try_get_matches_from(args).unwrap();
     ferrobase::ServerCodeFlags::from_arg_matches(&matches).unwrap()
@@ -179,7 +185,8 @@ fn s10_each_server_code_key_is_filled_and_counted() {
     for spec in ferrobase::ServerCodeSettings::KEYS {
         let mut layers = serve_settings::layers(dir.path(), None, None, &AuthStart::default()).unwrap();
         let env = ferrobase_auth::settings::AuthSettings::env_name(spec.key);
-        layers.env = ferrobase_config::EnvValues::new([(env, "1".to_string())].into(), Default::default());
+        let value = if spec.repeat { "10.0.0.0/8" } else { "1" };
+        layers.env = ferrobase_config::EnvValues::new([(env, value.to_string())].into(), Default::default());
         let mut flags = ferrobase::ServerCodeFlags::default();
         let filled = flags.fill_from(&layers, &registry).unwrap();
         assert_eq!(filled.0.keys().copied().collect::<Vec<_>>(), [names[spec.key].as_str()], "{}", spec.key);
@@ -259,4 +266,43 @@ fn s7_each_flag_of_server_code_is_a_key() {
             spec.key
         );
     }
+}
+
+/// The keys of routes and of `fetch` reach the settings of server code from the configuration file; the flag wins, and
+/// a range that opens every address is refused as it is for the flag.
+#[test]
+fn s13_the_routes_and_fetch_keys_of_the_file_reach_the_server_code_settings() {
+    let dir = tempfile::tempdir().unwrap();
+    let registry = serve_settings::registry().unwrap();
+    let text = "[serverCode]\nmigrationStepLimitMs = 1234\n[routes]\ncalls = 7\nwaitMs = 250\nbodyLimitMb = 3\n\
+                [fetch]\nallowCidr = [\"10.0.0.0/8\", \"192.168.1.0/24\"]\ncalls = 2\n";
+    let layers = serve_settings::layers(dir.path(), None, None, &config(dir.path(), text)).unwrap();
+    serve_settings::check(&layers, &registry).unwrap();
+    let mut flags = ferrobase::ServerCodeFlags::default();
+    let filled = flags.fill_from(&layers, &registry).unwrap();
+    let code = flags.settings_with_sources(&filled).unwrap();
+    assert_eq!(code.migration_step_limit, std::time::Duration::from_millis(1234));
+    assert_eq!((code.route_calls, code.route_wait, code.route_body_limit_mb), (7, std::time::Duration::from_millis(250), 3));
+    assert_eq!(code.fetch_calls, 2);
+    let ranges: Vec<String> = code.fetch_allow_cidr.iter().map(ToString::to_string).collect();
+    assert_eq!(ranges, ["10.0.0.0/8", "192.168.1.0/24"]);
+    // The twin: a flag wins over the file.
+    let mut flags = ferrobase::ServerCodeFlags::default();
+    flags.routes.route_calls = Some(9);
+    flags.routes.fetch_allow_cidr = vec!["172.16.0.0/12".parse().unwrap()];
+    let filled = flags.fill_from(&layers, &registry).unwrap();
+    let code = flags.settings_with_sources(&filled).unwrap();
+    assert_eq!(code.route_calls, 9);
+    assert_eq!(code.fetch_allow_cidr.iter().map(ToString::to_string).collect::<Vec<_>>(), ["172.16.0.0/12"]);
+    // A range of every address and a value above the largest value stop, with the key and the file.
+    let open = config(dir.path(), "[fetch]\nallowCidr = [\"0.0.0.0/0\"]\n");
+    let layers = serve_settings::layers(dir.path(), None, None, &open).unwrap();
+    let error = format!("{:#}", ferrobase::ServerCodeFlags::default().fill_from(&layers, &registry).err().unwrap());
+    assert!(error.contains("fetch.allowCidr") && error.contains("ferrobase.toml"), "{error}");
+    let high = config(dir.path(), "[routes]\nwaitMs = 600000\n");
+    let layers = serve_settings::layers(dir.path(), None, None, &high).unwrap();
+    let mut flags = ferrobase::ServerCodeFlags::default();
+    let filled = flags.fill_from(&layers, &registry).unwrap();
+    let error = format!("{:#}", flags.settings_with_sources(&filled).err().unwrap());
+    assert!(error.contains("--route-wait-ms") && error.contains("largest"), "{error}");
 }
