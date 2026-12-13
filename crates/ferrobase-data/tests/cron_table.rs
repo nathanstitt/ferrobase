@@ -86,6 +86,19 @@ fn cron_fire_of_a_name_that_is_not_there_does_nothing() {
 }
 
 #[test]
+fn cron_sync_plans_a_schedule_held_as_never_again() {
+    let fx = open();
+    let never = row("app", "leap", "0 0 29 2 *", "j", "null");
+    fx.db.cron_sync("app", vec![(never.clone(), i64::MAX)]).unwrap();
+    assert_eq!(fx.db.cron_rows("app").unwrap()[0].next_at, i64::MAX);
+    let rows = fx.db.cron_sync("app", vec![(never.clone(), 4000)]).unwrap();
+    assert_eq!(rows[0].next_at, 4000, "a row held as never is planned from `first`");
+    // The twin: a row with a real time is still kept.
+    let rows = fx.db.cron_sync("app", vec![(never, 9000)]).unwrap();
+    assert_eq!(rows[0].next_at, 4000);
+}
+
+#[test]
 fn cron_sync_keeps_next_at_of_an_unchanged_schedule() {
     let fx = open();
     let first = vec![

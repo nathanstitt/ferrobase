@@ -354,7 +354,7 @@ function cronPayloadText(options) {
     if (options !== undefined && (options === null || typeof options !== 'object')) {
         throw typeError('cron.schedule', 'the options must be an object')
     }
-    const payload = options === undefined ? undefined : options.payload
+    const payload = options === undefined ? undefined : ownOption('cron.schedule', options, 'payload')
     if (payload === undefined) return 'null'
     try {
         // `JSON.stringify` first: it refuses a cycle and a `bigint`, on which the strict writer would recurse or pass.

@@ -292,13 +292,20 @@ fn next_after_gives_the_next_minute_of_each_form() {
     for (text, after, expected) in table {
         let spec = CronSpec::parse(text).unwrap_or_else(|error| panic!("`{text}`: {error}"));
         let got = spec.next_after(after);
-        // The 8-year gap after 2096 is past the window of 5 years: `None`.
-        if text == "0 0 29 2 *" && after == at(2096, 3, 1, 0, 0) {
-            assert_eq!(got, None, "`{text}` after {after}: the next leap day is 8 years away");
-            continue;
-        }
         assert_eq!(got, Some(expected), "`{text}` after {after}");
     }
+}
+
+#[test]
+fn a_leap_day_is_found_across_the_gap_of_a_skipped_leap_year() {
+    // 2100 is not a leap year: the gap after 2096 is 8 years.
+    let spec = CronSpec::parse("0 0 29 2 *").unwrap();
+    for (year, month) in [(2096, 3), (2097, 6), (2100, 1), (2103, 12)] {
+        assert_eq!(spec.next_after(at(year, month, 1, 0, 0)), Some(at(2104, 2, 29, 0, 0)), "after {year}-{month}");
+    }
+    // A leap day that is also a given day of the week: it is found too, and it falls on that day (2028-02-29 is a Tuesday).
+    let spec = CronSpec::parse("0 0 29 2 */2").unwrap();
+    assert_eq!(spec.next_after(at(2026, 1, 1, 0, 0)), Some(at(2028, 2, 29, 0, 0)));
 }
 
 #[test]
@@ -507,4 +514,58 @@ cron.schedule('nightly', '0 3 * * 1-5', 'tick', { payload: { a: [1, 2, { b: true
     // A value that is not plain JSON (a `Date`) is refused, as `jobs.enqueue` refuses it: no `toJSON` of the app decides.
     let dated = "jobs.define('tick', () => {})\ncron.schedule('d', '* * * * *', 'tick', { payload: new Date(0) })\n";
     assert!(matches!(pool_of(dated), Err(PoolError::Load(_))));
+}
+
+/// A property that the app put on `Object.prototype` is not an option of `cron.schedule`; an accessor is refused.
+#[test]
+fn an_inherited_or_accessor_payload_is_not_a_schedule_option() {
+    let code = "Object.prototype.payload = { inherited: true }
+jobs.define('tick', () => {})
+cron.schedule('plain', '* * * * *', 'tick')
+cron.schedule('empty', '* * * * *', 'tick', {})
+cron.schedule('own', '* * * * *', 'tick', { payload: { own: 1 } })
+";
+    let registrations = pool_of(code).unwrap().registrations();
+    assert_eq!(registrations.cron["plain"].payload, "null");
+    assert_eq!(registrations.cron["empty"].payload, "null");
+    assert_eq!(registrations.cron["own"].payload, r#"{"own":1}"#);
+    let getter = "jobs.define('tick', () => {})\ncron.schedule('g', '* * * * *', 'tick', { get payload() { return 1 } })\n";
+    assert!(matches!(pool_of(getter), Err(PoolError::Load(_))));
+}
+
+/// A row that the table holds as "no next run" is planned again at each start, so a restart picks it up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_schedule_held_with_no_next_run_is_planned_again_at_the_next_start() {
+    let disk = disk();
+    let code = format!("{TICK}cron.schedule('leap', '0 0 29 2 *', 'tick')\n");
+    let stack = disk.start(&code);
+    assert_eq!(stack.planned().await, [("leap".to_string(), at(2028, 2, 29, 0, 0))]);
+    drop(stack);
+    // What a start with a shorter search window left in the table: the same schedule, held as never.
+    disk.db.with_writer(|conn| conn.execute("UPDATE _cron SET next_at = ?1 WHERE name = 'leap'", [i64::MAX])).unwrap().unwrap();
+    let stack = disk.start(&code);
+    assert_eq!(stack.planned().await, [("leap".to_string(), at(2028, 2, 29, 0, 0))]);
+}
+
+/// A failed write is tried again after one second of the database clock, and not before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_fire_is_tried_again_after_a_second_on_the_clock() {
+    let disk = disk();
+    let code = format!("{TICK}cron.schedule('five', '*/5 * * * *', 'tick')\n");
+    let stack = disk.start(&code);
+    stack.idle().await;
+    let due = START_MS + 5 * MINUTE;
+    // The writer cannot write the table: the fire fails.
+    disk.db.with_writer(|conn| conn.execute_batch("ALTER TABLE _cron RENAME TO _cron_away")).unwrap().unwrap();
+    disk.advance(Duration::from_secs(5 * 60));
+    tokio::time::timeout(HANG_GUARD, stack.cron.failed_for_tests(1)).await.expect("the first failure");
+    assert_eq!(disk.runs().len(), 0);
+    // The table is back with the row as it was; nothing but the clock can make the scheduler try again.
+    disk.db.with_writer(|conn| conn.execute_batch("ALTER TABLE _cron_away RENAME TO _cron")).unwrap().unwrap();
+    assert_eq!(disk.db.cron_rows("app").unwrap()[0].next_at, due);
+    assert_eq!(disk.runs().len(), 0, "no retry before the second has passed");
+    disk.advance(Duration::from_secs(1));
+    stack.idle().await;
+    assert_eq!(disk.runs().len(), 1, "the retry enqueued the run");
+    assert_eq!(stack.cron.failures_for_tests(), 1);
 }

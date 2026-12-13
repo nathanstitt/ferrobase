@@ -4,8 +4,9 @@
 //! allowed value. The day rule is the one of cron: when both day fields start with something other than `*`, a day
 //! matches when either field matches; when one of them starts with `*`, a day must match both.
 
-/// How far `next_after` looks: 5 years.
-const WINDOW_DAYS: i64 = 5 * 366;
+/// How far `next_after` looks: one cycle of 400 years of the calendar, which is also a whole number of weeks, so a
+/// schedule that matches at all matches within it (a 29 February on a given day of the week included).
+const WINDOW_DAYS: i64 = 146_097;
 
 const MONTHS: [&str; 12] = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
 const WEEKDAYS: [&str; 7] = ["sun", "mon", "tue", "wed", "thu", "fri", "sat"];
@@ -155,7 +156,7 @@ impl CronSpec {
     }
 
     /// The first minute strictly after `after_ms` (ms since the epoch, UTC) that the schedule matches, in ms; `None`
-    /// when no such minute exists in the next 5 years (`0 0 30 2 *`).
+    /// when the schedule never matches (`0 0 30 2 *`): no minute in the next 400 years.
     #[must_use]
     pub fn next_after(&self, after_ms: i64) -> Option<i64> {
         let start_minute = after_ms.div_euclid(60_000).checked_add(1)?;

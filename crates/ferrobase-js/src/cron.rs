@@ -43,6 +43,8 @@ struct Inner {
     synced: AtomicU64,
     /// The fires in flight.
     firing: AtomicUsize,
+    /// The writes of the task that failed (a fire, a read or a sync).
+    failures: AtomicU64,
     ids: Mutex<UlidMaker>,
     dispatch: tracing::Dispatch,
 }
@@ -71,6 +73,7 @@ impl Cron {
             planned: Mutex::new(Vec::new()),
             synced: AtomicU64::new(u64::MAX),
             firing: AtomicUsize::new(0),
+            failures: AtomicU64::new(0),
             ids: Mutex::new(UlidMaker::default()),
             dispatch: tracing::dispatcher::get_default(Clone::clone),
         });
@@ -84,6 +87,28 @@ impl Cron {
     pub fn planned_for_tests(&self) -> impl Future<Output = Vec<(String, i64)>> + Send + 'static {
         let inner = self.inner.clone();
         async move { inner.planned.lock().unwrap_or_else(PoisonError::into_inner).clone() }
+    }
+
+    /// Resolves when at least `count` writes of the scheduler failed (a fire or a sync).
+    #[cfg(feature = "test-support")]
+    pub fn failed_for_tests(&self, count: u64) -> impl Future<Output = ()> + Send + 'static {
+        let inner = self.inner.clone();
+        async move {
+            let mut state = inner.state.subscribe();
+            loop {
+                state.borrow_and_update();
+                if inner.failures.load(Ordering::SeqCst) >= count || state.changed().await.is_err() {
+                    return;
+                }
+            }
+        }
+    }
+
+    /// The writes of the scheduler that failed so far.
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn failures_for_tests(&self) -> u64 {
+        self.inner.failures.load(Ordering::SeqCst)
     }
 
     /// Resolves after the scheduler handled each schedule due at the clock's time: no schedule has `next_at` at or
@@ -196,6 +221,7 @@ impl Inner {
                 Ok(false) => failed |= self.reread().await,
                 Err(error) => {
                     failed = true;
+                    self.failures.fetch_add(1, Ordering::SeqCst);
                     if error.code == "server_busy" {
                         tracing::debug!("cron_stopped: the writer has stopped; the scheduler waits for its own stop");
                     } else {
@@ -228,6 +254,7 @@ impl Inner {
                 false
             }
             Err(error) => {
+                self.failures.fetch_add(1, Ordering::SeqCst);
                 tracing::error!(error = %error.message, "cron_read_failed: the schedules could not be read; the scheduler waits");
                 true
             }
@@ -289,19 +316,22 @@ async fn run_loop(inner: Arc<Inner>, mut swaps: watch::Receiver<u64>) {
                 Err(error) => {
                     tracing::error!(error = %error.message, "cron_sync_failed: the schedules of the new generation could not be stored; the scheduler waits");
                     failed = true;
+                    inner.failures.fetch_add(1, Ordering::SeqCst);
                 }
             }
         }
         failed |= inner.fire_due().await;
-        inner.bump();
         let retry = failed || needs_sync;
         failed = false;
+        // The target of the wait is read before the pass is announced: a test that sees a failure and then moves the clock
+        // moves it past this target, never before it is read.
+        let at = if retry {
+            Some(inner.clock.now_ms().saturating_add(i64::try_from(RETRY_AFTER.as_millis()).unwrap_or(i64::MAX)))
+        } else {
+            inner.earliest()
+        };
+        inner.bump();
         let wait = async {
-            let at = if retry {
-                Some(inner.clock.now_ms().saturating_add(i64::try_from(RETRY_AFTER.as_millis()).unwrap_or(i64::MAX)))
-            } else {
-                inner.earliest()
-            };
             match at {
                 Some(at) => inner.clock.sleep_until(at).await,
                 None => std::future::pending().await,

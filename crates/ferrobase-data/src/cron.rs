@@ -93,9 +93,14 @@ pub(crate) fn sync_on(conn: &Connection, package: &str, schedules: &[(CronRow, i
         }
     }
     for (wanted, first) in schedules {
-        let unchanged = held
-            .iter()
-            .any(|row| row.name == wanted.name && row.spec == wanted.spec && row.job == wanted.job && row.payload == wanted.payload);
+        // A row held as "no next run" (`i64::MAX`) is planned again: an older start may have found none that a later one finds.
+        let unchanged = held.iter().any(|row| {
+            row.name == wanted.name
+                && row.spec == wanted.spec
+                && row.job == wanted.job
+                && row.payload == wanted.payload
+                && row.next_at != i64::MAX
+        });
         if unchanged {
             continue;
         }
@@ -144,5 +149,10 @@ pub(crate) fn fire_on(
         })?;
     let new = NewJob { name: job, payload, key: Some(format!("cron:{name}:{due}")), delay_ms: 0 };
     let enqueued = crate::jobs::enqueue_on(conn, &new, origin, now_ms, &crate::jobs::new_job_id(now_ms))?;
+    if !enqueued.added {
+        // The row moved, so this due time passes with no job of its own: a waiting job already has the key (app code can
+        // enqueue `cron:<name>:<due>` itself).
+        tracing::warn!(package, schedule = name, due, "cron_run_skipped: a waiting job already has the key of this run");
+    }
     Ok(enqueued.added)
 }
