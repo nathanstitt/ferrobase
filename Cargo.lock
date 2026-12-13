@@ -1416,6 +1416,7 @@ dependencies = [
  "data-encoding",
  "ed25519-dalek",
  "ferrobase-auth",
+ "ferrobase-config",
  "ferrobase-data",
  "ferrobase-migrate",
  "ferrobase-sync",
@@ -1501,6 +1502,7 @@ dependencies = [
 name = "ferrobase-config"
 version = "0.0.1"
 dependencies = [
+ "ferrobase-config",
  "serde",
  "serde_json",
  "tempfile",

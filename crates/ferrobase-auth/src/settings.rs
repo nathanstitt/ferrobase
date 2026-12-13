@@ -270,35 +270,6 @@ fn is_role(name: &str) -> bool {
         && name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
 }
 
-/// The words of a camel-case part: a capital starts a word, and a unit such as `KiB` is one word.
-fn words(part: &str) -> Vec<String> {
-    const UNITS: [&str; 1] = ["KiB"];
-    let mut words = Vec::new();
-    let mut current = String::new();
-    let mut rest = part;
-    while let Some(c) = rest.chars().next() {
-        if c.is_ascii_uppercase() {
-            if let Some(unit) = UNITS.iter().find(|unit| rest.starts_with(**unit)) {
-                if !current.is_empty() {
-                    words.push(std::mem::take(&mut current));
-                }
-                words.push((*unit).to_string());
-                rest = &rest[unit.len()..];
-                continue;
-            }
-            if !current.is_empty() {
-                words.push(std::mem::take(&mut current));
-            }
-        }
-        current.push(c);
-        rest = &rest[c.len_utf8()..];
-    }
-    if !current.is_empty() {
-        words.push(current);
-    }
-    words
-}
-
 impl AuthSettings {
     /// The 44 start-time keys of spec 24.3: the rows 1, 2 and 4 to 45, in row order.
     pub const KEYS: &'static [SettingKey] = &[
@@ -352,8 +323,7 @@ impl AuthSettings {
     /// of a camel-case part (`auth.passwordMinLength` is `FERROBASE_AUTH_PASSWORD_MIN_LENGTH`).
     #[must_use]
     pub fn env_name(key: &str) -> String {
-        let words: Vec<String> = key.split('.').flat_map(words).map(|word| word.to_ascii_uppercase()).collect();
-        format!("FERROBASE_{}", words.join("_"))
+        ferrobase_config::Registry::env_name(key)
     }
 
     /// The variable of the client secret of the provider `id` (spec 20.1): `FERROBASE_AUTH_PROVIDER_<ID>_CLIENT_SECRET`.

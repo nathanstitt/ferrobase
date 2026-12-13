@@ -17,6 +17,7 @@ toml.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+ferrobase-config = { path = ".", features = ["test-support"] }
 tempfile.workspace = true
 
 [lints]
