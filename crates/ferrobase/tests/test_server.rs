@@ -19,7 +19,7 @@ use std::{
 
 use axum::extract::connect_info::MockConnectInfo;
 use common::{EXAMPLE, copy_dir, exit_output, ferrobase, start_app_with, wait_guarded};
-use ferrobase::test_server::{Control, control_router};
+use ferrobase::test_server::{Control, NewUser, UserRefusal, control_router};
 use serde_json::{Value, json};
 
 /// The app of these tests and its web build: the example, one more package (`kinds`, which the client tests use too) and
@@ -334,6 +334,10 @@ impl Control for Stub {
     fn advance(&self, by_ms: i64) -> Option<i64> {
         (by_ms != i64::MAX).then(|| 1_000 + by_ms)
     }
+
+    fn user(&self, _role: String, _superuser: bool) -> Pin<Box<dyn Future<Output = Result<NewUser, UserRefusal>> + Send>> {
+        Box::pin(async { Ok(NewUser { id: "u1".to_string(), token: "t1".to_string() }) })
+    }
 }
 
 /// The real control router, served on a socket of the test with the peer address `peer` for each connection.
@@ -348,7 +352,8 @@ async fn serve_control(peer: &str) -> u16 {
     port
 }
 
-const CONTROL_ROUTES: [(&str, &str); 3] = [("/_test/settled", "{}"), ("/_test/jobs-idle", "{}"), ("/_test/clock", "{\"advanceMs\":5}")];
+const CONTROL_ROUTES: [(&str, &str); 4] =
+    [("/_test/settled", "{}"), ("/_test/jobs-idle", "{}"), ("/_test/clock", "{\"advanceMs\":5}"), ("/_test/user", "{\"role\":\"member\"}")];
 
 async fn post(port: u16, path: &str, body: &str, host: Option<&str>, content_type: &str) -> (u16, String) {
     let mut request =
@@ -392,4 +397,81 @@ async fn the_control_router_refuses_a_peer_that_is_not_loopback_and_a_bad_host_o
     let overflow = format!("{{\"advanceMs\":{}}}", i64::MAX);
     let (status, text) = post(port, "/_test/clock", &overflow, Some(&host), "application/json").await;
     assert_eq!(status, 400, "an advance that overflows the clock is refused: {text}");
+}
+
+/// The status and the body of an answer; a body that is not JSON is its text, so that an assertion shows it.
+fn answer_of(answer: Result<ureq::Response, ureq::Error>) -> (u16, Value) {
+    let (status, response) = match answer {
+        Ok(response) => (response.status(), response),
+        Err(ureq::Error::Status(code, response)) => (code, response),
+        Err(error) => panic!("no answer: {error}"),
+    };
+    let text = response.into_string().unwrap();
+    (status, serde_json::from_str(&text).unwrap_or(Value::String(text)))
+}
+
+fn get_with(url: &str, token: Option<&str>) -> (u16, Value) {
+    let mut request = ureq::get(url);
+    if let Some(token) = token {
+        request = request.set("Authorization", &format!("Bearer {token}"));
+    }
+    answer_of(request.call())
+}
+
+fn post_user(server: &TestServer, body: &str) -> (u16, Value) {
+    answer_of(ureq::post(&format!("{}/_test/user", server.url)).set("Content-Type", "application/json").send_string(body))
+}
+
+/// X8: `/_test/user` makes a user and an access token of a new session of it (1c's `user_create` and `session_token`). The
+/// private route `/whoami` of the fixture answers 401 with no token and, with the token, the user that the route made, in the
+/// role that was asked; a second call makes another user; the superuser flag reaches the user; a role that is not a role name is a 422.
+#[test]
+fn the_user_route_makes_a_user_whose_token_reaches_a_private_route() {
+    let tmp = tempfile::tempdir().unwrap();
+    let server = start_test_server(tmp.path());
+    let whoami = format!("{}/api/app/whoami", server.url);
+    assert_eq!(get_with(&whoami, None).0, 401, "the route is private");
+
+    let (status, member) = post_user(&server, "{\"role\":\"member\"}");
+    assert_eq!(status, 200, "{member}");
+    let (id, token) = (member["id"].as_str().unwrap().to_string(), member["token"].as_str().unwrap().to_string());
+    let (status, who) = get_with(&whoami, Some(&token));
+    assert_eq!(status, 200, "{who}");
+    assert_eq!(who, json!({"id": id, "role": "member"}));
+    let (_, me) = get_with(&format!("{}/api/auth/me", server.url), Some(&token));
+    assert_eq!(me["user"]["superuser"], false, "{me}");
+
+    let (_, other) = post_user(&server, "{\"role\":\"admin\"}");
+    assert_ne!(other["id"], member["id"]);
+    let (_, who) = get_with(&whoami, other["token"].as_str());
+    assert_eq!(who["role"], "admin");
+
+    let (status, boss) = post_user(&server, "{\"role\":\"member\",\"superuser\":true}");
+    assert_eq!(status, 200, "{boss}");
+    let (_, me) = get_with(&format!("{}/api/auth/me", server.url), boss["token"].as_str());
+    assert_eq!(me["user"]["superuser"], true, "{me}");
+
+    let (status, refused) = post_user(&server, "{\"role\":\"Not A Role\"}");
+    assert_eq!(status, 422, "{refused}");
+    assert_eq!(refused["error"]["code"], "invalid_role", "{refused}");
+    let (status, refused) = post_user(&server, "{\"role\":\"member\",\"extra\":1}");
+    assert_eq!(status, 422, "an unknown field is refused: {refused}");
+}
+
+/// X9: `serve` has no `/_test/user`: its static-file fallback answers a POST with 405, as for the other control routes.
+#[test]
+fn the_user_route_is_not_on_serve() {
+    let harness = harness();
+    let data = tempfile::tempdir().unwrap();
+    let server = start_app_with(&harness.app, data.path(), &["--prebuilt", harness.web.to_str().unwrap()]);
+    let answer = ureq::post(&format!("{}/_test/user", server.url))
+        .set("Content-Type", "application/json")
+        .send_string("{\"role\":\"member\",\"superuser\":true}");
+    match answer {
+        Err(ureq::Error::Status(code, response)) => {
+            assert_eq!(code, 405);
+            assert_eq!(response.header("Allow"), Some("GET, HEAD"));
+        }
+        other => panic!("/_test/user is not a route of serve: {other:?}"),
+    }
 }

@@ -51,6 +51,9 @@ hooks.after('kinds/words', 'create', async ({ record }) => {
     await kv.set(`mark:${record.user}`, 'done')
 })
 
+// A private route: the caller, as the server knows it.
+routes.get('/whoami', async (_request, ctx) => Response.json({ id: ctx.user.id, role: ctx.user.role }))
+
 routes.get('/ping', async () => Response.json({ pong: true }), { public: true })
 
 // The time that server code reads: in `test-server` it is the clock that `clock.advance` moves.

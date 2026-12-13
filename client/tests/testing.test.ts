@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { afterAll, afterEach, beforeAll, expect, it } from 'vitest'
 import { startServer, type TestServer } from '../src/testing.ts'
+import { startServer as startServe } from './server.ts'
 
 const repo = resolve(import.meta.dirname, '../..')
 const binary = join(repo, 'target/release/ferrobase')
@@ -136,6 +137,42 @@ it('stop rejects when the server exits with a failure, with what it wrote to std
         await expect(server.stop()).rejects.toThrow(/code 3.*boom/s)
     } finally {
         process.env.FERROBASE_BIN = real
+    }
+})
+
+it('signIn gives a fetch that reaches a private route as that user', async () => {
+    const server = await start()
+    expect((await server.fetch('/api/app/whoami')).status).toBe(401)
+    const member = await server.signIn()
+    expect(member.id).toMatch(/^[0-9A-Z]{26}$/)
+    const answer = await member.fetch('/api/app/whoami')
+    expect(answer.status).toBe(200)
+    expect(await answer.json()).toEqual({ id: member.id, role: 'member' })
+    // Each call is a new user, and the role is the one asked for.
+    const admin = await server.signIn({ role: 'admin' })
+    expect(admin.id).not.toBe(member.id)
+    expect(await (await admin.fetch('/api/app/whoami')).json()).toEqual({ id: admin.id, role: 'admin' })
+    // The fetch keeps the other headers of the caller.
+    const withHeader = await member.fetch('/api/app/whoami', { headers: { Accept: 'application/json' } })
+    expect(withHeader.status).toBe(200)
+})
+
+it('signIn of a role that is not a role name rejects with the answer of the server', async () => {
+    const server = await start()
+    await expect(server.signIn({ role: 'Not A Role' })).rejects.toThrow(/\/_test\/user answered 422.*invalid_role/s)
+})
+
+it('serve has no /_test/user', async () => {
+    const served = await startServe()
+    try {
+        const answer = await fetch(`${served.url}/_test/user`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ role: 'member', superuser: true }),
+        })
+        expect(answer.status).toBe(405)
+    } finally {
+        await served.stop()
     }
 })
 

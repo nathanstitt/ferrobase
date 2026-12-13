@@ -953,8 +953,13 @@ where
     }
     // The control routes of `ferrobase test-server`, and no other command (ruling 26).
     let harness_control = harness.map(|harness| {
-        let running =
-            test_server::Running { pool: pool.clone(), jobs: Arc::downgrade(&jobs), cron: Arc::downgrade(&cron), clock: harness.clock };
+        let running = test_server::Running {
+            pool: pool.clone(),
+            jobs: Arc::downgrade(&jobs),
+            cron: Arc::downgrade(&cron),
+            clock: harness.clock,
+            auth: mail.clone(),
+        };
         test_server::control_router(Arc::new(running), listener_port)
     });
     // The caller of a route is the identity of 1c's authenticator, and `request.url` has the public origin.

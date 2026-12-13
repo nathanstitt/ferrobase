@@ -22,8 +22,22 @@ export interface TestServer {
         /** Moves the clock of the server forward by `ms` (0 or more); the result is the time of the server now, in ms since the Unix epoch. */
         advance(ms: number): Promise<number>
     }
+    /**
+     * Makes a user (a role of `options.role`, `member` when absent) and a session of it, with the code of the auth service,
+     * and gives its id and an access token. `fetch` is `server.fetch` with `Authorization: Bearer <token>`.
+     */
+    signIn(options?: { role?: string }): Promise<SignedIn>
     /** Closes the stdin of the server and waits for its exit. The server removes its data directory at its end. */
     stop(): Promise<void>
+}
+
+/** A user that `TestServer.signIn` made. */
+export interface SignedIn {
+    readonly id: string
+    /** The access token of its session. */
+    readonly token: string
+    /** `fetch` of `path` against the server, as this user. */
+    fetch(path: string, init?: RequestInit): Promise<Response>
 }
 
 // A test run must not leave a server behind. SIGTERM is its orderly stop: the server closes its database and removes its
@@ -84,6 +98,12 @@ function launch(binary: string, args: string[]): Promise<{ child: ChildProcess; 
     })
 }
 
+function isUser(answer: unknown): answer is { id: string; token: string } {
+    return (
+        typeof answer === 'object' && answer !== null && 'id' in answer && typeof answer.id === 'string' && 'token' in answer && typeof answer.token === 'string'
+    )
+}
+
 async function control(url: string, path: string, body: unknown): Promise<unknown> {
     // `Content-Type` and `Host` are what the control routes require (they refuse a form post and a rebound name).
     const response = await fetch(new URL(path, url), {
@@ -123,6 +143,20 @@ export async function startServer(options: { app: string; prebuilt?: string }): 
                 }
                 return answer.now
             },
+        },
+        async signIn(options) {
+            const answer = await control(url, '/_test/user', { role: options?.role ?? 'member' })
+            if (!isUser(answer)) throw new Error(`/_test/user answered ${JSON.stringify(answer)}`)
+            const { id, token } = answer
+            return {
+                id,
+                token,
+                fetch(path, init) {
+                    const headers = new Headers(init?.headers)
+                    headers.set('Authorization', `Bearer ${token}`)
+                    return fetch(new URL(path, url), { ...init, headers })
+                },
+            }
         },
         async stop() {
             child.stdin?.end()

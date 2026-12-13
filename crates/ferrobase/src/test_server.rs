@@ -23,6 +23,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::post,
 };
+use ferrobase_auth::{Actor, Auth, AuthError, ops, ops::UserCreate, random};
 use ferrobase_data::ShiftedClock;
 use ferrobase_js::{Cron, Jobs, Pool};
 use futures_util::FutureExt;
@@ -40,6 +41,28 @@ pub trait Control: Send + Sync {
     /// Moves the clock forward and gives the time now, in milliseconds since the Unix epoch; `None` (and the clock does not
     /// move) when the time would overflow.
     fn advance(&self, by_ms: i64) -> Option<i64>;
+    /// Makes a user of `role` (a superuser when `superuser`) and a session of it.
+    fn user(&self, role: String, superuser: bool) -> Pin<Box<dyn Future<Output = Result<NewUser, UserRefusal>> + Send>>;
+}
+
+/// A user that `/_test/user` made: its id and an access token of a new session of it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewUser {
+    /// The id of the user.
+    pub id: String,
+    /// The access token.
+    pub token: String,
+}
+
+/// Why `/_test/user` made no user: the status and the error of the answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UserRefusal {
+    /// The HTTP status.
+    pub status: StatusCode,
+    /// The code of the error.
+    pub code: String,
+    /// What went wrong, for a person.
+    pub message: String,
 }
 
 /// What `serve` takes of the harness.
@@ -145,6 +168,7 @@ pub(crate) struct Running {
     pub(crate) jobs: Weak<Jobs>,
     pub(crate) cron: Weak<Cron>,
     pub(crate) clock: Arc<ShiftedClock>,
+    pub(crate) auth: Arc<Auth>,
 }
 
 impl Control for Running {
@@ -170,6 +194,55 @@ impl Control for Running {
     fn advance(&self, by_ms: i64) -> Option<i64> {
         self.clock.advance(by_ms)
     }
+
+    fn user(&self, role: String, superuser: bool) -> Pin<Box<dyn Future<Output = Result<NewUser, UserRefusal>> + Send>> {
+        let auth = self.auth.clone();
+        Box::pin(async move { make_user(&auth, role, superuser).await })
+    }
+}
+
+/// A user and a session of it, made by the operations of 1c that `ferrobase auth create-user` and `ferrobase auth token` run,
+/// as the system (the user row, its credentials and the session row are written by 1c's code, not by a raw write). The
+/// password is random and never leaves this function: the token is the way in.
+async fn make_user(auth: &Arc<Auth>, role: String, superuser: bool) -> Result<NewUser, UserRefusal> {
+    let refuse = |error: AuthError| {
+        // A refusal of the arguments (an unknown role) is the caller's to read; a failure of the storage is not.
+        if error.status < 500 {
+            UserRefusal {
+                status: StatusCode::from_u16(error.status).unwrap_or(StatusCode::BAD_REQUEST),
+                code: error.code.to_string(),
+                message: error.message,
+            }
+        } else {
+            tracing::warn!(code = error.code, message = %error.message, "/_test/user failed");
+            UserRefusal {
+                status: StatusCode::INTERNAL_SERVER_ERROR,
+                code: "server_error".to_string(),
+                message: "the user was not made".to_string(),
+            }
+        }
+    };
+    let id = random::ulid(auth.timer().now_ms()).map_err(refuse)?;
+    let password = random::token("Pw-").map_err(refuse)?;
+    let create = UserCreate {
+        email: format!("{}@example.test", id.to_ascii_lowercase()),
+        id: Some(id.clone()),
+        name: None,
+        username: None,
+        role,
+        superuser,
+        password: Some(password.to_string()),
+        password_hash: None,
+        invite: None,
+    };
+    let actor = Actor::System;
+    ops::user_create(auth, &actor, create).await.map_err(refuse)?;
+    let session_auth = auth.clone();
+    let answer = tokio::task::spawn_blocking(move || ops::session_token(&session_auth, &actor, &id, false))
+        .await
+        .map_err(|error| refuse(AuthError::storage(format!("the session task failed: {error}"))))?
+        .map_err(refuse)?;
+    Ok(NewUser { id: answer.user.id, token: answer.access_token })
 }
 
 /// The most rounds that `/_test/jobs-idle` waits (`until_quiet`).
@@ -195,13 +268,15 @@ async fn until_quiet<C: Future<Output = ()>, J: Future<Output = ()>>(
 }
 
 /// The control routes, all `POST` with a JSON body: `/_test/settled` and `/_test/jobs-idle` answer `{}` when they hold,
-/// `/_test/clock` `{"advanceMs": n}` (n of 0 or more) answers `{"now": ms}`. Each route is behind [`control_guard`].
+/// `/_test/clock` `{"advanceMs": n}` (n of 0 or more) answers `{"now": ms}`, `/_test/user` `{"role": r, "superuser"?: b}`
+/// answers `{"id", "token"}` (a new user and an access token of its session). Each route is behind [`control_guard`].
 /// `port` is the port that the server listens on.
 pub fn control_router(control: Arc<dyn Control>, port: u16) -> Router {
     Router::new()
         .route("/_test/settled", post(settled))
         .route("/_test/jobs-idle", post(jobs_idle))
         .route("/_test/clock", post(clock))
+        .route("/_test/user", post(user))
         .layer(middleware::from_fn_with_state(port, guard))
         .with_state(control)
 }
@@ -278,6 +353,24 @@ async fn clock(State(control): State<Arc<dyn Control>>, Json(body): Json<ClockBo
             let error = json!({"error": {"code": "bad_request", "message": "advanceMs would overflow the clock: it did not move"}});
             (StatusCode::BAD_REQUEST, Json(error)).into_response()
         }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UserBody {
+    role: String,
+    #[serde(default)]
+    superuser: bool,
+}
+
+/// `{"role": "member", "superuser": false}`: a new user and an access token of a new session of it. The route is behind
+/// [`control_guard`] like the others, and it exists only in `test-server`, whose database is its own temporary one, so a
+/// superuser that it makes exists only there (ruling 25).
+async fn user(State(control): State<Arc<dyn Control>>, Json(body): Json<UserBody>) -> Response {
+    match control.user(body.role, body.superuser).await {
+        Ok(made) => Json(json!({"id": made.id, "token": made.token})).into_response(),
+        Err(refusal) => (refusal.status, Json(json!({"error": {"code": refusal.code, "message": refusal.message}}))).into_response(),
     }
 }
 
