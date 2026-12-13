@@ -34,6 +34,48 @@ pub fn open_with_flags(path: impl AsRef<Path>, flags: OpenFlags) -> rusqlite::Re
     strict(Connection::open_with_flags(path, flags)?)
 }
 
+/// A connection that reads `file` and changes nothing on disk (the rules of 1e-1 ruling 38). With no `-wal` file (a
+/// database that closed cleanly) it is read-only and `immutable`: SQLite makes no `-wal` or `-shm` file. With a `-wal`
+/// file the frames must be read: it is read-write with no create, `query_only`, no checkpoint at close, and, when there
+/// is no `-shm` file, an exclusive lock with the index in the heap (so no `-shm` file is made). With a `-shm` file
+/// (a server runs) the index is shared and a reader sees each new commit. It sets `trusted_schema = OFF` and
+/// `SQLITE_DBCONFIG_DEFENSIVE`.
+///
+/// # Errors
+///
+/// The file cannot be opened, or a setting cannot be changed.
+pub fn open_unchanged(file: &Path) -> rusqlite::Result<Connection> {
+    let mut wal = file.as_os_str().to_os_string();
+    wal.push("-wal");
+    let conn = if std::fs::symlink_metadata(&wal).is_err() {
+        let mut uri = String::from("file:");
+        for byte in file.as_os_str().as_encoded_bytes() {
+            if byte.is_ascii_alphanumeric() || b"/-_.".contains(byte) {
+                uri.push(char::from(*byte));
+            } else {
+                uri.push_str(&format!("%{byte:02X}"));
+            }
+        }
+        uri.push_str("?immutable=1");
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        open_with_flags(uri, flags)?
+    } else {
+        let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let conn = open_with_flags(file, flags)?;
+        conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
+        let mut shm = file.as_os_str().to_os_string();
+        shm.push("-shm");
+        if std::fs::symlink_metadata(&shm).is_err() {
+            conn.execute_batch("PRAGMA locking_mode = EXCLUSIVE")?;
+        }
+        conn.execute_batch("PRAGMA query_only = ON")?;
+        conn
+    };
+    conn.set_db_config(DbConfig::SQLITE_DBCONFIG_TRUSTED_SCHEMA, false)?;
+    conn.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)?;
+    Ok(conn)
+}
+
 /// Opens a new database in memory.
 ///
 /// # Errors

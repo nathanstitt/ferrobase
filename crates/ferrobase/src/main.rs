@@ -354,6 +354,13 @@ enum Command {
         #[command(subcommand)]
         command: ferrobase::config_command::ConfigCommand,
     },
+    /// Print the lines of the log database of --data (`<data>/db/logs.sqlite`, written by `serve`): the newest --limit
+    /// lines that match, oldest first. --level is the lowest level (error, warn, info, debug, trace); --since is `30s`,
+    /// `15m`, `2h`, `7d` or an RFC 3339 time; --grep is a plain text in the message or the fields. It works beside a
+    /// running server, and it makes and changes nothing. Control characters are printed escaped. Exit 0: done, also with
+    /// no line. Exit 1: `error:` on stderr (no log database, a file that others can read, a bad --since); with --json
+    /// stdout holds {"ok": false, "error": {code, message}}. Exit 2: a usage error.
+    Logs(ferrobase::logs_command::LogsArgs),
     /// Over-the-air updates of native apps: the update store of a data directory. Each command takes only the lock
     /// of the store, so it works beside a running server. Exit 0: one result line, or with --json one JSON object.
     /// Exit 1: `error:` on stderr; with --json stdout holds `{"error": {code, message}}`. Exit 2: a usage error.
@@ -746,6 +753,7 @@ impl Command {
             Command::Data { command: DataCommand::NewId { json, .. } | DataCommand::Reindex { json, .. } } => *json,
             Command::Dev { command: Some(DevCommand::Device { json, .. } | DevCommand::Trust { json, .. }), .. } => *json,
             Command::Auth { command } => command.json(),
+            Command::Logs(args) => args.json,
             _ => false,
         }
     }
@@ -784,6 +792,7 @@ impl Command {
             | Command::TestServer { .. }
             | Command::Ota { .. }
             | Command::Config { .. }
+            | Command::Logs(_)
             | Command::Auth { .. } => "warn",
         }
     }
@@ -1289,6 +1298,7 @@ async fn run(command: Command, lan: Option<ferrobase::dev::lan::Lan>) -> anyhow:
         }
         Command::Auth { command } => ferrobase::auth_command::run(command).await,
         Command::Config { command } => ferrobase::config_command::run(command, ferrobase::serve_settings::registry()?).await,
+        Command::Logs(args) => Ok(ferrobase::logs_command::run(&args)),
         Command::Types { app } => ferrobase::types_command::run(&app).await,
         Command::Schema { command: SchemaCommand::Print { app, package, core, pretty } } => match (app, package) {
             (Some(app), Some(package)) if !core => migrate::print_schema(&app, &package, pretty).await,

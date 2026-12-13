@@ -309,38 +309,9 @@ pub fn stored_value_for_tests(data: &Path, key: &str) -> Zeroizing<String> {
     text_of(plain, key).expect("text")
 }
 
-/// A connection that reads `file` and changes nothing on disk. With no `-wal` file (a database that closed cleanly) it
-/// is read-only and `immutable`: SQLite makes no `-wal` or `-shm` file. With a `-wal` file (a crash left frames in it)
-/// the frames must be read: it is read-write with no create, `query_only`, the shared-memory index in the heap (no
-/// `-shm` file) and no checkpoint at close, so the database and the `-wal` file stay as they are.
+/// A connection that reads `file` and changes nothing on disk (see `open_unchanged`).
 fn open_for_listing(file: &Path) -> rusqlite::Result<rusqlite::Connection> {
-    use rusqlite::OpenFlags;
-    let mut wal = file.as_os_str().to_os_string();
-    wal.push("-wal");
-    if std::fs::symlink_metadata(&wal).is_err() {
-        let mut uri = String::from("file:");
-        for byte in file.as_os_str().as_encoded_bytes() {
-            if byte.is_ascii_alphanumeric() || b"/-_.".contains(byte) {
-                uri.push(char::from(*byte));
-            } else {
-                uri.push_str(&format!("%{byte:02X}"));
-            }
-        }
-        uri.push_str("?immutable=1");
-        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-        return ferrobase_data::connection::open_with_flags(uri, flags);
-    }
-    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-    let conn = ferrobase_data::connection::open_with_flags(file, flags)?;
-    conn.set_db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
-    // With a `-shm` file (a server runs) the index is shared and nothing is made; with none, the index stays in the heap.
-    let mut shm = file.as_os_str().to_os_string();
-    shm.push("-shm");
-    if std::fs::symlink_metadata(&shm).is_err() {
-        conn.execute_batch("PRAGMA locking_mode = EXCLUSIVE")?;
-    }
-    conn.execute_batch("PRAGMA query_only = ON")?;
-    Ok(conn)
+    ferrobase_data::connection::open_unchanged(file)
 }
 
 /// The keys and times of `_secrets` with no master key and no write (spec ruling 38): a read-only (`query_only`)

@@ -64,6 +64,8 @@ ferrobase-auth = { path = "../ferrobase-auth" }
 ferrobase-mail = { path = "../ferrobase-mail" }
 # The layers of the settings and the registry of their keys.
 ferrobase-config = { path = "../ferrobase-config" }
+# `ferrobase logs` reads the log database.
+ferrobase-log = { path = "../ferrobase-log" }
 rusqlite.workspace = true
 # `--fetch-allow-cidr`: the type of the ranges of the flag.
 ipnet.workspace = true
@@ -132,6 +134,8 @@ ferrobase-build = { path = "../ferrobase-build", features = ["test-support"] }
 ferrobase-auth = { path = "../ferrobase-auth", features = ["test-support"] }
 # `tests/mail_smtp.rs`: the SMTP sink.
 ferrobase-mail = { path = "../ferrobase-mail", features = ["test-support"] }
+# `tests/logs_cli.rs`: a log database that a delivery with a test clock fills.
+ferrobase-log = { path = "../ferrobase-log", features = ["test-support"] }
 # The hidden test flags of `serve` for `tests/serve.rs`, and the test hooks of the binary that the tests run.
 ferrobase = { path = ".", features = ["test-support"] }
 # The tests of the development CA verify a chain with the CA as the only trust anchor.

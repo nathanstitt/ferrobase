@@ -18,6 +18,7 @@ pub mod fingerprint_command;
 pub mod hermesc;
 mod http;
 pub mod log_format;
+pub mod logs_command;
 pub mod mail_service;
 pub mod mail_settings;
 pub mod memory;

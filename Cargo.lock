@@ -1485,6 +1485,7 @@ dependencies = [
  "ferrobase-config",
  "ferrobase-data",
  "ferrobase-js",
+ "ferrobase-log",
  "ferrobase-mail",
  "ferrobase-migrate",
  "ferrobase-sync",

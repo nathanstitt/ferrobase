@@ -132,11 +132,11 @@ pub(crate) struct Opened {
     pub(crate) notes: Vec<Note>,
 }
 
-fn file_error(path: &Path, rule: &'static str) -> LogError {
+pub(crate) fn file_error(path: &Path, rule: &'static str) -> LogError {
     LogError::File { path: path.to_path_buf(), rule }
 }
 
-fn sqlite_error(path: &Path, error: &rusqlite::Error) -> LogError {
+pub(crate) fn sqlite_error(path: &Path, error: &rusqlite::Error) -> LogError {
     LogError::Sqlite { path: path.to_path_buf(), message: error.to_string() }
 }
 
