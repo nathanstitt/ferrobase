@@ -128,6 +128,8 @@ ferrobase-build = { path = "../ferrobase-build", features = ["test-support"] }
 # The binary of these tests is built with the test helpers of auth and without its test routes, as the binary
 # `ferrobase-test` is (`static_files.rs`, `the_binary_has_no_test_route`).
 ferrobase-auth = { path = "../ferrobase-auth", features = ["test-support"] }
+# `tests/mail_smtp.rs`: the SMTP sink.
+ferrobase-mail = { path = "../ferrobase-mail", features = ["test-support"] }
 # The hidden test flags of `serve` for `tests/serve.rs`, and the test hooks of the binary that the tests run.
 ferrobase = { path = ".", features = ["test-support"] }
 # The tests of the development CA verify a chain with the CA as the only trust anchor.

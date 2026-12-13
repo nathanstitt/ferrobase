@@ -89,6 +89,13 @@ fn recheck(address: &Address) -> Result<(), MessageError> {
     parse_address(address.as_ref()).map(|_| ())
 }
 
+/// 16 random bytes for the Message-ID of `build`; `None` when the system has no random source.
+pub fn random_id() -> Option<[u8; 16]> {
+    let mut id = [0u8; 16];
+    getrandom::fill(&mut id).ok()?;
+    Some(id)
+}
+
 fn hex(bytes: &[u8; 16]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }

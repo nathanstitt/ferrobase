@@ -8,7 +8,7 @@ publish = false
 
 [features]
 # The SMTP sink for tests (Task 3 of part 1e-3).
-test-support = ["dep:tokio-rustls", "dep:rustls"]
+test-support = ["dep:tokio-rustls"]
 
 [dependencies]
 minijinja.workspace = true
@@ -16,7 +16,13 @@ serde_json.workspace = true
 thiserror.workspace = true
 lettre.workspace = true
 tokio.workspace = true
-rustls = { workspace = true, optional = true }
+# The roots of a private CA (`Roots::Only`), the random Message-ID, the password type, and the `debug` line of a send.
+rustls-pki-types.workspace = true
+getrandom.workspace = true
+zeroize.workspace = true
+tracing.workspace = true
+# A failed handshake of `lettre` is told from a failed connect by the `rustls` error in its source chain.
+rustls.workspace = true
 tokio-rustls = { workspace = true, optional = true }
 
 [dev-dependencies]

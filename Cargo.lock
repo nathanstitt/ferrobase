@@ -1433,6 +1433,7 @@ dependencies = [
  "ferrobase-config",
  "ferrobase-data",
  "ferrobase-js",
+ "ferrobase-mail",
  "ferrobase-migrate",
  "ferrobase-sync",
  "ferrobase-testlog",
@@ -1639,6 +1640,7 @@ name = "ferrobase-mail"
 version = "0.0.1"
 dependencies = [
  "ferrobase-mail",
+ "getrandom 0.4.3",
  "lettre",
  "minijinja",
  "rcgen",
@@ -1649,6 +1651,8 @@ dependencies = [
  "thiserror",
  "tokio",
  "tokio-rustls",
+ "tracing",
+ "zeroize",
 ]
 
 [[package]]

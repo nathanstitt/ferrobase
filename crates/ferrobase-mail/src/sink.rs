@@ -91,6 +91,8 @@ struct Shared {
     /// The most sessions that were open at one time.
     most: watch::Sender<usize>,
     gate: watch::Sender<Gate>,
+    /// A user and password that `set_auth` put in place of `options.auth`.
+    auth: Mutex<Option<(String, String)>>,
 }
 
 fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -171,6 +173,7 @@ impl SmtpSink {
             open: Mutex::new(0),
             most: watch::channel(0).0,
             gate: watch::channel(Gate::default()).0,
+            auth: Mutex::new(None),
         });
         let task = tokio::spawn(accept_loop(listener, shared.clone()));
         Ok(SmtpSink { port, shared, task })
@@ -179,6 +182,11 @@ impl SmtpSink {
     /// The port of the listener.
     pub fn port(&self) -> u16 {
         self.port
+    }
+
+    /// From now on the sink takes this user and password (a server whose password was changed).
+    pub fn set_auth(&self, user: &str, password: &str) {
+        *locked(&self.shared.auth) = Some((user.to_owned(), password.to_owned()));
     }
 
     /// The messages that the sink took, in order.
@@ -461,7 +469,7 @@ impl Session {
     }
 
     async fn authenticate(&mut self, words: Vec<&str>) -> io::Result<()> {
-        let Some(expected) = self.shared.options.auth.clone() else {
+        let Some(expected) = locked(&self.shared.auth).clone().or_else(|| self.shared.options.auth.clone()) else {
             return self.say("502 AUTH is not offered").await;
         };
         if !self.greeted || self.auth.is_some() {
