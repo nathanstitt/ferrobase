@@ -12,6 +12,7 @@ mod support;
 mod data_support;
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use ferrobase_data::{Database, Durability, Options, PackageName, Schema};
@@ -42,11 +43,16 @@ fn schema() -> Schema {
 struct RecordingMail {
     requests: Mutex<Vec<AppMailRequest>>,
     answers: Mutex<VecDeque<Result<AppMailSent, AppMailRefusal>>>,
+    /// While true, a send never ends (its call ends first and drops it).
+    hold: AtomicBool,
 }
 
 impl AppMail for RecordingMail {
     fn send(&self, request: AppMailRequest) -> AppMailFuture {
         self.requests.lock().unwrap_or_else(PoisonError::into_inner).push(request);
+        if self.hold.load(Ordering::SeqCst) {
+            return Box::pin(std::future::pending());
+        }
         let answer = self
             .answers
             .lock()
@@ -250,6 +256,8 @@ async fn not_in_a_transaction_a_hook_or_the_load() {
     let load = start_pool("await mail.send({ to: 'a@b.example', subject: 's', text: 't' })\njobs.define('j', () => 1)\n", &timer);
     let Err(error) = load else { panic!("a module that calls mail.send at its load started") };
     assert!(error.to_string().contains("mail.send does not work here"), "{error}");
+    // A load error is text, with no code: the refusal is the one that `unavailable` throws (the code `unavailable_here`).
+    assert!(error.to_string().contains("at unavailable ("), "the load refusal is the unavailable_here error: {error}");
     let twin = start_pool("jobs.define('j', () => 1)\n", &timer);
     assert!(twin.is_ok(), "twin: the same module with no call starts");
 }
@@ -305,4 +313,72 @@ async fn no_mail_service() {
         false,
     );
     assert_eq!(server.json("j", "{}").await, json!("unavailable_here:mail needs a server"));
+}
+
+/// R1: a value in `data` that is not JSON, a getter, a hole, a lone surrogate and an option that the API does not have are
+/// `invalid_request`, and no app code runs while `data` is copied.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn data_and_options_that_are_refused() {
+    let server = server(
+        r"
+        const attempt = async (extra) => {
+            try { await mail.send({ to: 'a@b.example', template: 't', ...extra }); return 'sent' } catch (error) { return `${error.name}:${error.code}` }
+        }
+        const deep = (levels) => { let value = 1; for (let i = 0; i < levels; i++) value = { value }; return value }
+        jobs.define('data', async () => {
+            let ran = 0
+            const cycle = {}
+            cycle.self = cycle
+            const out = [
+                await attempt({ data: { f() {} } }),
+                await attempt({ data: cycle }),
+                await attempt({ data: deep(70) }),
+                await attempt({ data: { get x() { ran += 1; return 1 } } }),
+                await attempt({ data: { s: '\ud800' } }),
+                await attempt({ data: { u: undefined } }),
+                await attempt({ data: { d: new Date(0) } }),
+                await attempt({ data: { n: NaN } }),
+            ]
+            Array.prototype[0] = 'polluted'
+            try { out.push(await attempt({ data: { list: [, 1] } })) } finally { delete Array.prototype[0] }
+            return [out, ran]
+        })
+        jobs.define('options', async () => [
+            await attempt({ cc: 'x@y.example' }),
+            await attempt({ bcc: 'x@y.example' }),
+            await attempt({ from: 'x@y.example' }),
+            await attempt({ headers: {} }),
+        ])
+        jobs.define('twin', async () => [await attempt({ data: deep(60) }), await attempt({ data: { list: [1, 'a', null, true] } })])
+        ",
+    );
+    let refused = "FerrobaseError:invalid_request";
+    assert_eq!(server.json("data", "{}").await, json!([vec![refused; 9], 0]));
+    assert!(server.mail.recorded().is_empty(), "a refused send recorded nothing");
+    assert_eq!(server.json("options", "{}").await, json!(vec![refused; 4]));
+    assert!(server.mail.recorded().is_empty());
+    assert_eq!(server.json("twin", "{}").await, json!(["sent", "sent"]));
+    assert_eq!(server.mail.recorded().len(), 2);
+}
+
+/// R2: a call has as many sends in flight as it has fetches (8); the one past is `limit_exceeded`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sends_in_flight_are_capped_in_one_call() {
+    let server = server(
+        r"
+        const options = { to: 'a@b.example', subject: 's', text: 't' }
+        jobs.define('j', async () => {
+            const held = []
+            for (let i = 0; i < 8; i++) held.push(mail.send(options))
+            try { await mail.send(options); return 'sent' } catch (error) { return `${error.code}` }
+        })
+        jobs.define('twin', async () => { await mail.send(options); return 'sent' })
+        ",
+    );
+    server.mail.hold.store(true, Ordering::SeqCst);
+    assert_eq!(server.json("j", "{}").await, json!("limit_exceeded"));
+    assert_eq!(server.mail.recorded().len(), 8, "the ninth never reached the service");
+    // The twin: with nothing held, the permits of the ended call are free and a send works.
+    server.mail.hold.store(false, Ordering::SeqCst);
+    assert_eq!(server.json("twin", "{}").await, json!("sent"));
 }

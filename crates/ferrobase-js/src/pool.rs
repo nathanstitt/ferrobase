@@ -9,8 +9,6 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use ferrobase_data::files::Files;
-
-use crate::mail::AppMail;
 use ferrobase_data::{
     Authority, Busy, Commit, Database, DbError, HookCall, HookInput, HookKind, HookLimits, HookReply, HookSession, HookTable, HookTimer,
     Limit, Op, Operation, Origin, Row, Schema, ServerCode, SystemTimer, TxReply, TxRequest, TxServer, User, WriteError, write_error,
@@ -19,6 +17,7 @@ use ferrobase_data::{
 use crate::after::{self, Backlog};
 use crate::egress::{Egress, EgressSettings};
 use crate::lease::{Lease, NoRuntime};
+use crate::mail::AppMail;
 use crate::queue::{Changes, Grant, Kind, Queue};
 use crate::shared::{self, ThreadStart, Threads};
 #[cfg(feature = "test-support")]

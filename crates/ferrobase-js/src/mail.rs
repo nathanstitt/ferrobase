@@ -149,7 +149,10 @@ fn content(json: &Value) -> Result<AppMailContent, String> {
             None => Value::Object(serde_json::Map::new()),
             Some(text) => {
                 let text = sized("data", text, 0, MAX_DATA_BYTES)?;
-                serde_json::from_str::<Value>(&text).ok().filter(Value::is_object).ok_or_else(|| invalid("data is a JSON object"))?
+                serde_json::from_str::<Value>(&text)
+                    .ok()
+                    .filter(Value::is_object)
+                    .ok_or_else(|| invalid("data is a JSON object of well-formed text"))?
             }
         };
         return Ok(AppMailContent::Template { name, data });
@@ -186,10 +189,83 @@ fn sent_answer(sent: &AppMailSent) -> String {
 pub(crate) fn prepare(text: &str, context: &SideContext) -> Result<Work, String> {
     let Some(mail) = context.mail.clone() else { return Err(unavailable()) };
     let request = read(text)?;
+    // A call has as many sends in flight as it has fetches (the same permits); a send waits on the network, so one past
+    // the cap is refused at once, and the parsed request is not parked in Rust outside the memory limit of the call.
+    let permit = context.fetches.clone().try_acquire_owned().map_err(|_| {
+        error_message("limit_exceeded", "a call has too many mails or fetches in flight: wait for one to end before the next mail")
+    })?;
     Ok(Box::pin(async move {
+        let _held = permit;
         match mail.send(request).await {
             Ok(sent) => sent_answer(&sent),
             Err(refusal) => error_message(refusal.code, &refusal.message),
         }
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    /// The refusal of the request `request`: its `error.message`; the request must be refused with `invalid_request`.
+    fn refusal(request: &Value) -> String {
+        let Err(answer) = read(&request.to_string()) else { panic!("the request was accepted: {request}") };
+        let answer: Value = serde_json::from_str(&answer).unwrap();
+        assert_eq!(answer["error"]["code"], "invalid_request", "{answer}");
+        answer["error"]["message"].as_str().unwrap().to_string()
+    }
+
+    fn given() -> Value {
+        json!({ "to": "a@b.example", "subject": "s", "text": "t" })
+    }
+
+    #[test]
+    fn a_good_request_is_read_and_each_bad_one_is_refused_with_the_name_of_the_field() {
+        let request = read(&given().to_string()).unwrap();
+        assert_eq!(request.to, "a@b.example");
+        assert_eq!(request.content, AppMailContent::Given { subject: "s".into(), text: "t".into(), html: None });
+        let with = |field: &str, value: Value| {
+            let mut request = given();
+            request[field] = value;
+            request
+        };
+        assert!(refusal(&with("to", json!(5))).contains("to is a text"));
+        assert!(refusal(&json!({ "subject": "s", "text": "t" })).contains("to is required"));
+        assert!(refusal(&with("replyTo", json!("r".repeat(255)))).contains("replyTo"));
+        assert!(refusal(&with("subject", json!(""))).contains("subject"));
+        assert!(refusal(&with("text", json!("x".repeat(MAX_BODY_BYTES + 1)))).contains("text"));
+        assert!(refusal(&with("html", json!("x".repeat(MAX_BODY_BYTES + 1)))).contains("html"));
+        assert!(refusal(&with("data", json!("{}"))).contains("data goes with a template"));
+        assert!(refusal(&with("template", json!("t"))).contains("a template takes no"));
+        assert!(refusal(&json!({ "to": "a@b.example", "subject": "s" })).contains("a subject and a text"));
+        assert!(refusal(&json!({ "to": "a@b.example", "html": "<p>" })).contains("a subject and a text"));
+        // The twins: the largest sizes are accepted.
+        assert!(read(&with("text", json!("x".repeat(MAX_BODY_BYTES))).to_string()).is_ok());
+        assert!(read(&with("replyTo", json!("r".repeat(MAX_ADDRESS_BYTES))).to_string()).is_ok());
+    }
+
+    #[test]
+    fn data_is_a_json_object_of_at_most_64_kib() {
+        let with_data = |data: Value| json!({ "to": "a@b.example", "template": "t", "data": data });
+        for not_an_object in ["[1]", "1", "\"x\"", "null", "{", ""] {
+            let message = refusal(&with_data(json!(not_an_object)));
+            assert!(message.contains("data is a JSON object"), "{not_an_object}: {message}");
+        }
+        assert!(refusal(&with_data(json!(format!("{{\"k\":\"{}\"}}", "x".repeat(MAX_DATA_BYTES))))).contains("data is at most"));
+        assert!(refusal(&with_data(json!(5))).contains("data is a text"));
+        assert!(refusal(&json!({ "to": "a@b.example", "template": "Bad Name" })).contains("template"));
+        // The twin: an object and no data at all.
+        assert!(read(&with_data(json!("{\"a\":[1]}")).to_string()).is_ok());
+        let none = read(&json!({ "to": "a@b.example", "template": "t" }).to_string()).unwrap();
+        assert_eq!(none.content, AppMailContent::Template { name: "t".into(), data: json!({}) });
+    }
+
+    #[test]
+    fn debug_prints_no_address_and_no_content() {
+        let request = read(&given().to_string()).unwrap();
+        let text = format!("{request:?}");
+        assert!(!text.contains("a@b.example") && !text.contains("\"s\"") && !text.contains("\"t\""), "{text}");
+    }
 }
