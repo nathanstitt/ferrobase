@@ -218,6 +218,8 @@ declare module 'react-native/Libraries/Core/Devtools/getDevServer' {
 
 declare module 'one' {
     export const createApp: unknown
+    /** The `One` object of the package (its `Updates` member is read at run time by `dev_shell.js`). */
+    export const One: unknown
 }
 /**
  * Dev mode only: `@ferrobase/client` calls it when it opens a sync connection; the dev runtime sets it, and reloads the
