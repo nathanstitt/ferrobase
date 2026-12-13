@@ -104,6 +104,12 @@ impl Default for PoolSettings {
 }
 
 impl PoolSettings {
+    /// The calls of `stream` routes at one time: a quarter of `route_calls`, at least 1.
+    #[must_use]
+    pub fn stream_route_calls(&self) -> usize {
+        (self.route_calls / 4).max(1)
+    }
+
     /// Half of the places of the shared threads, at least 1: the default of `after_calls` and of `route_calls`.
     #[must_use]
     pub fn half_of_the_places(&self) -> usize {
@@ -558,7 +564,7 @@ impl Pool {
                 shared_threads,
                 &generation,
                 settings.places_of_a_thread(),
-                (settings.after_calls, settings.route_calls),
+                (settings.after_calls, settings.route_calls, settings.stream_route_calls()),
                 shared_start(&settings),
             ),
             generations: Mutex::new(vec![Arc::downgrade(&generation)]),
@@ -1058,6 +1064,12 @@ impl Pool {
             shared::PlaceWait::Place(place) => Some(place),
             shared::PlaceWait::Closed | shared::PlaceWait::Gone => None,
         }
+    }
+
+    /// The route calls at one time (`PoolSettings::route_calls`): the HTTP side caps the bytes that wait for a place by it.
+    #[must_use]
+    pub fn route_calls(&self) -> usize {
+        self.settings.route_calls
     }
 
     /// The limit of an `after` hook run and of a job step (`PoolSettings::call_limit`): the `limit` of their `TopCall`.

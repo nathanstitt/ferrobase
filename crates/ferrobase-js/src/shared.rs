@@ -33,6 +33,9 @@ pub enum Class {
     Job,
     /// A route call: at most `PoolSettings::route_calls` at one time.
     Route,
+    /// A call of a route with `stream`: a route call that also counts against `PoolSettings::stream_route_calls` (a
+    /// quarter of the route calls, at least 1), so that streams cannot take the places of the normal routes.
+    StreamRoute,
 }
 
 impl Class {
@@ -42,7 +45,13 @@ impl Class {
             Class::After => 0,
             Class::Job => 1,
             Class::Route => 2,
+            Class::StreamRoute => 3,
         }
+    }
+
+    /// True for a route call, of a normal route or of a `stream` route.
+    fn is_route(self) -> bool {
+        matches!(self, Class::Route | Class::StreamRoute)
     }
 }
 
@@ -303,13 +312,15 @@ struct State {
     slots: Slots,
     /// The callers of `place` that wait.
     waiting: usize,
-    /// The calls of each class (`After`, `Job`, `Route`) that wait to start again, at the head of their class: their
-    /// thread ended before it started them.
-    head: [usize; 3],
+    /// The calls of each class (`After`, `Job`, `Route`, `StreamRoute`) that wait to start again, at the head of their
+    /// class: their thread ended before it started them.
+    head: [usize; 4],
     /// The places that `after` runs hold.
     after: usize,
-    /// The places that route calls hold.
+    /// The places that route calls hold (`Route` and `StreamRoute`).
     route: usize,
+    /// The places that calls of `stream` routes hold.
+    route_stream: usize,
     /// The id of the next place.
     next_place: u64,
     /// The places whose call has not started (no `Started` event seen yet): their slot and class.
@@ -420,6 +431,8 @@ pub(crate) struct Threads {
     after_calls: usize,
     /// The places that route calls take at most.
     route_calls: usize,
+    /// The places that calls of `stream` routes take at most.
+    stream_calls: usize,
     /// How a new thread starts.
     start: ThreadStart,
 }
@@ -439,7 +452,7 @@ impl Threads {
         threads: Vec<RuntimeThread>,
         generation: &Arc<Generation>,
         places: usize,
-        (after_calls, route_calls): (usize, usize),
+        (after_calls, route_calls, stream_calls): (usize, usize, usize),
         start: ThreadStart,
     ) -> Threads {
         let mut slots = Slots::default();
@@ -450,9 +463,10 @@ impl Threads {
             state: Mutex::new(State {
                 slots,
                 waiting: 0,
-                head: [0, 0, 0],
+                head: [0, 0, 0, 0],
                 after: 0,
                 route: 0,
+                route_stream: 0,
                 next_place: 0,
                 unstarted: HashMap::new(),
                 reserved: HashSet::new(),
@@ -469,6 +483,7 @@ impl Threads {
             places,
             after_calls,
             route_calls,
+            stream_calls,
             start,
         }
     }
@@ -570,7 +585,10 @@ impl Threads {
         if class == Class::After && state.after >= self.after_calls {
             return None;
         }
-        if class == Class::Route && state.route >= self.route_calls {
+        if class.is_route() && state.route >= self.route_calls {
+            return None;
+        }
+        if class == Class::StreamRoute && state.route_stream >= self.stream_calls {
             return None;
         }
         let mut best: Option<(usize, usize)> = None;
@@ -645,8 +663,11 @@ impl Drop for Place {
             if self.class == Class::After {
                 state.after = state.after.saturating_sub(1);
             }
-            if self.class == Class::Route {
+            if self.class.is_route() {
                 state.route = state.route.saturating_sub(1);
+            }
+            if self.class == Class::StreamRoute {
+                state.route_stream = state.route_stream.saturating_sub(1);
             }
             state.unstarted.remove(&self.id);
             // A count at the head that no wait took over (the future of the call was dropped) is given back.
@@ -774,8 +795,11 @@ async fn wait_for_place<'a>(shared: &'a Arc<Shared>, class: Class, mut waiting: 
                 if class == Class::After {
                     state.after += 1;
                 }
-                if class == Class::Route {
+                if class.is_route() {
                     state.route += 1;
+                }
+                if class == Class::StreamRoute {
+                    state.route_stream += 1;
                 }
                 let id = state.next_place;
                 state.next_place += 1;
@@ -1150,7 +1174,7 @@ impl Place {
                     };
                     // An `after` run stays on the generation of its commit (the ruling after review 6 of 3a), and a route
                     // call on the generation whose table it matched (ruling 31); a job goes to the current generation.
-                    let only = matches!(class, Class::After | Class::Route).then_some(self.generation.number);
+                    let only = (class == Class::After || class.is_route()).then_some(self.generation.number);
                     drop(self);
                     let next = async {
                         #[cfg(feature = "test-support")]

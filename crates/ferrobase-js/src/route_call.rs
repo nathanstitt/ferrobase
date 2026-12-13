@@ -415,9 +415,10 @@ fn report(error: &CallError) {
 }
 
 impl Pool {
-    /// Waits for a place of the class `Route`: at most `wait`. A held timer holds the wait (a test).
-    async fn route_place(self: &Arc<Self>, wait: Duration, generation: u64) -> Option<Place> {
-        let place = self.place_in(Class::Route, generation);
+    /// Waits for a place of the class `Route` (`StreamRoute` for a route with `stream`): at most `wait`. A held timer holds
+    /// the wait (a test).
+    async fn route_place(self: &Arc<Self>, wait: Duration, generation: u64, stream: bool) -> Option<Place> {
+        let place = self.place_in(if stream { Class::StreamRoute } else { Class::Route }, generation);
         if wait.is_zero() {
             return tokio::time::timeout(Duration::ZERO, place).await.ok().flatten();
         }
@@ -441,7 +442,7 @@ impl Pool {
             return error_response(401, "invalid_token", "sign in to use this route", None, None);
         }
         // A route request runs on the generation whose table it matched, or not at all (ruling 31, C1).
-        let Some(place) = self.route_place(limits.wait, generation).await else {
+        let Some(place) = self.route_place(limits.wait, generation, entry.stream).await else {
             return busy("server_busy", "the server is busy; send the request again");
         };
         // The place keeps the thread of the generation from here on.

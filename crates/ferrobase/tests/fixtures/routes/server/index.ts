@@ -46,6 +46,9 @@ routes.post('/upload', async (request) => {
     return Response.json({ bytes: body.byteLength })
 })
 
+// A stream route that answers at once and never reads its body.
+routes.post('/ignore', async () => new Response('ignored'), { stream: true })
+
 // A route that reads its body as a stream: its limit is the one of the stream routes.
 routes.post(
     '/stream-upload',

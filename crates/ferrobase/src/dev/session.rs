@@ -1052,15 +1052,16 @@ impl DevSession {
     pub fn router(&self) -> Router {
         let shared = self.shared.clone();
         let port = shared.port;
-        let routes = routes_http::router(Arc::new(routes_http::RouteService {
-            pool: Box::new({
+        let routes = routes_http::router(Arc::new(routes_http::RouteService::new(
+            Box::new({
                 let pool = shared.pool.clone();
                 move || pool.read().unwrap_or_else(PoisonError::into_inner).clone()
             }),
-            caller: Arc::new(routes_http::NoCallers),
-            settings: routes_http::RouteSettings::standard(self.settings.server_code.call_limit),
-            origin: format!("http://127.0.0.1:{port}"),
-        }));
+            Arc::new(routes_http::NoCallers),
+            routes_http::RouteSettings::standard(self.settings.server_code.call_limit),
+            format!("http://127.0.0.1:{port}"),
+            Arc::new(ferrobase_data::SystemClock),
+        )));
         Router::new()
             .merge(routes)
             .route(

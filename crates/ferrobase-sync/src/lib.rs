@@ -2,6 +2,7 @@
 //! and a [`server::Hub`] that serves a `ferrobase_data::Database` to clients and fans each commit out to them.
 mod aggregates;
 mod expand;
+pub mod head_timeout;
 mod keys;
 pub mod limits;
 pub mod matching;

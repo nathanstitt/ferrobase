@@ -78,6 +78,8 @@ ferrobase-build = { path = "../ferrobase-build", features = ["test-support"] }
 # The hidden test flags of `serve` for `tests/serve.rs`, and the test hooks of the binary that the tests run.
 ferrobase = { path = ".", features = ["test-support"] }
 proptest.workspace = true
+# The paused clock of the unit tests of the body limits in `src/routes_http.rs`.
+tokio = { workspace = true, features = ["test-util"] }
 
 # `tests/serve.rs` sends SIGTERM to the server (`nix::sys::signal::kill`).
 [target.'cfg(unix)'.dev-dependencies]

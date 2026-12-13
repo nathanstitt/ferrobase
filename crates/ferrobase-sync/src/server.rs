@@ -880,15 +880,11 @@ pub fn router(hub: Arc<Hub>) -> Router {
 /// until the peer acknowledges the one before it, and a peer that delays its acknowledgement (Linux: up to 40 ms)
 /// holds that frame for the whole delay: a client waits about 40 ms for a frame that was ready at once.
 ///
-/// The type is named, so that a router served on it can ask for `ConnectInfo<SocketAddr>` (axum has that impl for
-/// `TapIo`, not for an opaque listener).
-pub fn listener(tcp: tokio::net::TcpListener) -> axum::serve::TapIo<tokio::net::TcpListener, fn(&mut tokio::net::TcpStream)> {
-    fn no_delay(socket: &mut tokio::net::TcpStream) {
-        if let Err(error) = socket.set_nodelay(true) {
-            tracing::warn!(%error, "cannot set TCP_NODELAY on an accepted socket: its frames can wait for an acknowledgement");
-        }
-    }
-    axum::serve::ListenerExt::tap_io(tcp, no_delay as fn(&mut tokio::net::TcpStream))
+/// The first head of each connection must be complete in [`crate::head_timeout::HEAD_TIMEOUT`] (a client that sends a
+/// head a byte at a time cannot hold a connection for ever). The type is named, so that a router served on it can ask for
+/// `ConnectInfo<Peer>`.
+pub fn listener(tcp: tokio::net::TcpListener) -> crate::head_timeout::HeadTimeoutListener {
+    crate::head_timeout::HeadTimeoutListener::new(crate::head_timeout::nodelay(tcp), crate::head_timeout::HEAD_TIMEOUT)
 }
 
 /// Browsers do not apply the same-origin policy to WebSockets, so without this check any web page

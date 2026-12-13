@@ -15,13 +15,14 @@ use axum::Router;
 use axum::body::Body;
 use axum::extract::{Request, State};
 use axum::http::header::{
-    ALLOW, AUTHORIZATION, CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE, COOKIE, RETRY_AFTER, SET_COOKIE, WWW_AUTHENTICATE,
+    ALLOW, AUTHORIZATION, CACHE_CONTROL, CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, COOKIE, RETRY_AFTER, SET_COOKIE, WWW_AUTHENTICATE,
     X_CONTENT_TYPE_OPTIONS,
 };
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use axum::response::Response;
 use axum::routing::any;
 use bytes::Bytes;
+use ferrobase_data::Clock;
 use ferrobase_js::{
     BodyEnd, CHUNK_BYTES, Pool, RouteBody, RouteIdentity, RouteLimits, RouteLookup, RouteRequest, RouteResponse, RouteResponseBody,
 };
@@ -75,6 +76,16 @@ pub struct RouteSettings {
     pub stream_limit: u64,
     /// The limits of the call and of the wait for a place.
     pub limits: RouteLimits,
+    /// The longest time to read the whole body of a route that is not a `stream` route (60 s). The body is read before
+    /// the call takes a place, so a slow client holds a connection and a buffer, not a place of the pool.
+    pub body_wait: Duration,
+    /// The longest time between two frames of the body of a `stream` route (30 s): then the body is cut.
+    pub stream_idle: Duration,
+    /// The most bytes that the layer reads and drops after it refused a request with a body (1 MiB), so that the client
+    /// reads the answer and not a reset.
+    pub drain_bytes: u64,
+    /// The longest time of that read (5 s).
+    pub drain_wait: Duration,
 }
 
 impl RouteSettings {
@@ -86,6 +97,10 @@ impl RouteSettings {
             body_limit: 1024 * 1024,
             stream_limit: 1024 * 1024 * 1024,
             limits: RouteLimits { call, stream_call: Duration::from_secs(600), wait: Duration::from_secs(5) },
+            body_wait: Duration::from_secs(60),
+            stream_idle: Duration::from_secs(30),
+            drain_bytes: 1024 * 1024,
+            drain_wait: Duration::from_secs(5),
         }
     }
 }
@@ -100,6 +115,30 @@ pub struct RouteService {
     pub settings: RouteSettings,
     /// The origin of `request.url`: `http://127.0.0.1:<port>` before 1c; the public URL after Task 17.
     pub origin: String,
+    /// The clock of the time limits of the body (the clock of the database, so that a test moves it).
+    clock: Arc<dyn Clock>,
+    /// The bytes of bodies that wait for a place, over all requests.
+    buffered: AtomicU64,
+}
+
+impl RouteService {
+    /// A service. `clock` times the limits of the body of a request.
+    #[must_use]
+    pub fn new(
+        pool: Box<dyn Fn() -> Option<Arc<Pool>> + Send + Sync>,
+        caller: Arc<dyn RouteCaller>,
+        settings: RouteSettings,
+        origin: String,
+        clock: Arc<dyn Clock>,
+    ) -> RouteService {
+        RouteService { pool, caller, settings, origin, clock, buffered: AtomicU64::new(0) }
+    }
+
+    /// The bytes of bodies that wait for a place now.
+    #[must_use]
+    pub fn buffered_bytes(&self) -> u64 {
+        self.buffered.load(Ordering::SeqCst)
+    }
 }
 
 /// The router of `/api/app` and `/api/app/{*path}` for each method, and the 404 JSON of each other path below `/api/`
@@ -183,33 +222,189 @@ async fn caller_of(service: &RouteService, token: &str, method: &Method) -> Resu
     if allowed { Ok(identity) } else { Err(Box::new(refuse(403, "insufficient_scope", "the token has no scope for this method"))) }
 }
 
-/// The body of the request for the call, or the refusal: `None` for `GET`, `HEAD` and a request with no body.
-fn request_body(
-    service: &RouteService,
-    method: &Method,
-    headers: &HeaderMap,
-    body: Body,
-    stream: bool,
-) -> Result<Option<RouteBody>, Box<Response>> {
-    if reads(method) || axum::body::HttpBody::is_end_stream(&body) {
-        return Ok(None);
-    }
-    let limit = if stream { service.settings.stream_limit } else { service.settings.body_limit };
-    let declared = headers.get(CONTENT_LENGTH).and_then(|value| value.to_str().ok()).and_then(|text| text.parse::<u64>().ok());
-    if declared.is_some_and(|length| length > limit) {
-        return Err(Box::new(refuse(413, "too_large", "the body is larger than the limit of this route")));
-    }
-    let (sender, chunks) = mpsc::channel(BODY_CHUNKS);
-    tokio::spawn(pump(body, sender, limit));
-    Ok(Some(RouteBody { chunks, limit }))
+/// The answer is the last one on its connection: the client sends no more request on it.
+fn closing(mut response: Response) -> Response {
+    response.headers_mut().insert(CONNECTION, HeaderValue::from_static("close"));
+    response
 }
 
-/// Reads the frames of `body` into `sender` in chunks of at most `CHUNK_BYTES`. At `limit` bytes it sends
-/// `BodyEnd::TooLarge` and stops; a client that goes away gives `BodyEnd::Cut`. A route that drops the receiver ends it.
-async fn pump(body: Body, sender: mpsc::Sender<Result<Bytes, BodyEnd>>, limit: u64) {
-    let mut frames = BodyStream::new(body);
+/// Runs `future`, or gives `None` when `limit` passes first on `clock`.
+async fn before<T>(clock: &dyn Clock, limit: Duration, future: impl Future<Output = T>) -> Option<T> {
+    let at = clock.now_ms().saturating_add(i64::try_from(limit.as_millis()).unwrap_or(i64::MAX));
+    let limit = clock.sleep_until(at);
+    tokio::select! {
+        biased;
+        value = future => Some(value),
+        () = limit => None,
+    }
+}
+
+/// Reads and drops the rest of a body that the layer refused, at most `drain_bytes` and `drain_wait`, and then drops it.
+/// A server that closes a connection with the request body unread makes the kernel reset it, and the client then often
+/// loses the answer that the server sent (the lingering close of nginx).
+async fn drain(mut frames: BodyStream<Body>, service: &RouteService) {
+    let settings = &service.settings;
+    let reading = async {
+        let mut seen = 0_u64;
+        while seen < settings.drain_bytes {
+            match frames.next().await {
+                Some(Ok(frame)) => seen += frame.data_ref().map_or(0, |data| data.len() as u64),
+                _ => break,
+            }
+        }
+    };
+    let _ = before(service.clock.as_ref(), settings.drain_wait, reading).await;
+}
+
+/// Drains `body` on a task of its own, so that the answer goes out first.
+fn drain_later(service: &Arc<RouteService>, frames: BodyStream<Body>) {
+    let service = service.clone();
+    tokio::spawn(async move { drain(frames, &service).await });
+}
+
+/// The bytes of one body that wait for a place: counted in the total of the service until the call has its answer.
+struct Reservation<'a> {
+    service: &'a RouteService,
+    bytes: u64,
+}
+
+impl Reservation<'_> {
+    /// Adds `more` bytes to the total; false (and nothing added) when the total would pass `cap`.
+    fn grow(&mut self, more: u64, cap: u64) -> bool {
+        let total = self.service.buffered.fetch_add(more, Ordering::SeqCst).saturating_add(more);
+        if total > cap {
+            self.service.buffered.fetch_sub(more, Ordering::SeqCst);
+            return false;
+        }
+        self.bytes += more;
+        true
+    }
+}
+
+impl Drop for Reservation<'_> {
+    fn drop(&mut self) {
+        self.service.buffered.fetch_sub(self.bytes, Ordering::SeqCst);
+    }
+}
+
+/// The body of a request for the call, and the bytes of it that the call holds in the total.
+struct Taken<'a> {
+    body: Option<RouteBody>,
+    _bytes: Option<Reservation<'a>>,
+}
+
+/// How the whole body of a route that is not a `stream` route ended.
+enum Gathered {
+    Done(Vec<Bytes>),
+    TooLarge,
+    Cut,
+    /// The bytes that wait for a place are over the cap of all requests.
+    Busy,
+}
+
+/// Reads the frames of `frames` to the end, in chunks of at most `CHUNK_BYTES`.
+async fn gather(frames: &mut BodyStream<Body>, limit: u64, cap: u64, bytes: &mut Reservation<'_>) -> Gathered {
+    let mut chunks = Vec::new();
     let mut read = 0_u64;
     while let Some(frame) = frames.next().await {
+        let mut data = match frame {
+            Ok(frame) => match frame.into_data() {
+                Ok(data) => data,
+                // A trailer is no part of the body.
+                Err(_) => continue,
+            },
+            Err(_) => return Gathered::Cut,
+        };
+        read += data.len() as u64;
+        if read > limit {
+            return Gathered::TooLarge;
+        }
+        if !bytes.grow(data.len() as u64, cap) {
+            return Gathered::Busy;
+        }
+        while !data.is_empty() {
+            chunks.push(data.split_to(data.len().min(CHUNK_BYTES)));
+        }
+    }
+    Gathered::Done(chunks)
+}
+
+/// The body of the request for the call, or the refusal: `None` for `GET`, `HEAD` and a request with no body.
+///
+/// A route that is not a `stream` route has its whole body read here, before the call takes a place and under a time
+/// limit: a slow client holds a connection and a buffer, not a place of the pool. The bytes that wait are capped over all
+/// requests at `cap`. A `stream` route gets its body as it comes (`pump`).
+async fn request_body<'a>(
+    service: &'a Arc<RouteService>,
+    method: &Method,
+    headers: &HeaderMap,
+    body: &mut Option<Body>,
+    (stream, cap): (bool, u64),
+) -> Result<Taken<'a>, Box<Response>> {
+    let none = Taken { body: None, _bytes: None };
+    if reads(method) || body.as_ref().is_none_or(axum::body::HttpBody::is_end_stream) {
+        return Ok(none);
+    }
+    let Some(body) = body.take() else { return Ok(none) };
+    let limit = if stream { service.settings.stream_limit } else { service.settings.body_limit };
+    let mut frames = BodyStream::new(body);
+    let declared = headers.get(CONTENT_LENGTH).and_then(|value| value.to_str().ok()).and_then(|text| text.parse::<u64>().ok());
+    if declared.is_some_and(|length| length > limit) {
+        drain_later(service, frames);
+        return Err(Box::new(closing(refuse(413, "too_large", "the body is larger than the limit of this route"))));
+    }
+    if stream {
+        let (sender, chunks) = mpsc::channel(BODY_CHUNKS);
+        tokio::spawn(pump(frames, sender, limit, service.clone()));
+        return Ok(Taken { body: Some(RouteBody { chunks, limit }), _bytes: None });
+    }
+    let mut bytes = Reservation { service, bytes: 0 };
+    let gathered = before(service.clock.as_ref(), service.settings.body_wait, gather(&mut frames, limit, cap, &mut bytes)).await;
+    match gathered {
+        None => Err(Box::new(closing(refuse(408, "request_timeout", "the body did not arrive in time")))),
+        Some(Gathered::Done(chunks)) => {
+            let (sender, receiver) = mpsc::channel(chunks.len().max(1));
+            for chunk in chunks {
+                // The channel has room for each chunk.
+                let _ = sender.try_send(Ok(chunk));
+            }
+            Ok(Taken { body: Some(RouteBody { chunks: receiver, limit }), _bytes: Some(bytes) })
+        }
+        Some(Gathered::TooLarge) => {
+            drain_later(service, frames);
+            Err(Box::new(closing(refuse(413, "too_large", "the body is larger than the limit of this route"))))
+        }
+        Some(Gathered::Busy) => {
+            drain_later(service, frames);
+            Err(Box::new(closing(error_answer(
+                503,
+                &json!({ "code": "server_busy", "message": "the server is busy; send the request again", "retryAfter": 1 }),
+                Some(1),
+            ))))
+        }
+        Some(Gathered::Cut) => Err(Box::new(closing(refuse(400, "invalid_request", "the body was cut")))),
+    }
+}
+
+/// Reads the frames of `frames` into `sender` in chunks of at most `CHUNK_BYTES`. At `limit` bytes it sends
+/// `BodyEnd::TooLarge`; a client that goes away gives `BodyEnd::Cut`, and so does a body that sends no frame for
+/// `stream_idle`. A route that drops the receiver, and a body that is too large, end it with a drain of the rest.
+async fn pump(mut frames: BodyStream<Body>, sender: mpsc::Sender<Result<Bytes, BodyEnd>>, limit: u64, service: Arc<RouteService>) {
+    let mut read = 0_u64;
+    loop {
+        let next = tokio::select! {
+            biased;
+            () = sender.closed() => return drain(frames, &service).await,
+            next = before(service.clock.as_ref(), service.settings.stream_idle, frames.next()) => next,
+        };
+        let frame = match next {
+            None => {
+                let _ = sender.send(Err(BodyEnd::Cut)).await;
+                return;
+            }
+            Some(None) => return,
+            Some(Some(frame)) => frame,
+        };
         let mut data = match frame {
             Ok(frame) => match frame.into_data() {
                 Ok(data) => data,
@@ -225,12 +420,12 @@ async fn pump(body: Body, sender: mpsc::Sender<Result<Bytes, BodyEnd>>, limit: u
             let room = usize::try_from(limit.saturating_sub(read)).unwrap_or(usize::MAX);
             if room == 0 {
                 let _ = sender.send(Err(BodyEnd::TooLarge)).await;
-                return;
+                return drain(frames, &service).await;
             }
             let chunk = data.split_to(data.len().min(CHUNK_BYTES).min(room));
             read += chunk.len() as u64;
             if sender.send(Ok(chunk)).await.is_err() {
-                return;
+                return drain(frames, &service).await;
             }
         }
     }
@@ -247,6 +442,20 @@ fn forwarded(headers: &HeaderMap) -> Vec<(String, String)> {
 
 async fn handle(State(service): State<Arc<RouteService>>, request: Request) -> Response {
     let (parts, body) = request.into_parts();
+    let mut body = Some(body);
+    let response = serve(&service, &parts, &mut body).await;
+    // A body that the answer did not read (a refusal before the body, a `GET` with a body) is read and dropped, and the
+    // connection closes after the answer: no unread byte makes the kernel reset it.
+    match body {
+        Some(body) if !axum::body::HttpBody::is_end_stream(&body) => {
+            drain_later(&service, BodyStream::new(body));
+            closing(response)
+        }
+        _ => response,
+    }
+}
+
+async fn serve(service: &Arc<RouteService>, parts: &axum::http::request::Parts, body: &mut Option<Body>) -> Response {
     let Some(pool) = (service.pool)() else { return refuse(404, "not_found", "no such route") };
     // The path of `uri` has no query: the query is the part after `?` and is never a part of a parameter.
     let path = parts.uri.path().strip_prefix(PREFIX).unwrap_or_default();
@@ -266,13 +475,14 @@ async fn handle(State(service): State<Arc<RouteService>>, request: Request) -> R
         Err(refusal) => return *refusal,
         Ok(None) if !matched.entry.public => return refuse(401, "invalid_token", "sign in to use this route"),
         Ok(None) => None,
-        Ok(Some(token)) => match caller_of(&service, &token, &parts.method).await {
+        Ok(Some(token)) => match caller_of(service, &token, &parts.method).await {
             Ok(identity) => Some(identity),
             Err(refusal) => return *refusal,
         },
     };
-    let body = match request_body(&service, &parts.method, &parts.headers, body, matched.entry.stream) {
-        Ok(body) => body,
+    let cap = (pool.route_calls() as u64).saturating_mul(service.settings.body_limit);
+    let taken = match request_body(service, &parts.method, &parts.headers, body, (matched.entry.stream, cap)).await {
+        Ok(taken) => taken,
         Err(refusal) => return *refusal,
     };
     let path_and_query = parts.uri.path_and_query().map_or(parts.uri.path(), |path| path.as_str());
@@ -282,7 +492,7 @@ async fn handle(State(service): State<Arc<RouteService>>, request: Request) -> R
         url: format!("{}{path_and_query}", service.origin),
         headers: forwarded(&parts.headers),
         caller,
-        body,
+        body: taken.body,
         request_id: format!("route-{}", NEXT_REQUEST.fetch_add(1, Ordering::Relaxed)),
     };
     let answer = pool.route(route, service.settings.limits).await;
@@ -323,9 +533,13 @@ fn header_of(name: &str, value: &str) -> Option<(HeaderName, HeaderValue)> {
 }
 
 /// True when the cookie of a `Set-Cookie` value has a name that starts with the prefix of the refresh cookie of 1c.
+/// A cookie with no name (`=__Host-ferrobase-x=1`) counts too: an older browser sends it as the cookie `__Host-ferrobase-x=1`.
 fn reserved_cookie(value: &str) -> bool {
-    let name = value.split('=').next().unwrap_or_default().trim().to_ascii_lowercase();
-    name.starts_with(RESERVED_COOKIE)
+    let pair = value.split(';').next().unwrap_or_default();
+    let (name, rest) = pair.split_once('=').unwrap_or((pair, ""));
+    let name = name.trim().to_ascii_lowercase();
+    let named = if name.is_empty() { rest.trim().to_ascii_lowercase() } else { name };
+    named.starts_with(RESERVED_COOKIE)
 }
 
 fn head_answer(status: u16, headers: Vec<(String, String)>, body: RouteResponseBody, head_only: bool) -> Response {
@@ -337,6 +551,9 @@ fn head_answer(status: u16, headers: Vec<(String, String)>, body: RouteResponseB
     let body = match body {
         RouteResponseBody::Bytes(bytes) if !head_only => Body::from(bytes),
         RouteResponseBody::Stream(chunks) if !head_only => streamed(chunks),
+        // The length of a streamed GET answer is not known, so the HEAD answer must not say 0: a body with no exact
+        // size sends no `Content-Length`.
+        RouteResponseBody::Stream(_) => Body::new(StreamBody::new(futures_util::stream::empty::<Result<Frame<Bytes>, io::Error>>())),
         _ => Body::empty(),
     };
     let mut response = Response::new(body);
@@ -360,4 +577,101 @@ fn streamed(mut chunks: mpsc::Receiver<Result<Bytes, io::Error>>) -> Body {
     let frames =
         futures_util::stream::poll_fn(move |context| chunks.poll_recv(context).map(|chunk| chunk.map(|chunk| chunk.map(Frame::data))));
     Body::new(StreamBody::new(frames))
+}
+
+#[cfg(test)]
+mod tests {
+    //! The time limits of the body, on the paused clock of tokio: the in-memory bodies make no real IO, so the clock moves
+    //! only when every task waits for it, and no test waits for real time. The sockets are in `tests/routes_http.rs`.
+    use tokio::time::Instant;
+
+    use super::*;
+
+    fn service() -> Arc<RouteService> {
+        Arc::new(RouteService::new(
+            Box::new(|| None),
+            Arc::new(NoCallers),
+            RouteSettings::standard(Duration::from_secs(10)),
+            String::new(),
+            Arc::new(ferrobase_data::SystemClock),
+        ))
+    }
+
+    /// A body that the test feeds, and the sender of its frames.
+    fn fed() -> (mpsc::Sender<Result<Bytes, io::Error>>, BodyStream<Body>) {
+        let (sender, mut receiver) = mpsc::channel(4);
+        let frames = futures_util::stream::poll_fn(move |context| receiver.poll_recv(context));
+        (sender, BodyStream::new(Body::from_stream(frames)))
+    }
+
+    /// The time that passed on the paused clock is the limit, up to the millisecond that the clock rounds to.
+    fn assert_took(start: Instant, limit: Duration) {
+        let took = start.elapsed();
+        assert!(
+            took >= limit - Duration::from_millis(5) && took <= limit + Duration::from_secs(1),
+            "took {took:?}, the limit is {limit:?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stream_body_with_no_frame_for_the_idle_limit_is_cut() {
+        let service = service();
+        let (_sender, frames) = fed();
+        let (chunks, mut receiver) = mpsc::channel(BODY_CHUNKS);
+        let start = Instant::now();
+        tokio::spawn(pump(frames, chunks, 1024, service.clone()));
+        assert!(matches!(receiver.recv().await, Some(Err(BodyEnd::Cut))));
+        assert_took(start, service.settings.stream_idle);
+    }
+
+    /// M1: a route that stops reading ends the pump at the drain limit, not at the idle limit of a client that is quiet.
+    #[tokio::test(start_paused = true)]
+    async fn a_route_that_stops_reading_ends_the_pump_at_the_drain_limit() {
+        let service = service();
+        let (_sender, frames) = fed();
+        let (chunks, receiver) = mpsc::channel(BODY_CHUNKS);
+        drop(receiver);
+        let start = Instant::now();
+        pump(frames, chunks, 1024, service.clone()).await;
+        assert_took(start, service.settings.drain_wait);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_body_over_the_limit_is_drained_up_to_the_bound_of_bytes() {
+        let service = service();
+        let (sender, frames) = fed();
+        let (chunks, mut receiver) = mpsc::channel(BODY_CHUNKS);
+        let start = Instant::now();
+        let ended = tokio::spawn(pump(frames, chunks, 10, service.clone()));
+        sender.send(Ok(Bytes::from(vec![1_u8; 64]))).await.unwrap();
+        assert!(matches!(receiver.recv().await, Some(Ok(chunk)) if chunk.len() == 10));
+        assert!(matches!(receiver.recv().await, Some(Err(BodyEnd::TooLarge))));
+        // The client goes on: the drain takes frames until the bound of bytes, then ends with the body still open.
+        sender.send(Ok(Bytes::from(vec![1_u8; 600 * 1024]))).await.unwrap();
+        sender.send(Ok(Bytes::from(vec![1_u8; 600 * 1024]))).await.unwrap();
+        ended.await.unwrap();
+        assert!(start.elapsed() < service.settings.drain_wait, "the bound of bytes ended the drain, not its time limit");
+        assert!(sender.is_closed(), "the body is dropped after the drain");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_drain_of_a_quiet_client_ends_at_the_drain_limit() {
+        let service = service();
+        let (_sender, frames) = fed();
+        let start = Instant::now();
+        drain(frames, &service).await;
+        assert_took(start, service.settings.drain_wait);
+    }
+
+    /// M3: a cookie with no name hides its value from a name check.
+    #[test]
+    fn a_cookie_of_the_auth_prefix_is_reserved_also_with_no_name() {
+        for reserved in ["__Host-ferrobase-refresh=x; Path=/", "__HOST-FERROBASE-x=1", " __host-ferrobase=1", "=__Host-ferrobase-refresh=x"]
+        {
+            assert!(reserved_cookie(reserved), "{reserved:?}");
+        }
+        for free in ["session=ok", "a=__Host-ferrobase", "=session=1", ""] {
+            assert!(!reserved_cookie(free), "{free:?}");
+        }
+    }
 }

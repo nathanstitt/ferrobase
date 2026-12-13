@@ -632,6 +632,31 @@ routes.get('/ping', async () => new Response('pong'))",
     assert_eq!(head(&server, server.route("GET", "/ping", Some(alice()))).0, 200);
 }
 
+/// Review of Task 13, I2(b): the calls of `stream` routes hold at most a quarter of the route places (at least 1), so the
+/// normal routes keep the rest.
+#[test]
+fn stream_route_calls_hold_at_most_a_quarter_of_the_route_places() {
+    let server = server_with(
+        "routes.get('/gate', async () => { await __test.wait('g12s'); return new Response('late') }, { stream: true })
+routes.get('/other', async () => new Response('other'), { stream: true })
+routes.get('/ping', async () => new Response('pong'))",
+        PoolSettings { route_calls: 4, ..settings() },
+    );
+    let first = server.spawn_route(server.request("GET", "/gate", Some(alice()), None));
+    wait_for(&server.pool, |counts| counts.shared_calls == 1);
+    // A quarter of 4 places is 1: the second stream call is refused, though 3 route places are free.
+    let (status, code, ..) = error_of(server.route("GET", "/other", Some(alice())));
+    assert_eq!((status, code.as_str()), (503, "server_busy"));
+    // The normal routes keep the rest.
+    assert_eq!(head(&server, server.route("GET", "/ping", Some(alice()))).0, 200);
+    server.pool.open_for_tests("g12s");
+    let answer = server.runtime.block_on(async { tokio::time::timeout(HANG_GUARD, first).await.expect("an answer").unwrap() });
+    assert_eq!(head(&server, answer).0, 200);
+    wait_for(&server.pool, |counts| counts.shared_calls == 0);
+    // The place of the stream call is free again.
+    assert_eq!(head(&server, server.route("GET", "/other", Some(alice()))).0, 200);
+}
+
 /// R13.
 #[test]
 fn a_dropped_route_future_before_the_head_cuts_the_call() {

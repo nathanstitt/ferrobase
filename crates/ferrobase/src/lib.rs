@@ -536,16 +536,17 @@ where
     }
     // Before 1c no bearer gives a caller (`NoCallers`): each private route answers 401. The throttle of Task 17 reads the
     // peer, so the app is served with the address of each connection.
-    let routes = routes_http::router(Arc::new(routes_http::RouteService {
-        pool: Box::new({
+    let routes = routes_http::router(Arc::new(routes_http::RouteService::new(
+        Box::new({
             let pool = pool.clone();
             move || Some(pool.clone())
         }),
-        caller: Arc::new(routes_http::NoCallers),
-        settings: routes_http::RouteSettings::standard(pool.call_limit()),
-        origin: url.clone(),
-    }));
-    let app = http::app_router(hub.clone(), site, ota, routes).into_make_service_with_connect_info::<std::net::SocketAddr>();
+        Arc::new(routes_http::NoCallers),
+        routes_http::RouteSettings::standard(pool.call_limit()),
+        url.clone(),
+        Arc::new(ferrobase_data::SystemClock),
+    )));
+    let app = http::app_router(hub.clone(), site, ota, routes).into_make_service_with_connect_info::<ferrobase_sync::head_timeout::Peer>();
     let served = axum::serve(ferrobase_sync::server::listener(listener), app).into_future();
     tokio::pin!(served);
     tokio::pin!(writer_end);
