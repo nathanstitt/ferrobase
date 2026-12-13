@@ -92,7 +92,7 @@ fn build_field(spec: &FieldSpec, targets: &[CollectionName]) -> Field {
         _ => FieldType::Relation { target: targets[spec.target].clone(), on_delete: OnDelete::Restrict },
     };
     let default = match (&field_type, spec.with_default) {
-        (FieldType::Relation { .. }, _) | (_, false) => None,
+        (FieldType::Relation { .. } | FieldType::File(_), _) | (_, false) => None,
         (FieldType::Text, true) => Some(Value::Text(spec.text.clone())),
         (FieldType::Int, true) => Some(Value::Int(spec.int.rem_euclid(2 * MAX_INT + 1) - MAX_INT)),
         (FieldType::Real, true) => Some(Value::Real(spec.real)),

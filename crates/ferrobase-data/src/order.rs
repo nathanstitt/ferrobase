@@ -308,7 +308,7 @@ pub fn compare_rows(order: &[OrderTerm], a: &Row, b: &Row) -> Ordering {
 fn until_fits(field: &Field, value: &Scalar) -> bool {
     match (&field.field_type, value) {
         (_, Scalar::Null) => field.nullable() || field.read.is_some(),
-        (FieldType::Text | FieldType::Enum(_) | FieldType::Relation { .. }, Scalar::Text(_))
+        (FieldType::Text | FieldType::Enum(_) | FieldType::Relation { .. } | FieldType::File(_), Scalar::Text(_))
         | (FieldType::Int | FieldType::Date, Scalar::Int(_))
         | (FieldType::Real, Scalar::Int(_) | Scalar::Real(_))
         | (FieldType::Bool, Scalar::Bool(_)) => true,

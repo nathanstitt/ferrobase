@@ -155,7 +155,7 @@ pub fn index_statement(table: &str, index: &Index) -> String {
 pub fn column_definition(table: &str, name: &str, field: &Field) -> Result<String, DdlError> {
     let column = ident(name);
     let sql_type = match field.field_type {
-        FieldType::Text | FieldType::Enum(_) | FieldType::Json | FieldType::Relation { .. } => "TEXT",
+        FieldType::Text | FieldType::Enum(_) | FieldType::Json | FieldType::Relation { .. } | FieldType::File(_) => "TEXT",
         FieldType::Int | FieldType::Bool | FieldType::Date => "INTEGER",
         FieldType::Real => "REAL",
     };
@@ -180,6 +180,8 @@ pub fn column_definition(table: &str, name: &str, field: &Field) -> Result<Strin
         FieldType::Json => Some(format!("json_valid({column})")),
         FieldType::Int => Some(range_check(&column, MAX_INT)),
         FieldType::Date => Some(range_check(&column, MAX_DATE)),
+        // A file id is a ULID of 26 characters; there is no foreign key, as a file is not a row of a collection.
+        FieldType::File(_) => Some(format!("length({column}) = 26")),
         FieldType::Text | FieldType::Real | FieldType::Relation { .. } => None,
     };
     if let Some(check) = check {

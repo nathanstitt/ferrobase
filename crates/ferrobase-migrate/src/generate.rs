@@ -608,7 +608,7 @@ fn backfill_value(field: &Field, value: &Value) -> Result<Value, String> {
     let wrong = || format!("the value {shown} is not a value of type {}", field.field_type.name());
     match (&field.field_type, value) {
         (_, Value::Null | Value::Json(serde_json::Value::Null)) => Err("a backfill cannot be null".into()),
-        (FieldType::Text | FieldType::Relation { .. }, Value::Text(_))
+        (FieldType::Text | FieldType::Relation { .. } | FieldType::File(_), Value::Text(_))
         | (FieldType::Real, Value::Real(_))
         | (FieldType::Bool, Value::Bool(_)) => Ok(value.clone()),
         (FieldType::Enum(values), Value::Text(text)) if values.contains(text) => Ok(value.clone()),
@@ -771,6 +771,7 @@ enum Kind {
     Enum(Vec<String>),
     Json,
     Relation,
+    File,
     Other(String),
 }
 
@@ -782,6 +783,7 @@ impl Kind {
         match column.sql_type.as_str() {
             "TEXT" if column.references.is_some() => Kind::Relation,
             "TEXT" if is(format!("json_valid({name})")) => Kind::Json,
+            "TEXT" if is(format!("length({name}) = 26")) => Kind::File,
             "TEXT" => check.and_then(|check| enum_values(check, &column.name)).map_or(Kind::Text, Kind::Enum),
             "INTEGER" if is(format!("{name} IN (0, 1)")) => Kind::Bool,
             "INTEGER" if is(range_check(&name, MAX_DATE)) => Kind::Date,
@@ -801,6 +803,7 @@ impl Kind {
             Kind::Enum(_) => "enum",
             Kind::Json => "json",
             Kind::Relation => "relation",
+            Kind::File => "file",
             Kind::Other(sql_type) => sql_type,
         }
     }
@@ -851,7 +854,7 @@ fn enum_values(check: &str, column: &str) -> Option<Vec<String>> {
 
 /// The expression that converts `column` (quoted) from one kind to another, and whether it can lose values.
 fn conversion(from: &Kind, to: &Kind, column: &str) -> (String, bool) {
-    use Kind::{Bool, Date, Enum, Int, Json, Other, Real, Relation, Text};
+    use Kind::{Bool, Date, Enum, File, Int, Json, Other, Real, Relation, Text};
     let cast = |sql_type: &str| format!("CAST({column} AS {sql_type})");
     let copy = column.to_string();
     // json_quote(NULL) is the text 'null': null stays null.
@@ -869,11 +872,14 @@ fn conversion(from: &Kind, to: &Kind, column: &str) -> (String, bool) {
         (_, Real) => (cast("REAL"), true),
         (Int | Date | Bool, Text | Enum(_) | Json | Relation) => (cast("TEXT"), false),
         (Real, Text | Enum(_) | Json | Relation) => (cast("TEXT"), true),
-        (Text | Enum(_) | Relation, Json) => (quote, false),
+        (Text | Enum(_) | Relation | File, Json) => (quote, false),
         (Other(_), Json) => (quote, true),
         (Other(_), _) => (cast("TEXT"), true),
+        // A file column holds only text of 26 characters (a ULID), so a value of another kind can fail its CHECK.
+        (Int | Date | Bool | Real, File) => (cast("TEXT"), true),
+        (Text | Enum(_) | Json | Relation, File) => (copy, true),
         // Json to json is the same kind, which needs no conversion.
-        (Text | Enum(_) | Json | Relation, Text | Enum(_) | Json | Relation) => (copy, false),
+        (Text | Enum(_) | Json | Relation | File, Text | Enum(_) | Json | Relation | File) => (copy, false),
     }
 }
 
@@ -885,12 +891,12 @@ fn conversion(from: &Kind, to: &Kind, column: &str) -> (String, bool) {
 /// JSON becomes a JSON string, and text that is valid JSON (`123`, `null`, `"q"`) becomes that JSON
 /// value, not a string: the caller lists the column as lost and as read as JSON.
 fn inverse(from: &Kind, to: &Kind, column: &str) -> Option<(String, bool)> {
-    use Kind::{Enum, Json, Relation, Text};
+    use Kind::{Enum, File, Json, Relation, Text};
     match (from, to) {
-        (Json, Text | Enum(_) | Relation) => {
+        (Json, Text | Enum(_) | Relation | File) => {
             Some((format!("CASE WHEN json_type({column}) = 'text' THEN {column} ->> '$' ELSE {column} END"), false))
         }
-        (Text | Enum(_) | Relation, Json) => Some((
+        (Text | Enum(_) | Relation | File, Json) => Some((
             format!("CASE WHEN {column} IS NULL THEN NULL WHEN json_valid({column}) THEN {column} ELSE json_quote({column}) END"),
             true,
         )),

@@ -595,7 +595,10 @@ impl Expr {
                     match &**operand {
                         Expr::Field(name)
                             if fields.get(name).is_some_and(|field| {
-                                matches!(field.field_type, FieldType::Bool | FieldType::Enum(_) | FieldType::Relation { .. })
+                                matches!(
+                                    field.field_type,
+                                    FieldType::Bool | FieldType::Enum(_) | FieldType::Relation { .. } | FieldType::File(_)
+                                )
                             }) =>
                         {
                             return Err(ExprError::OperatorNotAllowed { field: name.clone(), operator: operator.into() });

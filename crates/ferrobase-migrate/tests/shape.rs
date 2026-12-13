@@ -481,6 +481,7 @@ fn sample(field: &ferrobase_data::Field) -> String {
         FieldType::Enum(values) => literal(&ferrobase_data::Value::Text(values[0].clone())).expect("literal"),
         FieldType::Json => "'[1]'".into(),
         FieldType::Relation { .. } => literal(&ferrobase_data::Value::Text(test_id("missing"))).expect("literal"),
+        FieldType::File(_) => literal(&ferrobase_data::Value::Text(test_id("file"))).expect("literal"),
     }
 }
 

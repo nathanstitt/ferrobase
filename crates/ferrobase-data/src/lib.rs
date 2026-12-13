@@ -75,7 +75,7 @@ pub use scalar::test_user;
 pub use scalar::{
     MAX_DATE, MAX_INT, MAX_JSON_DEPTH, NotAScalar, Row, Scalar, SessionKindValue, SessionValues, StoredValueError, User, Value,
 };
-pub use schema::{Collection, Field, FieldType, FilterSql, Index, OnDelete, Rules, Schema, SchemaError, index_name};
+pub use schema::{Collection, Field, FieldType, FileOptions, FilterSql, Index, OnDelete, Rules, Schema, SchemaError, index_name};
 pub use search::{
     Analyzer, CheckedSearch, IndexNames, IndexObjects, MAX_SEARCH_FIELDS, MAX_SEARCH_OPS, MAX_SEARCH_TERMS, MAX_SEARCH_TEXT_BYTES,
     MAX_SNIPPET_TOKENS, MAX_SNIPPETS, MIN_PREFIX_CHARS, SEARCH_OPS_INTERVAL, Scope, SearchEngine, SearchError, SearchIndex, SearchQuery,
@@ -91,3 +91,6 @@ pub use trace::{Entered, TraceContext};
 pub use tx::TxHandle;
 pub use wire::{Json, condition_from_str, read_condition, write_condition};
 pub use write_key::{JobWriteKey, WriteKey, WriteKeyError};
+
+// Task 5 of part 1e-2 uses `infer` (the type of an upload); the lint of unused dependencies needs one use until then.
+use infer as _;
