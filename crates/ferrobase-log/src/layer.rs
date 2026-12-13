@@ -1,0 +1,285 @@
+//! The delivery layer: it makes a line of each event that its filter lets through and sends it to the writer of the log
+//! database (rulings 4, 9 and 18).
+
+use std::cell::Cell;
+use std::fmt;
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{SyncSender, TrySendError, sync_channel};
+use std::sync::{Arc, Mutex, RwLock};
+use std::thread::JoinHandle;
+
+use ferrobase_data::Clock;
+use tracing::level_filters::LevelFilter;
+use tracing_subscriber::layer::{Context, Layer};
+use tracing_subscriber::registry::LookupSpan;
+use tracing_subscriber::{Registry, filter::Filtered, reload};
+
+use crate::database::{CHANNEL_LINES, DatabaseConfig, LogError, Message, Writer, lock, open_file};
+use crate::filter::DeliveryFilter;
+use crate::line::{SpanStore, line_of};
+
+/// The name of the writer thread.
+const WRITER_THREAD: &str = "ferrobase-log-writer";
+
+thread_local! {
+    /// True on the writer thread: a line that the writer emits itself is never queued, so a report cannot loop.
+    static IN_WRITER: Cell<bool> = const { Cell::new(false) };
+}
+
+/// The layer that the binary puts first on its registry (fact F12): the delivery layer with its reloadable filter.
+pub type DeliveryParts = Filtered<DeliveryLayer, reload::Layer<DeliveryFilter, Registry>, Registry>;
+
+/// The queue of the open database. `sender` is none after the stop: a line then counts as dropped.
+struct Queue {
+    sender: Option<SyncSender<Message>>,
+    level: LevelFilter,
+}
+
+struct Shared {
+    clock: Arc<dyn Clock>,
+    handle: reload::Handle<DeliveryFilter, Registry>,
+    /// None until the first open.
+    queue: RwLock<Option<Queue>>,
+    /// The writer thread; the lock also orders an open and a stop.
+    writer: Mutex<Option<JoinHandle<()>>>,
+    dropped: Arc<AtomicU64>,
+    #[cfg(feature = "test-support")]
+    hold: Arc<HoldSlot>,
+}
+
+/// The log delivery of one process: the queue and the writer (and, later, the Sentry client). Clone shares it.
+#[derive(Clone)]
+pub struct Delivery {
+    shared: Arc<Shared>,
+}
+
+impl fmt::Debug for Delivery {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let on = self
+            .shared
+            .queue
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .is_some_and(|queue| queue.sender.is_some());
+        f.debug_struct("Delivery").field("database", &if on { "on" } else { "off" }).field("dropped", &self.dropped()).finish()
+    }
+}
+
+/// The layer: it makes a line of each event that its filter lets through and sends it on (ruling 4).
+pub struct DeliveryLayer {
+    shared: Arc<Shared>,
+}
+
+impl<S: tracing::Subscriber + for<'a> LookupSpan<'a>> Layer<S> for DeliveryLayer {
+    fn on_new_span(&self, attrs: &tracing::span::Attributes<'_>, id: &tracing::span::Id, ctx: Context<'_, S>) {
+        SpanStore::on_new_span(attrs, id, &ctx);
+    }
+
+    fn on_record(&self, id: &tracing::span::Id, values: &tracing::span::Record<'_>, ctx: Context<'_, S>) {
+        SpanStore::on_record(id, values, &ctx);
+    }
+
+    fn on_event(&self, event: &tracing::Event<'_>, ctx: Context<'_, S>) {
+        if IN_WRITER.get() {
+            return;
+        }
+        let guard = self.shared.queue.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(queue) = guard.as_ref() else { return };
+        if *event.metadata().level() > queue.level {
+            return;
+        }
+        let Some(sender) = queue.sender.as_ref() else {
+            self.shared.dropped.fetch_add(1, Ordering::SeqCst);
+            return;
+        };
+        let line = line_of(event, &ctx, self.shared.clock.now_ms());
+        // The caller never waits: a full or closed queue drops the line and counts it.
+        match sender.try_send(Message::Line(line)) {
+            Ok(()) => {}
+            Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => {
+                self.shared.dropped.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+    }
+}
+
+impl Delivery {
+    /// A delivery that is off, and its layer with the filter OFF.
+    #[must_use]
+    pub fn new(clock: Arc<dyn Clock>) -> (Delivery, DeliveryParts) {
+        let (filter, handle) = reload::Layer::new(DeliveryFilter::OFF);
+        let shared = Arc::new(Shared {
+            clock,
+            handle,
+            queue: RwLock::new(None),
+            writer: Mutex::new(None),
+            dropped: Arc::new(AtomicU64::new(0)),
+            #[cfg(feature = "test-support")]
+            hold: Arc::new(Mutex::new(None)),
+        });
+        let parts: DeliveryParts = DeliveryLayer { shared: Arc::clone(&shared) }.with_filter(filter);
+        (Delivery { shared }, parts)
+    }
+
+    /// Opens or makes the log database of `data` (rulings 2 and 3), trims it, starts the writer, and turns the
+    /// filter on at `config.level`. Synchronous: the caller holds the data-directory lock.
+    ///
+    /// # Errors
+    ///
+    /// The file or its directory breaks a rule of ruling 3, SQLite refuses the file, or the database is open already.
+    pub fn open_database(&self, data: &Path, config: DatabaseConfig) -> Result<(), LogError> {
+        let mut writer_slot = lock(&self.shared.writer);
+        if writer_slot.is_some() {
+            return Err(LogError::Query("the log database is open already"));
+        }
+        let opened = open_file(data)?;
+        let mut writer = Writer::new(
+            opened.conn,
+            Arc::clone(&self.shared.clock),
+            config.keep_days,
+            Arc::clone(&self.shared.dropped),
+            #[cfg(feature = "test-support")]
+            Arc::clone(&self.shared.hold),
+        );
+        writer.trim(self.shared.clock.now_ms());
+        let (sender, queue) = sync_channel(CHANNEL_LINES);
+        // The writer's own lines go where this thread's lines go; the layer never queues them.
+        let dispatch = tracing::dispatcher::get_default(Clone::clone);
+        let thread = std::thread::Builder::new()
+            .name(WRITER_THREAD.to_owned())
+            .spawn(move || {
+                IN_WRITER.set(true);
+                tracing::dispatcher::with_default(&dispatch, || writer.run(&queue));
+            })
+            .map_err(|_| LogError::Query("the log writer thread cannot start"))?;
+        *writer_slot = Some(thread);
+        *self.shared.queue.write().unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some(Queue { sender: Some(sender), level: config.level });
+        // The handle fails only when the subscriber is gone; then no event reaches the layer and no filter is needed.
+        let _ = self.shared.handle.modify(|filter| filter.sqlite = config.level);
+        for note in opened.notes {
+            note.emit();
+        }
+        Ok(())
+    }
+
+    /// Returns when each line that was queued before the call is written (or dropped). With no database: at once.
+    pub fn flush(&self) {
+        let sender = {
+            let guard = self.shared.queue.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+            match guard.as_ref().and_then(|queue| queue.sender.clone()) {
+                Some(sender) => sender,
+                None => return,
+            }
+        };
+        let (answer, wait) = sync_channel(1);
+        if sender.send(Message::Flush(answer)).is_err() {
+            return;
+        }
+        // An error means that the writer ended: nothing waits any more.
+        let _ = wait.recv();
+    }
+
+    /// Writes the lines that wait, writes a last drop report, and ends the writer. Blocking. A second call does
+    /// nothing.
+    ///
+    /// The filter stays on: a line after the stop reaches the layer, finds the closed queue and counts as dropped.
+    pub fn stop(&self) {
+        let mut writer_slot = lock(&self.shared.writer);
+        let Some(thread) = writer_slot.take() else { return };
+        let sender =
+            self.shared.queue.write().unwrap_or_else(std::sync::PoisonError::into_inner).as_mut().and_then(|queue| queue.sender.take());
+        if let Some(sender) = sender {
+            // A closed queue means that the writer ended already.
+            let _ = sender.send(Message::Stop);
+        }
+        // A writer that panicked has nothing more to tell: its lines are the loss.
+        let _ = thread.join();
+    }
+
+    /// The lines dropped so far (a full or closed queue, or a failed batch).
+    #[must_use]
+    pub fn dropped(&self) -> u64 {
+        self.shared.dropped.load(Ordering::SeqCst)
+    }
+
+    /// The writer stops before its next batch, with the line that it took in its hand, until the hold is released or
+    /// dropped.
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn hold_writer(&self) -> WriterHold {
+        let state = Arc::new(HoldState { phase: Mutex::new(Phase::Armed), changed: std::sync::Condvar::new() });
+        *lock(&self.shared.hold) = Some(Arc::clone(&state));
+        WriterHold { state }
+    }
+}
+
+/// Where a hold is armed for the next batch of the writer.
+#[cfg(feature = "test-support")]
+pub(crate) type HoldSlot = Mutex<Option<Arc<HoldState>>>;
+
+#[cfg(feature = "test-support")]
+#[derive(PartialEq, Eq, Clone, Copy)]
+enum Phase {
+    Armed,
+    Reached,
+    Released,
+}
+
+#[cfg(feature = "test-support")]
+pub(crate) struct HoldState {
+    phase: Mutex<Phase>,
+    changed: std::sync::Condvar,
+}
+
+#[cfg(feature = "test-support")]
+impl HoldState {
+    /// The writer is here with one line in its hand: tell the test and wait for the release.
+    pub(crate) fn reach_and_wait(&self) {
+        let mut phase = lock(&self.phase);
+        if *phase == Phase::Released {
+            return;
+        }
+        *phase = Phase::Reached;
+        self.changed.notify_all();
+        while *phase != Phase::Released {
+            phase = self.changed.wait(phase).unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+    }
+
+    fn release(&self) {
+        *lock(&self.phase) = Phase::Released;
+        self.changed.notify_all();
+    }
+}
+
+/// A hold on the writer (feature `test-support`). A drop releases it.
+#[cfg(feature = "test-support")]
+pub struct WriterHold {
+    state: Arc<HoldState>,
+}
+
+#[cfg(feature = "test-support")]
+impl WriterHold {
+    /// Returns when the writer waits at the hold with one line in its hand.
+    pub fn reached(&self) {
+        let mut phase = lock(&self.state.phase);
+        while *phase == Phase::Armed {
+            phase = self.state.changed.wait(phase).unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+    }
+
+    /// Lets the writer go on.
+    pub fn release(self) {
+        drop(self);
+    }
+}
+
+#[cfg(feature = "test-support")]
+impl Drop for WriterHold {
+    fn drop(&mut self) {
+        self.state.release();
+    }
+}

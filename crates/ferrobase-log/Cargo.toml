@@ -9,9 +9,9 @@ description = "Log delivery: the line of an event, the log database and the Sent
 
 [features]
 # Each dependency that the library does not use yet is left out or optional (an unused dependency fails the build with
-# warnings denied): Task 2 adds `rusqlite`, `thiserror`, `zeroize` and makes `ferrobase-data` plain; Task 4 makes
-# `sentry` plain.
-test-support = ["dep:ferrobase-data", "ferrobase-data/test-support", "dep:ferrobase-testlog"]
+# warnings denied): Task 2 added `rusqlite` and `thiserror` and made `ferrobase-data` plain; Task 4 adds `zeroize` and
+# makes `sentry` plain.
+test-support = ["ferrobase-data/test-support", "dep:ferrobase-testlog"]
 
 [dependencies]
 tracing.workspace = true
@@ -19,12 +19,13 @@ tracing-subscriber.workspace = true
 tracing-log = "0.2"
 serde_json.workspace = true
 serde.workspace = true
+rusqlite.workspace = true
+thiserror.workspace = true
 sentry = { workspace = true, optional = true }
-ferrobase-data = { path = "../ferrobase-data", optional = true }
+ferrobase-data = { path = "../ferrobase-data" }
 ferrobase-testlog = { path = "../ferrobase-testlog", optional = true }
 
 [dev-dependencies]
-rusqlite.workspace = true
 tempfile.workspace = true
 ferrobase-testlog = { path = "../ferrobase-testlog" }
 ferrobase-data = { path = "../ferrobase-data", features = ["test-support"] }
