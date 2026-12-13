@@ -110,11 +110,16 @@ fn a_full_queue_logs_one_event_for_each_period_with_the_count_of_refused_writes(
     timer.advance(ferrobase_js::QUEUE_FULL_LOG_PERIOD - Duration::from_millis(1));
     assert!(matches!(pool.lease(), Err(Busy)));
     assert_eq!(full().len(), 1, "{:?}", full());
-    // At the end of the period: one event with the refusals since the first event (4, then 1, then this one).
+    // At the end of the period: one event with the refusals since the first event (4, then 1). The tick of the pool's
+    // timer can log it, so the test waits for that event before the next refusal: a refusal that came first would log
+    // the count itself, with itself in it, and the count would depend on which thread ran first.
     timer.advance(Duration::from_millis(1));
+    pool.wake_limits_for_tests();
+    pool.wait_for_queue_full_logs_for_tests(2);
+    assert_eq!(full()[1].field("refused"), Some("5"), "{:?}", full());
+    // The refusal after it starts a new period: counted, not logged.
     assert!(matches!(pool.lease(), Err(Busy)));
     assert_eq!(full().len(), 2, "{:?}", full());
-    assert_eq!(full()[1].field("refused"), Some("6"), "{:?}", full());
 }
 
 /// Review 5 of 3a, item 7: a burst of refusals with no later refusal logs its count at the next tick of the pool's
