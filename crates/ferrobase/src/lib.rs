@@ -1289,13 +1289,11 @@ async fn start(
         let _ = tokio::io::AsyncBufReadExt::read_line(&mut tokio::io::BufReader::new(tokio::io::stdin()), &mut line).await;
     }
     let reload_settings = auth_inputs.settings.clone();
-    // The migrations, the sweep of the references and of the blobs of files block: not on a worker of the runtime, as `dev`.
-    let file_settings = settings.files.clone();
-    let finished = tokio::task::spawn_blocking(move || backend::finish_backend(opened, &inputs, &auth_inputs, &file_settings))
-        .await
-        .context("the start of the backend did not end")?;
+    // The migrations and the sweeps of files block this worker on purpose: a signal is seen only after them, so the lock of
+    // the data directory (held by this future) is never let go while a step still writes. `spawn_blocking` would let a
+    // signal drop the lock while its thread still migrates.
     let backend::Backend { hub, database, pool, jobs, cron, schema_version: version, ledger, seq, auth, files } =
-        finished.map_err(StartFailure::into_error)?;
+        backend::finish_backend(opened, &inputs, &auth_inputs, &settings.files).map_err(StartFailure::into_error)?;
     // The control socket (1c spec 26.2), under the lock and before the HTTP listener: the CLI changes users and settings
     // through it while the server runs.
     let control = backend::start_control(auth.clone(), data).await?;
