@@ -1007,8 +1007,10 @@ impl DevSession {
             lan_port,
             tls,
         } = options;
+        #[cfg(feature = "test-support")]
+        let lan_listen_port = lan_port.unwrap_or(port);
         #[cfg(not(feature = "test-support"))]
-        let lan_port = None::<u16>;
+        let lan_listen_port = port;
         let app = app.canonicalize().with_context(|| format!("the app directory {}", app.display()))?;
         let platforms = native::platforms(&native)?;
         crate::check_data_dir(&data, settings.allow_acl)?;
@@ -1035,7 +1037,7 @@ impl DevSession {
         // The hub has one list, so it gets the union of the lists of the listeners (Task 17); the guard of each listener
         // applies its own list first. Each start of a backend, also a restart of the backend procedure, takes these
         // settings, so each new hub has the list. `dev` has no `--allow-origin`: the list replaces the settings' own.
-        let lan_lists = lan.as_ref().map(|lan| lan.lists(lan_port.unwrap_or(port)));
+        let lan_lists = lan.as_ref().map(|lan| lan.lists(lan_listen_port));
         // The HTTPS listeners have the lists of their HTTP twins with the TLS port (spec 13 of 5e).
         let tls_lists = tls.iter().flat_map(|tls| {
             let loopback = Lists { port: tls.port, ..lists.clone() };

@@ -104,6 +104,8 @@ data-encoding = "2.11"
 # and the URL templates.
 ipnet = "2.12"
 url = "2.5"
+# The configuration file of a deployment (part 1e-1, spec section 5.3): TOML 1.0, parse only.
+toml = { version = "=1.2.3", default-features = false, features = ["std", "serde", "parse"] }
 # NFKC of the sign-in names and the passwords of the auth crate (part 1c, spec sections 5.3 and 13).
 unicode-normalization = "0.1"
 # The inflate of the embedded list of common passwords of the auth crate (part 1c, spec section 13): zlib data, pure
