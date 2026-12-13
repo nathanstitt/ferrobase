@@ -42,6 +42,17 @@ fn found(table: &RouteTable, method: &str, path: &str) -> (usize, BTreeMap<Strin
 
 use RouteMethod::{Delete, Get, Patch, Post, Put};
 
+/// A generation with no routes answers 404 for each path, also for a path that is not valid.
+#[test]
+fn a_table_with_no_routes_finds_nothing_for_any_path() {
+    let empty = RouteTable::default();
+    for path in ["/", "", "/a", "/a%2Fb", "/%zz", "/a//b", "/.."] {
+        assert_eq!(empty.find("GET", path), RouteLookup::NotFound, "{path}");
+    }
+    let full = table(&[(Get, "/a")]);
+    assert_eq!(full.find("GET", "/%zz"), RouteLookup::BadPath);
+}
+
 #[test]
 fn a_pattern_parses_and_each_bad_form_is_refused() {
     let segments = |count: usize, width: usize| -> String {

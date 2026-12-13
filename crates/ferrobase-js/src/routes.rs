@@ -271,6 +271,10 @@ impl RouteTable {
     /// `/` of a path that is not the root is dropped before the match.
     #[must_use]
     pub fn find(&self, method: &str, path: &str) -> RouteLookup {
+        // A generation with no routes has nothing at any path, whatever the path looks like.
+        if self.tries.is_empty() {
+            return RouteLookup::NotFound;
+        }
         let Some(segments) = split_path(path) else {
             return RouteLookup::BadPath;
         };

@@ -20,6 +20,7 @@ pub mod migrate;
 pub mod ota;
 pub mod ota_command;
 mod reload;
+pub mod routes_http;
 mod schema;
 pub mod schema_version;
 mod server_code_settings;
@@ -479,7 +480,7 @@ where
         None => Hangups::new().context("cannot catch SIGHUP")?,
     };
     let start = start(app_dir, data, port, dev_users, source_maps, prebuilt, settings);
-    let Started { lock: _lock, database, hub, site, listener, seq, build_id, pool: _pool, jobs, cron, reloader, ota, updates } = tokio::select! {
+    let Started { lock: _lock, database, hub, site, listener, seq, build_id, pool, jobs, cron, reloader, ota, updates } = tokio::select! {
         started = start => started?,
         signal = &mut stop => {
             // The start future is dropped here, and with it the database: its drop is the orderly stop of the
@@ -533,7 +534,19 @@ where
             tracing::info!(event = "job_ends_released", "the held job runs go on");
         });
     }
-    let served = axum::serve(ferrobase_sync::server::listener(listener), http::app_router(hub.clone(), site, ota)).into_future();
+    // Before 1c no bearer gives a caller (`NoCallers`): each private route answers 401. The throttle of Task 17 reads the
+    // peer, so the app is served with the address of each connection.
+    let routes = routes_http::router(Arc::new(routes_http::RouteService {
+        pool: Box::new({
+            let pool = pool.clone();
+            move || Some(pool.clone())
+        }),
+        caller: Arc::new(routes_http::NoCallers),
+        settings: routes_http::RouteSettings::standard(pool.call_limit()),
+        origin: url.clone(),
+    }));
+    let app = http::app_router(hub.clone(), site, ota, routes).into_make_service_with_connect_info::<std::net::SocketAddr>();
+    let served = axum::serve(ferrobase_sync::server::listener(listener), app).into_future();
     tokio::pin!(served);
     tokio::pin!(writer_end);
     let kept_full = loop {

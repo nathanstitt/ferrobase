@@ -14,7 +14,7 @@ mod dev;
 use std::path::{Path, PathBuf};
 
 use dev::{DevSocket, Harness, repo};
-use ferrobase::dev::events::{BuildState, Event};
+use ferrobase::dev::events::{BackendState, BuildState, Event};
 use ferrobase::dev::rules::Action;
 use ferrobase::dev::session::Turn;
 use serde_json::{Value, json};
@@ -93,6 +93,46 @@ async fn page_on_home(h: &mut Harness) -> DevSocket {
     assert_eq!(ready["t"], "ready", "{ready}");
     h.visit(&mut socket, "app/index.tsx").await;
     socket
+}
+
+/// The server code of the session of H11: one public route, which answers with `version`.
+fn hello_server(version: &str) -> String {
+    format!(
+        "import {{ routes }} from 'ferrobase:server'\nroutes.get('/hello', async () => new Response('{version}'), {{ public: true }})\n"
+    )
+}
+
+/// The next `backend` event's state; the events before it are skipped.
+async fn backend_state(h: &mut Harness) -> BackendState {
+    loop {
+        if let Event::Backend { state, .. } = h.event().await {
+            return state;
+        }
+    }
+}
+
+/// H11: the route router of the session reads the backend that runs now: a change of `server/index.ts` changes the
+/// answer of a route when the backend has restarted, and no route is lost or kept from the old backend.
+#[tokio::test]
+async fn a_route_of_dev_follows_the_backend_after_a_rebuild() {
+    let v1 = hello_server("v1");
+    let added: Vec<(&str, &str)> = ADDED.iter().copied().chain([("server/index.ts", v1.as_str())]).collect();
+    let mut h = Harness::start(&fixture(), &added, |_| {}).await;
+    let (status, body) = h.get("/api/app/hello").await;
+    assert_eq!((status, body.as_str()), (200, "v1"));
+    let (status, body) = h.get("/api/nothing").await;
+    assert_eq!(status, 404);
+    assert!(body.contains("not_found"), "{body}");
+
+    h.send_one(h.write("server/index.ts", &hello_server("v2")));
+    assert_eq!(backend_state(&mut h).await, BackendState::Restarted);
+    let (status, body) = h.get("/api/app/hello").await;
+    assert_eq!((status, body.as_str()), (200, "v2"));
+
+    // A server module with no route: the new backend has none, and the answer is 404, not the answer of the old one.
+    h.send_one(h.write("server/index.ts", "import { hooks } from 'ferrobase:server'\nhooks.before('notes/notes', 'create', () => {})\n"));
+    assert_eq!(backend_state(&mut h).await, BackendState::Restarted);
+    assert_eq!(h.get("/api/app/hello").await.0, 404);
 }
 
 /// The blocker fix of Task 30 (spec 22): with Fast Refresh the page runs the refresh script before the entry, and the

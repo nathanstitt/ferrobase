@@ -30,6 +30,7 @@ use ferrobase_build::{
     },
     process_environment,
 };
+use ferrobase_js::Pool;
 use ferrobase_sync::server::{Hub, upgrade_on};
 use tokio::sync::{broadcast, mpsc, oneshot};
 
@@ -46,7 +47,7 @@ use crate::{
     Settings,
     build_command::{printable, printable_lines},
     dev_users::DevUser,
-    lock_data_dir,
+    lock_data_dir, routes_http,
 };
 
 /// What a dev session is made from.
@@ -613,7 +614,16 @@ struct Shared {
     site: Arc<RwLock<DevSite>>,
     /// The hub of the backend that runs; `None` while no backend runs (`/ws` is 503).
     hub: Arc<tokio::sync::RwLock<Option<Arc<Hub>>>>,
+    /// The pool of the backend that runs, for the routes of the app; `None` while no backend runs (no route is found). It
+    /// changes with the hub, at the same places.
+    pool: Arc<RwLock<Option<Arc<Pool>>>>,
     lazy: mpsc::Sender<LazyRequest>,
+}
+
+impl Shared {
+    fn set_pool(&self, pool: Option<Arc<Pool>>) {
+        *self.pool.write().unwrap_or_else(PoisonError::into_inner) = pool;
+    }
 }
 
 /// The database of the backend that runs, as a weak reference: it keeps no stopped database alive. A clone shares it.
@@ -911,6 +921,7 @@ impl DevSession {
             clients,
             site: Arc::new(RwLock::new(DevSite::new(&session))),
             hub: Arc::new(tokio::sync::RwLock::new(Some(backend.hub.clone()))),
+            pool: Arc::new(RwLock::new(Some(backend.pool.clone()))),
             lazy,
         };
         let mut dev = DevSession {
@@ -1041,7 +1052,17 @@ impl DevSession {
     pub fn router(&self) -> Router {
         let shared = self.shared.clone();
         let port = shared.port;
+        let routes = routes_http::router(Arc::new(routes_http::RouteService {
+            pool: Box::new({
+                let pool = shared.pool.clone();
+                move || pool.read().unwrap_or_else(PoisonError::into_inner).clone()
+            }),
+            caller: Arc::new(routes_http::NoCallers),
+            settings: routes_http::RouteSettings::standard(self.settings.server_code.call_limit),
+            origin: format!("http://127.0.0.1:{port}"),
+        }));
         Router::new()
+            .merge(routes)
             .route(
                 "/ws",
                 any({
@@ -1176,6 +1197,7 @@ impl DevSession {
         }
         // No upgrade reaches the old hub after this; the lock is not held while the backend stops.
         *self.shared.hub.write().await = None;
+        self.shared.set_pool(None);
         let stopped = match self.backend.take() {
             Some(backend) => self.stop_backend(backend, Stop::Final).await,
             None => Ok(()),
@@ -1511,6 +1533,7 @@ impl DevSession {
             // New upgrades get 503 from now on (review of Task 20): the slot is `None`, and the guard is dropped at the
             // end of the statement, so the stop does not wait with the lock held.
             *self.shared.hub.write().await = None;
+            self.shared.set_pool(None);
             self.hooks_after_batch();
             // The stop runs in a task of its own: when the stop of the session cancels this turn, the stop goes on and
             // the end of the loop waits for it, with the lock held (ruling 2 after Task 29).
@@ -1598,6 +1621,7 @@ impl DevSession {
     /// Puts `backend` (started with `inputs`) into the slot of the router.
     async fn run_backend(&mut self, inputs: Arc<BackendInputs>, backend: Backend) {
         *self.shared.hub.write().await = Some(backend.hub.clone());
+        self.shared.set_pool(Some(backend.pool.clone()));
         self.inputs = inputs;
         self.last_version.clone_from(&backend.schema_version);
         self.running_database.set(Some(&backend.database));
