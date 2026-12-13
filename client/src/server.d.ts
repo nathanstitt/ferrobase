@@ -392,6 +392,40 @@ declare module 'ferrobase:server' {
         }): Promise<{ key: string; value: T }[] & { readonly more: boolean; readonly cursor: string | null }>
     }
 
+    /** A file that the files service of the server stores. */
+    export interface StoredFile {
+        readonly id: string
+        readonly size: number
+        /** The type that the server found in the first bytes, else the type that `put` was given, else `application/octet-stream`. */
+        readonly type: string
+        readonly name: string
+        /** The time of the upload, in milliseconds. */
+        readonly createdAt: number
+    }
+
+    /**
+     * Files of the server (a `file` field holds the id of one). Each call acts with full authority and has no owner. Like
+     * `fetch`, each call throws `unavailable_here` while the module loads, in a guard or a hook, and in `db.transaction`
+     * (it waits on the disk and the writer), and on a server that has no data directory.
+     */
+    export const files: {
+        /**
+         * Stores a body (a string, bytes, a `Blob` or a `ReadableStream`) as an unattached file. A body over the limit of the
+         * server (`files.maxUploadMb`) is `too_large`; a stream that fails is `upload_cut`, and no file is made. `name` is 1 to
+         * 255 bytes with no control character (the default is `file`); `type` is only a claim: the bytes decide first.
+         */
+        put(body: BodyInit, options?: { readonly name?: string; readonly type?: string }): Promise<StoredFile>
+        /** The row and the bytes of a file; `not_found` for no file. Read `body` to its end or cancel it. */
+        get(id: string): Promise<{ file: StoredFile; body: ReadableStream<Uint8Array> }>
+        /**
+         * A URL of the file, which works with no bearer: a signed URL for `minutes` (1 to 10,080, which is 7 days; the default
+         * is `files.urlMinutes`), or, for a file that a `public` field holds, the URL with no end. `not_found` for no file.
+         */
+        url(id: string, options?: { readonly minutes?: number }): Promise<string>
+        /** Deletes an unattached file: true. `not_found` for no file, and `conflict` for a file that a record holds. */
+        delete(id: string): Promise<true>
+    }
+
     /**
      * Signed tokens for public routes: stateless (no table), so a token cannot be revoked before its end; a use that must be
      * revocable is a code (`codes`). The token is HMAC-SHA-256 signed with a key that the server holds and that server code

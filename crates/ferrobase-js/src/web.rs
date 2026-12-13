@@ -8,7 +8,8 @@
 /// The files of the web script, in the order that they run: `prelude.js` captures the intrinsics, and each later file
 /// may use the ones before it: `streams.js` (the body streams) before `blob.js`, `body.js` (`Headers`, the body mixin)
 /// and `request.js`; `subtle.js` (`crypto.subtle`), `fetch.js` (`fetch`, which uses `Request` and `Response`) and
-/// `route.js` (the `Request` and the answer of a route call) come last.
+/// `files.js` (`files` of server code, which uses the streams and the body helpers) and `route.js` (the `Request` and
+/// the answer of a route call) come last.
 pub(crate) const SCRIPT: &str = concat!(
     include_str!("web/prelude.js"),
     "\n",
@@ -33,6 +34,8 @@ pub(crate) const SCRIPT: &str = concat!(
     include_str!("web/subtle.js"),
     "\n",
     include_str!("web/fetch.js"),
+    "\n",
+    include_str!("web/files.js"),
     "\n",
     include_str!("web/route.js"),
 );
@@ -107,6 +110,7 @@ mod tests {
             ("web/request.js", include_str!("web/request.js")),
             ("web/subtle.js", include_str!("web/subtle.js")),
             ("web/fetch.js", include_str!("web/fetch.js")),
+            ("web/files.js", include_str!("web/files.js")),
             ("web/route.js", include_str!("web/route.js")),
         ];
         assert_eq!(duplicate_names(&files), Vec::<String>::new());

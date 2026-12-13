@@ -1,0 +1,291 @@
+//! `files` of server code (plan 1e-2, Task 12; ruling 25): the side requests `files.put`, `files.get`, `files.url` and
+//! `files.delete`, which act with full authority on the files service of the pool.
+//!
+//! The JS half sends only primitive values in an object with no prototype (`web/files.js`). This half reads each field
+//! again and trusts none: an id is a ULID before it reaches the service (so no id is a path, SQL text or a MAC input of
+//! the app), the end of a signed URL is computed here from a count of minutes that is checked (1 to 7 days) with checked
+//! arithmetic, and the size limit is the one of the service, on the bytes that it counts. No name, type or byte of a file
+//! goes into a log line.
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+
+use ::bytes::Bytes;
+use ferrobase_data::files::{BlobStream, FileRecord, Files, PutError, PutFile};
+use ferrobase_data::{DbError, is_ulid};
+use serde_json::{Value, json};
+
+use crate::side::{Incoming, OUTGOING_CHUNKS, OutgoingBody, Permits, SideContext, SideKind, StreamError, error_message, unavailable_here};
+
+/// The most minutes of a signed URL: 7 days.
+const MAX_URL_MINUTES: i64 = 7 * 24 * 60;
+
+/// The chunks that the task of a file that the JS reads holds that the JS did not read yet.
+const FILE_CHUNKS: usize = 4;
+
+/// The name of a file that came with no name.
+const DEFAULT_NAME: &str = "file";
+
+/// A request that passed the checks that need no disk: the work that answers it.
+pub(crate) type Work = Pin<Box<dyn Future<Output = String> + Send>>;
+
+/// The answer of a `files.*` request when no files service is attached to the pool.
+fn unavailable() -> String {
+    unavailable_here("files need a server with a data directory".to_string())
+}
+
+fn invalid(message: &str) -> String {
+    error_message("invalid_request", message)
+}
+
+fn refusal(error: &DbError) -> String {
+    error_message(error.code, &error.message)
+}
+
+/// Checks the request `text` of `kind` and gives the work that answers it, or the answer of a refusal.
+pub(crate) fn prepare(kind: SideKind, text: &str, bytes: Option<Bytes>, context: &SideContext) -> Result<Work, String> {
+    let Some(files) = context.files.clone() else { return Err(unavailable()) };
+    let Some(json) = serde_json::from_str::<Value>(text).ok().filter(Value::is_object) else {
+        return Err(invalid("a files request is a JSON object"));
+    };
+    match kind {
+        SideKind::FilesPut => put(files, &json, bytes, context),
+        SideKind::FilesGet => get(files, &json, context),
+        SideKind::FilesUrl => url(files, &json),
+        SideKind::FilesDelete => delete(files, &json),
+        _ => Err(invalid("the request is not a files request")),
+    }
+}
+
+/// The id of a file in the request: a ULID, nothing else. This is the one check that stands between a value of the app and
+/// the table of files, and the signature of a URL.
+fn id_field(json: &Value) -> Result<String, String> {
+    match json.get("id").and_then(Value::as_str) {
+        Some(id) if is_ulid(id) => Ok(id.to_string()),
+        _ => Err(invalid("the id of a file is a ULID")),
+    }
+}
+
+/// The text field `field`: `None` when it is absent or null; a refusal for any other value.
+fn optional_text(json: &Value, field: &str) -> Result<Option<String>, String> {
+    match json.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(text)) => Ok(Some(text.clone())),
+        Some(_) => Err(invalid(&format!("{field} is a text"))),
+    }
+}
+
+/// Runs the blocking work `work` on the files service off the thread of the call.
+async fn blocking<T: Send + 'static>(
+    files: &Arc<Files>,
+    work: impl FnOnce(&Files) -> Result<T, DbError> + Send + 'static,
+) -> Result<T, DbError> {
+    let files = files.clone();
+    match tokio::task::spawn_blocking(move || work(&files)).await {
+        Ok(result) => result,
+        Err(_) => Err(DbError { code: "storage", message: "a file task failed".to_string(), field: None, reason: None }),
+    }
+}
+
+/// The file as the JS gets it: no hash, no owner, no place.
+fn file_json(record: &FileRecord) -> Value {
+    json!({ "id": record.id, "size": record.size, "type": record.file_type, "name": record.name, "createdAt": record.created_at })
+}
+
+/// Where the bytes of an upload come from.
+enum Source {
+    Empty,
+    Bytes(Bytes),
+    Stream(OutgoingBody),
+}
+
+/// `{ op: 'files.put', h, name, type, body }`: `body` is `"none"`, `"bytes"` (the bytes go with the request) or the id of
+/// a stream of the call that the JS writes. The answer is `{ file }`.
+fn put(files: Arc<Files>, json: &Value, bytes: Option<Bytes>, context: &SideContext) -> Result<Work, String> {
+    // The body stream is taken first: a request that a later check refuses drops it, and does not leave it in the table.
+    let source = match json.get("body") {
+        Some(Value::String(kind)) if kind == "none" => Source::Empty,
+        Some(Value::String(kind)) if kind == "bytes" => Source::Bytes(bytes.unwrap_or_default()),
+        Some(Value::Number(id)) => match id.as_u64().and_then(|id| context.streams.take_body(id)) {
+            Some(body) => Source::Stream(body),
+            None => return Err(invalid("the upload has no valid body stream")),
+        },
+        _ => return Err(invalid("the upload has no valid body")),
+    };
+    let name = optional_text(json, "name")?.unwrap_or_else(|| DEFAULT_NAME.to_string());
+    let claimed = optional_text(json, "type")?;
+    Ok(Box::pin(async move {
+        let put = PutFile { owner: None, name: &name, claimed_type: claimed.as_deref() };
+        let result = match source {
+            Source::Empty => files.put(put, closed_channel(None)).await,
+            Source::Bytes(bytes) => files.put(put, closed_channel(Some(bytes))).await,
+            Source::Stream(body) => upload_stream(&files, put, body).await,
+        };
+        put_answer(result)
+    }))
+}
+
+/// A body that holds at most one chunk and is ended.
+fn closed_channel(chunk: Option<Bytes>) -> tokio::sync::mpsc::Receiver<Result<Bytes, std::io::Error>> {
+    let (sender, receiver) = tokio::sync::mpsc::channel(1);
+    if let Some(chunk) = chunk.filter(|chunk| !chunk.is_empty()) {
+        // A new channel of one place takes one chunk, so this cannot fail; a failure would be an empty body.
+        let _ = sender.try_send(Ok(chunk));
+    }
+    receiver
+}
+
+/// An upload whose body is a stream of the call. The body is passed on as it comes, and a body that was cut passes its
+/// `Err`, so that the service never takes a cut body as a complete one.
+async fn upload_stream(files: &Files, put: PutFile<'_>, mut body: OutgoingBody) -> Result<FileRecord, PutError> {
+    let (sender, receiver) = tokio::sync::mpsc::channel(OUTGOING_CHUNKS);
+    let upload = files.put(put, receiver);
+    tokio::pin!(upload);
+    let feed = async move {
+        while let Some(item) = body.next().await {
+            let cut = item.is_err();
+            if sender.send(item).await.is_err() || cut {
+                break;
+            }
+        }
+    };
+    tokio::pin!(feed);
+    let mut feeding = true;
+    loop {
+        tokio::select! {
+            result = &mut upload => return result,
+            () = &mut feed, if feeding => feeding = false,
+        }
+    }
+}
+
+fn put_answer(result: Result<FileRecord, PutError>) -> String {
+    match result {
+        Ok(record) => json!({ "file": file_json(&record) }).to_string(),
+        Err(PutError::TooLarge { limit }) => error_message("too_large", &format!("a file is at most {limit} bytes")),
+        Err(PutError::Cut) => error_message("upload_cut", "the upload was cut: its body did not end"),
+        Err(PutError::Invalid(message)) => invalid(&message),
+        Err(PutError::Storage(message)) => {
+            // The text names a kind of failure only, never a name or a path.
+            tracing::warn!(event = "files_put_failed", detail = %message, "an upload of server code failed");
+            error_message("storage", &message)
+        }
+    }
+}
+
+/// The permit of one open file of a call. A call keeps at most as many bodies open as it may keep fetches: the permit is
+/// one of the same set, and it is freed when the body ends or the call does.
+fn call_permit(calls: &Arc<tokio::sync::Semaphore>) -> Result<tokio::sync::OwnedSemaphorePermit, String> {
+    calls.clone().try_acquire_owned().map_err(|_| {
+        error_message(
+            "limit_exceeded",
+            "a call has too many files and fetches open: read each body to its end or cancel it before the next one",
+        )
+    })
+}
+
+/// `{ op: 'files.get', h, id }`: the answer is `{ file, stream }` with `stream` the id of a stream that the JS reads.
+fn get(files: Arc<Files>, json: &Value, context: &SideContext) -> Result<Work, String> {
+    let id = id_field(json)?;
+    let permit = call_permit(&context.fetches)?;
+    let streams = context.streams.clone();
+    Ok(Box::pin(async move {
+        let record = match blocking(&files, move |files| files.get(&id)).await {
+            Ok(Some(record)) => record,
+            Ok(None) => return error_message("not_found", "no file has this id"),
+            Err(error) => return refusal(&error),
+        };
+        let blob = match files.open_blob(&record, None).await {
+            Ok(blob) => blob,
+            Err(error) => {
+                tracing::warn!(event = "files_get_failed", kind = ?error.kind(), "the blob of a file cannot be opened");
+                return error_message("storage", "the file store failed");
+            }
+        };
+        let stream = streams.add_incoming(pump(blob, record.size, Permits::new(vec![permit])));
+        json!({ "file": file_json(&record), "stream": stream }).to_string()
+    }))
+}
+
+/// The bytes of a file as a stream of the call. A task reads the blob and keeps the permit until the body ends (the
+/// permit is freed before the stream shows its end) or the stream is dropped (a cancel, the end of the call).
+fn pump(mut blob: BlobStream, size: u64, permits: Arc<Permits>) -> Incoming {
+    let (sender, chunks) = tokio::sync::mpsc::channel(FILE_CHUNKS);
+    let held = permits.clone();
+    let task = tokio::spawn(async move {
+        let failure = loop {
+            match blob.next_chunk().await {
+                Ok(Some(chunk)) => {
+                    if sender.send(Ok(chunk)).await.is_err() {
+                        break None;
+                    }
+                }
+                Ok(None) => break None,
+                Err(_) => break Some(StreamError::Cut),
+            }
+        };
+        held.release();
+        if let Some(failure) = failure {
+            let _ = sender.send(Err(failure)).await;
+        }
+    });
+    Incoming::new(chunks, size).pumped_by(task.abort_handle(), permits)
+}
+
+/// `{ op: 'files.url', h, id, minutes }`: `minutes` is null or an integer from 1 to 10 080 (7 days). A file that a public
+/// field holds has a URL with no end (a signature would protect nothing); each other file has a signed URL that ends in
+/// `minutes` (by default the life of URLs of the service). The answer is `{ url }`.
+fn url(files: Arc<Files>, json: &Value) -> Result<Work, String> {
+    let id = id_field(json)?;
+    let minutes = match json.get("minutes") {
+        None | Some(Value::Null) => None,
+        Some(value) => match value.as_i64().filter(|minutes| (1..=MAX_URL_MINUTES).contains(minutes)) {
+            Some(minutes) => Some(minutes),
+            None => return Err(invalid(&format!("minutes is an integer from 1 to {MAX_URL_MINUTES} (7 days)"))),
+        },
+    };
+    Ok(Box::pin(async move {
+        let record = match blocking(&files, {
+            let id = id.clone();
+            move |files| files.get(&id)
+        })
+        .await
+        {
+            Ok(Some(record)) => record,
+            Ok(None) => return error_message("not_found", "no file has this id"),
+            Err(error) => return refusal(&error),
+        };
+        let made = if record.public && record.attached_at.is_some() {
+            files.url(&id, None)
+        } else {
+            match url_end(&files, minutes) {
+                Some(end) => files.url(&id, Some(end)),
+                None => return invalid("the end of the URL is out of range"),
+            }
+        };
+        match made {
+            Ok(url) => json!({ "url": url }).to_string(),
+            Err(error) => refusal(&error),
+        }
+    }))
+}
+
+/// The end of a signed URL in milliseconds: now plus `minutes` (by default the life of URLs of the service, never more
+/// than 7 days). `None` when the sum does not fit.
+fn url_end(files: &Files, minutes: Option<i64>) -> Option<i64> {
+    let default = i64::try_from(files.limits().url_life.as_secs() / 60).unwrap_or(MAX_URL_MINUTES);
+    let minutes = minutes.unwrap_or(default).clamp(1, MAX_URL_MINUTES);
+    files.now_ms().checked_add(minutes.checked_mul(60_000)?)
+}
+
+/// `{ op: 'files.delete', h, id }`: the answer is `{ deleted: true }`; `not_found` for no file and `conflict` for a file
+/// that a record holds.
+fn delete(files: Arc<Files>, json: &Value) -> Result<Work, String> {
+    let id = id_field(json)?;
+    Ok(Box::pin(async move {
+        match blocking(&files, move |files| files.delete_unattached(&id)).await {
+            Ok(()) => r#"{"deleted":true}"#.to_string(),
+            Err(error) => refusal(&error),
+        }
+    }))
+}

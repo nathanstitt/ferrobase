@@ -34,6 +34,14 @@ pub(crate) enum SideKind {
     Respond,
     /// The end of another side request.
     Cancel,
+    /// `files.put`: an upload to the files service (ruling 25).
+    FilesPut,
+    /// `files.get`: the row and a stream of the bytes of a file.
+    FilesGet,
+    /// `files.url`: the URL of a file.
+    FilesUrl,
+    /// `files.delete`: the delete of an unattached file.
+    FilesDelete,
     /// A request that the test server of the pool answers with the bytes that it got (`__test.echoBytes`). A side kind
     /// only in a build with the feature `test-support`.
     #[cfg(feature = "test-support")]
@@ -64,6 +72,10 @@ pub(crate) fn side_kind(text: &str) -> Option<SideKind> {
         "body.outgoing" => Some(SideKind::BodyOutgoing),
         "respond" => Some(SideKind::Respond),
         "cancel" => Some(SideKind::Cancel),
+        "files.put" => Some(SideKind::FilesPut),
+        "files.get" => Some(SideKind::FilesGet),
+        "files.url" => Some(SideKind::FilesUrl),
+        "files.delete" => Some(SideKind::FilesDelete),
         #[cfg(feature = "test-support")]
         "test.echo" => Some(SideKind::TestEcho),
         #[cfg(feature = "test-support")]
@@ -85,6 +97,10 @@ impl SideKind {
             SideKind::BodyOutgoing => "body.outgoing",
             SideKind::Respond => "respond",
             SideKind::Cancel => "cancel",
+            SideKind::FilesPut => "files.put",
+            SideKind::FilesGet => "files.get",
+            SideKind::FilesUrl => "files.url",
+            SideKind::FilesDelete => "files.delete",
             #[cfg(feature = "test-support")]
             SideKind::TestEcho => "test.echo",
             #[cfg(feature = "test-support")]
@@ -97,7 +113,15 @@ impl SideKind {
     /// True for a kind that waits on the network or on a peer: the writer scope refuses it (ruling 34).
     pub(crate) fn waits_on_a_peer(self) -> bool {
         match self {
-            SideKind::Timer | SideKind::Fetch | SideKind::BodyRead | SideKind::BodyWrite | SideKind::Respond => true,
+            SideKind::Timer
+            | SideKind::Fetch
+            | SideKind::BodyRead
+            | SideKind::BodyWrite
+            | SideKind::Respond
+            | SideKind::FilesPut
+            | SideKind::FilesGet
+            | SideKind::FilesUrl
+            | SideKind::FilesDelete => true,
             SideKind::Cancel | SideKind::BodyOutgoing => false,
             #[cfg(feature = "test-support")]
             SideKind::TestEcho | SideKind::TestIncoming | SideKind::TestOutgoing => false,
@@ -381,6 +405,8 @@ pub(crate) struct SideContext {
     pub(crate) egress: Arc<Egress>,
     /// Where the `respond` of a route call puts the head of its answer.
     pub(crate) head: crate::route_call::HeadSlot,
+    /// The files service that `files.*` use; `None` when none is attached to the pool.
+    pub(crate) files: Option<Arc<ferrobase_data::files::Files>>,
 }
 
 /// A side request in flight: the request that it answers, and its answer.
@@ -456,6 +482,9 @@ impl Side {
             Some(SideKind::Respond) => {
                 self.answer_now(request, crate::route_call::respond(text, bytes, &context.streams, &context.head));
             }
+            Some(kind @ (SideKind::FilesPut | SideKind::FilesGet | SideKind::FilesUrl | SideKind::FilesDelete)) => {
+                self.files(request, kind, text, bytes, context);
+            }
             // The test kinds are served by the test server of the pool, not by `Side`. Listed, so that a new kind
             // without an arm does not compile in either build.
             #[cfg(feature = "test-support")]
@@ -522,6 +551,15 @@ impl Side {
                 Err(Aborted) => (request, CANCELLED.to_string(), None),
             }
         }));
+    }
+
+    /// `{ op: 'files.<name>', h, ... }` (see `files.rs`): answered when the files service has done the work. With no files
+    /// service attached it is `unavailable_here`.
+    fn files(&mut self, request: u64, kind: SideKind, text: &str, bytes: Option<Bytes>, context: &SideContext) {
+        match crate::files::prepare(kind, text, bytes, context) {
+            Ok(work) => self.running.push(Box::pin(async move { (request, work.await, None) })),
+            Err(answer) => self.answer_now(request, answer),
+        }
     }
 
     /// `{ op: 'timer', h, at }`: answered `{ "fired": true }` when the clock of the call reaches `at` (milliseconds).
@@ -675,6 +713,7 @@ mod tests {
             fetches: Arc::new(tokio::sync::Semaphore::new(8)),
             egress: Arc::new(Egress::new(&crate::EgressSettings::default()).unwrap()),
             head: crate::route_call::HeadSlot::default(),
+            files: None,
         }
     }
 

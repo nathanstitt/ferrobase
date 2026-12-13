@@ -513,6 +513,7 @@ pub(crate) fn finish_backend(
         // key file of their own. A route that runs before this point cannot, because the hub takes no connection yet.
         pool.attach_token_key(Arc::new(MasterTokenKey::of(&service)));
         let files = open_files(&database, &service, auth, file_settings).map_err(StartFailure::After)?;
+        pool.attach_files(files.clone());
         let jobs = Jobs::start(pool.clone(), database.clone(), jobs)
             .map_err(|error| StartFailure::After(anyhow::anyhow!("the job runner did not start: {error}")))?;
         // After the job runner (ruling 22): a run that the stop missed is enqueued one time, and the runner wakes for it.

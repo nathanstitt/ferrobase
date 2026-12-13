@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
+use ferrobase_data::files::Files;
 use ferrobase_data::{
     Authority, Busy, Commit, Database, DbError, HookCall, HookInput, HookKind, HookLimits, HookReply, HookSession, HookTable, HookTimer,
     Limit, Op, Operation, Origin, Row, Schema, ServerCode, SystemTimer, TxReply, TxRequest, TxServer, User, WriteError, write_error,
@@ -518,6 +519,8 @@ pub struct Pool {
     database: Mutex<Option<Arc<Database>>>,
     /// The key of tokens and codes (`attach_token_key`).
     token_key: Mutex<Option<Arc<dyn TokenKey>>>,
+    /// The files service of `files` (`attach_files`).
+    files: Mutex<Option<Arc<Files>>>,
     /// The scripted bytes of the next codes (`script_code_bytes_for_tests`).
     #[cfg(feature = "test-support")]
     code_bytes: Mutex<Option<std::collections::VecDeque<u8>>>,
@@ -597,6 +600,7 @@ impl Pool {
             call_limit: settings.call_limit,
             database: Mutex::new(None),
             token_key: Mutex::new(None),
+            files: Mutex::new(None),
             #[cfg(feature = "test-support")]
             code_bytes: Mutex::new(None),
             #[cfg(feature = "test-support")]
@@ -1039,6 +1043,17 @@ impl Pool {
     /// `unavailable_here` (ruling 35).
     pub fn attach_token_key(&self, key: Arc<dyn TokenKey>) {
         *self.token_key.lock().unwrap_or_else(PoisonError::into_inner) = Some(key);
+    }
+
+    /// Gives the pool the files service of `files` (ruling 25). With none attached, each of its four functions throws
+    /// `unavailable_here`.
+    pub fn attach_files(&self, files: Arc<Files>) {
+        *self.files.lock().unwrap_or_else(PoisonError::into_inner) = Some(files);
+    }
+
+    /// The attached files service.
+    pub(crate) fn files(&self) -> Option<Arc<Files>> {
+        self.files.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }
 
     /// The attached key of tokens and codes.
