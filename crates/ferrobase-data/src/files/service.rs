@@ -92,19 +92,30 @@ impl PendingSet {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Marks `hash` as swept; false when an upload holds it.
+    /// Marks `hash` as swept; false when an upload holds it or another sweep has marked it.
     fn start_sweep(&self, hash: &str) -> bool {
         let mut state = self.state();
         if state.uploads.contains_key(hash) {
             return false;
         }
-        state.sweeping.insert(hash.to_string());
-        true
+        state.sweeping.insert(hash.to_string())
     }
 
     fn end_sweep(&self, hash: &str) {
         self.state().sweeping.remove(hash);
         self.done.notify_all();
+    }
+}
+
+/// The mark of a sweep on a hash; the drop clears it, also when the sweep panics.
+struct SweepMark {
+    pending: Pending,
+    hash: String,
+}
+
+impl Drop for SweepMark {
+    fn drop(&mut self) {
+        self.pending.end_sweep(&self.hash);
     }
 }
 
@@ -151,6 +162,8 @@ pub struct Files {
     database: Arc<Database>,
     blobs: LocalBlobs,
     pending: Pending,
+    /// Held for a whole sweep: one sweep at a time, so no sweep clears the mark that another needs.
+    sweep_lock: tokio::sync::Mutex<()>,
     key: Arc<dyn FileUrlKey>,
     limits: FileLimits,
     origin: String,
@@ -204,7 +217,7 @@ impl Files {
         let blobs = LocalBlobs::at(root)?;
         // No upload of this service runs yet, so the files of `tmp` are the leftovers of a crash.
         blobs.clean_tmp()?;
-        Ok(Files { database, blobs, pending: Pending::default(), key, limits, origin })
+        Ok(Files { database, blobs, pending: Pending::default(), sweep_lock: tokio::sync::Mutex::new(()), key, limits, origin })
     }
 
     /// Runs a database op on a blocking thread.
@@ -326,6 +339,7 @@ impl Files {
     /// # Errors
     /// The database failed. A blob that cannot be deleted is logged and skipped; the next sweep tries it again.
     pub async fn sweep(&self) -> Result<usize, DbError> {
+        let _one_at_a_time = self.sweep_lock.lock().await;
         let mut deleted = 0;
         // A skipped hash stays in the trash: the page grows by the skipped hashes, so the loop ends.
         let mut skipped: HashSet<String> = HashSet::new();
@@ -358,9 +372,8 @@ impl Files {
             if !pending.start_sweep(&hash) {
                 return Ok(Step::Skipped);
             }
-            let step = sweep_marked(&database, &blobs, hash.clone());
-            pending.end_sweep(&hash);
-            step
+            let _mark = SweepMark { pending, hash: hash.clone() };
+            sweep_marked(&database, &blobs, hash)
         })
         .await
         .map_err(|_| db_failed("sweep"))?
@@ -414,6 +427,30 @@ mod tests {
         fn file_url_mac(&self, _parts: &[&[u8]]) -> Result<[u8; 32], DbError> {
             Ok([7; 32])
         }
+    }
+
+    /// A hash that one sweep marks is not marked again by another, so the first end cannot clear the mark of the second.
+    #[test]
+    fn a_marked_hash_is_not_marked_twice() {
+        let pending = Pending::default();
+        assert!(pending.start_sweep("h"));
+        assert!(!pending.start_sweep("h"));
+        pending.end_sweep("h");
+        assert!(pending.start_sweep("h"));
+    }
+
+    /// A panic of the sweep clears its mark.
+    #[test]
+    fn a_panic_clears_the_mark() {
+        let pending = Pending::default();
+        let held = pending.clone();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            assert!(held.start_sweep("h"));
+            let _mark = SweepMark { pending: held.clone(), hash: "h".to_string() };
+            panic!("the sweep failed");
+        }));
+        assert!(result.is_err());
+        assert!(pending.start_sweep("h"));
     }
 
     /// Ruling 13: the sweep skips a hash that an upload holds, keeps its trash row, and deletes the blob once the upload ends.

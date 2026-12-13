@@ -238,19 +238,24 @@ fn delete_at(path: &Path) -> std::io::Result<bool> {
 }
 
 fn put_sync(path: &Path, mut temp: TempBlob) -> std::io::Result<()> {
-    if exists_at(path)? {
-        // The same content is stored already: the temp file goes when `temp` drops.
-        return Ok(());
-    }
     let Some(parent) = path.parent() else { return Err(bad_hash()) };
+    if exists_at(path)? {
+        // The same content is stored already: the temp file goes when `temp` drops. A concurrent upload of it may not have
+        // synced its directories yet, so this upload syncs them before its row can commit.
+        return sync_blob_dirs(parent);
+    }
     make_dirs(parent)?;
     let Some(from) = temp.path.as_deref() else { return Err(Error::other("the temp file is gone")) };
     std::fs::rename(from, path)?;
     temp.disarm();
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
-    // `make_dirs` can have made `aa` and `aa/bb`: sync the directory of each new entry (the blob in `bb`, `bb` in `aa`,
-    // `aa` in `sha256`), so that a committed row never lacks its blob after a crash.
-    let mut dir = Some(parent);
+    sync_blob_dirs(parent)
+}
+
+/// `make_dirs` can have made `aa` and `aa/bb`: sync the directory of each new entry (the blob in `bb`, `bb` in `aa`,
+/// `aa` in `sha256`), so that a committed row never lacks its blob after a crash.
+fn sync_blob_dirs(bb: &Path) -> std::io::Result<()> {
+    let mut dir = Some(bb);
     for _ in 0..3 {
         let Some(current) = dir else { break };
         sync_dir(current)?;
