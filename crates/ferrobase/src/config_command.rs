@@ -2,7 +2,8 @@
 //!
 //! `show` changes nothing on disk (spec ruling 38): it makes no data directory and no key file, and opens no database.
 //! It reads the layers as `serve` does, checks them, and prints each key of the registry with its value and its source.
-//! A secret is named with its source and its text is never read here.
+//! A secret is named with its source and its text is never read here. A stored secret comes from the list of the control
+//! socket, or from the read-only offline list (it reads keys and times, never a value).
 use std::{
     collections::BTreeSet,
     os::unix::fs::PermissionsExt as _,
@@ -27,8 +28,10 @@ use crate::{
 pub enum ConfigCommand {
     /// Print each key with its value and the source of the value, in key order: `<key> = <value>  # <source>`. A value
     /// that the server derives from other settings is `<derived: value>`. A secret is `<key>: secret  # <source>`, or
-    /// `<key>: not set`; its text is never printed. Nothing is made or changed on disk. Exit 0: done. Exit 1: `error:`
-    /// on stderr. With --json stdout holds `{"keys": [{key, value, source}]}`, or `{"ok": false, "error": {code,
+    /// `<key>: not set`; its source is `the database (set <time> by <actor>)`, `<NAME> of the process environment` or
+    /// `<NAME> of the .env file`, and a stored value that an env hides is marked `(the stored value is hidden)`. Its text
+    /// is never printed. When the stored secrets cannot be read, the other keys are printed and the exit is 1. Nothing is
+    /// made or changed on disk. Exit 0: done. Exit 1: `error:` on stderr. With --json stdout holds `{"keys": [{key, value, source}]}`, or `{"ok": false, "error": {code,
     /// message}}`.
     Show {
         /// The flags of the command.
@@ -118,7 +121,15 @@ enum Entry {
     },
     /// A secret: its source, or none when it is not set. `empty` is true for a set value with no text (only its length
     /// is read, never its text).
-    Secret { key: String, source: Option<String>, empty: bool },
+    Secret {
+        key: String,
+        source: Option<String>,
+        empty: bool,
+        /// A stored value exists and an env value hides it.
+        hidden: bool,
+        /// The stored secrets could not be read, so a missing source is not "not set".
+        unread: bool,
+    },
 }
 
 /// Runs a `config` command. A failure is the outcome with exit code 1, so that `--json` has its own shape.
@@ -127,7 +138,7 @@ enum Entry {
 /// None: each failure of a load is in the outcome.
 pub async fn run(command: ConfigCommand, registry: Registry) -> anyhow::Result<Outcome> {
     match command {
-        ConfigCommand::Show { common } => Ok(show(&common, &registry)),
+        ConfigCommand::Show { common } => Ok(show(&common, &registry).await),
         ConfigCommand::Secret { command } => Ok(secret(command, registry).await),
     }
 }
@@ -260,9 +271,41 @@ fn secret_notes(secret: &Value) -> String {
     notes
 }
 
-fn show(common: &ConfigCommon, registry: &Registry) -> Outcome {
+/// Adds what the stored secrets say to the secret entries: a stored value is the source of a key that no env gives, and a
+/// stored value that an env gives is hidden. The list comes from the socket of a running server, else from the read-only
+/// offline read. Gives the error answer of a list that cannot be read; then each secret with no source is `unread`.
+async fn apply_stored(entries: &mut [Entry], common: &ConfigCommon, registry: &Registry) -> Option<Value> {
+    if !registry.keys().any(|spec| spec.place == Place::Secret) {
+        return None;
+    }
+    let list = SecretCommand::List { common: common.clone() };
+    let answer = secret_answer(&list, common, registry.clone(), false).await;
+    let Some(views) = answer["result"]["secrets"].as_array().filter(|_| answer["ok"] == true) else {
+        for entry in entries.iter_mut() {
+            if let Entry::Secret { source: None, unread, .. } = entry {
+                *unread = true;
+            }
+        }
+        return Some(answer["error"].clone());
+    };
+    for entry in entries.iter_mut() {
+        let Entry::Secret { key, source, hidden, .. } = entry else { continue };
+        let stored = views.iter().find(|view| view["key"] == key.as_str() && view["unknown"] != true);
+        let Some((at, by)) = stored.and_then(|view| Some((view["updatedAt"].as_i64()?, view["updatedBy"].as_str()?))) else { continue };
+        if source.is_some() {
+            *hidden = true;
+        } else {
+            let time = crate::ota::rfc3339(u64::try_from(at / 1000).unwrap_or(0));
+            *source = Some(format!("the database (set {time} by {})", printable_lines(by)));
+        }
+    }
+    None
+}
+
+async fn show(common: &ConfigCommon, registry: &Registry) -> Outcome {
     match entries(common, registry) {
-        Ok(entries) => {
+        Ok(mut entries) => {
+            let unread = apply_stored(&mut entries, common, registry).await;
             // Exit 0 and read-only still: the defaults of a typo in `--data` look like a live configuration.
             let stderr = if common.data.exists() {
                 String::new()
@@ -272,10 +315,28 @@ fn show(common: &ConfigCommon, registry: &Registry) -> Outcome {
                     printable_lines(&common.data.display().to_string())
                 )
             };
-            Outcome { code: 0, stdout: render(&entries, common.json), stderr }
+            match unread {
+                None => Outcome { code: 0, stdout: render(&entries, common.json), stderr },
+                Some(error) => unread_outcome(&entries, &error, common.json, stderr),
+            }
         }
         Err(error) => failure(&error, common.json),
     }
+}
+
+/// The other keys are printed, and the command ends with exit 1 and the error of the list.
+fn unread_outcome(entries: &[Entry], error: &Value, json: bool, note: String) -> Outcome {
+    let (code, message) = (error["code"].as_str().unwrap_or("storage"), error["message"].as_str().unwrap_or(""));
+    if json {
+        let answer = json!({
+            "ok": false,
+            "error": {"code": code, "message": message},
+            "keys": entries.iter().map(json_entry).collect::<Vec<_>>(),
+        });
+        return Outcome { code: 1, stdout: json_line(&answer), stderr: note };
+    }
+    let stderr = format!("{note}error: {code}: {}\n", printable_lines(message));
+    Outcome { code: 1, stdout: render(entries, false), stderr }
 }
 
 fn failure(error: &anyhow::Error, json: bool) -> Outcome {
@@ -318,7 +379,7 @@ fn entry(spec: KeySpec, layers: &Layers, registry: &Registry, defaults: &Default
         let source = layers.secret_source(registry, spec.key).map(|source| source.describe(spec.key));
         // The start takes an empty value as set, and it hides a stored secret.
         let empty = layers.env.get(&Registry::env_name(spec.key)).is_some_and(|(value, _)| value.is_empty());
-        return Entry::Secret { key, source, empty };
+        return Entry::Secret { key, source, empty, hidden: false, unread: false };
     }
     match layers.raw(registry, spec.key) {
         Some((raw, source)) => {
@@ -342,6 +403,8 @@ fn provider_secrets(layers: &Layers, registry: &Registry) -> Vec<Entry> {
             source: layers.env.get(name).map(|(_, from)| Source::Env(name.to_string(), from).describe(name)),
             // The start takes an empty value as set, and it hides a stored secret.
             empty: layers.env.get(name).is_some_and(|(value, _)| value.is_empty()),
+            hidden: false,
+            unread: false,
         })
         .collect()
 }
@@ -491,8 +554,12 @@ fn line(entry: &Entry) -> String {
             let shown = if *derived { format!("<derived: {text}>") } else { text };
             format!("{key} = {shown}  # {}", printable_lines(source))
         }
-        Entry::Secret { key, source: Some(source), empty } => {
-            format!("{}: secret{}  # {}", printable_lines(key), if *empty { " (empty)" } else { "" }, printable_lines(source))
+        Entry::Secret { key, source: Some(source), empty, hidden, .. } => {
+            let note = if *hidden { " (the stored value is hidden)" } else { "" };
+            format!("{}: secret{}  # {}{note}", printable_lines(key), if *empty { " (empty)" } else { "" }, printable_lines(source))
+        }
+        Entry::Secret { key, unread: true, .. } => {
+            format!("{}: unknown  # the stored secrets could not be read", printable_lines(key))
         }
         Entry::Secret { key, source: None, .. } => format!("{}: not set", printable_lines(key)),
     }
@@ -507,10 +574,12 @@ fn json_entry(entry: &Entry) -> Value {
             }
             object
         }
-        Entry::Secret { key, source, empty } => {
+        Entry::Secret { key, source, empty, hidden, unread } => {
             let mut object = json!({"key": key, "secret": true, "source": source});
-            if *empty {
-                object["empty"] = Value::Bool(true);
+            for (name, set) in [("empty", empty), ("hidden", hidden), ("unread", unread)] {
+                if *set {
+                    object[name] = Value::Bool(true);
+                }
             }
             object
         }
