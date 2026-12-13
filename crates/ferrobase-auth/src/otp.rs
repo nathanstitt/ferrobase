@@ -19,7 +19,7 @@ use crate::{
     AuthError, AuthResult,
     events::Source,
     http::address::limit_key,
-    mail::{MailKind, MailValues},
+    mail::{MailDraft, MailKind, MailValues},
     manage::Refusal,
     names, random,
     secrets::MacLabel,
@@ -250,9 +250,7 @@ impl Auth {
                 user_name: Some(name),
                 ..MailValues::default()
             };
-            if let Some(mail) = self.render_mail(MailKind::Otp, &to, values, None) {
-                drop(self.after_commit(MailKind::Otp, move |auth| auth.deliver(mail)));
-            }
+            self.send_mail(MailDraft { kind: MailKind::Otp, to, values, link: None });
         }
         Ok(())
     }

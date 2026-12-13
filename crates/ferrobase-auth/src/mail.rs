@@ -165,6 +165,24 @@ pub struct MailValues {
 impl fmt::Debug for MailValues {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("MailValues").finish_non_exhaustive()
+/// A mail that is not rendered yet: the kind, the address, the values and the link. The mail queue renders it.
+pub struct MailDraft {
+    /// The kind of the mail.
+    pub kind: MailKind,
+    /// The address.
+    pub to: String,
+    /// The values of the template.
+    pub values: MailValues,
+    /// The link of the mail line.
+    pub link: Option<String>,
+}
+
+impl fmt::Debug for MailDraft {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MailDraft").field("kind", &self.kind).finish_non_exhaustive()
+    }
+}
+
     }
 }
 

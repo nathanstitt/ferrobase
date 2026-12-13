@@ -10,7 +10,7 @@ use serde::Serialize;
 
 use crate::{
     AuthError, AuthResult,
-    mail::{MailKind, MailValues, utc_minute},
+    mail::{MailDraft, MailKind, MailValues, utc_minute},
     service::{Actor, Auth, Caller, Request, SessionView, UserView},
     sessions::{Ended, Grant, NewSession, Started, Which, storage},
 };
@@ -143,7 +143,7 @@ impl Auth {
             let shown = self.user_view(id.as_str()).ok().map_or_else(|| id.to_string(), |view| shown_actor(&view));
             let values =
                 MailValues { actor: Some(shown), at: Some(utc_minute(now)), user_name: Some(user.name.clone()), ..MailValues::default() };
-            self.send_mail(self.render_mail(MailKind::ImpersonationNotice, to, values, None));
+            self.send_mail(MailDraft { kind: MailKind::ImpersonationNotice, to: to.to_string(), values, link: None });
         }
         let answer = prepared.answer(user);
         Ok(ImpersonationAnswer {

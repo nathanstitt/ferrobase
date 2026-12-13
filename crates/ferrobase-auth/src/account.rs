@@ -628,7 +628,7 @@ impl Auth {
             .map_err(storage)?;
         if let Some((user, to, issued)) = found {
             let name = self.name_of(&user);
-            if let Some(mail) = self.token_mail(MailKind::Reset, &to, name.as_deref(), &issued) {
+            if let Some(mail) = self.render_mail(self.token_mail(MailKind::Reset, &to, name.as_deref(), &issued)) {
                 self.deliver(mail);
             }
         }

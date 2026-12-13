@@ -12,7 +12,7 @@ use crate::{
     AuthError, AuthResult,
     account::check_name,
     events::Source,
-    mail::{Mail, MailKind, MailValues},
+    mail::{MailDraft, MailKind, MailValues},
     mail_tokens::{self, IssuedToken, MailTokenKind, NewToken},
     manage::{Act, Refusal, allow, check_in},
     names,
@@ -206,8 +206,8 @@ impl Auth {
     }
 
     /// The mail of `kind` with the token of `issued` to `to`, for the user `name`: the link of the template in the
-    /// text and in [`Mail::link`], else the bare token (spec 15.2). `None` when the templates cannot render it.
-    pub(crate) fn token_mail(&self, kind: MailKind, to: &str, name: Option<&str>, issued: &IssuedToken) -> Option<Mail> {
+    /// text and in [`Mail::link`], else the bare token (spec 15.2). The mail queue renders it.
+    pub(crate) fn token_mail(&self, kind: MailKind, to: &str, name: Option<&str>, issued: &IssuedToken) -> MailDraft {
         let minutes = minutes_of_life(issued.expires_at, issued.issued_at);
         let values = MailValues {
             link: issued.link.clone(),
@@ -216,13 +216,13 @@ impl Auth {
             user_name: name.map(str::to_string),
             ..MailValues::default()
         };
-        self.render_mail(kind, to, values, issued.link.clone())
+        MailDraft { kind, to: to.to_string(), values, link: issued.link.clone() }
     }
 
     /// The mail of `kind` that carries no token (a notice) to `to`, for the user `name`.
-    pub(crate) fn notice_mail(&self, kind: MailKind, to: &str, name: Option<&str>) -> Option<Mail> {
+    pub(crate) fn notice_mail(&self, kind: MailKind, to: &str, name: Option<&str>) -> MailDraft {
         let values = MailValues { user_name: name.map(str::to_string), ..MailValues::default() };
-        self.render_mail(kind, to, values, None)
+        MailDraft { kind, to: to.to_string(), values, link: None }
     }
 
     /// The name of the user `id`, for a mail; `None` when the user cannot be read (a mail still goes: a template that

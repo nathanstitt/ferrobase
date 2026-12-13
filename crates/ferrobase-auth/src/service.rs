@@ -27,7 +27,7 @@ use crate::{
     config_secrets::Secrets,
     events::{EventFields, Source, record_in},
     keys::SigningKeys,
-    mail::{Mail, MailKind, MailValues, Mailer},
+    mail::{Mail, MailDraft, MailKind, Mailer},
     password::Hasher,
     secrets::MasterKey,
     settings::{AuthSettings, SignInWith},
@@ -858,21 +858,16 @@ impl Auth {
         }
     }
 
-    /// The mail of `kind` to `to`, rendered from the templates with `values`; `link` is the link of the mail line.
+    /// The mail of `draft`, rendered from the templates; the link of the draft is the link of the mail line.
     /// `None`, with one warning and the event `mail.failed`, when the render fails: a mail that is not rendered is not
     /// sent. The warning holds the kind and the fault, never a value.
-    pub(crate) fn render_mail(&self, kind: MailKind, to: &str, values: MailValues, link: Option<String>) -> Option<Mail> {
+    pub(crate) fn render_mail(&self, draft: MailDraft) -> Option<Mail> {
+        let MailDraft { kind, to, values, link } = draft;
         let rendered = self.templates.render(kind.name(), &values.json(&self.settings.issuer_name));
         match rendered {
-            Ok(rendered) => Some(Mail {
-                to: to.to_string(),
-                kind,
-                subject: rendered.subject,
-                text: rendered.text,
-                html: rendered.html,
-                link,
-                reply_to: None,
-            }),
+            Ok(rendered) => {
+                Some(Mail { to, kind, subject: rendered.subject, text: rendered.text, html: rendered.html, link, reply_to: None })
+            }
             Err(error) => {
                 self.report_render_fault(kind, &error);
                 None
@@ -904,9 +899,14 @@ impl Auth {
 
     /// Sends `mail` after the caller's commit, in the mail queue (spec 15.1). A mail that was not rendered (`None`) is
     /// not sent.
-    pub(crate) fn send_mail(&self, mail: Option<Mail>) {
-        let Some(mail) = mail else { return };
-        self.after_commit(mail.kind, move |auth| auth.deliver(mail));
+    pub(crate) fn send_mail(&self, draft: MailDraft) {
+        // The render runs in the job, on a worker of the mail queue, so a template render never blocks the task of an
+        // async route. A render that fails keeps its behaviour: one warning, the event, no send.
+        drop(self.after_commit(draft.kind, move |auth| {
+            if let Some(mail) = auth.render_mail(draft) {
+                auth.deliver(mail);
+            }
+        }));
     }
 
     /// Puts a notice mail (`PasswordChanged`) to `to` in the mail queue: a test of the queue.
