@@ -21,8 +21,9 @@ use crate::{
 /// parts; no release reads 5 yet, so neither changes the number: the `search` of a collection (1d), and a rule's
 /// `_in` whose left side is a user value, as the core's manager roles use it (1c, ruling R-a), and the session values
 /// `{"_session": "mfa"}` and `{"_session": "kind"}` of a rule (1c spec section 22a). Format 4 read a rule with three values for null and refused a null literal. Format 3 used
-/// two values for null.
-pub const FORMAT_VERSION: u64 = 5;
+/// two values for null. Format 6 adds the field type `file` with its options `public`, `maxBytes`, `types` and
+/// `thumbs` (part 1e-2).
+pub const FORMAT_VERSION: u64 = 6;
 
 /// The keywords of SQLite 3.50 (<https://www.sqlite.org/lang_keywords.html>), in upper case. A name
 /// of a collection, a field or a table must not be one of them. A test compares the list with what SQLite parses.
@@ -211,6 +212,34 @@ pub enum FieldType {
         /// What a delete of the target row does.
         on_delete: OnDelete,
     },
+    /// The id of an uploaded file (a ULID of 26 characters). A rule compares it as a relation.
+    File(FileOptions),
+}
+
+/// The options of a `file` field (spec 6.1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileOptions {
+    /// A file of this field has a URL with no signature (spec 6.1).
+    pub public: bool,
+    /// The most bytes of a file that the field takes; `None`: the upload limit only.
+    pub max_bytes: Option<u64>,
+    /// The types that the field takes: `type/subtype` or `type/*`; empty: each type.
+    pub types: Vec<String>,
+    /// The thumbnail sizes `<w>x<h>` (part 1e-5 serves them).
+    pub thumbs: Vec<String>,
+}
+
+impl FileOptions {
+    /// True when the field takes a file of this type: the list is empty, has an equal entry, or has `type/*` of its type.
+    #[must_use]
+    pub fn allows_type(&self, file_type: &str) -> bool {
+        let kind = file_type.split_once('/').map(|(kind, _)| kind);
+        self.types.is_empty()
+            || self
+                .types
+                .iter()
+                .any(|entry| entry == file_type || entry.strip_suffix("/*").is_some_and(|entry_kind| Some(entry_kind) == kind))
+    }
 }
 
 impl FieldType {
@@ -226,6 +255,7 @@ impl FieldType {
             FieldType::Enum(_) => "enum",
             FieldType::Json => "json",
             FieldType::Relation { .. } => "relation",
+            FieldType::File(_) => "file",
         }
     }
 }
@@ -479,10 +509,9 @@ impl Collection {
             .terms()
             .iter()
             .map(|term| {
-                let text = self
-                    .fields
-                    .get(&term.field)
-                    .is_some_and(|spec| matches!(spec.field_type, FieldType::Text | FieldType::Enum(_) | FieldType::Relation { .. }));
+                let text = self.fields.get(&term.field).is_some_and(|spec| {
+                    matches!(spec.field_type, FieldType::Text | FieldType::Enum(_) | FieldType::Relation { .. } | FieldType::File(_))
+                });
                 let collate = if text { " COLLATE BINARY" } else { "" };
                 let direction = match term.direction {
                     Direction::Asc => "ASC",
@@ -745,6 +774,12 @@ struct CompiledField {
     values: Option<Vec<String>>,
     target: Option<String>,
     on_delete: Option<String>,
+    public: Option<bool>,
+    /// `null` is a value here (no limit of the field), so the key is `Some` when it is present.
+    #[serde(default, deserialize_with = "present")]
+    max_bytes: Option<serde_json::Value>,
+    types: Option<Vec<String>>,
+    thumbs: Option<Vec<String>>,
     read: Option<Json>,
     write: Option<Json>,
 }
@@ -756,6 +791,88 @@ fn present<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<serde_js
 
 const NULL_DEFAULT: &str = "a default cannot be null; leave the default out";
 const RELATION_DEFAULT: &str = "a relation field cannot have a default";
+const FILE_DEFAULT: &str = "a file field cannot have a default";
+
+/// The largest `maxBytes` of a file field: 2^53 - 1, the largest integer that a JavaScript number holds exactly.
+const MAX_FILE_BYTES: u64 = 9_007_199_254_740_991;
+
+/// The `maxBytes` of a file field: null (no limit of the field) or an integer from 1 to 2^53 - 1.
+fn file_max_bytes(json: serde_json::Value) -> Result<Option<u64>, String> {
+    let refused = || format!("\"maxBytes\" must be null or an integer from 1 to {MAX_FILE_BYTES}");
+    match json {
+        serde_json::Value::Null => Ok(None),
+        serde_json::Value::Number(number) => {
+            number.as_u64().filter(|bytes| (1..=MAX_FILE_BYTES).contains(bytes)).map(Some).ok_or_else(refused)
+        }
+        _ => Err(refused()),
+    }
+}
+
+/// The most entries of `types` of a file field.
+const MAX_FILE_TYPES: usize = 32;
+/// The most entries of `thumbs` of a file field.
+const MAX_FILE_THUMBS: usize = 4;
+/// The largest side of a thumbnail size.
+const MAX_THUMB_SIDE: u32 = 2048;
+
+/// True for a lower-case name of a type or a subtype: `[a-z0-9][a-z0-9!#$&^_.+-]*`.
+fn type_token(text: &str) -> bool {
+    let mut characters = text.chars();
+    characters.next().is_some_and(|first| first.is_ascii_lowercase() || first.is_ascii_digit())
+        && characters.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || "!#$&^_.+-".contains(c))
+}
+
+/// The problem of the `types` of a file field, or `None`.
+fn file_types_problem(types: &[String]) -> Option<String> {
+    if types.len() > MAX_FILE_TYPES {
+        return Some(format!("at most {MAX_FILE_TYPES} types"));
+    }
+    let mut seen = BTreeSet::new();
+    for entry in types {
+        let fits = entry.split_once('/').is_some_and(|(kind, subtype)| type_token(kind) && (subtype == "*" || type_token(subtype)));
+        if !fits {
+            return Some(format!("the type \"{entry}\" is not type/subtype"));
+        }
+        if !seen.insert(entry.as_str()) {
+            return Some(format!("the type \"{entry}\" is given more than once"));
+        }
+    }
+    None
+}
+
+/// One side of a thumbnail size: decimal digits, no sign, no leading zero (`0` itself is allowed). `None`: not that form.
+fn thumb_side(text: &str) -> Option<u32> {
+    let digits = !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit());
+    if !digits || (text.len() > 1 && text.starts_with('0')) {
+        return None;
+    }
+    // More digits than the largest side have: far over the limit, and no parse can overflow.
+    Some(if text.len() > 5 { u32::MAX } else { text.parse().ok()? })
+}
+
+/// The problem of the `thumbs` of a file field, or `None`.
+fn file_thumbs_problem(thumbs: &[String]) -> Option<String> {
+    if thumbs.len() > MAX_FILE_THUMBS {
+        return Some(format!("at most {MAX_FILE_THUMBS} thumbnail sizes"));
+    }
+    let mut seen = BTreeSet::new();
+    for entry in thumbs {
+        let sides = entry.split_once('x').and_then(|(width, height)| Some((thumb_side(width)?, thumb_side(height)?)));
+        let Some((width, height)) = sides else {
+            return Some(format!("the thumbnail size \"{entry}\" is not <w>x<h> of decimal integers with no sign and no leading zero"));
+        };
+        if width == 0 && height == 0 {
+            return Some(format!("the thumbnail size \"{entry}\" needs a side that is not 0"));
+        }
+        if width > MAX_THUMB_SIDE || height > MAX_THUMB_SIDE {
+            return Some(format!("the thumbnail size \"{entry}\" is too large: a thumbnail side is at most {MAX_THUMB_SIDE}"));
+        }
+        if !seen.insert(entry.as_str()) {
+            return Some(format!("the thumbnail size \"{entry}\" is given more than once"));
+        }
+    }
+    None
+}
 
 /// The default of a field as a row value, or why it does not fit the field's type.
 fn default_value(field_type: &FieldType, json: serde_json::Value) -> Result<Value, String> {
@@ -764,6 +881,7 @@ fn default_value(field_type: &FieldType, json: serde_json::Value) -> Result<Valu
     match (field_type, json) {
         (_, J::Null) => Err(NULL_DEFAULT.into()),
         (FieldType::Relation { .. }, _) => Err(RELATION_DEFAULT.into()),
+        (FieldType::File(_), _) => Err(FILE_DEFAULT.into()),
         (FieldType::Json, json) => Ok(Value::Json(json)),
         (FieldType::Text, J::String(text)) => Ok(Value::Text(text)),
         (FieldType::Enum(values), J::String(text)) => {
@@ -783,7 +901,8 @@ fn default_value(field_type: &FieldType, json: serde_json::Value) -> Result<Valu
 /// The resolved field of the compiled schema. `local` holds the short names of the package's collections.
 /// An error of a field rule names the rule (`<field>.read`, `<field>.write`); `name` is the field's name.
 fn compile_field(package: &PackageName, local: &BTreeSet<String>, name: &str, compiled: CompiledField) -> Result<Field, String> {
-    let CompiledField { field_type, required, default, values, target, on_delete, read, write } = compiled;
+    let CompiledField { field_type, required, default, values, target, on_delete, public, max_bytes, types, thumbs, read, write } =
+        compiled;
     let field_rule = |kind: &str, json: Option<Json>| {
         json.map(|json| parse_field_rule(&json).map_err(|e| format!("rule \"{name}.{kind}\": {e}"))).transpose()
     };
@@ -800,6 +919,20 @@ fn compile_field(package: &PackageName, local: &BTreeSet<String>, name: &str, co
             return Err(only("onDelete", "relation"));
         }
     }
+    if field_type != "file" {
+        if public.is_some() {
+            return Err(only("public", "file"));
+        }
+        if max_bytes.is_some() {
+            return Err(only("maxBytes", "file"));
+        }
+        if types.is_some() {
+            return Err(only("types", "file"));
+        }
+        if thumbs.is_some() {
+            return Err(only("thumbs", "file"));
+        }
+    }
     let field_type = match field_type.as_str() {
         "text" => FieldType::Text,
         "int" => FieldType::Int,
@@ -807,6 +940,12 @@ fn compile_field(package: &PackageName, local: &BTreeSet<String>, name: &str, co
         "bool" => FieldType::Bool,
         "date" => FieldType::Date,
         "json" => FieldType::Json,
+        "file" => FieldType::File(FileOptions {
+            public: public.ok_or("a field of type file needs \"public\"")?,
+            max_bytes: file_max_bytes(max_bytes.ok_or("a field of type file needs \"maxBytes\"")?)?,
+            types: types.ok_or("a field of type file needs \"types\"")?,
+            thumbs: thumbs.ok_or("a field of type file needs \"thumbs\"")?,
+        }),
         "enum" => FieldType::Enum(values.ok_or("a field of type enum needs \"values\"")?),
         "relation" => {
             let target = target.ok_or("a field of type relation needs \"target\"")?;
@@ -854,10 +993,18 @@ fn field_problem(field: &Field) -> Option<String> {
         if matches!(field.field_type, FieldType::Relation { .. }) {
             return Some(RELATION_DEFAULT.into());
         }
+        if matches!(field.field_type, FieldType::File(_)) {
+            return Some(FILE_DEFAULT.into());
+        }
         // The rule of a row value: a default is what an insert that leaves the field out writes.
         if let Some(problem) = value_problem(field, &normalize_value(&field.field_type, default.clone())) {
             return Some(format!("the default {problem}"));
         }
+    }
+    if let FieldType::File(options) = &field.field_type
+        && let Some(problem) = file_types_problem(&options.types).or_else(|| file_thumbs_problem(&options.thumbs))
+    {
+        return Some(problem);
     }
     if let FieldType::Relation { on_delete: OnDelete::SetNull, .. } = field.field_type
         && !field.nullable()

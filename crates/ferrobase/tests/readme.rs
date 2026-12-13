@@ -292,7 +292,7 @@ fn schema_with_read_rule(read: &str) -> String {
     let member_fields = [text("project"), text("user"), text("role")].join(",");
     let rules = |read: &str| format!(r#"{{"read":{read},"create":null,"update":null,"delete":null}}"#);
     format!(
-        r#"{{"formatVersion":5,"collections":{{"members":{{"fields":{{{member_fields}}},"indexes":[],"rules":{}}},"tasks":{{"fields":{{{task_fields}}},"indexes":[],"rules":{}}}}}}}"#,
+        r#"{{"formatVersion":6,"collections":{{"members":{{"fields":{{{member_fields}}},"indexes":[],"rules":{}}},"tasks":{{"fields":{{{task_fields}}},"indexes":[],"rules":{}}}}}}}"#,
         rules("null"),
         rules(read)
     )
@@ -688,6 +688,9 @@ fn the_readme_names_each_error_code_of_server_code() {
         "forbidden_sql",
         "unknown_job",
         "transaction_closed",
+        "too_large",
+        "upload_cut",
+        "conflict",
     ] {
         assert!(part.contains(&format!("`{code}`")), "the section does not name the code {code}");
     }
@@ -797,4 +800,35 @@ fn the_readme_has_a_configuration_section() {
     for needle in ["ferrobase.toml", "--config", "config show", "config secret set", "FERROBASE_SERVER_CODE_WRITE_RUNTIMES"] {
         assert!(section.contains(needle), "the section \"Configuration\" does not name {needle}");
     }
+}
+
+/// The part "Files" of README.md names the routes, the keys and the calls of server code.
+#[test]
+fn the_readme_has_a_files_section() {
+    let readme = std::fs::read_to_string(Path::new(ROOT).join("README.md")).unwrap();
+    let (_, after) = readme.split_once("\n## Files\n").expect("README.md has a section \"Files\"");
+    let section = after.split("\n## ").next().unwrap_or(after);
+    for needle in [
+        "POST /api/files",
+        "/api/files/sign",
+        "files.maxUploadMb",
+        "files.urlMinutes",
+        "files.unattachedHours",
+        "files.uploads",
+        "files.uploadsPerUser",
+        "files.put",
+        "files.get",
+        "files.url",
+        "files.delete",
+    ] {
+        assert!(section.contains(needle), "the section \"Files\" does not name {needle}");
+    }
+    // `files.put` of a body over the limit gives `too_large` (ferrobase-js `files.rs`), not the code of the slots.
+    let put = section.split("- `files.put(").nth(1).and_then(|rest| rest.split("\n- ").next()).expect("the item of files.put");
+    assert!(put.contains("`too_large`") && put.contains("`upload_cut`"), "{put}");
+    // The example attaches to `cover`, which the schema example limits to `image/*`: the file it puts is an image.
+    let (_, example) = section.split_once("### Files in server code").expect("the part of server code");
+    let block = example.split("```ts\n").nth(1).and_then(|rest| rest.split("```").next()).expect("the example");
+    assert!(section.contains("cover: file({ types: ['image/*']"), "the schema example changed: check the example of files.put");
+    assert!(block.contains("{ cover: stored.id }") && block.contains("type: 'image/"), "{block}");
 }

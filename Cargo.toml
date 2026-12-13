@@ -70,6 +70,10 @@ serde_json = { version = "1", features = ["preserve_order", "arbitrary_precision
 proptest = "1"
 axum = { version = "0.8", features = ["ws"] }
 tempfile = "3"
+# The type of an uploaded file from its first bytes (part 1e-2, spec section 6.1). In Cargo.lock already.
+infer = { version = "=0.22.0", default-features = false }
+# The file name of an upload (`X-File-Name`, part 1e-2). In Cargo.lock already, through `url`.
+percent-encoding = "=2.3.2"
 tokio-tungstenite = "0.29"
 futures-util = "0.3"
 hyper = "1"

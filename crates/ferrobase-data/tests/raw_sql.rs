@@ -27,7 +27,7 @@ use scripted::{Script, Scripted, Seen, keeps, never_ends};
 /// `notes` has a trigger (made in the set-up) that keeps one `audit` row for each note whose title changed; `lines`
 /// go with their note (`cascade`). All rules are open.
 const SCHEMA: &str = r#"{
-    "formatVersion": 5,
+    "formatVersion": 6,
     "collections": {
         "notes": {
             "fields": {

@@ -1,5 +1,6 @@
 //! The migration file format: `render` and `parse`.
-use ferrobase_migrate::{Down, FileError, Migration, ParsedMigration, parse, render};
+use ferrobase_data::CollectionName;
+use ferrobase_migrate::{Down, FileError, FileField, FileStep, Migration, ParsedMigration, parse, render};
 
 fn migration(up: &[&str], down: Option<&[&str]>) -> Migration {
     Migration {
@@ -13,7 +14,72 @@ fn migration(up: &[&str], down: Option<&[&str]>) -> Migration {
         reads_json_on_down: Vec::new(),
         fills: Vec::new(),
         down_fills: Vec::new(),
+        files_on_up: Vec::new(),
+        files_on_down: Vec::new(),
     }
+}
+
+fn no_steps(up: Vec<String>, down: Option<Vec<String>>) -> ParsedMigration {
+    ParsedMigration { up, down, up_files: Vec::new(), down_files: Vec::new() }
+}
+
+fn field(address: &str, field: &str) -> FileField {
+    FileField { collection: CollectionName::parse(address).expect("address"), field: field.into() }
+}
+
+#[test]
+fn the_file_steps_are_lines_of_their_section_and_parse_back() {
+    let mut m = migration(&["SELECT 1;"], Some(&["SELECT 2;"]));
+    m.files_on_up = vec![
+        FileStep::Move { from: field("notes/notes", "cover"), to: field("notes/memos", "image") },
+        FileStep::Free(field("users", "avatar")),
+    ];
+    m.files_on_down = vec![FileStep::Move { from: field("notes/memos", "image"), to: field("notes/notes", "cover") }];
+    let text = render(&m);
+    assert_eq!(
+        text,
+        "-- ferrobase migration, format 1\n\
+         -- up\n\
+         -- This step moves the files of: notes/notes.cover to notes/memos.image\n\
+         -- This step frees the files of: users.avatar\n\
+         SELECT 1;\n\
+         -- down\n\
+         -- This step moves the files of: notes/memos.image to notes/notes.cover\n\
+         SELECT 2;\n"
+    );
+    let p = parsed(&text);
+    assert_eq!(p.up_files, m.files_on_up);
+    assert_eq!(p.down_files, m.files_on_down);
+    assert_eq!(p.up, ["SELECT 1;"]);
+}
+
+#[test]
+fn a_file_step_of_the_wrong_form_or_outside_a_section_is_refused() {
+    for bad in ["-- This step moves the files of: notes/notes.cover", "-- This step frees the files of: Notes.cover"] {
+        let text = format!("-- ferrobase migration, format 1\n-- up\n{bad}\nSELECT 1;\n");
+        assert!(error(&text).contains("line 3: the file step"), "{bad}: {}", error(&text));
+    }
+    let text = "-- ferrobase migration, format 1\n-- This step frees the files of: notes/notes.cover\n-- up\nSELECT 1;\n";
+    assert!(error(text).contains("line 2: the file step"), "{}", error(text));
+    // A line that is nearly a step (indented, another case, no space after `--`, two spaces) is refused, as a near marker.
+    for near in [
+        "  -- This step frees the files of: notes/notes.cover",
+        "-- this step frees the files of: notes/notes.cover",
+        "--This step moves the files of: notes/notes.a to notes/notes.b",
+        "-- This step  frees the files of: notes/notes.cover",
+    ] {
+        let text = format!("-- ferrobase migration, format 1\n-- up\n{near}\nSELECT 1;\n");
+        assert!(error(&text).contains("line 3: ") && error(&text).contains("is nearly a file step"), "{near}: {}", error(&text));
+    }
+    // A step between the lines of a statement is refused: it would run after the section, not there.
+    let text = "-- ferrobase migration, format 1\n-- up\nCREATE TABLE t (\n-- This step frees the files of: notes/notes.cover\na TEXT);\n";
+    assert!(error(text).contains("line 4: a file step is inside a statement"), "{}", error(text));
+    let text = "-- ferrobase migration, format 1\n-- up\nCREATE TRIGGER g AFTER INSERT ON t BEGIN SELECT 1;\n\
+        -- This step frees the files of: notes/notes.cover\nEND;\n";
+    assert!(error(text).contains("line 4: a file step is inside a statement"), "{}", error(text));
+    // Inside a string it is text, not a step.
+    let text = "-- ferrobase migration, format 1\n-- up\nSELECT '\n-- This step frees the files of: x\n';\n";
+    assert_eq!(parsed(text).up_files, []);
 }
 
 fn parsed(text: &str) -> ParsedMigration {
@@ -62,7 +128,7 @@ fn parse_gives_back_the_statements_that_render_wrote() {
     assert_eq!(p.up, m.up);
     assert_eq!(p.down, Some(vec!["DROP TABLE \"t\";".to_string()]));
     let m = migration(&up, None);
-    assert_eq!(parsed(&render(&m)), ParsedMigration { up: m.up.clone(), down: None });
+    assert_eq!(parsed(&render(&m)), no_steps(m.up.clone(), None));
 }
 
 #[test]
@@ -89,7 +155,7 @@ fn a_marker_inside_a_string_or_after_code_is_not_a_marker() {
     assert_eq!(p.up, ["INSERT INTO t VALUES ('\n-- down\n');", "SELECT 1;"]);
     assert_eq!(p.down, Some(vec!["SELECT 2;".to_string()]));
     let text = "-- ferrobase migration, format 1\n-- up\n/*\n-- down\n*/ SELECT 1;\n";
-    assert_eq!(parsed(text), ParsedMigration { up: vec!["SELECT 1;".into()], down: None });
+    assert_eq!(parsed(text), no_steps(vec!["SELECT 1;".into()], None));
 }
 
 #[test]
@@ -167,7 +233,7 @@ fn parse_refuses_a_statement_with_no_semicolon() {
 
 #[test]
 fn a_migration_may_have_an_empty_up_section_and_no_down() {
-    assert_eq!(parsed("-- ferrobase migration, format 1\n-- up\n"), ParsedMigration { up: vec![], down: None });
+    assert_eq!(parsed("-- ferrobase migration, format 1\n-- up\n"), no_steps(vec![], None));
 }
 
 #[test]

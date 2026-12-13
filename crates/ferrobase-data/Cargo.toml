@@ -24,6 +24,11 @@ tokio.workspace = true
 # `mac_eq`, the one constant-time compare of a MAC (ruling 37), and the wipe of the hash of a code.
 subtle.workspace = true
 zeroize.workspace = true
+# The type of an uploaded file from its first bytes (part 1e-2).
+infer.workspace = true
+# The chunks of an upload, and the hex text of a hash (part 1e-2).
+bytes.workspace = true
+data-encoding.workspace = true
 
 [dev-dependencies]
 ferrobase-data = { path = ".", features = ["test-support"] }
@@ -31,6 +36,8 @@ ferrobase-data = { path = ".", features = ["test-support"] }
 rusqlite = { workspace = true, features = ["trace"] }
 proptest.workspace = true
 tempfile.workspace = true
+# The probe of fact B3 (part 1e-2).
+percent-encoding.workspace = true
 
 [lints]
 workspace = true

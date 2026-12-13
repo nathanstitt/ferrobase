@@ -12,6 +12,8 @@ pub mod config_command;
 pub mod core_package;
 pub mod data_command;
 pub mod dev;
+pub mod file_settings;
+pub mod files_http;
 pub mod fingerprint_command;
 pub mod hermesc;
 mod http;
@@ -147,6 +149,8 @@ pub struct Settings {
     pub storage: StorageSettings,
     /// The pool, the hooks and the jobs (spec section 13).
     pub server_code: ServerCodeSettings,
+    /// The limits of files (`files.*`).
+    pub files: file_settings::FileSettings,
     /// The native bundles of `serve` and the update store.
     pub native: NativeServe,
     /// Set only by `ferrobase test-server`: the shifted clock of the writer, and the control routes (`test_server`).
@@ -874,6 +878,7 @@ where
     let Serve { app_dir, data, port, source_maps, prebuilt, settings, auth } = serve;
     let harness = settings.harness.clone();
     let route_settings = settings.server_code.routes();
+    let file_settings = settings.files.clone();
     let AuthServe { timer: auth_timer, api, opened } = auth;
     #[cfg(feature = "test-support")]
     let (kill_writer, hold_job_ends, panic_at_stop) = (settings.test.kill_writer, settings.test.hold_job_ends, settings.test.panic_at_stop);
@@ -889,7 +894,24 @@ where
         None => Hangups::new().context("cannot catch SIGHUP")?,
     };
     let start = start(app_dir, data, port, source_maps, prebuilt, settings, auth_timer);
-    let Started { lock: _lock, database, hub, site, listener, seq, build_id, pool, jobs, cron, reloader, ota, updates, auth, control } = tokio::select! {
+    let Started {
+        lock: _lock,
+        database,
+        hub,
+        site,
+        listener,
+        seq,
+        build_id,
+        pool,
+        jobs,
+        cron,
+        reloader,
+        ota,
+        updates,
+        auth,
+        files,
+        control,
+    } = tokio::select! {
         started = start => started?,
         signal = &mut stop => {
             // The start future is dropped here, and with it the database: its drop is the orderly stop of the
@@ -904,6 +926,11 @@ where
         }
     };
     let listener_port = listener.local_addr()?.port();
+    // `ferrobase test-server` listens on a free port and has no public URL of its own: the URLs of its files name the
+    // address of the listener, so that a client of the test server can fetch them.
+    if harness.is_some() {
+        files.bind_origin(format!("http://127.0.0.1:{listener_port}"));
+    }
     opened(&auth);
     // While no superuser exists: the setup token of this start (1c spec 16.2), on stderr directly and never through the
     // logger, so it is not in Sentry or in the log database.
@@ -952,6 +979,11 @@ where
             tracing::info!(event = "job_ends_released", "the held job runs go on");
         });
     }
+    // The clock of the database: the system clock, or the shifted clock of `ferrobase test-server`.
+    let files_clock: Arc<dyn ferrobase_data::Clock> = match &harness {
+        Some(harness) => harness.clock.clone(),
+        None => Arc::new(ferrobase_data::SystemClock),
+    };
     // The control routes of `ferrobase test-server`, and no other command (ruling 26).
     let harness_control = harness.map(|harness| {
         let running = test_server::Running {
@@ -974,6 +1006,19 @@ where
         mail.settings().public_origin(),
         Arc::new(ferrobase_data::SystemClock),
     )));
+    // The rule of plain HTTP is that of `/api/auth` in `serve` (`PlainHttpPeers::Any`), the default of the service.
+    let file_routes = files_http::router(Arc::new(files_http::FileService::new(
+        Box::new({
+            let files = files.clone();
+            move || Some(files.clone())
+        }),
+        Arc::new(routes_http::AuthRouteCaller::of(&mail)),
+        &file_settings,
+        files_clock.clone(),
+    )));
+    // Ended at the stop below, before the database closes; dropped (aborted) at each other exit of this function.
+    let trim = files_http::TrimGuard::new(files_http::start_trim(&files, files_clock));
+    let routes = routes.merge(file_routes);
     let routes = match harness_control {
         Some(control) => routes.merge(control),
         None => routes,
@@ -1018,7 +1063,9 @@ where
     // when the process ends. No call of server code is waited for (spec section 8.10): the writer ends the command that
     // runs and removes the mark of an open database. The runner stops first, so that it claims no job; a run that it
     // cuts stays `running` and the next start recovers it (spec 11.5). The control socket goes first: a clean exit
-    // removes its file, and no CLI command reaches a server that stops.
+    // removes its file, and no CLI command reaches a server that stops. The trim ends before it, as in `dev`: no sweep
+    // runs when the database closes.
+    trim.end().await;
     control.stop().await;
     if tokio::time::timeout(backend::STOP_LIMIT, hub.close_all(ferrobase_sync::server::CLOSE_GOING_AWAY, "the server stops")).await.is_err()
     {
@@ -1027,6 +1074,9 @@ where
     // Each mail that still waits for a worker is logged as dropped (1c review 22, item 4).
     mail.close_mail();
     drop(mail);
+    // This is one holder of the files service, as in the stop of a backend of `dev`: the pool and the file router
+    // hold it too, and none of them stops the close of the database.
+    drop(files);
     drop(hub);
     drop(cron);
     drop(jobs);
@@ -1081,6 +1131,8 @@ struct Started {
     updates: Option<serde_json::Map<String, serde_json::Value>>,
     /// The auth service of the database (1c): the hub checks each `hello` token with it.
     auth: Arc<Auth>,
+    /// The files service: the file routes and the hourly trim use it.
+    files: Arc<ferrobase_data::files::Files>,
     /// The control socket (1c spec 26.2): the CLI changes users and settings through it while the server runs.
     control: backend::Control,
 }
@@ -1247,8 +1299,11 @@ async fn start(
         let _ = tokio::io::AsyncBufReadExt::read_line(&mut tokio::io::BufReader::new(tokio::io::stdin()), &mut line).await;
     }
     let reload_settings = auth_inputs.settings.clone();
-    let backend::Backend { hub, database, pool, jobs, cron, schema_version: version, ledger, seq, auth } =
-        backend::finish_backend(opened, &inputs, &auth_inputs).map_err(StartFailure::into_error)?;
+    // The migrations and the sweeps of files block this worker on purpose: a signal is seen only after them, so the lock of
+    // the data directory (held by this future) is never let go while a step still writes. `spawn_blocking` would let a
+    // signal drop the lock while its thread still migrates.
+    let backend::Backend { hub, database, pool, jobs, cron, schema_version: version, ledger, seq, auth, files } =
+        backend::finish_backend(opened, &inputs, &auth_inputs, &settings.files).map_err(StartFailure::into_error)?;
     // The control socket (1c spec 26.2), under the lock and before the HTTP listener: the CLI changes users and settings
     // through it while the server runs.
     let control = backend::start_control(auth.clone(), data).await?;
@@ -1268,7 +1323,7 @@ async fn start(
 
     let listener =
         tokio::net::TcpListener::bind(("127.0.0.1", port)).await.with_context(|| format!("cannot listen on 127.0.0.1:{port}"))?;
-    Ok(Started { lock, database, pool, jobs, cron, hub, site, listener, seq, build_id, reloader, ota, updates, auth, control })
+    Ok(Started { lock, database, pool, jobs, cron, hub, site, listener, seq, build_id, reloader, ota, updates, auth, files, control })
 }
 
 /// One `info` event with the settings of server code that the start gives to the pool, the writer and the job runner.

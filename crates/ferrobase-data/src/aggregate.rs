@@ -209,7 +209,7 @@ pub enum AggregateError {
 
 /// True for a kind whose values compare as text (`text`, `enum`, `relation`; `id` is `text`).
 fn text_kind(field_type: &FieldType) -> bool {
-    matches!(field_type, FieldType::Text | FieldType::Enum(_) | FieldType::Relation { .. })
+    matches!(field_type, FieldType::Text | FieldType::Enum(_) | FieldType::Relation { .. } | FieldType::File(_))
 }
 
 /// True when `name` is a valid measure name (spec section 8.2).
@@ -485,7 +485,7 @@ mod tests {
     };
 
     const SCHEMA: &str = r#"{
-        "formatVersion": 5,
+        "formatVersion": 6,
         "collections": {
             "things": {
                 "fields": {

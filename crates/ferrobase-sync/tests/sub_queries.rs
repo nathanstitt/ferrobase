@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 
 /// `notes`: every user reads and creates every row.
 const NOTES_SCHEMA: &str = r#"{
-    "formatVersion": 5,
+    "formatVersion": 6,
     "collections": {
         "notes": {
             "fields": { "title": { "type": "text", "required": true } },

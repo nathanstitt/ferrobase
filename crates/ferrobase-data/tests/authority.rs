@@ -15,7 +15,7 @@ mod support;
 /// `notes`: each rule is "the row's owner is the user"; `pinned` is writable by an admin only. `tags`
 /// has a relation to `notes`, for the relation check.
 const SCHEMA: &str = r#"{
-    "formatVersion": 5,
+    "formatVersion": 6,
     "collections": {
         "notes": {
             "fields": {
@@ -469,6 +469,10 @@ const ENTRIES: &[(&str, Bound)] = &[
     ("database::replace_database_id_in", Bound::Unruled("writes `_meta` only, in the transaction of a migration with a data step")),
     ("raw_sql::run_unstamped", Bound::Unruled("raw SQL of a data step: no rule, under the raw layer of the authorizer, in a migration")),
     ("database::Database::kv", Bound::Unruled("the `_kv` table of the server only: no row of a collection")),
+    (
+        "database::Database::files",
+        Bound::Unruled("the `_files`, `_file_refs` and `_file_trash` tables of the server only: no row of a collection"),
+    ),
     ("database::Database::cron_rows", Bound::Unruled("reads the cron table of the server only: no row of a collection")),
     ("database::Database::cron_sync", Bound::Unruled("writes the cron table of the server only: no row of a collection")),
     ("database::Database::cron_fire", Bound::Unruled("writes the cron table and one job row of the server: no row of a collection")),

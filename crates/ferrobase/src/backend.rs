@@ -15,6 +15,7 @@ use ferrobase_auth::{
     secrets::{EnvValues, KeySource, MasterKey},
     settings::AuthSettings,
 };
+use ferrobase_data::files::{Files, FilesOp};
 use ferrobase_data::{Commit, Database, Durability, HookTimer, Options, Schema, SystemTimer, WriterPanicked};
 use ferrobase_js::{Bundle, Cron, Jobs, Pool, PoolDataSteps, PoolSettings};
 use ferrobase_migrate::{PackageMigrations, ShapeCheckError, ShapeMismatch, check_shape, file_checksum, up_with};
@@ -24,7 +25,10 @@ use ferrobase_sync::{
     time::Timer,
 };
 
-use crate::{Settings, app::App, core_package, routes_http::MasterTokenKey, schema_version, types_command};
+use crate::{
+    Settings, app::App, core_package, file_settings::FileSettings, files_http::MasterFileKey, routes_http::MasterTokenKey, schema_version,
+    types_command,
+};
 
 /// What each backend of a process needs to open its auth service (part 1c): the data directory, the start-time
 /// settings, the `FERROBASE_` values (the master key reads them), the master key of the start, and the clock and the
@@ -211,6 +215,8 @@ pub(crate) struct Backend {
     /// The auth service of the database (part 1c): the hub checks each `hello` token with it, and its routes serve
     /// `/api/auth`.
     pub auth: Arc<Auth>,
+    /// The files service: its references and blobs are swept, and its temp directory is empty, when the backend starts.
+    pub files: Arc<Files>,
 }
 
 /// The longest time that the stop of a backend ([`Backend::stop_until`]) waits for the sync sockets and the database.
@@ -261,7 +267,7 @@ impl Backend {
     pub(crate) async fn stop_until(self, stop: Stop, limit: impl Future<Output = ()>) -> Result<(), StopError> {
         tokio::pin!(limit);
         let (code, reason) = stop.close();
-        let Backend { hub, database, pool, jobs, cron, auth, .. } = self;
+        let Backend { hub, database, pool, jobs, cron, auth, files, .. } = self;
         tokio::select! {
             biased;
             () = hub.close_all(code, reason) => {}
@@ -272,6 +278,10 @@ impl Backend {
         // route request in flight) can outlive this drop; the pool's key of tokens and codes does not, as it is weak.
         auth.close_mail();
         drop(auth);
+        // This is one holder of the files service. The pool (`files` of server code) keeps one until its drop below, and the
+        // file router of `serve` and `dev` holds it too; the trim task has ended before this stop (its `TrimGuard` aborts
+        // it). None of them stops the database: `database.shutdown()` below does not wait for the count of its holders.
+        drop(files);
         // No connection is left; the hub gives the pool back, so that the drop below is its last.
         hub.attach_server_code(Arc::new(ferrobase_data::NoServerCode));
         // The runner stops first, so that it claims no job; a run that it cuts stays `running`, and the next start
@@ -378,7 +388,7 @@ pub(crate) fn start_backend_with(
             .map_err(StartFailure::Unchanged)?;
     let opened_backend = open_backend(inputs, data, settings, pool, timer)?;
     opened(&opened_backend.database);
-    finish_backend(opened_backend, inputs, auth)
+    finish_backend(opened_backend, inputs, auth, &settings.files)
 }
 
 /// A backend whose database is open and has not run its migrations ([`open_backend`]).
@@ -488,7 +498,12 @@ pub(crate) fn open_backend(
 /// # Errors
 ///
 /// [`StartFailure`], by what the database is now.
-pub(crate) fn finish_backend(opened: OpenedBackend, inputs: &BackendInputs, auth: &AuthInputs) -> Result<Backend, StartFailure> {
+pub(crate) fn finish_backend(
+    opened: OpenedBackend,
+    inputs: &BackendInputs,
+    auth: &AuthInputs,
+    file_settings: &FileSettings,
+) -> Result<Backend, StartFailure> {
     let OpenedBackend { hub, database, pool, db_dir, jobs, step_limit, user_changes } = opened;
     let steps = PoolDataSteps { pool: pool.clone(), limit: step_limit };
     let started = after_open(inputs, &database, &db_dir, steps).and_then(|(schema_version, ledger, seq)| {
@@ -499,16 +514,18 @@ pub(crate) fn finish_backend(opened: OpenedBackend, inputs: &BackendInputs, auth
         // The keys of `tokens` and `codes` are sub-keys of the master key of the service (plan 3b, ruling 23): there is no
         // key file of their own. A route that runs before this point cannot, because the hub takes no connection yet.
         pool.attach_token_key(Arc::new(MasterTokenKey::of(&service)));
+        let files = open_files(&database, &service, auth, file_settings).map_err(StartFailure::After)?;
+        pool.attach_files(files.clone());
         let jobs = Jobs::start(pool.clone(), database.clone(), jobs)
             .map_err(|error| StartFailure::After(anyhow::anyhow!("the job runner did not start: {error}")))?;
         // After the job runner (ruling 22): a run that the stop missed is enqueued one time, and the runner wakes for it.
         let cron = Cron::start(pool.clone(), database.clone())
             .map_err(|error| StartFailure::After(anyhow::anyhow!("the scheduler did not start: {}", error.message)))?;
-        Ok((schema_version, ledger, seq, jobs, cron, service))
+        Ok((schema_version, ledger, seq, jobs, cron, service, files))
     });
     match started {
-        Ok((schema_version, ledger, seq, jobs, cron, auth)) => {
-            Ok(Backend { hub, database, pool, jobs, cron, schema_version, ledger, seq, auth })
+        Ok((schema_version, ledger, seq, jobs, cron, auth, files)) => {
+            Ok(Backend { hub, database, pool, jobs, cron, schema_version, ledger, seq, auth, files })
         }
         Err(failure) => {
             // The hub can hold the pool, and the pool the database: neither is used again.
@@ -520,6 +537,33 @@ pub(crate) fn finish_backend(opened: OpenedBackend, inputs: &BackendInputs, auth
             }
         }
     }
+}
+
+/// Opens the files service at `<data>/files` (its temp directory is emptied here, the one time of a start), and repairs
+/// what a migration or a data step left (plan 1e-2, ruling 26): the references whose field is no longer a `file` field
+/// or whose record no longer holds the file go (and `_files.public` follows the field), then the blobs of the trash go.
+/// It runs at each start of a backend, each restart of the dev backend included, after the migrations.
+fn open_files(database: &Arc<Database>, service: &Arc<Auth>, inputs: &AuthInputs, settings: &FileSettings) -> anyhow::Result<Arc<Files>> {
+    let root = inputs.data.join("files");
+    let key = Arc::new(MasterFileKey::of(service));
+    // The upload route and `files.put` of server code take their slots from the one count of the service.
+    let files = Files::open(&root, database.clone(), key, settings.limits(), service.settings().public_origin())
+        .with_context(|| format!("cannot open the files service in {}", root.display()))?
+        .with_upload_slots(settings.uploads);
+    database.files(FilesOp::SweepRefs).map_err(|error| anyhow::anyhow!("the references of files were not swept: {}", error.message))?;
+    let files = Arc::new(files);
+    // The sweep is async (it waits on blocking tasks); the start is not, and can run on a runtime thread or off one. A
+    // runtime of its own on a scoped thread works in both.
+    std::thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                let runtime = tokio::runtime::Builder::new_current_thread().build().context("cannot start the sweep of files")?;
+                runtime.block_on(files.sweep()).map_err(|error| anyhow::anyhow!("the blobs of files were not swept: {}", error.message))
+            })
+            .join()
+            .map_err(|_| anyhow::anyhow!("the sweep of files panicked"))?
+    })?;
+    Ok(files)
 }
 
 /// Opens the auth service of `database` (part 1c): the master key that fits the check value (a rotation that a stop cut
@@ -984,7 +1028,7 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let schema = ferrobase_data::Schema::from_compiled(
                 &ferrobase_data::PackageName::parse("app").unwrap(),
-                r#"{"formatVersion":5,"collections":{}}"#,
+                r#"{"formatVersion":6,"collections":{}}"#,
             )
             .unwrap();
             (Arc::new(Database::open(dir.path(), schema, Options::default()).unwrap()), dir)

@@ -38,7 +38,7 @@ fn x1_show_prints_each_key_with_its_source() {
     assert!(stdout.contains("http.publicUrl = \"https://a.example\"  # the flag --public-url"), "{stdout}");
     assert!(stdout.contains("http.port = 8080  # the default"), "{stdout}");
     assert!(stdout.contains("serverCode.writeRuntimes = <derived: "), "{stdout}");
-    assert_eq!(stdout.lines().filter(|line| line.contains(" = ")).count(), 87);
+    assert_eq!(stdout.lines().filter(|line| line.contains(" = ")).count(), 92);
 }
 
 #[test]

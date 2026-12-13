@@ -31,7 +31,7 @@ use ferrobase_js::{CallError, EgressSettings, Pool, PoolSettings};
 use support::{CALL_MEMORY, HANG_GUARD, TestTimer, bundle, in_child, tokio_runtime, within_guard};
 
 const SCHEMA: &str = r#"{
-    "formatVersion": 5,
+    "formatVersion": 6,
     "collections": {
         "notes": {
             "fields": {

@@ -1449,6 +1449,8 @@ pub(crate) struct Feed<'a> {
     pub(crate) capture: &'a Capture,
     pub(crate) tables: &'a BTreeMap<String, CollectionName>,
     pub(crate) columns: &'a BTreeMap<CollectionName, Vec<String>>,
+    /// The `file` fields of each collection that has some (`files::refs::file_fields`).
+    pub(crate) file_fields: &'a BTreeMap<CollectionName, Vec<String>>,
     /// The triggers of the auth guard (`AuthGuard::triggers`), whose statements raw SQL lets through; none before the
     /// guard is set.
     pub(crate) auth_triggers: &'static [&'static str],
@@ -1779,6 +1781,7 @@ pub(crate) fn apply(
                 return Err(changed_id(collection));
             }
             check_relations(w.conn, &collection, spec, &row, None)?;
+            crate::files::refs::attach_new(w.conn, authority, &collection, spec, &row, None)?;
             let version = w.batch.deleted.version_after(w.conn, w.feed, &collection, &id)?;
             insert_row(w.conn, &collection, spec, &row, w.batch.seq, version)?;
             stored_record(w.conn, &collection, spec, &id, place.records)
@@ -1806,6 +1809,7 @@ pub(crate) fn apply(
                 return Err(changed_id(collection));
             }
             check_relations(w.conn, &collection, spec, &new, Some(&old))?;
+            crate::files::refs::attach_new(w.conn, authority, &collection, spec, &new, Some(&old))?;
             update_row(w.conn, &collection, spec, &id, &new, w.batch.seq)?;
             stored_record(w.conn, &collection, spec, &id, place.records)
         }
@@ -2433,6 +2437,8 @@ pub(crate) fn finish_batch(
     if let Some(gone) = transaction_gone(&tx) {
         return Err(gone);
     }
+    // First, so that a refused file field ends the batch before any stamp, and the settle sees only record changes.
+    crate::files::refs::settle(&tx, feed, at)?;
     let Stamped { stamped, tombstones } = stamp(&tx, feed, seq, at, end)?;
     let stored: i64 =
         tx.query_row("UPDATE _meta SET value = value + 1 WHERE key = 'seq' RETURNING value", [], |r| r.get(0)).map_err(write_storage)?;
@@ -2945,6 +2951,32 @@ pub(crate) enum WriterCommand {
         span: crate::TraceContext,
         reply: Sender<Result<crate::cron::CronAnswer, DbError>>,
     },
+    /// A write on the tables of files: its own small write transaction on `_files`, `_file_refs` and `_file_trash` only,
+    /// with no sequence number and no `Commit`.
+    Files {
+        op: crate::files::FilesOp,
+        span: crate::TraceContext,
+        reply: Sender<Result<crate::files::FilesAnswer, DbError>>,
+    },
+}
+
+/// The small write transaction of a write on the tables of files, as `cron_alone`.
+fn files_alone(
+    conn: &mut Connection,
+    schema: &Schema,
+    op: &crate::files::FilesOp,
+    now_ms: i64,
+) -> Result<crate::files::FilesAnswer, DbError> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|error| DbError::from(&write_storage(error)))?;
+    let answer = match op {
+        // The sweep reads the schema, which the other ops do not.
+        crate::files::FilesOp::SweepRefs => crate::files::refs::sweep_refs(&tx, schema, now_ms)
+            .map(crate::files::FilesAnswer::Swept)
+            .map_err(|error| DbError::from(&error))?,
+        _ => crate::files::apply_on(&tx, op, now_ms)?,
+    };
+    tx.commit().map_err(|error| DbError::from(&write_storage(error)))?;
+    Ok(answer)
 }
 
 /// The small write transaction of a schedule change, as `kv_alone` without a claim: no caller waits on a schedule.
@@ -3218,6 +3250,7 @@ fn open_writer_connection(dir: &Path, scope: &ScopeFlag) -> Result<Connection, O
     conn.execute_batch(crate::kv::KV_DDL).map_err(|source| OpenError::Setup { path: path.clone(), source })?;
     conn.execute_batch(crate::route_codes::ROUTE_CODES_DDL).map_err(|source| OpenError::Setup { path: path.clone(), source })?;
     conn.execute_batch(crate::cron::CRON_DDL).map_err(|source| OpenError::Setup { path: path.clone(), source })?;
+    conn.execute_batch(crate::files::FILES_DDL).map_err(|source| OpenError::Setup { path: path.clone(), source })?;
     conn.execute_batch(crate::search::WRITER_PRAGMAS).map_err(|source| OpenError::Setup { path: path.clone(), source })?;
     conn.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true).map_err(|source| OpenError::Setup { path: path.clone(), source })?;
     // The id is made once, at creation: the OS gives random bytes only when the row is missing. The 8
@@ -3460,6 +3493,7 @@ fn writer_loop(
     let capture = Capture::default();
     capture.install(&conn);
     let tables = table_names(&schema);
+    let file_fields = crate::files::refs::file_fields(&schema);
     while let Ok(command) = commands.recv() {
         match command {
             // An empty batch with a key runs the path below: its key must hold its answer (spec 2a section 9).
@@ -3488,7 +3522,13 @@ fn writer_loop(
                 trim_when_due(&mut conn, &mut last_trim, now, &retention);
                 // A change from before this batch must never reach this batch's commit.
                 capture.clear();
-                let feed = Feed { capture: &capture, tables: &tables, columns: &columns, auth_triggers: auth_triggers(guard) };
+                let feed = Feed {
+                    capture: &capture,
+                    tables: &tables,
+                    columns: &columns,
+                    file_fields: &file_fields,
+                    auth_triggers: auth_triggers(guard),
+                };
                 let auth = Auth { guard: guard.as_ref(), scope: &scope, again: &again };
                 let changes_from = changes_before(&conn, auth);
                 let run =
@@ -3588,6 +3628,17 @@ fn writer_loop(
                 }
                 let _ = reply.send(answer);
             }
+            WriterCommand::Files { op, span, reply } => {
+                let _entered = span.enter();
+                let now = clock.now_ms();
+                let answer = files_alone(&mut conn, &schema, &op, now);
+                if let Err(problem) = close_open_transaction(&conn, "files") {
+                    tracing::error!(problem = %problem, "the writer connection keeps a transaction open after a write on the files; the writer stops");
+                    died = true;
+                    break;
+                }
+                let _ = reply.send(answer);
+            }
             WriterCommand::StoreRefusal { keyed, error, span, reply } => {
                 let _entered = span.enter();
                 let now = clock.now_ms();
@@ -3611,7 +3662,13 @@ fn writer_loop(
                 let now = clock.now_ms();
                 trim_when_due(&mut conn, &mut last_trim, now, &retention);
                 capture.clear();
-                let feed = Feed { capture: &capture, tables: &tables, columns: &columns, auth_triggers: auth_triggers(guard) };
+                let feed = Feed {
+                    capture: &capture,
+                    tables: &tables,
+                    columns: &columns,
+                    file_fields: &file_fields,
+                    auth_triggers: auth_triggers(guard),
+                };
                 let auth = Auth { guard: guard.as_ref(), scope: &scope, again: &again };
                 let changes_from = changes_before(&conn, auth);
                 let open = Open { origin: &origin, session: session.as_mut(), requests, begun, ended, at: now };
@@ -3654,7 +3711,13 @@ fn writer_loop(
                 let now = clock.now_ms();
                 trim_when_due(&mut conn, &mut last_trim, now, &retention);
                 capture.clear();
-                let feed = Feed { capture: &capture, tables: &tables, columns: &columns, auth_triggers: auth_triggers(guard) };
+                let feed = Feed {
+                    capture: &capture,
+                    tables: &tables,
+                    columns: &columns,
+                    file_fields: &file_fields,
+                    auth_triggers: auth_triggers(guard),
+                };
                 let auth = Auth { guard: guard.as_ref(), scope: &scope, again: &again };
                 let changes_from = changes_before(&conn, auth);
                 let result = run_sql_command(&mut conn, &schema, &feed, tools, &command, now);
@@ -3764,7 +3827,13 @@ fn writer_loop(
                 let _entered = span.enter();
                 let now = clock.now_ms();
                 capture.clear();
-                let feed = Feed { capture: &capture, tables: &tables, columns: &columns, auth_triggers: auth_triggers(guard) };
+                let feed = Feed {
+                    capture: &capture,
+                    tables: &tables,
+                    columns: &columns,
+                    file_fields: &file_fields,
+                    auth_triggers: auth_triggers(guard),
+                };
                 let auth = Auth { guard: guard.as_ref(), scope: &scope, again: &again };
                 let changes_from = changes_before(&conn, auth);
                 let ran = {
@@ -4843,6 +4912,31 @@ impl Database {
             crate::cron::CronAnswer::Fired(fired) => Ok(fired),
             other => Err(DbError::from(&write_storage(format!("a schedule fire got the answer {other:?}")))),
         }
+    }
+
+    /// One operation on the private tables of files (`_files`, `_file_refs`, `_file_trash`). A write op is its own small
+    /// write transaction with no sequence number and no `Commit`; a read op runs on a reader.
+    ///
+    /// # Errors
+    ///
+    /// `not_found` when `DeleteUnattached` has no row; `conflict` when the file is attached; `invalid_row` for a hash
+    /// that is not 64 lower-case hex characters, or a size above `i64::MAX`; `storage` for a failure of SQLite;
+    /// `server_busy` when the writer has stopped.
+    pub fn files(&self, op: crate::files::FilesOp) -> Result<crate::files::FilesAnswer, DbError> {
+        if !op.writes() {
+            let now = self.clock.now_ms();
+            let mut answer = None;
+            self.with_reader(|conn| {
+                answer = Some(crate::files::apply_on(conn, &op, now));
+                Ok(())
+            })
+            .map_err(|error| DbError::from(&error))?;
+            return answer.unwrap_or_else(|| Err(DbError::from(&writer_gone())));
+        }
+        let (reply, answer) = mpsc::channel();
+        let command = WriterCommand::Files { op, span: crate::TraceContext::capture(), reply };
+        self.writer.send(command).map_err(|_| DbError::from(&writer_gone()))?;
+        answer.recv().map_err(|_| DbError::from(&writer_gone()))?
     }
 
     fn cron_command(&self, op: crate::cron::CronOp) -> Result<crate::cron::CronAnswer, DbError> {
@@ -6504,7 +6598,7 @@ mod tests {
         let synchronous = |options: Options| {
             let dir = tempfile::tempdir().unwrap();
             let schema =
-                Schema::from_compiled(&crate::PackageName::parse("app").unwrap(), r#"{"formatVersion":5,"collections":{}}"#).unwrap();
+                Schema::from_compiled(&crate::PackageName::parse("app").unwrap(), r#"{"formatVersion":6,"collections":{}}"#).unwrap();
             let db = Database::open(dir.path(), schema, options).unwrap();
             db.with_writer(|conn| conn.query_row("PRAGMA synchronous", [], |r| r.get::<_, i64>(0)).unwrap()).unwrap()
         };
@@ -6539,7 +6633,7 @@ mod tests {
     #[test]
     fn after_open_the_writer_and_a_pooled_reader_enforce_foreign_keys() {
         let dir = tempfile::tempdir().unwrap();
-        let schema = Schema::from_compiled(&crate::PackageName::parse("app").unwrap(), r#"{"formatVersion":5,"collections":{}}"#).unwrap();
+        let schema = Schema::from_compiled(&crate::PackageName::parse("app").unwrap(), r#"{"formatVersion":6,"collections":{}}"#).unwrap();
         let db = Database::open(dir.path(), schema, Options::default()).unwrap();
         let read = |conn: &Connection| conn.query_row("PRAGMA foreign_keys", [], |r| r.get::<_, i64>(0));
         assert_eq!(db.with_writer(move |conn| read(conn).unwrap()).unwrap(), 1);
@@ -6552,7 +6646,7 @@ mod tests {
     fn after_a_burst_of_50_concurrent_reads_the_pool_keeps_at_most_the_bound() {
         const BURST: usize = 50;
         let dir = tempfile::tempdir().unwrap();
-        let schema = Schema::from_compiled(&crate::PackageName::parse("app").unwrap(), r#"{"formatVersion":5,"collections":{}}"#).unwrap();
+        let schema = Schema::from_compiled(&crate::PackageName::parse("app").unwrap(), r#"{"formatVersion":6,"collections":{}}"#).unwrap();
         let db = Database::open(dir.path(), schema, Options::default()).unwrap();
         // Every read waits until all 50 hold a reader, so 50 readers are open at once.
         let all_open = std::sync::Barrier::new(BURST);
@@ -6577,13 +6671,13 @@ mod tests {
     #[test]
     fn shutdown_reports_a_writer_thread_that_panicked() {
         let dir = tempfile::tempdir().unwrap();
-        let schema = Schema::from_compiled(&crate::PackageName::parse("app").unwrap(), r#"{"formatVersion":5,"collections":{}}"#).unwrap();
+        let schema = Schema::from_compiled(&crate::PackageName::parse("app").unwrap(), r#"{"formatVersion":6,"collections":{}}"#).unwrap();
         let db = Database::open(dir.path(), schema, Options::default()).unwrap();
         db.kill_writer_for_tests();
         assert!(matches!(db.shutdown(), Err(WriterPanicked)));
         assert!(db.shutdown().is_ok(), "the second call");
         let dir = tempfile::tempdir().unwrap();
-        let schema = Schema::from_compiled(&crate::PackageName::parse("app").unwrap(), r#"{"formatVersion":5,"collections":{}}"#).unwrap();
+        let schema = Schema::from_compiled(&crate::PackageName::parse("app").unwrap(), r#"{"formatVersion":6,"collections":{}}"#).unwrap();
         let db = Database::open(dir.path(), schema, Options::default()).unwrap();
         assert!(db.shutdown().is_ok(), "a writer that did not panic");
     }
@@ -6593,7 +6687,7 @@ mod tests {
     #[test]
     fn shutdown_waits_for_a_reader_in_use_and_leaves_no_connection_open() {
         let dir = tempfile::tempdir().unwrap();
-        let schema = Schema::from_compiled(&crate::PackageName::parse("app").unwrap(), r#"{"formatVersion":5,"collections":{}}"#).unwrap();
+        let schema = Schema::from_compiled(&crate::PackageName::parse("app").unwrap(), r#"{"formatVersion":6,"collections":{}}"#).unwrap();
         let db = Database::open(dir.path(), schema, Options::default()).unwrap();
         assert!(db.open_connections() >= 2, "the writer and the readers of the pool are open");
         let order = Mutex::new(Vec::new());
@@ -6671,7 +6765,7 @@ mod tests {
     fn a_unique_failure_names_the_fields_of_its_index() {
         let schema = Schema::from_compiled(
             &crate::PackageName::parse("app").unwrap(),
-            r#"{"formatVersion":5,"collections":{"c":{
+            r#"{"formatVersion":6,"collections":{"c":{
                 "fields":{"a":{"type":"text","required":false},"b":{"type":"text","required":false}},
                 "indexes":[{"fields":["a"],"unique":true},{"fields":["a","b"],"unique":true}],
                 "rules":{}}}}"#,
@@ -6698,7 +6792,7 @@ mod tests {
 
     /// `items`: an indexed `title`, an unindexed `rank`, an enum `state`, and `secret`, readable by the
     /// row's owner. Its table in the canonical form of the migration generator, with the index on `title`.
-    const WINDOW_SCHEMA: &str = r#"{"formatVersion":5,"collections":{"items":{
+    const WINDOW_SCHEMA: &str = r#"{"formatVersion":6,"collections":{"items":{
         "fields":{
             "title":{"type":"text","required":false},
             "rank":{"type":"int","required":false},
@@ -6796,7 +6890,7 @@ mod tests {
 
     /// `authors`, readable when public or own, with a field that only its owner reads; `comments`, with
     /// the same rules and an index on `note`; `loose`, with no index on `note`.
-    const EXPAND_SCHEMA: &str = r#"{"formatVersion":5,"collections":{
+    const EXPAND_SCHEMA: &str = r#"{"formatVersion":6,"collections":{
         "notes":{"fields":{},"indexes":[],"rules":{"read":{}}},
         "authors":{"fields":{
             "owner":{"type":"text","required":true},
@@ -6931,7 +7025,7 @@ mod tests {
     /// searches the other table's primary key. No scan of either table.
     #[test]
     fn a_key_read_on_a_dependent_collection_searches_by_the_key_and_the_exists_by_primary_key() {
-        const SCHEMA: &str = r#"{"formatVersion":5,"collections":{
+        const SCHEMA: &str = r#"{"formatVersion":6,"collections":{
             "notes":{"fields":{"private":{"type":"bool","required":true}},"indexes":[],"rules":{"read":{}}},
             "tasks":{"fields":{
                 "note":{"type":"relation","target":"notes","onDelete":"cascade","required":true}},

@@ -28,7 +28,7 @@ use sha2::Sha256;
 use support::{Events, HANG_GUARD, TestTimer, bundle, collect_events, shared_settings, tokio_runtime_with};
 
 const SCHEMA: &str = r#"{
-    "formatVersion": 5,
+    "formatVersion": 6,
     "collections": {
         "notes": {
             "fields": { "title": { "type": "text", "required": true } },

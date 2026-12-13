@@ -1216,7 +1216,7 @@ impl Place {
             }
         };
         let id = shared.call_id();
-        let clock = self.database_clock();
+        let (clock, files) = self.attached_services();
         // The engine sends the events of the call to this future's tokio channel: no thread waits for them.
         let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
         let start = CallStart {
@@ -1250,7 +1250,7 @@ impl Place {
         // The side requests of the call that are in flight (ruling 11). Declared after `guard`, so that its drop (the
         // futures in flight) comes before the cut of the call, and no side answer reaches a call after its end.
         let mut side = Side::default();
-        let context = self.side_context(deadline, clock);
+        let context = self.side_context(clock, files);
         // The events that came while a request of the database primitive waited, and that the call serves after it:
         // the database requests of one call keep their order (fact F2).
         let mut later: VecDeque<CallEvent> = VecDeque::new();
@@ -1406,11 +1406,10 @@ impl Place {
     }
 
     /// What the side requests of an attempt of this place use.
-    fn side_context(&self, ends: Instant, clock: Option<Arc<dyn ferrobase_data::Clock>>) -> SideContext {
+    fn side_context(&self, clock: Option<Arc<dyn ferrobase_data::Clock>>, files: Option<Arc<ferrobase_data::files::Files>>) -> SideContext {
         SideContext {
             clock,
-            pool: self.shared.pool.get().cloned().unwrap_or_default(),
-            ends,
+            files,
             streams: StreamTable::default(),
             fetches: Arc::new(tokio::sync::Semaphore::new(self.shared.egress.per_call())),
             egress: self.shared.egress.clone(),
@@ -1418,16 +1417,17 @@ impl Place {
         }
     }
 
-    /// The clock of the database that is attached to the pool; `None` before an attach. It is the clock itself, not the
-    /// database or the pool, that an attempt keeps: the pool `Arc` taken here is dropped at once, on a helper thread when
-    /// it is the last one (its drop joins the threads; see `primitive`).
-    fn database_clock(&self) -> Option<Arc<dyn ferrobase_data::Clock>> {
-        let pool = self.shared.pool.get().and_then(Weak::upgrade)?;
-        let clock = pool.database().map(|database| database.clock());
+    /// The clock of the database and the files service that are attached to the pool; `None` before an attach. It is
+    /// the clock and the service themselves, not the database or the pool, that an attempt keeps: the pool `Arc` taken
+    /// here is dropped at once, on a helper thread when it is the last one (its drop joins the threads; see
+    /// `primitive`).
+    fn attached_services(&self) -> (Option<Arc<dyn ferrobase_data::Clock>>, Option<Arc<ferrobase_data::files::Files>>) {
+        let Some(pool) = self.shared.pool.get().and_then(Weak::upgrade) else { return (None, None) };
+        let services = (pool.database().map(|database| database.clock()), pool.files());
         if Arc::strong_count(&pool) == 1 {
             drop_later(&self.shared, pool);
         }
-        clock
+        services
     }
 
     /// The call of the place has started: it is no longer a call that a thread end puts back at the head. A count at the

@@ -76,7 +76,7 @@ impl RowRules {
 /// `rules`, and `members` (open), which an `_exists` rule reads.
 pub fn schema_json(rules: &RowRules) -> String {
     json!({
-        "formatVersion": 5,
+        "formatVersion": 6,
         "collections": {
             "items": {
                 "fields": {

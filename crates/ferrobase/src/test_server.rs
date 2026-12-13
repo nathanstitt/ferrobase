@@ -114,7 +114,8 @@ pub async fn run(args: TestServerArgs) -> anyhow::Result<()> {
         Ok(())
     };
     // As `dev` (1c spec 24): the public URL is the server's own address. The port is 0 (a free one) and not known yet, so
-    // the URL has none; a local origin may open a socket on any port.
+    // the URL has none; a local origin may open a socket on any port. The URLs of files must be exact: `serve_until` gives
+    // them the port of the listener once it is bound.
     let auth = crate::AuthStart {
         flags: vec![("http.publicUrl".to_string(), "http://127.0.0.1".to_string())],
         no_config: true,

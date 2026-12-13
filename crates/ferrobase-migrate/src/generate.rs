@@ -169,9 +169,15 @@
 //! columns whose values a lossy cast or a backfill of an enum replaces, and the columns that become
 //! `NOT NULL` with a default or a backfill for their nulls (a round trip cannot give the nulls back).
 //! `loses_on_down` lists the same for the down.
+//!
+//! # Files
+//!
+//! A `file` column that a rename keeps (a field rename, a collection rename, or both) gets a move step, and a `file`
+//! column that the plan drops (alone or with its table) or casts to another kind gets a free step, in `files_on_up`;
+//! the down plan gives `files_on_down` the same way ([`crate::FileStep`]).
 use std::collections::{BTreeMap, BTreeSet};
 
-use ferrobase_data::{Field, FieldType, MAX_DATE, MAX_INT, PackageName, Schema, Value};
+use ferrobase_data::{CollectionName, Field, FieldType, MAX_DATE, MAX_INT, PackageName, Schema, Value};
 
 use crate::{
     compare::{Difference, compare},
@@ -181,6 +187,7 @@ use crate::{
         shape_column_addable, shape_column_definition, shape_index_statement, shape_table_statement, wanted_shape,
     },
     decisions::{Alternative, Decisions, Needed, Path, backfill_flag, rename_flag, value_text},
+    file_steps::{FileField, FileStep},
     lex::{self, TokenKind},
     read::ShapeError,
     shape::{Column, IndexShape, ObjectKind, SchemaObject, SearchObject, Shape, Table},
@@ -207,6 +214,10 @@ pub struct Migration {
     /// The tables whose search index `down` fills (the down of a change that removes or changes an index);
     /// empty when the down section is omitted.
     pub down_fills: Vec<String>,
+    /// The file steps of `up`: the `file` fields whose references a rename moves or a drop frees.
+    pub files_on_up: Vec<FileStep>,
+    /// The file steps of `down`; empty when the down section is omitted.
+    pub files_on_down: Vec<FileStep>,
 }
 
 /// The down section of a migration.
@@ -356,20 +367,24 @@ pub fn generate_part(
     let up = emit(&forward, &Source::Schema(schema)).map_err(GenerateError::Ddl)?;
     let old = Source::Shape(current);
     let backward = Planner::plan(&wanted, current, &choices.reversed(), &names, &old)?;
-    let (down, loses_on_down, reads_json_on_down, down_fills) = if backward.needed.is_empty() {
+    let (down, loses_on_down, reads_json_on_down, down_fills, files_on_down) = if backward.needed.is_empty() {
         match emit(&backward, &old) {
             Ok(statements) => {
                 let down_fills = backward.fills();
-                (Down::Statements(statements), backward.loses, backward.reads_json, down_fills)
+                (Down::Statements(statements), backward.loses, backward.reads_json, down_fills, backward.files)
             }
-            Err(DdlError::NotWritable { table, reason }) => {
-                (Down::Omitted(format!("the down cannot write the table {table} as it was: {reason}")), Vec::new(), Vec::new(), Vec::new())
-            }
+            Err(DdlError::NotWritable { table, reason }) => (
+                Down::Omitted(format!("the down cannot write the table {table} as it was: {reason}")),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+            ),
             Err(error) => return Err(GenerateError::Ddl(error)),
         }
     } else {
         let reason = backward.needed.iter().map(|needed| needed.reason.clone()).collect::<Vec<_>>().join("; ");
-        (Down::Omitted(reason), Vec::new(), Vec::new(), Vec::new())
+        (Down::Omitted(reason), Vec::new(), Vec::new(), Vec::new(), Vec::new())
     };
     tracing::debug!(
         package = %package,
@@ -381,7 +396,17 @@ pub fn generate_part(
         "generated a migration"
     );
     let fills = forward.fills();
-    Ok(Some(Migration { up, down, loses_on_up: forward.loses, loses_on_down, reads_json_on_down, fills, down_fills }))
+    Ok(Some(Migration {
+        up,
+        down,
+        loses_on_up: forward.loses,
+        loses_on_down,
+        reads_json_on_down,
+        fills,
+        down_fills,
+        files_on_up: forward.files,
+        files_on_down,
+    }))
 }
 
 /// Maps the short names of decisions to the tables of the package.
@@ -396,6 +421,12 @@ impl Names<'_> {
         let prefix = format!("{}_", self.0);
         let collection = if self.0.is_core() { table } else { table.strip_prefix(&prefix).unwrap_or(table) };
         Path { collection: collection.to_string(), field: column.map(str::to_string) }
+    }
+
+    /// The `file` field of a column, by the collection address that the references of files use.
+    fn file_field(&self, table: &str, column: &str) -> Option<FileField> {
+        let collection = CollectionName::new(self.0, &self.path(table, None).collection).ok()?;
+        Some(FileField { collection, field: column.to_string() })
     }
 }
 
@@ -608,7 +639,7 @@ fn backfill_value(field: &Field, value: &Value) -> Result<Value, String> {
     let wrong = || format!("the value {shown} is not a value of type {}", field.field_type.name());
     match (&field.field_type, value) {
         (_, Value::Null | Value::Json(serde_json::Value::Null)) => Err("a backfill cannot be null".into()),
-        (FieldType::Text | FieldType::Relation { .. }, Value::Text(_))
+        (FieldType::Text | FieldType::Relation { .. } | FieldType::File(_), Value::Text(_))
         | (FieldType::Real, Value::Real(_))
         | (FieldType::Bool, Value::Bool(_)) => Ok(value.clone()),
         (FieldType::Enum(values), Value::Text(text)) if values.contains(text) => Ok(value.clone()),
@@ -743,6 +774,8 @@ struct Plan {
     reads_json: Vec<String>,
     needed: Vec<Needed>,
     used: Used,
+    /// The `file` columns whose references the plan moves (a rename) or frees (a drop, a cast to another kind).
+    files: Vec<FileStep>,
 }
 
 impl Plan {
@@ -760,6 +793,11 @@ impl Plan {
     }
 }
 
+/// True when the column is the column of a `file` field: `TEXT` with the check `length(<column>) = 26`.
+pub(crate) fn is_file_column(column: &Column) -> bool {
+    Kind::of(column) == Kind::File
+}
+
 /// The kind of a column, as the cast matrix sees it (see the module documentation).
 #[derive(Debug, Clone, PartialEq)]
 enum Kind {
@@ -771,6 +809,7 @@ enum Kind {
     Enum(Vec<String>),
     Json,
     Relation,
+    File,
     Other(String),
 }
 
@@ -782,6 +821,7 @@ impl Kind {
         match column.sql_type.as_str() {
             "TEXT" if column.references.is_some() => Kind::Relation,
             "TEXT" if is(format!("json_valid({name})")) => Kind::Json,
+            "TEXT" if is(format!("length({name}) = 26")) => Kind::File,
             "TEXT" => check.and_then(|check| enum_values(check, &column.name)).map_or(Kind::Text, Kind::Enum),
             "INTEGER" if is(format!("{name} IN (0, 1)")) => Kind::Bool,
             "INTEGER" if is(range_check(&name, MAX_DATE)) => Kind::Date,
@@ -801,6 +841,7 @@ impl Kind {
             Kind::Enum(_) => "enum",
             Kind::Json => "json",
             Kind::Relation => "relation",
+            Kind::File => "file",
             Kind::Other(sql_type) => sql_type,
         }
     }
@@ -851,12 +892,16 @@ fn enum_values(check: &str, column: &str) -> Option<Vec<String>> {
 
 /// The expression that converts `column` (quoted) from one kind to another, and whether it can lose values.
 fn conversion(from: &Kind, to: &Kind, column: &str) -> (String, bool) {
-    use Kind::{Bool, Date, Enum, Int, Json, Other, Real, Relation, Text};
+    use Kind::{Bool, Date, Enum, File, Int, Json, Other, Real, Relation, Text};
     let cast = |sql_type: &str| format!("CAST({column} AS {sql_type})");
     let copy = column.to_string();
     // json_quote(NULL) is the text 'null': null stays null.
     let quote = format!("CASE WHEN {column} IS NULL THEN NULL ELSE json_quote({column}) END");
     match (from, to) {
+        // A file id with no reference in the tables of files would be a stray value that frees or shows another
+        // user's file (plan ruling 4), so the new column starts null.
+        (File, File) => (copy, false),
+        (_, File) => ("NULL".to_string(), true),
         (_, Other(sql_type)) if sql_type.is_empty() => (copy, true),
         (_, Other(sql_type)) => (cast(sql_type), true),
         (Int | Date | Real, Bool) => (format!("({column} != 0)"), true),
@@ -869,11 +914,11 @@ fn conversion(from: &Kind, to: &Kind, column: &str) -> (String, bool) {
         (_, Real) => (cast("REAL"), true),
         (Int | Date | Bool, Text | Enum(_) | Json | Relation) => (cast("TEXT"), false),
         (Real, Text | Enum(_) | Json | Relation) => (cast("TEXT"), true),
-        (Text | Enum(_) | Relation, Json) => (quote, false),
+        (Text | Enum(_) | Relation | File, Json) => (quote, false),
         (Other(_), Json) => (quote, true),
         (Other(_), _) => (cast("TEXT"), true),
         // Json to json is the same kind, which needs no conversion.
-        (Text | Enum(_) | Json | Relation, Text | Enum(_) | Json | Relation) => (copy, false),
+        (Text | Enum(_) | Json | Relation | File, Text | Enum(_) | Json | Relation) => (copy, false),
     }
 }
 
@@ -885,12 +930,12 @@ fn conversion(from: &Kind, to: &Kind, column: &str) -> (String, bool) {
 /// JSON becomes a JSON string, and text that is valid JSON (`123`, `null`, `"q"`) becomes that JSON
 /// value, not a string: the caller lists the column as lost and as read as JSON.
 fn inverse(from: &Kind, to: &Kind, column: &str) -> Option<(String, bool)> {
-    use Kind::{Enum, Json, Relation, Text};
+    use Kind::{Enum, File, Json, Relation, Text};
     match (from, to) {
         (Json, Text | Enum(_) | Relation) => {
             Some((format!("CASE WHEN json_type({column}) = 'text' THEN {column} ->> '$' ELSE {column} END"), false))
         }
-        (Text | Enum(_) | Relation, Json) => Some((
+        (Text | Enum(_) | Relation | File, Json) => Some((
             format!("CASE WHEN {column} IS NULL THEN NULL WHEN json_valid({column}) THEN {column} ELSE json_quote({column}) END"),
             true,
         )),
@@ -954,6 +999,9 @@ impl Planner<'_> {
                 _ => {
                     planner.plan.drops.push((old.clone(), search_drop(&current.tables[old])));
                     planner.plan.loses.push(old.clone());
+                    for column in &current.tables[old].columns {
+                        planner.free_files(old, column);
+                    }
                 }
             }
         }
@@ -1034,7 +1082,10 @@ impl Planner<'_> {
                     offered.extend(fresh.iter().filter(|column| Kind::of(column).same(&kind)).map(|column| column.name.clone()));
                     self.gone_column(old, new, gone, &fresh);
                 }
-                _ => self.plan.loses.push(format!("{old}.{}", gone.name)),
+                _ => {
+                    self.plan.loses.push(format!("{old}.{}", gone.name));
+                    self.free_files(old, gone);
+                }
             }
         }
         let mut copies = Vec::new();
@@ -1048,7 +1099,17 @@ impl Planner<'_> {
                     }
                 }
                 None => {}
-                Some(source) => copies.push((column.name.clone(), self.convert(&key, source, column)?)),
+                Some(source) => {
+                    copies.push((column.name.clone(), self.convert(&key, source, column)?));
+                    if Kind::of(column) != Kind::File {
+                        self.free_files(old, source);
+                    } else if Kind::of(source) == Kind::File
+                        && (old != new || source.name != column.name)
+                        && let (Some(from), Some(to)) = (self.names.file_field(old, &source.name), self.names.file_field(new, &column.name))
+                    {
+                        self.plan.files.push(FileStep::Move { from, to });
+                    }
+                }
             }
         }
         if !rebuild {
@@ -1072,6 +1133,15 @@ impl Planner<'_> {
         let search = SearchChange { drop: search_drop(current), create: self.search_create(new, wanted)? };
         self.plan.ops.push(TableOp::Rebuild { old: old.to_string(), new: new.to_string(), copies, search });
         Ok(())
+    }
+
+    /// A free of the files of `column` of the old table `table`, when it is a `file` column.
+    fn free_files(&mut self, table: &str, column: &Column) {
+        if Kind::of(column) == Kind::File
+            && let Some(field) = self.names.file_field(table, &column.name)
+        {
+            self.plan.files.push(FileStep::Free(field));
+        }
     }
 
     /// The statements that make the wanted search objects of `table`, with the fill; none when it has none.

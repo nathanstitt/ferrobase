@@ -1,0 +1,27 @@
+//! The files of the data core (part 1e-2, spec 6): the private tables `_files`, `_file_refs` and `_file_trash`, the
+//! writer ops on them, the local blob store and the `Files` service.
+mod blobs;
+pub(crate) mod refs;
+mod rows;
+mod service;
+mod sniff;
+mod urls;
+
+pub use blobs::{BlobStream, ByteRange, LocalBlobs, TempBlob};
+pub use refs::{free_field_refs, move_field_refs};
+pub(crate) use rows::{FILES_DDL, apply_on, forget};
+pub use rows::{FilePlace, FileRecord, FilesAnswer, FilesOp, NewFile};
+pub use service::{FileLimits, Files, FilesTrim, PutError, PutFile};
+pub use sniff::{check_claim, check_name, inline_type, sniff};
+pub use urls::UrlRefusal;
+
+use crate::session::DbError;
+
+/// The MAC key of the signed URLs of files. The data core never sees auth: the binary gives the key.
+pub trait FileUrlKey: Send + Sync {
+    /// The HMAC-SHA-256 of `parts` (each part with its length prefix) under the key of file URLs.
+    ///
+    /// # Errors
+    /// The key is not available.
+    fn file_url_mac(&self, parts: &[&[u8]]) -> Result<[u8; 32], DbError>;
+}

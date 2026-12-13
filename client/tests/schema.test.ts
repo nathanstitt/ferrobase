@@ -11,6 +11,7 @@ import {
     eq,
     exists,
     type FieldRef,
+    file,
     gt,
     gte,
     inList,
@@ -40,7 +41,7 @@ const PRIVATE = { _or: [{ id: { _eq: { _user: 'id' } } }, { _user: { role: { _in
 
 /** The compiled core schema: `users` with the fields and rules of spec 1c, section 5.1. */
 const CORE_COMPILED = {
-    formatVersion: 5,
+    formatVersion: 6,
     collections: {
         users: {
             fields: {
@@ -81,7 +82,7 @@ const notes = () =>
 describe('compiled schema', () => {
     it('compiles the example of the spec, with the keys in a fixed order', () => {
         const expected = {
-            formatVersion: 5,
+            formatVersion: 6,
             collections: {
                 notes: {
                     fields: {
@@ -145,6 +146,28 @@ describe('compiled schema', () => {
         expect(Object.keys(compiled.collections.all?.fields.b ?? {})).toEqual(['type', 'required', 'default'])
         expect(Object.keys(compiled.collections.all?.fields.k ?? {})).toEqual(['type', 'target', 'onDelete', 'required'])
         expect(Object.keys(compiled.collections.all?.fields.f ?? {})).toEqual(['type', 'values', 'required'])
+    })
+
+    it('compiles a file field with each option, and with none', () => {
+        const { compiled } = defineSchema({
+            notes: collection({
+                fields: {
+                    photo: file({ required: true, public: true, maxBytes: 1000, types: ['image/*'], thumbs: ['200x200'] }),
+                    doc: file(),
+                },
+            }),
+        })
+        expect(compiled.formatVersion).toBe(6)
+        expect(compiled.collections.notes?.fields.photo).toEqual({
+            type: 'file',
+            required: true,
+            public: true,
+            maxBytes: 1000,
+            types: ['image/*'],
+            thumbs: ['200x200'],
+        })
+        expect(Object.keys(compiled.collections.notes?.fields.doc ?? {})).toEqual(['type', 'required', 'public', 'maxBytes', 'types', 'thumbs'])
+        expect(compiled.collections.notes?.fields.doc).toEqual({ type: 'file', required: false, public: false, maxBytes: null, types: [], thumbs: [] })
     })
 
     it('turns unique: true on a field into an index, after the declared indexes, in field order', () => {
@@ -259,6 +282,12 @@ describe('operators that a field type does not allow', () => {
         expect(() => build((row) => or(eq(row.title, 'x'), gt(row.owner, 'x')))).toThrow(
             /collection "things": the update rule compares the relation field "owner" with "gt"/
         )
+    })
+
+    it('refuses an ordering operator on a file field as on a relation field', () => {
+        const withFile = (rule: (row: Record<'photo', FieldRef<'ordered'>>) => ReturnType<typeof eq>) =>
+            defineSchema({ things: collection({ fields: { photo: file() }, rules: { update: rule as never } }) })
+        expect(() => withFile((row) => gt(row.photo, 'x'))).toThrow(/collection "things": the update rule compares the file field "photo" with "gt"/)
     })
 
     it('refuses a null literal with an ordering operator; isNull and not(isNull) are _is_null', () => {
@@ -934,7 +963,7 @@ describe('the same bytes on two evaluations', () => {
     })
 })
 
-describe('the JSON form of the compiled schema (format 5)', () => {
+describe('the JSON form of the compiled schema (format 6)', () => {
     it('writes a row rule in the Hasura spelling: _or, _eq, a value of the user, and a user value on the left', () => {
         const { compiled } = defineSchema({
             notes: collection({
@@ -942,7 +971,7 @@ describe('the JSON form of the compiled schema (format 5)', () => {
                 rules: { read: (row) => or(eq(row.owner, user.id), eq(user.role, 'admin')) },
             }),
         })
-        expect(compiled.formatVersion).toBe(5)
+        expect(compiled.formatVersion).toBe(6)
         expect(compiled.collections.notes?.rules.read).toEqual({ _or: [{ owner: { _eq: { _user: 'id' } } }, { _user: { role: { _eq: 'admin' } } }] })
     })
 
@@ -960,7 +989,7 @@ describe('the JSON form of the compiled schema (format 5)', () => {
         expect(compiled.collections.docs?.fields.body?.read).toEqual({ owner: { _is_null: false } })
     })
 
-    it('the core schema has format 5 and its read rules in the JSON form, with the manager roles marker', () => {
+    it('the core schema has format 6 and its read rules in the JSON form, with the manager roles marker', () => {
         expect(MANAGER_ROLES_MARKER).toBe('$managerRoles')
         expect(coreSchema.compiled).toEqual(CORE_COMPILED)
         // The server hashes the text of the compiled file, so the order of the fields is part of the result.
@@ -1001,7 +1030,7 @@ describe('session values in rules (spec 1c, section 22a)', () => {
     it('compiles eq(session.mfa, true) to {"_session": {"mfa": {"_eq": true}}}', () => {
         const { compiled } = docs({ read: () => eq(session.mfa, true) })
         expect(compiled.collections.docs?.rules.read).toEqual({ _session: { mfa: { _eq: true } } })
-        expect(compiled.formatVersion).toBe(5)
+        expect(compiled.formatVersion).toBe(6)
     })
 
     it('compiles the example of the spec, and a session value as the operand of a field', () => {

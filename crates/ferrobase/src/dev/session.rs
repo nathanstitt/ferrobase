@@ -64,8 +64,9 @@ use crate::test_hooks::NativeHooks;
 use crate::{
     Settings,
     build_command::{printable, printable_lines},
-    lock_data_dir, routes_http,
+    files_http, lock_data_dir, routes_http,
 };
+use ferrobase_data::files::Files;
 /// What a dev session is made from.
 pub struct SessionOptions {
     /// The app directory.
@@ -141,6 +142,10 @@ struct ThreadHooks {
     awaited: tokio::sync::watch::Sender<u64>,
     /// A hold of the session before its first web build: the test is told, and the start waits for the release.
     first_build: Arc<std::sync::Mutex<Option<FirstBuildHold>>>,
+    /// The lock of the data directory of the session, weakly: a test counts its holders in this process.
+    lock: Arc<std::sync::Mutex<std::sync::Weak<std::fs::File>>>,
+    /// The trim tasks that the session started, to see that each one ended.
+    trims: Arc<std::sync::Mutex<Vec<tokio::task::AbortHandle>>>,
 }
 
 /// The hold of [`BackendThreads::hold_first_build`]: the sender that tells the test, the receiver of the release.
@@ -155,6 +160,8 @@ impl Default for ThreadHooks {
             hooked_starts: Arc::default(),
             awaited: tokio::sync::watch::Sender::new(0),
             first_build: Arc::default(),
+            lock: Arc::default(),
+            trims: Arc::default(),
         }
     }
 }
@@ -292,6 +299,23 @@ impl BackendThreads {
             let _ = entered.send(());
             let _ = release.await;
         }
+    }
+
+    /// The number of holders of the lock of the data directory in this process (the session, and each thread that it
+    /// cancelled). Zero means the process let go of it: the flock itself can stay held a short time by a child that a
+    /// parallel test spawned (a copy of the descriptor lives until its exec), so a test never reads the flock to see this.
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn lock_holders(&self) -> usize {
+        std::sync::Weak::strong_count(&self.hooks.lock.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    /// The trim tasks that the session started and the ones of them that are finished (a stop ends the task it stops).
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn trims(&self) -> (usize, usize) {
+        let trims = self.hooks.trims.lock().unwrap_or_else(PoisonError::into_inner);
+        (trims.len(), trims.iter().filter(|trim| trim.is_finished()).count())
     }
 
     /// Ends when an end waits for a thread of the backend that a stop cancelled.
@@ -542,6 +566,18 @@ impl BackendHooks {
         self.threads.hold_start()
     }
 
+    /// [`BackendThreads::trims`].
+    #[must_use]
+    pub fn trims(&self) -> (usize, usize) {
+        self.threads.trims()
+    }
+
+    /// [`BackendThreads::lock_holders`].
+    #[must_use]
+    pub fn lock_holders(&self) -> usize {
+        self.threads.lock_holders()
+    }
+
     /// Ends when the end of the loop waits for a start or a stop of a backend that the stop cancelled (review 27).
     pub async fn until_cancelled_awaited(&self) {
         self.threads.until_cancelled_awaited().await;
@@ -579,6 +615,56 @@ impl BackendHooks {
         });
         on_entered.recv().expect("the writer took the held job");
         release
+    }
+
+    /// Writes a stray file in the running database, as a migration or a data step can leave one: a row of `_files` with its
+    /// hash in no blob, a replace mark of it that no commit settled, and a row of the trash of a hash that no row
+    /// names. The write bypasses the checks of a record write, as a step does.
+    ///
+    /// # Panics
+    ///
+    /// When no backend runs, or the writer fails.
+    pub fn leave_a_stray_file(&self) {
+        let database = self.database.lock().unwrap_or_else(PoisonError::into_inner).clone().expect("a backend runs");
+        let hash = "a".repeat(64);
+        let trash = "b".repeat(64);
+        let id = ferrobase_data::test_id("stray");
+        database
+            .with_writer(move |connection| {
+                connection.execute(
+                    "INSERT INTO _files (id, hash, size, type, name, owner, public, created_at, attached_at) \
+                     VALUES (?1, ?2, 0, 'text/plain', 'stray', NULL, 1, 0, 1)",
+                    rusqlite::params![id, hash],
+                )?;
+                connection.execute(
+                    // A replace mark that no commit settled: the sweep frees it whatever the schema names.
+                    "INSERT INTO _file_refs (file, collection, record, field) VALUES (?1, 'notes/notes', 'nothere', '!cover:' || ?1)",
+                    rusqlite::params![id],
+                )?;
+                connection.execute("INSERT INTO _file_trash (hash, at) VALUES (?1, 0)", rusqlite::params![trash])
+            })
+            .expect("the writer ran the job")
+            .expect("the stray rows were written");
+    }
+
+    /// The counts of the rows of `_files`, `_file_refs` and `_file_trash` of the running database.
+    ///
+    /// # Panics
+    ///
+    /// When no backend runs, or the read fails.
+    #[must_use]
+    pub fn file_table_counts(&self) -> (i64, i64, i64) {
+        let database = self.database.lock().unwrap_or_else(PoisonError::into_inner).clone().expect("a backend runs");
+        database
+            .read_for_tests(|connection| {
+                let count = |sql: &str| connection.query_row(sql, [], |row| row.get::<_, i64>(0));
+                Ok((
+                    count("SELECT count(*) FROM _files")?,
+                    count("SELECT count(*) FROM _file_refs")?,
+                    count("SELECT count(*) FROM _file_trash")?,
+                ))
+            })
+            .expect("the counts were read")
     }
 
     /// Takes the limit of each stop of a backend from the clock: a stop that cannot end waits until
@@ -653,6 +739,9 @@ struct Shared {
     /// The pool of the backend that runs, for the routes of the app; `None` while no backend runs (no route is found). It
     /// changes with the hub, at the same places.
     pool: Arc<RwLock<Option<Arc<Pool>>>>,
+    /// The files service of the backend that runs, for the file routes; `None` while no backend runs (no file is found).
+    /// It changes with the pool, at the same places.
+    files: Arc<RwLock<Option<Arc<Files>>>>,
     /// The router of `/api/` of the auth service of the backend that runs (part 1c); `None` while no backend runs
     /// (`/api/` is 503).
     api: Arc<tokio::sync::RwLock<Option<Router>>>,
@@ -672,6 +761,10 @@ struct Shared {
 impl Shared {
     fn set_pool(&self, pool: Option<Arc<Pool>>) {
         *self.pool.write().unwrap_or_else(PoisonError::into_inner) = pool;
+    }
+
+    fn set_files(&self, files: Option<Arc<Files>>) {
+        *self.files.write().unwrap_or_else(PoisonError::into_inner) = files;
     }
 }
 
@@ -739,6 +832,8 @@ impl RunningDatabase {
 
 /// One dev session: the parts of spec 6.
 pub struct DevSession {
+    /// The hourly trim of the files of the backend that runs.
+    trim: Option<files_http::TrimGuard>,
     app: PathBuf,
     fast_refresh: bool,
     data: PathBuf,
@@ -894,6 +989,16 @@ impl Drop for DevSession {
         let cancelled = Cancelled { thread: BackendThread::Stop(stop), _lock: self.lock.clone() };
         self.threads.cancelled.lock().unwrap_or_else(PoisonError::into_inner).push_back(cancelled);
     }
+}
+
+/// The hourly trim of `files`, on the system clock (the clock of the database in `dev`).
+fn begin_trim(threads: &BackendThreads, files: &Arc<Files>) -> files_http::TrimGuard {
+    let handle = files_http::start_trim(files, Arc::new(ferrobase_data::SystemClock));
+    #[cfg(feature = "test-support")]
+    threads.hooks.trims.lock().unwrap_or_else(PoisonError::into_inner).push(handle.abort_handle());
+    #[cfg(not(feature = "test-support"))]
+    let _ = threads;
+    files_http::TrimGuard::new(handle)
 }
 
 /// The router of `/api/` of the auth service of `backend` (part 1c).
@@ -1058,10 +1163,15 @@ impl DevSession {
         let platforms = native::platforms(&native)?;
         crate::check_data_dir(&data, settings.allow_acl)?;
         let lock = Arc::new(lock_data_dir(&data)?);
+        #[cfg(feature = "test-support")]
+        {
+            *threads.hooks.lock.lock().unwrap_or_else(PoisonError::into_inner) = Arc::downgrade(&lock);
+        }
         tracing::info!(data = %data.display(), "data directory locked");
         // The public URL of dev is its own address unless `--public-url` gave one (1c spec 24: the origin of the cookie
-        // and of the checks of the auth routes). Port 0 (a free port) is not known yet and is not a port of an origin:
-        // the URL then has no port. A local origin may open a socket on any port.
+        // and of the checks of the auth routes). `ferrobase dev` binds its listener before the session starts, so `port` is
+        // the bound port also for `--port 0`, and the URLs of files carry it. Only a caller that passes port 0 here gets a
+        // URL with no port.
         if !settings.auth.flags.iter().chain(&settings.auth.set).any(|(key, _)| key == "http.publicUrl") {
             let url = if port == 0 { "http://127.0.0.1".to_string() } else { format!("http://127.0.0.1:{port}") };
             settings.auth.flags.push(("http.publicUrl".to_string(), url));
@@ -1154,6 +1264,7 @@ impl DevSession {
             site: Arc::new(RwLock::new(DevSite::new(&session))),
             hub: Arc::new(tokio::sync::RwLock::new(Some(backend.hub.clone()))),
             pool: Arc::new(RwLock::new(Some(backend.pool.clone()))),
+            files: Arc::new(RwLock::new(Some(backend.files.clone()))),
             api: Arc::new(tokio::sync::RwLock::new(Some(api_router(&backend, &plain_http)))),
             callers: {
                 let callers = DevCallers::default();
@@ -1166,6 +1277,7 @@ impl DevSession {
             ca_pem: tls.as_ref().map(|tls| Arc::from(tls.ca_pem.as_str())),
         };
         let mut dev = DevSession {
+            trim: Some(begin_trim(&threads, &backend.files)),
             app,
             fast_refresh,
             data,
@@ -1360,9 +1472,23 @@ impl DevSession {
             )
             .with_plain_http(shared.plain_http.clone()),
         ));
+        // The rule of plain HTTP of `/api/auth` holds for the file routes too.
+        let file_routes = files_http::router(Arc::new(
+            files_http::FileService::new(
+                Box::new({
+                    let files = shared.files.clone();
+                    move || files.read().unwrap_or_else(PoisonError::into_inner).clone()
+                }),
+                shared.callers.clone(),
+                &self.settings.files,
+                Arc::new(ferrobase_data::SystemClock),
+            )
+            .with_plain_http(shared.plain_http.clone()),
+        ));
         let lists = Arc::new(lists);
         let router = Router::new()
             .merge(routes)
+            .merge(file_routes)
             .route(
                 "/ws",
                 any({
@@ -1646,6 +1772,7 @@ impl DevSession {
         // No upgrade reaches the old hub after this; the lock is not held while the backend stops.
         *self.shared.hub.write().await = None;
         self.shared.set_pool(None);
+        self.shared.set_files(None);
         self.close_auth().await;
         let stopped = match self.backend.take() {
             Some(backend) => self.stop_backend(backend, Stop::Final).await,
@@ -1996,6 +2123,7 @@ impl DevSession {
             // end of the statement, so the stop does not wait with the lock held.
             *self.shared.hub.write().await = None;
             self.shared.set_pool(None);
+            self.shared.set_files(None);
             self.close_auth().await;
             self.hooks_after_batch();
             // The stop runs in a task of its own: when the stop of the session cancels this turn, the stop goes on and
@@ -2086,6 +2214,8 @@ impl DevSession {
     async fn run_backend(&mut self, inputs: Arc<BackendInputs>, backend: Backend) {
         *self.shared.hub.write().await = Some(backend.hub.clone());
         self.shared.set_pool(Some(backend.pool.clone()));
+        self.shared.set_files(Some(backend.files.clone()));
+        self.trim = Some(begin_trim(&self.threads, &backend.files));
         *self.shared.api.write().await = Some(api_router(&backend, &self.shared.plain_http));
         self.shared.callers.set(Some(&backend.auth));
         match start_control(backend.auth.clone(), &self.data).await {
@@ -2101,6 +2231,9 @@ impl DevSession {
     /// Takes the `/api/` routes of the running backend out of the router (503 from now on) and stops its control socket,
     /// before the backend stops (part 1c).
     async fn close_auth(&mut self) {
+        if let Some(trim) = self.trim.take() {
+            trim.end().await;
+        }
         *self.shared.api.write().await = None;
         self.shared.callers.set(None);
         if let Some(control) = self.control.take() {

@@ -658,6 +658,8 @@ mod tests {
             reads_json_on_down: Vec::new(),
             fills: vec!["notes_notes".into()],
             down_fills: vec!["notes_memos".into()],
+            files_on_up: Vec::new(),
+            files_on_down: Vec::new(),
         };
         let path = "packages/notes/migrations/0002_search.sql";
         assert_eq!(

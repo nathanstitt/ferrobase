@@ -1147,6 +1147,7 @@ async fn run(command: Command, lan: Option<ferrobase::dev::lan::Lan>) -> anyhow:
             let layers = ferrobase::serve_settings::layers(&data, Some(&app), prebuilt.as_deref(), &start)?;
             ferrobase::serve_settings::check(&layers, &registry)?;
             let values = ferrobase::serve_settings::resolve(&given, &layers, &registry)?;
+            let files = ferrobase::file_settings::FileSettings::resolve(&layers, &registry)?;
             let mut server_code = *server_code;
             let filled = server_code.fill_from(&layers, &registry)?;
             let defaults = ferrobase::SyncSettings::default();
@@ -1174,6 +1175,7 @@ async fn run(command: Command, lan: Option<ferrobase::dev::lan::Lan>) -> anyhow:
                 sync,
                 storage: values.storage,
                 server_code: server_code.settings_with_sources(&filled)?,
+                files,
                 native,
                 harness: None,
                 auth: start,

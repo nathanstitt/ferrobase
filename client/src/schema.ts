@@ -62,6 +62,18 @@ export type CompiledField =
     | { type: 'text' | 'int' | 'real' | 'bool' | 'date' | 'json'; required: boolean; default?: unknown; read?: Condition; write?: Condition }
     | { type: 'enum'; values: string[]; required: boolean; default?: unknown; read?: Condition; write?: Condition }
     | { type: 'relation'; target: string; onDelete: OnDelete; required: boolean; default?: unknown; read?: Condition; write?: Condition }
+    // A file field has no default: `default?: undefined` lets code that reads `field.default` of any field type compile.
+    | {
+          type: 'file'
+          required: boolean
+          public: boolean
+          maxBytes: number | null
+          types: string[]
+          thumbs: string[]
+          default?: undefined
+          read?: Condition
+          write?: Condition
+      }
 
 export interface CompiledIndex {
     fields: string[]
@@ -100,7 +112,7 @@ export interface CompiledCollection {
 }
 
 export interface CompiledSchema {
-    formatVersion: 5
+    formatVersion: 6
     collections: Record<string, CompiledCollection>
 }
 
@@ -342,6 +354,32 @@ export function relation<const T extends string, O extends FieldOptions<string> 
     return spec(withDefault(compiled, options), options?.unique) as FieldSpec<string, IsRequired<O>, HasDefault<O>, 'equality'> & RelationSpec<T>
 }
 
+export interface FileOptions {
+    required?: boolean
+    unique?: boolean
+    /** A file of this field has a URL with no signature. */
+    public?: boolean
+    /** The most bytes of a file; with no value, the upload limit of the server. */
+    maxBytes?: number
+    /** `type/subtype` or `type/*`; with no value, each type. */
+    types?: readonly string[]
+    /** Thumbnail sizes `<w>x<h>` (part 1e-5). */
+    thumbs?: readonly string[]
+}
+
+/** The id of an uploaded file. A file has no default: the field is empty until a file is attached. */
+export function file<O extends FileOptions = {}>(options?: O): FieldSpec<string, IsRequired<O>, false, 'equality'> {
+    const compiled: CompiledField = {
+        type: 'file',
+        required: options?.required === true,
+        public: options?.public === true,
+        maxBytes: options?.maxBytes ?? null,
+        types: [...(options?.types ?? [])],
+        thumbs: [...(options?.thumbs ?? [])],
+    }
+    return spec(compiled, options?.unique)
+}
+
 // ---- Collections ----
 
 declare const fieldsType: unique symbol
@@ -499,8 +537,8 @@ function finishRule(walk: RuleWalk, expr: RuleTree): RuleTree {
             if (type === 'json') {
                 fail(`compares the json field "${item.field}" with "${operator}"; a json field cannot be compared`)
             }
-            if (ORDERINGS.includes(operator) && (type === 'bool' || type === 'enum' || type === 'relation')) {
-                fail(`compares the ${type} field "${item.field}" with "${operator}"; a bool, enum or relation field has eq and ne only`)
+            if (ORDERINGS.includes(operator) && (type === 'bool' || type === 'enum' || type === 'relation' || type === 'file')) {
+                fail(`compares the ${type} field "${item.field}" with "${operator}"; a bool, enum, relation or file field has eq and ne only`)
             }
         } else if ('value' in item && item.value === null) {
             fail(
@@ -977,9 +1015,9 @@ function filterOperand(handle: CollectionHandle, operator: string, item: RuleTre
         if (type === 'json') {
             throw invalidFilter(`collection "${handle.name}": the filter compares the json field "${item.field}" with "${operator}"; a json field cannot be compared`)
         }
-        if (ORDERINGS.includes(operator) && (type === 'bool' || type === 'enum' || type === 'relation')) {
+        if (ORDERINGS.includes(operator) && (type === 'bool' || type === 'enum' || type === 'relation' || type === 'file')) {
             throw invalidFilter(
-                `collection "${handle.name}": the filter compares the ${type} field "${item.field}" with "${operator}"; a bool, enum or relation field has eq and ne only`
+                `collection "${handle.name}": the filter compares the ${type} field "${item.field}" with "${operator}"; a bool, enum, relation or file field has eq and ne only`
             )
         }
         return { field: item.field }
@@ -1125,7 +1163,7 @@ export function isSchema(value: unknown): boolean {
 }
 
 export function defineSchema<const S extends SchemaDefinition>(definitions: S): Schema<S> {
-    const compiled: CompiledSchema = { formatVersion: 5, collections: {} }
+    const compiled: CompiledSchema = { formatVersion: 6, collections: {} }
     const handles: Record<string, CollectionHandle> = {}
     // An exists names a collection of this schema by its name, and a core collection that is not in it as `core/<name>`.
     const names = new Map<object, string>()

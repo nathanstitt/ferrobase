@@ -32,6 +32,7 @@ mod egress;
 mod engine;
 mod error;
 mod fetch;
+mod files;
 mod jobs;
 mod lease;
 mod migration_step;

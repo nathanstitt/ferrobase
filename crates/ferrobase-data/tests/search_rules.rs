@@ -251,8 +251,8 @@ impl Case {
             secret["read"] = rule;
         }
         let allow = json!({ "read": {}, "create": {}, "update": {}, "delete": {} });
-        let core = json!({ "formatVersion": 5, "collections": { "users": { "fields": {}, "indexes": [], "rules": allow } } });
-        let app = json!({ "formatVersion": 5, "collections": {
+        let core = json!({ "formatVersion": 6, "collections": { "users": { "fields": {}, "indexes": [], "rules": allow } } });
+        let app = json!({ "formatVersion": 6, "collections": {
             "projects": { "fields": { "name": { "type": "text", "required": false } }, "indexes": [], "rules": allow },
             "members": {
                 "fields": {

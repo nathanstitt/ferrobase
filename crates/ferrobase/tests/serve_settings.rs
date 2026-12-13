@@ -64,9 +64,92 @@ fn s3_the_registry_holds_each_flag_of_serve_once() {
     let keys: Vec<_> = registry.keys().map(|spec| spec.key).collect();
     assert_eq!(keys.iter().filter(|key| key.starts_with("serverCode.")).count(), 26);
     assert_eq!(keys.iter().filter(|key| key.starts_with("routes.") || key.starts_with("fetch.")).count(), 8);
-    assert_eq!(keys.len(), 44 + 26 + 8 + 9);
+    assert_eq!(keys.iter().filter(|key| key.starts_with("files.")).count(), 5);
+    assert_eq!(keys.len(), 44 + 26 + 8 + 9 + 5);
     assert!(registry.spec("serverCode.jobRetryBaseMs").is_some());
     assert_eq!(registry.secret_keys().count(), 0, "the shipped registry has no test key");
+}
+
+#[test]
+fn s8_the_keys_of_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let start = config(dir.path(), "[files]\nmaxUploadMb = 5\nuploadsPerUser = 2\n");
+    let registry = serve_settings::registry().unwrap();
+    let layers = serve_settings::layers(dir.path(), None, None, &start).unwrap();
+    layers.check(&registry).unwrap();
+    let files = ferrobase::file_settings::FileSettings::resolve(&layers, &registry).unwrap();
+    assert_eq!(files.max_upload_mb, 5);
+    assert_eq!(files.uploads_per_user, 2);
+    assert_eq!((files.url_minutes, files.unattached_hours, files.uploads), (60, 24, 64));
+    assert_eq!(files.limits().max_upload_bytes, 5 * 1024 * 1024);
+    let wrong = config(dir.path(), "[files]\nuploads = 4\nuploadsPerUser = 8\n");
+    let layers = serve_settings::layers(dir.path(), None, None, &wrong).unwrap();
+    let error = format!("{:#}", ferrobase::file_settings::FileSettings::resolve(&layers, &registry).unwrap_err());
+    assert!(error.contains("files.uploadsPerUser") && error.contains("ferrobase.toml"), "{error}");
+}
+
+/// The default of `files.uploadsPerUser` is 8 and never over `files.uploads`.
+#[test]
+fn s8_the_default_per_user_is_never_over_uploads() {
+    let dir = tempfile::tempdir().unwrap();
+    let registry = serve_settings::registry().unwrap();
+    let resolve = |text: &str| {
+        let start = config(dir.path(), text);
+        let layers = serve_settings::layers(dir.path(), None, None, &start).unwrap();
+        ferrobase::file_settings::FileSettings::resolve(&layers, &registry).unwrap()
+    };
+    let small = resolve("[files]\nuploads = 4\n");
+    assert_eq!((small.uploads, small.uploads_per_user), (4, 4));
+    let large = resolve("[files]\nuploads = 100\n");
+    assert_eq!((large.uploads, large.uploads_per_user), (100, 8));
+}
+
+/// Each key of `files` refuses 0, a value over its largest and a text that is no whole number, and names key and file.
+#[test]
+fn s8_each_key_of_files_refuses_a_value_out_of_its_range() {
+    let dir = tempfile::tempdir().unwrap();
+    let registry = serve_settings::registry().unwrap();
+    let largest =
+        [("maxUploadMb", 102_400_u64), ("urlMinutes", 10_080), ("unattachedHours", 8_760), ("uploads", 4_096), ("uploadsPerUser", 64)];
+    for (key, max) in largest {
+        let wrong = [("0".to_string()), (max + 1).to_string(), "\"ten\"".to_string(), "1.5".to_string()];
+        for value in wrong {
+            // `uploadsPerUser` is held to `uploads`, so its largest is the default of `uploads`.
+            let start = config(dir.path(), &format!("[files]\n{key} = {value}\n"));
+            // A value of another type (a float) is refused when the file is read, the others when the key is resolved.
+            let error = match serve_settings::layers(dir.path(), None, None, &start) {
+                Err(error) => format!("{error:#}"),
+                Ok(layers) => {
+                    let error = ferrobase::file_settings::FileSettings::resolve(&layers, &registry).err();
+                    format!("{:#}", error.unwrap_or_else(|| panic!("files.{key} = {value} was accepted")))
+                }
+            };
+            assert!(error.contains(&format!("files.{key}")) && error.contains("ferrobase.toml"), "{key} = {value}: {error}");
+        }
+        let start = config(dir.path(), &format!("[files]\n{key} = {max}\n"));
+        let layers = serve_settings::layers(dir.path(), None, None, &start).unwrap();
+        assert!(ferrobase::file_settings::FileSettings::resolve(&layers, &registry).is_ok(), "the twin: files.{key} = {max}");
+    }
+}
+
+/// A `FERROBASE_FILES_*` env name sets its key (and wins over the file), and `dev` ignores that name.
+#[test]
+fn s8_an_env_name_sets_a_key_of_files_and_dev_ignores_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let registry = serve_settings::registry().unwrap();
+    let start = config(dir.path(), "[files]\nmaxUploadMb = 5\n");
+    let mut layers = serve_settings::layers(dir.path(), None, None, &start).unwrap();
+    let name = ferrobase_config::Registry::env_name("files.maxUploadMb");
+    assert_eq!(name, "FERROBASE_FILES_MAX_UPLOAD_MB");
+    layers.env = ferrobase_config::EnvValues::new([(name.clone(), "7".to_string())].into(), Default::default());
+    layers.check(&registry).unwrap();
+    assert_eq!(ferrobase::file_settings::FileSettings::resolve(&layers, &registry).unwrap().max_upload_mb, 7);
+
+    let dev = serve_settings::dev_registry().unwrap();
+    let start = AuthStart { no_config: true, ..Default::default() };
+    let mut layers = serve_settings::layers(dir.path(), None, None, &start).unwrap();
+    layers.env = ferrobase_config::EnvValues::new([(name, "7".to_string())].into(), Default::default());
+    layers.check(&dev).unwrap();
 }
 
 #[test]

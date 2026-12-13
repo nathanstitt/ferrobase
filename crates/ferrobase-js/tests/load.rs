@@ -10,7 +10,7 @@ use ferrobase_testlog::Event;
 /// The compiled schema of the package `notes` (`ferrobase_sync::test_support::notes_harness::SCHEMA`, copied:
 /// `ferrobase-js` does not depend on `ferrobase-sync`).
 const SCHEMA: &str = r#"{
-    "formatVersion": 5,
+    "formatVersion": 6,
     "collections": {
         "authors": {
             "fields": {
@@ -516,7 +516,7 @@ fn declared_exports() -> Vec<String> {
 #[test]
 fn the_module_exports_exactly_the_names_that_the_declarations_give() {
     let declared = declared_exports();
-    assert_eq!(declared.len(), 13, "{declared:?}");
+    assert_eq!(declared.len(), 14, "{declared:?}");
     let runtime = runtime("");
     let exported = eval(&runtime, "import('ferrobase:server').then((module) => Object.keys(module).sort().join(','))");
     // The one name that the declarations leave out: the entry that the build generates for the data steps of the

@@ -104,7 +104,7 @@ fn text_of_server_code_cannot_forge_a_line_or_a_field() {
 }
 
 const SCHEMA: &str = r#"{
-    "formatVersion": 5,
+    "formatVersion": 6,
     "collections": {
         "notes": {
             "fields": {

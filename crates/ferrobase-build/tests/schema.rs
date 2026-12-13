@@ -59,7 +59,7 @@ async fn the_fixture_schema_bundles_and_evaluates_to_its_compiled_json() {
     assert_eq!(
         json,
         concat!(
-            r#"{"formatVersion":5,"collections":{"notes":{"fields":{"#,
+            r#"{"formatVersion":6,"collections":{"notes":{"fields":{"#,
             r#""title":{"type":"text","required":true},"private":{"type":"bool","required":false,"default":false},"owner":{"type":"text","required":true}},"#,
             r#""indexes":[],"rules":{"read":{"_or":[{"private":{"_eq":false}},{"owner":{"_eq":{"_user":"id"}}}]},"#,
             r#""create":{"owner":{"_eq":{"_user":"id"}}},"update":null,"delete":null}}}}"#
@@ -221,7 +221,7 @@ async fn thirty_collections_evaluate_to_the_same_bytes_in_insertion_order() {
 /// and `notes.author` since sync 2b-2, Task 10 (a `unique` field compiles to a unique index); the search of `notes` since
 /// data core 1d, Task 20.
 const EXAMPLE_COMPILED: &str = r#"{
-    "formatVersion": 5,
+    "formatVersion": 6,
     "collections": {
         "authors": {
             "fields": {

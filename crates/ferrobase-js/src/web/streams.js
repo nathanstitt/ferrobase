@@ -460,8 +460,10 @@ async function writePieces(id, view) {
  * a cut body.
  */
 async function pipeToOutgoing(state, id) {
-    const record = acquireReader(state, 'ReadableStream.pipeTo')
+    let record
     try {
+        // Inside the `try`: a stream that app code locked while the `Outgoing` was made cuts the body at once.
+        record = acquireReader(state, 'ReadableStream.pipeTo')
         for (;;) {
             const step = await readFrom(record)
             if (step.done) break
@@ -477,7 +479,7 @@ async function pipeToOutgoing(state, id) {
         await abortOutgoing(id)
         throw error
     } finally {
-        releaseReader(record)
+        if (record !== undefined) releaseReader(record)
     }
 }
 

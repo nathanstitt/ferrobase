@@ -77,6 +77,7 @@ fn enum_values(p: &mut Picker) -> Vec<String> {
 pub fn value_of(field_type: &FieldType, p: &mut Picker) -> Value {
     match field_type {
         FieldType::Text | FieldType::Relation { .. } => Value::Text((*p.pick(&TEXTS)).to_string()),
+        FieldType::File(_) => Value::Text(ferrobase_data::test_id("file")),
         FieldType::Int => Value::Int(*p.pick(&INTS)),
         FieldType::Real => Value::Real(*p.pick(&REALS)),
         FieldType::Bool => Value::Bool(p.chance(1, 2)),

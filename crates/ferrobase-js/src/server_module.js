@@ -504,6 +504,10 @@ export const kv = ObjectFreeze({
     list: inCallOnly('kv.list', kvList),
 })
 
+// `files` (plan 1e-2, ruling 25): the functions are in `web/files.js`. Each is a side request of full authority and
+// throws `unavailable_here` at the load, in a guard or a hook, and in a transaction, as `fetch` does.
+export const files = ObjectFreeze({ put: filesPut, get: filesGet, url: filesUrl, delete: filesDelete })
+
 /** The request of a KV operation: `op` is `kv`, `kind` the operation, and each field of `fields` is a primitive. */
 function kvRequest(name, kind, fields) {
     const request = { __proto__: null, op: 'kv', name, view: openTransactions > 0 ? 'tx' : 'ctx', as: null, kind }

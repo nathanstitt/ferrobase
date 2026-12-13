@@ -1416,6 +1416,7 @@ dependencies = [
  "ipnet",
  "nix",
  "oxc_sourcemap",
+ "percent-encoding",
  "proptest",
  "rcgen",
  "reqwest",
@@ -1555,8 +1556,12 @@ dependencies = [
 name = "ferrobase-data"
 version = "0.0.1"
 dependencies = [
+ "bytes",
+ "data-encoding",
  "ferrobase-data",
  "getrandom 0.3.4",
+ "infer",
+ "percent-encoding",
  "proptest",
  "rusqlite",
  "serde",

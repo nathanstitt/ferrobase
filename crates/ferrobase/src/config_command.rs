@@ -19,6 +19,7 @@ use crate::{
     AuthStart, ServerCodeFlags, ServerCodeSettings,
     auth_command::{DirectInputs, failure as answer_failure, read_secret_file, read_stdin, scrub_secrets, secure_data, send},
     build_command::{json_line, printable_lines},
+    file_settings::FileSettings,
     migrate::Outcome,
     serve_settings::{self, ServeGiven, ServeValues},
 };
@@ -355,6 +356,7 @@ struct Defaults {
     serve: ServeValues,
     code: ServerCodeSettings,
     auth: AuthSettings,
+    files: FileSettings,
 }
 
 fn entries(common: &ConfigCommon, registry: &Registry) -> anyhow::Result<Vec<Entry>> {
@@ -368,7 +370,8 @@ fn entries(common: &ConfigCommon, registry: &Registry) -> anyhow::Result<Vec<Ent
     let mut flags = ServerCodeFlags::default();
     let filled = flags.fill_from(&layers, registry)?;
     let code = flags.settings_with_sources(&filled)?;
-    let defaults = Defaults { serve, code, auth };
+    let files = FileSettings::resolve(&layers, registry)?;
+    let defaults = Defaults { serve, code, auth, files };
     let mut entries: Vec<Entry> = registry.keys().map(|spec| entry(spec, &layers, registry, &defaults)).collect();
     entries.extend(provider_secrets(&layers, registry));
     Ok(entries)
@@ -451,7 +454,7 @@ fn days(duration: std::time::Duration) -> Value {
 
 /// The value of a key that no layer gives, and whether the server derives it from other settings.
 fn default_of(key: &str, defaults: &Defaults) -> (Value, bool) {
-    let Defaults { serve, code, auth } = defaults;
+    let Defaults { serve, code, auth, files } = defaults;
     let derived = |value: Value| (value, true);
     let plain = |value: Value| (value, false);
     match key {
@@ -498,6 +501,11 @@ fn default_of(key: &str, defaults: &Defaults) -> (Value, bool) {
         "serverCode.jobRetryBaseMs" => plain(millis(code.job_retry_base)),
         "serverCode.jobRetryMaxMs" => plain(millis(code.job_retry_max)),
         "serverCode.failedJobRetentionDays" => plain(days(code.failed_job_retention)),
+        "files.maxUploadMb" => plain(json!(files.max_upload_mb)),
+        "files.urlMinutes" => plain(json!(files.url_minutes)),
+        "files.unattachedHours" => plain(json!(files.unattached_hours)),
+        "files.uploads" => plain(json!(files.uploads)),
+        "files.uploadsPerUser" => plain(json!(files.uploads_per_user)),
         "auth.firstRole" => derived(json!(auth.first_role)),
         "auth.issuerName" => derived(json!(auth.issuer_name)),
         _ => plain(auth_default(key)),

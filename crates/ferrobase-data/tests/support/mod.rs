@@ -33,6 +33,7 @@ fn column(name: &str, field: &Field) -> String {
             format!("\"{name}\" TEXT CHECK (\"{name}\" IN ({}))", list.join(", "))
         }
         FieldType::Json => format!("\"{name}\" TEXT CHECK (json_valid(\"{name}\"))"),
+        FieldType::File(_) => format!("\"{name}\" TEXT CHECK (length(\"{name}\") = 26)"),
         FieldType::Relation { target, on_delete } => {
             let action = match on_delete {
                 OnDelete::Restrict => "RESTRICT",

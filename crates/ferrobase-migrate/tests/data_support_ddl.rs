@@ -8,7 +8,7 @@ use ferrobase_data::{PackageName, Schema};
 use ferrobase_migrate::{compare, read_shape, wanted_shape};
 
 const TYPES: &str = r#"{
-    "formatVersion": 5,
+    "formatVersion": 6,
     "collections": {
         "people": {
             "fields": { "name": { "type": "text", "required": true } },
@@ -26,6 +26,7 @@ const TYPES: &str = r#"{
                 "state": { "type": "enum", "values": ["draft", "it's"], "required": false, "default": "draft" },
                 "data": { "type": "json", "required": false },
                 "meta": { "type": "json", "required": true },
+                "attachment": { "type": "file", "required": false, "public": false, "maxBytes": null, "types": [], "thumbs": [] },
                 "person": { "type": "relation", "target": "people", "onDelete": "restrict", "required": false },
                 "owner": { "type": "relation", "target": "people", "onDelete": "cascade", "required": true },
                 "helper": { "type": "relation", "target": "people", "onDelete": "setNull", "required": false }

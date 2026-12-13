@@ -1002,6 +1002,8 @@ The generator does not guess. When a change can lose data or has two meanings, i
 - `--allow-cast notes.count`: change the type of the field and convert each value.
 - `--allow-lossy notes.count`: the conversion can lose values. Give it with `--allow-cast`.
 
+A `file` field keeps its files through a rename: the migration file has the line `-- This step moves the files of: notes/notes.cover to notes/notes.image`, and the migration moves the references of the files in its transaction. A drop of a `file` field or of its collection, or a cast to another type, frees its files in the same way (`-- This step frees the files of: notes/notes.cover`). A hand-written migration that renames a `file` field writes the move line itself, at the start of a line and between statements. The runner checks each step after the SQL of its section: the collection is of the package of the migration, a freed field is no longer a `file` field, and a move goes to a `file` field from a field that is no longer one. Else the migration fails and changes nothing.
+
 ### Exit codes and JSON
 
 - `0`: success.
@@ -1913,6 +1915,110 @@ Limits that an app can see:
 - `too_many_rows`: the limits above. The error names its cause in `FerrobaseError.limit`: `answer` (the rows of one answer; the client splits the values, so only a value too large alone is refused), `subscription` (a key subscription on a dependent collection holds at most 10 000 rows in all its values) or `connection` (the 100 000 rows of the connection). For `subscription` and `connection` a split does not help: the values of that frame are refused at once, and go again once at the next `ready`. At the first answer, the load rejects. Later (when writes grow a set past its limits), the subscription ends and the rows stay; see "Sync errors".
 - A second `createFerrobaseCollection` of the same collection on one connection replaces the first, with a console warning. This keeps a module hot reload working.
 
+## Files
+
+A field of the type `file` holds the id of an uploaded file, or null. The server keeps the bytes on the local disk, in `<data>/files/`. It gives the bytes back with the read rules of the record that holds the file.
+
+```ts
+import { collection, file, text } from '@ferrobase/client/schema'
+
+export const notes = collection({
+    fields: {
+        title: text({ required: true }),
+        cover: file({ types: ['image/*'], maxBytes: 5_000_000 }),
+        logo: file({ public: true }),
+    },
+})
+```
+
+Options of `file()`: `required`, `unique`, `public`, `maxBytes`, `types` and `thumbs`.
+
+- `public: true`: a file of this field has a URL with no signature. Anyone who knows the URL can read the file.
+- `maxBytes`: the largest file that the field takes. With no value, only `files.maxUploadMb` limits it.
+- `types`: the types that the field takes. Each entry is a lower-case `type/subtype` or `type/*`. With no value, each type is accepted.
+- `thumbs`: sizes `<w>x<h>`. The server keeps them and makes no thumbnail yet (part 1e-5).
+
+A `file` field has no default. It cannot be a key field, cannot be expanded and cannot be searched. A list of files is a relation to a collection that has a `file` field.
+
+### Upload
+
+`POST /api/files` takes a bearer with the scope `write`. The body is the file, as a stream (no multipart). The headers are `Content-Type` (a claim only) and `X-File-Name` (percent-encoded UTF-8, 1 to 255 bytes; with no header the name is `file`).
+
+```bash
+curl -X POST "$SERVER/api/files" -H "Authorization: Bearer $TOKEN" -H 'X-File-Name: cover.png' -H 'Content-Type: image/png' --data-binary @cover.png
+```
+
+The answer is `{"id", "size", "type", "name"}`. The server finds the type in the first bytes of the file. When it finds none, it uses the type of the client if that type is a valid `type/subtype`, and else `application/octet-stream`. Two uploads of the same bytes keep one blob on the disk, and each upload has its own file id and row. The new file is owned by the caller and is not attached to a record.
+
+| Answer | Code | When |
+|---|---|---|
+| 413 | `too_large` | The file is larger than `files.maxUploadMb`. The answer has `limit`, in bytes. The server refuses a `Content-Length` over the limit at once, and cuts a stream with no `Content-Length` when it passes the limit |
+| 429 | `too_many_uploads` | All upload slots are in use: `files.uploads` in all, `files.uploadsPerUser` for one user. The answer has `Retry-After: 1` |
+| 408 | `upload_idle` | The client sent no data for 30 seconds |
+| 400 | `upload_cut` | The client ended the upload before its end |
+| 403 | `not_allowed` | The session is an impersonation session. An impersonation session cannot upload |
+
+An upload that does not end leaves no row and no blob.
+
+### Attach
+
+To attach a file, write a record that sets the `file` field to the file id. The write fails with `invalid_row` unless all of these are true:
+
+- The file exists, and it is not attached to another place. One answer covers "no file", "a file of another user" and "a file that is attached", so an id of another user looks like no id.
+- The owner of the file is the writer. Server code (`db`, with full authority) can attach any file that is not attached.
+- The file fits the `maxBytes` and the `types` of the field. These limits bind each writer, server code too.
+
+A write that clears or changes the field, and a delete of the record (also a cascade), free the file at once. The blob goes at the next sweep. To move a file to another record, upload it again: a file is never attached two times. Raw SQL (`db.sql`) can clear a `file` field or delete its rows. Raw SQL cannot set a file id: the commit fails. Write a record to attach.
+
+### Download
+
+`GET /api/files/<id>` with a bearer gives the bytes when the caller can read the record that holds the file (the row rule) and the field (its read rule). A file that is not attached can be read by its owner only. In each other case, and for an id that does not exist, the answer is `404 not_found`: the two cases look the same.
+
+A signed URL needs no bearer, so it works in `<img src>`. `POST /api/files/sign` takes a bearer with the scope `read` and a body `{"ids": ["<id>", …]}` with 1 to 100 ids. The answer is `{"urls": {"<id>": "<url>"}, "expiresAt": <ms>}`. The answer leaves out each id that the caller cannot read. A URL is absolute (`<origin>/api/files/<id>?exp=<ms>&sig=<mac>`, with the public origin of the auth settings) and lives for `files.urlMinutes`. The URL of a file in a `public` field has no `exp` and no `sig`, and lasts. A signature is HMAC-SHA-256 over the id and the end time, with a key that comes from the master key. The server checks it before it reads the database. A URL cannot be revoked before its end. A URL after its end is `403 url_expired`; each other fault is `403 invalid_signature`.
+
+Each download has:
+
+- `ETag` (the hash of the content). `If-None-Match` with it gives 304.
+- One byte range (`Range: bytes=a-b`) gives 206. A request of more than one range gets the whole file. A range outside the file is 416 with `Content-Range: bytes */<size>`.
+- `Cache-Control`: `private, no-cache` for a bearer, `private, max-age=<seconds to the end of the URL>` (at most one year) for a signed URL, and `public, max-age=31536000, immutable` for a public file.
+- `X-Content-Type-Options: nosniff` and `Content-Security-Policy: sandbox; default-src 'none'`.
+- `Content-Disposition: inline` only for `image/*` other than `image/svg+xml`, `application/pdf`, `audio/*`, `video/*` and `text/plain`. Each other type, HTML, SVG and XML included, is an `attachment`. A claim of the client cannot change this.
+
+### The keys `files.*`
+
+Each key is a deployment value (see "Configuration"). A key has no flag. Each value is a whole number in its range, or `serve` refuses to start. `ferrobase dev` uses the defaults.
+
+| Key | Default | Range | Meaning |
+|---|---|---|---|
+| `files.maxUploadMb` | 100 | 1 to 102 400 | The largest upload, in MiB |
+| `files.urlMinutes` | 60 | 1 to 10 080 | The life of a signed URL |
+| `files.unattachedHours` | 24 | 1 to 8 760 | How long a file that no record holds is kept |
+| `files.uploads` | 64 | 1 to 4 096 | Uploads at one time in the server, the uploads of server code included |
+| `files.uploadsPerUser` | the smaller of 8 and `files.uploads` | 1 to `files.uploads` | Uploads at one time for one user |
+
+### The trim
+
+Once each hour the server deletes each file that no record holds and that is older than `files.unattachedHours`. It then deletes each blob that no row names. At the start, after the migrations, the server also checks each reference: a reference whose record no longer holds the file goes with its file. A reference whose collection or field is no longer a `file` field stays, and the server logs a warning that names the collection and the field: the migration of a rename or a drop carries its files (see Decisions). The `public` mark of a file follows its field, so a migration that makes a field private makes its files private at the next start. The server then sweeps the blobs. One sweep runs at a time.
+
+### Files in server code
+
+The export `files` of `ferrobase:server` acts with full authority. A call has no owner. Each call throws `unavailable_here` while the module loads, in a guard, in a hook, in a migration step and in `db.transaction`, because each call waits on the disk and the writer.
+
+```ts
+import { db, files } from 'ferrobase:server'
+
+export async function saveCover(id: string, png: Uint8Array): Promise<string> {
+    const stored = await files.put(png, { name: 'cover.png', type: 'image/png' })
+    await db.update('notes/notes', id, { cover: stored.id })
+    return files.url(stored.id, { minutes: 10 })
+}
+```
+
+- `files.put(body, { name, type })` takes a string, bytes, a `Blob` or a `ReadableStream`. It answers `{id, size, type, name, createdAt}`. The same limits apply as for an upload, and the process shares the slots of `files.uploads`. A body over `files.maxUploadMb` throws `too_large`. A stream that fails before its end throws `upload_cut`. A call when all upload slots are in use, or when the call has too many files and fetches open, throws `limit_exceeded`. The server finds the type in the bytes, so the file must have the type that the field takes (the example puts PNG bytes in `cover`, which takes `image/*`).
+- `files.get(id)` answers `{file, body}`, with `body` a `ReadableStream`. Read it to its end or cancel it. An id with no file gives `not_found`.
+- `files.url(id, { minutes })` gives a signed URL for 1 to 10 080 minutes (default `files.urlMinutes`). A file in a `public` field gets its plain URL, with no end, also when you give `minutes`.
+- `files.delete(id)` gives `true` for a file that no record holds. It gives `conflict` for an attached file and `not_found` for no file.
+
 ## Sync protocol
 
 The client and the server speak JSON frames on one WebSocket at `/ws`. The full protocol is in [spec 2a, section 5](docs/specs/2026-12-02-sync-2a-queries-reconnect-design.md#5-wire-protocol). Spec 2a shows `where` in the old form; [spec 2b revised, section 5](docs/specs/2026-12-04-sync-2b-keys-and-filter-spelling-design.md#5-the-format) gives the form of version 3.
@@ -1924,7 +2030,7 @@ Upgrade notes for a wrapper of a client `Connection`:
 - `Connection.subscribeKeys` is now a required member. A wrapper must pass it through.
 - `Connection.onReady` and `Connection.onClose` stay optional. A wrapper without them loses retry and recovery of related rows: a key set that the server ended does not subscribe again at the next `ready`, and a recovery does not end at a close. The client reports this once, with the code `incomplete_connection`.
 
-The compiled schema has `formatVersion` 5. Format 5 adds the `search` of a collection. Format 4 added a rule with three values for null (see "Rules and null"). A server refuses a compiled schema of an older format ("... has formatVersion 4; this server reads formatVersion 5 ..."): build the app again with the current `@ferrobase/client`. A compiled schema that names a collection, or a field of one collection, two times is also refused.
+The compiled schema has `formatVersion` 6. Format 6 adds the field type `file` (see "Files"). Format 5 added the `search` of a collection. Format 4 added a rule with three values for null (see "Rules and null"). A server refuses a compiled schema of an older format ("... has formatVersion 5; this server reads formatVersion 6 ..."): build the app again with the current `@ferrobase/client`. A compiled schema that names a collection, or a field of one collection, two times is also refused.
 
 | Client to server | What it does |
 |---|---|
@@ -1964,7 +2070,7 @@ Server code is TypeScript that runs inside the server: it checks and changes wri
 - `ferrobase types --app <dir>` writes the types of `ferrobase:server` and the field references (see "Types of the server code"). Run it after each change of a schema.
 - `ferrobase build` bundles the server code with the web build. `serve` builds it at start, or loads it from a prebuilt directory.
 
-### The eight exports of `ferrobase:server`
+### The exports of `ferrobase:server`
 
 `hooks` and `jobs` register code while the entry loads. A later call throws `unavailable_here`. No other export works at load.
 
@@ -2100,7 +2206,7 @@ A route is a function of server code that answers an HTTP request below `/api/ap
 
 When a hook passes its limit, the client write gets `hook_timeout`. When a write cannot get a write runtime in time, it gets `server_busy`, and the client sends it again. The memory limit ends the call: a hook gives `server_error`, and a job run fails. Part "The memory limit of server code is not exact" says what the limit counts.
 
-The other codes of a call in server code are `unavailable_here` (the call does not work in this place: at load, `sql` on `db.as(user)`, the global `db` in a route, a guard that uses `kv`, and `fetch`, the timers and the body streams while a transaction is open or in a hook), `forbidden_sql` (the authorizer refused a raw statement), `unknown_job` (`jobs.enqueue` of a name that no `jobs.define` made), `transaction_closed` (a call on a `tx` after its transaction ended) and `limit_exceeded` (a call has more than 1,024 timers in flight, more than 8 fetches open, or more than 16 outgoing body streams). A `fetch` that fails rejects with a `TypeError`, as the web standard says, and its `cause` has the code (`egress_refused`, `network` and others). `egress_refused` and `network` differ, so server code can learn whether an inside DNS name resolves to a private address.
+The other codes of a call in server code are `unavailable_here` (the call does not work in this place: at load, `sql` on `db.as(user)`, the global `db` in a route, a guard that uses `kv`, and `fetch`, the timers and the body streams while a transaction is open or in a hook), `forbidden_sql` (the authorizer refused a raw statement), `unknown_job` (`jobs.enqueue` of a name that no `jobs.define` made), `transaction_closed` (a call on a `tx` after its transaction ended), `limit_exceeded` (a call has more than 1,024 timers in flight, more than 8 fetches open, or more than 16 outgoing body streams; or `files.put` finds no free upload slot), `too_large` (a body of `files.put` over `files.maxUploadMb`), `upload_cut` (a body of `files.put` that did not end) and `conflict` (`files.delete` of a file that a record holds). A `fetch` that fails rejects with a `TypeError`, as the web standard says, and its `cause` has the code (`egress_refused`, `network` and others). `egress_refused` and `network` differ, so server code can learn whether an inside DNS name resolves to a private address.
 
 ### Jobs
 
@@ -2147,7 +2253,7 @@ hooks.after('notes/notes', 'create', async ({ record }) => {
 
 - The web classes that part 3b defers: `WritableStream`, `TransformStream`, byte streams, `CompressionStream`, `FormData`, `File`, `WebSocket`, `EventSource`, `navigator` and `performance`, and the `crypto.subtle` algorithms RSA and ECDSA. The part "Server code: routes, globals, KV, cron, tests" of `client/README.md` lists what server code has.
 - Cron in a time zone other than UTC.
-- Files (part 1e): a route can stream an upload and a download, and there is no file store yet.
+- Thumbnails and an S3 store for files (part 1e-5): the store of files is the local disk (see "Files").
 - Registries and listeners (part 3c).
 - More than one server directory. The package system comes later.
 - A rebuild on a change of a file by `serve`. Use `SIGHUP` (`ferrobase dev` rebuilds; it does not watch a new `.data.ts` file of a migration: restart it).

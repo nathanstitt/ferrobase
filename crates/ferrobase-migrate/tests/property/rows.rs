@@ -43,6 +43,7 @@ fn value(field_type: &FieldType, nullable: bool, r: usize, p: &mut Picker) -> Sq
         FieldType::Enum(values) => Sql::Text(p.pick(values).clone()),
         FieldType::Json => Sql::Text((*p.pick(&JSONS)).to_string()),
         FieldType::Relation { .. } => Sql::Null,
+        FieldType::File(_) => Sql::Text(test_id("file")),
     }
 }
 

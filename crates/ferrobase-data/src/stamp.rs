@@ -219,7 +219,7 @@ mod tests {
     use crate::{names::PackageName, schema::Schema};
 
     fn schema() -> Schema {
-        let json = r#"{"formatVersion":5,"collections":{"items":{"fields":{"name":{"type":"text","required":false}},"indexes":[],"rules":{"read":null,"create":null,"update":null,"delete":null}}}}"#;
+        let json = r#"{"formatVersion":6,"collections":{"items":{"fields":{"name":{"type":"text","required":false}},"indexes":[],"rules":{"read":null,"create":null,"update":null,"delete":null}}}}"#;
         Schema::from_compiled(&PackageName::parse("app").unwrap(), json).unwrap()
     }
 
@@ -235,7 +235,8 @@ mod tests {
         let schema = schema();
         let tables = table_names(&schema);
         let no_columns = BTreeMap::new();
-        let feed = Feed { capture: &capture, tables: &tables, columns: &no_columns, auth_triggers: &[] };
+        let no_files = BTreeMap::new();
+        let feed = Feed { capture: &capture, tables: &tables, columns: &no_columns, file_fields: &no_files, auth_triggers: &[] };
         let error = stamp(&conn, &feed, 1, 0, None).err().expect("the pass refuses a change it cannot map");
         assert_eq!(error.code(), "storage");
         assert!(error.to_string().contains("app/items"), "{error}");
