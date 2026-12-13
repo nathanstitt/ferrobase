@@ -114,21 +114,33 @@ macro_rules! fixed {
     };
 }
 
-/// The default templates of the kinds of auth (ruling 8), with their sample values.
-pub const AUTH_TEMPLATES: &[Fixed] = &[
-    fixed!("reset"),
-    fixed!("verify"),
-    fixed!("email_change"),
-    fixed!("email_change_notice"),
-    fixed!("email_in_use"),
-    fixed!("email_changed"),
-    fixed!("invite"),
-    fixed!("password_changed"),
-    fixed!("recovery_used"),
-    fixed!("mfa_reset"),
-    fixed!("impersonation_notice"),
-    fixed!("otp"),
-];
+/// One list of the kinds of auth makes both `MailKind::AUTH` and `AUTH_TEMPLATES`, so they cannot differ.
+macro_rules! auth_kinds {
+    ($($kind:ident => $name:literal),* $(,)?) => {
+        impl MailKind {
+            /// The kinds of auth: each kind but `App`. Each has a fixed template of its [`MailKind::name`].
+            pub const AUTH: &'static [MailKind] = &[$(MailKind::$kind),*];
+        }
+
+        /// The default templates of the kinds of auth (ruling 8), with their sample values.
+        pub const AUTH_TEMPLATES: &[Fixed] = &[$(fixed!($name)),*];
+    };
+}
+
+auth_kinds! {
+    Reset => "reset",
+    Verify => "verify",
+    EmailChange => "email_change",
+    EmailChangeNotice => "email_change_notice",
+    EmailInUse => "email_in_use",
+    EmailChanged => "email_changed",
+    Invite => "invite",
+    PasswordChanged => "password_changed",
+    RecoveryUsed => "recovery_used",
+    MfaReset => "mfa_reset",
+    ImpersonationNotice => "impersonation_notice",
+    Otp => "otp",
+}
 
 /// The values of a template of auth (ruling 8). A value that a kind does not have is none. [`fmt::Debug`] prints no
 /// value: a link, a token and a code are secrets.

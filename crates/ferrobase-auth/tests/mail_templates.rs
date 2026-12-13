@@ -210,6 +210,35 @@ fn the_kind_app() {
     }
 }
 
+/// A6: the templates of auth and the kinds of auth have one source. Each kind but `App` is in `MailKind::AUTH` and has
+/// the template of its name, in the same order; the `match` has no `_` arm, so a new kind fails to compile here until
+/// it is placed.
+#[test]
+fn each_kind_of_auth_has_its_template() {
+    let is_auth = |kind: MailKind| match kind {
+        MailKind::Reset
+        | MailKind::Verify
+        | MailKind::EmailChange
+        | MailKind::EmailChangeNotice
+        | MailKind::EmailInUse
+        | MailKind::EmailChanged
+        | MailKind::Invite
+        | MailKind::PasswordChanged
+        | MailKind::RecoveryUsed
+        | MailKind::MfaReset
+        | MailKind::ImpersonationNotice
+        | MailKind::Otp => true,
+        MailKind::App => false,
+    };
+    assert!(!MailKind::AUTH.is_empty());
+    assert_eq!(MailKind::AUTH.len(), AUTH_TEMPLATES.len());
+    assert!(MailKind::AUTH.iter().all(|kind| is_auth(*kind)));
+    let names: Vec<_> = MailKind::AUTH.iter().map(|kind| kind.name()).collect();
+    let templates: Vec<_> = AUTH_TEMPLATES.iter().map(|fixed| fixed.name).collect();
+    assert_eq!(names, templates);
+    assert_eq!(MailKind::AUTH.len(), 12);
+}
+
 /// B5 (carried from Task 1): the default reset template takes less than a tenth of the fuel limit. The test lowers the
 /// fuel of the real engine until the render fails; the render of one part gets the whole limit, so the least fuel
 /// that renders is the fuel of the part that takes the most.

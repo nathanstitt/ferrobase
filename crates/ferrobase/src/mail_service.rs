@@ -218,6 +218,13 @@ fn refusal(code: &'static str, message: impl Into<String>) -> AppMailRefusal {
     AppMailRefusal { code, message: message.into() }
 }
 
+/// A `mail_failed` refusal that is not an SMTP error: one `warn` line with the kind and a fixed reason `code`, and no
+/// value of the mail (the same line as a failed SMTP send).
+fn failed_mail(code: &'static str, message: impl Into<String>) -> AppMailRefusal {
+    tracing::warn!(kind = "app", code, "a mail of server code was not sent");
+    refusal("mail_failed", message)
+}
+
 fn invalid(message: &str) -> AppMailRefusal {
     refusal("invalid_request", message)
 }
@@ -225,7 +232,7 @@ fn invalid(message: &str) -> AppMailRefusal {
 /// The refusal for a message that the builder did not build: the fixed text of the error, no value.
 fn unbuilt(error: MessageError) -> AppMailRefusal {
     match error {
-        MessageError::Build => refusal("mail_failed", error.to_string()),
+        MessageError::Build => failed_mail("build", error.to_string()),
         MessageError::Address | MessageError::Name | MessageError::Subject | MessageError::TooLarge => invalid(&error.to_string()),
     }
 }
@@ -264,7 +271,7 @@ async fn content_of(templates: &Arc<Templates>, content: AppMailContent) -> Resu
             let templates = templates.clone();
             let rendered = tokio::task::spawn_blocking(move || templates.render(&name, &data))
                 .await
-                .map_err(|_| refusal("mail_failed", "the mail template did not render"))?;
+                .map_err(|_| failed_mail("render", "the mail template did not render"))?;
             match rendered {
                 Ok(Rendered { subject, text, html }) => Ok(Content { subject, text, html }),
                 Err(TemplateError::NotFound(name)) => Err(refusal("not_found", TemplateError::NotFound(name).to_string())),
@@ -293,12 +300,12 @@ async fn dispatch(transport: &Transport, to: Address, reply_to: Option<Address>,
             let written = tokio::task::spawn_blocking(move || capture.send(mail)).await;
             match written {
                 Ok(Ok(())) => Ok(AppMailSent { transport: "capture", code: None }),
-                Ok(Err(_)) | Err(_) => Err(refusal("mail_failed", "the mail could not be captured")),
+                Ok(Err(_)) | Err(_) => Err(failed_mail("capture", "the mail could not be captured")),
             }
         }
         Transport::Smtp(parts) => {
             let outgoing = OutgoingMail { to, reply_to, subject: content.subject, text: content.text, html: content.html };
-            let id = random_id().ok_or_else(|| refusal("mail_failed", "the system has no random source"))?;
+            let id = random_id().ok_or_else(|| failed_mail("random", "the system has no random source"))?;
             let message = build(&parts.from, &outgoing, id).map_err(unbuilt)?;
             match parts.sender.send(Lane::App, message).await {
                 Ok(delivered) => Ok(AppMailSent { transport: "smtp", code: Some(delivered.code) }),
@@ -368,7 +375,22 @@ pub fn warn_at_start(settings: &MailSettings, public_host: &str, auth: &Auth) {
 
 #[cfg(test)]
 mod tests {
-    use super::RateWindow;
+    use super::{RateWindow, failed_mail, unbuilt};
+
+    /// Each `mail_failed` that is no SMTP error is one warn line with the kind and a reason, and no value.
+    #[test]
+    fn a_failure_that_is_no_smtp_error_is_one_warn_line() {
+        let log = ferrobase_testlog::Capturing::start();
+        let capture = failed_mail("capture", "the mail could not be captured");
+        let build = unbuilt(ferrobase_mail::message::MessageError::Build);
+        assert_eq!((capture.code, build.code), ("mail_failed", "mail_failed"));
+        let events = log.all();
+        assert_eq!(events.len(), 2, "{events:?}");
+        for (event, code) in events.iter().zip(["capture", "build"]) {
+            assert_eq!(event.level, tracing::Level::WARN);
+            assert_eq!((event.field("kind"), event.field("code")), (Some("app"), Some(code)), "{:?}", event.fields);
+        }
+    }
 
     /// The window is fixed: it starts at the first send, ends 60 000 ms later, and a clock that went back starts one.
     #[test]

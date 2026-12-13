@@ -148,8 +148,10 @@ async fn templates_of_auth_and_unknown_names() {
     let refused = send(&scene, probe).await.expect_err("a template of auth is refused");
     assert_eq!(refused.code, "invalid_request");
     assert_eq!(refused.message, "a template of auth cannot be sent by server code");
-    for kind in ["verify", "invite", "otp", "mfa_reset", "impersonation_notice"] {
-        assert_eq!(refusal_code(send(&scene, template("ann@b.example", kind, json!({}))).await), "invalid_request", "{kind}");
+    assert!(!MailKind::AUTH.is_empty());
+    for kind in MailKind::AUTH {
+        let name = kind.name();
+        assert_eq!(refusal_code(send(&scene, template("ann@b.example", name, json!({}))).await), "invalid_request", "{name}");
     }
     assert_eq!(refusal_code(send(&scene, template("ann@b.example", "nope", json!({}))).await), "not_found");
     let looped = send(&scene, template("ann@b.example", "loop", json!({}))).await.expect_err("the loop runs out of fuel");
@@ -208,8 +210,9 @@ async fn one_connection_stays_for_auth() {
     let scene = scene(&settings);
     sink.hold();
     let first = tokio::spawn(AppMail::send(&*scene.service, given("ann@b.example", "One")));
+    guarded("the first app mail at the gate", sink.held_reach(1)).await;
+    // The app share (1 of 2) is in use: this send waits for a permit and opens no session.
     let second = tokio::spawn(AppMail::send(&*scene.service, given("ann@b.example", "Two")));
-    guarded("the first app session", sink.sessions_reach(1)).await;
 
     let (answer, receive) = tokio::sync::oneshot::channel();
     let mailer = scene.service.mailer();
@@ -225,13 +228,37 @@ async fn one_connection_stays_for_auth() {
         };
         let _ = answer.send(mailer.send(mail).map_err(|error| error.0));
     });
-    guarded("the second session of auth", sink.sessions_reach(2)).await;
+    // With the reserve, the second held mail is the one of auth. Without it, the waiting app send would hold the second
+    // connection, and the mail of auth would wait behind it.
+    guarded("the mail of auth at the gate", sink.held_reach(2)).await;
     sink.open();
     assert_eq!(guarded("the auth mail", receive).await.expect("the thread answers"), Ok(()));
     assert!(guarded("the first app mail", first).await.unwrap().is_ok());
     assert!(guarded("the second app mail", second).await.unwrap().is_ok());
     guarded("the three mails", sink.messages_reach(3)).await;
     assert_eq!(sink.max_sessions(), 2, "the pool of 2 was never passed");
+    // The waiting app send went last: the two held mails are the first app mail and the mail of auth.
+    let messages = sink.messages();
+    assert!(messages[2].data.contains("Subject: Two"), "{}", messages[2].data);
+    assert!(messages[..2].iter().any(|message| message.data.contains("Subject: Auth")), "the mail of auth was not among the first two");
+}
+
+/// C1: a call that is cancelled ends its send, so its share of the connections is free at once and is never free while
+/// its send still runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cancelled_call_ends_its_send() {
+    let sink = SmtpSink::start(SinkOptions::default()).await.unwrap();
+    let scene = scene(&MailSettings { pool: 2, ..smtp_settings(sink.port()) });
+    sink.hold();
+    let call = tokio::spawn(AppMail::send(&*scene.service, given("ann@b.example", "One")));
+    guarded("the mail at the gate", sink.held_reach(1)).await;
+    call.abort();
+    // The app share is 1 of 2: a second send gets its own session only when the send of the cancelled call has ended and
+    // its permit is free. (The sink does not see the close of the first socket while its session waits at the gate.)
+    let next = tokio::spawn(AppMail::send(&*scene.service, given("ann@b.example", "Two")));
+    guarded("the session of the next send", sink.sessions_reach(2)).await;
+    sink.open();
+    assert!(guarded("the next send", next).await.unwrap().is_ok());
 }
 
 /// P7: no address and no subject of a call is in a log record, and one warning of a refusal has the kind and the code.

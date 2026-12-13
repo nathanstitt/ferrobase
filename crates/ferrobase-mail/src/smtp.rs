@@ -223,6 +223,15 @@ impl SendError {
     }
 }
 
+/// A spawned send that ends when the guard is dropped.
+struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 /// The count of the sends that wait for a permit; the drop of the guard takes the send out of it.
 struct Waiting<'a>(&'a watch::Sender<usize>);
 
@@ -322,7 +331,10 @@ impl SmtpSender {
     /// See `SendError`.
     pub async fn send(&self, lane: Lane, message: lettre::Message) -> Result<Delivered, SendError> {
         let work = run(self.inner.clone(), lane, message).with_current_subscriber();
-        self.handle.spawn(work).await.map_err(|_| SendError::Closed)?
+        // A caller that is dropped (a cancelled call) ends its send: the task and its connection go with it, so the
+        // permit of the caller is never free while its send still runs.
+        let mut task = AbortOnDrop(self.handle.spawn(work));
+        (&mut task.0).await.map_err(|_| SendError::Closed)?
     }
 
     /// As `send`, for a thread that is not an async worker (a worker of the mail queue). It never calls `block_on`.
