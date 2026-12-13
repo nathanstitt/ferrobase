@@ -277,3 +277,85 @@ async fn a_deleted_record_hides_the_file() {
     assert_eq!(status, 404);
     assert_eq!(code(&json_of(&body)), "not_found");
 }
+
+#[tokio::test]
+async fn a_token_without_the_scope_read_gets_no_file() {
+    let (scene, (a_id, a), _) = start().await;
+    let id = upload_id(&scene, &a, "t.txt", "text/plain", b"token").await;
+    scene.attach(&a_id, "doc", &id);
+    let user = scene.auth.make_user("member").await;
+    let write_only = scene.auth.api_token(&user, &["write"]).await;
+    let (status, _, body) = get(&scene, Some(&write_only), &id).await;
+    assert_eq!((status, code(&json_of(&body))), (403, "insufficient_scope"));
+    // The twin: a token with the scope reads.
+    let read = scene.auth.api_token(&user, &["read"]).await;
+    assert_eq!(get(&scene, Some(&read), &id).await.0, 200);
+}
+
+#[tokio::test]
+async fn a_lone_exp_or_sig_is_not_a_signature() {
+    let (scene, (a_id, a), _) = start().await;
+    let id = upload_id(&scene, &a, "l.txt", "text/plain", b"lone").await;
+    scene.attach(&a_id, "secret", &id);
+    let url = scene.files.url(&id, Some(scene.files.now_ms() + 60_000)).unwrap();
+    let query = path_of(&url);
+    let (exp, sig) = query.split_once('?').unwrap().1.split_once('&').unwrap();
+    for lone in [exp, sig] {
+        let path = format!("/api/files/{id}?{lone}");
+        let (status, _, body) = fetch(&scene, "GET", None, &path, &[]).await;
+        assert_eq!((status, code(&json_of(&body))), (404, "not_found"));
+        // With a bearer that may read, the lone part is ignored.
+        assert_eq!(fetch(&scene, "GET", Some(&a), &path, &[]).await.0, 200);
+    }
+}
+
+#[tokio::test]
+async fn a_bad_signature_is_refused_also_with_a_bearer() {
+    let (scene, (a_id, a), _) = start().await;
+    let id = upload_id(&scene, &a, "b.txt", "text/plain", b"bad").await;
+    scene.attach(&a_id, "secret", &id);
+    let now = scene.files.now_ms();
+    let path = path_of(&scene.files.url(&id, Some(now + 60_000)).unwrap());
+    let forged = path.replace(&format!("exp={}", now + 60_000), &format!("exp={}", now + 61_000));
+    let (status, _, body) = fetch(&scene, "GET", Some(&a), &forged, &[]).await;
+    assert_eq!((status, code(&json_of(&body))), (403, "invalid_signature"));
+    // The twin: the same bearer with the good URL reads.
+    assert_eq!(fetch(&scene, "GET", Some(&a), &path, &[]).await.0, 200);
+}
+
+#[tokio::test]
+async fn a_name_with_a_quote_and_non_ascii_text() {
+    let (scene, (_, a), _) = start().await;
+    let id = upload_id(&scene, &a, "a%22b%20%C3%A9.txt", "text/plain", b"name").await;
+    let (status, headers, _) = get(&scene, Some(&a), &id).await;
+    assert_eq!(status, 200);
+    assert_eq!(header(&headers, "content-disposition"), Some("inline; filename=\"a_b __.txt\"; filename*=UTF-8''a%22b%20%C3%A9.txt"));
+}
+
+#[tokio::test]
+async fn a_record_that_stops_the_read_hides_the_file() {
+    let (scene, (a_id, a), (b_id, b)) = start().await;
+    let id = upload_id(&scene, &a, "r.txt", "text/plain", b"rule").await;
+    let note = scene.attach_private(&a_id, &id);
+    assert_eq!(get(&scene, Some(&a), &id).await.0, 200);
+    assert_eq!(get(&scene, Some(&b), &id).await.0, 404);
+    scene.give_private(&a_id, &note, &b_id);
+    let (status, _, body) = get(&scene, Some(&a), &id).await;
+    assert_eq!((status, code(&json_of(&body))), (404, "not_found"));
+    assert_eq!(get(&scene, Some(&b), &id).await.0, 200);
+}
+
+#[tokio::test]
+async fn head_and_get_agree_on_a_missing_blob() {
+    let (scene, (_, a), _) = start().await;
+    let id = upload_id(&scene, &a, "m.txt", "text/plain", b"gone").await;
+    let hash = scene.files.get(&id).unwrap().unwrap().hash;
+    let path = format!("/api/files/{id}");
+    assert_eq!(fetch(&scene, "HEAD", Some(&a), &path, &[]).await.0, 200);
+    let blobs = ferrobase_data::files::LocalBlobs::at(&scene.auth.data_dir().join("files")).unwrap();
+    std::fs::remove_file(blobs.path_of(&hash).unwrap()).unwrap();
+    let (head, _, _) = fetch(&scene, "HEAD", Some(&a), &path, &[]).await;
+    let (get_status, _, body) = get(&scene, Some(&a), &id).await;
+    assert_eq!((head, get_status), (500, 500));
+    assert_eq!(code(&json_of(&body)), "server_error");
+}

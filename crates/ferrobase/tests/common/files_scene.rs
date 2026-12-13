@@ -298,6 +298,14 @@ impl Scene {
         self.write_as(user, vec![op]);
     }
 
+    /// Gives the record `note` of `private_notes` to `owner`, as `user`: its read rule stops letting `user` in.
+    pub fn give_private(&self, user: &str, note: &RowId, owner: &str) {
+        let mut set = Row::new();
+        set.insert("owner".into(), Cell::Text(owner.to_string()));
+        let op = Op::Update { collection: CollectionName::parse("app/private_notes").unwrap(), id: note.clone(), set };
+        self.write_as(user, vec![op]);
+    }
+
     /// Deletes the note `note`, as `user`.
     pub fn delete_note(&self, user: &str, note: &RowId) {
         self.write_as(user, vec![Op::Delete { collection: CollectionName::parse("app/notes").unwrap(), id: note.clone() }]);

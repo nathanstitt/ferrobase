@@ -61,7 +61,12 @@ const DRAIN_WAIT: Duration = Duration::from_secs(5);
 /// The name of a file whose upload has no `X-File-Name`.
 const DEFAULT_NAME: &str = "file";
 
-static NEXT_UPLOAD: AtomicU64 = AtomicU64::new(1);
+/// The count of the request ids that a 500 of a file route gives and logs.
+static NEXT_REQUEST: AtomicU64 = AtomicU64::new(1);
+
+fn request_id(route: &str) -> String {
+    format!("{route}-{}", NEXT_REQUEST.fetch_add(1, Ordering::Relaxed))
+}
 
 /// The counts of the uploads that run: one for each user and one in all.
 struct Slots {
@@ -258,7 +263,7 @@ async fn answer(service: &Arc<FileService>, parts: &axum::http::request::Parts, 
         Err(PutError::Cut) => closing(refuse(400, "upload_cut", "the upload was cut before its end")),
         Err(PutError::Invalid(message)) => refuse(400, "invalid_request", &message),
         Err(PutError::Storage(detail)) => {
-            let request = format!("upload-{}", NEXT_UPLOAD.fetch_add(1, Ordering::Relaxed));
+            let request = request_id("upload");
             tracing::error!(%request, %detail, "an upload could not be stored");
             let error = json!({ "code": "server_error", "message": "the server could not store the file", "requestId": request });
             error_answer(500, &error, None)
@@ -271,8 +276,11 @@ fn not_found() -> Response {
     refuse(404, "not_found", "no such file")
 }
 
-fn server_error(prefix: &str) -> Response {
-    let request = format!("{prefix}-{}", NEXT_UPLOAD.fetch_add(1, Ordering::Relaxed));
+/// `500 server_error` for a download. The one log line has the request id that the answer gives, the file and the cause
+/// (an id, a hash, a code: no byte of a file).
+fn server_error(file: &str, cause: &str) -> Response {
+    let request = request_id("download");
+    tracing::error!(%request, %file, %cause, "a download failed");
     let error = json!({ "code": "server_error", "message": "the server could not read the file", "requestId": request });
     error_answer(500, &error, None)
 }
@@ -285,7 +293,7 @@ fn server_error(prefix: &str) -> Response {
 ///
 /// # Errors
 /// The read of the record failed.
-pub(crate) async fn can_read(database: &Arc<Database>, user: &User, record: &FileRecord) -> Result<bool, QueryError> {
+pub(crate) async fn can_read(database: &Arc<Database>, user: &User, record: &FileRecord) -> Result<bool, ReadFault> {
     let Some(place) = record.place.as_ref() else {
         return Ok(record.owner.as_ref() == Some(&user.id));
     };
@@ -298,8 +306,25 @@ pub(crate) async fn can_read(database: &Arc<Database>, user: &User, record: &Fil
         Ok(snapshot.rows.first().and_then(|row| row.get(&place.field)) == Some(&Value::Text(file)))
     })
     .await;
-    // A task that panicked or was cancelled is a refusal, never a grant.
-    held.unwrap_or(Ok(false))
+    // A task that panicked or was cancelled is a fault (500), never a grant and never a silent 404.
+    held.map_err(|_| ReadFault::Task)?.map_err(ReadFault::Query)
+}
+
+/// Why the read of the record that holds a file failed.
+pub(crate) enum ReadFault {
+    /// The query failed.
+    Query(QueryError),
+    /// The blocking task panicked or was cancelled.
+    Task,
+}
+
+impl std::fmt::Display for ReadFault {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ReadFault::Query(error) => write!(formatter, "the query failed: {error}"),
+            ReadFault::Task => formatter.write_str("the task panicked or was cancelled"),
+        }
+    }
 }
 
 fn is_mark(place: &FilePlace) -> bool {
@@ -403,10 +428,7 @@ async fn bearer_read(
     match can_read(files.database(), &identity.user, &record).await {
         Ok(true) => Ok((record, Access::Bearer)),
         Ok(false) => Err(Box::new(not_found())),
-        Err(error) => {
-            tracing::error!(file = %id, %error, "the record that holds a file could not be read");
-            Err(Box::new(server_error("download")))
-        }
+        Err(fault) => Err(Box::new(server_error(id, &format!("the record that holds the file could not be read: {fault}")))),
     }
 }
 
@@ -420,11 +442,8 @@ async fn row_of(files: &Arc<Files>, id: &str) -> Result<Option<FileRecord>, Box<
     let (files, file) = (files.clone(), id.to_string());
     match tokio::task::spawn_blocking(move || files.get(&file)).await {
         Ok(Ok(record)) => Ok(record),
-        Ok(Err(error)) => {
-            tracing::error!(file = %id, code = error.code, "the row of a file could not be read");
-            Err(Box::new(server_error("download")))
-        }
-        Err(_) => Err(Box::new(server_error("download"))),
+        Ok(Err(error)) => Err(Box::new(server_error(id, &format!("the row of the file could not be read: {}", error.code)))),
+        Err(_) => Err(Box::new(server_error(id, "the task that reads the row of the file panicked or was cancelled"))),
     }
 }
 
@@ -512,8 +531,22 @@ fn tag_matches(header: Option<&str>, etag: &str) -> bool {
     header.is_some_and(|text| text.split(',').map(str::trim).any(|tag| tag == "*" || tag.strip_prefix("W/").unwrap_or(tag) == etag))
 }
 
-fn header_value(text: &str) -> HeaderValue {
-    HeaderValue::from_str(text).unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"))
+/// A header value; `fallback` (a safe value for that header) when the text is no header value.
+fn header_value(text: &str, fallback: &'static str) -> HeaderValue {
+    HeaderValue::from_str(text).unwrap_or_else(|_| HeaderValue::from_static(fallback))
+}
+
+/// The answer for a blob that cannot be opened. A blob that is gone while its row is gone too (a delete that raced the
+/// download) is a 404; a blob that is gone under a row is a fault of the store.
+async fn blob_fault(files: &Arc<Files>, record: &FileRecord, error: &std::io::Error) -> Response {
+    if error.kind() == std::io::ErrorKind::NotFound {
+        match row_of(files, &record.id).await {
+            Ok(None) => return not_found(),
+            Ok(Some(_)) => {}
+            Err(response) => return *response,
+        }
+    }
+    server_error(&record.id, &format!("the blob {} of the file row cannot be opened: {:?}", record.hash, error.kind()))
 }
 
 /// The answer for a file the caller may read: 304, 416, 206 or 200, with the headers that stop a browser from running
@@ -523,8 +556,8 @@ async fn send(files: &Arc<Files>, record: &FileRecord, access: Access, headers: 
     let cache = cache_control(record, &access, files.now_ms());
     let mut response = Response::new(Body::empty());
     let out = response.headers_mut();
-    out.insert(ETAG, header_value(&etag));
-    out.insert(CACHE_CONTROL, header_value(&cache));
+    out.insert(ETAG, header_value(&etag, "\"unknown\""));
+    out.insert(CACHE_CONTROL, header_value(&cache, "no-store"));
     out.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
     if tag_matches(headers.get(IF_NONE_MATCH).and_then(|value| value.to_str().ok()), &etag) {
         *response.status_mut() = StatusCode::NOT_MODIFIED;
@@ -536,32 +569,30 @@ async fn send(files: &Arc<Files>, record: &FileRecord, access: Access, headers: 
         // The 416 comes before any open of the blob.
         Asked::Unsatisfiable => {
             let mut refusal = refuse(416, "range_not_satisfiable", "the range starts after the end of the file");
-            refusal.headers_mut().insert(CONTENT_RANGE, header_value(&format!("bytes */{size}")));
+            refusal.headers_mut().insert(CONTENT_RANGE, header_value(&format!("bytes */{size}"), "bytes */*"));
             return refusal;
         }
         Asked::One(start, end) => {
-            out.insert(CONTENT_RANGE, header_value(&format!("bytes {start}-{end}/{size}")));
+            out.insert(CONTENT_RANGE, header_value(&format!("bytes {start}-{end}/{size}"), "bytes */*"));
             (StatusCode::PARTIAL_CONTENT, start, end - start + 1)
         }
         Asked::Whole => (StatusCode::OK, 0, size),
     };
-    out.insert(CONTENT_TYPE, header_value(&record.file_type));
+    out.insert(CONTENT_TYPE, header_value(&record.file_type, "application/octet-stream"));
     out.insert(CONTENT_LENGTH, HeaderValue::from(length));
     out.insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
     out.insert(CONTENT_SECURITY_POLICY, HeaderValue::from_static("sandbox; default-src 'none'"));
-    out.insert(CONTENT_DISPOSITION, header_value(&disposition(record)));
+    out.insert(CONTENT_DISPOSITION, header_value(&disposition(record), "attachment"));
     *response.status_mut() = status;
-    if head {
-        return response;
-    }
+    // A HEAD opens the blob too (no read), so it and a GET agree on a blob that is gone.
     let byte_range = (status == StatusCode::PARTIAL_CONTENT).then_some(ByteRange { start: first, len: length });
     let mut stream = match files.open_blob(record, byte_range).await {
         Ok(stream) => stream,
-        Err(error) => {
-            tracing::error!(file = %record.id, hash = %record.hash, kind = ?error.kind(), "the blob of a file row cannot be opened");
-            return server_error("download");
-        }
+        Err(error) => return blob_fault(files, record, &error).await,
     };
+    if head {
+        return response;
+    }
     let (sender, chunks) = mpsc::channel(DOWNLOAD_CHUNKS);
     tokio::spawn(async move {
         loop {
