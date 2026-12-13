@@ -20,8 +20,11 @@ async fn a_client_that_sends_half_a_head_is_cut_by_the_listener() {
     let mut socket = tokio::net::TcpStream::connect(addr).await.unwrap();
     socket.write_all(b"GET / HTTP/1.1\r\nHost: x\r\nX-Slow: a").await.unwrap();
     let mut out = Vec::new();
-    // The head never ends: the server closes the connection when the limit passes (the paused clock moves to it).
-    socket.read_to_end(&mut out).await.unwrap();
+    // The head never ends: the server closes the connection when the limit passes (the paused clock moves to it). The guard
+    // is longer than the limit, so a server with no limit fails this assertion and does not wait for ever.
+    let closed = tokio::time::timeout(ferrobase_sync::head_timeout::HEAD_TIMEOUT * 2, socket.read_to_end(&mut out)).await;
+    assert!(closed.is_ok(), "the server closed the connection at the limit of the head");
+    closed.unwrap().unwrap();
     assert!(!String::from_utf8_lossy(&out).contains("200"), "no answer to half a head: {:?}", String::from_utf8_lossy(&out));
 }
 

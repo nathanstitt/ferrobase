@@ -99,7 +99,7 @@ impl RouteSettings {
             limits: RouteLimits { call, stream_call: Duration::from_secs(600), wait: Duration::from_secs(5) },
             body_wait: Duration::from_secs(60),
             stream_idle: Duration::from_secs(30),
-            drain_bytes: 1024 * 1024,
+            drain_bytes: 2 * 1024 * 1024,
             drain_wait: Duration::from_secs(5),
         }
     }
@@ -290,7 +290,7 @@ impl Drop for Reservation<'_> {
 /// The body of a request for the call, and the bytes of it that the call holds in the total.
 struct Taken<'a> {
     body: Option<RouteBody>,
-    _bytes: Option<Reservation<'a>>,
+    bytes: Option<Reservation<'a>>,
 }
 
 /// How the whole body of a route that is not a `stream` route ended.
@@ -341,7 +341,7 @@ async fn request_body<'a>(
     body: &mut Option<Body>,
     (stream, cap): (bool, u64),
 ) -> Result<Taken<'a>, Box<Response>> {
-    let none = Taken { body: None, _bytes: None };
+    let none = Taken { body: None, bytes: None };
     if reads(method) || body.as_ref().is_none_or(axum::body::HttpBody::is_end_stream) {
         return Ok(none);
     }
@@ -356,7 +356,7 @@ async fn request_body<'a>(
     if stream {
         let (sender, chunks) = mpsc::channel(BODY_CHUNKS);
         tokio::spawn(pump(frames, sender, limit, service.clone()));
-        return Ok(Taken { body: Some(RouteBody { chunks, limit }), _bytes: None });
+        return Ok(Taken { body: Some(RouteBody { chunks, limit }), bytes: None });
     }
     let mut bytes = Reservation { service, bytes: 0 };
     let gathered = before(service.clock.as_ref(), service.settings.body_wait, gather(&mut frames, limit, cap, &mut bytes)).await;
@@ -368,7 +368,7 @@ async fn request_body<'a>(
                 // The channel has room for each chunk.
                 let _ = sender.try_send(Ok(chunk));
             }
-            Ok(Taken { body: Some(RouteBody { chunks: receiver, limit }), _bytes: Some(bytes) })
+            Ok(Taken { body: Some(RouteBody { chunks: receiver, limit }), bytes: Some(bytes) })
         }
         Some(Gathered::TooLarge) => {
             drain_later(service, frames);
@@ -495,7 +495,8 @@ async fn serve(service: &Arc<RouteService>, parts: &axum::http::request::Parts, 
         body: taken.body,
         request_id: format!("route-{}", NEXT_REQUEST.fetch_add(1, Ordering::Relaxed)),
     };
-    let answer = pool.route(route, service.settings.limits).await;
+    // The bytes of the body count against the cap until the call has its place.
+    let answer = pool.route_holding(route, service.settings.limits, taken.bytes).await;
     answer_of(answer, parts.method == Method::HEAD)
 }
 
@@ -620,7 +621,9 @@ mod tests {
         let (chunks, mut receiver) = mpsc::channel(BODY_CHUNKS);
         let start = Instant::now();
         tokio::spawn(pump(frames, chunks, 1024, service.clone()));
-        assert!(matches!(receiver.recv().await, Some(Err(BodyEnd::Cut))));
+        // The guard turns a missing cut into a failed assertion: the paused clock gets to it when the pump has no timer.
+        let cut = tokio::time::timeout(service.settings.stream_idle * 2, receiver.recv()).await;
+        assert!(matches!(cut, Ok(Some(Err(BodyEnd::Cut)))), "the body is cut at the idle limit: {cut:?}");
         assert_took(start, service.settings.stream_idle);
     }
 
@@ -632,7 +635,8 @@ mod tests {
         let (chunks, receiver) = mpsc::channel(BODY_CHUNKS);
         drop(receiver);
         let start = Instant::now();
-        pump(frames, chunks, 1024, service.clone()).await;
+        let ended = tokio::time::timeout(service.settings.drain_wait * 2, pump(frames, chunks, 1024, service.clone())).await;
+        assert!(ended.is_ok(), "the pump ends at the drain limit");
         assert_took(start, service.settings.drain_wait);
     }
 
@@ -647,8 +651,9 @@ mod tests {
         assert!(matches!(receiver.recv().await, Some(Ok(chunk)) if chunk.len() == 10));
         assert!(matches!(receiver.recv().await, Some(Err(BodyEnd::TooLarge))));
         // The client goes on: the drain takes frames until the bound of bytes, then ends with the body still open.
-        sender.send(Ok(Bytes::from(vec![1_u8; 600 * 1024]))).await.unwrap();
-        sender.send(Ok(Bytes::from(vec![1_u8; 600 * 1024]))).await.unwrap();
+        for _ in 0..4 {
+            sender.send(Ok(Bytes::from(vec![1_u8; 600 * 1024]))).await.unwrap();
+        }
         ended.await.unwrap();
         assert!(start.elapsed() < service.settings.drain_wait, "the bound of bytes ended the drain, not its time limit");
         assert!(sender.is_closed(), "the body is dropped after the drain");

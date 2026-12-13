@@ -46,6 +46,14 @@ routes.post('/upload', async (request) => {
     return Response.json({ bytes: body.byteLength })
 })
 
+// A running call that holds its place after it read its body (the timers of the tests are held).
+routes.post('/park', async (request) => {
+    await request.arrayBuffer()
+    await kv.set('started', 1)
+    await new Promise((resolve) => setTimeout(resolve, 3_600_000))
+    return new Response('late')
+})
+
 // A stream route that answers at once and never reads its body.
 routes.post('/ignore', async () => new Response('ignored'), { stream: true })
 

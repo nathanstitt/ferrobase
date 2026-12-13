@@ -21,7 +21,7 @@ const HEAD_END: &[u8] = b"\r\n\r\n";
 
 enum State {
     /// No complete head yet: the limit runs, and `tail` holds the last bytes that were read (a `\r\n\r\n` can cross two reads).
-    Waiting { limit: Pin<Box<Sleep>>, tail: Vec<u8> },
+    Waiting { limit: Pin<Box<Sleep>>, tail: Vec<u8>, started: bool },
     /// The first head came: later requests of a connection are not limited here.
     Done,
 }
@@ -35,8 +35,13 @@ pub struct HeadTimeoutIo<T> {
 impl<T> HeadTimeoutIo<T> {
     /// A socket with the limit `limit` from now. It must be made in the tokio runtime.
     pub fn new(inner: T, limit: Duration) -> HeadTimeoutIo<T> {
-        HeadTimeoutIo { inner, state: State::Waiting { limit: Box::pin(tokio::time::sleep(limit)), tail: Vec::new() } }
+        HeadTimeoutIo { inner, state: State::Waiting { limit: Box::pin(tokio::time::sleep(limit)), tail: Vec::new(), started: false } }
     }
+}
+
+/// True when `window` has the empty line that ends a head: `\r\n\r\n`, or a bare `\n\n` (hyper accepts it).
+fn ends_head(window: &[u8]) -> bool {
+    window.windows(2).any(|part| part == b"\n\n") || window.windows(3).any(|part| part == b"\n\r\n")
 }
 
 impl<T: AsyncRead + Unpin> AsyncRead for HeadTimeoutIo<T> {
@@ -44,12 +49,18 @@ impl<T: AsyncRead + Unpin> AsyncRead for HeadTimeoutIo<T> {
         let this = &mut *self;
         let before = buf.filled().len();
         let read = Pin::new(&mut this.inner).poll_read(context, buf);
-        let State::Waiting { limit, tail } = &mut this.state else { return read };
+        let State::Waiting { limit, tail, started } = &mut this.state else { return read };
         match read {
             Poll::Ready(Ok(())) => {
                 let mut window = std::mem::take(tail);
                 window.extend_from_slice(&buf.filled()[before..]);
-                if window.windows(HEAD_END.len()).any(|part| part == HEAD_END) {
+                // Empty lines before the request line are allowed and are no head: the window starts at the first other byte.
+                if !*started {
+                    let start = window.iter().position(|byte| !matches!(byte, b'\r' | b'\n')).unwrap_or(window.len());
+                    window.drain(..start);
+                    *started = !window.is_empty();
+                }
+                if ends_head(&window) {
                     this.state = State::Done;
                 } else {
                     let keep = window.len().saturating_sub(HEAD_END.len() - 1);
@@ -148,7 +159,14 @@ mod tests {
         client.write_all(b"GET / HT").await.unwrap();
         let mut buf = [0_u8; 64];
         assert_eq!(io.read(&mut buf).await.unwrap(), 8);
-        let error = io.read(&mut buf).await.expect_err("the head never ends: the limit cuts the read");
+        assert_cut(&mut io).await;
+    }
+
+    /// The read must fail with `TimedOut` by the limit. The guard is longer than the limit, so a limit that is gone fails
+    /// this assertion; without it the paused clock would wait for ever.
+    async fn assert_cut(io: &mut HeadTimeoutIo<tokio::io::DuplexStream>) {
+        let read = tokio::time::timeout(LIMIT * 2, io.read(&mut [0_u8; 8])).await;
+        let error = read.expect("the limit cut the read before the guard").expect_err("the head never ends: the read fails");
         assert_eq!(error.kind(), ErrorKind::TimedOut);
     }
 
@@ -156,8 +174,36 @@ mod tests {
     async fn a_connection_that_sends_nothing_is_cut_at_the_limit() {
         let (_client, server) = tokio::io::duplex(1024);
         let mut io = HeadTimeoutIo::new(server, LIMIT);
-        let error = io.read(&mut [0_u8; 8]).await.expect_err("no byte: the limit cuts the read");
-        assert_eq!(error.kind(), ErrorKind::TimedOut);
+        assert_cut(&mut io).await;
+    }
+
+    /// Leading empty lines are allowed before a request line, so they do not end the limit.
+    #[tokio::test(start_paused = true)]
+    async fn leading_empty_lines_do_not_end_the_limit() {
+        for lead in [&b"\r\n\r\n"[..], b"\n\n", b"\r\n\r\n\r\n\r\n"] {
+            let (mut client, server) = tokio::io::duplex(1024);
+            let mut io = HeadTimeoutIo::new(server, LIMIT);
+            client.write_all(lead).await.unwrap();
+            client.write_all(b"GET / HT").await.unwrap();
+            let mut buf = [0_u8; 64];
+            let mut got = 0;
+            while got < lead.len() + 8 {
+                got += io.read(&mut buf).await.unwrap();
+            }
+            assert_cut(&mut io).await;
+        }
+    }
+
+    /// A head that ends with a bare line feed (`\n\n`) is a head too.
+    #[tokio::test(start_paused = true)]
+    async fn a_head_that_ends_with_bare_line_feeds_ends_the_limit() {
+        let (mut client, server) = tokio::io::duplex(1024);
+        let mut io = HeadTimeoutIo::new(server, LIMIT);
+        let head = b"GET / HTTP/1.1\nHost: x\n\n";
+        client.write_all(head).await.unwrap();
+        io.read_exact(&mut [0_u8; 24]).await.unwrap();
+        let idle = tokio::time::timeout(LIMIT * 2, io.read(&mut [0_u8; 8])).await;
+        assert!(idle.is_err(), "no limit after the head: {idle:?}");
     }
 
     /// The end of the head can cross two reads; after the head the connection has no limit here (a body, a later request,

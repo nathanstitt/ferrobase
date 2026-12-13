@@ -433,6 +433,12 @@ impl Pool {
     /// when the head of the `Response` comes or the call ends. A stream body goes on after this returns, on a task
     /// that holds the place. The drop of this future before the head cuts the call.
     pub async fn route(self: &Arc<Self>, request: RouteRequest, limits: RouteLimits) -> RouteResponse {
+        self.route_holding(request, limits, ()).await
+    }
+
+    /// As [`Pool::route`]; `waiting` is dropped when the call has its place (or when the request is refused): the HTTP side
+    /// keeps the bytes of the body that wait for a place in it.
+    pub async fn route_holding(self: &Arc<Self>, request: RouteRequest, limits: RouteLimits, waiting: impl Send) -> RouteResponse {
         let RouteRequest { mut matched, method, url, headers, caller, body, request_id } = request;
         let generation = matched.generation;
         let hold = matched.hold.take();
@@ -447,6 +453,7 @@ impl Pool {
         };
         // The place keeps the thread of the generation from here on.
         drop(hold);
+        drop(waiting);
         // Defense in depth: the HTTP layer drops these; app code never sees a bearer or a cookie.
         let headers: Vec<(String, String)> = headers
             .into_iter()

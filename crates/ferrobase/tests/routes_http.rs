@@ -526,6 +526,39 @@ async fn bodies_that_wait_for_a_place_are_capped_over_all_requests() {
     until("the bytes are given back", || served.service.buffered_bytes() == 0).await;
 }
 
+/// Review of Task 14, m9: the bytes of a body count against the cap while they wait for a place, not while the call runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_bytes_of_a_body_are_given_back_when_the_call_has_its_place() {
+    let served = serve_with(pool_settings(2), |mut settings| {
+        settings.body_limit = 64 * 1024;
+        settings
+    })
+    .await;
+    let mut socket = served.connect().await;
+    let head = UPLOAD_HEAD.replace("/upload", "/park");
+    socket.write_all(format!("{head}Content-Length: 1000\r\n\r\n").as_bytes()).await.unwrap();
+    socket.write_all(&[7_u8; 1000]).await.unwrap();
+    until("the call runs", || served.kv_rows() == 1).await;
+    assert_eq!(served.service.buffered_bytes(), 0, "the running call still counts its body");
+}
+
+/// Review of Task 14, m6: an upload of twice the body limit gets its 413 every time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_upload_of_twice_the_limit_gets_the_413_every_time() {
+    let served = serve_routes().await;
+    for round in 0..20 {
+        let client = reqwest::Client::new();
+        let answer = client
+            .post(served.url("/upload"))
+            .header(AUTHORIZATION, "Bearer t-alice")
+            .body(chunked(32))
+            .send()
+            .await
+            .unwrap_or_else(|error| panic!("round {round}: {error:?}"));
+        assert_eq!(answer.status().as_u16(), 413, "round {round}");
+    }
+}
+
 /// Review of Task 13, I2(b): a `stream` route body that sends no frame for the idle limit is cut, and the route sees a cut
 /// body.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
