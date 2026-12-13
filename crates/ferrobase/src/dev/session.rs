@@ -1019,12 +1019,13 @@ impl DevSession {
         // The public URL of dev is its own address unless `--public-url` gave one (1c spec 24: the origin of the cookie
         // and of the checks of the auth routes). Port 0 (a free port) is not known yet and is not a port of an origin:
         // the URL then has no port. A local origin may open a socket on any port.
-        if !settings.auth.flags.iter().any(|(key, _)| key == "http.publicUrl") {
+        if !settings.auth.flags.iter().chain(&settings.auth.set).any(|(key, _)| key == "http.publicUrl") {
             let url = if port == 0 { "http://127.0.0.1".to_string() } else { format!("http://127.0.0.1:{port}") };
             settings.auth.flags.push(("http.publicUrl".to_string(), url));
         }
         let timer: Arc<dyn ferrobase_sync::time::Timer> = Arc::new(ferrobase_sync::time::SystemTimer);
-        let auth = Arc::new(crate::auth_start(&app, &data, None, &settings.auth, timer, &mut settings.sync.allowed_origins)?);
+        let registry = crate::serve_settings::registry()?;
+        let auth = Arc::new(crate::auth_start(&app, &data, None, &settings.auth, &registry, timer, &mut settings.sync.allowed_origins)?);
         let inputs = Arc::new(BackendInputs::load(&app, &auth.settings.manager_roles).await?);
         // Each step that can fail comes before the backend start, so an error here leaves no backend that has no stop
         // (review 30).

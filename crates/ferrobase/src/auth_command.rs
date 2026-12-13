@@ -50,6 +50,10 @@ pub struct Common {
     /// With no server: the .env file of the settings; the default is <data>/.env when it exists.
     #[arg(long, value_name = "PATH")]
     pub env_file: Option<PathBuf>,
+    /// With no server: the configuration file (TOML) of the settings; the default is <data>/ferrobase.toml when it
+    /// exists.
+    #[arg(long, value_name = "PATH")]
+    pub config: Option<PathBuf>,
 }
 
 /// The commands of `ferrobase auth`.
@@ -710,9 +714,12 @@ fn outcome(command: &AuthCommand, answer: &Value, json: bool) -> Outcome {
 fn direct_settings(common: &Common) -> anyhow::Result<Result<(AuthSettings, EnvValues), Value>> {
     let start = AuthStart {
         flags: common.public_url.iter().map(|url| ("http.publicUrl".to_string(), url.clone())).collect(),
+        set: Vec::new(),
         env_file: common.env_file.clone(),
+        config: common.config.clone(),
     };
-    match crate::load_auth_settings_of(common.app.as_deref(), &common.data, None, &start) {
+    let registry = crate::serve_settings::registry()?;
+    match crate::load_auth_settings_of(common.app.as_deref(), &common.data, None, &start, &registry) {
         Ok(loaded) => {
             if common.app.is_none() {
                 tracing::warn!("no --app: this command uses the default password rules and roles, not those of the app's package.json");

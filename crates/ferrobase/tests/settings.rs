@@ -616,7 +616,7 @@ fn the_writer_ends_a_hook_at_the_hook_limit_of_the_flag_on_a_held_timer() {
     let (sent, url) = tokio::sync::oneshot::channel::<String>();
     let settings = ferrobase::Settings {
         server_code: settings_of(&["--hook-limit-ms", "20"]),
-        auth: ferrobase::AuthStart { flags: vec![("http.publicUrl".to_string(), PUBLIC_URL.to_string())], env_file: None },
+        auth: ferrobase::AuthStart { flags: vec![("http.publicUrl".to_string(), PUBLIC_URL.to_string())], ..Default::default() },
         test: ferrobase::TestSeams { timer: Some(timer.clone()), ..ferrobase::TestSeams::default() },
         ..ferrobase::Settings::default()
     };

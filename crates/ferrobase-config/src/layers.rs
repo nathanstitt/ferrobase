@@ -65,8 +65,12 @@ impl Source {
 pub struct Layers {
     /// The flags of the command line: `(key, value)`.
     pub flags: Vec<(String, String)>,
-    /// The name of each named flag, by key (`http.publicUrl` is `--public-url`).
+    /// The name of each named flag, by key (`http.publicUrl` is `--public-url`). It names the source of a value of
+    /// `flags` only.
     pub flag_names: BTreeMap<String, String>,
+    /// The `--set <key>=<value>` flags. A value here has the source `--set <key>` also when the key has a named flag,
+    /// so that a message names the flag that the operator typed. It ranks as `flags`.
+    pub set_flags: Vec<(String, String)>,
     /// The process env and the `.env` file.
     pub env: EnvValues,
     /// The configuration file.
@@ -78,7 +82,7 @@ pub struct Layers {
 /// The flag keys, the env names, the path of the file and the word `package.json` only: no value.
 impl fmt::Debug for Layers {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let flags: Vec<&str> = self.flags.iter().map(|(key, _)| key.as_str()).collect();
+        let flags: Vec<&str> = self.flags.iter().chain(&self.set_flags).map(|(key, _)| key.as_str()).collect();
         let package = if self.package_json.is_null() { "none" } else { "package.json" };
         f.debug_struct("Layers")
             .field("flags", &flags)
@@ -165,19 +169,29 @@ impl Layers {
     }
 
     /// The flag of `key` as it was written: the named flag, else `--set <key>`.
-    fn flag_source(&self, key: &str) -> Source {
-        Source::Flag(self.flag_names.get(key).cloned().unwrap_or_else(|| format!("--set {}", shown(key))))
+    fn flag_source(&self, key: &str, set: bool) -> Source {
+        let named = if set { None } else { self.flag_names.get(key).cloned() };
+        Source::Flag(named.unwrap_or_else(|| format!("--set {}", shown(key))))
     }
 
     fn flag_value(&self, spec: KeySpec) -> Option<(Raw, Source)> {
-        let mut texts: Vec<String> = self.flags.iter().filter(|(key, _)| key == spec.key).map(|(_, value)| value.clone()).collect();
+        let given = |flags: &[(String, String)]| -> Vec<String> {
+            flags.iter().filter(|(key, _)| key == spec.key).map(|(_, value)| value.clone()).collect()
+        };
+        let (mut texts, set) = match given(&self.flags) {
+            named if !named.is_empty() => (named, false),
+            _ => (given(&self.set_flags), true),
+        };
         if texts.is_empty() {
             return None;
+        }
+        if spec.repeat && !set {
+            texts.extend(given(&self.set_flags));
         }
         if !spec.repeat {
             texts.truncate(1);
         }
-        Some((Raw::Texts(texts), self.flag_source(spec.key)))
+        Some((Raw::Texts(texts), self.flag_source(spec.key, set)))
     }
 
     /// The value of `ferrobase.<key>` in `package.json`, when it is there and is not null.
@@ -191,8 +205,10 @@ impl Layers {
 
     fn check_flags(&self, registry: &Registry) -> Result<(), ConfigError> {
         let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
-        for (key, _) in &self.flags {
-            let source = self.flag_source(key);
+        let named = self.flags.iter().map(|(key, _)| (key, false));
+        let set = self.set_flags.iter().map(|(key, _)| (key, true));
+        for (key, is_set) in named.chain(set) {
+            let source = self.flag_source(key, is_set);
             let Some(spec) = registry.spec(key) else {
                 return Err(refuse(format!("{} names the key {}, which does not exist", source.describe(key), shown(key))));
             };

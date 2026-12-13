@@ -29,7 +29,7 @@ fn layers(more_flags: &[(&str, &str)], process: &[(&str, &str)], file: &[(&str, 
 
 /// Layers of exactly the given flags, env and `package.json`.
 fn bare(flags: Vec<(String, String)>, env: EnvValues, package_json: Value) -> Layers {
-    Layers { flags, flag_names: AuthSettings::flag_names(), env, file: None, package_json }
+    Layers { flags, flag_names: AuthSettings::flag_names(), env, package_json, ..Layers::default() }
 }
 
 fn load(layers: &Layers) -> AuthSettings {

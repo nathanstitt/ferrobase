@@ -5,10 +5,10 @@
 //! `package.json`, the default. These settings have the first source and the last one now; [`ServerCodeFlags`] holds
 //! the given values as options, so that the other sources fill the same options before [`ServerCodeFlags::settings`]
 //! makes the defaults.
-use std::num::NonZero;
-use std::time::Duration;
+use std::{collections::BTreeMap, num::NonZero, time::Duration};
 
 use anyhow::bail;
+use ferrobase_config::{KeySpec, Layers, Place, Registry, Source};
 use ferrobase_data::HookLimits;
 use ferrobase_js::{JobSettings, PoolSettings, RuntimeSettings};
 
@@ -95,7 +95,56 @@ impl Default for ServerCodeSettings {
     }
 }
 
+/// The key of a server code setting that is not repeated: a deployment value, so a flag, the env or the file.
+const fn code_key(key: &'static str) -> KeySpec {
+    KeySpec { key, place: Place::Deployment, repeat: false }
+}
+
 impl ServerCodeSettings {
+    /// The 25 keys `serverCode.<camelCase of the field of ServerCodeFlags>`, each a deployment value.
+    pub const KEYS: &'static [KeySpec] = &[
+        code_key("serverCode.writeRuntimes"),
+        code_key("serverCode.sharedThreads"),
+        code_key("serverCode.runtimeMemoryMb"),
+        code_key("serverCode.sharedCallMemoryMb"),
+        code_key("serverCode.sharedThreadMemoryMb"),
+        code_key("serverCode.sharedTurnLimitMs"),
+        code_key("serverCode.sharedIdleRuntimes"),
+        code_key("serverCode.serverSessions"),
+        code_key("serverCode.afterHookConcurrency"),
+        code_key("serverCode.runtimeLoadLimitMs"),
+        code_key("serverCode.hookLimitMs"),
+        code_key("serverCode.beforeCommitLimitMs"),
+        code_key("serverCode.transactionHookLimitMs"),
+        code_key("serverCode.guardLimitMs"),
+        code_key("serverCode.callLimitMs"),
+        code_key("serverCode.transactionLimitMs"),
+        code_key("serverCode.hookDepth"),
+        code_key("serverCode.runtimeQueueLimit"),
+        code_key("serverCode.runtimeQueueWaitMs"),
+        code_key("serverCode.afterHookBacklog"),
+        code_key("serverCode.jobConcurrency"),
+        code_key("serverCode.jobAttempts"),
+        code_key("serverCode.jobRetryBaseMs"),
+        code_key("serverCode.jobRetryMaxMs"),
+        code_key("serverCode.failedJobRetentionDays"),
+    ];
+
+    /// The flag of each key, by key: the kebab-case of the last part (`serverCode.jobRetryBaseMs` is
+    /// `--job-retry-base-ms`).
+    #[must_use]
+    pub fn flag_names() -> BTreeMap<String, String> {
+        Self::KEYS
+            .iter()
+            .map(|spec| {
+                let name = spec.key.strip_prefix("serverCode.").unwrap_or(spec.key);
+                let kebab: String =
+                    name.chars().flat_map(|c| if c.is_ascii_uppercase() { vec!['-', c.to_ascii_lowercase()] } else { vec![c] }).collect();
+                (spec.key.to_string(), format!("--{kebab}"))
+            })
+            .collect()
+    }
+
     /// The settings of the pool.
     #[must_use]
     pub fn pool(&self) -> PoolSettings {
@@ -239,8 +288,143 @@ fn millis() -> clap::builder::RangedU64ValueParser<u64> {
     clap::builder::RangedU64ValueParser::<u64>::new().range(1..)
 }
 
+/// For each field that the layers filled: the flag, and the source of its value.
+#[derive(Debug, Clone, Default)]
+pub struct FilledFrom(pub BTreeMap<&'static str, Source>);
+
+impl FilledFrom {
+    /// `flag`, and `(from <source>)` after it when the layers gave its value.
+    fn named(&self, flag: &str) -> String {
+        match self.0.get(flag) {
+            Some(source) => format!("{flag} (from {})", source.describe("")),
+            None => flag.to_string(),
+        }
+    }
+}
+
+/// Fills `$self.$field` from the key `$key`, when no flag gave it, with the range of its flag.
+macro_rules! fill {
+    ($flags:ident, $layers:ident, $registry:ident, $filled:ident, $field:ident, $key:literal, $flag:literal, $min:expr, $max:expr) => {
+        if $flags.$field.is_none()
+            && let Some((value, source)) = crate::serve_settings::whole($layers, $registry, $key, $min, $max)?
+        {
+            $flags.$field = Some(value.try_into()?);
+            $filled.0.insert($flag, source);
+        }
+    };
+}
+
 impl ServerCodeFlags {
+    /// Fills each field that no flag gave from the layers (the env, the `.env` file, the configuration file), with the
+    /// range of its flag. It returns the flag and the source of each field that it filled.
+    ///
+    /// # Errors
+    ///
+    /// A value that is not a whole number in the range of its flag, or a list for a key of one value; the message
+    /// names the key and its source.
+    pub fn fill_from(&mut self, layers: &Layers, registry: &Registry) -> anyhow::Result<FilledFrom> {
+        let mut filled = FilledFrom::default();
+        let this = self;
+        let size = u64::MAX;
+        fill!(this, layers, registry, filled, write_runtimes, "serverCode.writeRuntimes", "--write-runtimes", 1, size);
+        fill!(this, layers, registry, filled, shared_threads, "serverCode.sharedThreads", "--shared-threads", 1, size);
+        fill!(this, layers, registry, filled, runtime_memory_mb, "serverCode.runtimeMemoryMb", "--runtime-memory-mb", 1, size);
+        fill!(this, layers, registry, filled, shared_call_memory_mb, "serverCode.sharedCallMemoryMb", "--shared-call-memory-mb", 1, size);
+        fill!(
+            this,
+            layers,
+            registry,
+            filled,
+            shared_thread_memory_mb,
+            "serverCode.sharedThreadMemoryMb",
+            "--shared-thread-memory-mb",
+            1,
+            size
+        );
+        fill!(this, layers, registry, filled, shared_turn_limit_ms, "serverCode.sharedTurnLimitMs", "--shared-turn-limit-ms", 1, size);
+        fill!(this, layers, registry, filled, shared_idle_runtimes, "serverCode.sharedIdleRuntimes", "--shared-idle-runtimes", 0, size);
+        fill!(this, layers, registry, filled, server_sessions, "serverCode.serverSessions", "--server-sessions", 1, size);
+        fill!(
+            this,
+            layers,
+            registry,
+            filled,
+            after_hook_concurrency,
+            "serverCode.afterHookConcurrency",
+            "--after-hook-concurrency",
+            1,
+            size
+        );
+        fill!(this, layers, registry, filled, runtime_load_limit_ms, "serverCode.runtimeLoadLimitMs", "--runtime-load-limit-ms", 1, size);
+        fill!(this, layers, registry, filled, hook_limit_ms, "serverCode.hookLimitMs", "--hook-limit-ms", 1, size);
+        fill!(
+            this,
+            layers,
+            registry,
+            filled,
+            before_commit_limit_ms,
+            "serverCode.beforeCommitLimitMs",
+            "--before-commit-limit-ms",
+            1,
+            size
+        );
+        fill!(
+            this,
+            layers,
+            registry,
+            filled,
+            transaction_hook_limit_ms,
+            "serverCode.transactionHookLimitMs",
+            "--transaction-hook-limit-ms",
+            1,
+            size
+        );
+        fill!(this, layers, registry, filled, guard_limit_ms, "serverCode.guardLimitMs", "--guard-limit-ms", 1, size);
+        fill!(this, layers, registry, filled, call_limit_ms, "serverCode.callLimitMs", "--call-limit-ms", 1, size);
+        fill!(this, layers, registry, filled, transaction_limit_ms, "serverCode.transactionLimitMs", "--transaction-limit-ms", 1, size);
+        fill!(this, layers, registry, filled, hook_depth, "serverCode.hookDepth", "--hook-depth", 1, u64::from(u8::MAX));
+        fill!(this, layers, registry, filled, runtime_queue_limit, "serverCode.runtimeQueueLimit", "--runtime-queue-limit", 1, size);
+        fill!(this, layers, registry, filled, runtime_queue_wait_ms, "serverCode.runtimeQueueWaitMs", "--runtime-queue-wait-ms", 1, size);
+        fill!(this, layers, registry, filled, after_hook_backlog, "serverCode.afterHookBacklog", "--after-hook-backlog", 1, size);
+        fill!(this, layers, registry, filled, job_concurrency, "serverCode.jobConcurrency", "--job-concurrency", 1, size);
+        fill!(
+            this,
+            layers,
+            registry,
+            filled,
+            job_attempts,
+            "serverCode.jobAttempts",
+            "--job-attempts",
+            1,
+            u64::from(ferrobase_js::MAX_JOB_ATTEMPTS)
+        );
+        fill!(this, layers, registry, filled, job_retry_base_ms, "serverCode.jobRetryBaseMs", "--job-retry-base-ms", 1, size);
+        fill!(this, layers, registry, filled, job_retry_max_ms, "serverCode.jobRetryMaxMs", "--job-retry-max-ms", 1, size);
+        fill!(
+            this,
+            layers,
+            registry,
+            filled,
+            failed_job_retention_days,
+            "serverCode.failedJobRetentionDays",
+            "--failed-job-retention-days",
+            1,
+            u64::from(u32::MAX)
+        );
+        Ok(filled)
+    }
+
     /// The settings: each given value, and the default of each other one, which follows the given values.
+    ///
+    /// # Errors
+    ///
+    /// As [`ServerCodeFlags::settings_with_sources`].
+    pub fn settings(&self) -> anyhow::Result<ServerCodeSettings> {
+        self.settings_with_sources(&FilledFrom::default())
+    }
+
+    /// [`ServerCodeFlags::settings`], and a message that names a flag whose value `filled` has gets
+    /// `(from <source>)` after the flag.
     ///
     /// # Errors
     ///
@@ -248,19 +432,23 @@ impl ServerCodeFlags {
     /// `--job-retry-base-ms` above `--job-retry-max-ms` (the given values or their defaults): the first retry delay would
     /// be above the largest. A given count above its largest value (`MAX_WRITE_RUNTIMES` and the others); a derived one
     /// is clamped. A given `--server-sessions` that is not below `--write-runtimes`.
-    pub fn settings(&self) -> anyhow::Result<ServerCodeSettings> {
+    pub fn settings_with_sources(&self, filled: &FilledFrom) -> anyhow::Result<ServerCodeSettings> {
         let settings = self.resolve();
         if settings.shared_thread_memory_mb < settings.shared_call_memory_mb {
             bail!(
-                "--shared-thread-memory-mb ({}) is below --shared-call-memory-mb ({}): a shared thread would have no place for a call",
+                "{} ({}) is below {} ({}): a shared thread would have no place for a call",
+                filled.named("--shared-thread-memory-mb"),
                 settings.shared_thread_memory_mb,
+                filled.named("--shared-call-memory-mb"),
                 settings.shared_call_memory_mb
             );
         }
         if settings.job_retry_base > settings.job_retry_max {
             bail!(
-                "--job-retry-base-ms ({}) is above --job-retry-max-ms ({}): the first retry delay would be above the largest",
+                "{} ({}) is above {} ({}): the first retry delay would be above the largest",
+                filled.named("--job-retry-base-ms"),
                 settings.job_retry_base.as_millis(),
+                filled.named("--job-retry-max-ms"),
                 settings.job_retry_max.as_millis()
             );
         }
@@ -280,7 +468,7 @@ impl ServerCodeFlags {
             if let Some(value) = value
                 && value > largest
             {
-                bail!("{flag} ({value}) is above its largest value, {largest}");
+                bail!("{} ({value}) is above its largest value, {largest}", filled.named(flag));
             }
         }
         // One write runtime always stays free of server sessions, for the sessions of client batches (review 6 of 3a,
@@ -288,8 +476,10 @@ impl ServerCodeFlags {
         // above it (the ruling of review 7 of 3a, item 6).
         if self.server_sessions.is_some() && settings.server_sessions >= settings.write_runtimes {
             bail!(
-                "--server-sessions ({}) is not below --write-runtimes ({}): one write runtime must stay free for the writes of clients",
+                "{} ({}) is not below {} ({}): one write runtime must stay free for the writes of clients",
+                filled.named("--server-sessions"),
                 settings.server_sessions,
+                filled.named("--write-runtimes"),
                 settings.write_runtimes
             );
         }

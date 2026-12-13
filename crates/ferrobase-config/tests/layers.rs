@@ -193,6 +193,27 @@ fn l8_a_named_flag_names_itself_in_the_source() {
 }
 
 #[test]
+fn l8b_a_set_flag_does_not_take_the_name_of_the_named_flag() {
+    let registry = Registry::new(test_keys()).unwrap();
+    let names: BTreeMap<String, String> = [("probe.number".to_string(), "--probe-number".to_string())].into();
+    let set = Layers { set_flags: vec![("probe.number".into(), "1".into())], flag_names: names.clone(), ..Layers::default() };
+    set.check(&registry).unwrap();
+    assert_eq!(text(set.raw(&registry, "probe.number")), ("1".to_string(), Source::Flag("--set probe.number".into())));
+    let both = Layers {
+        flags: vec![("probe.number".into(), "1".into())],
+        set_flags: vec![("probe.number".into(), "2".into())],
+        flag_names: names,
+        ..Layers::default()
+    };
+    let message = both.check(&registry).err().unwrap().message;
+    assert!(message.contains("probe.number") && message.contains("more than one time"), "{message}");
+    let list =
+        Layers { flags: vec![("probe.list".into(), "a".into())], set_flags: vec![("probe.list".into(), "b".into())], ..Layers::default() };
+    list.check(&registry).unwrap();
+    assert_eq!(text(list.raw(&registry, "probe.list")).0, "a,b", "a list key takes each flag");
+}
+
+#[test]
 fn l9_the_shapes_of_a_file() {
     let dir = tempfile::tempdir().unwrap();
     let mut keys = test_keys();

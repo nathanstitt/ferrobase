@@ -151,8 +151,9 @@ enum Command {
         app: PathBuf,
         #[arg(long)]
         data: PathBuf,
-        #[arg(long, default_value_t = 8080)]
-        port: u16,
+        /// The port of the server (default 8080; key http.port).
+        #[arg(long)]
+        port: Option<u16>,
         /// The public URL: the origin that users type, with no path, such as https://app.example.com. Required
         /// (here or as FERROBASE_HTTP_PUBLIC_URL). Mail links, the cookie rule and the token issuer use it, and a
         /// socket from this origin is let in.
@@ -165,8 +166,12 @@ enum Command {
         /// 0600, and it must be outside the app and the prebuilt directory.
         #[arg(long, value_name = "PATH")]
         env_file: Option<PathBuf>,
-        /// A start-time setting, such as --set auth.otp.enabled=true. Any number of times. A flag wins over the
-        /// environment, the .env file and package.json. No secret here.
+        /// The configuration file (TOML); the default is <data>/ferrobase.toml when it exists. Its mode must not let
+        /// the group or others write it. It holds no secret.
+        #[arg(long, value_name = "PATH")]
+        config: Option<PathBuf>,
+        /// A setting, such as --set auth.otp.enabled=true. Any number of times. A flag wins over the
+        /// environment, the .env file, the configuration file and package.json. No secret here.
         #[arg(long = "set", value_name = "KEY=VALUE", value_parser = parse_set)]
         set: Vec<(String, String)>,
         /// Start also when the data directory, `db/` or a key file has an extended ACL (macOS), which can let other
@@ -187,30 +192,30 @@ enum Command {
         prebuilt: Option<PathBuf>,
         /// Keep the record of a deleted row this many days (at least 1). A client that was offline longer
         /// gets full snapshots when it reconnects, not only the changes.
-        #[arg(long, value_name = "DAYS", default_value_t = 7, value_parser = clap::value_parser!(u32).range(1..))]
-        tombstone_retention_days: u32,
+        #[arg(long, value_name = "DAYS", value_parser = clap::value_parser!(u32).range(1..))]
+        tombstone_retention_days: Option<u32>,
         /// Keep the key of a write this many days (at least 1). A write that a client sends again after
         /// this time runs again; it must be longer than any time in which a client sends a write again.
-        #[arg(long, value_name = "DAYS", default_value_t = 7, value_parser = clap::value_parser!(u32).range(1..))]
-        write_key_retention_days: u32,
+        #[arg(long, value_name = "DAYS", value_parser = clap::value_parser!(u32).range(1..))]
+        write_key_retention_days: Option<u32>,
         /// Let web pages of this origin open the sync socket, in addition to localhost, 127.0.0.1 and [::1]
         /// on any port. An origin is a scheme (http or https), a host and an optional port, such as
         /// https://app.example.com: no path, no wildcard. A request with no Origin header (not a browser) is always let in.
         /// Any number of times.
         #[arg(long, value_name = "ORIGIN", value_parser = parse_origin)]
-        allow_origin: Vec<AllowedOrigin>,
+        allow_origin: Vec<String>,
         /// The most sync connections in all. A new connection beyond it gets HTTP 503.
-        #[arg(long, value_name = "N", default_value_t = ferrobase_sync::limits::MAX_CONNECTIONS as u32, value_parser = clap::value_parser!(u32).range(1..))]
-        max_connections: u32,
+        #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..))]
+        max_connections: Option<u32>,
         /// The most sync connections of one user. A hello beyond it gets the error too_many_connections and the
         /// socket closes with code 1013.
-        #[arg(long, value_name = "N", default_value_t = ferrobase_sync::limits::MAX_CONNECTIONS_PER_USER as u32, value_parser = clap::value_parser!(u32).range(1..))]
-        max_connections_per_user: u32,
+        #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..))]
+        max_connections_per_user: Option<u32>,
         /// The most sync sockets that the server closes at once: each sends its close frame (at most 500 ms) or reads
         /// and drops the rest of a frame over the limit (at most 2 s) after it stopped counting in the connection
         /// limits. One past it is dropped at once, and its client can see a reset with no close code.
-        #[arg(long, value_name = "N", default_value_t = ferrobase_sync::limits::MAX_CLOSING_SOCKETS as u32, value_parser = clap::value_parser!(u32).range(1..))]
-        max_closing_sockets: u32,
+        #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..))]
+        max_closing_sockets: Option<u32>,
         /// A test setting: the time between the WebSocket pings of the server, in ms.
         #[arg(long, value_name = "MS", hide = true, value_parser = clap::value_parser!(u64).range(1..))]
         ping_interval_ms: Option<u64>,
@@ -224,8 +229,8 @@ enum Command {
         /// The ceiling of the WAL file of the database, in MiB (at least 1). While a long read holds the WAL and the
         /// file grows above it, the server stops the reads that run (a client sends them again), and SQLite cuts the
         /// file back to it.
-        #[arg(long, value_name = "MB", default_value_t = 256, value_parser = clap::value_parser!(u64).range(1..))]
-        wal_ceiling_mb: u64,
+        #[arg(long, value_name = "MB", value_parser = clap::value_parser!(u64).range(1..))]
+        wal_ceiling_mb: Option<u64>,
         /// The limits of server code: the runtimes, the hooks and the jobs. Boxed: 25 options in place make the other
         /// commands as large.
         #[command(flatten)]
@@ -837,8 +842,8 @@ fn check_keepalive(ping_interval: std::time::Duration, idle_timeout: std::time::
 }
 
 /// The value of `--allow-origin`: an origin, as `AllowedOrigin::parse` reads it.
-fn parse_origin(text: &str) -> Result<AllowedOrigin, String> {
-    AllowedOrigin::parse(text).map_err(|failure| failure.to_string())
+fn parse_origin(text: &str) -> Result<String, String> {
+    AllowedOrigin::parse(text).map(|_| text.to_string()).map_err(|failure| failure.to_string())
 }
 
 /// The value of `--set`: `KEY=VALUE`, with a key that is not empty. The value can be empty and can hold `=`.
@@ -892,11 +897,6 @@ fn parse_seconds(text: &str) -> Result<f64, String> {
         Ok(seconds) if seconds >= 0.0 && std::time::Duration::try_from_secs_f64(seconds).is_ok() => Ok(seconds),
         _ => Err(format!("{text:?} is not a number of seconds (0 or more)")),
     }
-}
-
-/// The storage settings of `--wal-ceiling-mb`.
-fn storage_settings(wal_ceiling_mb: u64) -> ferrobase::StorageSettings {
-    ferrobase::StorageSettings { wal_ceiling: wal_ceiling_mb.saturating_mul(1024 * 1024) }
 }
 
 /// A test step at the first step of `main` (feature `test-support`): with `FERROBASE_TEST_HOLD_MAIN` set, the process
@@ -1064,6 +1064,7 @@ async fn run(command: Command, lan: Option<ferrobase::dev::lan::Lan>) -> anyhow:
             public_url,
             trusted_proxy,
             env_file,
+            config,
             set,
             allow_acl,
             source_maps,
@@ -1095,26 +1096,43 @@ async fn run(command: Command, lan: Option<ferrobase::dev::lan::Lan>) -> anyhow:
             prebuilt_native,
             ota_allow_plain_js,
         } => {
-            let days = |count: u32| std::time::Duration::from_secs(u64::from(count) * 24 * 3600);
-            let retention = ferrobase::Retention { tombstones: days(tombstone_retention_days), write_keys: days(write_key_retention_days) };
+            let mut flags: Vec<(String, String)> = Vec::new();
+            flags.extend(public_url.map(|url| ("http.publicUrl".to_string(), url)));
+            flags.extend(trusted_proxy.into_iter().map(|range| ("http.trustedProxy".to_string(), range)));
+            let start = ferrobase::AuthStart { flags, set, env_file, config };
+            // One registry and one set of layers for the whole start: the keys of serve, of server code and of auth.
+            let registry = ferrobase::serve_settings::registry()?;
+            let layers = ferrobase::serve_settings::layers(&data, Some(&app), prebuilt.as_deref(), &start)?;
+            layers.check(&registry)?;
+            let given = ferrobase::serve_settings::ServeGiven {
+                port,
+                source_maps,
+                prebuilt: prebuilt.is_some(),
+                allow_origin,
+                max_connections,
+                max_connections_per_user,
+                max_closing_sockets,
+                tombstone_retention_days,
+                write_key_retention_days,
+                wal_ceiling_mb,
+            };
+            let values = ferrobase::serve_settings::resolve(&given, &layers, &registry)?;
+            let mut server_code = *server_code;
+            let filled = server_code.fill_from(&layers, &registry)?;
             let defaults = ferrobase::SyncSettings::default();
             let ping_interval = ping_interval_ms.map_or(defaults.ping_interval, std::time::Duration::from_millis);
             let idle_timeout = idle_timeout_ms.map_or(defaults.idle_timeout, std::time::Duration::from_millis);
             check_keepalive(ping_interval, idle_timeout)?;
             let sync = ferrobase::SyncSettings {
-                max_connections: usize::try_from(max_connections)?,
-                max_connections_per_user: usize::try_from(max_connections_per_user)?,
-                max_closing_sockets: usize::try_from(max_closing_sockets)?,
-                allowed_origins: allow_origin,
+                max_connections: values.max_connections,
+                max_connections_per_user: values.max_connections_per_user,
+                max_closing_sockets: values.max_closing_sockets,
+                allowed_origins: values.allowed_origins,
                 local_origins: true,
                 ping_interval,
                 idle_timeout,
                 aggregate_interval: aggregate_interval_ms.map_or(defaults.aggregate_interval, std::time::Duration::from_millis),
             };
-            let mut flags: Vec<(String, String)> = Vec::new();
-            flags.extend(public_url.map(|url| ("http.publicUrl".to_string(), url)));
-            flags.extend(trusted_proxy.into_iter().map(|range| ("http.trustedProxy".to_string(), range)));
-            flags.extend(set);
             let native = ferrobase::NativeServe {
                 platforms: native,
                 channel: Some(native_channel),
@@ -1122,12 +1140,13 @@ async fn run(command: Command, lan: Option<ferrobase::dev::lan::Lan>) -> anyhow:
                 allow_plain_js: ota_allow_plain_js,
             };
             let settings = ferrobase::Settings {
-                retention,
+                retention: values.retention,
                 sync,
-                storage: storage_settings(wal_ceiling_mb),
-                server_code: server_code.settings()?,
+                storage: values.storage,
+                server_code: server_code.settings_with_sources(&filled)?,
                 native,
-                auth: ferrobase::AuthStart { flags, env_file },
+                auth: start,
+                registry: Some(registry),
                 allow_acl,
                 #[cfg(feature = "test-support")]
                 test: ferrobase::TestSeams {
@@ -1139,7 +1158,7 @@ async fn run(command: Command, lan: Option<ferrobase::dev::lan::Lan>) -> anyhow:
                     panic_at_stop: test_panic_at_stop,
                 },
             };
-            ferrobase::serve(&app, &data, port, source_maps, prebuilt.as_deref(), settings).await.map(done)
+            ferrobase::serve(&app, &data, values.port, values.source_maps, prebuilt.as_deref(), settings).await.map(done)
         }
         Command::Dev { command: Some(DevCommand::Device { app, port, platform, ios_bundle_id, json }), .. } => {
             let args = ferrobase::dev::device::DeviceArgs { app, port, platforms: platform, ios_bundle_id, json };
@@ -1184,9 +1203,8 @@ async fn run(command: Command, lan: Option<ferrobase::dev::lan::Lan>) -> anyhow:
             let (Some(app), Some(data)) = (app, data) else { bail!("--app and --data are required") };
             let mut flags: Vec<(String, String)> = Vec::new();
             flags.extend(public_url.map(|url| ("http.publicUrl".to_string(), url)));
-            flags.extend(set);
-            let settings =
-                ferrobase::Settings { auth: ferrobase::AuthStart { flags, env_file }, allow_acl, ..ferrobase::Settings::default() };
+            let auth = ferrobase::AuthStart { flags, set, env_file, config: None };
+            let settings = ferrobase::Settings { auth, allow_acl, ..ferrobase::Settings::default() };
             let args = ferrobase::dev::DevArgs {
                 app,
                 data,
@@ -1238,10 +1256,10 @@ mod tests {
     }
 
     fn storage_of(cli: Cli) -> ferrobase::StorageSettings {
-        match cli.command {
-            Command::Serve { wal_ceiling_mb, .. } => storage_settings(wal_ceiling_mb),
-            _ => panic!("a serve command"),
-        }
+        let Command::Serve { wal_ceiling_mb, .. } = cli.command else { panic!("a serve command") };
+        let given = ferrobase::serve_settings::ServeGiven { wal_ceiling_mb, ..Default::default() };
+        let registry = ferrobase::serve_settings::registry().expect("the registry");
+        ferrobase::serve_settings::resolve(&given, &ferrobase_config::Layers::default(), &registry).expect("the values").storage
     }
 
     #[test]

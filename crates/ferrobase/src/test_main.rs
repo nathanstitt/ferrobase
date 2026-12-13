@@ -76,12 +76,11 @@ async fn run(command: Command) -> anyhow::Result<()> {
         aggregate_interval: aggregate_interval_ms.map_or(defaults.aggregate_interval, std::time::Duration::from_millis),
         ..defaults
     };
-    let mut flags = vec![("http.publicUrl".to_string(), public_url)];
-    flags.extend(set);
+    let flags = vec![("http.publicUrl".to_string(), public_url)];
     let settings = ferrobase::Settings {
         retention: ferrobase::Retention::default(),
         sync,
-        auth: ferrobase::AuthStart { flags, env_file: None },
+        auth: ferrobase::AuthStart { flags, set, ..Default::default() },
         allow_acl: false,
         ..ferrobase::Settings::default()
     };
