@@ -113,9 +113,11 @@ pub(crate) fn attach_new(
         // The reference of the value that this write replaces moves to a mark of its own: it frees the key of the place,
         // and it still names the file, so no other write of the batch can attach that file again (a file does not move,
         // ruling 10). The settle frees the file at the commit. The mark starts with `!`, which no field name can.
-        conn.prepare_cached("UPDATE _file_refs SET field = '!' || file WHERE collection = ?1 AND record = ?2 AND field = ?3")
-            .and_then(|mut statement| statement.execute(rusqlite::params![address, record, field]))
-            .map_err(write_storage)?;
+        conn.prepare_cached(
+            "UPDATE _file_refs SET field = '!' || field || ':' || file WHERE collection = ?1 AND record = ?2 AND field = ?3",
+        )
+        .and_then(|mut statement| statement.execute(rusqlite::params![address, record, field]))
+        .map_err(write_storage)?;
         let inserted = conn
             .prepare_cached("INSERT INTO _file_refs (file, collection, record, field) VALUES (?1, ?2, ?3, ?4)")
             .and_then(|mut statement| statement.execute(rusqlite::params![file, address, record, field]));
@@ -207,7 +209,7 @@ fn names_place(reference: &(String, String, String), place: &Place) -> bool {
 
 /// True when the reference of `file` is the mark that `attach_new` left at `place` when it replaced the file there.
 fn is_replaced_at(reference: &(String, String, String), file: &str, place: &Place) -> bool {
-    reference.0 == place.collection.to_string() && reference.1 == place.record && reference.2 == format!("!{file}")
+    reference.0 == place.collection.to_string() && reference.1 == place.record && reference.2 == format!("!{}:{file}", place.field)
 }
 
 /// The settle of a commit (ruling 8), from the capture of the batch. The last move of each file id decides: it left

@@ -448,6 +448,29 @@ fn b3_full_authority_is_held_to_the_limits_of_the_field() {
 }
 
 #[test]
+fn b6_the_mark_of_a_replaced_file_names_its_field() {
+    let fx = open();
+    let db = &fx.db;
+    let u1 = user("u1");
+    small(db, "f_a", "u1");
+    small(db, "f_b", "u1");
+    db.write(&u1, vec![insert("notes", "n1", &[("doc", text(&test_id("f_a")))])]).unwrap();
+    let (session, _) = Scripted::boxed(HookTable::default(), Vec::new());
+    let tx = db.transaction(origin(), session).unwrap();
+    // A raw copy to another field of the same record, then a record write that replaces the file in `doc`.
+    let copy = TxRequest::Sql { text: "UPDATE app_notes SET photo = doc WHERE id = ?".into(), params: vec![SqlValue::Text(test_id("n1"))] };
+    assert!(matches!(tx.request(copy), TxReply::SqlRows(_)), "the copy runs inside the transaction");
+    let replace =
+        TxRequest::Write { authority: Authority::User(u1.clone()), ops: vec![set("notes", "n1", &[("doc", text(&test_id("f_b")))])] };
+    assert!(matches!(tx.request(replace), TxReply::Written(_)));
+    match tx.request(TxRequest::Commit { key: None }) {
+        TxReply::Failed(error) => assert_eq!(error.code, "invalid_row"),
+        other => panic!("the commit leaves photo with a file that no reference names: {other:?}"),
+    }
+    assert_eq!(get(db, "f_a").expect("the file").place, Some(place("notes", "n1", "doc")));
+}
+
+#[test]
 fn b4_a_refused_attach_in_a_transaction_leaves_no_reference_and_the_transaction_goes_on() {
     let fx = open();
     let db = &fx.db;
