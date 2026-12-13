@@ -233,6 +233,25 @@ fn the_shipped_binary_has_no_test_key() {
     assert!(!text(&output).contains(MARKER));
 }
 
+/// X7: the shipped binary stores the password of mail; no output holds the value.
+#[test]
+fn the_shipped_binary_stores_the_password_of_mail() {
+    let data = tempfile::tempdir().expect("data");
+    let on_data = |args: &[&str], stdin: &str| {
+        let mut command = ferrobase(&["config", "secret"]);
+        command.args(args).args(["--public-url", URL, "--json", "--data", data.path().to_str().expect("path")]);
+        run(command, stdin)
+    };
+    let set = on_data(&["set", "mail.smtp.password", "--value-stdin"], &format!("{MARKER}\n"));
+    assert_eq!(set.status.code(), Some(0), "{}", text(&set));
+    let listed = on_data(&["list"], "");
+    assert_eq!(listed.status.code(), Some(0), "{}", text(&listed));
+    let secrets = answer(&listed)["result"]["secrets"].as_array().expect("a list").clone();
+    let entry = secrets.iter().find(|entry| entry["key"] == "mail.smtp.password").unwrap_or_else(|| panic!("no key: {secrets:?}"));
+    assert_eq!(entry["source"], "database", "{entry}");
+    assert!(!text(&set).contains(MARKER) && !text(&listed).contains(MARKER));
+}
+
 /// A stored row whose key the server does not read any more is listed as unknown, and removed by its key.
 #[test]
 fn a_stale_row_is_listed_and_removed() {

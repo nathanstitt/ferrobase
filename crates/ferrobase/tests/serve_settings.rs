@@ -65,9 +65,92 @@ fn s3_the_registry_holds_each_flag_of_serve_once() {
     assert_eq!(keys.iter().filter(|key| key.starts_with("serverCode.")).count(), 26);
     assert_eq!(keys.iter().filter(|key| key.starts_with("routes.") || key.starts_with("fetch.")).count(), 8);
     assert_eq!(keys.iter().filter(|key| key.starts_with("files.")).count(), 5);
-    assert_eq!(keys.len(), 44 + 26 + 8 + 9 + 5);
+    assert_eq!(keys.len(), 44 + 26 + 8 + 9 + 5 + 11);
+    assert_eq!(keys.iter().filter(|key| key.starts_with("mail.")).count(), 11);
     assert!(registry.spec("serverCode.jobRetryBaseMs").is_some());
-    assert_eq!(registry.secret_keys().count(), 0, "the shipped registry has no test key");
+    assert_eq!(
+        registry.secret_keys().collect::<Vec<_>>(),
+        vec!["mail.smtp.password"],
+        "the shipped registry has the one secret key of mail"
+    );
+}
+
+#[test]
+fn s9_the_keys_of_mail() {
+    let dir = tempfile::tempdir().unwrap();
+    let start = config(
+        dir.path(),
+        "[mail]\ntransport = \"smtp\"\nfrom = \"Acme <noreply@a.example>\"\n[mail.smtp]\nhost = \"smtp.a.example\"\nsecurity = \"tls\"\npool = 3\n",
+    );
+    let registry = serve_settings::registry().unwrap();
+    let layers = serve_settings::layers(dir.path(), None, None, &start).unwrap();
+    layers.check(&registry).unwrap();
+    let mail = ferrobase::mail_settings::MailSettings::resolve(&layers, &registry).unwrap();
+    assert_eq!(mail.transport, ferrobase::mail_settings::MailTransport::Smtp);
+    assert_eq!((mail.port, mail.pool, mail.timeout_seconds, mail.sends_per_minute), (465, 3, 30, 60));
+    let smtp = mail.smtp_config("a.example").unwrap();
+    assert_eq!(smtp.host, "smtp.a.example");
+    assert!(!format!("{mail:?}").contains("noreply"), "Debug holds no address");
+}
+
+/// Each file stops `resolve` with a message that holds the key and the file and not the marker.
+#[test]
+fn s10_mail_refusals() {
+    let dir = tempfile::tempdir().unwrap();
+    let registry = serve_settings::registry().unwrap();
+    let resolve = |text: &str| {
+        let start = config(dir.path(), text);
+        let layers = serve_settings::layers(dir.path(), None, None, &start).unwrap();
+        layers.check(&registry).unwrap();
+        ferrobase::mail_settings::MailSettings::resolve(&layers, &registry)
+    };
+    let refused = [
+        ("[mail]\ntransport = \"smtp\"\n[mail.smtp]\nhost = \"smtp.a.example\"\n", "mail.from"),
+        ("[mail]\ntransport = \"smtp\"\nfrom = \"a@b.example\"\n", "mail.smtp.host"),
+        ("[mail.smtp]\nhost = \"mk-77.example\"\nsecurity = \"none\"\n", "mail.smtp.security"),
+        ("[mail.smtp]\nsecurity = \"ssl\"\n", "mail.smtp.security"),
+        ("[mail.smtp]\nport = 0\n", "mail.smtp.port"),
+        ("[mail.smtp]\npool = 65\n", "mail.smtp.pool"),
+        ("[mail.smtp]\ntimeoutSeconds = 301\n", "mail.smtp.timeoutSeconds"),
+        ("[mail]\nsendsPerMinute = 10001\n", "mail.sendsPerMinute"),
+        ("[mail]\ntransport = \"mk-77\"\n", "mail.transport"),
+        ("[mail]\nfrom = \"mk-77 \\r\\n<a@b.example>\"\n", "mail.from"),
+        ("[mail]\nreplyTo = \"mk-77@b.example, c@d.example\"\n", "mail.replyTo"),
+        ("[mail]\nreplyTo = \"Mk <mk-77@b.example>\"\n", "mail.replyTo"),
+        ("[mail.smtp]\nhost = \"mk-77/x\"\n", "mail.smtp.host"),
+        ("[mail.smtp]\nhost = \"mk-77 x\"\n", "mail.smtp.host"),
+        ("[mail.smtp]\nusername = \"mk-77\\u0001\"\n", "mail.smtp.username"),
+        ("[mail.smtp]\nusername = \"\"\n", "mail.smtp.username"),
+    ];
+    for (text, key) in refused {
+        let error = format!("{:#}", resolve(text).expect_err(text));
+        assert!(error.contains(key) && error.contains("ferrobase.toml"), "{text}: {error}");
+        assert!(!error.contains("mk-77"), "{text}: {error}");
+    }
+    // The twin: a loopback host with `none` resolves, with port 587.
+    let mail = resolve("[mail.smtp]\nhost = \"127.0.0.1\"\nsecurity = \"none\"\n").unwrap();
+    assert_eq!((mail.port, mail.security), (587, ferrobase_mail::smtp::Security::None));
+    let mail = resolve("[mail.smtp]\nhost = \"::1\"\nsecurity = \"none\"\n").unwrap();
+    assert_eq!(mail.host.as_deref(), Some("::1"));
+    // A secret in the file stops the check with the 1c refusal and not the value.
+    let start = config(dir.path(), "[mail.smtp]\npassword = \"mk-77\"\n");
+    let layers = serve_settings::layers(dir.path(), None, None, &start).unwrap();
+    let error = format!("{:#}", serve_settings::check(&layers, &registry).unwrap_err());
+    assert!(error.contains("mail.smtp.password") && error.contains("FERROBASE_MAIL_SMTP_PASSWORD"), "{error}");
+    assert!(error.contains("ferrobase config secret set") && !error.contains("mk-77"), "{error}");
+    // `dev` does not stop for the env name of a key of mail.
+    let dev = serve_settings::dev_registry().unwrap();
+    let start = AuthStart { no_config: true, ..Default::default() };
+    let mut layers = serve_settings::layers(dir.path(), None, None, &start).unwrap();
+    layers.env = ferrobase_config::EnvValues::new([("FERROBASE_MAIL_SMTP_HOST".to_string(), "x".to_string())].into(), Default::default());
+    serve_settings::check(&layers, &dev).unwrap();
+}
+
+/// `smtp_config` is an error for `capture`.
+#[test]
+fn s10_smtp_config_refuses_capture() {
+    let error = ferrobase::mail_settings::MailSettings::default().smtp_config("a.example").unwrap_err();
+    assert!(error.to_string().contains("capture"), "{error}");
 }
 
 #[test]

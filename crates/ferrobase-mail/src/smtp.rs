@@ -103,7 +103,7 @@ impl SmtpConfig {
             return Err("mail.smtp.timeoutSeconds must be above zero".to_owned());
         }
         if matches!(&self.roots, Roots::Only(roots) if roots.is_empty()) {
-            return Err("mail.smtp.roots (the root certificates) is an empty list".to_owned());
+            return Err("the list of root certificates is empty".to_owned());
         }
         if !(1..=MAX_POOL).contains(&self.pool) {
             return Err("mail.smtp.pool must be from 1 to 64".to_owned());

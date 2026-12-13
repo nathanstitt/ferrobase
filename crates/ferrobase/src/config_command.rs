@@ -12,6 +12,7 @@ use std::{
 
 use ferrobase_auth::settings::{AuthSettings, SettingKind};
 use ferrobase_config::{KeySpec, Layers, Place, Raw, Registry, Source};
+use ferrobase_mail::smtp::Security;
 use serde_json::{Value, json};
 use zeroize::Zeroizing;
 
@@ -20,6 +21,7 @@ use crate::{
     auth_command::{DirectInputs, failure as answer_failure, read_secret_file, read_stdin, scrub_secrets, secure_data, send},
     build_command::{json_line, printable_lines},
     file_settings::FileSettings,
+    mail_settings::{MailSettings, MailTransport},
     migrate::Outcome,
     serve_settings::{self, ServeGiven, ServeValues},
 };
@@ -357,6 +359,7 @@ struct Defaults {
     code: ServerCodeSettings,
     auth: AuthSettings,
     files: FileSettings,
+    mail: MailSettings,
 }
 
 fn entries(common: &ConfigCommon, registry: &Registry) -> anyhow::Result<Vec<Entry>> {
@@ -371,7 +374,8 @@ fn entries(common: &ConfigCommon, registry: &Registry) -> anyhow::Result<Vec<Ent
     let filled = flags.fill_from(&layers, registry)?;
     let code = flags.settings_with_sources(&filled)?;
     let files = FileSettings::resolve(&layers, registry)?;
-    let defaults = Defaults { serve, code, auth, files };
+    let mail = MailSettings::resolve(&layers, registry)?;
+    let defaults = Defaults { serve, code, auth, files, mail };
     let mut entries: Vec<Entry> = registry.keys().map(|spec| entry(spec, &layers, registry, &defaults)).collect();
     entries.extend(provider_secrets(&layers, registry));
     Ok(entries)
@@ -454,7 +458,7 @@ fn days(duration: std::time::Duration) -> Value {
 
 /// The value of a key that no layer gives, and whether the server derives it from other settings.
 fn default_of(key: &str, defaults: &Defaults) -> (Value, bool) {
-    let Defaults { serve, code, auth, files } = defaults;
+    let Defaults { serve, code, auth, files, mail } = defaults;
     let derived = |value: Value| (value, true);
     let plain = |value: Value| (value, false);
     match key {
@@ -506,6 +510,23 @@ fn default_of(key: &str, defaults: &Defaults) -> (Value, bool) {
         "files.unattachedHours" => plain(json!(files.unattached_hours)),
         "files.uploads" => plain(json!(files.uploads)),
         "files.uploadsPerUser" => plain(json!(files.uploads_per_user)),
+        "mail.transport" => plain(json!(match mail.transport {
+            MailTransport::Capture => "capture",
+            MailTransport::Smtp => "smtp",
+        })),
+        "mail.from" => plain(json!(mail.from)),
+        "mail.replyTo" => plain(json!(mail.reply_to)),
+        "mail.smtp.host" => plain(json!(mail.host)),
+        "mail.smtp.port" => derived(json!(mail.port)),
+        "mail.smtp.security" => plain(json!(match mail.security {
+            Security::StartTls => "starttls",
+            Security::Tls => "tls",
+            Security::None => "none",
+        })),
+        "mail.smtp.username" => plain(json!(mail.username)),
+        "mail.smtp.timeoutSeconds" => plain(json!(mail.timeout_seconds)),
+        "mail.smtp.pool" => plain(json!(mail.pool)),
+        "mail.sendsPerMinute" => plain(json!(mail.sends_per_minute)),
         "auth.firstRole" => derived(json!(auth.first_role)),
         "auth.issuerName" => derived(json!(auth.issuer_name)),
         _ => plain(auth_default(key)),

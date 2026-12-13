@@ -18,6 +18,7 @@ pub mod fingerprint_command;
 pub mod hermesc;
 mod http;
 pub mod log_format;
+pub mod mail_settings;
 pub mod memory;
 pub mod migrate;
 pub mod ota;
@@ -151,6 +152,8 @@ pub struct Settings {
     pub server_code: ServerCodeSettings,
     /// The limits of files (`files.*`).
     pub files: file_settings::FileSettings,
+    /// The mail transport and its limits (`mail.*`); `dev` and `test-server` keep the default (capture).
+    pub mail: mail_settings::MailSettings,
     /// The native bundles of `serve` and the update store.
     pub native: NativeServe,
     /// Set only by `ferrobase test-server`: the shifted clock of the writer, and the control routes (`test_server`).
