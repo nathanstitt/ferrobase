@@ -2068,7 +2068,7 @@ Server code is TypeScript that runs inside the server: it checks and changes wri
 - `ferrobase types --app <dir>` writes the types of `ferrobase:server` and the field references (see "Types of the server code"). Run it after each change of a schema.
 - `ferrobase build` bundles the server code with the web build. `serve` builds it at start, or loads it from a prebuilt directory.
 
-### The eight exports of `ferrobase:server`
+### The exports of `ferrobase:server`
 
 `hooks` and `jobs` register code while the entry loads. A later call throws `unavailable_here`. No other export works at load.
 
