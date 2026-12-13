@@ -14,12 +14,10 @@ test-support = []
 minijinja.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+lettre.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
-# The facts test (B3, B4). The message builder of Task 2 moves it to [dependencies], with `tracing`, `getrandom`, `tokio` and `zeroize`
-# (cargo warns about an unused dependency, and the deny run fails on a warning).
-lettre.workspace = true
 
 [lints]
 workspace = true
