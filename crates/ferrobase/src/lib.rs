@@ -1080,8 +1080,9 @@ where
     mail.close_mail();
     drop(mail);
     // This is one holder of the mail service. The pool (for server code) and the auth service (as its `Mailer`) hold it
-    // too, so the sender ends when the last of them drops, at the end of this function. That is after `close_mail` above,
-    // so each mail of auth that waited has ended. The sender ends its runtime without a wait: no worker blocks.
+    // too, so the sender ends when the last of them drops, at the end of this function. `close_mail` above drops each
+    // mail that waits for a worker; a mail that a worker already sends ends with it or at that drop. The sender ends its
+    // runtime without a wait, so a send in progress is not waited for.
     drop(mailer);
     // This is one holder of the files service, as in the stop of a backend of `dev`: the pool and the file router
     // hold it too, and none of them stops the close of the database.
