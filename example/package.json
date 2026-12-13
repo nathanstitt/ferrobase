@@ -6,7 +6,8 @@
     "scripts": {
         "dev": "one dev",
         "build": "one build",
-        "serve": "one serve"
+        "serve": "one serve",
+        "test:server": "vitest run"
     },
     "dependencies": {
         "@ferrobase/client": "link:../client",
@@ -26,6 +27,7 @@
         "@react-native/babel-plugin-codegen": "0.88.0",
         "@types/react": "^19.0.0",
         "typescript": "^5.8.0",
-        "vite": "^8"
+        "vite": "^8",
+        "vitest": "^5.1.2"
     }
 }

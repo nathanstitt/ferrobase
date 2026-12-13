@@ -174,6 +174,11 @@ fn refuse(status: u16, code: &str, message: &str) -> Response {
     error_answer(status, &json!({ "code": code, "message": message }), None)
 }
 
+/// `503 server_busy` with `Retry-After: 1`: a client sends the request again.
+fn busy() -> Response {
+    error_answer(503, &json!({ "code": "server_busy", "message": "the server is busy; send the request again", "retryAfter": 1 }), Some(1))
+}
+
 /// An error answer: `{"error": {...}}` with the JSON content type; `Retry-After` for a wait, `WWW-Authenticate` for a 401.
 fn error_answer(status: u16, error: &Value, retry_after: Option<u64>) -> Response {
     let status = StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
@@ -376,11 +381,7 @@ async fn request_body<'a>(
         }
         Some(Gathered::Busy) => {
             drain_later(service, frames);
-            Err(Box::new(closing(error_answer(
-                503,
-                &json!({ "code": "server_busy", "message": "the server is busy; send the request again", "retryAfter": 1 }),
-                Some(1),
-            ))))
+            Err(Box::new(closing(busy())))
         }
         Some(Gathered::Cut) => Err(Box::new(closing(refuse(400, "invalid_request", "the body was cut")))),
     }
@@ -456,7 +457,8 @@ async fn handle(State(service): State<Arc<RouteService>>, request: Request) -> R
 }
 
 async fn serve(service: &Arc<RouteService>, parts: &axum::http::request::Parts, body: &mut Option<Body>) -> Response {
-    let Some(pool) = (service.pool)() else { return refuse(404, "not_found", "no such route") };
+    // `dev` has no backend between a failed load and the next good one: the client sends the request again.
+    let Some(pool) = (service.pool)() else { return busy() };
     // The path of `uri` has no query: the query is the part after `?` and is never a part of a parameter.
     let path = parts.uri.path().strip_prefix(PREFIX).unwrap_or_default();
     let matched = match pool.find_route(parts.method.as_str(), path) {

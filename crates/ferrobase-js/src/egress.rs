@@ -30,6 +30,20 @@ pub struct EgressSettings {
     pub hosts: Vec<(String, IpAddr)>,
 }
 
+impl EgressSettings {
+    /// The limits of the flags `--fetch-allow-cidr`, `--fetch-calls` and `--fetch-connections`; no test host.
+    #[must_use]
+    pub fn new(allow: Vec<IpNet>, per_call: usize, connections: usize) -> EgressSettings {
+        EgressSettings {
+            allow,
+            per_call,
+            connections,
+            #[cfg(feature = "test-support")]
+            hosts: Vec::new(),
+        }
+    }
+}
+
 impl Default for EgressSettings {
     fn default() -> EgressSettings {
         EgressSettings {

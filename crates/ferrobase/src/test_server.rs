@@ -60,6 +60,8 @@ pub struct TestServerArgs {
     pub app: PathBuf,
     /// A directory of `ferrobase build` to serve in place of a build.
     pub prebuilt: Option<PathBuf>,
+    /// The limits of routes and of `fetch` (`--route-*` and `--fetch-*`); the other settings of server code are the defaults.
+    pub server_code: crate::ServerCodeSettings,
 }
 
 /// `ferrobase test-server --app <dir> [--prebuilt <dir>]`: `serve` with a temporary data directory, the shifted clock and
@@ -89,7 +91,8 @@ pub async fn run(args: TestServerArgs) -> anyhow::Result<()> {
         std::io::stdout().flush()?;
         Ok(())
     };
-    let settings = Settings { harness: Some(Harness { clock: Arc::new(ShiftedClock::new()) }), ..Settings::default() };
+    let settings =
+        Settings { harness: Some(Harness { clock: Arc::new(ShiftedClock::new()) }), server_code: args.server_code, ..Settings::default() };
     let serve = Serve {
         app_dir: &args.app,
         data: data.path(),

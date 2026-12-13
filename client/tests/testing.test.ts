@@ -1,5 +1,6 @@
-import { execFileSync } from 'node:child_process'
-import { chmodSync, cpSync, mkdtempSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { execFileSync, spawn } from 'node:child_process'
+import { once } from 'node:events'
+import { chmodSync, cpSync, mkdtempSync, readdirSync, rmSync, symlinkSync, watch, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { afterAll, afterEach, beforeAll, expect, it } from 'vitest'
@@ -97,12 +98,28 @@ it('hooks.settled waits for an after hook', async () => {
 it('a server that the test leaves running gets SIGTERM at the exit of the test process and removes its data directory', async () => {
     const tmp = mkdtempSync(join(tmpdir(), 'ferrobase-leave-'))
     try {
-        // The script starts a server and ends its process at once; the server is not stopped by the script.
-        execFileSync(process.execPath, [join(import.meta.dirname, 'fixtures/harness/leave-running.ts'), app, web], {
+        // The script starts a server and ends its process when the test writes a line; the script does not stop the server.
+        const script = spawn(process.execPath, [join(import.meta.dirname, 'fixtures/harness/leave-running.ts'), app, web], {
             env: { ...process.env, TMPDIR: tmp },
-            stdio: ['ignore', 'ignore', 'inherit'],
+            stdio: ['pipe', 'pipe', 'inherit'],
         })
-        await expect.poll(() => readdirSync(tmp)).toEqual([])
+        await once(script.stdout, 'data')
+        // The server has made its data directory in `tmp`. The watch starts before the script ends, so that no event is lost.
+        expect(readdirSync(tmp).length).toBeGreaterThan(0)
+        const emptied = new Promise<void>((resolveEmptied) => {
+            const watcher = watch(tmp, () => {
+                if (readdirSync(tmp).length === 0) {
+                    watcher.close()
+                    resolveEmptied()
+                }
+            })
+        })
+        const ended = once(script, 'exit')
+        script.stdin.end('go\n')
+        await ended
+        // The server is an orphan now: its removal of the directory is the only event that says it ended its work.
+        await emptied
+        expect(readdirSync(tmp)).toEqual([])
     } finally {
         rmSync(tmp, { recursive: true, force: true })
     }

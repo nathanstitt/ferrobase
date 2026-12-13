@@ -1058,7 +1058,7 @@ impl DevSession {
                 move || pool.read().unwrap_or_else(PoisonError::into_inner).clone()
             }),
             Arc::new(routes_http::NoCallers),
-            routes_http::RouteSettings::standard(self.settings.server_code.call_limit),
+            self.settings.server_code.routes(),
             format!("http://127.0.0.1:{port}"),
             Arc::new(ferrobase_data::SystemClock),
         )));

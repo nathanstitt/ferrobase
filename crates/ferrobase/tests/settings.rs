@@ -20,8 +20,9 @@ use serde_json::json;
 
 const MIB: usize = 1024 * 1024;
 
-/// The flags of server code of `serve`, in the order of the table of spec section 13.
-const FLAGS: [&str; 26] = [
+/// The flags of server code of `serve`, in the order of the table of spec section 13, then the flags of routes and of
+/// `fetch` (ruling 33 of plan 3b).
+const FLAGS: [&str; 34] = [
     "--write-runtimes",
     "--shared-threads",
     "--runtime-memory-mb",
@@ -48,6 +49,14 @@ const FLAGS: [&str; 26] = [
     "--job-retry-base-ms",
     "--job-retry-max-ms",
     "--failed-job-retention-days",
+    "--route-calls",
+    "--route-wait-ms",
+    "--route-body-limit-mb",
+    "--route-stream-limit-mb",
+    "--route-stream-limit-ms",
+    "--fetch-allow-cidr",
+    "--fetch-calls",
+    "--fetch-connections",
 ];
 
 /// A command line of the flags of server code alone.
@@ -108,6 +117,14 @@ fn the_defaults_are_those_of_the_spec() {
         job_retry_base,
         job_retry_max,
         failed_job_retention,
+        route_calls,
+        route_wait,
+        route_body_limit_mb,
+        route_stream_limit_mb,
+        route_stream_limit,
+        fetch_allow_cidr,
+        fetch_calls,
+        fetch_connections,
     } = settings.clone();
     assert_eq!(got_write_runtimes, write_runtimes);
     assert_eq!(got_shared_threads, shared_threads);
@@ -135,6 +152,14 @@ fn the_defaults_are_those_of_the_spec() {
     assert_eq!(job_retry_base, ms(10_000));
     assert_eq!(job_retry_max, ms(3_600_000));
     assert_eq!(failed_job_retention, 7 * day);
+    assert_eq!(route_calls, (shared_threads * 128 / 2).max(1));
+    assert_eq!(route_wait, ms(5000));
+    assert_eq!(route_body_limit_mb, 1);
+    assert_eq!(route_stream_limit_mb, 1024);
+    assert_eq!(route_stream_limit, ms(600_000));
+    assert!(fetch_allow_cidr.is_empty());
+    assert_eq!(fetch_calls, 8);
+    assert_eq!(fetch_connections, 256);
     assert_eq!(settings.pool().places_of_a_thread(), 128);
     assert!(write_runtimes + shared_threads >= 3);
     // No flag gives the defaults.
@@ -179,7 +204,14 @@ fn a_retry_base_above_the_retry_max_is_refused() {
 /// concurrency panicked in the semaphore of tokio before. The twins: each largest value passes.
 #[test]
 fn a_count_above_its_largest_value_is_refused_with_its_name() {
-    let largest: [(&str, usize, &[&str]); 8] = [
+    let largest: [(&str, usize, &[&str]); 15] = [
+        ("--route-calls", ferrobase::MAX_ROUTE_CALLS, &[]),
+        ("--route-wait-ms", usize::try_from(ferrobase::MAX_ROUTE_WAIT_MS).unwrap(), &[]),
+        ("--route-body-limit-mb", ferrobase::MAX_ROUTE_BODY_LIMIT_MB, &[]),
+        ("--route-stream-limit-mb", ferrobase::MAX_ROUTE_STREAM_LIMIT_MB, &[]),
+        ("--route-stream-limit-ms", usize::try_from(ferrobase::MAX_ROUTE_STREAM_LIMIT_MS).unwrap(), &[]),
+        ("--fetch-calls", ferrobase::MAX_FETCH_CALLS, &[]),
+        ("--fetch-connections", ferrobase::MAX_FETCH_CONNECTIONS, &[]),
         ("--write-runtimes", ferrobase::MAX_WRITE_RUNTIMES, &[]),
         ("--shared-threads", ferrobase::MAX_SHARED_THREADS, &[]),
         ("--shared-idle-runtimes", ferrobase::MAX_IDLE_RUNTIMES, &[]),
@@ -285,8 +317,40 @@ fn jobs_with_no_server_session_refuse_the_start() {
 #[test]
 fn each_flag_sets_its_field() {
     let values = [
-        "47", "5", "7", "9", "99", "11", "2", "13", "15", "17", "19", "21", "23", "25", "27", "29", "61", "4", "31", "33", "35", "37",
-        "39", "41", "43", "45",
+        "47",
+        "5",
+        "7",
+        "9",
+        "99",
+        "11",
+        "2",
+        "13",
+        "15",
+        "17",
+        "19",
+        "21",
+        "23",
+        "25",
+        "27",
+        "29",
+        "61",
+        "4",
+        "31",
+        "33",
+        "35",
+        "37",
+        "39",
+        "41",
+        "43",
+        "45",
+        "51",
+        "53",
+        "3",
+        "55",
+        "57",
+        "10.0.0.0/8",
+        "59",
+        "63",
     ];
     let args: Vec<&str> = FLAGS.iter().zip(values).flat_map(|(flag, value)| [*flag, value]).collect();
     let settings = settings_of(&args);
@@ -318,6 +382,14 @@ fn each_flag_sets_its_field() {
         job_retry_base: ms(41),
         job_retry_max: ms(43),
         failed_job_retention: 45 * day,
+        route_calls: 51,
+        route_wait: ms(53),
+        route_body_limit_mb: 3,
+        route_stream_limit_mb: 55,
+        route_stream_limit: ms(57),
+        fetch_allow_cidr: vec!["10.0.0.0/8".parse().unwrap()],
+        fetch_calls: 59,
+        fetch_connections: 63,
     };
     assert_eq!(settings, expected);
     // Each value differs from its default.
@@ -351,6 +423,8 @@ fn each_flag_sets_its_field() {
         "--after-hook",
         "--job",
         "--failed-job",
+        "--route",
+        "--fetch",
     ];
     let printed: Vec<&str> = text
         .lines()
@@ -397,6 +471,10 @@ fn the_pool_settings_come_from_the_server_code_settings() {
         runtime_queue_limit: 27,
         runtime_queue_wait: ms(29),
         after_hook_backlog: 31,
+        route_calls: 10,
+        fetch_allow_cidr: vec!["10.0.0.0/8".parse().unwrap(), "fd00::/8".parse().unwrap()],
+        fetch_calls: 3,
+        fetch_connections: 77,
         ..ServerCodeSettings::default()
     };
     let pool = settings.pool();
@@ -432,10 +510,11 @@ fn the_pool_settings_come_from_the_server_code_settings() {
     assert_eq!(server_sessions, 1);
     assert_eq!(after_backlog, 31);
     assert_eq!(after_calls, 6);
-    // 2 shared threads of 7 places: half of 14.
-    assert_eq!(route_calls, 7);
+    assert_eq!(route_calls, 10);
     assert_eq!(guard_limits, settings.hooks());
-    assert_eq!((egress.allow.len(), egress.per_call, egress.connections), (0, 8, 256), "the defaults of fetch until its flags exist");
+    assert_eq!(egress.allow, settings.fetch_allow_cidr);
+    assert_eq!((egress.per_call, egress.connections), (3, 77));
+    assert_eq!(settings.egress().allow, settings.fetch_allow_cidr);
     let hooks = settings.hooks();
     assert_eq!(
         (hooks.record, hooks.commit, hooks.transaction, hooks.db_transaction, hooks.guard, hooks.depth),
@@ -446,6 +525,75 @@ fn the_pool_settings_come_from_the_server_code_settings() {
         (jobs.concurrency, jobs.attempts, jobs.retry_base, jobs.retry_max, jobs.failed_retention),
         (settings.job_concurrency, settings.job_attempts, settings.job_retry_base, settings.job_retry_max, settings.failed_job_retention)
     );
+}
+
+/// The default of `--route-calls` follows the places of the shared threads (half of them), and is at most its largest
+/// value; a given value is the setting of the pool.
+#[test]
+fn the_default_route_calls_follow_the_places() {
+    let two = settings_of(&["--shared-threads", "2", "--shared-call-memory-mb", "9", "--shared-thread-memory-mb", "63"]);
+    // 2 shared threads of 7 places: half of 14.
+    assert_eq!((two.route_calls, two.pool().route_calls), (7, 7));
+    let derived = settings_of(&["--shared-threads", "256", "--shared-call-memory-mb", "1", "--shared-thread-memory-mb", "1048576"]);
+    assert_eq!(derived.route_calls, ferrobase::MAX_ROUTE_CALLS);
+    assert_eq!(settings_of(&["--route-calls", "5"]).pool().route_calls, 5);
+}
+
+/// The route flags are the limits of the HTTP side of routes (`ServerCodeSettings::routes`).
+#[test]
+fn the_route_flags_are_the_limits_of_the_http_side() {
+    let routes = settings_of(&[]).routes();
+    assert_eq!((routes.body_limit, routes.stream_limit), (MIB as u64, 1024 * MIB as u64));
+    assert_eq!((routes.limits.wait, routes.limits.stream_call), (ms(5000), ms(600_000)));
+    let routes = settings_of(&[
+        "--route-wait-ms",
+        "7",
+        "--route-body-limit-mb",
+        "3",
+        "--route-stream-limit-mb",
+        "5",
+        "--route-stream-limit-ms",
+        "9",
+        "--call-limit-ms",
+        "11",
+    ])
+    .routes();
+    assert_eq!((routes.body_limit, routes.stream_limit), (3 * MIB as u64, 5 * MIB as u64));
+    assert_eq!((routes.limits.wait, routes.limits.stream_call, routes.limits.call), (ms(7), ms(9), ms(11)));
+}
+
+/// `--fetch-allow-cidr` is repeatable, takes IPv4 and IPv6 ranges, and reaches the limits of `fetch` and the pool.
+#[test]
+fn the_fetch_flags_are_the_limits_of_fetch() {
+    let egress = settings_of(&[]).egress();
+    assert_eq!((egress.allow.len(), egress.per_call, egress.connections), (0, 8, 256));
+    let settings = settings_of(&[
+        "--fetch-allow-cidr",
+        "10.0.0.0/8",
+        "--fetch-allow-cidr",
+        "fd00::/8",
+        "--fetch-calls",
+        "3",
+        "--fetch-connections",
+        "77",
+    ]);
+    let want: Vec<ipnet::IpNet> = vec!["10.0.0.0/8".parse().unwrap(), "fd00::/8".parse().unwrap()];
+    let egress = settings.egress();
+    assert_eq!((egress.allow.clone(), egress.per_call, egress.connections), (want.clone(), 3, 77));
+    let pool = settings.pool().egress;
+    assert_eq!((pool.allow, pool.per_call, pool.connections), (want, 3, 77));
+}
+
+/// A range that is not a CIDR refuses the start, and the message names the flag and the bad text.
+#[test]
+fn a_malformed_cidr_is_refused_with_its_flag() {
+    for bad in ["10.0.0.0", "10.0.0.0/33", "fd00::/129", "10.0.0/8", "localhost", "10.0.0.0/", "/8", ""] {
+        let Err(error) = parse(&["--fetch-allow-cidr", bad]) else { panic!("{bad:?} was taken as a range") };
+        let text = error.to_string();
+        assert!(text.contains("--fetch-allow-cidr") && text.contains(bad), "{bad:?}: {text}");
+    }
+    // A bad range among good ones refuses too.
+    assert!(parse(&["--fetch-allow-cidr", "10.0.0.0/8", "--fetch-allow-cidr", "nope"]).is_err());
 }
 
 /// A copy of the example app whose server code has one `before` hook on `notes/notes` create: it logs one line, and it

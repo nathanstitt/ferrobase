@@ -274,6 +274,9 @@ enum Command {
         /// Serve the web app and load the server bundle from this directory (made by `ferrobase build`), and build none.
         #[arg(long, value_name = "DIR")]
         prebuilt: Option<PathBuf>,
+        /// The limits of routes and of `fetch`, as for `serve`.
+        #[command(flatten)]
+        routes: ferrobase::RouteFlags,
     },
     /// Serve the app for development, and build it again when a file changes.
     ///
@@ -310,6 +313,9 @@ enum Command {
         /// Read the file system at an interval, for a file system that gives no change events.
         #[arg(long)]
         watch_poll: bool,
+        /// The limits of routes and of `fetch`, as for `serve`.
+        #[command(flatten)]
+        routes: ferrobase::RouteFlags,
     },
     /// Write, check, list and reverse migrations.
     Migrate {
@@ -1001,10 +1007,11 @@ async fn run(command: Command) -> anyhow::Result<Outcome> {
             };
             ferrobase::serve(&app, &data, port, &dev_user, source_maps, prebuilt.as_deref(), settings).await.map(done)
         }
-        Command::TestServer { app, prebuilt } => {
-            ferrobase::test_server::run(ferrobase::test_server::TestServerArgs { app, prebuilt }).await.map(done)
+        Command::TestServer { app, prebuilt, routes } => {
+            let server_code = routes.settings()?;
+            ferrobase::test_server::run(ferrobase::test_server::TestServerArgs { app, prebuilt, server_code }).await.map(done)
         }
-        Command::Dev { app, data, port, insecure_dev_auth, dev_user, no_fast_refresh, watch_poll } => {
+        Command::Dev { app, data, port, insecure_dev_auth, dev_user, no_fast_refresh, watch_poll, routes } => {
             if !insecure_dev_auth {
                 bail!(NO_AUTHENTICATION);
             }
@@ -1015,7 +1022,7 @@ async fn run(command: Command) -> anyhow::Result<Outcome> {
                 dev_users: dev_user,
                 fast_refresh: !no_fast_refresh,
                 watch_poll,
-                settings: ferrobase::Settings::default(),
+                settings: ferrobase::Settings { server_code: routes.settings()?, ..ferrobase::Settings::default() },
             };
             // A stop in order (a signal) has the exit code of the signal; any other end is an error (spec 5: never 0).
             ferrobase::dev::dev(args).await.map(|stopped| Outcome {

@@ -53,8 +53,9 @@ use ferrobase_sync::{
 };
 pub use schema::load_schema;
 pub use server_code_settings::{
-    LogFormat, MAX_AFTER_HOOK_BACKLOG, MAX_AFTER_HOOK_CONCURRENCY, MAX_IDLE_RUNTIMES, MAX_JOB_CONCURRENCY, MAX_RUNTIME_QUEUE_LIMIT,
-    MAX_SHARED_THREADS, MAX_WRITE_RUNTIMES, ServerCodeFlags, ServerCodeSettings,
+    LogFormat, MAX_AFTER_HOOK_BACKLOG, MAX_AFTER_HOOK_CONCURRENCY, MAX_FETCH_CALLS, MAX_FETCH_CONNECTIONS, MAX_IDLE_RUNTIMES,
+    MAX_JOB_CONCURRENCY, MAX_ROUTE_BODY_LIMIT_MB, MAX_ROUTE_CALLS, MAX_ROUTE_STREAM_LIMIT_MB, MAX_ROUTE_STREAM_LIMIT_MS, MAX_ROUTE_WAIT_MS,
+    MAX_RUNTIME_QUEUE_LIMIT, MAX_SHARED_THREADS, MAX_WRITE_RUNTIMES, RouteFlags, ServerCodeFlags, ServerCodeSettings,
 };
 use sha2::Digest;
 use static_files::StaticSite;
@@ -470,6 +471,7 @@ where
 {
     let Serve { app_dir, data, port, dev_users, source_maps, prebuilt, settings } = serve;
     let harness = settings.harness.clone();
+    let route_settings = settings.server_code.routes();
     #[cfg(feature = "test-support")]
     let (kill_writer, hold_job_ends, panic_at_stop) = (settings.test.kill_writer, settings.test.hold_job_ends, settings.test.panic_at_stop);
     let Ends { stop, kept, ready } = ends;
@@ -553,7 +555,7 @@ where
             move || Some(pool.clone())
         }),
         Arc::new(routes_http::NoCallers),
-        routes_http::RouteSettings::standard(pool.call_limit()),
+        route_settings,
         url.clone(),
         Arc::new(ferrobase_data::SystemClock),
     )));
@@ -855,6 +857,14 @@ fn log_server_code_settings(settings: &ServerCodeSettings) {
         job_retry_base_ms = ms(settings.job_retry_base),
         job_retry_max_ms = ms(settings.job_retry_max),
         failed_job_retention_s = settings.failed_job_retention.as_secs(),
+        route_calls = settings.route_calls,
+        route_wait_ms = ms(settings.route_wait),
+        route_body_limit_mb = settings.route_body_limit_mb,
+        route_stream_limit_mb = settings.route_stream_limit_mb,
+        route_stream_limit_ms = ms(settings.route_stream_limit),
+        fetch_allow_cidr = %settings.fetch_allow_cidr.iter().map(ToString::to_string).collect::<Vec<_>>().join(","),
+        fetch_calls = settings.fetch_calls,
+        fetch_connections = settings.fetch_connections,
         "the settings of server code"
     );
 }

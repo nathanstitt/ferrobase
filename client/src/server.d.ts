@@ -2,6 +2,9 @@
 // at run time; it does not exist on disk. An app gets these declarations through its generated
 // `<app>/server/ferrobase-env.d.ts`, which references `@ferrobase/client/server` and fills `Schemas`.
 //
+// The routes use the classes `Request` and `Response`, which this file does not declare: they come from the TypeScript
+// library of the app (`"lib": ["DOM"]`). An app with no DOM library declares both classes itself.
+//
 // The builder functions of a filter are not in this module: they come from `@ferrobase/client/filter`, and the field
 // references of each collection come from the generated `<app>/server/ferrobase-fields.ts` (spec section 6.10).
 
