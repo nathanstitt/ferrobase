@@ -429,6 +429,38 @@ declare module 'ferrobase:server' {
         delete(id: string): Promise<true>
     }
 
+    /** The answer of `mail.send`. */
+    export interface MailSent {
+        /** `smtp` when the server sends mail through an SMTP server, `capture` when it writes the mail to a file. */
+        readonly transport: 'smtp' | 'capture'
+        /** The SMTP code of the answer of the server, or null when the transport has none. */
+        readonly code: number | null
+    }
+
+    /**
+     * Mail of the server. Like `fetch`, a call throws `unavailable_here` while the module loads, in a guard or a hook, and in
+     * `db.transaction` (it waits on the network), and on a server that has no mail service.
+     */
+    export const mail: {
+        /**
+         * Sends one mail to one address (`to`), from `mail.from` of the server; call it again for each address. The content is
+         * either `template` (the name of a template of the app in `mail/`, `[a-z][a-z0-9_-]{0,63}`) with `data` (a plain object
+         * of at most 64 KiB of JSON), or `subject` (one line, at most 512 bytes) and `text` (at most 1 MiB) with an optional
+         * `html` (at most 1 MiB). `replyTo` is one address. A value that the checks refuse is `invalid_request` (a wrong type is
+         * a `TypeError`); an unknown template is `not_found`; over `mail.sendsPerMinute` is `rate_limited`; a refusal of the
+         * SMTP server (5xx) is `mail_refused`; each other failure (4xx, network, TLS, time, credentials) is `mail_failed`.
+         */
+        send(options: {
+            readonly to: string
+            readonly replyTo?: string
+            readonly subject?: string
+            readonly text?: string
+            readonly html?: string
+            readonly template?: string
+            readonly data?: Record<string, unknown>
+        }): Promise<MailSent>
+    }
+
     /**
      * Signed tokens for public routes: stateless (no table), so a token cannot be revoked before its end; a use that must be
      * revocable is a code (`codes`). The token is HMAC-SHA-256 signed with a key that the server holds and that server code

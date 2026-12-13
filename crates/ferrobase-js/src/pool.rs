@@ -9,6 +9,8 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use ferrobase_data::files::Files;
+
+use crate::mail::AppMail;
 use ferrobase_data::{
     Authority, Busy, Commit, Database, DbError, HookCall, HookInput, HookKind, HookLimits, HookReply, HookSession, HookTable, HookTimer,
     Limit, Op, Operation, Origin, Row, Schema, ServerCode, SystemTimer, TxReply, TxRequest, TxServer, User, WriteError, write_error,
@@ -521,6 +523,8 @@ pub struct Pool {
     token_key: Mutex<Option<Arc<dyn TokenKey>>>,
     /// The files service of `files` (`attach_files`).
     files: Mutex<Option<Arc<Files>>>,
+    /// The mail service of `mail` (`attach_mail`).
+    mail: Mutex<Option<Arc<dyn AppMail>>>,
     /// The scripted bytes of the next codes (`script_code_bytes_for_tests`).
     #[cfg(feature = "test-support")]
     code_bytes: Mutex<Option<std::collections::VecDeque<u8>>>,
@@ -601,6 +605,7 @@ impl Pool {
             database: Mutex::new(None),
             token_key: Mutex::new(None),
             files: Mutex::new(None),
+            mail: Mutex::new(None),
             #[cfg(feature = "test-support")]
             code_bytes: Mutex::new(None),
             #[cfg(feature = "test-support")]
@@ -1049,6 +1054,16 @@ impl Pool {
     /// `unavailable_here`.
     pub fn attach_files(&self, files: Arc<Files>) {
         *self.files.lock().unwrap_or_else(PoisonError::into_inner) = Some(files);
+    }
+
+    /// Gives the pool the mail service of `mail` (plan 1e-3). With none attached, `mail.send` throws `unavailable_here`.
+    pub fn attach_mail(&self, mail: Arc<dyn AppMail>) {
+        *self.mail.lock().unwrap_or_else(PoisonError::into_inner) = Some(mail);
+    }
+
+    /// The attached mail service.
+    pub(crate) fn mail(&self) -> Option<Arc<dyn AppMail>> {
+        self.mail.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }
 
     /// The attached files service.

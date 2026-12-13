@@ -508,6 +508,10 @@ export const kv = ObjectFreeze({
 // throws `unavailable_here` at the load, in a guard or a hook, and in a transaction, as `fetch` does.
 export const files = ObjectFreeze({ put: filesPut, get: filesGet, url: filesUrl, delete: filesDelete })
 
+// `mail` (plan 1e-3, ruling 17): the function is in `web/mail.js`. It is a side request of full authority and throws
+// `unavailable_here` at the load, in a guard or a hook, and in a transaction, as `fetch` does.
+export const mail = ObjectFreeze({ send: mailSend })
+
 /** The request of a KV operation: `op` is `kv`, `kind` the operation, and each field of `fields` is a primitive. */
 function kvRequest(name, kind, fields) {
     const request = { __proto__: null, op: 'kv', name, view: openTransactions > 0 ? 'tx' : 'ctx', as: null, kind }

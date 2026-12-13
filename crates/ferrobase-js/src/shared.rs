@@ -213,6 +213,14 @@ impl SharedThread {
     }
 }
 
+/// The services that an attempt takes from the pool: the clock of the database, the files and the mail.
+#[derive(Default)]
+struct AttachedServices {
+    clock: Option<Arc<dyn ferrobase_data::Clock>>,
+    files: Option<Arc<ferrobase_data::files::Files>>,
+    mail: Option<Arc<dyn crate::mail::AppMail>>,
+}
+
 /// One slot of a shared thread.
 struct Slot {
     /// The thread; `None` when it ended and its restart did not succeed yet.
@@ -1216,7 +1224,7 @@ impl Place {
             }
         };
         let id = shared.call_id();
-        let (clock, files) = self.attached_services();
+        let services = self.attached_services();
         // The engine sends the events of the call to this future's tokio channel: no thread waits for them.
         let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
         let start = CallStart {
@@ -1229,7 +1237,7 @@ impl Place {
             events: EventSink::Tokio(sender),
             // The caller polls `run` in the span of the call (`ferrobase.after`, `ferrobase.job`).
             trace: TraceContext::capture(),
-            clock: clock.clone(),
+            clock: services.clock.clone(),
         };
         let begun = match self.thread.runtime().as_ref() {
             Some(runtime) => runtime.begin(start).is_ok(),
@@ -1250,7 +1258,7 @@ impl Place {
         // The side requests of the call that are in flight (ruling 11). Declared after `guard`, so that its drop (the
         // futures in flight) comes before the cut of the call, and no side answer reaches a call after its end.
         let mut side = Side::default();
-        let context = self.side_context(clock, files);
+        let context = self.side_context(services);
         // The events that came while a request of the database primitive waited, and that the call serves after it:
         // the database requests of one call keep their order (fact F2).
         let mut later: VecDeque<CallEvent> = VecDeque::new();
@@ -1406,10 +1414,11 @@ impl Place {
     }
 
     /// What the side requests of an attempt of this place use.
-    fn side_context(&self, clock: Option<Arc<dyn ferrobase_data::Clock>>, files: Option<Arc<ferrobase_data::files::Files>>) -> SideContext {
+    fn side_context(&self, services: AttachedServices) -> SideContext {
         SideContext {
-            clock,
-            files,
+            clock: services.clock,
+            files: services.files,
+            mail: services.mail,
             streams: StreamTable::default(),
             fetches: Arc::new(tokio::sync::Semaphore::new(self.shared.egress.per_call())),
             egress: self.shared.egress.clone(),
@@ -1417,13 +1426,13 @@ impl Place {
         }
     }
 
-    /// The clock of the database and the files service that are attached to the pool; `None` before an attach. It is
-    /// the clock and the service themselves, not the database or the pool, that an attempt keeps: the pool `Arc` taken
-    /// here is dropped at once, on a helper thread when it is the last one (its drop joins the threads; see
+    /// The clock of the database, the files service and the mail service that are attached to the pool; `None` before an
+    /// attach. It is the clock and the services themselves, not the database or the pool, that an attempt keeps: the pool
+    /// `Arc` taken here is dropped at once, on a helper thread when it is the last one (its drop joins the threads; see
     /// `primitive`).
-    fn attached_services(&self) -> (Option<Arc<dyn ferrobase_data::Clock>>, Option<Arc<ferrobase_data::files::Files>>) {
-        let Some(pool) = self.shared.pool.get().and_then(Weak::upgrade) else { return (None, None) };
-        let services = (pool.database().map(|database| database.clock()), pool.files());
+    fn attached_services(&self) -> AttachedServices {
+        let Some(pool) = self.shared.pool.get().and_then(Weak::upgrade) else { return AttachedServices::default() };
+        let services = AttachedServices { clock: pool.database().map(|database| database.clock()), files: pool.files(), mail: pool.mail() };
         if Arc::strong_count(&pool) == 1 {
             drop_later(&self.shared, pool);
         }

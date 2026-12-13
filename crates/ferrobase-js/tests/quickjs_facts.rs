@@ -339,9 +339,11 @@ fn set_server_natives(ctx: &Ctx<'_>, table: &Rc<RefCell<Vec<String>>>) {
         )
         .unwrap();
     ctx.globals().set("__ferrobaseNative", natives).unwrap();
-    // The module's `files` names four functions that `web/files.js` of the web script defines. The facts do not load
-    // the web script, so these globals stand in for them; no fact calls them.
+    // The module's `files` names four functions that `web/files.js` of the web script defines, and its `mail` names one
+    // that `web/mail.js` defines. The facts do not load the web script, so these globals stand in for them; no fact calls
+    // them.
     ctx.eval::<(), _>("globalThis.filesPut = globalThis.filesGet = globalThis.filesUrl = globalThis.filesDelete = () => {}").unwrap();
+    ctx.eval::<(), _>("globalThis.mailSend = () => {}").unwrap();
 }
 
 /// The entry module of the tests with the product's modules: one registration, and a counter in module state.

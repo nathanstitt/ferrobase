@@ -35,6 +35,7 @@ mod fetch;
 mod files;
 mod jobs;
 mod lease;
+pub mod mail;
 mod migration_step;
 mod pool;
 mod primitives;
