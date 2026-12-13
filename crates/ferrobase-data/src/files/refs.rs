@@ -110,8 +110,10 @@ pub(crate) fn attach_new(
             ));
         }
         let address = collection.to_string();
-        // The reference of the value that this write replaces is still there: the settle frees its file at the commit.
-        conn.prepare_cached("DELETE FROM _file_refs WHERE collection = ?1 AND record = ?2 AND field = ?3")
+        // The reference of the value that this write replaces moves to a mark of its own: it frees the key of the place,
+        // and it still names the file, so no other write of the batch can attach that file again (a file does not move,
+        // ruling 10). The settle frees the file at the commit. The mark starts with `!`, which no field name can.
+        conn.prepare_cached("UPDATE _file_refs SET field = '!' || file WHERE collection = ?1 AND record = ?2 AND field = ?3")
             .and_then(|mut statement| statement.execute(rusqlite::params![address, record, field]))
             .map_err(write_storage)?;
         let inserted = conn
@@ -143,7 +145,7 @@ struct Place {
 
 /// One change of the holder of a file id, from the capture.
 enum Move {
-    Left,
+    Left(Place),
     Came(Place),
 }
 
@@ -173,10 +175,10 @@ fn moves(feed: &Feed<'_>) -> Result<Vec<(String, Move)>, WriteError> {
                     field: field.clone(),
                 })
             };
-            if let Some(Stored::Text(bytes)) = old
+            if let (Some(Stored::Text(bytes)), Some(place)) = (old, place(&change.old))
                 && let Ok(file) = std::str::from_utf8(bytes)
             {
-                found.push((file.to_string(), Move::Left));
+                found.push((file.to_string(), Move::Left(place)));
             }
             if let Some(Stored::Text(bytes)) = new {
                 let place =
@@ -203,10 +205,16 @@ fn names_place(reference: &(String, String, String), place: &Place) -> bool {
     reference.0 == place.collection.to_string() && reference.1 == place.record && reference.2 == place.field
 }
 
+/// True when the reference of `file` is the mark that `attach_new` left at `place` when it replaced the file there.
+fn is_replaced_at(reference: &(String, String, String), file: &str, place: &Place) -> bool {
+    reference.0 == place.collection.to_string() && reference.1 == place.record && reference.2 == format!("!{file}")
+}
+
 /// The settle of a commit (ruling 8), from the capture of the batch. The last move of each file id decides: it left
-/// its place, so its rows go; or it came to a place, so its reference must name that place. A reference that names
-/// another place refuses the batch whatever the order, so that no raw statement can leave a record that holds a file
-/// which a reference of another record names.
+/// its place, so its rows go, but only when its reference names that place (or the mark of a replace there); a stray
+/// value in another field never frees a file that a record holds. Or it came to a place, so its reference must name
+/// that place. A reference that names another place refuses the batch whatever the order, so that no raw statement can
+/// leave a record that holds a file which a reference of another record names.
 pub(crate) fn settle(conn: &Connection, feed: &Feed<'_>, at: i64) -> Result<(), WriteError> {
     if feed.file_fields.is_empty() {
         return Ok(());
@@ -214,7 +222,8 @@ pub(crate) fn settle(conn: &Connection, feed: &Feed<'_>, at: i64) -> Result<(), 
     let mut last: BTreeMap<String, Move> = BTreeMap::new();
     for (file, step) in moves(feed)? {
         if let Move::Came(place) = &step
-            && reference_of(conn, &file)?.is_some_and(|reference| !names_place(&reference, place))
+            && reference_of(conn, &file)?
+                .is_some_and(|reference| !names_place(&reference, place) && !is_replaced_at(&reference, &file, place))
         {
             return Err(only_by_record_write(place));
         }
@@ -222,8 +231,12 @@ pub(crate) fn settle(conn: &Connection, feed: &Feed<'_>, at: i64) -> Result<(), 
     }
     for (file, step) in last {
         match step {
-            Move::Left => {
-                forget(conn, &file, at).map_err(write_storage)?;
+            Move::Left(place) => {
+                let held = reference_of(conn, &file)?
+                    .is_some_and(|reference| names_place(&reference, &place) || is_replaced_at(&reference, &file, &place));
+                if held {
+                    forget(conn, &file, at).map_err(write_storage)?;
+                }
             }
             Move::Came(place) => {
                 if !reference_of(conn, &file)?.is_some_and(|reference| names_place(&reference, &place)) {
@@ -238,9 +251,10 @@ pub(crate) fn settle(conn: &Connection, feed: &Feed<'_>, at: i64) -> Result<(), 
     Ok(())
 }
 
-/// The sweep of references at a start (ruling 26): the count of references that it freed. A reference whose collection
-/// or field is no longer a `file` field, whose record is gone, or whose field holds another value, goes with its file;
-/// `public` of the other files follows the field.
+/// The sweep of references at a start (ruling 26): the count of references that it freed, which is the count of files
+/// freed too, because a file has one reference (`file` is the key). A reference whose collection or field is no longer
+/// a `file` field (a replace mark that no commit settled is such a field), whose record is gone, or whose field holds
+/// another value, goes with its file; `public` of the other files follows the field.
 pub(crate) fn sweep_refs(conn: &Connection, schema: &Schema, now: i64) -> Result<usize, WriteError> {
     let pairs: Vec<(String, String)> = conn
         .prepare_cached("SELECT DISTINCT collection, field FROM _file_refs")

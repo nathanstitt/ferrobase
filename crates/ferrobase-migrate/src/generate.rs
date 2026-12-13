@@ -860,6 +860,10 @@ fn conversion(from: &Kind, to: &Kind, column: &str) -> (String, bool) {
     // json_quote(NULL) is the text 'null': null stays null.
     let quote = format!("CASE WHEN {column} IS NULL THEN NULL ELSE json_quote({column}) END");
     match (from, to) {
+        // A file id with no reference in the tables of files would be a stray value that frees or shows another
+        // user's file (plan ruling 4), so the new column starts null.
+        (File, File) => (copy, false),
+        (_, File) => ("NULL".to_string(), true),
         (_, Other(sql_type)) if sql_type.is_empty() => (copy, true),
         (_, Other(sql_type)) => (cast(sql_type), true),
         (Int | Date | Real, Bool) => (format!("({column} != 0)"), true),
@@ -875,11 +879,8 @@ fn conversion(from: &Kind, to: &Kind, column: &str) -> (String, bool) {
         (Text | Enum(_) | Relation | File, Json) => (quote, false),
         (Other(_), Json) => (quote, true),
         (Other(_), _) => (cast("TEXT"), true),
-        // A file column holds only text of 26 characters (a ULID), so a value of another kind can fail its CHECK.
-        (Int | Date | Bool | Real, File) => (cast("TEXT"), true),
-        (Text | Enum(_) | Json | Relation, File) => (copy, true),
         // Json to json is the same kind, which needs no conversion.
-        (Text | Enum(_) | Json | Relation | File, Text | Enum(_) | Json | Relation | File) => (copy, false),
+        (Text | Enum(_) | Json | Relation | File, Text | Enum(_) | Json | Relation) => (copy, false),
     }
 }
 
@@ -893,7 +894,7 @@ fn conversion(from: &Kind, to: &Kind, column: &str) -> (String, bool) {
 fn inverse(from: &Kind, to: &Kind, column: &str) -> Option<(String, bool)> {
     use Kind::{Enum, File, Json, Relation, Text};
     match (from, to) {
-        (Json, Text | Enum(_) | Relation | File) => {
+        (Json, Text | Enum(_) | Relation) => {
             Some((format!("CASE WHEN json_type({column}) = 'text' THEN {column} ->> '$' ELSE {column} END"), false))
         }
         (Text | Enum(_) | Relation | File, Json) => Some((

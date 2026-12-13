@@ -79,3 +79,19 @@ fn other_options_of_a_file_field_are_no_change() {
     let migration = generate(&shape, &notes(FILE_OTHER), &package(), &Decisions::default()).expect("generate");
     assert!(migration.is_none(), "{migration:?}");
 }
+
+/// Ruling 4: a text value turned into a file id would have no reference, so the new column is null.
+#[test]
+fn a_change_of_kind_into_file_does_not_copy_the_values() {
+    let conn = database(&notes(TEXT));
+    conn.execute("INSERT INTO notes_notes (id, f) VALUES ('n1', '01J00000000000000000000000')", []).expect("insert");
+    let decisions = Decisions::from_args(["--allow-cast", "notes.f", "--allow-lossy", "notes.f"]).expect("flags");
+    let shape = read_shape(&conn).expect("read");
+    let migration = generate(&shape, &notes(FILE), &package(), &decisions).expect("generate").expect("a migration");
+    for statement in &migration.up {
+        conn.execute_batch(statement).unwrap_or_else(|e| panic!("{statement}: {e}"));
+    }
+    let stored: Option<String> = conn.query_row("SELECT f FROM notes_notes WHERE id = 'n1'", [], |row| row.get(0)).expect("row");
+    assert_eq!(stored, None, "the new file column is null");
+    assert_eq!(migration.loses_on_up, ["notes_notes.f"]);
+}

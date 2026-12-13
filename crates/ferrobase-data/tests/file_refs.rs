@@ -2,15 +2,22 @@
 //!
 //! Test rules: no sleep, no poll, no bound on elapsed time. The clock of the database is a `TestClock` that only the test
 //! moves, and the ids and the bytes are fixed texts.
+#[path = "support/before.rs"]
+#[allow(dead_code, reason = "this binary uses a part of the hook support")]
+mod before;
+#[path = "support/scripted.rs"]
+#[allow(dead_code, reason = "this binary uses a part of the hook support")]
+mod scripted;
 mod support;
 
 use std::sync::Arc;
 
 use ferrobase_data::files::{FilePlace, FileRecord, FilesAnswer, FilesOp, NewFile};
 use ferrobase_data::{
-    Authority, CollectionName, Database, Durability, Op, Options, Origin, PackageName, Row, RowId, Schema, SqlValue, TestClock, User,
-    Value, WriteError, test_id, test_user,
+    Authority, CollectionName, Database, Durability, HookTable, Op, Options, Origin, PackageName, Row, RowId, Schema, SqlValue, TestClock,
+    TxReply, TxRequest, User, Value, WriteError, test_id, test_user,
 };
+use scripted::Scripted;
 
 /// The text of the one refusal of ruling 11.
 const ONE_ANSWER: &str = "field \"doc\": no file with this id can be attached here";
@@ -381,4 +388,105 @@ fn a7_the_sweep_of_references() {
     assert_eq!(swept(&fx.db), 1);
     assert!(get(&fx.db, "f_doc").is_none(), "no field names the file any more");
     assert!(get(&fx.db, "f_photo").is_some());
+}
+
+#[test]
+fn b1_a_stray_value_cannot_free_a_file_that_another_record_holds() {
+    let fx = open();
+    let db = &fx.db;
+    let (u1, u2) = (user("u1"), user("u2"));
+    small(db, "victim", "u2");
+    db.write(&u2, vec![insert("notes", "nv", &[("doc", text(&test_id("victim")))])]).unwrap();
+    db.write(&u1, vec![insert("notes", "na", &[])]).unwrap();
+    // A path that no capture sees (a data step, a kind change) leaves the id in a field with no reference.
+    let (stray, note) = (test_id("victim"), test_id("na"));
+    db.with_writer(move |conn| conn.execute("UPDATE app_notes SET photo = ?1 WHERE id = ?2", [stray, note])).unwrap().unwrap();
+    db.write(&u1, vec![set("notes", "na", &[("photo", Value::Null)])]).unwrap();
+    let kept = get(db, "victim").expect("the file that nv holds is not freed");
+    assert_eq!(kept.place, Some(place("notes", "nv", "doc")));
+    assert!(!trash(db).contains(&hash_of("victim")));
+    // The twin: the holder of the reference frees the file.
+    db.write(&u2, vec![set("notes", "nv", &[("doc", Value::Null)])]).unwrap();
+    assert!(get(db, "victim").is_none());
+}
+
+#[test]
+fn b2_a_file_does_not_move_between_records_in_one_batch() {
+    let fx = open();
+    let db = &fx.db;
+    let u1 = user("u1");
+    small(db, "f_a", "u1");
+    small(db, "f_b", "u1");
+    db.write(&u1, vec![insert("notes", "n1", &[("doc", text(&test_id("f_a")))])]).unwrap();
+    let (message, field) =
+        refused(db.write(
+            &u1,
+            vec![set("notes", "n1", &[("doc", text(&test_id("f_b")))]), insert("notes", "n2", &[("doc", text(&test_id("f_a")))])],
+        ));
+    assert_eq!(field.as_deref(), Some("doc"));
+    assert_eq!(message, ONE_ANSWER);
+    assert_eq!(get(db, "f_a").expect("the file").place, Some(place("notes", "n1", "doc")));
+    assert_eq!(refs(db), 1);
+    // The twin: the change alone commits and frees the first file.
+    db.write(&u1, vec![set("notes", "n1", &[("doc", text(&test_id("f_b")))])]).unwrap();
+    assert!(get(db, "f_a").is_none());
+    assert_eq!(get(db, "f_b").expect("the file").place, Some(place("notes", "n1", "doc")));
+}
+
+#[test]
+fn b3_full_authority_is_held_to_the_limits_of_the_field() {
+    let fx = open();
+    let db = &fx.db;
+    upload(db, "f_big", Some("u2"), 11, "text/plain");
+    upload(db, "f_png", None, 3, "image/png");
+    db.write_as(&Authority::Full, vec![insert("notes", "n1", &[])]).unwrap();
+    let (message, _) = refused(db.write_as(&Authority::Full, vec![set("notes", "n1", &[("doc", text(&test_id("f_big")))])]));
+    assert!(message.contains("10 bytes"), "{message}");
+    let (message, _) = refused(db.write_as(&Authority::Full, vec![set("notes", "n1", &[("doc", text(&test_id("f_png")))])]));
+    assert!(message.contains("text/plain"), "{message}");
+    assert_eq!(refs(db), 0);
+}
+
+#[test]
+fn b4_a_refused_attach_in_a_transaction_leaves_no_reference_and_the_transaction_goes_on() {
+    let fx = open();
+    let db = &fx.db;
+    let u1 = user("u1");
+    small(db, "f_other", "u2");
+    small(db, "f_mine", "u1");
+    let (session, _) = Scripted::boxed(HookTable::default(), Vec::new());
+    let tx = db.transaction(origin(), session).unwrap();
+    let write = |ops: Vec<Op>| TxRequest::Write { authority: Authority::User(u1.clone()), ops };
+    assert!(matches!(tx.request(write(vec![insert("notes", "n1", &[])])), TxReply::Written(_)));
+    match tx.request(write(vec![set("notes", "n1", &[("doc", text(&test_id("f_other")))])])) {
+        TxReply::Failed(error) => assert_eq!(error.code, "invalid_row"),
+        other => panic!("expected a failure, got {other:?}"),
+    }
+    assert!(matches!(tx.request(write(vec![set("notes", "n1", &[("doc", text(&test_id("f_mine")))])])), TxReply::Written(_)));
+    assert!(matches!(tx.request(TxRequest::Commit { key: None }), TxReply::Committed(_)));
+    assert_eq!(refs(db), 1);
+    assert_eq!(get(db, "f_other").expect("the file").attached_at, None);
+    assert_eq!(get(db, "f_mine").expect("the file").place, Some(place("notes", "n1", "doc")));
+}
+
+#[test]
+fn b5_a_before_hook_that_sets_a_file_field_is_checked_with_the_authority_of_the_op() {
+    let fx = open();
+    let db = &fx.db;
+    let u1 = user("u1");
+    small(db, "f_other", "u2");
+    small(db, "f_mine", "u1");
+    let notes = [name("notes")];
+    let sets = |file: &'static str| -> before::Hook {
+        Box::new(move |mut record| {
+            record.insert("doc".into(), text(&test_id(file)));
+            Ok(record)
+        })
+    };
+    let (message, field) = refused(before::write(db, &u1, None, &notes, vec![insert("notes", "n1", &[])], sets("f_other")));
+    assert_eq!(field.as_deref(), Some("doc"));
+    assert_eq!(message, ONE_ANSWER);
+    assert_eq!(refs(db), 0);
+    before::write(db, &u1, None, &notes, vec![insert("notes", "n1", &[])], sets("f_mine")).unwrap();
+    assert_eq!(get(db, "f_mine").expect("the file").place, Some(place("notes", "n1", "doc")));
 }
