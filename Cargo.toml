@@ -200,6 +200,9 @@ opt-level = 3
 [profile.dev.package.sha2]
 opt-level = 3
 
+[profile.dev.package."*"]
+opt-level = 1
+
 [profile.release]
 debug = false
 # Thin LTO: most of the size and speed of fat LTO at a fraction of its link time. No `panic = "abort"`:
