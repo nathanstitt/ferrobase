@@ -688,6 +688,9 @@ fn the_readme_names_each_error_code_of_server_code() {
         "forbidden_sql",
         "unknown_job",
         "transaction_closed",
+        "too_large",
+        "upload_cut",
+        "conflict",
     ] {
         assert!(part.contains(&format!("`{code}`")), "the section does not name the code {code}");
     }
@@ -820,4 +823,12 @@ fn the_readme_has_a_files_section() {
     ] {
         assert!(section.contains(needle), "the section \"Files\" does not name {needle}");
     }
+    // `files.put` of a body over the limit gives `too_large` (ferrobase-js `files.rs`), not the code of the slots.
+    let put = section.split("- `files.put(").nth(1).and_then(|rest| rest.split("\n- ").next()).expect("the item of files.put");
+    assert!(put.contains("`too_large`") && put.contains("`upload_cut`"), "{put}");
+    // The example attaches to `cover`, which the schema example limits to `image/*`: the file it puts is an image.
+    let (_, example) = section.split_once("### Files in server code").expect("the part of server code");
+    let block = example.split("```ts\n").nth(1).and_then(|rest| rest.split("```").next()).expect("the example");
+    assert!(section.contains("cover: file({ types: ['image/*']"), "the schema example changed: check the example of files.put");
+    assert!(block.contains("{ cover: stored.id }") && block.contains("type: 'image/"), "{block}");
 }

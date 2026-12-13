@@ -2007,14 +2007,14 @@ The export `files` of `ferrobase:server` acts with full authority. A call has no
 ```ts
 import { db, files } from 'ferrobase:server'
 
-export async function saveReport(id: string, text: string): Promise<string> {
-    const stored = await files.put(text, { name: 'report.txt', type: 'text/plain' })
+export async function saveCover(id: string, png: Uint8Array): Promise<string> {
+    const stored = await files.put(png, { name: 'cover.png', type: 'image/png' })
     await db.update('notes/notes', id, { cover: stored.id })
     return files.url(stored.id, { minutes: 10 })
 }
 ```
 
-- `files.put(body, { name, type })` takes a string, bytes, a `Blob` or a `ReadableStream`. It answers `{id, size, type, name, createdAt}`. The same limits apply as for an upload (`files.maxUploadMb`), and the process shares the slots of `files.uploads`. A call past a limit throws `limit_exceeded`.
+- `files.put(body, { name, type })` takes a string, bytes, a `Blob` or a `ReadableStream`. It answers `{id, size, type, name, createdAt}`. The same limits apply as for an upload, and the process shares the slots of `files.uploads`. A body over `files.maxUploadMb` throws `too_large`. A stream that fails before its end throws `upload_cut`. A call when all upload slots are in use, or when the call has too many files and fetches open, throws `limit_exceeded`. The server finds the type in the bytes, so the file must have the type that the field takes (the example puts PNG bytes in `cover`, which takes `image/*`).
 - `files.get(id)` answers `{file, body}`, with `body` a `ReadableStream`. Read it to its end or cancel it. An id with no file gives `not_found`.
 - `files.url(id, { minutes })` gives a signed URL for 1 to 10 080 minutes (default `files.urlMinutes`). A file in a `public` field gets its plain URL, with no end, also when you give `minutes`.
 - `files.delete(id)` gives `true` for a file that no record holds. It gives `conflict` for an attached file and `not_found` for no file.
@@ -2206,7 +2206,7 @@ A route is a function of server code that answers an HTTP request below `/api/ap
 
 When a hook passes its limit, the client write gets `hook_timeout`. When a write cannot get a write runtime in time, it gets `server_busy`, and the client sends it again. The memory limit ends the call: a hook gives `server_error`, and a job run fails. Part "The memory limit of server code is not exact" says what the limit counts.
 
-The other codes of a call in server code are `unavailable_here` (the call does not work in this place: at load, `sql` on `db.as(user)`, the global `db` in a route, a guard that uses `kv`, and `fetch`, the timers and the body streams while a transaction is open or in a hook), `forbidden_sql` (the authorizer refused a raw statement), `unknown_job` (`jobs.enqueue` of a name that no `jobs.define` made), `transaction_closed` (a call on a `tx` after its transaction ended) and `limit_exceeded` (a call has more than 1,024 timers in flight, more than 8 fetches open, or more than 16 outgoing body streams). A `fetch` that fails rejects with a `TypeError`, as the web standard says, and its `cause` has the code (`egress_refused`, `network` and others). `egress_refused` and `network` differ, so server code can learn whether an inside DNS name resolves to a private address.
+The other codes of a call in server code are `unavailable_here` (the call does not work in this place: at load, `sql` on `db.as(user)`, the global `db` in a route, a guard that uses `kv`, and `fetch`, the timers and the body streams while a transaction is open or in a hook), `forbidden_sql` (the authorizer refused a raw statement), `unknown_job` (`jobs.enqueue` of a name that no `jobs.define` made), `transaction_closed` (a call on a `tx` after its transaction ended), `limit_exceeded` (a call has more than 1,024 timers in flight, more than 8 fetches open, or more than 16 outgoing body streams; or `files.put` finds no free upload slot), `too_large` (a body of `files.put` over `files.maxUploadMb`), `upload_cut` (a body of `files.put` that did not end) and `conflict` (`files.delete` of a file that a record holds). A `fetch` that fails rejects with a `TypeError`, as the web standard says, and its `cause` has the code (`egress_refused`, `network` and others). `egress_refused` and `network` differ, so server code can learn whether an inside DNS name resolves to a private address.
 
 ### Jobs
 
