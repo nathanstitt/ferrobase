@@ -88,6 +88,23 @@ pub struct FileRecord {
     pub place: Option<FilePlace>,
 }
 
+impl FilePlace {
+    /// True when the place is the mark of a replace (its field starts with `!`): no record holds the file there.
+    #[must_use]
+    pub fn is_mark(&self) -> bool {
+        self.field.starts_with('!')
+    }
+}
+
+impl FileRecord {
+    /// True when a public field of a record holds the file, so anyone may read it with no signature. A file whose place is
+    /// a replace mark is held by no record: it is not public, whatever its flag says.
+    #[must_use]
+    pub fn is_public_and_held(&self) -> bool {
+        self.public && self.place.as_ref().is_some_and(|place| !place.is_mark())
+    }
+}
+
 /// One operation on the tables of files.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FilesOp {

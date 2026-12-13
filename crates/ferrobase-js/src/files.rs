@@ -269,7 +269,7 @@ fn url(files: Arc<Files>, json: &Value) -> Result<Work, String> {
             Ok(None) => return error_message("not_found", "no file has this id"),
             Err(error) => return refusal(&error),
         };
-        let made = if record.public && record.attached_at.is_some() {
+        let made = if record.is_public_and_held() {
             files.url(&id, None)
         } else {
             match url_end(&files, minutes) {

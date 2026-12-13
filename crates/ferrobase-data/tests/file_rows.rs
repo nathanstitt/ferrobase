@@ -5,8 +5,8 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use ferrobase_data::files::{FileRecord, FilesAnswer, FilesOp, NewFile};
-use ferrobase_data::{Database, Durability, Options, Origin, PackageName, Schema, TestClock, test_id};
+use ferrobase_data::files::{FilePlace, FileRecord, FilesAnswer, FilesOp, NewFile};
+use ferrobase_data::{CollectionName, Database, Durability, Options, Origin, PackageName, RowId, Schema, TestClock, test_id};
 
 const SCHEMA: &str = r#"{"formatVersion": 6, "collections": {}}"#;
 
@@ -180,4 +180,33 @@ fn r6_raw_sql_cannot_reach_the_tables() {
         let error = fx.db.sql(origin(), text, &[]).unwrap_err();
         assert_eq!(error.code, "forbidden_sql", "{text}: {}", error.message);
     }
+}
+
+/// One rule for "a public file that a record holds" (final review of 1e-2, finding 6): the HTTP routes and `files.url`
+/// of server code both ask it. A place that is a replace mark holds nothing, whatever the flag and the attach time say.
+#[test]
+fn r7_a_public_file_is_one_that_a_public_field_of_a_record_holds() {
+    let place = |field: &str| FilePlace {
+        collection: CollectionName::parse("app/notes").unwrap(),
+        record: RowId::from(test_id("n1")),
+        field: field.into(),
+    };
+    let record = |public: bool, attached_at: Option<i64>, place: Option<FilePlace>| FileRecord {
+        id: test_id("f1"),
+        hash: "a".repeat(64),
+        size: 1,
+        file_type: "text/plain".into(),
+        name: "a.txt".into(),
+        owner: None,
+        public,
+        created_at: NOW,
+        attached_at,
+        place,
+    };
+    assert!(record(true, Some(NOW), Some(place("photo"))).is_public_and_held());
+    assert!(!record(false, Some(NOW), Some(place("photo"))).is_public_and_held(), "a private field");
+    assert!(!record(true, None, None).is_public_and_held(), "no place");
+    let mark = format!("!photo:{}", test_id("f1"));
+    assert!(place(&mark).is_mark());
+    assert!(!record(true, Some(NOW), Some(place(&mark))).is_public_and_held(), "a mark holds nothing");
 }

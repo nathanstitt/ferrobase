@@ -27,7 +27,7 @@ use ferrobase_auth::http::guard::{INSECURE_TRANSPORT, forwarded_for};
 use ferrobase_auth::http::{PlainHttpPeers, TlsTransport};
 use ferrobase_auth::secrets::MacLabel;
 use ferrobase_auth::service::Auth;
-use ferrobase_data::files::{ByteRange, FilePlace, FileRecord, FileUrlKey, Files, PutError, PutFile, UrlRefusal, check_name, inline_type};
+use ferrobase_data::files::{ByteRange, FileRecord, FileUrlKey, Files, PutError, PutFile, UrlRefusal, check_name, inline_type};
 use ferrobase_data::{Clock, CollectionName, Database, DbError, QueryError, RowId, User, Value, is_ulid};
 use ferrobase_js::CHUNK_BYTES;
 use futures_util::StreamExt;
@@ -444,11 +444,11 @@ fn signed_urls(files: &Files, user: &User, ids: &[String], end: i64) -> Result<s
             }
             continue;
         };
-        if is_mark(place) {
+        if record.is_public_and_held() {
+            signed.insert(record.id.clone(), url_of(files, &record.id, None)?);
             continue;
         }
-        if record.public {
-            signed.insert(record.id.clone(), url_of(files, &record.id, None)?);
+        if place.is_mark() {
             continue;
         }
         let held = Held { file: record.id.clone(), record: place.record.to_string(), field: place.field.clone() };
@@ -516,7 +516,7 @@ pub(crate) async fn can_read(database: &Arc<Database>, user: &User, record: &Fil
     let Some(place) = record.place.as_ref() else {
         return Ok(record.owner.as_ref() == Some(&user.id));
     };
-    if is_mark(place) {
+    if place.is_mark() {
         return Ok(false);
     }
     let (database, user, place, file) = (database.clone(), user.clone(), place.clone(), record.id.clone());
@@ -544,10 +544,6 @@ impl std::fmt::Display for ReadFault {
             ReadFault::Task => formatter.write_str("the task panicked or was cancelled"),
         }
     }
-}
-
-fn is_mark(place: &FilePlace) -> bool {
-    place.field.starts_with('!')
 }
 
 /// How the caller got to the file.
@@ -635,11 +631,11 @@ async fn bearer_read(
     let Some(token) = bearer(headers)? else {
         let record = row_of(files, id).await?.ok_or_else(|| Box::new(not_found()))?;
         // No bearer and no signature: only a file that a public field holds.
-        return if record.public && held(&record) { Ok((record, Access::Anonymous)) } else { Err(Box::new(not_found())) };
+        return if record.is_public_and_held() { Ok((record, Access::Anonymous)) } else { Err(Box::new(not_found())) };
     };
     let identity = caller_with(service.caller.as_ref(), &token, &parts.method).await?;
     let record = row_of(files, id).await?.ok_or_else(|| Box::new(not_found()))?;
-    if record.public && held(&record) {
+    if record.is_public_and_held() {
         return Ok((record, Access::Bearer));
     }
     match can_read(files.database(), &identity.user, &record).await {
@@ -647,11 +643,6 @@ async fn bearer_read(
         Ok(false) => Err(Box::new(not_found())),
         Err(fault) => Err(Box::new(server_error(id, &format!("the record that holds the file could not be read: {fault}")))),
     }
-}
-
-/// Whether a record holds the file (a mark of a replace does not).
-fn held(record: &FileRecord) -> bool {
-    record.place.as_ref().is_some_and(|place| !is_mark(place))
 }
 
 /// The row of a file, read on a blocking thread.
@@ -668,7 +659,7 @@ async fn row_of(files: &Arc<Files>, id: &str) -> Result<Option<FileRecord>, Box<
 const YEAR_SECONDS: i64 = 31_536_000;
 
 fn cache_control(record: &FileRecord, access: &Access, now_ms: i64) -> String {
-    if record.public && held(record) {
+    if record.is_public_and_held() {
         return format!("public, max-age={YEAR_SECONDS}, immutable");
     }
     match access {
