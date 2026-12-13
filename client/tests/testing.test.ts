@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process'
-import { cpSync, mkdtempSync, rmSync, symlinkSync } from 'node:fs'
+import { chmodSync, cpSync, mkdtempSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { afterAll, afterEach, beforeAll, expect, it } from 'vitest'
@@ -71,12 +71,55 @@ it('jobs.idle waits for a delayed job after clock.advance', async () => {
     expect(await mark(server, 'j1')).toBe('done')
 })
 
+// The requests that the test sends while the gate of the hook is closed (a count, not a time).
+const PROBES_WHILE_GATED = 200
+
 it('hooks.settled waits for an after hook', async () => {
     const server = await start()
     const written = await server.fetch('/api/app/write/w1', { method: 'POST' })
     expect(await written.json()).toEqual({ written: true })
-    await server.hooks.settled()
+    // The hook is running (and waits at its gate, which only the test opens) once it has set its `started` mark.
+    while ((await mark(server, 'started-w1')) === null) {
+        // Not yet.
+    }
+    let answered = false
+    const settled = server.hooks.settled().then(() => {
+        answered = true
+    })
+    for (let probe = 0; probe < PROBES_WHILE_GATED; probe++) await mark(server, 'started-w1')
+    expect(answered, 'settled answered while the hook waits at its gate').toBe(false)
+    const opened = await server.fetch('/api/app/open/w1', { method: 'POST' })
+    expect(await opened.json()).toEqual({ opened: true })
+    await settled
     expect(await mark(server, 'w1')).toBe('done')
+})
+
+it('a server that the test leaves running gets SIGTERM at the exit of the test process and removes its data directory', async () => {
+    const tmp = mkdtempSync(join(tmpdir(), 'ferrobase-leave-'))
+    try {
+        // The script starts a server and ends its process at once; the server is not stopped by the script.
+        execFileSync(process.execPath, [join(import.meta.dirname, 'fixtures/harness/leave-running.ts'), app, web], {
+            env: { ...process.env, TMPDIR: tmp },
+            stdio: ['ignore', 'ignore', 'inherit'],
+        })
+        await expect.poll(() => readdirSync(tmp)).toEqual([])
+    } finally {
+        rmSync(tmp, { recursive: true, force: true })
+    }
+})
+
+it('stop rejects when the server exits with a failure, with what it wrote to stderr', async () => {
+    const stub = join(root, 'failing-server.sh')
+    writeFileSync(stub, '#!/bin/sh\necho \'{"event":"ready","url":"http://127.0.0.1:1"}\'\ncat > /dev/null\necho boom >&2\nexit 3\n')
+    chmodSync(stub, 0o755)
+    const real = process.env.FERROBASE_BIN
+    process.env.FERROBASE_BIN = stub
+    try {
+        const server = await startServer({ app })
+        await expect(server.stop()).rejects.toThrow(/code 3.*boom/s)
+    } finally {
+        process.env.FERROBASE_BIN = real
+    }
 })
 
 it('stop ends the child', async () => {

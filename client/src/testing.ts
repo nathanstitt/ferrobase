@@ -26,30 +26,41 @@ export interface TestServer {
     stop(): Promise<void>
 }
 
-// A test run must not leave a server behind, also when it is killed.
+// A test run must not leave a server behind. SIGTERM is its orderly stop: the server closes its database and removes its
+// temporary data directory (SIGKILL would leave the directory).
 const running = new Set<ChildProcess>()
 process.on('exit', () => {
-    for (const child of running) child.kill('SIGKILL')
+    for (const child of running) child.kill('SIGTERM')
 })
+
+/** How the child ended. */
+interface Exit {
+    code: number | null
+    signal: NodeJS.Signals | null
+}
+
+/** The end of the stderr that `launch` keeps, for the message of a failure. */
+const STDERR_TAIL = 8192
 
 function isReady(event: unknown): event is { event: 'ready'; url: string } {
     return typeof event === 'object' && event !== null && 'event' in event && event.event === 'ready' && 'url' in event && typeof event.url === 'string'
 }
 
 /** The child: its url, once it printed the ready line. A child that exits before it rejects with what it wrote to stderr. */
-function launch(binary: string, args: string[]): Promise<{ child: ChildProcess; url: string; exited: Promise<void> }> {
+function launch(binary: string, args: string[]): Promise<{ child: ChildProcess; url: string; exited: Promise<Exit>; stderr: () => string }> {
     const child = spawn(binary, args, { stdio: ['pipe', 'pipe', 'pipe'] })
     running.add(child)
-    const exited = new Promise<void>((resolveExit) => {
-        child.once('close', () => {
+    const exited = new Promise<Exit>((resolveExit) => {
+        child.once('close', (code, signal) => {
             running.delete(child)
-            resolveExit()
+            resolveExit({ code, signal })
         })
     })
+    // Only the tail: a server with a verbose log must not grow the memory of a long test file.
     let stderr = ''
     child.stderr?.setEncoding('utf8')
     child.stderr?.on('data', (chunk: string) => {
-        stderr += chunk
+        stderr = (stderr + chunk).slice(-STDERR_TAIL)
     })
     return new Promise((resolveStart, rejectStart) => {
         child.once('error', (error) => rejectStart(new Error(`cannot run ${binary}: ${error.message}`)))
@@ -68,7 +79,7 @@ function launch(binary: string, args: string[]): Promise<{ child: ChildProcess; 
             } catch {
                 return
             }
-            if (isReady(event)) resolveStart({ child, url: event.url, exited })
+            if (isReady(event)) resolveStart({ child, url: event.url, exited, stderr: () => stderr })
         })
     })
 }
@@ -90,7 +101,7 @@ export async function startServer(options: { app: string; prebuilt?: string }): 
     const binary = process.env.FERROBASE_BIN ?? 'ferrobase'
     const args = ['test-server', '--app', options.app]
     if (options.prebuilt !== undefined) args.push('--prebuilt', options.prebuilt)
-    const { child, url, exited } = await launch(binary, args)
+    const { child, url, exited, stderr } = await launch(binary, args)
     return {
         url,
         fetch: (path, init) => fetch(new URL(path, url), init),
@@ -115,7 +126,8 @@ export async function startServer(options: { app: string; prebuilt?: string }): 
         },
         async stop() {
             child.stdin?.end()
-            await exited
+            const { code, signal } = await exited
+            if (code !== 0) throw new Error(`ferrobase test-server did not stop in order (code ${code}, signal ${signal}): ${stderr().trim()}`)
         },
     }
 }

@@ -30,9 +30,24 @@ routes.post(
     { public: true }
 )
 
-// The hook waits for a timer first: a test that reads the mark with no wait for the hook sees `null`.
+// The gate of the hook below: the test opens it, so that the hook runs for as long as the test wants and no time is in
+// the proof.
+routes.post(
+    '/open/:name',
+    async (_request, ctx) => {
+        await kv.set(`mark:gate-${ctx.params.name}`, 'open')
+        return Response.json({ opened: true })
+    },
+    { public: true }
+)
+
+// The hook says that it runs (`mark:started-<name>`), waits at its gate, then sets its mark. Each read of the gate is a
+// request to the server, so the wait is a loop of requests with no timer.
 hooks.after('kinds/words', 'create', async ({ record }) => {
-    await new Promise((resolve) => setTimeout(resolve, 300))
+    await kv.set(`mark:started-${record.user}`, 'yes')
+    while ((await kv.get(`mark:gate-${record.user}`)) === null) {
+        // The gate is closed.
+    }
     await kv.set(`mark:${record.user}`, 'done')
 })
 

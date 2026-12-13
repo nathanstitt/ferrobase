@@ -5,9 +5,11 @@
 //! and the control routes below `/_test/`. The control router is merged only when `Settings::harness` is set, and only
 //! [`run`] sets it: `serve` and `dev` have none of the routes.
 use std::{
+    fs::Permissions,
     future::Future,
     net::{IpAddr, SocketAddr},
-    path::PathBuf,
+    os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
+    path::{Path, PathBuf},
     pin::Pin,
     sync::{Arc, Weak},
 };
@@ -24,6 +26,7 @@ use axum::{
 use ferrobase_data::ShiftedClock;
 use ferrobase_js::{Cron, Jobs, Pool};
 use ferrobase_sync::head_timeout::Peer;
+use futures_util::FutureExt;
 use serde::Deserialize;
 use serde_json::json;
 
@@ -35,16 +38,19 @@ pub trait Control: Send + Sync {
     fn settled(&self) -> Pin<Box<dyn Future<Output = ()> + Send>>;
     /// Resolves when no schedule is due, no job runs and no job is due.
     fn jobs_idle(&self) -> Pin<Box<dyn Future<Output = ()> + Send>>;
-    /// Moves the clock forward and gives the time now, in milliseconds since the Unix epoch.
-    fn advance(&self, by_ms: i64) -> i64;
+    /// Moves the clock forward and gives the time now, in milliseconds since the Unix epoch; `None` (and the clock does not
+    /// move) when the time would overflow.
+    fn advance(&self, by_ms: i64) -> Option<i64>;
 }
 
 /// What `serve` takes of the harness.
+///
+/// Only this module can make one ([`run`]), so no library caller can put the control routes on a real data directory.
 #[derive(Debug, Clone)]
 pub struct Harness {
     /// The clock of the writer, so of the jobs, the cron and the timers. The limits of the hooks and of the calls stay on
     /// real time (ruling 27).
-    pub clock: Arc<ShiftedClock>,
+    pub(crate) clock: Arc<ShiftedClock>,
 }
 
 /// The arguments of `ferrobase test-server`.
@@ -66,8 +72,10 @@ pub struct TestServerArgs {
 pub async fn run(args: TestServerArgs) -> anyhow::Result<()> {
     let data = tempfile::Builder::new()
         .prefix("ferrobase-test-server-")
+        .permissions(Permissions::from_mode(0o700))
         .tempdir()
         .context("cannot make the temporary data directory of the test server")?;
+    private_database_files(data.path()).context("cannot make the database files of the test server private")?;
     let signals = crate::stop_signal().context("cannot catch SIGTERM and SIGINT")?;
     let stop = async move {
         tokio::select! {
@@ -105,14 +113,24 @@ pub async fn run(args: TestServerArgs) -> anyhow::Result<()> {
     }
 }
 
+/// Makes `<data>/db` (0700) and its database file `data.sqlite` (empty, 0600) before the database opens: SQLite gives the
+/// WAL and the shared memory file the mode of the database file, so no file of the database is readable by others, whatever
+/// the umask is.
+fn private_database_files(data: &Path) -> std::io::Result<()> {
+    let db = data.join("db");
+    std::fs::DirBuilder::new().mode(0o700).create(&db)?;
+    std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(db.join("data.sqlite"))?;
+    Ok(())
+}
+
 /// Resolves at the end of stdin (the test that started the server is gone or has closed the pipe), or when a read fails.
 async fn stdin_ended() {
     // Whatever arrives on stdin is dropped: the pipe is only the lifetime of the server.
     let _ = tokio::io::copy(&mut tokio::io::stdin(), &mut tokio::io::sink()).await;
 }
 
-/// The real target of the control routes. The job runner and the scheduler are weak: their drop stops them, before the
-/// database closes, and a request that waits must not keep them.
+/// The real target of the control routes. The job runner and the scheduler are weak, so that an idle server stops them (their
+/// drop) before the database closes; a request that waits for them holds them until it answers.
 pub(crate) struct Running {
     pub(crate) pool: Arc<Pool>,
     pub(crate) jobs: Weak<Jobs>,
@@ -127,24 +145,44 @@ impl Control for Running {
 
     fn jobs_idle(&self) -> Pin<Box<dyn Future<Output = ()> + Send>> {
         let (jobs, cron) = (self.jobs.clone(), self.cron.clone());
-        // A fire of a schedule adds a job, and a job can add a job: the schedules first, then the jobs. A task that ended
-        // with the server ends the wait. A request holds its task until it answers, so a stop that comes while a test
-        // still waits stops the runner at the end of that request.
+        // A task that ended with the server ends the wait. A request holds the tasks until it answers, so a stop that comes
+        // while a test still waits stops the runner at the end of that request.
         Box::pin(async move {
-            let cron = cron.upgrade();
-            if let Some(cron) = &cron {
-                cron.idle().await;
-            }
-            let jobs = jobs.upgrade();
-            if let Some(jobs) = &jobs {
-                jobs.idle().await;
+            let (Some(cron), Some(jobs)) = (cron.upgrade(), jobs.upgrade()) else { return };
+            if !until_quiet(|| cron.idle(), || jobs.idle(), IDLE_ROUNDS).await {
+                tracing::warn!(
+                    rounds = IDLE_ROUNDS,
+                    "/_test/jobs-idle: jobs or schedules were still pending after the last round; it answers anyway"
+                );
             }
         })
     }
 
-    fn advance(&self, by_ms: i64) -> i64 {
+    fn advance(&self, by_ms: i64) -> Option<i64> {
         self.clock.advance(by_ms)
     }
+}
+
+/// The most rounds that `/_test/jobs-idle` waits (`until_quiet`).
+const IDLE_ROUNDS: usize = 16;
+
+/// Waits until no job and no schedule is pending. A round waits for the schedules, then for the jobs (a fire of a schedule
+/// adds a job, and a job can add a job), then checks the schedules once more without waiting: a schedule that came due
+/// while the jobs ran (real time moves on) makes another round. `true` when a check found them quiet, `false` after
+/// `rounds` rounds that did not.
+async fn until_quiet<C: Future<Output = ()>, J: Future<Output = ()>>(
+    mut cron: impl FnMut() -> C,
+    mut jobs: impl FnMut() -> J,
+    rounds: usize,
+) -> bool {
+    for _ in 0..rounds {
+        cron().await;
+        jobs().await;
+        if cron().now_or_never().is_some() {
+            return true;
+        }
+    }
+    false
 }
 
 /// The control routes, all `POST` with a JSON body: `/_test/settled` and `/_test/jobs-idle` answer `{}` when they hold,
@@ -225,7 +263,13 @@ async fn clock(State(control): State<Arc<dyn Control>>, Json(body): Json<ClockBo
         let error = json!({"error": {"code": "bad_request", "message": "advanceMs is 0 or more: the clock never moves back"}});
         return (StatusCode::BAD_REQUEST, Json(error)).into_response();
     }
-    Json(json!({"now": control.advance(body.advance_ms)})).into_response()
+    match control.advance(body.advance_ms) {
+        Some(now) => Json(json!({"now": now})).into_response(),
+        None => {
+            let error = json!({"error": {"code": "bad_request", "message": "advanceMs would overflow the clock: it did not move"}});
+            (StatusCode::BAD_REQUEST, Json(error)).into_response()
+        }
+    }
 }
 
 #[cfg(test)]
@@ -234,9 +278,39 @@ mod tests {
 
     use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 
-    use super::control_guard;
+    use std::{cell::Cell, future::Future, pin::Pin};
+
+    use super::{control_guard, until_quiet};
 
     const PORT: u16 = 4321;
+
+    type Wait = Pin<Box<dyn Future<Output = ()>>>;
+
+    /// The wait for the jobs loops: a schedule that is due again after the jobs ended (a run that took a minute) makes one
+    /// more round, each round waits for the schedules and then for the jobs, and the loop ends when a check of the schedules
+    /// finds them quiet, or after the bound of rounds (then it says so).
+    #[tokio::test]
+    async fn the_wait_for_the_jobs_loops_until_the_schedules_are_quiet_in_a_bounded_number_of_rounds() {
+        // Each round calls `cron` twice: to wait, and to check at once. The check is not ready in the first `due` rounds.
+        let run = |due: usize| async move {
+            let calls = Cell::new(0_usize);
+            let rounds = Cell::new(0_usize);
+            let cron = || -> Wait {
+                calls.set(calls.get() + 1);
+                let checking = calls.get().is_multiple_of(2);
+                if checking && calls.get() / 2 <= due { Box::pin(std::future::pending()) } else { Box::pin(async {}) }
+            };
+            let jobs = || -> Wait {
+                rounds.set(rounds.get() + 1);
+                Box::pin(async {})
+            };
+            let quiet = until_quiet(cron, jobs, 4).await;
+            (quiet, rounds.get())
+        };
+        assert_eq!(run(0).await, (true, 1), "quiet at the first check");
+        assert_eq!(run(2).await, (true, 3), "a schedule due after the jobs makes another round");
+        assert_eq!(run(10).await, (false, 4), "the bound ends the loop and says that it was not quiet");
+    }
 
     fn headers(host: Option<&str>, content_type: Option<&str>) -> HeaderMap {
         let mut headers = HeaderMap::new();

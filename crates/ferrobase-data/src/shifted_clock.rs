@@ -41,11 +41,19 @@ impl ShiftedClock {
 
     /// Moves the clock forward by `by_ms` (a negative number moves nothing) and returns the time now, in milliseconds
     /// since the Unix epoch.
-    pub fn advance(&self, by_ms: i64) -> i64 {
+    ///
+    /// `None` when the offset or the time now would overflow an `i64`: the clock does not move, so it never wraps back.
+    pub fn advance(&self, by_ms: i64) -> Option<i64> {
         let by = by_ms.max(0);
-        let before = self.0.offset.fetch_add(by, Ordering::SeqCst);
+        let system = SystemClock.now_ms();
+        let moved = self.0.offset.try_update(Ordering::SeqCst, Ordering::SeqCst, |offset| {
+            let next = offset.checked_add(by)?;
+            system.checked_add(next)?;
+            Some(next)
+        });
+        let before = moved.ok()?;
         self.0.moved.send_replace(before.saturating_add(by));
-        self.0.now_ms()
+        Some(self.0.now_ms())
     }
 }
 
@@ -114,16 +122,29 @@ mod tests {
         assert!(pending(&mut near), "a time in the future waits");
         assert!(pending(&mut far));
 
-        let now = clock.advance(60_000);
+        let now = clock.advance(60_000).expect("a small advance fits");
         assert!(now >= start + 60_000, "advance gives the time now: {now} from {start}");
         assert!(clock.now_ms() >= start + 60_000);
         tokio::time::timeout(HANG_GUARD, near).await.expect("the advance ends the sleep that it reaches");
         assert!(pending(&mut far), "an advance short of the time of a sleep does not end it");
 
         let before = clock.now_ms();
-        let after = clock.advance(-5_000);
+        let after = clock.advance(-5_000).expect("nothing moves");
         assert!(after >= before, "the clock does not go back: {before} then {after}");
         let mut past = clock.sleep_until(start);
         assert!(!pending(&mut past), "a time that has passed ends at once");
+    }
+
+    /// An advance that would overflow the offset, or the time now, is refused and moves nothing: the clock only grows.
+    #[test]
+    fn an_advance_that_overflows_is_refused_and_does_not_move_the_clock() {
+        let clock = ShiftedClock::new();
+        assert_eq!(clock.advance(i64::MAX), None, "the time now would overflow");
+        let day = 86_400_000;
+        let first = clock.advance(day).expect("a day fits");
+        assert_eq!(clock.advance(i64::MAX - day), None, "the offset and the system time together overflow");
+        let before = clock.now_ms();
+        assert!(before >= first, "the refused advance did not move the clock back: {first} then {before}");
+        assert!(before - first < day, "the refused advance did not move the clock forward: {first} then {before}");
     }
 }

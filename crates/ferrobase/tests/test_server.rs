@@ -182,14 +182,57 @@ fn the_clock_route_moves_a_delayed_job_to_its_run() {
     assert_eq!(server.get("/api/app/mark/j1")["value"], "done", "the run of the job wrote its row");
 }
 
-/// X3: after a write, `/_test/settled` answers when its `after` hook ended (the hook of the fixture waits for a timer).
+/// The requests that X3 sends while the gate of the hook is closed.
+const PROBES_WHILE_GATED: usize = 200;
+
+/// X3: after a write, `/_test/settled` answers when its `after` hook ended. The hook of the fixture runs until the test
+/// opens its gate, which the test does after it sent `settled`: no time is in the proof.
 #[test]
 fn settled_waits_for_the_after_hook_of_a_write() {
     let tmp = tempfile::tempdir().unwrap();
     let server = start_test_server(tmp.path());
     assert_eq!(server.post("/api/app/write/w1")["written"], true);
-    assert_eq!(server.control("/_test/settled", &json!({})), json!({}));
+    // The hook is running (and waits at its gate) when it has set its `started` mark.
+    while server.get("/api/app/mark/started-w1")["value"].is_null() {}
+    std::thread::scope(|scope| {
+        let settled = scope.spawn(|| server.control("/_test/settled", &json!({})));
+        // The gate is closed, so `settled` has not answered while the server serves this many other requests (a count of
+        // requests, not a time: a `settled` that answers at once has answered by then).
+        for _ in 0..PROBES_WHILE_GATED {
+            server.get("/api/app/mark/started-w1");
+        }
+        assert!(!settled.is_finished(), "settled answered while the hook waits at its gate");
+        assert_eq!(server.post("/api/app/open/w1")["opened"], true);
+        assert_eq!(settled.join().unwrap(), json!({}));
+    });
     assert_eq!(server.get("/api/app/mark/w1")["value"], "done", "the after hook ended before settled answered");
+}
+
+fn mode_of(path: &Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+}
+
+/// M2: the data directory and its `db` directory are 0700, and the key file and each database file (the WAL and its shared
+/// memory file too) 0600. The mode is set, not left to the umask of the machine.
+#[test]
+fn the_temporary_data_directory_and_its_files_are_private() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut server = start_test_server(tmp.path());
+    // A write makes the WAL and its shared memory file.
+    assert_eq!(server.post("/api/app/write/p1")["written"], true);
+    assert_eq!(server.post("/api/app/open/p1")["opened"], true);
+    server.control("/_test/settled", &json!({}));
+    let data = std::fs::read_dir(tmp.path()).unwrap().next().unwrap().unwrap().path();
+    assert_eq!(mode_of(&data), 0o700, "the data directory");
+    assert_eq!(mode_of(&data.join("db")), 0o700, "the database directory");
+    assert_eq!(mode_of(&data.join("server-code.key")), 0o600, "the key file");
+    let files: Vec<_> = std::fs::read_dir(data.join("db")).unwrap().map(|entry| entry.unwrap().path()).collect();
+    assert!(files.iter().any(|file| file.to_string_lossy().ends_with("-wal")), "a write made the WAL: {files:?}");
+    for file in files {
+        assert_eq!(mode_of(&file), 0o600, "{}", file.display());
+    }
+    server.end_stdin();
 }
 
 /// X4: `serve` has none of the control routes.
@@ -200,8 +243,12 @@ fn the_control_routes_are_not_on_serve() {
     let server = start_app_with(&harness.app, data.path(), &["--prebuilt", harness.web.to_str().unwrap()]);
     for path in ["/_test/settled", "/_test/jobs-idle", "/_test/clock"] {
         let answer = ureq::post(&format!("{}{path}", server.url)).set("Content-Type", "application/json").send_string("{\"advanceMs\":1}");
+        // The static-file fallback of `serve` answers a method that is not GET or HEAD with 405 and its `Allow`.
         match answer {
-            Err(ureq::Error::Status(code, _)) => assert!(matches!(code, 404 | 405), "{path}: {code}"),
+            Err(ureq::Error::Status(code, response)) => {
+                assert_eq!(code, 405, "{path}");
+                assert_eq!(response.header("Allow"), Some("GET, HEAD"), "{path}");
+            }
             other => panic!("{path} is not a route of serve: {other:?}"),
         }
     }
@@ -231,8 +278,8 @@ impl Control for Stub {
         Box::pin(async {})
     }
 
-    fn advance(&self, by_ms: i64) -> i64 {
-        1_000 + by_ms
+    fn advance(&self, by_ms: i64) -> Option<i64> {
+        (by_ms != i64::MAX).then(|| 1_000 + by_ms)
     }
 }
 
@@ -289,4 +336,7 @@ async fn the_control_router_refuses_a_peer_that_is_not_loopback_and_a_bad_host_o
     assert_eq!(serde_json::from_str::<Value>(&text).unwrap(), json!({"now": 1_005}));
     let (status, _) = post(port, "/_test/clock", "{\"advanceMs\":-1}", Some(&host), "application/json").await;
     assert_eq!(status, 400, "a negative advance is refused");
+    let overflow = format!("{{\"advanceMs\":{}}}", i64::MAX);
+    let (status, text) = post(port, "/_test/clock", &overflow, Some(&host), "application/json").await;
+    assert_eq!(status, 400, "an advance that overflows the clock is refused: {text}");
 }
