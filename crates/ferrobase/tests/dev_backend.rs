@@ -360,7 +360,7 @@ async fn a_failed_load_keeps_the_files_of_the_last_good_load() {
 
 /// Ruling of the review of Task 13 (M7): with no backend running (a failed load), a path below `/api/app` is `503
 /// server_busy` with `Retry-After` (the backend is on its way), and not `404`. A path below `/api/` that is not `/api/app`
-/// stays `404`.
+/// is the router of auth, which has no backend either: a plain 503.
 #[tokio::test]
 async fn with_no_backend_a_route_path_is_503_server_busy_with_retry_after() {
     let mut h = start().await;
@@ -376,7 +376,8 @@ async fn with_no_backend_a_route_path_is_503_server_busy_with_retry_after() {
         assert_eq!(status, 503, "{path}");
         assert!(headers.contains(&("retry-after".to_string(), "1".to_string())), "{path}: {headers:?}");
     }
-    assert_eq!(h.get("/api/nothing").await.0, 404);
+    // Another path below `/api/` is the router of auth (1c), which a failed load takes out: a plain 503.
+    assert_eq!(h.get("/api/nothing").await.0, 503);
 }
 
 /// Required by the review of Task 20: a stop that fails is `failed` with its message, and the session opens no backend
