@@ -9,6 +9,11 @@
         "serve": "one serve",
         "test:server": "vitest run"
     },
+    "ferrobase": {
+        "auth": {
+            "roles": ["admin", "member"]
+        }
+    },
     "dependencies": {
         "@ferrobase/client": "link:../client",
         "@op-engineering/op-sqlite": "18.2.5",

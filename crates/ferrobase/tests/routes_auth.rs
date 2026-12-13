@@ -63,7 +63,7 @@ impl Scene {
         let bundle = server_code::built_bundle(app.path()).await;
         let schema_json = compiled_schema(app.path()).await;
         // Roles of the tests: `admin` is a role that a role change gives.
-        let auth = TestAuth::start(SettingsPatch::default().app_schema(&schema_json)).await;
+        let auth = TestAuth::start(SettingsPatch::default().app_schema(&schema_json).set("auth.roles", "admin,member")).await;
         let mut schema = Schema::from_compiled(&PackageName::core(), CORE_SCHEMA).unwrap();
         schema.merge(Schema::from_compiled(&PackageName::parse("app").unwrap(), &schema_json).unwrap()).unwrap();
         let settings = PoolSettings {

@@ -507,7 +507,8 @@ async fn odd_inputs_get_a_code() {
     ] {
         assert!(routes.contains(&expected), "{expected:?} in {routes:?}");
     }
-    let auth = TestAuth::start(SettingsPatch::default()).await;
+    // `guest` is the role that the positive control of R43 gives.
+    let auth = TestAuth::start(SettingsPatch::default().set("auth.roles", "guest,member")).await;
     let json_body = |value: Value| serde_json::to_vec(&value).expect("json");
     struct Row {
         what: &'static str,

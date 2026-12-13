@@ -220,8 +220,12 @@ fn cli_create_user_is_idempotent() {
     let again = create(data.path(), "Alice@Example.TEST", "member");
     assert_eq!(again["created"], false);
     assert_eq!(again["user"]["id"], first["user"]["id"]);
-    let other =
-        auth(data.path(), &["create-user", "--email", "alice@example.test", "--role", "admin", "--password-stdin", "--json"], PASSWORD);
+    // The only role of the default settings is `member`, so the other values are another name.
+    let other = auth(
+        data.path(),
+        &["create-user", "--email", "alice@example.test", "--role", "member", "--name", "Another", "--password-stdin", "--json"],
+        PASSWORD,
+    );
     assert_eq!(failed(&other), "conflict");
     let role: String = read_db(data.path()).query_row("SELECT role FROM users", [], |row| row.get(0)).expect("the role");
     assert_eq!(role, "member", "no change");
@@ -877,7 +881,7 @@ fn cli_last_superuser_without_server() {
     let made = |email: &str| {
         ok(&auth(
             data.path(),
-            &["create-user", "--email", email, "--role", "admin", "--superuser", "--password-stdin", "--json"],
+            &["create-user", "--email", email, "--role", "member", "--superuser", "--password-stdin", "--json"],
             &format!("{PASSWORD}\n"),
         ))
     };
