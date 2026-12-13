@@ -703,15 +703,17 @@ impl RuntimeThread {
     /// Gives up the thread: it is not joined, nothing is sent to it again, and the events channel of each of its calls
     /// disconnects.
     fn abandon(&mut self, during: &'static str) {
-        self.mailbox = None;
-        self.thread = None;
-        self.control.disconnect_all();
+        // The count and the event come before the disconnect: a caller that sees its call end by the disconnect then
+        // also sees both. After the disconnect, this thread can be preempted before it logs, while the caller goes on.
         let abandoned = ABANDONED.fetch_add(1, Ordering::SeqCst) + 1;
         tracing::error!(
             during,
             abandoned,
             "runtime_thread_abandoned: the runtime thread did not answer in its limit; it keeps one core busy until the process ends"
         );
+        self.mailbox = None;
+        self.thread = None;
+        self.control.disconnect_all();
     }
 
     /// Evaluates `script` as a global script on the write runtime, under the load limit of the runtime, runs the jobs
