@@ -1867,15 +1867,15 @@ Each limit is a flag of `serve`. The route flags and the `fetch` flags (the last
 | Largest delay before a run of a job | 1 h | `--job-retry-max-ms` |
 | How long a failed job is kept | 7 days | `--failed-job-retention-days` |
 | Route calls at one time | Half of the places of the shared threads. At most 1,000,000 | `--route-calls` |
-| Wait of a route call for a place | 5 s. At most 1 h | `--route-wait-ms` |
-| Body of a route that is not a `stream` route | 1 MiB. At most 1,024 MiB | `--route-body-limit-mb` |
+| Wait of a route call for a place | 5 s. At most 1 minute | `--route-wait-ms` |
+| Body of a route that is not a `stream` route | 1 MiB. At most 256 MiB | `--route-body-limit-mb` |
 | Body of a `stream` route | 1,024 MiB. At most 1,048,576 MiB | `--route-stream-limit-mb` |
 | Call of a `stream` route | 10 min. At most 1 day | `--route-stream-limit-ms` |
-| Range of addresses that `fetch` can reach though it is not public, as a CIDR such as `10.0.0.0/8`. Give the flag again for each range | None. A range that is not a CIDR refuses the start | `--fetch-allow-cidr` |
+| Range of addresses that `fetch` can reach though it is not public, as a CIDR such as `10.0.0.0/8`. Give the flag again for each range | None. A range that is not a CIDR refuses the start, and so does a range of 0 bits (`0.0.0.0/0`, `::/0`). A range that reaches loopback, link-local or a cloud metadata address starts with a warning | `--fetch-allow-cidr` |
 | Fetches in flight for one call | 8. At most 1,000 | `--fetch-calls` |
 | Fetch connections in the process | 256. At most 100,000 | `--fetch-connections` |
 
-Routes, `fetch`, timers, a key-value store, cron and a test harness are in part 3b. A route is a function of server code that answers an HTTP request below `/api/app`. A body over its limit gets 413 (`too_large`). A route call that gets no place in `--route-wait-ms` gets 503 (`server_busy`, with `Retry-After`). `ferrobase dev` gives the same 503 on a path below `/api/app` while no backend runs (after a failed load). `fetch` reaches public addresses only: loopback, private, link-local and the other special ranges are refused, unless `--fetch-allow-cidr` opens the range. The part "Server code: routes, globals, KV, cron, tests" of `client/README.md` has the details.
+A route is a function of server code that answers an HTTP request below `/api/app`. A body over its limit gets 413 (`too_large`). A route call that gets no place in `--route-wait-ms` gets 503 (`server_busy`, with `Retry-After`). `ferrobase dev` gives the same 503 on a path below `/api/app` while no backend runs (after a failed load). `fetch` reaches public addresses only: loopback, private, link-local and the other special ranges are refused, unless `--fetch-allow-cidr` opens the range. The part "Server code: routes, globals, KV, cron, tests" of `client/README.md` has the details.
 
 When a hook passes its limit, the client write gets `hook_timeout`. When a write cannot get a write runtime in time, it gets `server_busy`, and the client sends it again. The memory limit ends the call: a hook gives `server_error`, and a job run fails. Part "The memory limit of server code is not exact" says what the limit counts.
 

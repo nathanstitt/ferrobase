@@ -35,10 +35,10 @@ pub const MAX_AFTER_HOOK_BACKLOG: usize = 10_000_000;
 pub const MAX_JOB_CONCURRENCY: usize = 100_000;
 /// The largest `--route-calls`, also as a default that follows the places.
 pub const MAX_ROUTE_CALLS: usize = 1_000_000;
-/// The largest `--route-wait-ms`: 1 h.
-pub const MAX_ROUTE_WAIT_MS: u64 = 3_600_000;
+/// The largest `--route-wait-ms`: 1 minute (a client stops waiting long before).
+pub const MAX_ROUTE_WAIT_MS: u64 = 60_000;
 /// The largest `--route-body-limit-mb`: the body of a route that is not a `stream` route is held in memory.
-pub const MAX_ROUTE_BODY_LIMIT_MB: usize = 1024;
+pub const MAX_ROUTE_BODY_LIMIT_MB: usize = 256;
 /// The largest `--route-stream-limit-mb`: 1 TiB.
 pub const MAX_ROUTE_STREAM_LIMIT_MB: usize = 1_048_576;
 /// The largest `--route-stream-limit-ms`: 1 day.
@@ -166,6 +166,24 @@ impl ServerCodeSettings {
         routes.limits.stream_call = self.route_stream_limit;
         routes.limits.wait = self.route_wait;
         routes
+    }
+
+    /// Each range of `--fetch-allow-cidr` with what it reaches of loopback, link-local and cloud metadata addresses
+    /// (each kind one time for a range). The start warns for each.
+    #[must_use]
+    pub fn sensitive_ranges(&self) -> Vec<(IpNet, &'static str)> {
+        let mut found = Vec::new();
+        for range in &self.fetch_allow_cidr {
+            let mut kinds: Vec<&'static str> = Vec::new();
+            for (text, what) in SENSITIVE_ADDRESSES {
+                let Ok(sensitive) = text.parse::<IpNet>() else { continue };
+                if (range.contains(&sensitive) || sensitive.contains(range)) && !kinds.contains(&what) {
+                    kinds.push(what);
+                }
+            }
+            found.extend(kinds.into_iter().map(|what| (*range, what)));
+        }
+        found
     }
 
     /// The limits of `fetch`.
@@ -299,10 +317,10 @@ pub struct RouteFlags {
     /// The route calls at one time (default: half of the places of the shared threads, at least 1; at most 1000000).
     #[arg(long, value_name = "N", value_parser = count())]
     pub route_calls: Option<usize>,
-    /// The longest wait of a route call for a place, in ms (default 5000; at most 3600000). Then the answer is 503.
+    /// The longest wait of a route call for a place, in ms (default 5000; at most 60000). Then the answer is 503.
     #[arg(long, value_name = "MS", value_parser = millis())]
     pub route_wait_ms: Option<u64>,
-    /// The largest body of a route that is not a `stream` route, in MiB (default 1; at most 1024).
+    /// The largest body of a route that is not a `stream` route, in MiB (default 1; at most 256).
     #[arg(long, value_name = "MB", value_parser = count())]
     pub route_body_limit_mb: Option<usize>,
     /// The largest body of a `stream` route, in MiB (default 1024; at most 1048576).
@@ -334,11 +352,29 @@ impl RouteFlags {
     }
 }
 
-/// The parser of a range:`<address>/<prefix length>`.
+/// The addresses that a range of `--fetch-allow-cidr` must not open by chance, with their kind: server code that reaches
+/// them can read the secrets of the host (the metadata service gives the credentials of the machine).
+const SENSITIVE_ADDRESSES: [(&str, &str); 7] = [
+    ("127.0.0.0/8", "loopback"),
+    ("::1/128", "loopback"),
+    ("169.254.0.0/16", "link-local"),
+    ("fe80::/10", "link-local"),
+    ("169.254.169.254/32", "cloud metadata"),
+    ("100.100.100.200/32", "cloud metadata"),
+    ("fd00:ec2::254/128", "cloud metadata"),
+];
+
+/// The parser of a range: `<address>/<prefix length>`. A prefix of 0 bits (`0.0.0.0/0`, `::/0`) opens each address, so the
+/// parser refuses it.
 fn cidr() -> impl Fn(&str) -> Result<IpNet, String> + Clone + Send + Sync + 'static {
     |text| {
-        text.parse::<IpNet>()
-            .map_err(|_| format!("`{text}` is not a range of addresses: write it as <address>/<bits>, for example 10.0.0.0/8"))
+        let range = text
+            .parse::<IpNet>()
+            .map_err(|_| format!("`{text}` is not a range of addresses: write it as <address>/<bits>, for example 10.0.0.0/8"))?;
+        if range.prefix_len() == 0 {
+            return Err(format!("`{text}` opens every address, also loopback and the metadata service: name the ranges that you need"));
+        }
+        Ok(range)
     }
 }
 

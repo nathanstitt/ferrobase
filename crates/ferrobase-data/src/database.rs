@@ -157,6 +157,12 @@ pub trait Clock: Send + Sync {
     /// The current time in milliseconds since the Unix epoch. It can go back; the trim stays correct.
     fn now_ms(&self) -> i64;
 
+    /// True when server code reads this clock as `Date` (the shifted clock of `test-server`). The clocks of `serve` and
+    /// `dev` give false: `Date` there is the clock of the system.
+    fn drives_date(&self) -> bool {
+        false
+    }
+
     /// Resolves when the time of this clock is at `at_ms` or later (the `run_at` of the next job; spec 11.3).
     fn sleep_until(&self, at_ms: i64) -> Pin<Box<dyn Future<Output = ()> + Send>>;
 }

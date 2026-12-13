@@ -68,6 +68,10 @@ impl Clock for ShiftedClock {
         self.0.now_ms()
     }
 
+    fn drives_date(&self) -> bool {
+        true
+    }
+
     /// Waits for the earlier of the system time and an advance: the wait is computed from the shifted time, and an
     /// advance makes it again.
     fn sleep_until(&self, at_ms: i64) -> Pin<Box<dyn Future<Output = ()> + Send>> {

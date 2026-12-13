@@ -23,10 +23,22 @@ routes.post(
     },
     { public: true }
 )
+
+routes.post(
+    '/test-private/:id',
+    async (_request, ctx) => {
+        await ctx.admin.db.update('notes/notes', ctx.params.id ?? '', { private: true })
+        return Response.json({ private: true })
+    },
+    { public: true }
+)
 `
 
-const DAY_MS = 24 * 60 * 60 * 1000
-const SIX_HOURS_MS = 6 * 60 * 60 * 1000
+const HOUR_MS = 60 * 60 * 1000
+const DAY_MS = 24 * HOUR_MS
+const SIX_HOURS_MS = 6 * HOUR_MS
+// The job runs at the minute of its schedule: the time that it reads is the time of the clock when it runs.
+const MINUTE_MS = 60 * 1000
 
 let root = ''
 let app = ''
@@ -111,18 +123,45 @@ it('a share of a note that is missing is a 404, and a share with no note is a 40
     expect(none.status).toBe(400)
 })
 
+it('a note that was shared and then made private is not served', async () => {
+    const server = await start()
+    const note = await seededNote(server)
+    const { token } = await share(server, note)
+    expect((await server.fetch(`/api/app/shared/${token}`)).status).toBe(200)
+    expect((await server.fetch(`/api/app/test-private/${note}`, { method: 'POST' })).status).toBe(200)
+    const answer = await server.fetch(`/api/app/shared/${token}`)
+    expect(answer.status).toBe(404)
+    expect(await json(answer)).toMatchObject({ error: { code: 'not_found' } })
+})
+
+async function digestAt(server: TestServer): Promise<number> {
+    await server.jobs.idle()
+    const { at } = await json(await server.fetch('/api/app/digest/last'))
+    if (typeof at !== 'number') throw new Error('the digest has not run')
+    return at
+}
+
+// In `test-server`, `Date.now()` of a job is the clock of the server, so the run of the schedule has a time that the test
+// can bound: from its minute to the end of that minute. The real time that passes in the test is a few seconds at most.
 it('the digest runs at 06:00', async () => {
     const server = await start()
-    expect((await json(await server.fetch('/api/app/digest/last'))).at).toBeNull()
     // The next 06:00 UTC of the clock of the server.
     const now = await server.clock.advance(0)
     const today = Math.floor(now / DAY_MS) * DAY_MS + SIX_HOURS_MS
     const target = today > now ? today : today + DAY_MS
-    const before = Date.now()
     await server.clock.advance(target - now)
-    await server.jobs.idle()
-    // The job writes the time of the system clock when it ran: after the start of this step.
-    const { at } = await json(await server.fetch('/api/app/digest/last'))
-    expect(typeof at).toBe('number')
-    expect(at as number).toBeGreaterThanOrEqual(before)
+    const first = await digestAt(server)
+    expect(first).toBeGreaterThanOrEqual(target)
+    expect(first).toBeLessThan(target + MINUTE_MS)
+
+    // One hour before the next 06:00 the digest has not run again; the clock is far from the hour of the schedule, so no
+    // real time of the day can make it run.
+    await server.clock.advance(DAY_MS - HOUR_MS)
+    expect(await digestAt(server)).toBe(first)
+
+    // At the next 06:00 it runs again.
+    await server.clock.advance(HOUR_MS)
+    const second = await digestAt(server)
+    expect(second).toBeGreaterThanOrEqual(target + DAY_MS)
+    expect(second).toBeLessThan(target + DAY_MS + MINUTE_MS)
 })

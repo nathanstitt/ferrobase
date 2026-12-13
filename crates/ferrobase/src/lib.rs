@@ -829,6 +829,14 @@ async fn start(
 /// One `info` event with the settings of server code that the start gives to the pool, the writer and the job runner.
 fn log_server_code_settings(settings: &ServerCodeSettings) {
     let ms = |time: Duration| u64::try_from(time.as_millis()).unwrap_or(u64::MAX);
+    for (range, reaches) in settings.sensitive_ranges() {
+        tracing::warn!(
+            event = "fetch_allow_cidr_sensitive",
+            range = %range,
+            reaches,
+            "a range of --fetch-allow-cidr reaches addresses that hold secrets of the host: server code can read them"
+        );
+    }
     tracing::info!(
         event = "server_code_settings",
         write_runtimes = settings.write_runtimes,

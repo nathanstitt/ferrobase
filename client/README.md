@@ -52,10 +52,10 @@ routes.get('/notes/:id/title', async (_request, ctx) => {
 - `ctx.params` has the value of each `:name` and `*name` of the path. A `GET` route also serves `HEAD`. A method with no route on a known path gives 405 with `Allow`.
 - **The types `Request` and `Response`.** `@ferrobase/client/server` does not declare them. It uses the classes of the TypeScript library of the app, so the `tsconfig.json` of the app must have `"lib": ["DOM"]` (the example has it). An app with no DOM library declares both classes itself.
 - A body that a route reads whole (`json()`, `text()`, `arrayBuffer()`) can have 1 MiB (`--route-body-limit-mb`). A larger body gets 413 (`too_large`). A route that registers `{ stream: true }` reads `request.body` as a stream of chunks of at most 64 KiB, up to 1 GiB (`--route-stream-limit-mb`). Its call can run 10 min (`--route-stream-limit-ms`).
-- Routes use at most half of the places of the shared threads (`--route-calls`). A request that waits more than `--route-wait-ms` for a place gets 503 (`server_busy`, with `Retry-After`).
+- By default, routes use at most half of the places of the shared threads (`--route-calls` changes this). A request that waits more than `--route-wait-ms` for a place gets 503 (`server_busy`, with `Retry-After`).
 - An error has the body `{"error": {"code", "message", "field"?, "reason"?}}`. `reject` gives 400, a token that is not valid gives 401, and any other throw gives 500 `server_error` with a fixed message. The log has the full error.
 - A route answer gets `X-Content-Type-Options: nosniff`, and `Cache-Control: no-store` when the `Response` has no `Cache-Control`. The server sends no CORS header.
-- Before Task 17 (the callers of 1c), `serve` and `dev` refuse each bearer, so each private route answers 401. Only a public route works. A public route has no rate limit before then.
+- At this time `serve` and `dev` refuse each bearer, so each private route answers 401. Only a public route works. A public route has no rate limit.
 
 ### Tokens and codes
 
@@ -63,7 +63,7 @@ routes.get('/notes/:id/title', async (_request, ctx) => {
 
 - A token works again and again until its end. The server keeps no record of it, so no one can revoke it. Use a short `ttl`, or use a code when one use must end it.
 - The `data` of a token is in the text as base64. Its holder can read it. It is not encrypted: put no secret in it.
-- `codes.issue` has no cap for one `subject` before Task 17. An app that issues codes when a person asks must limit that itself, for example with a counter in `kv`.
+- `codes.issue` has no cap for one `subject`. An app that issues codes when a person asks must limit that itself, for example with a counter in `kv`.
 
 ### Web globals
 
@@ -76,7 +76,7 @@ The timers run on the clock of the server. A timer that is still waiting when it
 ### `fetch`
 
 - Only `http` and `https`. The server checks each address of a host name and each IP literal. Loopback, private, link-local (with the metadata address `169.254.169.254`), shared, unspecified, multicast, reserved, unique-local IPv6 and the other special ranges are refused, also in their IPv4-mapped and NAT64 forms. A refused `fetch` rejects with a `TypeError` whose `cause` is `egress_refused`.
-- `--fetch-allow-cidr 10.0.0.0/8` opens a range. Give the flag again for each range. A text that is not a CIDR refuses the start.
+- `--fetch-allow-cidr 10.0.0.0/8` opens a range. Give the flag again for each range. A text that is not a CIDR refuses the start, and so does a range of 0 bits (`0.0.0.0/0`, `::/0`). A range also opens the special addresses inside it (loopback, link-local, cloud metadata), and the start warns for that.
 - The client follows at most 20 redirects and checks each one. A redirect to another origin drops `Authorization`, `Cookie` and `Proxy-Authorization`. The client reads no proxy from the environment and keeps no cookies.
 - One call has at most 8 fetches in flight (`--fetch-calls`), and the process has at most 256 (`--fetch-connections`). The default `User-Agent` is `ferrobase`.
 - A fetch has no time limit of its own. It ends with its call (`--call-limit-ms`), or with its `AbortSignal`.

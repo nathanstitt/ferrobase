@@ -52,3 +52,6 @@ hooks.after('kinds/words', 'create', async ({ record }) => {
 })
 
 routes.get('/ping', async () => Response.json({ pong: true }), { public: true })
+
+// The time that server code reads: in `test-server` it is the clock that `clock.advance` moves.
+routes.get('/now', async () => Response.json({ now: Date.now(), date: new Date().getTime(), text: Date().length > 0 }), { public: true })

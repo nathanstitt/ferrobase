@@ -1655,6 +1655,28 @@ for (let i = 0; i < globals.length; i++) {
 // A high-resolution clock is not in the list of section 6.7: `Date` is the clock of server code.
 delete globalThis.performance
 
+// `Date.now()`, `new Date()` and `Date()` read `native.dateNow()`: the clock of the call when it drives `Date` (the shifted
+// clock of `test-server`), else the time of the system, so `serve` and `dev` see no change. Each intrinsic is taken here,
+// before app code runs, so that app code cannot change what the proxy calls.
+{
+    const NativeDate = Date
+    const construct = Reflect.construct
+    const apply = Reflect.apply
+    const get = Reflect.get
+    const dateToString = NativeDate.prototype.toString
+    const dateNow = native.dateNow
+    const now = () => dateNow()
+    const ShiftedDate = new Proxy(NativeDate, {
+        __proto__: null,
+        construct: (target, args, newTarget) => construct(target, args.length === 0 ? [dateNow()] : args, newTarget),
+        // `Date()` called as a function gives the text of the time now and ignores its arguments.
+        apply: (target) => apply(dateToString, construct(target, [dateNow()]), []),
+        get: (target, key, receiver) => (key === 'now' ? now : get(target, key, receiver)),
+    })
+    ReflectDefineProperty(NativeDate.prototype, 'constructor', { __proto__: null, value: ShiftedDate, writable: true, configurable: true, enumerable: false })
+    ReflectDefineProperty(globalThis, 'Date', { __proto__: null, value: ShiftedDate, writable: true, configurable: true, enumerable: false })
+}
+
 // The test-only object `__test` (feature `test-support`). Its functions work at a load too.
 // - wait(name): a request with the text `wait:<name>` that the test answers; a promise of the answer.
 // - mark(name): the event `Request` with the text `mark:<name>`; nothing awaits an answer, and no request stays open.

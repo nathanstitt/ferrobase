@@ -596,6 +596,53 @@ fn a_malformed_cidr_is_refused_with_its_flag() {
     assert!(parse(&["--fetch-allow-cidr", "10.0.0.0/8", "--fetch-allow-cidr", "nope"]).is_err());
 }
 
+/// The caps that the review of Task 16 set: a wait of one minute and a body of 256 MiB at most; a value one above is refused
+/// with the flag.
+#[test]
+fn the_wait_and_body_caps_are_one_minute_and_256_mib() {
+    assert_eq!((ferrobase::MAX_ROUTE_WAIT_MS, ferrobase::MAX_ROUTE_BODY_LIMIT_MB), (60_000, 256));
+    assert!(parse(&["--route-wait-ms", "60000", "--route-body-limit-mb", "256"]).unwrap().settings().is_ok());
+    for (flag, over) in [("--route-wait-ms", "60001"), ("--route-body-limit-mb", "257")] {
+        let Err(error) = parse(&[flag, over]).unwrap().settings() else { panic!("{flag} {over} was taken") };
+        assert!(format!("{error:#}").contains(flag), "{error:#}");
+    }
+}
+
+/// A range with a prefix of 0 bits opens every address, loopback and the metadata address too: the start refuses it, with the
+/// name of the flag. A range of 1 bit stays allowed (the owner chose a wide range on purpose).
+#[test]
+fn a_range_of_all_addresses_is_refused_with_its_flag() {
+    for all in ["0.0.0.0/0", "::/0", "10.0.0.0/0"] {
+        let Err(error) = parse(&["--fetch-allow-cidr", all]) else { panic!("{all} was taken") };
+        let text = error.to_string();
+        assert!(text.contains("--fetch-allow-cidr") && text.contains(all), "{all}: {text}");
+    }
+    assert!(parse(&["--fetch-allow-cidr", "128.0.0.0/1"]).is_ok());
+}
+
+/// A range that overlaps loopback, link-local or a cloud metadata address is named, with what it covers; a private range
+/// that does not is not.
+#[test]
+fn the_ranges_that_reach_a_sensitive_address_are_named() {
+    let covered = |range: &str| -> Vec<&'static str> {
+        settings_of(&["--fetch-allow-cidr", range]).sensitive_ranges().into_iter().map(|(_, what)| what).collect()
+    };
+    assert!(covered("10.0.0.0/8").is_empty());
+    assert!(covered("fc00::/8").is_empty());
+    assert_eq!(covered("fd00::/8"), ["cloud metadata"], "the IPv6 metadata address of AWS is in fd00::/8");
+    assert_eq!(covered("127.0.0.0/8"), ["loopback"]);
+    assert_eq!(covered("127.0.0.1/32"), ["loopback"]);
+    assert_eq!(covered("::1/128"), ["loopback"]);
+    assert_eq!(covered("169.254.0.0/16"), ["link-local", "cloud metadata"], "the metadata address is in the link-local range");
+    assert_eq!(covered("fe80::/10"), ["link-local"]);
+    assert_eq!(covered("169.254.169.254/32"), ["link-local", "cloud metadata"]);
+    assert_eq!(covered("100.100.100.200/32"), ["cloud metadata"]);
+    assert_eq!(covered("fd00:ec2::/32"), ["cloud metadata"]);
+    // A wide range covers several, each one named one time.
+    assert_eq!(covered("128.0.0.0/1"), ["link-local", "cloud metadata"]);
+    assert_eq!(covered("0.0.0.0/1"), ["loopback", "cloud metadata"]);
+}
+
 /// A copy of the example app whose server code has one `before` hook on `notes/notes` create: it logs one line, and it
 /// never ends for the title `loop`.
 fn example_with_looping_hook() -> tempfile::TempDir {

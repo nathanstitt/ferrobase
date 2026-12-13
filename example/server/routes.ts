@@ -48,7 +48,8 @@ routes.get(
     async (_request, ctx) => {
         const { subject } = await tokens.verify(ctx.params.token ?? '', { purpose: 'share' })
         const shared = await ctx.admin.db.get('notes/notes', subject)
-        if (shared === null) return Response.json({ error: { code: 'not_found', message: 'the note is gone' } }, { status: 404 })
+        // The token says that the note was shared, not that it still may be: a note that became private is not served.
+        if (shared === null || shared.private) return Response.json({ error: { code: 'not_found', message: 'no such note' } }, { status: 404 })
         return Response.json({ title: shared.title })
     },
     { public: true }

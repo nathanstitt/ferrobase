@@ -1377,6 +1377,18 @@ pub(crate) fn set_natives<'js>(ctx: &Ctx<'js>, state: &Rc<State>) -> rquickjs::R
             }
         })?,
     )?;
+    // The time of `Date.now()` and of `new Date()` with no argument: the clock of the call when it drives `Date` (the
+    // shifted clock of `test-server`), else the time of the system, as `Date` gives it without this function.
+    let dates = state.clone();
+    natives.set(
+        "dateNow",
+        Function::new(ctx.clone(), move || -> i64 {
+            match dates.clock.borrow().as_ref() {
+                Some(clock) if clock.drives_date() => clock.now_ms(),
+                _ => ferrobase_data::Clock::now_ms(&ferrobase_data::SystemClock),
+            }
+        })?,
+    )?;
     let calls = state.clone();
     // A load of a call runtime runs inside its call (spec 7.2), but a primitive does not work while the entry module
     // loads: each runtime must get the same table, and a load must make no request.

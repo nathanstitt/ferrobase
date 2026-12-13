@@ -182,6 +182,23 @@ fn the_clock_route_moves_a_delayed_job_to_its_run() {
     assert_eq!(server.get("/api/app/mark/j1")["value"], "done", "the run of the job wrote its row");
 }
 
+/// `Date.now()` and `new Date()` of server code read the clock that `/_test/clock` moves (the ruling of the review of
+/// Task 16); the difference of two reads is the advance, plus the real time between the reads (below one minute).
+#[test]
+fn date_in_server_code_follows_the_shifted_clock() {
+    let tmp = tempfile::tempdir().unwrap();
+    let server = start_test_server(tmp.path());
+    let first = server.get("/api/app/now");
+    let advance = 3_600_000;
+    server.control("/_test/clock", &json!({"advanceMs": advance}));
+    let second = server.get("/api/app/now");
+    for field in ["now", "date"] {
+        let moved = second[field].as_i64().unwrap() - first[field].as_i64().unwrap();
+        assert!((advance..advance + 60_000).contains(&moved), "{field} moved by {moved}");
+    }
+    assert_eq!(second["text"], true, "`Date()` still gives a text");
+}
+
 /// The requests that X3 sends while the gate of the hook is closed.
 const PROBES_WHILE_GATED: usize = 200;
 

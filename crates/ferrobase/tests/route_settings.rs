@@ -49,6 +49,12 @@ fn app_with_routes() -> tempfile::TempDir {
 
 /// `serve` of `app` on `data` with stderr piped and `more` arguments; the fields of the event `server_code_settings`.
 fn serve(app: &Path, data: &Path, more: &[&str]) -> (Server, Value) {
+    let (server, fields, _) = serve_with_log(app, data, more);
+    (server, fields)
+}
+
+/// As `serve`, and the lines of stderr before the event.
+fn serve_with_log(app: &Path, data: &Path, more: &[&str]) -> (Server, Value, Vec<String>) {
     let mut command = ferrobase(&[
         "serve",
         "--app",
@@ -69,26 +75,30 @@ fn serve(app: &Path, data: &Path, more: &[&str]) -> (Server, Value) {
     let ready: Value = serde_json::from_str(&line).unwrap_or_else(|_| panic!("no ready line: {line:?}"));
     assert_eq!(ready["event"], "ready");
     let server = Server { child, url: ready["url"].as_str().unwrap().to_string() };
-    (server, settings_event(stderr))
+    let (fields, before) = settings_event(stderr);
+    (server, fields, before)
 }
 
 /// The event `server_code_settings` on `stderr`; the thread that reads goes on to the end of the pipe, so that a full pipe
 /// never holds the server.
-fn settings_event(stderr: BufReader<std::process::ChildStderr>) -> Value {
+fn settings_event(stderr: BufReader<std::process::ChildStderr>) -> (Value, Vec<String>) {
     let (sent, got) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let mut lines = stderr.lines();
+        let mut before = Vec::new();
         while let Some(Ok(line)) = lines.next() {
             if line.contains("server_code_settings") {
-                let _ = sent.send(line);
+                let _ = sent.send((line, before));
                 lines.for_each(drop);
                 return;
             }
+            before.push(line);
         }
     });
-    let line = got.recv_timeout(HANG_GUARD).unwrap_or_else(|_| panic!("no server_code_settings line on stderr in {HANG_GUARD:?}"));
+    let (line, before) =
+        got.recv_timeout(HANG_GUARD).unwrap_or_else(|_| panic!("no server_code_settings line on stderr in {HANG_GUARD:?}"));
     let event: Value = serde_json::from_str(&line).unwrap_or_else(|error| panic!("{error}: {line}"));
-    event["fields"].clone()
+    (event["fields"].clone(), before)
 }
 
 /// The fields of the event of a start with the flags `more`.
@@ -212,6 +222,44 @@ fn a_bad_cidr_refuses_the_start_of_each_command() {
         let error = refusal(&mut ferrobase(&words));
         assert!(error.contains("--fetch-allow-cidr") && error.contains("10.0.0.0/33"), "{words:?}: {error}");
     }
+}
+
+/// A range of all addresses refuses the start of each of the three commands, with the flag.
+#[test]
+fn a_range_of_all_addresses_refuses_the_start_of_each_command() {
+    let app = example_copy();
+    let data = tempfile::tempdir().unwrap();
+    let (app, data) = (app.path().to_str().unwrap(), data.path().to_str().unwrap());
+    for all in ["0.0.0.0/0", "::/0"] {
+        for line in lines_with(app, data, "--fetch-allow-cidr", all) {
+            let words: Vec<&str> = line.iter().map(String::as_str).collect();
+            let error = refusal(&mut ferrobase(&words));
+            assert!(error.contains("--fetch-allow-cidr") && error.contains(all), "{words:?}: {error}");
+        }
+    }
+}
+
+/// The lines of the log before the event of the settings that are warnings about a range of `fetch`.
+fn range_warnings(before: &[String]) -> Vec<Value> {
+    let events = before.iter().filter_map(|line| serde_json::from_str::<Value>(line).ok());
+    events.filter(|event| event["fields"]["event"] == "fetch_allow_cidr_sensitive").collect()
+}
+
+/// The start warns for a range that reaches loopback or a metadata address, once for each kind, with the range; a private
+/// range that reaches none gives no warning.
+#[test]
+fn the_start_warns_for_a_range_that_reaches_a_sensitive_address() {
+    let app = example_copy();
+    let data = tempfile::tempdir().unwrap();
+    let (_server, _, before) = serve_with_log(app.path(), data.path(), &["--fetch-allow-cidr", "127.0.0.0/8"]);
+    let warnings = range_warnings(&before);
+    assert_eq!(warnings.len(), 1, "{before:?}");
+    assert_eq!(warnings[0]["level"], "WARN", "{}", warnings[0]);
+    assert_eq!(warnings[0]["fields"]["range"], "127.0.0.0/8");
+    assert_eq!(warnings[0]["fields"]["reaches"], "loopback");
+    let data = tempfile::tempdir().unwrap();
+    let (_quiet, _, before) = serve_with_log(app.path(), data.path(), &["--fetch-allow-cidr", "10.0.0.0/8"]);
+    assert!(range_warnings(&before).is_empty(), "{before:?}");
 }
 
 fn post_bytes(url: &str, count: usize) -> (u16, Value) {
