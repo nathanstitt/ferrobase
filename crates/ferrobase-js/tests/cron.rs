@@ -1,0 +1,510 @@
+//! The cron of server code (docs/plans/2026-12-12-js-runtime-3b.md, ruling 22; Task 9): the five-field parser and the
+//! next run of each form (K1 to K3), and the scheduler with a pool, a database and the job runner (K4 to K8).
+//!
+//! Test rules: no assertion on an upper bound of elapsed time, no poll with a deadline, no sleep. Each server has a
+//! `TestClock` for the time of the jobs and the schedules, which only the test moves, and a held `TestTimer` for the
+//! limits of the calls. A test waits on `Cron::idle()` and `Jobs::idle()`. `HANG_GUARD` is a failure path only.
+#[allow(dead_code, reason = "each test binary uses a part of the support module")]
+mod support;
+
+#[path = "../../ferrobase-data/tests/support/mod.rs"]
+#[allow(dead_code, reason = "this binary uses the DDL of the support module of the data core")]
+mod data_support;
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use ferrobase_data::{Authority, CollectionName, Database, Durability, Options, PackageName, Schema, TestClock, Value};
+use ferrobase_js::{Cron, CronSpec, JobSettings, Jobs, LoadError, Pool, PoolError, PoolSettings};
+use support::{CALL_MEMORY, HANG_GUARD, TestTimer, bundle};
+
+const SCHEMA: &str = r#"{
+    "formatVersion": 5,
+    "collections": {
+        "results": {
+            "fields": {
+                "name": { "type": "text", "required": true },
+                "text": { "type": "text", "required": false }
+            },
+            "indexes": [],
+            "rules": { "read": {}, "create": {}, "update": {}, "delete": {} }
+        }
+    }
+}"#;
+
+const PRELUDE: &str = "import { jobs, cron, db } from 'ferrobase:server'\n";
+
+/// The time of the clock at the start of each test: 2026-01-01T00:00:00Z, in ms.
+const START_MS: i64 = 1_767_225_600_000;
+const MINUTE: i64 = 60_000;
+
+fn schema() -> Schema {
+    Schema::from_compiled(&PackageName::parse("notes").unwrap(), SCHEMA).unwrap()
+}
+
+fn settings() -> PoolSettings {
+    PoolSettings {
+        write_runtimes: 2,
+        server_sessions: 1,
+        shared_threads: 1,
+        shared_call_memory_bytes: CALL_MEMORY,
+        shared_thread_memory_bytes: 8 * CALL_MEMORY,
+        ..PoolSettings::default()
+    }
+}
+
+/// A job that writes one row for each run, with its payload as text.
+const TICK: &str = "jobs.define('tick', async ({ payload }) => {
+    await db.create('notes/results', { name: 'tick', text: JSON.stringify(payload) })
+})
+";
+
+/// The database of a test, which a stop of the server code does not end.
+struct Disk {
+    _dir: tempfile::TempDir,
+    db: Arc<Database>,
+    clock: TestClock,
+}
+
+/// The server code on a database: the pool, the job runner and the scheduler.
+struct Stack {
+    pool: Arc<Pool>,
+    jobs: Arc<Jobs>,
+    cron: Arc<Cron>,
+}
+
+fn disk() -> Disk {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = TestClock::at(START_MS);
+    let options = Options { durability: Durability::Off, clock: Arc::new(clock.clone()), ..Options::default() };
+    let db = Database::open(&dir.path().join("data"), schema(), options).unwrap();
+    let ddl = data_support::ddl(&schema());
+    db.with_writer(move |conn| conn.execute_batch(&ddl)).unwrap().unwrap();
+    Disk { _dir: dir, db: Arc::new(db), clock }
+}
+
+fn pool_of(code: &str) -> Result<Arc<Pool>, PoolError> {
+    Pool::start_with_timer(bundle(&format!("{PRELUDE}{code}")), Arc::new(schema()), settings(), TestTimer::held())
+}
+
+impl Disk {
+    /// Starts the server code on this database: the pool, then the job runner, then the scheduler.
+    fn start(&self, code: &str) -> Stack {
+        let pool = pool_of(code).unwrap_or_else(|error| panic!("the pool did not start: {error}"));
+        pool.attach(self.db.clone());
+        let jobs = Jobs::start(pool.clone(), self.db.clone(), JobSettings::for_pool(&settings())).unwrap();
+        let cron = Cron::start(pool.clone(), self.db.clone()).unwrap();
+        Stack { pool, jobs, cron }
+    }
+
+    fn advance(&self, by: Duration) {
+        self.clock.advance(by);
+    }
+
+    /// The `text` of the rows of `notes/results`, sorted.
+    fn runs(&self) -> Vec<String> {
+        let collection = CollectionName::parse("notes/results").unwrap();
+        let mut texts: Vec<String> = self
+            .db
+            .find_records(&Authority::Full, &collection, None, &[], None)
+            .unwrap()
+            .into_iter()
+            .map(|row| match row.get("text") {
+                Some(Value::Text(text)) => text.clone(),
+                other => panic!("a result has no text: {other:?}"),
+            })
+            .collect();
+        texts.sort();
+        texts
+    }
+
+    /// The job keys in `_jobs`, sorted.
+    fn job_keys(&self) -> Vec<String> {
+        self.db
+            .read_for_tests(|conn| {
+                let mut statement = conn.prepare("SELECT key FROM _jobs WHERE key IS NOT NULL ORDER BY key")?;
+                statement.query_map([], |row| row.get(0))?.collect()
+            })
+            .unwrap()
+    }
+}
+
+impl Stack {
+    /// Waits for the scheduler and then for the runner, with the hang guard as its failure path.
+    async fn idle(&self) {
+        if tokio::time::timeout(HANG_GUARD, self.cron.idle()).await.is_err() {
+            panic!("the scheduler did not become idle in {HANG_GUARD:?}");
+        }
+        if tokio::time::timeout(HANG_GUARD, self.jobs.idle()).await.is_err() {
+            panic!("the job runner did not become idle in {HANG_GUARD:?}");
+        }
+    }
+
+    async fn planned(&self) -> Vec<(String, i64)> {
+        let mut planned = self.cron.planned_for_tests().await;
+        planned.sort();
+        planned
+    }
+}
+
+/// Milliseconds since the epoch of a UTC time. Its own civil arithmetic, checked against one known constant.
+fn at(year: i64, month: i64, day: i64, hour: i64, minute: i64) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * (if month > 2 { month - 3 } else { month + 9 }) + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    ((days * 24 + hour) * 60 + minute) * 60_000
+}
+
+#[test]
+fn the_test_clock_helper_matches_a_known_time() {
+    assert_eq!(at(2026, 1, 1, 0, 0), 1_767_225_600_000);
+    assert_eq!(at(1970, 1, 1, 0, 0), 0);
+    assert_eq!(at(2028, 2, 29, 12, 30), 1_835_440_200_000);
+}
+
+#[test]
+fn the_parser_takes_the_five_field_forms_and_refuses_each_bad_form() {
+    let good = [
+        "* * * * *",
+        "0 0 * * *",
+        "*/15 * * * *",
+        "0 3 * * *",
+        "0 0 1 * *",
+        "0 9 * * 1-5",
+        "59 23 31 12 7",
+        "0 0 29 2 *",
+        "0,15,30,45 * * * *",
+        "0-30/10 * * * *",
+        "*/5 */2 * * *",
+        "0 0 * jan *",
+        "0 0 * JAN-MAR *",
+        "0 0 * * sun",
+        "0 0 * * Mon-Fri",
+        "0 0 1,15 * *",
+        "5 4 * * sun",
+        "0 0 * * 0",
+        "0 0 * * 7",
+        "0 0 * * 5-7",
+        "0 12 1-7 * 1",
+        "0 0 */2 * *",
+        "1-5,10-15/2 * * * *",
+        "  0   0 * * *  ",
+        "0 0 1 1 *",
+        "0 0 * 1-12 *",
+        "0 0 * jan,mar,dec *",
+        "30 4 1,15 * 5",
+        "*/59 * * * *",
+        "0 0 * * fri-sun",
+    ];
+    let bad = [
+        "",
+        "   ",
+        "* * * *",
+        "* * * * * *",
+        "60 * * * *",
+        "* 24 * * *",
+        "* * 0 * *",
+        "* * 32 * *",
+        "* * * 0 *",
+        "* * * 13 *",
+        "* * * * 8",
+        "*/0 * * * *",
+        "5-1 * * * *",
+        "a * * * *",
+        "* * * foo *",
+        "1-2-3 * * * *",
+        "*/ * * * *",
+        ", * * * *",
+        "1,,2 * * * *",
+        "-1 * * * *",
+        "5/10 * * * *",
+        "@daily",
+        "*/-1 * * * *",
+        "1- * * * *",
+        "* * * * mon-",
+        "0 0 * * sunday",
+        "0 0 * jan2 *",
+        "+5 * * * *",
+        "*/+5 * * * *",
+    ];
+    assert_eq!(good.len(), 30);
+    assert!(bad.len() >= 20, "{} bad forms", bad.len());
+    let bad = bad.iter();
+    for text in good {
+        assert!(CronSpec::parse(text).is_ok(), "`{text}` must parse: {:?}", CronSpec::parse(text));
+    }
+    for text in bad {
+        let error = CronSpec::parse(text).expect_err(text);
+        assert!(!error.0.is_empty(), "`{text}` has a message");
+    }
+    // The message names the field and the text.
+    let message = CronSpec::parse("0 25 * * *").unwrap_err().0;
+    assert!(message.contains("hour") && message.contains("25"), "{message}");
+    let message = CronSpec::parse("* * * *").unwrap_err().0;
+    assert!(message.contains("5 fields") && message.contains('4'), "{message}");
+}
+
+#[test]
+fn next_after_gives_the_next_minute_of_each_form() {
+    // (spec, after, next)
+    let table: Vec<(&str, i64, i64)> = vec![
+        ("*/15 * * * *", at(2026, 1, 1, 0, 0), at(2026, 1, 1, 0, 15)),
+        ("*/15 * * * *", at(2026, 1, 1, 0, 14) + 59_999, at(2026, 1, 1, 0, 15)),
+        ("*/15 * * * *", at(2026, 1, 1, 0, 15), at(2026, 1, 1, 0, 30)),
+        ("*/15 * * * *", at(2026, 1, 1, 0, 50), at(2026, 1, 1, 1, 0)),
+        ("0 3 * * *", at(2026, 1, 1, 3, 0), at(2026, 1, 2, 3, 0)),
+        ("0 3 * * *", at(2026, 1, 1, 2, 59), at(2026, 1, 1, 3, 0)),
+        ("0 0 1 * *", at(2026, 1, 1, 0, 0), at(2026, 2, 1, 0, 0)),
+        ("0 0 1 * *", at(2026, 12, 15, 8, 0), at(2027, 1, 1, 0, 0)),
+        // 2026-01-01 is a Thursday; 2026-01-02 a Friday.
+        ("0 9 * * 1-5", at(2026, 1, 2, 9, 0), at(2026, 1, 5, 9, 0)),
+        ("0 9 * * 1-5", at(2026, 1, 2, 9, 1), at(2026, 1, 5, 9, 0)),
+        ("0 0 29 2 *", at(2026, 1, 1, 0, 0), at(2028, 2, 29, 0, 0)),
+        ("0 0 29 2 *", at(2028, 2, 29, 0, 0), at(2032, 2, 29, 0, 0)),
+        // Both day fields are not `*`: a day matches either.
+        ("0 0 15 * 5", at(2026, 1, 1, 0, 0), at(2026, 1, 2, 0, 0)),
+        ("0 0 15 * 5", at(2026, 1, 9, 0, 0), at(2026, 1, 15, 0, 0)),
+        ("0 0 15 * 5", at(2026, 1, 15, 0, 0), at(2026, 1, 16, 0, 0)),
+        // A day field that starts with `*` makes the day fields both required.
+        ("0 0 */2 * 1", at(2026, 1, 1, 0, 0), at(2026, 1, 5, 0, 0)),
+        ("0 0 * * 1", at(2026, 1, 1, 0, 0), at(2026, 1, 5, 0, 0)),
+        // The last minute of a year.
+        ("* * * * *", at(2026, 12, 31, 23, 58), at(2026, 12, 31, 23, 59)),
+        ("* * * * *", at(2026, 12, 31, 23, 59), at(2027, 1, 1, 0, 0)),
+        ("59 23 31 12 *", at(2026, 12, 31, 23, 59), at(2027, 12, 31, 23, 59)),
+        // 0 and 7 are Sunday; 2026-01-04 is a Sunday.
+        ("0 0 * * 0", at(2026, 1, 1, 0, 0), at(2026, 1, 4, 0, 0)),
+        ("0 0 * * 7", at(2026, 1, 1, 0, 0), at(2026, 1, 4, 0, 0)),
+        ("0 0 * * sun", at(2026, 1, 1, 0, 0), at(2026, 1, 4, 0, 0)),
+        ("0 0 * * fri-sun", at(2026, 1, 1, 0, 0), at(2026, 1, 2, 0, 0)),
+        ("0 0 * * fri-sun", at(2026, 1, 4, 0, 0), at(2026, 1, 9, 0, 0)),
+        // Names of months, lists and steps.
+        ("30 4 * jun,jul *", at(2026, 1, 1, 0, 0), at(2026, 6, 1, 4, 30)),
+        ("0-30/10 * * * *", at(2026, 1, 1, 0, 30), at(2026, 1, 1, 1, 0)),
+        ("1,5 * * * *", at(2026, 1, 1, 0, 1), at(2026, 1, 1, 0, 5)),
+        // The year 2100 is not a leap year.
+        ("0 0 29 2 *", at(2096, 3, 1, 0, 0), at(2104, 2, 29, 0, 0)),
+    ];
+    assert!(table.len() >= 25);
+    for (text, after, expected) in table {
+        let spec = CronSpec::parse(text).unwrap_or_else(|error| panic!("`{text}`: {error}"));
+        let got = spec.next_after(after);
+        // The 8-year gap after 2096 is past the window of 5 years: `None`.
+        if text == "0 0 29 2 *" && after == at(2096, 3, 1, 0, 0) {
+            assert_eq!(got, None, "`{text}` after {after}: the next leap day is 8 years away");
+            continue;
+        }
+        assert_eq!(got, Some(expected), "`{text}` after {after}");
+    }
+}
+
+#[test]
+fn a_schedule_that_never_matches_gives_none() {
+    for text in ["0 0 30 2 *", "0 0 31 4 *", "0 0 31 6,9,11 *", "* * 31 feb *"] {
+        let spec = CronSpec::parse(text).unwrap_or_else(|error| panic!("`{text}`: {error}"));
+        assert_eq!(spec.next_after(at(2026, 1, 1, 0, 0)), None, "`{text}`");
+        assert_eq!(spec.next_after(at(2026, 7, 9, 3, 3)), None, "`{text}`");
+    }
+    // The twin: a schedule of the same form that can match does match.
+    let spec = CronSpec::parse("0 0 28 2 *").unwrap();
+    assert_eq!(spec.next_after(at(2026, 1, 1, 0, 0)), Some(at(2026, 2, 28, 0, 0)));
+}
+
+/// K4.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_schedule_enqueues_its_job_at_each_due_minute() {
+    let disk = disk();
+    let code = format!("{TICK}cron.schedule('five', '*/5 * * * *', 'tick', {{ payload: {{ n: 7 }} }})\n");
+    let stack = disk.start(&code);
+    stack.idle().await;
+    assert!(disk.runs().is_empty(), "nothing is due at the start");
+    assert_eq!(stack.planned().await, [("five".to_string(), START_MS + 5 * MINUTE)]);
+    disk.advance(Duration::from_secs(5 * 60));
+    stack.idle().await;
+    assert_eq!(disk.runs(), [r#"{"n":7}"#]);
+    disk.advance(Duration::from_secs(5 * 60));
+    stack.idle().await;
+    assert_eq!(disk.runs(), [r#"{"n":7}"#, r#"{"n":7}"#]);
+    assert_eq!(stack.planned().await, [("five".to_string(), START_MS + 15 * MINUTE)]);
+    // The keys of the runs are the due times; the runner deleted the rows of the runs that ended.
+    assert!(disk.job_keys().is_empty(), "{:?}", disk.job_keys());
+}
+
+/// K5.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_missed_during_a_stop_runs_once_at_the_start() {
+    let disk = disk();
+    let code = format!("{TICK}cron.schedule('five', '*/5 * * * *', 'tick')\n");
+    let stack = disk.start(&code);
+    disk.advance(Duration::from_secs(5 * 60));
+    stack.idle().await;
+    assert_eq!(disk.runs().len(), 1);
+    // A stop of the server code: the pool, the runner and the scheduler end; the database stays.
+    drop(stack);
+    disk.advance(Duration::from_secs((3 * 60 - 5) * 60));
+    let stack = disk.start(&code);
+    stack.idle().await;
+    assert_eq!(disk.runs().len(), 2, "one run for the 35 missed minutes, not one for each");
+    assert_eq!(stack.planned().await, [("five".to_string(), START_MS + 185 * MINUTE)], "the next run is planned from now: 03:05");
+    // The twin: a minute that passes after the start runs as before.
+    disk.advance(Duration::from_secs(5 * 60));
+    stack.idle().await;
+    assert_eq!(disk.runs().len(), 3);
+}
+
+/// K6.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_swap_that_changes_a_spec_plans_from_now_and_a_dropped_schedule_is_deleted() {
+    let disk = disk();
+    let before = format!(
+        "{TICK}cron.schedule('five', '*/5 * * * *', 'tick')\ncron.schedule('gone', '0 * * * *', 'tick')\ncron.schedule('steady', '30 * * * *', 'tick')\n"
+    );
+    let stack = disk.start(&before);
+    stack.idle().await;
+    let five = START_MS + 5 * MINUTE;
+    let hour = START_MS + 60 * MINUTE;
+    let steady = START_MS + 30 * MINUTE;
+    assert_eq!(stack.planned().await, [("five".to_string(), five), ("gone".to_string(), hour), ("steady".to_string(), steady)]);
+    disk.advance(Duration::from_secs(2 * 60));
+    stack.idle().await;
+    assert!(disk.runs().is_empty());
+    let after = format!(
+        "{TICK}cron.schedule('five', '*/10 * * * *', 'tick')\ncron.schedule('steady', '30 * * * *', 'tick')\ncron.schedule('fresh', '* * * * *', 'tick')\n"
+    );
+    stack.pool.swap(bundle(&format!("{PRELUDE}{after}"))).unwrap();
+    stack.idle().await;
+    assert_eq!(
+        stack.planned().await,
+        [("five".to_string(), START_MS + 10 * MINUTE), ("fresh".to_string(), START_MS + 3 * MINUTE), ("steady".to_string(), steady),],
+        "a changed spec is planned from now, a new name too, an unchanged schedule keeps its time, `gone` is deleted"
+    );
+    let rows: Vec<String> = disk.db.cron_rows("app").unwrap().into_iter().map(|row| row.name).collect();
+    assert_eq!(rows, ["five", "fresh", "steady"]);
+    // The swapped schedule runs: the minute of `fresh` is due after one more minute.
+    disk.advance(Duration::from_secs(60));
+    stack.idle().await;
+    assert_eq!(disk.runs().len(), 1);
+}
+
+/// The `LoadError::Registration` of a bundle that the pool refuses: its message and its position.
+fn refused(code: &str) -> (String, String) {
+    match pool_of(code) {
+        Err(PoolError::Load(LoadError::Registration { message, position })) => (message, position),
+        Err(other) => panic!("expected a registration error, got {other}"),
+        Ok(_) => panic!("the pool started with a bundle that must be refused"),
+    }
+}
+
+/// K7.
+#[test]
+fn a_bundle_with_a_bad_spec_an_unknown_job_or_a_name_twice_is_refused_with_the_position() {
+    let (message, position) = refused("jobs.define('tick', () => {})\ncron.schedule('a', '61 * * * *', 'tick')\n");
+    assert!(message.contains("minute") && message.contains("61") && message.contains("`a`"), "{message}");
+    assert!(position.starts_with("server/index.js:3:"), "{position}");
+
+    let (message, position) = refused("jobs.define('tick', () => {})\ncron.schedule('a', '* * * *', 'tick')\n");
+    assert!(message.contains("5 fields"), "{message}");
+    assert!(position.starts_with("server/index.js:3:"), "{position}");
+
+    let (message, position) = refused("jobs.define('tick', () => {})\ncron.schedule('a', '* * * * *', 'nope')\n");
+    assert!(message.contains("`nope`") && message.contains("jobs.define"), "{message}");
+    assert!(position.starts_with("server/index.js:3:"), "{position}");
+
+    let (message, position) =
+        refused("jobs.define('tick', () => {})\ncron.schedule('a', '* * * * *', 'tick')\ncron.schedule('a', '0 * * * *', 'tick')\n");
+    assert!(message.contains("`a`") && message.contains("twice"), "{message}");
+    assert!(position.starts_with("server/index.js:4:"), "{position}");
+
+    let (message, _) = refused("jobs.define('tick', () => {})\ncron.schedule('Bad Name', '* * * * *', 'tick')\n");
+    assert!(message.contains("not valid") && message.contains("Bad Name"), "{message}");
+
+    let (message, position) = refused(&format!(
+        "jobs.define('tick', () => {{}})\ncron.schedule('a', '* * * * *', 'tick', {{ payload: '{}' }})\n",
+        "x".repeat(300_000)
+    ));
+    assert!(message.contains("payload") && message.contains("262144"), "{message}");
+    assert!(position.starts_with("server/index.js:3:"), "{position}");
+
+    // A payload that is not JSON stops the load where the call is.
+    match pool_of("jobs.define('tick', () => {})\ncron.schedule('a', '* * * * *', 'tick', { payload: 1n })\n") {
+        Err(PoolError::Load(error)) => assert!(error.to_string().contains("JSON"), "{error}"),
+        Err(other) => panic!("expected a load error, got {other}"),
+        Ok(_) => panic!("the pool started with a payload that is not JSON"),
+    }
+    let cycle =
+        "const loop = {}\nloop.self = loop\njobs.define('tick', () => {})\ncron.schedule('a', '* * * * *', 'tick', { payload: loop })\n";
+    assert!(matches!(pool_of(cycle), Err(PoolError::Load(_))));
+
+    // The twin: a schedule before its job's definition, and a payload at the limit, load.
+    let pool = pool_of("cron.schedule('a', '* * * * *', 'tick', { payload: { t: 'x' } })\njobs.define('tick', () => {})\n").unwrap();
+    let registrations = pool.registrations();
+    assert_eq!(registrations.cron.len(), 1);
+    let entry = &registrations.cron["a"];
+    assert_eq!((entry.job.as_str(), entry.spec_text.as_str(), entry.payload.as_str()), ("tick", "* * * * *", r#"{"t":"x"}"#));
+    assert!(pool_of("jobs.define('tick', () => {})\ncron.schedule('a', '* * * * *', 'tick')\n").is_ok());
+    let at_limit =
+        format!("jobs.define('tick', () => {{}})\ncron.schedule('a', '* * * * *', 'tick', {{ payload: '{}' }})\n", "x".repeat(262_144 - 2));
+    assert!(pool_of(&at_limit).is_ok());
+}
+
+/// K7b.
+#[test]
+fn two_loads_with_another_schedule_name_differ() {
+    let code = format!("{PRELUDE}jobs.define('tick', () => {{}})\ncron.schedule('n' + crypto.randomUUID(), '* * * * *', 'tick')\n");
+    match Pool::start(bundle(&code), Arc::new(schema()), support::pool_settings(2)) {
+        Err(PoolError::Load(LoadError::RegistrationDiffers)) => {}
+        Err(other) => panic!("expected registration_differs, got {other}"),
+        Ok(_) => panic!("the pool started with two different tables"),
+    }
+    // The spec and the payload are compared too.
+    for call in [
+        "cron.schedule('a', String(crypto.getRandomValues(new Uint8Array(1))[0] % 60) + ' * * * *', 'tick')",
+        "cron.schedule('a', '* * * * *', 'tick', { payload: crypto.randomUUID() })",
+    ] {
+        let code = format!("{PRELUDE}jobs.define('tick', () => {{}})\n{call}\n");
+        let result = Pool::start(bundle(&code), Arc::new(schema()), support::pool_settings(8));
+        assert!(matches!(result, Err(PoolError::Load(LoadError::RegistrationDiffers))), "{call}");
+    }
+}
+
+/// K8.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cron_schedule_after_the_load_throws_unavailable_here() {
+    let disk = disk();
+    let stack = disk.start(
+        "jobs.define('late', () => {
+    try { cron.schedule('x', '* * * * *', 'late'); return 'worked' } catch (error) { return error.code }
+})\n",
+    );
+    let result = tokio::time::timeout(HANG_GUARD, stack.pool.run_for_tests("late", "{}")).await.unwrap().unwrap();
+    assert_eq!(result, "\"unavailable_here\"");
+    stack.idle().await;
+    assert!(disk.db.cron_rows("app").unwrap().is_empty());
+}
+
+/// The arguments of `cron.schedule` reach Rust as the app wrote them, whatever `toJSON` the app set.
+#[test]
+fn a_tojson_of_the_app_cannot_change_a_schedule() {
+    let code = "const poison = () => 'poison'
+Object.prototype.toJSON = poison
+Array.prototype.toJSON = poison
+String.prototype.toJSON = poison
+Number.prototype.toJSON = poison
+Boolean.prototype.toJSON = poison
+jobs.define('tick', () => {})
+cron.schedule('nightly', '0 3 * * 1-5', 'tick', { payload: { a: [1, 2, { b: true }], s: 'text', n: null } })
+";
+    let pool = pool_of(code).unwrap();
+    let registrations = pool.registrations();
+    let entry = &registrations.cron["nightly"];
+    assert_eq!(entry.name, "nightly");
+    assert_eq!(entry.spec_text, "0 3 * * 1-5");
+    assert_eq!(entry.job, "tick");
+    assert_eq!(entry.payload, r#"{"a":[1,2,{"b":true}],"s":"text","n":null}"#);
+    // A value that is not plain JSON (a `Date`) is refused, as `jobs.enqueue` refuses it: no `toJSON` of the app decides.
+    let dated = "jobs.define('tick', () => {})\ncron.schedule('d', '* * * * *', 'tick', { payload: new Date(0) })\n";
+    assert!(matches!(pool_of(dated), Err(PoolError::Load(_))));
+}

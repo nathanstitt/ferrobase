@@ -26,6 +26,8 @@
 mod after;
 mod bytes;
 mod call;
+mod cron;
+mod cron_spec;
 mod egress;
 mod engine;
 mod error;
@@ -49,6 +51,8 @@ mod web_natives;
 
 pub use bytes::{DataViewGetters, js_bytes_to_vec};
 pub use call::{CallEnd, CallEvent, CallStart, CallTarget, EventSink, RuntimeKind, ThreadGone, TimeoutOf};
+pub use cron::Cron;
+pub use cron_spec::{CronError, CronSpec};
 pub use egress::EgressSettings;
 pub use error::LoadError;
 pub use jobs::{JobSettings, Jobs};
@@ -68,8 +72,8 @@ pub use shared::{CallError, Class, Place, TopCall, TopTarget};
 pub use side::CHUNK_BYTES;
 pub use stack::{MAX_MAP_BYTES, StackMap};
 pub use table::{
-    Bundle, MAX_ADDRESS_BYTES, MAX_JOB_ATTEMPTS, MAX_JOB_NAME_BYTES, MAX_OPERATION_BYTES, MAX_POSITION_BYTES, MAX_REGISTRATIONS,
-    RawRegistration, Registration, RegistrationKind, Registrations,
+    Bundle, CronEntry, MAX_ADDRESS_BYTES, MAX_CRON_SPEC_BYTES, MAX_JOB_ATTEMPTS, MAX_JOB_NAME_BYTES, MAX_OPERATION_BYTES,
+    MAX_POSITION_BYTES, MAX_REGISTRATIONS, RawRegistration, Registration, RegistrationKind, Registrations,
 };
 pub use trace::TraceContext;
 

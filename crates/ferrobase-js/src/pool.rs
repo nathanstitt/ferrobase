@@ -275,6 +275,8 @@ pub(crate) struct Shared {
     pub(crate) changes: Arc<Changes>,
     /// Wakes the watchdog: at each start of a turn of a thread of the pool, at a new thread, and at the drop.
     pub(crate) watch: Arc<tokio::sync::Notify>,
+    /// The number of the current generation, set after each swap (`Pool::swapped`): the scheduler of the cron waits on it.
+    swaps: tokio::sync::watch::Sender<u64>,
     /// True after the drop of the pool: the watchdog ends.
     pub(crate) stopped: AtomicBool,
     /// The pool, for the primitives of the calls on the shared threads (the server sessions, the guards and the
@@ -522,6 +524,7 @@ impl Pool {
             queue_wait: settings.queue_wait,
             changes,
             watch,
+            swaps: tokio::sync::watch::Sender::new(0),
             stopped: AtomicBool::new(false),
             pool: OnceLock::new(),
             after: Backlog::new(settings.after_backlog, settings.call_limit),
@@ -615,6 +618,7 @@ impl Pool {
         shared.threads.wake();
         shared.changes.bump();
         shared.watch.notify_one();
+        shared.swaps.send_replace(number);
         Ok(())
     }
 
@@ -632,6 +636,13 @@ impl Pool {
     /// The number of the current generation.
     pub(crate) fn current_generation(&self) -> u64 {
         self.shared.current().number
+    }
+
+    /// A receiver that changes after each swap, with the number of the new generation. A registration table that a
+    /// reader took after a change is the table of that generation or of a later one.
+    #[must_use]
+    pub fn swapped(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.shared.swaps.subscribe()
     }
 
     /// The number of the current generation (0 at the start) and its build id.
@@ -1398,6 +1409,9 @@ pub(crate) fn same_table(left: &[RawRegistration], right: &[RawRegistration]) ->
                 && left.collection == right.collection
                 && left.operation == right.operation
                 && left.job == right.job
+                && left.name == right.name
+                && left.spec == right.spec
+                && left.payload == right.payload
                 && left.attempts.map(f64::to_bits) == right.attempts.map(f64::to_bits)
                 && left.function == right.function
                 && left.position == right.position

@@ -236,6 +236,18 @@ declare module 'ferrobase:server' {
     }
 
     /**
+     * Schedules: `schedule` works only while the entry module loads. `spec` has five fields (minute, hour, day of the
+     * month, month, day of the week) in UTC, each one `*`, a number, a range `a-b`, a list `a,b`, or a step `/s` after `*`
+     * or a range; months are 1-12 or `jan`-`dec`, days of the week 0-7 (0 and 7 are Sunday) or `sun`-`sat`; when both day
+     * fields are not `*`, a day matches either. `name` is unique in the bundle (`[a-z][a-z0-9_.:-]*`, at most 64 bytes); `job`
+     * names a job of `jobs.define`. A run enqueues that job with the payload. A run that a stop of the server missed is
+     * enqueued one time, not once for each missed run, and a run is a job: it can happen twice (at least once).
+     */
+    export const cron: {
+        schedule<P>(name: string, spec: string, job: string, options?: { readonly payload?: P }): void
+    }
+
+    /**
      * The key-value store of the package. A key is 1 to 512 bytes of UTF-8; a value is JSON of at most 64 KiB. In a hook or
      * in `db.transaction` a set or a delete is part of the transaction; outside, it is its own small write. A guard cannot
      * use it (`unavailable_here`).

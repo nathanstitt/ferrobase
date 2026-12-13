@@ -20,7 +20,9 @@ use rquickjs::{ArrayBuffer, Ctx, Function, Object, Persistent, Promise, Runtime,
 use crate::call::{Begun, CallEnd, CallEvent, CallStart, EventSink, RuntimeKind, ThreadGone};
 use crate::engine::{Engine, Fired};
 use crate::error::{Thrown, cut, escape_control};
-use crate::table::{MAX_ADDRESS_BYTES, MAX_JOB_NAME_BYTES, MAX_OPERATION_BYTES, MAX_POSITION_BYTES, MAX_REGISTRATIONS};
+use crate::table::{
+    MAX_ADDRESS_BYTES, MAX_CRON_SPEC_BYTES, MAX_JOB_NAME_BYTES, MAX_OPERATION_BYTES, MAX_POSITION_BYTES, MAX_REGISTRATIONS,
+};
 use crate::{Bundle, LoadError, RawRegistration, RegistrationKind, StackMap};
 
 /// The memory limit of the runtime of `evaluate_pure`.
@@ -1055,11 +1057,14 @@ impl State {
         let collection = text("collection", MAX_ADDRESS_BYTES)?;
         let operation = text("operation", MAX_OPERATION_BYTES)?;
         let job = text("job", MAX_JOB_NAME_BYTES)?;
+        let name = text("name", MAX_JOB_NAME_BYTES)?;
+        let spec = text("spec", MAX_CRON_SPEC_BYTES)?;
+        let payload = text("payload", ferrobase_data::MAX_JOB_PAYLOAD)?;
         let attempts: Option<f64> = record.get::<_, Value>("attempts")?.as_number();
         let function = record.get::<_, Value>("function")?.as_bool().unwrap_or(false);
         let mut raw = self.raw.borrow_mut();
         let index = i64::try_from(raw.len()).map_err(|_| native_error("register", "too many registrations"))?;
-        raw.push(RawRegistration { kind, collection, operation, job, attempts, function, position, too_long });
+        raw.push(RawRegistration { kind, collection, operation, job, name, spec, payload, attempts, function, position, too_long });
         Ok(index)
     }
 
@@ -1283,6 +1288,9 @@ fn too_long_name(name: &str) -> Option<&'static str> {
         "collection" => Some("collection"),
         "operation" => Some("operation"),
         "job" => Some("job"),
+        "name" => Some("name"),
+        "spec" => Some("spec"),
+        "payload" => Some("payload"),
         _ => None,
     }
 }

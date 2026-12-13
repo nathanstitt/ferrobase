@@ -10,7 +10,7 @@ use std::{
 
 use anyhow::Context;
 use ferrobase_data::{Commit, Database, Durability, HookTimer, Options, Schema, SystemTimer, WriterPanicked};
-use ferrobase_js::{Bundle, Jobs, Pool, PoolSettings};
+use ferrobase_js::{Bundle, Cron, Jobs, Pool, PoolSettings};
 use ferrobase_migrate::{PackageMigrations, ShapeCheckError, ShapeMismatch, check_shape, up};
 use ferrobase_sync::{
     limits::{HubConfig, Limits},
@@ -110,6 +110,8 @@ pub(crate) struct Backend {
     pub pool: Arc<Pool>,
     /// The job runner: its drop stops it, before the database stops.
     pub jobs: Arc<Jobs>,
+    /// The scheduler of the cron: it enqueues jobs, so it stops before the job runner.
+    pub cron: Arc<Cron>,
     /// The schema version that the hub gives its clients.
     pub schema_version: String,
     /// The migration ledger after the start: the reload of `serve` compares a new build with it.
@@ -166,7 +168,7 @@ impl Backend {
     pub(crate) async fn stop_until(self, stop: Stop, limit: impl Future<Output = ()>) -> Result<(), StopError> {
         tokio::pin!(limit);
         let (code, reason) = stop.close();
-        let Backend { hub, database, pool, jobs, .. } = self;
+        let Backend { hub, database, pool, jobs, cron, .. } = self;
         tokio::select! {
             biased;
             () = hub.close_all(code, reason) => {}
@@ -175,7 +177,8 @@ impl Backend {
         // No connection is left; the hub gives the pool back, so that the drop below is its last.
         hub.attach_server_code(Arc::new(ferrobase_data::NoServerCode));
         // The runner stops first, so that it claims no job; a run that it cuts stays `running`, and the next start
-        // recovers it (spec 11.5 of part 3).
+        // recovers it (spec 11.5 of part 3). The scheduler stops before it: it only enqueues jobs.
+        drop(cron);
         drop(jobs);
         // `shutdown` waits for the writer thread and for each read that runs, and the drop of the pool joins its threads:
         // not on an async worker thread. At the limit the thread goes on, with no one to wait for it.
@@ -381,10 +384,13 @@ pub(crate) fn finish_backend(opened: OpenedBackend, inputs: &BackendInputs, dev_
         hub.attach_server_code(pool.clone());
         let jobs = Jobs::start(pool.clone(), database.clone(), jobs)
             .map_err(|error| StartFailure::After(anyhow::anyhow!("the job runner did not start: {error}")))?;
-        Ok((schema_version, ledger, seq, jobs))
+        // After the job runner (ruling 22): a run that the stop missed is enqueued one time, and the runner wakes for it.
+        let cron = Cron::start(pool.clone(), database.clone())
+            .map_err(|error| StartFailure::After(anyhow::anyhow!("the scheduler did not start: {}", error.message)))?;
+        Ok((schema_version, ledger, seq, jobs, cron))
     });
     match started {
-        Ok((schema_version, ledger, seq, jobs)) => Ok(Backend { hub, database, pool, jobs, schema_version, ledger, seq }),
+        Ok((schema_version, ledger, seq, jobs, cron)) => Ok(Backend { hub, database, pool, jobs, cron, schema_version, ledger, seq }),
         Err(failure) => {
             // The hub can hold the pool, and the pool the database: neither is used again.
             hub.attach_server_code(Arc::new(ferrobase_data::NoServerCode));

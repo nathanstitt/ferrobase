@@ -44,7 +44,7 @@ use backend::{BackendInputs, StartFailure};
 use dev_users::DevUser;
 use ferrobase_build::{BuildOptions, SourceMaps};
 use ferrobase_data::{Database, HookTimer, SystemTimer};
-use ferrobase_js::{Bundle, Jobs, Pool};
+use ferrobase_js::{Bundle, Cron, Jobs, Pool};
 use ferrobase_sync::{
     limits::{AllowedOrigin, Limits},
     server::Hub,
@@ -479,7 +479,7 @@ where
         None => Hangups::new().context("cannot catch SIGHUP")?,
     };
     let start = start(app_dir, data, port, dev_users, source_maps, prebuilt, settings);
-    let Started { lock: _lock, database, hub, site, listener, seq, build_id, pool: _pool, jobs, reloader, ota, updates } = tokio::select! {
+    let Started { lock: _lock, database, hub, site, listener, seq, build_id, pool: _pool, jobs, cron, reloader, ota, updates } = tokio::select! {
         started = start => started?,
         signal = &mut stop => {
             // The start future is dropped here, and with it the database: its drop is the orderly stop of the
@@ -575,6 +575,7 @@ where
         tracing::warn!(event = "sockets_not_closed", "the sync sockets did not close in time; the database closes now");
     }
     drop(hub);
+    drop(cron);
     drop(jobs);
     tokio::task::spawn_blocking(move || database.close())
         .await
@@ -611,6 +612,8 @@ struct Started {
     pool: Arc<Pool>,
     /// The job runner: its drop stops it, before the database closes.
     jobs: Arc<Jobs>,
+    /// The scheduler of the cron: its drop stops it, before the job runner.
+    cron: Arc<Cron>,
     hub: Arc<Hub>,
     /// The web files; a reload replaces them.
     site: Arc<static_files::Site>,
@@ -772,7 +775,7 @@ async fn start(
         // A failed read or the end of stdin also ends the wait.
         let _ = tokio::io::AsyncBufReadExt::read_line(&mut tokio::io::BufReader::new(tokio::io::stdin()), &mut line).await;
     }
-    let backend::Backend { hub, database, pool, jobs, schema_version: version, ledger, seq } =
+    let backend::Backend { hub, database, pool, jobs, cron, schema_version: version, ledger, seq } =
         backend::finish_backend(opened, &inputs, dev_users).map_err(StartFailure::into_error)?;
 
     let site = Arc::new(static_files::Site::new(site));
@@ -789,7 +792,7 @@ async fn start(
 
     let listener =
         tokio::net::TcpListener::bind(("127.0.0.1", port)).await.with_context(|| format!("cannot listen on 127.0.0.1:{port}"))?;
-    Ok(Started { lock, database, pool, jobs, hub, site, listener, seq, build_id, reloader, ota, updates })
+    Ok(Started { lock, database, pool, jobs, cron, hub, site, listener, seq, build_id, reloader, ota, updates })
 }
 
 /// One `info` event with the settings of server code that the start gives to the pool, the writer and the job runner.

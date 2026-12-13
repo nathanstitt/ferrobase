@@ -26,6 +26,7 @@ import {
     type Where,
     authorize,
     can,
+    cron,
     db,
     hooks,
     jobs,
@@ -191,3 +192,5 @@ jobs.define('send-notice', async ({ payload, job, db }: JobContext<{ noteId: str
 jobs.define<{ step: number }>('import-step', async ({ payload }) => {
     await jobs.enqueue('import-step', { step: payload.step + 1 })
 }, { attempts: 3 })
+cron.schedule('nightly-import', '0 3 * * *', 'import-step', { payload: { step: 1 } })
+cron.schedule('weekday-notice', '*/15 9-17 * * mon-fri', 'send-notice')

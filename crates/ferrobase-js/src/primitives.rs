@@ -392,7 +392,7 @@ fn parse(text: &str) -> Result<Parsed, DbError> {
 }
 
 /// The package of the KV rows that server code reaches: sub-project 4 replaces it with the package of the call (ruling 21).
-const APP_PACKAGE: &str = "app";
+pub(crate) const APP_PACKAGE: &str = "app";
 
 fn optional_text(message: &Map<String, Value>, key: &str, name: &str) -> Result<Option<String>, DbError> {
     match message.get(key) {

@@ -1,0 +1,321 @@
+//! The scheduler of `cron.schedule` (docs/plans/2026-12-12-js-runtime-3b.md, ruling 22).
+//!
+//! One task keeps the next run of each schedule of the current generation of the pool in the table `_cron`. It waits on
+//! the clock of the database for the earliest `next_at` (and for a swap), then fires each schedule that is due: one
+//! small write transaction enqueues the job with the key `cron:<name>:<due>` and moves `next_at`, so a due time never
+//! makes two waiting jobs. At the start and after each swap the table `_cron` is made equal to the schedules of the
+//! bundle. A run that was missed while the server was stopped is enqueued one time, and the next run is planned from
+//! the time now.
+use std::future::Future;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use ferrobase_data::{Clock, CronRow, Database, DbError, Origin, UlidMaker};
+use tokio::sync::watch;
+use tracing::instrument::WithSubscriber;
+
+use crate::primitives::APP_PACKAGE;
+use crate::{CronSpec, Pool};
+
+/// The `next_at` of a schedule that never matches again (`0 0 30 2 *`): never due.
+const NEVER: i64 = i64::MAX;
+
+/// The wait of the scheduler after a failed write.
+const RETRY_AFTER: Duration = Duration::from_secs(1);
+
+/// The scheduler: one task that waits on the clock for the earliest `next_at`, fires each due schedule, and syncs the
+/// table at a swap. Its drop stops the task.
+pub struct Cron {
+    inner: Arc<Inner>,
+    task: tokio::task::AbortHandle,
+}
+
+struct Inner {
+    pool: Arc<Pool>,
+    database: Arc<Database>,
+    clock: Arc<dyn Clock>,
+    /// Goes up at each pass of the task, so that `idle` checks again.
+    state: watch::Sender<u64>,
+    /// The name and the `next_at` of each schedule, as the table holds them.
+    planned: Mutex<Vec<(String, i64)>>,
+    /// The generation of the pool whose schedules the table holds; `u64::MAX` before the first sync.
+    synced: AtomicU64,
+    /// The fires in flight.
+    firing: AtomicUsize,
+    ids: Mutex<UlidMaker>,
+    dispatch: tracing::Dispatch,
+}
+
+impl Cron {
+    /// Makes the table `_cron` equal to the schedules of the current generation of `pool` (a new schedule or one whose
+    /// spec, job or payload changed is planned from now), then starts the task on the current tokio runtime. The task
+    /// fires first each schedule that is already due.
+    ///
+    /// # Errors
+    ///
+    /// The sync failed (`storage`, `server_busy`); `server_error` when no tokio runtime runs.
+    pub fn start(pool: Arc<Pool>, database: Arc<Database>) -> Result<Arc<Cron>, DbError> {
+        let handle = tokio::runtime::Handle::try_current().map_err(|error| DbError {
+            code: "server_error",
+            message: format!("the scheduler needs a tokio runtime: {error}"),
+            field: None,
+            reason: None,
+        })?;
+        let swaps = pool.swapped();
+        let inner = Arc::new(Inner {
+            clock: database.clock(),
+            pool,
+            database,
+            state: watch::Sender::new(0),
+            planned: Mutex::new(Vec::new()),
+            synced: AtomicU64::new(u64::MAX),
+            firing: AtomicUsize::new(0),
+            ids: Mutex::new(UlidMaker::default()),
+            dispatch: tracing::dispatcher::get_default(Clone::clone),
+        });
+        inner.sync()?;
+        let task = handle.spawn(run_loop(inner.clone(), swaps).with_subscriber(inner.dispatch.clone())).abort_handle();
+        Ok(Arc::new(Cron { inner, task }))
+    }
+
+    /// The `next_at` of each schedule, for tests.
+    #[cfg(feature = "test-support")]
+    pub fn planned_for_tests(&self) -> impl Future<Output = Vec<(String, i64)>> + Send + 'static {
+        let inner = self.inner.clone();
+        async move { inner.planned.lock().unwrap_or_else(PoisonError::into_inner).clone() }
+    }
+
+    /// Resolves after the scheduler handled each schedule due at the clock's time: no schedule has `next_at` at or
+    /// before the time now, no fire is in flight, and the table holds the schedules of the current generation. It
+    /// checks again after each pass of the scheduler.
+    pub fn idle(&self) -> impl Future<Output = ()> + Send + 'static {
+        let inner = self.inner.clone();
+        async move {
+            let mut state = inner.state.subscribe();
+            loop {
+                state.borrow_and_update();
+                if inner.quiet() {
+                    return;
+                }
+                if state.changed().await.is_err() {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+impl Drop for Cron {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+impl Inner {
+    fn bump(&self) {
+        self.state.send_modify(|value| *value += 1);
+    }
+
+    fn quiet(&self) -> bool {
+        let now = self.clock.now_ms();
+        self.firing.load(Ordering::SeqCst) == 0
+            && self.synced.load(Ordering::SeqCst) == self.pool.generation().0
+            && self.planned.lock().unwrap_or_else(PoisonError::into_inner).iter().all(|(_, at)| *at > now)
+    }
+
+    fn set_planned(&self, rows: &[CronRow]) {
+        *self.planned.lock().unwrap_or_else(PoisonError::into_inner) = rows.iter().map(|row| (row.name.clone(), row.next_at)).collect();
+    }
+
+    /// Makes the table equal to the schedules of the current generation. The generation number is read before the
+    /// table: a swap in between leaves a number that is old, so the next sync (the swap woke the task) is not skipped.
+    fn sync(&self) -> Result<(), DbError> {
+        let generation = self.pool.generation().0;
+        let registrations = self.pool.registrations();
+        let now = self.clock.now_ms();
+        let schedules = registrations
+            .cron
+            .values()
+            .map(|entry| {
+                let first = first_run(&entry.spec, now);
+                if first == NEVER {
+                    tracing::warn!(schedule = %entry.name, spec = %entry.spec_text, "cron_never_matches: the schedule has no run in the next 5 years");
+                }
+                let row = CronRow {
+                    package: APP_PACKAGE.to_string(),
+                    name: entry.name.clone(),
+                    spec: entry.spec_text.clone(),
+                    job: entry.job.clone(),
+                    payload: entry.payload.clone(),
+                    next_at: first,
+                };
+                (row, first)
+            })
+            .collect();
+        let rows = self.database.cron_sync(APP_PACKAGE, schedules)?;
+        self.set_planned(&rows);
+        self.synced.store(generation, Ordering::SeqCst);
+        self.bump();
+        Ok(())
+    }
+
+    fn origin(&self, now: i64) -> Origin {
+        let mut ids = self.ids.lock().unwrap_or_else(PoisonError::into_inner);
+        let request_id = ids.next(u64::try_from(now).unwrap_or(0), |bytes| {
+            // An id that is not random only repeats a request id of the log: no row depends on it.
+            if let Err(error) = getrandom::fill(bytes) {
+                tracing::debug!(%error, "no random bytes for the request id of a scheduled run");
+            }
+        });
+        Origin { request_id, caller: None, depth: 0, chain: Vec::new() }
+    }
+
+    /// Fires each schedule that is due. Gives true when a write failed.
+    async fn fire_due(self: &Arc<Self>) -> bool {
+        let now = self.clock.now_ms();
+        let registrations = self.pool.registrations();
+        let due: Vec<(String, i64)> =
+            self.planned.lock().unwrap_or_else(PoisonError::into_inner).iter().filter(|(_, at)| *at <= now).cloned().collect();
+        let mut failed = false;
+        for (name, due_at) in due {
+            // A schedule that the current table does not have is deleted by the sync that the swap wakes.
+            let Some(entry) = registrations.cron.get(&name) else { continue };
+            let next = next_run(&entry.spec, due_at, now);
+            self.firing.fetch_add(1, Ordering::SeqCst);
+            let origin = self.origin(now);
+            let answer = blocking({
+                let database = self.database.clone();
+                let name = name.clone();
+                move || database.cron_fire(APP_PACKAGE, &name, due_at, next, &origin)
+            })
+            .await;
+            match answer {
+                Ok(true) => self.plan(&name, next),
+                // A swap changed the row between the plan and the fire: read the rows again.
+                Ok(false) => failed |= self.reread().await,
+                Err(error) => {
+                    failed = true;
+                    if error.code == "server_busy" {
+                        tracing::debug!("cron_stopped: the writer has stopped; the scheduler waits for its own stop");
+                    } else {
+                        tracing::error!(schedule = %name, error = %error.message, "cron_fire_failed: a scheduled run could not be enqueued; the scheduler waits");
+                    }
+                }
+            }
+            self.firing.fetch_sub(1, Ordering::SeqCst);
+        }
+        failed
+    }
+
+    fn plan(&self, name: &str, next: i64) {
+        let mut planned = self.planned.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(entry) = planned.iter_mut().find(|(of, _)| of == name) {
+            entry.1 = next;
+        }
+    }
+
+    /// Reads the rows of the table again. Gives true when the read failed.
+    async fn reread(self: &Arc<Self>) -> bool {
+        let rows = blocking({
+            let database = self.database.clone();
+            move || database.cron_rows(APP_PACKAGE)
+        })
+        .await;
+        match rows {
+            Ok(rows) => {
+                self.set_planned(&rows);
+                false
+            }
+            Err(error) => {
+                tracing::error!(error = %error.message, "cron_read_failed: the schedules could not be read; the scheduler waits");
+                true
+            }
+        }
+    }
+
+    fn earliest(&self) -> Option<i64> {
+        self.planned.lock().unwrap_or_else(PoisonError::into_inner).iter().map(|(_, at)| *at).filter(|at| *at != NEVER).min()
+    }
+}
+
+/// The first run of a schedule that is new or changed: the first match after `now`.
+fn first_run(spec: &CronSpec, now: i64) -> i64 {
+    spec.next_after(now).unwrap_or(NEVER)
+}
+
+/// The run after the one that was due at `due`: the next match; when that is not after `now` (the server was stopped or
+/// slow), the next match after `now`, so that one catch-up run is enough.
+fn next_run(spec: &CronSpec, due: i64, now: i64) -> i64 {
+    match spec.next_after(due) {
+        Some(next) if next > now => next,
+        _ => spec.next_after(now).unwrap_or(NEVER),
+    }
+}
+
+/// Runs `work` on tokio's blocking pool, in the context of its caller. A panic of the work is an error.
+async fn blocking<T: Send + 'static>(work: impl FnOnce() -> Result<T, DbError> + Send + 'static) -> Result<T, DbError> {
+    let context = crate::TraceContext::capture();
+    match tokio::task::spawn_blocking(move || context.run(work)).await {
+        Ok(result) => result,
+        Err(error) => Err(DbError {
+            code: "server_error",
+            message: format!("a database call of the scheduler failed: {error}"),
+            field: None,
+            reason: None,
+        }),
+    }
+}
+
+/// The loop of the task.
+async fn run_loop(inner: Arc<Inner>, mut swaps: watch::Receiver<u64>) {
+    let mut failed = false;
+    // True from a swap until a sync of the table succeeds. A swap that happens while a pass runs is seen by the check at
+    // the top (`has_changed`); one that ends a wait is seen by the arm of `changed`.
+    let mut needs_sync = false;
+    loop {
+        if swaps.has_changed().unwrap_or(false) {
+            swaps.borrow_and_update();
+            needs_sync = true;
+        }
+        if needs_sync {
+            let synced = blocking({
+                let inner = inner.clone();
+                move || inner.sync()
+            })
+            .await;
+            match synced {
+                Ok(()) => needs_sync = false,
+                Err(error) => {
+                    tracing::error!(error = %error.message, "cron_sync_failed: the schedules of the new generation could not be stored; the scheduler waits");
+                    failed = true;
+                }
+            }
+        }
+        failed |= inner.fire_due().await;
+        inner.bump();
+        let retry = failed || needs_sync;
+        failed = false;
+        let wait = async {
+            let at = if retry {
+                Some(inner.clock.now_ms().saturating_add(i64::try_from(RETRY_AFTER.as_millis()).unwrap_or(i64::MAX)))
+            } else {
+                inner.earliest()
+            };
+            match at {
+                Some(at) => inner.clock.sleep_until(at).await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            changed = swaps.changed() => {
+                if changed.is_err() {
+                    // The pool is gone: no schedule can run.
+                    return;
+                }
+                needs_sync = true;
+            }
+            () = wait => {}
+        }
+    }
+}

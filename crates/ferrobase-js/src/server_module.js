@@ -118,6 +118,8 @@ const MAX_ADDRESS_UNITS = 256
 const MAX_OPERATION_UNITS = 16
 const MAX_JOB_UNITS = 64
 const MAX_POSITION_UNITS = 512
+const MAX_CRON_SPEC_UNITS = 256
+const MAX_CRON_PAYLOAD_UNITS = 256 * 1024
 
 // The longest text of one log field, in UTF-16 units. Rust also cuts each field to 8 KiB of UTF-8.
 const MAX_LOG_UNITS = 8 * 1024
@@ -181,13 +183,16 @@ function putText(record, key, value, limit) {
     record[key] = value
 }
 
-function register(kind, name, collection, operation, job, attempts, run) {
+function register(kind, name, collection, operation, job, attempts, run, cronName, cronSpec, cronPayload) {
     const record = {
         __proto__: null,
         kind,
         collection: null,
         operation: null,
         job: null,
+        name: null,
+        spec: null,
+        payload: null,
         attempts,
         function: typeof run === 'function',
         position: callerPosition(),
@@ -196,6 +201,9 @@ function register(kind, name, collection, operation, job, attempts, run) {
     putText(record, 'collection', collection, MAX_ADDRESS_UNITS)
     putText(record, 'operation', operation, MAX_OPERATION_UNITS)
     putText(record, 'job', job, MAX_JOB_UNITS)
+    putText(record, 'name', cronName, MAX_JOB_UNITS)
+    putText(record, 'spec', cronSpec, MAX_CRON_SPEC_UNITS)
+    putText(record, 'payload', cronPayload, MAX_CRON_PAYLOAD_UNITS)
     const index = native.register(record)
     if (index === -1) throw unavailable(name, 'a registration works only while the entry module loads')
     if (index === -2) throw new RangeErrorConstructor(`${name}: the bundle makes too many registrations`)
@@ -321,6 +329,34 @@ export const jobs = ObjectFreeze({
         register('job', 'jobs.define', null, null, name, attemptsOf(options), run)
     },
     enqueue: inCallOnly('jobs.enqueue', enqueue),
+})
+
+/**
+ * The JSON text of the payload of `cron.schedule` (`null` when there is none). It is the text that `jobs.enqueue` would
+ * send for the payload: `plainValue` makes a copy with no prototype, so no `toJSON` of `Object.prototype` or
+ * `Array.prototype` can change it. The load fails for a payload that is not JSON.
+ */
+function cronPayloadText(options) {
+    if (options !== undefined && (options === null || typeof options !== 'object')) {
+        throw typeError('cron.schedule', 'the options must be an object')
+    }
+    const payload = options === undefined ? undefined : options.payload
+    if (payload === undefined) return 'null'
+    try {
+        // `JSON.stringify` first: it refuses a cycle and a `bigint`, on which the strict writer would recurse or pass.
+        JSONStringify(payload)
+        const text = JSONStringify(plainValue(payload, 'payload'))
+        if (typeof text === 'string') return text
+    } catch {}
+    throw new FerrobaseError('invalid_row', 'cron.schedule: the payload must be JSON')
+}
+
+// `cron.schedule(name, spec, job, { payload })` (ruling 22): at the load only. Rust parses the schedule and checks the
+// name, the job (it must be defined) and the payload after the load, and names the position of the call in a refusal.
+export const cron = ObjectFreeze({
+    schedule(name, spec, job, options) {
+        register('cron', 'cron.schedule', null, null, job, null, null, name, spec, cronPayloadText(options))
+    },
 })
 
 // `jobs.enqueue` (spec 6.8 and 11.2; plan 2, E4).

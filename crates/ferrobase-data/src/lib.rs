@@ -10,6 +10,7 @@ mod authority;
 pub mod authorizer;
 mod capture;
 pub mod connection;
+mod cron;
 pub mod database;
 pub mod expand;
 pub mod expr;
@@ -37,6 +38,7 @@ pub use aggregate::{
     MAX_MEASURE_NAME_BYTES, MAX_MEASURES, Measure, group_bytes,
 };
 pub use authority::{Authority, CheckOperation};
+pub use cron::CronRow;
 pub use database::{
     Change, Clock, Commit, DEFAULT_FAILED_JOB_RETENTION, DEFAULT_TOMBSTONE_RETENTION, DEFAULT_WAL_CEILING, DEFAULT_WRITE_KEY_RETENTION,
     Database, DatabaseIdError, Delta, Durability, HookTimer, MAX_DELTA_ENTRIES, MAX_SNAPSHOT_ROWS, OldRow, Op, OpenError, Options,

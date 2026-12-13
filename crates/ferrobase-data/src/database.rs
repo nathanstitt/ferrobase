@@ -2648,6 +2648,21 @@ pub(crate) enum WriterCommand {
         span: crate::TraceContext,
         reply: Sender<Result<crate::kv::KvAnswer, DbError>>,
     },
+    /// A change of the schedule table (ruling 22): its own small write transaction on `_cron` (and `_jobs` for a fire),
+    /// with no sequence number and no `Commit`.
+    Cron {
+        op: crate::cron::CronOp,
+        span: crate::TraceContext,
+        reply: Sender<Result<crate::cron::CronAnswer, DbError>>,
+    },
+}
+
+/// The small write transaction of a schedule change, as `kv_alone` without a claim: no caller waits on a schedule.
+fn cron_alone(conn: &mut Connection, op: &crate::cron::CronOp, now_ms: i64) -> Result<crate::cron::CronAnswer, DbError> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|error| DbError::from(&write_storage(error)))?;
+    let answer = crate::cron::apply_on(&tx, op, now_ms)?;
+    tx.commit().map_err(|error| DbError::from(&write_storage(error)))?;
+    Ok(answer)
 }
 
 /// The small write transaction of a KV write outside a transaction, as `enqueue_alone`: `begin` of the claim before the
@@ -2878,6 +2893,7 @@ fn open_writer_connection(dir: &Path) -> Result<Connection, OpenError> {
     .map_err(|source| OpenError::Setup { path: path.clone(), source })?;
     conn.execute_batch(crate::jobs::JOBS_DDL).map_err(|source| OpenError::Setup { path: path.clone(), source })?;
     conn.execute_batch(crate::kv::KV_DDL).map_err(|source| OpenError::Setup { path: path.clone(), source })?;
+    conn.execute_batch(crate::cron::CRON_DDL).map_err(|source| OpenError::Setup { path: path.clone(), source })?;
     conn.execute_batch(crate::search::WRITER_PRAGMAS).map_err(|source| OpenError::Setup { path: path.clone(), source })?;
     conn.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true).map_err(|source| OpenError::Setup { path: path.clone(), source })?;
     // The id is made once, at creation: the OS gives random bytes only when the row is missing. The 8
@@ -3180,6 +3196,20 @@ fn writer_loop(
                 let answer = kv_alone(&mut conn, &op, now, claim.as_deref());
                 if let Err(problem) = close_open_transaction(&conn, "kv") {
                     tracing::error!(problem = %problem, "the writer connection keeps a transaction open after a key-value write; the writer stops");
+                    died = true;
+                    break;
+                }
+                let _ = reply.send(answer);
+            }
+            WriterCommand::Cron { op, span, reply } => {
+                let _entered = span.enter();
+                let now = clock.now_ms();
+                let answer = cron_alone(&mut conn, &op, now);
+                if matches!(answer, Ok(crate::cron::CronAnswer::Fired(true))) {
+                    tools.wake_jobs(1);
+                }
+                if let Err(problem) = close_open_transaction(&conn, "cron") {
+                    tracing::error!(problem = %problem, "the writer connection keeps a transaction open after a schedule change; the writer stops");
                     died = true;
                     break;
                 }
@@ -4089,6 +4119,59 @@ impl Database {
         }
         let (reply, answer) = mpsc::channel();
         let command = WriterCommand::Kv { op, claim, span: crate::TraceContext::capture(), reply };
+        self.writer.send(command).map_err(|_| DbError::from(&writer_gone()))?;
+        answer.recv().map_err(|_| DbError::from(&writer_gone()))?
+    }
+
+    /// The schedules of `package`, by name (ruling 22), read on a reader connection.
+    ///
+    /// # Errors
+    ///
+    /// `storage` for a failure of SQLite; `server_busy` when the writer has stopped.
+    pub fn cron_rows(&self, package: &str) -> Result<Vec<crate::cron::CronRow>, DbError> {
+        let mut answer = None;
+        self.with_reader(|conn| {
+            answer = Some(crate::cron::rows_on(conn, package));
+            Ok(())
+        })
+        .map_err(|error| DbError::from(&error))?;
+        answer.unwrap_or_else(|| Err(DbError::from(&writer_gone())))
+    }
+
+    /// Makes the rows of `package` hold exactly `schedules` (by name): a new name gets `next_at` from `first`; a name
+    /// whose spec, job or payload changed gets a new `next_at` from `first`; a name that `schedules` does not have is
+    /// deleted. The rows of another package do not change. Each element is a row and its `first`; the `next_at` of the
+    /// row itself is not read. The answer is the rows of the package after the change.
+    ///
+    /// # Errors
+    ///
+    /// `server_busy` when the writer has stopped; `storage` for a failure of SQLite.
+    pub fn cron_sync(&self, package: &str, schedules: Vec<(crate::cron::CronRow, i64)>) -> Result<Vec<crate::cron::CronRow>, DbError> {
+        let op = crate::cron::CronOp::Sync { package: package.to_string(), schedules };
+        match self.cron_command(op)? {
+            crate::cron::CronAnswer::Rows(rows) => Ok(rows),
+            other => Err(DbError::from(&write_storage(format!("a schedule sync got the answer {other:?}")))),
+        }
+    }
+
+    /// In one transaction: enqueues the job of `name` with the key `cron:<name>:<due>` and sets `next_at` to `next`,
+    /// only when the row still has `next_at == due` (a swap between can have changed it). Gives true when it enqueued.
+    /// A job that it added wakes the runner (`job_wake`).
+    ///
+    /// # Errors
+    ///
+    /// `server_busy` when the writer has stopped; `storage` for a failure of SQLite.
+    pub fn cron_fire(&self, package: &str, name: &str, due: i64, next: i64, origin: &Origin) -> Result<bool, DbError> {
+        let op = crate::cron::CronOp::Fire { package: package.to_string(), name: name.to_string(), due, next, origin: origin.clone() };
+        match self.cron_command(op)? {
+            crate::cron::CronAnswer::Fired(fired) => Ok(fired),
+            other => Err(DbError::from(&write_storage(format!("a schedule fire got the answer {other:?}")))),
+        }
+    }
+
+    fn cron_command(&self, op: crate::cron::CronOp) -> Result<crate::cron::CronAnswer, DbError> {
+        let (reply, answer) = mpsc::channel();
+        let command = WriterCommand::Cron { op, span: crate::TraceContext::capture(), reply };
         self.writer.send(command).map_err(|_| DbError::from(&writer_gone()))?;
         answer.recv().map_err(|_| DbError::from(&writer_gone()))?
     }
