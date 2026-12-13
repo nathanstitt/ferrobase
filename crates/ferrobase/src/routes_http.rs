@@ -756,16 +756,35 @@ fn head_answer(status: u16, headers: Vec<(String, String)>, body: RouteResponseB
 
 /// The body of an answer from the chunks that the route writes: each chunk goes out when it comes, and an `Err` chunk cuts
 /// the answer (the client sees a body that was cut, never a clean end; fact F53).
+///
+/// The cut comes one poll after the route gave it. hyper buffers the head and each chunk, and writes the buffer only
+/// when the body gives `Pending`; an `Err` closes the connection with the buffer unwritten. So a chunk and a cut that
+/// hyper reads in one pass would lose the chunk (and the head, when no chunk went out before). The `Pending` before the
+/// cut lets hyper write what it holds. A client that reads slower than the route writes can still lose what the socket
+/// did not take before the cut.
 fn streamed(mut chunks: mpsc::Receiver<Result<Bytes, io::Error>>) -> Body {
-    let frames =
-        futures_util::stream::poll_fn(move |context| chunks.poll_recv(context).map(|chunk| chunk.map(|chunk| chunk.map(Frame::data))));
+    let mut cut: Option<io::Error> = None;
+    let frames = futures_util::stream::poll_fn(move |context| {
+        if let Some(error) = cut.take() {
+            return std::task::Poll::Ready(Some(Err(error)));
+        }
+        match chunks.poll_recv(context) {
+            std::task::Poll::Ready(Some(Err(error))) => {
+                cut = Some(error);
+                context.waker().wake_by_ref();
+                std::task::Poll::Pending
+            }
+            other => other.map(|chunk| chunk.map(|chunk| chunk.map(Frame::data))),
+        }
+    });
     Body::new(StreamBody::new(frames))
 }
 
 #[cfg(test)]
 mod tests {
     //! The time limits of the body, on the paused clock of tokio: the in-memory bodies make no real IO, so the clock moves
-    //! only when every task waits for it, and no test waits for real time. The sockets are in `tests/routes_http.rs`.
+    //! only when every task waits for it, and no test waits for real time. The sockets are in `tests/routes_http.rs`,
+    //! except for the cut of a streamed answer, whose chunk and cut must be in the channel before the server reads.
     use tokio::time::Instant;
 
     use super::*;
@@ -867,5 +886,36 @@ mod tests {
         for free in ["session=ok", "a=__Host-fb_refresh", "=session=1", "__Host-ferrobase-refresh=x", ""] {
             assert!(!reserved_cookie(free), "{free:?}");
         }
+    }
+
+    /// F53: the chunks before a cut reach the client, also when the cut is in the channel before the server writes them
+    /// (the server then reads the chunk and the cut in one pass). The answer then has no last chunk. On a loopback socket:
+    /// the bytes that the server buffers are only lost on a real connection.
+    #[tokio::test]
+    async fn the_chunks_before_a_cut_reach_the_client() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (sender, receiver) = mpsc::channel(4);
+        sender.send(Ok(Bytes::from_static(b"partial"))).await.unwrap();
+        sender.send(Err(io::Error::new(io::ErrorKind::ConnectionAborted, "cut"))).await.unwrap();
+        drop(sender);
+        let receiver = Arc::new(std::sync::Mutex::new(Some(receiver)));
+        let router = Router::new().route(
+            "/",
+            any(move || {
+                let receiver = receiver.lock().unwrap().take().unwrap();
+                async move { head_answer(200, Vec::new(), RouteResponseBody::Stream(receiver), false) }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, router).await });
+        let mut client = tokio::net::TcpStream::connect(address).await.unwrap();
+        client.write_all(b"GET / HTTP/1.1\r\nhost: test\r\n\r\n").await.unwrap();
+        let mut answer = Vec::new();
+        client.read_to_end(&mut answer).await.unwrap();
+        let answer = String::from_utf8_lossy(&answer);
+        assert!(answer.contains("\r\n7\r\npartial\r\n"), "the chunk before the cut is lost: {answer:?}");
+        assert!(!answer.contains("\r\n0\r\n\r\n"), "a cut answer has no last chunk: {answer:?}");
     }
 }
