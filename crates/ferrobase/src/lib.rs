@@ -482,7 +482,7 @@ pub(crate) fn auth_start(
         AllowedOrigin::parse(&public_origin).map_err(|error| anyhow::anyhow!("the origin {public_origin} of the public URL: {error}"))?,
     );
     tracing::info!(public_url = %public_origin, "start-time settings loaded");
-    Ok(AuthInputs::new(data, auth_settings, env, master, timer))
+    Ok(AuthInputs::new(data, auth_settings, env, registry.secret_keys().collect(), master, timer))
 }
 
 /// The native side of `serve`: the platforms whose bundles it builds and releases at start, their channel, prebuilt

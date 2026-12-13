@@ -417,6 +417,12 @@ impl TestAuth {
             timer,
             mailer: Arc::new(SwitchMailer { capture: mailer.clone(), failing: mail_fails.clone(), gate: mail_gate.clone() }),
             sockets: hub.sockets(),
+            secret_keys: ferrobase_config::test_keys()
+                .into_iter()
+                .filter(|spec| spec.place == ferrobase_config::Place::Secret)
+                .map(|spec| spec.key)
+                .collect(),
+            env: EnvValues::new(patch.env.iter().cloned().collect(), Default::default()),
         });
         let auth = match opened {
             Ok(auth) => auth,

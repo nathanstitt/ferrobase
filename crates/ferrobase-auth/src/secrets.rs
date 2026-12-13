@@ -1076,7 +1076,7 @@ impl fmt::Display for BindError {
 }
 
 /// The directory of the database in the data directory, as the binary opens it.
-const DATABASE_DIR: &str = "db";
+pub(crate) const DATABASE_DIR: &str = "db";
 
 /// True when the database of the data directory `data` exists and has a row in a table of [`KEYED_TABLES`]. At a start
 /// the database is not open yet, so it is read with a connection of its own, which writes nothing (`query_only`).

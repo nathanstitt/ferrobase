@@ -1,0 +1,333 @@
+//! The `Secrets` service (Task 9 of part 1e-1): the stored configuration secrets.
+//!
+//! The value in use of a secret key is the process environment, then the `.env` file, then the row of `_secrets`
+//! (spec rulings 6 and 10). A row is sealed with the master key (label `ConfigSecret`), bound to its table and key. A
+//! value is a `Zeroizing<String>` wherever Rust holds it. No log line, error message, `Debug` text or event holds a
+//! value: each names the key.
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt,
+    path::Path,
+    sync::Arc,
+};
+
+use ferrobase_config::{EnvSource, EnvValues, Registry};
+use ferrobase_data::WriteError;
+use rusqlite::{OptionalExtension as _, params};
+use serde_json::json;
+use tokio::sync::watch;
+use zeroize::{Zeroize as _, Zeroizing};
+
+use crate::{
+    Actor, Auth, AuthError, AuthResult,
+    events::Source,
+    manage::{Refusal, actor_in},
+    ops::note_from,
+    secrets::WrapLabel,
+};
+
+/// The most bytes of a secret value.
+pub const MAX_SECRET_BYTES: usize = 65_536;
+
+/// The table of the stored secrets: the name is bound into each sealed value.
+const TABLE: &str = "_secrets";
+
+/// Where the value of a secret comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub enum SecretSource {
+    /// The process environment.
+    #[serde(rename = "env")]
+    Env,
+    /// The `.env` file.
+    #[serde(rename = ".env")]
+    EnvFile,
+    /// The `_secrets` table.
+    #[serde(rename = "database")]
+    Database,
+}
+
+/// A secret as a list shows it: never its value.
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SecretView {
+    /// The key.
+    pub key: String,
+    /// Where the value in use comes from, or none when no source has one.
+    pub source: Option<SecretSource>,
+    /// When the stored value was written, in milliseconds.
+    pub updated_at: Option<i64>,
+    /// Who wrote the stored value: `cli`, or a user id.
+    pub updated_by: Option<String>,
+    /// The source that hides the stored value, when one does.
+    pub hidden_by: Option<SecretSource>,
+}
+
+/// The stored configuration secrets, and the env values of the same keys.
+pub struct Secrets {
+    keys: BTreeSet<&'static str>,
+    /// The env values of the secret keys only (`FERROBASE_SECRET_KEY` is not kept), with where each came from.
+    env: BTreeMap<&'static str, (Zeroizing<String>, SecretSource)>,
+    /// A number that grows at each change of a stored value. It holds no value.
+    generation: watch::Sender<u64>,
+}
+
+impl Secrets {
+    /// The service for `keys` (the secret keys of the registry of the server): it keeps the values of `env` whose names
+    /// are the env names of these keys.
+    #[must_use]
+    pub fn new(keys: Vec<&'static str>, env: &EnvValues) -> Secrets {
+        let kept = keys
+            .iter()
+            .filter_map(|key| {
+                let (value, from) = env.get(&Registry::env_name(key))?;
+                let source = if from == EnvSource::Process { SecretSource::Env } else { SecretSource::EnvFile };
+                Some((*key, (Zeroizing::new(value.to_string()), source)))
+            })
+            .collect();
+        Secrets { keys: keys.into_iter().collect(), env: kept, generation: watch::channel(0).0 }
+    }
+
+    /// The value in use of `key` and where it comes from: the env value, then the `.env` value, then the stored value.
+    /// `None` when no source has one.
+    ///
+    /// # Errors
+    ///
+    /// `invalid_request` for a key that is not a secret key; `storage` when the database cannot be read or the stored
+    /// value does not open with the master key.
+    pub fn get(&self, auth: &Auth, key: &str) -> AuthResult<Option<(Zeroizing<String>, SecretSource)>> {
+        self.check_key(key)?;
+        if let Some((value, source)) = self.env.get(key) {
+            return Ok(Some((value.clone(), *source)));
+        }
+        // A master key rotation that commits between the read of the key and the read of the row makes the first try
+        // fail; the key has then changed, and the next try reads the new one.
+        for _ in 0..3 {
+            let master = auth.master();
+            let name = key.to_string();
+            let sealed: Option<Vec<u8>> = auth
+                .db
+                .auth_read(move |conn| conn.query_row("SELECT value FROM _secrets WHERE key = ?1", [name], |row| row.get(0)).optional())
+                .map_err(|error| AuthError::storage(format!("the stored secrets cannot be read: {error}")))?;
+            let Some(sealed) = sealed else { return Ok(None) };
+            match master.wrap_key(WrapLabel::ConfigSecret).open(TABLE, key.as_bytes(), &sealed) {
+                Ok(plain) => return text_of(plain, key).map(|text| Some((text, SecretSource::Database))),
+                Err(_) if !Arc::ptr_eq(&auth.master(), &master) => {}
+                Err(_) => break,
+            }
+        }
+        Err(does_not_open(key))
+    }
+
+    /// Stores `value` for `key`: sealed on the writer with the master key that it reads there, with the check value of
+    /// the key, the row and the event `secret.set` (the key only), in one write. After the commit the generation
+    /// grows. The env value of the key still wins; the view says so.
+    ///
+    /// # Errors
+    ///
+    /// `invalid_request` for a key that is not a secret key, or a value that is empty, longer than
+    /// [`MAX_SECRET_BYTES`] or holds a NUL; `forbidden` for a user who is not a superuser; `storage`.
+    pub fn set(&self, auth: &Auth, actor: &Actor, key: &str, value: Zeroizing<String>) -> AuthResult<SecretView> {
+        self.check_key(key)?;
+        check_value(&value)?;
+        superuser_only(actor)?;
+        let service = auth.arc()?;
+        let refusal = Refusal::default();
+        let kept = refusal.clone();
+        let (name, actor, now) = (key.to_string(), actor.clone(), auth.timer.now_ms());
+        let written = auth.db.system_write(Vec::new(), move |tx| {
+            let actor = actor_in(tx, &actor, now).map_err(|error| kept.refuse(error))?;
+            superuser_only(&actor).map_err(|error| kept.refuse(error))?;
+            // Sealed on the writer with the key of this moment: a rotation cannot commit between the seal and the write.
+            let master = service.master();
+            let sealed = master
+                .wrap_key(WrapLabel::ConfigSecret)
+                .seal(TABLE, name.as_bytes(), value.as_bytes())
+                .map_err(|error| kept.refuse(error))?;
+            master.binding().write(tx).map_err(|error| WriteError::Storage(error.to_string()))?;
+            let by = updated_by(&actor);
+            tx.execute(
+                "INSERT INTO _secrets (key, value, updated_at, updated_by) VALUES (?1, ?2, ?3, ?4) \
+                 ON CONFLICT (key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at, \
+                 updated_by = excluded.updated_by",
+                params![name, sealed, now, by],
+            )?;
+            note_from(tx, "secret.set", None, &actor, now, json!({"key": name}), &Source::default())?;
+            Ok(by)
+        });
+        let (_, by) = written
+            .map_err(|error| refusal.or(error, |error| AuthError::storage(format!("the secret {key} cannot be stored: {error}"))))?;
+        self.generation.send_modify(|generation| *generation += 1);
+        tracing::info!(key, "a stored configuration secret was set");
+        Ok(self.view(key, Some(&(now, by))))
+    }
+
+    /// Removes the stored value of `key`, with the event `secret.removed` (the key only). True when a row went; the
+    /// generation grows then, and only then.
+    ///
+    /// # Errors
+    ///
+    /// `invalid_request` for a key that is not a secret key; `forbidden` for a user who is not a superuser; `storage`.
+    pub fn remove(&self, auth: &Auth, actor: &Actor, key: &str) -> AuthResult<bool> {
+        self.check_key(key)?;
+        superuser_only(actor)?;
+        let refusal = Refusal::default();
+        let kept = refusal.clone();
+        let (name, actor, now) = (key.to_string(), actor.clone(), auth.timer.now_ms());
+        let written = auth.db.system_write(Vec::new(), move |tx| {
+            let actor = actor_in(tx, &actor, now).map_err(|error| kept.refuse(error))?;
+            superuser_only(&actor).map_err(|error| kept.refuse(error))?;
+            let gone = tx.execute("DELETE FROM _secrets WHERE key = ?1", [&name])? > 0;
+            if gone {
+                note_from(tx, "secret.removed", None, &actor, now, json!({"key": name}), &Source::default())?;
+            }
+            Ok(gone)
+        });
+        let (_, gone) = written
+            .map_err(|error| refusal.or(error, |error| AuthError::storage(format!("the secret {key} cannot be removed: {error}"))))?;
+        if gone {
+            self.generation.send_modify(|generation| *generation += 1);
+            tracing::info!(key, "a stored configuration secret was removed");
+        }
+        Ok(gone)
+    }
+
+    /// Each secret key of the server with its source, in key order. A value is never in a view.
+    ///
+    /// # Errors
+    ///
+    /// `storage` when the database cannot be read.
+    pub fn list(&self, auth: &Auth) -> AuthResult<Vec<SecretView>> {
+        let rows: BTreeMap<String, (i64, String)> = auth
+            .db
+            .auth_read(|conn| {
+                conn.prepare("SELECT key, updated_at, updated_by FROM _secrets ORDER BY key")?
+                    .query_map([], |row| Ok((row.get(0)?, (row.get(1)?, row.get(2)?))))?
+                    .collect()
+            })
+            .map_err(|error| AuthError::storage(format!("the stored secrets cannot be read: {error}")))?;
+        Ok(self.keys.iter().map(|key| self.view(key, rows.get(*key))).collect())
+    }
+
+    /// A receiver of the generation: it grows at each change of a stored value, so a reader of a secret reads it
+    /// again at once.
+    #[must_use]
+    pub fn changes(&self) -> watch::Receiver<u64> {
+        self.generation.subscribe()
+    }
+
+    fn view(&self, key: &str, row: Option<&(i64, String)>) -> SecretView {
+        let env = self.env.get(key).map(|(_, source)| *source);
+        SecretView {
+            key: key.to_string(),
+            source: env.or_else(|| row.map(|_| SecretSource::Database)),
+            updated_at: row.map(|(at, _)| *at),
+            updated_by: row.map(|(_, by)| by.clone()),
+            hidden_by: row.and(env),
+        }
+    }
+
+    fn check_key(&self, key: &str) -> AuthResult<()> {
+        if self.keys.contains(key) {
+            return Ok(());
+        }
+        let keys: Vec<&str> = self.keys.iter().copied().collect();
+        Err(invalid(format!("{} is not a secret key of this server; the secret keys are: {}", key.escape_debug(), keys.join(", "))))
+    }
+}
+
+/// The keys only: a value can be a secret.
+impl fmt::Debug for Secrets {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Secrets").field("keys", &self.keys).field("env", &self.env.keys()).finish()
+    }
+}
+
+/// The keys and times of `_secrets` with no master key and no write (spec ruling 38): a read-only (`query_only`)
+/// connection to `<data>/db`. A missing database or table is an empty list. `source` is `Database`; `hidden_by` is
+/// none, as no env is read here.
+///
+/// # Errors
+///
+/// `storage` when the database exists and cannot be read.
+pub fn list_offline(data: &Path) -> AuthResult<Vec<SecretView>> {
+    let file = ferrobase_data::database_file(&data.join(crate::secrets::DATABASE_DIR));
+    let failed = |error: &dyn fmt::Display| AuthError::storage(format!("the database {} cannot be read: {error}", file.display()));
+    match std::fs::symlink_metadata(&file) {
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(failed(&error)),
+    }
+    // Read-write with no create, then `query_only`: a read-only connection cannot read a WAL database whose
+    // shared-memory file is missing (as `MasterKey::load` reads it).
+    let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let conn = ferrobase_data::connection::open_with_flags(&file, flags).map_err(|error| failed(&error))?;
+    conn.execute_batch("PRAGMA query_only = ON").map_err(|error| failed(&error))?;
+    let exists: bool = conn
+        .query_row("SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?1)", [TABLE], |row| row.get(0))
+        .map_err(|error| failed(&error))?;
+    if !exists {
+        return Ok(Vec::new());
+    }
+    let rows = conn
+        .prepare("SELECT key, updated_at, updated_by FROM _secrets ORDER BY key")
+        .and_then(|mut statement| {
+            statement
+                .query_map([], |row| {
+                    Ok(SecretView {
+                        key: row.get(0)?,
+                        source: Some(SecretSource::Database),
+                        updated_at: Some(row.get(1)?),
+                        updated_by: Some(row.get(2)?),
+                        hidden_by: None,
+                    })
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()
+        })
+        .map_err(|error| failed(&error))?;
+    Ok(rows)
+}
+
+fn invalid(message: String) -> AuthError {
+    AuthError::new("invalid_request", 400, message)
+}
+
+/// A value of 1 to [`MAX_SECRET_BYTES`] bytes with no NUL. The message never holds the value.
+fn check_value(value: &str) -> AuthResult<()> {
+    if value.is_empty() || value.len() > MAX_SECRET_BYTES || value.contains('\0') {
+        return Err(invalid(format!("a secret value is 1 to {MAX_SECRET_BYTES} bytes and has no NUL character")));
+    }
+    Ok(())
+}
+
+fn superuser_only(actor: &Actor) -> AuthResult<()> {
+    match actor {
+        Actor::User { superuser: false, .. } => Err(AuthError::new("forbidden", 403, "only a superuser can change the stored secrets")),
+        _ => Ok(()),
+    }
+}
+
+/// `updated_by` of a row (spec ruling 7): `cli`, or the id of the user.
+fn updated_by(actor: &Actor) -> String {
+    match actor {
+        Actor::User { id, .. } => id.as_str().to_string(),
+        Actor::Cli { .. } => "cli".to_string(),
+        Actor::System => "system".to_string(),
+    }
+}
+
+fn does_not_open(key: &str) -> AuthError {
+    AuthError::storage(format!("the secret {key} does not open with the master key"))
+}
+
+/// The opened bytes as text with no plain copy: the vector moves into the string, and a vector that is not UTF-8 is
+/// erased.
+fn text_of(mut plain: Zeroizing<Vec<u8>>, key: &str) -> AuthResult<Zeroizing<String>> {
+    let bytes = std::mem::take(&mut *plain);
+    match String::from_utf8(bytes) {
+        Ok(text) => Ok(Zeroizing::new(text)),
+        Err(error) => {
+            error.into_bytes().zeroize();
+            Err(does_not_open(key))
+        }
+    }
+}

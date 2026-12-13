@@ -756,7 +756,8 @@ async fn direct(common: &Common, line: &Value, lock: std::fs::File) -> anyhow::R
     };
     ferrobase_auth::secrets::remove_stale_key_files(data).map_err(|error| anyhow::anyhow!(error.message))?;
     let (master, source) = MasterKey::load(data, &env).map_err(|error| anyhow::anyhow!(error.message))?;
-    drop(env);
+    // The env stays until `AuthParts` is built: the secrets service keeps the values of the secret keys.
+    let secret_keys = crate::serve_settings::registry()?.secret_keys().collect();
     // The user changes that a stop left, and those of this command, reach the same handler as in `serve` (review 15,
     // item 1).
     let user_changes = UserChanges::new();
@@ -771,6 +772,8 @@ async fn direct(common: &Common, line: &Value, lock: std::fs::File) -> anyhow::R
         timer: Arc::new(SystemTimer),
         mailer: Arc::new(CaptureMailer::new(data).map_err(|error| anyhow::anyhow!(error.message))?),
         sockets: Arc::new(NoSockets),
+        secret_keys,
+        env,
     })
     .map_err(|error| anyhow::anyhow!(error.message))?;
     user_changes.attach(&auth).map_err(|error| anyhow::anyhow!(error.message))?;

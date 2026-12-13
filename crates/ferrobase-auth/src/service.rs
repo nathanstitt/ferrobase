@@ -13,6 +13,7 @@ use std::{
     },
 };
 
+use ferrobase_config::EnvValues;
 use ferrobase_data::{Clock, Database, UserId};
 use ferrobase_sync::{
     auth::{SessionKind, Sockets},
@@ -23,6 +24,7 @@ use serde_json::json;
 
 use crate::{
     AuthError, AuthResult,
+    config_secrets::Secrets,
     events::{EventFields, Source, record_in},
     keys::SigningKeys,
     mail::{Mail, MailKind, Mailer},
@@ -52,6 +54,10 @@ pub struct AuthParts {
     pub mailer: Arc<dyn Mailer>,
     /// How an end reaches the sockets.
     pub sockets: Arc<dyn Sockets>,
+    /// The keys of the secrets that this server reads (the secret keys of its registry).
+    pub secret_keys: Vec<&'static str>,
+    /// The `FERROBASE_` values: the service keeps those of `secret_keys` only.
+    pub env: EnvValues,
 }
 
 /// Who does an operation (decision P5).
@@ -285,6 +291,8 @@ pub struct Auth {
     /// The tasks after a commit: the mails, and the lookup of R13 (spec 14.1, 15.1), in a bounded queue (review 22,
     /// item 4).
     outbox: Arc<crate::mail_queue::MailQueue>,
+    /// The stored configuration secrets and the env values of their keys.
+    secrets: Secrets,
     data: PathBuf,
     /// The client of the provider requests (spec 20.3), made at its first use: a command of the CLI that reaches no
     /// provider makes no TLS client. A test sets one that also reaches the test provider.
@@ -382,7 +390,9 @@ impl Auth {
     /// `storage` when the master key does not fit the database, a signing key cannot be loaded or made, the hasher
     /// cannot be made, or the database cannot be read.
     pub fn open(parts: AuthParts) -> AuthResult<Arc<Auth>> {
-        let AuthParts { db, data, settings, master, timer, mailer, sockets } = parts;
+        let AuthParts { db, data, settings, master, timer, mailer, sockets, secret_keys, env } = parts;
+        let secrets = Secrets::new(secret_keys, &env);
+        drop(env);
         master.check(&db)?;
         let clock: Arc<dyn Clock> = timer.clone();
         let keys = SigningKeys::load(&db, &master, clock)?;
@@ -418,6 +428,7 @@ impl Auth {
             timers: Mutex::default(),
             setup,
             outbox: Arc::default(),
+            secrets,
             data,
             provider_http: Mutex::default(),
             #[cfg(feature = "test-support")]
@@ -544,6 +555,12 @@ impl Auth {
     #[must_use]
     pub fn database(&self) -> &Arc<Database> {
         &self.db
+    }
+
+    /// The stored configuration secrets (spec 5.5 of part 1e-1).
+    #[must_use]
+    pub fn secrets(&self) -> &Secrets {
+        &self.secrets
     }
 
     /// The master key that is current now. Code that seals a value and writes it reads the key inside its writer

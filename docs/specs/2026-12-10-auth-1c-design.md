@@ -878,6 +878,7 @@ app ──R37 {code, clientVerifier}──► server: Session | Pending | {ident
 | `provider.changed`, `provider.removed` | R52, R53 | The provider id |
 | `impersonation.start`, `impersonation.stop` | Section 21 | The actor, the target, the reason |
 | `key.rotated`, `key.master_rotated`, `secrets.reset` | The CLI | The `kid` |
+| `secret.set`, `secret.removed` | `config secret set`, `config secret remove` (part 1e-1) | The key; never the value |
 | `setup.completed` | R21, `create-user --superuser` for the first superuser | The path |
 | `setup.locked` | 5 wrong setup tokens | |
 | `token.cli` | `ferrobase auth token` | The session |

@@ -1,0 +1,295 @@
+//! The `Secrets` service (Task 9 of part 1e-1): the stored configuration secrets. No test sleeps or polls with a
+//! deadline; the one time bound is `HANG_GUARD`, on a wait that must end.
+use std::{
+    collections::BTreeMap,
+    path::Path,
+    sync::{Arc, Mutex, OnceLock},
+};
+
+use ferrobase_auth::{
+    Actor,
+    config_secrets::{MAX_SECRET_BYTES, SecretSource, list_offline},
+    control,
+    test_support::{NewTestUser, SettingsPatch, TestAuth},
+};
+use ferrobase_data::UserId;
+use ferrobase_sync::test_support::HANG_GUARD;
+use serde_json::json;
+use zeroize::Zeroizing;
+
+const STORED: &str = "fb-marker-stored-7c25";
+const ENV: &str = "fb-marker-env-7c26";
+const KEY: &str = "probe.secret";
+
+fn cli() -> Actor {
+    Actor::Cli { uid: control::own_uid() }
+}
+
+fn value(text: &str) -> Zeroizing<String> {
+    Zeroizing::new(text.to_string())
+}
+
+fn rows(auth: &TestAuth) -> i64 {
+    auth.database().auth_read(|conn| conn.query_row("SELECT count(*) FROM _secrets", [], |row| row.get(0))).expect("a count")
+}
+
+/// The details of the events `event`, without `uid`: the events module adds the uid of the CLI to the detail of each
+/// event of the CLI actor; what the service gives is the rest.
+fn event_details(auth: &TestAuth, event: &str) -> Vec<serde_json::Value> {
+    let strip = |mut detail: serde_json::Value| {
+        if let Some(fields) = detail.as_object_mut() {
+            fields.remove("uid");
+        }
+        detail
+    };
+    auth.events().into_iter().filter(|row| row.event == event).map(|row| strip(row.detail)).collect()
+}
+
+/// S1: a stored value is read back with its source; the event and the row name the key and the actor, never the value.
+#[tokio::test]
+async fn s1_set_then_get() {
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    let secrets = auth.auth().secrets();
+    assert!(secrets.get(auth.auth(), KEY).expect("a read").is_none(), "nothing is stored yet");
+    let view = secrets.set(auth.auth(), &cli(), KEY, value(STORED)).expect("a set");
+    assert_eq!((view.key.as_str(), view.source, view.updated_by.as_deref()), (KEY, Some(SecretSource::Database), Some("cli")));
+    let (plain, source) = secrets.get(auth.auth(), KEY).expect("a read").expect("a value");
+    assert_eq!((plain.as_str(), source), (STORED, SecretSource::Database));
+    assert_eq!(event_details(&auth, "secret.set"), [json!({"key": KEY})]);
+    let by: String = auth
+        .database()
+        .auth_read(|conn| conn.query_row("SELECT updated_by FROM _secrets WHERE key = 'probe.secret'", [], |row| row.get(0)))
+        .expect("the row");
+    assert_eq!(by, "cli");
+    // A second set replaces the value in the one row.
+    secrets.set(auth.auth(), &cli(), KEY, value("fb-marker-second-7c27")).expect("a second set");
+    assert_eq!(rows(&auth), 1);
+    assert_eq!(secrets.get(auth.auth(), KEY).expect("a read").expect("a value").0.as_str(), "fb-marker-second-7c27");
+}
+
+/// S2: the env wins over the stored value; the list names what hides the row.
+#[tokio::test]
+async fn s2_the_env_wins() {
+    let auth = TestAuth::start(SettingsPatch::default().env("FERROBASE_PROBE_SECRET", ENV)).await;
+    let secrets = auth.auth().secrets();
+    let (plain, source) = secrets.get(auth.auth(), KEY).expect("a read").expect("the env value");
+    assert_eq!((plain.as_str(), source), (ENV, SecretSource::Env));
+    secrets.set(auth.auth(), &cli(), KEY, value(STORED)).expect("a set");
+    let (plain, source) = secrets.get(auth.auth(), KEY).expect("a read").expect("the env value");
+    assert_eq!((plain.as_str(), source), (ENV, SecretSource::Env), "the stored value stays hidden");
+    let listed = secrets.list(auth.auth()).expect("a list");
+    let view = listed.iter().find(|view| view.key == KEY).expect("the key is listed");
+    assert_eq!((view.source, view.hidden_by), (Some(SecretSource::Env), Some(SecretSource::Env)));
+    assert!(view.updated_at.is_some());
+    let shown = serde_json::to_value(view).expect("JSON");
+    assert_eq!(shown["hiddenBy"], "env", "{shown}");
+    assert!(!shown.to_string().contains(ENV) && !shown.to_string().contains(STORED));
+    assert_eq!(serde_json::to_value(SecretSource::EnvFile).expect("JSON"), json!(".env"));
+    assert_eq!(serde_json::to_value(SecretSource::Database).expect("JSON"), json!("database"));
+    // The twin: with no env value the row is the source and nothing hides it.
+    let plain_auth = TestAuth::start(SettingsPatch::default()).await;
+    plain_auth.auth().secrets().set(plain_auth.auth(), &cli(), KEY, value(STORED)).expect("a set");
+    let listed = plain_auth.auth().secrets().list(plain_auth.auth()).expect("a list");
+    let view = listed.iter().find(|view| view.key == KEY).expect("the key is listed");
+    assert_eq!((view.source, view.hidden_by), (Some(SecretSource::Database), None));
+}
+
+/// S3: the stored bytes are sealed.
+#[tokio::test]
+async fn s3_the_row_is_sealed() {
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    auth.auth().secrets().set(auth.auth(), &cli(), KEY, value(STORED)).expect("a set");
+    let raw: Vec<u8> = auth
+        .database()
+        .auth_read(|conn| conn.query_row("SELECT value FROM _secrets WHERE key = 'probe.secret'", [], |row| row.get(0)))
+        .expect("the row");
+    assert!(raw.len() > STORED.len(), "a nonce and a tag come with the value");
+    assert!(!raw.windows(STORED.len()).any(|window| window == STORED.as_bytes()), "the plain value is in the row");
+}
+
+/// S4: a key that no part of the server reads is refused, and no row is written.
+#[tokio::test]
+async fn s4_an_unknown_key_is_refused() {
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    let secrets = auth.auth().secrets();
+    let refused = secrets.set(auth.auth(), &cli(), "probe.secrte", value(STORED)).expect_err("a typo");
+    assert_eq!(refused.code, "invalid_request");
+    assert!(refused.message.contains("probe.secrte") && refused.message.contains(KEY), "{}", refused.message);
+    assert!(!refused.message.contains(STORED));
+    assert_eq!(rows(&auth), 0);
+    assert_eq!(secrets.get(auth.auth(), "probe.secrte").expect_err("a typo").code, "invalid_request");
+    assert_eq!(secrets.remove(auth.auth(), &cli(), "probe.secrte").expect_err("a typo").code, "invalid_request");
+    assert!(event_details(&auth, "secret.set").is_empty(), "a refused set leaves no event");
+    secrets.set(auth.auth(), &cli(), KEY, value(STORED)).expect("the twin: the real key");
+    assert_eq!(rows(&auth), 1);
+}
+
+/// S5: the limits of a value.
+#[tokio::test]
+async fn s5_value_limits() {
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    let secrets = auth.auth().secrets();
+    let nul = format!("{STORED}\0");
+    for (name, bad) in [("empty", String::new()), ("too long", "a".repeat(MAX_SECRET_BYTES + 1)), ("a NUL", nul)] {
+        let refused = secrets.set(auth.auth(), &cli(), KEY, Zeroizing::new(bad)).expect_err(name);
+        assert_eq!(refused.code, "invalid_request", "{name}");
+        assert!(!refused.message.contains(STORED) && !refused.message.contains("aaaaaaaa"), "{name}: {}", refused.message);
+    }
+    assert_eq!(rows(&auth), 0);
+    secrets.set(auth.auth(), &cli(), KEY, Zeroizing::new("a".repeat(MAX_SECRET_BYTES))).expect("the longest value");
+    assert_eq!(secrets.get(auth.auth(), KEY).expect("a read").expect("a value").0.len(), MAX_SECRET_BYTES);
+}
+
+/// The log lines of the process.
+#[derive(Clone, Default)]
+struct Lines(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for Lines {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().expect("lock").extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn log_lines() -> &'static Lines {
+    static LINES: OnceLock<Lines> = OnceLock::new();
+    LINES.get_or_init(|| {
+        let lines = Lines::default();
+        let writer = lines.clone();
+        let subscriber =
+            tracing_subscriber::fmt().with_writer(move || writer.clone()).with_ansi(false).with_max_level(tracing::Level::TRACE).finish();
+        tracing::subscriber::set_global_default(subscriber).expect("one subscriber for the process");
+        lines
+    })
+}
+
+/// S6: no log line and no `Debug` text holds a value.
+#[tokio::test]
+async fn s6_secret_values_never_logged() {
+    let lines = log_lines();
+    let auth = TestAuth::start(SettingsPatch::default().env("FERROBASE_PROBE_SECRET", ENV)).await;
+    let secrets = auth.auth().secrets();
+    secrets.set(auth.auth(), &cli(), KEY, value(STORED)).expect("a set");
+    secrets.get(auth.auth(), KEY).expect("a read");
+    secrets.set(auth.auth(), &cli(), "probe.secrte", value(STORED)).expect_err("a typo");
+    secrets.list(auth.auth()).expect("a list");
+    assert!(secrets.remove(auth.auth(), &cli(), KEY).expect("a remove"));
+    let text = String::from_utf8_lossy(&lines.0.lock().expect("lock")).to_string();
+    assert!(!text.contains(STORED), "a log line holds the stored value");
+    assert!(!text.contains(ENV), "a log line holds the env value");
+    assert!(text.contains(KEY), "twin: the lines name the key: {text}");
+    let debug = format!("{secrets:?}");
+    assert!(!debug.contains(STORED) && !debug.contains(ENV), "{debug}");
+    assert!(debug.contains(KEY), "twin: Debug names the key: {debug}");
+}
+
+/// S7: a change raises the generation by one; a remove with no row does not.
+#[tokio::test]
+async fn s7_a_change_is_seen() {
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    let secrets = auth.auth().secrets();
+    let mut changes = secrets.changes();
+    let before = *changes.borrow_and_update();
+    secrets.set(auth.auth(), &cli(), KEY, value(STORED)).expect("a set");
+    tokio::time::timeout(HANG_GUARD, changes.changed()).await.expect("the change arrives").expect("the sender lives");
+    assert_eq!(*changes.borrow_and_update(), before + 1);
+    assert!(secrets.remove(auth.auth(), &cli(), KEY).expect("a remove"), "the row goes");
+    tokio::time::timeout(HANG_GUARD, changes.changed()).await.expect("the remove arrives").expect("the sender lives");
+    assert_eq!(*changes.borrow_and_update(), before + 2);
+    assert!(!secrets.remove(auth.auth(), &cli(), KEY).expect("a remove"), "no row");
+    assert!(!changes.has_changed().expect("the sender lives"), "a remove with no row changes nothing");
+    // A refused set changes nothing either.
+    secrets.set(auth.auth(), &cli(), "probe.secrte", value(STORED)).expect_err("a typo");
+    assert!(!changes.has_changed().expect("the sender lives"));
+}
+
+/// S8: remove.
+#[tokio::test]
+async fn s8_remove() {
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    let secrets = auth.auth().secrets();
+    secrets.set(auth.auth(), &cli(), KEY, value(STORED)).expect("a set");
+    assert!(secrets.remove(auth.auth(), &cli(), KEY).expect("a remove"));
+    assert!(!secrets.remove(auth.auth(), &cli(), KEY).expect("a second remove"));
+    assert!(secrets.get(auth.auth(), KEY).expect("a read").is_none());
+    assert_eq!(event_details(&auth, "secret.removed"), [json!({"key": KEY})]);
+    assert_eq!(rows(&auth), 0);
+}
+
+/// The names and the sizes of the files below `dir`.
+fn tree(dir: &Path) -> BTreeMap<String, u64> {
+    let mut found = BTreeMap::new();
+    let mut pending = vec![dir.to_path_buf()];
+    while let Some(next) = pending.pop() {
+        for entry in std::fs::read_dir(&next).expect("a directory") {
+            let entry = entry.expect("an entry");
+            let meta = entry.metadata().expect("metadata");
+            if meta.is_dir() {
+                pending.push(entry.path());
+            } else {
+                found.insert(entry.path().strip_prefix(dir).expect("below").display().to_string(), meta.len());
+            }
+        }
+    }
+    found
+}
+
+/// S9: the offline list reads no value and writes nothing.
+#[tokio::test]
+async fn s9_list_offline_reads_no_value_and_writes_nothing() {
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    auth.auth().secrets().set(auth.auth(), &cli(), KEY, value(STORED)).expect("a set");
+    let stopped = auth.stop().await;
+    let before = tree(stopped.data_dir());
+    assert!(!before.is_empty());
+    let views = list_offline(stopped.data_dir()).expect("the list");
+    assert_eq!(views.len(), 1, "{views:?}");
+    let view = &views[0];
+    assert_eq!((view.key.as_str(), view.source, view.hidden_by), (KEY, Some(SecretSource::Database), None));
+    assert_eq!(view.updated_by.as_deref(), Some("cli"));
+    assert!(view.updated_at.is_some());
+    assert!(!format!("{views:?}").contains(STORED));
+    assert_eq!(tree(stopped.data_dir()), before, "no file was made, changed or removed");
+    let empty = tempfile::tempdir().expect("a directory");
+    assert!(list_offline(empty.path()).expect("an empty list").is_empty());
+    assert!(tree(empty.path()).is_empty(), "no file was made");
+}
+
+/// A user who is a superuser writes under its id; one who is not is refused before any write.
+#[tokio::test]
+async fn s10_users_as_actors() {
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    let secrets = auth.auth().secrets();
+    let member = Actor::User {
+        id: UserId::from("member".to_string()),
+        session: "s".into(),
+        superuser: false,
+        role: "member".into(),
+        api_token: false,
+    };
+    let refused = secrets.set(auth.auth(), &member, KEY, value(STORED)).expect_err("a member");
+    assert_eq!(refused.code, "forbidden");
+    assert_eq!(secrets.remove(auth.auth(), &member, KEY).expect_err("a member").code, "forbidden");
+    assert_eq!(rows(&auth), 0);
+    let user = auth
+        .make_user_with(NewTestUser { superuser: true, password: Some("a-long-test-password-1".into()), ..NewTestUser::default() })
+        .await;
+    let signed = auth.sign_in(&user).await;
+    let admin = Actor::User {
+        id: UserId::from(user.id.clone()),
+        session: signed.session,
+        superuser: true,
+        role: "member".into(),
+        api_token: false,
+    };
+    secrets.set(auth.auth(), &admin, KEY, value(STORED)).expect("a superuser");
+    let by: String = auth
+        .database()
+        .auth_read(|conn| conn.query_row("SELECT updated_by FROM _secrets WHERE key = 'probe.secret'", [], |row| row.get(0)))
+        .expect("the row");
+    assert_eq!(by, user.id);
+}

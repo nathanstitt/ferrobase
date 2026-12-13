@@ -700,6 +700,14 @@ async fn scripted_run() -> (TestAuth, Seen) {
     auth.clock().advance(30 * DAY);
     auth.auth().trim().expect("the trim");
 
+    // A stored configuration secret (secret.set, secret.removed), and one that `reset-secrets` then deletes.
+    let cli = ferrobase_auth::Actor::Cli { uid: ferrobase_auth::control::own_uid() };
+    let secrets = auth.auth().secrets();
+    let stored = |text: &str| zeroize::Zeroizing::new(text.to_string());
+    secrets.set(auth.auth(), &cli, "probe.secret", stored("fb-scripted-secret-value-7c29")).expect("a stored secret");
+    assert!(secrets.remove(auth.auth(), &cli, "probe.secret").expect("a remove"));
+    secrets.set(auth.auth(), &cli, "probe.secret", stored("fb-scripted-secret-value-7c2a")).expect("a stored secret");
+
     // `reset-secrets` needs a stopped server and a lost key (secrets.reset).
     let stopped = auth.stop().await;
     write_key(&stopped.data_dir().join("secret.key"), &[3_u8; 32]);
