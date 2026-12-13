@@ -31,6 +31,15 @@ pub struct ConfigError {
     pub message: String,
 }
 
+/// The message only: it never holds a secret value.
+impl std::fmt::Display for ConfigError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for ConfigError {}
+
 /// An env family: the names `<prefix>…<suffix>` that are not keys, such as the secret of a provider.
 #[derive(Debug, Clone)]
 struct Family {

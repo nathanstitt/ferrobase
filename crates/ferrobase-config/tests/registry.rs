@@ -43,6 +43,43 @@ fn r4_a_section_prefix_inside_another_is_refused() {
 }
 
 #[test]
+fn r6_the_form_of_a_key_is_checked() {
+    for key in ["a..b", "a.B", "a.1b", "A.b", "a.b-c", "a.", ".b"] {
+        let error = Registry::new([start(key)]).err().unwrap_or_else(|| panic!("{key} must be refused"));
+        assert!(error.message.contains(key), "{}", error.message);
+    }
+    assert!(Registry::new([start("a.b1C2")]).is_ok(), "the twin: a digit and a capital after the first letter fit");
+}
+
+#[test]
+fn r7_the_unit_kib_is_one_word() {
+    assert_eq!(Registry::env_name("a.memoryKiB"), "FERROBASE_A_MEMORY_KIB");
+    assert_eq!(Registry::env_name("a.memoryKib"), "FERROBASE_A_MEMORY_KIB");
+    assert_eq!(Registry::env_name("a.maxKiBLimit"), "FERROBASE_A_MAX_KIB_LIMIT");
+    assert_eq!(Registry::env_name("a.kibble"), "FERROBASE_A_KIBBLE");
+}
+
+#[test]
+fn r8_a_name_that_is_not_in_a_family() {
+    let mut registry = Registry::new([start("auth.roles")]).unwrap();
+    registry.allow_env_family("FERROBASE_AUTH_PROVIDER_", "_CLIENT_SECRET");
+    assert!(registry.is_family_env_name("FERROBASE_AUTH_PROVIDER_G_CLIENT_SECRET"), "the twin: one letter between fits");
+    assert!(!registry.is_family_env_name("FERROBASE_AUTH_PROVIDER__CLIENT_SECRET"), "an empty middle");
+    assert!(!registry.is_family_env_name("FERROBASE_AUTH_PROVIDER_GOOGLE_CLIENT_ID"), "a wrong suffix");
+    assert!(!registry.is_family_env_name("FERROBASE_AUTH_OTHER_GOOGLE_CLIENT_SECRET"), "a wrong prefix");
+    assert!(!registry.is_family_env_name("FERROBASE_AUTH_PROVIDER_CLIENT_SECRET"), "the prefix and the suffix overlap");
+}
+
+#[test]
+fn r9_an_error_shows_its_message() {
+    let error = Registry::new([start("a.b"), start("a.b")]).err().unwrap();
+    assert_eq!(error.to_string(), error.message);
+    assert!(!error.message.is_empty());
+    let boxed: Box<dyn std::error::Error> = Box::new(error.clone());
+    assert_eq!(boxed.to_string(), error.message);
+}
+
+#[test]
 fn r5_secret_keys_are_listed() {
     let registry = Registry::new(ferrobase_config::test_keys()).unwrap();
     let secrets: Vec<_> = registry.secret_keys().collect();
