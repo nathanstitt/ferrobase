@@ -1449,6 +1449,8 @@ pub(crate) struct Feed<'a> {
     pub(crate) capture: &'a Capture,
     pub(crate) tables: &'a BTreeMap<String, CollectionName>,
     pub(crate) columns: &'a BTreeMap<CollectionName, Vec<String>>,
+    /// The `file` fields of each collection that has some (`files::refs::file_fields`).
+    pub(crate) file_fields: &'a BTreeMap<CollectionName, Vec<String>>,
     /// The triggers of the auth guard (`AuthGuard::triggers`), whose statements raw SQL lets through; none before the
     /// guard is set.
     pub(crate) auth_triggers: &'static [&'static str],
@@ -1779,6 +1781,7 @@ pub(crate) fn apply(
                 return Err(changed_id(collection));
             }
             check_relations(w.conn, &collection, spec, &row, None)?;
+            crate::files::refs::attach_new(w.conn, authority, &collection, spec, &row, None)?;
             let version = w.batch.deleted.version_after(w.conn, w.feed, &collection, &id)?;
             insert_row(w.conn, &collection, spec, &row, w.batch.seq, version)?;
             stored_record(w.conn, &collection, spec, &id, place.records)
@@ -1806,6 +1809,7 @@ pub(crate) fn apply(
                 return Err(changed_id(collection));
             }
             check_relations(w.conn, &collection, spec, &new, Some(&old))?;
+            crate::files::refs::attach_new(w.conn, authority, &collection, spec, &new, Some(&old))?;
             update_row(w.conn, &collection, spec, &id, &new, w.batch.seq)?;
             stored_record(w.conn, &collection, spec, &id, place.records)
         }
@@ -2433,6 +2437,8 @@ pub(crate) fn finish_batch(
     if let Some(gone) = transaction_gone(&tx) {
         return Err(gone);
     }
+    // First, so that a refused file field ends the batch before any stamp, and the settle sees only record changes.
+    crate::files::refs::settle(&tx, feed, at)?;
     let Stamped { stamped, tombstones } = stamp(&tx, feed, seq, at, end)?;
     let stored: i64 =
         tx.query_row("UPDATE _meta SET value = value + 1 WHERE key = 'seq' RETURNING value", [], |r| r.get(0)).map_err(write_storage)?;
@@ -2955,9 +2961,20 @@ pub(crate) enum WriterCommand {
 }
 
 /// The small write transaction of a write on the tables of files, as `cron_alone`.
-fn files_alone(conn: &mut Connection, op: &crate::files::FilesOp, now_ms: i64) -> Result<crate::files::FilesAnswer, DbError> {
+fn files_alone(
+    conn: &mut Connection,
+    schema: &Schema,
+    op: &crate::files::FilesOp,
+    now_ms: i64,
+) -> Result<crate::files::FilesAnswer, DbError> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|error| DbError::from(&write_storage(error)))?;
-    let answer = crate::files::apply_on(&tx, op, now_ms)?;
+    let answer = match op {
+        // The sweep reads the schema, which the other ops do not.
+        crate::files::FilesOp::SweepRefs => crate::files::refs::sweep_refs(&tx, schema, now_ms)
+            .map(crate::files::FilesAnswer::Swept)
+            .map_err(|error| DbError::from(&error))?,
+        _ => crate::files::apply_on(&tx, op, now_ms)?,
+    };
     tx.commit().map_err(|error| DbError::from(&write_storage(error)))?;
     Ok(answer)
 }
@@ -3476,6 +3493,7 @@ fn writer_loop(
     let capture = Capture::default();
     capture.install(&conn);
     let tables = table_names(&schema);
+    let file_fields = crate::files::refs::file_fields(&schema);
     while let Ok(command) = commands.recv() {
         match command {
             // An empty batch with a key runs the path below: its key must hold its answer (spec 2a section 9).
@@ -3504,7 +3522,13 @@ fn writer_loop(
                 trim_when_due(&mut conn, &mut last_trim, now, &retention);
                 // A change from before this batch must never reach this batch's commit.
                 capture.clear();
-                let feed = Feed { capture: &capture, tables: &tables, columns: &columns, auth_triggers: auth_triggers(guard) };
+                let feed = Feed {
+                    capture: &capture,
+                    tables: &tables,
+                    columns: &columns,
+                    file_fields: &file_fields,
+                    auth_triggers: auth_triggers(guard),
+                };
                 let auth = Auth { guard: guard.as_ref(), scope: &scope, again: &again };
                 let changes_from = changes_before(&conn, auth);
                 let run =
@@ -3607,7 +3631,7 @@ fn writer_loop(
             WriterCommand::Files { op, span, reply } => {
                 let _entered = span.enter();
                 let now = clock.now_ms();
-                let answer = files_alone(&mut conn, &op, now);
+                let answer = files_alone(&mut conn, &schema, &op, now);
                 if let Err(problem) = close_open_transaction(&conn, "files") {
                     tracing::error!(problem = %problem, "the writer connection keeps a transaction open after a write on the files; the writer stops");
                     died = true;
@@ -3638,7 +3662,13 @@ fn writer_loop(
                 let now = clock.now_ms();
                 trim_when_due(&mut conn, &mut last_trim, now, &retention);
                 capture.clear();
-                let feed = Feed { capture: &capture, tables: &tables, columns: &columns, auth_triggers: auth_triggers(guard) };
+                let feed = Feed {
+                    capture: &capture,
+                    tables: &tables,
+                    columns: &columns,
+                    file_fields: &file_fields,
+                    auth_triggers: auth_triggers(guard),
+                };
                 let auth = Auth { guard: guard.as_ref(), scope: &scope, again: &again };
                 let changes_from = changes_before(&conn, auth);
                 let open = Open { origin: &origin, session: session.as_mut(), requests, begun, ended, at: now };
@@ -3681,7 +3711,13 @@ fn writer_loop(
                 let now = clock.now_ms();
                 trim_when_due(&mut conn, &mut last_trim, now, &retention);
                 capture.clear();
-                let feed = Feed { capture: &capture, tables: &tables, columns: &columns, auth_triggers: auth_triggers(guard) };
+                let feed = Feed {
+                    capture: &capture,
+                    tables: &tables,
+                    columns: &columns,
+                    file_fields: &file_fields,
+                    auth_triggers: auth_triggers(guard),
+                };
                 let auth = Auth { guard: guard.as_ref(), scope: &scope, again: &again };
                 let changes_from = changes_before(&conn, auth);
                 let result = run_sql_command(&mut conn, &schema, &feed, tools, &command, now);
@@ -3791,7 +3827,13 @@ fn writer_loop(
                 let _entered = span.enter();
                 let now = clock.now_ms();
                 capture.clear();
-                let feed = Feed { capture: &capture, tables: &tables, columns: &columns, auth_triggers: auth_triggers(guard) };
+                let feed = Feed {
+                    capture: &capture,
+                    tables: &tables,
+                    columns: &columns,
+                    file_fields: &file_fields,
+                    auth_triggers: auth_triggers(guard),
+                };
                 let auth = Auth { guard: guard.as_ref(), scope: &scope, again: &again };
                 let changes_from = changes_before(&conn, auth);
                 let ran = {

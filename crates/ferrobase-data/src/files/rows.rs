@@ -315,6 +315,7 @@ pub(crate) fn apply_on(conn: &Connection, op: &FilesOp, now_ms: i64) -> Result<F
             Ok(FilesAnswer::Done)
         }
         FilesOp::Trim { before } => trim(conn, *before, now_ms).map(FilesAnswer::Trimmed),
-        FilesOp::SweepRefs => Ok(FilesAnswer::Swept(0)),
+        // The sweep needs the schema: the writer runs it (`files_alone`).
+        FilesOp::SweepRefs => Err(fail("storage", "the sweep of references runs on the writer, with the schema".into())),
     }
 }
