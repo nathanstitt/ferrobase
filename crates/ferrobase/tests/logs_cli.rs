@@ -138,3 +138,73 @@ fn c5_a_file_that_others_can_read() {
     assert!(!text(&output.stdout).contains("c5-secret-marker"));
     assert!(!text(&output.stderr).contains("c5-secret-marker"));
 }
+
+fn has(bytes: &[u8], part: &[u8]) -> bool {
+    bytes.windows(part.len()).any(|window| window == part)
+}
+
+#[test]
+fn c6_each_control_character_is_escaped_in_text() {
+    let data = filled(now_ms(), |_| {
+        tracing::warn!(bs = "a\u{8}b", "c6\rcr\u{8}bs\u{9b}c1\u{202e}bidi\u{2028}ls\u{2029}ps\\forged\u{7f}del");
+        tracing::warn!("c6-second \\u{{1b}} literal");
+    });
+    let output = logs(data.path(), &[]);
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    let out = &output.stdout;
+    for (name, bytes) in [
+        ("CR", &b"\r"[..]),
+        ("BS", &b"\x08"[..]),
+        ("DEL", &b"\x7f"[..]),
+        ("C1", "\u{9b}".as_bytes()),
+        ("bidi", "\u{202e}".as_bytes()),
+        ("U+2028", "\u{2028}".as_bytes()),
+        ("U+2029", "\u{2029}".as_bytes()),
+    ] {
+        assert!(!has(out, bytes), "{name} is printed raw: {}", text(out));
+    }
+    let printed = text(out);
+    assert_eq!(printed.lines().count(), 2, "{printed}");
+    assert!(printed.contains("ps\\\\forged"), "a backslash is doubled: {printed}");
+    assert!(printed.contains("c6-second \\\\u{1b} literal"), "a literal escape text differs from an escaped control: {printed}");
+    assert!(printed.contains("\\u{2028}") && printed.contains("\\u{9b}") && printed.contains("\\r"), "{printed}");
+}
+
+#[test]
+fn c7_json_escapes_control_characters() {
+    let data = filled(now_ms(), |_| tracing::warn!(t = "f\u{1}g", "c7\u{1}ctl\u{7f}del\u{9b}c1\u{2028}ls"));
+    let output = logs(data.path(), &["--json"]);
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    for raw in [&b"\x01"[..], &b"\x7f"[..], "\u{9b}".as_bytes(), "\u{2028}".as_bytes()] {
+        assert!(!has(&output.stdout, raw), "a control character is printed raw: {}", text(&output.stdout));
+    }
+    let printed = text(&output.stdout);
+    assert!(printed.contains("\\u0001") && printed.contains("\\u007f") && printed.contains("\\u2028"), "{printed}");
+    let value: serde_json::Value = serde_json::from_str(&printed).unwrap();
+    assert_eq!(value["lines"][0]["message"], "c7\u{1}ctl\u{7f}del\u{9b}c1\u{2028}ls");
+}
+
+#[test]
+fn c8_since_takes_only_the_named_forms() {
+    let data = filled(now_ms(), four);
+    for since in ["now", "2026-12-13", "2460000", "10x"] {
+        let output = logs(data.path(), &["--since", since]);
+        assert_eq!(output.status.code(), Some(1), "{since}");
+        assert!(text(&output.stderr).contains("--since"), "{since}: {}", text(&output.stderr));
+        assert!(output.stdout.is_empty());
+    }
+    let output = logs(data.path(), &["--since", "2020-01-01T00:00:00Z"]);
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    assert_eq!(text(&output.stdout).lines().count(), 4);
+}
+
+#[test]
+fn c9_a_db_directory_that_others_can_write() {
+    let data = filled(now_ms(), |_| tracing::warn!("c9-secret-marker"));
+    let db = data.path().join("db");
+    std::fs::set_permissions(&db, std::fs::Permissions::from_mode(0o777)).unwrap();
+    let output = logs(data.path(), &[]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(text(&output.stderr).contains("db"), "{}", text(&output.stderr));
+    assert!(!text(&output.stdout).contains("c9-secret-marker"));
+}

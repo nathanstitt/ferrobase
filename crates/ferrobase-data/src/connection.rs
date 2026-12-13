@@ -41,10 +41,15 @@ pub fn open_with_flags(path: impl AsRef<Path>, flags: OpenFlags) -> rusqlite::Re
 /// (a server runs) the index is shared and a reader sees each new commit. It sets `trusted_schema = OFF` and
 /// `SQLITE_DBCONFIG_DEFENSIVE`.
 ///
+/// With `no_follow` the open refuses a path that holds a link (`SQLITE_OPEN_NOFOLLOW`), so a swap of the file for a link
+/// after a check is not followed. A caller whose data directory may sit behind a link passes `false`, or resolves the
+/// path first.
+///
 /// # Errors
 ///
 /// The file cannot be opened, or a setting cannot be changed.
-pub fn open_unchanged(file: &Path) -> rusqlite::Result<Connection> {
+pub fn open_unchanged(file: &Path, no_follow: bool) -> rusqlite::Result<Connection> {
+    let follow = if no_follow { OpenFlags::SQLITE_OPEN_NOFOLLOW } else { OpenFlags::empty() };
     let mut wal = file.as_os_str().to_os_string();
     wal.push("-wal");
     let conn = if std::fs::symlink_metadata(&wal).is_err() {
@@ -57,10 +62,10 @@ pub fn open_unchanged(file: &Path) -> rusqlite::Result<Connection> {
             }
         }
         uri.push_str("?immutable=1");
-        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI | OpenFlags::SQLITE_OPEN_NO_MUTEX | follow;
         open_with_flags(uri, flags)?
     } else {
-        let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX | follow;
         let conn = open_with_flags(file, flags)?;
         conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
         let mut shm = file.as_os_str().to_os_string();

@@ -51,8 +51,53 @@ impl Since {
             let counted = (1..=9).contains(&digits.len()) && digits.bytes().all(|byte| byte.is_ascii_digit());
             counted.then(|| digits.parse::<i64>().ok()).flatten().map(|count| count * unit)
         });
-        Ok(ago.map_or_else(|| Since::Time(text.to_owned()), Since::Ago))
+        match ago {
+            Some(ago) => Ok(Since::Ago(ago)),
+            None if is_rfc3339(text) => Ok(Since::Time(text.to_owned())),
+            None => Err(LogError::Query(NOT_A_TIME)),
+        }
     }
+}
+
+/// `YYYY-MM-DDTHH:MM:SS`, an optional fraction, and `Z` or `+HH:MM` or `-HH:MM`. SQLite reads more forms (`now`, a date,
+/// a number as a Julian day); this refuses them, so a flag never means a time that its help does not name.
+fn is_rfc3339(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let digits = |from: usize, count: usize| -> Option<u32> {
+        let part = bytes.get(from..from + count)?;
+        part.iter().all(u8::is_ascii_digit).then(|| part.iter().fold(0, |sum, byte| sum * 10 + u32::from(byte - b'0')))
+    };
+    let at = |index: usize, expected: u8| bytes.get(index) == Some(&expected);
+    let Some((month, day, hour, minute, second)) = digits(0, 4)
+        .and_then(|_| digits(5, 2))
+        .zip(digits(8, 2))
+        .zip(digits(11, 2))
+        .zip(digits(14, 2))
+        .zip(digits(17, 2))
+        .map(|((((month, day), hour), minute), second)| (month, day, hour, minute, second))
+    else {
+        return false;
+    };
+    if !(at(4, b'-') && at(7, b'-') && at(10, b'T') && at(13, b':') && at(16, b':')) {
+        return false;
+    }
+    if !((1..=12).contains(&month) && (1..=31).contains(&day) && hour <= 23 && minute <= 59 && second <= 60) {
+        return false;
+    }
+    let mut next = 19;
+    if at(next, b'.') {
+        let fraction = bytes[next + 1..].iter().take_while(|byte| byte.is_ascii_digit()).count();
+        if fraction == 0 {
+            return false;
+        }
+        next += 1 + fraction;
+    }
+    if at(next, b'Z') {
+        return next + 1 == bytes.len();
+    }
+    let sign = at(next, b'+') || at(next, b'-');
+    let offset = digits(next + 1, 2).zip(digits(next + 4, 2));
+    sign && at(next + 3, b':') && next + 6 == bytes.len() && offset.is_some_and(|(hours, minutes)| hours <= 23 && minutes <= 59)
 }
 
 /// What a read asks for.
@@ -104,11 +149,19 @@ impl std::fmt::Debug for ReadLine {
 ///
 /// `Missing` when there is no file; `File` when a rule is broken.
 pub fn check_file_as(data: &Path, euid: u32) -> Result<PathBuf, LogError> {
-    let db = data.join("db");
-    let file = log_file(data);
     let missing = |error: &std::io::Error| error.kind() == std::io::ErrorKind::NotFound;
+    let named = log_file(data);
+    // The data directory may sit behind a link (the administrator chose it). The open of SQLite refuses a link
+    // anywhere in its path, so the checks and the open both use the resolved path; `db/` and the file are still checked.
+    let data = match fs::canonicalize(data) {
+        Ok(resolved) => resolved,
+        Err(error) if missing(&error) => return Err(LogError::Missing(named)),
+        Err(_) => return Err(file_error(data, "cannot be read")),
+    };
+    let db = data.join("db");
+    let file = log_file(&data);
     let db_meta = match fs::symlink_metadata(&db) {
-        Err(error) if missing(&error) => return Err(LogError::Missing(file)),
+        Err(error) if missing(&error) => return Err(LogError::Missing(named)),
         Err(_) => return Err(file_error(&db, "cannot be read")),
         Ok(meta) => meta,
     };
@@ -121,8 +174,12 @@ pub fn check_file_as(data: &Path, euid: u32) -> Result<PathBuf, LogError> {
     if db_meta.uid() != euid {
         return Err(file_error(&db, "belongs to another user than the one that runs the command"));
     }
+    // Another user who can write `db/` can swap the file or plant a `-wal` file between the check and the open.
+    if db_meta.mode() & 0o022 != 0 {
+        return Err(file_error(&db, "is not private: the group or others can write it"));
+    }
     let meta = match fs::symlink_metadata(&file) {
-        Err(error) if missing(&error) => return Err(LogError::Missing(file)),
+        Err(error) if missing(&error) => return Err(LogError::Missing(named)),
         Err(_) => return Err(file_error(&file, "cannot be read")),
         Ok(meta) => meta,
     };
@@ -175,10 +232,24 @@ fn json_of(text: &str) -> Value {
 ///
 /// SQLite refuses the file, or `since` is not a time.
 pub fn read(file: &Path, query: &Query, now_ms: i64) -> Result<(Vec<ReadLine>, bool), LogError> {
-    let conn = ferrobase_data::connection::open_unchanged(file).map_err(|error| sqlite_error(file, &error))?;
+    read_bounded(file, query, now_ms, MAX_READ_BYTES)
+}
+
+/// The most bytes of text that one read holds in memory.
+pub const MAX_READ_BYTES: usize = 16 * 1024 * 1024;
+
+/// [`read`] with a bound on the bytes of the text of the rows: it keeps the newest rows that fit (at least one) and
+/// says `more` when it left a matching row out.
+///
+/// # Errors
+///
+/// SQLite refuses the file, or `since` is not a time.
+pub fn read_bounded(file: &Path, query: &Query, now_ms: i64, max_bytes: usize) -> Result<(Vec<ReadLine>, bool), LogError> {
+    let conn = ferrobase_data::connection::open_unchanged(file, true).map_err(|error| sqlite_error(file, &error))?;
     let from = match &query.since {
         None => i64::MIN,
         Some(Since::Ago(ago)) => now_ms.saturating_sub(*ago),
+        Some(Since::Time(text)) if !is_rfc3339(text) => return Err(LogError::Query(NOT_A_TIME)),
         Some(Since::Time(text)) => conn
             .query_row(TIME_SQL, [text], |row| row.get::<_, Option<i64>>(0))
             .map_err(|error| sqlite_error(file, &error))?
@@ -187,23 +258,42 @@ pub fn read(file: &Path, query: &Query, now_ms: i64) -> Result<(Vec<ReadLine>, b
     let limit = usize::try_from(query.limit).unwrap_or(usize::MAX);
     let fetch = i64::from(query.limit) + 1;
     let mut statement = conn.prepare(READ_SQL).map_err(|error| sqlite_error(file, &error))?;
-    let rows = statement
-        .query_map(params![level_number(query.min_level), from, query.grep, fetch], |row| {
-            Ok(ReadLine {
+    let mut rows =
+        statement.query(params![level_number(query.min_level), from, query.grep, fetch]).map_err(|error| sqlite_error(file, &error))?;
+    let mut lines = Vec::new();
+    let mut bytes = 0_usize;
+    let mut more = false;
+    // The rows come newest first: a read that is cut by its count or its bytes keeps the newest rows.
+    while let Some(row) = rows.next().map_err(|error| sqlite_error(file, &error))? {
+        let found = (|| {
+            let (fields, spans): (String, String) = (row.get(5)?, row.get(6)?);
+            let line = ReadLine {
                 id: row.get(0)?,
                 at: row.get(1)?,
                 level: row.get(2)?,
                 target: row.get(3)?,
                 message: row.get(4)?,
-                fields: json_of(&row.get::<_, String>(5)?),
-                spans: json_of(&row.get::<_, String>(6)?),
+                fields: json_of(&fields),
+                spans: json_of(&spans),
                 request_id: row.get(7)?,
-            })
-        })
+            };
+            let size = line.at.len()
+                + line.target.len()
+                + line.message.len()
+                + fields.len()
+                + spans.len()
+                + line.request_id.as_ref().map_or(0, String::len);
+            Ok::<_, rusqlite::Error>((line, size))
+        })()
         .map_err(|error| sqlite_error(file, &error))?;
-    let mut lines = rows.collect::<Result<Vec<_>, _>>().map_err(|error| sqlite_error(file, &error))?;
-    let more = lines.len() > limit;
-    lines.truncate(limit);
+        let (line, size) = found;
+        if lines.len() >= limit || (!lines.is_empty() && bytes.saturating_add(size) > max_bytes) {
+            more = true;
+            break;
+        }
+        bytes = bytes.saturating_add(size);
+        lines.push(line);
+    }
     lines.reverse();
     Ok((lines, more))
 }

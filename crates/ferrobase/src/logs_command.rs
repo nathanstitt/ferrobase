@@ -24,7 +24,8 @@ pub struct LogsArgs {
     /// The lowest level that is shown: error, warn, info, debug or trace (default trace).
     #[arg(long)]
     pub level: Option<String>,
-    /// Show lines since `<n>s`, `<n>m`, `<n>h` or `<n>d` ago, or since an RFC 3339 time.
+    /// Show lines since `<n>s`, `<n>m`, `<n>h` or `<n>d` ago (1 to 9 digits), or since an RFC 3339 time such as
+    /// `2026-12-13T10:00:00Z`. No other form is read.
     #[arg(long)]
     pub since: Option<String>,
     /// Show lines whose message or fields hold this text (case-sensitive).
@@ -85,7 +86,21 @@ fn text_of(line: &ReadLine) -> String {
     if let Some(id) = &line.request_id {
         text.push_str(&format!(" request_id={id}"));
     }
-    printable(&text)
+    escaped(&text)
+}
+
+/// `text` with each control, bidi and format character escaped (see `printable`), and also the line and paragraph
+/// separators (some viewers break a line at them) and the backslash, so that the escaped form of a control character
+/// cannot be faked by a message that holds the same text.
+fn escaped(text: &str) -> String {
+    text.chars().fold(String::with_capacity(text.len()), |mut out, c| {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '\u{2028}' | '\u{2029}' => out.extend(c.escape_unicode()),
+            _ => out.push_str(&printable(c.encode_utf8(&mut [0; 4]))),
+        }
+        out
+    })
 }
 
 fn failure(message: &str, as_json: bool) -> Outcome {

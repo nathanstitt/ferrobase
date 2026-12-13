@@ -124,21 +124,6 @@ fn b5_a_log_record_has_its_real_target() {
     }
 }
 
-/// A copy of `open_for_listing` of `ferrobase-auth` (fact F32), for a database with a `-wal` file.
-fn open_for_listing(file: &std::path::Path) -> rusqlite::Result<rusqlite::Connection> {
-    use rusqlite::OpenFlags;
-    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-    let conn = ferrobase_data::connection::open_with_flags(file, flags)?;
-    conn.set_db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
-    let mut shm = file.as_os_str().to_os_string();
-    shm.push("-shm");
-    if std::fs::symlink_metadata(&shm).is_err() {
-        conn.execute_batch("PRAGMA locking_mode = EXCLUSIVE")?;
-    }
-    conn.execute_batch("PRAGMA query_only = ON")?;
-    Ok(conn)
-}
-
 #[test]
 fn b6_a_reader_sees_the_rows_of_a_live_writer() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -150,7 +135,7 @@ fn b6_a_reader_sees_the_rows_of_a_live_writer() {
     writer.execute_batch("CREATE TABLE logs (id INTEGER PRIMARY KEY, message TEXT NOT NULL) STRICT").expect("table");
     writer.execute("INSERT INTO logs (message) VALUES ('first')", []).expect("insert");
 
-    let reader = open_for_listing(&file).expect("reader");
+    let reader = ferrobase_data::connection::open_unchanged(&file, false).expect("reader");
     let count = |conn: &rusqlite::Connection| -> i64 { conn.query_row("SELECT count(*) FROM logs", [], |row| row.get(0)).expect("count") };
     let first = count(&reader);
     writer.execute("INSERT INTO logs (message) VALUES ('second')", []).expect("insert");

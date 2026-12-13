@@ -303,15 +303,11 @@ pub fn stored_value_for_tests(data: &Path, key: &str) -> Zeroizing<String> {
     let env = EnvValues::new(BTreeMap::new(), BTreeMap::new());
     let (master, _) = crate::secrets::MasterKey::load_offline(data, &env).expect("the master key");
     let file = ferrobase_data::database_file(&data.join(crate::secrets::DATABASE_DIR));
-    let conn = open_for_listing(&file).expect("the database");
+    // No `no_follow`: the data directory of this command may sit behind a link.
+    let conn = ferrobase_data::connection::open_unchanged(&file, false).expect("the database");
     let sealed: Vec<u8> = conn.query_row("SELECT value FROM _secrets WHERE key = ?1", [key], |row| row.get(0)).expect("the row");
     let plain = master.wrap_key(WrapLabel::ConfigSecret).open(TABLE, key.as_bytes(), &sealed).expect("the value opens");
     text_of(plain, key).expect("text")
-}
-
-/// A connection that reads `file` and changes nothing on disk (see `open_unchanged`).
-fn open_for_listing(file: &Path) -> rusqlite::Result<rusqlite::Connection> {
-    ferrobase_data::connection::open_unchanged(file)
 }
 
 /// The keys and times of `_secrets` with no master key and no write (spec ruling 38): a read-only (`query_only`)
@@ -329,7 +325,8 @@ pub fn list_offline(data: &Path) -> AuthResult<Vec<SecretView>> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(error) => return Err(failed(&error)),
     }
-    let conn = open_for_listing(&file).map_err(|error| failed(&error))?;
+    // No `no_follow`: the data directory of this command may sit behind a link.
+    let conn = ferrobase_data::connection::open_unchanged(&file, false).map_err(|error| failed(&error))?;
     let exists: bool = conn
         .query_row("SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?1)", [TABLE], |row| row.get(0))
         .map_err(|error| failed(&error))?;

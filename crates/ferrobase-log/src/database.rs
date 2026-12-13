@@ -507,7 +507,9 @@ impl Writer {
         }
         let now = self.clock.now_ms();
         self.report(now, true);
-        // A checkpoint that fails leaves the WAL file for the next open; the rows are committed.
+        // A checkpoint that fails leaves the WAL file for the next open; the rows are committed. No busy wait: a
+        // `ferrobase logs` that holds a read transaction must not make the stop wait for it.
+        let _ = self.conn.busy_timeout(std::time::Duration::ZERO);
         let _ = self.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)");
     }
 }
