@@ -312,6 +312,56 @@ async fn p11_modes_are_private() {
     assert!(fx.dir.path().exists());
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn p12_a_blob_that_cannot_be_deleted_does_not_stop_the_sweep() {
+    use std::os::unix::fs::PermissionsExt;
+    let fx = open();
+    let first = fx.put(&[b"hello world"]).await;
+    let second = fx.put(&[b"other content"]).await;
+    // The blob with the smaller hash is first in the trash; it is the one that cannot be deleted.
+    let (stuck, free) = if first.hash < second.hash { (&first, &second) } else { (&second, &first) };
+    fx.files.delete_unattached(&first.id).unwrap();
+    fx.files.delete_unattached(&second.id).unwrap();
+    let blobs = LocalBlobs::at(&fx.root).unwrap();
+    let stuck_dir = blobs.path_of(&stuck.hash).unwrap().parent().unwrap().to_path_buf();
+    std::fs::set_permissions(&stuck_dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let swept = fx.files.sweep().await;
+    std::fs::set_permissions(&stuck_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(swept.unwrap(), 1);
+    assert!(!blobs.exists(&free.hash).await.unwrap());
+    assert!(blobs.exists(&stuck.hash).await.unwrap());
+    assert_eq!(fx.trash(), vec![stuck.hash.clone()]);
+    // The twin: the next sweep deletes it when the fault is gone.
+    assert_eq!(fx.files.sweep().await.unwrap(), 1);
+    assert!(fx.trash().is_empty());
+}
+
+#[tokio::test]
+async fn p13_a_range_past_the_end_is_empty() {
+    let fx = open();
+    let record = fx.put(&[b"hello world"]).await;
+    for start in [11, 12, 1 << 62, 1 << 63, u64::MAX] {
+        let range = Some(ByteRange { start, len: 3 });
+        assert_eq!(read_all(fx.files.open_blob(&record, range).await.unwrap()).await, b"", "{start}");
+    }
+    let range = Some(ByteRange { start: 10, len: 3 });
+    assert_eq!(read_all(fx.files.open_blob(&record, range).await.unwrap()).await, b"d");
+}
+
+#[tokio::test]
+async fn p14_only_the_service_start_empties_tmp() {
+    let fx = open();
+    let left = fx.root.join("tmp").join("in-flight");
+    std::fs::write(&left, b"half").unwrap();
+    // A second handle on a live root keeps the temp files of the uploads in flight.
+    let blobs = LocalBlobs::at(&fx.root).unwrap();
+    assert!(left.exists());
+    blobs.clean_tmp().unwrap();
+    assert!(!left.exists());
+    assert!(fx.root.join("tmp").is_dir());
+}
+
 #[test]
 fn n1_sniff_and_names() {
     assert_eq!(sniff(PNG, Some("text/html")), "image/png");

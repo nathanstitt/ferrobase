@@ -25,12 +25,21 @@ impl TempBlob {
     fn disarm(&mut self) {
         self.path = None;
     }
+
+    /// Deletes the file on a blocking thread. An error path of an async caller uses this; the drop is the fallback for a
+    /// cancelled future.
+    pub async fn discard(mut self) {
+        if let Some(path) = self.path.take() {
+            // The file may be gone already; a leftover is removed at the start of the service.
+            let _ = tokio::task::spawn_blocking(move || std::fs::remove_file(path)).await;
+        }
+    }
 }
 
 impl Drop for TempBlob {
     fn drop(&mut self) {
         if let Some(path) = self.path.take() {
-            // The file may be gone already; a leftover is removed at the next open of the store.
+            // The file may be gone already; a leftover is removed at the start of the service.
             let _ = std::fs::remove_file(path);
         }
     }
@@ -99,22 +108,32 @@ fn sync_dir(path: &Path) -> std::io::Result<()> {
 }
 
 impl LocalBlobs {
-    /// Opens the store at `root`: makes `root`, `root/sha256` and `root/tmp` (mode 0700) and empties `root/tmp`, where a
-    /// crash can leave the file of an upload.
+    /// Opens the store at `root`: makes `root`, `root/sha256` and `root/tmp` (mode 0700). It keeps the files of `root/tmp`,
+    /// which can belong to uploads in flight of a live store; the service start calls [`LocalBlobs::clean_tmp`].
     ///
     /// # Errors
-    /// A directory cannot be made or `root/tmp` cannot be emptied.
+    /// A directory cannot be made.
     pub fn at(root: &Path) -> std::io::Result<LocalBlobs> {
         private_dir(root)?;
         private_dir(&root.join("sha256"))?;
-        let tmp = root.join("tmp");
+        private_dir(&root.join("tmp"))?;
+        sync_dir(root)?;
+        Ok(LocalBlobs { root: root.to_path_buf() })
+    }
+
+    /// Empties `root/tmp`, where a crash left the files of uploads. Call it only when no upload runs: at the start of the
+    /// service.
+    ///
+    /// # Errors
+    /// The directory cannot be emptied or made again.
+    pub fn clean_tmp(&self) -> std::io::Result<()> {
+        let tmp = self.root.join("tmp");
         match std::fs::remove_dir_all(&tmp) {
             Ok(()) => {}
             Err(error) if error.kind() == ErrorKind::NotFound => {}
             Err(error) => return Err(error),
         }
-        private_dir(&tmp)?;
-        Ok(LocalBlobs { root: root.to_path_buf() })
+        private_dir(&tmp)
     }
 
     /// The path of the blob of `hash`: `Some` only for 64 lower-case hex characters. The one place that builds a blob path.
@@ -139,9 +158,12 @@ impl LocalBlobs {
         let mut random = [0_u8; 16];
         getrandom::fill(&mut random).map_err(Error::other)?;
         let path = self.root.join("tmp").join(data_encoding::HEXLOWER.encode(&random));
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true).mode(0o600);
-        let file = options.open(&path)?;
+        let file = tokio::task::spawn_blocking({
+            let path = path.clone();
+            move || OpenOptions::new().write(true).create_new(true).mode(0o600).open(path)
+        })
+        .await
+        .map_err(Error::other)??;
         // From here the guard deletes the file on each error path.
         Ok((TempBlob { path: Some(path) }, tokio::fs::File::from_std(file)))
     }
@@ -161,7 +183,7 @@ impl LocalBlobs {
     /// `hash` is not a hash, or the check failed.
     pub async fn exists(&self, hash: &str) -> std::io::Result<bool> {
         let path = self.require_path(hash)?;
-        exists_at(&path)
+        tokio::task::spawn_blocking(move || exists_at(&path)).await.map_err(Error::other)?
     }
 
     /// Opens the blob of `hash`, or one range of it.
@@ -174,9 +196,11 @@ impl LocalBlobs {
         let size = file.metadata().await?.len();
         let left = match range {
             None => size,
+            // A start at or past the end is an empty range: no seek, so no OS error for a huge start.
+            Some(range) if range.start >= size => 0,
             Some(range) => {
                 file.seek(SeekFrom::Start(range.start)).await?;
-                range.len.min(size.saturating_sub(range.start))
+                range.len.min(size - range.start)
             }
         };
         Ok(BlobStream { file, left })
@@ -224,5 +248,13 @@ fn put_sync(path: &Path, mut temp: TempBlob) -> std::io::Result<()> {
     std::fs::rename(from, path)?;
     temp.disarm();
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
-    sync_dir(parent)
+    // `make_dirs` can have made `aa` and `aa/bb`: sync the directory of each new entry (the blob in `bb`, `bb` in `aa`,
+    // `aa` in `sha256`), so that a committed row never lacks its blob after a crash.
+    let mut dir = Some(parent);
+    for _ in 0..3 {
+        let Some(current) = dir else { break };
+        sync_dir(current)?;
+        dir = current.parent();
+    }
+    Ok(())
 }

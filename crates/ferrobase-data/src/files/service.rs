@@ -2,9 +2,9 @@
 //! blobs and the trim of unattached files.
 //!
 //! No log line holds a name or bytes.
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use sha2::{Digest, Sha256};
@@ -67,33 +67,73 @@ pub struct FilesTrim {
     pub blobs: usize,
 }
 
-/// The hashes of the uploads in flight, each with the count of its uploads.
-type Pending = Arc<Mutex<HashMap<String, usize>>>;
-
-fn lock(pending: &Pending) -> MutexGuard<'_, HashMap<String, usize>> {
-    pending.lock().unwrap_or_else(PoisonError::into_inner)
+/// The hashes of the uploads in flight (each with the count of its uploads) and the hashes that the sweep works on.
+///
+/// The lock is held for a map update only, never across a database call or a file call. The atomicity of ruling 13
+/// (the check, the delete and the trash row of a sweep against a new upload of the same hash) comes from `sweeping`:
+/// the sweep marks the hash under the lock, after it saw that no upload holds it, and the guard of a new upload waits
+/// (on a blocking thread) until the mark is gone.
+#[derive(Default)]
+struct PendingSet {
+    state: Mutex<PendingState>,
+    done: Condvar,
 }
 
-/// A hash in the pending set; the drop takes it out, on each path of an upload.
+#[derive(Default)]
+struct PendingState {
+    uploads: HashMap<String, usize>,
+    sweeping: HashSet<String>,
+}
+
+type Pending = Arc<PendingSet>;
+
+impl PendingSet {
+    fn state(&self) -> MutexGuard<'_, PendingState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Marks `hash` as swept; false when an upload holds it.
+    fn start_sweep(&self, hash: &str) -> bool {
+        let mut state = self.state();
+        if state.uploads.contains_key(hash) {
+            return false;
+        }
+        state.sweeping.insert(hash.to_string());
+        true
+    }
+
+    fn end_sweep(&self, hash: &str) {
+        self.state().sweeping.remove(hash);
+        self.done.notify_all();
+    }
+}
+
+/// A hash in the pending set; the drop takes it out, on each path of an upload. The drop only updates the map.
 struct PendingGuard {
     pending: Pending,
     hash: String,
 }
 
 impl PendingGuard {
+    /// Blocks while the sweep works on `hash`: call it on a blocking thread.
     fn new(pending: &Pending, hash: String) -> PendingGuard {
-        *lock(pending).entry(hash.clone()).or_insert(0) += 1;
+        let mut state = pending.state();
+        while state.sweeping.contains(&hash) {
+            state = pending.done.wait(state).unwrap_or_else(PoisonError::into_inner);
+        }
+        *state.uploads.entry(hash.clone()).or_insert(0) += 1;
+        drop(state);
         PendingGuard { pending: pending.clone(), hash }
     }
 }
 
 impl Drop for PendingGuard {
     fn drop(&mut self) {
-        let mut set = lock(&self.pending);
-        if let Some(count) = set.get_mut(&self.hash) {
+        let mut state = self.pending.state();
+        if let Some(count) = state.uploads.get_mut(&self.hash) {
             *count -= 1;
             if *count == 0 {
-                set.remove(&self.hash);
+                state.uploads.remove(&self.hash);
             }
         }
     }
@@ -128,6 +168,27 @@ fn db_failed(what: &str) -> DbError {
     DbError { code: "storage", message: format!("a {what} task failed"), field: None, reason: None }
 }
 
+/// The sweep of one hash that no upload holds and that is marked as swept.
+fn sweep_marked(database: &Database, blobs: &LocalBlobs, hash: String) -> Result<Step, DbError> {
+    let FilesAnswer::InUse(in_use) = database.files(FilesOp::HashInUse { hash: hash.clone() })? else {
+        return Err(db_failed("sweep"));
+    };
+    let step = if in_use {
+        Step::Kept
+    } else {
+        match blobs.delete_blocking(&hash) {
+            Ok(gone) => Step::Deleted(gone),
+            Err(error) => {
+                // The trash row stays, so that the next sweep tries again; one bad blob does not stop the others.
+                tracing::warn!(%hash, kind = ?error.kind(), "a blob cannot be deleted");
+                return Ok(Step::Skipped);
+            }
+        }
+    };
+    database.files(FilesOp::TrashDone { hash })?;
+    Ok(step)
+}
+
 impl Files {
     /// Opens the service on the directory `root` (made when needed; the temp files of a crash go).
     ///
@@ -140,7 +201,10 @@ impl Files {
         limits: FileLimits,
         origin: String,
     ) -> std::io::Result<Files> {
-        Ok(Files { database, blobs: LocalBlobs::at(root)?, pending: Pending::default(), key, limits, origin })
+        let blobs = LocalBlobs::at(root)?;
+        // No upload of this service runs yet, so the files of `tmp` are the leftovers of a crash.
+        blobs.clean_tmp()?;
+        Ok(Files { database, blobs, pending: Pending::default(), key, limits, origin })
     }
 
     /// Runs a database op on a blocking thread.
@@ -156,10 +220,40 @@ impl Files {
     pub async fn put(
         &self,
         put: PutFile<'_>,
-        mut body: tokio::sync::mpsc::Receiver<Result<bytes::Bytes, std::io::Error>>,
+        body: tokio::sync::mpsc::Receiver<Result<bytes::Bytes, std::io::Error>>,
     ) -> Result<FileRecord, PutError> {
         check_name(put.name).map_err(PutError::Invalid)?;
-        let (temp, mut file) = self.blobs.temp().await.map_err(|error| io_error(&error))?;
+        let (temp, file) = self.blobs.temp().await.map_err(|error| io_error(&error))?;
+        let mut slot = Some(temp);
+        let result = self.store(put, body, file, &mut slot).await;
+        if let Some(temp) = slot {
+            // An error path: delete the temp file on a blocking thread before the answer. A cancelled future uses the drop.
+            temp.discard().await;
+        }
+        result
+    }
+
+    /// Starts the hash in the pending set and puts its intent in the trash, both on a blocking thread.
+    async fn start_hash(&self, hash: String) -> Result<PendingGuard, DbError> {
+        let database = self.database.clone();
+        let pending = self.pending.clone();
+        tokio::task::spawn_blocking(move || {
+            // The hash is pending before its intent, so that no sweep deletes the blob between the rename and the row.
+            let guard = PendingGuard::new(&pending, hash.clone());
+            database.files(FilesOp::Intent { hash })?;
+            Ok(guard)
+        })
+        .await
+        .map_err(|_| db_failed("database"))?
+    }
+
+    async fn store(
+        &self,
+        put: PutFile<'_>,
+        mut body: tokio::sync::mpsc::Receiver<Result<bytes::Bytes, std::io::Error>>,
+        mut file: tokio::fs::File,
+        slot: &mut Option<crate::files::TempBlob>,
+    ) -> Result<FileRecord, PutError> {
         let limit = self.limits.max_upload_bytes;
         let mut hasher = Sha256::new();
         let mut head: Vec<u8> = Vec::with_capacity(SNIFF_BYTES);
@@ -180,9 +274,8 @@ impl Files {
         drop(file);
         let hash = data_encoding::HEXLOWER.encode(&hasher.finalize());
 
-        // The hash is pending before its intent, so that no sweep deletes the blob between the rename and the row.
-        let _pending = PendingGuard::new(&self.pending, hash.clone());
-        self.run(FilesOp::Intent { hash: hash.clone() }).await.map_err(|error| storage_error(&error))?;
+        let _pending = self.start_hash(hash.clone()).await.map_err(|error| storage_error(&error))?;
+        let Some(temp) = slot.take() else { return Err(PutError::Storage("the file store lost the temp file".to_string())) };
         self.blobs.put(&hash, temp).await.map_err(|error| io_error(&error))?;
         let now = u64::try_from(self.now_ms()).unwrap_or(0);
         let mut random = [0_u8; 10];
@@ -231,11 +324,11 @@ impl Files {
     /// Deletes each blob in the trash that no row names and no upload in flight needs. Gives the count of blobs deleted.
     ///
     /// # Errors
-    /// The database failed or a blob cannot be deleted.
+    /// The database failed. A blob that cannot be deleted is logged and skipped; the next sweep tries it again.
     pub async fn sweep(&self) -> Result<usize, DbError> {
         let mut deleted = 0;
         // A skipped hash stays in the trash: the page grows by the skipped hashes, so the loop ends.
-        let mut skipped: Vec<String> = Vec::new();
+        let mut skipped: HashSet<String> = HashSet::new();
         loop {
             let limit = SWEEP_PAGE + skipped.len();
             let FilesAnswer::Hashes(page) = self.run(FilesOp::TrashPage { limit }).await? else { return Err(db_failed("sweep")) };
@@ -245,7 +338,9 @@ impl Files {
             }
             for hash in fresh {
                 match self.sweep_one(hash.clone()).await? {
-                    Step::Skipped => skipped.push(hash),
+                    Step::Skipped => {
+                        skipped.insert(hash);
+                    }
                     Step::Kept | Step::Deleted(false) => {}
                     Step::Deleted(true) => deleted += 1,
                 }
@@ -253,33 +348,19 @@ impl Files {
         }
     }
 
-    /// One hash of the trash, under the lock of the pending set: an upload cannot start its hash while the check runs.
+    /// One hash of the trash. The sweep marks the hash while the check, the delete and the trash row run, and the guard
+    /// of a new upload of the hash waits for the mark (see [`PendingSet`]); no lock is held across the database call.
     async fn sweep_one(&self, hash: String) -> Result<Step, DbError> {
         let database = self.database.clone();
         let blobs = self.blobs.clone();
         let pending = self.pending.clone();
         tokio::task::spawn_blocking(move || {
-            let set = lock(&pending);
-            if set.contains_key(&hash) {
+            if !pending.start_sweep(&hash) {
                 return Ok(Step::Skipped);
             }
-            let FilesAnswer::InUse(in_use) = database.files(FilesOp::HashInUse { hash: hash.clone() })? else {
-                return Err(db_failed("sweep"));
-            };
-            let step = if in_use {
-                Step::Kept
-            } else {
-                let gone = blobs.delete_blocking(&hash).map_err(|error| DbError {
-                    code: "storage",
-                    message: format!("a blob cannot be deleted ({})", error.kind()),
-                    field: None,
-                    reason: None,
-                })?;
-                Step::Deleted(gone)
-            };
-            database.files(FilesOp::TrashDone { hash })?;
-            drop(set);
-            Ok(step)
+            let step = sweep_marked(&database, &blobs, hash.clone());
+            pending.end_sweep(&hash);
+            step
         })
         .await
         .map_err(|_| db_failed("sweep"))?
@@ -319,5 +400,47 @@ impl Files {
     #[must_use]
     pub fn now_ms(&self) -> i64 {
         self.database.now_ms()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Durability, Options, PackageName, Schema};
+
+    struct Key;
+
+    impl FileUrlKey for Key {
+        fn file_url_mac(&self, _parts: &[&[u8]]) -> Result<[u8; 32], DbError> {
+            Ok([7; 32])
+        }
+    }
+
+    /// Ruling 13: the sweep skips a hash that an upload holds, keeps its trash row, and deletes the blob once the upload ends.
+    #[tokio::test]
+    async fn the_sweep_skips_a_pending_hash() {
+        let dir = tempfile::tempdir().unwrap();
+        let schema = Schema::from_compiled(&PackageName::parse("app").unwrap(), r#"{"formatVersion": 6, "collections": {}}"#).unwrap();
+        let options = Options { durability: Durability::Off, ..Options::default() };
+        let db = Arc::new(Database::open(&dir.path().join("data"), schema, options).unwrap());
+        let limits = FileLimits { max_upload_bytes: 1024, url_life: Duration::from_secs(60), unattached: Duration::from_secs(60) };
+        let root = dir.path().join("files");
+        let files = Files::open(&root, db, Arc::new(Key), limits, "https://a.example".into()).unwrap();
+        let (sender, body) = tokio::sync::mpsc::channel(2);
+        sender.try_send(Ok(bytes::Bytes::from_static(b"hello world"))).unwrap();
+        drop(sender);
+        let put = PutFile { owner: None, name: "a.txt", claimed_type: None };
+        let record = files.put(put, body).await.unwrap();
+        files.delete_unattached(&record.id).unwrap();
+
+        let guard = files.start_hash(record.hash.clone()).await.unwrap();
+        assert_eq!(files.sweep().await.unwrap(), 0);
+        assert!(files.blobs.exists(&record.hash).await.unwrap());
+        let FilesAnswer::Hashes(trash) = files.run(FilesOp::TrashPage { limit: 10 }).await.unwrap() else { panic!("no hashes") };
+        assert_eq!(trash, vec![record.hash.clone()]);
+
+        drop(guard);
+        assert_eq!(files.sweep().await.unwrap(), 1);
+        assert!(!files.blobs.exists(&record.hash).await.unwrap());
     }
 }
