@@ -265,7 +265,8 @@ impl Backend {
             () = &mut limit => return Err(StopError::Sockets),
         }
         // Each mail that still waits for a worker is logged as dropped (1c review 22, item 4); the service holds the
-        // database, so it goes before the stop of the database.
+        // database, so it goes before the stop of the database. Other holders of the service (the hub's authenticator, a
+        // route request in flight) can outlive this drop; the pool's key of tokens and codes does not, as it is weak.
         auth.close_mail();
         drop(auth);
         // No connection is left; the hub gives the pool back, so that the drop below is its last.

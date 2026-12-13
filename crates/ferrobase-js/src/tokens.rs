@@ -23,9 +23,17 @@ use zeroize::Zeroizing;
 /// `MasterTokenKey` (the crate `ferrobase`): two sub-keys of the master key of 1c, read at each use.
 pub trait TokenKey: Send + Sync {
     /// The MAC of a token.
-    fn token_mac(&self, parts: &[&[u8]]) -> [u8; 32];
+    ///
+    /// # Errors
+    ///
+    /// `server_busy` when the service that holds the key has stopped.
+    fn token_mac(&self, parts: &[&[u8]]) -> Result<[u8; 32], DbError>;
     /// The MAC of a code.
-    fn code_mac(&self, parts: &[&[u8]]) -> [u8; 32];
+    ///
+    /// # Errors
+    ///
+    /// As [`TokenKey::token_mac`].
+    fn code_mac(&self, parts: &[&[u8]]) -> Result<[u8; 32], DbError>;
 }
 
 /// A source of random bytes: [`SystemBytes`] in production, a fixed list in a test.
@@ -190,7 +198,7 @@ pub(crate) fn sign(key: &dyn TokenKey, package: &str, request: &SignRequest<'_>,
         serde_json::to_string(&data).map_err(|_| malformed("the data cannot be written"))?
     );
     let payload = BASE64URL_NOPAD.encode(payload.as_bytes());
-    let mac = key.token_mac(&[TOKEN_FORM, package.as_bytes(), payload.as_bytes()]);
+    let mac = key.token_mac(&[TOKEN_FORM, package.as_bytes(), payload.as_bytes()])?;
     let token = format!("{TOKEN_HEAD}.{payload}.{}", BASE64URL_NOPAD.encode(&mac));
     // `verify` refuses a longer text, so a longer token could never work. The escapes of a subject or of the data can
     // make a token longer than its inputs say.
@@ -214,7 +222,7 @@ pub(crate) fn verify(key: &dyn TokenKey, package: &str, text: &str, purpose: &st
         return Err(invalid_token());
     };
     let given = BASE64URL_NOPAD.decode(mac.as_bytes()).map_err(|_| invalid_token())?;
-    let expected = key.token_mac(&[TOKEN_FORM, package.as_bytes(), payload.as_bytes()]);
+    let expected = key.token_mac(&[TOKEN_FORM, package.as_bytes(), payload.as_bytes()])?;
     if !mac_eq(&expected, &given) {
         return Err(invalid_token());
     }
@@ -240,6 +248,10 @@ pub(crate) fn code_shape_ok(code: &str) -> bool {
 }
 
 /// The keyed hash of a code, which is what the row stores.
-pub(crate) fn code_hash(key: &dyn TokenKey, package: &str, id: &str, code: &str) -> Zeroizing<[u8; 32]> {
-    Zeroizing::new(key.code_mac(&[CODE_FORM, package.as_bytes(), id.as_bytes(), code.as_bytes()]))
+///
+/// # Errors
+///
+/// As [`TokenKey::code_mac`].
+pub(crate) fn code_hash(key: &dyn TokenKey, package: &str, id: &str, code: &str) -> Result<Zeroizing<[u8; 32]>, DbError> {
+    key.code_mac(&[CODE_FORM, package.as_bytes(), id.as_bytes(), code.as_bytes()]).map(Zeroizing::new)
 }

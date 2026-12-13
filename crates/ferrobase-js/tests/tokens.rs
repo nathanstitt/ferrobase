@@ -60,13 +60,24 @@ fn mac_of(key: &[u8], parts: &[&[u8]]) -> [u8; 32] {
     mac.finalize().into_bytes().into()
 }
 
-impl TokenKey for FixedKey {
+/// The inherent methods are what the tests compare with; the trait gives the same bytes.
+impl FixedKey {
     fn token_mac(&self, parts: &[&[u8]]) -> [u8; 32] {
         mac_of(b"test token key", parts)
     }
 
     fn code_mac(&self, parts: &[&[u8]]) -> [u8; 32] {
         mac_of(b"test code key", parts)
+    }
+}
+
+impl TokenKey for FixedKey {
+    fn token_mac(&self, parts: &[&[u8]]) -> Result<[u8; 32], ferrobase_data::DbError> {
+        Ok(FixedKey::token_mac(self, parts))
+    }
+
+    fn code_mac(&self, parts: &[&[u8]]) -> Result<[u8; 32], ferrobase_data::DbError> {
+        Ok(FixedKey::code_mac(self, parts))
     }
 }
 

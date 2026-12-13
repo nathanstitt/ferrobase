@@ -396,7 +396,8 @@ declare module 'ferrobase:server' {
      * Signed tokens for public routes: stateless (no table), so a token cannot be revoked before its end; a use that must be
      * revocable is a code (`codes`). The token is HMAC-SHA-256 signed with a key that the server holds and that server code
      * never sees. They work in a route, a job, a hook and `db.transaction`; not in a guard and not while the module loads
-     * (`unavailable_here`). On a server that has no key, each throws `unavailable_here`.
+     * (`unavailable_here`). On a server that has no key, each throws `unavailable_here`. A master key rotation or a secrets
+     * reset makes each token invalid (`invalid_token`).
      */
     export const tokens: {
         /**
@@ -422,7 +423,9 @@ declare module 'ferrobase:server' {
      * One-time codes for public routes (a code that an e-mail or a message carries): the server keeps a keyed hash, never the
      * code. A code works one time, ends after 5 wrong tries, and ends at its `ttl`. They work outside `db.transaction` only:
      * in a transaction, a hook, a guard and while the module loads they throw `unavailable_here` (a code is not part of a
-     * record write). On a server that has no key, each throws `unavailable_here`.
+     * record write). On a server that has no key, each throws `unavailable_here`. A master key rotation or a secrets reset
+     * makes each live code invalid (`invalid_code`); a code that was issued while the rotation committed can be dead when it
+     * is given out.
      */
     export const codes: {
         /**

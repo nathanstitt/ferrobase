@@ -8,8 +8,8 @@ use std::future::Future;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use axum::Router;
@@ -30,7 +30,7 @@ use ferrobase_auth::http::{PlainHttpPeers, TlsTransport};
 use ferrobase_auth::secrets::MacLabel;
 use ferrobase_auth::service::Auth;
 use ferrobase_auth::throttle::{LimitClass, Throttle, ThrottleKey};
-use ferrobase_data::Clock;
+use ferrobase_data::{Clock, DbError};
 use ferrobase_js::{
     BodyEnd, CHUNK_BYTES, CallerCheck, CallerGone, Pool, Recheck, RouteBody, RouteIdentity, RouteLimits, RouteLookup, RouteRequest,
     RouteResponse, RouteResponseBody, RouteScopes,
@@ -123,23 +123,37 @@ impl AuthRouteCaller {
 /// The keys of `tokens` and `codes` (plan 3b, ruling 23) from the master key of 1c: the sub-keys `RouteToken` and
 /// `RouteCode`. The master key is read at each use, so a rotation applies at once: each token and each live code of
 /// before it is invalid, as an OTP code of 1c is (the sub-keys change; no stored hash is sealed again).
-pub struct MasterTokenKey(Arc<Auth>);
+///
+/// The key holds the service weakly, so the pool does not keep it alive after its stop (the service stops before the
+/// database). A use when the service is gone is refused with `server_busy`.
+pub struct MasterTokenKey(Weak<Auth>);
 
 impl MasterTokenKey {
     /// The keys of the auth service `auth`.
     #[must_use]
     pub fn of(auth: &Arc<Auth>) -> MasterTokenKey {
-        MasterTokenKey(auth.clone())
+        MasterTokenKey(Arc::downgrade(auth))
+    }
+
+    fn mac(&self, label: MacLabel, parts: &[&[u8]]) -> Result<[u8; 32], DbError> {
+        let auth = self.0.upgrade().ok_or_else(|| DbError {
+            code: "server_busy",
+            message: "the server is stopping".to_string(),
+            field: None,
+            reason: None,
+        })?;
+        let master = auth.master();
+        Ok(master.mac_key(label).mac(parts))
     }
 }
 
 impl ferrobase_js::TokenKey for MasterTokenKey {
-    fn token_mac(&self, parts: &[&[u8]]) -> [u8; 32] {
-        self.0.master().mac_key(MacLabel::RouteToken).mac(parts)
+    fn token_mac(&self, parts: &[&[u8]]) -> Result<[u8; 32], DbError> {
+        self.mac(MacLabel::RouteToken, parts)
     }
 
-    fn code_mac(&self, parts: &[&[u8]]) -> [u8; 32] {
-        self.0.master().mac_key(MacLabel::RouteCode).mac(parts)
+    fn code_mac(&self, parts: &[&[u8]]) -> Result<[u8; 32], DbError> {
+        self.mac(MacLabel::RouteCode, parts)
     }
 }
 

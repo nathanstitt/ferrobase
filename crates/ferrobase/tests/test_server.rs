@@ -4,6 +4,9 @@
 #[allow(dead_code, reason = "the helpers of all the tests of the binary; this file uses some of them")]
 mod common;
 
+#[path = "common/key_routes.rs"]
+mod key_routes;
+
 use std::{
     future::Future,
     io::{BufRead, BufReader},
@@ -83,7 +86,12 @@ struct TestServer {
 /// `ferrobase test-server` on the harness app, with `TMPDIR` set to `tmp` (the temporary data directory is made in it).
 fn start_test_server(tmp: &Path) -> TestServer {
     let harness = harness();
-    let mut child = ferrobase(&["test-server", "--app", harness.app.to_str().unwrap(), "--prebuilt", harness.web.to_str().unwrap()])
+    start_test_server_on(&harness.app, &harness.web, tmp)
+}
+
+/// As `start_test_server`, on the app `app` and its build `web` (the server code is the one of the build).
+fn start_test_server_on(app: &Path, web: &Path, tmp: &Path) -> TestServer {
+    let mut child = ferrobase(&["test-server", "--app", app.to_str().unwrap(), "--prebuilt", web.to_str().unwrap()])
         .env("TMPDIR", tmp)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -249,6 +257,34 @@ fn the_temporary_data_directory_and_its_files_are_private() {
     for file in files {
         assert_eq!(mode_of(&file), 0o600, "{}", file.display());
     }
+    server.end_stdin();
+}
+
+/// I1 of the review of Task 18: `test-server` attaches the key of tokens and codes (the master key of its temporary data
+/// directory): a route signs and verifies a token, and issues and redeems a code.
+#[test]
+fn the_test_server_gives_tokens_and_codes_a_key() {
+    let harness = harness();
+    let app = tempfile::tempdir().unwrap();
+    for entry in std::fs::read_dir(&harness.app).unwrap() {
+        let entry = entry.unwrap();
+        let name = entry.file_name();
+        if name == "node_modules" {
+            continue;
+        }
+        if entry.path().is_dir() {
+            copy_dir(&entry.path(), &app.path().join(&name));
+        } else {
+            std::fs::copy(entry.path(), app.path().join(&name)).unwrap();
+        }
+    }
+    std::os::unix::fs::symlink(Path::new(EXAMPLE).join("node_modules").canonicalize().unwrap(), app.path().join("node_modules")).unwrap();
+    key_routes::add_key_routes(app.path());
+    let tmp = tempfile::tempdir().unwrap();
+    let web = tempfile::tempdir().unwrap();
+    run_ok(&["build", "--app", app.path().to_str().unwrap(), "--out", web.path().to_str().unwrap()]);
+    let mut server = start_test_server_on(app.path(), web.path(), tmp.path());
+    key_routes::assert_keys_work(&format!("{}/api/app", server.url));
     server.end_stdin();
 }
 

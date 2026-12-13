@@ -16,6 +16,9 @@ mod server_code;
 #[allow(dead_code, reason = "each test binary uses a part of the helpers")]
 mod common;
 
+#[path = "common/key_routes.rs"]
+mod key_routes;
+
 use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -120,13 +123,13 @@ impl Scene {
     }
 
     async fn sign(&self) -> String {
-        let (status, body) = self.call("POST", "/sign").await;
+        let (status, body) = self.call("POST", "/keys/sign").await;
         assert_eq!(status, 200, "{body}");
         body["token"].as_str().unwrap_or_else(|| panic!("no token in {body}")).to_string()
     }
 
     async fn issue(&self) -> (String, String) {
-        let (status, body) = self.call("POST", "/issue").await;
+        let (status, body) = self.call("POST", "/keys/issue").await;
         assert_eq!(status, 200, "{body}");
         let text = |name: &str| body[name].as_str().unwrap_or_else(|| panic!("no {name} in {body}")).to_string();
         (text("id"), text("code"))
@@ -134,11 +137,11 @@ impl Scene {
 
     /// The status of the verify of `token`, and the subject that a good token names.
     async fn verify(&self, token: &str) -> (u16, Value) {
-        self.call("GET", &format!("/verify/{token}")).await
+        self.call("GET", &format!("/keys/verify/{token}")).await
     }
 
     async fn redeem(&self, id: &str, code: &str) -> (u16, Value) {
-        self.call("GET", &format!("/redeem/{id}/{code}")).await
+        self.call("GET", &format!("/keys/redeem/{id}/{code}")).await
     }
 
     async fn rotate_master_key(&self) {
@@ -148,6 +151,50 @@ impl Scene {
 }
 
 const PARTS: &[&[u8]] = &[b"form", b"app", b"payload"];
+
+/// A `MasterTokenKey` whose MACs are read as bytes (a refusal fails the test).
+struct Keys(MasterTokenKey);
+
+impl Keys {
+    fn of(auth: &Arc<ferrobase_auth::Auth>) -> Keys {
+        Keys(MasterTokenKey::of(auth))
+    }
+
+    fn token_mac(&self, parts: &[&[u8]]) -> [u8; 32] {
+        TokenKey::token_mac(&self.0, parts).unwrap_or_else(|error| panic!("{error:?}"))
+    }
+
+    fn code_mac(&self, parts: &[&[u8]]) -> [u8; 32] {
+        TokenKey::code_mac(&self.0, parts).unwrap_or_else(|error| panic!("{error:?}"))
+    }
+}
+
+/// The key does not keep the auth service alive, and a use after the service has stopped is refused with `server_busy`
+/// (a stop of the service comes before the stop of the database); with the service alive the same key answers.
+#[tokio::test]
+async fn a_key_use_after_the_auth_service_is_gone_is_refused_server_busy() {
+    let built = Built::new().await;
+    let auth = built.auth().await;
+    let key = MasterTokenKey::of(auth.auth());
+    assert!(key.token_mac(PARTS).is_ok() && key.code_mac(PARTS).is_ok(), "the positive control: the service is alive");
+    let stopped = auth.stop().await;
+    for refused in [key.token_mac(PARTS), key.code_mac(PARTS)] {
+        let error = refused.expect_err("a use after the stop of the service");
+        assert_eq!(error.code, "server_busy", "{error:?}");
+    }
+    drop(stopped);
+}
+
+/// I1: `serve` attaches the key (the real start path, not the hand-built scene): a route signs and verifies a token, and
+/// issues and redeems a code.
+#[test]
+fn serve_gives_tokens_and_codes_a_key() {
+    let app = common::example_copy();
+    key_routes::add_key_routes(app.path());
+    let data = tempfile::tempdir().unwrap();
+    let server = common::start_app(app.path(), data.path());
+    key_routes::assert_keys_work(&format!("{}/api/app", server.url));
+}
 
 /// K1: a token and a live code that a route made verify and redeem after a restart with the same master key. The keys are
 /// the two sub-keys of the master key, they differ, and they are the same bytes after the restart.
@@ -159,7 +206,7 @@ async fn a_token_signed_by_a_route_verifies_after_a_restart() {
     let (id, code) = scene.issue().await;
     assert_eq!(scene.verify(&token).await, (200, json!({ "subject": "who" })), "the positive control: before the restart");
 
-    let key = MasterTokenKey::of(scene.auth.auth());
+    let key = Keys::of(scene.auth.auth());
     let master = scene.auth.auth().master();
     assert_eq!(key.token_mac(PARTS), master.mac_key(MacLabel::RouteToken).mac(PARTS), "the token key is the sub-key RouteToken");
     assert_eq!(key.code_mac(PARTS), master.mac_key(MacLabel::RouteCode).mac(PARTS), "the code key is the sub-key RouteCode");
@@ -169,7 +216,7 @@ async fn a_token_signed_by_a_route_verifies_after_a_restart() {
     drop((key, master));
 
     let restarted = Scene::on(&built, scene.into_auth().await.restart().await).await;
-    let key = MasterTokenKey::of(restarted.auth.auth());
+    let key = Keys::of(restarted.auth.auth());
     assert_eq!((key.token_mac(PARTS), key.code_mac(PARTS)), before, "the same master key gives the same keys");
     assert_eq!(restarted.verify(&token).await, (200, json!({ "subject": "who" })), "the token of before the restart");
     assert_eq!(restarted.redeem(&id, &code).await, (200, json!({ "subject": "who" })), "the code of before the restart");
@@ -184,7 +231,7 @@ async fn a_token_signed_by_a_route_verifies_after_a_restart() {
 async fn a_master_key_rotation_makes_old_tokens_and_codes_invalid() {
     let built = Built::new().await;
     let scene = Scene::on(&built, built.auth().await).await;
-    let key = MasterTokenKey::of(scene.auth.auth());
+    let key = Keys::of(scene.auth.auth());
     let old = (key.token_mac(PARTS), key.code_mac(PARTS));
     let token = scene.sign().await;
     let (id, code) = scene.issue().await;

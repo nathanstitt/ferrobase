@@ -726,7 +726,7 @@ async fn code_value(outside: &Outside, name: &str, secret: Secret) -> Result<Val
             let mut random = [0_u8; 10];
             getrandom::fill(&mut random).map_err(|cause| no_bytes(&cause))?;
             let id = ferrobase_data::new_ulid(u64::try_from(now_ms).unwrap_or(0), random);
-            let mac = tokens::code_hash(key.as_ref(), APP_PACKAGE, &id, &code);
+            let mac = tokens::code_hash(key.as_ref(), APP_PACKAGE, &id, &code)?;
             let expires_at = now_ms.checked_add(ttl_ms).ok_or_else(|| invalid(name, "the clock is at its end"))?;
             let stored_id = id.clone();
             let claim = AbandonOnDrop(outside.claim.clone());
@@ -746,7 +746,7 @@ async fn code_value(outside: &Outside, name: &str, secret: Secret) -> Result<Val
             if !ferrobase_data::is_ulid(&id) || !tokens::code_shape_ok(&code) || !tokens::purpose_ok(&purpose) {
                 return Err(tokens::invalid_code());
             }
-            let mac = tokens::code_hash(key.as_ref(), APP_PACKAGE, &id, &code);
+            let mac = tokens::code_hash(key.as_ref(), APP_PACKAGE, &id, &code)?;
             let claim = AbandonOnDrop(outside.claim.clone());
             let held = claim.0.clone();
             let answer = blocking(move || {
