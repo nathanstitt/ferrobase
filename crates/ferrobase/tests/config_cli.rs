@@ -167,3 +167,30 @@ fn x7_values_print_as_toml() {
     assert!(stdout.contains("auth.otp.enabled = true  # "), "{stdout}");
     assert!(stdout.contains("auth.firstRole = <derived: \"admin\">  # the default"), "{stdout}");
 }
+
+#[test]
+fn x8_an_explicit_config_and_env_file_are_read_and_named() {
+    let dir = tempfile::tempdir().unwrap();
+    // The data directory holds a file of its own that the flags must override.
+    let data = dir.path().join("data");
+    config(&data, "[serverCode]\nhookDepth = 4\n");
+    private_file(&data.join(".env"), "FERROBASE_SERVER_CODE_HOOK_DEPTH=6\n");
+    let elsewhere = dir.path().join("elsewhere");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    let file = elsewhere.join("other.toml");
+    private_file(&file, "[serverCode]\nhookDepth = 9\n[http]\nport = 9100\n");
+    let env_file = elsewhere.join("other.env");
+    private_file(&env_file, "FERROBASE_HTTP_PORT=9200\n");
+    let stdout = String::from_utf8(show_with(&data, &["--config", file.to_str().unwrap()], &[]).stdout).unwrap();
+    // The env of <data>/.env outranks the file; a key that it does not give comes from the given file.
+    assert!(stdout.contains("serverCode.hookDepth = 6  # FERROBASE_SERVER_CODE_HOOK_DEPTH of the .env file"), "{stdout}");
+    assert!(stdout.contains(&format!("http.port = 9100  # {} (the configuration file)", file.display())), "{stdout}");
+    let stdout = String::from_utf8(show_with(&data, &["--env-file", env_file.to_str().unwrap()], &[]).stdout).unwrap();
+    assert!(stdout.contains("http.port = 9200  # FERROBASE_HTTP_PORT of the .env file"), "{stdout}");
+    // The given .env file replaces <data>/.env.
+    assert!(stdout.contains("serverCode.hookDepth = 4  # "), "{stdout}");
+    let missing = elsewhere.join("none.toml");
+    let output = show_with(&data, &["--config", missing.to_str().unwrap()], &[]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("none.toml"), "{}", String::from_utf8_lossy(&output.stderr));
+}

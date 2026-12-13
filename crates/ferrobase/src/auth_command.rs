@@ -620,7 +620,7 @@ async fn reset_secrets(common: &Common, yes: bool) -> Value {
     if !yes {
         return failure(
             "invalid_request",
-            "reset-secrets deletes each TOTP enrolment, recovery code and provider secret, and ends each session: give --yes",
+            "reset-secrets deletes each TOTP enrolment, recovery code, provider secret and stored configuration secret, and ends each session: give --yes",
         );
     }
     let lock = match control::reach(&common.data) {
@@ -661,10 +661,23 @@ async fn reset_directly(common: &Common) -> anyhow::Result<Value> {
     // reset ends each session, which is more than any of them asks (review 15, item 1).
     let database = open_database(data, &settings.manager_roles, Box::new(|_| {}))?;
     // The op's code goes to the answer: `invalid_request` for a key that fits (review 12, item 8).
-    if let Err(error) = ferrobase_auth::ops::reset_secrets(data, &database, &SystemTimer) {
-        return Ok(failure(error.code, &error.message));
+    match ferrobase_auth::ops::reset_secrets(data, &database, &SystemTimer) {
+        Ok(deleted) => Ok(json!({"ok": true, "result": {"secretsDeleted": deleted}})),
+        Err(error) => Ok(failure(error.code, &error.message)),
     }
-    Ok(json!({"ok": true, "result": {}}))
+}
+
+/// The text of a reset: the keys of the stored secrets that it deleted (never a value), and how to set them again.
+fn reset_text(result: &Value) -> String {
+    let keys: Vec<&str> =
+        result["secretsDeleted"].as_array().map(|keys| keys.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
+    if keys.is_empty() {
+        return format!("{result}\n");
+    }
+    format!(
+        "deleted the stored secrets: {}; set them again with ferrobase config secret set\n",
+        ferrobase_build::printable(&keys.join(", "))
+    )
 }
 
 /// The exit code and the output of an answer.
@@ -684,6 +697,7 @@ fn outcome(command: &AuthCommand, answer: &Value, json: bool) -> Outcome {
             path.display(),
             ferrobase_auth::secrets::SECRET_KEY_ENV
         ),
+        AuthCommand::ResetSecrets { .. } => reset_text(result),
         AuthCommand::CreateUser { invite: true, .. } if result["invite"].is_object() => {
             let mut text = format!("{}\ninvite token: {}\n", result["user"], result["invite"]["token"].as_str().unwrap_or_default());
             if let Some(link) = result["invite"]["link"].as_str() {

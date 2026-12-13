@@ -37,6 +37,7 @@ pub const PRIVATE_TABLES: &[&str] = &[
     "_settings",
     "_auth_changes",
     "_session_seq",
+    "_secrets",
 ];
 
 /// The tables, each `STRICT`, and their indexes (spec 5.2). Times are milliseconds.
@@ -125,6 +126,9 @@ CREATE TABLE IF NOT EXISTS "_settings" (
     "key" TEXT PRIMARY KEY NOT NULL, "value" TEXT NOT NULL, "updated_at" INTEGER NOT NULL, "updated_by" TEXT
 ) STRICT;
 CREATE TABLE IF NOT EXISTS "_auth_changes" ("n" INTEGER PRIMARY KEY, "user" TEXT NOT NULL, "kind" TEXT NOT NULL, "upto" INTEGER) STRICT;
+CREATE TABLE IF NOT EXISTS "_secrets" (
+    "key" TEXT PRIMARY KEY NOT NULL, "value" BLOB NOT NULL, "updated_at" INTEGER NOT NULL, "updated_by" TEXT NOT NULL
+) STRICT;
 CREATE TABLE IF NOT EXISTS "_session_seq" ("one" INTEGER PRIMARY KEY NOT NULL CHECK ("one" = 1), "last" INTEGER NOT NULL) STRICT;
 INSERT OR IGNORE INTO "_session_seq" ("one", "last") VALUES (1, 0);
 "#;

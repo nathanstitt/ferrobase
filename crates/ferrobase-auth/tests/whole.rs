@@ -847,6 +847,19 @@ async fn rotate_master_key_online() {
     let at_go = browser.server(&auth, started.json()["url"].as_str().expect("the URL")).await;
     assert_eq!(at_go.status, 302, "{at_go:?}");
     let old_key = std::fs::read(auth.data_dir().join("secret.key")).expect("the key file");
+    // A stored configuration secret, sealed as `ferrobase config secret set` seals it.
+    let value = auth
+        .auth()
+        .master()
+        .wrap_key(ferrobase_auth::secrets::WrapLabel::ConfigSecret)
+        .seal("_secrets", b"probe.secret", b"fb-marker-whole-secret-4410")
+        .expect("sealed");
+    auth.database()
+        .system_write(Vec::new(), move |tx| {
+            tx.execute("INSERT INTO _secrets (key, value, updated_at, updated_by) VALUES ('probe.secret', ?1, 1, 'cli')", [value])?;
+            Ok::<(), ferrobase_data::WriteError>(())
+        })
+        .expect("a stored secret");
     // The sealed values of each row of WRAPPED. Each row but `_pending.secret` (no enrolment step is open) has one.
     let sealed: Vec<(&str, i64)> = WRAPPED
         .iter()
@@ -868,6 +881,7 @@ async fn rotate_master_key_online() {
             ("_pending", "secret"),
             ("_oauth_providers", "client_secret"),
             ("_oauth_flows", "verifier"),
+            ("_secrets", "value"),
         ],
         "the wrapped values of spec 10"
     );

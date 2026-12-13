@@ -54,7 +54,7 @@ const KEY_CHECK_TEXT: &[u8] = b"ferrobase/1/key-check";
 
 /// The tables whose rows hold a value that the master key wraps or keys. A database with a row in one of them is
 /// bound to its key. A table that does not exist yet counts as empty. `reset-secrets` deletes their rows.
-pub(crate) const KEYED_TABLES: [&str; 6] = ["_signing_keys", "_totp", "_oauth_providers", "_oauth_flows", "_pending", "_otp"];
+pub(crate) const KEYED_TABLES: [&str; 7] = ["_signing_keys", "_totp", "_oauth_providers", "_oauth_flows", "_pending", "_otp", "_secrets"];
 
 /// The file of a new master key while a rotation runs (spec 10). A start that finds it beside [`SECRET_KEY_FILE`] keeps
 /// the key that fits the check value ([`MasterKey::settle`]).
@@ -95,6 +95,8 @@ pub static WRAPPED: &[Wrapped] = &[
     Wrapped { table: "_pending", key_column: "hash", value_column: "secret", label: WrapLabel::Totp, bound_columns: &["user", "purpose"] },
     Wrapped { table: "_oauth_providers", key_column: "id", value_column: "client_secret", label: WrapLabel::Oauth, bound_columns: &[] },
     Wrapped { table: "_oauth_flows", key_column: "state_hash", value_column: "verifier", label: WrapLabel::Oauth, bound_columns: &[] },
+    // The associated data is the table and the key name, so a value cannot move to the row of another key.
+    Wrapped { table: "_secrets", key_column: "key", value_column: "value", label: WrapLabel::ConfigSecret, bound_columns: &[] },
 ];
 
 /// The associated data of a row from several parts: each part as its length (4 bytes, big endian) and its bytes, so
@@ -348,11 +350,19 @@ pub enum WrapLabel {
     /// Encrypts the family key of a session, from which the secret of each generation of its refresh token comes
     /// (spec 8, the ruling after Task 11).
     RefreshFamily,
+    /// Encrypts the configuration secrets of the table `_secrets` (`ferrobase config secret set`).
+    ConfigSecret,
 }
 
 impl WrapLabel {
-    const ALL: [WrapLabel; 5] =
-        [WrapLabel::SigningKey, WrapLabel::Totp, WrapLabel::Oauth, WrapLabel::RefreshGrace, WrapLabel::RefreshFamily];
+    const ALL: [WrapLabel; 6] = [
+        WrapLabel::SigningKey,
+        WrapLabel::Totp,
+        WrapLabel::Oauth,
+        WrapLabel::RefreshGrace,
+        WrapLabel::RefreshFamily,
+        WrapLabel::ConfigSecret,
+    ];
 
     fn index(self) -> usize {
         match self {
@@ -361,6 +371,7 @@ impl WrapLabel {
             WrapLabel::Oauth => 2,
             WrapLabel::RefreshGrace => 3,
             WrapLabel::RefreshFamily => 4,
+            WrapLabel::ConfigSecret => 5,
         }
     }
 
@@ -373,6 +384,7 @@ impl WrapLabel {
             WrapLabel::Oauth => "ferrobase/1/wrap/oauth",
             WrapLabel::RefreshGrace => "ferrobase/1/wrap/refresh-grace",
             WrapLabel::RefreshFamily => "ferrobase/1/wrap/refresh-family",
+            WrapLabel::ConfigSecret => "ferrobase/1/wrap/config-secret",
         }
     }
 }
