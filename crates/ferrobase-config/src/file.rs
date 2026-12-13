@@ -1,0 +1,211 @@
+//! The configuration file `ferrobase.toml` (spec section 5.3).
+//!
+//! The file is opened one time and the checks read the open file (as the `.env` file is read): a link to a link is
+//! refused, a FIFO does not hold the open, and the type, the owner, the mode and the size are the ones of the file
+//! that is read, not of a name that can change. Each message names the path as given. The text of the file never goes
+//! into a message, and a TOML error gives its line and column only.
+
+use std::{
+    collections::BTreeMap,
+    io::Read as _,
+    os::unix::fs::{MetadataExt as _, OpenOptionsExt as _},
+    path::{Path, PathBuf},
+};
+
+use zeroize::Zeroizing;
+
+use crate::ConfigError;
+
+/// The name of the configuration file in the data directory.
+pub const CONFIG_FILE: &str = "ferrobase.toml";
+/// The largest configuration file that is read, in bytes (1 MiB).
+pub const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
+
+/// The value at one dotted key of the file. `Debug` prints the variant only.
+#[derive(Clone, PartialEq, Eq)]
+pub enum FileValue {
+    /// A string, an integer (its text) or a boolean (`true` or `false`).
+    Text(String),
+    /// An array of strings.
+    List(Vec<String>),
+    /// A table at this key: a layer can refuse a table below a key (spec ruling 36).
+    Table,
+}
+
+impl std::fmt::Debug for FileValue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            FileValue::Text(_) => f.write_str("Text"),
+            FileValue::List(_) => f.write_str("List"),
+            FileValue::Table => f.write_str("Table"),
+        }
+    }
+}
+
+/// A configuration file that passed its checks. `Debug` prints the path and the keys only.
+#[derive(Clone)]
+pub struct ConfigFile {
+    path: PathBuf,
+    entries: BTreeMap<String, FileValue>,
+}
+
+impl std::fmt::Debug for ConfigFile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConfigFile").field("path", &self.path).field("keys", &self.entries.keys().collect::<Vec<_>>()).finish()
+    }
+}
+
+fn refuse(message: String) -> ConfigError {
+    ConfigError { message }
+}
+
+impl ConfigFile {
+    /// Reads the file at `path`, with the checks for the user of this process.
+    ///
+    /// # Errors
+    /// A `ConfigError` that names the path, when the file cannot be read or a check refuses it.
+    pub fn read(path: &Path) -> Result<ConfigFile, ConfigError> {
+        ConfigFile::read_as(path, nix::unistd::geteuid().as_raw())
+    }
+
+    /// Reads the file at `path`, with the checks for the user `euid`.
+    ///
+    /// A link is followed one time; the checks are on its target. The file is refused when it is not a regular file,
+    /// its owner is neither `euid` nor 0, the group or others can write it, or it is larger than
+    /// [`MAX_CONFIG_BYTES`].
+    ///
+    /// # Errors
+    /// A `ConfigError` that names the path, when the file cannot be read or a check refuses it.
+    pub fn read_as(path: &Path, euid: u32) -> Result<ConfigFile, ConfigError> {
+        let text = read_checked(path, euid)?;
+        let entries = parse(path, &text)?;
+        Ok(ConfigFile { path: path.to_path_buf(), entries })
+    }
+
+    /// The file of this start: `given` when it is set (a missing file is an error), else `<data>/ferrobase.toml`
+    /// when it exists, else `None`.
+    ///
+    /// # Errors
+    /// A `ConfigError` that names the path, when the file cannot be read or a check refuses it.
+    pub fn find(data: &Path, given: Option<&Path>) -> Result<Option<ConfigFile>, ConfigError> {
+        if let Some(path) = given {
+            return ConfigFile::read(path).map(Some);
+        }
+        let default = data.join(CONFIG_FILE);
+        match std::fs::symlink_metadata(&default) {
+            Ok(_) => ConfigFile::read(&default).map(Some),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(refuse(format!("the configuration file {} cannot be read: {error}", default.display()))),
+        }
+    }
+
+    /// The path as given, never the target of a link.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// The dotted key of each leaf, and of each table.
+    #[must_use]
+    pub fn entries(&self) -> &BTreeMap<String, FileValue> {
+        &self.entries
+    }
+}
+
+/// The bytes of the file, after the checks on the open file.
+fn read_checked(path: &Path, euid: u32) -> Result<Zeroizing<Vec<u8>>, ConfigError> {
+    let shown = path.display();
+    let unreadable = |error: &dyn std::fmt::Display| refuse(format!("the configuration file {shown} cannot be read: {error}"));
+    let meta = std::fs::symlink_metadata(path).map_err(|error| unreadable(&error))?;
+    let is_link = meta.file_type().is_symlink();
+    let to_open = if is_link {
+        let target = std::fs::read_link(path).map_err(|error| unreadable(&error))?;
+        path.parent().unwrap_or_else(|| Path::new("")).join(target)
+    } else {
+        path.to_path_buf()
+    };
+    // `O_NOFOLLOW`: a link to a link is refused. `O_NONBLOCK`: a FIFO cannot hold the open; the type check refuses it.
+    let flags = nix::fcntl::OFlag::O_NOFOLLOW | nix::fcntl::OFlag::O_NONBLOCK;
+    let file = std::fs::OpenOptions::new().read(true).custom_flags(flags.bits()).open(&to_open).map_err(|error| {
+        if is_link {
+            refuse(format!("the configuration file {shown} is a link whose target cannot be opened (a link to a link is refused): {error}"))
+        } else {
+            unreadable(&error)
+        }
+    })?;
+    let meta = file.metadata().map_err(|error| unreadable(&error))?;
+    if !meta.is_file() {
+        return Err(refuse(format!("the configuration file {shown} is not a file")));
+    }
+    if meta.uid() != euid && meta.uid() != 0 {
+        return Err(refuse(format!(
+            "the configuration file {shown} has the owner {}, not the user of this process ({euid}) or root",
+            meta.uid()
+        )));
+    }
+    if meta.mode() & 0o022 != 0 {
+        return Err(refuse(format!(
+            "the configuration file {shown} has mode {:03o}; the group and others must not write it",
+            meta.mode() & 0o777
+        )));
+    }
+    let too_large = || refuse(format!("the configuration file {shown} is larger than 1 MiB"));
+    if meta.len() > MAX_CONFIG_BYTES {
+        return Err(too_large());
+    }
+    let mut bytes = Zeroizing::new(Vec::new());
+    file.take(MAX_CONFIG_BYTES + 1).read_to_end(&mut bytes).map_err(|error| unreadable(&error))?;
+    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_CONFIG_BYTES {
+        return Err(too_large());
+    }
+    Ok(bytes)
+}
+
+/// The entries of the TOML text. An error never holds text of the file.
+fn parse(path: &Path, bytes: &[u8]) -> Result<BTreeMap<String, FileValue>, ConfigError> {
+    let shown = path.display();
+    let text = std::str::from_utf8(bytes).map_err(|_| refuse(format!("the configuration file {shown} is not UTF-8 text")))?;
+    let table = toml::from_str::<toml::Table>(text).map_err(|error| {
+        let at = error.span().map(|span| {
+            let before = &bytes[..span.start.min(bytes.len())];
+            let line = before.iter().filter(|byte| **byte == b'\n').count() + 1;
+            let column = before.len() - before.iter().rposition(|byte| *byte == b'\n').map_or(0, |at| at + 1) + 1;
+            format!(" at line {line}, column {column}")
+        });
+        refuse(format!("the configuration file {shown} is not valid TOML{}", at.unwrap_or_default()))
+    })?;
+    let mut entries = BTreeMap::new();
+    walk(path, "", &table, &mut entries)?;
+    Ok(entries)
+}
+
+/// Adds the leaves of `table`, and the table itself at each dotted key, to `entries`.
+fn walk(path: &Path, prefix: &str, table: &toml::Table, entries: &mut BTreeMap<String, FileValue>) -> Result<(), ConfigError> {
+    for (name, value) in table {
+        let key = if prefix.is_empty() { name.clone() } else { format!("{prefix}.{name}") };
+        let entry = match value {
+            toml::Value::String(text) => FileValue::Text(text.clone()),
+            toml::Value::Integer(number) => FileValue::Text(number.to_string()),
+            toml::Value::Boolean(flag) => FileValue::Text(flag.to_string()),
+            toml::Value::Array(items) => {
+                let texts: Option<Vec<String>> = items.iter().map(|item| item.as_str().map(str::to_owned)).collect();
+                FileValue::List(texts.ok_or_else(|| wrong_type(path, &key, "an array of something other than strings"))?)
+            }
+            toml::Value::Table(inner) => {
+                walk(path, &key, inner, entries)?;
+                FileValue::Table
+            }
+            toml::Value::Float(_) => return Err(wrong_type(path, &key, "a float")),
+            toml::Value::Datetime(_) => return Err(wrong_type(path, &key, "a date or time")),
+        };
+        entries.insert(key, entry);
+    }
+    Ok(())
+}
+
+fn wrong_type(path: &Path, key: &str, what: &str) -> ConfigError {
+    refuse(format!(
+        "the key {key} in the configuration file {} is {what}; a value is a string, an integer, a boolean or an array of strings",
+        path.display()
+    ))
+}

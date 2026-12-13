@@ -16,9 +16,15 @@ serde_json.workspace = true
 toml.workspace = true
 zeroize.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+nix = { version = "=0.30.1", default-features = false, features = ["fs", "user"] }
+
 [dev-dependencies]
 ferrobase-config = { path = ".", features = ["test-support"] }
 tempfile.workspace = true
+
+[target.'cfg(unix)'.dev-dependencies]
+nix = { version = "=0.30.1", default-features = false, features = ["fs", "user"] }
 
 [lints]
 workspace = true

@@ -2,9 +2,13 @@
 //! (docs/specs/2026-12-12-services-1e-design.md, section 5).
 
 mod env;
+#[cfg(unix)]
+mod file;
 mod registry;
 
 pub use env::{EnvSource, EnvValues};
+#[cfg(unix)]
+pub use file::{CONFIG_FILE, ConfigFile, FileValue, MAX_CONFIG_BYTES};
 #[cfg(feature = "test-support")]
 pub use registry::test_keys;
 pub use registry::{ConfigError, KeySpec, Place, Registry};
@@ -12,4 +16,3 @@ pub use registry::{ConfigError, KeySpec, Place, Registry};
 // The later tasks of part 1e-1 use these crates; the lint of unused dependencies needs one use until then.
 use serde as _;
 use serde_json as _;
-use toml as _;

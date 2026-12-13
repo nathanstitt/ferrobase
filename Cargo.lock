@@ -1503,6 +1503,7 @@ name = "ferrobase-config"
 version = "0.0.1"
 dependencies = [
  "ferrobase-config",
+ "nix",
  "serde",
  "serde_json",
  "tempfile",
