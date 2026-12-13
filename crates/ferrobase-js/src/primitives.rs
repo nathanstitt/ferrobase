@@ -17,8 +17,10 @@ use ferrobase_data::{
     Value as RowValue, WriteClaim, WriteKey, condition_from_str,
 };
 use serde_json::{Map, Value, json};
+use zeroize::Zeroizing;
 
 use crate::route_call::RouteScope;
+use crate::tokens::{self, SignRequest};
 use crate::{Lease, Pool, SessionFor};
 
 /// Where a call is, for the route of its requests and for the writer scope (spec 8.6). It is a state of one call.
@@ -155,6 +157,22 @@ enum Request {
     Rollback,
     /// A request for the database.
     Data(TxRequest),
+    /// A request of `tokens` or `codes` (ruling 23): it is no `TxRequest`, because a token touches no table and a code is
+    /// never part of a record write.
+    Secret(Secret),
+}
+
+/// A request of `tokens` or `codes`. The text of a token or a code is held as `Zeroizing` memory: it is wiped when the
+/// request ends. It has no `Debug`: a request must not print.
+enum Secret {
+    /// `tokens.sign`.
+    Sign { purpose: String, subject: String, data: String, ttl_ms: i64 },
+    /// `tokens.verify`.
+    Verify { text: Zeroizing<String>, purpose: String },
+    /// `codes.issue`.
+    Issue { purpose: String, subject: String, ttl_ms: i64, digits: usize },
+    /// `codes.redeem`.
+    Redeem { id: String, code: Zeroizing<String>, purpose: String },
 }
 
 /// A parsed request: the primitive's name, its view, the request, the own key of a write of a job run, and for the
@@ -340,7 +358,7 @@ fn sql_value(value: &Value, name: &str) -> Result<SqlValue, DbError> {
 
 /// Parses one request.
 fn parse(text: &str, schema: Option<&Schema>) -> Result<Parsed, DbError> {
-    let message: Map<String, Value> =
+    let mut message: Map<String, Value> =
         serde_json::from_str(text).map_err(|cause| invalid("db", &format!("the request is not a JSON object: {cause}")))?;
     let name = message.get("name").and_then(Value::as_str).unwrap_or("db").to_string();
     let view = match message.get("view").and_then(Value::as_str) {
@@ -356,10 +374,10 @@ fn parse(text: &str, schema: Option<&Schema>) -> Result<Parsed, DbError> {
         Some(user) => Authority::User(user.clone()),
         None => Authority::Full,
     };
-    let op = text_of(&message, "op", &name)?;
+    let op = text_of(&message, "op", &name)?.to_string();
     // The places of the create ops of a job run whose id `makeId` made (spec 11.4).
     let mut generated = Vec::new();
-    let request = match op {
+    let request = match op.as_str() {
         "begin" => Request::Begin,
         "commit" => Request::Commit,
         "rollback" => Request::Rollback,
@@ -442,6 +460,9 @@ fn parse(text: &str, schema: Option<&Schema>) -> Result<Parsed, DbError> {
         // `kv.get`, `kv.set`, `kv.delete` and `kv.list` (ruling 20): the JS half checked the limits, and the data core checks
         // them again. The request names no package: a field `package` is ignored, and the package is the one of the call.
         "kv" => Request::Data(TxRequest::Kv(kv_of(&message, &name)?)),
+        // `tokens.sign`, `tokens.verify`, `codes.issue` and `codes.redeem` (ruling 23): the JS half checked the limits, and
+        // `tokens.rs` checks them again. The request names no package: it is the package of the call.
+        "token.sign" | "token.verify" | "code.issue" | "code.redeem" => Request::Secret(secret_of(&op, &mut message, &name)?),
         _ => return Err(invalid(&name, "the request names no known operation")),
     };
     // The own key of a write of a job run (plan 2, Task 2B): the JS half checked it. Only a record write and the begin
@@ -586,6 +607,159 @@ fn kv_of(message: &Map<String, Value>, name: &str) -> Result<KvOp, DbError> {
     }
 }
 
+/// The text `key` of the request, taken out of it so that no second copy stays in the parsed map.
+fn take_text(message: &mut Map<String, Value>, key: &str, name: &str) -> Result<Zeroizing<String>, DbError> {
+    match message.remove(key) {
+        Some(Value::String(text)) => Ok(Zeroizing::new(text)),
+        _ => Err(invalid(name, &format!("the request has no text {key}"))),
+    }
+}
+
+/// The request of `tokens.sign`, `tokens.verify`, `codes.issue` or `codes.redeem`:
+/// `{ op, name, view, as, purpose, … }` with `subject`, `data` (JSON text) and `ttl` for a sign, `text` for a verify,
+/// `subject`, `ttl` and `digits` for an issue, and `id` and `code` for a redeem.
+fn secret_of(op: &str, message: &mut Map<String, Value>, name: &str) -> Result<Secret, DbError> {
+    let purpose = text_of(message, "purpose", name)?.to_string();
+    let ttl_ms = || message.get("ttl").and_then(Value::as_i64).ok_or_else(|| invalid(name, "a ttl is a whole number"));
+    match op {
+        "token.sign" => Ok(Secret::Sign {
+            subject: text_of(message, "subject", name)?.to_string(),
+            data: text_of(message, "data", name)?.to_string(),
+            ttl_ms: ttl_ms()?,
+            purpose,
+        }),
+        "code.issue" => {
+            let digits = message.get("digits").and_then(Value::as_u64).and_then(|digits| usize::try_from(digits).ok());
+            Ok(Secret::Issue {
+                subject: text_of(message, "subject", name)?.to_string(),
+                ttl_ms: ttl_ms()?,
+                digits: digits.ok_or_else(|| invalid(name, "digits is a whole number"))?,
+                purpose,
+            })
+        }
+        "token.verify" => Ok(Secret::Verify { text: take_text(message, "text", name)?, purpose }),
+        _ => Ok(Secret::Redeem { id: text_of(message, "id", name)?.to_string(), code: take_text(message, "code", name)?, purpose }),
+    }
+}
+
+/// The message of the refusal of a request of `tokens` or `codes` for a pool with no key.
+const NO_KEY: &str = "no key is attached";
+
+/// The message of the refusal of a code outside its place: a code is not part of a record write, so an orphan code (one
+/// that a rolled-back write left) cannot come to be.
+const CODES_NOT_HERE: &str = "a code is not part of a record write: use codes outside a transaction, a hook and a guard";
+
+/// `tokens.sign` or `tokens.verify`: the key and the clock of the database, and no table.
+fn token_value(pool: &Pool, name: &str, secret: &Secret) -> Result<Value, DbError> {
+    let key = pool.token_key().ok_or_else(|| unavailable(name, NO_KEY))?;
+    let database = pool.database().ok_or_else(|| unavailable(name, "the database is not attached to the pool"))?;
+    let now_ms = database.clock().now_ms();
+    match secret {
+        Secret::Sign { purpose, subject, data, ttl_ms } => {
+            let request = SignRequest { purpose, subject, data, ttl_ms: *ttl_ms };
+            tokens::sign(key.as_ref(), APP_PACKAGE, &request, now_ms).map(|token| json!({ "token": token }))
+        }
+        Secret::Verify { text, purpose } => tokens::verify(key.as_ref(), APP_PACKAGE, text, purpose, now_ms)
+            .map(|verified| json!({ "subject": verified.subject, "data": verified.data, "expiresAt": verified.expires_at })),
+        Secret::Issue { .. } | Secret::Redeem { .. } => Err(invalid(name, "this is not a request of a token")),
+    }
+}
+
+/// `codes.issue` or `codes.redeem`, outside a transaction: the keyed hash goes to the writer in its own small write
+/// transaction, with the claim of the request (a code of a call that ended before the writer reached it is not stored, and
+/// a redeem of such a call does not use the code).
+async fn code_value(outside: &Outside, name: &str, secret: Secret) -> Result<Value, DbError> {
+    let key = outside.pool.token_key().ok_or_else(|| unavailable(name, NO_KEY))?;
+    let database = outside.database.clone();
+    let now_ms = database.clock().now_ms();
+    #[cfg(feature = "test-support")]
+    let pool = outside.pool.clone();
+    match secret {
+        Secret::Issue { purpose, subject, ttl_ms, digits } => {
+            let limits_ok = tokens::purpose_ok(&purpose)
+                && tokens::subject_ok(&subject)
+                && (tokens::MIN_TTL_MS..=tokens::MAX_CODE_TTL_MS).contains(&ttl_ms)
+                && (tokens::MIN_DIGITS..=tokens::MAX_DIGITS).contains(&digits);
+            if !limits_ok {
+                return Err(invalid(name, "a purpose, a subject, a ttl or the digits are out of their limit"));
+            }
+            let no_bytes = |cause: &dyn std::fmt::Display| error("server_error", format!("{name}: no random bytes: {cause}"));
+            let code = outside.pool.new_code(digits).map_err(|cause| no_bytes(&cause))?;
+            let mut random = [0_u8; 10];
+            getrandom::fill(&mut random).map_err(|cause| no_bytes(&cause))?;
+            let id = ferrobase_data::new_ulid(u64::try_from(now_ms).unwrap_or(0), random);
+            let mac = tokens::code_hash(key.as_ref(), APP_PACKAGE, &id, &code);
+            let expires_at = now_ms.checked_add(ttl_ms).ok_or_else(|| invalid(name, "the clock is at its end"))?;
+            let stored_id = id.clone();
+            let claim = AbandonOnDrop(outside.claim.clone());
+            let held = claim.0.clone();
+            let stored = blocking(move || {
+                #[cfg(feature = "test-support")]
+                pool.note_for_tests("outside:code.issue");
+                database.code_issue(APP_PACKAGE, &stored_id, &purpose, &subject, *mac, expires_at, Some(held))
+            })
+            .await;
+            drop(claim);
+            stored?;
+            Ok(json!({ "id": id, "code": code.as_str() }))
+        }
+        Secret::Redeem { id, code, purpose } => {
+            // A text that is not a code of the right shape cannot match a row: no read, no try.
+            if !ferrobase_data::is_ulid(&id) || !tokens::code_shape_ok(&code) || !tokens::purpose_ok(&purpose) {
+                return Err(tokens::invalid_code());
+            }
+            let mac = tokens::code_hash(key.as_ref(), APP_PACKAGE, &id, &code);
+            let claim = AbandonOnDrop(outside.claim.clone());
+            let held = claim.0.clone();
+            let answer = blocking(move || {
+                #[cfg(feature = "test-support")]
+                pool.note_for_tests("outside:code.redeem");
+                database.code_redeem(APP_PACKAGE, &id, &purpose, *mac, Some(held))
+            })
+            .await;
+            drop(claim);
+            match answer? {
+                ferrobase_data::Redeemed::Subject(subject) => Ok(json!({ "subject": subject })),
+                ferrobase_data::Redeemed::Invalid => Err(tokens::invalid_code()),
+            }
+        }
+        Secret::Sign { .. } | Secret::Verify { .. } => Err(invalid(name, "this is not a request of a code")),
+    }
+}
+
+/// The answer text to a request of `tokens` or `codes` of a call outside a hook.
+async fn serve_secret(outside: &Outside, name: &str, view: View, in_transaction: bool, secret: Secret) -> String {
+    let answer = if view == View::Transaction && !in_transaction {
+        Err(error("transaction_closed", format!("{name}: the transaction has ended")))
+    } else if matches!(secret, Secret::Sign { .. } | Secret::Verify { .. }) {
+        token_value(&outside.pool, name, &secret)
+    } else if in_transaction {
+        Err(unavailable(name, CODES_NOT_HERE))
+    } else {
+        code_value(outside, name, secret).await
+    };
+    answer.map_or_else(|refusal| error_text(&refusal), |value| value.to_string())
+}
+
+/// The answer to a request of `tokens` or `codes` that a guard, a hook or a data step made, or `None` for each other
+/// request. A token works in a hook (ruling 23: each call kind but a guard and the load); a code does not.
+pub(crate) fn secret_in_lease(scope: &CallScope, text: &str, pool: &Pool) -> Option<String> {
+    if !text.contains("\"token.") && !text.contains("\"code.") {
+        return None;
+    }
+    let Parsed { name, request: Request::Secret(secret), .. } = parse(text, None).ok()? else { return None };
+    let answer = match (scope, &secret) {
+        (CallScope::Hook, Secret::Sign { .. } | Secret::Verify { .. }) => token_value(pool, &name, &secret),
+        (CallScope::Hook, _) => Err(unavailable(&name, CODES_NOT_HERE)),
+        (CallScope::Guard { .. }, _) => {
+            Err(unavailable(&name, "a guard reads the request; it cannot sign or verify a token, or issue or redeem a code"))
+        }
+        (CallScope::DataStep, _) => Err(unavailable(&name, "a data step has only ctx.sql: tokens and codes are not available")),
+        (CallScope::Outside | CallScope::InTransaction { .. }, _) => Err(unavailable(&name, "the request is not of a guard or a hook")),
+    };
+    Some(answer.map_or_else(|refusal| error_text(&refusal), |value| value.to_string()))
+}
+
 /// Turns one request of a guard or a hook into a `TxRequest`, or gives the refusal as the answer text. A guard reads
 /// as its user (`get` and `find` only); a hook reads and writes in the transaction of its write. A request of the
 /// global `db`, a `tx` request and the begin or end of a transaction are refused.
@@ -598,6 +772,8 @@ pub(crate) fn hook_request(scope: &CallScope, request: &str, schema: Option<&Sch
     }
     match (scope, parsed.view, parsed.request) {
         (_, View::Route | View::Admin, _) => refuse(unavailable(name, "the views route and admin work only in a route call")),
+        // `Lease::serve` answers a request of `tokens` or `codes` before it comes here (`secret_in_lease`).
+        (_, _, Request::Secret(_)) => refuse(unavailable(name, "tokens and codes are not served as a request of the database")),
         (CallScope::Guard { .. } | CallScope::Hook, View::Global, _) => {
             refuse(unavailable(name, "db is not available in a guard or a hook: use ctx.db; the call holds the single writer"))
         }
@@ -651,6 +827,7 @@ pub(crate) async fn serve_outside(scope: &mut CallScope, outside: &Outside, requ
         Ok(parsed) => match serve_parsed(scope, outside, parsed).await {
             Answer::Reply(reply) => reply_text(&reply),
             Answer::Replayed(result) => json!({ "replayed": result }).to_string(),
+            Answer::Text(text) => text,
         },
         Err(refusal) => reply_text(&TxReply::Failed(refusal)),
     };
@@ -673,6 +850,8 @@ enum Answer {
     /// The begin of a `db.transaction` of a job run whose key holds an answer: the JSON text of the result of its
     /// callback in the run that committed it. The callback does not run again (spec 11.4).
     Replayed(String),
+    /// The answer text of a request of `tokens` or `codes`.
+    Text(String),
 }
 
 async fn serve_parsed(scope: &mut CallScope, outside: &Outside, parsed: Parsed) -> Answer {
@@ -684,6 +863,11 @@ async fn serve_parsed(scope: &mut CallScope, outside: &Outside, parsed: Parsed) 
             return Answer::Reply(TxReply::Failed(unavailable(&name, "a guard, a hook or a data step is served by its lease")));
         }
     };
+    // A token takes no table and a code is no part of a transaction, so neither goes to the handle of an open transaction.
+    let request = match request {
+        Request::Secret(secret) => return Answer::Text(serve_secret(outside, &name, view, in_transaction.is_some(), secret).await),
+        request => request,
+    };
     // The writes of a job run that take a key (plan 2, Task 2B): a record write outside a transaction and the begin of
     // a transaction. Each takes its order number when its request comes, also when the writer never runs it.
     let keyed =
@@ -693,6 +877,8 @@ async fn serve_parsed(scope: &mut CallScope, outside: &Outside, parsed: Parsed) 
     }
     let job_key = if keyed { outside.job.as_ref().and_then(|run| run.key(key)) } else { None };
     let reply = match (in_transaction, view, request) {
+        // Served above: this arm is a defect of this function, and it answers with an error.
+        (_, _, Request::Secret(_)) => TxReply::Failed(invalid(&name, "a request of tokens or codes was not served first")),
         (Some(tx), View::Transaction, Request::Data(request)) => on_handle(tx, request, outside).await,
         (Some(tx), View::Transaction, Request::Commit) => {
             *scope = CallScope::Outside;

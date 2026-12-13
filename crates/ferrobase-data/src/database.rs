@@ -2464,6 +2464,10 @@ fn trim(conn: &mut Connection, now: i64, retention: &Retention) -> rusqlite::Res
     if expired_kv > 0 {
         tracing::debug!(expired_kv, "the trim removed expired key-value rows");
     }
+    let ended_codes = crate::route_codes::trim(&tx, now)?;
+    if ended_codes > 0 {
+        tracing::debug!(ended_codes, "the trim removed ended route codes");
+    }
     let horizon = read_meta(&tx, "horizon")?;
     tx.commit()?;
     tracing::debug!(tombstones = deleted.len(), write_keys, horizon, "trim");
@@ -2648,6 +2652,14 @@ pub(crate) enum WriterCommand {
         span: crate::TraceContext,
         reply: Sender<Result<crate::kv::KvAnswer, DbError>>,
     },
+    /// An issue or a redeem of a one-time code (ruling 23): its own small write transaction on `_route_codes` only, with
+    /// no sequence number and no `Commit`. `claim` is the claim of the request of a call (spec 8.9).
+    Code {
+        op: crate::route_codes::CodeOp,
+        claim: Option<Arc<WriteClaim>>,
+        span: crate::TraceContext,
+        reply: Sender<Result<crate::route_codes::CodeAnswer, DbError>>,
+    },
     /// A change of the schedule table (ruling 22): its own small write transaction on `_cron` (and `_jobs` for a fire),
     /// with no sequence number and no `Commit`.
     Cron {
@@ -2674,6 +2686,25 @@ fn kv_alone(conn: &mut Connection, op: &crate::kv::KvOp, now_ms: i64, claim: Opt
     }
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|error| DbError::from(&write_storage(error)))?;
     let answer = crate::kv::apply_on(&tx, op, now_ms)?;
+    claim_commit(claim).map_err(|error| DbError::from(&error))?;
+    tx.commit().map_err(|error| DbError::from(&write_storage(error)))?;
+    Ok(answer)
+}
+
+/// The small write transaction of an issue or a redeem of a code, as `kv_alone`. A redeem that gives `Invalid` still
+/// commits: a wrong try raised `tries`.
+fn code_alone(
+    conn: &mut Connection,
+    op: &crate::route_codes::CodeOp,
+    now_ms: i64,
+    claim: Option<&WriteClaim>,
+) -> Result<crate::route_codes::CodeAnswer, DbError> {
+    if claim.is_some_and(|claim| !claim.begin()) {
+        tracing::debug!("the caller of a code write ended before the writer reached it; it does not run");
+        return Err(DbError::from(&WriteError::ServerError("the caller ended before the writer reached its code write".into())));
+    }
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|error| DbError::from(&write_storage(error)))?;
+    let answer = crate::route_codes::apply_on(&tx, op, now_ms)?;
     claim_commit(claim).map_err(|error| DbError::from(&error))?;
     tx.commit().map_err(|error| DbError::from(&write_storage(error)))?;
     Ok(answer)
@@ -2893,6 +2924,7 @@ fn open_writer_connection(dir: &Path) -> Result<Connection, OpenError> {
     .map_err(|source| OpenError::Setup { path: path.clone(), source })?;
     conn.execute_batch(crate::jobs::JOBS_DDL).map_err(|source| OpenError::Setup { path: path.clone(), source })?;
     conn.execute_batch(crate::kv::KV_DDL).map_err(|source| OpenError::Setup { path: path.clone(), source })?;
+    conn.execute_batch(crate::route_codes::ROUTE_CODES_DDL).map_err(|source| OpenError::Setup { path: path.clone(), source })?;
     conn.execute_batch(crate::cron::CRON_DDL).map_err(|source| OpenError::Setup { path: path.clone(), source })?;
     conn.execute_batch(crate::search::WRITER_PRAGMAS).map_err(|source| OpenError::Setup { path: path.clone(), source })?;
     conn.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true).map_err(|source| OpenError::Setup { path: path.clone(), source })?;
@@ -3196,6 +3228,17 @@ fn writer_loop(
                 let answer = kv_alone(&mut conn, &op, now, claim.as_deref());
                 if let Err(problem) = close_open_transaction(&conn, "kv") {
                     tracing::error!(problem = %problem, "the writer connection keeps a transaction open after a key-value write; the writer stops");
+                    died = true;
+                    break;
+                }
+                let _ = reply.send(answer);
+            }
+            WriterCommand::Code { op, claim, span, reply } => {
+                let _entered = span.enter();
+                let now = clock.now_ms();
+                let answer = code_alone(&mut conn, &op, now, claim.as_deref());
+                if let Err(problem) = close_open_transaction(&conn, "code") {
+                    tracing::error!(problem = %problem, "the writer connection keeps a transaction open after a code write; the writer stops");
                     died = true;
                     break;
                 }
@@ -4270,6 +4313,74 @@ impl Database {
         }
         let (reply, answer) = mpsc::channel();
         let command = WriterCommand::Kv { op, claim, span: crate::TraceContext::capture(), reply };
+        self.writer.send(command).map_err(|_| DbError::from(&writer_gone()))?;
+        answer.recv().map_err(|_| DbError::from(&writer_gone()))?
+    }
+
+    /// Stores a one-time code (ruling 23): `mac` is the keyed hash of the code, never the code. Its own small write
+    /// transaction on `_route_codes` only, with no sequence number and no `Commit`, with the claim of its request.
+    ///
+    /// # Errors
+    ///
+    /// `server_error` when the caller ended first; `server_busy` when the writer has stopped; `storage` for a failure of
+    /// SQLite (also an `id` that the package already has).
+    #[expect(clippy::too_many_arguments, reason = "each argument is one field of the stored code, and the claim of its request")]
+    pub fn code_issue(
+        &self,
+        package: &str,
+        id: &str,
+        purpose: &str,
+        subject: &str,
+        mac: [u8; 32],
+        expires_at: i64,
+        claim: Option<Arc<WriteClaim>>,
+    ) -> Result<(), DbError> {
+        let op = crate::route_codes::CodeOp::Issue {
+            package: package.to_string(),
+            id: id.to_string(),
+            purpose: purpose.to_string(),
+            subject: subject.to_string(),
+            mac: zeroize::Zeroizing::new(mac),
+            expires_at,
+        };
+        self.code_command(op, claim).map(|_| ())
+    }
+
+    /// In one writer transaction: reads the row of `(package, id)`; when it is live (not used, not expired, fewer than
+    /// [`crate::MAX_CODE_TRIES`] wrong tries) and its purpose is `purpose`, compares `mac` with the stored one in constant
+    /// time; a match sets `used_at` and gives the subject; a mismatch raises `tries` and gives `Invalid`. Each other case
+    /// gives `Invalid` and changes nothing. The writer serializes two redeems of one code, so one of them wins.
+    ///
+    /// # Errors
+    ///
+    /// As [`Database::code_issue`].
+    pub fn code_redeem(
+        &self,
+        package: &str,
+        id: &str,
+        purpose: &str,
+        mac: [u8; 32],
+        claim: Option<Arc<WriteClaim>>,
+    ) -> Result<crate::route_codes::Redeemed, DbError> {
+        let op = crate::route_codes::CodeOp::Redeem {
+            package: package.to_string(),
+            id: id.to_string(),
+            purpose: purpose.to_string(),
+            mac: zeroize::Zeroizing::new(mac),
+        };
+        match self.code_command(op, claim)? {
+            crate::route_codes::CodeAnswer::Redeemed(answer) => Ok(answer),
+            crate::route_codes::CodeAnswer::Issued => Err(DbError::from(&writer_gone())),
+        }
+    }
+
+    fn code_command(
+        &self,
+        op: crate::route_codes::CodeOp,
+        claim: Option<Arc<WriteClaim>>,
+    ) -> Result<crate::route_codes::CodeAnswer, DbError> {
+        let (reply, answer) = mpsc::channel();
+        let command = WriterCommand::Code { op, claim, span: crate::TraceContext::capture(), reply };
         self.writer.send(command).map_err(|_| DbError::from(&writer_gone()))?;
         answer.recv().map_err(|_| DbError::from(&writer_gone()))?
     }

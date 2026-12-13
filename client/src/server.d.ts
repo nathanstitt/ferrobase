@@ -380,6 +380,58 @@ declare module 'ferrobase:server' {
         }): Promise<{ key: string; value: T }[] & { readonly more: boolean; readonly cursor: string | null }>
     }
 
+    /**
+     * Signed tokens for public routes: stateless (no table), so a token cannot be revoked before its end; a use that must be
+     * revocable is a code (`codes`). The token is HMAC-SHA-256 signed with a key that the server holds and that server code
+     * never sees. They work in a route, a job, a hook and `db.transaction`; not in a guard and not while the module loads
+     * (`unavailable_here`). On a server that has no key, each throws `unavailable_here`.
+     */
+    export const tokens: {
+        /**
+         * The text of a signed token. `purpose` is 1 to 64 characters of `a-z 0-9 _ . : -`; `subject` is 1 to 256 bytes of
+         * UTF-8; `data` is JSON of at most 2 KiB (default null); `ttl` is in milliseconds, 1 second to 30 days. A value out of
+         * its limit is a `TypeError`. The text is at most 4 KiB.
+         */
+        sign(options: {
+            readonly purpose: string
+            readonly subject: string
+            readonly data?: unknown
+            readonly ttl: number
+        }): Promise<string>
+        /**
+         * What a token holds, when `text` is a token of this server, of `purpose`, that has not ended. It throws a
+         * `FerrobaseError` `invalid_token` (one fixed message, whatever the cause: the text, the MAC or the purpose) or
+         * `token_expired`. `expiresAt` is the end of the token in milliseconds since the Unix epoch.
+         */
+        verify<T = unknown>(text: string, options: { readonly purpose: string }): Promise<{ subject: string; data: T; expiresAt: number }>
+    }
+
+    /**
+     * One-time codes for public routes (a code that an e-mail or a message carries): the server keeps a keyed hash, never the
+     * code. A code works one time, ends after 5 wrong tries, and ends at its `ttl`. They work outside `db.transaction` only:
+     * in a transaction, a hook, a guard and while the module loads they throw `unavailable_here` (a code is not part of a
+     * record write). On a server that has no key, each throws `unavailable_here`.
+     */
+    export const codes: {
+        /**
+         * Makes a code. `id` names it (a ULID: send it with the code); `code` is the digits, to give to the person. `ttl` is
+         * in milliseconds, 1 second to 1 hour; `digits` is 6 to 10 (6 when it is not given); `purpose` and `subject` are as
+         * for `tokens.sign`. A value out of its limit is a `TypeError`.
+         */
+        issue(options: {
+            readonly purpose: string
+            readonly subject: string
+            readonly ttl: number
+            readonly digits?: number
+        }): Promise<{ id: string; code: string }>
+        /**
+         * The `subject` of the code, and the code is used. It throws a `FerrobaseError` `invalid_code` (one fixed message) for
+         * each other case: no such `id`, another `purpose`, a wrong `code`, a used, ended or expired code, and a `code` that
+         * is not 6 to 10 digits.
+         */
+        redeem(options: { readonly id: string; readonly code: string; readonly purpose: string }): Promise<string>
+    }
+
     /** The database with full authority. */
     export const db: Db
 

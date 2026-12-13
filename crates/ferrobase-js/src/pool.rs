@@ -20,6 +20,7 @@ use crate::queue::{Changes, Grant, Kind, Queue};
 use crate::shared::{self, ThreadStart, Threads};
 #[cfg(feature = "test-support")]
 use crate::shared::{CallError, SharedTestCounts, TopCall};
+use crate::tokens::TokenKey;
 use crate::watchdog;
 use crate::{Bundle, LoadError, RawRegistration, Registrations, RuntimeKind, RuntimeSettings, RuntimeThread, StackMap};
 use crate::{Class, Place, RouteLookup};
@@ -515,6 +516,11 @@ pub struct Pool {
     guard_limits: HookLimits,
     call_limit: Duration,
     database: Mutex<Option<Arc<Database>>>,
+    /// The key of tokens and codes (`attach_token_key`).
+    token_key: Mutex<Option<Arc<dyn TokenKey>>>,
+    /// The scripted bytes of the next codes (`script_code_bytes_for_tests`).
+    #[cfg(feature = "test-support")]
+    code_bytes: Mutex<Option<std::collections::VecDeque<u8>>>,
     /// Gets the name of the thread of the drop of the pool (`drop_thread_for_tests`).
     #[cfg(feature = "test-support")]
     drop_thread: Mutex<Option<std::sync::mpsc::Sender<String>>>,
@@ -590,6 +596,9 @@ impl Pool {
             guard_limits: settings.guard_limits,
             call_limit: settings.call_limit,
             database: Mutex::new(None),
+            token_key: Mutex::new(None),
+            #[cfg(feature = "test-support")]
+            code_bytes: Mutex::new(None),
             #[cfg(feature = "test-support")]
             drop_thread: Mutex::new(None),
         });
@@ -1024,6 +1033,33 @@ impl Pool {
     /// Gives the pool the database that its primitives use outside a transaction, and that `guard` reads.
     pub fn attach(&self, database: Arc<Database>) {
         *self.database.lock().unwrap_or_else(PoisonError::into_inner) = Some(database);
+    }
+
+    /// Gives the pool the key of `tokens` and `codes` (ruling 23). With no key attached, each of the four throws
+    /// `unavailable_here` (ruling 35).
+    pub fn attach_token_key(&self, key: Arc<dyn TokenKey>) {
+        *self.token_key.lock().unwrap_or_else(PoisonError::into_inner) = Some(key);
+    }
+
+    /// The attached key of tokens and codes.
+    pub(crate) fn token_key(&self) -> Option<Arc<dyn TokenKey>> {
+        self.token_key.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    /// The digits of a new code: the random bytes of the system, or, in a test that scripted bytes, those bytes.
+    pub(crate) fn new_code(&self, digits: usize) -> std::io::Result<zeroize::Zeroizing<String>> {
+        #[cfg(feature = "test-support")]
+        if let Some(script) = self.code_bytes.lock().unwrap_or_else(PoisonError::into_inner).as_mut() {
+            return crate::tokens::make_code(script, digits);
+        }
+        crate::tokens::make_code(&mut crate::tokens::SystemBytes::new(), digits)
+    }
+
+    /// Makes the next codes of `codes.issue` from `bytes` (by the rule of `digit_of`), not from random bytes, so that a
+    /// test knows the code that it searches for.
+    #[cfg(feature = "test-support")]
+    pub fn script_code_bytes_for_tests(&self, bytes: &[u8]) {
+        *self.code_bytes.lock().unwrap_or_else(PoisonError::into_inner) = Some(bytes.iter().copied().collect());
     }
 
     /// The registration table of the current generation. A call that starts later can run on a later generation: it

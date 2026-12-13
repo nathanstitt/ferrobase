@@ -10,7 +10,7 @@ use std::{
 
 use anyhow::Context;
 use ferrobase_data::{Commit, Database, Durability, HookTimer, Options, Schema, SystemTimer, WriterPanicked};
-use ferrobase_js::{Bundle, Cron, Jobs, Pool, PoolDataSteps, PoolSettings};
+use ferrobase_js::{Bundle, Cron, FileTokenKey, Jobs, Pool, PoolDataSteps, PoolSettings};
 use ferrobase_migrate::{PackageMigrations, ShapeCheckError, ShapeMismatch, check_shape, file_checksum, up_with};
 use ferrobase_sync::{
     limits::{HubConfig, Limits},
@@ -334,6 +334,12 @@ pub(crate) fn open_backend(
 ) -> Result<OpenedBackend, StartFailure> {
     // The native side is `serve`'s, before the backend starts (`ota::release_at_start`); the test seams are `serve`'s.
     let Settings { retention, sync, storage, server_code, .. } = settings;
+    // The key of `tokens` and `codes` (ruling 23), before the database opens: a key file that others can read, or that does
+    // not hold 32 bytes, stops the start with nothing changed. `serve` and `dev` both start here.
+    let key = FileTokenKey::open_or_create(data)
+        .with_context(|| format!("the key file {} cannot be used", data.join("server-code.key").display()))
+        .map_err(StartFailure::Unchanged)?;
+    pool.attach_token_key(Arc::new(key));
     let limits = Limits {
         max_connections: sync.max_connections,
         max_connections_per_user: sync.max_connections_per_user,

@@ -586,6 +586,146 @@ async function kvList(options) {
     return rows
 }
 
+// `tokens` and `codes` (plan 3b, ruling 23): signed tokens that need no table, and one-time codes that a table holds as keyed
+// hashes. Rust makes the MACs, the digits and the id: the key never comes into this module. A token works in a transaction
+// and a hook; a code works outside a transaction only (Rust refuses it in the others); neither works in a guard or at the
+// load. Each request has no prototype and only primitive values, as `kv`'s. The options are own data properties only
+// (`ownOption`), so `Object.prototype.ttl = 1` is no option. Rust checks each limit again.
+const MAX_TOKEN_BYTES = 4096
+const MAX_TOKEN_PURPOSE_BYTES = 64
+const MAX_TOKEN_SUBJECT_BYTES = 256
+const MAX_TOKEN_DATA_BYTES = 2048
+const MIN_TOKEN_TTL = 1000
+const MAX_TOKEN_TTL = 30 * 86_400_000
+const MAX_CODE_TTL = 3_600_000
+const MIN_CODE_DIGITS = 6
+const MAX_CODE_DIGITS = 10
+const MAX_CODE_ID_BYTES = 64
+const TOKEN_PURPOSE = /^[a-z0-9_.:-]+$/
+const CODE_DIGITS = /^[0-9]+$/
+// The same texts as Rust's: a token or a code that is not right says nothing of why.
+const INVALID_TOKEN = 'the token is not valid'
+const INVALID_CODE = 'the code is not valid'
+
+export const tokens = ObjectFreeze({
+    sign: inCallOnly('tokens.sign', tokenSign),
+    verify: inCallOnly('tokens.verify', tokenVerify),
+})
+
+export const codes = ObjectFreeze({
+    issue: inCallOnly('codes.issue', codeIssue),
+    redeem: inCallOnly('codes.redeem', codeRedeem),
+})
+
+/** The request of `tokens` or `codes`: `op` names the operation, and each field of `fields` is a primitive. */
+function secretRequest(name, op, fields) {
+    const request = { __proto__: null, op, name, view: openTransactions > 0 ? 'tx' : 'ctx', as: null }
+    const keys = ReflectOwnKeys(fields)
+    for (let i = 0; i < keys.length; i++) defineValue(request, keys[i], fields[keys[i]])
+    return request
+}
+
+/** The options object of a call: an object, else `TypeError`. */
+function secretOptions(name, options) {
+    if (options === undefined || options === null || typeof options !== 'object') throw typeError(name, 'the options must be an object')
+}
+
+function secretPurpose(name, options) {
+    const purpose = ownOption(name, options, 'purpose')
+    if (typeof purpose !== 'string' || purpose.length === 0 || purpose.length > MAX_TOKEN_PURPOSE_BYTES || !RegExpTest(TOKEN_PURPOSE, purpose)) {
+        throw typeError(name, `the purpose must be a text of 1 to ${MAX_TOKEN_PURPOSE_BYTES} characters of a-z, 0-9, _ . : -`)
+    }
+    return purpose
+}
+
+function secretSubject(name, options) {
+    const subject = ownOption(name, options, 'subject')
+    if (typeof subject !== 'string' || subject.length === 0 || StringToWellFormed(subject) !== subject || utf8Bytes(subject) > MAX_TOKEN_SUBJECT_BYTES) {
+        throw typeError(name, `the subject must be a text of 1 to ${MAX_TOKEN_SUBJECT_BYTES} bytes of UTF-8`)
+    }
+    return subject
+}
+
+/** The ttl in whole milliseconds, from 1 second to `most`. */
+function secretTtl(name, options, most, label) {
+    const ttl = ownOption(name, options, 'ttl')
+    if (typeof ttl !== 'number' || !NumberIsFinite(ttl) || ttl < MIN_TOKEN_TTL || ttl > most) {
+        throw typeError(name, `the ttl must be a number of milliseconds from 1 second to ${label}`)
+    }
+    return ttl - (ttl % 1)
+}
+
+/** `tokens.sign({ purpose, subject, data, ttl })`: the text of a signed token, which ends `ttl` milliseconds from now. */
+async function tokenSign(options) {
+    const name = 'tokens.sign'
+    secretOptions(name, options)
+    const purpose = secretPurpose(name, options)
+    const subject = secretSubject(name, options)
+    const ttl = secretTtl(name, options, MAX_TOKEN_TTL, '30 days')
+    const given = ownOption(name, options, 'data')
+    let data = 'null'
+    if (given !== undefined) {
+        try {
+            // `JSON.stringify` first: it refuses a cycle and a `bigint`, on which the strict writer would recurse or pass.
+            JSONStringify(given)
+            data = JSONStringify(plainValue(given, 'data'))
+        } catch {
+            throw typeError(name, 'the data must be JSON')
+        }
+        if (typeof data !== 'string' || utf8Bytes(data) > MAX_TOKEN_DATA_BYTES) {
+            throw typeError(name, `the data must be JSON of at most ${MAX_TOKEN_DATA_BYTES} bytes`)
+        }
+    }
+    return (await ask(secretRequest(name, 'token.sign', { purpose, subject, data, ttl }))).token
+}
+
+/**
+ * `tokens.verify(text, { purpose })`: `{ subject, data, expiresAt }`, or `invalid_token` (one fixed message for each cause)
+ * or `token_expired`. A text of more than 4 KiB is `invalid_token` before any request.
+ */
+async function tokenVerify(text, options) {
+    const name = 'tokens.verify'
+    if (typeof text !== 'string') throw typeError(name, 'the token must be a string')
+    secretOptions(name, options)
+    const purpose = secretPurpose(name, options)
+    if (utf8Bytes(text) > MAX_TOKEN_BYTES || StringToWellFormed(text) !== text) throw new FerrobaseError('invalid_token', INVALID_TOKEN)
+    const answer = await ask(secretRequest(name, 'token.verify', { text, purpose }))
+    return { subject: answer.subject, data: answer.data, expiresAt: answer.expiresAt }
+}
+
+/** `codes.issue({ purpose, subject, ttl, digits })`: `{ id, code }`; `ttl` is 1 second to 1 hour, `digits` 6 to 10 (6). */
+async function codeIssue(options) {
+    const name = 'codes.issue'
+    secretOptions(name, options)
+    const purpose = secretPurpose(name, options)
+    const subject = secretSubject(name, options)
+    const ttl = secretTtl(name, options, MAX_CODE_TTL, '1 hour')
+    const given = ownOption(name, options, 'digits')
+    const digits = given === undefined ? MIN_CODE_DIGITS : given
+    if (typeof digits !== 'number' || !NumberIsInteger(digits) || digits < MIN_CODE_DIGITS || digits > MAX_CODE_DIGITS) {
+        throw typeError(name, `the digits must be a whole number from ${MIN_CODE_DIGITS} to ${MAX_CODE_DIGITS}`)
+    }
+    const answer = await ask(secretRequest(name, 'code.issue', { purpose, subject, ttl, digits }))
+    return { id: answer.id, code: answer.code }
+}
+
+/**
+ * `codes.redeem({ id, code, purpose })`: the subject of the code, once; `invalid_code` (one fixed message) for each other
+ * case. A code that is not 6 to 10 digits is `invalid_code` before any request.
+ */
+async function codeRedeem(options) {
+    const name = 'codes.redeem'
+    secretOptions(name, options)
+    const purpose = secretPurpose(name, options)
+    const id = ownOption(name, options, 'id')
+    const code = ownOption(name, options, 'code')
+    if (typeof id !== 'string') throw typeError(name, 'the id must be a string')
+    if (typeof code !== 'string') throw typeError(name, 'the code must be a string')
+    const shaped = code.length >= MIN_CODE_DIGITS && code.length <= MAX_CODE_DIGITS && RegExpTest(CODE_DIGITS, code)
+    if (!shaped || id.length > MAX_CODE_ID_BYTES || StringToWellFormed(id) !== id) throw new FerrobaseError('invalid_code', INVALID_CODE)
+    return (await ask(secretRequest(name, 'code.redeem', { id, code, purpose }))).subject
+}
+
 // The database primitive (spec 6.3 to 6.6). Each database call is one request: a JSON text `{ op, name, view, as,
 // … }` that Rust serves for the call that runs (section 8.6). Rust decides what a request may do from the call that it
 // serves; the view in the text only names the object that made it (`global`: the module's `db`; `ctx`: the `db` of the

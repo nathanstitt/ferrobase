@@ -20,6 +20,7 @@ mod kv;
 pub mod names;
 pub mod order;
 mod raw_sql;
+mod route_codes;
 pub mod rule;
 mod rule_sql;
 pub mod scalar;
@@ -63,6 +64,7 @@ pub use order::{
     effective_filter, window_range,
 };
 pub use raw_sql::{ALLOWED_SQL_FUNCTIONS, DENIED_SQL_FUNCTIONS, MAX_SQL_RESULT_BYTES, MAX_SQL_TEXT_BYTES, SqlRow, SqlValue, run_unstamped};
+pub use route_codes::{MAX_CODE_TRIES, Redeemed, mac_eq};
 pub use rule::{Exists, Operand, ROW_ALIAS, RowRule, RuleTree, UserValue};
 pub use scalar::{MAX_DATE, MAX_INT, MAX_JSON_DEPTH, NotAScalar, Row, Scalar, StoredValueError, User, Value};
 pub use schema::{Collection, Field, FieldType, FilterSql, Index, OnDelete, Rules, Schema, SchemaError, index_name};

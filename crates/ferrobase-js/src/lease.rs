@@ -21,7 +21,7 @@ use serde_json::{Map, Value, json};
 use crate::pool::{Generation, Shared};
 #[cfg(not(feature = "test-support"))]
 use crate::primitives::error_text;
-use crate::primitives::{CallScope, hook_request, is_primitive, reply_text};
+use crate::primitives::{CallScope, hook_request, is_primitive, reply_text, secret_in_lease};
 use crate::queue::Kind;
 use crate::side::{refused_in_hook, side_kind};
 use crate::trace::{Outcome, PACKAGE, record_end};
@@ -81,6 +81,13 @@ impl Lease {
         // A hook holds a write runtime: no side request (fetch, a timer, a body stream) works in it.
         if side_kind(text).is_some() {
             return refused_in_hook();
+        }
+        // A token or a code request needs the key of the pool and the clock, not the transaction of the write.
+        if is_primitive(text) {
+            let pool = self.shared.pool.get().and_then(Weak::upgrade);
+            if let Some(answer) = pool.and_then(|pool| secret_in_lease(scope, text, &pool)) {
+                return answer;
+            }
         }
         let request = if is_primitive(text) {
             // The schema plans an `expand`. The pool is attached to the database before any call.
