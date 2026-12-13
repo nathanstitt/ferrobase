@@ -585,6 +585,8 @@ pub(crate) fn finish_backend(
         pool.attach_token_key(Arc::new(MasterTokenKey::of(&service)));
         let files = open_files(&database, &service, auth, file_settings).map_err(StartFailure::After)?;
         pool.attach_files(files.clone());
+        // The pool holds the mail of server code; the sender ends when the pool and the backend both let it go.
+        pool.attach_mail(mail.clone());
         let jobs = Jobs::start(pool.clone(), database.clone(), jobs)
             .map_err(|error| StartFailure::After(anyhow::anyhow!("the job runner did not start: {error}")))?;
         // After the job runner (ruling 22): a run that the stop missed is enqueued one time, and the runner wakes for it.

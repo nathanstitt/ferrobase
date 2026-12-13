@@ -80,7 +80,9 @@ fn name_is_valid(name: &str) -> bool {
     (1..=MAX_NAME_BYTES).contains(&name.len()) && !name.chars().any(|c| hidden_in_header(c) || matches!(c, '"' | '<' | '>'))
 }
 
-fn subject_is_valid(subject: &str) -> bool {
+/// True when `subject` is one line of 1 to 512 bytes with no hidden or control character. Server code is checked with it
+/// on each transport, so a capture mail and an SMTP mail refuse the same subjects.
+pub fn subject_is_valid(subject: &str) -> bool {
     (1..=MAX_SUBJECT_BYTES).contains(&subject.len()) && !subject.chars().any(hidden_in_header)
 }
 

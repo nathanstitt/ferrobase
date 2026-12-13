@@ -914,6 +914,7 @@ where
         updates,
         auth,
         files,
+        mailer,
         control,
     } = tokio::select! {
         started = start => started?,
@@ -1078,6 +1079,9 @@ where
     // Each mail that still waits for a worker is logged as dropped (1c review 22, item 4).
     mail.close_mail();
     drop(mail);
+    // The sender of the mail service ends its runtime without a wait: this drop blocks no worker. The pool holds the
+    // last other holder; it goes at the end of this function.
+    drop(mailer);
     // This is one holder of the files service, as in the stop of a backend of `dev`: the pool and the file router
     // hold it too, and none of them stops the close of the database.
     drop(files);
@@ -1137,6 +1141,8 @@ struct Started {
     auth: Arc<Auth>,
     /// The files service: the file routes and the hourly trim use it.
     files: Arc<ferrobase_data::files::Files>,
+    /// The mail service (capture file or SMTP sender): kept for the stop in order, after the mail queue of auth.
+    mailer: Arc<mail_service::MailService>,
     /// The control socket (1c spec 26.2): the CLI changes users and settings through it while the server runs.
     control: backend::Control,
 }
@@ -1314,8 +1320,7 @@ async fn start(
     // The migrations and the sweeps of files block this worker on purpose: a signal is seen only after them, so the lock of
     // the data directory (held by this future) is never let go while a step still writes. `spawn_blocking` would let a
     // signal drop the lock while its thread still migrates.
-    // The service of mail lives as long as the auth service, which holds its mailer.
-    let backend::Backend { hub, database, pool, jobs, cron, schema_version: version, ledger, seq, auth, files, .. } =
+    let backend::Backend { hub, database, pool, jobs, cron, schema_version: version, ledger, seq, auth, files, mail: mailer } =
         backend::finish_backend(opened, &inputs, &auth_inputs, &settings.files, &settings.mail).map_err(StartFailure::into_error)?;
     // Synchronous, as the steps above: the start holds the lock of the data directory.
     mail_service::warn_at_start(&settings.mail, &public_host, &auth);
@@ -1338,7 +1343,25 @@ async fn start(
 
     let listener =
         tokio::net::TcpListener::bind(("127.0.0.1", port)).await.with_context(|| format!("cannot listen on 127.0.0.1:{port}"))?;
-    Ok(Started { lock, database, pool, jobs, cron, hub, site, listener, seq, build_id, reloader, ota, updates, auth, files, control })
+    Ok(Started {
+        lock,
+        database,
+        pool,
+        jobs,
+        cron,
+        hub,
+        site,
+        listener,
+        seq,
+        build_id,
+        reloader,
+        ota,
+        updates,
+        auth,
+        files,
+        mailer,
+        control,
+    })
 }
 
 /// One `info` event with the settings of server code that the start gives to the pool, the writer and the job runner.

@@ -6,6 +6,9 @@
 //! exit); `HANG_GUARD` ends a wait on a failure path only. Each sink holds its port while a child uses it.
 #[allow(dead_code, reason = "this binary uses a part of the helpers")]
 mod common;
+#[allow(dead_code, reason = "this binary uses a part of the helpers")]
+#[path = "common/key_routes.rs"]
+mod key_routes;
 
 use std::future::Future;
 use std::io::{BufRead as _, BufReader, Read as _};
@@ -257,4 +260,38 @@ async fn a_secret_change_reaches_the_next_send() {
     set("pw-2");
     send_on_a_thread(&mailer, mail("ann@b.example")).await.expect("the mail with the new secret goes");
     assert_eq!(seen(&sink), ["pw-1", "pw-2"]);
+}
+
+/// V7: a route of the app sends a mail with `mail.send` on a real `serve` (the default transport, capture): the route
+/// answers the result, and the capture file has the mail with the kind `app`. The twin: a template of auth is refused
+/// with `invalid_request` and adds no line.
+#[test]
+fn a_route_sends_a_mail() {
+    let app = example_copy();
+    let routes = "import { mail, routes } from 'ferrobase:server'\n\
+        routes.post('/mail/send', async () => Response.json({ sent: await mail.send({ to: 'ann@b.example', subject: 'Hi', text: 'Hello' }) }), { public: true })\n\
+        routes.post('/mail/reset', async () => {\n\
+            try { await mail.send({ to: 'ann@b.example', template: 'reset', data: { link: 'https://evil.example/x' } }); return Response.json({ sent: true }) }\n\
+            catch (error) { return Response.json({ code: error.code }) }\n\
+        }, { public: true })\n";
+    std::fs::write(app.path().join("server/mail_route.ts"), routes).unwrap();
+    let index = app.path().join("server/index.ts");
+    let mut text = std::fs::read_to_string(&index).unwrap();
+    text.push_str("\nimport './mail_route'\n");
+    std::fs::write(index, text).unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let server = start_command(&mut serve_command(app.path(), data.path()));
+
+    let (status, body) = key_routes::call_json("POST", &format!("{}/api/app/mail/reset", server.url));
+    assert_eq!((status, &body), (200, &serde_json::json!({ "code": "invalid_request" })));
+    let capture = data.path().join("captured-mail.jsonl");
+    assert_eq!(std::fs::read_to_string(&capture).unwrap(), "", "the refused mail left no line");
+    let (status, body) = key_routes::call_json("POST", &format!("{}/api/app/mail/send", server.url));
+    assert_eq!((status, &body), (200, &serde_json::json!({ "sent": { "transport": "capture", "code": null } })));
+    let text = std::fs::read_to_string(&capture).unwrap();
+    let lines: Vec<serde_json::Value> = text.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+    assert_eq!(lines.len(), 1, "{text}");
+    assert_eq!(lines[0]["kind"], "app");
+    assert_eq!(lines[0]["to"], "ann@b.example");
+    drop(server);
 }
