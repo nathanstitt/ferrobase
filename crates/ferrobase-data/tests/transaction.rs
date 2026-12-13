@@ -163,7 +163,7 @@ fn full_write(ops: Vec<Op>) -> TxRequest {
 }
 
 fn all_notes() -> TxRequest {
-    TxRequest::Find { authority: Authority::Full, collection: name("notes"), filter: None, order: Vec::new(), limit: None }
+    TxRequest::Find { authority: Authority::Full, collection: name("notes"), filter: None, order: Vec::new(), limit: None, expand: None }
 }
 
 fn failed(reply: TxReply) -> DbError {
@@ -730,7 +730,7 @@ fn authors_find_ends_the_transaction(error: fn() -> WriteError) -> RequestFault 
 type ErrorCase = (&'static str, fn() -> WriteError);
 
 fn find_authors() -> TxRequest {
-    TxRequest::Find { authority: Authority::Full, collection: name("authors"), filter: None, order: Vec::new(), limit: None }
+    TxRequest::Find { authority: Authority::Full, collection: name("authors"), filter: None, order: Vec::new(), limit: None, expand: None }
 }
 
 #[test]

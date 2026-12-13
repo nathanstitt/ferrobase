@@ -38,6 +38,7 @@ use ferrobase_build::{
     },
     process_environment,
 };
+use ferrobase_js::Pool;
 use ferrobase_sync::limits::AllowedOrigin;
 use ferrobase_sync::server::{Hub, upgrade_on};
 use tokio::sync::{broadcast, mpsc, oneshot};
@@ -63,9 +64,8 @@ use crate::test_hooks::NativeHooks;
 use crate::{
     Settings,
     build_command::{printable, printable_lines},
-    lock_data_dir,
+    lock_data_dir, routes_http,
 };
-
 /// What a dev session is made from.
 pub struct SessionOptions {
     /// The app directory.
@@ -350,18 +350,10 @@ impl<T> Drop for OnItsThread<T> {
 }
 
 /// The limit of a stop of a backend: [`STOP_LIMIT`] from the call of [`Limit::start`], or the test hook of the session.
-#[derive(Clone)]
-#[cfg_attr(not(feature = "test-support"), derive(Default))]
+#[derive(Clone, Default)]
 struct Limit {
     #[cfg(feature = "test-support")]
     hook: tokio::sync::watch::Sender<StopLimit>,
-}
-
-#[cfg(feature = "test-support")]
-impl Default for Limit {
-    fn default() -> Limit {
-        Limit { hook: tokio::sync::watch::Sender::new(StopLimit::Time) }
-    }
 }
 
 impl Limit {
@@ -509,9 +501,10 @@ impl StartHookRun {
 
 /// The limit of a stop under the test hooks.
 #[cfg(feature = "test-support")]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum StopLimit {
     /// The product's limit: [`STOP_LIMIT`].
+    #[default]
     Time,
     /// The test took the limit: a stop waits until the test fires it, with no time limit.
     Taken,
@@ -657,9 +650,15 @@ struct Shared {
     site: Arc<RwLock<DevSite>>,
     /// The hub of the backend that runs; `None` while no backend runs (`/ws` is 503).
     hub: Arc<tokio::sync::RwLock<Option<Arc<Hub>>>>,
+    /// The pool of the backend that runs, for the routes of the app; `None` while no backend runs (no route is found). It
+    /// changes with the hub, at the same places.
+    pool: Arc<RwLock<Option<Arc<Pool>>>>,
     /// The router of `/api/` of the auth service of the backend that runs (part 1c); `None` while no backend runs
     /// (`/api/` is 503).
     api: Arc<tokio::sync::RwLock<Option<Router>>>,
+    /// Who the bearer of a route request is, by the auth service of the backend that runs (part 3b, Task 17). It changes
+    /// with `api`, at the same places.
+    callers: Arc<DevCallers>,
     /// The peers that a request to `/api/auth` over plain HTTP may come from (part 5e, Task 35): the loopback host, and
     /// the devices of `--lan` for a native client. Each router of `/api/` has it.
     plain_http: ferrobase_auth::http::PlainHttpPeers,
@@ -668,6 +667,50 @@ struct Shared {
     native: NativeRoutes,
     /// The CA certificate (PEM) of `--tls`; `None`: [`super::tls::CA_PATH`] is 404.
     ca_pem: Option<Arc<str>>,
+}
+
+impl Shared {
+    fn set_pool(&self, pool: Option<Arc<Pool>>) {
+        *self.pool.write().unwrap_or_else(PoisonError::into_inner) = pool;
+    }
+}
+
+/// The caller source of the route requests of a dev session: the one of the auth service of the backend that runs. While
+/// no backend runs, no route is found (the pool is `None`), so a bearer is never read then.
+#[derive(Default)]
+struct DevCallers(RwLock<Option<Arc<routes_http::AuthRouteCaller>>>);
+
+impl DevCallers {
+    fn set(&self, auth: Option<&Arc<ferrobase_auth::service::Auth>>) {
+        *self.0.write().unwrap_or_else(PoisonError::into_inner) = auth.map(|auth| Arc::new(routes_http::AuthRouteCaller::of(auth)));
+    }
+
+    fn current(&self) -> Option<Arc<routes_http::AuthRouteCaller>> {
+        self.0.read().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+}
+
+impl routes_http::RouteCaller for DevCallers {
+    fn admit(&self, peer: std::net::IpAddr, forwarded_for: Option<&str>) -> Result<(), routes_http::CallerRefusal> {
+        self.current().map_or(Ok(()), |caller| caller.admit(peer, forwarded_for))
+    }
+
+    fn caller<'a>(
+        &'a self,
+        token: &'a str,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<ferrobase_js::RouteIdentity, routes_http::CallerRefusal>> + Send + 'a>> {
+        Box::pin(async move {
+            match self.current() {
+                Some(caller) => caller.caller(token).await,
+                None => Err(routes_http::CallerRefusal {
+                    code: "server_busy",
+                    status: 503,
+                    message: "the server is busy; send the request again".to_string(),
+                    retry_after: Some(1),
+                }),
+            }
+        })
+    }
 }
 
 /// The database of the backend that runs, as a weak reference: it keeps no stopped database alive. A clone shares it.
@@ -1007,8 +1050,10 @@ impl DevSession {
             lan_port,
             tls,
         } = options;
+        #[cfg(feature = "test-support")]
+        let lan_port = lan_port.unwrap_or(port);
         #[cfg(not(feature = "test-support"))]
-        let lan_port = None::<u16>;
+        let lan_port = port;
         let app = app.canonicalize().with_context(|| format!("the app directory {}", app.display()))?;
         let platforms = native::platforms(&native)?;
         crate::check_data_dir(&data, settings.allow_acl)?;
@@ -1035,7 +1080,7 @@ impl DevSession {
         // The hub has one list, so it gets the union of the lists of the listeners (Task 17); the guard of each listener
         // applies its own list first. Each start of a backend, also a restart of the backend procedure, takes these
         // settings, so each new hub has the list. `dev` has no `--allow-origin`: the list replaces the settings' own.
-        let lan_lists = lan.as_ref().map(|lan| lan.lists(lan_port.unwrap_or(port)));
+        let lan_lists = lan.as_ref().map(|lan| lan.lists(lan_port));
         // The HTTPS listeners have the lists of their HTTP twins with the TLS port (spec 13 of 5e).
         let tls_lists = tls.iter().flat_map(|tls| {
             let loopback = Lists { port: tls.port, ..lists.clone() };
@@ -1106,7 +1151,13 @@ impl DevSession {
             clients,
             site: Arc::new(RwLock::new(DevSite::new(&session))),
             hub: Arc::new(tokio::sync::RwLock::new(Some(backend.hub.clone()))),
+            pool: Arc::new(RwLock::new(Some(backend.pool.clone()))),
             api: Arc::new(tokio::sync::RwLock::new(Some(api_router(&backend, &plain_http)))),
+            callers: {
+                let callers = DevCallers::default();
+                callers.set(Some(&backend.auth));
+                Arc::new(callers)
+            },
             plain_http,
             lazy,
             native,
@@ -1292,8 +1343,24 @@ impl DevSession {
 
     fn router_on(&self, lists: Lists, tls: bool) -> Router {
         let shared = self.shared.clone();
+        let port = shared.lists.port;
+        // The rule of plain HTTP of `/api/auth` holds for a bearer of a route too.
+        let routes = routes_http::router(Arc::new(
+            routes_http::RouteService::new(
+                Box::new({
+                    let pool = shared.pool.clone();
+                    move || pool.read().unwrap_or_else(PoisonError::into_inner).clone()
+                }),
+                shared.callers.clone(),
+                self.settings.server_code.routes(),
+                format!("http://127.0.0.1:{port}"),
+                Arc::new(ferrobase_data::SystemClock),
+            )
+            .with_plain_http(shared.plain_http.clone()),
+        ));
         let lists = Arc::new(lists);
         let router = Router::new()
+            .merge(routes)
             .route(
                 "/ws",
                 any({
@@ -1576,6 +1643,7 @@ impl DevSession {
         self.close_native().await;
         // No upgrade reaches the old hub after this; the lock is not held while the backend stops.
         *self.shared.hub.write().await = None;
+        self.shared.set_pool(None);
         self.close_auth().await;
         let stopped = match self.backend.take() {
             Some(backend) => self.stop_backend(backend, Stop::Final).await,
@@ -1925,6 +1993,7 @@ impl DevSession {
             // New upgrades get 503 from now on (review of Task 20): the slot is `None`, and the guard is dropped at the
             // end of the statement, so the stop does not wait with the lock held.
             *self.shared.hub.write().await = None;
+            self.shared.set_pool(None);
             self.close_auth().await;
             self.hooks_after_batch();
             // The stop runs in a task of its own: when the stop of the session cancels this turn, the stop goes on and
@@ -2014,7 +2083,9 @@ impl DevSession {
     /// (part 1c). A control socket that does not start is a warning: the CLI then works on a stopped server only.
     async fn run_backend(&mut self, inputs: Arc<BackendInputs>, backend: Backend) {
         *self.shared.hub.write().await = Some(backend.hub.clone());
+        self.shared.set_pool(Some(backend.pool.clone()));
         *self.shared.api.write().await = Some(api_router(&backend, &self.shared.plain_http));
+        self.shared.callers.set(Some(&backend.auth));
         match start_control(backend.auth.clone(), &self.data).await {
             Ok(control) => self.control = Some(control),
             Err(error) => tracing::warn!(error = %format!("{error:#}"), "the control socket of the new backend did not start"),
@@ -2029,6 +2100,7 @@ impl DevSession {
     /// before the backend stops (part 1c).
     async fn close_auth(&mut self) {
         *self.shared.api.write().await = None;
+        self.shared.callers.set(None);
         if let Some(control) = self.control.take() {
             control.stop().await;
         }

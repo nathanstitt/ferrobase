@@ -438,6 +438,7 @@ async fn run_one(place: Place, run: AfterRun, mut running: Running) {
                 limit: shared.after.call_limit,
                 // An `after` run is not part of a job run: its writes have no key.
                 job: None,
+                route: None,
             };
             place.run(call).instrument(span.clone()).await
         }
@@ -445,6 +446,8 @@ async fn run_one(place: Place, run: AfterRun, mut running: Running) {
             drop(place);
             Err(CallError::Thrown {
                 code: None,
+                reason: None,
+                field: None,
                 message: format!("the context of the after hook is not JSON: {error}"),
                 stack: String::new(),
             })

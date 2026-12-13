@@ -15,18 +15,41 @@ thiserror.workspace = true
 rquickjs.workspace = true
 serde_json.workspace = true
 ferrobase-data = { path = "../ferrobase-data" }
+# The data step of a migration (`migration_step.rs`) implements `ferrobase_migrate::DataStep` on the migration connection.
+ferrobase-migrate = { path = "../ferrobase-migrate" }
+rusqlite.workspace = true
 # The current-thread runtime of each runtime thread (it drives the QuickJS job queue) and its mailbox.
 tokio.workspace = true
 # `crypto.getRandomValues` and `crypto.randomUUID` of server code. Cargo.lock pins the version.
 getrandom = { version = "0.3.4", features = ["std"] }
+# The bytes that cross with a request or an answer (`CallEvent::Request`, `RuntimeThread::answer_bytes`).
+bytes.workspace = true
+# The side requests of a call that are in flight at the same time (`side.rs`).
+futures-util.workspace = true
 # The source map of the server bundle, for the stack traces of server code (spec 12.3). The build already brings it.
 oxc_sourcemap.workspace = true
+# `URL` and `URLSearchParams` of server code: the parse, the setters and the form text (`web_natives.rs`).
+url.workspace = true
+# `crypto.subtle` (`web_crypto.rs`): the digests, HMAC, AES-GCM and Ed25519 of ruling 16. The lines are the workspace's.
+sha1.workspace = true
+sha2.workspace = true
+hmac.workspace = true
+ed25519-dalek.workspace = true
+aes-gcm.workspace = true
+zeroize.workspace = true
+# The base64url text of a signed token and its MAC (`tokens.rs`). The compare of a MAC is `ferrobase_data::mac_eq`.
+data-encoding.workspace = true
+# `fetch` (`fetch.rs`, `egress.rs`): the HTTP client (no proxy, no redirects of its own) and the ranges of the egress limits.
+reqwest.workspace = true
+ipnet.workspace = true
 
 [dev-dependencies]
 ferrobase-js = { path = ".", features = ["test-support"] }
 # `test_id`: the fixed ULIDs of the test rows.
 ferrobase-data = { path = "../ferrobase-data", features = ["test-support"] }
 tempfile.workspace = true
+# `tests/fetch.rs`: the local HTTP servers of the tests of `fetch`.
+axum.workspace = true
 # The tests of the jobs read the job table directly.
 rusqlite.workspace = true
 # The capture of the log events of the tests, with their fields and their spans.
@@ -39,5 +62,38 @@ name = "call_load"
 path = "examples/call_load.rs"
 required-features = ["test-support"]
 
-[lints]
-workspace = true
+# A copy of `[workspace.lints]` (Cargo cannot inherit the table and change one lint), with one change: `unsafe_code` is
+# `deny`, not `forbid`, so that the one function `js_bytes_to_vec` (src/bytes.rs) can `#[allow(unsafe_code)]`. It is
+# the only unsafe of the workspace: the project owner approved it on 2026-12-12 (ruling 38 of the plan of part 3b, fact
+# F48), and any other unsafe needs a new owner approval. Keep the other lints equal to the workspace's.
+[lints.rust]
+unsafe_code = "deny"
+unexpected_cfgs = "warn"
+missing_docs = "warn"
+
+[lints.rustdoc]
+broken_intra_doc_links = "warn"
+
+[lints.clippy]
+correctness = { level = "deny", priority = -1 }
+suspicious = { level = "warn", priority = -1 }
+style = { level = "warn", priority = -1 }
+complexity = { level = "warn", priority = -1 }
+perf = { level = "warn", priority = -1 }
+ignore_without_reason = "warn"
+manual_let_else = "warn"
+map_unwrap_or = "warn"
+needless_continue = "warn"
+redundant_closure_for_method_calls = "warn"
+semicolon_if_nothing_returned = "warn"
+unnested_or_patterns = "warn"
+implicit_clone = "warn"
+inefficient_to_string = "warn"
+cloned_instead_of_copied = "warn"
+redundant_else = "warn"
+missing_errors_doc = "warn"
+cast_lossless = "warn"
+cast_possible_truncation = "warn"
+cast_possible_wrap = "warn"
+cast_sign_loss = "warn"
+cast_precision_loss = "warn"

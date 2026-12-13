@@ -1,0 +1,921 @@
+//! The HTTP layer of routes (plan 3b, Task 13): `/api/app` and `/api/app/{*path}` for each method. Each other path below
+//! `/api/` is the 404 JSON of `ferrobase_auth::http::api`.
+//!
+//! A request goes in this order: the pool of now, the match in the table of its generation, the bearer, the body, the
+//! call, and the answer. The layer decides nothing about the data: the call runs the route function, and the rules see
+//! the caller.
+use std::future::Future;
+use std::io;
+use std::net::{IpAddr, SocketAddr};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
+use std::time::Duration;
+
+use axum::Router;
+use axum::body::Body;
+use axum::extract::{ConnectInfo, Request, State};
+use axum::http::header::{
+    ALLOW, AUTHORIZATION, CACHE_CONTROL, CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, COOKIE, ORIGIN, RETRY_AFTER, SET_COOKIE,
+    WWW_AUTHENTICATE, X_CONTENT_TYPE_OPTIONS,
+};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
+use axum::response::Response;
+use axum::routing::any;
+use bytes::Bytes;
+use ferrobase_auth::AuthAuthenticator;
+use ferrobase_auth::http::address::{client_address, limit_key};
+use ferrobase_auth::http::guard::{INSECURE_TRANSPORT, forwarded_for};
+use ferrobase_auth::http::{PlainHttpPeers, TlsTransport};
+use ferrobase_auth::secrets::MacLabel;
+use ferrobase_auth::service::Auth;
+use ferrobase_auth::throttle::{LimitClass, Throttle, ThrottleKey};
+use ferrobase_data::{Clock, DbError};
+use ferrobase_js::{
+    BodyEnd, CHUNK_BYTES, CallerCheck, CallerGone, Pool, Recheck, RouteBody, RouteIdentity, RouteLimits, RouteLookup, RouteRequest,
+    RouteResponse, RouteResponseBody, RouteScopes,
+};
+use ferrobase_sync::auth::{AuthRefusal, Authenticator, Identity};
+use futures_util::StreamExt;
+use http_body_util::{BodyStream, StreamBody};
+use hyper::body::Frame;
+use ipnet::IpNet;
+use serde_json::{Value, json};
+use tokio::sync::mpsc;
+use zeroize::Zeroizing;
+
+/// The path below which the routes of the app are.
+const PREFIX: &str = "/api/app";
+
+/// The chunks of a request body that wait for the route: the HTTP side reads ahead by at most this many.
+const BODY_CHUNKS: usize = 4;
+
+/// The start of the name of a cookie that a route must not set, in lower case: the cookies of 1c (`__Host-fb_refresh`,
+/// `__Host-fb_oauth`). A test compares it with the constants of 1c.
+const RESERVED_COOKIE: &str = "__host-fb_";
+
+/// Why a bearer gives no caller.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CallerRefusal {
+    /// The code of the error body.
+    pub code: &'static str,
+    /// The HTTP status.
+    pub status: u16,
+    /// The message for the client.
+    pub message: String,
+    /// The seconds after which the client may send the request again (a 429 and a 503).
+    pub retry_after: Option<u64>,
+}
+
+impl CallerRefusal {
+    fn of(code: &'static str, status: u16, message: &str) -> CallerRefusal {
+        CallerRefusal { code, status, message: message.to_string(), retry_after: None }
+    }
+}
+
+/// Who the bearer of a route request is (ruling 8): the `Authenticator` of 1c, through [`AuthRouteCaller`].
+pub trait RouteCaller: Send + Sync {
+    /// Counts one request of the client in the limit of each route (ruling 28), before the bearer is read. The default
+    /// counts nothing.
+    ///
+    /// # Errors
+    ///
+    /// `rate_limited` (429) with the wait.
+    fn admit(&self, _peer: IpAddr, _forwarded_for: Option<&str>) -> Result<(), CallerRefusal> {
+        Ok(())
+    }
+
+    /// The caller of the bearer `token`.
+    fn caller<'a>(&'a self, token: &'a str) -> Pin<Box<dyn Future<Output = Result<RouteIdentity, CallerRefusal>> + Send + 'a>>;
+}
+
+/// A caller source that refuses each bearer (`invalid_token`, 401): for a server with no auth service.
+pub struct NoCallers;
+
+impl RouteCaller for NoCallers {
+    fn caller<'a>(&'a self, _token: &'a str) -> Pin<Box<dyn Future<Output = Result<RouteIdentity, CallerRefusal>> + Send + 'a>> {
+        Box::pin(async { Err(CallerRefusal::of("invalid_token", 401, "the token is not valid")) })
+    }
+}
+
+/// The caller of a route from the authenticator of 1c, on a blocking thread (fact F34): the read of a session is a read
+/// of the database.
+pub struct AuthRouteCaller {
+    /// Who a token is.
+    pub authenticator: Arc<dyn Authenticator>,
+    /// The counters of 1c: each request of a route counts in class `G` by client address (ruling 28).
+    throttle: Arc<Throttle>,
+    /// The proxies whose `X-Forwarded-For` is read (the settings of 1c).
+    trusted_proxies: Vec<IpNet>,
+}
+
+impl AuthRouteCaller {
+    /// The caller source of the auth service `auth`: its authenticator, its counters, and its trusted proxies.
+    #[must_use]
+    pub fn of(auth: &Arc<Auth>) -> AuthRouteCaller {
+        AuthRouteCaller {
+            authenticator: Arc::new(AuthAuthenticator::new(auth.clone())),
+            throttle: auth.throttle().clone(),
+            trusted_proxies: auth.settings().trusted_proxies.clone(),
+        }
+    }
+}
+
+/// The keys of `tokens` and `codes` (plan 3b, ruling 23) from the master key of 1c: the sub-keys `RouteToken` and
+/// `RouteCode`. The master key is read at each use, so a rotation applies at once: each token and each live code of
+/// before it is invalid, as an OTP code of 1c is (the sub-keys change; no stored hash is sealed again).
+///
+/// The key holds the service weakly, so the pool does not keep it alive after its stop (the service stops before the
+/// database). A use when the service is gone is refused with `server_busy`.
+pub struct MasterTokenKey(Weak<Auth>);
+
+impl MasterTokenKey {
+    /// The keys of the auth service `auth`.
+    #[must_use]
+    pub fn of(auth: &Arc<Auth>) -> MasterTokenKey {
+        MasterTokenKey(Arc::downgrade(auth))
+    }
+
+    fn mac(&self, label: MacLabel, parts: &[&[u8]]) -> Result<[u8; 32], DbError> {
+        let auth = self.0.upgrade().ok_or_else(|| DbError {
+            code: "server_busy",
+            message: "the server is stopping".to_string(),
+            field: None,
+            reason: None,
+        })?;
+        let master = auth.master();
+        Ok(master.mac_key(label).mac(parts))
+    }
+}
+
+impl ferrobase_js::TokenKey for MasterTokenKey {
+    fn token_mac(&self, parts: &[&[u8]]) -> Result<[u8; 32], DbError> {
+        self.mac(MacLabel::RouteToken, parts)
+    }
+
+    fn code_mac(&self, parts: &[&[u8]]) -> Result<[u8; 32], DbError> {
+        self.mac(MacLabel::RouteCode, parts)
+    }
+}
+
+/// The refusal of a bearer, by its code (fact F36).
+fn refusal_of(refusal: &AuthRefusal) -> CallerRefusal {
+    match refusal {
+        AuthRefusal::InvalidToken => CallerRefusal::of("invalid_token", 401, "the token is not valid"),
+        AuthRefusal::TokenExpired => CallerRefusal::of("token_expired", 401, "the token has expired"),
+        AuthRefusal::SessionEnded => CallerRefusal::of("session_ended", 401, "the session has ended"),
+        AuthRefusal::UserDisabled => CallerRefusal::of("user_disabled", 403, "the user is disabled"),
+        AuthRefusal::Busy => CallerRefusal { retry_after: Some(1), ..CallerRefusal::of("server_busy", 503, BUSY_MESSAGE) },
+        AuthRefusal::Storage(detail) => {
+            tracing::error!(%detail, "a route request could not read its session");
+            storage_refusal()
+        }
+    }
+}
+
+fn storage_refusal() -> CallerRefusal {
+    CallerRefusal::of("server_error", 500, "the server could not answer this request")
+}
+
+impl RouteCaller for AuthRouteCaller {
+    fn admit(&self, peer: IpAddr, forwarded_for: Option<&str>) -> Result<(), CallerRefusal> {
+        let client = client_address(peer, forwarded_for, &self.trusted_proxies);
+        self.throttle.check(LimitClass::R, &ThrottleKey::Address(limit_key(client))).map_err(|error| CallerRefusal {
+            code: error.code,
+            status: error.status,
+            message: error.message,
+            retry_after: error.retry_after,
+        })
+    }
+
+    fn caller<'a>(&'a self, token: &'a str) -> Pin<Box<dyn Future<Output = Result<RouteIdentity, CallerRefusal>> + Send + 'a>> {
+        let authenticator = self.authenticator.clone();
+        let token_text = token.to_string();
+        let token = token_text.clone();
+        Box::pin(async move {
+            let identity = match tokio::task::spawn_blocking(move || authenticator.authenticate(&token)).await {
+                Ok(Ok(identity)) => identity,
+                Ok(Err(refusal)) => return Err(refusal_of(&refusal)),
+                Err(error) => {
+                    tracing::error!(%error, "the read of a session of a route request did not end");
+                    return Err(storage_refusal());
+                }
+            };
+            // The call reads the caller again before each write: the check holds the token for the life of the call.
+            let recheck = Recheck(Arc::new(TokenCheck { authenticator: self.authenticator.clone(), token: Zeroizing::new(token_text) }));
+            Ok(route_identity(identity, Some(recheck)))
+        })
+    }
+}
+
+fn route_identity(identity: Identity, recheck: Option<Recheck>) -> RouteIdentity {
+    let scopes = identity.scopes.map(|scopes| RouteScopes { read: scopes.read, write: scopes.write });
+    RouteIdentity { user: identity.user, scopes, mark: identity.mark, recheck }
+}
+
+/// The caller of a token as it is now. Each refusal of the authenticator (an ended session, a disabled user, an actor who
+/// may not act, a token that ended, a failed read) is a caller that is gone: a write fails closed.
+struct TokenCheck {
+    authenticator: Arc<dyn Authenticator>,
+    token: Zeroizing<String>,
+}
+
+impl CallerCheck for TokenCheck {
+    fn check(&self) -> Result<RouteIdentity, CallerGone> {
+        self.authenticator.authenticate(&self.token).map(|identity| route_identity(identity, None)).map_err(|_| CallerGone)
+    }
+}
+
+const BUSY_MESSAGE: &str = "the server is busy; send the request again";
+
+/// The limits of the HTTP side of routes.
+#[derive(Debug, Clone)]
+pub struct RouteSettings {
+    /// The most bytes of the body of a route that is not a `stream` route (1 MiB).
+    pub body_limit: u64,
+    /// The most bytes of the body of a `stream` route (1 GiB).
+    pub stream_limit: u64,
+    /// The limits of the call and of the wait for a place.
+    pub limits: RouteLimits,
+    /// The longest time to read the whole body of a route that is not a `stream` route (60 s). The body is read before
+    /// the call takes a place, so a slow client holds a connection and a buffer, not a place of the pool.
+    pub body_wait: Duration,
+    /// The longest time between two frames of the body of a `stream` route (30 s): then the body is cut.
+    pub stream_idle: Duration,
+    /// The most bytes that the layer reads and drops after it refused a request with a body (1 MiB), so that the client
+    /// reads the answer and not a reset.
+    pub drain_bytes: u64,
+    /// The longest time of that read (5 s).
+    pub drain_wait: Duration,
+}
+
+impl RouteSettings {
+    /// The defaults of the rulings 9 and 12: 1 MiB, 1 GiB, a wait of 5 s for a place, a call limit of `call`, and a call
+    /// limit of 10 min for a `stream` route.
+    #[must_use]
+    pub fn standard(call: Duration) -> RouteSettings {
+        RouteSettings {
+            body_limit: 1024 * 1024,
+            stream_limit: 1024 * 1024 * 1024,
+            limits: RouteLimits { call, stream_call: Duration::from_secs(600), wait: Duration::from_secs(5) },
+            body_wait: Duration::from_secs(60),
+            stream_idle: Duration::from_secs(30),
+            drain_bytes: 2 * 1024 * 1024,
+            drain_wait: Duration::from_secs(5),
+        }
+    }
+}
+
+/// What the route router needs. `pool` gives the pool of now (`dev` changes it at a rebuild).
+pub struct RouteService {
+    /// The pool of now; `None` when no backend runs.
+    pub pool: Box<dyn Fn() -> Option<Arc<Pool>> + Send + Sync>,
+    /// Who the bearer is.
+    pub caller: Arc<dyn RouteCaller>,
+    /// The limits.
+    pub settings: RouteSettings,
+    /// The origin of `request.url`: the public URL of 1c (`dev` sets it to its own address).
+    pub origin: String,
+    /// Which peers may send a bearer over plain HTTP: the rule of `/api/auth`, for the routes too (`serve`: any peer).
+    plain_http: PlainHttpPeers,
+    /// The clock of the time limits of the body (the clock of the database, so that a test moves it).
+    clock: Arc<dyn Clock>,
+    /// The bytes of bodies that wait for a place, over all requests.
+    buffered: AtomicU64,
+}
+
+impl RouteService {
+    /// A service. `clock` times the limits of the body of a request.
+    #[must_use]
+    pub fn new(
+        pool: Box<dyn Fn() -> Option<Arc<Pool>> + Send + Sync>,
+        caller: Arc<dyn RouteCaller>,
+        settings: RouteSettings,
+        origin: String,
+        clock: Arc<dyn Clock>,
+    ) -> RouteService {
+        RouteService { pool, caller, settings, origin, plain_http: PlainHttpPeers::Any, clock, buffered: AtomicU64::new(0) }
+    }
+
+    /// The service with the rule of plain HTTP of `dev`: a request that carries a bearer needs a peer that the rule allows.
+    #[must_use]
+    pub fn with_plain_http(mut self, plain_http: PlainHttpPeers) -> RouteService {
+        self.plain_http = plain_http;
+        self
+    }
+
+    /// The bytes of bodies that wait for a place now.
+    #[must_use]
+    pub fn buffered_bytes(&self) -> u64 {
+        self.buffered.load(Ordering::SeqCst)
+    }
+}
+
+/// The router of `/api/app` and `/api/app/{*path}` for each method. The 404 JSON of each other path below `/api/` is
+/// the route `/api/{*rest}` of `ferrobase_auth::http::api`: a router of the server has one copy of it.
+pub fn router(service: Arc<RouteService>) -> Router {
+    Router::new()
+        .route("/api/app", any(handle))
+        .route("/api/app/", any(handle))
+        .route("/api/app/{*path}", any(handle))
+        .with_state(service)
+        .layer(axum::middleware::map_response(finish))
+}
+
+/// The headers of each answer of this router (ruling 14).
+async fn finish(mut response: Response) -> Response {
+    let headers = response.headers_mut();
+    headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    if !headers.contains_key(CACHE_CONTROL) {
+        headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    }
+    response
+}
+
+/// An error answer with no field, reason or wait.
+fn refuse(status: u16, code: &str, message: &str) -> Response {
+    error_answer(status, &json!({ "code": code, "message": message }), None)
+}
+
+/// `503 server_busy` with `Retry-After: 1`: a client sends the request again.
+fn busy() -> Response {
+    error_answer(503, &json!({ "code": "server_busy", "message": "the server is busy; send the request again", "retryAfter": 1 }), Some(1))
+}
+
+/// An error answer: `{"error": {...}}` with the JSON content type; `Retry-After` for a wait, `WWW-Authenticate` for a 401.
+fn error_answer(status: u16, error: &Value, retry_after: Option<u64>) -> Response {
+    let status = StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    let mut response = Response::new(Body::from(json!({ "error": error }).to_string()));
+    *response.status_mut() = status;
+    let headers = response.headers_mut();
+    headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    if let Some(seconds) = retry_after {
+        headers.insert(RETRY_AFTER, HeaderValue::from(seconds));
+    }
+    if status == StatusCode::UNAUTHORIZED {
+        headers.insert(WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
+    }
+    response
+}
+
+static NEXT_REQUEST: AtomicU64 = AtomicU64::new(1);
+
+/// The `Authorization` header: nothing, a bearer token, or the refusal to answer.
+fn bearer(headers: &HeaderMap) -> Result<Option<String>, Box<Response>> {
+    let mut values = headers.get_all(AUTHORIZATION).iter();
+    let Some(value) = values.next() else { return Ok(None) };
+    if values.next().is_some() {
+        return Err(Box::new(refuse(400, "invalid_request", "send at most one Authorization header")));
+    }
+    let token = value
+        .to_str()
+        .ok()
+        .and_then(|text| text.split_once(' '))
+        .filter(|(scheme, token)| scheme.eq_ignore_ascii_case("bearer") && !token.is_empty() && !token.contains(' '))
+        .map(|(_, token)| token.to_string());
+    token.map(Some).ok_or_else(|| Box::new(refuse(401, "invalid_token", "the Authorization header is not `Bearer <token>`")))
+}
+
+/// True for a method that reads: a token needs the scope `read` for it, and `write` for each other.
+fn reads(method: &Method) -> bool {
+    method == Method::GET || method == Method::HEAD
+}
+
+/// The answer of a refusal of the caller source; a wait gives `Retry-After` and `retryAfter` (ruling 13).
+fn refused(refusal: &CallerRefusal) -> Response {
+    let mut error = json!({ "code": refusal.code, "message": refusal.message });
+    if let Some(seconds) = refusal.retry_after {
+        error["retryAfter"] = json!(seconds);
+    }
+    error_answer(refusal.status, &error, refusal.retry_after)
+}
+
+/// The caller of a bearer: the refusal of the caller, or of its scopes (an API token needs `read` for `GET` and `HEAD`,
+/// else `write`).
+async fn caller_of(service: &RouteService, token: &str, method: &Method) -> Result<RouteIdentity, Box<Response>> {
+    let identity = service.caller.caller(token).await.map_err(|refusal| Box::new(refused(&refusal)))?;
+    let allowed = identity.scopes.is_none_or(|scopes| if reads(method) { scopes.read } else { scopes.write });
+    if allowed { Ok(identity) } else { Err(Box::new(refuse(403, "insufficient_scope", "the token has no scope for this method"))) }
+}
+
+/// The answer is the last one on its connection: the client sends no more request on it.
+fn closing(mut response: Response) -> Response {
+    response.headers_mut().insert(CONNECTION, HeaderValue::from_static("close"));
+    response
+}
+
+/// Runs `future`, or gives `None` when `limit` passes first on `clock`.
+async fn before<T>(clock: &dyn Clock, limit: Duration, future: impl Future<Output = T>) -> Option<T> {
+    let at = clock.now_ms().saturating_add(i64::try_from(limit.as_millis()).unwrap_or(i64::MAX));
+    let limit = clock.sleep_until(at);
+    tokio::select! {
+        biased;
+        value = future => Some(value),
+        () = limit => None,
+    }
+}
+
+/// Reads and drops the rest of a body that the layer refused, at most `drain_bytes` and `drain_wait`, and then drops it.
+/// A server that closes a connection with the request body unread makes the kernel reset it, and the client then often
+/// loses the answer that the server sent (the lingering close of nginx).
+async fn drain(mut frames: BodyStream<Body>, service: &RouteService) {
+    let settings = &service.settings;
+    let reading = async {
+        let mut seen = 0_u64;
+        while seen < settings.drain_bytes {
+            match frames.next().await {
+                Some(Ok(frame)) => seen += frame.data_ref().map_or(0, |data| data.len() as u64),
+                _ => break,
+            }
+        }
+    };
+    let _ = before(service.clock.as_ref(), settings.drain_wait, reading).await;
+}
+
+/// Drains `body` on a task of its own, so that the answer goes out first.
+fn drain_later(service: &Arc<RouteService>, frames: BodyStream<Body>) {
+    let service = service.clone();
+    tokio::spawn(async move { drain(frames, &service).await });
+}
+
+/// The bytes of one body that wait for a place: counted in the total of the service until the call has its answer.
+struct Reservation<'a> {
+    service: &'a RouteService,
+    bytes: u64,
+}
+
+impl Reservation<'_> {
+    /// Adds `more` bytes to the total; false (and nothing added) when the total would pass `cap`.
+    fn grow(&mut self, more: u64, cap: u64) -> bool {
+        let total = self.service.buffered.fetch_add(more, Ordering::SeqCst).saturating_add(more);
+        if total > cap {
+            self.service.buffered.fetch_sub(more, Ordering::SeqCst);
+            return false;
+        }
+        self.bytes += more;
+        true
+    }
+}
+
+impl Drop for Reservation<'_> {
+    fn drop(&mut self) {
+        self.service.buffered.fetch_sub(self.bytes, Ordering::SeqCst);
+    }
+}
+
+/// The body of a request for the call, and the bytes of it that the call holds in the total.
+struct Taken<'a> {
+    body: Option<RouteBody>,
+    bytes: Option<Reservation<'a>>,
+}
+
+/// How the whole body of a route that is not a `stream` route ended.
+enum Gathered {
+    Done(Vec<Bytes>),
+    TooLarge,
+    Cut,
+    /// The bytes that wait for a place are over the cap of all requests.
+    Busy,
+}
+
+/// Reads the frames of `frames` to the end, in chunks of at most `CHUNK_BYTES`.
+async fn gather(frames: &mut BodyStream<Body>, limit: u64, cap: u64, bytes: &mut Reservation<'_>) -> Gathered {
+    let mut chunks = Vec::new();
+    let mut read = 0_u64;
+    while let Some(frame) = frames.next().await {
+        let mut data = match frame {
+            Ok(frame) => match frame.into_data() {
+                Ok(data) => data,
+                // A trailer is no part of the body.
+                Err(_) => continue,
+            },
+            Err(_) => return Gathered::Cut,
+        };
+        read += data.len() as u64;
+        if read > limit {
+            return Gathered::TooLarge;
+        }
+        if !bytes.grow(data.len() as u64, cap) {
+            return Gathered::Busy;
+        }
+        while !data.is_empty() {
+            chunks.push(data.split_to(data.len().min(CHUNK_BYTES)));
+        }
+    }
+    Gathered::Done(chunks)
+}
+
+/// The body of the request for the call, or the refusal: `None` for `GET`, `HEAD` and a request with no body.
+///
+/// A route that is not a `stream` route has its whole body read here, before the call takes a place and under a time
+/// limit: a slow client holds a connection and a buffer, not a place of the pool. The bytes that wait are capped over all
+/// requests at `cap`. A `stream` route gets its body as it comes (`pump`).
+async fn request_body<'a>(
+    service: &'a Arc<RouteService>,
+    method: &Method,
+    headers: &HeaderMap,
+    body: &mut Option<Body>,
+    (stream, cap): (bool, u64),
+) -> Result<Taken<'a>, Box<Response>> {
+    let none = Taken { body: None, bytes: None };
+    if reads(method) || body.as_ref().is_none_or(axum::body::HttpBody::is_end_stream) {
+        return Ok(none);
+    }
+    let Some(body) = body.take() else { return Ok(none) };
+    let limit = if stream { service.settings.stream_limit } else { service.settings.body_limit };
+    let mut frames = BodyStream::new(body);
+    let declared = headers.get(CONTENT_LENGTH).and_then(|value| value.to_str().ok()).and_then(|text| text.parse::<u64>().ok());
+    if declared.is_some_and(|length| length > limit) {
+        drain_later(service, frames);
+        return Err(Box::new(closing(refuse(413, "too_large", "the body is larger than the limit of this route"))));
+    }
+    if stream {
+        let (sender, chunks) = mpsc::channel(BODY_CHUNKS);
+        tokio::spawn(pump(frames, sender, limit, service.clone()));
+        return Ok(Taken { body: Some(RouteBody { chunks, limit }), bytes: None });
+    }
+    let mut bytes = Reservation { service, bytes: 0 };
+    let gathered = before(service.clock.as_ref(), service.settings.body_wait, gather(&mut frames, limit, cap, &mut bytes)).await;
+    match gathered {
+        None => Err(Box::new(closing(refuse(408, "request_timeout", "the body did not arrive in time")))),
+        Some(Gathered::Done(chunks)) => {
+            let (sender, receiver) = mpsc::channel(chunks.len().max(1));
+            for chunk in chunks {
+                // The channel has room for each chunk.
+                let _ = sender.try_send(Ok(chunk));
+            }
+            Ok(Taken { body: Some(RouteBody { chunks: receiver, limit }), bytes: Some(bytes) })
+        }
+        Some(Gathered::TooLarge) => {
+            drain_later(service, frames);
+            Err(Box::new(closing(refuse(413, "too_large", "the body is larger than the limit of this route"))))
+        }
+        Some(Gathered::Busy) => {
+            drain_later(service, frames);
+            Err(Box::new(closing(busy())))
+        }
+        Some(Gathered::Cut) => Err(Box::new(closing(refuse(400, "invalid_request", "the body was cut")))),
+    }
+}
+
+/// Reads the frames of `frames` into `sender` in chunks of at most `CHUNK_BYTES`. At `limit` bytes it sends
+/// `BodyEnd::TooLarge`; a client that goes away gives `BodyEnd::Cut`, and so does a body that sends no frame for
+/// `stream_idle`. A route that drops the receiver, and a body that is too large, end it with a drain of the rest.
+async fn pump(mut frames: BodyStream<Body>, sender: mpsc::Sender<Result<Bytes, BodyEnd>>, limit: u64, service: Arc<RouteService>) {
+    let mut read = 0_u64;
+    loop {
+        let next = tokio::select! {
+            biased;
+            () = sender.closed() => return drain(frames, &service).await,
+            next = before(service.clock.as_ref(), service.settings.stream_idle, frames.next()) => next,
+        };
+        let frame = match next {
+            None => {
+                let _ = sender.send(Err(BodyEnd::Cut)).await;
+                return;
+            }
+            Some(None) => return,
+            Some(Some(frame)) => frame,
+        };
+        let mut data = match frame {
+            Ok(frame) => match frame.into_data() {
+                Ok(data) => data,
+                // A trailer is no part of the body.
+                Err(_) => continue,
+            },
+            Err(_) => {
+                let _ = sender.send(Err(BodyEnd::Cut)).await;
+                return;
+            }
+        };
+        while !data.is_empty() {
+            let room = usize::try_from(limit.saturating_sub(read)).unwrap_or(usize::MAX);
+            if room == 0 {
+                let _ = sender.send(Err(BodyEnd::TooLarge)).await;
+                return drain(frames, &service).await;
+            }
+            let chunk = data.split_to(data.len().min(CHUNK_BYTES).min(room));
+            read += chunk.len() as u64;
+            if sender.send(Ok(chunk)).await.is_err() {
+                return drain(frames, &service).await;
+            }
+        }
+    }
+}
+
+/// The request headers for the JS, in order: no `authorization` and no `cookie`.
+fn forwarded(headers: &HeaderMap) -> Vec<(String, String)> {
+    headers
+        .iter()
+        .filter(|(name, _)| *name != AUTHORIZATION && *name != COOKIE)
+        .map(|(name, value)| (name.as_str().to_string(), String::from_utf8_lossy(value.as_bytes()).into_owned()))
+        .collect()
+}
+
+async fn handle(State(service): State<Arc<RouteService>>, ConnectInfo(peer): ConnectInfo<SocketAddr>, request: Request) -> Response {
+    let (parts, body) = request.into_parts();
+    let mut body = Some(body);
+    let response = serve(&service, &parts, peer.ip(), &mut body).await;
+    // A body that the answer did not read (a refusal before the body, a `GET` with a body) is read and dropped, and the
+    // connection closes after the answer: no unread byte makes the kernel reset it.
+    match body {
+        Some(body) if !axum::body::HttpBody::is_end_stream(&body) => {
+            drain_later(&service, BodyStream::new(body));
+            closing(response)
+        }
+        _ => response,
+    }
+}
+
+async fn serve(service: &Arc<RouteService>, parts: &axum::http::request::Parts, peer: IpAddr, body: &mut Option<Body>) -> Response {
+    // Each request counts in the limit of 1c before anything is read, also one that no route matches (ruling 28).
+    if let Err(refusal) = service.caller.admit(peer, forwarded_for(&parts.headers).as_deref()) {
+        return refused(&refusal);
+    }
+    // A bearer must not cross a plain HTTP link from a peer that the rule of `dev` does not allow (as `/api/auth`).
+    let tls = parts.extensions.get::<TlsTransport>().is_some();
+    if parts.headers.contains_key(AUTHORIZATION) && !service.plain_http.allows(peer, tls, parts.headers.contains_key(ORIGIN)) {
+        return refuse(403, "insecure_transport", INSECURE_TRANSPORT);
+    }
+    // `dev` has no backend between a failed load and the next good one: the client sends the request again.
+    let Some(pool) = (service.pool)() else { return busy() };
+    // The path of `uri` has no query: the query is the part after `?` and is never a part of a parameter.
+    let path = parts.uri.path().strip_prefix(PREFIX).unwrap_or_default();
+    let matched = match pool.find_route(parts.method.as_str(), path) {
+        RouteLookup::Found(matched) => matched,
+        RouteLookup::NotFound => return refuse(404, "not_found", "no such route"),
+        RouteLookup::BadPath => return refuse(400, "invalid_request", "the path is not valid"),
+        RouteLookup::MethodNotAllowed { allow } => {
+            let mut response = refuse(405, "method_not_allowed", "this path has no route for this method");
+            if let Ok(value) = HeaderValue::from_str(&allow.join(", ")) {
+                response.headers_mut().insert(ALLOW, value);
+            }
+            return response;
+        }
+    };
+    let caller = match bearer(&parts.headers) {
+        Err(refusal) => return *refusal,
+        Ok(None) if !matched.entry.public => return refuse(401, "invalid_token", "sign in to use this route"),
+        Ok(None) => None,
+        Ok(Some(token)) => match caller_of(service, &token, &parts.method).await {
+            Ok(identity) => Some(identity),
+            Err(refusal) => return *refusal,
+        },
+    };
+    let cap = (pool.route_calls() as u64).saturating_mul(service.settings.body_limit);
+    let taken = match request_body(service, &parts.method, &parts.headers, body, (matched.entry.stream, cap)).await {
+        Ok(taken) => taken,
+        Err(refusal) => return *refusal,
+    };
+    let path_and_query = parts.uri.path_and_query().map_or(parts.uri.path(), |path| path.as_str());
+    let route = RouteRequest {
+        matched,
+        method: parts.method.as_str().to_string(),
+        url: format!("{}{path_and_query}", service.origin),
+        headers: forwarded(&parts.headers),
+        caller,
+        body: taken.body,
+        request_id: format!("route-{}", NEXT_REQUEST.fetch_add(1, Ordering::Relaxed)),
+    };
+    // The bytes of the body count against the cap until the call has its place.
+    let answer = pool.route_holding(route, service.settings.limits, taken.bytes).await;
+    answer_of(answer, parts.method == Method::HEAD)
+}
+
+/// The HTTP answer of a route answer.
+fn answer_of(answer: RouteResponse, head_only: bool) -> Response {
+    match answer {
+        RouteResponse::Error { status, code, message, field, reason, retry_after } => {
+            let mut error = json!({ "code": code, "message": message });
+            for (name, value) in [("field", field), ("reason", reason)] {
+                if let Some(value) = value {
+                    error[name] = Value::String(value);
+                }
+            }
+            if let Some(seconds) = retry_after {
+                error["retryAfter"] = json!(seconds);
+            }
+            error_answer(status, &error, retry_after)
+        }
+        RouteResponse::Head { status, headers, body } => head_answer(status, headers, body, head_only),
+    }
+}
+
+/// The name and value of a header of the route, or `None` for a header that hyper refuses or that the route must not set.
+fn header_of(name: &str, value: &str) -> Option<(HeaderName, HeaderValue)> {
+    let parsed = HeaderName::from_bytes(name.as_bytes()).ok().zip(HeaderValue::from_str(value).ok());
+    let Some((header, text)) = parsed else {
+        tracing::warn!(header = name, "a route set a header that hyper refuses: it is dropped");
+        return None;
+    };
+    if header == SET_COOKIE && reserved_cookie(value) {
+        tracing::warn!(header = name, "a route set a cookie of the prefix of the auth cookies: it is dropped");
+        return None;
+    }
+    Some((header, text))
+}
+
+/// True when the cookie of a `Set-Cookie` value has a name that starts with the prefix of the refresh cookie of 1c.
+/// A cookie with no name (`=__Host-ferrobase-x=1`) counts too: an older browser sends it as the cookie `__Host-ferrobase-x=1`.
+fn reserved_cookie(value: &str) -> bool {
+    let pair = value.split(';').next().unwrap_or_default();
+    let (name, rest) = pair.split_once('=').unwrap_or((pair, ""));
+    let name = name.trim().to_ascii_lowercase();
+    let named = if name.is_empty() { rest.trim().to_ascii_lowercase() } else { name };
+    named.starts_with(RESERVED_COOKIE)
+}
+
+fn head_answer(status: u16, headers: Vec<(String, String)>, body: RouteResponseBody, head_only: bool) -> Response {
+    let length = match &body {
+        RouteResponseBody::Bytes(bytes) => Some(bytes.len()),
+        RouteResponseBody::Empty => Some(0),
+        RouteResponseBody::Stream(_) => None,
+    };
+    let body = match body {
+        RouteResponseBody::Bytes(bytes) if !head_only => Body::from(bytes),
+        RouteResponseBody::Stream(chunks) if !head_only => streamed(chunks),
+        // The length of a streamed GET answer is not known, so the HEAD answer must not say 0: a body with no exact
+        // size sends no `Content-Length`.
+        RouteResponseBody::Stream(_) => Body::new(StreamBody::new(futures_util::stream::empty::<Result<Frame<Bytes>, io::Error>>())),
+        _ => Body::empty(),
+    };
+    let mut response = Response::new(body);
+    *response.status_mut() = StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    let map = response.headers_mut();
+    for (name, value) in &headers {
+        if let Some((name, value)) = header_of(name, value) {
+            map.append(name, value);
+        }
+    }
+    // A HEAD answer has the length of the body that a GET would send, when the route knows it.
+    if head_only && let Some(length) = length {
+        map.insert(CONTENT_LENGTH, HeaderValue::from(length));
+    }
+    response
+}
+
+/// The body of an answer from the chunks that the route writes: each chunk goes out when it comes, and an `Err` chunk cuts
+/// the answer (the client sees a body that was cut, never a clean end; fact F53).
+///
+/// The cut comes one poll after the route gave it. hyper buffers the head and each chunk, and writes the buffer only
+/// when the body gives `Pending`; an `Err` closes the connection with the buffer unwritten. So a chunk and a cut that
+/// hyper reads in one pass would lose the chunk (and the head, when no chunk went out before). The `Pending` before the
+/// cut lets hyper write what it holds. A client that reads slower than the route writes can still lose what the socket
+/// did not take before the cut.
+fn streamed(mut chunks: mpsc::Receiver<Result<Bytes, io::Error>>) -> Body {
+    let mut cut: Option<io::Error> = None;
+    let frames = futures_util::stream::poll_fn(move |context| {
+        if let Some(error) = cut.take() {
+            return std::task::Poll::Ready(Some(Err(error)));
+        }
+        match chunks.poll_recv(context) {
+            std::task::Poll::Ready(Some(Err(error))) => {
+                cut = Some(error);
+                context.waker().wake_by_ref();
+                std::task::Poll::Pending
+            }
+            other => other.map(|chunk| chunk.map(|chunk| chunk.map(Frame::data))),
+        }
+    });
+    Body::new(StreamBody::new(frames))
+}
+
+#[cfg(test)]
+mod tests {
+    //! The time limits of the body, on the paused clock of tokio: the in-memory bodies make no real IO, so the clock moves
+    //! only when every task waits for it, and no test waits for real time. The sockets are in `tests/routes_http.rs`,
+    //! except for the cut of a streamed answer, whose chunk and cut must be in the channel before the server reads.
+    use tokio::time::Instant;
+
+    use super::*;
+
+    fn service() -> Arc<RouteService> {
+        Arc::new(RouteService::new(
+            Box::new(|| None),
+            Arc::new(NoCallers),
+            RouteSettings::standard(Duration::from_secs(10)),
+            String::new(),
+            Arc::new(ferrobase_data::SystemClock),
+        ))
+    }
+
+    /// A body that the test feeds, and the sender of its frames.
+    fn fed() -> (mpsc::Sender<Result<Bytes, io::Error>>, BodyStream<Body>) {
+        let (sender, mut receiver) = mpsc::channel(4);
+        let frames = futures_util::stream::poll_fn(move |context| receiver.poll_recv(context));
+        (sender, BodyStream::new(Body::from_stream(frames)))
+    }
+
+    /// The time that passed on the paused clock is the limit, up to the millisecond that the clock rounds to.
+    fn assert_took(start: Instant, limit: Duration) {
+        let took = start.elapsed();
+        assert!(
+            took >= limit - Duration::from_millis(5) && took <= limit + Duration::from_secs(1),
+            "took {took:?}, the limit is {limit:?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stream_body_with_no_frame_for_the_idle_limit_is_cut() {
+        let service = service();
+        let (_sender, frames) = fed();
+        let (chunks, mut receiver) = mpsc::channel(BODY_CHUNKS);
+        let start = Instant::now();
+        tokio::spawn(pump(frames, chunks, 1024, service.clone()));
+        // The guard turns a missing cut into a failed assertion: the paused clock gets to it when the pump has no timer.
+        let cut = tokio::time::timeout(service.settings.stream_idle * 2, receiver.recv()).await;
+        assert!(matches!(cut, Ok(Some(Err(BodyEnd::Cut)))), "the body is cut at the idle limit: {cut:?}");
+        assert_took(start, service.settings.stream_idle);
+    }
+
+    /// M1: a route that stops reading ends the pump at the drain limit, not at the idle limit of a client that is quiet.
+    #[tokio::test(start_paused = true)]
+    async fn a_route_that_stops_reading_ends_the_pump_at_the_drain_limit() {
+        let service = service();
+        let (_sender, frames) = fed();
+        let (chunks, receiver) = mpsc::channel(BODY_CHUNKS);
+        drop(receiver);
+        let start = Instant::now();
+        let ended = tokio::time::timeout(service.settings.drain_wait * 2, pump(frames, chunks, 1024, service.clone())).await;
+        assert!(ended.is_ok(), "the pump ends at the drain limit");
+        assert_took(start, service.settings.drain_wait);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_body_over_the_limit_is_drained_up_to_the_bound_of_bytes() {
+        let service = service();
+        let (sender, frames) = fed();
+        let (chunks, mut receiver) = mpsc::channel(BODY_CHUNKS);
+        let start = Instant::now();
+        let ended = tokio::spawn(pump(frames, chunks, 10, service.clone()));
+        sender.send(Ok(Bytes::from(vec![1_u8; 64]))).await.unwrap();
+        assert!(matches!(receiver.recv().await, Some(Ok(chunk)) if chunk.len() == 10));
+        assert!(matches!(receiver.recv().await, Some(Err(BodyEnd::TooLarge))));
+        // The client goes on: the drain takes frames until the bound of bytes, then ends with the body still open.
+        for _ in 0..4 {
+            sender.send(Ok(Bytes::from(vec![1_u8; 600 * 1024]))).await.unwrap();
+        }
+        ended.await.unwrap();
+        assert!(start.elapsed() < service.settings.drain_wait, "the bound of bytes ended the drain, not its time limit");
+        assert!(sender.is_closed(), "the body is dropped after the drain");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_drain_of_a_quiet_client_ends_at_the_drain_limit() {
+        let service = service();
+        let (_sender, frames) = fed();
+        let start = Instant::now();
+        drain(frames, &service).await;
+        assert_took(start, service.settings.drain_wait);
+    }
+
+    /// M3: a cookie with no name hides its value from a name check.
+    #[test]
+    fn a_cookie_of_the_auth_prefix_is_reserved_also_with_no_name() {
+        let refresh = ferrobase_auth::http::session_routes::REFRESH_COOKIE;
+        let flow = ferrobase_auth::oidc::flow::FLOW_COOKIE;
+        for real in [refresh, flow] {
+            assert!(reserved_cookie(&format!("{real}=x; Path=/")), "{real}");
+            assert!(reserved_cookie(&format!("{real}=; Path=/; Max-Age=0")), "{real} cleared");
+            assert!(reserved_cookie(&format!("={real}=x")), "{real} with no name");
+            assert!(reserved_cookie(&format!("{}=1", real.to_ascii_uppercase())), "{real} in upper case");
+        }
+        for reserved in ["__HOST-FB_x=1", " __host-fb_=1", "=__Host-fb_refresh=x"] {
+            assert!(reserved_cookie(reserved), "{reserved:?}");
+        }
+        for free in ["session=ok", "a=__Host-fb_refresh", "=session=1", "__Host-ferrobase-refresh=x", ""] {
+            assert!(!reserved_cookie(free), "{free:?}");
+        }
+    }
+
+    /// F53: the chunks before a cut reach the client, also when the cut is in the channel before the server writes them
+    /// (the server then reads the chunk and the cut in one pass). The answer then has no last chunk. On a loopback socket:
+    /// the bytes that the server buffers are only lost on a real connection.
+    #[tokio::test]
+    async fn the_chunks_before_a_cut_reach_the_client() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (sender, receiver) = mpsc::channel(4);
+        sender.send(Ok(Bytes::from_static(b"partial"))).await.unwrap();
+        sender.send(Err(io::Error::new(io::ErrorKind::ConnectionAborted, "cut"))).await.unwrap();
+        drop(sender);
+        let receiver = Arc::new(std::sync::Mutex::new(Some(receiver)));
+        let router = Router::new().route(
+            "/",
+            any(move || {
+                let receiver = receiver.lock().unwrap().take().unwrap();
+                async move { head_answer(200, Vec::new(), RouteResponseBody::Stream(receiver), false) }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, router).await });
+        let mut client = tokio::net::TcpStream::connect(address).await.unwrap();
+        client.write_all(b"GET / HTTP/1.1\r\nhost: test\r\n\r\n").await.unwrap();
+        let mut answer = Vec::new();
+        client.read_to_end(&mut answer).await.unwrap();
+        let answer = String::from_utf8_lossy(&answer);
+        assert!(answer.contains("\r\n7\r\npartial\r\n"), "the chunk before the cut is lost: {answer:?}");
+        assert!(!answer.contains("\r\n0\r\n\r\n"), "a cut answer has no last chunk: {answer:?}");
+    }
+}

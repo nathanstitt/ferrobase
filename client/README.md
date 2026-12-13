@@ -9,13 +9,14 @@ The TypeScript client of Ferrobase. The main README (`../README.md`) has the ful
 | `@ferrobase/client` | `connect`, `ferrobaseCollection`, `createFerrobaseCollection`, `ferrobaseAggregate`, `newId`, `FerrobaseError`: the connection and the collections of TanStack DB |
 | `@ferrobase/client/schema` | `defineSchema`, `collection`, the field types and the rule builders: the `schema.ts` of a package |
 | `@ferrobase/client/filter` | The builder functions of a filter (`and`, `or`, `not`, `eq`, `ne`, `gt`, `gte`, `lt`, `lte`, `isNull`, `inList`) and the field references. Server code uses them for `where` of `db.find` |
-| `@ferrobase/client/server` | The types of the module `ferrobase:server` (`hooks`, `jobs`, `db`, `can`, `authorize`, `reject`, `log`, `newId`) for server code. `ferrobase types --app <dir>` writes the declaration file that adds the schemas of the app. Server code does not import this path: it imports `ferrobase:server` |
+| `@ferrobase/client/testing` | `startServer`: starts `ferrobase test-server` for the tests of an app (see "Tests" below) |
+| `@ferrobase/client/server` | The types of the module `ferrobase:server` (`hooks`, `jobs`, `db`, `can`, `authorize`, `reject`, `log`, `newId`, `routes`, `kv`, `cron`, `tokens`, `codes`) for server code. `ferrobase types --app <dir>` writes the declaration file that adds the schemas of the app. Server code does not import this path: it imports `ferrobase:server` |
 
 ## Errors
 
 A failed write, and a failed subscription, give a `FerrobaseError`:
 
-- `code`: the error code. The codes that server code can cause are `rejected` (a hook refused the write with `reject`), `server_error` (a hook threw, ran out of memory, or the server could not do the write; the message has no detail), `hook_timeout` and `server_busy`.
+- `code`: the error code. The codes that server code can cause are `rejected` (a hook refused the write with `reject`), `server_error` (a hook threw, ran out of memory, or the server could not do the write; the message has no detail), `hook_timeout` and `server_busy`. Server code also throws `limit_exceeded` (a call has too many timers, fetches or body streams open); a route turns it into a 500, and it never reaches a client of the sync connection.
 - `reason`: the code of the app. For `rejected` it is the first argument of `reject(code, message, { field })`.
 - `field`: the name of the field at fault, when one field is. A form can put the error on that field. `invalid_row` and a unique index (`conflict`) also set it when one field is at fault.
 
@@ -30,3 +31,86 @@ try {
 ```
 
 The client sends a write again, with its key, after `server_busy` and after `hook_timeout`: up to 5 times in a row, with a wait that doubles from 1 s. After that the app gets the error. It does not send a write again after `server_error` or `rejected`: the same write would give the same answer.
+
+## Server code: routes, globals, KV, cron, tests
+
+The module `ferrobase:server` has more than hooks and jobs. This part lists routes, the web globals, `fetch`, the key-value store, cron and the test harness. The limits are flags of `ferrobase serve`, `ferrobase dev` and `ferrobase test-server` (the main README, "Limits and their flags").
+
+### Routes
+
+`routes.get`, `routes.post`, `routes.put`, `routes.patch` and `routes.delete` register a route below `/api/app`. They work only while the entry module loads. A route is a function `(request, ctx) => Response`. A route that answers with anything else gives a 500.
+
+```ts
+import { routes } from 'ferrobase:server'
+
+routes.get('/notes/:id/title', async (_request, ctx) => {
+    const note = await ctx.db.get('notes/notes', ctx.params.id)
+    return note === null ? new Response(null, { status: 404 }) : Response.json({ title: note.title })
+})
+```
+
+- A route needs a signed-in user. `{ public: true }` lets a request with no `Authorization` header in: `ctx.user` is then `null`, and `ctx.db` throws `unavailable_here`. Use `ctx.admin.db` in a public route. A public route that gets a bearer checks it, and a bad bearer is a 401.
+- `ctx.params` has the value of each `:name` and `*name` of the path. A `GET` route also serves `HEAD`. A method with no route on a known path gives 405 with `Allow`.
+- **The types `Request` and `Response`.** `@ferrobase/client/server` does not declare them. It uses the classes of the TypeScript library of the app, so the `tsconfig.json` of the app must have `"lib": ["DOM"]` (the example has it). An app with no DOM library declares both classes itself.
+- A body that a route reads whole (`json()`, `text()`, `arrayBuffer()`) can have 1 MiB (`--route-body-limit-mb`). A larger body gets 413 (`too_large`). A route that registers `{ stream: true }` reads `request.body` as a stream of chunks of at most 64 KiB, up to 1 GiB (`--route-stream-limit-mb`). Its call can run 10 min (`--route-stream-limit-ms`).
+- By default, routes use at most half of the places of the shared threads (`--route-calls` changes this). A request that waits more than `--route-wait-ms` for a place gets 503 (`server_busy`, with `Retry-After`).
+- An error has the body `{"error": {"code", "message", "field"?, "reason"?}}`. `reject` gives 400, a token that is not valid gives 401, and any other throw gives 500 `server_error` with a fixed message. The log has the full error.
+- A route answer gets `X-Content-Type-Options: nosniff`, and `Cache-Control: no-store` when the `Response` has no `Cache-Control`. The server sends no CORS header.
+- A private route takes the caller from the bearer of 1c: a session token or an API token. A bearer that is not valid gets 401. An API token needs the scope `read` for `GET` and `HEAD` and the scope `write` for each other method (403 `insufficient_scope`), and its `ctx.db` refuses writes without the scope `write`. A request with a bearer over plain HTTP from a peer that is not loopback and not in `--lan` gets 403 `insecure_transport`. Each route request, public or private, counts in a rate limit of its own (class R of the throttle of 1c): 3,000 requests in 5 minutes for one client address (an IPv6 address counts by its /64). Past it, the answer is 429 with `Retry-After`. Sign-in and refresh of 1c have another budget (600 in 5 minutes), so route traffic never stops a sign-in. A sender that comes from few addresses and sends more than about 10 requests a second on average gets 429.
+- A public route refuses each `Authorization` header that is not a `Bearer` (401, before the route runs), so a sender that uses HTTP Basic cannot call it. The route never sees the header `Authorization` or `Cookie`.
+- A route cannot set a cookie whose name starts with `__Host-fb_` (the cookies of 1c): the server drops that `Set-Cookie`. The buffer cap for waiting bodies is `--route-calls` times `--route-body-limit-mb`; with large values it is no cap.
+- A route call acts for its caller during the whole call: before each write, each `begin` and each commit, the server checks the session again. An ended session, a disabled user, or a role that changed gives `session_ended` (401). A call that outlives its access token (10 min) refuses later writes.
+
+### Tokens and codes
+
+`tokens.sign` and `tokens.verify` make and check a signed text for a public route. Read these limits before you use them:
+
+- A token works again and again until its end. The server keeps no record of it, so no one can revoke it. Use a short `ttl`, or use a code when one use must end it.
+- The `data` of a token is in the text as base64. Its holder can read it. It is not encrypted: put no secret in it.
+- A master key rotation (`ferrobase auth rotate-master-key`) or a secrets reset makes each token and each live code invalid: a token answers `invalid_token` and a code answers `invalid_code`. A link that you sent for 30 days stops working. Plan for it, and ask the person for a new link or code.
+- `codes.issue` has no cap for one `subject`. An app that issues codes when a person asks must limit that itself, for example with a counter in `kv`.
+
+### Web globals
+
+Server code has this part of the WinterTC minimum common API: `fetch`, `Request`, `Response`, `Headers`, `ReadableStream` (default readers, async iteration, `tee`, and `pipeTo` to a sink of the server), `Blob` (in memory), `URL`, `URLSearchParams`, `AbortController`, `AbortSignal` (`abort`, `timeout`, `any`), `Event`, `EventTarget`, `DOMException`, `setTimeout`, `setInterval`, `clearTimeout`, `clearInterval`, `queueMicrotask`, `structuredClone`, `atob`, `btoa` and `crypto`. `crypto.subtle` has `digest` (SHA-1, SHA-256, SHA-384, SHA-512), HMAC, AES-GCM and Ed25519. Each other algorithm rejects with a `NotSupportedError`.
+
+These classes are not there: `WritableStream`, `TransformStream`, byte streams, `CompressionStream`, `FormData`, `File`, `WebSocket`, `EventSource`, `navigator` and `performance`. The TypeScript library of the app is the DOM library, so code that uses them compiles. At run time it throws. Do not use them.
+
+The timers run on the clock of the server. A timer that is still waiting when its call ends is cancelled, with no log event.
+
+### `fetch`
+
+- Only `http` and `https`. The server checks each address of a host name and each IP literal. Loopback, private, link-local (with the metadata address `169.254.169.254`), shared, unspecified, multicast, reserved, unique-local IPv6 and the other special ranges are refused, also in their IPv4-mapped and NAT64 forms. A refused `fetch` rejects with a `TypeError` whose `cause` is `egress_refused`. A host that does not answer gives the cause `network`. The two differ, so server code can learn whether an inside DNS name resolves to a private address: do not pass a URL of a user to `fetch` and show the cause to that user.
+- `--fetch-allow-cidr 10.0.0.0/8` opens a range. Give the flag again for each range. A text that is not a CIDR refuses the start, and so does a range of 0 bits (`0.0.0.0/0`, `::/0`). A range also opens the special addresses inside it (loopback, link-local, cloud metadata), and the start warns for that.
+- The client follows at most 20 redirects and checks each one. A redirect to another origin drops `Authorization`, `Cookie` and `Proxy-Authorization`. The client reads no proxy from the environment and keeps no cookies.
+- One call has at most 8 fetches in flight (`--fetch-calls`), and the process has at most 256 (`--fetch-connections`). The default `User-Agent` is `ferrobase`.
+- A fetch has no time limit of its own. It ends with its call (`--call-limit-ms`), or with its `AbortSignal`.
+
+### KV and cron
+
+- `kv.get`, `kv.set(key, value, { ttl, ifAbsent })`, `kv.delete` and `kv.list({ prefix, after, limit })` keep JSON values (at most 64 KiB) under keys of 1 to 512 bytes. In a hook or in `db.transaction`, a KV call is part of the transaction. A guard cannot use KV.
+- `cron.schedule(name, spec, job, { payload })` runs a job on a schedule while the entry module loads. `spec` has five fields (minute, hour, day of the month, month, day of the week) and is in UTC. A run that a stop of the server missed runs one time. A run is a job, so it can run twice: write the job to be safe to run again.
+
+### Tests
+
+`@ferrobase/client/testing` starts `ferrobase test-server` for the tests of an app. Set `FERROBASE_BIN` to the binary.
+
+```ts
+import { startServer } from '@ferrobase/client/testing'
+
+const server = await startServer({ app: '/path/to/app', prebuilt: '/path/to/web-build' })
+await server.clock.advance(60_000) // moves the clock of jobs, cron and timers
+await server.jobs.idle() // no schedule is due and no job runs
+await server.hooks.settled() // no `after` hook is queued or running
+const answer = await server.fetch('/api/app/hello')
+await server.stop()
+```
+
+`server.signIn({ role })` makes a user with that role (default `member`; the role must be one of `auth.roles` of the app) and gives `{ id, token, fetch }`. `fetch` is `server.fetch` with `Authorization: Bearer <token>`, so a test calls a private route as a signed-in user:
+
+```ts
+const alice = await server.signIn({ role: 'member' })
+const answer = await alice.fetch('/api/app/notes/n1/title')
+```
+
+The server has a data directory of its own that it removes at its end. The control routes below `/_test/` answer only a peer on a loopback address. `serve` and `dev` have no control route. The clock moves the jobs, the cron and the timers. It does not move the limits of hooks and calls: a test cannot make a call time out with the clock.

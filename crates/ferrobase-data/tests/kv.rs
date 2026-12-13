@@ -1,0 +1,460 @@
+//! The KV table of a package (docs/plans/2026-12-12-js-runtime-3b.md, rulings 20 and 21; Task 8): a value set outside a
+//! transaction is its own small write with no sequence number, a time to live hides a row at its end and the trim deletes
+//! it, a set in a transaction exists exactly when it commits, a package sees only its own rows, and neither a client nor
+//! raw SQL reaches the table. A test of "no row" has its twin that makes the row. The clock of the database is a
+//! `TestClock` that only the test moves: no sleep, no bound on elapsed time.
+#[path = "support/scripted.rs"]
+#[allow(dead_code, reason = "this binary uses a part of the scripted session")]
+mod scripted;
+mod support;
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use ferrobase_data::{
+    CollectionName, Database, DbError, HookTable, KvAnswer, KvOp, MAX_KV_KEY_BYTES, MAX_KV_LIST, MAX_KV_LIST_BYTES, MAX_KV_TTL_MS,
+    MAX_KV_VALUE_BYTES, Options, Origin, PackageName, QueryError, Schema, TestClock, TxHandle, TxReply, TxRequest, test_id,
+};
+use scripted::Scripted;
+
+const SCHEMA: &str = r#"{
+    "formatVersion": 5,
+    "collections": {
+        "notes": {
+            "fields": { "title": { "type": "text", "required": true } },
+            "indexes": [],
+            "rules": { "read": {}, "create": {}, "update": {}, "delete": {} }
+        }
+    }
+}"#;
+
+/// The start of the test clock: 2026-12-10 in milliseconds.
+const NOW: i64 = 1_796_860_800_000;
+
+fn schema() -> Schema {
+    Schema::from_compiled(&PackageName::parse("app").unwrap(), SCHEMA).unwrap()
+}
+
+struct Fx {
+    db: Arc<Database>,
+    clock: TestClock,
+    _dir: tempfile::TempDir,
+}
+
+fn open() -> Fx {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = TestClock::at(NOW);
+    let options = Options { clock: Arc::new(clock.clone()), durability: ferrobase_data::Durability::Off, ..Options::default() };
+    let db = Database::open(&dir.path().join("data"), schema(), options).unwrap();
+    let ddl = support::ddl(&schema());
+    db.with_writer(move |conn| conn.execute_batch(&ddl)).unwrap().unwrap();
+    Fx { db: Arc::new(db), clock, _dir: dir }
+}
+
+fn origin() -> Origin {
+    Origin { request_id: "kv-test".into(), caller: None, depth: 0, chain: Vec::new(), mark: None }
+}
+
+fn set(package: &str, key: &str, value: &str) -> KvOp {
+    KvOp::Set { package: package.into(), key: key.into(), value: value.into(), ttl_ms: None, if_absent: false }
+}
+
+fn set_with(key: &str, value: &str, ttl_ms: Option<i64>, if_absent: bool) -> KvOp {
+    KvOp::Set { package: "app".into(), key: key.into(), value: value.into(), ttl_ms, if_absent }
+}
+
+fn get(package: &str, key: &str) -> KvOp {
+    KvOp::Get { package: package.into(), key: key.into() }
+}
+
+fn list(prefix: &str, after: Option<&str>, limit: usize) -> KvOp {
+    KvOp::List { package: "app".into(), prefix: prefix.into(), after: after.map(str::to_string), limit }
+}
+
+impl Fx {
+    fn kv(&self, op: KvOp) -> KvAnswer {
+        self.db.kv(op, None).unwrap_or_else(|error| panic!("the KV operation failed: {error:?}"))
+    }
+
+    fn value(&self, key: &str) -> Option<String> {
+        match self.kv(get("app", key)) {
+            KvAnswer::Value(value) => value,
+            other => panic!("a get gave {other:?}"),
+        }
+    }
+
+    fn keys(&self, op: KvOp) -> Vec<String> {
+        match self.kv(op) {
+            KvAnswer::Keys { rows, .. } => rows.into_iter().map(|(key, _)| key).collect(),
+            other => panic!("a list gave {other:?}"),
+        }
+    }
+
+    /// The keys of `_kv`, live or not, in order, read on the writer thread after each command before this one.
+    fn rows(&self) -> Vec<(String, String)> {
+        self.db
+            .with_writer(|conn| {
+                let mut statement = conn.prepare("SELECT package, key FROM _kv ORDER BY package, key").unwrap();
+                statement.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().collect::<Result<Vec<(String, String)>, _>>().unwrap()
+            })
+            .unwrap()
+    }
+
+    fn seq(&self) -> i64 {
+        self.db.with_writer(|conn| conn.query_row("SELECT value FROM _meta WHERE key = 'seq'", [], |r| r.get(0)).unwrap()).unwrap()
+    }
+
+    fn begin(&self) -> TxHandle {
+        self.db.transaction(origin(), Scripted::boxed(HookTable::default(), Vec::new()).0).unwrap()
+    }
+}
+
+fn page(rows: &[(&str, &str)], more: bool) -> KvAnswer {
+    KvAnswer::Keys { rows: rows.iter().map(|(key, value)| (key.to_string(), value.to_string())).collect(), more }
+}
+
+fn tx_kv(tx: &TxHandle, op: KvOp) -> KvAnswer {
+    match tx.request(TxRequest::Kv(op)) {
+        TxReply::Kv(answer) => answer,
+        other => panic!("expected Kv, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_value_set_outside_a_transaction_is_read_back_and_takes_no_seq() {
+    let fx = open();
+    let seq = fx.seq();
+    assert_eq!(fx.kv(set("app", "k", r#"{"a":[1,2]}"#)), KvAnswer::Set(true));
+    assert_eq!(fx.value("k").as_deref(), Some(r#"{"a":[1,2]}"#));
+    assert_eq!(fx.value("other"), None);
+    assert_eq!(fx.kv(set("app", "k", "2")), KvAnswer::Set(true), "a set replaces");
+    assert_eq!(fx.value("k").as_deref(), Some("2"));
+    assert_eq!(fx.kv(KvOp::Delete { package: "app".into(), key: "k".into() }), KvAnswer::Deleted(true));
+    assert_eq!(fx.kv(KvOp::Delete { package: "app".into(), key: "k".into() }), KvAnswer::Deleted(false));
+    assert_eq!(fx.value("k"), None);
+    assert_eq!(fx.seq(), seq, "a KV write takes no sequence number");
+}
+
+#[test]
+fn if_absent_sets_only_once_and_an_expired_row_counts_as_absent() {
+    let fx = open();
+    assert_eq!(fx.kv(set_with("k", "1", Some(1000), true)), KvAnswer::Set(true));
+    assert_eq!(fx.kv(set_with("k", "2", None, true)), KvAnswer::Set(false), "the live row stays");
+    assert_eq!(fx.value("k").as_deref(), Some("1"));
+    // The twin: at its end the row is not live, and the same call sets.
+    fx.clock.advance(Duration::from_millis(1000));
+    assert_eq!(fx.kv(set_with("k", "3", None, true)), KvAnswer::Set(true));
+    assert_eq!(fx.value("k").as_deref(), Some("3"));
+    assert_eq!(fx.kv(set_with("k", "4", None, true)), KvAnswer::Set(false), "a row with no end is live");
+}
+
+#[test]
+fn a_ttl_hides_the_row_at_its_end_and_the_trim_deletes_it() {
+    let fx = open();
+    fx.kv(set_with("short", "1", Some(1000), false));
+    fx.kv(set_with("long", "2", Some(5000), false));
+    fx.kv(set_with("none", "3", None, false));
+    fx.clock.advance(Duration::from_millis(999));
+    assert_eq!(fx.value("short").as_deref(), Some("1"), "one millisecond before its end");
+    fx.clock.advance(Duration::from_millis(1));
+    assert_eq!(fx.value("short"), None, "at its end");
+    assert_eq!(
+        fx.kv(KvOp::Delete { package: "app".into(), key: "short".into() }),
+        KvAnswer::Deleted(false),
+        "an expired row is not deleted by a delete that says so"
+    );
+    fx.kv(set_with("short", "1", Some(1000), false));
+    fx.clock.advance(Duration::from_millis(1000));
+    let rows = fx.rows();
+    assert!(rows.iter().any(|(_, key)| key == "short"), "the expired row is still stored before the trim");
+    fx.db.trim_now().unwrap();
+    let keys: Vec<String> = fx.rows().into_iter().map(|(_, key)| key).collect();
+    assert_eq!(keys, ["long", "none"], "the trim deleted the rows that are not live");
+    // The twin: a row that is live stays after the trim.
+    assert_eq!(fx.value("long").as_deref(), Some("2"));
+}
+
+#[test]
+fn list_gives_keys_with_the_prefix_in_order_after_the_cursor_and_skips_expired_rows() {
+    let fx = open();
+    for key in ["a1", "a2", "a3", "ab", "b1", "a\u{10FFFF}z", "a\u{e9}"] {
+        fx.kv(set("app", key, "1"));
+    }
+    fx.kv(set_with("a15", "1", Some(10), false));
+    fx.clock.advance(Duration::from_millis(10));
+    assert_eq!(fx.keys(list("a", None, 100)), ["a1", "a2", "a3", "ab", "a\u{e9}", "a\u{10FFFF}z"]);
+    assert_eq!(fx.keys(list("a", Some("a2"), 100)), ["a3", "ab", "a\u{e9}", "a\u{10FFFF}z"]);
+    assert_eq!(fx.keys(list("a", None, 2)), ["a1", "a2"]);
+    assert_eq!(fx.keys(list("", None, 100)).len(), 7);
+    assert_eq!(fx.keys(list("\u{10FFFF}", None, 100)), Vec::<String>::new());
+    assert_eq!(fx.keys(list("a", Some("zzz"), 100)), Vec::<String>::new());
+    // The values come with the keys.
+    assert_eq!(fx.kv(list("b", None, 10)), page(&[("b1", "1")], false));
+}
+
+#[test]
+fn a_prefix_of_only_the_largest_code_point_lists_its_keys() {
+    let fx = open();
+    fx.kv(set("app", "\u{10FFFF}", "1"));
+    fx.kv(set("app", "\u{10FFFF}x", "1"));
+    fx.kv(set("app", "a", "1"));
+    assert_eq!(fx.keys(list("\u{10FFFF}", None, 10)), ["\u{10FFFF}", "\u{10FFFF}x"]);
+}
+
+#[test]
+fn a_kv_set_in_a_transaction_exists_exactly_when_it_commits() {
+    let fx = open();
+    let tx = fx.begin();
+    assert_eq!(tx_kv(&tx, set("app", "k", "1")), KvAnswer::Set(true));
+    assert_eq!(tx_kv(&tx, get("app", "k")), KvAnswer::Value(Some("1".into())), "the transaction reads its own write");
+    drop(tx);
+    assert!(fx.rows().is_empty(), "a transaction that was dropped left a row");
+    // The twin: the same with a commit.
+    let tx = fx.begin();
+    tx_kv(&tx, set("app", "k", "1"));
+    assert!(matches!(tx.request(TxRequest::Commit { key: None }), TxReply::Committed(_)));
+    assert_eq!(fx.rows(), vec![("app".to_string(), "k".to_string())]);
+    // A delete in a transaction: a rollback keeps the row, a commit removes it.
+    let tx = fx.begin();
+    assert_eq!(tx_kv(&tx, KvOp::Delete { package: "app".into(), key: "k".into() }), KvAnswer::Deleted(true));
+    assert!(matches!(tx.request(TxRequest::Rollback), TxReply::Done));
+    assert_eq!(fx.rows().len(), 1);
+    let tx = fx.begin();
+    tx_kv(&tx, KvOp::Delete { package: "app".into(), key: "k".into() });
+    assert!(matches!(tx.request(TxRequest::Commit { key: None }), TxReply::Committed(_)));
+    assert!(fx.rows().is_empty());
+}
+
+#[test]
+fn a_transaction_that_only_sets_kv_commits() {
+    let fx = open();
+    let seq = fx.seq();
+    // A read changes nothing: no commit, no number.
+    let tx = fx.begin();
+    tx_kv(&tx, get("app", "k"));
+    assert_eq!(tx.request(TxRequest::Commit { key: None }), TxReply::Committed(u64::try_from(seq).unwrap()));
+    assert_eq!(fx.seq(), seq);
+    // A set is a change: the transaction commits with a new number, and the row is stored.
+    let tx = fx.begin();
+    tx_kv(&tx, set("app", "k", "1"));
+    let TxReply::Committed(committed) = tx.request(TxRequest::Commit { key: None }) else { panic!("the commit failed") };
+    assert_eq!(i64::try_from(committed).unwrap(), seq + 1, "the commit took the next number");
+    assert_eq!(fx.rows().len(), 1);
+}
+
+#[test]
+fn a_kv_refusal_in_a_transaction_leaves_it_usable() {
+    let fx = open();
+    let tx = fx.begin();
+    let TxReply::Failed(error) = tx.request(TxRequest::Kv(set("app", "", "1"))) else { panic!("an empty key is not refused") };
+    assert_eq!((error.code, error.field.as_deref()), ("invalid_row", Some("key")));
+    tx_kv(&tx, set("app", "k", "1"));
+    assert!(matches!(tx.request(TxRequest::Commit { key: None }), TxReply::Committed(_)));
+    assert_eq!(fx.rows().len(), 1);
+}
+
+fn refusal(fx: &Fx, op: KvOp) -> DbError {
+    fx.db.kv(op, None).unwrap_err()
+}
+
+#[test]
+fn the_limits_are_refused_with_invalid_row_and_the_limit_itself_passes() {
+    let fx = open();
+    let long_key = "k".repeat(MAX_KV_KEY_BYTES);
+    assert_eq!(fx.kv(set("app", &long_key, "1")), KvAnswer::Set(true));
+    let error = refusal(&fx, set("app", &format!("{long_key}k"), "1"));
+    assert_eq!((error.code, error.field.as_deref()), ("invalid_row", Some("key")));
+    // Two bytes of a character count as two.
+    let error = refusal(&fx, set("app", &"\u{e9}".repeat(MAX_KV_KEY_BYTES / 2 + 1), "1"));
+    assert_eq!(error.field.as_deref(), Some("key"));
+    let at_limit = format!("\"{}\"", "x".repeat(MAX_KV_VALUE_BYTES - 2));
+    assert_eq!(fx.kv(set("app", "v", &at_limit)), KvAnswer::Set(true));
+    let error = refusal(&fx, set("app", "w", &format!("\"{}\"", "x".repeat(MAX_KV_VALUE_BYTES - 1))));
+    assert_eq!((error.code, error.field.as_deref()), ("invalid_row", Some("value")));
+    let error = refusal(&fx, set("app", "w", "{not json"));
+    assert_eq!((error.code, error.field.as_deref()), ("invalid_row", Some("value")));
+    for ttl in [0, -1, MAX_KV_TTL_MS + 1] {
+        let error = refusal(&fx, set_with("t", "1", Some(ttl), false));
+        assert_eq!((error.code, error.field.as_deref()), ("invalid_row", Some("ttl")), "{ttl}");
+    }
+    assert_eq!(fx.kv(set_with("t", "1", Some(MAX_KV_TTL_MS), false)), KvAnswer::Set(true));
+    for limit in [0, MAX_KV_LIST + 1] {
+        assert_eq!(refusal(&fx, list("", None, limit)).field.as_deref(), Some("limit"));
+    }
+    assert_eq!(refusal(&fx, list(&"p".repeat(MAX_KV_KEY_BYTES + 1), None, 1)).field.as_deref(), Some("prefix"));
+    assert_eq!(refusal(&fx, list("", Some(&"p".repeat(MAX_KV_KEY_BYTES + 1)), 1)).field.as_deref(), Some("after"));
+    assert_eq!(fx.keys(list("", None, MAX_KV_LIST)).len(), 3, "only the three that passed are stored");
+}
+
+#[test]
+fn raw_sql_cannot_read_or_write_kv() {
+    let fx = open();
+    fx.kv(set("app", "k", "1"));
+    let before = fx.rows();
+    let statements = [
+        "SELECT * FROM _kv",
+        "SELECT value FROM _kv WHERE package = 'app'",
+        "SELECT count(*) FROM main._kv",
+        "SELECT * FROM \"_KV\"",
+        "WITH x AS (SELECT * FROM _kv) SELECT * FROM x",
+        "SELECT (SELECT value FROM _kv LIMIT 1)",
+        "SELECT * FROM app_notes WHERE title IN (SELECT key FROM _kv)",
+        "SELECT * FROM _kv UNION SELECT * FROM _kv",
+        "INSERT INTO _kv (package, key, value, updated_at) VALUES ('app', 'x', '1', 0)",
+        "REPLACE INTO _kv (package, key, value, updated_at) VALUES ('app', 'k', '2', 0)",
+        "INSERT OR REPLACE INTO _kv (package, key, value, updated_at) VALUES ('app', 'k', '2', 0)",
+        "INSERT INTO _kv (package, key, value, updated_at) VALUES ('app', 'k', '2', 0) ON CONFLICT (package, key) DO UPDATE SET value = '2'",
+        "INSERT INTO _kv (package, key, value, updated_at) VALUES ('app', 'k', '2', 0) ON CONFLICT DO NOTHING",
+        "INSERT INTO _kv SELECT * FROM _kv",
+        "WITH x AS (SELECT 'app' AS p) INSERT INTO _kv (package, key, value, updated_at) SELECT p, 'y', '1', 0 FROM x",
+        "UPDATE _kv SET value = '9'",
+        "UPDATE _kv SET value = '9' FROM app_notes",
+        "DELETE FROM _kv",
+        "DELETE FROM main._kv WHERE key = 'k'",
+        "DROP TABLE _kv",
+        "DROP INDEX _kv_expires",
+        "ALTER TABLE _kv RENAME TO kv_stolen",
+        "ALTER TABLE _kv ADD COLUMN extra TEXT",
+        "CREATE TABLE kv_copy AS SELECT * FROM _kv",
+        "CREATE TEMP TABLE kv_copy AS SELECT * FROM _kv",
+        "CREATE VIEW kv_view AS SELECT * FROM _kv",
+        "CREATE TEMP VIEW kv_view AS SELECT * FROM _kv",
+        "CREATE TRIGGER kv_spy AFTER INSERT ON app_notes BEGIN DELETE FROM _kv; END",
+        "CREATE TEMP TRIGGER kv_spy AFTER INSERT ON app_notes BEGIN INSERT OR REPLACE INTO _kv VALUES ('app', 'z', '1', NULL, 0); END",
+        "CREATE INDEX kv_by_value ON _kv (value)",
+        "ATTACH DATABASE ':memory:' AS other",
+        "ATTACH DATABASE 'data/db.sqlite' AS twin",
+        "ATTACH ':memory:' AS other; INSERT INTO other._kv VALUES ('app', 'z', '1', NULL, 0)",
+        "VACUUM",
+        "VACUUM INTO 'copy.db'",
+        "PRAGMA table_info(_kv)",
+        "SELECT * FROM pragma_table_info('_kv')",
+        "SELECT name FROM sqlite_master WHERE name = '_kv'",
+        "SELECT * FROM sqlite_temp_master",
+    ];
+    for text in statements {
+        let error = fx.db.sql(origin(), text, &[]).unwrap_err();
+        assert!(["forbidden_sql", "storage"].contains(&error.code), "{text}: {} {}", error.code, error.message);
+        assert_eq!(error.code, "forbidden_sql", "{text}: {}", error.message);
+    }
+    assert_eq!(fx.rows(), before, "nothing changed");
+    assert_eq!(fx.value("k").as_deref(), Some("1"));
+    // In a transaction too, and the transaction stays usable.
+    let tx = fx.begin();
+    for text in statements {
+        let TxReply::Failed(error) = tx.request(TxRequest::Sql { text: text.into(), params: Vec::new() }) else {
+            panic!("{text} is not refused in a transaction")
+        };
+        assert_eq!(error.code, "forbidden_sql", "{text}: {}", error.message);
+    }
+    assert!(matches!(tx.request(TxRequest::Rollback), TxReply::Done));
+    assert_eq!(fx.rows(), before);
+}
+
+#[test]
+fn the_rows_of_one_package_are_not_seen_by_another() {
+    let fx = open();
+    fx.kv(set("alpha", "shared", "1"));
+    fx.kv(set("beta", "shared", "2"));
+    fx.kv(set("beta", "only-beta", "3"));
+    assert_eq!(fx.kv(get("alpha", "shared")), KvAnswer::Value(Some("1".into())));
+    assert_eq!(fx.kv(get("beta", "shared")), KvAnswer::Value(Some("2".into())));
+    assert_eq!(fx.kv(get("alpha", "only-beta")), KvAnswer::Value(None));
+    let list_of = |package: &str| KvOp::List { package: package.into(), prefix: String::new(), after: None, limit: 10 };
+    assert_eq!(fx.kv(list_of("alpha")), page(&[("shared", "1")], false));
+    assert_eq!(fx.kv(list_of("beta")), page(&[("only-beta", "3"), ("shared", "2")], false));
+    // A delete and an if-absent set of one package leave the other's row.
+    assert_eq!(fx.kv(KvOp::Delete { package: "alpha".into(), key: "only-beta".into() }), KvAnswer::Deleted(false));
+    assert_eq!(
+        fx.kv(KvOp::Set { package: "alpha".into(), key: "only-beta".into(), value: "9".into(), ttl_ms: None, if_absent: true }),
+        KvAnswer::Set(true)
+    );
+    assert_eq!(fx.kv(get("beta", "only-beta")), KvAnswer::Value(Some("3".into())));
+    // The same inside a transaction.
+    let tx = fx.begin();
+    assert_eq!(tx_kv(&tx, get("alpha", "shared")), KvAnswer::Value(Some("1".into())));
+    assert_eq!(tx_kv(&tx, list_of("alpha")), page(&[("only-beta", "9"), ("shared", "1")], false));
+}
+
+#[test]
+fn no_client_frame_reads_kv() {
+    let fx = open();
+    fx.kv(set("app", "k", "1"));
+    let alice = ferrobase_data::test_user(test_id("alice"), "member");
+    // The name of the table is not a collection, in any form that a `sub` can carry.
+    // A name with a leading underscore is not a collection name at all, so no frame can carry it.
+    for name in ["_kv", "app/_kv"] {
+        assert!(CollectionName::parse(name).is_err(), "{name} parses");
+    }
+    for name in ["kv", "app/kv"] {
+        let Ok(collection) = CollectionName::parse(name) else { continue };
+        match fx.db.query(&alice, &collection, None) {
+            Err(QueryError::UnknownCollection(unknown)) => assert_eq!(unknown, collection),
+            other => panic!("{name}: expected unknown_collection, got {other:?}"),
+        }
+    }
+}
+
+/// The value text of `size` bytes: a JSON string.
+fn big(size: usize) -> String {
+    format!("\"{}\"", "x".repeat(size - 2))
+}
+
+#[test]
+fn a_list_stops_at_the_byte_cap_and_the_pages_give_each_row_once() {
+    let fx = open();
+    let value = big(MAX_KV_VALUE_BYTES);
+    for number in 0..1000 {
+        fx.kv(set("app", &format!("k{number:04}"), &value));
+    }
+    let KvAnswer::Keys { rows, more } = fx.kv(list("", None, MAX_KV_LIST)) else { panic!("not a list") };
+    let bytes: usize = rows.iter().map(|(key, value)| key.len() + value.len()).sum();
+    assert!(more, "the first page stops before the end");
+    assert_eq!(MAX_KV_LIST_BYTES, 4 * 1024 * 1024);
+    assert!(bytes >= MAX_KV_LIST_BYTES && bytes < MAX_KV_LIST_BYTES.saturating_add(MAX_KV_VALUE_BYTES + MAX_KV_KEY_BYTES), "{bytes}");
+    assert_eq!(rows.len(), 64, "64 rows of 64 KiB hold 4 MiB");
+    // The pages together: each key once, in order.
+    let mut seen = Vec::new();
+    let mut after: Option<String> = None;
+    loop {
+        let KvAnswer::Keys { rows, more } = fx.kv(list("", after.as_deref(), MAX_KV_LIST)) else { panic!("not a list") };
+        after = rows.last().map(|(key, _)| key.clone());
+        seen.extend(rows.into_iter().map(|(key, _)| key));
+        if !more {
+            break;
+        }
+    }
+    let want: Vec<String> = (0..1000).map(|number| format!("k{number:04}")).collect();
+    assert_eq!(seen, want);
+}
+
+#[test]
+fn a_page_under_the_cap_has_more_false_and_a_page_at_the_limit_has_more_true() {
+    let fx = open();
+    for key in ["a", "b", "c"] {
+        fx.kv(set("app", key, "1"));
+    }
+    assert_eq!(fx.kv(list("", None, 3)), page(&[("a", "1"), ("b", "1"), ("c", "1")], false));
+    assert_eq!(fx.kv(list("", None, 10)), page(&[("a", "1"), ("b", "1"), ("c", "1")], false));
+    assert_eq!(fx.kv(list("", None, 2)), page(&[("a", "1"), ("b", "1")], true));
+    assert_eq!(fx.kv(list("", Some("b"), 2)), page(&[("c", "1")], false));
+    assert_eq!(fx.kv(list("zz", None, 2)), page(&[], false));
+    // One row above the cap is still given: a page has at least one row.
+    let one = big(MAX_KV_VALUE_BYTES);
+    fx.kv(set("app", "d", &one));
+    let KvAnswer::Keys { rows, more } = fx.kv(list("d", None, 5)) else { panic!("not a list") };
+    assert_eq!((rows.len(), more), (1, false));
+}
+
+#[test]
+fn a_kv_write_that_changes_nothing_does_not_commit_the_transaction() {
+    let fx = open();
+    fx.kv(set("app", "k", "1"));
+    let seq = fx.seq();
+    let tx = fx.begin();
+    assert_eq!(tx_kv(&tx, set_with("k", "2", None, true)), KvAnswer::Set(false));
+    assert_eq!(tx_kv(&tx, KvOp::Delete { package: "app".into(), key: "absent".into() }), KvAnswer::Deleted(false));
+    assert_eq!(tx.request(TxRequest::Commit { key: None }), TxReply::Committed(u64::try_from(seq).unwrap()));
+    assert_eq!(fx.seq(), seq, "a write that changed nothing took no number");
+    assert_eq!(fx.value("k").as_deref(), Some("1"));
+}

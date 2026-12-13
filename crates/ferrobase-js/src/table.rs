@@ -4,7 +4,11 @@ use std::collections::BTreeMap;
 use ferrobase_data::{CollectionName, HookTable, Operation, Schema};
 
 use crate::error::escape_control;
-use crate::{LoadError, StackMap};
+use crate::routes::{MAX_ROUTE_PATH_BYTES, RouteEntry, RouteMethod, RoutePattern, RouteTable};
+use crate::{CronSpec, LoadError, StackMap};
+
+/// The longest schedule text of `cron.schedule`, in bytes.
+pub const MAX_CRON_SPEC_BYTES: usize = 256;
 
 /// The largest number of attempts that `jobs.define` accepts.
 pub const MAX_JOB_ATTEMPTS: u32 = 100;
@@ -57,17 +61,28 @@ pub enum RegistrationKind {
     After,
     /// `jobs.define`.
     Job,
+    /// `routes.get`, `routes.post`, `routes.put`, `routes.patch` or `routes.delete`.
+    Route,
+    /// `cron.schedule`.
+    Cron,
+    /// The `up` or the `down` of a data step of a migration, which the entry of the build registers with the hidden
+    /// function `__registerMigrationStep` (`job` is `<package>/<file stem>`; `operation` is `up` or `down`).
+    MigrationStep,
 }
 
 impl RegistrationKind {
-    /// The kind of the name that `server_module.js` sends: `guard`, `before`, `beforeCommit`, `after` or `job`.
+    /// The kind of the name that `server_module.js` sends: `guard`, `before`, `beforeCommit`, `after`, `job`, `cron`,
+    /// `route` or `migrationStep`.
     pub(crate) fn of_name(name: &str) -> Option<RegistrationKind> {
         match name {
+            "route" => Some(RegistrationKind::Route),
+            "migrationStep" => Some(RegistrationKind::MigrationStep),
             "guard" => Some(RegistrationKind::Guard),
             "before" => Some(RegistrationKind::Before),
             "beforeCommit" => Some(RegistrationKind::BeforeCommit),
             "after" => Some(RegistrationKind::After),
             "job" => Some(RegistrationKind::Job),
+            "cron" => Some(RegistrationKind::Cron),
             _ => None,
         }
     }
@@ -81,6 +96,10 @@ impl RegistrationKind {
             RegistrationKind::BeforeCommit => "hooks.beforeCommit",
             RegistrationKind::After => "hooks.after",
             RegistrationKind::Job => "jobs.define",
+            RegistrationKind::Cron => "cron.schedule",
+            // A message of a route names its method (`routes.get`).
+            RegistrationKind::Route => "routes",
+            RegistrationKind::MigrationStep => "migration step",
         }
     }
 
@@ -100,17 +119,33 @@ pub struct RawRegistration {
     pub collection: Option<String>,
     /// The operation argument of a guard, a `before` hook or an `after` hook; `None` when it is not a text.
     pub operation: Option<String>,
-    /// The name of a job; `None` for a hook, or when the argument is not a text.
+    /// The name of a job (of a schedule: the job that it runs); `None` for a hook, or when the argument is not a text.
     pub job: Option<String>,
+    /// The name of a schedule of `cron.schedule`; `None` for any other kind, or when the argument is not a text.
+    pub name: Option<String>,
+    /// The five-field text of a schedule; `None` for any other kind, or when the argument is not a text.
+    pub spec: Option<String>,
+    /// The payload of a schedule as JSON text; `None` for any other kind.
+    pub payload: Option<String>,
     /// The `attempts` option of a job: `None` when it is not given; NaN when it is not a number, or the options are
     /// not an object.
     pub attempts: Option<f64>,
+    /// The method of a route as `server_module.js` names it (`GET`); `None` for any other kind.
+    pub method: Option<String>,
+    /// The path pattern of a route; `None` for any other kind, or when the argument is not a text.
+    pub path: Option<String>,
+    /// The `public` option of a route: `None` when it is not given, 1 for true, 0 for false, NaN for a value that is not
+    /// a boolean.
+    pub public: Option<f64>,
+    /// The `stream` option of a route, as `public`.
+    pub stream: Option<f64>,
     /// True when the handler is a function.
     pub function: bool,
     /// The position of the call in the bundle, as QuickJS gives it: `server/index.js:12:7`; at most
     /// [`MAX_POSITION_BYTES`], with its control characters escaped.
     pub position: String,
-    /// The first argument (`collection`, `operation` or `job`) that is longer than its limit; it was not copied.
+    /// The first argument (`collection`, `operation`, `job`, `name`, `spec`, `payload` or `path`) that is longer than its limit; it
+    /// was not copied.
     pub too_long: Option<&'static str>,
 }
 
@@ -127,6 +162,12 @@ pub struct Registration {
     pub job: Option<String>,
     /// The `attempts` option of a job, when it is given.
     pub attempts: Option<u32>,
+    /// The schedule of a `cron.schedule` call.
+    pub cron: Option<CronEntry>,
+    /// The route of a `routes.*` call.
+    pub route: Option<RouteEntry>,
+    /// For a migration step: true for its `down`, false for its `up`. The key `<package>/<file stem>` is `job`.
+    pub step_down: bool,
     /// The index of the function in the runtime: the order of the call in the load.
     pub index: usize,
     /// "server/index.js:12:7", as QuickJS gives it; in the table of a pool, mapped through the source map of the
@@ -134,15 +175,36 @@ pub struct Registration {
     pub position: String,
 }
 
+/// One schedule of `cron.schedule`, checked.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CronEntry {
+    /// The name of the schedule, unique in the bundle.
+    pub name: String,
+    /// The parsed schedule.
+    pub spec: CronSpec,
+    /// The text of the schedule as the app wrote it.
+    pub spec_text: String,
+    /// The name of the job that a run enqueues; `jobs.define` defines it.
+    pub job: String,
+    /// The payload of that job as JSON text, at most `MAX_JOB_PAYLOAD` bytes.
+    pub payload: String,
+}
+
 /// The registration table of a bundle, checked against the schema.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Registrations {
+    /// The routes, for the match of a request.
+    pub routes: RouteTable,
     /// Each registration, in the order of the calls; `all[i].index == i`.
     pub all: Vec<Registration>,
     /// The hooks, as the write path consumes them.
     pub hooks: HookTable,
     /// The index of each job, by name.
     pub jobs: BTreeMap<String, usize>,
+    /// The schedules, by name.
+    pub cron: BTreeMap<String, CronEntry>,
+    /// The data steps of migrations, by `<package>/<file stem>`: the index of the `up` and of the `down` (when it has one).
+    pub migration_steps: BTreeMap<String, (usize, Option<usize>)>,
 }
 
 impl Registrations {
@@ -173,12 +235,42 @@ impl Registrations {
             }
             _ => registration,
         });
-        let mut table = Registrations { all: Vec::with_capacity(raw.len()), hooks: HookTable::default(), jobs: BTreeMap::new() };
+        let mut table = Registrations {
+            routes: RouteTable::default(),
+            all: Vec::with_capacity(raw.len()),
+            hooks: HookTable::default(),
+            jobs: BTreeMap::new(),
+            cron: BTreeMap::new(),
+            migration_steps: BTreeMap::new(),
+        };
         for (index, registration) in raw.into_iter().enumerate() {
             let checked = check_one(registration, index, schema)?;
             table.add(checked)?;
         }
+        table.check_cron_jobs()?;
+        if let Some((key, _)) = table.migration_steps.iter().find(|(_, (up, _))| *up == usize::MAX) {
+            return Err(refuse(format!("the data step `{}` has a `down` and no `up`", shown(key)), ""));
+        }
         Ok(table)
+    }
+
+    /// Each schedule names a job that `jobs.define` defines. The definition can come after the schedule in the entry
+    /// module, so this runs after the last registration.
+    fn check_cron_jobs(&self) -> Result<(), LoadError> {
+        for registration in &self.all {
+            let Some(entry) = &registration.cron else { continue };
+            if !self.jobs.contains_key(&entry.job) {
+                return Err(refuse(
+                    format!(
+                        "cron.schedule: the schedule `{}` runs the job `{}`, which no jobs.define defines",
+                        shown(&entry.name),
+                        shown(&entry.job)
+                    ),
+                    &registration.position,
+                ));
+            }
+        }
+        Ok(())
     }
 
     fn add(&mut self, registration: Registration) -> Result<(), LoadError> {
@@ -197,6 +289,33 @@ impl Registrations {
             (RegistrationKind::Job, _, _, Some(job)) => {
                 if self.jobs.insert(job.clone(), index).is_some() {
                     return Err(refuse(format!("jobs.define: the job `{job}` is defined twice"), &registration.position));
+                }
+            }
+            (RegistrationKind::MigrationStep, _, _, Some(key)) => {
+                let slot = self.migration_steps.entry(key.clone()).or_insert((usize::MAX, None));
+                let taken = if registration.step_down { slot.1.is_some() } else { slot.0 != usize::MAX };
+                if taken {
+                    return Err(refuse(format!("the data step `{}` is registered twice", shown(key)), &registration.position));
+                }
+                if registration.step_down {
+                    slot.1 = Some(index);
+                } else {
+                    slot.0 = index;
+                }
+            }
+            (RegistrationKind::Route, _, _, _) if registration.route.is_some() => {
+                if let Some(entry) = &registration.route {
+                    self.routes.insert(entry.clone()).map_err(|message| refuse(message, &registration.position))?;
+                }
+            }
+            (RegistrationKind::Cron, _, _, _) if registration.cron.is_some() => {
+                if let Some(entry) = &registration.cron
+                    && self.cron.insert(entry.name.clone(), entry.clone()).is_some()
+                {
+                    return Err(refuse(
+                        format!("cron.schedule: the schedule `{}` is defined twice", shown(&entry.name)),
+                        &registration.position,
+                    ));
                 }
             }
             _ => {
@@ -232,16 +351,62 @@ fn job_name_ok(name: &str) -> bool {
 
 /// The checks of one registration, in the order of its arguments.
 fn check_one(raw: RawRegistration, index: usize, schema: &Schema) -> Result<Registration, LoadError> {
-    let function = raw.kind.function_name();
-    let position = raw.position;
-    let mut checked = Registration { kind: raw.kind, collection: None, operation: None, job: None, attempts: None, index, position };
+    let function = match raw.method.as_deref() {
+        Some(method) if raw.kind == RegistrationKind::Route => format!("routes.{}", method.to_ascii_lowercase()),
+        _ => raw.kind.function_name().to_string(),
+    };
+    let function = function.as_str();
+    let position = raw.position.clone();
+    let mut checked = Registration {
+        kind: raw.kind,
+        collection: None,
+        operation: None,
+        job: None,
+        attempts: None,
+        cron: None,
+        route: None,
+        step_down: false,
+        index,
+        position,
+    };
     if let Some(argument) = raw.too_long {
         let (name, limit) = match argument {
+            "job" if raw.kind == RegistrationKind::MigrationStep => ("data step key", MAX_ADDRESS_BYTES),
             "collection" => ("collection", MAX_ADDRESS_BYTES),
             "operation" => ("operation", MAX_OPERATION_BYTES),
+            "name" => ("schedule name", MAX_JOB_NAME_BYTES),
+            "spec" => ("schedule", MAX_CRON_SPEC_BYTES),
+            "payload" => ("payload", ferrobase_data::MAX_JOB_PAYLOAD),
+            "path" => ("path", MAX_ROUTE_PATH_BYTES),
             _ => ("job name", MAX_JOB_NAME_BYTES),
         };
         return Err(refuse(format!("{function}: the {name} is longer than {limit} bytes"), &checked.position));
+    }
+    if raw.kind == RegistrationKind::MigrationStep {
+        let Some(key) = raw.job.filter(|key| key.contains('/') && !key.chars().any(char::is_control)) else {
+            return Err(refuse(format!("{function}: the key is not `<package>/<file>`"), &checked.position));
+        };
+        checked.step_down = match raw.operation.as_deref() {
+            Some("up") => false,
+            Some("down") => true,
+            _ => return Err(refuse(format!("{function}: `{}` is not `up` or `down`", shown(&key)), &checked.position)),
+        };
+        if !raw.function {
+            return Err(refuse(
+                format!("{function}: the `{}` of the data step `{}` is not a function", checked_name(checked.step_down), shown(&key)),
+                &checked.position,
+            ));
+        }
+        checked.job = Some(key);
+        return Ok(checked);
+    }
+    if raw.kind == RegistrationKind::Route {
+        checked.route = Some(check_route(&raw, index, function, &checked.position)?);
+        return Ok(checked);
+    }
+    if raw.kind == RegistrationKind::Cron {
+        checked.cron = Some(check_cron(&raw.name, &raw.spec, &raw.job, &raw.payload, function, &checked.position)?);
+        return Ok(checked);
     }
     if raw.kind == RegistrationKind::Job {
         let Some(job) = raw.job else {
@@ -304,6 +469,80 @@ fn check_one(raw: RawRegistration, index: usize, schema: &Schema) -> Result<Regi
     }
     checked.collection = Some(collection);
     Ok(checked)
+}
+
+fn checked_name(down: bool) -> &'static str {
+    if down { "down" } else { "up" }
+}
+
+/// The checks of a `cron.schedule` call, in the order of its arguments: the name, the schedule, the job, the payload.
+fn check_cron(
+    name: &Option<String>,
+    spec: &Option<String>,
+    job: &Option<String>,
+    payload: &Option<String>,
+    function: &str,
+    position: &str,
+) -> Result<CronEntry, LoadError> {
+    let Some(name) = name else {
+        return Err(refuse(format!("{function}: the schedule name is not a text"), position));
+    };
+    if !job_name_ok(name) {
+        return Err(refuse(
+            format!(
+                "{function}: the schedule name `{}` is not valid: use 1 to {MAX_JOB_NAME_BYTES} characters of `[a-z][a-z0-9_.:-]*`",
+                shown(name)
+            ),
+            position,
+        ));
+    }
+    let Some(spec_text) = spec else {
+        return Err(refuse(format!("{function}: the schedule `{name}` has a schedule that is not a text"), position));
+    };
+    let parsed = CronSpec::parse(spec_text)
+        .map_err(|error| refuse(format!("{function}: the schedule `{name}` has the schedule `{}`: {error}", shown(spec_text)), position))?;
+    let Some(job) = job else {
+        return Err(refuse(format!("{function}: the job name of the schedule `{name}` is not a text"), position));
+    };
+    let payload = payload.as_deref().unwrap_or("null");
+    if payload.len() > ferrobase_data::MAX_JOB_PAYLOAD || serde_json::from_str::<serde_json::Value>(payload).is_err() {
+        return Err(refuse(
+            format!("{function}: the payload of the schedule `{name}` must be JSON of at most {} bytes", ferrobase_data::MAX_JOB_PAYLOAD),
+            position,
+        ));
+    }
+    Ok(CronEntry { name: name.clone(), spec: parsed, spec_text: spec_text.clone(), job: job.clone(), payload: payload.to_string() })
+}
+
+/// The checks of a `routes.*` call, in the order of its arguments: the path, the options, the function.
+fn check_route(raw: &RawRegistration, index: usize, function: &str, position: &str) -> Result<RouteEntry, LoadError> {
+    let Some(method) = raw.method.as_deref().and_then(RouteMethod::of_name) else {
+        return Err(refuse(format!("{function}: the registration is not complete"), position));
+    };
+    let Some(path) = &raw.path else {
+        return Err(refuse(format!("{function}: the path is not a text"), position));
+    };
+    let pattern = RoutePattern::parse(path)
+        .map_err(|error| refuse(format!("{function}: the path `{}` is not valid: {error}", shown(path)), position))?;
+    let public = route_flag(raw.public, "public", function, position)?;
+    let stream = route_flag(raw.stream, "stream", function, position)?;
+    if !raw.function {
+        return Err(refuse(
+            format!("{function}: the function of the route `{} {}` is not a function", method.as_str(), pattern.text()),
+            position,
+        ));
+    }
+    Ok(RouteEntry { method, pattern, public, stream, index })
+}
+
+/// An option of a route: not given is false; 1 and 0 are the booleans; anything else is refused.
+fn route_flag(flag: Option<f64>, name: &str, function: &str, position: &str) -> Result<bool, LoadError> {
+    match flag {
+        None => Ok(false),
+        Some(value) if value.to_bits() == 1.0_f64.to_bits() => Ok(true),
+        Some(value) if value.to_bits() == 0.0_f64.to_bits() => Ok(false),
+        Some(_) => Err(refuse(format!("{function}: the option `{name}` must be a boolean"), position)),
+    }
 }
 
 /// `attempts` as a whole number from 1 to `MAX_JOB_ATTEMPTS`.

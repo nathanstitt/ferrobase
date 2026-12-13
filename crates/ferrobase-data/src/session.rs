@@ -9,8 +9,10 @@ use std::{
 };
 
 use crate::{
+    aggregate::{AggregateQuery, AggregateSnapshot},
     authority::{Authority, CheckOperation},
     database::{CommitMark, MAX_STORED_MESSAGE, MAX_STORED_NAME, Op, QueryError, WriteError, capped},
+    expand::ExpandPlan,
     expr::Expr,
     names::{CollectionName, RowId},
     order::OrderTerm,
@@ -348,6 +350,20 @@ pub enum TxRequest {
         order: Vec<OrderTerm>,
         /// The most records.
         limit: Option<usize>,
+        /// The related records to give with each record, under its key `expand`; the answer is still [`TxReply::Records`].
+        expand: Option<ExpandPlan>,
+    },
+    /// `db.aggregate`: the groups of an aggregate of `collection`, as `authority` sees its rows. The answer is
+    /// [`TxReply::Groups`].
+    Aggregate {
+        /// Who reads.
+        authority: Authority,
+        /// The collection.
+        collection: CollectionName,
+        /// The filter.
+        filter: Option<Expr>,
+        /// The group fields and the measures.
+        query: AggregateQuery,
     },
     /// A record write (`db.create`, `db.update`, `db.delete`, `db.batch`): the ops in order, all or none.
     Write {
@@ -381,6 +397,9 @@ pub enum TxRequest {
     /// `jobs.enqueue` (spec 11.2): the job is a row of `_jobs` in the transaction, and exists exactly when it commits.
     /// The answer is [`TxReply::Enqueued`]. A guard gets `unavailable_here`.
     Enqueue(crate::jobs::NewJob),
+    /// One KV operation (ruling 20): a set or a delete is a row of `_kv` in the transaction, and exists exactly when it
+    /// commits. The answer is [`TxReply::Kv`]. A guard gets `unavailable_here`.
+    Kv(crate::kv::KvOp),
     /// Ends an explicit transaction ([`crate::TxHandle`]) with its commit: the answer is [`TxReply::Committed`] after
     /// the commit and its publish. The commit survives a crash of the process; a power loss can lose it (spec section
     /// 8.10). A hook gets `unavailable_here`: it cannot end the transaction of its write.
@@ -402,6 +421,8 @@ pub enum TxReply {
     Record(Option<Row>),
     /// The answer of `Find`.
     Records(Vec<Row>),
+    /// The answer of `Aggregate`.
+    Groups(AggregateSnapshot),
     /// The stored record of each insert and update, in op order.
     Written(Vec<Row>),
     /// The answer of `Check`.
@@ -412,6 +433,8 @@ pub enum TxReply {
     Done,
     /// The answer of `Enqueue`: the id of the job, or of the waiting job with the same name and key.
     Enqueued(String),
+    /// The answer of `Kv`.
+    Kv(crate::kv::KvAnswer),
     /// The answer of `Commit`: the sequence number of the commit. A transaction with no change makes no commit (as
     /// an empty batch): no new number, no stamp and no `on_commit`; the answer is then the current number. The commit
     /// survives a crash of the process; a power loss can lose it (spec section 8.10).

@@ -1,7 +1,8 @@
 //! The types of a call of a runtime thread (docs/specs/2026-12-06-js-runtime-3-design.md, sections 7.1 to 7.4).
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use ferrobase_data::{HookKind, Origin};
+use ferrobase_data::{Clock, HookKind, Origin};
 
 use crate::TraceContext;
 
@@ -47,6 +48,16 @@ pub enum CallTarget {
         /// The index of the registration.
         index: usize,
     },
+    /// The function of a route.
+    Route {
+        /// The index of the registration.
+        index: usize,
+    },
+    /// The `up` or the `down` of a data step of a migration.
+    MigrationStep {
+        /// The index of the registration.
+        index: usize,
+    },
 }
 
 impl CallTarget {
@@ -58,12 +69,13 @@ impl CallTarget {
             CallTarget::Hook { kind: HookKind::BeforeCommit, index } => ("beforeCommit", index),
             CallTarget::After { index } => ("after", index),
             CallTarget::Job { index } => ("job", index),
+            CallTarget::Route { index } => ("route", index),
+            CallTarget::MigrationStep { index } => ("migrationStep", index),
         }
     }
 }
 
 /// One call for a runtime thread.
-#[derive(Debug)]
 pub struct CallStart {
     /// The id of the call: the caller makes it; it is not used again on this thread.
     pub id: u64,
@@ -82,6 +94,23 @@ pub struct CallStart {
     /// The `tracing` context of the caller, in the span of the call: the thread enters it at each turn of the call
     /// (spec 12.2, item 4).
     pub trace: TraceContext,
+    /// The clock of the database that the call runs on: the time of `native.nowMs()` and of the timers. `None` on a write
+    /// runtime and before the pool has a database; `native.nowMs()` then gives the time of the system.
+    pub clock: Option<Arc<dyn Clock>>,
+}
+
+impl std::fmt::Debug for CallStart {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("CallStart")
+            .field("id", &self.id)
+            .field("parent", &self.parent)
+            .field("target", &self.target)
+            .field("origin", &self.origin)
+            .field("deadline", &self.deadline)
+            .field("clock", &self.clock.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 /// The sending end of the events of one call. A send never blocks: both channels are unbounded. A send to a caller
@@ -121,12 +150,14 @@ impl From<tokio::sync::mpsc::UnboundedSender<CallEvent>> for EventSink {
 pub enum CallEvent {
     /// The thread is about to run the first JS of the call (on a shared thread: the load of its runtime).
     Started,
-    /// A primitive call of the JS: the caller answers with `RuntimeThread::answer`.
+    /// A request of the JS: the caller answers with `RuntimeThread::answer` or `RuntimeThread::answer_bytes`.
     Request {
         /// The id of the request in its call.
         request: u64,
         /// The text of the request.
         text: String,
+        /// The one buffer that `native.requestBytes` attached; `None` for `native.request`.
+        bytes: Option<::bytes::Bytes>,
     },
     /// The last event of the call.
     Ended(CallEnd),
@@ -195,7 +226,6 @@ impl std::fmt::Display for ThreadGone {
 impl std::error::Error for ThreadGone {}
 
 /// A call that the thread took: the `CallStart` with no events channel (the owner of the thread holds it).
-#[derive(Debug)]
 pub(crate) struct Begun {
     pub(crate) id: u64,
     pub(crate) parent: Option<u64>,
@@ -203,4 +233,16 @@ pub(crate) struct Begun {
     pub(crate) input: String,
     pub(crate) deadline: Instant,
     pub(crate) trace: TraceContext,
+    pub(crate) clock: Option<Arc<dyn Clock>>,
+}
+
+impl std::fmt::Debug for Begun {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("Begun")
+            .field("id", &self.id)
+            .field("parent", &self.parent)
+            .field("target", &self.target)
+            .finish_non_exhaustive()
+    }
 }

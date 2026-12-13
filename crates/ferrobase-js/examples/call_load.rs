@@ -159,6 +159,7 @@ fn place_timings(code: &str, idle_runtimes: usize, index: usize, count: usize) -
         origin: Origin { request_id: "call-load".to_string(), caller: None, depth: 0, chain: Vec::new(), mark: None },
         limit: Duration::from_secs(60),
         job: Some("load".to_string()),
+        route: None,
     };
     let mut times = Vec::with_capacity(count);
     runtime.block_on(async {
@@ -219,6 +220,7 @@ fn begin(thread: &RuntimeThread, id: u64, index: usize) -> Receiver<CallEvent> {
         deadline: Instant::now() + Duration::from_secs(3600),
         events: events.into(),
         trace: ferrobase_js::TraceContext::capture(),
+        clock: None,
     };
     if thread.begin(call).is_err() {
         eprintln!("the runtime thread ended");

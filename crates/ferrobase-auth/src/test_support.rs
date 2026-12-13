@@ -77,9 +77,19 @@ pub struct SettingsPatch {
     pub flags: Vec<(String, String)>,
     /// The `FERROBASE_` variables of the process environment of the settings (such as a provider's client secret).
     pub env: Vec<(String, String)>,
+    /// The compiled schema of the package `app` in place of [`APP_SCHEMA`]: a test of the routes of an app gives the
+    /// collections that its server code uses.
+    pub app_schema: Option<String>,
 }
 
 impl SettingsPatch {
+    /// The patch with `schema` (compiled JSON) as the package `app`.
+    #[must_use]
+    pub fn app_schema(mut self, schema: &str) -> SettingsPatch {
+        self.app_schema = Some(schema.to_string());
+        self
+    }
+
     /// The patch with one more flag.
     #[must_use]
     pub fn set(mut self, key: &str, value: &str) -> SettingsPatch {
@@ -240,7 +250,7 @@ impl StoppedAuth {
     /// When the database does not open.
     #[must_use]
     pub fn open_database(&self) -> (Arc<Database>, TestClock) {
-        (Arc::new(open_database(self.dir.path(), &self.clock, Arc::default())), self.clock.clone())
+        (Arc::new(open_database(self.dir.path(), &self.clock, Arc::default(), &self.patch)), self.clock.clone())
     }
 
     /// Starts the server again on the directory.
@@ -390,7 +400,8 @@ impl TestAuth {
         let origin = AllowedOrigin::parse(&settings.public_origin()).expect("the public origin");
         let hub = Hub::with_config(HubConfig { allowed_origins: vec![origin], ..HubConfig::default() });
         // The commits reach the subscribed sockets, as in `serve`.
-        let database = Arc::new(open_database_with(dir.path(), &clock, user_changes.clone(), Some((cell.callback(), hub.on_commit()))));
+        let database =
+            Arc::new(open_database_with(dir.path(), &clock, user_changes.clone(), Some((cell.callback(), hub.on_commit())), &patch));
         let timer: Arc<dyn ferrobase_sync::time::Timer> = Arc::new(clock.clone());
         let process = env_key.iter().map(|key| (crate::secrets::SECRET_KEY_ENV.to_string(), key.clone())).collect();
         let env = EnvValues::new(process, Default::default());
@@ -700,6 +711,19 @@ impl TestAuth {
         Signed { access_token: text("/accessToken"), refresh_token: text("/refreshToken"), session: text("/session/id"), body }
     }
 
+    /// A new API token of `user` with `scopes` (30 days), made through R30 with a new session of the user.
+    ///
+    /// # Panics
+    ///
+    /// When the sign-in or R30 does not answer a token.
+    pub async fn api_token(&self, user: &TestUser, scopes: &[&str]) -> String {
+        let signed = self.sign_in(user).await;
+        let body = json!({"name": "a script", "scopes": scopes, "expiresInDays": 30});
+        let reply = self.http().with_bearer(&signed.access_token).post("/api/auth/tokens", &body).await;
+        assert_eq!(reply.status, 200, "the API token of the test user: {reply:?}");
+        reply.json()["token"].as_str().unwrap_or_else(|| panic!("no token: {reply:?}")).to_string()
+    }
+
     /// An impersonation session of `actor` on `target` (spec 21), written straight into `_sessions`, with its access
     /// token and no refresh token. Task 31 makes the route that starts one.
     ///
@@ -924,8 +948,8 @@ impl Drop for TestAuth {
     }
 }
 
-fn open_database(dir: &Path, clock: &TestClock, user_changes: Arc<Mutex<Vec<UserChange>>>) -> Database {
-    open_database_with(dir, clock, user_changes, None)
+fn open_database(dir: &Path, clock: &TestClock, user_changes: Arc<Mutex<Vec<UserChange>>>, patch: &SettingsPatch) -> Database {
+    open_database_with(dir, clock, user_changes, None, patch)
 }
 
 /// The callback of a [`UserChanges`] cell and the hub's `on_commit`, for a server's database.
@@ -940,11 +964,14 @@ fn open_database_with(
     clock: &TestClock,
     user_changes: Arc<Mutex<Vec<UserChange>>>,
     server: Option<ServerCallbacks>,
+    patch: &SettingsPatch,
 ) -> Database {
     let mut schema = Schema::from_compiled(&PackageName::core(), CORE_SCHEMA).expect("the core schema");
     // One app collection that each signed-in user writes, for the tests of the writes of a socket (the commit marks of
-    // impersonation, spec 21): `app/notes` with a text `title` and rules that allow each user.
-    let app = Schema::from_compiled(&PackageName::parse("app").expect("a package name"), APP_SCHEMA).expect("the app schema");
+    // impersonation, spec 21): `app/notes` with a text `title` and rules that allow each user. A patch can give the
+    // schema of the package `app` instead.
+    let app_schema = patch.app_schema.as_deref().unwrap_or(APP_SCHEMA);
+    let app = Schema::from_compiled(&PackageName::parse("app").expect("a package name"), app_schema).expect("the app schema");
     schema.merge(app).expect("the schemas merge");
     schema.validate().expect("a valid core schema");
     let (forward, on_commit) = match server {
@@ -966,8 +993,10 @@ fn open_database_with(
         ..Options::default()
     };
     let database = Database::open(&dir.join("db"), schema.clone(), options).expect("the database opens");
-    let mut statements = ferrobase_migrate::create_statements(&schema, "users").expect("the DDL of users");
-    statements.extend(ferrobase_migrate::create_statements(&schema, "app_notes").expect("the DDL of app/notes"));
+    let mut statements = Vec::new();
+    for name in schema.collections.keys() {
+        statements.extend(ferrobase_migrate::create_statements(&schema, &name.table()).expect("the DDL of a collection"));
+    }
     // Before the guard: the test stands for the migrations of `serve`.
     database
         .with_writer(move |conn| -> rusqlite::Result<()> {
@@ -1138,30 +1167,10 @@ fn dechunk(mut rest: &[u8]) -> Vec<u8> {
     body
 }
 
-/// The wall clock of the system plus an offset that a test moves (the clock of the binary `ferrobase-test`, plan
-/// Task 16). Wrap it in [`WallTimer`](ferrobase_sync::time::WallTimer) to get a timer: a relative wait stays on the
-/// monotonic clock, and a wait for a point of time ends at its next step after a move.
-#[derive(Debug, Clone, Default)]
-pub struct ShiftedClock(Arc<std::sync::atomic::AtomicI64>);
-
-impl ShiftedClock {
-    /// Moves the clock by `ms` (a negative value moves it back) and gives the new time.
-    pub fn advance(&self, ms: i64) -> i64 {
-        let offset = self.0.fetch_add(ms, Ordering::SeqCst).saturating_add(ms);
-        ferrobase_data::SystemClock.now_ms().saturating_add(offset)
-    }
-}
-
-impl ferrobase_data::Clock for ShiftedClock {
-    fn now_ms(&self) -> i64 {
-        ferrobase_data::SystemClock.now_ms().saturating_add(self.0.load(Ordering::SeqCst))
-    }
-
-    /// Sleeps in steps and reads this clock after each, as the system timer does: a move ends it at its next step.
-    fn sleep_until(&self, at_ms: i64) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
-        Box::pin(ferrobase_sync::time::wall_sleep_until(self.clone(), at_ms))
-    }
-}
+/// The shifted clock of the binary `ferrobase-test` (plan Task 16): the one type of `ferrobase-data` (ruling 36 of 3b).
+/// Wrap it in [`WallTimer`](ferrobase_sync::time::WallTimer) to get a timer: a relative wait stays on the monotonic
+/// clock, and a wait for a point of time ends at its next step after a move.
+pub use ferrobase_data::ShiftedClock;
 
 /// The test routes, with the feature `test-routes`.
 #[cfg(feature = "test-routes")]

@@ -1,5 +1,6 @@
-//! The settings of server code of `serve` (spec section 13): 25 flags, one for each line of the table, and the
-//! defaults that follow the flags that a command line gives.
+//! The settings of server code of `serve` (spec section 13): 26 flags, one for each line of the table, the 8
+//! flags of routes and of `fetch` (`RouteFlags`, which `dev` and `test-server` have too), and the defaults that follow
+//! the flags that a command line gives.
 //!
 //! The sources of a setting (auth spec 1c, section 24.1) are, in order: a flag, the process env, the `.env` file,
 //! `package.json`, the default. These settings have the first source and the last one now; [`ServerCodeFlags`] holds
@@ -10,7 +11,10 @@ use std::time::Duration;
 
 use anyhow::bail;
 use ferrobase_data::HookLimits;
-use ferrobase_js::{JobSettings, PoolSettings, RuntimeSettings};
+use ferrobase_js::{EgressSettings, JobSettings, PoolSettings, RuntimeSettings};
+use ipnet::IpNet;
+
+use crate::routes_http::RouteSettings;
 
 /// One MiB.
 const MIB: usize = 1024 * 1024;
@@ -29,6 +33,20 @@ pub const MAX_RUNTIME_QUEUE_LIMIT: usize = 1_000_000;
 pub const MAX_AFTER_HOOK_BACKLOG: usize = 10_000_000;
 /// The largest `--job-concurrency`, also as a default that follows the shared threads (the permits of a semaphore).
 pub const MAX_JOB_CONCURRENCY: usize = 100_000;
+/// The largest `--route-calls`, also as a default that follows the places.
+pub const MAX_ROUTE_CALLS: usize = 1_000_000;
+/// The largest `--route-wait-ms`: 1 minute (a client stops waiting long before).
+pub const MAX_ROUTE_WAIT_MS: u64 = 60_000;
+/// The largest `--route-body-limit-mb`: the body of a route that is not a `stream` route is held in memory.
+pub const MAX_ROUTE_BODY_LIMIT_MB: usize = 256;
+/// The largest `--route-stream-limit-mb`: 1 TiB.
+pub const MAX_ROUTE_STREAM_LIMIT_MB: usize = 1_048_576;
+/// The largest `--route-stream-limit-ms`: 1 day.
+pub const MAX_ROUTE_STREAM_LIMIT_MS: u64 = 86_400_000;
+/// The largest `--fetch-calls`.
+pub const MAX_FETCH_CALLS: usize = 1000;
+/// The largest `--fetch-connections`.
+pub const MAX_FETCH_CONNECTIONS: usize = 100_000;
 
 /// Each limit and setting of server code (spec section 13), in the order of its table. It is not named
 /// `RuntimeSettings`: `ferrobase_js::RuntimeSettings` (the limits of one runtime) has that name (E11).
@@ -67,6 +85,8 @@ pub struct ServerCodeSettings {
     pub call_limit: Duration,
     /// `--transaction-limit-ms`: `db.transaction`, 1 s.
     pub transaction_limit: Duration,
+    /// `--migration-step-limit-ms`: one call of the data step of a migration, `up` or `down`, 10 min.
+    pub migration_step_limit: Duration,
     /// `--hook-depth`: the deepest hook chain, 8.
     pub hook_depth: u8,
     /// `--runtime-queue-limit`: the write sessions that can wait, 1,000.
@@ -85,6 +105,22 @@ pub struct ServerCodeSettings {
     pub job_retry_max: Duration,
     /// `--failed-job-retention-days`: how long a failed job is kept, 7 days.
     pub failed_job_retention: Duration,
+    /// `--route-calls`: the route calls at one time, half of the places of the shared threads, at least 1.
+    pub route_calls: usize,
+    /// `--route-wait-ms`: the wait of a route call for a place, 5 s.
+    pub route_wait: Duration,
+    /// `--route-body-limit-mb`: the body of a route that is not a `stream` route, 1 MiB.
+    pub route_body_limit_mb: usize,
+    /// `--route-stream-limit-mb`: the body of a `stream` route, 1,024 MiB.
+    pub route_stream_limit_mb: usize,
+    /// `--route-stream-limit-ms`: the call limit of a `stream` route, 10 min.
+    pub route_stream_limit: Duration,
+    /// `--fetch-allow-cidr`: the ranges that `fetch` may reach though they are not public, none.
+    pub fetch_allow_cidr: Vec<IpNet>,
+    /// `--fetch-calls`: the fetches in flight for one call, 8.
+    pub fetch_calls: usize,
+    /// `--fetch-connections`: the fetch connections in the process, 256.
+    pub fetch_connections: usize,
 }
 
 impl Default for ServerCodeSettings {
@@ -113,9 +149,47 @@ impl ServerCodeSettings {
             server_sessions: self.server_sessions,
             after_backlog: self.after_hook_backlog,
             after_calls: self.after_hook_concurrency,
+            route_calls: self.route_calls,
             // The guards read `guard` (one op) and `transaction` (one batch).
             guard_limits: self.hooks(),
+            egress: self.egress(),
         }
+    }
+
+    /// The limits of the HTTP side of routes.
+    #[must_use]
+    pub fn routes(&self) -> RouteSettings {
+        let bytes = |mb: usize| u64::try_from(mb.saturating_mul(MIB)).unwrap_or(u64::MAX);
+        let mut routes = RouteSettings::standard(self.call_limit);
+        routes.body_limit = bytes(self.route_body_limit_mb);
+        routes.stream_limit = bytes(self.route_stream_limit_mb);
+        routes.limits.stream_call = self.route_stream_limit;
+        routes.limits.wait = self.route_wait;
+        routes
+    }
+
+    /// Each range of `--fetch-allow-cidr` with what it reaches of loopback, link-local and cloud metadata addresses
+    /// (each kind one time for a range). The start warns for each.
+    #[must_use]
+    pub fn sensitive_ranges(&self) -> Vec<(IpNet, &'static str)> {
+        let mut found = Vec::new();
+        for range in &self.fetch_allow_cidr {
+            let mut kinds: Vec<&'static str> = Vec::new();
+            for (text, what) in SENSITIVE_ADDRESSES {
+                let Ok(sensitive) = text.parse::<IpNet>() else { continue };
+                if (range.contains(&sensitive) || sensitive.contains(range)) && !kinds.contains(&what) {
+                    kinds.push(what);
+                }
+            }
+            found.extend(kinds.into_iter().map(|what| (*range, what)));
+        }
+        found
+    }
+
+    /// The limits of `fetch`.
+    #[must_use]
+    pub fn egress(&self) -> EgressSettings {
+        EgressSettings::new(self.fetch_allow_cidr.clone(), self.fetch_calls, self.fetch_connections)
     }
 
     /// The limits of the hooks of the writer, and the hook depth.
@@ -200,6 +274,10 @@ pub struct ServerCodeFlags {
     /// A `db.transaction` of server code, in ms (default 1000).
     #[arg(long, value_name = "MS", value_parser = millis())]
     pub transaction_limit_ms: Option<u64>,
+    /// One call of the data step of a migration (`up` or `down`), in ms (default 600000). A step that runs longer fails
+    /// the start, and its migration rolls back.
+    #[arg(long, value_name = "MS", value_parser = millis())]
+    pub migration_step_limit_ms: Option<u64>,
     /// The deepest chain of hooks that write (default 8).
     #[arg(long, value_name = "N", value_parser = clap::value_parser!(u8).range(1..))]
     pub hook_depth: Option<u8>,
@@ -227,6 +305,77 @@ pub struct ServerCodeFlags {
     /// How long a failed job is kept, in days (default 7).
     #[arg(long, value_name = "DAYS", value_parser = clap::value_parser!(u32).range(1..))]
     pub failed_job_retention_days: Option<u32>,
+    /// The flags of routes and of `fetch`, which `dev` and `test-server` have too.
+    #[command(flatten)]
+    pub routes: RouteFlags,
+}
+
+/// The flags of routes and of `fetch` (plan 3b, ruling 33). A flag that a command line does not give is `None` (the
+/// default follows the other settings), and the list of `--fetch-allow-cidr` is empty.
+#[derive(Debug, Clone, Default, clap::Args)]
+pub struct RouteFlags {
+    /// The route calls at one time (default: half of the places of the shared threads, at least 1; at most 1000000).
+    #[arg(long, value_name = "N", value_parser = count())]
+    pub route_calls: Option<usize>,
+    /// The longest wait of a route call for a place, in ms (default 5000; at most 60000). Then the answer is 503.
+    #[arg(long, value_name = "MS", value_parser = millis())]
+    pub route_wait_ms: Option<u64>,
+    /// The largest body of a route that is not a `stream` route, in MiB (default 1; at most 256).
+    #[arg(long, value_name = "MB", value_parser = count())]
+    pub route_body_limit_mb: Option<usize>,
+    /// The largest body of a `stream` route, in MiB (default 1024; at most 1048576).
+    #[arg(long, value_name = "MB", value_parser = count())]
+    pub route_stream_limit_mb: Option<usize>,
+    /// The call limit of a `stream` route, in ms (default 600000; at most 86400000).
+    #[arg(long, value_name = "MS", value_parser = millis())]
+    pub route_stream_limit_ms: Option<u64>,
+    /// A range of addresses (CIDR, for example 10.0.0.0/8) that `fetch` may reach though it is not public. Give the
+    /// flag again for each range (default: none).
+    #[arg(long, value_name = "CIDR", value_parser = cidr())]
+    pub fetch_allow_cidr: Vec<IpNet>,
+    /// The fetches in flight for one call (default 8; at most 1000).
+    #[arg(long, value_name = "N", value_parser = count())]
+    pub fetch_calls: Option<usize>,
+    /// The fetch connections in the process (default 256; at most 100000).
+    #[arg(long, value_name = "N", value_parser = count())]
+    pub fetch_connections: Option<usize>,
+}
+
+impl RouteFlags {
+    /// The settings of a command (`dev`, `test-server`) that has these flags and no others of server code.
+    ///
+    /// # Errors
+    ///
+    /// A given value above its largest value.
+    pub fn settings(self) -> anyhow::Result<ServerCodeSettings> {
+        ServerCodeFlags { routes: self, ..ServerCodeFlags::default() }.settings()
+    }
+}
+
+/// The addresses that a range of `--fetch-allow-cidr` must not open by chance, with their kind: server code that reaches
+/// them can read the secrets of the host (the metadata service gives the credentials of the machine).
+const SENSITIVE_ADDRESSES: [(&str, &str); 7] = [
+    ("127.0.0.0/8", "loopback"),
+    ("::1/128", "loopback"),
+    ("169.254.0.0/16", "link-local"),
+    ("fe80::/10", "link-local"),
+    ("169.254.169.254/32", "cloud metadata"),
+    ("100.100.100.200/32", "cloud metadata"),
+    ("fd00:ec2::254/128", "cloud metadata"),
+];
+
+/// The parser of a range: `<address>/<prefix length>`. A prefix of 0 bits (`0.0.0.0/0`, `::/0`) opens each address, so the
+/// parser refuses it.
+fn cidr() -> impl Fn(&str) -> Result<IpNet, String> + Clone + Send + Sync + 'static {
+    |text| {
+        let range = text
+            .parse::<IpNet>()
+            .map_err(|_| format!("`{text}` is not a range of addresses: write it as <address>/<bits>, for example 10.0.0.0/8"))?;
+        if range.prefix_len() == 0 {
+            return Err(format!("`{text}` opens every address, also loopback and the metadata service: name the ranges that you need"));
+        }
+        Ok(range)
+    }
 }
 
 /// The parser of a size or a count: at least 1.
@@ -275,8 +424,24 @@ impl ServerCodeFlags {
             ("--runtime-queue-limit", self.runtime_queue_limit, MAX_RUNTIME_QUEUE_LIMIT),
             ("--after-hook-backlog", self.after_hook_backlog, MAX_AFTER_HOOK_BACKLOG),
             ("--job-concurrency", self.job_concurrency, MAX_JOB_CONCURRENCY),
+            ("--route-calls", self.routes.route_calls, MAX_ROUTE_CALLS),
+            ("--route-body-limit-mb", self.routes.route_body_limit_mb, MAX_ROUTE_BODY_LIMIT_MB),
+            ("--route-stream-limit-mb", self.routes.route_stream_limit_mb, MAX_ROUTE_STREAM_LIMIT_MB),
+            ("--fetch-calls", self.routes.fetch_calls, MAX_FETCH_CALLS),
+            ("--fetch-connections", self.routes.fetch_connections, MAX_FETCH_CONNECTIONS),
         ];
         for (flag, value, largest) in counts {
+            if let Some(value) = value
+                && value > largest
+            {
+                bail!("{flag} ({value}) is above its largest value, {largest}");
+            }
+        }
+        let times = [
+            ("--route-wait-ms", self.routes.route_wait_ms, MAX_ROUTE_WAIT_MS),
+            ("--route-stream-limit-ms", self.routes.route_stream_limit_ms, MAX_ROUTE_STREAM_LIMIT_MS),
+        ];
+        for (flag, value, largest) in times {
             if let Some(value) = value
                 && value > largest
             {
@@ -305,6 +470,7 @@ impl ServerCodeFlags {
         let shared_thread_memory_mb = self.shared_thread_memory_mb.unwrap_or(2048);
         let places = shared_thread_memory_mb.checked_div(shared_call_memory_mb).unwrap_or(0);
         let ms = |given: Option<u64>, default: u64| Duration::from_millis(given.unwrap_or(default));
+        let routes = &self.routes;
         ServerCodeSettings {
             write_runtimes,
             shared_threads,
@@ -324,6 +490,7 @@ impl ServerCodeFlags {
             guard_limit: ms(self.guard_limit_ms, 100),
             call_limit: ms(self.call_limit_ms, 10_000),
             transaction_limit: ms(self.transaction_limit_ms, 1000),
+            migration_step_limit: ms(self.migration_step_limit_ms, 600_000),
             hook_depth: self.hook_depth.unwrap_or(8),
             runtime_queue_limit: self.runtime_queue_limit.unwrap_or(1000),
             runtime_queue_wait: ms(self.runtime_queue_wait_ms, 5000),
@@ -333,6 +500,14 @@ impl ServerCodeFlags {
             job_retry_base: ms(self.job_retry_base_ms, 10_000),
             job_retry_max: ms(self.job_retry_max_ms, 3_600_000),
             failed_job_retention: Duration::from_secs(u64::from(self.failed_job_retention_days.unwrap_or(7)) * 24 * 3600),
+            route_calls: routes.route_calls.unwrap_or_else(|| (shared_threads.saturating_mul(places) / 2).clamp(1, MAX_ROUTE_CALLS)),
+            route_wait: ms(routes.route_wait_ms, 5000),
+            route_body_limit_mb: routes.route_body_limit_mb.unwrap_or(1),
+            route_stream_limit_mb: routes.route_stream_limit_mb.unwrap_or(1024),
+            route_stream_limit: ms(routes.route_stream_limit_ms, 600_000),
+            fetch_allow_cidr: routes.fetch_allow_cidr.clone(),
+            fetch_calls: routes.fetch_calls.unwrap_or(8),
+            fetch_connections: routes.fetch_connections.unwrap_or(256),
         }
     }
 }

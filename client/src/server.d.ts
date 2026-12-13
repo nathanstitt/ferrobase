@@ -2,6 +2,9 @@
 // at run time; it does not exist on disk. An app gets these declarations through its generated
 // `<app>/server/ferrobase-env.d.ts`, which references `@ferrobase/client/server` and fills `Schemas`.
 //
+// The routes use the classes `Request` and `Response`, which this file does not declare: they come from the TypeScript
+// library of the app (`"lib": ["DOM"]`). An app with no DOM library declares both classes itself.
+//
 // The builder functions of a filter are not in this module: they come from `@ferrobase/client/filter`, and the field
 // references of each collection come from the generated `<app>/server/ferrobase-fields.ts` (spec section 6.10).
 
@@ -35,8 +38,13 @@ declare module 'ferrobase:server' {
     type Specs<A extends Address> = FieldsOf<Handle<A>>
     type IsJson<S> = KindOf<S> extends 'json' ? true : false
 
-    /** The record of a collection, as the database returns it: `id`, each field, and the read-only `_version`. */
-    export type Rec<A extends Address> = InferRow<Handle<A>> & { readonly _version: number }
+    /**
+     * The record of a collection, as the database returns it: `id`, each field, and the read-only `_version`. A record of
+     * `db.find` with `expand` also has `expand`: the related records that the reader may see, by the last segment of each
+     * path. A forward relation gives the record (the key is missing when the link is null or its target is hidden); a back
+     * relation (`comments_via_note`) gives a list. A related record has its own `expand` for the paths below it.
+     */
+    export type Rec<A extends Address> = InferRow<Handle<A>> & { readonly _version: number; readonly expand?: Record<string, unknown> }
 
     /** A record to create: a field with a default, and a field that is not required, can be left out; `id` too. */
     export type New<A extends Address> = Omit<InferInsert<Handle<A>>, 'id'> & { id?: string }
@@ -114,7 +122,39 @@ declare module 'ferrobase:server' {
 
     export interface ReadDb {
         get<A extends Address>(collection: A, id: string): Promise<Rec<A> | null>
-        find<A extends Address>(collection: A, query?: { readonly where?: Where<NoInfer<A>>; readonly orderBy?: OrderBy<NoInfer<A>>; readonly limit?: number }): Promise<Rec<A>[]>
+        find<A extends Address>(
+            collection: A,
+            query?: {
+                readonly where?: Where<NoInfer<A>>
+                readonly orderBy?: OrderBy<NoInfer<A>>
+                readonly limit?: number
+                /** 1 to 16 relation paths, as a subscription's `expand`, such as `author` or `comments_via_note.author`. */
+                readonly expand?: readonly string[]
+            }
+        ): Promise<Rec<A>[]>
+    }
+    /** The function of a measure of `db.aggregate`. */
+    export type AggregateFn = 'count' | 'sum' | 'avg' | 'min' | 'max'
+    /** One measure: `count` with no `field` counts rows. `as` names its value in each group. */
+    export interface Measure<A extends Address> {
+        readonly fn: AggregateFn
+        readonly field?: FieldName<A>
+        readonly as: string
+    }
+    /** One group of an aggregate: the value of each `groupBy` field in order, and each measure's value by its `as`. */
+    export interface AggregateGroup {
+        readonly group: readonly (string | number | boolean | null)[]
+        readonly values: { readonly [measure: string]: string | number | boolean | null }
+    }
+    export interface AggregateDb {
+        /**
+         * The groups of the rows that the reader may see (the same groups as an `agg` frame of the same user), in key order.
+         * With no `groupBy`, one group with `group: []`. 0 to 2 group fields and 1 to 8 measures; no field with a field read rule.
+         */
+        aggregate<A extends Address>(
+            collection: A,
+            query: { readonly where?: Where<NoInfer<A>>; readonly groupBy?: readonly FieldName<NoInfer<A>>[]; readonly measures: readonly Measure<NoInfer<A>>[] }
+        ): Promise<AggregateGroup[]>
     }
     /**
      * The options of a write. `key` is the own write key of a write of a job run (spec section 11.4): 16 to 64
@@ -125,7 +165,7 @@ declare module 'ferrobase:server' {
     export interface WriteOptions {
         readonly key?: string
     }
-    export interface UserDb extends ReadDb {
+    export interface UserDb extends ReadDb, AggregateDb {
         create<A extends Address>(collection: A, record: New<NoInfer<A>>, options?: WriteOptions): Promise<Rec<A>>
         update<A extends Address>(collection: A, id: string, set: Partial<New<NoInfer<A>>>, options?: WriteOptions): Promise<Rec<A>>
         delete<A extends Address>(collection: A, id: string, options?: WriteOptions): Promise<void>
@@ -222,6 +262,36 @@ declare module 'ferrobase:server' {
         readonly db: Db
     }
 
+    /**
+     * The context of a data step of a migration. A step has `sql` only: no `db`, no `kv`, no `jobs.enqueue`, no
+     * `fetch`, no timers. The record API checks the current schema, which the migration does not have yet.
+     */
+    export interface DataStepContext {
+        /**
+         * One statement on the connection of the migration, in its one transaction, with foreign keys off. It writes as the
+         * SQL of the migration does: no change feed, no `_seq`, no `_version` raise. No DDL (the `.sql` file does that),
+         * no table of the server (`_` and `sqlite_`).
+         */
+        sql<R = Record<string, unknown>>(text: TemplateStringsArray, ...values: SqlValue[]): Promise<R[]>
+        readonly log: typeof log
+        newId(): string
+        /** The package of the migration, such as `notes`. */
+        readonly package: string
+        /** The file of the migration without `.sql`, such as `0002_titles`. */
+        readonly migration: string
+    }
+
+    /**
+     * The default export of `packages/<package>/migrations/NNNN_<name>.data.ts`: it runs right after the SQL of
+     * `NNNN_<name>.sql`, in the same transaction. A throw, a timeout (`--migration-step-limit-ms`) or an out of memory
+     * rolls the whole start back. `down` runs before the SQL down section in `migrate down`; with no `down`, the
+     * migration cannot be reversed.
+     */
+    export interface DataStep {
+        up(ctx: DataStepContext): Promise<void> | void
+        down?(ctx: DataStepContext): Promise<void> | void
+    }
+
     type Run<C> = (context: C) => void | Promise<void>
 
     /** The registration of hooks. It works only while the entry module loads. The collection alone gives `A`. */
@@ -242,6 +312,139 @@ declare module 'ferrobase:server' {
     export const jobs: {
         define<P = unknown>(name: string, run: Run<JobContext<P>>, options?: { readonly attempts?: number }): void
         enqueue(name: string, payload: unknown, options?: { readonly delay?: number; readonly key?: string }): Promise<string>
+    }
+
+    /**
+     * Schedules: `schedule` works only while the entry module loads. `spec` has five fields (minute, hour, day of the
+     * month, month, day of the week) in UTC, each one `*`, a number, a range `a-b`, a list `a,b`, or a step `/s` after `*`
+     * or a range; months are 1-12 or `jan`-`dec`, days of the week 0-7 (0 and 7 are Sunday) or `sun`-`sat`; when both day
+     * fields are not `*`, a day matches either. `name` is unique in the bundle (`[a-z][a-z0-9_.:-]*`, at most 64 bytes); `job`
+     * names a job of `jobs.define`. A run enqueues that job with the payload. A run that a stop of the server missed is
+     * enqueued one time, not once for each missed run, and a run is a job: it can happen twice (at least once).
+     */
+    export const cron: {
+        schedule<P>(name: string, spec: string, job: string, options?: { readonly payload?: P }): void
+    }
+
+    /**
+     * The context of a route. `user` is the signed-in user; a route with `{ public: true }` also takes a request with none, so
+     * its `user` can be null. `db` reads and writes with the rules of `user`; `admin.db` has full authority. `params` has the
+     * decoded value of each `:name` and `*name` of the path (a rest is its segments joined with `/`); `route` is the pattern.
+     */
+    export interface RouteContext<Public extends boolean = false> {
+        readonly user: Public extends true ? User | null : User
+        readonly db: UserDb & ReadDb
+        readonly admin: { readonly db: Db }
+        readonly params: Readonly<Record<string, string>>
+        readonly route: string
+    }
+    /** A route function: it answers with a WinterTC `Response`; any other result is a server error (500). */
+    export type RouteFunction<Public extends boolean = false> = (request: Request, ctx: RouteContext<Public>) => Response | Promise<Response>
+    /** The options of a route: `public` takes a request with no user; `stream` reads a body of up to 1 GiB as a stream. */
+    export interface RouteOptions<Public extends boolean = boolean> {
+        readonly public?: Public
+        readonly stream?: boolean
+    }
+    /** One registration function: the type of `ctx.user` follows the literal `public` option (no option is `User`). */
+    export interface RouteRegistration {
+        (path: string, run: RouteFunction<true>, options: RouteOptions<true> & { readonly public: true }): void
+        (path: string, run: RouteFunction<false>, options?: RouteOptions<false>): void
+        (path: string, run: RouteFunction<boolean>, options: RouteOptions<boolean>): void
+    }
+    /**
+     * Routes below `/api/app`: they work only while the entry module loads. `path` is `/` and segments joined with `/`: a
+     * literal (1 to 64 characters of `[A-Za-z0-9._~-]`), `:name`, and a last `*name` (the rest, one segment or more); a name is
+     * `[a-z][A-Za-z0-9_]*`; a trailing `/` is refused. A literal wins over `:name`, which wins over `*name`. Two routes of one
+     * method and one shape (`/notes/:id` and `/notes/:key`) refuse the bundle. A `GET` route serves `HEAD` too.
+     */
+    export const routes: {
+        get: RouteRegistration
+        post: RouteRegistration
+        put: RouteRegistration
+        patch: RouteRegistration
+        delete: RouteRegistration
+    }
+
+    /**
+     * The key-value store of the package. A key is 1 to 512 bytes of UTF-8; a value is JSON of at most 64 KiB. In a hook or
+     * in `db.transaction` a set or a delete is part of the transaction; outside, it is its own small write. A guard cannot
+     * use it (`unavailable_here`).
+     */
+    export const kv: {
+        /** The value of `key`, or null when no live row has it. */
+        get<T = unknown>(key: string): Promise<T | null>
+        /**
+         * Sets the value of `key`; true when it set. `ttl` is in milliseconds, 1 to 30 days. With `ifAbsent` the row is set
+         * only when no live row has the key (an expired row counts as absent).
+         */
+        set(key: string, value: unknown, options?: { readonly ttl?: number; readonly ifAbsent?: boolean }): Promise<boolean>
+        /** Deletes the row of `key`; true when a live row was deleted. */
+        delete(key: string): Promise<boolean>
+        /**
+         * A page of the live rows whose key starts with `prefix` and sorts after `after`, in key order; `limit` is 1 to 1,000
+         * (the default). A page stops once its keys and values hold 4 MiB (it has at least one row): then, or when `limit`
+         * ended it with rows left, `more` is true and `cursor` (the last key) is the `after` of the next page.
+         */
+        list<T = unknown>(options?: {
+            readonly prefix?: string
+            readonly after?: string
+            readonly limit?: number
+        }): Promise<{ key: string; value: T }[] & { readonly more: boolean; readonly cursor: string | null }>
+    }
+
+    /**
+     * Signed tokens for public routes: stateless (no table), so a token cannot be revoked before its end; a use that must be
+     * revocable is a code (`codes`). The token is HMAC-SHA-256 signed with a key that the server holds and that server code
+     * never sees. They work in a route, a job, a hook and `db.transaction`; not in a guard and not while the module loads
+     * (`unavailable_here`). On a server that has no key, each throws `unavailable_here`. A master key rotation or a secrets
+     * reset makes each token invalid (`invalid_token`).
+     */
+    export const tokens: {
+        /**
+         * The text of a signed token. `purpose` is 1 to 64 characters of `a-z 0-9 _ . : -`; `subject` is 1 to 256 bytes of
+         * UTF-8; `data` is JSON of at most 2 KiB (default null); `ttl` is in milliseconds, 1 second to 30 days. A value out of
+         * its limit is a `TypeError`. The text is at most 4 KiB.
+         */
+        sign(options: {
+            readonly purpose: string
+            readonly subject: string
+            readonly data?: unknown
+            readonly ttl: number
+        }): Promise<string>
+        /**
+         * What a token holds, when `text` is a token of this server, of `purpose`, that has not ended. It throws a
+         * `FerrobaseError` `invalid_token` (one fixed message, whatever the cause: the text, the MAC or the purpose) or
+         * `token_expired`. `expiresAt` is the end of the token in milliseconds since the Unix epoch.
+         */
+        verify<T = unknown>(text: string, options: { readonly purpose: string }): Promise<{ subject: string; data: T; expiresAt: number }>
+    }
+
+    /**
+     * One-time codes for public routes (a code that an e-mail or a message carries): the server keeps a keyed hash, never the
+     * code. A code works one time, ends after 5 wrong tries, and ends at its `ttl`. They work outside `db.transaction` only:
+     * in a transaction, a hook, a guard and while the module loads they throw `unavailable_here` (a code is not part of a
+     * record write). On a server that has no key, each throws `unavailable_here`. A master key rotation or a secrets reset
+     * makes each live code invalid (`invalid_code`); a code that was issued while the rotation committed can be dead when it
+     * is given out.
+     */
+    export const codes: {
+        /**
+         * Makes a code. `id` names it (a ULID: send it with the code); `code` is the digits, to give to the person. `ttl` is
+         * in milliseconds, 1 second to 1 hour; `digits` is 6 to 10 (6 when it is not given); `purpose` and `subject` are as
+         * for `tokens.sign`. A value out of its limit is a `TypeError`.
+         */
+        issue(options: {
+            readonly purpose: string
+            readonly subject: string
+            readonly ttl: number
+            readonly digits?: number
+        }): Promise<{ id: string; code: string }>
+        /**
+         * The `subject` of the code, and the code is used. It throws a `FerrobaseError` `invalid_code` (one fixed message) for
+         * each other case: no such `id`, another `purpose`, a wrong `code`, a used, ended or expired code, and a `code` that
+         * is not 6 to 10 digits.
+         */
+        redeem(options: { readonly id: string; readonly code: string; readonly purpose: string }): Promise<string>
     }
 
     /** The database with full authority. */

@@ -17,14 +17,14 @@ use crate::{
     authority::{Authority, check_on},
     capture::has_net_change,
     database::{
-        Batch, Begun, Database, Deadline, Feed, Keyed, Op, Place, QueryError, Tools, WriteClaim, WriteError, WriterCommand, Writing, apply,
-        begin_batch, finish_batch, log_slow, run_before_commit, store_keyed_refusal, store_unchanged, stored_key, transaction_gone,
-        write_storage,
+        Batch, Begun, Database, Deadline, Feed, Keyed, Op, Place, QueryError, Tools, WriteClaim, WriteError, WriterCommand, Writing,
+        aggregate_on, apply, begin_batch, finish_batch, log_slow, run_before_commit, store_keyed_refusal, store_unchanged, stored_key,
+        transaction_gone, write_storage,
     },
     names::CollectionName,
     raw_sql::{RawFailure, SqlValue, raw_on_writer},
     scalar::User,
-    server_read::{find_on, get_on},
+    server_read::{expanded_on, find_on, get_on},
     session::{DbError, HookSession, Limit, Origin, TxReply, TxRequest, TxServer},
 };
 
@@ -85,12 +85,15 @@ impl<'s, 'a, 'f> TxScope<'s, 'a, 'f> {
                 Some(unavailable("a guard cannot write: its database handle is the caller's view"))
             }
             TxRequest::Enqueue(_) => Some(unavailable("jobs.enqueue does not work in a guard: a guard reads only")),
+            TxRequest::Kv(_) => Some(unavailable("a guard reads the request; it cannot read or change KV")),
             // Raw SQL needs full authority (spec section 6.5); a guard's handle is the caller's view.
             TxRequest::Sql { .. } => Some(unavailable("a guard cannot run raw SQL: its database handle is the caller's view")),
-            TxRequest::Get { authority, .. } | TxRequest::Find { authority, .. } if !as_caller(authority) => {
+            TxRequest::Get { authority, .. } | TxRequest::Find { authority, .. } | TxRequest::Aggregate { authority, .. }
+                if !as_caller(authority) =>
+            {
                 Some(unavailable("a guard reads only as its caller: use the caller's view"))
             }
-            TxRequest::Get { .. } | TxRequest::Find { .. } | TxRequest::Check { .. } => None,
+            TxRequest::Get { .. } | TxRequest::Find { .. } | TxRequest::Aggregate { .. } | TxRequest::Check { .. } => None,
         }
     }
 
@@ -116,9 +119,20 @@ impl<'s, 'a, 'f> TxScope<'s, 'a, 'f> {
                 Ok(record) => TxReply::Record(record),
                 Err(error) => self.read_failure(error),
             },
-            TxRequest::Find { authority, collection, filter, order, limit } => {
-                match find_on(conn, schema, &authority, &collection, filter.as_ref(), &order, limit) {
+            TxRequest::Find { authority, collection, filter, order, limit, expand } => {
+                let found = find_on(conn, schema, &authority, &collection, filter.as_ref(), &order, limit);
+                let found = match &expand {
+                    Some(plan) => found.and_then(|rows| expanded_on(conn, schema, &authority, &collection, rows, plan)),
+                    None => found,
+                };
+                match found {
                     Ok(records) => TxReply::Records(records),
+                    Err(error) => self.read_failure(error),
+                }
+            }
+            TxRequest::Aggregate { authority, collection, filter, query } => {
+                match aggregate_on(conn, schema, &authority, &collection, filter.as_ref(), &query) {
+                    Ok(groups) => TxReply::Groups(groups),
                     Err(error) => self.read_failure(error),
                 }
             }
@@ -131,6 +145,7 @@ impl<'s, 'a, 'f> TxScope<'s, 'a, 'f> {
             TxRequest::Write { authority, ops } => self.write(&authority, ops, session),
             TxRequest::Sql { text, params } => self.raw(&text, &params),
             TxRequest::Enqueue(job) => self.enqueue(&job),
+            TxRequest::Kv(op) => self.kv(&op),
             // The explicit transaction handles its own end before it calls `serve`: only a hook comes here.
             TxRequest::Commit { .. } | TxRequest::Rollback => unavailable("a hook cannot commit or roll back the transaction of its write"),
         }
@@ -154,6 +169,7 @@ impl<'s, 'a, 'f> TxScope<'s, 'a, 'f> {
         let start = self.w.feed.capture.recorded();
         // The jobs that the hooks of this write enqueue are undone with the savepoint, so their count is too.
         let jobs_before = self.w.batch.jobs_added;
+        let kv_before = self.w.batch.kv_written;
         if let Err(error) = self.w.conn.execute_batch(&format!("SAVEPOINT {NESTED}")) {
             return self.fail(write_storage(error));
         }
@@ -192,6 +208,7 @@ impl<'s, 'a, 'f> TxScope<'s, 'a, 'f> {
         // The capture forgets the changes that the savepoint undid, so that the commit does not send them.
         self.w.feed.capture.truncate(start);
         self.w.batch.jobs_added = jobs_before;
+        self.w.batch.kv_written = kv_before;
         self.w.batch.deleted.read = self.w.batch.deleted.read.min(start);
         if error.is_decided() { TxReply::Failed(DbError::from(&error)) } else { self.fail(error) }
     }
@@ -225,6 +242,24 @@ impl<'s, 'a, 'f> TxScope<'s, 'a, 'f> {
                     self.w.batch.jobs_added += 1;
                 }
                 TxReply::Enqueued(enqueued.id)
+            }
+            Err(error) if error.code == "storage" => self.fail(WriteError::Storage(error.message)),
+            Err(error) => TxReply::Failed(error),
+        }
+    }
+
+    /// A KV operation on the transaction (ruling 20): a set or a delete is part of it and counts in `Batch::kv_written`, so
+    /// the transaction commits for it. A refusal (a limit) leaves the transaction usable; a failure of SQLite is fatal.
+    fn kv(&mut self, op: &crate::kv::KvOp) -> TxReply {
+        let now = self.w.clock.now_ms();
+        match crate::kv::apply_on(self.w.conn, op, now) {
+            Ok(answer) => {
+                // A set that did not set and a delete that found no live row changed nothing: they are no change of the
+                // transaction.
+                if matches!(answer, crate::kv::KvAnswer::Set(true) | crate::kv::KvAnswer::Deleted(true)) {
+                    self.w.batch.kv_written += 1;
+                }
+                TxReply::Kv(answer)
             }
             Err(error) if error.code == "storage" => self.fail(WriteError::Storage(error.message)),
             Err(error) => TxReply::Failed(error),
@@ -685,7 +720,14 @@ mod tests {
         let tx = begin(&db);
         assert!(matches!(tx.request(TxRequest::Write { authority: Authority::Full, ops: vec![note("own")] }), TxReply::Written(_)));
         let waiting: Vec<_> = ["w1", "w2", "w3"].into_iter().map(|id| queued(&db, id)).collect();
-        let find = || TxRequest::Find { authority: Authority::Full, collection: notes(), filter: None, order: Vec::new(), limit: None };
+        let find = || TxRequest::Find {
+            authority: Authority::Full,
+            collection: notes(),
+            filter: None,
+            order: Vec::new(),
+            limit: None,
+            expand: None,
+        };
         assert_eq!(titles(tx.request(find())), vec![Value::Text("own".into())], "no queued write ran inside the transaction");
         let TxReply::Committed(seq) = tx.request(TxRequest::Commit { key: None }) else { panic!("the commit fails") };
         let seqs: Vec<u64> = waiting.into_iter().map(|answer| answer.recv_timeout(HANG_GUARD).unwrap().unwrap().seq).collect();

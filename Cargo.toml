@@ -81,6 +81,10 @@ walkdir = "2"
 clap = { version = "4", features = ["derive"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+# The crates of the Web Crypto globals and of `fetch` (part 3b); the other lines are the lines of part 1c (fact F43).
+aes-gcm = "0.11.1"
+bytes = "1"
+http-body-util = "0.1"
 # `zeroize`: a hash state, also the two states of an HMAC key in ferrobase-auth, is erased on drop.
 sha2 = { version = "0.11", features = ["zeroize"] }
 # Password hashing of the auth crate: Argon2id (part 1c, spec section 13).
@@ -114,7 +118,7 @@ miniz_oxide = "0.9"
 idna = "=1.1.0"
 # The HTTPS client of the auth crate for the providers (part 1c, spec section 20; fact B18). Redirects are turned off in
 # the code; the time limit is the auth crate's timer, not a reqwest timeout.
-reqwest = { version = "=0.13.5", default-features = false, features = ["rustls", "json", "form"] }
+reqwest = { version = "=0.13.5", default-features = false, features = ["rustls", "json", "form", "stream"] }
 # The ID token checks of the auth crate (part 1c, spec section 20.3; fact B18): RS256, PS256, ES256 and EdDSA with the
 # RustCrypto crates, and the JWK sets of the providers.
 jsonwebtoken = { version = "=12.0.0", default-features = false, features = ["rust_crypto"] }

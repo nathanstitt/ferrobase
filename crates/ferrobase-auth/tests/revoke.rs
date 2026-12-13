@@ -230,7 +230,7 @@ async fn revoke_limits() {
 /// with the same token gets the new role, and `resumed` is false (the fingerprint has the role).
 #[tokio::test]
 async fn control_role_change_reconnects() {
-    let mut scene = Scene::start(SettingsPatch::default()).await;
+    let mut scene = Scene::start(SettingsPatch::default().set("auth.roles", "admin,member")).await;
     let changed = scene.auth.control(&json!({"v": 1, "op": "user.set_role", "args": {"user": scene.a.id, "role": "admin"}})).await;
     assert_eq!(changed["ok"], true, "{changed}");
     assert_revoked(&mut scene, a1, 4004, false).await;
@@ -587,7 +587,7 @@ async fn a_revoke_between_the_read_and_the_join_refuses_the_hello() {
 /// the session again, and `ready` has the new role.
 #[tokio::test]
 async fn a_role_change_between_the_read_and_the_join_gives_the_new_role() {
-    let auth = TestAuth::start(SettingsPatch::default()).await;
+    let auth = TestAuth::start(SettingsPatch::default().set("auth.roles", "admin,member")).await;
     let user = auth.make_user("member").await;
     let signed = auth.sign_in(&user).await;
     // An open socket of the user: its 4004 shows that the role change reached the hub (on the worker of the changes).

@@ -596,6 +596,109 @@ async fn node_env_is_production_and_each_form_of_a_builtin_import_fails() {
     }
 }
 
+const STEP_FILE: &str = "packages/notes/migrations/0002_titles.data.ts";
+
+/// A data step with the text `step`, and a server module that registers a job.
+fn app_with_a_data_step(step: &str) -> tempfile::TempDir {
+    app(&[
+        ("server/index.ts", "import { jobs } from 'ferrobase:server'\njobs.define('digest', () => {})\n"),
+        ("packages/notes/migrations/0002_titles.sql", "-- ferrobase migration, format 1\n-- up\nSELECT 1;\n"),
+        (STEP_FILE, step),
+    ])
+}
+
+/// A data step is a part of the bundle (ruling 2): the generated entry loads `server/index.ts` first, then each data step
+/// in package and file order, and registers it with the hidden function of `ferrobase:server` under
+/// `<package>/<file stem>`. The source map names the data step.
+#[tokio::test]
+async fn a_data_step_is_a_part_of_the_bundle_and_registers_after_the_server_module() {
+    let step =
+        "import type { DataStep } from 'ferrobase:server'\nexport default { up() { return 'MARK_UP' }, down() {} } satisfies DataStep\n";
+    let dir = app_with_a_data_step(step);
+    write(dir.path(), "packages/alpha/migrations/0001_a.data.ts", "export default { up() { return 'MARK_ALPHA' } }\n");
+    let module = build(dir.path()).await;
+    let code = &module.code;
+    for needle in ["__registerMigrationStep", "notes/0002_titles", "alpha/0001_a", "MARK_UP", "MARK_ALPHA"] {
+        assert!(code.contains(needle), "missing {needle:?}:\n{code}");
+    }
+    let at = |needle: &str| code.find(needle).unwrap_or_else(|| panic!("no {needle:?}:\n{code}"));
+    assert!(
+        at("jobs.define") < at("MARK_ALPHA") && at("MARK_ALPHA") < at("MARK_UP"),
+        "the server module, then each step in package order:\n{code}"
+    );
+    let named = sources(&module.map);
+    assert!(named.iter().any(|s| s == STEP_FILE), "{named:?}");
+    assert!(!code.contains(": DataStep"), "the types are removed");
+
+    // An app with no `server/index.ts` bundles its data steps too.
+    let dir = app(&[(STEP_FILE, step)]);
+    let module = build(dir.path()).await;
+    assert!(module.code.contains("notes/0002_titles"), "{}", module.code);
+}
+
+/// An app with no data step has the bundle that it had before: no hidden function, no entry of ours.
+#[tokio::test]
+async fn an_app_with_no_data_step_has_no_registration_of_one() {
+    let dir = app(&[("server/index.ts", "import { jobs } from 'ferrobase:server'\njobs.define('digest', () => {})\n")]);
+    let module = build(dir.path()).await;
+    assert!(!module.code.contains("__registerMigrationStep"), "{}", module.code);
+}
+
+/// D7: the default export of a data step must have a function `up`; the build says which file and why.
+#[tokio::test]
+async fn a_data_step_with_no_up_fails_the_build_with_migration_step_shape() {
+    for step in [
+        "export default {}\n",
+        "export default { down() {} }\n",
+        "export default { up: 5 }\n",
+        "export default { down() {} } satisfies object\n",
+        "const step = { down() {} }\nexport default step\n",
+        "export default 'text'\n",
+        "export const up = () => {}\n",
+    ] {
+        let dir = app_with_a_data_step(step);
+        let error = build_error(dir.path()).await;
+        assert_eq!(error.code(), "migration_step_shape", "{step}: {error}");
+        let text = error.to_string();
+        assert!(text.contains(STEP_FILE) && text.contains("`up`"), "{step}: {text}");
+    }
+    // A form that the build cannot judge before it runs (a call, an import) passes: the load checks it.
+    for step in ["import step from './other'\nexport default step\n", "const make = () => ({ up() {} })\nexport default make()\n"] {
+        let dir = app_with_a_data_step(step);
+        write(dir.path(), "packages/notes/migrations/other.ts", "export default { up() {} }\n");
+        build(dir.path()).await;
+    }
+}
+
+/// A data step whose name is not `NNNN_<name>.data.ts` fails the build (the start would fail with `BadName`).
+#[tokio::test]
+async fn a_misnamed_data_step_fails_the_build() {
+    for name in ["titles.data.ts", "002_titles.data.ts", "0002-titles.data.ts", "0002_Titles.data.ts", "0002_.data.ts"] {
+        let dir = app(&[(&format!("packages/notes/migrations/{name}"), "export default { up() {} }\n")]);
+        let error = build_error(dir.path()).await;
+        assert_eq!(error.code(), "migration_step_shape", "{name}: {error}");
+        assert!(error.to_string().contains(name), "{name}: {error}");
+    }
+}
+
+/// A data step may import files and npm modules as server code does, and not the value of a schema.
+#[tokio::test]
+async fn a_data_step_follows_the_rules_of_server_imports() {
+    let dir = app_with_client(&[
+        ("packages/notes/schema.ts", "export default {}\n"),
+        (STEP_FILE, "import schema from '../schema'\nexport default { up() { return schema } }\n"),
+    ]);
+    let error = build_error(dir.path()).await;
+    assert!(
+        matches!(&error, BuildError::ServerImportsSchema { importer, import } if importer == STEP_FILE && import == "../schema"),
+        "{error}"
+    );
+
+    let dir = app(&[(STEP_FILE, "import { readFileSync } from 'node:fs'\nexport default { up() { return readFileSync } }\n")]);
+    let error = build_error(dir.path()).await;
+    assert_eq!(error.code(), "server_node_builtin", "{error}");
+}
+
 /// The text that the field module must have in the tests of `server_fields_stale`.
 const FIELDS: &str = "export const fields = { MARK_FIELDS: 1 }\n";
 

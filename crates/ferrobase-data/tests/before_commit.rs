@@ -791,7 +791,14 @@ fn a_transaction_with_no_record_change_runs_no_before_commit_hook() {
     let start = state(&fx);
     let (session, seen) = Scripted::boxed(commit_hooks(&[(0, "lines")]), vec![done()]);
     let tx = fx.db.transaction(origin("tx-read"), session).unwrap();
-    let find = TxRequest::Find { authority: Authority::Full, collection: name("lines"), filter: None, order: Vec::new(), limit: None };
+    let find = TxRequest::Find {
+        authority: Authority::Full,
+        collection: name("lines"),
+        filter: None,
+        order: Vec::new(),
+        limit: None,
+        expand: None,
+    };
     assert!(matches!(tx.request(find), TxReply::Records(_)));
     assert_eq!(committed(tx.request(TxRequest::Commit { key: None })), start.seq);
     assert_eq!(seen.count(), 0);
@@ -968,8 +975,14 @@ fn a_storage_error_in_a_before_commit_hook_is_fatal() {
     let fx = open_options(Options { hook_limits: long_limits(), request_fault: Some(fault), ..Options::default() });
     let reads_tags = || {
         script(|_, tx, session, _| {
-            let find =
-                TxRequest::Find { authority: Authority::Full, collection: name("tags"), filter: None, order: Vec::new(), limit: None };
+            let find = TxRequest::Find {
+                authority: Authority::Full,
+                collection: name("tags"),
+                filter: None,
+                order: Vec::new(),
+                limit: None,
+                expand: None,
+            };
             let _ignored = tx.serve(find, session);
             Ok(HookReply::Done)
         })

@@ -16,15 +16,15 @@ use ferrobase_auth::{
     settings::AuthSettings,
 };
 use ferrobase_data::{Commit, Database, Durability, HookTimer, Options, Schema, SystemTimer, WriterPanicked};
-use ferrobase_js::{Bundle, Jobs, Pool, PoolSettings};
-use ferrobase_migrate::{PackageMigrations, ShapeCheckError, ShapeMismatch, check_shape, up};
+use ferrobase_js::{Bundle, Cron, Jobs, Pool, PoolDataSteps, PoolSettings};
+use ferrobase_migrate::{PackageMigrations, ShapeCheckError, ShapeMismatch, check_shape, file_checksum, up_with};
 use ferrobase_sync::{
     limits::{HubConfig, Limits},
     server::{CLOSE_GOING_AWAY, CLOSE_SERVICE_RESTART, Hub},
     time::Timer,
 };
 
-use crate::{Settings, app::App, core_package, schema_version, types_command};
+use crate::{Settings, app::App, core_package, routes_http::MasterTokenKey, schema_version, types_command};
 
 /// What each backend of a process needs to open its auth service (part 1c): the data directory, the start-time
 /// settings, the `FERROBASE_` values (the master key reads them), the master key of the start, and the clock and the
@@ -173,11 +173,11 @@ impl BackendInputs {
     }
 }
 
-/// Each migration file as (package, name, bytes), sorted.
-fn migration_files(migrations: &[PackageMigrations]) -> Vec<(String, &str, &[u8])> {
-    let mut files: Vec<(String, &str, &[u8])> = migrations
+/// Each migration file as (package, name, checksum), sorted. The checksum covers the data step of the file too.
+fn migration_files(migrations: &[PackageMigrations]) -> Vec<(String, &str, String)> {
+    let mut files: Vec<(String, &str, String)> = migrations
         .iter()
-        .flat_map(|package| package.files.iter().map(|file| (package.package.to_string(), file.name.as_str(), file.bytes.as_slice())))
+        .flat_map(|package| package.files.iter().map(|file| (package.package.to_string(), file.name.as_str(), file_checksum(file))))
         .collect();
     files.sort_unstable();
     files
@@ -197,6 +197,8 @@ pub(crate) struct Backend {
     pub pool: Arc<Pool>,
     /// The job runner: its drop stops it, before the database stops.
     pub jobs: Arc<Jobs>,
+    /// The scheduler of the cron: it enqueues jobs, so it stops before the job runner.
+    pub cron: Arc<Cron>,
     /// The schema version that the hub gives its clients.
     pub schema_version: String,
     /// The migration ledger after the start: the reload of `serve` compares a new build with it.
@@ -256,20 +258,22 @@ impl Backend {
     pub(crate) async fn stop_until(self, stop: Stop, limit: impl Future<Output = ()>) -> Result<(), StopError> {
         tokio::pin!(limit);
         let (code, reason) = stop.close();
-        let Backend { hub, database, pool, jobs, auth, .. } = self;
+        let Backend { hub, database, pool, jobs, cron, auth, .. } = self;
         tokio::select! {
             biased;
             () = hub.close_all(code, reason) => {}
             () = &mut limit => return Err(StopError::Sockets),
         }
         // Each mail that still waits for a worker is logged as dropped (1c review 22, item 4); the service holds the
-        // database, so it goes before the stop of the database.
+        // database, so it goes before the stop of the database. Other holders of the service (the hub's authenticator, a
+        // route request in flight) can outlive this drop; the pool's key of tokens and codes does not, as it is weak.
         auth.close_mail();
         drop(auth);
         // No connection is left; the hub gives the pool back, so that the drop below is its last.
         hub.attach_server_code(Arc::new(ferrobase_data::NoServerCode));
         // The runner stops first, so that it claims no job; a run that it cuts stays `running`, and the next start
-        // recovers it (spec 11.5 of part 3).
+        // recovers it (spec 11.5 of part 3). The scheduler stops before it: it only enqueues jobs.
+        drop(cron);
         drop(jobs);
         // `shutdown` waits for the writer thread and for each read that runs, and the drop of the pool joins its threads:
         // not on an async worker thread. At the limit the thread goes on, with no one to wait for it.
@@ -381,6 +385,8 @@ pub(crate) struct OpenedBackend {
     pub(crate) pool: Arc<Pool>,
     db_dir: PathBuf,
     jobs: ferrobase_js::JobSettings,
+    /// `--migration-step-limit-ms`.
+    step_limit: Duration,
     /// The changes of `users` that the database gives (rulings R-c and R-f of 1c): the cell keeps them until the auth
     /// service opens (`UserChanges::attach`).
     user_changes: Arc<UserChanges>,
@@ -420,7 +426,7 @@ pub(crate) fn open_backend(
     timer: Arc<dyn HookTimer>,
 ) -> Result<OpenedBackend, StartFailure> {
     // The native side is `serve`'s, before the backend starts (`ota::release_at_start`); the test seams are `serve`'s.
-    let Settings { retention, sync, storage, server_code, .. } = settings;
+    let Settings { retention, sync, storage, server_code, harness, .. } = settings;
     let limits = Limits {
         max_connections: sync.max_connections,
         max_connections_per_user: sync.max_connections_per_user,
@@ -442,7 +448,7 @@ pub(crate) fn open_backend(
     // Each `users` change, by any path, reaches the auth service (rulings R-c and R-f of 1c). The database opens before
     // the service, so the cell keeps the changes until `attach`.
     let user_changes = UserChanges::new();
-    let options = Options {
+    let mut options = Options {
         on_user_changes: user_changes.callback(),
         on_commit: Box::new(move |commit: Arc<Commit>| {
             to_hub(commit.clone());
@@ -457,13 +463,18 @@ pub(crate) fn open_backend(
         hook_timer: timer,
         ..Options::default()
     };
+    // `ferrobase test-server` moves the clock of the writer, so the jobs, the cron and the timers; the limits of the hooks
+    // stay on the timer (ruling 27).
+    if let Some(harness) = harness {
+        options.clock = harness.clock.clone();
+    }
     let db_dir = data.join("db");
     std::fs::create_dir_all(&db_dir).with_context(|| format!("cannot create {}", db_dir.display())).map_err(StartFailure::Unchanged)?;
     let database = Database::open(&db_dir, inputs.app.schema.clone(), options)
         .with_context(|| format!("cannot open the database in {}", db_dir.display()))
         .map_err(StartFailure::Unchanged)?;
     tracing::info!(db = %db_dir.display(), "database open");
-    Ok(OpenedBackend { hub, database: Arc::new(database), pool, db_dir, jobs, user_changes })
+    Ok(OpenedBackend { hub, database: Arc::new(database), pool, db_dir, jobs, step_limit: server_code.migration_step_limit, user_changes })
 }
 
 /// The last steps of a start: migrate, make the auth tables and set the guard, compare, read the schema version, attach
@@ -475,18 +486,27 @@ pub(crate) fn open_backend(
 ///
 /// [`StartFailure`], by what the database is now.
 pub(crate) fn finish_backend(opened: OpenedBackend, inputs: &BackendInputs, auth: &AuthInputs) -> Result<Backend, StartFailure> {
-    let OpenedBackend { hub, database, pool, db_dir, jobs, user_changes } = opened;
-    let started = after_open(inputs, &database, &db_dir).and_then(|(schema_version, ledger, seq)| {
+    let OpenedBackend { hub, database, pool, db_dir, jobs, step_limit, user_changes } = opened;
+    let steps = PoolDataSteps { pool: pool.clone(), limit: step_limit };
+    let started = after_open(inputs, &database, &db_dir, steps).and_then(|(schema_version, ledger, seq)| {
         hub.attach(database.clone(), schema_version.clone());
         pool.attach(database.clone());
         hub.attach_server_code(pool.clone());
         let service = open_auth(&database, &hub, auth, &user_changes).map_err(StartFailure::After)?;
+        // The keys of `tokens` and `codes` are sub-keys of the master key of the service (plan 3b, ruling 23): there is no
+        // key file of their own. A route that runs before this point cannot, because the hub takes no connection yet.
+        pool.attach_token_key(Arc::new(MasterTokenKey::of(&service)));
         let jobs = Jobs::start(pool.clone(), database.clone(), jobs)
             .map_err(|error| StartFailure::After(anyhow::anyhow!("the job runner did not start: {error}")))?;
-        Ok((schema_version, ledger, seq, jobs, service))
+        // After the job runner (ruling 22): a run that the stop missed is enqueued one time, and the runner wakes for it.
+        let cron = Cron::start(pool.clone(), database.clone())
+            .map_err(|error| StartFailure::After(anyhow::anyhow!("the scheduler did not start: {}", error.message)))?;
+        Ok((schema_version, ledger, seq, jobs, cron, service))
     });
     match started {
-        Ok((schema_version, ledger, seq, jobs, auth)) => Ok(Backend { hub, database, pool, jobs, schema_version, ledger, seq, auth }),
+        Ok((schema_version, ledger, seq, jobs, cron, auth)) => {
+            Ok(Backend { hub, database, pool, jobs, cron, schema_version, ledger, seq, auth })
+        }
         Err(failure) => {
             // The hub can hold the pool, and the pool the database: neither is used again.
             hub.attach_server_code(Arc::new(ferrobase_data::NoServerCode));
@@ -525,13 +545,22 @@ fn open_auth(database: &Arc<Database>, hub: &Arc<Hub>, inputs: &AuthInputs, user
 /// The steps of [`finish_backend`] on the database: migrate, make the private tables and the triggers of auth and set
 /// its guard (`ferrobase_auth::schema::install`, spec 5.2 and 5.5 of 1c), compare (with the auth triggers skipped), read
 /// the ledger, the schema version and the `seq`.
-fn after_open(inputs: &BackendInputs, database: &Database, db_dir: &Path) -> Result<(String, Ledger, u64), StartFailure> {
+fn after_open(
+    inputs: &BackendInputs,
+    database: &Database,
+    db_dir: &Path,
+    mut steps: PoolDataSteps,
+) -> Result<(String, Ledger, u64), StartFailure> {
     let app = &inputs.app;
     // No client is connected yet: `with_writer` runs these with change capture off. The migrations run in one
-    // transaction: a failure leaves the database as it was.
+    // transaction: a failure leaves the database as it was. A data step writes with no `_seq` stamp, so a start that ran
+    // one gives the database a new id in that same transaction: each client takes new snapshots (ruling 2).
     let migrations = inputs.migrations.clone();
     database
-        .with_writer(move |conn| up(conn, &migrations))
+        .with_writer(move |conn| {
+            // The database id changes inside the migration transaction when a data step ran (`ferrobase_migrate`).
+            up_with(conn, &migrations, &mut steps).map_err(anyhow::Error::from)
+        })
         .context("the migrations did not run")
         .map_err(StartFailure::Unchanged)?
         .with_context(|| format!("the migrations of the database in {} failed", db_dir.display()))
