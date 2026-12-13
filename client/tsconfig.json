@@ -15,5 +15,6 @@
     "include": ["src", "tests", "vitest.config.ts", "vitest.react-native.config.ts", "vitest.updates.config.ts"],
     // The fixture of the server types is an app with its own tsconfig, and it has files that must not compile. The
     // native file of the updates module needs One's and React Native's types (example/tsconfig.updates.json).
-    "exclude": ["tests/fixtures/server", "src/updates.native.ts"]
+    // The server code of the harness fixture imports `ferrobase:server`, which only an app with generated types has.
+    "exclude": ["tests/fixtures/server", "tests/fixtures/harness", "src/updates.native.ts"]
 }

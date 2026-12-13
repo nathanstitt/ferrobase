@@ -261,6 +261,20 @@ enum Command {
         #[arg(long, hide = true)]
         ota_allow_plain_js: bool,
     },
+    /// Serve the app for the tests of the app (`@ferrobase/client/testing` starts it).
+    ///
+    /// It is `serve` on 127.0.0.1 with a free port, a temporary data directory that it makes and removes at its end (there
+    /// is no option for a data directory), a clock that tests move, and the control routes below `/_test/`: they
+    /// answer only a loopback peer that sends JSON to this server's own host. Stdout has one ready line,
+    /// `{"event":"ready","url":...,"buildId":...}`. It stops at the end of its stdin, at SIGTERM and at SIGINT.
+    TestServer {
+        /// The app directory.
+        #[arg(long)]
+        app: PathBuf,
+        /// Serve the web app and load the server bundle from this directory (made by `ferrobase build`), and build none.
+        #[arg(long, value_name = "DIR")]
+        prebuilt: Option<PathBuf>,
+    },
     /// Serve the app for development, and build it again when a file changes.
     ///
     /// The server listens on 127.0.0.1 only. It watches the app's files, builds only what changed, keeps the web
@@ -619,6 +633,7 @@ impl Command {
             | Command::Data { .. }
             | Command::Fingerprint { .. }
             | Command::Types { .. }
+            | Command::TestServer { .. }
             | Command::Ota { .. } => "warn",
         }
     }
@@ -798,7 +813,7 @@ fn main() -> ExitCode {
         // `serve` tries again at its start, and fails there when it cannot catch the signal.
         tracing::warn!(error = %error, "the first step could not catch SIGHUP");
     }
-    if !matches!(cli.command, Command::Serve { .. }) {
+    if !matches!(cli.command, Command::Serve { .. } | Command::TestServer { .. }) {
         runtime.spawn(ferrobase::ignore_hangups());
     }
     let json = cli.command.json();
@@ -973,6 +988,7 @@ async fn run(command: Command) -> anyhow::Result<Outcome> {
                 storage: storage_settings(wal_ceiling_mb),
                 server_code: server_code.settings()?,
                 native,
+                harness: None,
                 #[cfg(feature = "test-support")]
                 test: ferrobase::TestSeams {
                     hold_start: test_hold_start,
@@ -984,6 +1000,9 @@ async fn run(command: Command) -> anyhow::Result<Outcome> {
                 },
             };
             ferrobase::serve(&app, &data, port, &dev_user, source_maps, prebuilt.as_deref(), settings).await.map(done)
+        }
+        Command::TestServer { app, prebuilt } => {
+            ferrobase::test_server::run(ferrobase::test_server::TestServerArgs { app, prebuilt }).await.map(done)
         }
         Command::Dev { app, data, port, insecure_dev_auth, dev_user, no_fast_refresh, watch_poll } => {
             if !insecure_dev_auth {

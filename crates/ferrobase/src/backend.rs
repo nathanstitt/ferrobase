@@ -333,7 +333,7 @@ pub(crate) fn open_backend(
     timer: Arc<dyn HookTimer>,
 ) -> Result<OpenedBackend, StartFailure> {
     // The native side is `serve`'s, before the backend starts (`ota::release_at_start`); the test seams are `serve`'s.
-    let Settings { retention, sync, storage, server_code, .. } = settings;
+    let Settings { retention, sync, storage, server_code, harness, .. } = settings;
     // The key of `tokens` and `codes` (ruling 23), before the database opens: a key file that others can read, or that does
     // not hold 32 bytes, stops the start with nothing changed. `serve` and `dev` both start here.
     let key = FileTokenKey::open_or_create(data)
@@ -354,7 +354,7 @@ pub(crate) fn open_backend(
     let jobs = server_code.jobs();
     // Each commit goes to the hub first, then to the `after` listener of the pool. Neither waits (spec 9.4 of part 3).
     let (to_hub, after) = (hub.on_commit(), pool.after_listener());
-    let options = Options {
+    let mut options = Options {
         on_commit: Box::new(move |commit: Arc<Commit>| {
             to_hub(commit.clone());
             after(commit);
@@ -368,6 +368,11 @@ pub(crate) fn open_backend(
         hook_timer: timer,
         ..Options::default()
     };
+    // `ferrobase test-server` moves the clock of the writer, so the jobs, the cron and the timers; the limits of the hooks
+    // stay on the timer (ruling 27).
+    if let Some(harness) = harness {
+        options.clock = harness.clock.clone();
+    }
     let db_dir = data.join("db");
     std::fs::create_dir_all(&db_dir).with_context(|| format!("cannot create {}", db_dir.display())).map_err(StartFailure::Unchanged)?;
     let database = Database::open(&db_dir, inputs.app.schema.clone(), options)

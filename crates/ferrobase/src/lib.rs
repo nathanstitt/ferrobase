@@ -29,6 +29,7 @@ mod static_files;
 mod test_hooks;
 #[cfg(feature = "test-support")]
 pub mod test_log;
+pub mod test_server;
 pub mod types_command;
 
 use std::{
@@ -138,6 +139,8 @@ pub struct Settings {
     pub server_code: ServerCodeSettings,
     /// The native bundles of `serve` and the update store.
     pub native: NativeServe,
+    /// Set only by `ferrobase test-server`: the shifted clock of the writer, and the control routes (`test_server`).
+    pub harness: Option<test_server::Harness>,
     /// The seams of the tests (feature `test-support`).
     #[cfg(feature = "test-support")]
     pub test: TestSeams,
@@ -466,6 +469,7 @@ where
     K: Future<Output = ()>,
 {
     let Serve { app_dir, data, port, dev_users, source_maps, prebuilt, settings } = serve;
+    let harness = settings.harness.clone();
     #[cfg(feature = "test-support")]
     let (kill_writer, hold_job_ends, panic_at_stop) = (settings.test.kill_writer, settings.test.hold_job_ends, settings.test.panic_at_stop);
     let Ends { stop, kept, ready } = ends;
@@ -494,7 +498,8 @@ where
             bail!("kept_runtimes_full: the engine kept more runtimes than its bound; the server stopped in order");
         }
     };
-    let url = format!("http://127.0.0.1:{}", listener.local_addr()?.port());
+    let listener_port = listener.local_addr()?.port();
+    let url = format!("http://127.0.0.1:{listener_port}");
     tracing::info!(%url, "listening");
     let mut line = serde_json::json!({"event": "ready", "url": url, "seq": seq, "buildId": build_id});
     if let Some(updates) = updates {
@@ -534,6 +539,12 @@ where
             tracing::info!(event = "job_ends_released", "the held job runs go on");
         });
     }
+    // The control routes of `ferrobase test-server`, and no other command (ruling 26).
+    let control = harness.map(|harness| {
+        let running =
+            test_server::Running { pool: pool.clone(), jobs: Arc::downgrade(&jobs), cron: Arc::downgrade(&cron), clock: harness.clock };
+        test_server::control_router(Arc::new(running), listener_port)
+    });
     // Before 1c no bearer gives a caller (`NoCallers`): each private route answers 401. The throttle of Task 17 reads the
     // peer, so the app is served with the address of each connection.
     let routes = routes_http::router(Arc::new(routes_http::RouteService::new(
@@ -546,6 +557,10 @@ where
         url.clone(),
         Arc::new(ferrobase_data::SystemClock),
     )));
+    let routes = match control {
+        Some(control) => routes.merge(control),
+        None => routes,
+    };
     let app = http::app_router(hub.clone(), site, ota, routes).into_make_service_with_connect_info::<ferrobase_sync::head_timeout::Peer>();
     let served = axum::serve(ferrobase_sync::server::listener(listener), app).into_future();
     tokio::pin!(served);
@@ -849,7 +864,7 @@ fn log_server_code_settings(settings: &ServerCodeSettings) {
 /// # Errors
 ///
 /// A signal handler that cannot be installed.
-fn stop_signal() -> std::io::Result<impl std::future::Future<Output = &'static str>> {
+pub(crate) fn stop_signal() -> std::io::Result<impl std::future::Future<Output = &'static str>> {
     #[cfg(unix)]
     {
         use tokio::signal::unix::{SignalKind, signal};

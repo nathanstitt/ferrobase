@@ -28,6 +28,7 @@ pub mod schema;
 pub mod search;
 mod server_read;
 mod session;
+mod shifted_clock;
 mod stamp;
 mod trace;
 mod tx;
@@ -78,6 +79,7 @@ pub use session::{
     Busy, DbError, HookCall, HookError, HookInput, HookKind, HookLimits, HookReply, HookSession, HookTable, JobCommit, Limit, NoServerCode,
     Operation, Origin, RecordChange, ServerCode, TxReply, TxRequest, TxServer, Written, write_error,
 };
+pub use shifted_clock::ShiftedClock;
 pub use trace::{Entered, TraceContext};
 pub use tx::TxHandle;
 pub use wire::{Json, condition_from_str, read_condition, write_condition};

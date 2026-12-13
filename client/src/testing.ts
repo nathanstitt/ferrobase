@@ -1,0 +1,121 @@
+// `@ferrobase/client/testing`: the harness of the tests of an app. `startServer` runs `ferrobase test-server`, a child
+// process of the test (the server is a Rust binary: no Node add-on is allowed), with a temporary data directory of its
+// own, a clock that the test moves and the control routes below `/_test/`.
+import { type ChildProcess, spawn } from 'node:child_process'
+import { createInterface } from 'node:readline'
+
+/** A running `ferrobase test-server`. */
+export interface TestServer {
+    /** The base URL of the server, `http://127.0.0.1:<port>`. */
+    readonly url: string
+    /** `fetch` of `path` against `url`. */
+    fetch(path: string, init?: RequestInit): Promise<Response>
+    readonly jobs: {
+        /** Resolves when no schedule is due, no job runs and no job is due at the time of the server's clock. */
+        idle(): Promise<void>
+    }
+    readonly hooks: {
+        /** Resolves when no `after` hook is queued or running. */
+        settled(): Promise<void>
+    }
+    readonly clock: {
+        /** Moves the clock of the server forward by `ms` (0 or more); the result is the time of the server now, in ms since the Unix epoch. */
+        advance(ms: number): Promise<number>
+    }
+    /** Closes the stdin of the server and waits for its exit. The server removes its data directory at its end. */
+    stop(): Promise<void>
+}
+
+// A test run must not leave a server behind, also when it is killed.
+const running = new Set<ChildProcess>()
+process.on('exit', () => {
+    for (const child of running) child.kill('SIGKILL')
+})
+
+function isReady(event: unknown): event is { event: 'ready'; url: string } {
+    return typeof event === 'object' && event !== null && 'event' in event && event.event === 'ready' && 'url' in event && typeof event.url === 'string'
+}
+
+/** The child: its url, once it printed the ready line. A child that exits before it rejects with what it wrote to stderr. */
+function launch(binary: string, args: string[]): Promise<{ child: ChildProcess; url: string; exited: Promise<void> }> {
+    const child = spawn(binary, args, { stdio: ['pipe', 'pipe', 'pipe'] })
+    running.add(child)
+    const exited = new Promise<void>((resolveExit) => {
+        child.once('close', () => {
+            running.delete(child)
+            resolveExit()
+        })
+    })
+    let stderr = ''
+    child.stderr?.setEncoding('utf8')
+    child.stderr?.on('data', (chunk: string) => {
+        stderr += chunk
+    })
+    return new Promise((resolveStart, rejectStart) => {
+        child.once('error', (error) => rejectStart(new Error(`cannot run ${binary}: ${error.message}`)))
+        child.once('close', (code, signal) => {
+            rejectStart(new Error(`ferrobase test-server exited before it was ready (code ${code}, signal ${signal}): ${stderr.trim()}`))
+        })
+        if (child.stdout === null) {
+            rejectStart(new Error('the child has no stdout'))
+            return
+        }
+        const lines = createInterface({ input: child.stdout })
+        lines.on('line', (line) => {
+            let event: unknown
+            try {
+                event = JSON.parse(line)
+            } catch {
+                return
+            }
+            if (isReady(event)) resolveStart({ child, url: event.url, exited })
+        })
+    })
+}
+
+async function control(url: string, path: string, body: unknown): Promise<unknown> {
+    // `Content-Type` and `Host` are what the control routes require (they refuse a form post and a rebound name).
+    const response = await fetch(new URL(path, url), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Host: new URL(url).host },
+        body: JSON.stringify(body),
+    })
+    const text = await response.text()
+    if (!response.ok) throw new Error(`${path} answered ${response.status}: ${text}`)
+    return JSON.parse(text)
+}
+
+/** Starts `ferrobase test-server` for `app`; the binary is `FERROBASE_BIN`, else `ferrobase` on the PATH. */
+export async function startServer(options: { app: string; prebuilt?: string }): Promise<TestServer> {
+    const binary = process.env.FERROBASE_BIN ?? 'ferrobase'
+    const args = ['test-server', '--app', options.app]
+    if (options.prebuilt !== undefined) args.push('--prebuilt', options.prebuilt)
+    const { child, url, exited } = await launch(binary, args)
+    return {
+        url,
+        fetch: (path, init) => fetch(new URL(path, url), init),
+        jobs: {
+            async idle() {
+                await control(url, '/_test/jobs-idle', {})
+            },
+        },
+        hooks: {
+            async settled() {
+                await control(url, '/_test/settled', {})
+            },
+        },
+        clock: {
+            async advance(ms) {
+                const answer = await control(url, '/_test/clock', { advanceMs: ms })
+                if (typeof answer !== 'object' || answer === null || !('now' in answer) || typeof answer.now !== 'number') {
+                    throw new Error(`/_test/clock answered ${JSON.stringify(answer)}`)
+                }
+                return answer.now
+            },
+        },
+        async stop() {
+            child.stdin?.end()
+            await exited
+        },
+    }
+}

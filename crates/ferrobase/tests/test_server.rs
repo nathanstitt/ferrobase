@@ -1,0 +1,292 @@
+//! `ferrobase test-server`: the real binary of the test build (`--features test-support`) on a copy of the example app
+//! with the server code of the harness fixture (`client/tests/fixtures/harness/server/index.ts`, which the client tests
+//! of `@ferrobase/client/testing` use too), and the control router on its own.
+#[allow(dead_code, reason = "the helpers of all the tests of the binary; this file uses some of them")]
+mod common;
+
+use std::{
+    future::Future,
+    io::{BufRead, BufReader},
+    net::SocketAddr,
+    path::{Path, PathBuf},
+    pin::Pin,
+    process::{Child, ChildStdin, ChildStdout, Stdio},
+    sync::{Arc, OnceLock},
+};
+
+use axum::extract::connect_info::MockConnectInfo;
+use common::{EXAMPLE, copy_dir, exit_output, ferrobase, start_app_with, wait_guarded};
+use ferrobase::test_server::{Control, control_router};
+use ferrobase_sync::head_timeout::Peer;
+use serde_json::{Value, json};
+
+/// The app of these tests and its web build: the example, one more package (`kinds`, which the client tests use too) and
+/// the server code of the harness fixture. Made once for the run, in the target directory of the build.
+struct Harness {
+    app: PathBuf,
+    web: PathBuf,
+}
+
+fn client_fixtures() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../client/tests/fixtures")
+}
+
+fn run_ok(args: &[&str]) {
+    let output = ferrobase(args).output().unwrap();
+    assert!(output.status.success(), "ferrobase {args:?}: {}", String::from_utf8_lossy(&output.stderr));
+}
+
+fn harness() -> &'static Harness {
+    static HARNESS: OnceLock<Harness> = OnceLock::new();
+    HARNESS.get_or_init(|| {
+        let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("test-server-harness");
+        let _ = std::fs::remove_dir_all(&root);
+        let app = root.join("app");
+        for entry in std::fs::read_dir(EXAMPLE).unwrap() {
+            let entry = entry.unwrap();
+            let name = entry.file_name();
+            if name == "node_modules" || name == "dist" || name == "vite.config.ts" {
+                continue;
+            }
+            if entry.path().is_dir() {
+                copy_dir(&entry.path(), &app.join(&name));
+            } else {
+                std::fs::create_dir_all(&app).unwrap();
+                std::fs::copy(entry.path(), app.join(&name)).unwrap();
+            }
+        }
+        std::os::unix::fs::symlink(Path::new(EXAMPLE).join("node_modules").canonicalize().unwrap(), app.join("node_modules")).unwrap();
+        std::fs::create_dir_all(app.join("packages/kinds")).unwrap();
+        std::fs::copy(client_fixtures().join("kinds/schema.ts"), app.join("packages/kinds/schema.ts")).unwrap();
+        std::fs::copy(client_fixtures().join("harness/server/index.ts"), app.join("server/index.ts")).unwrap();
+        let app_arg = app.to_str().unwrap();
+        run_ok(&["migrate", "generate", "--app", app_arg, "--package", "kinds", "--name", "init"]);
+        run_ok(&["types", "--app", app_arg]);
+        let web = root.join("web");
+        run_ok(&["build", "--app", app_arg, "--out", web.to_str().unwrap()]);
+        Harness { app, web }
+    })
+}
+
+fn json_of(response: ureq::Response) -> Value {
+    serde_json::from_str(&response.into_string().unwrap()).unwrap()
+}
+
+/// A running `test-server`: its stdin is the pipe that ends it.
+struct TestServer {
+    child: Child,
+    stdin: Option<ChildStdin>,
+    _stdout: BufReader<ChildStdout>,
+    url: String,
+    ready: Value,
+}
+
+/// `ferrobase test-server` on the harness app, with `TMPDIR` set to `tmp` (the temporary data directory is made in it).
+fn start_test_server(tmp: &Path) -> TestServer {
+    let harness = harness();
+    let mut child = ferrobase(&["test-server", "--app", harness.app.to_str().unwrap(), "--prebuilt", harness.web.to_str().unwrap()])
+        .env("TMPDIR", tmp)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .unwrap();
+    let stdin = child.stdin.take();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let mut line = String::new();
+    stdout.read_line(&mut line).unwrap();
+    let ready: Value = serde_json::from_str(&line).unwrap_or_else(|_| panic!("no ready line: {line:?}"));
+    let url = ready["url"].as_str().unwrap().to_string();
+    TestServer { child, stdin, _stdout: stdout, url, ready }
+}
+
+impl TestServer {
+    /// The end of the stdin of the child, and its exit status.
+    fn end_stdin(&mut self) -> std::process::ExitStatus {
+        drop(self.stdin.take());
+        wait_guarded(&mut self.child).unwrap()
+    }
+
+    fn control(&self, path: &str, body: &Value) -> Value {
+        let response = ureq::post(&format!("{}{path}", self.url)).set("Content-Type", "application/json").send_string(&body.to_string());
+        json_of(response.unwrap_or_else(|error| panic!("{path}: {error}")))
+    }
+
+    fn get(&self, path: &str) -> Value {
+        json_of(ureq::get(&format!("{}{path}", self.url)).call().unwrap_or_else(|error| panic!("{path}: {error}")))
+    }
+
+    fn post(&self, path: &str) -> Value {
+        let response = ureq::post(&format!("{}{path}", self.url)).set("Content-Type", "application/json").send_string("{}");
+        json_of(response.unwrap_or_else(|error| panic!("{path}: {error}")))
+    }
+}
+
+impl Drop for TestServer {
+    fn drop(&mut self) {
+        if matches!(self.child.try_wait(), Ok(Some(_))) {
+            return;
+        }
+        drop(self.stdin.take());
+        if let Err(message) = wait_guarded(&mut self.child)
+            && !std::thread::panicking()
+        {
+            panic!("{message}");
+        }
+    }
+}
+
+/// X1: one ready line with the url and the build id; the data directory that it made is in `TMPDIR` while it runs and
+/// gone after the end of its stdin, and the exit status is 0.
+#[test]
+fn test_server_prints_its_ready_line_and_stops_at_the_end_of_stdin_and_removes_its_data() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut server = start_test_server(tmp.path());
+    assert_eq!(server.ready["event"], "ready");
+    assert!(server.url.starts_with("http://127.0.0.1:"), "{}", server.url);
+    assert!(server.ready["buildId"].as_str().is_some_and(|id| !id.is_empty()), "{}", server.ready);
+    let made = std::fs::read_dir(tmp.path()).unwrap().count();
+    assert_eq!(made, 1, "it made one data directory in TMPDIR");
+    assert_eq!(server.get("/api/app/ping")["pong"], true);
+    let status = server.end_stdin();
+    assert!(status.success(), "{status}");
+    let left: Vec<_> = std::fs::read_dir(tmp.path()).unwrap().map(|entry| entry.unwrap().file_name()).collect();
+    assert!(left.is_empty(), "the data directory is removed: {left:?}");
+}
+
+/// SIGTERM stops it too, with the same clean end.
+#[test]
+fn test_server_stops_at_sigterm_and_removes_its_data() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut server = start_test_server(tmp.path());
+    let pid = i32::try_from(server.child.id()).unwrap();
+    nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), nix::sys::signal::Signal::SIGTERM).unwrap();
+    let status = wait_guarded(&mut server.child).unwrap();
+    assert!(status.success(), "{status}");
+    assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 0, "the data directory is removed");
+}
+
+/// X2: a job with `delay: 60_000` has not run; `/_test/clock` moves the clock by 60 s, `/_test/jobs-idle` waits for the
+/// run, and a public route reads its KV row.
+#[test]
+fn the_clock_route_moves_a_delayed_job_to_its_run() {
+    let tmp = tempfile::tempdir().unwrap();
+    let server = start_test_server(tmp.path());
+    assert_eq!(server.post("/api/app/later/j1")["queued"], true);
+    assert_eq!(server.control("/_test/jobs-idle", &json!({})), json!({}), "no job is due: idle at once");
+    assert_eq!(server.get("/api/app/mark/j1")["value"], Value::Null, "the job waits for its time");
+    let before = server.control("/_test/clock", &json!({"advanceMs": 0}))["now"].as_i64().unwrap();
+    let after = server.control("/_test/clock", &json!({"advanceMs": 60_000}))["now"].as_i64().unwrap();
+    assert!(after >= before + 60_000, "{before} then {after}");
+    assert_eq!(server.control("/_test/jobs-idle", &json!({})), json!({}));
+    assert_eq!(server.get("/api/app/mark/j1")["value"], "done", "the run of the job wrote its row");
+}
+
+/// X3: after a write, `/_test/settled` answers when its `after` hook ended (the hook of the fixture waits for a timer).
+#[test]
+fn settled_waits_for_the_after_hook_of_a_write() {
+    let tmp = tempfile::tempdir().unwrap();
+    let server = start_test_server(tmp.path());
+    assert_eq!(server.post("/api/app/write/w1")["written"], true);
+    assert_eq!(server.control("/_test/settled", &json!({})), json!({}));
+    assert_eq!(server.get("/api/app/mark/w1")["value"], "done", "the after hook ended before settled answered");
+}
+
+/// X4: `serve` has none of the control routes.
+#[test]
+fn the_control_routes_are_not_on_serve() {
+    let harness = harness();
+    let data = tempfile::tempdir().unwrap();
+    let server = start_app_with(&harness.app, data.path(), &["--prebuilt", harness.web.to_str().unwrap()]);
+    for path in ["/_test/settled", "/_test/jobs-idle", "/_test/clock"] {
+        let answer = ureq::post(&format!("{}{path}", server.url)).set("Content-Type", "application/json").send_string("{\"advanceMs\":1}");
+        match answer {
+            Err(ureq::Error::Status(code, _)) => assert!(matches!(code, 404 | 405), "{path}: {code}"),
+            other => panic!("{path} is not a route of serve: {other:?}"),
+        }
+    }
+}
+
+/// X7: no option names a data directory.
+#[test]
+fn test_server_has_no_data_option() {
+    let harness = harness();
+    let output = exit_output(&mut ferrobase(&["test-server", "--app", harness.app.to_str().unwrap(), "--data", "/tmp/x"]));
+    assert_eq!(output.status.code(), Some(2), "a usage error");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("unexpected argument '--data'"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+struct Stub;
+
+impl Control for Stub {
+    fn settled(&self) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+        Box::pin(async {})
+    }
+
+    fn jobs_idle(&self) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+        Box::pin(async {})
+    }
+
+    fn advance(&self, by_ms: i64) -> i64 {
+        1_000 + by_ms
+    }
+}
+
+/// The real control router, served on a socket of the test with the peer address `peer` for each connection.
+async fn serve_control(peer: &str) -> u16 {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let peer: SocketAddr = peer.parse().unwrap();
+    let router = control_router(Arc::new(Stub), port).layer(MockConnectInfo(Peer(peer)));
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    port
+}
+
+const CONTROL_ROUTES: [(&str, &str); 3] = [("/_test/settled", "{}"), ("/_test/jobs-idle", "{}"), ("/_test/clock", "{\"advanceMs\":5}")];
+
+async fn post(port: u16, path: &str, body: &str, host: Option<&str>, content_type: &str) -> (u16, String) {
+    let mut request =
+        reqwest::Client::new().post(format!("http://127.0.0.1:{port}{path}")).header("Content-Type", content_type).body(body.to_string());
+    if let Some(host) = host {
+        request = request.header("Host", host);
+    }
+    let response = request.send().await.unwrap();
+    (response.status().as_u16(), response.text().await.unwrap())
+}
+
+/// X5b: the router itself refuses a peer that is not loopback, a wrong host and a type that is not JSON, and answers the
+/// twin with each header right: a router with no guard fails here, where the table of `control_guard` cannot see it.
+#[tokio::test]
+async fn the_control_router_refuses_a_peer_that_is_not_loopback_and_a_bad_host_or_content_type() {
+    let outside = serve_control("203.0.113.7:4000").await;
+    for (path, body) in CONTROL_ROUTES {
+        let host = format!("127.0.0.1:{outside}");
+        let (status, text) = post(outside, path, body, Some(&host), "application/json").await;
+        assert_eq!(status, 403, "{path} from a peer that is not loopback: {text}");
+        assert!(text.contains("forbidden"), "{text}");
+    }
+    let port = serve_control("127.0.0.1:4000").await;
+    for (path, body) in CONTROL_ROUTES {
+        let (status, text) = post(port, path, body, Some("evil.example:80"), "application/json").await;
+        assert_eq!(status, 403, "{path} with a wrong host: {text}");
+        let host = format!("127.0.0.1:{port}");
+        let (status, text) = post(port, path, body, Some(&host), "text/plain").await;
+        assert_eq!(status, 403, "{path} with a type that is not JSON: {text}");
+        let (status, text) = post(port, path, body, Some(&host), "application/json").await;
+        assert_eq!(status, 200, "{path} with each header right: {text}");
+        let host = format!("localhost:{port}");
+        let (status, _) = post(port, path, body, Some(&host), "application/json").await;
+        assert_eq!(status, 200, "{path} by the name localhost");
+    }
+    let host = format!("127.0.0.1:{port}");
+    let (_, text) = post(port, "/_test/clock", "{\"advanceMs\":5}", Some(&host), "application/json").await;
+    assert_eq!(serde_json::from_str::<Value>(&text).unwrap(), json!({"now": 1_005}));
+    let (status, _) = post(port, "/_test/clock", "{\"advanceMs\":-1}", Some(&host), "application/json").await;
+    assert_eq!(status, 400, "a negative advance is refused");
+}
