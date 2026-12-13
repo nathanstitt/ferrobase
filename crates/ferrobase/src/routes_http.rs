@@ -6,6 +6,7 @@
 //! the caller.
 use std::future::Future;
 use std::io;
+use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -13,7 +14,7 @@ use std::time::Duration;
 
 use axum::Router;
 use axum::body::Body;
-use axum::extract::{Request, State};
+use axum::extract::{ConnectInfo, Request, State};
 use axum::http::header::{
     ALLOW, AUTHORIZATION, CACHE_CONTROL, CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, COOKIE, RETRY_AFTER, SET_COOKIE, WWW_AUTHENTICATE,
     X_CONTENT_TYPE_OPTIONS,
@@ -22,13 +23,21 @@ use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use axum::response::Response;
 use axum::routing::any;
 use bytes::Bytes;
+use ferrobase_auth::AuthAuthenticator;
+use ferrobase_auth::http::address::{client_address, limit_key};
+use ferrobase_auth::http::guard::forwarded_for;
+use ferrobase_auth::service::Auth;
+use ferrobase_auth::throttle::{LimitClass, Throttle, ThrottleKey};
 use ferrobase_data::Clock;
 use ferrobase_js::{
     BodyEnd, CHUNK_BYTES, Pool, RouteBody, RouteIdentity, RouteLimits, RouteLookup, RouteRequest, RouteResponse, RouteResponseBody,
+    RouteScopes,
 };
+use ferrobase_sync::auth::{AuthRefusal, Authenticator};
 use futures_util::StreamExt;
 use http_body_util::{BodyStream, StreamBody};
 use hyper::body::Frame;
+use ipnet::IpNet;
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
@@ -50,22 +59,113 @@ pub struct CallerRefusal {
     pub status: u16,
     /// The message for the client.
     pub message: String,
+    /// The seconds after which the client may send the request again (a 429 and a 503).
+    pub retry_after: Option<u64>,
 }
 
-/// Who the bearer of a route request is (ruling 8). Task 17 implements it on the `Authenticator` of 1c.
+impl CallerRefusal {
+    fn of(code: &'static str, status: u16, message: &str) -> CallerRefusal {
+        CallerRefusal { code, status, message: message.to_string(), retry_after: None }
+    }
+}
+
+/// Who the bearer of a route request is (ruling 8): the `Authenticator` of 1c, through [`AuthRouteCaller`].
 pub trait RouteCaller: Send + Sync {
+    /// Counts one request of the client in the limit of each route (ruling 28), before the bearer is read. The default
+    /// counts nothing.
+    ///
+    /// # Errors
+    ///
+    /// `rate_limited` (429) with the wait.
+    fn admit(&self, _peer: IpAddr, _forwarded_for: Option<&str>) -> Result<(), CallerRefusal> {
+        Ok(())
+    }
+
     /// The caller of the bearer `token`.
     fn caller<'a>(&'a self, token: &'a str) -> Pin<Box<dyn Future<Output = Result<RouteIdentity, CallerRefusal>> + Send + 'a>>;
 }
 
-/// The caller of `serve` and `dev` before 1c: each bearer is refused (`invalid_token`, 401).
+/// A caller source that refuses each bearer (`invalid_token`, 401): for a server with no auth service.
 pub struct NoCallers;
 
 impl RouteCaller for NoCallers {
     fn caller<'a>(&'a self, _token: &'a str) -> Pin<Box<dyn Future<Output = Result<RouteIdentity, CallerRefusal>> + Send + 'a>> {
-        Box::pin(async { Err(CallerRefusal { code: "invalid_token", status: 401, message: "the token is not valid".to_string() }) })
+        Box::pin(async { Err(CallerRefusal::of("invalid_token", 401, "the token is not valid")) })
     }
 }
+
+/// The caller of a route from the authenticator of 1c, on a blocking thread (fact F34): the read of a session is a read
+/// of the database.
+pub struct AuthRouteCaller {
+    /// Who a token is.
+    pub authenticator: Arc<dyn Authenticator>,
+    /// The counters of 1c: each request of a route counts in class `G` by client address (ruling 28).
+    throttle: Arc<Throttle>,
+    /// The proxies whose `X-Forwarded-For` is read (the settings of 1c).
+    trusted_proxies: Vec<IpNet>,
+}
+
+impl AuthRouteCaller {
+    /// The caller source of the auth service `auth`: its authenticator, its counters, and its trusted proxies.
+    #[must_use]
+    pub fn of(auth: &Arc<Auth>) -> AuthRouteCaller {
+        AuthRouteCaller {
+            authenticator: Arc::new(AuthAuthenticator::new(auth.clone())),
+            throttle: auth.throttle().clone(),
+            trusted_proxies: auth.settings().trusted_proxies.clone(),
+        }
+    }
+}
+
+/// The refusal of a bearer, by its code (fact F36).
+fn refusal_of(refusal: &AuthRefusal) -> CallerRefusal {
+    match refusal {
+        AuthRefusal::InvalidToken => CallerRefusal::of("invalid_token", 401, "the token is not valid"),
+        AuthRefusal::TokenExpired => CallerRefusal::of("token_expired", 401, "the token has expired"),
+        AuthRefusal::SessionEnded => CallerRefusal::of("session_ended", 401, "the session has ended"),
+        AuthRefusal::UserDisabled => CallerRefusal::of("user_disabled", 403, "the user is disabled"),
+        AuthRefusal::Busy => CallerRefusal { retry_after: Some(1), ..CallerRefusal::of("server_busy", 503, BUSY_MESSAGE) },
+        AuthRefusal::Storage(detail) => {
+            tracing::error!(%detail, "a route request could not read its session");
+            storage_refusal()
+        }
+    }
+}
+
+fn storage_refusal() -> CallerRefusal {
+    CallerRefusal::of("server_error", 500, "the server could not answer this request")
+}
+
+impl RouteCaller for AuthRouteCaller {
+    fn admit(&self, peer: IpAddr, forwarded_for: Option<&str>) -> Result<(), CallerRefusal> {
+        let client = client_address(peer, forwarded_for, &self.trusted_proxies);
+        self.throttle.check(LimitClass::G, &ThrottleKey::Address(limit_key(client))).map_err(|error| CallerRefusal {
+            code: error.code,
+            status: error.status,
+            message: error.message,
+            retry_after: error.retry_after,
+        })
+    }
+
+    fn caller<'a>(&'a self, token: &'a str) -> Pin<Box<dyn Future<Output = Result<RouteIdentity, CallerRefusal>> + Send + 'a>> {
+        let authenticator = self.authenticator.clone();
+        let token = token.to_string();
+        Box::pin(async move {
+            let identity = match tokio::task::spawn_blocking(move || authenticator.authenticate(&token)).await {
+                Ok(Ok(identity)) => identity,
+                Ok(Err(refusal)) => return Err(refusal_of(&refusal)),
+                Err(error) => {
+                    tracing::error!(%error, "the read of a session of a route request did not end");
+                    return Err(storage_refusal());
+                }
+            };
+            let scopes = identity.scopes.map(|scopes| RouteScopes { read: scopes.read, write: scopes.write });
+            Ok(RouteIdentity { user: identity.user, scopes, mark: identity.mark })
+        })
+    }
+}
+
+const BUSY_MESSAGE: &str = "the server is busy; send the request again";
 
 /// The limits of the HTTP side of routes.
 #[derive(Debug, Clone)]
@@ -113,7 +213,7 @@ pub struct RouteService {
     pub caller: Arc<dyn RouteCaller>,
     /// The limits.
     pub settings: RouteSettings,
-    /// The origin of `request.url`: `http://127.0.0.1:<port>` before 1c; the public URL after Task 17.
+    /// The origin of `request.url`: the public URL of 1c (`dev` sets it to its own address).
     pub origin: String,
     /// The clock of the time limits of the body (the clock of the database, so that a test moves it).
     clock: Arc<dyn Clock>,
@@ -211,11 +311,19 @@ fn reads(method: &Method) -> bool {
     method == Method::GET || method == Method::HEAD
 }
 
+/// The answer of a refusal of the caller source; a wait gives `Retry-After` and `retryAfter` (ruling 13).
+fn refused(refusal: &CallerRefusal) -> Response {
+    let mut error = json!({ "code": refusal.code, "message": refusal.message });
+    if let Some(seconds) = refusal.retry_after {
+        error["retryAfter"] = json!(seconds);
+    }
+    error_answer(refusal.status, &error, refusal.retry_after)
+}
+
 /// The caller of a bearer: the refusal of the caller, or of its scopes (an API token needs `read` for `GET` and `HEAD`,
 /// else `write`).
 async fn caller_of(service: &RouteService, token: &str, method: &Method) -> Result<RouteIdentity, Box<Response>> {
-    let identity =
-        service.caller.caller(token).await.map_err(|refusal| Box::new(refuse(refusal.status, refusal.code, &refusal.message)))?;
+    let identity = service.caller.caller(token).await.map_err(|refusal| Box::new(refused(&refusal)))?;
     let allowed = identity.scopes.is_none_or(|scopes| if reads(method) { scopes.read } else { scopes.write });
     if allowed { Ok(identity) } else { Err(Box::new(refuse(403, "insufficient_scope", "the token has no scope for this method"))) }
 }
@@ -434,10 +542,10 @@ fn forwarded(headers: &HeaderMap) -> Vec<(String, String)> {
         .collect()
 }
 
-async fn handle(State(service): State<Arc<RouteService>>, request: Request) -> Response {
+async fn handle(State(service): State<Arc<RouteService>>, ConnectInfo(peer): ConnectInfo<SocketAddr>, request: Request) -> Response {
     let (parts, body) = request.into_parts();
     let mut body = Some(body);
-    let response = serve(&service, &parts, &mut body).await;
+    let response = serve(&service, &parts, peer.ip(), &mut body).await;
     // A body that the answer did not read (a refusal before the body, a `GET` with a body) is read and dropped, and the
     // connection closes after the answer: no unread byte makes the kernel reset it.
     match body {
@@ -449,7 +557,11 @@ async fn handle(State(service): State<Arc<RouteService>>, request: Request) -> R
     }
 }
 
-async fn serve(service: &Arc<RouteService>, parts: &axum::http::request::Parts, body: &mut Option<Body>) -> Response {
+async fn serve(service: &Arc<RouteService>, parts: &axum::http::request::Parts, peer: IpAddr, body: &mut Option<Body>) -> Response {
+    // Each request counts in the limit of 1c before anything is read, also one that no route matches (ruling 28).
+    if let Err(refusal) = service.caller.admit(peer, forwarded_for(&parts.headers).as_deref()) {
+        return refused(&refusal);
+    }
     // `dev` has no backend between a failed load and the next good one: the client sends the request again.
     let Some(pool) = (service.pool)() else { return busy() };
     // The path of `uri` has no query: the query is the part after `?` and is never a part of a parameter.

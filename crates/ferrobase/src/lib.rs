@@ -958,15 +958,15 @@ where
             test_server::Running { pool: pool.clone(), jobs: Arc::downgrade(&jobs), cron: Arc::downgrade(&cron), clock: harness.clock };
         test_server::control_router(Arc::new(running), listener_port)
     });
-    // Before Task 17 no bearer gives a caller (`NoCallers`): each private route answers 401.
+    // The caller of a route is the identity of 1c's authenticator, and `request.url` has the public origin.
     let routes = routes_http::router(Arc::new(routes_http::RouteService::new(
         Box::new({
             let pool = pool.clone();
             move || Some(pool.clone())
         }),
-        Arc::new(routes_http::NoCallers),
+        Arc::new(routes_http::AuthRouteCaller::of(&mail)),
         route_settings,
-        url.clone(),
+        mail.settings().public_origin(),
         Arc::new(ferrobase_data::SystemClock),
     )));
     let routes = match harness_control {

@@ -66,7 +66,6 @@ use crate::{
     build_command::{printable, printable_lines},
     lock_data_dir, routes_http,
 };
-
 /// What a dev session is made from.
 pub struct SessionOptions {
     /// The app directory.
@@ -657,6 +656,9 @@ struct Shared {
     /// The router of `/api/` of the auth service of the backend that runs (part 1c); `None` while no backend runs
     /// (`/api/` is 503).
     api: Arc<tokio::sync::RwLock<Option<Router>>>,
+    /// Who the bearer of a route request is, by the auth service of the backend that runs (part 3b, Task 17). It changes
+    /// with `api`, at the same places.
+    callers: Arc<DevCallers>,
     /// The peers that a request to `/api/auth` over plain HTTP may come from (part 5e, Task 35): the loopback host, and
     /// the devices of `--lan` for a native client. Each router of `/api/` has it.
     plain_http: ferrobase_auth::http::PlainHttpPeers,
@@ -670,6 +672,44 @@ struct Shared {
 impl Shared {
     fn set_pool(&self, pool: Option<Arc<Pool>>) {
         *self.pool.write().unwrap_or_else(PoisonError::into_inner) = pool;
+    }
+}
+
+/// The caller source of the route requests of a dev session: the one of the auth service of the backend that runs. While
+/// no backend runs, no route is found (the pool is `None`), so a bearer is never read then.
+#[derive(Default)]
+struct DevCallers(RwLock<Option<Arc<routes_http::AuthRouteCaller>>>);
+
+impl DevCallers {
+    fn set(&self, auth: Option<&Arc<ferrobase_auth::service::Auth>>) {
+        *self.0.write().unwrap_or_else(PoisonError::into_inner) = auth.map(|auth| Arc::new(routes_http::AuthRouteCaller::of(auth)));
+    }
+
+    fn current(&self) -> Option<Arc<routes_http::AuthRouteCaller>> {
+        self.0.read().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+}
+
+impl routes_http::RouteCaller for DevCallers {
+    fn admit(&self, peer: std::net::IpAddr, forwarded_for: Option<&str>) -> Result<(), routes_http::CallerRefusal> {
+        self.current().map_or(Ok(()), |caller| caller.admit(peer, forwarded_for))
+    }
+
+    fn caller<'a>(
+        &'a self,
+        token: &'a str,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<ferrobase_js::RouteIdentity, routes_http::CallerRefusal>> + Send + 'a>> {
+        Box::pin(async move {
+            match self.current() {
+                Some(caller) => caller.caller(token).await,
+                None => Err(routes_http::CallerRefusal {
+                    code: "server_busy",
+                    status: 503,
+                    message: "the server is busy; send the request again".to_string(),
+                    retry_after: Some(1),
+                }),
+            }
+        })
     }
 }
 
@@ -1113,6 +1153,11 @@ impl DevSession {
             hub: Arc::new(tokio::sync::RwLock::new(Some(backend.hub.clone()))),
             pool: Arc::new(RwLock::new(Some(backend.pool.clone()))),
             api: Arc::new(tokio::sync::RwLock::new(Some(api_router(&backend, &plain_http)))),
+            callers: {
+                let callers = DevCallers::default();
+                callers.set(Some(&backend.auth));
+                Arc::new(callers)
+            },
             plain_http,
             lazy,
             native,
@@ -1304,7 +1349,7 @@ impl DevSession {
                 let pool = shared.pool.clone();
                 move || pool.read().unwrap_or_else(PoisonError::into_inner).clone()
             }),
-            Arc::new(routes_http::NoCallers),
+            shared.callers.clone(),
             self.settings.server_code.routes(),
             format!("http://127.0.0.1:{port}"),
             Arc::new(ferrobase_data::SystemClock),
@@ -2036,6 +2081,7 @@ impl DevSession {
         *self.shared.hub.write().await = Some(backend.hub.clone());
         self.shared.set_pool(Some(backend.pool.clone()));
         *self.shared.api.write().await = Some(api_router(&backend, &self.shared.plain_http));
+        self.shared.callers.set(Some(&backend.auth));
         match start_control(backend.auth.clone(), &self.data).await {
             Ok(control) => self.control = Some(control),
             Err(error) => tracing::warn!(error = %format!("{error:#}"), "the control socket of the new backend did not start"),
@@ -2050,6 +2096,7 @@ impl DevSession {
     /// before the backend stops (part 1c).
     async fn close_auth(&mut self) {
         *self.shared.api.write().await = None;
+        self.shared.callers.set(None);
         if let Some(control) = self.control.take() {
             control.stop().await;
         }

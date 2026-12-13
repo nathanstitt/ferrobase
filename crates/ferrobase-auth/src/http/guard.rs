@@ -197,8 +197,9 @@ fn bearer_text(headers: &HeaderMap) -> Option<Zeroizing<String>> {
 }
 
 /// Each `X-Forwarded-For` header in order, joined with `,`. A header that is not text counts as an entry that is no
-/// address.
-fn forwarded_for(headers: &HeaderMap) -> Option<String> {
+/// address. The routes of an app read it too, so that their limit has the same client address.
+#[must_use]
+pub fn forwarded_for(headers: &HeaderMap) -> Option<String> {
     let values: Vec<&str> = headers.get_all("x-forwarded-for").iter().map(|value| value.to_str().unwrap_or("")).collect();
     (!values.is_empty()).then(|| values.join(","))
 }

@@ -35,7 +35,7 @@ use tokio::sync::mpsc;
 struct TestCaller;
 
 fn alice(scopes: Option<RouteScopes>) -> RouteIdentity {
-    RouteIdentity { user: ferrobase_data::test_user(test_id("alice"), "member"), scopes }
+    RouteIdentity { user: ferrobase_data::test_user(test_id("alice"), "member"), scopes, mark: None }
 }
 
 impl RouteCaller for TestCaller {
@@ -45,7 +45,12 @@ impl RouteCaller for TestCaller {
                 "t-alice" => Ok(alice(None)),
                 "t-read" => Ok(alice(Some(RouteScopes { read: true, write: false }))),
                 "t-write" => Ok(alice(Some(RouteScopes { read: false, write: true }))),
-                _ => Err(CallerRefusal { code: "invalid_token", status: 401, message: "the token is not valid".to_string() }),
+                _ => Err(CallerRefusal {
+                    code: "invalid_token",
+                    status: 401,
+                    message: "the token is not valid".to_string(),
+                    retry_after: None,
+                }),
             }
         })
     }

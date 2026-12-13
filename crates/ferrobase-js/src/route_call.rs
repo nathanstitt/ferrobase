@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use ferrobase_data::{Origin, User};
+use ferrobase_data::{CommitMark, Origin, User};
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot};
 
@@ -19,14 +19,15 @@ use crate::side::{Incoming, OUTGOING_CHUNKS, Permits, StreamError, StreamTable, 
 use crate::trace::{Outcome, record_end, route_span};
 use crate::{RouteMatch, TraceContext};
 
-/// The caller of a route: the user, as the rules see it, and the scopes of an API token (`None` for a session and
-/// before 1c). Task 17 adds the mark of 1c, and the user gets 1c's session values (P8).
+/// The caller of a route, from the authenticator of 1c.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RouteIdentity {
-    /// The user, as the rules see it.
+    /// The caller with its session values (fact F33): never `User::server`.
     pub user: User,
-    /// The scopes of an API token; `None` for a session.
+    /// The `read` and `write` scopes of an API token (`Identity::scopes`); `None` for a session.
     pub scopes: Option<RouteScopes>,
+    /// The impersonation mark of the caller's session (fact F38); `None` else. Each write of the call carries it.
+    pub mark: Option<CommitMark>,
 }
 
 /// The scopes of an API token that the call needs (ruling 28; pre-flight B2).
@@ -460,6 +461,9 @@ impl Pool {
             .filter(|(name, _)| !name.eq_ignore_ascii_case("authorization") && !name.eq_ignore_ascii_case("cookie"))
             .collect();
         let user = caller.as_ref().map(|identity| identity.user.clone());
+        // A write of an impersonation caller has its mark, also one of `ctx.admin.db` in the same call: it acts in the call
+        // of that caller. Jobs and `after` runs get the mark through the origin.
+        let mark = caller.as_ref().and_then(|identity| identity.mark.clone());
         let span = route_span(&method, entry.pattern.text(), &request_id, user.as_ref().map(|user| user.id.as_str()), place.build_id());
         let input = json!({
             "request": { "method": method, "url": url, "headers": headers, "body": body.as_ref().map(|_| 1) },
@@ -471,7 +475,7 @@ impl Pool {
         let call = TopCall {
             target: TopTarget::Route { entry: entry.clone() },
             input: input.to_string(),
-            origin: Origin { request_id, caller: user, depth: 0, chain: Vec::new(), mark: None },
+            origin: Origin { request_id, caller: user, depth: 0, chain: Vec::new(), mark },
             limit: if entry.stream { limits.stream_call } else { limits.call },
             job: None,
             route: Some(Arc::new(RouteChannels::new(caller, body, sender))),
