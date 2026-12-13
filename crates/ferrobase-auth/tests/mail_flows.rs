@@ -1018,6 +1018,8 @@ async fn email_change() {
     };
     let bad = request(signed.access_token.clone(), "not an address").await;
     assert_eq!((bad.status, code(&bad).as_str()), (422, "invalid_email"), "{bad:?}");
+    let sender_refuses = request(signed.access_token.clone(), "josé@example.test").await;
+    assert_eq!((sender_refuses.status, code(&sender_refuses).as_str()), (422, "invalid_email"), "{sender_refuses:?}");
     let reply = request(signed.access_token.clone(), "new@example.test").await;
     assert_eq!((reply.status, reply.json()), (202, json!({})), "{reply:?}");
     let token = mailed_token(&auth, "new@example.test", MailKind::EmailChange, "fb_email_").await;
