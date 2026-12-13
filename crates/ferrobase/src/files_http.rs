@@ -5,7 +5,7 @@
 //! frame by frame into a channel of the files service. Each body fault (a client that goes away, a read error, a wait
 //! of 30 s for a frame, the limit) ends the channel with an error: a channel that closes with no error is a whole body,
 //! and the service would store a body that was cut.
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -28,7 +28,7 @@ use ferrobase_auth::http::{PlainHttpPeers, TlsTransport};
 use ferrobase_auth::secrets::MacLabel;
 use ferrobase_auth::service::Auth;
 use ferrobase_data::files::{ByteRange, FilePlace, FileRecord, FileUrlKey, Files, PutError, PutFile, UrlRefusal, check_name, inline_type};
-use ferrobase_data::{Clock, Database, DbError, QueryError, User, Value, is_ulid};
+use ferrobase_data::{Clock, CollectionName, Database, DbError, QueryError, RowId, User, Value, is_ulid};
 use ferrobase_js::CHUNK_BYTES;
 use futures_util::StreamExt;
 use http_body_util::BodyStream;
@@ -124,6 +124,8 @@ pub struct FileService {
     caller: Arc<dyn RouteCaller>,
     slots: Arc<Slots>,
     max_upload_bytes: u64,
+    /// The life of a signed URL in milliseconds, never over `MAX_URL_MS`.
+    url_ms: i64,
     clock: Arc<dyn Clock>,
     plain_http: PlainHttpPeers,
 }
@@ -142,6 +144,7 @@ impl FileService {
             caller,
             slots: Slots::new(settings.uploads, settings.uploads_per_user),
             max_upload_bytes: settings.limits().max_upload_bytes,
+            url_ms: i64::try_from(settings.limits().url_life.as_millis()).unwrap_or(MAX_URL_MS).min(MAX_URL_MS),
             clock,
             plain_http: PlainHttpPeers::Any,
         }
@@ -159,6 +162,7 @@ impl FileService {
 pub fn router(service: Arc<FileService>) -> Router {
     Router::new()
         .route("/api/files", post(upload))
+        .route("/api/files/sign", post(sign))
         .route("/api/files/{id}", get(download))
         .with_state(service)
         .layer(axum::middleware::map_response(crate::routes_http::finish))
@@ -168,8 +172,12 @@ async fn upload(State(service): State<Arc<FileService>>, ConnectInfo(peer): Conn
     let (parts, body) = request.into_parts();
     let mut body = Some(body);
     let response = answer(&service, &parts, peer.ip(), &mut body).await;
-    // A body that the answer did not read is read and dropped, and the connection closes after the answer: no unread
-    // byte makes the kernel reset it.
+    finish_unread(&service, body, response)
+}
+
+/// A body that the answer did not read is read and dropped, and the connection closes after the answer: no unread byte
+/// makes the kernel reset it.
+fn finish_unread(service: &FileService, body: Option<Body>, response: Response) -> Response {
     match body {
         Some(body) if !axum::body::HttpBody::is_end_stream(&body) => {
             drain_later_with(BodyStream::new(body), service.clock.clone(), DRAIN_BYTES, DRAIN_WAIT);
@@ -179,15 +187,21 @@ async fn upload(State(service): State<Arc<FileService>>, ConnectInfo(peer): Conn
     }
 }
 
+/// Whether the request carries a bearer across a plain HTTP link from a peer that the rule of `dev` does not allow (as
+/// `/api/auth`). The rule comes before the check of the token, so that the server does not read a token that crossed such
+/// a link.
+fn insecure_bearer(service: &FileService, parts: &axum::http::request::Parts, peer: IpAddr) -> bool {
+    let headers = &parts.headers;
+    let tls = parts.extensions.get::<TlsTransport>().is_some();
+    headers.contains_key(AUTHORIZATION) && !service.plain_http.allows(peer, tls, headers.contains_key(ORIGIN))
+}
+
 async fn answer(service: &Arc<FileService>, parts: &axum::http::request::Parts, peer: IpAddr, body: &mut Option<Body>) -> Response {
     let headers = &parts.headers;
     if let Err(refusal) = service.caller.admit(peer, forwarded_for(headers).as_deref()) {
         return refused(&refusal);
     }
-    // A bearer must not cross a plain HTTP link from a peer that the rule of `dev` does not allow (as `/api/auth`). The
-    // rule comes before the check of the token, so that the server does not read a token that crossed such a link.
-    let tls = parts.extensions.get::<TlsTransport>().is_some();
-    if headers.contains_key(AUTHORIZATION) && !service.plain_http.allows(peer, tls, headers.contains_key(ORIGIN)) {
+    if insecure_bearer(service, parts, peer) {
         return refuse(403, "insecure_transport", INSECURE_TRANSPORT);
     }
     let token = match bearer(headers) {
@@ -269,6 +283,146 @@ async fn answer(service: &Arc<FileService>, parts: &axum::http::request::Parts, 
             error_answer(500, &error, None)
         }
     }
+}
+
+/// The longest life of a signed URL: 7 days (plan ruling 25). The check of a URL has no upper bound on its end, so this
+/// route is the bound.
+const MAX_URL_MS: i64 = 10_080 * 60_000;
+
+/// The largest body of a sign request.
+const SIGN_BODY_BYTES: usize = 16 * 1024;
+
+/// The most ids of one sign request.
+const SIGN_IDS: usize = 100;
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SignRequest {
+    ids: Vec<String>,
+}
+
+/// `POST /api/files/sign`: a signed URL for each file that the caller may read.
+async fn sign(State(service): State<Arc<FileService>>, ConnectInfo(peer): ConnectInfo<SocketAddr>, request: Request) -> Response {
+    let (parts, body) = request.into_parts();
+    let mut body = Some(body);
+    let response = sign_answer(&service, &parts, peer.ip(), &mut body).await;
+    finish_unread(&service, body, response)
+}
+
+async fn sign_answer(service: &Arc<FileService>, parts: &axum::http::request::Parts, peer: IpAddr, body: &mut Option<Body>) -> Response {
+    let headers = &parts.headers;
+    if let Err(refusal) = service.caller.admit(peer, forwarded_for(headers).as_deref()) {
+        return refused(&refusal);
+    }
+    if insecure_bearer(service, parts, peer) {
+        return refuse(403, "insecure_transport", INSECURE_TRANSPORT);
+    }
+    let token = match bearer(headers) {
+        Err(refusal) => return *refusal,
+        Ok(None) => return refuse(401, "invalid_token", "sign in to sign file URLs"),
+        Ok(Some(token)) => token,
+    };
+    // Signing reads: the token needs the scope `read`, which the method `GET` asks for (`POST` would ask for `write`). An
+    // impersonation session may sign: it reads under the read rules of the target.
+    let identity = match caller_with(service.caller.as_ref(), &token, &Method::GET).await {
+        Ok(identity) => identity,
+        Err(refusal) => return *refusal,
+    };
+    let Some(files) = (service.files)() else { return busy() };
+    let Some(body) = body.take() else { return refuse(400, "invalid_request", "the request has no body") };
+    let Ok(bytes) = axum::body::to_bytes(body, SIGN_BODY_BYTES).await else {
+        return closing(refuse(400, "invalid_request", "the request body is too large or cannot be read"));
+    };
+    let ids = match serde_json::from_slice::<SignRequest>(&bytes) {
+        Ok(request) if (1..=SIGN_IDS).contains(&request.ids.len()) => request.ids,
+        Ok(_) => return refuse(400, "invalid_request", "send 1 to 100 ids"),
+        Err(_) => return refuse(400, "invalid_request", "the body must be {\"ids\": [...]} with texts"),
+    };
+    let end = files.now_ms().saturating_add(service.url_ms);
+    let user = identity.user;
+    let signed = tokio::task::spawn_blocking({
+        let files = files.clone();
+        move || signed_urls(&files, &user, &ids, end)
+    })
+    .await;
+    match signed {
+        Ok(Ok(urls)) => {
+            let mut response = Response::new(Body::from(json!({ "urls": urls, "expiresAt": end }).to_string()));
+            response.headers_mut().insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+            response
+        }
+        Ok(Err(cause)) => sign_fault(&cause),
+        Err(_) => sign_fault("the task panicked or was cancelled"),
+    }
+}
+
+/// `500 server_error` for a sign request, with the request id in the answer and in the one log line.
+fn sign_fault(cause: &str) -> Response {
+    let request = request_id("sign");
+    tracing::error!(%request, %cause, "a sign request failed");
+    let error = json!({ "code": "server_error", "message": "the server could not sign the files", "requestId": request });
+    error_answer(500, &error, None)
+}
+
+/// A file that waits for the read of its record.
+struct Held {
+    file: String,
+    record: String,
+    field: String,
+}
+
+/// The signed URL of each file among `ids` that `user` may read (plan ruling 19), by file id. An id that is no ULID, a
+/// missing file and a file that the user may not read are all left out, so the answer does not tell them apart. The
+/// records are read for each collection in one `query_ids`.
+fn signed_urls(files: &Files, user: &User, ids: &[String], end: i64) -> Result<serde_json::Map<String, serde_json::Value>, String> {
+    let mut urls = serde_json::Map::new();
+    let mut pending: HashMap<CollectionName, Vec<Held>> = HashMap::new();
+    let mut seen = HashSet::new();
+    for id in ids.iter().filter(|id| is_ulid(id) && seen.insert(id.as_str())) {
+        let record = files.get(id).map_err(|error| format!("the row of a file could not be read: {}", error.code))?;
+        let Some(record) = record else { continue };
+        let Some(place) = record.place else {
+            if record.owner.as_ref() == Some(&user.id) {
+                urls.insert(record.id.clone(), url_of(files, &record.id, Some(end))?);
+            }
+            continue;
+        };
+        if place.field.starts_with('!') {
+            continue;
+        }
+        if record.public {
+            urls.insert(record.id.clone(), url_of(files, &record.id, None)?);
+            continue;
+        }
+        pending.entry(place.collection).or_default().push(Held { file: record.id, record: place.record.to_string(), field: place.field });
+    }
+    for (collection, held) in pending {
+        let records: Vec<RowId> = held.iter().map(|held| RowId::from(held.record.clone())).collect();
+        let snapshot = files
+            .database()
+            .query_ids(user, &collection, None, &records)
+            .map_err(|error| format!("the records that hold files could not be read: {error}"))?;
+        let rows: HashMap<String, &ferrobase_data::Row> =
+            snapshot.rows.iter().filter_map(|row| Some((text_of(row.get("id")?)?, row))).collect();
+        for held in held {
+            let holds = rows.get(&held.record).and_then(|row| row.get(&held.field)) == Some(&Value::Text(held.file.clone()));
+            if holds {
+                urls.insert(held.file.clone(), url_of(files, &held.file, Some(end))?);
+            }
+        }
+    }
+    Ok(urls)
+}
+
+fn text_of(value: &Value) -> Option<String> {
+    match value {
+        Value::Text(text) => Some(text.clone()),
+        _ => None,
+    }
+}
+
+fn url_of(files: &Files, id: &str, end: Option<i64>) -> Result<serde_json::Value, String> {
+    files.url(id, end).map(serde_json::Value::String).map_err(|error| format!("a file URL could not be made: {}", error.code))
 }
 
 /// The one answer for a file that does not exist, a file the caller may not read, and an id that is no id.
@@ -410,9 +564,7 @@ async fn bearer_read(
     id: &str,
 ) -> Result<(FileRecord, Access), Box<Response>> {
     let headers = &parts.headers;
-    // A bearer must not cross a plain HTTP link from a peer that the rule of `dev` does not allow, as for an upload.
-    let tls = parts.extensions.get::<TlsTransport>().is_some();
-    if headers.contains_key(AUTHORIZATION) && !service.plain_http.allows(peer, tls, headers.contains_key(ORIGIN)) {
+    if insecure_bearer(service, parts, peer) {
         return Err(Box::new(refuse(403, "insecure_transport", INSECURE_TRANSPORT)));
     }
     let Some(token) = bearer(headers)? else {

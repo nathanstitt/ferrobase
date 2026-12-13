@@ -298,6 +298,14 @@ impl Scene {
         self.write_as(user, vec![op]);
     }
 
+    /// Sets `field` of the note `note` to null, as `user`: the file that it held is freed.
+    pub fn clear(&self, user: &str, note: &RowId, field: &str) {
+        let mut set = Row::new();
+        set.insert(field.into(), Cell::Null);
+        let op = Op::Update { collection: CollectionName::parse("app/notes").unwrap(), id: note.clone(), set };
+        self.write_as(user, vec![op]);
+    }
+
     /// Gives the record `note` of `private_notes` to `owner`, as `user`: its read rule stops letting `user` in.
     pub fn give_private(&self, user: &str, note: &RowId, owner: &str) {
         let mut set = Row::new();
