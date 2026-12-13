@@ -159,6 +159,51 @@ async fn a_native_sign_in_from_an_unlisted_peer_is_refused() {
     h.stop().await;
 }
 
+/// The review probe, on the session: an `Origin` that the hub allows (the loopback listener's own) does not make an
+/// unlisted peer a browser that passes. The auth router alone refuses it, with the default public URL.
+#[tokio::test]
+async fn an_unlisted_peer_with_an_allowed_origin_is_refused() {
+    let h = start(&[LISTED], |_| {}).await;
+    let email = make_user(&h, "alice").await;
+    let origin = format!("http://{LOCALHOST}:{}", h.port);
+    let answer = sign_in_from(&h, UNLISTED, &email, Some(&origin)).await;
+    assert_eq!((answer.status, answer.code.as_str()), (403, "insecure_transport"), "{:?}", answer.body);
+    assert!(answer.body.get("accessToken").is_none() && answer.cookie.is_none(), "{:?}", answer.body);
+    h.stop().await;
+}
+
+/// A browser on a LAN address over plain HTTP gets no token and no cookie, also from a listed device, with the DEFAULT
+/// public URL (the loopback URL of the listener) that `dev` ships.
+#[tokio::test]
+async fn a_browser_on_the_lan_listener_with_the_default_public_url_is_refused() {
+    let h = start(&[LISTED], |_| {}).await;
+    let email = make_user(&h, "alice").await;
+    let origin = format!("http://{LOCALHOST}:{}", h.port);
+    let answer = sign_in_from(&h, LISTED, &email, Some(&origin)).await;
+    assert_eq!((answer.status, answer.code.as_str()), (403, "insecure_transport"), "{:?}", answer.body);
+    assert!(answer.body.get("accessToken").is_none() && answer.cookie.is_none(), "{:?}", answer.body);
+    // The same device signs in as a native client.
+    let native = sign_in_from(&h, LISTED, &email, None).await;
+    assert_eq!(native.status, 200, "{:?}", native.body);
+    h.stop().await;
+}
+
+/// An `https` public URL is not the transport of a request: a plain HTTP request of a peer that is not listed is refused
+/// by the auth router also when the public URL is `https`.
+#[tokio::test]
+async fn an_https_public_url_does_not_open_a_plain_http_request_of_an_unlisted_peer() {
+    let h =
+        start(&[LISTED], |options| options.settings.auth.flags.push(("http.publicUrl".to_string(), format!("https://{LOCALHOST}")))).await;
+    let email = make_user(&h, "alice").await;
+    let native = sign_in_from(&h, UNLISTED, &email, None).await;
+    assert_eq!((native.status, native.code.as_str()), (403, "insecure_transport"), "{:?}", native.body);
+    let origin = format!("https://{LOCALHOST}");
+    let browser = sign_in_from(&h, UNLISTED, &email, Some(&origin)).await;
+    assert_eq!(browser.status, 403, "{:?}", browser.body);
+    assert!(browser.body.get("accessToken").is_none() && browser.cookie.is_none(), "{:?}", browser.body);
+    h.stop().await;
+}
+
 /// The rule of 1c: a browser (a request with an `Origin`) is refused when the public URL is plain HTTP on a host that is
 /// not local. The origin here is the loopback listener's own (the hub lets it in), so the refusal is the rule and not an
 /// origin check.

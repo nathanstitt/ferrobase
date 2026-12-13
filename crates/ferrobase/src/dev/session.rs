@@ -660,9 +660,9 @@ struct Shared {
     /// The router of `/api/` of the auth service of the backend that runs (part 1c); `None` while no backend runs
     /// (`/api/` is 503).
     api: Arc<tokio::sync::RwLock<Option<Router>>>,
-    /// The peers that a native sign-in over plain HTTP may come from (part 5e, Task 35): the loopback host and the
-    /// devices of `--lan`. Each router of `/api/` has it.
-    plain_http_native: ferrobase_auth::http::PlainHttpNative,
+    /// The peers that a request to `/api/auth` over plain HTTP may come from (part 5e, Task 35): the loopback host, and
+    /// the devices of `--lan` for a native client. Each router of `/api/` has it.
+    plain_http: ferrobase_auth::http::PlainHttpPeers,
     lazy: mpsc::Sender<LazyRequest>,
     /// The native engines and the stock React Native paths (5e).
     native: NativeRoutes,
@@ -854,9 +854,9 @@ impl Drop for DevSession {
 }
 
 /// The router of `/api/` of the auth service of `backend` (part 1c).
-fn api_router(backend: &Backend, plain_http_native: &ferrobase_auth::http::PlainHttpNative) -> Router {
+fn api_router(backend: &Backend, plain_http: &ferrobase_auth::http::PlainHttpPeers) -> Router {
     let state = ferrobase_auth::http::HttpState::new(backend.auth.clone(), backend.hub.clone());
-    ferrobase_auth::http::api(state.with_plain_http_native(plain_http_native.clone()))
+    ferrobase_auth::http::api(state.with_plain_http(plain_http.clone()))
 }
 
 /// The handler of each `/api/` path: the request goes to the router of the auth service of the backend that runs, with
@@ -1099,15 +1099,15 @@ impl DevSession {
             #[cfg(feature = "test-support")]
             hooks: native_hooks.clone(),
         };
-        let plain_http_native = ferrobase_auth::http::PlainHttpNative::Peers(lan.map(|lan| lan.devices).unwrap_or_default());
+        let plain_http = ferrobase_auth::http::PlainHttpPeers::LoopbackAnd(lan.map(|lan| lan.devices).unwrap_or_default());
         let shared = Shared {
             lists: Arc::new(lists),
             secret,
             clients,
             site: Arc::new(RwLock::new(DevSite::new(&session))),
             hub: Arc::new(tokio::sync::RwLock::new(Some(backend.hub.clone()))),
-            api: Arc::new(tokio::sync::RwLock::new(Some(api_router(&backend, &plain_http_native)))),
-            plain_http_native,
+            api: Arc::new(tokio::sync::RwLock::new(Some(api_router(&backend, &plain_http)))),
+            plain_http,
             lazy,
             native,
             ca_pem: tls.as_ref().map(|tls| Arc::from(tls.ca_pem.as_str())),
@@ -1281,9 +1281,19 @@ impl DevSession {
     /// origins to each request, also to the dev socket and to `/ws` (spec 13 of 5e). The routers of the listeners share
     /// the session.
     pub fn router_for(&self, lists: Lists) -> Router {
+        self.router_on(lists, false)
+    }
+
+    /// [`DevSession::router_for`] for a listener of TLS: each request has the [`ferrobase_auth::http::TlsTransport`]
+    /// marker, which the auth router reads (a router with no marker is plain HTTP).
+    pub fn router_for_tls(&self, lists: Lists) -> Router {
+        self.router_on(lists, true)
+    }
+
+    fn router_on(&self, lists: Lists, tls: bool) -> Router {
         let shared = self.shared.clone();
         let lists = Arc::new(lists);
-        Router::new()
+        let router = Router::new()
             .route(
                 "/ws",
                 any({
@@ -1400,7 +1410,15 @@ impl DevSession {
                     guard::protect(response.headers_mut());
                     response
                 }
+            }));
+        if tls {
+            router.layer(middleware::map_request(|mut request: Request| async move {
+                request.extensions_mut().insert(ferrobase_auth::http::TlsTransport);
+                request
             }))
+        } else {
+            router
+        }
     }
 
     /// Serves the router of `lists` on `tcp` (a second listener of a test, spec 13 of 5e). A test hook.
@@ -1428,7 +1446,7 @@ impl DevSession {
         lists: Lists,
     ) -> tokio::task::JoinHandle<()> {
         let listener = super::tls::TlsListener::with_config(tcp, config, lists.clone());
-        let router = self.router_for(lists);
+        let router = self.router_for_tls(lists);
         let listener = axum::serve::ListenerExt::tap_io(listener, |_| {});
         tokio::spawn(async move {
             let _ = axum::serve(listener, router.into_make_service_with_connect_info::<SocketAddr>()).await;
@@ -1996,7 +2014,7 @@ impl DevSession {
     /// (part 1c). A control socket that does not start is a warning: the CLI then works on a stopped server only.
     async fn run_backend(&mut self, inputs: Arc<BackendInputs>, backend: Backend) {
         *self.shared.hub.write().await = Some(backend.hub.clone());
-        *self.shared.api.write().await = Some(api_router(&backend, &self.shared.plain_http_native));
+        *self.shared.api.write().await = Some(api_router(&backend, &self.shared.plain_http));
         match start_control(backend.auth.clone(), &self.data).await {
             Ok(control) => self.control = Some(control),
             Err(error) => tracing::warn!(error = %format!("{error:#}"), "the control socket of the new backend did not start"),

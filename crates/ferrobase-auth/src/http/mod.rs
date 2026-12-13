@@ -681,21 +681,28 @@ pub struct HttpState {
     pub hub: Arc<Hub>,
     /// The auth service.
     pub auth: Arc<Auth>,
-    /// Which peers a request with no `Origin` may come from, over plain HTTP.
-    pub plain_http_native: PlainHttpNative,
+    /// Which peers each request may come from, over plain HTTP.
+    pub(crate) plain_http: PlainHttpPeers,
 }
 
-/// Which peers may send a request with no `Origin` (a native client) to the routes when the public URL is plain
-/// `http`. `serve` takes [`PlainHttpNative::Any`]: the rule of 1c has no check of the peer. `ferrobase dev` takes
-/// [`PlainHttpNative::Peers`] with the devices of `--lan`, so that its LAN listener serves a phone and no other host.
-/// A browser (a request with an `Origin`) never depends on this: it has its own rule (`insecure_transport`).
+/// A marker that a listener of TLS puts in the extensions of each request that it serves. A request with no marker
+/// came in over plain HTTP (the safe reading when a listener forgets it).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TlsTransport;
+
+/// Which peers may use each route of `/api/auth` over plain HTTP. The rule reads the transport of the request (the
+/// [`TlsTransport`] marker) and its socket peer, never the `Origin` header and never the public URL.
+/// `serve` takes [`PlainHttpPeers::Any`]: the rule of 1c has no check of the peer. `ferrobase dev` takes
+/// [`PlainHttpPeers::LoopbackAnd`] with the devices of `--lan`, so that its LAN listener serves a phone and no other host.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub enum PlainHttpNative {
+pub enum PlainHttpPeers {
     /// Each peer.
     #[default]
     Any,
-    /// A loopback peer, and a peer in the list. Another peer gets `insecure_transport`.
-    Peers(Vec<std::net::IpAddr>),
+    /// Over plain HTTP, a loopback peer passes (with the browser rule of 1c, through the public URL). From another peer
+    /// a request with an `Origin` (a browser) is `insecure_transport`, and a request with no `Origin` (a native client)
+    /// passes only when the peer is in the list. A request that came in over TLS is not limited.
+    LoopbackAnd(Vec<std::net::IpAddr>),
 }
 
 impl HttpState {
@@ -708,14 +715,14 @@ impl HttpState {
             timer: auth.timer().clone(),
             hub,
             auth,
-            plain_http_native: PlainHttpNative::Any,
+            plain_http: PlainHttpPeers::Any,
         }
     }
 
-    /// This state with `policy` for a request with no `Origin` over plain HTTP.
+    /// This state with `policy` for the requests that come in over plain HTTP.
     #[must_use]
-    pub fn with_plain_http_native(mut self, policy: PlainHttpNative) -> HttpState {
-        self.plain_http_native = policy;
+    pub fn with_plain_http(mut self, policy: PlainHttpPeers) -> HttpState {
+        self.plain_http = policy;
         self
     }
 }

@@ -68,7 +68,7 @@ async fn check(state: &HttpState, mut request: Request) -> AuthResult<Request> {
         .get::<ConnectInfo<SocketAddr>>()
         .map(|ConnectInfo(address)| address.ip())
         .ok_or_else(|| AuthError::storage("the request has no peer address: the router is served without connect info"))?;
-    native_peer_allowed(state, peer, request.headers())?;
+    plain_http_peer_allowed(state, peer, &request)?;
     let forwarded = forwarded_for(request.headers());
     let ip = client_address(peer, forwarded.as_deref(), &state.settings.trusted_proxies);
     request.extensions_mut().insert(ClientAddress(ip));
@@ -109,26 +109,32 @@ async fn check(state: &HttpState, mut request: Request) -> AuthResult<Request> {
     Ok(Request::from_parts(parts, Body::from(bytes)))
 }
 
-/// [`super::PlainHttpNative`]: a request with no `Origin` (a native client) over a plain-`http` public URL comes from a
-/// loopback peer or a listed peer. The check reads the peer of the connection, not the client address of
+/// [`super::PlainHttpPeers`], for each request to `/api/auth`: over plain HTTP (the request has no
+/// [`super::TlsTransport`] marker) from a peer that is not loopback, a request with an `Origin` is refused, and one with
+/// no `Origin` passes only from a listed peer. The check reads the transport of the request and the peer of the
+/// connection: not the `Origin` as a proof of anything, not the public URL, and not the client address of
 /// [`client_address`], which a proxy header can change.
 ///
 /// # Errors
 ///
 /// `insecure_transport` (403).
-fn native_peer_allowed(state: &HttpState, peer: IpAddr, headers: &HeaderMap) -> AuthResult<()> {
-    let super::PlainHttpNative::Peers(listed) = &state.plain_http_native else { return Ok(()) };
-    if headers.contains_key(header::ORIGIN) || state.settings.public_url.scheme() == "https" {
+fn plain_http_peer_allowed(state: &HttpState, peer: IpAddr, request: &Request) -> AuthResult<()> {
+    let super::PlainHttpPeers::LoopbackAnd(listed) = &state.plain_http else { return Ok(()) };
+    if request.extensions().get::<super::TlsTransport>().is_some() {
         return Ok(());
     }
     let peer = peer.to_canonical();
-    if peer.is_loopback() || listed.iter().any(|device| device.to_canonical() == peer) {
+    if peer.is_loopback() {
+        return Ok(());
+    }
+    let browser = request.headers().contains_key(header::ORIGIN);
+    if !browser && listed.iter().any(|device| device.to_canonical() == peer) {
         return Ok(());
     }
     Err(AuthError::new(
         "insecure_transport",
         403,
-        "over plain http this server signs in a native client only from this host or a listed device",
+        "over plain http this server signs in only a browser on this host and a native client of this host or a listed device",
     ))
 }
 

@@ -369,11 +369,11 @@ pub async fn dev(args: DevArgs) -> anyhow::Result<Stopped> {
     if let Some(TlsStart { config, loopback: (tcp, tls_addr), lan: lan_tls, .. }) = tls_start {
         let lists = session.loopback_lists_on(tls_addr.port());
         let listener = tls::TlsListener::with_config(tcp, config.clone(), lists.clone());
-        add(serve_until_stop(listener, tls_addr, stop.clone(), session.router_for(lists)));
+        add(serve_until_stop(listener, tls_addr, stop.clone(), session.router_for_tls(lists)));
         if let (Some(lan), Some((tcp, lan_addr))) = (&lan, lan_tls) {
             let lists = lan.tls_lists(lan_addr.port());
             let listener = tls::TlsListener::with_config(tcp, config, lists.clone());
-            add(serve_until_stop(listener, lan_addr, stop.clone(), session.router_for(lists)));
+            add(serve_until_stop(listener, lan_addr, stop.clone(), session.router_for_tls(lists)));
         }
     }
     drop(stop);

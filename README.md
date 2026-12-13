@@ -124,7 +124,7 @@ printf '%s\n' 'alice example password 1' | ./target/release/ferrobase auth creat
 ./target/release/ferrobase dev --app example --data /tmp/ferrobase-dev --port 8081 --native ios --native android
 ```
 
-Sign-in in `dev` is the sign-in of `serve` (part 1c): make a user with `ferrobase auth create-user` before the start, and sign in through the client. The public URL is `--public-url`; the default is the loopback URL of the listener. Over plain HTTP, `dev` signs in a native client (a request with no `Origin`) only from this host and from the devices of `--lan`; a native sign-in from another address is `403 insecure_transport`. A browser follows the rule of `serve`: over plain HTTP it signs in only when the public URL is a loopback host, else use `--tls` with an `https` public URL.
+Sign-in in `dev` is the sign-in of `serve` (part 1c): make a user with `ferrobase auth create-user` before the start, and sign in through the client. The public URL is `--public-url`; the default is the loopback URL of the listener. The rule reads the listener that a request came in on and its socket peer, never the `Origin` header and never the public URL, and it applies to each request to `/api/auth`. Over plain HTTP, a peer that is not this host gets `403 insecure_transport` when its request has an `Origin` (a browser), and also when it has none (a native client) unless the peer is a device of `--lan`. A browser on this host follows the rule of `serve`: over plain HTTP it signs in only when the public URL is a loopback host. A browser on the LAN needs `--tls`; a request over TLS has no peer limit.
 
 The `ready` line has an `addresses` list. Each device uses the address of its kind:
 
