@@ -216,11 +216,22 @@ async fn answer(service: &Arc<FileService>, parts: &axum::http::request::Parts, 
             // The upload can be long: the caller is read again now that the body is whole, as a route does before a write.
             // `Files::put` has no hook between the body and the row, so a caller that is gone loses the row it just made.
             if let Some(recheck) = recheck {
+                // One blocking task does the check and the delete: a task that started runs to its end, so a dropped
+                // request cannot leave the row between the two.
                 let id = record.id.clone();
-                let gone = tokio::task::spawn_blocking(move || recheck.0.check().is_err()).await.unwrap_or(true);
+                let files = files.clone();
+                let gone = tokio::task::spawn_blocking(move || {
+                    if recheck.0.check().is_ok() {
+                        return false;
+                    }
+                    if let Err(error) = files.delete_unattached(&id) {
+                        tracing::warn!(file = %id, code = error.code, "the row of a refused upload could not be deleted; the trim removes it");
+                    }
+                    true
+                })
+                .await
+                .unwrap_or(true);
                 if gone {
-                    let files = files.clone();
-                    let _ = tokio::task::spawn_blocking(move || files.delete_unattached(&id)).await;
                     return refuse(401, "session_ended", "the session ended during the upload");
                 }
             }
