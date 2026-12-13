@@ -1016,8 +1016,8 @@ where
         &file_settings,
         files_clock.clone(),
     )));
-    // Dropped at each exit of this function: the trim task ends with the server.
-    let _trim = files_http::TrimGuard::new(files_http::start_trim(&files, files_clock));
+    // Ended at the stop below, before the database closes; dropped (aborted) at each other exit of this function.
+    let trim = files_http::TrimGuard::new(files_http::start_trim(&files, files_clock));
     let routes = routes.merge(file_routes);
     let routes = match harness_control {
         Some(control) => routes.merge(control),
@@ -1063,7 +1063,9 @@ where
     // when the process ends. No call of server code is waited for (spec section 8.10): the writer ends the command that
     // runs and removes the mark of an open database. The runner stops first, so that it claims no job; a run that it
     // cuts stays `running` and the next start recovers it (spec 11.5). The control socket goes first: a clean exit
-    // removes its file, and no CLI command reaches a server that stops.
+    // removes its file, and no CLI command reaches a server that stops. The trim ends before it, as in `dev`: no sweep
+    // runs when the database closes.
+    trim.end().await;
     control.stop().await;
     if tokio::time::timeout(backend::STOP_LIMIT, hub.close_all(ferrobase_sync::server::CLOSE_GOING_AWAY, "the server stops")).await.is_err()
     {
@@ -1072,6 +1074,9 @@ where
     // Each mail that still waits for a worker is logged as dropped (1c review 22, item 4).
     mail.close_mail();
     drop(mail);
+    // This is one holder of the files service, as in the stop of a backend of `dev`: the pool and the file router
+    // hold it too, and none of them stops the close of the database.
+    drop(files);
     drop(hub);
     drop(cron);
     drop(jobs);
