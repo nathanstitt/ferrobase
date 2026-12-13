@@ -202,8 +202,10 @@ opt-level = 3
 
 # Unoptimized dependencies (oxc, rolldown, lightningcss and the rest) made the native dev builds of the tests about 4x
 # slower (162 s against 40 s for four tests on x86 Linux) and tripped the hang guard of the tests. The workspace crates
-# stay unoptimized; the release profile is unchanged.
-[profile.dev.package."*"]
+# stay unoptimized; the release profile is unchanged. The `test` profile only: `cargo run` of the example generator in
+# the e2e job builds every dependency from scratch, and optimized dependencies made that build 3x slower on macOS
+# (a setup of more than 11 minutes against 3.5 minutes), which ended the 10 minute hook timeout of its spec.
+[profile.test.package."*"]
 opt-level = 1
 
 [profile.release]
