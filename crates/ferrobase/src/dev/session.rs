@@ -64,8 +64,9 @@ use crate::test_hooks::NativeHooks;
 use crate::{
     Settings,
     build_command::{printable, printable_lines},
-    lock_data_dir, routes_http,
+    files_http, lock_data_dir, routes_http,
 };
+use ferrobase_data::files::Files;
 /// What a dev session is made from.
 pub struct SessionOptions {
     /// The app directory.
@@ -653,6 +654,9 @@ struct Shared {
     /// The pool of the backend that runs, for the routes of the app; `None` while no backend runs (no route is found). It
     /// changes with the hub, at the same places.
     pool: Arc<RwLock<Option<Arc<Pool>>>>,
+    /// The files service of the backend that runs, for the file routes; `None` while no backend runs (no file is found).
+    /// It changes with the pool, at the same places.
+    files: Arc<RwLock<Option<Arc<Files>>>>,
     /// The router of `/api/` of the auth service of the backend that runs (part 1c); `None` while no backend runs
     /// (`/api/` is 503).
     api: Arc<tokio::sync::RwLock<Option<Router>>>,
@@ -672,6 +676,10 @@ struct Shared {
 impl Shared {
     fn set_pool(&self, pool: Option<Arc<Pool>>) {
         *self.pool.write().unwrap_or_else(PoisonError::into_inner) = pool;
+    }
+
+    fn set_files(&self, files: Option<Arc<Files>>) {
+        *self.files.write().unwrap_or_else(PoisonError::into_inner) = files;
     }
 }
 
@@ -739,6 +747,8 @@ impl RunningDatabase {
 
 /// One dev session: the parts of spec 6.
 pub struct DevSession {
+    /// The hourly trim of the files of the backend that runs.
+    trim: Option<tokio::task::JoinHandle<()>>,
     app: PathBuf,
     fast_refresh: bool,
     data: PathBuf,
@@ -1154,6 +1164,7 @@ impl DevSession {
             site: Arc::new(RwLock::new(DevSite::new(&session))),
             hub: Arc::new(tokio::sync::RwLock::new(Some(backend.hub.clone()))),
             pool: Arc::new(RwLock::new(Some(backend.pool.clone()))),
+            files: Arc::new(RwLock::new(Some(backend.files.clone()))),
             api: Arc::new(tokio::sync::RwLock::new(Some(api_router(&backend, &plain_http)))),
             callers: {
                 let callers = DevCallers::default();
@@ -1166,6 +1177,7 @@ impl DevSession {
             ca_pem: tls.as_ref().map(|tls| Arc::from(tls.ca_pem.as_str())),
         };
         let mut dev = DevSession {
+            trim: Some(files_http::start_trim(&backend.files, Arc::new(ferrobase_data::SystemClock))),
             app,
             fast_refresh,
             data,
@@ -1360,9 +1372,23 @@ impl DevSession {
             )
             .with_plain_http(shared.plain_http.clone()),
         ));
+        // The rule of plain HTTP of `/api/auth` holds for the file routes too.
+        let file_routes = files_http::router(Arc::new(
+            files_http::FileService::new(
+                Box::new({
+                    let files = shared.files.clone();
+                    move || files.read().unwrap_or_else(PoisonError::into_inner).clone()
+                }),
+                shared.callers.clone(),
+                &self.settings.files,
+                Arc::new(ferrobase_data::SystemClock),
+            )
+            .with_plain_http(shared.plain_http.clone()),
+        ));
         let lists = Arc::new(lists);
         let router = Router::new()
             .merge(routes)
+            .merge(file_routes)
             .route(
                 "/ws",
                 any({
@@ -1646,6 +1672,7 @@ impl DevSession {
         // No upgrade reaches the old hub after this; the lock is not held while the backend stops.
         *self.shared.hub.write().await = None;
         self.shared.set_pool(None);
+        self.shared.set_files(None);
         self.close_auth().await;
         let stopped = match self.backend.take() {
             Some(backend) => self.stop_backend(backend, Stop::Final).await,
@@ -1996,6 +2023,7 @@ impl DevSession {
             // end of the statement, so the stop does not wait with the lock held.
             *self.shared.hub.write().await = None;
             self.shared.set_pool(None);
+            self.shared.set_files(None);
             self.close_auth().await;
             self.hooks_after_batch();
             // The stop runs in a task of its own: when the stop of the session cancels this turn, the stop goes on and
@@ -2086,6 +2114,11 @@ impl DevSession {
     async fn run_backend(&mut self, inputs: Arc<BackendInputs>, backend: Backend) {
         *self.shared.hub.write().await = Some(backend.hub.clone());
         self.shared.set_pool(Some(backend.pool.clone()));
+        self.shared.set_files(Some(backend.files.clone()));
+        let trim = files_http::start_trim(&backend.files, Arc::new(ferrobase_data::SystemClock));
+        if let Some(old) = self.trim.replace(trim) {
+            old.abort();
+        }
         *self.shared.api.write().await = Some(api_router(&backend, &self.shared.plain_http));
         self.shared.callers.set(Some(&backend.auth));
         match start_control(backend.auth.clone(), &self.data).await {

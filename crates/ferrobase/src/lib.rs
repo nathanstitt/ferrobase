@@ -878,6 +878,7 @@ where
     let Serve { app_dir, data, port, source_maps, prebuilt, settings, auth } = serve;
     let harness = settings.harness.clone();
     let route_settings = settings.server_code.routes();
+    let file_settings = settings.files.clone();
     let AuthServe { timer: auth_timer, api, opened } = auth;
     #[cfg(feature = "test-support")]
     let (kill_writer, hold_job_ends, panic_at_stop) = (settings.test.kill_writer, settings.test.hold_job_ends, settings.test.panic_at_stop);
@@ -893,7 +894,24 @@ where
         None => Hangups::new().context("cannot catch SIGHUP")?,
     };
     let start = start(app_dir, data, port, source_maps, prebuilt, settings, auth_timer);
-    let Started { lock: _lock, database, hub, site, listener, seq, build_id, pool, jobs, cron, reloader, ota, updates, auth, control } = tokio::select! {
+    let Started {
+        lock: _lock,
+        database,
+        hub,
+        site,
+        listener,
+        seq,
+        build_id,
+        pool,
+        jobs,
+        cron,
+        reloader,
+        ota,
+        updates,
+        auth,
+        files,
+        control,
+    } = tokio::select! {
         started = start => started?,
         signal = &mut stop => {
             // The start future is dropped here, and with it the database: its drop is the orderly stop of the
@@ -956,6 +974,11 @@ where
             tracing::info!(event = "job_ends_released", "the held job runs go on");
         });
     }
+    // The clock of the database: the system clock, or the shifted clock of `ferrobase test-server`.
+    let files_clock: Arc<dyn ferrobase_data::Clock> = match &harness {
+        Some(harness) => harness.clock.clone(),
+        None => Arc::new(ferrobase_data::SystemClock),
+    };
     // The control routes of `ferrobase test-server`, and no other command (ruling 26).
     let harness_control = harness.map(|harness| {
         let running = test_server::Running {
@@ -978,6 +1001,18 @@ where
         mail.settings().public_origin(),
         Arc::new(ferrobase_data::SystemClock),
     )));
+    // The rule of plain HTTP is that of `/api/auth` in `serve` (`PlainHttpPeers::Any`), the default of the service.
+    let file_routes = files_http::router(Arc::new(files_http::FileService::new(
+        Box::new({
+            let files = files.clone();
+            move || Some(files.clone())
+        }),
+        Arc::new(routes_http::AuthRouteCaller::of(&mail)),
+        &file_settings,
+        files_clock.clone(),
+    )));
+    let _trim = files_http::start_trim(&files, files_clock);
+    let routes = routes.merge(file_routes);
     let routes = match harness_control {
         Some(control) => routes.merge(control),
         None => routes,
@@ -1085,6 +1120,8 @@ struct Started {
     updates: Option<serde_json::Map<String, serde_json::Value>>,
     /// The auth service of the database (1c): the hub checks each `hello` token with it.
     auth: Arc<Auth>,
+    /// The files service: the file routes and the hourly trim use it.
+    files: Arc<ferrobase_data::files::Files>,
     /// The control socket (1c spec 26.2): the CLI changes users and settings through it while the server runs.
     control: backend::Control,
 }
@@ -1251,8 +1288,8 @@ async fn start(
         let _ = tokio::io::AsyncBufReadExt::read_line(&mut tokio::io::BufReader::new(tokio::io::stdin()), &mut line).await;
     }
     let reload_settings = auth_inputs.settings.clone();
-    let backend::Backend { hub, database, pool, jobs, cron, schema_version: version, ledger, seq, auth } =
-        backend::finish_backend(opened, &inputs, &auth_inputs).map_err(StartFailure::into_error)?;
+    let backend::Backend { hub, database, pool, jobs, cron, schema_version: version, ledger, seq, auth, files } =
+        backend::finish_backend(opened, &inputs, &auth_inputs, &settings.files).map_err(StartFailure::into_error)?;
     // The control socket (1c spec 26.2), under the lock and before the HTTP listener: the CLI changes users and settings
     // through it while the server runs.
     let control = backend::start_control(auth.clone(), data).await?;
@@ -1272,7 +1309,7 @@ async fn start(
 
     let listener =
         tokio::net::TcpListener::bind(("127.0.0.1", port)).await.with_context(|| format!("cannot listen on 127.0.0.1:{port}"))?;
-    Ok(Started { lock, database, pool, jobs, cron, hub, site, listener, seq, build_id, reloader, ota, updates, auth, control })
+    Ok(Started { lock, database, pool, jobs, cron, hub, site, listener, seq, build_id, reloader, ota, updates, auth, files, control })
 }
 
 /// One `info` event with the settings of server code that the start gives to the pool, the writer and the job runner.

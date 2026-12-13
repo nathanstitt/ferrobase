@@ -781,3 +781,24 @@ async fn the_hub_of_a_restarted_backend_keeps_the_origin_list() {
     assert_eq!(sync_upgrade(h.port, &format!("10.0.2.2:{}", h.port), &format!("http://10.0.2.2:{other}")).await, Err(403));
     h.stop().await;
 }
+
+/// W3: the session serves the files routes, also after a restart of its backend (the router reads the files service of
+/// the backend that runs).
+#[tokio::test]
+async fn dev_serves_the_files_routes() {
+    let mut h = start().await;
+    let upload = || axum::http::Request::post("/api/files").body(axum::body::Body::from("hello")).unwrap();
+    let answer = h.request(upload()).await;
+    let status = answer.status().as_u16();
+    let body: Value = serde_json::from_str(&dev::body(answer).await).unwrap_or(Value::Null);
+    assert_eq!((status, body["error"]["code"].as_str()), (401, Some("invalid_token")), "{body}");
+
+    h.send_one(replace(&h, SERVER, HOOK_RETURN, HOOK_NEW));
+    let (state, _, message) = backend(&mut h).await;
+    assert_eq!(state, BackendState::Restarted, "{message:?}");
+    let answer = h.request(upload()).await;
+    let status = answer.status().as_u16();
+    let body: Value = serde_json::from_str(&dev::body(answer).await).unwrap_or(Value::Null);
+    assert_eq!((status, body["error"]["code"].as_str()), (401, Some("invalid_token")), "after the restart: {body}");
+    h.stop().await;
+}

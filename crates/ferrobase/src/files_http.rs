@@ -158,6 +158,24 @@ impl FileService {
     }
 }
 
+/// Starts the trim of `files`: one time each hour of `clock` (plan 1e-2, ruling 26) it deletes the unattached files that
+/// are too old and sweeps the trash. The counts go to the log at `debug`, a failure at `warn`; the next hour tries
+/// again. The task holds the service weakly and ends at the first hour after the service is gone.
+pub fn start_trim(files: &Arc<Files>, clock: Arc<dyn Clock>) -> tokio::task::JoinHandle<()> {
+    let files = Arc::downgrade(files);
+    tokio::spawn(async move {
+        loop {
+            let hour = i64::try_from(ferrobase_data::TRIM_INTERVAL.as_millis()).unwrap_or(i64::MAX);
+            clock.sleep_until(clock.now_ms().saturating_add(hour)).await;
+            let Some(files) = files.upgrade() else { return };
+            match files.trim().await {
+                Ok(trimmed) => tracing::debug!(rows = trimmed.rows, blobs = trimmed.blobs, "the files were trimmed"),
+                Err(error) => tracing::warn!(error = %error.message, "the trim of the files failed"),
+            }
+        }
+    })
+}
+
 /// `POST /api/files`.
 pub fn router(service: Arc<FileService>) -> Router {
     Router::new()
