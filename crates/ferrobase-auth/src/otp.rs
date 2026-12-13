@@ -245,7 +245,7 @@ impl Auth {
         // Only a real send takes a place in the mail queue (the ruling after Task 28).
         if let Some((to, name)) = found {
             let values = MailValues {
-                code: Some(code.to_string()),
+                code: Some(code),
                 minutes: Some(i64::from(self.settings.otp_minutes)),
                 user_name: Some(name),
                 ..MailValues::default()

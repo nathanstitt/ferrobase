@@ -25,9 +25,10 @@ use crate::{
     throttle::{LimitClass, ThrottleKey},
 };
 
-/// The whole minutes from `now` to `expires_at` (milliseconds), rounded up: a token that lives 30 minutes says 30.
-fn minutes_until(expires_at: i64, now: i64) -> i64 {
-    (expires_at.saturating_sub(now).max(0).saturating_add(59_999)) / 60_000
+/// The whole minutes from `issued_at` to `expires_at` (milliseconds), rounded up: a token that lives 30 minutes says
+/// 30, whatever the time of the mail.
+fn minutes_of_life(expires_at: i64, issued_at: i64) -> i64 {
+    (expires_at.saturating_sub(issued_at).max(0).saturating_add(59_999)) / 60_000
 }
 
 /// The body of R40, and the invite of `user.create` (spec 12.7, 26.2).
@@ -207,10 +208,10 @@ impl Auth {
     /// The mail of `kind` with the token of `issued` to `to`, for the user `name`: the link of the template in the
     /// text and in [`Mail::link`], else the bare token (spec 15.2). `None` when the templates cannot render it.
     pub(crate) fn token_mail(&self, kind: MailKind, to: &str, name: Option<&str>, issued: &IssuedToken) -> Option<Mail> {
-        let minutes = minutes_until(issued.expires_at, self.timer.now_ms());
+        let minutes = minutes_of_life(issued.expires_at, issued.issued_at);
         let values = MailValues {
             link: issued.link.clone(),
-            token: Some(issued.token.to_string()),
+            token: Some(Zeroizing::new(issued.token.to_string())),
             minutes: Some(minutes),
             user_name: name.map(str::to_string),
             ..MailValues::default()

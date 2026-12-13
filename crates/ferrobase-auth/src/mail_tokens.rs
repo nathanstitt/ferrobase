@@ -81,6 +81,8 @@ pub struct IssuedToken {
     pub link: Option<String>,
     /// When the token ends, in milliseconds.
     pub expires_at: i64,
+    /// The time of the issue, in milliseconds: the `now` of the write that made the token.
+    pub issued_at: i64,
 }
 
 impl std::fmt::Debug for IssuedToken {
@@ -154,7 +156,7 @@ pub fn issue(tx: &Transaction<'_>, new: NewToken<'_>, now: i64, settings: &AuthS
     )
     .map_err(storage)?;
     let link = link(kind, settings, &token);
-    Ok(IssuedToken { token, link, expires_at })
+    Ok(IssuedToken { token, link, expires_at, issued_at: now })
 }
 
 /// Deletes the token of `kind` of `user` in `tx`. Returns true when one was there.

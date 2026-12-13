@@ -14,6 +14,7 @@ use std::{
 
 use ferrobase_mail::templates::Fixed;
 use serde::Serialize;
+use zeroize::Zeroizing;
 
 use crate::{AuthError, AuthResult};
 
@@ -96,8 +97,8 @@ impl MailKind {
 fn sample() -> serde_json::Value {
     MailValues {
         link: Some("https://example.test/link".to_string()),
-        token: Some("sample-token".to_string()),
-        code: Some("123456".to_string()),
+        token: Some(Zeroizing::new("sample-token".to_string())),
+        code: Some(Zeroizing::new("123456".to_string())),
         minutes: Some(30),
         user_name: Some("Sample User".to_string()),
         actor: Some("Sample Actor".to_string()),
@@ -136,9 +137,9 @@ pub struct MailValues {
     /// The link of the token, when the flow has a URL template.
     pub link: Option<String>,
     /// The bare token.
-    pub token: Option<String>,
+    pub token: Option<Zeroizing<String>>,
     /// The sign-in code.
-    pub code: Option<String>,
+    pub code: Option<Zeroizing<String>>,
     /// The minutes that the link or the code lives.
     pub minutes: Option<i64>,
     /// The name of the user.
@@ -157,16 +158,17 @@ impl fmt::Debug for MailValues {
 
 impl MailValues {
     /// The values as the object that a template reads: `issuer`, `link`, `token`, `code`, `minutes`, `user.name`,
-    /// `actor` and `at`; a value that is none is null.
+    /// `actor` and `at`; a value that is none is null, but `user.name` is an empty text (a greeting with no name reads
+    /// better than "none"). The returned object holds the token and the code as plain text: it lives for one render.
     #[must_use]
     pub fn json(&self, issuer: &str) -> serde_json::Value {
         serde_json::json!({
             "issuer": issuer,
             "link": self.link,
-            "token": self.token,
-            "code": self.code,
+            "token": self.token.as_deref().map(String::as_str),
+            "code": self.code.as_deref().map(String::as_str),
             "minutes": self.minutes,
-            "user": {"name": self.user_name},
+            "user": {"name": self.user_name.as_deref().unwrap_or("")},
             "actor": self.actor,
             "at": self.at,
         })

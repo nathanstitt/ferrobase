@@ -5,8 +5,43 @@ use ferrobase_auth::{
     mail::{AUTH_TEMPLATES, MailKind, MailValues},
     test_support::{NewTestUser, SettingsPatch, TestAuth},
 };
-use ferrobase_mail::templates::{RenderFault, TEMPLATE_FUEL, TemplateError, Templates, to_value};
+use ferrobase_mail::templates::{RenderFault, TEMPLATE_FUEL, TemplateError, Templates};
 use serde_json::json;
+use std::{
+    io::Write,
+    sync::{Arc, Mutex, OnceLock},
+    time::Duration,
+};
+use zeroize::Zeroizing;
+
+/// The log lines of this test binary (one global subscriber: a mail job runs on a thread of the blocking pool).
+#[derive(Clone, Default)]
+struct Lines(Arc<Mutex<Vec<u8>>>);
+
+impl Write for Lines {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().expect("lock").extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The text that the global subscriber has caught so far.
+fn logged() -> String {
+    static LINES: OnceLock<Lines> = OnceLock::new();
+    let lines = LINES.get_or_init(|| {
+        let lines = Lines::default();
+        let writer = lines.clone();
+        let subscriber = tracing_subscriber::fmt().with_writer(move || writer.clone()).with_ansi(false).finish();
+        // Another test of the binary may have set one: then the text of this one stays empty and the test says so.
+        let _ = tracing::subscriber::set_global_default(subscriber);
+        lines
+    });
+    String::from_utf8_lossy(&lines.0.lock().expect("lock")).into_owned()
+}
 
 const LINK: &str = "https://a.example/r?t=T";
 
@@ -69,11 +104,11 @@ const OF_1C: &[(&str, &str, &str)] = &[
 
 fn values_for(name: &str) -> MailValues {
     match name {
-        "otp" => MailValues { code: Some("123456".into()), ..MailValues::default() },
+        "otp" => MailValues { code: Some(Zeroizing::new("123456".to_string())), ..MailValues::default() },
         "impersonation_notice" => {
             MailValues { actor: Some("Bob".into()), at: Some("1970-01-01 00:00 UTC".into()), ..MailValues::default() }
         }
-        _ => MailValues { link: Some(LINK.into()), token: Some("T".into()), ..MailValues::default() },
+        _ => MailValues { link: Some(LINK.into()), token: Some(Zeroizing::new("T".to_string())), ..MailValues::default() },
     }
 }
 
@@ -94,7 +129,7 @@ fn the_defaults_keep_the_texts_of_1c() {
 #[test]
 fn a_kind_with_no_link_shows_the_token() {
     let templates = Templates::load(None, AUTH_TEMPLATES).expect("the defaults load");
-    let values = MailValues { token: Some("T".into()), ..MailValues::default() };
+    let values = MailValues { token: Some(Zeroizing::new("T".to_string())), ..MailValues::default() };
     for name in ["reset", "verify", "email_change", "invite"] {
         let rendered = templates.render(name, &values.json("Acme")).unwrap_or_else(|error| panic!("{name}: {error}"));
         assert!(rendered.text.contains("\n\nT"), "{name}: {}", rendered.text);
@@ -176,32 +211,126 @@ fn the_kind_app() {
 }
 
 /// B5 (carried from Task 1): the default reset template takes less than a tenth of the fuel limit. The test lowers the
-/// fuel until the render fails.
+/// fuel of the real engine until the render fails; the render of one part gets the whole limit, so the least fuel
+/// that renders is the fuel of the part that takes the most.
 #[test]
 fn the_default_reset_takes_a_tenth_of_the_fuel() {
     let reset = AUTH_TEMPLATES.iter().find(|fixed| fixed.name == "reset").expect("the default reset template");
-    let (subject, body) = reset.text.strip_prefix("Subject: ").and_then(|rest| rest.split_once("\n\n")).expect("a subject and a body");
-    let context = to_value(&(reset.sample)());
-    let fuel_of = |source: &str| {
-        let renders = |fuel: u64| {
-            let mut env = minijinja::Environment::new();
-            env.set_fuel(Some(fuel));
-            env.set_undefined_behavior(minijinja::UndefinedBehavior::Strict);
-            env.render_str(source, &context).is_ok()
-        };
-        let (mut low, mut high) = (0, TEMPLATE_FUEL);
-        assert!(renders(high), "the template renders with the whole fuel");
-        while low < high {
-            let middle = low + (high - low) / 2;
-            if renders(middle) {
-                high = middle;
-            } else {
-                low = middle + 1;
-            }
-        }
-        low
+    let sample = (reset.sample)();
+    let renders = |fuel: u64| {
+        let templates = Templates::load(None, AUTH_TEMPLATES).expect("the defaults load").with_fuel(fuel);
+        templates.render("reset", &sample).is_ok()
     };
-    let (for_subject, for_body) = (fuel_of(subject), fuel_of(body));
-    assert!(for_body > 0, "the body takes some fuel");
-    assert!(for_subject < TEMPLATE_FUEL / 10 && for_body < TEMPLATE_FUEL / 10, "subject {for_subject}, body {for_body}");
+    assert!(renders(TEMPLATE_FUEL), "the template renders with the whole fuel");
+    assert!(!renders(0), "no fuel: no render");
+    let (mut low, mut high) = (0, TEMPLATE_FUEL);
+    while low < high {
+        let middle = low + (high - low) / 2;
+        if renders(middle) {
+            high = middle;
+        } else {
+            low = middle + 1;
+        }
+    }
+    assert!(low > 0 && low < TEMPLATE_FUEL / 10, "the default reset takes {low} of {TEMPLATE_FUEL}");
+}
+
+/// A user with `email` and the shown name `name`, signed in.
+async fn named_user(auth: &TestAuth, email: &str, name: &str) -> ferrobase_auth::test_support::Signed {
+    let user = auth.make_user_with(NewTestUser { email: Some(email.into()), ..NewTestUser::default() }).await;
+    let signed = auth.sign_in(&user).await;
+    let renamed = auth
+        .http()
+        .with_bearer(&signed.access_token)
+        .send("PATCH", "/api/auth/me", Some("application/json"), serde_json::to_vec(&json!({"name": name})).expect("json"))
+        .await;
+    assert_eq!(renamed.status, 200, "{renamed:?}");
+    signed
+}
+
+/// The directory of an app with the given mail files.
+fn app_mail(files: &[(&str, &str)]) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().expect("a directory");
+    for (name, text) in files {
+        std::fs::write(dir.path().join(name), text).expect("a template file");
+    }
+    dir
+}
+
+/// Review 1, items 1 and 5: the mail "an account has this address" greets the holder of the taken address by the
+/// holder's own name, never the name of the caller; the mail to a new address that is not verified yet has no name.
+#[tokio::test]
+async fn the_holder_gets_the_name_of_the_holder() {
+    let dir = app_mail(&[
+        ("email_in_use.txt", "Subject: Taken\n\nHi [{{ user.name }}]"),
+        ("email_change.txt", "Subject: Confirm\n\nHi [{{ user.name }}] {{ token }}"),
+    ]);
+    let auth = TestAuth::start(SettingsPatch::default().mail_dir(dir.path())).await;
+    named_user(&auth, "holder@example.test", "Holly Holder").await;
+    let caller = named_user(&auth, "caller@example.test", "Carl Caller").await;
+    let bearer = auth.http().with_bearer(&caller.access_token);
+    let taken = bearer.post("/api/auth/email/change/request", &json!({"email": "holder@example.test"})).await;
+    assert_eq!(taken.status, 202, "{taken:?}");
+    let fresh = bearer.post("/api/auth/email/change/request", &json!({"email": "fresh@example.test"})).await;
+    assert_eq!(fresh.status, 202, "{fresh:?}");
+    let mails = auth.mails().await;
+    let in_use: Vec<_> = mails.iter().filter(|mail| mail.kind == MailKind::EmailInUse && mail.to == "holder@example.test").collect();
+    assert_eq!(in_use.len(), 1, "{mails:?}");
+    assert_eq!(in_use[0].text, "Hi [Holly Holder]");
+    let change: Vec<_> = mails.iter().filter(|mail| mail.kind == MailKind::EmailChange && mail.to == "fresh@example.test").collect();
+    assert_eq!(change.len(), 1, "{mails:?}");
+    assert!(change[0].text.starts_with("Hi [] fb_email_"), "{}", change[0].text);
+}
+
+/// A template that passes the sample of the load but fails for a real mail: here the sample has a link and the server
+/// has no URL template, so `link` is none and `nothere` has no value.
+const FAILS_WITHOUT_A_LINK: &str = "Subject: Reset\n\n{% if link is not none %}{{ link }}{% else %}{{ nothere }}{% endif %}";
+
+/// Review 1, item 3: a render that fails sends no mail, writes one `mail.failed` event, leaves the operation done, and
+/// puts no address or token in the event or the log.
+#[tokio::test]
+async fn a_failed_render_sends_nothing_and_leaks_nothing() {
+    let _ = logged();
+    let dir = app_mail(&[("reset.txt", FAILS_WITHOUT_A_LINK)]);
+    let auth = TestAuth::start(SettingsPatch::default().mail_dir(dir.path())).await;
+    let user = auth.make_user_with(NewTestUser { email: Some("fail.one@example.test".into()), ..NewTestUser::default() }).await;
+    let asked = auth.http().post("/api/auth/password/reset/request", &json!({"email": user.email})).await;
+    assert_eq!(asked.status, 202, "{asked:?}");
+    let mails = auth.mails().await;
+    auth.mail_events_settled().await;
+    assert!(mails.iter().all(|mail| mail.kind != MailKind::Reset), "{mails:?}");
+    let failed: Vec<_> = auth.events().into_iter().filter(|event| event.event == "mail.failed").collect();
+    assert_eq!(failed.len(), 1, "{failed:?}");
+    assert_eq!(failed[0].detail, json!({"kind": "reset"}));
+    let text = format!("{failed:?}");
+    assert!(!text.contains("fail.one") && !text.contains("fb_reset"), "{text}");
+    let log = logged();
+    assert!(log.contains("a mail was not rendered"), "the warning: {log}");
+    assert!(!log.contains("fail.one@example.test") && !log.contains("fb_reset"), "{log}");
+}
+
+/// Review 1, item 6: a template that fails again and again writes one event and one warning for each kind in a
+/// minute of the service clock; the next line tells how many failures it left out.
+#[tokio::test]
+async fn a_failing_template_is_reported_once_a_minute() {
+    let _ = logged();
+    let dir = app_mail(&[("reset.txt", FAILS_WITHOUT_A_LINK)]);
+    let auth = TestAuth::start(SettingsPatch::default().mail_dir(dir.path())).await;
+    let user = auth.make_user_with(NewTestUser { email: Some("cap@example.test".into()), ..NewTestUser::default() }).await;
+    let count = |auth: &TestAuth| auth.events().into_iter().filter(|event| event.event == "mail.failed").count();
+    // The mail limit of an address lets 3 requests of an hour send: two in the minute, one after it.
+    for expected in [1, 1] {
+        let asked = auth.http().post("/api/auth/password/reset/request", &json!({"email": user.email})).await;
+        assert_eq!(asked.status, 202, "{asked:?}");
+        auth.mails().await;
+        auth.mail_events_settled().await;
+        assert_eq!(count(&auth), expected);
+    }
+    auth.clock().advance(Duration::from_secs(61));
+    let asked = auth.http().post("/api/auth/password/reset/request", &json!({"email": user.email})).await;
+    assert_eq!(asked.status, 202, "{asked:?}");
+    auth.mails().await;
+    auth.mail_events_settled().await;
+    assert_eq!(count(&auth), 2);
+    assert!(logged().contains("suppressed_before=1"), "{}", logged());
 }

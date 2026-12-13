@@ -360,6 +360,14 @@ impl Templates {
     pub fn is_fixed(&self, name: &str) -> bool {
         self.fixed.contains(name)
     }
+
+    /// The same templates with another fuel limit for each render of one part. A test lowers the fuel until a render
+    /// fails, to measure the fuel of a template with the real engine.
+    #[must_use]
+    pub fn with_fuel(mut self, fuel: u64) -> Templates {
+        self.env.set_fuel(Some(fuel));
+        self
+    }
 }
 
 /// A JSON value as a template value (ruling 4). A number is an `i64`, else a `u64`, else a finite `f64`, else its

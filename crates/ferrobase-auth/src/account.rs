@@ -875,13 +875,24 @@ impl Auth {
                     detail: json!({"old": old, "new": address}),
                 };
                 record_in(tx, "email.change_requested", fields)?;
-                Ok(issued)
+                // The name of the holder, for the mail "an account has this address". The read runs for each
+                // address, so the time of the answer does not show which addresses are taken.
+                let holder: Option<String> = tx
+                    .query_row(
+                        "SELECT u.name FROM _credentials c JOIN users u ON u.id = c.user WHERE c.email = ?1 AND c.user <> ?2",
+                        params![address, id],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                Ok((issued, holder))
             })
             .map_err(storage)?;
+        let (issued, holder) = issued;
         match issued {
-            Some(issued) => self.send_mail(self.token_mail(MailKind::EmailChange, &new, Some(&view.name), &issued)),
-            // The holder of the taken address is not the caller: the name of the caller is not the name of the reader.
-            None => self.send_mail(self.notice_mail(MailKind::EmailInUse, &new, None)),
+            // The new address is not verified: it may not be the address of this user, so the mail has no name.
+            Some(issued) => self.send_mail(self.token_mail(MailKind::EmailChange, &new, None, &issued)),
+            // The reader is the holder of the taken address, never the caller: the name is the holder's.
+            None => self.send_mail(self.notice_mail(MailKind::EmailInUse, &new, holder.as_deref())),
         }
         if let Some(old) = view.email {
             self.send_mail(self.notice_mail(MailKind::EmailChangeNotice, &old, Some(&view.name)));

@@ -38,6 +38,9 @@ use crate::{
 /// The reports that the channel of the timers keeps for a slow receiver.
 const REPORTS: usize = 64;
 
+/// The time in which a failing mail template is reported one time for each kind.
+const RENDER_FAULT_WINDOW_MS: i64 = 60_000;
+
 /// What [`Auth::open`] takes.
 pub struct AuthParts {
     /// The database, after `schema::install`.
@@ -270,6 +273,8 @@ pub struct Auth {
     pub(crate) timer: Arc<dyn Timer>,
     pub(crate) mailer: Arc<dyn Mailer>,
     pub(crate) templates: Arc<ferrobase_mail::templates::Templates>,
+    /// For each kind of mail: when its render fault was last reported, and the faults since then that were left out.
+    render_faults: Mutex<HashMap<&'static str, (Option<i64>, u64)>>,
     pub(crate) sockets: Arc<dyn Sockets>,
     pub(crate) keys: SigningKeys,
     pub(crate) hasher: Hasher,
@@ -418,6 +423,7 @@ impl Auth {
             timer,
             mailer,
             templates,
+            render_faults: Mutex::default(),
             sockets,
             keys,
             hasher,
@@ -801,27 +807,31 @@ impl Auth {
             Ok(receiver) => receiver,
             Err(crate::mail_queue::Refused::Full(receiver)) => {
                 tracing::warn!(?kind, "a mail was dropped: the mail queue is full");
-                // The write of the event must not block the caller, which can be a task of the runtime (an async
-                // route): it runs on the blocking pool (review 23, item 2). With no runtime the caller is a thread of
-                // its own, and the write runs there.
-                let write = crate::mail_queue::MailQueue::event_write(&self.outbox);
-                match (tokio::runtime::Handle::try_current(), self.arc()) {
-                    (Ok(runtime), Ok(auth)) => {
-                        runtime.spawn_blocking(move || {
-                            let _write = write;
-                            auth.mail_event("mail.dropped", kind);
-                        });
-                    }
-                    _ => {
-                        let _write = write;
-                        self.mail_event("mail.dropped", kind);
-                    }
-                }
+                self.mail_event_off_thread("mail.dropped", kind);
                 receiver
             }
             Err(crate::mail_queue::Refused::Closed(receiver)) => {
                 tracing::warn!(?kind, "a mail was dropped at shutdown");
                 receiver
+            }
+        }
+    }
+
+    /// [`Auth::mail_event`] that does not block the caller, which can be a task of the runtime (an async route): the
+    /// write runs on the blocking pool (review 23, item 2), and [`Auth::mail_events_settled`] waits for it. With no
+    /// runtime the caller is a thread of its own, and the write runs there.
+    pub(crate) fn mail_event_off_thread(&self, event: &'static str, kind: MailKind) {
+        let write = crate::mail_queue::MailQueue::event_write(&self.outbox);
+        match (tokio::runtime::Handle::try_current(), self.arc()) {
+            (Ok(runtime), Ok(auth)) => {
+                runtime.spawn_blocking(move || {
+                    let _write = write;
+                    auth.mail_event(event, kind);
+                });
+            }
+            _ => {
+                let _write = write;
+                self.mail_event(event, kind);
             }
         }
     }
@@ -864,11 +874,32 @@ impl Auth {
                 reply_to: None,
             }),
             Err(error) => {
-                tracing::warn!(?kind, %error, "a mail was not rendered");
-                self.mail_event("mail.failed", kind);
+                self.report_render_fault(kind, &error);
                 None
             }
         }
+    }
+
+    /// The warning and the event `mail.failed` of a render that failed: at most one of each for each kind in
+    /// [`RENDER_FAULT_WINDOW_MS`] of the service clock, so a broken template of the app cannot flood the log and the
+    /// event table with one line for each request. The next line tells how many failures the window left out. The
+    /// warning holds the kind and the fault, never a value.
+    fn report_render_fault(&self, kind: MailKind, error: &ferrobase_mail::templates::TemplateError) {
+        let now = self.timer.now_ms();
+        let left_out = {
+            let mut faults = self.render_faults.lock().unwrap_or_else(PoisonError::into_inner);
+            let (reported_at, counted) = faults.entry(kind.name()).or_insert((None, 0));
+            if reported_at.is_some_and(|at| now.saturating_sub(at) < RENDER_FAULT_WINDOW_MS) {
+                *counted += 1;
+                return;
+            }
+            let before = *counted;
+            *reported_at = Some(now);
+            *counted = 0;
+            before
+        };
+        tracing::warn!(?kind, %error, suppressed_before = left_out, "a mail was not rendered");
+        self.mail_event_off_thread("mail.failed", kind);
     }
 
     /// Sends `mail` after the caller's commit, in the mail queue (spec 15.1). A mail that was not rendered (`None`) is

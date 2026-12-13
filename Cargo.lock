@@ -1497,7 +1497,6 @@ dependencies = [
  "idna",
  "ipnet",
  "jsonwebtoken",
- "minijinja",
  "miniz_oxide",
  "nix",
  "reqwest",
