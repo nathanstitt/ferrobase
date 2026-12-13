@@ -1405,7 +1405,7 @@ impl TxServer for Reader<'_> {
     }
 }
 
-/// True when two raw tables are the same. `attempts` is compared by its bits, so that two NaN values are the same.
+/// True when two raw tables are the same. `attempts`, `public` and `stream` are compared by their bits, so that two NaN values are the same.
 pub(crate) fn same_table(left: &[RawRegistration], right: &[RawRegistration]) -> bool {
     left.len() == right.len()
         && left.iter().zip(right).all(|(left, right)| {
@@ -1417,6 +1417,10 @@ pub(crate) fn same_table(left: &[RawRegistration], right: &[RawRegistration]) ->
                 && left.spec == right.spec
                 && left.payload == right.payload
                 && left.attempts.map(f64::to_bits) == right.attempts.map(f64::to_bits)
+                && left.method == right.method
+                && left.path == right.path
+                && left.public.map(f64::to_bits) == right.public.map(f64::to_bits)
+                && left.stream.map(f64::to_bits) == right.stream.map(f64::to_bits)
                 && left.function == right.function
                 && left.position == right.position
                 && left.too_long == right.too_long

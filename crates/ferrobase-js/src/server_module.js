@@ -183,7 +183,7 @@ function putText(record, key, value, limit) {
     record[key] = value
 }
 
-function register(kind, name, collection, operation, job, attempts, run, cronName, cronSpec, cronPayload) {
+function register(kind, name, collection, operation, job, attempts, run, cronName, cronSpec, cronPayload, method, path, isPublic, isStream) {
     const record = {
         __proto__: null,
         kind,
@@ -193,6 +193,10 @@ function register(kind, name, collection, operation, job, attempts, run, cronNam
         name: null,
         spec: null,
         payload: null,
+        method: null,
+        path: null,
+        public: isPublic === undefined ? null : isPublic,
+        stream: isStream === undefined ? null : isStream,
         attempts,
         function: typeof run === 'function',
         position: callerPosition(),
@@ -205,6 +209,8 @@ function register(kind, name, collection, operation, job, attempts, run, cronNam
     putText(record, 'name', cronName, MAX_JOB_UNITS)
     putText(record, 'spec', cronSpec, MAX_CRON_SPEC_UNITS)
     putText(record, 'payload', cronPayload, MAX_CRON_PAYLOAD_UNITS)
+    putText(record, 'method', method, MAX_OPERATION_UNITS)
+    putText(record, 'path', path, MAX_ADDRESS_UNITS)
     const index = native.register(record)
     if (index === -1) throw unavailable(name, 'a registration works only while the entry module loads')
     if (index === -2) throw new RangeErrorConstructor(`${name}: the bundle makes too many registrations`)
@@ -370,6 +376,46 @@ function cronPayloadText(options) {
 export const cron = ObjectFreeze({
     schedule(name, spec, job, options) {
         register('cron', 'cron.schedule', null, null, job, null, null, name, spec, cronPayloadText(options))
+    },
+})
+
+/**
+ * A boolean option of a route as Rust reads it: null when it is not given, 1 or 0, NaN for another value. The key is an
+ * own data property only (`ownOption`), so `Object.prototype.public = true` is no option.
+ */
+function routeFlag(name, options, key) {
+    const value = ownOption(name, options, key)
+    if (value === undefined) return null
+    if (typeof value !== 'boolean') return NaN
+    return value ? 1 : 0
+}
+
+/** `routes.<method>(path, run, options)` (rulings 4 and 5): at the load only. Rust parses the path and checks the rest. */
+function routeRegister(method, path, run, options) {
+    const name = `routes.${StringToLowerCase(method)}`
+    if (options !== undefined && (options === null || typeof options !== 'object')) {
+        throw typeError(name, 'the options must be an object')
+    }
+    const isPublic = options === undefined ? null : routeFlag(name, options, 'public')
+    const isStream = options === undefined ? null : routeFlag(name, options, 'stream')
+    register('route', name, null, null, null, null, run, null, null, null, method, path, isPublic, isStream)
+}
+
+export const routes = ObjectFreeze({
+    get(path, run, options) {
+        routeRegister('GET', path, run, options)
+    },
+    post(path, run, options) {
+        routeRegister('POST', path, run, options)
+    },
+    put(path, run, options) {
+        routeRegister('PUT', path, run, options)
+    },
+    patch(path, run, options) {
+        routeRegister('PATCH', path, run, options)
+    },
+    delete(path, run, options) {
+        routeRegister('DELETE', path, run, options)
     },
 })
 

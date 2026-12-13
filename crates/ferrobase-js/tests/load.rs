@@ -516,7 +516,7 @@ fn declared_exports() -> Vec<String> {
 #[test]
 fn the_module_exports_exactly_the_names_that_the_declarations_give() {
     let declared = declared_exports();
-    assert_eq!(declared.len(), 10, "{declared:?}");
+    assert_eq!(declared.len(), 11, "{declared:?}");
     let runtime = runtime("");
     let exported = eval(&runtime, "import('ferrobase:server').then((module) => Object.keys(module).sort().join(','))");
     // The one name that the declarations leave out: the entry that the build generates for the data steps of the

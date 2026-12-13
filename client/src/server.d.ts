@@ -315,6 +315,45 @@ declare module 'ferrobase:server' {
     }
 
     /**
+     * The context of a route. `user` is the signed-in user; a route with `{ public: true }` also takes a request with none, so
+     * its `user` can be null. `db` reads and writes with the rules of `user`; `admin.db` has full authority. `params` has the
+     * decoded value of each `:name` and `*name` of the path (a rest is its segments joined with `/`); `route` is the pattern.
+     */
+    export interface RouteContext<Public extends boolean = false> {
+        readonly user: Public extends true ? User | null : User
+        readonly db: UserDb & ReadDb
+        readonly admin: { readonly db: Db }
+        readonly params: Readonly<Record<string, string>>
+        readonly route: string
+    }
+    /** A route function: it answers with a WinterTC `Response`; any other result is a server error (500). */
+    export type RouteFunction<Public extends boolean = false> = (request: Request, ctx: RouteContext<Public>) => Response | Promise<Response>
+    /** The options of a route: `public` takes a request with no user; `stream` reads a body of up to 1 GiB as a stream. */
+    export interface RouteOptions<Public extends boolean = boolean> {
+        readonly public?: Public
+        readonly stream?: boolean
+    }
+    /** One registration function: the type of `ctx.user` follows the literal `public` option (no option is `User`). */
+    export interface RouteRegistration {
+        (path: string, run: RouteFunction<true>, options: RouteOptions<true> & { readonly public: true }): void
+        (path: string, run: RouteFunction<false>, options?: RouteOptions<false>): void
+        (path: string, run: RouteFunction<boolean>, options: RouteOptions<boolean>): void
+    }
+    /**
+     * Routes below `/api/app`: they work only while the entry module loads. `path` is `/` and segments joined with `/`: a
+     * literal (1 to 64 characters of `[A-Za-z0-9._~-]`), `:name`, and a last `*name` (the rest, one segment or more); a name is
+     * `[a-z][A-Za-z0-9_]*`; a trailing `/` is refused. A literal wins over `:name`, which wins over `*name`. Two routes of one
+     * method and one shape (`/notes/:id` and `/notes/:key`) refuse the bundle. A `GET` route serves `HEAD` too.
+     */
+    export const routes: {
+        get: RouteRegistration
+        post: RouteRegistration
+        put: RouteRegistration
+        patch: RouteRegistration
+        delete: RouteRegistration
+    }
+
+    /**
      * The key-value store of the package. A key is 1 to 512 bytes of UTF-8; a value is JSON of at most 64 KiB. In a hook or
      * in `db.transaction` a set or a delete is part of the transaction; outside, it is its own small write. A guard cannot
      * use it (`unavailable_here`).

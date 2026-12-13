@@ -20,6 +20,7 @@ use rquickjs::{ArrayBuffer, Ctx, Function, Object, Persistent, Promise, Runtime,
 use crate::call::{Begun, CallEnd, CallEvent, CallStart, EventSink, RuntimeKind, ThreadGone};
 use crate::engine::{Engine, Fired};
 use crate::error::{Thrown, cut, escape_control};
+use crate::routes::MAX_ROUTE_PATH_BYTES;
 use crate::table::{
     MAX_ADDRESS_BYTES, MAX_CRON_SPEC_BYTES, MAX_JOB_NAME_BYTES, MAX_OPERATION_BYTES, MAX_POSITION_BYTES, MAX_REGISTRATIONS,
 };
@@ -1061,11 +1062,31 @@ impl State {
         let name = text("name", MAX_JOB_NAME_BYTES)?;
         let spec = text("spec", MAX_CRON_SPEC_BYTES)?;
         let payload = text("payload", ferrobase_data::MAX_JOB_PAYLOAD)?;
+        let method = text("method", MAX_FIELD_NAME_BYTES)?;
+        let path = text("path", MAX_ROUTE_PATH_BYTES)?;
         let attempts: Option<f64> = record.get::<_, Value>("attempts")?.as_number();
+        let public: Option<f64> = record.get::<_, Value>("public")?.as_number();
+        let stream: Option<f64> = record.get::<_, Value>("stream")?.as_number();
         let function = record.get::<_, Value>("function")?.as_bool().unwrap_or(false);
         let mut raw = self.raw.borrow_mut();
         let index = i64::try_from(raw.len()).map_err(|_| native_error("register", "too many registrations"))?;
-        raw.push(RawRegistration { kind, collection, operation, job, name, spec, payload, attempts, function, position, too_long });
+        raw.push(RawRegistration {
+            kind,
+            collection,
+            operation,
+            job,
+            name,
+            spec,
+            payload,
+            attempts,
+            method,
+            path,
+            public,
+            stream,
+            function,
+            position,
+            too_long,
+        });
         Ok(index)
     }
 
@@ -1292,6 +1313,7 @@ fn too_long_name(name: &str) -> Option<&'static str> {
         "name" => Some("name"),
         "spec" => Some("spec"),
         "payload" => Some("payload"),
+        "path" => Some("path"),
         _ => None,
     }
 }

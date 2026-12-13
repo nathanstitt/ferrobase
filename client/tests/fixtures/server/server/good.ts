@@ -33,6 +33,7 @@ import {
     jobs,
     kv,
     log,
+    routes,
     newId,
     reject,
 } from 'ferrobase:server'
@@ -205,6 +206,25 @@ jobs.define<{ step: number }>('import-step', async ({ payload }) => {
 }, { attempts: 3 })
 cron.schedule('nightly-import', '0 3 * * *', 'import-step', { payload: { step: 1 } })
 cron.schedule('weekday-notice', '*/15 9-17 * * mon-fri', 'send-notice')
+
+// Routes: a route with no `public` option has a user; a public one may have none.
+routes.get('/notes/:id', async (request, ctx) => {
+    const note = await ctx.db.get('notes/notes', ctx.params.id ?? '')
+    log.info('notes.route', 'read', { user: ctx.user.id, url: request.url, route: ctx.route })
+    return Response.json(note)
+})
+routes.post(
+    '/notes',
+    async (request, { user, admin }) => {
+        await admin.db.create('notes/notes', { title: user.id, ...((await request.json()) as { owner: string }) } as New<'notes/notes'>)
+        return new Response(null, { status: 201 })
+    },
+    { stream: true }
+)
+routes.get('/ping', (_request, ctx) => new Response(ctx.user === null ? 'anonymous' : ctx.user.id), { public: true })
+routes.delete('/notes/:id/old', () => new Response(null, { status: 204 }), { public: false })
+routes.put('/files/*path', () => new Response('ok'))
+routes.patch('/flag', (_request, ctx) => new Response(ctx.user?.id ?? ''), { public: Math.random() > 0.5 })
 
 // A data step of a migration: `sql` only, with the package and the migration.
 export const step = {

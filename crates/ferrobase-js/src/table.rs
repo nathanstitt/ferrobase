@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use ferrobase_data::{CollectionName, HookTable, Operation, Schema};
 
 use crate::error::escape_control;
+use crate::routes::{MAX_ROUTE_PATH_BYTES, RouteEntry, RouteMethod, RoutePattern, RouteTable};
 use crate::{CronSpec, LoadError, StackMap};
 
 /// The longest schedule text of `cron.schedule`, in bytes.
@@ -60,6 +61,8 @@ pub enum RegistrationKind {
     After,
     /// `jobs.define`.
     Job,
+    /// `routes.get`, `routes.post`, `routes.put`, `routes.patch` or `routes.delete`.
+    Route,
     /// `cron.schedule`.
     Cron,
     /// The `up` or the `down` of a data step of a migration, which the entry of the build registers with the hidden
@@ -68,10 +71,11 @@ pub enum RegistrationKind {
 }
 
 impl RegistrationKind {
-    /// The kind of the name that `server_module.js` sends: `guard`, `before`, `beforeCommit`, `after`, `job`, `cron` or
-    /// `migrationStep`.
+    /// The kind of the name that `server_module.js` sends: `guard`, `before`, `beforeCommit`, `after`, `job`, `cron`,
+    /// `route` or `migrationStep`.
     pub(crate) fn of_name(name: &str) -> Option<RegistrationKind> {
         match name {
+            "route" => Some(RegistrationKind::Route),
             "migrationStep" => Some(RegistrationKind::MigrationStep),
             "guard" => Some(RegistrationKind::Guard),
             "before" => Some(RegistrationKind::Before),
@@ -93,6 +97,8 @@ impl RegistrationKind {
             RegistrationKind::After => "hooks.after",
             RegistrationKind::Job => "jobs.define",
             RegistrationKind::Cron => "cron.schedule",
+            // A message of a route names its method (`routes.get`).
+            RegistrationKind::Route => "routes",
             RegistrationKind::MigrationStep => "migration step",
         }
     }
@@ -124,12 +130,21 @@ pub struct RawRegistration {
     /// The `attempts` option of a job: `None` when it is not given; NaN when it is not a number, or the options are
     /// not an object.
     pub attempts: Option<f64>,
+    /// The method of a route as `server_module.js` names it (`GET`); `None` for any other kind.
+    pub method: Option<String>,
+    /// The path pattern of a route; `None` for any other kind, or when the argument is not a text.
+    pub path: Option<String>,
+    /// The `public` option of a route: `None` when it is not given, 1 for true, 0 for false, NaN for a value that is not
+    /// a boolean.
+    pub public: Option<f64>,
+    /// The `stream` option of a route, as `public`.
+    pub stream: Option<f64>,
     /// True when the handler is a function.
     pub function: bool,
     /// The position of the call in the bundle, as QuickJS gives it: `server/index.js:12:7`; at most
     /// [`MAX_POSITION_BYTES`], with its control characters escaped.
     pub position: String,
-    /// The first argument (`collection`, `operation`, `job`, `name`, `spec` or `payload`) that is longer than its limit; it
+    /// The first argument (`collection`, `operation`, `job`, `name`, `spec`, `payload` or `path`) that is longer than its limit; it
     /// was not copied.
     pub too_long: Option<&'static str>,
 }
@@ -149,6 +164,8 @@ pub struct Registration {
     pub attempts: Option<u32>,
     /// The schedule of a `cron.schedule` call.
     pub cron: Option<CronEntry>,
+    /// The route of a `routes.*` call.
+    pub route: Option<RouteEntry>,
     /// For a migration step: true for its `down`, false for its `up`. The key `<package>/<file stem>` is `job`.
     pub step_down: bool,
     /// The index of the function in the runtime: the order of the call in the load.
@@ -176,6 +193,8 @@ pub struct CronEntry {
 /// The registration table of a bundle, checked against the schema.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Registrations {
+    /// The routes, for the match of a request.
+    pub routes: RouteTable,
     /// Each registration, in the order of the calls; `all[i].index == i`.
     pub all: Vec<Registration>,
     /// The hooks, as the write path consumes them.
@@ -217,6 +236,7 @@ impl Registrations {
             _ => registration,
         });
         let mut table = Registrations {
+            routes: RouteTable::default(),
             all: Vec::with_capacity(raw.len()),
             hooks: HookTable::default(),
             jobs: BTreeMap::new(),
@@ -283,6 +303,11 @@ impl Registrations {
                     slot.0 = index;
                 }
             }
+            (RegistrationKind::Route, _, _, _) if registration.route.is_some() => {
+                if let Some(entry) = &registration.route {
+                    self.routes.insert(entry.clone()).map_err(|message| refuse(message, &registration.position))?;
+                }
+            }
             (RegistrationKind::Cron, _, _, _) if registration.cron.is_some() => {
                 if let Some(entry) = &registration.cron
                     && self.cron.insert(entry.name.clone(), entry.clone()).is_some()
@@ -326,8 +351,12 @@ fn job_name_ok(name: &str) -> bool {
 
 /// The checks of one registration, in the order of its arguments.
 fn check_one(raw: RawRegistration, index: usize, schema: &Schema) -> Result<Registration, LoadError> {
-    let function = raw.kind.function_name();
-    let position = raw.position;
+    let function = match raw.method.as_deref() {
+        Some(method) if raw.kind == RegistrationKind::Route => format!("routes.{}", method.to_ascii_lowercase()),
+        _ => raw.kind.function_name().to_string(),
+    };
+    let function = function.as_str();
+    let position = raw.position.clone();
     let mut checked = Registration {
         kind: raw.kind,
         collection: None,
@@ -335,6 +364,7 @@ fn check_one(raw: RawRegistration, index: usize, schema: &Schema) -> Result<Regi
         job: None,
         attempts: None,
         cron: None,
+        route: None,
         step_down: false,
         index,
         position,
@@ -347,6 +377,7 @@ fn check_one(raw: RawRegistration, index: usize, schema: &Schema) -> Result<Regi
             "name" => ("schedule name", MAX_JOB_NAME_BYTES),
             "spec" => ("schedule", MAX_CRON_SPEC_BYTES),
             "payload" => ("payload", ferrobase_data::MAX_JOB_PAYLOAD),
+            "path" => ("path", MAX_ROUTE_PATH_BYTES),
             _ => ("job name", MAX_JOB_NAME_BYTES),
         };
         return Err(refuse(format!("{function}: the {name} is longer than {limit} bytes"), &checked.position));
@@ -367,6 +398,10 @@ fn check_one(raw: RawRegistration, index: usize, schema: &Schema) -> Result<Regi
             ));
         }
         checked.job = Some(key);
+        return Ok(checked);
+    }
+    if raw.kind == RegistrationKind::Route {
+        checked.route = Some(check_route(&raw, index, function, &checked.position)?);
         return Ok(checked);
     }
     if raw.kind == RegistrationKind::Cron {
@@ -477,6 +512,37 @@ fn check_cron(
         ));
     }
     Ok(CronEntry { name: name.clone(), spec: parsed, spec_text: spec_text.clone(), job: job.clone(), payload: payload.to_string() })
+}
+
+/// The checks of a `routes.*` call, in the order of its arguments: the path, the options, the function.
+fn check_route(raw: &RawRegistration, index: usize, function: &str, position: &str) -> Result<RouteEntry, LoadError> {
+    let Some(method) = raw.method.as_deref().and_then(RouteMethod::of_name) else {
+        return Err(refuse(format!("{function}: the registration is not complete"), position));
+    };
+    let Some(path) = &raw.path else {
+        return Err(refuse(format!("{function}: the path is not a text"), position));
+    };
+    let pattern = RoutePattern::parse(path)
+        .map_err(|error| refuse(format!("{function}: the path `{}` is not valid: {error}", shown(path)), position))?;
+    let public = route_flag(raw.public, "public", function, position)?;
+    let stream = route_flag(raw.stream, "stream", function, position)?;
+    if !raw.function {
+        return Err(refuse(
+            format!("{function}: the function of the route `{} {}` is not a function", method.as_str(), pattern.text()),
+            position,
+        ));
+    }
+    Ok(RouteEntry { method, pattern, public, stream, index })
+}
+
+/// An option of a route: not given is false; 1 and 0 are the booleans; anything else is refused.
+fn route_flag(flag: Option<f64>, name: &str, function: &str, position: &str) -> Result<bool, LoadError> {
+    match flag {
+        None => Ok(false),
+        Some(value) if value.to_bits() == 1.0_f64.to_bits() => Ok(true),
+        Some(value) if value.to_bits() == 0.0_f64.to_bits() => Ok(false),
+        Some(_) => Err(refuse(format!("{function}: the option `{name}` must be a boolean"), position)),
+    }
 }
 
 /// `attempts` as a whole number from 1 to `MAX_JOB_ATTEMPTS`.

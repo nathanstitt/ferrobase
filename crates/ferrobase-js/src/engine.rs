@@ -515,18 +515,24 @@ fn canonical(registration: &RawRegistration) -> String {
         RegistrationKind::After => "after",
         RegistrationKind::Job => "job",
         RegistrationKind::Cron => "cron",
+        RegistrationKind::Route => "route",
         RegistrationKind::MigrationStep => "migrationStep",
     };
     let text = |text: Option<&str>| text.map_or_else(|| "-".to_string(), |text| format!("{}:{text}", text.len()));
-    let attempts = registration.attempts.map_or_else(|| "-".to_string(), |attempts| format!("{:016x}", attempts.to_bits()));
+    let bits = |number: Option<f64>| number.map_or_else(|| "-".to_string(), |number| format!("{:016x}", number.to_bits()));
+    let attempts = bits(registration.attempts);
     format!(
-        "{kind}|{}|{}|{}|{}|{}|{}|{attempts}|{}|{}|{}",
+        "{kind}|{}|{}|{}|{}|{}|{}|{attempts}|{}|{}|{}|{}|{}|{}|{}",
         text(registration.collection.as_deref()),
         text(registration.operation.as_deref()),
         text(registration.job.as_deref()),
         text(registration.name.as_deref()),
         text(registration.spec.as_deref()),
         text(registration.payload.as_deref()),
+        text(registration.method.as_deref()),
+        text(registration.path.as_deref()),
+        bits(registration.public),
+        bits(registration.stream),
         u8::from(registration.function),
         text(Some(&registration.position)),
         text(registration.too_long),
