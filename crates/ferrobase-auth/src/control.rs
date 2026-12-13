@@ -1,11 +1,12 @@
 //! The control socket (spec 26.1, 26.2): a Unix domain socket `<data>/control.sock` with mode 0600, through which the
 //! CLI changes users, sessions, keys and org settings while a server runs. One request for each connection: one line of
-//! JSON (at most 64 KiB), one line of JSON back, then the close. The authority is access to the data directory; the
+//! JSON (at most [`MAX_LINE`] bytes), one line of JSON back, then the close. The authority is access to the data directory; the
 //! server also takes only its own uid and root as the peer (fact B13).
 //!
 //! [`reach`] is the order of spec 26.1 for the CLI: the socket, else the lock of the data directory (no server runs),
 //! else `server_unreachable`.
 use std::{
+    fmt,
     future::Future,
     io::ErrorKind,
     os::unix::fs::PermissionsExt as _,
@@ -27,7 +28,9 @@ use tokio::{
 use zeroize::Zeroizing;
 
 use crate::{
-    AuthError, AuthResult, ops,
+    AuthError, AuthResult,
+    config_secrets::MAX_SECRET_BYTES,
+    ops,
     service::{Actor, Auth},
 };
 
@@ -296,8 +299,9 @@ fn write_pointer(data: &Path, socket: &Path) -> AuthResult<()> {
     write_small_file(data, CONTROL_POINTER, socket.as_os_str().as_bytes())
 }
 
-/// The longest request line, without its line feed (spec 26.2).
-pub const MAX_LINE: usize = 64 * 1024;
+/// The longest request line, without its line feed (spec 26.2): room for a secret value of the largest size with each
+/// byte escaped to the most bytes (a control character is 6 bytes in JSON), and for the rest of the request.
+pub const MAX_LINE: usize = MAX_SECRET_BYTES * 6 + 4096;
 
 /// The time that a request has to arrive whole (spec 26.2).
 pub const REQUEST_TIME: Duration = Duration::from_secs(10);
@@ -339,7 +343,7 @@ pub const OPS: &[&str] = &[
 pub const ACCEPT_RETRY: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// One request.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ControlRequest {
     /// The version of the format: 1.
@@ -349,6 +353,13 @@ pub struct ControlRequest {
     /// The arguments of the op.
     #[serde(default)]
     pub args: Value,
+}
+
+/// The arguments can hold a password or a secret value: `Debug` names the version and the op only.
+impl fmt::Debug for ControlRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ControlRequest").field("v", &self.v).field("op", &self.op).finish_non_exhaustive()
+    }
 }
 
 /// The effective uid of this process: the uid of a server, and the actor of the direct path of the CLI.
@@ -1000,7 +1011,7 @@ async fn read_line(stream: &mut UnixStream) -> AuthResult<Zeroizing<Vec<u8>>> {
         buffer.extend_from_slice(&chunk[..count]);
         if let Some(end) = buffer.iter().position(|byte| *byte == b'\n') {
             if end > MAX_LINE {
-                return Err(AuthError::new("too_large", 413, "the request line is larger than 64 KiB"));
+                return Err(AuthError::new("too_large", 413, "the request line is too long"));
             }
             if buffer.len() > end + 1 {
                 return Err(invalid("the request is more than one line"));
@@ -1009,7 +1020,7 @@ async fn read_line(stream: &mut UnixStream) -> AuthResult<Zeroizing<Vec<u8>>> {
             return Ok(buffer);
         }
         if buffer.len() > MAX_LINE {
-            return Err(AuthError::new("too_large", 413, "the request line is larger than 64 KiB"));
+            return Err(AuthError::new("too_large", 413, "the request line is too long"));
         }
     }
 }

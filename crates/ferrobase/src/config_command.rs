@@ -153,6 +153,11 @@ async fn secret(command: SecretCommand, registry: Registry) -> Outcome {
 }
 
 async fn secret_answer(command: &SecretCommand, common: &ConfigCommon, registry: Registry, wrote: bool) -> Value {
+    let inputs = DirectInputs::new(&common.app, &common.public_url, &common.env_file, &common.config, registry);
+    // A refusal that the CLI can decide makes nothing: not the data directory, not the lock, not a key file.
+    if let Some(refusal) = refuse_before_send(command, &common.data, &inputs.secret_keys) {
+        return refusal;
+    }
     let mut line = match secret_request(command) {
         Ok(line) => line,
         Err(error) => return answer_failure("invalid_request", &format!("{error:#}")),
@@ -162,10 +167,25 @@ async fn secret_answer(command: &SecretCommand, common: &ConfigCommon, registry:
         scrub_secrets(&mut line);
         return answer;
     }
-    let inputs = DirectInputs::new(&common.app, &common.public_url, &common.env_file, &common.config, registry);
     let (answer, _lost) = send(&common.data, &line, &inputs).await;
     scrub_secrets(&mut line);
     answer
+}
+
+/// The refusal of a `set` of a key that this binary does not read, and of a `set` or `remove` on a data directory that
+/// does not exist (a typo in `--data` must not make a deployment). The first is also a refusal of the server; the CLI
+/// says it first so that nothing is made.
+fn refuse_before_send(command: &SecretCommand, data: &Path, keys: &[&str]) -> Option<Value> {
+    let (SecretCommand::Set { key, .. } | SecretCommand::Remove { key, .. }) = command else { return None };
+    if matches!(command, SecretCommand::Set { .. }) && !keys.contains(&key.as_str()) {
+        let message = format!("{} is not a secret key of this server; the secret keys are: {}", key.escape_debug(), keys.join(", "));
+        return Some(answer_failure("invalid_request", &message));
+    }
+    if !data.exists() {
+        let message = format!("the data directory {} does not exist: nothing was changed", data.display());
+        return Some(answer_failure("invalid_request", &message));
+    }
+    None
 }
 
 /// The request line of a secret command. A value comes from stdin or from a file, never from an argument.
@@ -198,7 +218,7 @@ fn warn_if_shared(path: &Path) {
 /// The text of a successful secret command.
 fn secret_text(command: &SecretCommand, result: &Value) -> String {
     match command {
-        SecretCommand::Set { key, .. } => format!("stored the secret {}\n", printable_lines(key)),
+        SecretCommand::Set { key, .. } => format!("stored the secret {}{}\n", printable_lines(key), secret_notes(result)),
         SecretCommand::Remove { key, .. } if result["removed"] == true => format!("removed the secret {}\n", printable_lines(key)),
         SecretCommand::Remove { key, .. } => format!("no stored value for {}\n", printable_lines(key)),
         SecretCommand::List { .. } => {
@@ -215,14 +235,29 @@ fn secret_line(secret: &Value) -> String {
     if let (Some(at), Some(by)) = (secret["updatedAt"].as_i64(), text("updatedBy")) {
         line.push_str(&format!("  # stored at {at} (ms) by {by}"));
     }
-    if let Some(hidden) = text("hiddenBy") {
-        line.push_str(&format!("; the stored value is hidden by {hidden}"));
-    }
+    line.push_str(&secret_notes(secret));
     if secret["unknown"] == true {
         line.push_str("; unknown: the server does not read this key, remove it");
     }
     line.push('\n');
     line
+}
+
+/// What a reader of a secret must know: an env value hides the stored value, and an env value can be empty. Without a
+/// server, `hiddenBy` is read from the environment of this command, which can differ from that of the server.
+fn secret_notes(secret: &Value) -> String {
+    let mut notes = String::new();
+    if let Some(hidden) = secret["hiddenBy"].as_str() {
+        let hidden = printable_lines(hidden);
+        notes.push_str(&format!(
+            "; the stored value is hidden by {hidden}, so the server keeps using that value (with no server running, {hidden} is \
+             read from the environment of this command)"
+        ));
+    }
+    if secret["empty"] == true {
+        notes.push_str("; the value in use is empty");
+    }
+    notes
 }
 
 fn show(common: &ConfigCommon, registry: &Registry) -> Outcome {
@@ -281,7 +316,9 @@ fn entry(spec: KeySpec, layers: &Layers, registry: &Registry, defaults: &Default
     let key = spec.key.to_string();
     if spec.place == Place::Secret {
         let source = layers.secret_source(registry, spec.key).map(|source| source.describe(spec.key));
-        return Entry::Secret { key, source, empty: false };
+        // The start takes an empty value as set, and it hides a stored secret.
+        let empty = layers.env.get(&Registry::env_name(spec.key)).is_some_and(|(value, _)| value.is_empty());
+        return Entry::Secret { key, source, empty };
     }
     match layers.raw(registry, spec.key) {
         Some((raw, source)) => {

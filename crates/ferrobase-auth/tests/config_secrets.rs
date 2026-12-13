@@ -259,6 +259,40 @@ async fn s9_list_offline_reads_no_value_and_writes_nothing() {
     assert!(tree(empty.path()).is_empty(), "no file was made");
 }
 
+/// M1: the offline list of a directory that a crash left (database and `-wal`, no `-shm`) changes no byte and removes no
+/// file.
+#[test]
+fn s9_list_offline_leaves_a_wal_alone() {
+    let source = tempfile::tempdir().expect("source");
+    let file = ferrobase_data::database_file(&source.path().join("db"));
+    std::fs::create_dir_all(file.parent().expect("dir")).expect("dir");
+    let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_CREATE;
+    let conn = ferrobase_data::connection::open_with_flags(&file, flags).expect("a database");
+    conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0;").expect("wal");
+    conn.execute_batch(
+        "CREATE TABLE _secrets (key TEXT PRIMARY KEY, value BLOB NOT NULL, updated_at INTEGER NOT NULL, updated_by TEXT NOT NULL);",
+    )
+    .expect("table");
+    conn.execute("INSERT INTO _secrets VALUES ('probe.secret', x'0102', 7, 'cli')", []).expect("row");
+    // The copy is what a crash leaves: the frames are in the `-wal` file only.
+    let crashed = tempfile::tempdir().expect("crashed");
+    let target = ferrobase_data::database_file(&crashed.path().join("db"));
+    std::fs::create_dir_all(target.parent().expect("dir")).expect("dir");
+    std::fs::copy(&file, &target).expect("copy db");
+    let with_wal = |path: &Path| {
+        let mut name = path.to_path_buf().into_os_string();
+        name.push("-wal");
+        std::path::PathBuf::from(name)
+    };
+    std::fs::copy(with_wal(&file), with_wal(&target)).expect("copy wal");
+    drop(conn);
+    let before = tree(crashed.path());
+    assert!(before.get("db/data.sqlite-wal").is_some_and(|size| *size > 0), "{before:?}");
+    let views = list_offline(crashed.path()).expect("the list");
+    assert_eq!(views.len(), 1, "{views:?}");
+    assert_eq!(tree(crashed.path()), before, "no file was made, changed or removed");
+}
+
 /// A user who is a superuser writes under its id; one who is not is refused before any write.
 #[tokio::test]
 async fn s10_users_as_actors() {

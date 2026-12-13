@@ -18,6 +18,7 @@ use anyhow::Context as _;
 use clap::{ArgGroup, Args, Subcommand};
 use ferrobase_auth::{
     Actor, Auth, AuthParts, UserChanges,
+    config_secrets::MAX_SECRET_BYTES,
     control::{self, ControlRequest, Reach},
     mail::CaptureMailer,
     secrets::{EnvValues, MasterKey},
@@ -374,17 +375,35 @@ impl AuthCommand {
 
 /// The secret on stdin: all of it, without one line end at the end.
 pub(crate) fn read_stdin(what: &str) -> anyhow::Result<Zeroizing<String>> {
-    let mut text = Zeroizing::new(String::new());
-    std::io::stdin().read_to_string(&mut text).with_context(|| format!("cannot read the {what} from stdin"))?;
-    let trimmed = text.strip_suffix('\n').map_or(text.as_str(), |rest| rest.strip_suffix('\r').unwrap_or(rest));
-    Ok(Zeroizing::new(trimmed.to_string()))
+    read_bounded(std::io::stdin(), what, "stdin")
 }
 
 /// The secret in the file `path`: all of it, without one line end at the end. The error names the path, never the text.
+/// A link or a FIFO is read as any file is (`--value-file <(pass show x)` gives one).
 pub(crate) fn read_secret_file(path: &Path, what: &str) -> anyhow::Result<Zeroizing<String>> {
-    let text = Zeroizing::new(std::fs::read_to_string(path).with_context(|| format!("cannot read the {what} {}", path.display()))?);
-    let trimmed = text.strip_suffix('\n').map_or(text.as_str(), |rest| rest.strip_suffix('\r').unwrap_or(rest));
-    Ok(Zeroizing::new(trimmed.to_string()))
+    let file = std::fs::File::open(path).with_context(|| format!("cannot read the {what} {}", path.display()))?;
+    read_bounded(file, what, &path.display().to_string())
+}
+
+/// At most [`MAX_SECRET_BYTES`] bytes and a line end of `reader`, into a buffer of its final size (no growth that leaves
+/// a copy of the text behind), as text with one line end removed. A longer input is refused, so a wrong file (or
+/// `/dev/zero`) cannot grow the memory of the process. The error names `from`, never the text.
+fn read_bounded(reader: impl std::io::Read, what: &str, from: &str) -> anyhow::Result<Zeroizing<String>> {
+    const LINE_END: usize = 2;
+    let limit = MAX_SECRET_BYTES + LINE_END;
+    let mut bytes = Zeroizing::new(Vec::with_capacity(limit + 1));
+    reader.take(limit as u64 + 1).read_to_end(&mut bytes).with_context(|| format!("cannot read the {what} from {from}"))?;
+    if bytes.len() > limit {
+        anyhow::bail!("the {what} from {from} is longer than {MAX_SECRET_BYTES} bytes");
+    }
+    let end = match bytes.as_slice() {
+        [.., b'\r', b'\n'] => bytes.len() - 2,
+        [.., b'\n'] => bytes.len() - 1,
+        _ => bytes.len(),
+    };
+    bytes.truncate(end);
+    let text = std::str::from_utf8(&bytes).with_context(|| format!("the {what} from {from} is not UTF-8 text"))?;
+    Ok(Zeroizing::new(text.to_string()))
 }
 
 /// The request of a `provider` command, with the client secret of stdin or the file.
@@ -627,12 +646,39 @@ async fn send_list(data: &Path, line: &Value, inputs: &DirectInputs) -> (Value, 
             Ok(answer) => (answer, false),
             Err(error) => (failure(error.code, &error.message), true),
         },
-        Ok(None) => match ferrobase_auth::config_secrets::list_offline_for(data, &inputs.secret_keys) {
+        Ok(None) => match offline_list(data, inputs) {
             Ok(secrets) => (json!({"ok": true, "result": {"secrets": secrets}}), false),
-            Err(error) => (failure(error.code, &error.message), false),
+            Err(answer) => (answer, false),
         },
         Err(error) => (failure(error.code, &error.message), false),
     }
+}
+
+/// The stored rows, with the env of this command laid over them: an env value of a key hides its row, and can be empty.
+/// A server that starts later has its own environment, which can differ.
+fn offline_list(data: &Path, inputs: &DirectInputs) -> Result<Vec<ferrobase_auth::config_secrets::SecretView>, Value> {
+    use ferrobase_auth::config_secrets::SecretSource;
+    let mut views =
+        ferrobase_auth::config_secrets::list_offline_for(data, &inputs.secret_keys).map_err(|error| failure(error.code, &error.message))?;
+    let start = AuthStart {
+        flags: inputs.public_url.iter().map(|url| ("http.publicUrl".to_string(), url.clone())).collect(),
+        set: Vec::new(),
+        env_file: inputs.env_file.clone(),
+        config: inputs.config.clone(),
+        no_config: false,
+    };
+    let layers = crate::serve_settings::layers(data, inputs.app.as_deref(), None, &start)
+        .map_err(|error| failure("storage", &format!("{error:#}")))?;
+    for view in &mut views {
+        if view.unknown {
+            continue;
+        }
+        if let Some((value, from)) = layers.env.get(&Registry::env_name(&view.key)) {
+            view.hidden_by = Some(if from == ferrobase_config::EnvSource::Process { SecretSource::Env } else { SecretSource::EnvFile });
+            view.empty = value.is_empty();
+        }
+    }
+    Ok(views)
 }
 
 /// Takes each secret out of the args of the request `line` and erases its text (review 32, item 5): the request goes

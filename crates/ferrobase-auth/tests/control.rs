@@ -343,14 +343,14 @@ async fn control_bad_requests() {
     let before = snapshot(&auth);
     let set = br#"{"v":1,"op":"settings.set","args":{"key":"requireMfa","value":true}}"#;
     let mut long = Vec::from(&br#"{"v":1,"op":"ping","args":{"pad":""#[..]);
-    long.extend(std::iter::repeat_n(b'x', 65 * 1024));
+    long.extend(std::iter::repeat_n(b'x', ferrobase_auth::control::MAX_LINE));
     long.extend_from_slice(b"\"}}\n");
     let cases: Vec<(&str, Vec<u8>, &str)> = vec![
         ("no JSON", b"not json\n".to_vec(), "invalid_request"),
         ("two lines", [&set[..], b"\n", &set[..], b"\n"].concat(), "invalid_request"),
         ("an unknown op", b"{\"v\":1,\"op\":\"user.explode\",\"args\":{}}\n".to_vec(), "unknown_op"),
         ("v 2", [&br#"{"v":2,"op":"settings.set","args":{"key":"requireMfa","value":true}}"#[..], b"\n"].concat(), "unsupported_version"),
-        ("a line of 65 KiB", long, "too_large"),
+        ("a line over the limit", long, "too_large"),
         ("no v", b"{\"op\":\"ping\"}\n".to_vec(), "invalid_request"),
         (
             "a key two times",
@@ -938,6 +938,30 @@ async fn a_set_through_the_socket_is_seen() {
         assert!(!answer.to_string().contains(marker), "the value is in an answer: {answer}");
     }
     assert!(!format!("{:?}", auth.events()).contains(marker), "the value is in an event");
+}
+
+/// I1: a value of the largest size, and a value that escapes to the most bytes, pass through the socket and read back equal.
+#[tokio::test]
+async fn the_largest_values_pass_through_the_socket() {
+    use ferrobase_auth::config_secrets::MAX_SECRET_BYTES;
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    for value in ["a".repeat(MAX_SECRET_BYTES), "\u{1}".repeat(MAX_SECRET_BYTES), "\"".repeat(MAX_SECRET_BYTES), "\u{1}".repeat(12_000)] {
+        let set = auth.control(&json!({"v": 1, "op": "secret.set", "args": {"key": "probe.secret", "value": value}})).await;
+        assert_eq!(result(&set)["key"], "probe.secret", "{} bytes: {}", value.len(), set.to_string().chars().take(200).collect::<String>());
+        let (plain, _) = auth.auth().secrets().get(auth.auth(), "probe.secret").expect("a read").expect("a value");
+        assert!(plain.as_str() == value, "the value reads back equal ({} bytes)", value.len());
+    }
+}
+
+/// M8: the `Debug` of a request names no argument.
+#[test]
+fn a_request_debug_holds_no_value() {
+    let request: ferrobase_auth::control::ControlRequest =
+        serde_json::from_value(json!({"v": 1, "op": "secret.set", "args": {"key": "probe.secret", "value": "fb-marker-debug-7c31"}}))
+            .expect("a request");
+    let shown = format!("{request:?}");
+    assert!(!shown.contains("fb-marker-debug-7c31"), "{shown}");
+    assert!(shown.contains("secret.set"), "{shown}");
 }
 
 /// Fact B13 and plan Task 11, macOS only: the mode of the socket, `peer_cred`, and a path of the test's temporary

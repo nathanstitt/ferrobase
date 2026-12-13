@@ -63,6 +63,9 @@ pub struct SecretView {
     /// True for a stored row whose key is not a secret key of this server (a key that a change took away): it can only
     /// be removed.
     pub unknown: bool,
+    /// True when the value in use is an env value with no text: the start takes it as set, so it hides the stored value
+    /// and a service that reads it gets an empty secret.
+    pub empty: bool,
 }
 
 /// The stored configuration secrets, and the env values of the same keys.
@@ -161,7 +164,9 @@ impl Secrets {
             .map_err(|error| refusal.or(error, |error| AuthError::storage(format!("the secret {key} cannot be stored: {error}"))))?;
         self.generation.send_modify(|generation| *generation += 1);
         tracing::info!(key, "a stored configuration secret was set");
-        Ok(self.view(key, Some(&(now, by))))
+        // The answer of a set is about the stored value: its source is the database, and `hidden_by` says if an env value
+        // hides it.
+        Ok(SecretView { source: Some(SecretSource::Database), ..self.view(key, Some(&(now, by))) })
     }
 
     /// Removes the stored value of `key`, with the event `secret.removed` (the key only). True when a row went; the
@@ -225,6 +230,7 @@ impl Secrets {
             updated_by: Some(row.1.clone()),
             hidden_by: None,
             unknown: true,
+            empty: false,
         }));
         views.sort_by(|a, b| a.key.cmp(&b.key));
         Ok(views)
@@ -246,6 +252,7 @@ impl Secrets {
             updated_by: row.map(|(_, by)| by.clone()),
             hidden_by: row.and(env),
             unknown: false,
+            empty: self.env.get(key).is_some_and(|(value, _)| value.is_empty()),
         }
     }
 
@@ -278,6 +285,59 @@ pub fn list_offline_for(data: &Path, keys: &[&str]) -> AuthResult<Vec<SecretView
     Ok(views)
 }
 
+/// The stored value of `key` in the data directory `data`, opened with the key file of the directory (no env key). For
+/// the tests of the CLI: they read back what a command stored.
+///
+/// # Panics
+///
+/// When the key file, the database or the row cannot be read.
+#[cfg(feature = "test-support")]
+#[must_use]
+#[allow(clippy::expect_used, reason = "a helper of the tests")]
+pub fn stored_value_for_tests(data: &Path, key: &str) -> Zeroizing<String> {
+    let env = EnvValues::new(BTreeMap::new(), BTreeMap::new());
+    let (master, _) = crate::secrets::MasterKey::load_offline(data, &env).expect("the master key");
+    let file = ferrobase_data::database_file(&data.join(crate::secrets::DATABASE_DIR));
+    let conn = open_for_listing(&file).expect("the database");
+    let sealed: Vec<u8> = conn.query_row("SELECT value FROM _secrets WHERE key = ?1", [key], |row| row.get(0)).expect("the row");
+    let plain = master.wrap_key(WrapLabel::ConfigSecret).open(TABLE, key.as_bytes(), &sealed).expect("the value opens");
+    text_of(plain, key).expect("text")
+}
+
+/// A connection that reads `file` and changes nothing on disk. With no `-wal` file (a database that closed cleanly) it
+/// is read-only and `immutable`: SQLite makes no `-wal` or `-shm` file. With a `-wal` file (a crash left frames in it)
+/// the frames must be read: it is read-write with no create, `query_only`, the shared-memory index in the heap (no
+/// `-shm` file) and no checkpoint at close, so the database and the `-wal` file stay as they are.
+fn open_for_listing(file: &Path) -> rusqlite::Result<rusqlite::Connection> {
+    use rusqlite::OpenFlags;
+    let mut wal = file.as_os_str().to_os_string();
+    wal.push("-wal");
+    if std::fs::symlink_metadata(&wal).is_err() {
+        let mut uri = String::from("file:");
+        for byte in file.as_os_str().as_encoded_bytes() {
+            if byte.is_ascii_alphanumeric() || b"/-_.".contains(byte) {
+                uri.push(char::from(*byte));
+            } else {
+                uri.push_str(&format!("%{byte:02X}"));
+            }
+        }
+        uri.push_str("?immutable=1");
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        return ferrobase_data::connection::open_with_flags(uri, flags);
+    }
+    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let conn = ferrobase_data::connection::open_with_flags(file, flags)?;
+    conn.set_db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
+    // With a `-shm` file (a server runs) the index is shared and nothing is made; with none, the index stays in the heap.
+    let mut shm = file.as_os_str().to_os_string();
+    shm.push("-shm");
+    if std::fs::symlink_metadata(&shm).is_err() {
+        conn.execute_batch("PRAGMA locking_mode = EXCLUSIVE")?;
+    }
+    conn.execute_batch("PRAGMA query_only = ON")?;
+    Ok(conn)
+}
+
 /// The keys and times of `_secrets` with no master key and no write (spec ruling 38): a read-only (`query_only`)
 /// connection to `<data>/db`. A missing database or table is an empty list. `source` is `Database`; `hidden_by` is
 /// none, as no env is read here.
@@ -293,11 +353,7 @@ pub fn list_offline(data: &Path) -> AuthResult<Vec<SecretView>> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(error) => return Err(failed(&error)),
     }
-    // Read-write with no create, then `query_only`: a read-only connection cannot read a WAL database whose
-    // shared-memory file is missing (as `MasterKey::load` reads it).
-    let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
-    let conn = ferrobase_data::connection::open_with_flags(&file, flags).map_err(|error| failed(&error))?;
-    conn.execute_batch("PRAGMA query_only = ON").map_err(|error| failed(&error))?;
+    let conn = open_for_listing(&file).map_err(|error| failed(&error))?;
     let exists: bool = conn
         .query_row("SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?1)", [TABLE], |row| row.get(0))
         .map_err(|error| failed(&error))?;
@@ -316,6 +372,7 @@ pub fn list_offline(data: &Path) -> AuthResult<Vec<SecretView>> {
                         updated_by: Some(row.get(2)?),
                         hidden_by: None,
                         unknown: false,
+                        empty: false,
                     })
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()

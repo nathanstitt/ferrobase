@@ -19,8 +19,85 @@ const URL: &str = "https://a.example";
 /// Runs `command` with `stdin` as its standard input.
 fn run(mut command: Command, stdin: &str) -> Output {
     let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().expect("spawn");
-    child.stdin.take().expect("stdin").write_all(stdin.as_bytes()).expect("write stdin");
+    // A command that refuses a value that is too long stops reading: the write may end with a broken pipe.
+    let _ = child.stdin.take().expect("stdin").write_all(stdin.as_bytes());
     child.wait_with_output().expect("output")
+}
+
+/// The value that a command stored, read with the key file of the directory.
+fn stored(data: &Path) -> String {
+    ferrobase_auth::config_secrets::stored_value_for_tests(data, "probe.secret").to_string()
+}
+
+/// M2, M5: a refusal makes nothing; a value over the bound is refused.
+#[test]
+fn a_refusal_makes_nothing_and_a_value_has_a_bound() {
+    let parent = tempfile::tempdir().expect("parent");
+    let missing = parent.path().join("typo");
+    for args in [
+        &["set", "nope.key", "--value-stdin"][..],
+        &["set", "probe.secret", "--value-stdin"],
+        &["remove", "probe.secret"],
+        &["remove", "nope.key"],
+    ] {
+        let output = secret(&missing, args, &format!("{MARKER}\n"));
+        assert_eq!(output.status.code(), Some(1), "{args:?}: {}", text(&output));
+        assert_eq!(answer(&output)["error"]["code"], "invalid_request", "{args:?}");
+        assert!(!missing.exists(), "{args:?} made the data directory");
+    }
+    // The twin: the same command on a directory that exists works.
+    let data = tempfile::tempdir().expect("data");
+    let huge = "a".repeat(ferrobase_auth::config_secrets::MAX_SECRET_BYTES + 10);
+    let refused = secret(data.path(), &["set", "probe.secret", "--value-stdin"], &huge);
+    assert_eq!(refused.status.code(), Some(1), "{}", text(&refused));
+    assert_eq!(answer(&refused)["error"]["code"], "invalid_request");
+    let file = data.path().join("huge.txt");
+    std::fs::write(&file, &huge).expect("the file");
+    let refused = secret(data.path(), &["set", "probe.secret", "--value-file", file.to_str().expect("path")], "");
+    assert_eq!(refused.status.code(), Some(1), "{}", text(&refused));
+    assert_eq!(answer(&secret(data.path(), &["list"], ""))["result"]["secrets"], json!([]), "nothing was stored");
+    let exact = "b".repeat(ferrobase_auth::config_secrets::MAX_SECRET_BYTES);
+    assert_eq!(secret(data.path(), &["set", "probe.secret", "--value-stdin"], &format!("{exact}\n")).status.code(), Some(0));
+    assert_eq!(stored(data.path()), exact);
+}
+
+/// M3, M4, M7: a stored value that the env hides is said so, and an empty env value is marked.
+#[test]
+fn a_hidden_or_empty_env_is_said() {
+    let data = tempfile::tempdir().expect("data");
+    let with_env = |args: &[&str], env: &str, json: bool| {
+        let mut command = ferrobase_test(&["config", "secret"]);
+        command.args(args).args(["--data", data.path().to_str().expect("path"), "--public-url", URL]);
+        if json {
+            command.arg("--json");
+        }
+        command.env("FERROBASE_PROBE_SECRET", env);
+        run(command, &format!("{MARKER}\n"))
+    };
+    let set = with_env(&["set", "probe.secret", "--value-stdin"], "fb-marker-env-7c32", true);
+    assert_eq!(set.status.code(), Some(0), "{}", text(&set));
+    assert_eq!((answer(&set)["result"]["source"].clone(), answer(&set)["result"]["hiddenBy"].clone()), (json!("database"), json!("env")));
+    let said = with_env(&["set", "probe.secret", "--value-stdin"], "fb-marker-env-7c32", false);
+    assert!(text(&said).contains("hidden by env"), "{}", text(&said));
+    assert!(!text(&said).contains("fb-marker-env-7c32"));
+    let empty = with_env(&["list"], "", false);
+    assert!(text(&empty).contains("empty"), "{}", text(&empty));
+    let shown = with_env(&["list"], "", true);
+    let entry = answer(&shown)["result"]["secrets"][0].clone();
+    assert_eq!((entry["empty"].clone(), entry["hiddenBy"].clone()), (json!(true), json!("env")), "{entry}");
+}
+
+/// I1 through the CLI: the largest values go through the socket of a running server and read back equal.
+#[test]
+fn the_largest_values_reach_a_running_server() {
+    let data = tempfile::tempdir().expect("data");
+    let _server = start_test_server(Path::new(EXAMPLE), data.path());
+    let largest = "a".repeat(ferrobase_auth::config_secrets::MAX_SECRET_BYTES);
+    for value in [largest, "\u{1}".repeat(12_000)] {
+        let set = secret(data.path(), &["set", "probe.secret", "--value-stdin"], &format!("{value}\n"));
+        assert_eq!(set.status.code(), Some(0), "{} bytes: {}", value.len(), text(&set));
+        assert!(stored(data.path()) == value, "the value reads back equal ({} bytes)", value.len());
+    }
 }
 
 /// `ferrobase-test config secret <args> --data <data> --public-url <URL> --json`.
@@ -52,6 +129,7 @@ fn cli_secret_without_server() {
     assert_eq!(secrets.len(), 1, "{secrets:?}");
     assert_eq!((secrets[0]["key"].as_str(), secrets[0]["source"].as_str()), (Some("probe.secret"), Some("database")));
     assert!(!text(&set).contains(MARKER) && !text(&listed).contains(MARKER));
+    assert_eq!(stored(data.path()), MARKER, "the line end is not part of the value");
     let mut files = 0;
     for entry in std::fs::read_dir(data.path().join("db")).expect("the database directory") {
         let bytes = std::fs::read(entry.expect("entry").path()).expect("a file");
@@ -70,6 +148,7 @@ fn cli_secret_beside_server() {
     let _server = start_test_server(Path::new(EXAMPLE), data.path());
     let set = secret(data.path(), &["set", "probe.secret", "--value-stdin"], &format!("{MARKER}\n"));
     assert_eq!(set.status.code(), Some(0), "{}", text(&set));
+    assert_eq!(stored(data.path()), MARKER);
     let listed = answer(&secret(data.path(), &["list"], ""));
     let entry = listed["result"]["secrets"].as_array().expect("a list").iter().find(|entry| entry["key"] == "probe.secret").cloned();
     assert_eq!(entry.expect("the entry")["source"], "database", "{listed}");
@@ -94,7 +173,8 @@ fn the_value_is_never_an_argument_or_in_output() {
     let listed = secret(data.path(), &["list"], "");
     assert!(!text(&set).contains(MARKER) && !text(&listed).contains(MARKER));
     assert!(!text(&set).contains("readable"), "a private file gets no warning: {}", text(&set));
-    // The twin: the value is the one in the file, with its line end removed.
+    assert_eq!(stored(data.path()), MARKER, "the value is the one in the file, with its line end removed");
+    // The twin: a file that others can read gets the warning.
     std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).expect("mode");
     let warned = secret(data.path(), &["set", "probe.secret", "--value-file", file.to_str().expect("path")], "");
     assert_eq!(warned.status.code(), Some(0), "{}", text(&warned));
