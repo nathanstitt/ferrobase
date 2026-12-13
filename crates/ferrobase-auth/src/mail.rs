@@ -1,9 +1,11 @@
 //! The mailer (spec 15.1, decision P9): the trait [`Mailer`] and its one implementation in part 1c, the
-//! [`CaptureMailer`], which sends nothing. It keeps the last [`KEPT`] mails in memory, for the tests in the process, and
-//! adds each mail as one JSON line to `<data>/captured-mail.jsonl` (mode 0600), for the e2e tests and for an operator.
+//! [`CaptureMailer`], which sends nothing. It adds each mail as one JSON line to `<data>/captured-mail.jsonl` (mode
+//! 0600), for the e2e tests and for an operator. With the feature `test-support` it also keeps the last [`KEPT`] mails
+//! in memory, for the tests in the process; a server keeps none.
 //! A mail holds a live link or token, so its text and its link never go to a log line.
+#[cfg(feature = "test-support")]
+use std::collections::VecDeque;
 use std::{
-    collections::VecDeque,
     fmt,
     fs::{File, OpenOptions},
     io::Write as _,
@@ -21,7 +23,8 @@ use crate::{AuthError, AuthResult};
 /// The name of the file of captured mail in the data directory.
 pub const CAPTURE_FILE: &str = "captured-mail.jsonl";
 
-/// The mails that a [`CaptureMailer`] keeps in memory.
+/// The mails that a [`CaptureMailer`] keeps in memory, with the feature `test-support`.
+#[cfg(feature = "test-support")]
 pub const KEPT: usize = 100;
 
 /// The workers of the mail queue: each sends one mail at a time (review 22, item 4).
@@ -162,9 +165,6 @@ pub struct MailValues {
     pub at: Option<String>,
 }
 
-impl fmt::Debug for MailValues {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("MailValues").finish_non_exhaustive()
 /// A mail that is not rendered yet: the kind, the address, the values and the link. The mail queue renders it.
 pub struct MailDraft {
     /// The kind of the mail.
@@ -183,6 +183,9 @@ impl fmt::Debug for MailDraft {
     }
 }
 
+impl fmt::Debug for MailValues {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MailValues").finish_non_exhaustive()
     }
 }
 
@@ -281,7 +284,10 @@ pub trait Mailer: Send + Sync {
 /// The mailer of part 1c: it captures each mail and sends none.
 pub struct CaptureMailer {
     path: PathBuf,
-    state: Mutex<(VecDeque<Mail>, File)>,
+    file: Mutex<File>,
+    /// The last mails, for the tests in the process. A server keeps none: it would hold live links and tokens in memory.
+    #[cfg(feature = "test-support")]
+    kept: Mutex<VecDeque<Mail>>,
 }
 
 impl fmt::Debug for CaptureMailer {
@@ -314,13 +320,19 @@ impl CaptureMailer {
             file = %path.display(),
             "mail is captured, not sent: each mail goes to this file, which holds live links and tokens"
         );
-        Ok(CaptureMailer { path, state: Mutex::new((VecDeque::with_capacity(KEPT), file)) })
+        Ok(CaptureMailer {
+            path,
+            file: Mutex::new(file),
+            #[cfg(feature = "test-support")]
+            kept: Mutex::new(VecDeque::with_capacity(KEPT)),
+        })
     }
 
     /// The last [`KEPT`] mails, the oldest first.
+    #[cfg(feature = "test-support")]
     #[must_use]
     pub fn last(&self) -> Vec<Mail> {
-        self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).0.iter().cloned().collect()
+        self.kept.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().cloned().collect()
     }
 }
 
@@ -328,13 +340,16 @@ impl Mailer for CaptureMailer {
     fn send(&self, mail: Mail) -> Result<(), MailError> {
         let mut line = serde_json::to_vec(&mail).map_err(|error| MailError(format!("the mail is not JSON: {error}")))?;
         line.push(b'\n');
-        let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let (kept, file) = &mut *state;
+        let mut file = self.file.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         file.write_all(&line).map_err(|error| MailError(format!("the capture file cannot be written: {error}")))?;
-        if kept.len() == KEPT {
-            kept.pop_front();
+        #[cfg(feature = "test-support")]
+        {
+            let mut kept = self.kept.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if kept.len() == KEPT {
+                kept.pop_front();
+            }
+            kept.push_back(mail);
         }
-        kept.push_back(mail);
         Ok(())
     }
 }
