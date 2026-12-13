@@ -3,8 +3,9 @@
 
 use std::cell::Cell;
 use std::fmt;
+use std::io::Write;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread::JoinHandle;
@@ -15,7 +16,7 @@ use tracing_subscriber::layer::{Context, Layer};
 use tracing_subscriber::registry::LookupSpan;
 use tracing_subscriber::{Registry, filter::Filtered, reload};
 
-use crate::database::{CHANNEL_LINES, DatabaseConfig, LogError, Message, Writer, lock, open_file};
+use crate::database::{CHANNEL_LINES, DatabaseConfig, LogError, Message, QUEUE_BYTES, Writer, lock, open_file};
 use crate::filter::DeliveryFilter;
 use crate::line::{SpanStore, line_of};
 
@@ -44,8 +45,27 @@ struct Shared {
     /// The writer thread; the lock also orders an open and a stop.
     writer: Mutex<Option<JoinHandle<()>>>,
     dropped: Arc<AtomicU64>,
+    /// The bytes of the lines in the queue (`Line::size`), at most `QUEUE_BYTES`.
+    queued: Arc<AtomicUsize>,
     #[cfg(feature = "test-support")]
     hold: Arc<HoldSlot>,
+}
+
+/// Tells on stderr, outside `tracing` (the writer is the one that carries `tracing` lines), that the writer ended in a
+/// panic: from then on each line is dropped and counted.
+struct WriterEnd;
+
+impl Drop for WriterEnd {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            report_writer_failure();
+        }
+    }
+}
+
+fn report_writer_failure() {
+    // A closed stderr leaves nothing more to do.
+    let _ = writeln!(std::io::stderr(), "ferrobase-log-writer: the log writer ended in a panic; log lines are dropped");
 }
 
 /// The log delivery of one process: the queue and the writer (and, later, the Sentry client). Clone shares it.
@@ -95,10 +115,18 @@ impl<S: tracing::Subscriber + for<'a> LookupSpan<'a>> Layer<S> for DeliveryLayer
             return;
         };
         let line = line_of(event, &ctx, self.shared.clock.now_ms());
+        let size = line.size();
+        // The queue has a bound in bytes too: a line over the budget is dropped like a line for a full queue.
+        if self.shared.queued.fetch_add(size, Ordering::SeqCst).saturating_add(size) > QUEUE_BYTES {
+            self.shared.queued.fetch_sub(size, Ordering::SeqCst);
+            self.shared.dropped.fetch_add(1, Ordering::SeqCst);
+            return;
+        }
         // The caller never waits: a full or closed queue drops the line and counts it.
         match sender.try_send(Message::Line(line)) {
             Ok(()) => {}
             Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => {
+                self.shared.queued.fetch_sub(size, Ordering::SeqCst);
                 self.shared.dropped.fetch_add(1, Ordering::SeqCst);
             }
         }
@@ -116,6 +144,7 @@ impl Delivery {
             queue: RwLock::new(None),
             writer: Mutex::new(None),
             dropped: Arc::new(AtomicU64::new(0)),
+            queued: Arc::new(AtomicUsize::new(0)),
             #[cfg(feature = "test-support")]
             hold: Arc::new(Mutex::new(None)),
         });
@@ -140,6 +169,7 @@ impl Delivery {
             Arc::clone(&self.shared.clock),
             config.keep_days,
             Arc::clone(&self.shared.dropped),
+            Arc::clone(&self.shared.queued),
             #[cfg(feature = "test-support")]
             Arc::clone(&self.shared.hold),
         );
@@ -151,6 +181,7 @@ impl Delivery {
             .name(WRITER_THREAD.to_owned())
             .spawn(move || {
                 IN_WRITER.set(true);
+                let _end = WriterEnd;
                 tracing::dispatcher::with_default(&dispatch, || writer.run(&queue));
             })
             .map_err(|_| LogError::Query("the log writer thread cannot start"))?;
@@ -195,8 +226,9 @@ impl Delivery {
             // A closed queue means that the writer ended already.
             let _ = sender.send(Message::Stop);
         }
-        // A writer that panicked has nothing more to tell: its lines are the loss.
-        let _ = thread.join();
+        if thread.join().is_err() {
+            report_writer_failure();
+        }
     }
 
     /// The lines dropped so far (a full or closed queue, or a failed batch).

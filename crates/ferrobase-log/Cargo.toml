@@ -21,6 +21,8 @@ serde_json.workspace = true
 serde.workspace = true
 rusqlite.workspace = true
 thiserror.workspace = true
+# The flags `O_NOFOLLOW`, `O_NONBLOCK` and `O_DIRECTORY` of the checks of the log file (the version of ferrobase-build).
+libc = "=0.2.191"
 sentry = { workspace = true, optional = true }
 ferrobase-data = { path = "../ferrobase-data" }
 ferrobase-testlog = { path = "../ferrobase-testlog", optional = true }

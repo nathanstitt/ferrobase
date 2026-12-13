@@ -1695,6 +1695,7 @@ dependencies = [
  "ferrobase-data",
  "ferrobase-log",
  "ferrobase-testlog",
+ "libc",
  "rusqlite",
  "sentry",
  "serde",

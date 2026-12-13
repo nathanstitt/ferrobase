@@ -57,6 +57,29 @@ pub struct Line {
     pub request_id: Option<String>,
 }
 
+/// The bytes that a value that is not a text takes in the queue.
+const SCALAR_BYTES: usize = 24;
+/// The fixed part of a line in the queue.
+const LINE_BASE_BYTES: usize = 128;
+
+fn fields_size(fields: &Map<String, Value>) -> usize {
+    fields.iter().map(|(name, value)| name.len() + 16 + if let Value::String(text) = value { text.len() } else { SCALAR_BYTES }).sum()
+}
+
+impl Line {
+    /// A close count of the bytes that the line holds in the queue (the queue has a budget in bytes, ruling 17).
+    #[must_use]
+    pub fn size(&self) -> usize {
+        let spans: usize = self.spans.iter().map(|span| span.name.len() + 32 + fields_size(&span.fields)).sum();
+        LINE_BASE_BYTES
+            + self.target.len()
+            + self.message.len()
+            + self.request_id.as_ref().map_or(0, String::len)
+            + fields_size(&self.fields)
+            + spans
+    }
+}
+
 impl fmt::Debug for Line {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Line")

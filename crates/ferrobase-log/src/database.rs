@@ -2,10 +2,10 @@
 //!
 //! The text of each statement is static; each value is bound. An error holds a fixed text and a path, never a line.
 
-use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::fs::{self, DirBuilder, OpenOptions};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -27,7 +27,9 @@ pub const DROP_REPORT_MS: i64 = 60_000;
 /// The shortest time between two trims, in milliseconds of the clock.
 pub const TRIM_EVERY_MS: i64 = 3_600_000;
 
-/// The rows that one transaction of the trim deletes (it is also the `LIMIT` of `TRIM_SQL`).
+/// The bytes that the queue may hold (the sizes of its lines, `Line::size`); a line over it is dropped and counted.
+pub const QUEUE_BYTES: usize = 64 * 1024 * 1024;
+/// The rows that one transaction of the trim deletes (bound as `?2` of `TRIM_SQL`).
 const TRIM_STEP: usize = 10_000;
 const DAY_MS: i64 = 86_400_000;
 /// The target of the lines that the delivery makes about itself.
@@ -53,7 +55,10 @@ const SCHEMA: &str = "
     PRAGMA user_version = 1;
 ";
 const INSERT_SQL: &str = "INSERT INTO logs (at, level, target, message, fields, spans, request_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)";
-const TRIM_SQL: &str = "DELETE FROM logs WHERE id IN (SELECT id FROM logs WHERE at < ?1 ORDER BY id LIMIT 10000)";
+const TRIM_SQL: &str = "DELETE FROM logs WHERE id IN (SELECT id FROM logs WHERE at < ?1 ORDER BY id LIMIT ?2)";
+const TABLES_SQL: &str = "SELECT count(*) FROM sqlite_master";
+/// The flags of the checks of an existing entry: a link is not followed and a FIFO does not block the open.
+const CHECK_FLAGS: i32 = libc::O_NOFOLLOW | libc::O_NONBLOCK;
 
 /// `<data>/db/logs.sqlite`.
 #[must_use]
@@ -135,18 +140,39 @@ fn sqlite_error(path: &Path, error: &rusqlite::Error) -> LogError {
     LogError::Sqlite { path: path.to_path_buf(), message: error.to_string() }
 }
 
-/// Checks `db/`, or makes it with mode 0700. `owner` is the user id of the data directory.
-fn check_directory(db: &Path, owner: u32) -> Result<(), LogError> {
-    match fs::symlink_metadata(db) {
+/// Checks `db/`, or makes it with mode 0700. `owner` is the user id of the data directory. An existing `db/` with group
+/// or other bits gets mode 0700 through the open handle, as the file does.
+fn check_directory(db: &Path, owner: u32, notes: &mut Vec<Note>) -> Result<(), LogError> {
+    let meta = match fs::symlink_metadata(db) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            DirBuilder::new().mode(0o700).create(db).map_err(|_| file_error(db, "cannot be made"))
+            return DirBuilder::new().mode(0o700).create(db).map_err(|_| file_error(db, "cannot be made"));
         }
-        Err(_) => Err(file_error(db, "cannot be read")),
-        Ok(meta) if meta.file_type().is_symlink() => Err(file_error(db, "is a link; a link is never followed")),
-        Ok(meta) if !meta.is_dir() => Err(file_error(db, "is not a directory")),
-        Ok(meta) if meta.uid() != owner => Err(file_error(db, "belongs to another user than the data directory")),
-        Ok(_) => Ok(()),
+        Err(_) => return Err(file_error(db, "cannot be read")),
+        Ok(meta) => meta,
+    };
+    if meta.file_type().is_symlink() {
+        return Err(file_error(db, "is a link; a link is never followed"));
     }
+    if !meta.is_dir() {
+        return Err(file_error(db, "is not a directory"));
+    }
+    if meta.uid() != owner {
+        return Err(file_error(db, "belongs to another user than the data directory"));
+    }
+    let handle = OpenOptions::new()
+        .read(true)
+        .custom_flags(CHECK_FLAGS | libc::O_DIRECTORY)
+        .open(db)
+        .map_err(|_| file_error(db, "cannot be read"))?;
+    let opened = handle.metadata().map_err(|_| file_error(db, "cannot be read"))?;
+    if !opened.is_dir() || opened.dev() != meta.dev() || opened.ino() != meta.ino() {
+        return Err(file_error(db, "changed while it was checked"));
+    }
+    if opened.mode() & 0o077 != 0 {
+        handle.set_permissions(fs::Permissions::from_mode(0o700)).map_err(|_| file_error(db, "cannot get mode 0700"))?;
+        notes.push(Note::ModeFixed);
+    }
+    Ok(())
 }
 
 /// Makes the file, never through a link (`O_EXCL`), with mode 0600.
@@ -177,10 +203,14 @@ fn check_file(file: &Path, owner: u32, notes: &mut Vec<Note>) -> Result<(), LogE
     if meta.uid() != owner {
         return Err(file_error(file, "belongs to another user than the data directory"));
     }
-    let handle = File::open(file).map_err(|_| file_error(file, "cannot be read"))?;
+    let handle = OpenOptions::new().read(true).custom_flags(CHECK_FLAGS).open(file).map_err(|_| file_error(file, "cannot be read"))?;
     let opened = handle.metadata().map_err(|_| file_error(file, "cannot be read"))?;
-    if opened.dev() != meta.dev() || opened.ino() != meta.ino() {
+    if !opened.is_file() || opened.dev() != meta.dev() || opened.ino() != meta.ino() {
         return Err(file_error(file, "changed while it was checked"));
+    }
+    // A second name would let the pages of the log reach another file.
+    if opened.nlink() != 1 {
+        return Err(file_error(file, "has more than one name (a hard link)"));
     }
     if opened.mode() & 0o077 != 0 {
         handle.set_permissions(fs::Permissions::from_mode(0o600)).map_err(|_| file_error(file, "cannot get mode 0600"))?;
@@ -235,14 +265,21 @@ pub(crate) fn open_file(data: &Path) -> Result<Opened, LogError> {
     let data = fs::canonicalize(data).map_err(|_| file_error(data, "cannot be read"))?;
     let owner = fs::metadata(&data).map_err(|_| file_error(&data, "cannot be read"))?.uid();
     let db = data.join("db");
-    check_directory(&db, owner)?;
-    let file = log_file(&data);
     let mut notes = Vec::new();
+    check_directory(&db, owner, &mut notes)?;
+    let file = log_file(&data);
     check_file(&file, owner, &mut notes)?;
     check_sidecars(&file)?;
     let mut conn = connect(&file)?;
     let keep = match conn.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0)) {
-        Ok(version) => version == 0 || version == 1,
+        Ok(1) => true,
+        // Version 0 is a file that this code made and did not fill yet: it holds no table. A table of another origin
+        // (a `logs` that is not ours) makes it another database.
+        Ok(0) => match conn.query_row(TABLES_SQL, [], |row| row.get::<_, i64>(0)) {
+            Ok(tables) => tables == 0,
+            Err(error) => return Err(sqlite_error(&file, &error)),
+        },
+        Ok(_) => false,
         Err(error) if is_not_a_database(&error) => false,
         Err(error) => return Err(sqlite_error(&file, &error)),
     };
@@ -263,10 +300,14 @@ pub(crate) struct Writer {
     clock: Arc<dyn Clock>,
     keep_ms: i64,
     dropped: Arc<AtomicU64>,
+    /// The bytes of the lines in the queue; the writer takes a line out and releases its size.
+    queued: Arc<AtomicUsize>,
     /// The part of `dropped` that a report already told.
     reported: u64,
     last_report_ms: Option<i64>,
     last_trim_ms: i64,
+    /// True while a trim is due: it takes one step for each batch, so the writer never stays long in it.
+    trim_due: bool,
     last_failure_ms: Option<i64>,
     #[cfg(feature = "test-support")]
     hold: Arc<crate::layer::HoldSlot>,
@@ -281,9 +322,12 @@ struct Batch {
 }
 
 impl Batch {
-    fn take(&mut self, message: Message) {
+    fn take(&mut self, message: Message, queued: &AtomicUsize) {
         match message {
-            Message::Line(line) => self.lines.push(line),
+            Message::Line(line) => {
+                queued.fetch_sub(line.size(), Ordering::SeqCst);
+                self.lines.push(line);
+            }
             Message::Flush(answer) => self.flushes.push(answer),
             Message::Stop => self.stop = true,
         }
@@ -305,6 +349,7 @@ impl Writer {
         clock: Arc<dyn Clock>,
         keep_days: u32,
         dropped: Arc<AtomicU64>,
+        queued: Arc<AtomicUsize>,
         #[cfg(feature = "test-support")] hold: Arc<crate::layer::HoldSlot>,
     ) -> Writer {
         let now = clock.now_ms();
@@ -314,27 +359,44 @@ impl Writer {
             keep_ms: i64::from(keep_days).saturating_mul(DAY_MS),
             reported: dropped.load(Ordering::SeqCst),
             dropped,
+            queued,
             last_report_ms: None,
             last_trim_ms: now,
+            trim_due: false,
             last_failure_ms: None,
             #[cfg(feature = "test-support")]
             hold,
         }
     }
 
-    /// Deletes the rows that are older than the days of keeping, in steps of `TRIM_STEP` rows.
+    /// One transaction of the trim: deletes at most `TRIM_STEP` rows older than the days of keeping. True when more
+    /// rows are left.
+    fn trim_step(&mut self, now: i64) -> bool {
+        let cutoff = now.saturating_sub(self.keep_ms);
+        let step = i64::try_from(TRIM_STEP).unwrap_or(i64::MAX);
+        match self.conn.execute(TRIM_SQL, params![cutoff, step]) {
+            Ok(deleted) => deleted >= TRIM_STEP,
+            Err(error) => {
+                self.failed(now, &error);
+                false
+            }
+        }
+    }
+
+    /// The whole trim, for the open (it is synchronous there, before the writer starts).
     pub(crate) fn trim(&mut self, now: i64) {
         self.last_trim_ms = now;
-        let cutoff = now.saturating_sub(self.keep_ms);
-        loop {
-            match self.conn.execute(TRIM_SQL, params![cutoff]) {
-                Ok(deleted) if deleted >= TRIM_STEP => {}
-                Ok(_) => return,
-                Err(error) => {
-                    self.failed(now, &error);
-                    return;
-                }
-            }
+        while self.trim_step(now) {}
+    }
+
+    /// After a batch: starts a trim when one is due, and does one step of the trim that is on.
+    fn trim_after_batch(&mut self, now: i64) {
+        if !self.trim_due && now.saturating_sub(self.last_trim_ms) >= TRIM_EVERY_MS {
+            self.trim_due = true;
+        }
+        if self.trim_due && !self.trim_step(now) {
+            self.trim_due = false;
+            self.last_trim_ms = now;
         }
     }
 
@@ -424,19 +486,17 @@ impl Writer {
             #[cfg(feature = "test-support")]
             self.wait_at_hold();
             let mut batch = Batch::default();
-            batch.take(first);
+            batch.take(first, &self.queued);
             while batch.lines.len() < BATCH_LINES && !batch.stop {
                 match queue.try_recv() {
-                    Ok(message) => batch.take(message),
+                    Ok(message) => batch.take(message, &self.queued),
                     Err(_) => break,
                 }
             }
             let now = self.clock.now_ms();
             self.write_batch(&batch.lines, now);
             self.report(now, false);
-            if now.saturating_sub(self.last_trim_ms) >= TRIM_EVERY_MS {
-                self.trim(now);
-            }
+            self.trim_after_batch(now);
             for answer in batch.flushes {
                 // A test that gave up on the flush is gone; nothing waits.
                 let _ = answer.send(());

@@ -414,8 +414,9 @@ fn d8_stop_writes_what_waits() {
             hold.reached();
             hold.release();
         });
-        delivery.stop();
-        releaser.join().expect("the releaser ended");
+        let stopping = delivery.clone();
+        guarded(move || stopping.stop());
+        guarded(move || releaser.join().expect("the releaser ended"));
         assert_eq!(marked(&rows(data.path()), "d8-marker").len(), 50);
         assert_eq!(delivery.dropped(), 0);
         tracing::info!("d8-late");
@@ -451,4 +452,123 @@ fn d10_rustls_is_capped() {
     assert!(marked(&got, "host-marker-d10").is_empty());
     assert_eq!(marked(&got, "info-marker-d10").len(), 1);
     assert_eq!(marked(&got, "other-marker-d10").len(), 1);
+}
+
+#[test]
+fn d4_the_trim_takes_one_step_for_each_batch() {
+    let data = data_dir();
+    let clock = TestClock::at(START_MS);
+    with_delivery(&clock, |delivery| {
+        delivery.open_database(data.path(), config(LevelFilter::INFO)).expect("the database opens");
+        delivery.stop();
+        let conn = ferrobase_data::connection::open(log_file(data.path())).expect("a writer");
+        conn.execute(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 25000) \
+             INSERT INTO logs (at, level, target, message, fields, spans) SELECT ?1, 'info', 't', 'd4-old', '{}', '[]' FROM n",
+            [START_MS],
+        )
+        .expect("old rows");
+        drop(conn);
+        delivery.open_database(data.path(), config(LevelFilter::INFO)).expect("the database opens again");
+        clock.advance(15 * DAY);
+        let old_rows = || marked(&rows(data.path()), "d4-old").len();
+        assert_eq!(old_rows(), 25_000);
+        tracing::info!("d4-step");
+        flush(delivery);
+        // One line and one flush are at most two batches: two steps of 10 000 rows at most.
+        assert!(old_rows() >= 5_000, "the trim deleted more than one step for each batch");
+        let mut sent = 1;
+        for _ in 0..5 {
+            if old_rows() == 0 {
+                break;
+            }
+            tracing::info!("d4-step");
+            sent += 1;
+            flush(delivery);
+        }
+        assert_eq!(old_rows(), 0, "the trim ends in steps");
+        assert_eq!(marked(&rows(data.path()), "d4-step").len(), sent, "the lines between the steps are written");
+        assert_eq!(delivery.dropped(), 0);
+        delivery.stop();
+    });
+}
+
+#[test]
+fn d3_a_queue_over_its_byte_budget_drops() {
+    let data = data_dir();
+    let clock = TestClock::at(START_MS);
+    let big = "x".repeat(8_000);
+    let sent = CHANNEL_LINES - 1_000;
+    with_delivery(&clock, |delivery| {
+        delivery.open_database(data.path(), config(LevelFilter::INFO)).expect("the database opens");
+        let hold = hold_and_reach(delivery);
+        for _ in 0..sent {
+            tracing::info!(target: "ferrobase::d3big", "{big}");
+        }
+        // The queue has room for 1 000 more lines: the byte budget is what drops.
+        let dropped = delivery.dropped();
+        assert!(dropped > 0, "{sent} lines of 8 KB are over {} bytes", ferrobase_log::database::QUEUE_BYTES);
+        hold.release();
+        flush(delivery);
+        let got = rows(data.path());
+        let written = got.iter().filter(|row| row.2 == "ferrobase::d3big").count() as u64;
+        assert_eq!(written + dropped, sent as u64);
+        assert_eq!(delivery.dropped(), dropped, "nothing more is dropped after the writer runs");
+        delivery.stop();
+    });
+}
+
+#[test]
+fn d6_a_file_with_two_names_is_refused() {
+    let clock = TestClock::at(START_MS);
+    let data = data_dir();
+    let elsewhere = data_dir();
+    let other = elsewhere.path().join("other.sqlite");
+    fs::write(&other, b"other bytes").expect("another file");
+    fs::set_permissions(&other, fs::Permissions::from_mode(0o600)).expect("mode");
+    fs::create_dir(data.path().join("db")).expect("db");
+    fs::set_permissions(data.path().join("db"), fs::Permissions::from_mode(0o700)).expect("db mode");
+    fs::hard_link(&other, log_file(data.path())).expect("a hard link");
+    with_delivery(&clock, |delivery| {
+        assert!(matches!(open_result(delivery, data.path()), Err(LogError::File { .. })), "a hard link is refused");
+    });
+    assert_eq!(fs::read(&other).expect("the other file"), b"other bytes");
+}
+
+#[test]
+fn d6_a_directory_that_others_can_read_gets_mode_0700() {
+    let data = data_dir();
+    let db = data.path().join("db");
+    fs::create_dir(&db).expect("db");
+    fs::set_permissions(&db, fs::Permissions::from_mode(0o755)).expect("a loose mode");
+    let clock = TestClock::at(START_MS);
+    ferrobase_testlog::keep_call_sites_open();
+    let (delivery, _parts) = Delivery::new(Arc::new(clock));
+    let (captured, result) = ferrobase_testlog::capture(|| open_result(&delivery, data.path()));
+    result.expect("the open works");
+    assert_eq!(mode(&db), 0o700);
+    assert_eq!(captured.events_named("log_file_mode_fixed").len(), 1);
+    delivery.stop();
+}
+
+#[test]
+fn d7_a_file_of_version_0_with_a_table_is_replaced() {
+    let data = data_dir();
+    fs::create_dir(data.path().join("db")).expect("db");
+    fs::set_permissions(data.path().join("db"), fs::Permissions::from_mode(0o700)).expect("db mode");
+    let file = log_file(data.path());
+    let conn = ferrobase_data::connection::open(&file).expect("another database");
+    conn.execute_batch("CREATE TABLE logs (a);").expect("a foreign table");
+    drop(conn);
+    let clock = TestClock::at(START_MS);
+    ferrobase_testlog::keep_call_sites_open();
+    let (delivery, _parts) = Delivery::new(Arc::new(clock));
+    let (captured, result) = ferrobase_testlog::capture(|| open_result(&delivery, data.path()));
+    result.expect("the open replaces the file");
+    assert_eq!(captured.events_named("log_database_replaced").len(), 1);
+    delivery.stop();
+    let conn = ferrobase_data::connection::open(&file).expect("a reader");
+    let columns: i64 =
+        conn.query_row("SELECT count(*) FROM pragma_table_info('logs') WHERE name = 'at'", [], |row| row.get(0)).expect("columns");
+    assert_eq!(columns, 1);
 }
