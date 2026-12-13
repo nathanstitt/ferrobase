@@ -278,7 +278,9 @@ impl Backend {
         // route request in flight) can outlive this drop; the pool's key of tokens and codes does not, as it is weak.
         auth.close_mail();
         drop(auth);
-        // The trim holds the service weakly: it ends at its next hour.
+        // This is one holder of the files service. The pool (`files` of server code) keeps one until its drop below, and the
+        // file router and the trim of `serve` and `dev` hold it too (the trim only weakly: it ends at its next hour). None
+        // of them stops the database: `database.shutdown()` below does not wait for the count of its holders.
         drop(files);
         // No connection is left; the hub gives the pool back, so that the drop below is its last.
         hub.attach_server_code(Arc::new(ferrobase_data::NoServerCode));
@@ -544,8 +546,10 @@ pub(crate) fn finish_backend(
 fn open_files(database: &Arc<Database>, service: &Arc<Auth>, inputs: &AuthInputs, settings: &FileSettings) -> anyhow::Result<Arc<Files>> {
     let root = inputs.data.join("files");
     let key = Arc::new(MasterFileKey::of(service));
+    // The upload route and `files.put` of server code take their slots from the one count of the service.
     let files = Files::open(&root, database.clone(), key, settings.limits(), service.settings().public_origin())
-        .with_context(|| format!("cannot open the files service in {}", root.display()))?;
+        .with_context(|| format!("cannot open the files service in {}", root.display()))?
+        .with_upload_slots(settings.uploads);
     database.files(FilesOp::SweepRefs).map_err(|error| anyhow::anyhow!("the references of files were not swept: {}", error.message))?;
     let files = Arc::new(files);
     // The sweep is async (it waits on blocking tasks); the start is not, and can run on a runtime thread or off one. A

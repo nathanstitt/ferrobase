@@ -151,7 +151,8 @@ impl Scene {
         let key = Arc::new(MasterFileKey::of(auth.auth()));
         let files = Arc::new(
             Files::open(&root, auth.database().clone(), key, settings.limits(), auth.auth().settings().public_origin())
-                .unwrap_or_else(|error| panic!("the files service does not open: {error}")),
+                .unwrap_or_else(|error| panic!("the files service does not open: {error}"))
+                .with_upload_slots(settings.uploads),
         );
         let (waits_in, waits) = mpsc::unbounded_channel();
         let clock: Arc<dyn Clock> = Arc::new(WatchedClock { inner: auth.clock().clone(), waits: waits_in });

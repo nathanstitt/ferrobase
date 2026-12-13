@@ -167,7 +167,12 @@ pub struct Files {
     key: Arc<dyn FileUrlKey>,
     limits: FileLimits,
     origin: String,
+    /// The uploads that run at one time in the process: the upload route and the `files` of server code take one each.
+    upload_slots: Arc<tokio::sync::Semaphore>,
 }
+
+/// The uploads at one time in a service that was not given a count (`files.uploads` has the same default).
+const DEFAULT_UPLOAD_SLOTS: usize = 64;
 
 fn storage_error(error: &DbError) -> PutError {
     PutError::Storage(format!("the file store failed ({})", error.code))
@@ -217,7 +222,30 @@ impl Files {
         let blobs = LocalBlobs::at(root)?;
         // No upload of this service runs yet, so the files of `tmp` are the leftovers of a crash.
         blobs.clean_tmp()?;
-        Ok(Files { database, blobs, pending: Pending::default(), sweep_lock: tokio::sync::Mutex::new(()), key, limits, origin })
+        Ok(Files {
+            database,
+            blobs,
+            pending: Pending::default(),
+            sweep_lock: tokio::sync::Mutex::new(()),
+            key,
+            limits,
+            origin,
+            upload_slots: Arc::new(tokio::sync::Semaphore::new(DEFAULT_UPLOAD_SLOTS)),
+        })
+    }
+
+    /// The service with `count` uploads at one time in the process (`files.uploads`). Call it before the service is shared.
+    #[must_use]
+    pub fn with_upload_slots(mut self, count: usize) -> Files {
+        self.upload_slots = Arc::new(tokio::sync::Semaphore::new(count));
+        self
+    }
+
+    /// A slot for one upload, or `None` when the process runs the most uploads. The drop gives the slot back, also when the
+    /// upload is dropped. The callers (the upload route, `files.put` of server code) take it before they read a body.
+    #[must_use]
+    pub fn upload_slot(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        self.upload_slots.clone().try_acquire_owned().ok()
     }
 
     /// Runs a database op on a blocking thread.

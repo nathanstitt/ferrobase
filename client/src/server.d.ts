@@ -412,14 +412,17 @@ declare module 'ferrobase:server' {
         /**
          * Stores a body (a string, bytes, a `Blob` or a `ReadableStream`) as an unattached file. A body over the limit of the
          * server (`files.maxUploadMb`) is `too_large`; a stream that fails is `upload_cut`, and no file is made. `name` is 1 to
-         * 255 bytes with no control character (the default is `file`); `type` is only a claim: the bytes decide first.
+         * 255 bytes with no control character (the default is `file`); `type` is only a claim (a `type/subtype` of at most 255
+         * bytes, else an error): the bytes decide first. A call has a limited number of uploads and open files at one time
+         * (as it has fetches), and the process shares the uploads of the upload route (`files.uploads`): the one past a limit is
+         * `limit_exceeded`.
          */
         put(body: BodyInit, options?: { readonly name?: string; readonly type?: string }): Promise<StoredFile>
         /** The row and the bytes of a file; `not_found` for no file. Read `body` to its end or cancel it. */
         get(id: string): Promise<{ file: StoredFile; body: ReadableStream<Uint8Array> }>
         /**
          * A URL of the file, which works with no bearer: a signed URL for `minutes` (1 to 10,080, which is 7 days; the default
-         * is `files.urlMinutes`), or, for a file that a `public` field holds, the URL with no end. `not_found` for no file.
+         * is `files.urlMinutes`, which the server holds to 1 to 10,080 at its start), or, for a file that a `public` field holds, the URL with no end. `not_found` for no file.
          */
         url(id: string, options?: { readonly minutes?: number }): Promise<string>
         /** Deletes an unattached file: true. `not_found` for no file, and `conflict` for a file that a record holds. */

@@ -87,8 +87,24 @@ fn start_pool(code: &str, timer: &Arc<TestTimer>) -> Result<Arc<Pool>, PoolError
     Pool::start_with_timer(bundle(&format!("{PRELUDE}{code}")), Arc::new(schema()), settings(), timer.clone())
 }
 
+/// What a test changes in the server: the pool has the files service (`attach`), the uploads that run at one time in
+/// the process (`slots`) and the limit of one upload in bytes.
+struct Setup {
+    attach: bool,
+    slots: usize,
+    limit: u64,
+}
+
+impl Setup {
+    const NORMAL: Setup = Setup { attach: true, slots: 64, limit: LIMIT };
+}
+
 /// A server of `code` over a database on a `TestClock`; with `attach`, the pool has the files service.
 fn server_with(code: &str, attach: bool) -> Server {
+    server_setup(code, &Setup { attach, ..Setup::NORMAL })
+}
+
+fn server_setup(code: &str, setup: &Setup) -> Server {
     let timer = TestTimer::held();
     let pool = match start_pool(code, &timer) {
         Ok(pool) => pool,
@@ -109,9 +125,10 @@ fn server_with(code: &str, attach: bool) -> Server {
     let db = Arc::new(db);
     pool.attach(db.clone());
     let root = dir.path().join("files");
-    let limits = FileLimits { max_upload_bytes: LIMIT, url_life: Duration::from_secs(3600), unattached: Duration::from_secs(86_400) };
-    let files = Arc::new(Files::open(&root, db.clone(), Arc::new(TestKey), limits, "https://a.example".to_string()).unwrap());
-    if attach {
+    let limits = FileLimits { max_upload_bytes: setup.limit, url_life: Duration::from_secs(3600), unattached: Duration::from_secs(86_400) };
+    let opened = Files::open(&root, db.clone(), Arc::new(TestKey), limits, "https://a.example".to_string()).unwrap();
+    let files = Arc::new(opened.with_upload_slots(setup.slots));
+    if setup.attach {
         pool.attach_files(files.clone());
     }
     Server { _dir: dir, db, pool, files, root }
@@ -441,6 +458,207 @@ impl Server {
         drop(sender);
         let put = ferrobase_data::files::PutFile { owner: None, name, claimed_type: None };
         self.files.put(put, receiver).await.unwrap().id
+    }
+}
+
+/// A stream that sends one byte and never ends: an upload that holds its permits until the call ends.
+const HOLD: &str = "const hold = () => new ReadableStream({ start(c) { c.enqueue(new Uint8Array(1)) } })";
+
+/// F1: puts have a cap in one call, as gets have; the refusal is `limit_exceeded`, and a refused put stores nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn puts_are_capped_in_one_call() {
+    let server = server(&format!(
+        r"
+        {HOLD}
+        jobs.define('j', async () => {{
+            // Eight uploads that hold their permit (the default of a call), then the ninth.
+            for (let i = 0; i < 8; i++) files.put(hold()).catch(() => {{}})
+            try {{ await files.put(hold()); return 'worked' }} catch (error) {{ return error.code }}
+        }})
+        jobs.define('after', async () => (await files.put('x')).size)
+        "
+    ));
+    assert_eq!(server.json("j", "{}").await, json!("limit_exceeded"));
+    assert!(server.rows().is_empty());
+    // The twin: when the call ended its permits are back.
+    assert_eq!(server.json("after", "{}").await, json!(1));
+}
+
+/// F2: the uploads of server code take the slots of the process that the upload route takes; a slot comes back when its
+/// put ends, also when the call ends with the put open.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn puts_take_the_upload_slots_of_the_process() {
+    let server = server_setup(
+        &format!(
+            r"
+        {HOLD}
+        jobs.define('held', async () => {{
+            for (let i = 0; i < 2; i++) files.put(hold()).catch(() => {{}})
+            // The same path as the held uploads (a stream), so that its request comes after theirs.
+            try {{ await files.put(hold()); return 'worked' }} catch (error) {{ return error.code }}
+        }})
+        jobs.define('seq', async () => {{
+            const out = []
+            for (let i = 0; i < 5; i++) out.push((await files.put('x')).size)
+            return out
+        }})
+        "
+        ),
+        &Setup { slots: 2, ..Setup::NORMAL },
+    );
+    assert_eq!(server.json("held", "{}").await, json!("limit_exceeded"), "two held uploads fill the two slots");
+    assert!(server.rows().is_empty());
+    // Five puts one after the other in a pool of two slots: each put gives its slot back; and the slots of the held
+    // uploads came back with the end of their call.
+    assert_eq!(server.json("seq", "{}").await, json!([1, 1, 1, 1, 1]));
+    assert!(server.files.upload_slot().is_some(), "no slot is left held");
+}
+
+/// F3: a stream that the app locked during the put aborts the upload at once, with `upload_cut`, and does not hang.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stream_that_the_app_locked_ends_the_upload() {
+    let server = server(
+        r"
+        jobs.define('j', async () => {
+            const stream = new ReadableStream({ start(c) { c.enqueue(new Uint8Array(2)) } })
+            const put = files.put(stream)
+            stream.getReader()
+            try { await put; return 'worked' } catch (error) { return error.code }
+        })
+        ",
+    );
+    assert_eq!(server.json("j", "{}").await, json!("upload_cut"));
+    assert!(server.rows().is_empty());
+    assert_eq!(server.temp_files(), 0);
+}
+
+/// F4: the claimed type is at most 255 bytes and a `type/subtype`; the stored type is the claim in lower case.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_claimed_type_is_bounded_and_checked() {
+    let server = server(
+        r"
+        const attempt = async (type) => {
+            try { return (await files.put('x', { type })).type } catch (error) { return `${error.name}:${error.code}` }
+        }
+        jobs.define('j', async () => [
+            await attempt('x'.repeat(300) + '/y'),
+            await attempt('x'.repeat(200) + '/' + 'y'.repeat(200)),
+            await attempt('nope'),
+            await attempt('a/b/c'),
+            await attempt('text/*'),
+            await attempt('TEXT/Plain; charset=utf-8'),
+        ])
+        ",
+    );
+    assert_eq!(
+        server.json("j", "{}").await,
+        json!([
+            "TypeError:undefined",
+            "TypeError:undefined",
+            "FerrobaseError:invalid_request",
+            "FerrobaseError:invalid_request",
+            "FerrobaseError:invalid_request",
+            "text/plain"
+        ])
+    );
+    assert_eq!(server.rows().len(), 1);
+}
+
+/// F5: a blob that is shorter than the size of its row ends the stream of `get` with an error, not as a whole body.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_short_blob_is_an_error_not_a_whole_body() {
+    let server = server(
+        r"
+        jobs.define('put', async () => (await files.put('hello world')).id)
+        jobs.define('get', async ({ payload }) => {
+            const { body } = await files.get(payload.id)
+            try { return await new Response(body).text() } catch (error) { return `${error.name}:${error.code}` }
+        })
+        ",
+    );
+    let id = server.json("put", "{}").await;
+    let payload = json!({ "id": id }).to_string();
+    assert_eq!(server.json("get", &payload).await, json!("hello world"), "the twin: the whole blob is read");
+    server.truncate_blobs(3);
+    assert_eq!(server.json("get", &payload).await, json!("FerrobaseError:cut"));
+}
+
+/// F6: a call has at most as many files open as it has fetches; a body that is not read holds its permit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn gets_are_capped_in_one_call() {
+    // A file of many chunks: the task that reads its blob waits for the JS, so the permit stays.
+    let server = server_setup(
+        r"
+        jobs.define('j', async ({ payload }) => {
+            for (let i = 0; i < 8; i++) await files.get(payload.id)
+            try { await files.get(payload.id); return 'worked' } catch (error) { return error.code }
+        })
+        jobs.define('small', async ({ payload }) => {
+            for (let i = 0; i < 20; i++) await files.get(payload.id)
+            return 'worked'
+        })
+        ",
+        &Setup { limit: 2 * 1024 * 1024, ..Setup::NORMAL },
+    );
+    let big = server.files_put_bytes_for_tests("big", vec![7_u8; 1_000_000]).await;
+    let small = server.files_put_bytes_for_tests("small", vec![7_u8; 10]).await;
+    assert_eq!(server.json("j", &json!({ "id": big }).to_string()).await, json!("limit_exceeded"));
+    // The twin: a file that the task reads whole frees its permit, so no cap shows.
+    assert_eq!(server.json("small", &json!({ "id": small }).to_string()).await, json!("worked"));
+}
+
+/// F7: a call that reaches its deadline while a stream put is open stores nothing and leaves no temp file.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_call_that_ends_during_a_put_stores_nothing() {
+    let server = server(&format!(
+        r"
+        {HOLD}
+        jobs.define('j', async () => {{
+            files.put(hold()).catch(() => {{}})
+            await __test.wait('never')
+        }})
+        "
+    ));
+    let pool = server.pool.clone();
+    let running = tokio::spawn(async move { pool.run_for_tests("j", "{}").await });
+    support::seen(&server.pool, r#"{"op":"files.put","h":2,"name":null,"type":null,"body":1}"#);
+    support::seen(&server.pool, "wait:never");
+    server.pool.end_limits_for_tests();
+    let ended = tokio::time::timeout(HANG_GUARD, running).await.expect("the call ended").expect("the task ran");
+    assert!(ended.is_err(), "the call ended at its limit: {ended:?}");
+    // No row: the body never ended. The temp file of a dropped upload goes on a blocking thread, which the test cannot
+    // wait on without a poll; the service tests (`file_service`) hold that part.
+    assert!(server.rows().is_empty());
+}
+
+impl Server {
+    /// Stores a file of `bytes` through the service itself, and gives its id.
+    async fn files_put_bytes_for_tests(&self, name: &str, bytes: Vec<u8>) -> String {
+        let (sender, receiver) = tokio::sync::mpsc::channel(1);
+        sender.send(Ok(bytes::Bytes::from(bytes))).await.unwrap();
+        drop(sender);
+        let put = ferrobase_data::files::PutFile { owner: None, name, claimed_type: None };
+        self.files.put(put, receiver).await.unwrap().id
+    }
+
+    /// Cuts each blob on the disk to `len` bytes.
+    fn truncate_blobs(&self, len: u64) {
+        fn walk(dir: &std::path::Path, found: &mut Vec<std::path::PathBuf>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    walk(&path, found);
+                } else {
+                    found.push(path);
+                }
+            }
+        }
+        let mut found = Vec::new();
+        walk(&self.root.join("sha256"), &mut found);
+        assert!(!found.is_empty(), "the store holds a blob");
+        for path in found {
+            std::fs::OpenOptions::new().write(true).open(path).unwrap().set_len(len).unwrap();
+        }
     }
 }
 

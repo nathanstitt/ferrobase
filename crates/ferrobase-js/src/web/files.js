@@ -6,6 +6,8 @@
 // with the request, or a stream of the call that the JS writes (`body.outgoing`).
 
 const MAX_FILE_URL_MINUTES = 7 * 24 * 60
+// A claimed type is at most 255 bytes; Rust checks the bytes and the form (`type/subtype`).
+const MAX_FILE_TYPE_LENGTH = 255
 
 /** The id of a file: a text. Rust checks that it is a ULID. */
 function fileId(name, id) {
@@ -24,6 +26,7 @@ function fileTextOption(name, options, key) {
     const value = options === undefined ? undefined : ownOption(name, options, key)
     if (value === undefined) return null
     if (typeof value !== 'string' || StringToWellFormed(value) !== value) throw typeError(name, `${key} must be a text`)
+    if (key === 'type' && value.length > MAX_FILE_TYPE_LENGTH) throw typeError(name, `type is at most ${MAX_FILE_TYPE_LENGTH} characters`)
     return value
 }
 

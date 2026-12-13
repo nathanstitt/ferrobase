@@ -11,7 +11,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use ::bytes::Bytes;
-use ferrobase_data::files::{BlobStream, FileRecord, Files, PutError, PutFile};
+use ferrobase_data::files::{BlobStream, FileRecord, Files, PutError, PutFile, check_claim};
 use ferrobase_data::{DbError, is_ulid};
 use serde_json::{Value, json};
 
@@ -114,7 +114,17 @@ fn put(files: Arc<Files>, json: &Value, bytes: Option<Bytes>, context: &SideCont
     };
     let name = optional_text(json, "name")?.unwrap_or_else(|| DEFAULT_NAME.to_string());
     let claimed = optional_text(json, "type")?;
+    if let Some(claim) = &claimed {
+        check_claim(claim).map_err(|message| invalid(&message))?;
+    }
+    // Server code is not a user, so the count of one user does not apply; the count of the process does, as for the
+    // upload route, and so does the count of the call. Both are held until the put ends or its call does.
+    let call = call_permit(&context.fetches)?;
+    let slot = files.upload_slot().ok_or_else(|| {
+        error_message("limit_exceeded", "too many uploads are running in this server: try the upload again when one ends")
+    })?;
     Ok(Box::pin(async move {
+        let _held = (call, slot);
         let put = PutFile { owner: None, name: &name, claimed_type: claimed.as_deref() };
         let result = match source {
             Source::Empty => files.put(put, closed_channel(None)).await,
@@ -213,13 +223,17 @@ fn pump(mut blob: BlobStream, size: u64, permits: Arc<Permits>) -> Incoming {
     let (sender, chunks) = tokio::sync::mpsc::channel(FILE_CHUNKS);
     let held = permits.clone();
     let task = tokio::spawn(async move {
+        let mut sent = 0_u64;
         let failure = loop {
             match blob.next_chunk().await {
                 Ok(Some(chunk)) => {
+                    sent = sent.saturating_add(u64::try_from(chunk.len()).unwrap_or(u64::MAX));
                     if sender.send(Ok(chunk)).await.is_err() {
                         break None;
                     }
                 }
+                // A blob that ends before the size of its row is damaged: the end must not look like a whole file.
+                Ok(None) if sent < size => break Some(StreamError::Cut),
                 Ok(None) => break None,
                 Err(_) => break Some(StreamError::Cut),
             }
@@ -270,11 +284,12 @@ fn url(files: Arc<Files>, json: &Value) -> Result<Work, String> {
     }))
 }
 
-/// The end of a signed URL in milliseconds: now plus `minutes` (by default the life of URLs of the service, never more
-/// than 7 days). `None` when the sum does not fit.
+/// The end of a signed URL in milliseconds: now plus `minutes` (by default the life of URLs of the service). `None` when
+/// the minutes are not 1 to 7 days or the sum does not fit. The start of the server refuses a `files.urlMinutes` over 7
+/// days, so the default is in range there; this check is the last one before a signature.
 fn url_end(files: &Files, minutes: Option<i64>) -> Option<i64> {
-    let default = i64::try_from(files.limits().url_life.as_secs() / 60).unwrap_or(MAX_URL_MINUTES);
-    let minutes = minutes.unwrap_or(default).clamp(1, MAX_URL_MINUTES);
+    let default = i64::try_from(files.limits().url_life.as_secs() / 60).ok();
+    let minutes = minutes.or(default).filter(|minutes| (1..=MAX_URL_MINUTES).contains(minutes))?;
     files.now_ms().checked_add(minutes.checked_mul(60_000)?)
 }
 

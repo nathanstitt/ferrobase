@@ -3,8 +3,7 @@
 //! their order (`shared.rs`); a side request never waits for one of them, and none waits for another.
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
-use std::time::Instant;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use ::bytes::Bytes;
 use ferrobase_data::Clock;
@@ -14,7 +13,6 @@ use futures_util::stream::FuturesUnordered;
 
 use crate::egress::Egress;
 use crate::fetch;
-use crate::pool::Pool;
 use crate::primitives::error_text;
 
 /// The kinds of request that are served at the same time as each other request of the call.
@@ -390,14 +388,10 @@ impl StreamTable {
 }
 
 /// What a side request may use: the clock of the database (the clock itself, not the database or the pool: an attempt
-/// does not keep an `Arc` of the pool, whose drop joins the threads), the pool, the end of the call, the streams and the
-/// fetch count of the call.
+/// does not keep an `Arc` of the pool, whose drop joins the threads), the files service, the streams and the fetch count
+/// of the call.
 pub(crate) struct SideContext {
     pub(crate) clock: Option<Arc<dyn Clock>>,
-    #[allow(dead_code, reason = "Task 12 reads it")]
-    pub(crate) pool: Weak<Pool>,
-    #[allow(dead_code, reason = "Task 12 reads it")]
-    pub(crate) ends: Instant,
     pub(crate) streams: StreamTable,
     /// The permits of the fetches of this call (`EgressSettings::per_call`).
     pub(crate) fetches: Arc<tokio::sync::Semaphore>,
@@ -707,8 +701,6 @@ mod tests {
     fn context() -> SideContext {
         SideContext {
             clock: None,
-            pool: Weak::new(),
-            ends: Instant::now(),
             streams: StreamTable::default(),
             fetches: Arc::new(tokio::sync::Semaphore::new(8)),
             egress: Arc::new(Egress::new(&crate::EgressSettings::default()).unwrap()),

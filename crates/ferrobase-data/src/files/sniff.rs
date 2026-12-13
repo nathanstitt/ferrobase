@@ -10,6 +10,22 @@ pub fn sniff(first: &[u8], claimed: Option<&str>) -> String {
     claimed.and_then(claimed_type).unwrap_or_else(|| "application/octet-stream".to_string())
 }
 
+/// The most bytes of a claimed type.
+const MAX_CLAIM_BYTES: usize = 255;
+
+/// Checks a type that the caller claims for a file: at most 255 bytes, and a `type/subtype` that [`sniff`] accepts (with
+/// parameters or not). `sniff` falls back to `application/octet-stream` for a claim that is not good; a caller that
+/// wants the refusal asks here first.
+///
+/// # Errors
+/// The message for the caller.
+pub fn check_claim(claim: &str) -> Result<(), String> {
+    if claim.len() <= MAX_CLAIM_BYTES && claimed_type(claim).is_some() {
+        return Ok(());
+    }
+    Err(format!("the type of a file is a type/subtype of at most {MAX_CLAIM_BYTES} bytes"))
+}
+
 fn claimed_type(claim: &str) -> Option<String> {
     let claim = claim.split(';').next()?.trim().to_ascii_lowercase();
     let (kind, subtype) = claim.split_once('/')?;

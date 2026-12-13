@@ -68,16 +68,15 @@ fn request_id(route: &str) -> String {
     format!("{route}-{}", NEXT_REQUEST.fetch_add(1, Ordering::Relaxed))
 }
 
-/// The counts of the uploads that run: one for each user and one in all.
+/// The counts of the uploads that run for each user. The count in all is a slot of the files service (`Files::upload_slot`),
+/// which `files.put` of server code takes too.
 struct Slots {
-    all: usize,
     per_user: usize,
     counts: Mutex<Counts>,
 }
 
 #[derive(Default)]
 struct Counts {
-    total: usize,
     users: HashMap<String, usize>,
 }
 
@@ -85,30 +84,30 @@ struct Counts {
 struct SlotGuard {
     slots: Arc<Slots>,
     user: String,
+    _all: tokio::sync::OwnedSemaphorePermit,
 }
 
 impl Slots {
-    fn new(all: usize, per_user: usize) -> Arc<Slots> {
-        Arc::new(Slots { all, per_user, counts: Mutex::new(Counts::default()) })
+    fn new(per_user: usize) -> Arc<Slots> {
+        Arc::new(Slots { per_user, counts: Mutex::new(Counts::default()) })
     }
 
-    /// A slot for `user`, or `None` when the user or the service has no more.
-    fn take(self: &Arc<Slots>, user: &str) -> Option<SlotGuard> {
+    /// A slot for `user`, or `None` when the user or the service (`files`) has no more.
+    fn take(self: &Arc<Slots>, files: &Files, user: &str) -> Option<SlotGuard> {
+        let all = files.upload_slot()?;
         let mut counts = self.counts.lock().unwrap_or_else(PoisonError::into_inner);
         let mine = counts.users.get(user).copied().unwrap_or(0);
-        if counts.total >= self.all || mine >= self.per_user {
+        if mine >= self.per_user {
             return None;
         }
-        counts.total += 1;
         counts.users.insert(user.to_string(), mine + 1);
-        Some(SlotGuard { slots: self.clone(), user: user.to_string() })
+        Some(SlotGuard { slots: self.clone(), user: user.to_string(), _all: all })
     }
 }
 
 impl Drop for SlotGuard {
     fn drop(&mut self) {
         let mut counts = self.slots.counts.lock().unwrap_or_else(PoisonError::into_inner);
-        counts.total = counts.total.saturating_sub(1);
         if let Some(mine) = counts.users.get_mut(&self.user) {
             *mine = mine.saturating_sub(1);
             if *mine == 0 {
@@ -142,7 +141,7 @@ impl FileService {
         FileService {
             files,
             caller,
-            slots: Slots::new(settings.uploads, settings.uploads_per_user),
+            slots: Slots::new(settings.uploads_per_user),
             max_upload_bytes: settings.limits().max_upload_bytes,
             url_ms: i64::try_from(settings.limits().url_life.as_millis()).unwrap_or(MAX_URL_MS).min(MAX_URL_MS),
             clock,
@@ -277,7 +276,7 @@ async fn answer(service: &Arc<FileService>, parts: &axum::http::request::Parts, 
         Err(message) => return refuse(400, "invalid_request", &message),
     };
     let user = identity.user.id;
-    let Some(_slot) = service.slots.take(user.as_ref()) else {
+    let Some(_slot) = service.slots.take(&files, user.as_ref()) else {
         let error =
             json!({ "code": "too_many_uploads", "message": "too many uploads are running; send the upload again", "retryAfter": 1 });
         return error_answer(429, &error, Some(1));

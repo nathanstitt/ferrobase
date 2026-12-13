@@ -11,7 +11,7 @@ pub use blobs::{BlobStream, ByteRange, LocalBlobs, TempBlob};
 pub(crate) use rows::{FILES_DDL, apply_on, forget};
 pub use rows::{FilePlace, FileRecord, FilesAnswer, FilesOp, NewFile};
 pub use service::{FileLimits, Files, FilesTrim, PutError, PutFile};
-pub use sniff::{check_name, inline_type, sniff};
+pub use sniff::{check_claim, check_name, inline_type, sniff};
 pub use urls::UrlRefusal;
 
 use crate::session::DbError;

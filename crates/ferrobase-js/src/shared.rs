@@ -1250,7 +1250,7 @@ impl Place {
         // The side requests of the call that are in flight (ruling 11). Declared after `guard`, so that its drop (the
         // futures in flight) comes before the cut of the call, and no side answer reaches a call after its end.
         let mut side = Side::default();
-        let context = self.side_context(deadline, clock, files);
+        let context = self.side_context(clock, files);
         // The events that came while a request of the database primitive waited, and that the call serves after it:
         // the database requests of one call keep their order (fact F2).
         let mut later: VecDeque<CallEvent> = VecDeque::new();
@@ -1406,17 +1406,10 @@ impl Place {
     }
 
     /// What the side requests of an attempt of this place use.
-    fn side_context(
-        &self,
-        ends: Instant,
-        clock: Option<Arc<dyn ferrobase_data::Clock>>,
-        files: Option<Arc<ferrobase_data::files::Files>>,
-    ) -> SideContext {
+    fn side_context(&self, clock: Option<Arc<dyn ferrobase_data::Clock>>, files: Option<Arc<ferrobase_data::files::Files>>) -> SideContext {
         SideContext {
             clock,
             files,
-            pool: self.shared.pool.get().cloned().unwrap_or_default(),
-            ends,
             streams: StreamTable::default(),
             fetches: Arc::new(tokio::sync::Semaphore::new(self.shared.egress.per_call())),
             egress: self.shared.egress.clone(),
