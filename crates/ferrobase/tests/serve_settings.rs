@@ -108,6 +108,109 @@ fn s6_a_set_flag_is_named_as_set_and_a_named_flag_as_itself() {
     assert!(message.contains("http.publicUrl") && message.contains("more than one time"), "{message}");
 }
 
+/// I2: the 1c refusal of a secret (its text) runs through `serve_settings::check`, which `serve` calls first.
+#[test]
+fn s8_a_secret_in_a_flag_or_the_file_has_the_text_of_a_secret() {
+    let dir = tempfile::tempdir().unwrap();
+    let registry = serve_settings::registry().unwrap();
+    let key = "auth.providers.google.clientSecret";
+    let marker = "fb-marker-client-secret-7c22";
+    let named = AuthStart { flags: vec![(key.into(), marker.into())], ..Default::default() };
+    let set = AuthStart { set: vec![(key.into(), marker.into())], ..Default::default() };
+    for start in [named, set] {
+        let layers = serve_settings::layers(dir.path(), None, None, &start).unwrap();
+        let message = serve_settings::check(&layers, &registry).err().unwrap().to_string();
+        assert!(message.contains("is a secret") && message.contains(key) && !message.contains(marker), "{message}");
+    }
+    let start = config(dir.path(), &format!("[auth.providers.google]\nclientSecret = \"{marker}\"\n"));
+    let layers = serve_settings::layers(dir.path(), None, None, &start).unwrap();
+    let message = serve_settings::check(&layers, &registry).err().unwrap().to_string();
+    assert!(message.contains("is a secret") && message.contains(key) && message.contains("ferrobase.toml"), "{message}");
+    assert!(!message.contains(marker), "{message}");
+    // The twin: a layer with no secret passes.
+    let clean = AuthStart { no_config: true, ..AuthStart::default() };
+    serve_settings::check(&serve_settings::layers(dir.path(), None, None, &clean).unwrap(), &registry).unwrap();
+}
+
+/// A `ServerCodeFlags` of the command line `--<flag> 1` for each flag.
+fn all_flags_given() -> ferrobase::ServerCodeFlags {
+    use clap::{Args as _, FromArgMatches as _};
+    let command = ferrobase::ServerCodeFlags::augment_args(clap::Command::new("t"));
+    let flags: Vec<String> = command.get_arguments().filter_map(|arg| arg.get_long().map(str::to_string)).collect();
+    let mut args = vec!["t".to_string()];
+    for flag in flags {
+        args.push(format!("--{flag}"));
+        args.push("1".to_string());
+    }
+    let matches = command.try_get_matches_from(args).unwrap();
+    ferrobase::ServerCodeFlags::from_arg_matches(&matches).unwrap()
+}
+
+/// I3 (ruling 40): a named flag and `--set` of the same key are refused, for a flag of serve and one of server code.
+#[test]
+fn s9_a_named_flag_and_set_of_one_key_are_refused() {
+    let set = |key: &str| vec![(key.to_string(), "10".to_string())];
+    let none = ferrobase::ServerCodeFlags::default();
+    let given = ServeGiven { port: Some(9), ..ServeGiven::default() };
+    let message = serve_settings::refuse_doubled(&given, &none, &set("http.port")).err().unwrap().to_string();
+    assert!(message.contains("http.port") && message.contains("--port") && message.contains("more than one time"), "{message}");
+    let code = ferrobase::ServerCodeFlags { write_runtimes: Some(3), ..Default::default() };
+    let message =
+        serve_settings::refuse_doubled(&ServeGiven::default(), &code, &set("serverCode.writeRuntimes")).err().unwrap().to_string();
+    assert!(message.contains("serverCode.writeRuntimes") && message.contains("--write-runtimes"), "{message}");
+    // The twins: a `--set` with no flag of its key, and a flag with no `--set`.
+    serve_settings::refuse_doubled(&given, &code, &set("sync.maxConnections")).unwrap();
+    serve_settings::refuse_doubled(&given, &code, &[]).unwrap();
+    let origin = ServeGiven { allow_origin: vec!["https://a.example".into()], ..ServeGiven::default() };
+    assert!(serve_settings::refuse_doubled(&origin, &none, &set("http.allowOrigin")).is_err(), "a list key is counted too");
+    // Each flag of server code is counted.
+    let all = all_flags_given();
+    for spec in ferrobase::ServerCodeSettings::KEYS {
+        assert!(serve_settings::refuse_doubled(&ServeGiven::default(), &all, &set(spec.key)).is_err(), "{}", spec.key);
+    }
+}
+
+/// Minor 6: each key of the `fill!` lines is in `KEYS`, and the layers fill its flag; `given_keys` has the same keys.
+#[test]
+fn s10_each_server_code_key_is_filled_and_counted() {
+    let registry = serve_settings::registry().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let names = ferrobase::ServerCodeSettings::flag_names();
+    for spec in ferrobase::ServerCodeSettings::KEYS {
+        let mut layers = serve_settings::layers(dir.path(), None, None, &AuthStart::default()).unwrap();
+        let env = ferrobase_auth::settings::AuthSettings::env_name(spec.key);
+        layers.env = ferrobase_config::EnvValues::new([(env, "1".to_string())].into(), Default::default());
+        let mut flags = ferrobase::ServerCodeFlags::default();
+        let filled = flags.fill_from(&layers, &registry).unwrap();
+        assert_eq!(filled.0.keys().copied().collect::<Vec<_>>(), [names[spec.key].as_str()], "{}", spec.key);
+        assert_eq!(flags.given_keys(), [spec.key], "{}", spec.key);
+    }
+    let mut keys = all_flags_given().given_keys();
+    keys.sort_unstable();
+    let mut expected: Vec<&str> = ferrobase::ServerCodeSettings::KEYS.iter().map(|spec| spec.key).collect();
+    expected.sort_unstable();
+    assert_eq!(keys, expected);
+}
+
+/// I1 (ruling 12): `dev` reads no file, and refuses a `--set` of a key that it does not use.
+#[test]
+fn s11_dev_reads_no_configuration_file_and_refuses_the_keys_of_serve() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut start = config(dir.path(), "[http]\nport = 9001\n");
+    assert!(serve_settings::layers(dir.path(), None, None, &start).unwrap().file.is_some(), "the twin: serve finds the file");
+    start.no_config = true;
+    assert!(serve_settings::layers(dir.path(), None, None, &start).unwrap().file.is_none());
+    start.config = Some(dir.path().join("ferrobase.toml"));
+    assert!(serve_settings::layers(dir.path(), None, None, &start).unwrap().file.is_none(), "also with a given path");
+    let registry = serve_settings::dev_registry().unwrap();
+    let set = AuthStart { set: vec![("sync.maxConnections".into(), "5".into())], no_config: true, ..Default::default() };
+    let layers = serve_settings::layers(dir.path(), None, None, &set).unwrap();
+    let message = layers.check(&registry).err().unwrap().message;
+    assert!(message.contains("sync.maxConnections"), "{message}");
+    let auth = AuthStart { set: vec![("auth.otp.enabled".into(), "true".into())], no_config: true, ..Default::default() };
+    serve_settings::layers(dir.path(), None, None, &auth).unwrap().check(&registry).unwrap();
+}
+
 #[test]
 fn s7_each_flag_of_server_code_is_a_key() {
     use clap::Args as _;

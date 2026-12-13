@@ -1024,8 +1024,9 @@ impl DevSession {
             settings.auth.flags.push(("http.publicUrl".to_string(), url));
         }
         let timer: Arc<dyn ferrobase_sync::time::Timer> = Arc::new(ferrobase_sync::time::SystemTimer);
-        let registry = crate::serve_settings::registry()?;
-        let auth = Arc::new(crate::auth_start(&app, &data, None, &settings.auth, &registry, timer, &mut settings.sync.allowed_origins)?);
+        let registry = crate::serve_settings::dev_registry()?;
+        let layers = crate::serve_settings::layers(&data, Some(&app), None, &settings.auth)?;
+        let auth = Arc::new(crate::auth_start(&data, layers, &registry, timer, &mut settings.sync.allowed_origins)?);
         let inputs = Arc::new(BackendInputs::load(&app, &auth.settings.manager_roles).await?);
         // Each step that can fail comes before the backend start, so an error here leaves no backend that has no stop
         // (review 30).

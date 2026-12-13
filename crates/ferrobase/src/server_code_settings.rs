@@ -414,6 +414,39 @@ impl ServerCodeFlags {
         Ok(filled)
     }
 
+    /// The key of each field that a flag gave.
+    #[must_use]
+    pub fn given_keys(&self) -> Vec<&'static str> {
+        let given = [
+            (self.write_runtimes.is_some(), "serverCode.writeRuntimes"),
+            (self.shared_threads.is_some(), "serverCode.sharedThreads"),
+            (self.runtime_memory_mb.is_some(), "serverCode.runtimeMemoryMb"),
+            (self.shared_call_memory_mb.is_some(), "serverCode.sharedCallMemoryMb"),
+            (self.shared_thread_memory_mb.is_some(), "serverCode.sharedThreadMemoryMb"),
+            (self.shared_turn_limit_ms.is_some(), "serverCode.sharedTurnLimitMs"),
+            (self.shared_idle_runtimes.is_some(), "serverCode.sharedIdleRuntimes"),
+            (self.server_sessions.is_some(), "serverCode.serverSessions"),
+            (self.after_hook_concurrency.is_some(), "serverCode.afterHookConcurrency"),
+            (self.runtime_load_limit_ms.is_some(), "serverCode.runtimeLoadLimitMs"),
+            (self.hook_limit_ms.is_some(), "serverCode.hookLimitMs"),
+            (self.before_commit_limit_ms.is_some(), "serverCode.beforeCommitLimitMs"),
+            (self.transaction_hook_limit_ms.is_some(), "serverCode.transactionHookLimitMs"),
+            (self.guard_limit_ms.is_some(), "serverCode.guardLimitMs"),
+            (self.call_limit_ms.is_some(), "serverCode.callLimitMs"),
+            (self.transaction_limit_ms.is_some(), "serverCode.transactionLimitMs"),
+            (self.hook_depth.is_some(), "serverCode.hookDepth"),
+            (self.runtime_queue_limit.is_some(), "serverCode.runtimeQueueLimit"),
+            (self.runtime_queue_wait_ms.is_some(), "serverCode.runtimeQueueWaitMs"),
+            (self.after_hook_backlog.is_some(), "serverCode.afterHookBacklog"),
+            (self.job_concurrency.is_some(), "serverCode.jobConcurrency"),
+            (self.job_attempts.is_some(), "serverCode.jobAttempts"),
+            (self.job_retry_base_ms.is_some(), "serverCode.jobRetryBaseMs"),
+            (self.job_retry_max_ms.is_some(), "serverCode.jobRetryMaxMs"),
+            (self.failed_job_retention_days.is_some(), "serverCode.failedJobRetentionDays"),
+        ];
+        given.into_iter().filter_map(|(is_given, key)| is_given.then_some(key)).collect()
+    }
+
     /// The settings: each given value, and the default of each other one, which follows the given values.
     ///
     /// # Errors

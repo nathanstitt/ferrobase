@@ -1099,11 +1099,9 @@ async fn run(command: Command, lan: Option<ferrobase::dev::lan::Lan>) -> anyhow:
             let mut flags: Vec<(String, String)> = Vec::new();
             flags.extend(public_url.map(|url| ("http.publicUrl".to_string(), url)));
             flags.extend(trusted_proxy.into_iter().map(|range| ("http.trustedProxy".to_string(), range)));
-            let start = ferrobase::AuthStart { flags, set, env_file, config };
+            let start = ferrobase::AuthStart { flags, set, env_file, config, no_config: false };
             // One registry and one set of layers for the whole start: the keys of serve, of server code and of auth.
             let registry = ferrobase::serve_settings::registry()?;
-            let layers = ferrobase::serve_settings::layers(&data, Some(&app), prebuilt.as_deref(), &start)?;
-            layers.check(&registry)?;
             let given = ferrobase::serve_settings::ServeGiven {
                 port,
                 source_maps,
@@ -1116,6 +1114,9 @@ async fn run(command: Command, lan: Option<ferrobase::dev::lan::Lan>) -> anyhow:
                 write_key_retention_days,
                 wal_ceiling_mb,
             };
+            ferrobase::serve_settings::refuse_doubled(&given, &server_code, &start.set)?;
+            let layers = ferrobase::serve_settings::layers(&data, Some(&app), prebuilt.as_deref(), &start)?;
+            ferrobase::serve_settings::check(&layers, &registry)?;
             let values = ferrobase::serve_settings::resolve(&given, &layers, &registry)?;
             let mut server_code = *server_code;
             let filled = server_code.fill_from(&layers, &registry)?;
@@ -1147,6 +1148,7 @@ async fn run(command: Command, lan: Option<ferrobase::dev::lan::Lan>) -> anyhow:
                 native,
                 auth: start,
                 registry: Some(registry),
+                layers: Some(layers),
                 allow_acl,
                 #[cfg(feature = "test-support")]
                 test: ferrobase::TestSeams {
@@ -1203,7 +1205,7 @@ async fn run(command: Command, lan: Option<ferrobase::dev::lan::Lan>) -> anyhow:
             let (Some(app), Some(data)) = (app, data) else { bail!("--app and --data are required") };
             let mut flags: Vec<(String, String)> = Vec::new();
             flags.extend(public_url.map(|url| ("http.publicUrl".to_string(), url)));
-            let auth = ferrobase::AuthStart { flags, set, env_file, config: None };
+            let auth = ferrobase::AuthStart { flags, set, env_file, config: None, no_config: true };
             let settings = ferrobase::Settings { auth, allow_acl, ..ferrobase::Settings::default() };
             let args = ferrobase::dev::DevArgs {
                 app,

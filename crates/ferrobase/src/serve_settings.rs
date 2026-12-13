@@ -65,6 +65,70 @@ pub fn registry_with(extra: impl IntoIterator<Item = KeySpec>) -> Result<Registr
     Ok(registry)
 }
 
+/// The registry of `dev` (spec ruling 12): the keys of auth only. `dev` refuses a `--set` of a key that it does not use.
+///
+/// # Errors
+/// As [`registry`].
+pub fn dev_registry() -> Result<Registry, ConfigError> {
+    let mut registry = Registry::new(AuthSettings::key_specs())?;
+    registry.allow_env_family(PROVIDER_SECRET_PREFIX, PROVIDER_SECRET_SUFFIX);
+    Ok(registry)
+}
+
+/// The checks of a start before anything reads a value: the 1c refusal of a secret in a flag, `--set` or the file (also
+/// below an unknown key), then the checks of the layers.
+///
+/// # Errors
+/// A secret key in a source that must not hold it, or a refusal of [`Layers::check`].
+pub fn check(layers: &Layers, registry: &Registry) -> anyhow::Result<()> {
+    ferrobase_auth::settings::check_secret_names(layers).map_err(|error| anyhow!(error.message))?;
+    layers.check(registry).map_err(anyhow::Error::new)
+}
+
+impl ServeGiven {
+    /// The key of each flag that is given.
+    fn given_keys(&self) -> Vec<&'static str> {
+        let given = [
+            (self.port.is_some(), "http.port"),
+            (self.source_maps, "http.sourceMaps"),
+            (!self.allow_origin.is_empty(), "http.allowOrigin"),
+            (self.max_connections.is_some(), "sync.maxConnections"),
+            (self.max_connections_per_user.is_some(), "sync.maxConnectionsPerUser"),
+            (self.max_closing_sockets.is_some(), "sync.maxClosingSockets"),
+            (self.tombstone_retention_days.is_some(), "retention.tombstoneDays"),
+            (self.write_key_retention_days.is_some(), "retention.writeKeyDays"),
+            (self.wal_ceiling_mb.is_some(), "storage.walCeilingMb"),
+        ];
+        given.into_iter().filter_map(|(is_given, key)| is_given.then_some(key)).collect()
+    }
+}
+
+/// Refuses a `--set <key>` when the named flag of the same key is given too (ruling 40). [`Layers::check`] counts the
+/// named flags that are in its `flags`; the flags of `serve` and of server code are held apart, so this counts them.
+///
+/// # Errors
+/// A message that names the key, the flag and `--set`.
+pub fn refuse_doubled(given: &ServeGiven, code: &crate::ServerCodeFlags, set: &[(String, String)]) -> anyhow::Result<()> {
+    let names = flag_names();
+    for key in given.given_keys().into_iter().chain(code.given_keys()) {
+        if set.iter().any(|(name, _)| name == key) {
+            let flag = names.get(key).map_or("a flag", String::as_str);
+            bail!("the key {key} is given more than one time on the command line ({flag} and --set {key})");
+        }
+    }
+    Ok(())
+}
+
+/// The number of times [`layers`] read the sources of `data` in this process.
+#[cfg(feature = "test-support")]
+#[must_use]
+pub fn layer_reads(data: &Path) -> usize {
+    READS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(data).copied().unwrap_or(0)
+}
+
+#[cfg(feature = "test-support")]
+static READS: std::sync::Mutex<BTreeMap<PathBuf, usize>> = std::sync::Mutex::new(BTreeMap::new());
+
 /// What the command line gives to `serve` for the keys of [`SERVE_KEYS`]: a flag that is not given is `None`, `false`
 /// or empty, and the layers decide.
 #[derive(Debug, Clone, Default)]
@@ -232,6 +296,10 @@ fn flag_names() -> BTreeMap<String, String> {
 /// A `FERROBASE_` variable that is not UTF-8, an `.env` file or a configuration file that the checks refuse, and a
 /// `package.json` that cannot be read or is not JSON.
 pub fn layers(data: &Path, app: Option<&Path>, prebuilt: Option<&Path>, start: &AuthStart) -> anyhow::Result<Layers> {
+    #[cfg(feature = "test-support")]
+    {
+        *READS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).entry(data.to_path_buf()).or_default() += 1;
+    }
     let process = crate::ferrobase_environment()?;
     let default_file = data.join(".env");
     let env_file: Option<PathBuf> = match &start.env_file {
@@ -255,7 +323,7 @@ pub fn layers(data: &Path, app: Option<&Path>, prebuilt: Option<&Path>, start: &
         flag_names: flag_names(),
         set_flags: start.set.clone(),
         env: EnvValues::new(process, file),
-        file: ConfigFile::find(data, start.config.as_deref()).map_err(anyhow::Error::new)?,
+        file: if start.no_config { None } else { ConfigFile::find(data, start.config.as_deref()).map_err(anyhow::Error::new)? },
         package_json,
     })
 }

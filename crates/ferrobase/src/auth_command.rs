@@ -717,6 +717,7 @@ fn direct_settings(common: &Common) -> anyhow::Result<Result<(AuthSettings, EnvV
         set: Vec::new(),
         env_file: common.env_file.clone(),
         config: common.config.clone(),
+        no_config: false,
     };
     let registry = crate::serve_settings::registry()?;
     match crate::load_auth_settings_of(common.app.as_deref(), &common.data, None, &start, &registry) {

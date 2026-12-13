@@ -476,8 +476,12 @@ fn setting_of(key: &str) -> Option<&'static SettingKey> {
 /// Refuses a key of a flag, of the configuration file or of `package.json` whose last part names a secret, also below
 /// an unknown key such as `auth.providers.<id>` (spec 20.1). It runs before the checks of the layers, which would name
 /// an unknown key first. The messages name the key and the source, never the value.
-fn check_secret_names(layers: &Layers) -> AuthResult<()> {
-    for (name, _) in &layers.flags {
+///
+/// # Errors
+///
+/// `storage`, with the 1c text "is a secret", for a secret key in a flag, in `--set` or in the file.
+pub fn check_secret_names(layers: &Layers) -> AuthResult<()> {
+    for (name, _) in layers.flags.iter().chain(&layers.set_flags) {
         if is_secret(name) {
             let source = Source::Flag(format!("--set {name}"));
             return Err(AuthError::storage(format!(
