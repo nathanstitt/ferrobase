@@ -2131,7 +2131,7 @@ What an app author can see differently on the two kinds:
 | A record write with hooks | Runs on the same runtime, on the open transaction | Waits for a write runtime; can throw `server_busy` |
 | The hooks of that write | See the module state of the caller's runtime | Never see the caller's module state |
 | `db.transaction` | Not applicable (the hook is in a transaction) | Works; a loop of another call on the thread can make it time out |
-| `fetch`, timers | Throw `unavailable_here` | Work outside a transaction. A timer that still waits at the end of the call is cancelled with no log event; a `fetch` still in flight ends the call as `Floating` (`floating_promise`) |
+| `fetch`, timers (3b) | Throw `unavailable_here` | Work outside a transaction. A timer that still waits at the end of the call is cancelled with no log event; a `fetch` still in flight ends the call as `Floating` (`floating_promise`) |
 
 ### The writer and the disk
 
