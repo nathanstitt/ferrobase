@@ -516,7 +516,7 @@ impl TestServer {
 /// `members` row of the user names) and has a search index on `title`. `grams` has a search index of `trigram`. Every
 /// user may write every row; a project's delete cascades to its members, notes and tasks.
 pub const SEARCH_SCHEMA: &str = r#"{
-    "formatVersion": 5,
+    "formatVersion": 6,
     "collections": {
         "projects": {
             "fields": { "name": { "type": "text", "required": false } },
@@ -605,7 +605,7 @@ fn id_of(row: &Value) -> String {
 /// `threads` is dependent on itself: a row is readable by a user who has a row of the same `thread`. Every
 /// user creates and deletes rows.
 pub const PROJECTS_SCHEMA: &str = r#"{
-    "formatVersion": 5,
+    "formatVersion": 6,
     "collections": {
         "projects": {
             "fields": { "name": { "type": "text", "required": false } },
@@ -1110,7 +1110,7 @@ pub const PACKAGE: &str = "notes";
 /// The compiled core schema: the `users` collection with the fields of part 1c. It must equal
 /// `crates/ferrobase/core/schema.compiled.json`; a test of the `ferrobase` crate compares them. The private fields' rules
 /// keep the marker `$managerRoles` (no role equals it), so the test server has no manager roles.
-pub const CORE_SCHEMA: &str = r#"{"formatVersion":5,"collections":{"users":{"fields":{"name":{"type":"text","required":true,"default":""},"role":{"type":"text","required":true,"default":"member","read":{"_or":[{"id":{"_eq":{"_user":"id"}}},{"_user":{"role":{"_in":["$managerRoles"]}}}]}},"email":{"type":"text","required":false,"read":{"_or":[{"id":{"_eq":{"_user":"id"}}},{"_user":{"role":{"_in":["$managerRoles"]}}}]}},"username":{"type":"text","required":false,"read":{"_or":[{"id":{"_eq":{"_user":"id"}}},{"_user":{"role":{"_in":["$managerRoles"]}}}]}},"email_verified":{"type":"bool","required":true,"default":false,"read":{"_or":[{"id":{"_eq":{"_user":"id"}}},{"_user":{"role":{"_in":["$managerRoles"]}}}]}},"disabled":{"type":"bool","required":true,"default":false,"read":{"_or":[{"id":{"_eq":{"_user":"id"}}},{"_user":{"role":{"_in":["$managerRoles"]}}}]}},"superuser":{"type":"bool","required":true,"default":false,"read":{"_or":[{"id":{"_eq":{"_user":"id"}}},{"_user":{"role":{"_in":["$managerRoles"]}}}]}}},"indexes":[],"rules":{"read":{},"create":null,"update":null,"delete":null}}}}"#;
+pub const CORE_SCHEMA: &str = r#"{"formatVersion":6,"collections":{"users":{"fields":{"name":{"type":"text","required":true,"default":""},"role":{"type":"text","required":true,"default":"member","read":{"_or":[{"id":{"_eq":{"_user":"id"}}},{"_user":{"role":{"_in":["$managerRoles"]}}}]}},"email":{"type":"text","required":false,"read":{"_or":[{"id":{"_eq":{"_user":"id"}}},{"_user":{"role":{"_in":["$managerRoles"]}}}]}},"username":{"type":"text","required":false,"read":{"_or":[{"id":{"_eq":{"_user":"id"}}},{"_user":{"role":{"_in":["$managerRoles"]}}}]}},"email_verified":{"type":"bool","required":true,"default":false,"read":{"_or":[{"id":{"_eq":{"_user":"id"}}},{"_user":{"role":{"_in":["$managerRoles"]}}}]}},"disabled":{"type":"bool","required":true,"default":false,"read":{"_or":[{"id":{"_eq":{"_user":"id"}}},{"_user":{"role":{"_in":["$managerRoles"]}}}]}},"superuser":{"type":"bool","required":true,"default":false,"read":{"_or":[{"id":{"_eq":{"_user":"id"}}},{"_user":{"role":{"_in":["$managerRoles"]}}}]}}},"indexes":[],"rules":{"read":{},"create":null,"update":null,"delete":null}}}}"#;
 
 /// The names of the users that the test server has in `users`. The id of each is [`test_id`] of its name.
 pub const USERS: [&str; 2] = ["alice", "bob"];
@@ -2002,7 +2002,7 @@ pub mod notes_harness {
 
     /// The compiled schema of the package `notes` (see the module).
     pub const SCHEMA: &str = r#"{
-    "formatVersion": 5,
+    "formatVersion": 6,
     "collections": {
         "authors": {
             "fields": {

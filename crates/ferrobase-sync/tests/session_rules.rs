@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 /// readable and writable by its owner; its `secret` is hidden from an API token. `marks`: one readable row for each
 /// session kind (`kind` names it), so a read shows the kind that the rule saw; `proved` reads with `mfa`.
 const SCHEMA: &str = r#"{
-    "formatVersion": 5,
+    "formatVersion": 6,
     "collections": {
         "docs": {
             "fields": { "owner": { "type": "text", "required": true }, "title": { "type": "text", "required": true } },

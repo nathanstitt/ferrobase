@@ -984,7 +984,7 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let schema = ferrobase_data::Schema::from_compiled(
                 &ferrobase_data::PackageName::parse("app").unwrap(),
-                r#"{"formatVersion":5,"collections":{}}"#,
+                r#"{"formatVersion":6,"collections":{}}"#,
             )
             .unwrap();
             (Arc::new(Database::open(dir.path(), schema, Options::default()).unwrap()), dir)

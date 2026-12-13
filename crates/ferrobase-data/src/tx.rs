@@ -665,7 +665,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let schema = Schema::from_compiled(
             &PackageName::parse("app").unwrap(),
-            r#"{"formatVersion":5,"collections":{"notes":{"fields":{"title":{"type":"text","required":true}},"indexes":[],
+            r#"{"formatVersion":6,"collections":{"notes":{"fields":{"title":{"type":"text","required":true}},"indexes":[],
                 "rules":{"read":{},"create":{},"update":{},"delete":{}}}}}"#,
         )
         .unwrap();

@@ -19,7 +19,7 @@ use ferrobase_js::{Cron, CronSpec, JobSettings, Jobs, LoadError, Pool, PoolError
 use support::{CALL_MEMORY, HANG_GUARD, TestTimer, bundle};
 
 const SCHEMA: &str = r#"{
-    "formatVersion": 5,
+    "formatVersion": 6,
     "collections": {
         "results": {
             "fields": {

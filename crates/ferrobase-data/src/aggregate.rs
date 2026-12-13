@@ -485,7 +485,7 @@ mod tests {
     };
 
     const SCHEMA: &str = r#"{
-        "formatVersion": 5,
+        "formatVersion": 6,
         "collections": {
             "things": {
                 "fields": {

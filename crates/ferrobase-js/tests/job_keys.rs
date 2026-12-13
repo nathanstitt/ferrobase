@@ -23,7 +23,7 @@ use ferrobase_js::{CallError, Pool, PoolSettings, TimeoutOf};
 use support::{Events, TestTimer, bundle, collect_events, on_thread, seen, tokio_runtime, tokio_runtime_with, wait_for, within_guard};
 
 const SCHEMA: &str = r#"{
-    "formatVersion": 5,
+    "formatVersion": 6,
     "collections": {
         "notes": {
             "fields": {

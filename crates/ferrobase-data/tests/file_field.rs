@@ -1,16 +1,25 @@
 //! The field type `file` (part 1e-2, spec 6.1; plan rulings 1 to 6).
 use ferrobase_data::{FieldType, PackageName, Schema};
 
-/// A compiled schema (format 5 until Task 2) with one collection `notes` and the field `f`.
-fn compiled(field: &str) -> String {
+/// A compiled schema of the given format with one collection `notes` and the field `f`.
+fn compiled_of(version: u32, field: &str) -> String {
     format!(
-        r#"{{"formatVersion": 5, "collections": {{"notes": {{"fields": {{"f": {field}}}, "indexes": [],
+        r#"{{"formatVersion": {version}, "collections": {{"notes": {{"fields": {{"f": {field}}}, "indexes": [],
         "rules": {{"read": {{}}, "create": null, "update": null, "delete": null}}}}}}}}"#
     )
 }
 
+/// The format that this server no longer reads.
+fn compiled(field: &str) -> String {
+    compiled_of(5, field)
+}
+
+fn compiled6(field: &str) -> String {
+    compiled_of(6, field)
+}
+
 fn parse(field: &str) -> Result<Schema, String> {
-    Schema::from_compiled(&PackageName::parse("app").unwrap(), &compiled(field)).map_err(|error| error.to_string())
+    Schema::from_compiled(&PackageName::parse("app").unwrap(), &compiled6(field)).map_err(|error| error.to_string())
 }
 
 const NONE: &str = r#""public": false, "maxBytes": null, "types": [], "thumbs": []"#;
@@ -64,6 +73,14 @@ fn f2_each_option_is_checked() {
     }
     parse(&file(NONE)).unwrap();
     parse(&file(r#""public": false, "maxBytes": 9007199254740991, "types": ["a/b", "x-y.z/*"], "thumbs": ["0x2048", "2048x0"]"#)).unwrap();
+}
+
+#[test]
+fn f4_the_format_is_6() {
+    assert_eq!(ferrobase_data::schema::FORMAT_VERSION, 6);
+    let old = compiled(&format!(r#"{{"type": "file", "required": false, {NONE}}}"#));
+    let error = Schema::from_compiled(&PackageName::parse("app").unwrap(), &old).err().unwrap().to_string();
+    assert!(error.contains("formatVersion 5") && error.contains("reads formatVersion 6"), "{error}");
 }
 
 #[test]

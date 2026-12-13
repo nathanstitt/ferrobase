@@ -21,8 +21,9 @@ use crate::{
 /// parts; no release reads 5 yet, so neither changes the number: the `search` of a collection (1d), and a rule's
 /// `_in` whose left side is a user value, as the core's manager roles use it (1c, ruling R-a), and the session values
 /// `{"_session": "mfa"}` and `{"_session": "kind"}` of a rule (1c spec section 22a). Format 4 read a rule with three values for null and refused a null literal. Format 3 used
-/// two values for null.
-pub const FORMAT_VERSION: u64 = 5;
+/// two values for null. Format 6 adds the field type `file` with its options `public`, `maxBytes`, `types` and
+/// `thumbs` (part 1e-2).
+pub const FORMAT_VERSION: u64 = 6;
 
 /// The keywords of SQLite 3.50 (<https://www.sqlite.org/lang_keywords.html>), in upper case. A name
 /// of a collection, a field or a table must not be one of them. A test compares the list with what SQLite parses.

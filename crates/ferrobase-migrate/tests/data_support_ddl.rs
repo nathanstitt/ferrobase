@@ -8,7 +8,7 @@ use ferrobase_data::{PackageName, Schema};
 use ferrobase_migrate::{compare, read_shape, wanted_shape};
 
 const TYPES: &str = r#"{
-    "formatVersion": 5,
+    "formatVersion": 6,
     "collections": {
         "people": {
             "fields": { "name": { "type": "text", "required": true } },

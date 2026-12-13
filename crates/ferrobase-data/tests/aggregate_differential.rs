@@ -39,7 +39,7 @@ mod support;
 use aggregate_model::{model, same};
 
 const SCHEMA: &str = r#"{
-    "formatVersion": 5,
+    "formatVersion": 6,
     "collections": {
         "parents": {
             "fields": {},

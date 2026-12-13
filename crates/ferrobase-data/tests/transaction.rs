@@ -32,7 +32,7 @@ const HANG_GUARD: Duration = Duration::from_secs(60);
 /// with `restrict`, which the tables of this test make a deferred foreign key, so that a commit can fail.
 /// `docs`: an editor of the doc's project (a row of `members`) creates a doc.
 const SCHEMA: &str = r#"{
-    "formatVersion": 5,
+    "formatVersion": 6,
     "collections": {
         "authors": {
             "fields": { "name": { "type": "text", "required": true } },
