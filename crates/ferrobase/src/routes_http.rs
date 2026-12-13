@@ -137,15 +137,21 @@ impl MasterTokenKey {
     }
 
     fn mac(&self, label: MacLabel, parts: &[&[u8]]) -> Result<[u8; 32], DbError> {
-        let auth = self.0.upgrade().ok_or_else(|| DbError {
-            code: "server_busy",
-            message: "the server is stopping".to_string(),
-            field: None,
-            reason: None,
-        })?;
-        let master = auth.master();
-        Ok(master.mac_key(label).mac(parts))
+        master_mac(&self.0, label, parts)
     }
+}
+
+/// The MAC of `parts` under the sub-key `label` of the current master key. The master key is read at each use, and the
+/// service is held weakly: a use when the service is gone is refused with `server_busy`.
+pub(crate) fn master_mac(auth: &Weak<Auth>, label: MacLabel, parts: &[&[u8]]) -> Result<[u8; 32], DbError> {
+    let auth = auth.upgrade().ok_or_else(|| DbError {
+        code: "server_busy",
+        message: "the server is stopping".to_string(),
+        field: None,
+        reason: None,
+    })?;
+    let master = auth.master();
+    Ok(master.mac_key(label).mac(parts))
 }
 
 impl ferrobase_js::TokenKey for MasterTokenKey {

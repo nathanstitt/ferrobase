@@ -6,6 +6,8 @@ use ferrobase_auth::service::Auth;
 use ferrobase_data::DbError;
 use ferrobase_data::files::FileUrlKey;
 
+use crate::routes_http::master_mac;
+
 /// The key of signed file URLs (plan 1e-2, ruling 17) from the master key of 1c: the sub-key `FileUrl`. The master key
 /// is read at each use, so a rotation applies at once: each signed URL of before it is invalid.
 ///
@@ -23,13 +25,6 @@ impl MasterFileKey {
 
 impl FileUrlKey for MasterFileKey {
     fn file_url_mac(&self, parts: &[&[u8]]) -> Result<[u8; 32], DbError> {
-        let auth = self.0.upgrade().ok_or_else(|| DbError {
-            code: "server_busy",
-            message: "the server is stopping".to_string(),
-            field: None,
-            reason: None,
-        })?;
-        let master = auth.master();
-        Ok(master.mac_key(MacLabel::FileUrl).mac(parts))
+        master_mac(&self.0, MacLabel::FileUrl, parts)
     }
 }

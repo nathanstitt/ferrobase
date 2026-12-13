@@ -2,7 +2,7 @@
 //! `ferrobase/1/sign/file-url`, read at each use. A restart with the same master key keeps each URL; a master key
 //! rotation ends each URL.
 //!
-//! Test rules: no sleep, no bound on elapsed time. `HANG_GUARD` is a failure path only.
+//! Test rules: no sleep, no poll, no bound on elapsed time.
 use ferrobase::files_http::MasterFileKey;
 use ferrobase_auth::secrets::MacLabel;
 use ferrobase_auth::test_support::{SettingsPatch, TestAuth};

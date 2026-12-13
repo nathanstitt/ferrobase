@@ -443,6 +443,20 @@ fn s1_a_signed_url_round_trip() {
     assert_eq!(fx.files.url(&id, None).unwrap(), format!("https://a.example/api/files/{id}"));
 }
 
+/// S3: `url` makes no URL for an id that is not a file id, and signs no negative end.
+#[test]
+fn s3_url_refuses_a_bad_id_and_a_past_end() {
+    let fx = url_fx(1);
+    let id = test_id("f1");
+    assert!(fx.files.url(&id, Some(URL_NOW)).is_ok(), "the positive control");
+    assert!(fx.files.url(&id, Some(0)).is_ok());
+    for bad in ["x?exp=1&sig=2#", "../../admin", ""] {
+        assert!(fx.files.url(bad, None).is_err(), "{bad:?}");
+        assert!(fx.files.url(bad, Some(URL_NOW)).is_err(), "{bad:?}");
+    }
+    assert!(fx.files.url(&id, Some(-5)).is_err());
+}
+
 /// S2: each change of the URL is refused; no read of the database is made (the function has no database access).
 #[test]
 fn s2_each_change_is_refused() {
@@ -465,6 +479,18 @@ fn s2_each_change_is_refused() {
     assert_eq!(fx.files.check_signature(&id, exp, &sig[..42]), Err(UrlRefusal::Invalid));
     assert_eq!(fx.files.check_signature(&id, exp, &format!("{sig}A")), Err(UrlRefusal::Invalid));
     assert_eq!(fx.files.check_signature("../x", exp, &sig), Err(UrlRefusal::Invalid));
+    // Other forms of the same signature or end are refused too: a lenient decoder would pass them.
+    assert_eq!(fx.files.check_signature(&id, exp, &format!("{sig}=")), Err(UrlRefusal::Invalid), "padding");
+    assert_eq!(fx.files.check_signature(&id, exp, &format!("{} ", &sig[..42])), Err(UrlRefusal::Invalid), "a space");
+    assert_eq!(fx.files.check_signature(&id, exp, &sig.replace(&sig[..1], "+")), Err(UrlRefusal::Invalid), "standard alphabet");
+    // The last character holds 4 bits of the MAC and 2 trailing bits, which are zero; set one of them.
+    let alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let value = alphabet.find(sig.chars().last().unwrap()).unwrap();
+    let trailing = alphabet.chars().nth(value ^ 1).unwrap();
+    assert_eq!(fx.files.check_signature(&id, exp, &format!("{}{trailing}", &sig[..42])), Err(UrlRefusal::Invalid), "trailing bits");
+    for bad in ["-1800000060000", "9223372036854775808", "abc", "", "1.0", "-0"] {
+        assert_eq!(fx.files.check_signature(&id, bad, &sig), Err(UrlRefusal::Invalid), "{bad:?}");
+    }
 
     // A key with other bytes, on a second service over the same database, refuses the URL of the first.
     let second = Files::open(&fx.root, fx.db.clone(), Arc::new(Keyed(8)), limits(), "https://a.example".into()).unwrap();
