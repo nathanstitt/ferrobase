@@ -832,3 +832,36 @@ fn the_readme_has_a_files_section() {
     assert!(section.contains("cover: file({ types: ['image/*']"), "the schema example changed: check the example of files.put");
     assert!(block.contains("{ cover: stored.id }") && block.contains("type: 'image/"), "{block}");
 }
+
+/// The part "Email" of README.md names the keys, the secret, the templates, the calls of server code and its limits.
+#[test]
+fn the_readme_has_an_email_section() {
+    let readme = std::fs::read_to_string(Path::new(ROOT).join("README.md")).unwrap();
+    let (_, after) = readme.split_once("\n## Email\n").expect("README.md has a section \"Email\"");
+    let section = after.split("\n## ").next().unwrap_or(after);
+    for needle in [
+        "mail.transport",
+        "mail.smtp.password",
+        "FERROBASE_MAIL_SMTP_PASSWORD",
+        "config secret set mail.smtp.password",
+        "mail.sendsPerMinute",
+        "mail.smtp.pool",
+        "mail/reset.txt",
+        "mail.send",
+        "mail_template_invalid",
+        "mail_refused",
+        "mail_failed",
+        "rate_limited",
+        "limit_exceeded",
+        "unavailable_here",
+        "captured-mail.jsonl",
+        "|safe",
+        "kill -HUP",
+    ] {
+        assert!(section.contains(needle), "the section \"Email\" does not name {needle}");
+    }
+    // Each key that the binary registers has a row in the table.
+    for key in ferrobase::mail_settings::MailSettings::KEYS {
+        assert!(section.contains(&format!("`{}`", key.key)), "the section \"Email\" has no row for {}", key.key);
+    }
+}

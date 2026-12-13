@@ -2019,6 +2019,140 @@ export async function saveCover(id: string, png: Uint8Array): Promise<string> {
 - `files.url(id, { minutes })` gives a signed URL for 1 to 10 080 minutes (default `files.urlMinutes`). A file in a `public` field gets its plain URL, with no end, also when you give `minutes`.
 - `files.delete(id)` gives `true` for a file that no record holds. It gives `conflict` for an attached file and `not_found` for no file.
 
+## Email
+
+The server sends two kinds of mail: the mail of auth (sign-in codes, resets, invites, notices) and the mail that server code sends with `mail.send`. Both use one transport. The spec is `docs/specs/2026-12-12-services-1e-design.md`, section 7.
+
+By default the server sends no mail. `mail.transport` is `capture`, and each mail is added as one JSON line to `<data>/captured-mail.jsonl` (mode 0600). A line holds live links and tokens, so keep the file private. `serve` writes a warning at each start while the transport is `capture`, and one more when the public URL is not `localhost` or a loopback address: "mail.transport is capture: this public server sends no mail". To send real mail, set `mail.transport` to `smtp`.
+
+`ferrobase dev` always captures mail. It never sends over SMTP, and it reads no configuration file.
+
+### The keys `mail.*`
+
+Each key is a deployment value (see "Configuration"). A key has no flag.
+
+| Key | Default | Range | Meaning |
+|---|---|---|---|
+| `mail.transport` | `capture` | `capture` or `smtp` | Where mail goes |
+| `mail.from` | none | `user@domain` or `Name <user@domain>` | The sender of each mail. Required for `smtp` |
+| `mail.replyTo` | none | one address | The `Reply-To` of each mail |
+| `mail.smtp.host` | none | a host name or an IP address | The SMTP server. Required for `smtp` |
+| `mail.smtp.port` | 465 for `tls`, else 587 | 1 to 65 535 | The port of the SMTP server |
+| `mail.smtp.security` | `starttls` | `starttls`, `tls` or `none` | How the connection is secured |
+| `mail.smtp.username` | none | 1 to 255 bytes | The user name for `AUTH` |
+| `mail.smtp.password` | none | a secret | The password for `AUTH` |
+| `mail.smtp.timeoutSeconds` | 30 | 1 to 300 | The time limit of one send |
+| `mail.smtp.pool` | 2 | 1 to 64 | The most connections open at one time |
+| `mail.sendsPerMinute` | 60 | 1 to 10 000 | The most `mail.send` calls in one minute |
+
+An address is ASCII only. A host name with other letters must be written as punycode (`xn--…`).
+
+```toml
+[mail]
+transport = "smtp"
+from = "Example <noreply@example.test>"
+replyTo = "support@example.test"
+
+[mail.smtp]
+host = "smtp.example.test"
+security = "starttls"
+username = "noreply@example.test"
+timeoutSeconds = 30
+pool = 2
+```
+
+**The password.** `mail.smtp.password` is a secret key. It comes only from the process environment (`FERROBASE_MAIL_SMTP_PASSWORD`), from `.env` or from the stored secrets, never from the configuration file or a flag:
+
+```bash
+printf '%s\n' "$PASSWORD" | ferrobase config secret set mail.smtp.password --value-stdin --data /var/lib/ferrobase --public-url https://app.example
+```
+
+A new password has effect at the next send, with no restart. A user name with no password makes each send fail: `serve` writes a warning that names the two keys. The other `mail.*` keys change at a restart.
+
+**Security.**
+
+- `starttls` needs the server to offer STARTTLS. The connection is refused if it does not: a relay cannot remove STARTTLS to read your password.
+- `tls` opens a TLS connection first.
+- `none` sends in plain text, so it is accepted only when `mail.smtp.host` is `localhost`, an IPv4 address in `127.0.0.0/8` or `::1`. The server makes no DNS lookup for this check.
+- TLS needs version 1.2 or later and a certificate that a Mozilla root signed, for the host name of `mail.smtp.host`. No setting turns the check off. A relay with a private CA cannot be used with TLS in this version.
+- `AUTH PLAIN` and `AUTH LOGIN` are supported. `AUTH CRAM-MD5` and OAuth are not.
+- The EHLO name is the host of `http.publicUrl`.
+
+**Connections.** The server holds no pool of idle connections. It opens one connection for each mail and closes it when the mail is sent. `mail.smtp.pool` is the most connections open at one time. Server code can use at most the larger of 1 and `pool - 1` of them, so with a `pool` of 2 or more one connection is always free for the mail of auth. The wait for a connection counts in `mail.smtp.timeoutSeconds`.
+
+**Failures.** The queue of auth mail does not retry a mail that fails: the user asks again. A send that times out can still be delivered late by the SMTP server; the server never retries it. The log line of a failed mail holds the kind, the SMTP code and the transport. It never holds an address, a subject, a text or a password.
+
+### Templates
+
+Each mail of auth has a template with a default text. To change it, add files to the directory `mail/` of the app. A file of the app with the name of a default replaces it. Other names are templates for `mail.send`.
+
+- `mail/<name>.txt` is required. The first line is `Subject: <subject>`, the second line is empty, and the rest is the text. For example `mail/reset.txt`:
+
+  ```
+  Subject: Reset your password at {{ issuer }}
+
+  Hello {{ user.name }}. Use this link in {{ minutes }} minutes:
+  {{ link }}
+  ```
+
+- `mail/<name>.html` is optional. It is the HTML part of the same mail. It needs a `.txt` file of the same name.
+- A name is a lower-case letter and then up to 63 lower-case letters, digits, `_` or `-`.
+- A file is at most 64 KiB, in UTF-8. A `.txt` file with CRLF line ends is refused: save it with LF line ends. `mail/` holds at most 128 files and only regular files: a link, a directory or a file with another name stops the load. A file whose name starts with `.` or ends with `~` (an editor swap file) is skipped.
+- The syntax is `minijinja`. There is no `include`, `extends`, `import`, `block` or macro, and no file loader. Each render has a limit of work, so a template that loops stops with an error. A name with no value is an error: to test a value that can be absent, write `{% if x is defined %}`.
+- The subject is one line of 1 to 512 bytes with no control character. A text or HTML part is at most 1 MiB.
+- A `.html` file escapes each value for HTML. A `.txt` file escapes nothing.
+
+**Escaping does not protect a URL.** The filter `|safe`, the tag `{% autoescape false %}` and a value such as `javascript:alert(1)` in an `href` all pass through. The app writes its templates and decides. Never put data of a user in an `href` with `|safe`, and check the scheme of a link that a user gave.
+
+**The values of auth.** A mail of auth has only these values. A value that a kind does not have is none, and `user.name` is then an empty text.
+
+| Name | Meaning |
+|---|---|
+| `issuer` | The name of the service (`auth.issuerName`) |
+| `link` | The link of the token, or none when the flow has no URL |
+| `token` | The bare token |
+| `code` | The sign-in code |
+| `minutes` | How long the link or the code lives |
+| `user.name` | The name of the user |
+| `actor`, `at` | Only `impersonation_notice`: who signed in as the user, and when (UTC) |
+
+The kinds are `reset`, `verify`, `email_change`, `email_change_notice`, `email_in_use`, `email_changed`, `invite`, `password_changed`, `recovery_used`, `mfa_reset`, `impersonation_notice` and `otp`. `reset`, `verify`, `email_change` and `invite` carry a `link` or a `token`; `otp` carries a `code`. A mail to an address that is not yet verified (`email_change`) carries no user name, and `email_in_use` greets the holder of the address, not the user who asked.
+
+**Checks.** `serve` and `ferrobase build` load the templates before they build. A file that breaks the rules, does not parse, or uses a name that its kind does not have (a file that replaces a default is rendered with sample values) stops `serve` at its start. `ferrobase build` fails with the code `mail_template_invalid` and writes no output. The build output holds no template: the directory `mail/` is read from the app directory, as the migrations are.
+
+**Changes.** `kill -HUP` does not reload templates. A change of a template needs a restart of `serve`. In `ferrobase dev`, a change, a new file or a removed file in `mail/` restarts the backend, as a change of server code does.
+
+### Mail in server code
+
+The export `mail` of `ferrobase:server` sends one mail to one address, from `mail.from`. Call it again for each address.
+
+```ts
+import { mail } from 'ferrobase:server'
+
+export async function welcome(address: string, name: string): Promise<void> {
+    await mail.send({ to: address, template: 'welcome', data: { name } })
+    await mail.send({ to: address, subject: 'Hello', text: 'Plain text', html: '<p>Hello</p>', replyTo: 'support@example.test' })
+}
+```
+
+- `to` and `replyTo` are one bare address: no name and no list. The content is either `template` (a template of the app) with `data` (a plain object, at most 64 KiB of JSON), or `subject` and `text` with an optional `html`. Any other option (`cc`, `bcc`, `from`) is `invalid_request`: server code sets no other header.
+- The answer is `{ transport, code }`. `transport` is `smtp` or `capture`. `code` is the SMTP code of the answer, or null when the transport has none.
+- Server code cannot use the name of a template of auth: `template: 'reset'` is refused, so a forged link cannot go out in a mail of auth. This does not stop server code from writing a mail that looks like a mail of auth with `subject` and `text`. Server code is trusted: it can send any text from `mail.from`.
+- A call throws `unavailable_here` while the module loads, in a guard, in a hook, in a migration step and in `db.transaction`, because it waits on the network.
+- `mail.sendsPerMinute` limits the calls of the whole server in a fixed window of one minute. A call counts when it starts, also when it fails. The mail of auth is not counted.
+
+| Code | When |
+|---|---|
+| `invalid_request` | A value that the checks refuse: an unknown option, a bad address, a subject with a line break, a text that is too large |
+| `not_found` | No template of that name |
+| `rate_limited` | Over `mail.sendsPerMinute` |
+| `mail_refused` | The SMTP server refused the mail (a 5xx code). Do not try again |
+| `mail_failed` | Any other failure: a 4xx code, the network, TLS, time or credentials. It can work later |
+| `limit_exceeded` | The call has too many mails and fetches in flight |
+| `unavailable_here` | Not allowed in this place |
+
+In a job, a call that throws is tried again by the job rules. A send that timed out may be delivered late, so a job that tries again can send the mail two times.
+
 ## Sync protocol
 
 The client and the server speak JSON frames on one WebSocket at `/ws`. The full protocol is in [spec 2a, section 5](docs/specs/2026-12-02-sync-2a-queries-reconnect-design.md#5-wire-protocol). Spec 2a shows `where` in the old form; [spec 2b revised, section 5](docs/specs/2026-12-04-sync-2b-keys-and-filter-spelling-design.md#5-the-format) gives the form of version 3.
