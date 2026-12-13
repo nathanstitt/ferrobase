@@ -60,6 +60,8 @@ ferrobase-sync = { path = "../ferrobase-sync" }
 ferrobase-build = { path = "../ferrobase-build" }
 ferrobase-migrate = { path = "../ferrobase-migrate" }
 ferrobase-auth = { path = "../ferrobase-auth" }
+# The default templates of the mail of auth, in `AuthParts`.
+ferrobase-mail = { path = "../ferrobase-mail" }
 # The layers of the settings and the registry of their keys.
 ferrobase-config = { path = "../ferrobase-config" }
 rusqlite.workspace = true

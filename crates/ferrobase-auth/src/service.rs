@@ -27,7 +27,7 @@ use crate::{
     config_secrets::Secrets,
     events::{EventFields, Source, record_in},
     keys::SigningKeys,
-    mail::{Mail, MailKind, Mailer},
+    mail::{Mail, MailKind, MailValues, Mailer},
     password::Hasher,
     secrets::MasterKey,
     settings::{AuthSettings, SignInWith},
@@ -52,6 +52,8 @@ pub struct AuthParts {
     pub timer: Arc<dyn Timer>,
     /// Where mail goes.
     pub mailer: Arc<dyn Mailer>,
+    /// The templates of the mail of auth: the defaults, with the files of the app over them.
+    pub templates: Arc<ferrobase_mail::templates::Templates>,
     /// How an end reaches the sockets.
     pub sockets: Arc<dyn Sockets>,
     /// The keys of the secrets that this server reads (the secret keys of its registry).
@@ -267,6 +269,7 @@ pub struct Auth {
     pub(crate) key_ops: Mutex<()>,
     pub(crate) timer: Arc<dyn Timer>,
     pub(crate) mailer: Arc<dyn Mailer>,
+    pub(crate) templates: Arc<ferrobase_mail::templates::Templates>,
     pub(crate) sockets: Arc<dyn Sockets>,
     pub(crate) keys: SigningKeys,
     pub(crate) hasher: Hasher,
@@ -390,7 +393,7 @@ impl Auth {
     /// `storage` when the master key does not fit the database, a signing key cannot be loaded or made, the hasher
     /// cannot be made, or the database cannot be read.
     pub fn open(parts: AuthParts) -> AuthResult<Arc<Auth>> {
-        let AuthParts { db, data, settings, master, timer, mailer, sockets, secret_keys, env } = parts;
+        let AuthParts { db, data, settings, master, timer, mailer, templates, sockets, secret_keys, env } = parts;
         let secrets = Secrets::new(secret_keys, &env);
         drop(env);
         master.check(&db)?;
@@ -414,6 +417,7 @@ impl Auth {
             key_ops: Mutex::default(),
             timer,
             mailer,
+            templates,
             sockets,
             keys,
             hasher,
@@ -844,15 +848,40 @@ impl Auth {
         }
     }
 
-    /// Sends `mail` after the caller's commit, in the mail queue (spec 15.1).
-    pub(crate) fn send_mail(&self, mail: Mail) {
+    /// The mail of `kind` to `to`, rendered from the templates with `values`; `link` is the link of the mail line.
+    /// `None`, with one warning and the event `mail.failed`, when the render fails: a mail that is not rendered is not
+    /// sent. The warning holds the kind and the fault, never a value.
+    pub(crate) fn render_mail(&self, kind: MailKind, to: &str, values: MailValues, link: Option<String>) -> Option<Mail> {
+        let rendered = self.templates.render(kind.name(), &values.json(&self.settings.issuer_name));
+        match rendered {
+            Ok(rendered) => Some(Mail {
+                to: to.to_string(),
+                kind,
+                subject: rendered.subject,
+                text: rendered.text,
+                html: rendered.html,
+                link,
+                reply_to: None,
+            }),
+            Err(error) => {
+                tracing::warn!(?kind, %error, "a mail was not rendered");
+                self.mail_event("mail.failed", kind);
+                None
+            }
+        }
+    }
+
+    /// Sends `mail` after the caller's commit, in the mail queue (spec 15.1). A mail that was not rendered (`None`) is
+    /// not sent.
+    pub(crate) fn send_mail(&self, mail: Option<Mail>) {
+        let Some(mail) = mail else { return };
         self.after_commit(mail.kind, move |auth| auth.deliver(mail));
     }
 
     /// Puts a notice mail (`PasswordChanged`) to `to` in the mail queue: a test of the queue.
     #[cfg(feature = "test-support")]
     pub fn send_test_mail(&self, to: &str) {
-        self.send_mail(self.notice_mail(crate::mail::MailKind::PasswordChanged, to));
+        self.send_mail(self.notice_mail(crate::mail::MailKind::PasswordChanged, to, None));
     }
 
     /// Puts a job that panics in the mail queue, for a mail of the kind `PasswordChanged`: a test of the queue.

@@ -482,7 +482,7 @@ impl Auth {
             Checked::Done(started, recovered) => {
                 let answer = prepared.finish(started)?;
                 if recovered && let Some(email) = &answer.user.email {
-                    self.send_mail(self.notice_mail(MailKind::RecoveryUsed, email));
+                    self.send_mail(self.notice_mail(MailKind::RecoveryUsed, email, Some(&answer.user.name)));
                 }
                 Ok(answer)
             }

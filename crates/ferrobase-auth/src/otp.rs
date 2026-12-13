@@ -19,7 +19,7 @@ use crate::{
     AuthError, AuthResult,
     events::Source,
     http::address::limit_key,
-    mail::{Mail, MailKind, text_for},
+    mail::{MailKind, MailValues},
     manage::Refusal,
     names, random,
     secrets::MacLabel,
@@ -213,20 +213,20 @@ impl Auth {
                     }
                     None => false,
                 };
-                let user: Option<(String, String)> = match &mail_to {
+                let user: Option<(String, String, String)> = match &mail_to {
                     Some(email) => tx
                         .query_row(
-                            "SELECT u.id, u.email FROM _credentials c JOIN users u ON u.id = c.user \
+                            "SELECT u.id, u.email, u.name FROM _credentials c JOIN users u ON u.id = c.user \
                              WHERE c.email = ?1 AND u.disabled = 0 AND u.email IS NOT NULL \
                              AND (c.password IS NOT NULL OR c.lost_method_at IS NOT NULL \
                              OR EXISTS (SELECT 1 FROM _oauth_identities WHERE user = u.id))",
                             [email],
-                            |row| Ok((row.get(0)?, row.get(1)?)),
+                            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
                         )
                         .optional()?,
                     None => None,
                 };
-                let Some((user, to)) = user else {
+                let Some((user, to, name)) = user else {
                     tx.execute(
                         "INSERT INTO _otp (id, user, code_mac, tries, name_key, known, expires_at) VALUES (?1, NULL, ?2, 0, ?3, ?4, ?5)",
                         params![otp_id, no_code.as_slice(), name_key.as_slice(), known, expires_at],
@@ -239,14 +239,20 @@ impl Auth {
                     "INSERT INTO _otp (id, user, code_mac, tries, name_key, known, expires_at) VALUES (?1, ?2, ?3, 0, ?4, ?5, ?6)",
                     params![otp_id, user, mac.as_slice(), name_key.as_slice(), known, expires_at],
                 )?;
-                Ok(Some(to))
+                Ok(Some((to, name)))
             })
             .map_err(storage)?;
         // Only a real send takes a place in the mail queue (the ruling after Task 28).
-        if let Some(to) = found {
-            let (subject, text) = text_for(MailKind::Otp, &self.settings.issuer_name, &code);
-            let mail = Mail { to, kind: MailKind::Otp, subject, text, link: None };
-            drop(self.after_commit(MailKind::Otp, move |auth| auth.deliver(mail)));
+        if let Some((to, name)) = found {
+            let values = MailValues {
+                code: Some(code.to_string()),
+                minutes: Some(i64::from(self.settings.otp_minutes)),
+                user_name: Some(name),
+                ..MailValues::default()
+            };
+            if let Some(mail) = self.render_mail(MailKind::Otp, &to, values, None) {
+                drop(self.after_commit(MailKind::Otp, move |auth| auth.deliver(mail)));
+            }
         }
         Ok(())
     }

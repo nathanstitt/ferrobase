@@ -12,7 +12,7 @@ use crate::{
     AuthError, AuthResult,
     account::check_name,
     events::Source,
-    mail::{Mail, MailKind, text_for},
+    mail::{Mail, MailKind, MailValues},
     mail_tokens::{self, IssuedToken, MailTokenKind, NewToken},
     manage::{Act, Refusal, allow, check_in},
     names,
@@ -24,6 +24,11 @@ use crate::{
     settings::SignInWith,
     throttle::{LimitClass, ThrottleKey},
 };
+
+/// The whole minutes from `now` to `expires_at` (milliseconds), rounded up: a token that lives 30 minutes says 30.
+fn minutes_until(expires_at: i64, now: i64) -> i64 {
+    (expires_at.saturating_sub(now).max(0).saturating_add(59_999)) / 60_000
+}
 
 /// The body of R40, and the invite of `user.create` (spec 12.7, 26.2).
 #[derive(Deserialize)]
@@ -194,29 +199,41 @@ impl Auth {
         let user = self.user_view(&args.id)?;
         // The stored address (the normal form), which `sent_to` holds too.
         if let (true, Some(to)) = (args.send_mail, user.email.as_deref()) {
-            self.send_invite(to, &issued);
+            self.send_invite(to, Some(&user.name), &issued);
         }
         Ok(Invited { user, invite: issued.into() })
     }
 
-    /// The mail of `kind` with the token of `issued` to `to`: the link of the template in the text and in
-    /// [`Mail::link`], else the bare token (spec 15.2).
-    pub(crate) fn token_mail(&self, kind: MailKind, to: &str, issued: &IssuedToken) -> Mail {
-        let shown = issued.link.as_deref().unwrap_or(issued.token.as_str());
-        let (subject, text) = text_for(kind, &self.settings.issuer_name, shown);
-        Mail { to: to.to_string(), kind, subject, text, link: issued.link.clone() }
+    /// The mail of `kind` with the token of `issued` to `to`, for the user `name`: the link of the template in the
+    /// text and in [`Mail::link`], else the bare token (spec 15.2). `None` when the templates cannot render it.
+    pub(crate) fn token_mail(&self, kind: MailKind, to: &str, name: Option<&str>, issued: &IssuedToken) -> Option<Mail> {
+        let minutes = minutes_until(issued.expires_at, self.timer.now_ms());
+        let values = MailValues {
+            link: issued.link.clone(),
+            token: Some(issued.token.to_string()),
+            minutes: Some(minutes),
+            user_name: name.map(str::to_string),
+            ..MailValues::default()
+        };
+        self.render_mail(kind, to, values, issued.link.clone())
     }
 
-    /// The mail of `kind` that carries no token (a notice) to `to`.
-    pub(crate) fn notice_mail(&self, kind: MailKind, to: &str) -> Mail {
-        let (subject, text) = text_for(kind, &self.settings.issuer_name, "");
-        Mail { to: to.to_string(), kind, subject, text, link: None }
+    /// The mail of `kind` that carries no token (a notice) to `to`, for the user `name`.
+    pub(crate) fn notice_mail(&self, kind: MailKind, to: &str, name: Option<&str>) -> Option<Mail> {
+        let values = MailValues { user_name: name.map(str::to_string), ..MailValues::default() };
+        self.render_mail(kind, to, values, None)
     }
 
-    /// The invite mail of `issued` to `to`, after the commit. A mail that fails is a log line (spec 15.1): the answer
-    /// holds the token.
-    fn send_invite(&self, to: &str, issued: &IssuedToken) {
-        self.send_mail(self.token_mail(MailKind::Invite, to, issued));
+    /// The name of the user `id`, for a mail; `None` when the user cannot be read (a mail still goes: a template that
+    /// shows the name of a missing user shows none).
+    pub(crate) fn name_of(&self, id: &str) -> Option<String> {
+        self.user_view(id).ok().map(|view| view.name)
+    }
+
+    /// The invite mail of `issued` to `to` for the user `name`, after the commit. A mail that fails is a log line
+    /// (spec 15.1): the answer holds the token.
+    fn send_invite(&self, to: &str, name: Option<&str>, issued: &IssuedToken) {
+        self.send_mail(self.token_mail(MailKind::Invite, to, name, issued));
     }
 
     /// R41: a new invite token of the invited user `user`; the older one ends (spec 16.1). With `send.send_mail` the
@@ -266,7 +283,7 @@ impl Auth {
             })
             .map_err(|error| refusal.or(error, storage))?;
         if let Some(to) = to {
-            self.send_invite(&to, &issued);
+            self.send_invite(&to, Some(&view.name), &issued);
         }
         Ok(issued)
     }

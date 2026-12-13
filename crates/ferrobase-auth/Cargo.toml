@@ -21,6 +21,8 @@ ferrobase-data = { path = "../ferrobase-data" }
 ferrobase-config = { path = "../ferrobase-config" }
 # The timer (`Timer`) and the hub, whose list of allowed origins the HTTP guard shares with the WebSocket upgrade.
 ferrobase-sync = { path = "../ferrobase-sync" }
+# The templates of the mail of auth.
+ferrobase-mail = { path = "../ferrobase-mail" }
 rusqlite.workspace = true
 tracing.workspace = true
 sha2.workspace = true
@@ -70,6 +72,8 @@ ferrobase-migrate = { path = "../ferrobase-migrate" }
 # `test_id`: the fixed ULIDs of the test users.
 ferrobase-data = { path = "../ferrobase-data", features = ["test-support"] }
 tempfile.workspace = true
+# The fuel of the default templates (test B5): the test lowers the fuel until a render fails.
+minijinja.workspace = true
 # `oneshot`: the tests of `PlainHttpNative` call the router with a peer address of their own (`tests/plain_http_native.rs`).
 tower.workspace = true
 # The log lines of a test (the warning of the capture mailer).

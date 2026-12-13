@@ -573,6 +573,8 @@ fn open_auth(database: &Arc<Database>, hub: &Arc<Hub>, inputs: &AuthInputs, user
     let (master, key_source) = inputs.master()?;
     let master = master.settle(&inputs.data, database, &key_source).map_err(|error| anyhow::anyhow!(error.message))?;
     let mailer = Arc::new(CaptureMailer::new(&inputs.data).map_err(|error| anyhow::anyhow!(error.message))?);
+    // Task 7 gives the templates of the app here.
+    let templates = ferrobase_mail::templates::Templates::load(None, ferrobase_auth::mail::AUTH_TEMPLATES)?;
     let auth = Auth::open(AuthParts {
         db: database.clone(),
         data: inputs.data.clone(),
@@ -580,6 +582,7 @@ fn open_auth(database: &Arc<Database>, hub: &Arc<Hub>, inputs: &AuthInputs, user
         master,
         timer: inputs.timer.clone(),
         mailer,
+        templates: Arc::new(templates),
         sockets: hub.sockets(),
         secret_keys: inputs.secret_keys.clone(),
         env: inputs.env.clone(),

@@ -565,7 +565,7 @@ impl Auth {
             .await?;
         self.after_end(ended);
         if let Some(to) = view.email {
-            self.send_mail(self.notice_mail(MailKind::PasswordChanged, &to));
+            self.send_mail(self.notice_mail(MailKind::PasswordChanged, &to, Some(&view.name)));
         }
         Ok(())
     }
@@ -623,11 +623,14 @@ impl Auth {
                     detail: json!({"by": "request"}),
                 };
                 record_in(tx, "password.reset_link", fields)?;
-                Ok(Some((to, issued)))
+                Ok(Some((user, to, issued)))
             })
             .map_err(storage)?;
-        if let Some((to, issued)) = found {
-            self.deliver(self.token_mail(MailKind::Reset, &to, &issued));
+        if let Some((user, to, issued)) = found {
+            let name = self.name_of(&user);
+            if let Some(mail) = self.token_mail(MailKind::Reset, &to, name.as_deref(), &issued) {
+                self.deliver(mail);
+            }
         }
         Ok(())
     }
@@ -692,7 +695,7 @@ impl Auth {
             .await?;
         self.after_end(ended);
         if let Some(to) = view.email {
-            self.send_mail(self.notice_mail(MailKind::PasswordChanged, &to));
+            self.send_mail(self.notice_mail(MailKind::PasswordChanged, &to, Some(&view.name)));
         }
         Ok(())
     }
@@ -752,7 +755,8 @@ impl Auth {
             })
             .map_err(|error| refusal.or(error, storage))?;
         if let Some(to) = to {
-            self.send_mail(self.token_mail(MailKind::Reset, &to, &issued));
+            let name = self.name_of(user);
+            self.send_mail(self.token_mail(MailKind::Reset, &to, name.as_deref(), &issued));
         }
         Ok(issued)
     }
@@ -775,7 +779,7 @@ impl Auth {
                 mail_tokens::issue(tx, new, now, &settings).map_err(|error| WriteError::Storage(error.message))
             })
             .map_err(storage)?;
-        self.send_mail(self.token_mail(MailKind::Verify, &to, &issued));
+        self.send_mail(self.token_mail(MailKind::Verify, &to, Some(&view.name), &issued));
         Ok(())
     }
 
@@ -875,11 +879,12 @@ impl Auth {
             })
             .map_err(storage)?;
         match issued {
-            Some(issued) => self.send_mail(self.token_mail(MailKind::EmailChange, &new, &issued)),
-            None => self.send_mail(self.notice_mail(MailKind::EmailInUse, &new)),
+            Some(issued) => self.send_mail(self.token_mail(MailKind::EmailChange, &new, Some(&view.name), &issued)),
+            // The holder of the taken address is not the caller: the name of the caller is not the name of the reader.
+            None => self.send_mail(self.notice_mail(MailKind::EmailInUse, &new, None)),
         }
         if let Some(old) = view.email {
-            self.send_mail(self.notice_mail(MailKind::EmailChangeNotice, &old));
+            self.send_mail(self.notice_mail(MailKind::EmailChangeNotice, &old, Some(&view.name)));
         }
         Ok(())
     }
@@ -904,6 +909,7 @@ impl Auth {
             .into_iter()
             .collect();
         let (token, user, source, now) = (Zeroizing::new(token.to_string()), row.user.clone(), source.clone(), self.timer.now_ms());
+        let mailed_user = user.clone();
         let refusal = Refusal::default();
         let kept = refusal.clone();
         let first = disabled_check(&refusal, &user);
@@ -934,7 +940,8 @@ impl Auth {
             .map_err(|error| token_write_error(&refusal, error))?;
         // The old address learns that the change is done (review 22, item 8).
         if let Some(old) = old {
-            self.send_mail(self.notice_mail(MailKind::EmailChanged, &old));
+            let name = self.name_of(&mailed_user);
+            self.send_mail(self.notice_mail(MailKind::EmailChanged, &old, name.as_deref()));
         }
         Ok(())
     }

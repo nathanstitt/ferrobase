@@ -1,0 +1,5 @@
+Subject: Verify your email address
+
+To verify the email address of your account at {{ issuer }}, use this:
+
+{% if link is not none %}{{ link }}{% else %}{{ token }}{% endif %}

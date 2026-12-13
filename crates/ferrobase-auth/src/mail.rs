@@ -12,6 +12,7 @@ use std::{
     sync::Mutex,
 };
 
+use ferrobase_mail::templates::Fixed;
 use serde::Serialize;
 
 use crate::{AuthError, AuthResult};
@@ -64,6 +65,112 @@ pub enum MailKind {
     ImpersonationNotice,
     /// A sign-in code.
     Otp,
+    /// A mail of server code (not a mail of auth).
+    App,
+}
+
+impl MailKind {
+    /// The name of the kind: its serde name, and the name of its template.
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            MailKind::Reset => "reset",
+            MailKind::Verify => "verify",
+            MailKind::EmailChange => "email_change",
+            MailKind::EmailChangeNotice => "email_change_notice",
+            MailKind::EmailInUse => "email_in_use",
+            MailKind::EmailChanged => "email_changed",
+            MailKind::Invite => "invite",
+            MailKind::PasswordChanged => "password_changed",
+            MailKind::RecoveryUsed => "recovery_used",
+            MailKind::MfaReset => "mfa_reset",
+            MailKind::ImpersonationNotice => "impersonation_notice",
+            MailKind::Otp => "otp",
+            MailKind::App => "app",
+        }
+    }
+}
+
+/// The sample values of each default template: every value of ruling 8 is a text, and `minutes` is 30. A file of the
+/// app that replaces a default is rendered with them at the load.
+fn sample() -> serde_json::Value {
+    MailValues {
+        link: Some("https://example.test/link".to_string()),
+        token: Some("sample-token".to_string()),
+        code: Some("123456".to_string()),
+        minutes: Some(30),
+        user_name: Some("Sample User".to_string()),
+        actor: Some("Sample Actor".to_string()),
+        at: Some("1970-01-01 00:00 UTC".to_string()),
+    }
+    .json("Example")
+}
+
+/// A default template: its name is the name of its kind, its text is the file `mail_templates/<name>.txt`.
+macro_rules! fixed {
+    ($name:literal) => {
+        Fixed { name: $name, text: include_str!(concat!("mail_templates/", $name, ".txt")), sample }
+    };
+}
+
+/// The default templates of the kinds of auth (ruling 8), with their sample values.
+pub const AUTH_TEMPLATES: &[Fixed] = &[
+    fixed!("reset"),
+    fixed!("verify"),
+    fixed!("email_change"),
+    fixed!("email_change_notice"),
+    fixed!("email_in_use"),
+    fixed!("email_changed"),
+    fixed!("invite"),
+    fixed!("password_changed"),
+    fixed!("recovery_used"),
+    fixed!("mfa_reset"),
+    fixed!("impersonation_notice"),
+    fixed!("otp"),
+];
+
+/// The values of a template of auth (ruling 8). A value that a kind does not have is none. [`fmt::Debug`] prints no
+/// value: a link, a token and a code are secrets.
+#[derive(Clone, Default)]
+pub struct MailValues {
+    /// The link of the token, when the flow has a URL template.
+    pub link: Option<String>,
+    /// The bare token.
+    pub token: Option<String>,
+    /// The sign-in code.
+    pub code: Option<String>,
+    /// The minutes that the link or the code lives.
+    pub minutes: Option<i64>,
+    /// The name of the user.
+    pub user_name: Option<String>,
+    /// The actor of an impersonation, as the notice shows it.
+    pub actor: Option<String>,
+    /// The time of an impersonation, as the notice shows it.
+    pub at: Option<String>,
+}
+
+impl fmt::Debug for MailValues {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MailValues").finish_non_exhaustive()
+    }
+}
+
+impl MailValues {
+    /// The values as the object that a template reads: `issuer`, `link`, `token`, `code`, `minutes`, `user.name`,
+    /// `actor` and `at`; a value that is none is null.
+    #[must_use]
+    pub fn json(&self, issuer: &str) -> serde_json::Value {
+        serde_json::json!({
+            "issuer": issuer,
+            "link": self.link,
+            "token": self.token,
+            "code": self.code,
+            "minutes": self.minutes,
+            "user": {"name": self.user_name},
+            "actor": self.actor,
+            "at": self.at,
+        })
+    }
 }
 
 /// One mail. Its text and link can hold a secret: [`fmt::Debug`] does not print them.
@@ -77,13 +184,20 @@ pub struct Mail {
     pub subject: String,
     /// The plain text.
     pub text: String,
+    /// The HTML part, when the template has one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub html: Option<String>,
     /// The link, when the flow has a URL template.
     pub link: Option<String>,
+    /// The address for a reply, when the sender of a mail of server code gave one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reply_to: Option<String>,
 }
 
 impl fmt::Debug for Mail {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Mail").field("kind", &self.kind).field("subject", &self.subject).finish_non_exhaustive()
+        // The subject of a mail of server code is the data of the app: the kind only.
+        f.debug_struct("Mail").field("kind", &self.kind).finish_non_exhaustive()
     }
 }
 
@@ -99,89 +213,8 @@ impl fmt::Display for MailError {
 
 impl std::error::Error for MailError {}
 
-/// The subject and the plain text of a mail of `kind` (spec 15.1: plain English text in the binary; templates come
-/// with part 1e). `issuer` is `auth.issuerName`. `link_or_token` is the link of the kind's URL template, else the bare
-/// token, for a kind that carries one (a reset, a verification, an email change, an invite, a sign-in code); a notice
-/// does not read it.
-#[must_use]
-pub fn text_for(kind: MailKind, issuer: &str, link_or_token: &str) -> (String, String) {
-    let (subject, text) = match kind {
-        MailKind::Reset => (
-            "Reset your password",
-            format!(
-                "Somebody asked to reset the password of your account at {issuer}. To set a new password, use this before it \
-                 expires:\n\n{link_or_token}\n\nIf you did not ask for this, do nothing: your password stays."
-            ),
-        ),
-        MailKind::Verify => {
-            ("Verify your email address", format!("To verify the email address of your account at {issuer}, use this:\n\n{link_or_token}"))
-        }
-        MailKind::EmailChange => (
-            "Confirm your new email address",
-            format!(
-                "Somebody asked to change the email address of an account at {issuer} to this address. To confirm the change, \
-                 use this before it expires:\n\n{link_or_token}\n\nIf you did not ask for this, do nothing."
-            ),
-        ),
-        MailKind::EmailChangeNotice => (
-            "Your email address is changing",
-            format!(
-                "Somebody asked to change the email address of your account at {issuer} to another address. The change happens \
-                 only when the new address confirms it. If you did not ask for this, change your password and sign out \
-                 everywhere."
-            ),
-        ),
-        MailKind::EmailInUse => (
-            "An account has this address",
-            format!(
-                "Somebody asked to change the email address of an account at {issuer} to this address, but an account with \
-                 this address exists. Nothing was changed. If you did not ask for this, do nothing."
-            ),
-        ),
-        MailKind::EmailChanged => (
-            "Your email address changed",
-            format!(
-                "The email address of your account at {issuer} changed to another address. This address no longer signs \
-                 in and gets no more mail of the account. If you did not do this, contact an administrator of {issuer} at \
-                 once."
-            ),
-        ),
-        MailKind::Invite => ("You are invited", format!("You are invited to {issuer}. To accept, use this:\n\n{link_or_token}")),
-        MailKind::PasswordChanged => (
-            "Your password changed",
-            format!(
-                "The password of your account at {issuer} changed. Each other session of your account ended. If you did not \
-                 do this, reset your password at once."
-            ),
-        ),
-        MailKind::RecoveryUsed => ("A recovery code was used", format!("A recovery code of your account at {issuer} was used to sign in.")),
-        MailKind::MfaReset => (
-            "Your second factor was removed",
-            format!("A manager removed the second factor of your account at {issuer}. Each session of your account ended."),
-        ),
-        MailKind::ImpersonationNotice => {
-            ("An administrator signed in as you", format!("An administrator of {issuer} signed in as you to give support."))
-        }
-        MailKind::Otp => ("Your sign-in code", format!("Your code to sign in to {issuer} is:\n\n{link_or_token}")),
-    };
-    (subject.to_string(), text)
-}
-
-/// The subject and the text of the notice of an impersonation (spec 21): the actor (`actor`, as the notice shows it)
-/// and the time of the start (`at`, milliseconds), in UTC.
-#[must_use]
-pub fn impersonation_notice(issuer: &str, actor: &str, at: i64) -> (String, String) {
-    let (subject, _) = text_for(MailKind::ImpersonationNotice, issuer, "");
-    let text = format!(
-        "An administrator of {issuer}, {actor}, signed in as you at {} to give support. The session ends after at most one \
-         hour. If you did not expect this, contact another administrator of {issuer}.",
-        utc_minute(at)
-    );
-    (subject, text)
-}
-
 /// The time `at` (milliseconds since 1970) as `YYYY-MM-DD hh:mm UTC` (the proleptic Gregorian calendar).
-fn utc_minute(at: i64) -> String {
+pub(crate) fn utc_minute(at: i64) -> String {
     let minutes = at.div_euclid(60_000);
     let (days, minute_of_day) = (minutes.div_euclid(24 * 60), minutes.rem_euclid(24 * 60));
     // Civil from days (H. Hinnant): the year, the month and the day of a day count from 1970-01-01.

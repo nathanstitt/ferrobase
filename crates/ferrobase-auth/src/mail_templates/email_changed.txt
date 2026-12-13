@@ -1,0 +1,3 @@
+Subject: Your email address changed
+
+The email address of your account at {{ issuer }} changed to another address. This address no longer signs in and gets no more mail of the account. If you did not do this, contact an administrator of {{ issuer }} at once.

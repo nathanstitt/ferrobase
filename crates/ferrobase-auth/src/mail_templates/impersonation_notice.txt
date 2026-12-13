@@ -1,0 +1,3 @@
+Subject: An administrator signed in as you
+
+An administrator of {{ issuer }}, {{ actor }}, signed in as you at {{ at }} to give support. The session ends after at most one hour. If you did not expect this, contact another administrator of {{ issuer }}.

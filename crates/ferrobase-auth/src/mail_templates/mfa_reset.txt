@@ -1,0 +1,3 @@
+Subject: Your second factor was removed
+
+A manager removed the second factor of your account at {{ issuer }}. Each session of your account ended.

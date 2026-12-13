@@ -81,9 +81,18 @@ pub struct SettingsPatch {
     /// The compiled schema of the package `app` in place of [`APP_SCHEMA`]: a test of the routes of an app gives the
     /// collections that its server code uses.
     pub app_schema: Option<String>,
+    /// The directory of the mail templates of the app (`<app>/mail/`), over the defaults.
+    pub mail_dir: Option<std::path::PathBuf>,
 }
 
 impl SettingsPatch {
+    /// The patch with `dir` as the directory of the mail templates of the app.
+    #[must_use]
+    pub fn mail_dir(mut self, dir: &std::path::Path) -> SettingsPatch {
+        self.mail_dir = Some(dir.to_path_buf());
+        self
+    }
+
     /// The patch with `schema` (compiled JSON) as the package `app`.
     #[must_use]
     pub fn app_schema(mut self, schema: &str) -> SettingsPatch {
@@ -420,6 +429,13 @@ impl TestAuth {
         let mailer = Arc::new(CaptureMailer::new(dir.path()).expect("the capture mailer"));
         let mail_fails = Arc::new(AtomicBool::new(false));
         let mail_gate: Arc<Mutex<Option<MailGate>>> = Arc::default();
+        let templates = match ferrobase_mail::templates::Templates::load(patch.mail_dir.as_deref(), crate::mail::AUTH_TEMPLATES) {
+            Ok(templates) => Arc::new(templates),
+            Err(error) => {
+                drop(database);
+                return Err((error.to_string(), dir));
+            }
+        };
         let opened = Auth::open(AuthParts {
             db: database.clone(),
             data: dir.path().to_path_buf(),
@@ -427,6 +443,7 @@ impl TestAuth {
             master,
             timer,
             mailer: Arc::new(SwitchMailer { capture: mailer.clone(), failing: mail_fails.clone(), gate: mail_gate.clone() }),
+            templates,
             sockets: hub.sockets(),
             secret_keys: ferrobase_config::test_keys()
                 .into_iter()

@@ -1,0 +1,7 @@
+Subject: Confirm your new email address
+
+Somebody asked to change the email address of an account at {{ issuer }} to this address. To confirm the change, use this before it expires:
+
+{% if link is not none %}{{ link }}{% else %}{{ token }}{% endif %}
+
+If you did not ask for this, do nothing.

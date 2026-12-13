@@ -1,0 +1,7 @@
+Subject: Reset your password
+
+Somebody asked to reset the password of your account at {{ issuer }}. To set a new password, use this before it expires:
+
+{% if link is not none %}{{ link }}{% else %}{{ token }}{% endif %}
+
+If you did not ask for this, do nothing: your password stays.
