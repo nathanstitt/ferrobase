@@ -90,6 +90,8 @@ struct Shared {
     open: Mutex<usize>,
     /// The most sessions that were open at one time.
     most: watch::Sender<usize>,
+    /// The count of sessions that ended.
+    ended: watch::Sender<usize>,
     gate: watch::Sender<Gate>,
     /// A user and password that `set_auth` put in place of `options.auth`.
     auth: Mutex<Option<(String, String)>>,
@@ -119,6 +121,7 @@ impl Shared {
 
     fn session_closed(&self) {
         *locked(&self.open) -= 1;
+        self.ended.send_modify(|ended| *ended += 1);
     }
 
     fn take(&self, message: SunkMessage) {
@@ -172,6 +175,7 @@ impl SmtpSink {
             taken: watch::channel(0).0,
             open: Mutex::new(0),
             most: watch::channel(0).0,
+            ended: watch::channel(0).0,
             gate: watch::channel(Gate::default()).0,
             auth: Mutex::new(None),
         });
@@ -223,6 +227,11 @@ impl SmtpSink {
     /// Ends when `count` sessions are open at one time; the most at one time so far.
     pub async fn sessions_reach(&self, count: usize) {
         let _ = self.shared.most.subscribe().wait_for(|most| *most >= count).await;
+    }
+
+    /// Ends when `count` sessions have ended (the client closed the socket).
+    pub async fn sessions_end(&self, count: usize) {
+        let _ = self.shared.ended.subscribe().wait_for(|ended| *ended >= count).await;
     }
 
     /// The most sessions that were open at one time.
@@ -448,7 +457,7 @@ impl Session {
         if options.tls.is_some() && options.offer_starttls && !self.tls {
             lines.push("250-STARTTLS");
         }
-        if options.auth.is_some() {
+        if options.auth.is_some() || locked(&self.shared.auth).is_some() {
             lines.push("250-AUTH PLAIN LOGIN");
         }
         lines.push("250 8BITMIME");

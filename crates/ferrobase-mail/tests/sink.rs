@@ -159,3 +159,105 @@ async fn k4_hold_and_count() {
     guarded("two messages", sink.messages_reach(2)).await;
     assert_eq!(sink.messages().len(), 2);
 }
+
+/// A raw client, to see the replies of the sink word for word.
+struct Raw {
+    reader: tokio::io::BufReader<tokio::net::TcpStream>,
+}
+
+impl Raw {
+    async fn connect(port: u16) -> Raw {
+        let stream = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.expect("connect");
+        Raw { reader: tokio::io::BufReader::new(stream) }
+    }
+
+    async fn line(&mut self) -> String {
+        use tokio::io::AsyncBufReadExt;
+        let mut line = String::new();
+        guarded("a reply", self.reader.read_line(&mut line)).await.expect("read");
+        line.trim_end().to_owned()
+    }
+
+    async fn say(&mut self, text: &str) {
+        use tokio::io::AsyncWriteExt;
+        self.reader.write_all(text.as_bytes()).await.expect("write");
+    }
+
+    /// The lines of a reply, to the line that has a space after the code.
+    async fn reply(&mut self) -> Vec<String> {
+        let mut lines = Vec::new();
+        loop {
+            let line = self.line().await;
+            let last = line.as_bytes().get(3) != Some(&b'-');
+            lines.push(line);
+            if last {
+                return lines;
+            }
+        }
+    }
+
+    async fn greeted(port: u16) -> (Raw, Vec<String>) {
+        let mut raw = Raw::connect(port).await;
+        assert_eq!(raw.line().await, "220 sink");
+        raw.say("EHLO x\r\n").await;
+        let ehlo = raw.reply().await;
+        (raw, ehlo)
+    }
+}
+
+#[tokio::test]
+async fn k5_auth_login_in_two_steps() {
+    let options = SinkOptions { auth: Some(("u".to_owned(), "p".to_owned())), ..SinkOptions::default() };
+    let sink = SmtpSink::start(options).await.expect("sink");
+    let (mut raw, ehlo) = Raw::greeted(sink.port()).await;
+    assert!(ehlo.iter().any(|line| line.contains("AUTH PLAIN LOGIN")), "{ehlo:?}");
+    raw.say("AUTH LOGIN\r\n").await;
+    assert_eq!(raw.line().await, "334 VXNlcm5hbWU6");
+    raw.say("dQ==\r\n").await;
+    assert_eq!(raw.line().await, "334 UGFzc3dvcmQ6");
+    raw.say("cA==\r\n").await;
+    assert_eq!(raw.line().await, "235 ok");
+    // A wrong password gets 535 on a second session.
+    let (mut other, _) = Raw::greeted(sink.port()).await;
+    other.say("AUTH LOGIN dQ==\r\n").await;
+    assert_eq!(other.line().await, "334 UGFzc3dvcmQ6");
+    other.say("eA==\r\n").await;
+    assert_eq!(other.line().await, "535 bad credentials");
+}
+
+#[tokio::test]
+async fn k6_set_auth_turns_the_advert_on() {
+    let sink = SmtpSink::start(SinkOptions::default()).await.expect("sink");
+    let (_, before) = Raw::greeted(sink.port()).await;
+    assert!(!before.iter().any(|line| line.contains("AUTH")), "{before:?}");
+    sink.set_auth("u", "p");
+    let (_, after) = Raw::greeted(sink.port()).await;
+    assert!(after.iter().any(|line| line.contains("AUTH PLAIN LOGIN")), "{after:?}");
+}
+
+#[tokio::test]
+async fn k7_a_line_over_the_limit_ends_the_session() {
+    let sink = SmtpSink::start(SinkOptions::default()).await.expect("sink");
+    let (mut raw, _) = Raw::greeted(sink.port()).await;
+    raw.say(&format!("NOOP {}\r\n", "a".repeat(5000))).await;
+    assert_eq!(raw.line().await, "500 line too long");
+    guarded("the session ends", sink.sessions_end(1)).await;
+}
+
+#[tokio::test]
+async fn k8_a_message_over_the_limit_ends_the_session() {
+    let sink = SmtpSink::start(SinkOptions::default()).await.expect("sink");
+    let (mut raw, _) = Raw::greeted(sink.port()).await;
+    raw.say("MAIL FROM:<a@b.example>\r\n").await;
+    assert_eq!(raw.line().await, "250 ok");
+    raw.say("RCPT TO:<c@d.example>\r\n").await;
+    assert_eq!(raw.line().await, "250 ok");
+    raw.say("DATA\r\n").await;
+    assert!(raw.line().await.starts_with("354"));
+    // Each line is 1000 bytes and CR LF: 4186 lines are the first to pass 4 MiB, and no byte follows them.
+    let line = format!("{}\r\n", "a".repeat(1000));
+    raw.say(&line.repeat(4186)).await;
+    assert_eq!(raw.line().await, "500 message too long");
+    guarded("the session ends", sink.sessions_end(1)).await;
+    assert!(sink.messages().is_empty());
+}

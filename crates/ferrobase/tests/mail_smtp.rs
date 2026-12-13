@@ -72,7 +72,7 @@ fn config(port: u16, security: Security, roots: Roots) -> SmtpConfig {
     }
 }
 
-fn message(subject: &str) -> ferrobase_mail::lettre::Message {
+fn message(subject: &str) -> ferrobase_mail::Message {
     let sender = Sender::new("noreply@a.example", None).unwrap();
     let mail = OutgoingMail {
         to: parse_address("ann@b.example").unwrap(),
@@ -344,6 +344,126 @@ async fn app_mail_leaves_a_connection_for_auth() {
     for task in tasks {
         assert_eq!(guarded("send", task).await.unwrap(), Ok(Delivered { code: 250 }));
     }
+    assert_eq!(sink.max_sessions(), 2);
+    guarded("the sockets close", sink.sessions_end(3)).await;
+}
+
+/// The permit is the socket: after a send ends, on success or on an SMTP error, its connection is closed.
+#[tokio::test]
+async fn a_send_closes_its_connection_on_success_and_on_error() {
+    let ca = make_ca();
+    let sink = SmtpSink::start(ca.localhost(Some(("u", "pw")))).await.unwrap();
+    let sender = start(config(sink.port(), Security::StartTls, ca.roots()), &TestCredentials::new(Some("pw")));
+    assert_eq!(guarded("send", sender.send(Lane::Auth, message("Hi"))).await, Ok(Delivered { code: 250 }));
+    guarded("the socket closes", sink.sessions_end(1)).await;
+
+    let mut options = ca.localhost(Some(("u", "pw")));
+    options.refuse_rcpt = Some(550);
+    let refusing = SmtpSink::start(options).await.unwrap();
+    let sender = start(config(refusing.port(), Security::StartTls, ca.roots()), &TestCredentials::new(Some("pw")));
+    assert_eq!(guarded("send", sender.send(Lane::Auth, message("Hi"))).await, Err(SendError::Refused { code: 550 }));
+    guarded("the socket closes", refusing.sessions_end(1)).await;
+    assert_eq!(refusing.max_sessions(), 1);
+}
+
+/// A password change builds a new transport; no socket of the old one stays open.
+#[tokio::test]
+async fn a_password_change_leaves_no_socket_open() {
+    let ca = make_ca();
+    let sink = SmtpSink::start(ca.localhost(Some(("u", "pw-a")))).await.unwrap();
+    let credentials = TestCredentials::new(Some("pw-a"));
+    let sender = start(config(sink.port(), Security::StartTls, ca.roots()), &credentials);
+    assert_eq!(guarded("send", sender.send(Lane::Auth, message("Hi"))).await, Ok(Delivered { code: 250 }));
+    guarded("the first socket closes", sink.sessions_end(1)).await;
+    sink.set_auth("u", "pw-b");
+    credentials.change(2, "pw-b");
+    assert_eq!(guarded("send", sender.send(Lane::Auth, message("Hi"))).await, Ok(Delivered { code: 250 }));
+    guarded("the second socket closes", sink.sessions_end(2)).await;
+    assert_eq!(sink.max_sessions(), 1);
+}
+
+/// The caller of `send` goes away (its task is aborted): the send goes on to its end on the runtime of the sender and
+/// its socket closes.
+#[tokio::test]
+async fn a_cancelled_send_closes_its_connection() {
+    let ca = make_ca();
+    let sink = SmtpSink::start(ca.localhost(Some(("u", "pw")))).await.unwrap();
+    let sender = start(config(sink.port(), Security::StartTls, ca.roots()), &TestCredentials::new(Some("pw")));
+    sink.hold();
+    let caller = {
+        let sender = sender.clone();
+        tokio::spawn(async move { sender.send(Lane::Auth, message("Hi")).await })
+    };
+    guarded("one session", sink.sessions_reach(1)).await;
+    caller.abort();
+    assert!(caller.await.unwrap_err().is_cancelled());
+    sink.open();
+    guarded("the socket closes", sink.sessions_end(1)).await;
+    assert_eq!(sink.max_sessions(), 1);
+}
+
+/// A send that times out is dropped with its connection; the next send gets a new one and is delivered once. A mail
+/// that times out after `DATA` can still be taken by the server (it answers late), so `Timeout` does not mean "not
+/// sent": here the sink takes the first mail when it opens the gate, and each of the two mails is there once.
+/// This test waits for a real timeout of 3 s: the timeout is what it tests.
+#[tokio::test]
+async fn a_timed_out_send_is_not_reused() {
+    let ca = make_ca();
+    let sink = SmtpSink::start(ca.localhost(Some(("u", "pw")))).await.unwrap();
+    let mut slow = config(sink.port(), Security::StartTls, ca.roots());
+    slow.timeout = std::time::Duration::from_secs(3);
+    let sender = start(slow, &TestCredentials::new(Some("pw")));
+    sink.hold();
+    assert_eq!(guarded("send", sender.send(Lane::Auth, message("first-marker"))).await, Err(SendError::Timeout));
+    sink.open();
+    assert_eq!(guarded("send", sender.send(Lane::Auth, message("second-marker"))).await, Ok(Delivered { code: 250 }));
+    guarded("both mails", sink.messages_reach(2)).await;
+    guarded("both sockets close", sink.sessions_end(2)).await;
+    let messages = sink.messages();
+    for marker in ["first-marker", "second-marker"] {
+        assert_eq!(messages.iter().filter(|message| message.data.contains(marker)).count(), 1, "{marker}");
+    }
+    assert!(sink.max_sessions() <= 2);
+}
+
+/// The sender is dropped on a plain thread after a send: no panic (a pool of `lettre` would spawn in its drop).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_sender_drops_on_a_plain_thread() {
+    let ca = make_ca();
+    let sink = SmtpSink::start(ca.localhost(Some(("u", "pw")))).await.unwrap();
+    let cfg = config(sink.port(), Security::StartTls, ca.roots());
+    let thread = std::thread::spawn(move || {
+        let sender = SmtpSender::start(cfg, TestCredentials::new(Some("pw"))).unwrap();
+        let sent = sender.send_blocking(Lane::Auth, message("Hi"));
+        drop(sender);
+        sent
+    });
+    let joined = guarded("thread", tokio::task::spawn_blocking(move || thread.join())).await.unwrap();
+    assert_eq!(joined.expect("the thread did not panic"), Ok(Delivered { code: 250 }));
+}
+
+/// A server with no AUTH, when a user name is set, is a credentials fault and not a TLS fault.
+#[tokio::test]
+async fn no_auth_offered_is_a_credentials_error() {
+    let ca = make_ca();
+    let sink = SmtpSink::start(ca.localhost(None)).await.unwrap();
+    let sender = start(config(sink.port(), Security::StartTls, ca.roots()), &TestCredentials::new(Some("pw")));
+    assert_eq!(guarded("send", sender.send(Lane::Auth, message("Hi"))).await, Err(SendError::Credentials));
+    assert!(!sink.events().contains(&SinkEvent::MailFrom));
+}
+
+/// More rules of `check`.
+#[test]
+fn check_refuses_a_zero_timeout_no_roots_and_a_bracket_host() {
+    let mut zero = config(587, Security::StartTls, Roots::Webpki);
+    zero.timeout = std::time::Duration::ZERO;
+    assert!(zero.check().unwrap_err().contains("mail.smtp.timeoutSeconds"));
+    let no_roots = config(587, Security::StartTls, Roots::Only(Vec::new()));
+    assert!(no_roots.check().is_err());
+    let mut bracket = config(587, Security::None, Roots::Webpki);
+    bracket.host = "[::1]".to_owned();
+    let error = bracket.check().unwrap_err();
+    assert!(error.contains("mail.smtp.host") && error.contains("brackets"), "{error}");
 }
 
 /// E11: `send_blocking` works on a plain thread and on a blocking thread of a runtime.

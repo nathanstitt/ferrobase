@@ -1,5 +1,13 @@
 //! The SMTP sender: required TLS, checked certificates, and a bound on the open connections.
 //!
+//! Each send opens its own connection, sends and closes it (`lettre` has no `pool` feature here), all inside one
+//! permit: a permit is an open socket. A send that times out or is dropped drops its connection with it, so no
+//! connection is reused after a cut in the middle of a command. The cost is one TCP and TLS handshake and one `AUTH`
+//! for each mail. `lettre` 0.11.26 has no timeout for a read or a write on the async transport (its `timeout` bounds
+//! only the TCP connect), so the bound of `SmtpConfig::timeout` on the permits and the send together is the only one.
+//! A mail that times out after `DATA` can still be taken by the server (it may answer late): `Timeout` does not mean
+//! "not sent".
+//!
 //! No line of this module holds the host, an address, a subject or the password. The `Display` and `Debug` of a
 //! `lettre` error are never used: their text can hold an address or the reply of the server (fact F8). Only the kind
 //! of the error and the SMTP code are used.
@@ -8,7 +16,6 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
 use std::time::Duration;
 
-use lettre::transport::smtp::PoolConfig;
 use lettre::transport::smtp::authentication::Credentials as SmtpCredentials;
 use lettre::transport::smtp::client::{Certificate, CertificateStore, Tls, TlsParameters, TlsVersion};
 use lettre::transport::smtp::extension::ClientId;
@@ -22,8 +29,6 @@ use zeroize::Zeroizing;
 type Transport = AsyncSmtpTransport<Tokio1Executor>;
 
 const MAX_POOL: usize = 64;
-/// How long the pool of `lettre` keeps an idle connection.
-const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// How the connection is protected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,9 +61,9 @@ pub struct SmtpConfig {
     pub security: Security,
     /// The user name; `None`: no `AUTH`.
     pub username: Option<String>,
-    /// The bound of each command, and of the wait for the permits and the send together.
+    /// The bound of the wait for the permits and the send together (not zero).
     pub timeout: Duration,
-    /// The most open connections.
+    /// The most SMTP connections open at once (1 to 64). The mail of server code gets at most `pool - 1` of them.
     pub pool: usize,
     /// The name or the address literal for `EHLO`.
     pub hello: String,
@@ -87,8 +92,18 @@ impl SmtpConfig {
         if !plain(&self.host) {
             return Err("mail.smtp.host is empty or holds a control character".to_owned());
         }
+        // `lettre` cannot connect to a host in brackets: an IPv6 address is written bare.
+        if self.host.starts_with('[') {
+            return Err("mail.smtp.host must be an IPv6 address without brackets".to_owned());
+        }
         if !plain(&self.hello) {
             return Err("the EHLO name is empty or holds a control character".to_owned());
+        }
+        if self.timeout.is_zero() {
+            return Err("mail.smtp.timeoutSeconds must be above zero".to_owned());
+        }
+        if matches!(&self.roots, Roots::Only(roots) if roots.is_empty()) {
+            return Err("the list of root certificates is empty".to_owned());
         }
         if !(1..=MAX_POOL).contains(&self.pool) {
             return Err("mail.smtp.pool must be from 1 to 64".to_owned());
@@ -316,14 +331,12 @@ impl Inner {
         let _connection = self.connections.clone().acquire_owned().await.map_err(|_| SendError::Closed)?;
         drop(waiting);
         let transport = self.transport().await?;
-        let sent = transport.send(message).await;
-        // `lettre` gives a connection back to its pool in a task that it spawns when the send ends. One yield on our
-        // one worker runs that task first (it takes a lock that is never held across a wait), so the connection is
-        // idle before the permit goes and the next send reuses it: no connection is open beyond the permits.
-        tokio::task::yield_now().await;
-        let reply = sent.map_err(|error| map_error(&error, self.config.security))?;
-        // A positive reply has three digits; 250 is the code of the end of `DATA` (RFC 5321).
-        Ok(Delivered { code: reply.code().to_string().parse().unwrap_or(250) })
+        // Without a pool, `send` closes its connection (QUIT) before it returns, and a cut send drops it: the socket is
+        // gone before the permit is.
+        let reply = transport.send(message).await.map_err(|error| map_error(&error, self.config.security))?;
+        // The three digits of a reply always parse; if they do not, nothing is invented.
+        let code = reply.code().to_string().parse().map_err(|_| SendError::Network)?;
+        Ok(Delivered { code })
     }
 
     /// The transport of the current password: read once for each generation.
@@ -374,12 +387,10 @@ fn tls_parameters(config: &SmtpConfig) -> Result<TlsParameters, SendError> {
 }
 
 fn build_transport(config: &SmtpConfig, password: Option<&str>) -> Result<Transport, SendError> {
-    let pool = PoolConfig::new().max_size(u32::try_from(config.pool).unwrap_or(u32::MAX)).min_idle(0).idle_timeout(IDLE_TIMEOUT);
     let mut builder = Transport::builder_dangerous(config.host.clone())
         .port(config.port)
         .timeout(Some(config.timeout))
-        .hello_name(client_id(&config.hello))
-        .pool_config(pool);
+        .hello_name(client_id(&config.hello));
     builder = match config.security {
         Security::StartTls => builder.tls(Tls::Required(tls_parameters(config)?)),
         Security::Tls => builder.tls(Tls::Wrapper(tls_parameters(config)?)),
@@ -408,11 +419,38 @@ fn map_error(error: &lettre::transport::smtp::Error, security: Security) -> Send
     if error.is_timeout() {
         return SendError::Timeout;
     }
-    // A client error while `STARTTLS` is required: the server did not offer it.
-    if error.is_tls() || is_handshake_failure(error) || (security == Security::StartTls && error.is_client()) {
+    if error.is_tls() || is_handshake_failure(error) {
         return SendError::Tls;
     }
+    if error.is_client() {
+        return match client_fault(error) {
+            ClientFault::StartTlsNotOffered if security == Security::StartTls => SendError::Tls,
+            ClientFault::NoAuthMechanism => SendError::Credentials,
+            _ => SendError::Network,
+        };
+    }
     SendError::Network
+}
+
+/// The client errors of `lettre` that need their own answer.
+enum ClientFault {
+    StartTlsNotOffered,
+    NoAuthMechanism,
+    Other,
+}
+
+/// `lettre` gives these two client errors no type of their own, so the text of its fixed message is compared (never
+/// logged or kept). `lettre` is pinned to one version, and the tests `no_starttls_is_refused` and
+/// `no_auth_offered_is_a_credentials_error` fail when a message changes.
+fn client_fault(error: &lettre::transport::smtp::Error) -> ClientFault {
+    let Some(source) = std::error::Error::source(error) else {
+        return ClientFault::Other;
+    };
+    match source.to_string().as_str() {
+        "STARTTLS is not supported on this server" => ClientFault::StartTlsNotOffered,
+        "No compatible authentication mechanism was found" => ClientFault::NoAuthMechanism,
+        _ => ClientFault::Other,
+    }
 }
 
 /// A failed TLS handshake: `lettre` files it as a connection error, with the `rustls` error inside an `io::Error`. Only
