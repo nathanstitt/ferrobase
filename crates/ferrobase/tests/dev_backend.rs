@@ -521,7 +521,9 @@ async fn a_signal_during_a_restart_waits_for_the_start_with_the_lock_held() {
     drop(release);
     tokio::time::timeout(HANG_GUARD, run).await.expect("the loop did not end within the hang guard").unwrap().unwrap();
     // The start ran to its end: its migration is committed, and its database stopped (the lock is free).
-    lock.try_lock().expect("the lock of the data directory is free after the loop");
+    // Not the flock: a child that a parallel test spawns holds a copy of its descriptor until its exec ends. The test
+    // counts the holders of the lock in this process.
+    assert_eq!(h.hooks.lock_holders(), 0, "the process holds the lock of the data directory after the loop");
     let db =
         ferrobase_data::connection::open_with_flags(h.data.join("db/data.sqlite"), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
     let applied: i64 = db.query_row("SELECT count(*) FROM _migrations WHERE name LIKE '0006_probe%'", [], |row| row.get(0)).unwrap();
@@ -566,8 +568,7 @@ async fn a_stop_during_the_first_start_waits_for_it_with_the_lock_held() {
     assert!(lock_is_held(&data).1, "the lock of the data directory is free while the end waits");
     drop(release);
     tokio::time::timeout(HANG_GUARD, end).await.expect("the end did not end within the hang guard").unwrap().unwrap();
-    let (_lock, held) = lock_is_held(&data);
-    assert!(!held, "the lock of the data directory is held after the end");
+    assert_eq!(threads.lock_holders(), 0, "the process holds the lock of the data directory after the end");
     let db = ferrobase_data::connection::open_with_flags(data.join("db/data.sqlite"), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
     let applied: i64 = db.query_row("SELECT count(*) FROM _migrations", [], |row| row.get(0)).unwrap();
     assert!(applied > 0, "the migrations of the cancelled start are committed");
@@ -593,8 +594,7 @@ async fn a_stop_during_the_first_build_stops_the_backend_in_order() {
     tokio::time::timeout(HANG_GUARD, threads.end()).await.expect("the end did not end within the hang guard").unwrap();
     // The end took the stop of the backend (the count is kept; the wait ends at once when it is above 0).
     tokio::time::timeout(HANG_GUARD, threads.until_cancelled_awaited()).await.expect("the end did not wait for the stop of the backend");
-    let (_lock, held) = lock_is_held(&data);
-    assert!(!held, "the lock of the data directory is held after the end");
+    assert_eq!(threads.lock_holders(), 0, "the process holds the lock of the data directory after the end");
 }
 
 /// Review 29, item 5: the last close of a second signal also closes the database of a start that still runs (the
@@ -615,8 +615,7 @@ async fn the_last_close_closes_the_database_of_a_start_that_runs() {
     assert_eq!(closed, 1, "the last close did not close the database of the start");
     drop(release);
     tokio::time::timeout(HANG_GUARD, threads.end()).await.expect("the end did not end within the hang guard").unwrap();
-    let (_lock, held) = lock_is_held(&data);
-    assert!(!held, "the lock of the data directory is held after the end");
+    assert_eq!(threads.lock_holders(), 0, "the process holds the lock of the data directory after the end");
 }
 
 /// Ruling 2 (after Task 29): a signal during the stop of the old backend in a restart cancels the turn, but not the
@@ -644,8 +643,7 @@ async fn a_signal_during_the_stop_of_a_restart_waits_for_the_stop_with_the_lock_
     assert!(lock_is_held(&h.data).1, "the lock of the data directory is free while the stop runs");
     drop(held);
     tokio::time::timeout(HANG_GUARD, run).await.expect("the loop did not end within the hang guard").unwrap().unwrap();
-    let (_lock, held) = lock_is_held(&h.data);
-    assert!(!held, "the lock of the data directory is held after the loop");
+    assert_eq!(h.hooks.lock_holders(), 0, "the process holds the lock of the data directory after the loop");
 }
 
 /// Review of Task 24, item 4: the check of the tables (step 3) waits for the writer, and it does not hold the loop: while
@@ -780,6 +778,35 @@ async fn the_hub_of_a_restarted_backend_keeps_the_origin_list() {
     let other = h.port.wrapping_add(1);
     assert_eq!(sync_upgrade(h.port, &format!("10.0.2.2:{}", h.port), &format!("http://10.0.2.2:{other}")).await, Err(403));
     h.stop().await;
+}
+
+/// A start of the backend, also each restart of `dev`, runs the sweep of the references and of the blobs: a stray file
+/// (a reference to a record that does not exist, and a row of the trash of no blob) is gone after the restart.
+#[tokio::test]
+async fn a_restart_sweeps_the_files() {
+    let mut h = start().await;
+    h.hooks.leave_a_stray_file();
+    assert_eq!(h.hooks.file_table_counts(), (1, 1, 1), "the stray file was not written");
+    h.send_one(replace(&h, SERVER, HOOK_RETURN, HOOK_NEW));
+    let (state, _, message) = backend(&mut h).await;
+    assert_eq!(state, BackendState::Restarted, "{message:?}");
+    assert_eq!(h.hooks.file_table_counts(), (0, 0, 0), "the restart did not sweep the stray file");
+    h.stop().await;
+}
+
+/// A stop ends the trim task of the backend, at once and with no wait on its hour; a restart ends the trim of the old
+/// backend and starts one for the new.
+#[tokio::test]
+async fn a_stop_ends_the_trim_task() {
+    let mut h = start().await;
+    assert_eq!(h.hooks.trims(), (1, 0), "the first backend has one running trim");
+    h.send_one(replace(&h, SERVER, HOOK_RETURN, HOOK_NEW));
+    let (state, _, message) = backend(&mut h).await;
+    assert_eq!(state, BackendState::Restarted, "{message:?}");
+    assert_eq!(h.hooks.trims(), (2, 1), "the restart did not end the trim of the old backend");
+    let hooks = h.hooks.clone();
+    h.stop().await;
+    assert_eq!(hooks.trims(), (2, 2), "the stop did not end the trim of the running backend");
 }
 
 /// W3: the session serves the files routes, also after a restart of its backend (the router reads the files service of

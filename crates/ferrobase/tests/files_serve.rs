@@ -58,9 +58,42 @@ fn the_routes_are_served() {
     let (status, _, body) = refused(ureq::get(&format!("{url}/api/files/{}", test_id("none"))).call());
     assert_eq!((status, code(&body)), (404, "not_found"), "{body}");
 
-    let (status, _, body) =
+    let (status, nosniff, body) =
         refused(ureq::post(&format!("{url}/api/files/sign")).set("content-type", "application/json").send_string("{\"ids\":[]}"));
-    assert_eq!(status, 401, "{body}");
+    assert_eq!((status, code(&body)), (401, "invalid_token"), "{body}");
+    assert_eq!(nosniff.as_deref(), Some("nosniff"));
+}
+
+/// A stray file of a data step or a migration (a reference to a record that does not exist, a row of the trash of no
+/// blob): the next start of `serve` sweeps both, before it serves.
+#[test]
+fn a_start_sweeps_the_references_and_the_blobs() {
+    let data = tempfile::tempdir().unwrap();
+    drop(start_app(Path::new(EXAMPLE), data.path()));
+    let db = data.path().join("db/data.sqlite");
+    let counts = || {
+        let connection = ferrobase_data::connection::open_with_flags(&db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        let count = |sql: &str| connection.query_row(sql, [], |row| row.get::<_, i64>(0)).unwrap();
+        (count("SELECT count(*) FROM _files"), count("SELECT count(*) FROM _file_refs"), count("SELECT count(*) FROM _file_trash"))
+    };
+    {
+        let connection = ferrobase_data::connection::open_with_flags(&db, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE).unwrap();
+        let (id, hash, trash) = (test_id("stray"), "a".repeat(64), "b".repeat(64));
+        connection
+            .execute(
+                "INSERT INTO _files (id, hash, size, type, name, owner, public, created_at, attached_at) \
+                 VALUES (?1, ?2, 0, 'text/plain', 'stray', NULL, 1, 0, 1)",
+                rusqlite::params![id, hash],
+            )
+            .unwrap();
+        connection
+            .execute("INSERT INTO _file_refs (file, collection, record, field) VALUES (?1, 'notes/notes', 'nothere', 'cover')", [&id])
+            .unwrap();
+        connection.execute("INSERT INTO _file_trash (hash, at) VALUES (?1, 0)", [&trash]).unwrap();
+    }
+    assert_eq!(counts(), (1, 1, 1), "the stray file was not written");
+    drop(start_app(Path::new(EXAMPLE), data.path()));
+    assert_eq!(counts(), (0, 0, 0), "the start did not sweep the stray file");
 }
 
 /// W2: the start empties `<data>/files/tmp`, the leftovers of a crash.

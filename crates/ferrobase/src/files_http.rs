@@ -176,6 +176,35 @@ pub fn start_trim(files: &Arc<Files>, clock: Arc<dyn Clock>) -> tokio::task::Joi
     })
 }
 
+/// The trim task of a backend: it ends when this value ends or drops, so a stop does not leave a task that sleeps until
+/// its next hour.
+pub struct TrimGuard(Option<tokio::task::JoinHandle<()>>);
+
+impl TrimGuard {
+    /// The guard of `handle`.
+    #[must_use]
+    pub fn new(handle: tokio::task::JoinHandle<()>) -> TrimGuard {
+        TrimGuard(Some(handle))
+    }
+
+    /// Cancels the task and waits until it is gone: the task is finished when this returns.
+    pub async fn end(mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+            // A cancelled task answers with its cancellation.
+            let _ = handle.await;
+        }
+    }
+}
+
+impl Drop for TrimGuard {
+    fn drop(&mut self) {
+        if let Some(handle) = &self.0 {
+            handle.abort();
+        }
+    }
+}
+
 /// `POST /api/files`.
 pub fn router(service: Arc<FileService>) -> Router {
     Router::new()

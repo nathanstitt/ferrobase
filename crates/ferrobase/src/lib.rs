@@ -1011,7 +1011,8 @@ where
         &file_settings,
         files_clock.clone(),
     )));
-    let _trim = files_http::start_trim(&files, files_clock);
+    // Dropped at each exit of this function: the trim task ends with the server.
+    let _trim = files_http::TrimGuard::new(files_http::start_trim(&files, files_clock));
     let routes = routes.merge(file_routes);
     let routes = match harness_control {
         Some(control) => routes.merge(control),
@@ -1288,8 +1289,13 @@ async fn start(
         let _ = tokio::io::AsyncBufReadExt::read_line(&mut tokio::io::BufReader::new(tokio::io::stdin()), &mut line).await;
     }
     let reload_settings = auth_inputs.settings.clone();
+    // The migrations, the sweep of the references and of the blobs of files block: not on a worker of the runtime, as `dev`.
+    let file_settings = settings.files.clone();
+    let finished = tokio::task::spawn_blocking(move || backend::finish_backend(opened, &inputs, &auth_inputs, &file_settings))
+        .await
+        .context("the start of the backend did not end")?;
     let backend::Backend { hub, database, pool, jobs, cron, schema_version: version, ledger, seq, auth, files } =
-        backend::finish_backend(opened, &inputs, &auth_inputs, &settings.files).map_err(StartFailure::into_error)?;
+        finished.map_err(StartFailure::into_error)?;
     // The control socket (1c spec 26.2), under the lock and before the HTTP listener: the CLI changes users and settings
     // through it while the server runs.
     let control = backend::start_control(auth.clone(), data).await?;

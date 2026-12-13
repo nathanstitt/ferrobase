@@ -70,7 +70,10 @@ impl FileSettings {
             url_minutes: number("files.urlMinutes", MAX_URL_MINUTES, defaults.url_minutes)?,
             unattached_hours: number("files.unattachedHours", MAX_UNATTACHED_HOURS, defaults.unattached_hours)?,
             uploads: size(uploads, "files.uploads")?,
-            uploads_per_user: size(number("files.uploadsPerUser", uploads, size_u64(defaults.uploads_per_user))?, "files.uploadsPerUser")?,
+            uploads_per_user: size(
+                number("files.uploadsPerUser", uploads, size_u64(defaults.uploads_per_user).min(uploads))?,
+                "files.uploadsPerUser",
+            )?,
         })
     }
 
