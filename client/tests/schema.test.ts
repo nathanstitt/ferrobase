@@ -963,7 +963,7 @@ describe('the same bytes on two evaluations', () => {
     })
 })
 
-describe('the JSON form of the compiled schema (format 5)', () => {
+describe('the JSON form of the compiled schema (format 6)', () => {
     it('writes a row rule in the Hasura spelling: _or, _eq, a value of the user, and a user value on the left', () => {
         const { compiled } = defineSchema({
             notes: collection({
@@ -989,7 +989,7 @@ describe('the JSON form of the compiled schema (format 5)', () => {
         expect(compiled.collections.docs?.fields.body?.read).toEqual({ owner: { _is_null: false } })
     })
 
-    it('the core schema has format 5 and its read rules in the JSON form, with the manager roles marker', () => {
+    it('the core schema has format 6 and its read rules in the JSON form, with the manager roles marker', () => {
         expect(MANAGER_ROLES_MARKER).toBe('$managerRoles')
         expect(coreSchema.compiled).toEqual(CORE_COMPILED)
         // The server hashes the text of the compiled file, so the order of the fields is part of the result.

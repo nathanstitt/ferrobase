@@ -798,3 +798,26 @@ fn the_readme_has_a_configuration_section() {
         assert!(section.contains(needle), "the section \"Configuration\" does not name {needle}");
     }
 }
+
+/// The part "Files" of README.md names the routes, the keys and the calls of server code.
+#[test]
+fn the_readme_has_a_files_section() {
+    let readme = std::fs::read_to_string(Path::new(ROOT).join("README.md")).unwrap();
+    let (_, after) = readme.split_once("\n## Files\n").expect("README.md has a section \"Files\"");
+    let section = after.split("\n## ").next().unwrap_or(after);
+    for needle in [
+        "POST /api/files",
+        "/api/files/sign",
+        "files.maxUploadMb",
+        "files.urlMinutes",
+        "files.unattachedHours",
+        "files.uploads",
+        "files.uploadsPerUser",
+        "files.put",
+        "files.get",
+        "files.url",
+        "files.delete",
+    ] {
+        assert!(section.contains(needle), "the section \"Files\" does not name {needle}");
+    }
+}

@@ -1,7 +1,7 @@
 # Data core, part 1e: other services: design
 
 Date: 2026-12-12
-Status: design. Sub-part 1e-1 (configuration and secrets) is built (see section 5.8, "Changes made during the build"). The other sub-parts are not built. The plan of sub-part 1e-1 is `docs/plans/2026-12-12-services-1e-config.md`, with its facts in `docs/plans/2026-12-12-services-1e-config-facts.md`.
+Status: design. Sub-part 1e-1 (configuration and secrets) is built (see section 5.8, "Changes made during the build"). Sub-part 1e-2 (files) is built (see section 6.5). The other sub-parts are not built. The plan of sub-part 1e-1 is `docs/plans/2026-12-12-services-1e-config.md`, with its facts in `docs/plans/2026-12-12-services-1e-config-facts.md`. The plan of sub-part 1e-2 is `docs/plans/2026-12-13-services-1e-files.md`, with its facts in `docs/plans/2026-12-13-services-1e-files-facts.md`.
 Parent: `docs/specs/2026-11-30-ferrobase-design.md`, section 4 ("Other services"), section 6 ("Logging, debugging, and tests"), section 10 ("Operations") and the 1e row of section 12. Builds on part 1a, part 1c (`docs/specs/2026-12-10-auth-1c-design.md`: the `Mailer`, the master key, the HKDF labels, the private `_` tables, the settings reader, the control socket), part 3a (`docs/specs/2026-12-06-js-runtime-3-design.md`: jobs, `log`, the settings of section 13) and part 3b (`docs/plans/2026-12-12-js-runtime-3b.md`, rulings 29 and 33).
 
 The owner was away when this spec was written and asked for the design to be decided. Each decision is a ruling in section 12, with its reason and its cost. Section 13 lists the decisions that are hard to reverse. The owner can veto each ruling.
@@ -242,6 +242,29 @@ Both are private tables of the data core (not of auth), outside the change captu
 ### 6.4 Tests that matter
 
 A blob written once for two uploads; a crash between the write and the rename leaves no row; a file of another user cannot be attached; a read rule that hides the record hides the file; a hidden field hides the file; a signed URL after its end, with a changed id, or with a changed end, is refused; an HTML upload is served as an attachment with the sandbox header; an upload over the limit with no `Content-Length` is cut at the limit with 413; the trim deletes an unattached file and keeps an attached one; a range request.
+
+### 6.5 Changes made during the build
+
+Sub-part 1e-2 is built. The build changed or settled these points of the text above.
+
+- **Thumbnails.** The field keeps `thumbs` (at most 4 texts `<w>x<h>`, each 0 to 2048). Nothing serves a thumbnail until 1e-5. The format goes up one time, to 6.
+- **The field.** The compiled field always has the keys `public`, `maxBytes`, `types` and `thumbs`. An entry of `types` is a lower-case `type/subtype` or `type/*`. The column is `TEXT` with the check `length(<column>) = 26`. A `file` field has no default, cannot be expanded, cannot be a key field and cannot be searched.
+- **The settle.** A file that leaves its last place loses its rows at each commit. The commit step reads the change capture, so a cascade, a set-null action, a hook, a transaction and raw SQL all free the file. A raw write can clear a `file` field and cannot set one: the commit fails. A clear frees the file as a delete does.
+- **The limits of a field.** `maxBytes` and `types` bind each writer, server code too. The owner check applies to a user only. One refusal (`invalid_row`) covers "no file", "a file of another user" and "a file that is attached".
+- **A third table.** The tables are `_files`, `_file_refs` and `_file_trash`. The trash holds the hash of each deleted row. A sweep deletes a blob only when no row names its hash and no upload of it runs. One sweep runs at a time.
+- **Upload path.** The server writes an upload to `<data>/files/tmp/`, not to the directory of the blob, because the hash is known only at the end. It syncs the directory after the rename and empties `tmp/` at the start.
+- **Stored type and download.** The stored type is the type that `infer` finds, else the type of the client, else `application/octet-stream`. A claim with `*` is refused. An inline download is only for `image/*` other than SVG, PDF, audio, video and plain text. Other types, HTML, SVG and XML included, are attachments.
+- **Signed URL.** The URL is absolute: `<origin>/api/files/<id>?exp=<ms>&sig=<mac>`. The `sig` is base64url of the 32-byte MAC over the id and the `exp` text. The server checks it before it reads the database. An end that is past gives `403 url_expired`; each other fault gives `403 invalid_signature`. A signed URL has `max-age` of one year at most.
+- **A public field.** The URL of a file in a `public` field is plain, with no `exp` and no `sig`, also when a caller gives minutes. The `public` mark follows the field after each start sweep.
+- **Sign.** `POST /api/files/sign` takes `{"ids": [...]}` (1 to 100 ids) and the scope `read`. It answers `{urls, expiresAt}` and leaves out each id that the caller cannot read. The body is at most 16 KiB and the read has a total limit of 30 seconds.
+- **Upload answers.** The answer is 200 with `{id, size, type, name}`. Over the limit is `413 too_large` with `limit`. A full set of slots is `429 too_many_uploads` with `Retry-After: 1`. 30 seconds with no data is `408 upload_idle`. A body that ends early is `400 upload_cut`. An upload needs the scope `write`.
+- **Impersonation.** An impersonation session cannot upload (`403 not_allowed`), because the mark needs a stored column. The attach of an existing file is a record write and carries the mark.
+- **Keys.** The spec's `files.uploads` is two keys: `files.uploads` (default 64, 1 to 4 096) and `files.uploadsPerUser` (default the smaller of 8 and `files.uploads`). The other keys are `files.maxUploadMb` (100, 1 to 102 400), `files.urlMinutes` (60, 1 to 10 080) and `files.unattachedHours` (24, 1 to 8 760). Each is a deployment key with no flag. `dev` uses the defaults. The slots of `files.uploads` are shared with `files.put`. No minimum upload rate applies.
+- **The trim.** It runs each hour. At the start, after the migrations, the server sweeps the references (a reference whose field is no longer a `file` field, or whose record no longer holds the file, goes) and then the blobs.
+- **Server code.** `files.put`, `files.get`, `files.url` and `files.delete` are side requests with full authority. Each is `unavailable_here` at load, in a guard, in a hook, in a migration step and in a transaction. `files.put` answers `{id, size, type, name, createdAt}` and `files.get` answers `{file, body}` with `body` a `ReadableStream`. `files.url` takes 1 to 10 080 minutes. `files.delete` gives `conflict` for an attached file and `not_found` for no file.
+- **Service place.** The `Files` service is in `ferrobase-data`, because the binary and the JS crate both use it. 1e-5 extracts the `BlobStore` trait, with the method names of `LocalBlobs` (`put`, `open`, `delete`, `exists`).
+- **The blob store.** The blob store is for Unix only (it sets file modes: 0700 for directories, 0600 for blobs).
+- **Known gaps.** A signed URL cannot be revoked before its end. A clock that goes back revives an expired URL. No test orders two sweeps and an upload at once (the one-sweep lock is correct by construction, and the refusal of a second mark is tested).
 
 ## 7. Sub-part 1e-3: email
 
