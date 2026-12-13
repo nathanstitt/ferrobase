@@ -1,6 +1,6 @@
 # Part 5e: checklist for real phones and the host trust
 
-Needs these tasks merged first: Task 28 (`--lan` and `--device`), Task 29 (the two listeners and the guard) and Task 35 (the native sign-in, after part 1c). Until part 1c is merged, `ferrobase dev --lan` stops at start with a message that names part 1c: do the lines that need no LAN (part 6 and the release-app line of part 9) and leave the others open. The lines marked "after 1c" need the sign-in.
+Needs these tasks merged first: Task 28 (`--lan` and `--device`), Task 29 (the two listeners and the guard) and Task 35 (the native sign-in, done: part 1c is merged). `ferrobase dev --lan` starts with real sign-in; make the test user with `ferrobase auth create-user` before each start (see the start line of part 3).
 
 The owner does this list. No automated test does it: a test cannot hold a real phone, the local network prompt of iOS, or the dialog of macOS that asks for your password. Write the date, the phone model and the OS version at the end of each part. A line that fails is a defect: write what you saw.
 
@@ -27,7 +27,8 @@ Use the fixture of the repository (`e2e-native/fixture`) with its debug binaries
 - [ ] The app starts and shows the screen of the fixture. The `ready` line or the log has a `native` event with `state: connected` and `platform: ios`. The event has `fingerprint`, and no `warning`.
 - [ ] Change a text in the fixture's `app/index.tsx`. The new text shows on the phone in about a second, with no reload (the counter keeps its value).
 - [ ] Make a syntax error in the file. The red screen shows with the file and the line. Fix it: the red screen goes and the counter keeps its value.
-- [ ] A deep link with a fragment (B15; part 1c did NOT check `Linking.openURL` on the iOS simulator or the Android emulator, or a deep link with a fragment, so this item is that check, made by hand): with the app running, open `<the app's scheme>://<a route>#section` from Safari or `xcrun simctl openurl` (the same link in `Linking.openURL`). The app opens the route, `Linking.getInitialURL`/the `url` event holds the whole link with `#section`, and the dev socket stays connected (no `native` event with `state: gone`).
+- [ ] A deep link with a fragment (B15, part 1: the incoming link). Part 1c did NOT check this; this line is the check, made by hand, on the iOS simulator and on the Android emulator. With the fixture app running, send `<the app's scheme>://<a route>#code=x`: on iOS `xcrun simctl openurl booted '<link>'`; on Android `adb shell am start -W -a android.intent.action.VIEW -d '<link>' org.ferrobase.e2e.fixture`. Expected: the app opens the route; `Linking.getInitialURL()` (cold start) or the `url` event of `Linking` (running app) holds the whole link with `#code=x`; the dev socket stays connected (no `native` event with `state: gone`). Write what you saw on each platform.
+- [ ] `Linking.openURL` opens the system browser (B15, part 2: the outgoing link), on both platforms. In the fixture app, call `Linking.openURL('https://example.com/#x')` (a temporary button, or the console of the dev lab). Expected: Safari (iOS simulator) or the system browser (Android emulator) opens `https://example.com/#x` with the fragment; the app goes to the background and returns when you switch back, with its dev socket still connected. A link that returns to the app (`<scheme>://<route>#code=x` typed in that browser) reaches the app whole, as in the line above.
 - [ ] A phone that uses another address: take the phone off the `--device` list (start again with no `--device` for it). The app cannot load its bundle (the phone gets 403), and no `bundle` event is written.
 
 ## 4. The Android phone
@@ -63,7 +64,9 @@ No automated test runs this part: it changes the trust settings of your user.
 - [ ] After the first trust, the phone gets `ca.pem` again from `https://<the Mac's address>:8443/__ferrobase/dev/ca.pem` and the fingerprint is the same.
 - [ ] Remove the CA from each phone when the part is done (iPhone: the profile; Android: Settings > Encryption & credentials > User credentials), and run `ferrobase dev trust --remove`.
 
-## 8. Sign-in (after 1c)
+## 8. Sign-in
+
+- [ ] Start for this part: `ferrobase dev --app e2e-native/fixture --data /tmp/5e-data --native ios --native android --port 8081 --lan <the Mac's address> --device <phone address> --tls --tls-port 8443 --public-url https://<the Mac's address>:8443`, after `ferrobase auth create-user` for the test user as in part 3.
 
 - [ ] A browser on the phone signs in over TLS: `https://<the Mac's address>:8443` (a page on the LAN over HTTP is refused with `insecure_transport`). The `--public-url` is `https://<the Mac's address>:8443`.
 - [ ] The native app on the phone signs in over plain HTTP (a request with no `Origin` from a device in `--device`). A phone that is not in the list gets 403 before its sign-in is read.

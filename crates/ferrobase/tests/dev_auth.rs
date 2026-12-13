@@ -204,6 +204,32 @@ async fn an_https_public_url_does_not_open_a_plain_http_request_of_an_unlisted_p
     h.stop().await;
 }
 
+/// The marker of the TLS transport reaches the auth router through the router of a TLS listener: a native request of a
+/// device on the TLS listener signs in with the whole guard in front, and the same peer on the plain router of the same
+/// lists is refused by the auth router (the peer is in the lists of the guard, not in the device list of the auth rule).
+/// The test machine has no second address, so the peer is set in the request (`ConnectInfo`) and the listener is not
+/// opened: the test calls the routers that the listeners serve.
+#[tokio::test]
+async fn the_tls_marker_reaches_the_auth_router_from_a_peer_that_is_not_loopback() {
+    let h = start(&[LISTED], |_| {}).await;
+    let email = make_user(&h, "alice").await;
+    let send = |router: axum::Router| {
+        let email = email.clone();
+        let port = h.port;
+        async move {
+            let mut request = sign_in_request(&email, None);
+            request.headers_mut().insert(header::HOST, format!("{LOCALHOST}:{port}").parse().unwrap());
+            request.extensions_mut().insert(ConnectInfo(std::net::SocketAddr::new(ip(UNLISTED), 50_000)));
+            let response =
+                tokio::time::timeout(HANG_GUARD, router.oneshot(request)).await.expect("no answer within the hang guard").unwrap();
+            response.status().as_u16()
+        }
+    };
+    assert_eq!(send(h.tls_router.clone()).await, 200, "the TLS router lost the marker");
+    assert_eq!(send(h.plain_peers.clone()).await, 403, "the plain router must refuse the same peer");
+    h.stop().await;
+}
+
 /// The rule of 1c: a browser (a request with an `Origin`) is refused when the public URL is plain HTTP on a host that is
 /// not local. The origin here is the loopback listener's own (the hub lets it in), so the refusal is the rule and not an
 /// origin check.

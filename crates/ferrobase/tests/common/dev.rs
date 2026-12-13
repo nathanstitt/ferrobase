@@ -51,6 +51,10 @@ pub struct Harness {
     pub router: axum::Router,
     /// The router of `/api/` alone, with no guard of a listener before it (the rule of a native sign-in).
     pub api: axum::Router,
+    /// The router of a TLS listener with the loopback lists and the peers `10.9.9.8` and `10.9.9.9`, for a request with
+    /// no listener (the marker of the transport reaches the auth router). `plain_peers` is the same with no marker.
+    pub tls_router: axum::Router,
+    pub plain_peers: axum::Router,
     /// The test hooks of the native engines (5e).
     pub native_hooks: NativeHooks,
     /// The `/message` and `/hot` sockets of the session (5e).
@@ -503,6 +507,12 @@ impl Harness {
         let ready = session.ready(&format!("http://127.0.0.1:{port}"));
         let router = session.router();
         let api = session.api_router_for_tests().await.expect("a backend runs after the start");
+        let peer_lists = ferrobase::dev::guard::Lists {
+            peers: Some(vec!["10.9.9.8".parse().unwrap(), "10.9.9.9".parse().unwrap()]),
+            ..session.loopback_lists_on(port)
+        };
+        let tls_router = session.router_for_tls(peer_lists.clone());
+        let plain_peers = session.router_for(peer_lists);
         let served = router.clone();
         let server = tokio::spawn(async move {
             let _ = axum::serve(listener, served.into_make_service_with_connect_info::<std::net::SocketAddr>()).await;
@@ -530,6 +540,8 @@ impl Harness {
             web_only: false,
             router,
             api,
+            tls_router,
+            plain_peers,
             native_hooks,
             stock,
             dirs,
