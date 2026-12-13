@@ -92,6 +92,8 @@ struct Shared {
     most: watch::Sender<usize>,
     /// The count of sessions that ended.
     ended: watch::Sender<usize>,
+    /// The count of sessions that waited at the gate (with a whole message read).
+    held: watch::Sender<usize>,
     gate: watch::Sender<Gate>,
     /// A user and password that `set_auth` put in place of `options.auth`.
     auth: Mutex<Option<(String, String)>>,
@@ -132,6 +134,7 @@ impl Shared {
     /// Returns when the gate lets this session answer: at once when it is not held, else when `release` or `open`.
     async fn pass_gate(&self) {
         let mut changes = self.gate.subscribe();
+        let mut counted = false;
         loop {
             let mut passed = false;
             self.gate.send_if_modified(|gate| {
@@ -146,7 +149,14 @@ impl Shared {
                     false
                 }
             });
-            if passed || changes.changed().await.is_err() {
+            if passed {
+                return;
+            }
+            if !counted {
+                counted = true;
+                self.held.send_modify(|held| *held += 1);
+            }
+            if changes.changed().await.is_err() {
                 return;
             }
         }
@@ -176,6 +186,7 @@ impl SmtpSink {
             open: Mutex::new(0),
             most: watch::channel(0).0,
             ended: watch::channel(0).0,
+            held: watch::channel(0).0,
             gate: watch::channel(Gate::default()).0,
             auth: Mutex::new(None),
         });
@@ -227,6 +238,11 @@ impl SmtpSink {
     /// Ends when `count` sessions are open at one time; the most at one time so far.
     pub async fn sessions_reach(&self, count: usize) {
         let _ = self.shared.most.subscribe().wait_for(|most| *most >= count).await;
+    }
+
+    /// Ends when `count` sessions have sat at the gate, each with a whole message read.
+    pub async fn held_reach(&self, count: usize) {
+        let _ = self.shared.held.subscribe().wait_for(|held| *held >= count).await;
     }
 
     /// Ends when `count` sessions have ended (the client closed the socket).

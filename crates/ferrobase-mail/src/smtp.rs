@@ -103,7 +103,7 @@ impl SmtpConfig {
             return Err("mail.smtp.timeoutSeconds must be above zero".to_owned());
         }
         if matches!(&self.roots, Roots::Only(roots) if roots.is_empty()) {
-            return Err("the list of root certificates is empty".to_owned());
+            return Err("mail.smtp.roots (the root certificates) is an empty list".to_owned());
         }
         if !(1..=MAX_POOL).contains(&self.pool) {
             return Err("mail.smtp.pool must be from 1 to 64".to_owned());
@@ -236,6 +236,9 @@ struct Inner {
     /// The transport and the generation of the password that it was built with.
     cache: tokio::sync::Mutex<Option<(u64, Arc<Transport>)>>,
     waiting: watch::Sender<usize>,
+    /// A test fires this to end the waiting send with `Timeout` (see `start_with_cut`).
+    #[cfg(feature = "test-support")]
+    cut: Option<Arc<tokio::sync::Notify>>,
 }
 
 /// The SMTP sender. It owns a runtime of its own (one worker thread), so it works from any thread.
@@ -251,6 +254,33 @@ impl SmtpSender {
     /// # Errors
     /// The error of `check`, or a runtime that cannot start.
     pub fn start(config: SmtpConfig, credentials: Arc<dyn Credentials>) -> Result<SmtpSender, String> {
+        Self::start_inner(
+            config,
+            credentials,
+            #[cfg(feature = "test-support")]
+            None,
+        )
+    }
+
+    /// As `start`, for a test: `cut.notify_one()` ends the send that waits for it with `Timeout`, as the deadline would.
+    /// The configured timeout stays in force too.
+    ///
+    /// # Errors
+    /// The error of `start`.
+    #[cfg(feature = "test-support")]
+    pub fn start_with_cut(
+        config: SmtpConfig,
+        credentials: Arc<dyn Credentials>,
+        cut: Arc<tokio::sync::Notify>,
+    ) -> Result<SmtpSender, String> {
+        Self::start_inner(config, credentials, Some(cut))
+    }
+
+    fn start_inner(
+        config: SmtpConfig,
+        credentials: Arc<dyn Credentials>,
+        #[cfg(feature = "test-support")] cut: Option<Arc<tokio::sync::Notify>>,
+    ) -> Result<SmtpSender, String> {
         config.check()?;
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
@@ -266,6 +296,8 @@ impl SmtpSender {
             credentials,
             cache: tokio::sync::Mutex::new(None),
             waiting: watch::channel(0).0,
+            #[cfg(feature = "test-support")]
+            cut,
         });
         Ok(SmtpSender { inner, runtime: Some(runtime), handle })
     }
@@ -316,7 +348,19 @@ impl Drop for SmtpSender {
 }
 
 async fn run(inner: Arc<Inner>, lane: Lane, message: lettre::Message) -> Result<Delivered, SendError> {
-    let delivered = tokio::time::timeout(inner.config.timeout, inner.deliver(lane, message)).await.unwrap_or(Err(SendError::Timeout))?;
+    let deadline =
+        async { tokio::time::timeout(inner.config.timeout, inner.deliver(lane, message)).await.unwrap_or(Err(SendError::Timeout)) };
+    #[cfg(feature = "test-support")]
+    let outcome = match &inner.cut {
+        Some(cut) => tokio::select! {
+            outcome = deadline => outcome,
+            () = cut.notified() => Err(SendError::Timeout),
+        },
+        None => deadline.await,
+    };
+    #[cfg(not(feature = "test-support"))]
+    let outcome = deadline.await;
+    let delivered = outcome?;
     tracing::debug!(lane = ?lane, code = delivered.code, "a mail was sent");
     Ok(delivered)
 }
