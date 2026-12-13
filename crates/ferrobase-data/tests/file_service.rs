@@ -10,9 +10,9 @@ use std::time::Duration;
 use bytes::Bytes;
 use ferrobase_data::files::{
     BlobStream, ByteRange, FileLimits, FileRecord, FileUrlKey, Files, FilesAnswer, FilesOp, FilesTrim, LocalBlobs, PutError, PutFile,
-    check_name, inline_type, sniff,
+    UrlRefusal, check_name, inline_type, sniff,
 };
-use ferrobase_data::{Database, DbError, Durability, Options, PackageName, Schema, TestClock, UserId};
+use ferrobase_data::{Database, DbError, Durability, Options, PackageName, Schema, TestClock, UserId, test_id};
 use sha2::{Digest, Sha256};
 use tokio::sync::mpsc;
 
@@ -399,4 +399,79 @@ fn n1_sniff_and_names() {
     for bad in [String::new(), "a".repeat(256), "a\nb".into(), "a\u{7f}".into(), "é".repeat(128)] {
         assert_eq!(check_name(&bad), Err(message.to_string()), "{bad:?}");
     }
+}
+
+/// A key whose MAC depends on its seed and on each part, as the HMAC of the binary does.
+struct Keyed(u8);
+
+impl FileUrlKey for Keyed {
+    fn file_url_mac(&self, parts: &[&[u8]]) -> Result<[u8; 32], DbError> {
+        let mut hash = Sha256::new();
+        hash.update([self.0; 32]);
+        for part in parts {
+            hash.update((part.len() as u64).to_be_bytes());
+            hash.update(part);
+        }
+        Ok(hash.finalize().into())
+    }
+}
+
+/// The clock of the URL tests: 1_800_000_000_000.
+const URL_NOW: i64 = 1_800_000_000_000;
+
+fn url_fx(seed: u8) -> Fx {
+    let fx = open();
+    fx.clock.advance(Duration::from_secs(u64::try_from((URL_NOW - NOW) / 1000).unwrap()));
+    let files = Files::open(&fx.root, fx.db.clone(), Arc::new(Keyed(seed)), limits(), "https://a.example".into()).unwrap();
+    Fx { files, ..fx }
+}
+
+fn sig_of(url: &str) -> &str {
+    url.split_once("&sig=").map(|(_, sig)| sig).unwrap()
+}
+
+/// S1: the signed form, the check that gives the end, and the plain form.
+#[test]
+fn s1_a_signed_url_round_trip() {
+    let fx = url_fx(1);
+    let id = test_id("f1");
+    let url = fx.files.url(&id, Some(URL_NOW + 60_000)).unwrap();
+    assert!(url.starts_with(&format!("https://a.example/api/files/{id}?exp=1800000060000&sig=")), "{url}");
+    let sig = sig_of(&url);
+    assert_eq!(sig.len(), 43);
+    assert_eq!(fx.files.check_signature(&id, "1800000060000", sig), Ok(1_800_000_060_000));
+    assert_eq!(fx.files.url(&id, None).unwrap(), format!("https://a.example/api/files/{id}"));
+}
+
+/// S2: each change of the URL is refused; no read of the database is made (the function has no database access).
+#[test]
+fn s2_each_change_is_refused() {
+    let fx = url_fx(1);
+    let id = test_id("f1");
+    let url = fx.files.url(&id, Some(URL_NOW + 60_000)).unwrap();
+    let sig = sig_of(&url).to_string();
+    let exp = "1800000060000";
+    assert_eq!(fx.files.check_signature(&id, exp, &sig), Ok(1_800_000_060_000), "the positive control");
+
+    let other = test_id("f2");
+    assert_eq!(fx.files.check_signature(&other, exp, &sig), Err(UrlRefusal::Invalid));
+    assert_eq!(fx.files.check_signature(&id, "1800000060001", &sig), Err(UrlRefusal::Invalid));
+    assert_eq!(fx.files.check_signature(&id, "+1800000060000", &sig), Err(UrlRefusal::Invalid));
+    assert_eq!(fx.files.check_signature(&id, "01800000060000", &sig), Err(UrlRefusal::Invalid));
+    assert_eq!(fx.files.check_signature(&id, " 1800000060000", &sig), Err(UrlRefusal::Invalid));
+    let last = if sig.ends_with('A') { 'B' } else { 'A' };
+    let changed = format!("{}{last}", &sig[..42]);
+    assert_eq!(fx.files.check_signature(&id, exp, &changed), Err(UrlRefusal::Invalid));
+    assert_eq!(fx.files.check_signature(&id, exp, &sig[..42]), Err(UrlRefusal::Invalid));
+    assert_eq!(fx.files.check_signature(&id, exp, &format!("{sig}A")), Err(UrlRefusal::Invalid));
+    assert_eq!(fx.files.check_signature("../x", exp, &sig), Err(UrlRefusal::Invalid));
+
+    // A key with other bytes, on a second service over the same database, refuses the URL of the first.
+    let second = Files::open(&fx.root, fx.db.clone(), Arc::new(Keyed(8)), limits(), "https://a.example".into()).unwrap();
+    assert_eq!(second.check_signature(&id, exp, &sig), Err(UrlRefusal::Invalid));
+
+    // The end of the URL is reached: the true URL is expired, a changed one is still invalid.
+    fx.clock.advance(Duration::from_secs(60));
+    assert_eq!(fx.files.check_signature(&id, exp, &sig), Err(UrlRefusal::Expired));
+    assert_eq!(fx.files.check_signature(&id, "1800000060001", &sig), Err(UrlRefusal::Invalid));
 }

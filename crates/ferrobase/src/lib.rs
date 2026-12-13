@@ -12,6 +12,7 @@ pub mod config_command;
 pub mod core_package;
 pub mod data_command;
 pub mod dev;
+pub mod files_http;
 pub mod fingerprint_command;
 pub mod hermesc;
 mod http;
