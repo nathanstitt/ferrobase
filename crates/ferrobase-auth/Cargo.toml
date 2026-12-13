@@ -9,7 +9,7 @@ publish = false
 [features]
 # The test helpers of the auth crate (a test server with a clock that the test moves), for its tests and the tests of
 # the crates that serve it. Later tasks add to it.
-test-support = ["dep:tempfile", "dep:ferrobase-migrate", "dep:futures-util", "ferrobase-sync/test-support", "ferrobase-data/test-support"]
+test-support = ["dep:tempfile", "dep:ferrobase-migrate", "dep:futures-util", "ferrobase-sync/test-support", "ferrobase-data/test-support", "ferrobase-config/test-support"]
 # The test route `POST /api/auth/_test/echo` of the test server (`TestAuth`), for the tests of the HTTP layer. Only the
 # tests of this crate turn it on. The router of the binary never has the route, and the binary `ferrobase-test` is
 # never built with this feature.
@@ -17,6 +17,8 @@ test-routes = ["test-support"]
 
 [dependencies]
 ferrobase-data = { path = "../ferrobase-data" }
+# The env values and the registry of keys.
+ferrobase-config = { path = "../ferrobase-config" }
 # The timer (`Timer`) and the hub, whose list of allowed origins the HTTP guard shares with the WebSocket upgrade.
 ferrobase-sync = { path = "../ferrobase-sync" }
 rusqlite.workspace = true

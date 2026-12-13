@@ -787,3 +787,14 @@ fn no_document_names_the_thin_slices_hooks() {
     }
     assert!(seen > 0, "the repository has no document");
 }
+
+/// The part "Configuration" of README.md names the file, its flag, the order of the sources and the secret command.
+#[test]
+fn the_readme_has_a_configuration_section() {
+    let readme = std::fs::read_to_string(Path::new(ROOT).join("README.md")).unwrap();
+    let (_, after) = readme.split_once("\n## Configuration\n").expect("README.md has a section \"Configuration\"");
+    let section = after.split("\n## ").next().unwrap_or(after);
+    for needle in ["ferrobase.toml", "--config", "config show", "config secret set", "FERROBASE_SERVER_CODE_WRITE_RUNTIMES"] {
+        assert!(section.contains(needle), "the section \"Configuration\" does not name {needle}");
+    }
+}

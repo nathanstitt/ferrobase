@@ -850,7 +850,8 @@ pub fn key_rotate_master(auth: &Auth, actor: &Actor, env_key: Option<Zeroizing<[
             } else {
                 crate::secrets::remove_new_key_file(&data);
             }
-            return Err(storage(error));
+            // Not the wrapper of the sessions: the message can name the `_secrets` row that stopped the rotation.
+            return Err(AuthError::storage(format!("the master key rotation did not commit: {error}")));
         }
     };
     if to_env {
@@ -869,7 +870,7 @@ pub fn key_rotate_master(auth: &Auth, actor: &Actor, env_key: Option<Zeroizing<[
 
 /// `ferrobase auth reset-secrets` (spec 10), for a lost master key, with no server: the caller holds the lock of the
 /// data directory and opened `db` with `install`. A new master key and a new signing key; the rows of each keyed table
-/// (TOTP enrolments, provider secrets, open provider flows, pending steps, OTP codes) and each recovery code are
+/// (TOTP enrolments, provider secrets, stored configuration secrets, open provider flows, pending steps, OTP codes) and each recovery code are
 /// deleted; each live session ends (`secrets_reset`), and the secrets of each session row are erased; the event
 /// `secrets.reset`. The key file is written with the order of a rotation: `secret.key.new`, the commit, the rename.
 ///
@@ -878,7 +879,7 @@ pub fn key_rotate_master(auth: &Auth, actor: &Actor, env_key: Option<Zeroizing<[
 /// `invalid_request` when `secret.key` holds a key that fits the check value (review 12, item 8: the key is not lost),
 /// or holds the marker of a rotation with `--to-env` (review 13, item 2: the key is in `FERROBASE_SECRET_KEY`);
 /// `storage` when the database or a file cannot be written. Nothing changes then.
-pub fn reset_secrets(data: &Path, db: &Database, clock: &dyn Clock) -> AuthResult<()> {
+pub fn reset_secrets(data: &Path, db: &Database, clock: &dyn Clock) -> AuthResult<Vec<String>> {
     if crate::secrets::key_file_is_env_marker(data) {
         return Err(invalid_request(
             "secret.key holds the marker of a rotation with --to-env: the master key is not lost, it is in the variable \
@@ -900,6 +901,9 @@ pub fn reset_secrets(data: &Path, db: &Database, clock: &dyn Clock) -> AuthResul
     let actor = Actor::Cli { uid: crate::control::own_uid() };
     let committed = db.system_write(Vec::new(), move |tx| {
         let failed = |error: AuthError| WriteError::Storage(error.message);
+        // The keys only, never a value; read in this transaction, before the delete.
+        let keys: Vec<String> =
+            tx.prepare("SELECT key FROM _secrets ORDER BY key")?.query_map([], |row| row.get(0))?.collect::<rusqlite::Result<_>>()?;
         for table in crate::secrets::KEYED_TABLES {
             // The table name is a constant of the secrets module.
             tx.execute(&format!("DELETE FROM \"{table}\""), [])?;
@@ -910,15 +914,19 @@ pub fn reset_secrets(data: &Path, db: &Database, clock: &dyn Clock) -> AuthResul
         tx.execute("UPDATE _sessions SET grace_pair = NULL, family_key = NULL WHERE grace_pair IS NOT NULL OR family_key IS NOT NULL", [])?;
         tx.execute("DELETE FROM _meta WHERE key = 'auth_key_check'", [])?;
         sealed_by.binding().write(tx).map_err(|error| WriteError::Storage(error.to_string()))?;
-        note(tx, "secrets.reset", None, &actor, now, json!({"kid": kid, "sessionsEnded": ended}))
+        note(tx, "secrets.reset", None, &actor, now, json!({"kid": kid, "sessionsEnded": ended, "secretsDeleted": keys}))?;
+        Ok(keys)
     });
-    if let Err(error) = committed {
-        crate::secrets::remove_new_key_file(data);
-        return Err(storage(error));
-    }
+    let deleted = match committed {
+        Ok((_, keys)) => keys,
+        Err(error) => {
+            crate::secrets::remove_new_key_file(data);
+            return Err(storage(error));
+        }
+    };
     crate::secrets::install_new_key_file(data)?;
-    tracing::info!("reset the secrets: a new master key and a new signing key");
-    Ok(())
+    tracing::info!(secrets = deleted.len(), "reset the secrets: a new master key and a new signing key");
+    Ok(deleted)
 }
 
 /// `events.list`: the rows of `_auth_events` that the filter takes, newest first.

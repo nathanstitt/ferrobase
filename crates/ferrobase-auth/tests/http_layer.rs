@@ -14,7 +14,7 @@ use ferrobase_auth::{
         ROUTES, RouteAuth,
         address::{client_address, limit_key, stored},
     },
-    settings::{AuthSettings, Sources},
+    settings::AuthSettings,
     test_support::{SettingsPatch, TestAuth},
     throttle::{LimitClass, MAX_KEYS, Throttle, ThrottleKey},
 };
@@ -255,12 +255,12 @@ async fn class_g() {
 }
 
 fn settings() -> AuthSettings {
-    let sources = Sources {
+    let layers = ferrobase_config::Layers {
         flags: vec![("http.publicUrl".into(), "https://app.example.test".into())],
-        env: ferrobase_auth::secrets::EnvValues::new(Default::default(), Default::default()),
-        package_json: Value::Null,
+        flag_names: AuthSettings::flag_names(),
+        ..Default::default()
     };
-    AuthSettings::load(&sources).expect("settings")
+    AuthSettings::load(&layers, &AuthSettings::test_registry()).expect("settings")
 }
 
 fn throttle(clock: &TestClock) -> Throttle {

@@ -502,12 +502,12 @@ async fn rotate_master_rewraps_totp() {
 }
 
 /// Plan Task 32 `rotate_master_rewraps_provider_secret`: a client secret stored before `key.rotate_master` opens with
-/// the new key after it, on the same process and after a restart. `WRAPPED` has 6 rows (Task 33 adds the verifiers of
-/// the provider flows): the plan's counts were written before the family keys of the sessions joined the list (the
-/// ruling after Task 12).
+/// the new key after it, on the same process and after a restart. `WRAPPED` has 7 rows (the last one is `_secrets`, Task 8 of
+/// 1e-1): the plan's counts were written before the family keys of the sessions joined the list (the ruling after
+/// Task 12).
 #[tokio::test]
 async fn rotate_master_rewraps_provider_secret() {
-    assert_eq!(WRAPPED.len(), 6);
+    assert_eq!(WRAPPED.len(), 7);
     let provider = WRAPPED.iter().find(|wrapped| wrapped.table == "_oauth_providers").expect("the provider secrets");
     assert_eq!((provider.key_column, provider.value_column, provider.label), ("id", "client_secret", WrapLabel::Oauth));
     let auth = TestAuth::start(SettingsPatch::default()).await;

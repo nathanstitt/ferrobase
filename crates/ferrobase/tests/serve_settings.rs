@@ -1,0 +1,308 @@
+//! The keys of `serve` and the configuration file (Task 6 of part 1e-1): library tests, no server.
+use std::os::unix::fs::PermissionsExt as _;
+
+use ferrobase::{
+    AuthStart,
+    serve_settings::{self, ServeGiven},
+};
+
+/// A start whose data directory holds `ferrobase.toml` with `text`.
+fn config(dir: &std::path::Path, text: &str) -> AuthStart {
+    let path = dir.join("ferrobase.toml");
+    std::fs::write(&path, text).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    AuthStart { flags: vec![("http.publicUrl".into(), "https://a.example".into())], env_file: None, config: None, ..Default::default() }
+}
+
+#[test]
+fn s1_the_file_sets_serve_and_server_code_and_a_flag_wins() {
+    let dir = tempfile::tempdir().unwrap();
+    let start = config(
+        dir.path(),
+        "[http]\nport = 9001\nsourceMaps = true\n[serverCode]\nwriteRuntimes = 3\nsharedThreads = 1\n[retention]\ntombstoneDays = 30\n",
+    );
+    let registry = serve_settings::registry().unwrap();
+    let layers = serve_settings::layers(dir.path(), None, None, &start).unwrap();
+    let values = serve_settings::resolve(&ServeGiven::default(), &layers, &registry).unwrap();
+    assert_eq!(values.port, 9001);
+    assert!(values.source_maps);
+    assert_eq!(values.retention.tombstones, std::time::Duration::from_secs(30 * 24 * 3600));
+    let mut flags = ferrobase::ServerCodeFlags::default();
+    let filled = flags.fill_from(&layers, &registry).unwrap();
+    let code = flags.settings_with_sources(&filled).unwrap();
+    assert_eq!((code.write_runtimes, code.shared_threads), (3, 1));
+    let given = ServeGiven { port: Some(9100), ..ServeGiven::default() };
+    assert_eq!(serve_settings::resolve(&given, &layers, &registry).unwrap().port, 9100);
+    let prebuilt = ServeGiven { prebuilt: true, ..ServeGiven::default() };
+    let error = format!("{:#}", serve_settings::resolve(&prebuilt, &layers, &registry).err().unwrap());
+    assert!(error.contains("http.sourceMaps") && error.contains("--prebuilt") && error.contains("ferrobase.toml"), "{error}");
+}
+
+#[test]
+fn s2_a_wrong_value_names_the_key_and_the_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let start = config(dir.path(), "[serverCode]\nwriteRuntimes = 0\n");
+    let registry = serve_settings::registry().unwrap();
+    let layers = serve_settings::layers(dir.path(), None, None, &start).unwrap();
+    let mut flags = ferrobase::ServerCodeFlags::default();
+    let error = format!("{:#}", flags.fill_from(&layers, &registry).err().unwrap());
+    assert!(error.contains("serverCode.writeRuntimes") && error.contains("ferrobase.toml"), "{error}");
+    let start = config(dir.path(), "[serverCode]\njobRetryBaseMs = 5000\njobRetryMaxMs = 1000\n");
+    let layers = serve_settings::layers(dir.path(), None, None, &start).unwrap();
+    let mut flags = ferrobase::ServerCodeFlags::default();
+    let filled = flags.fill_from(&layers, &registry).unwrap();
+    let error = format!("{:#}", flags.settings_with_sources(&filled).err().unwrap());
+    assert!(error.contains("--job-retry-base-ms") && error.contains("(from ") && error.contains("ferrobase.toml"), "{error}");
+    // The twin: `settings()` has no source, so the same values give the message of today.
+    let plain = format!("{:#}", flags.settings().err().unwrap());
+    assert!(plain.contains("--job-retry-base-ms") && !plain.contains("(from "), "{plain}");
+}
+
+#[test]
+fn s3_the_registry_holds_each_flag_of_serve_once() {
+    let registry = serve_settings::registry().unwrap();
+    let keys: Vec<_> = registry.keys().map(|spec| spec.key).collect();
+    assert_eq!(keys.iter().filter(|key| key.starts_with("serverCode.")).count(), 26);
+    assert_eq!(keys.iter().filter(|key| key.starts_with("routes.") || key.starts_with("fetch.")).count(), 8);
+    assert_eq!(keys.len(), 44 + 26 + 8 + 9);
+    assert!(registry.spec("serverCode.jobRetryBaseMs").is_some());
+    assert_eq!(registry.secret_keys().count(), 0, "the shipped registry has no test key");
+}
+
+#[test]
+fn s4_an_env_typo_of_server_code_stops_and_the_env_wins_over_the_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let start = config(dir.path(), "[serverCode]\nhookDepth = 4\n");
+    let registry = serve_settings::registry().unwrap();
+    let mut layers = serve_settings::layers(dir.path(), None, None, &start).unwrap();
+    layers.env =
+        ferrobase_config::EnvValues::new([("FERROBASE_SERVER_CODE_HOOK_DEPTH".to_string(), "6".to_string())].into(), Default::default());
+    layers.check(&registry).unwrap();
+    let mut flags = ferrobase::ServerCodeFlags::default();
+    let filled = flags.fill_from(&layers, &registry).unwrap();
+    assert_eq!(flags.settings_with_sources(&filled).unwrap().hook_depth, 6);
+    layers.env =
+        ferrobase_config::EnvValues::new([("FERROBASE_SERVER_CODE_HOOK_DEPT".to_string(), "6".to_string())].into(), Default::default());
+    assert!(layers.check(&registry).err().unwrap().message.contains("FERROBASE_SERVER_CODE_HOOK_DEPT"));
+}
+
+#[test]
+fn s6_a_set_flag_is_named_as_set_and_a_named_flag_as_itself() {
+    let dir = tempfile::tempdir().unwrap();
+    let registry = serve_settings::registry().unwrap();
+    let load = |start: &AuthStart| {
+        let layers = serve_settings::layers(dir.path(), None, None, start).unwrap();
+        ferrobase_auth::settings::AuthSettings::load(&layers, &registry).err().unwrap().message
+    };
+    let named = AuthStart { flags: vec![("http.publicUrl".into(), "nope".into())], ..Default::default() };
+    let message = load(&named);
+    assert!(message.contains("the flag --public-url"), "{message}");
+    let set = AuthStart { set: vec![("http.publicUrl".into(), "nope".into())], ..Default::default() };
+    let message = load(&set);
+    assert!(message.contains("the flag --set http.publicUrl") && !message.contains("the flag --public-url"), "{message}");
+    let both = AuthStart {
+        flags: vec![("http.publicUrl".into(), "https://a.example".into())],
+        set: vec![("http.publicUrl".into(), "https://b.example".into())],
+        ..Default::default()
+    };
+    let message = load(&both);
+    assert!(message.contains("http.publicUrl") && message.contains("more than one time"), "{message}");
+}
+
+/// I2: the 1c refusal of a secret (its text) runs through `serve_settings::check`, which `serve` calls first.
+#[test]
+fn s8_a_secret_in_a_flag_or_the_file_has_the_text_of_a_secret() {
+    let dir = tempfile::tempdir().unwrap();
+    let registry = serve_settings::registry().unwrap();
+    let key = "auth.providers.google.clientSecret";
+    let marker = "fb-marker-client-secret-7c22";
+    let named = AuthStart { flags: vec![(key.into(), marker.into())], ..Default::default() };
+    let set = AuthStart { set: vec![(key.into(), marker.into())], ..Default::default() };
+    for start in [named, set] {
+        let layers = serve_settings::layers(dir.path(), None, None, &start).unwrap();
+        let message = serve_settings::check(&layers, &registry).err().unwrap().to_string();
+        assert!(message.contains("is a secret") && message.contains(key) && !message.contains(marker), "{message}");
+    }
+    let start = config(dir.path(), &format!("[auth.providers.google]\nclientSecret = \"{marker}\"\n"));
+    let layers = serve_settings::layers(dir.path(), None, None, &start).unwrap();
+    let message = serve_settings::check(&layers, &registry).err().unwrap().to_string();
+    assert!(message.contains("is a secret") && message.contains(key) && message.contains("ferrobase.toml"), "{message}");
+    assert!(!message.contains(marker), "{message}");
+    // The twin: a layer with no secret passes.
+    let clean = AuthStart { no_config: true, ..AuthStart::default() };
+    serve_settings::check(&serve_settings::layers(dir.path(), None, None, &clean).unwrap(), &registry).unwrap();
+}
+
+/// A `ServerCodeFlags` of the command line `--<flag> 1` for each flag.
+/// A value that the flag takes: 1, and a range for the list of `--fetch-allow-cidr`.
+fn value_of_flag(flag: &str) -> &'static str {
+    if flag == "fetch-allow-cidr" { "10.0.0.0/8" } else { "1" }
+}
+
+fn all_flags_given() -> ferrobase::ServerCodeFlags {
+    use clap::{Args as _, FromArgMatches as _};
+    let command = ferrobase::ServerCodeFlags::augment_args(clap::Command::new("t"));
+    let flags: Vec<String> = command.get_arguments().filter_map(|arg| arg.get_long().map(str::to_string)).collect();
+    let mut args = vec!["t".to_string()];
+    for flag in flags {
+        args.push(format!("--{flag}"));
+        args.push(value_of_flag(&flag).to_string());
+    }
+    let matches = command.try_get_matches_from(args).unwrap();
+    ferrobase::ServerCodeFlags::from_arg_matches(&matches).unwrap()
+}
+
+/// I3 (ruling 40): a named flag and `--set` of the same key are refused, for a flag of serve and one of server code.
+#[test]
+fn s9_a_named_flag_and_set_of_one_key_are_refused() {
+    let set = |key: &str| vec![(key.to_string(), "10".to_string())];
+    let none = ferrobase::ServerCodeFlags::default();
+    let given = ServeGiven { port: Some(9), ..ServeGiven::default() };
+    let message = serve_settings::refuse_doubled(&given, &none, &set("http.port")).err().unwrap().to_string();
+    assert!(message.contains("http.port") && message.contains("--port") && message.contains("more than one time"), "{message}");
+    let code = ferrobase::ServerCodeFlags { write_runtimes: Some(3), ..Default::default() };
+    let message =
+        serve_settings::refuse_doubled(&ServeGiven::default(), &code, &set("serverCode.writeRuntimes")).err().unwrap().to_string();
+    assert!(message.contains("serverCode.writeRuntimes") && message.contains("--write-runtimes"), "{message}");
+    // The twins: a `--set` with no flag of its key, and a flag with no `--set`.
+    serve_settings::refuse_doubled(&given, &code, &set("sync.maxConnections")).unwrap();
+    serve_settings::refuse_doubled(&given, &code, &[]).unwrap();
+    let origin = ServeGiven { allow_origin: vec!["https://a.example".into()], ..ServeGiven::default() };
+    assert!(serve_settings::refuse_doubled(&origin, &none, &set("http.allowOrigin")).is_err(), "a list key is counted too");
+    // Each flag of server code is counted.
+    let all = all_flags_given();
+    for spec in ferrobase::ServerCodeSettings::KEYS {
+        assert!(serve_settings::refuse_doubled(&ServeGiven::default(), &all, &set(spec.key)).is_err(), "{}", spec.key);
+    }
+}
+
+/// Minor 6: each key of the `fill!` lines is in `KEYS`, and the layers fill its flag; `given_keys` has the same keys.
+#[test]
+fn s10_each_server_code_key_is_filled_and_counted() {
+    let registry = serve_settings::registry().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let names = ferrobase::ServerCodeSettings::flag_names();
+    for spec in ferrobase::ServerCodeSettings::KEYS {
+        let mut layers = serve_settings::layers(dir.path(), None, None, &AuthStart::default()).unwrap();
+        let env = ferrobase_auth::settings::AuthSettings::env_name(spec.key);
+        let value = if spec.repeat { "10.0.0.0/8" } else { "1" };
+        layers.env = ferrobase_config::EnvValues::new([(env, value.to_string())].into(), Default::default());
+        let mut flags = ferrobase::ServerCodeFlags::default();
+        let filled = flags.fill_from(&layers, &registry).unwrap();
+        assert_eq!(filled.0.keys().copied().collect::<Vec<_>>(), [names[spec.key].as_str()], "{}", spec.key);
+        assert_eq!(flags.given_keys(), [spec.key], "{}", spec.key);
+    }
+    let mut keys = all_flags_given().given_keys();
+    keys.sort_unstable();
+    let mut expected: Vec<&str> = ferrobase::ServerCodeSettings::KEYS.iter().map(|spec| spec.key).collect();
+    expected.sort_unstable();
+    assert_eq!(keys, expected);
+}
+
+/// I1 (ruling 12): `dev` reads no file, and refuses a `--set` of a key that it does not use.
+#[test]
+fn s11_dev_reads_no_configuration_file_and_refuses_the_keys_of_serve() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut start = config(dir.path(), "[http]\nport = 9001\n");
+    assert!(serve_settings::layers(dir.path(), None, None, &start).unwrap().file.is_some(), "the twin: serve finds the file");
+    start.no_config = true;
+    assert!(serve_settings::layers(dir.path(), None, None, &start).unwrap().file.is_none());
+    start.config = Some(dir.path().join("ferrobase.toml"));
+    assert!(serve_settings::layers(dir.path(), None, None, &start).unwrap().file.is_none(), "also with a given path");
+    let registry = serve_settings::dev_registry().unwrap();
+    let set = AuthStart { set: vec![("sync.maxConnections".into(), "5".into())], no_config: true, ..Default::default() };
+    let layers = serve_settings::layers(dir.path(), None, None, &set).unwrap();
+    let message = layers.check(&registry).err().unwrap().message;
+    assert!(message.contains("sync.maxConnections"), "{message}");
+    let auth = AuthStart { set: vec![("auth.otp.enabled".into(), "true".into())], no_config: true, ..Default::default() };
+    serve_settings::layers(dir.path(), None, None, &auth).unwrap().check(&registry).unwrap();
+}
+
+/// Final review M1: `dev` starts when the env names of the keys of `serve` are set (a shell that is set up for `serve`),
+/// and it still stops for a name of a section that is no key at all.
+#[test]
+fn s12_dev_ignores_the_env_names_of_the_keys_of_serve() {
+    let dir = tempfile::tempdir().unwrap();
+    let registry = serve_settings::dev_registry().unwrap();
+    let write_env = |text: &str| {
+        let path = dir.path().join(".env");
+        std::fs::write(&path, text).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    };
+    let start = AuthStart { no_config: true, ..Default::default() };
+    let serve_only: Vec<&str> = serve_settings::SERVE_KEYS
+        .iter()
+        .chain(ferrobase::ServerCodeSettings::KEYS)
+        .map(|spec| spec.key)
+        .filter(|key| registry.spec(key).is_none())
+        .collect();
+    assert!(serve_only.contains(&"http.port") && serve_only.contains(&"sync.maxConnections"), "{serve_only:?}");
+    let names: String = serve_only.iter().map(|key| format!("{}=1\n", ferrobase_config::Registry::env_name(key))).collect();
+    write_env(&names);
+    serve_settings::layers(dir.path(), None, None, &start).unwrap().check(&registry).unwrap();
+    // The twin: a name of the section `http` that is no key stops.
+    write_env("FERROBASE_HTTP_NOT_A_KEY=1\n");
+    let message = serve_settings::layers(dir.path(), None, None, &start).unwrap().check(&registry).err().unwrap().message;
+    assert!(message.contains("FERROBASE_HTTP_NOT_A_KEY"), "{message}");
+}
+
+#[test]
+fn s7_each_flag_of_server_code_is_a_key() {
+    use clap::Args as _;
+    let command = ferrobase::ServerCodeFlags::augment_args(clap::Command::new("t"));
+    let flags: Vec<String> = command.get_arguments().filter_map(|arg| arg.get_long().map(str::to_string)).collect();
+    assert!(!flags.is_empty());
+    let registry = serve_settings::registry().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let layers = serve_settings::layers(dir.path(), None, None, &AuthStart::default()).unwrap();
+    for flag in &flags {
+        assert!(layers.flag_names.values().any(|named| named == &format!("--{flag}")), "--{flag} has no key");
+    }
+    for spec in ferrobase::ServerCodeSettings::KEYS {
+        assert!(registry.spec(spec.key).is_some());
+        assert!(
+            layers.flag_names.get(spec.key).is_some_and(|named| flags.iter().any(|flag| named == &format!("--{flag}"))),
+            "{} has no flag",
+            spec.key
+        );
+    }
+}
+
+/// The keys of routes and of `fetch` reach the settings of server code from the configuration file; the flag wins, and
+/// a range that opens every address is refused as it is for the flag.
+#[test]
+fn s13_the_routes_and_fetch_keys_of_the_file_reach_the_server_code_settings() {
+    let dir = tempfile::tempdir().unwrap();
+    let registry = serve_settings::registry().unwrap();
+    let text = "[serverCode]\nmigrationStepLimitMs = 1234\n[routes]\ncalls = 7\nwaitMs = 250\nbodyLimitMb = 3\n\
+                [fetch]\nallowCidr = [\"10.0.0.0/8\", \"192.168.1.0/24\"]\ncalls = 2\n";
+    let layers = serve_settings::layers(dir.path(), None, None, &config(dir.path(), text)).unwrap();
+    serve_settings::check(&layers, &registry).unwrap();
+    let mut flags = ferrobase::ServerCodeFlags::default();
+    let filled = flags.fill_from(&layers, &registry).unwrap();
+    let code = flags.settings_with_sources(&filled).unwrap();
+    assert_eq!(code.migration_step_limit, std::time::Duration::from_millis(1234));
+    assert_eq!((code.route_calls, code.route_wait, code.route_body_limit_mb), (7, std::time::Duration::from_millis(250), 3));
+    assert_eq!(code.fetch_calls, 2);
+    let ranges: Vec<String> = code.fetch_allow_cidr.iter().map(ToString::to_string).collect();
+    assert_eq!(ranges, ["10.0.0.0/8", "192.168.1.0/24"]);
+    // The twin: a flag wins over the file.
+    let mut flags = ferrobase::ServerCodeFlags::default();
+    flags.routes.route_calls = Some(9);
+    flags.routes.fetch_allow_cidr = vec!["172.16.0.0/12".parse().unwrap()];
+    let filled = flags.fill_from(&layers, &registry).unwrap();
+    let code = flags.settings_with_sources(&filled).unwrap();
+    assert_eq!(code.route_calls, 9);
+    assert_eq!(code.fetch_allow_cidr.iter().map(ToString::to_string).collect::<Vec<_>>(), ["172.16.0.0/12"]);
+    // A range of every address and a value above the largest value stop, with the key and the file.
+    let open = config(dir.path(), "[fetch]\nallowCidr = [\"0.0.0.0/0\"]\n");
+    let layers = serve_settings::layers(dir.path(), None, None, &open).unwrap();
+    let error = format!("{:#}", ferrobase::ServerCodeFlags::default().fill_from(&layers, &registry).err().unwrap());
+    assert!(error.contains("fetch.allowCidr") && error.contains("ferrobase.toml"), "{error}");
+    let high = config(dir.path(), "[routes]\nwaitMs = 600000\n");
+    let layers = serve_settings::layers(dir.path(), None, None, &high).unwrap();
+    let mut flags = ferrobase::ServerCodeFlags::default();
+    let filled = flags.fill_from(&layers, &registry).unwrap();
+    let error = format!("{:#}", flags.settings_with_sources(&filled).err().unwrap());
+    assert!(error.contains("--route-wait-ms") && error.contains("largest"), "{error}");
+}

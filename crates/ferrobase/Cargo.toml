@@ -11,12 +11,23 @@ license.workspace = true
 # Also the hidden test flags of `serve` (`--test-hold-start`, `--test-kill-writer`), and the test hooks of the binary,
 # which the tests of the binary turn on by environment variables (`test_hooks`). A release build has none of them: the
 # tests of this crate turn the feature on through the dev-dependency on the crate itself.
-test-support = ["ferrobase-auth/test-support", "ferrobase-data/test-support", "ferrobase-build/test-support", "ferrobase-js/test-support"]
+test-support = [
+    "ferrobase-auth/test-support",
+    "ferrobase-data/test-support",
+    "ferrobase-build/test-support",
+    "ferrobase-js/test-support",
+    "ferrobase-config/test-support",
+]
 
 # The binary `ferrobase` is `src/main.rs`.
 [[bin]]
 name = "ferrobase-test"
 path = "src/test_main.rs"
+required-features = ["test-support"]
+
+# It runs `ferrobase-test config`, which has the test key `probe.secret`.
+[[test]]
+name = "config_secret_cli"
 required-features = ["test-support"]
 
 [dependencies]
@@ -47,6 +58,8 @@ ferrobase-sync = { path = "../ferrobase-sync" }
 ferrobase-build = { path = "../ferrobase-build" }
 ferrobase-migrate = { path = "../ferrobase-migrate" }
 ferrobase-auth = { path = "../ferrobase-auth" }
+# The layers of the settings and the registry of their keys.
+ferrobase-config = { path = "../ferrobase-config" }
 rusqlite.workspace = true
 # `--fetch-allow-cidr`: the type of the ranges of the flag.
 ipnet.workspace = true

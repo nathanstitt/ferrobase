@@ -343,14 +343,14 @@ async fn control_bad_requests() {
     let before = snapshot(&auth);
     let set = br#"{"v":1,"op":"settings.set","args":{"key":"requireMfa","value":true}}"#;
     let mut long = Vec::from(&br#"{"v":1,"op":"ping","args":{"pad":""#[..]);
-    long.extend(std::iter::repeat_n(b'x', 65 * 1024));
+    long.extend(std::iter::repeat_n(b'x', ferrobase_auth::control::MAX_LINE));
     long.extend_from_slice(b"\"}}\n");
     let cases: Vec<(&str, Vec<u8>, &str)> = vec![
         ("no JSON", b"not json\n".to_vec(), "invalid_request"),
         ("two lines", [&set[..], b"\n", &set[..], b"\n"].concat(), "invalid_request"),
         ("an unknown op", b"{\"v\":1,\"op\":\"user.explode\",\"args\":{}}\n".to_vec(), "unknown_op"),
         ("v 2", [&br#"{"v":2,"op":"settings.set","args":{"key":"requireMfa","value":true}}"#[..], b"\n"].concat(), "unsupported_version"),
-        ("a line of 65 KiB", long, "too_large"),
+        ("a line over the limit", long, "too_large"),
         ("no v", b"{\"op\":\"ping\"}\n".to_vec(), "invalid_request"),
         (
             "a key two times",
@@ -620,8 +620,11 @@ async fn control_ops_list() {
         "settings.get",
         "settings.set",
         "events.list",
+        "secret.set",
+        "secret.remove",
+        "secret.list",
     ];
-    assert_eq!(expected.len(), 19, "the ops of spec 26.2");
+    assert_eq!(expected.len(), 22, "the ops of spec 26.2");
     assert_eq!(OPS, expected);
     let auth = TestAuth::start(SettingsPatch::default()).await;
     for op in OPS {
@@ -900,6 +903,65 @@ async fn control_no_secret_in_logs() {
     for answer in [&refused, &set_provider, &refused_provider, &listed] {
         assert!(!answer.to_string().contains("MARK"), "a secret in the answer: {answer}");
     }
+}
+
+/// X5 (spec 5.7 `secret_change_is_seen`): a `secret.set` through the socket reaches the watch of the service, and neither
+/// the answer nor a log line holds the value; `secret.list` and `secret.remove` answer by the spec.
+#[tokio::test]
+async fn a_set_through_the_socket_is_seen() {
+    let lines = log_lines();
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    let marker = "fb-marker-socket-7c28";
+    let mut changes = auth.auth().secrets().changes();
+    let before = *changes.borrow_and_update();
+    let set = auth.control(&json!({"v": 1, "op": "secret.set", "args": {"key": "probe.secret", "value": marker}})).await;
+    assert_eq!(result(&set)["key"], "probe.secret", "{set}");
+    assert_eq!(set["result"]["source"], "database", "{set}");
+    tokio::time::timeout(ferrobase_sync::test_support::HANG_GUARD, changes.changed()).await.expect("the change arrives").expect("sender");
+    assert_eq!(*changes.borrow_and_update(), before + 1);
+    let (plain, _) = auth.auth().secrets().get(auth.auth(), "probe.secret").expect("a read").expect("a value");
+    assert_eq!(plain.as_str(), marker);
+    let listed = auth.control(&json!({"v": 1, "op": "secret.list"})).await;
+    let secrets = result(&listed)["secrets"].as_array().expect("a list");
+    assert!(secrets.iter().any(|entry| entry["key"] == "probe.secret" && entry["source"] == "database"), "{listed}");
+    // An unknown field and a missing value are refused, and the value of a refused request stays out of the answer.
+    let extra = auth.control(&json!({"v": 1, "op": "secret.set", "args": {"key": "probe.secret", "value": marker, "more": 1}})).await;
+    assert_eq!(error_code(&extra), "invalid_request");
+    let typo = auth.control(&json!({"v": 1, "op": "secret.set", "args": {"key": "probe.secrte", "value": marker}})).await;
+    assert_eq!(error_code(&typo), "invalid_request");
+    let removed = auth.control(&json!({"v": 1, "op": "secret.remove", "args": {"key": "probe.secret"}})).await;
+    assert_eq!(result(&removed), &json!({"removed": true}));
+    let logged = String::from_utf8(lines.0.lock().expect("lock").clone()).expect("text");
+    assert!(logged.contains("secret.set"), "the op is logged: {logged}");
+    assert!(!logged.contains(marker), "the value is in a log line");
+    for answer in [&set, &listed, &extra, &typo, &removed] {
+        assert!(!answer.to_string().contains(marker), "the value is in an answer: {answer}");
+    }
+    assert!(!format!("{:?}", auth.events()).contains(marker), "the value is in an event");
+}
+
+/// I1: a value of the largest size, and a value that escapes to the most bytes, pass through the socket and read back equal.
+#[tokio::test]
+async fn the_largest_values_pass_through_the_socket() {
+    use ferrobase_auth::config_secrets::MAX_SECRET_BYTES;
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    for value in ["a".repeat(MAX_SECRET_BYTES), "\u{1}".repeat(MAX_SECRET_BYTES), "\"".repeat(MAX_SECRET_BYTES), "\u{1}".repeat(12_000)] {
+        let set = auth.control(&json!({"v": 1, "op": "secret.set", "args": {"key": "probe.secret", "value": value}})).await;
+        assert_eq!(result(&set)["key"], "probe.secret", "{} bytes: {}", value.len(), set.to_string().chars().take(200).collect::<String>());
+        let (plain, _) = auth.auth().secrets().get(auth.auth(), "probe.secret").expect("a read").expect("a value");
+        assert!(plain.as_str() == value, "the value reads back equal ({} bytes)", value.len());
+    }
+}
+
+/// M8: the `Debug` of a request names no argument.
+#[test]
+fn a_request_debug_holds_no_value() {
+    let request: ferrobase_auth::control::ControlRequest =
+        serde_json::from_value(json!({"v": 1, "op": "secret.set", "args": {"key": "probe.secret", "value": "fb-marker-debug-7c31"}}))
+            .expect("a request");
+    let shown = format!("{request:?}");
+    assert!(!shown.contains("fb-marker-debug-7c31"), "{shown}");
+    assert!(shown.contains("secret.set"), "{shown}");
 }
 
 /// Fact B13 and plan Task 11, macOS only: the mode of the socket, `peer_cred`, and a path of the test's temporary

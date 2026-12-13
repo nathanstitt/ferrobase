@@ -196,7 +196,10 @@ async fn trim_ends_sessions_at_the_limits() {
 /// Review 10, item 1 (probe F1): a user deleted by raw SQL of server code: no refresh token of the user works at once
 /// (the trigger erases the family key, the hashes and the grace pair), and the trim ends each live session whose user is gone, so that
 /// its access tokens are refused through the ended-session set. (Task 15 ends them at the commit.)
-#[tokio::test]
+///
+/// The user-change worker also ends them. It is held before its write, so the trim is the path under test: else the
+/// worker can commit first, the trim finds no live session, and `whoami` runs before the worker fills the ended set.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_trim_ends_the_sessions_of_a_deleted_user() {
     let auth = TestAuth::start(SettingsPatch::default()).await;
     let user = auth.make_user("member").await;
@@ -205,11 +208,13 @@ async fn the_trim_ends_the_sessions_of_a_deleted_user() {
     let kept = auth.sign_in(&other).await;
     let rotated = auth.http().post("/api/auth/refresh", &json!({"refreshToken": signed.refresh_token})).await;
     assert_eq!(rotated.status, 200, "{rotated:?}");
+    let (reached, release) = auth.auth().hold_user_change_end();
     let id = user.id.clone();
     auth.database()
         .with_writer(move |conn| conn.execute("DELETE FROM users WHERE id = ?1", [id]))
         .expect("the writer")
         .expect("a raw delete");
+    tokio::task::spawn_blocking(move || reached.recv()).await.expect("the wait ends").expect("the worker reached its write");
     let replay = auth.http().post("/api/auth/refresh", &json!({"refreshToken": signed.refresh_token})).await;
     assert_eq!(code(&replay), "invalid_refresh", "the grace replay of a deleted user");
     let current = rotated.json()["refreshToken"].as_str().expect("refreshToken").to_string();
@@ -220,6 +225,10 @@ async fn the_trim_ends_the_sessions_of_a_deleted_user() {
     assert_eq!(code(&whoami(&auth, &access).await), "session_ended");
     assert_eq!(count(&auth, "SELECT count(*) FROM _sessions WHERE ended_reason = ?1", "deleted"), 1);
     assert_eq!(whoami(&auth, &kept.access_token).await.status, 200, "another user's session stays");
+    release.send(()).expect("the release");
+    auth.user_changes_settled().await;
+    assert_eq!(code(&whoami(&auth, &access).await), "session_ended", "the worker found the session ended");
+    assert_eq!(count(&auth, "SELECT count(*) FROM _sessions WHERE ended_reason = ?1", "deleted"), 1);
 }
 
 /// Spec 8 (D8): the uses of an access token are kept in memory; 20 requests in one minute write nothing; the timer of

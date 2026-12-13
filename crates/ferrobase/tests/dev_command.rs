@@ -770,6 +770,18 @@ fn a_lan_address_that_cannot_be_bound_is_a_start_failure() {
     assert!(output.stdout.is_empty(), "a server started: {}", String::from_utf8_lossy(&output.stdout));
 }
 
+/// Ruling 12: `dev` has no key of `serve`, so `--set` of one is refused and names the key.
+#[test]
+fn dev_refuses_a_set_of_a_key_of_serve() {
+    let (_dir, app, data) = dev_copy();
+    let mut command = dev_command(&app, &data);
+    command.args(["--set", "sync.maxConnections=5"]);
+    let output = finished(command);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("sync.maxConnections") && stderr.contains("does not exist"), "{stderr}");
+}
+
 #[test]
 fn the_help_of_native_says_what_it_does_and_has_no_experimental_label() {
     let output = finished(ferrobase(&["dev", "--help"]));

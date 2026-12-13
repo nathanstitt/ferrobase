@@ -1,0 +1,387 @@
+# Data core, part 1e: other services: design
+
+Date: 2026-12-12
+Status: design. Sub-part 1e-1 (configuration and secrets) is built (see section 5.8, "Changes made during the build"). The other sub-parts are not built. The plan of sub-part 1e-1 is `docs/plans/2026-12-12-services-1e-config.md`, with its facts in `docs/plans/2026-12-12-services-1e-config-facts.md`.
+Parent: `docs/specs/2026-11-30-ferrobase-design.md`, section 4 ("Other services"), section 6 ("Logging, debugging, and tests"), section 10 ("Operations") and the 1e row of section 12. Builds on part 1a, part 1c (`docs/specs/2026-12-10-auth-1c-design.md`: the `Mailer`, the master key, the HKDF labels, the private `_` tables, the settings reader, the control socket), part 3a (`docs/specs/2026-12-06-js-runtime-3-design.md`: jobs, `log`, the settings of section 13) and part 3b (`docs/plans/2026-12-12-js-runtime-3b.md`, rulings 29 and 33).
+
+The owner was away when this spec was written and asked for the design to be decided. Each decision is a ruling in section 12, with its reason and its cost. Section 13 lists the decisions that are hard to reverse. The owner can veto each ruling.
+
+## 1. Goal
+
+A deployment of Ferrobase sends mail, keeps files, sends push notifications, makes backups, gets its own TLS certificates, and delivers its logs, with no other service than an SMTP server, an optional S3 store, and the push services of Apple and Google. An operator sets the deployment in one configuration file and the environment. The credentials of these services are in the database, sealed with the master key.
+
+## 2. Not in part 1e
+
+| Item | Where it goes |
+|---|---|
+| Jobs, retries, cron | Part 3a (jobs) and part 3b (cron) |
+| A JS API for app secrets (`secrets.get` in server code) | Sub-project 4 (secrets for each package). 1e-1 keeps the names `app.*` free for it |
+| The admin API and its pages for files, backups, logs, push devices | Sub-project 7. 1e gives CLI commands and control-socket ops |
+| A native module that gets a push token on the phone | The app. 1e gives the route that takes a token, and a client helper |
+| Image transforms other than thumbnails (crop by hand, filters, formats) | Sub-project 6 (images) |
+| Inbound mail (IMAP, SMTP listener) | A package of sub-project 3c. 1e-8 gives it certificates |
+| A restore while the server runs | Later. 1e-6 restores to a stopped data directory |
+| Encryption of the database file at rest | Not in the design. The secrets in it are sealed (part 1c) |
+| The zero-downtime restart | Sub-project 7 |
+
+## 3. Terms
+
+| Term | Meaning |
+|---|---|
+| Key | The dotted name of one setting, such as `mail.smtp.host`. One key has one meaning in each source |
+| Source | A place that gives a value to a key: a flag, the process env, the `.env` file, the configuration file, `package.json`, the database (secrets only), or the default |
+| Configuration file | The TOML file of a deployment (`ferrobase.toml`) |
+| Secret key | A key whose value is a credential. It never comes from a flag, the configuration file or `package.json` |
+| Blob | The bytes of one file, named by their SHA-256 |
+| File | One row of `_files`: a blob with a name, a type and an owner. A record field holds the id of a file |
+| Store | The place of blobs: the local disk or an S3 bucket |
+| Backup set | One backup: a database copy, a manifest, and (for a scheduled backup) the blobs and the Yjs data |
+
+## 4. The sub-parts
+
+Each sub-part has its own plan, ships alone, and leaves a server that builds and passes its tests. The order follows the dependencies.
+
+| # | Sub-part | Contents | Depends on |
+|---|---|---|---|
+| 1e-1 | Configuration and secrets | The configuration file, one registry of keys for each setting of `serve`, the existing flags as names of keys, the table `_secrets`, `ferrobase config` | 1c |
+| 1e-2 | Files | The `file` field type, content-addressed blobs on the local disk, upload and download, signed URLs, the `files` primitive of server code | 1e-1; 3b for the primitive |
+| 1e-3 | Email | SMTP through `lettre` behind the `Mailer` of 1c, templates, the `mail` primitive of server code | 1e-1; 3a |
+| 1e-4 | Log delivery | The log database, the Sentry layer, the start of the subscriber after the settings | 1e-1 |
+| 1e-5 | S3 and thumbnails | The store trait with an S3 implementation, thumbnails of images | 1e-2 |
+| 1e-6 | Backups | The online backup to disk or S3, the backup before a migration, scheduled backups with blobs and Yjs data, restore | 1e-5; 3b (cron) |
+| 1e-7 | Push | The table `_push_devices`, APNs and FCM, the `push` primitive, the capture transport | 1e-1; 3a |
+| 1e-8 | TLS | The HTTPS listener of `serve`, ACME (TLS-ALPN-01 and HTTP-01), certificates for listeners | 1e-1 |
+
+Files go before email because part 3b waits for them (3b ruling 29). Log delivery comes before backups and push because their failures must reach Sentry.
+
+## 5. Sub-part 1e-1: configuration and secrets
+
+### 5.1 Contents
+
+- A new crate, `ferrobase-config`. It reads the configuration file, keeps the registry of keys, and gives each key its value and its source. It holds no setting of its own and depends on no other crate of the workspace.
+- Each setting of `serve` that an operator sets for a deployment becomes a key: the 44 keys of 1c (`http.*`, `auth.*`), the 25 limits of server code (`serverCode.*`), the sync limits (`sync.*`), the retention (`retention.*`), the WAL ceiling (`storage.walCeilingMb`), and `http.port`, `http.sourceMaps`, `http.allowOrigin`. Each existing flag stays, as a name of its key.
+- These stay flags only: `--app`, `--data`, `--prebuilt`, `--prebuilt-native`, `--native`, `--native-channel`, `--env-file`, `--config`, `--set`, `--allow-acl`, `--log-format`, and the hidden test flags. They name a run or a path, or they override a check, so a file must not hold them.
+- The table `_secrets` holds the secret keys of the services, sealed with the master key.
+- `ferrobase config show` prints each key, its value and its source; a secret key shows only its source. `ferrobase config secret set|list|remove` changes the secrets, through the control socket when a server runs, else directly (the rule of 1c section 26.1).
+- `ferrobase dev` reads no configuration file: a dev run comes from the app and the flags only.
+
+### 5.2 Sources and their order
+
+A key gets its value from the first source that has it:
+
+1. a flag (a named flag, or `--set <key>=<value>`);
+2. the process env;
+3. the `.env` file (1c section 24.1, with its rules);
+4. the configuration file;
+5. the app's `package.json`, key `"ferrobase"` (only the keys that 1c lets come from it: the app settings, never a deployment value);
+6. for a secret key only: the row of `_secrets`;
+7. the default.
+
+- A secret key comes only from 2, 3 or 6. A secret key in a flag, in the configuration file or in `package.json` stops the start, with a message that names the key, the env name and `ferrobase config secret set`.
+- The env name of a key is the 1c form: `FERROBASE_` and the parts in capitals with `_` between and `_` before each capital of a camel-case part (`serverCode.writeRuntimes` is `FERROBASE_SERVER_CODE_WRITE_RUNTIMES`).
+- A section is the first part of a key (`http`, `auth`, `serverCode`, `sync`, `retention`, `storage`; later `files`, `mail`, `log`, `backup`, `push`, `tls`). An env name that starts with the env prefix of a section and names no key stops the start. Other `FERROBASE_` names (`FERROBASE_SECRET_KEY`, `FERROBASE_PUBLIC_*` of the build, the test names) are not read by the registry.
+- A value changes at a restart. A secret changes at once (section 5.5).
+
+### 5.3 The configuration file
+
+- The path is `--config <path>`, else `<data>/ferrobase.toml` when it exists. With no file, the source is empty. A `--config` path that does not exist stops the start.
+- TOML 1.1 (`toml` 1.2.3 reads TOML 1.1; for example, an inline table can span lines). A table is a section; a dotted key is a key: `[serverCode] writeRuntimes = 4` and `serverCode.writeRuntimes = 4` are the same. Key names are the camel-case names of the registry.
+- A value has the TOML type of its key: an integer, a boolean, a string, or an array of strings. A string is also accepted for an integer key, as in the env.
+- A key whose value is JSON in the env (`http.csp`) is one TOML string that holds the same JSON. A TOML table below such a key (`[http.csp]`) is refused, with a message that names the key and says "give it as one JSON string" (ruling 36).
+- An unknown key, a wrong type and a secret key stop the start, with the path of the file and the key.
+- The file holds no secret, so its mode is not 0600. But another user must not change it: it can name a trusted proxy or an SMTP host. A file that another user owns (except root), or that the group or others can write, stops the start. A link is followed one time; a link to a link is refused. The target is opened with no wait (a FIFO cannot hold the start), and the checks are made on the open file, which must be a regular file. Messages name the path as it was given, not the path of the target.
+- At most 1 MiB. A file over the limit stops the start.
+
+### 5.4 The registry
+
+```rust
+pub enum Place { Start, Deployment, Secret }          // Start: also package.json; Deployment: never package.json
+pub struct KeySpec { pub key: &'static str, pub place: Place, pub repeat: bool }
+pub struct Registry { /* sections and keys */ }
+impl Registry {
+    pub fn new(keys: impl IntoIterator<Item = KeySpec>) -> Result<Registry, ConfigError>;   // one key once
+    pub fn allow_env_family(&mut self, prefix: &'static str, suffix: &'static str);       // the provider secrets of 1c
+    pub fn env_name(key: &str) -> String;
+}
+pub struct Layers { pub flags: Vec<(String, String)>, pub env: EnvValues, pub file: Option<ConfigFile>, pub package_json: serde_json::Value }
+impl Layers {
+    pub fn check(&self, registry: &Registry) -> Result<(), ConfigError>;          // unknown keys and names, secrets in a wrong source
+    pub fn raw(&self, registry: &Registry, key: &str) -> Option<(Raw, Source)>;   // sources 1 to 5; None for a secret key
+    pub fn secret_source(&self, registry: &Registry, key: &str) -> Option<Source>; // the env source of a secret key, no value
+}
+```
+
+- Each part of the server declares its keys in a `&'static [KeySpec]`: `AuthSettings::KEYS` (1c), `ServerCodeSettings::KEYS`, `SyncSettings::KEYS`, and in later sub-parts `FileSettings::KEYS` and the others. The binary builds one `Registry` from all of them. Two parts that declare one key stop the start.
+- The typed parse of a value stays with the part that owns the key. The registry gives the raw value and its source; the part gives a message that names the key and the source.
+- `EnvValues` and `EnvSource` move from `ferrobase_auth::secrets` to `ferrobase-config`; the auth crate exports them again under the old path.
+
+### 5.5 Secrets
+
+**Table.**
+
+| Table | Columns | Keys |
+|---|---|---|
+| `_secrets` | `key` (text: a registered secret key), `value` (blob: sealed), `updated_at`, `updated_by` (`cli` for each CLI actor, or a user id) | PK `key` |
+
+- The auth crate makes it with its other private tables (`ferrobase_auth::schema::install`), and it is in `PRIVATE_TABLES`: the guard of 1c section 5.5 denies each read and write of it outside the auth scope, so server code and rules never read it.
+- A value is sealed with XChaCha20-Poly1305 and the sub-key of the new HKDF label `ferrobase/1/wrap/config-secret`. The associated data is the table name and the key, so a value cannot move to another key.
+- `_secrets` is in `WRAPPED` (a master key rotation seals each value again) and in `KEYED_TABLES` (a data directory whose database has a secret does not get a new random master key, and `reset-secrets` deletes the rows and names the keys that it deleted).
+- Each write binds the master key (the `_meta('auth_key_check')` value of 1c), in its own transaction.
+- An event `secret.set` or `secret.removed` in `_auth_events`, with the key and the actor, never the value.
+
+**Service.**
+
+```rust
+pub struct Secrets { /* in ferrobase-auth */ }
+impl Secrets {
+    pub fn get(&self, key: &str) -> AuthResult<Option<(Zeroizing<String>, SecretSource)>>;   // env, then .env, then _secrets
+    pub fn set(&self, actor: &Actor, key: &str, value: Zeroizing<String>) -> AuthResult<()>;
+    pub fn remove(&self, actor: &Actor, key: &str) -> AuthResult<bool>;
+    pub fn list(&self) -> AuthResult<Vec<SecretView>>;                                       // key, source, updated_at, updated_by; no value
+    pub fn changes(&self) -> tokio::sync::watch::Receiver<u64>;                              // +1 at each set and remove
+}
+```
+
+- A key that is not a registered secret key is `invalid_request`: a typo does not store a value that nothing reads.
+- A value is 1 to 65 536 bytes of UTF-8 text with no NUL.
+- A secret from the env wins over the stored one, as for a provider client secret of 1c. `list` says when the env hides a stored value.
+- A service that holds a client (SMTP, S3, APNs, FCM, Sentry) watches `changes()` and makes its client again with the new value. So `secret set` through the socket has effect with no restart.
+- No log line, no span and no answer holds a value. `Debug` of each type that holds a value prints the key only.
+
+**Control-socket ops and CLI.**
+
+| Op | Args | Result |
+|---|---|---|
+| `secret.set` | `{key, value}` | `{key, source: "database", hiddenBy: null or "env" or ".env"}` |
+| `secret.remove` | `{key}` | `{removed}` |
+| `secret.list` | | `{secrets: [{key, source, updatedAt, updatedBy, hiddenBy}]}` |
+
+`ferrobase config secret set <key> (--value-stdin | --value-file <path>)`, `ferrobase config secret remove <key>`, `ferrobase config secret list`, each with `--data`, `--json`, `--config`, `--env-file`, and, for the direct path with no server, `--public-url` and `--app` (the direct path loads the settings of auth, which need the public URL; ruling 37). A value never comes from an argument. The CLI scrubs `value` from the request line as it scrubs `password` (1c).
+
+- **Reads change nothing (ruling 38).** `config show` and `config secret list` on the direct path make no file and no directory: they do not secure the data directory, load or make a master key, run migrations or call `install`. `secret list` opens `<data>/db` with a read-only connection (`query_only`) and reads the keys and times of `_secrets`, never a value. A missing database or table is an empty list.
+- In the JSON of the ops, a source is `"env"`, `".env"` or `"database"`.
+- Each value of a secret key reaches code only through `Secrets::get`. The layers of section 5.4 give no value of a secret key, only its source.
+
+### 5.6 Security rules
+
+- A secret is in memory only in `Zeroizing` types.
+- The configuration file is refused when another user can change it (section 5.3).
+- No new HTTP route in 1e-1.
+- The authority of the control socket is the authority of 1c (the data directory).
+
+### 5.7 Tests that matter
+
+| Property | Test | It fails when |
+|---|---|---|
+| The order of the sources | `sources_in_order`: one key with a value in each of the 5 sources; each removal of the first source shows the next | One source is read in the wrong place |
+| A secret is refused in a wrong source | `secret_in_wrong_source`: a secret key in a flag, the file and `package.json`; each stops the load and names the key | A credential can be in a file that is not private |
+| The file is checked | `config_file_rules`: a file that the group can write, of another owner, over 1 MiB, with an unknown key, with a wrong type: each stops the load with the path | A file that another user changes is read |
+| An unknown env name stops the start | `unknown_env_name`: `FERROBASE_SERVER_CODE_WRITE_RUNTIME` (a typo) stops it; `FERROBASE_PUBLIC_X` does not | A typo in a deployment is silent |
+| A secret is sealed | `secret_is_sealed`: after `set`, the row's bytes do not hold the value; a copy of the row to another key does not open | A value is stored in clear, or can move |
+| Server code cannot read secrets | `raw_sql_cannot_read_secrets`: a raw read of `_secrets` outside the auth scope is refused by the guard | The table is not in the guard |
+| A rotation keeps secrets | `rotate_master_key_keeps_secrets` | `_secrets` is not in `WRAPPED` |
+| A reset removes them | `reset_secrets_deletes_secrets` and `a_database_with_only_secrets_keeps_its_key` | `_secrets` is not in `KEYED_TABLES` |
+| A change reaches a watcher | `secret_change_is_seen`: a watcher gets a new generation after `set` through the socket | Services keep an old credential |
+| No value in a log | `secret_values_never_logged`: the log lines of a set, a get and a failure hold no value | A log leaks a credential |
+
+### 5.8 Changes made during the build
+
+Sub-part 1e-1 is built. The build changed these points of the text above.
+
+- **`Secrets` signatures.** Each method that reads or writes the database takes the `&Auth` of the server: `get(&self, auth, key)`, `set(&self, auth, actor, key, value)` (it gives the `SecretView` of the stored row, not `()`), `remove(&self, auth, actor, key)`, `list(&self, auth)`. `changes()` takes no argument. The watch channel holds a generation number (`u64`), not a value, so it holds no secret.
+- **`updated_by`.** The column holds `cli` for each CLI actor (the event detail of a CLI actor also has the `uid` of the process). It holds a user id for a user actor.
+- **Env hides a stored value.** An env value with no text counts as set, as for a provider secret of 1c, and it hides the stored value. `SecretView` has the field `empty`, and `hiddenBy` names the source that hides the stored value. With no server running, `hiddenBy` comes from the environment of the command, which can differ from the environment of the server.
+- **Stale rows.** `list` also shows a stored row whose key is no longer a secret key of the server, marked `unknown` with no value. `remove` accepts such a key only when a row exists. `reset-secrets` still deletes each row and names the keys.
+- **`remove`.** A `remove` of a key with no row gives `{"removed": false}` and writes no event.
+- **Control socket line.** The limit of one request line is `6 * 65 536 + 4096` bytes, so that a value of 65 536 bytes of control characters (escaped in JSON) fits.
+- **Reads on the direct path.** `list` with no server opens the database read-only and immutable. When a `-wal` file exists, it reads the frames with a connection that does no checkpoint at close. It makes no file. It takes no lock, with one exception: a `-wal` file with no `-shm` file (a crash left them and no server runs). SQLite can read the frames of a WAL without a shared-memory file only with the index in memory, which needs an exclusive lock on the database for the time of the read. A server that starts in those milliseconds can get `SQLITE_BUSY` at its first read. A copy of the database would avoid the lock, and costs the size of the database. A `set` or `remove` on a data directory that does not exist is refused before anything is made. `config show` notes on stderr that `--data` does not exist (exit 0).
+- **Stored secrets in `config show`.** `config show` reads the stored secrets through `secret.list` (the socket when a server runs, else the offline read). For each key it prints `the database (set <time> by <actor>)` (UTC, RFC 3339), the env source, or `not set`, and marks a stored value that an env value hides. When the list cannot be read, it prints the other keys and ends with exit 1 and the error.
+- **Hidden flag.** `--ota-allow-plain-js` is a hidden test flag, so it stays a flag only (section 5.1).
+- **Test binary.** `ferrobase-test` has a `config` command with the registry of the test keys. Its only secret key is `probe.secret` (the section `probe`); the shipped binary has no secret key until 1e-3. Its tests need the feature `test-support`.
+- **Key given two times (ruling 40).** The refusal applies to each flag of `serve` and of server code, also for a key that repeats (a dropped `--set` value is worse than a refusal). The flags of auth (`--trusted-proxy` with `--set http.trustedProxy`) are not refused: both values of a repeat key are kept.
+- **`dev`.** `ferrobase dev` reads no configuration file and refuses `--set` of a key that `serve` has and `dev` has not (ruling 12).
+- **Secret refusal.** A secret key in a flag, in `--set` or in the file stops the start with the message of 1c (the key, the env name and `ferrobase config secret set`), before the other checks (also a registry secret key in the file, before an unknown key that sorts first).
+- **Names that are not keys.** A text that is not of the form of a key (a secret that was typed in its place) is never printed: the messages of the file reader, of the layers and of `config secret set|remove` say "a name that is not of the form of a key".
+- **Env names of `dev`.** `ferrobase dev` ignores the env names of the keys of `serve` that it does not read (a shell that is set up for `serve`). A name of a section that is no key at all still stops it.
+- **Types in the file.** A boolean or an integer for a text key is read as its text (`auth.issuerName = true` is `"true"`); a float, a date and an array of other than strings are refused.
+- **One read.** `serve` reads the layers one time at start and passes them to auth, so a change of a file between two reads cannot split the versions.
+- **Events.** `secret.set` and `secret.removed` joined the event list of 1c section 23.
+- **Keys of 3b.** Part 3b is merged into this branch, and the 3b keys are added: `serverCode.migrationStepLimitMs`, `routes.calls`, `routes.waitMs`, `routes.bodyLimitMb`, `routes.streamLimitMb`, `routes.streamLimitMs`, `fetch.allowCidr` (repeat), `fetch.calls` and `fetch.connections` (each a deployment key; ruling 14). The test `s7_each_flag_of_server_code_is_a_key` of `serve_settings.rs`, which ties the flags of server code to the key list, turned red at that merge, and is green with the keys. The counts changed: `serverCode.` is 26 in `s3_the_registry_holds_each_flag_of_serve_once`, and the line count of `x1_show_prints_each_key_with_its_source` in `config_cli.rs` is 87.
+
+## 6. Sub-part 1e-2: files
+
+### 6.1 Contents
+
+- A field type `file` in the schema (`file()` in `@ferrobase/client/schema`, with the options `public`, `maxBytes`, `types` (a list of MIME types), and `thumbs` for 1e-5). The value is a file id or null. The compiled schema gets the type, so `FORMAT_VERSION` goes up by one. A list of files is a relation to a collection with a `file` field; there is no list type.
+- Blobs are content-addressed and immutable: `<data>/files/sha256/<2 hex>/<2 hex>/<64 hex>`. A blob is written to a temporary file in the same directory, synced, and renamed. Two uploads of the same bytes keep one blob.
+- Upload: `POST /api/files` with a bearer and the body as a stream (no multipart). Headers: `Content-Type`, `X-File-Name` (percent-encoded). The server hashes while it writes, checks `files.maxUploadMb` (default 100), sniffs the type of the first bytes (`infer`), and makes a row of `_files` owned by the caller, with no record yet. The answer is `{id, size, type, name}`.
+- Attach: a record write that sets a `file` field checks, in its transaction, that the file exists, that its owner is the writer (or that server code writes), that it is not attached to another record field, and that it fits `maxBytes` and `types`. Then the row of `_file_refs` is written. A write that changes or clears the field, and a delete of the record, remove the reference in the same transaction.
+- Download: `GET /api/files/<id>` with a bearer: the server reads the record of the reference with the rules of the caller (the row rule and the field read rule). `GET /api/files/<id>?exp=<ms>&sig=<mac>`: a signed URL, with no bearer, for `<img src>`. `POST /api/files/sign` with a list of ids gives signed URLs for the files that the caller can read, with a life of `files.urlMinutes` (default 60). A file of a `public` field has a URL with no signature.
+- A signed URL holds the file id and the time of its end. The MAC is HMAC-SHA-256 with the sub-key `ferrobase/1/sign/file-url` (reserved by 1c), over the id and the end time.
+- Range requests, `ETag` (the hash) and `Cache-Control: private, max-age=<rest of the URL's life>` (public: `public, max-age=31536000, immutable`).
+- The trim: a file with no reference and older than `files.unattachedHours` (default 24) is deleted; a blob that no row names is deleted after it. A file whose record is deleted loses its row at once and its blob at the next trim.
+- Server code (needs 3b): `files.put(body, {name, type})` gives a file row owned by the server; `files.get(id)` gives a `ReadableStream` and the row; `files.url(id, {minutes})`; `files.delete(id)` for a file with no reference.
+
+### 6.2 Tables
+
+| Table | Columns | Keys |
+|---|---|---|
+| `_files` | `id` (ULID), `hash` (64 hex), `size`, `type`, `name`, `owner` (user id or null for server code), `public` (0 or 1, from the field at attach), `created_at`, `attached_at` (null) | PK `id`; index `hash`; index `(attached_at, created_at)` |
+| `_file_refs` | `file`, `collection`, `record`, `field` | PK `file`; unique `(collection, record, field)` |
+
+Both are private tables of the data core (not of auth), outside the change capture. A client sees a file only through the field value of a record.
+
+### 6.3 Security rules
+
+- A download sends `X-Content-Type-Options: nosniff`, `Content-Security-Policy: sandbox; default-src 'none'`, and `Content-Disposition: attachment` for each type that is not in a fixed list of safe inline types (images other than SVG, PDF, audio, video, plain text). HTML and SVG are always attachments.
+- A path is built only from the 64 hex characters of a hash.
+- An upload holds a slot of `files.uploads` (default 8 at one time for each user, 64 in all). The answer of a full set is 429.
+- A file id that the caller cannot read is `not_found`, the same answer as an id that does not exist.
+- The MAC compare is constant-time (`mac_eq` of 3b ruling 37).
+
+### 6.4 Tests that matter
+
+A blob written once for two uploads; a crash between the write and the rename leaves no row; a file of another user cannot be attached; a read rule that hides the record hides the file; a hidden field hides the file; a signed URL after its end, with a changed id, or with a changed end, is refused; an HTML upload is served as an attachment with the sandbox header; an upload over the limit with no `Content-Length` is cut at the limit with 413; the trim deletes an unattached file and keeps an attached one; a range request.
+
+## 7. Sub-part 1e-3: email
+
+- `SmtpMailer` implements the `Mailer` trait of 1c. The transport is chosen by `mail.transport`: `capture` (the 1c mailer, the default, with the warning of 1c) or `smtp`. `serve` with `capture` and a public URL that is not local writes the warning at each start.
+- Keys: `mail.from` (required for `smtp`), `mail.replyTo`, `mail.smtp.host`, `mail.smtp.port` (default 587), `mail.smtp.security` (`starttls`, the default; `tls`; `none`, only for a host on a loopback address), `mail.smtp.username`, secret `mail.smtp.password`, `mail.smtp.timeoutSeconds` (default 30), `mail.smtp.pool` (default 2 connections).
+- The 1c queue stays: two workers, 100 jobs, in memory. A mail of auth holds a live token, so it is never stored on disk. A lost mail costs the user a new request.
+- `Mail` gets an optional `html` part. The texts of each `MailKind` are templates. The app can replace one with the files `mail/<kind>.txt` and `mail/<kind>.html` of the app directory, which the build checks.
+- Templates use `minijinja` with HTML escape on for `.html`, no file loader, no `include`, and a fuel limit. The values of a template of auth are fixed (`link`, `token`, `code`, `issuer`, `user.name`, `minutes`).
+- Server code (needs 3a): `mail.send({to, subject, text, html?, template?, data?, replyTo?})` sends one mail and gives the result. Retries are the job's: a call in a job that throws is tried again by 3a.
+- No address, subject or text goes to a log line or to Sentry; the log line has the kind and the result code of the SMTP server.
+- Tests: an SMTP sink in `test-support` (tokio, in the process, no container) that records each message; STARTTLS against the sink with the dev CA of 5e; a server that refuses with 5xx is one warning and `mail.failed`; a header injection in a name is refused by the builder; a template that loops is stopped by the fuel.
+
+## 8. Sub-part 1e-4: log delivery
+
+- **Log database.** A second SQLite file, `<data>/db/logs.sqlite`, with its own writer thread. It is not the main database: a log line must not wait for the single writer or go into the change capture. Table `logs (id INTEGER PRIMARY KEY, at, level, target, message, fields (JSON), spans (JSON), request_id)`. A layer of `tracing` sends each event at or above `log.sqliteLevel` (default `info`) to a bounded channel (10 000 lines); a full channel drops the line and counts it, and one `warn` line in each minute gives the count. Lines are written in batches. The trim deletes lines older than `log.keepDays` (default 14). `ferrobase logs [--level] [--since] [--grep] [--json]` reads the file with a read-only connection, also while the server runs.
+- **Sentry.** `sentry` with its `tracing` layer: events at `warn` and above are Sentry events; `info` events are breadcrumbs. Keys: secret `log.sentry.dsn` (with no DSN, no Sentry), `log.sentry.environment`, `log.sentry.sampleRate` (default 1.0). The release is the version of the binary. `send_default_pii` is off; `before_send` removes the request data and keeps only the fields of `tracing` events, which hold names, ids, counts and codes (3a spec 12.2, item 6). A panic goes to Sentry through the `panic` integration.
+- **The start of the subscriber.** The stderr layer starts first, as today. The SQLite and Sentry layers are added through a `reload` handle after the settings and the secrets load, so the lines of the early start go to stderr only. A new DSN through `secret set` makes a new Sentry client.
+- Tests: a line at each level reaches the file or not, by the setting; a full channel drops and counts; a test Sentry transport records each envelope, and an envelope holds no value of a record field; the trim.
+
+## 9. Sub-part 1e-5: S3 and thumbnails
+
+- **The store.** `trait BlobStore { put(hash, temp file), open(hash, range) -> stream, delete(hash), exists(hash) }`. The local store of 1e-2 and an S3 store. Keys: `files.store` (`local` or `s3`), `files.s3.endpoint`, `files.s3.region`, `files.s3.bucket`, `files.s3.prefix`, `files.s3.pathStyle`, `files.s3.accessKeyId`, secret `files.s3.secretAccessKey`, `files.s3.redirect` (default true).
+- The S3 requests are signed by `rusty-s3` and sent by the workspace's `reqwest`. A blob over 16 MiB is sent as a multipart upload. A download after the access check is a 302 to a presigned GET with a life of 5 minutes (or a proxy when `redirect` is false).
+- A store changes only with a copy: `ferrobase files migrate-store --to s3` copies each blob and then switches the key.
+- **Thumbnails.** A `file` field with `thumbs: ['200x200', '800x0']` (width × height, 0 keeps the ratio, at most 4 sizes, at most 2048 each). `GET /api/files/<id>/thumb/<size>` (and signed) makes the thumbnail at the first request, as WebP, keeps it as a blob, and records it in `_file_thumbs (hash, size, thumb_hash)`. Decode with `image` limits: 50 megapixels and 256 MiB of memory, on a blocking thread, at most 2 decodes at one time. A file that cannot decode answers 415 and is recorded, so it is not decoded again.
+- Tests: an S3 test server in `test-support` (axum, in the process) that checks the signatures; multipart; a presigned URL; a decompression bomb (a small PNG of 30 000 × 30 000) is refused by the limits; EXIF orientation.
+
+## 10. Sub-part 1e-6: backups
+
+- **The copy.** The SQLite online backup API (`rusqlite` feature `backup`) from a connection of its own, in steps of 1 000 pages, so the writer goes on. The copy is checked with `PRAGMA integrity_check` before it counts.
+- **A backup set** is a directory (local) or a prefix (S3): `<id>/manifest.json` (format 1, the binary version, the schema version, the database id, the time, the kind, the SHA-256 of each part), `<id>/db.sqlite`, and for a scheduled backup the blobs of `_files` and the Yjs parts. Blobs are content-addressed, so a target keeps one pool `blobs/` and each set lists its hashes: a set copies only the blobs that the pool does not have.
+- **Yjs data.** Each part that keeps data out of the main database registers a backup part (`BackupParts::register(name, source)`). Part 2d registers the Yjs store when it keeps one; data that is in the main database is in the copy.
+- The log database is not in a set.
+- **Kinds.** `pre-migration`: before a start runs a pending migration, `serve` makes a database-only set in `<data>/backups/pre-migration/` and keeps the last 3. `scheduled`: by `backup.schedule` (a cron text of 3b, UTC; none by default), with blobs and Yjs data, to `backup.target` (`local` with `backup.dir`, or `s3` with the `backup.s3.*` keys), keeping `backup.keep` sets (default 7). `manual`: `ferrobase backup now`.
+- **The key.** A set never holds `secret.key` or `.env` (1c section 10). A set to S3 is encrypted: XChaCha20-Poly1305 in the STREAM form of the `aead` crate, chunks of 64 KiB, with a key from the env only (`FERROBASE_BACKUP_KEY`, base64url of 32 bytes), because a restore runs before any database exists. A set on the local disk is not encrypted (it is on the disk of the data). The manifest holds a check value of the backup key.
+- **Restore.** `ferrobase backup restore <set> --data <dir>` with no server on `<dir>`: it checks each hash, puts the database and the blobs in place, and gives the database a new id (`replace_database_id`), so each client takes snapshots. It prints what a restore with another master key loses (the TOTP enrolments, the provider secrets, the `_secrets` rows, each session).
+- Tests: a backup while writes run is a consistent database; a changed byte of a set fails the restore; a scheduled set copies only new blobs; the pre-migration set exists before the first statement of the migration; a restore gives a new database id; an S3 set does not open with another key.
+
+## 11. Sub-parts 1e-7 (push) and 1e-8 (TLS)
+
+### 11.1 Push
+
+- The core table `_push_devices (id, user, platform ('ios' or 'android'), token, bundle, environment ('production' or 'sandbox'), created_at, last_seen_at, disabled_at, disabled_reason)`, unique `(platform, token)`. A private table of auth: the delete trigger of 1c deletes a user's rows.
+- Routes: `POST /api/push/devices` `{platform, token, bundle, environment}` (a token moves to the caller when another user had it); `GET /api/push/devices` (own); `DELETE /api/push/devices/<id>` (own).
+- APNs: HTTP/2 to Apple, a provider token (ES256 JWT, `jsonwebtoken`) made again each 50 minutes. Keys: `push.apns.teamId`, `push.apns.keyId`, secret `push.apns.key` (the `.p8` text), `push.apns.topic`.
+- FCM HTTP v1: secret `push.fcm.serviceAccount` (the JSON), an OAuth2 token from a JWT grant (RS256), kept until 5 minutes before its end.
+- A device that the service calls not valid (APNs 410 or `BadDeviceToken`; FCM `UNREGISTERED`) is disabled in the same step.
+- `push.transport`: `capture` (the default; `<data>/captured-push.jsonl`, mode 0600, the last 100 in memory) or `send`.
+- Server code: `push.send({users | devices, title, body, data, badge, sound, collapseKey, ttlSeconds})` gives a count of sent, failed and disabled.
+- Tests: a test APNs server (HTTP/2, TLS with the dev CA) and a test FCM server in `test-support`; a 410 disables the device; a token of another user moves; the JWT renews at its time on the test clock.
+
+### 11.2 TLS
+
+- Keys: `tls.mode` (`off`, the default; `acme`; `files`), `tls.port` (443), `tls.domains` (default: the host of the public URL), `tls.acme.directory` (Let's Encrypt; `staging` is a value), `tls.acme.email`, `tls.acme.challenge` (`tls-alpn-01`, the default; `http-01`, which also listens on `tls.httpPort`, 80, and redirects each other request to HTTPS), `tls.certFile`, `tls.keyFile`.
+- `instant-acme` for the protocol; `rcgen` makes the key and the CSR; `rustls` with a certificate resolver serves the current certificate and the TLS-ALPN-01 answer.
+- Tables `_tls_certs (name, chain (PEM), key (sealed), not_after, updated_at)` and `_acme_accounts (directory, credentials (sealed))`, private tables of auth. Label `ferrobase/1/wrap/tls`. In `WRAPPED`.
+- Renewal when a third of the life is left; a failure keeps the old certificate, retries with backoff, and goes to Sentry.
+- Listener certificates: `Tls::certificate(name) -> watch::Receiver<Arc<CertifiedKey>>` for a listener of 3c, for a name below `tls.domains`.
+- With `tls.mode` on, answers get `Strict-Transport-Security: max-age=31536000`.
+- Tests: a test ACME server in `test-support` (the subset of RFC 8555 that the flow uses, with a CA of `rcgen`) that checks the TLS-ALPN-01 answer by a real connection; renewal on the test clock; a failed renewal keeps the old certificate. Let's Encrypt staging is a checklist of the owner.
+
+## 12. Rulings
+
+Format: `Ruling: <what> — <why> — <cost if wrong>`.
+
+1. Ruling: 1e is eight sub-parts in the order of section 4, each with its own plan — each ships alone and the order follows the dependencies; files are early because 3b waits — a different order costs only the order of the plans.
+2. Ruling: configuration and secrets are one sub-part (1e-1) and the first — each later sub-part reads its keys and its credentials through them — none.
+3. Ruling: the configuration file is TOML (`toml` 1.2.3) — an operator writes it by hand; TOML has comments and sections; JSON has no comments, YAML has many readings of one text — a file format is hard to change after deployments exist.
+4. Ruling: the file is `--config <path>` or `<data>/ferrobase.toml`, never a file of the app directory — the file belongs to a deployment, not to the app's source; the app has `package.json` — an operator who keeps it in the app repository gives `--config`.
+5. Ruling: the order is flag, env, `.env`, configuration file, `package.json`, `_secrets` (secrets only), default — it keeps the order of 1c and puts the deployment file above the app's defaults — an operator who expects the file to win over the env must unset the variable.
+6. Ruling: a secret key comes only from the env, `.env` or `_secrets`; the env wins over the stored value — 1c already lets an env secret win over a stored provider secret; the configuration file is not private — an operator who sets a secret in both sees `hiddenBy` in `secret list`.
+7. Ruling: keys are camel-case dotted names, env names are the 1c form, and each existing flag is a name of its key — one name scheme for the 44 keys of 1c and the new ones — none.
+8. Ruling: paths of a run, check overrides, `--log-format` and the test flags stay flags only — a file must not move a data directory or turn off a check — `--log-format` becomes a key in 1e-4 if it is needed there.
+9. Ruling: a new crate `ferrobase-config` holds the reader and the registry; the typed parse stays with each owner; `EnvValues` moves there — the auth crate and the binary both need the reader, and it depends on no part — one more crate.
+10. Ruling: `_secrets` is a private table of auth, sealed with a new label `ferrobase/1/wrap/config-secret`, in `WRAPPED` and `KEYED_TABLES` — the master key, the guard, the rotation and the reset are in the auth crate — none.
+11. Ruling: a secret change has effect at once through a watch channel; another setting changes at a restart — a credential is rotated while the server runs; the other settings shape threads and pools — a service that forgets to watch keeps the old credential until a restart.
+12. Ruling: `ferrobase dev` reads no configuration file — a dev run must come from the app and the flags — a developer passes flags.
+13. Ruling: the secret commands are `ferrobase config secret …` on the control socket of 1c — one path for changes while the server runs — none.
+14. Ruling: the 3b flags of ruling 33 become keys of the section `routes` and `fetch` in the last task of the 1e-1 plan when 3b is merged then; else at the merge of 3b — the two branches run at the same time — one merge conflict in `server_code_settings.rs`.
+15. Ruling: a file is a field type `file` whose value is a file id; access follows the read rules of the record that holds it — the rules stay the one access model; no file ACL table — a schema format change (`FORMAT_VERSION` + 1).
+16. Ruling: blobs are named by SHA-256 in hex, in two levels of directories — content address, dedup, and the backup pool use one name — a path layout on disk is hard to change.
+17. Ruling: upload is a raw body with `X-File-Name`, not multipart — one stream, no parser for a format that has had many faults — a browser form post needs `fetch`.
+18. Ruling: a signed URL is HMAC-SHA-256 of the file id and the end time with the label of 1c — the label was reserved for it; no state — a signed URL cannot be revoked before its end (at most `files.urlMinutes`).
+19. Ruling: HTML and SVG are always attachments; each download has a sandbox CSP — files share the app's origin — an app that wants to show uploaded HTML needs another origin.
+20. Ruling: the mail queue of auth stays in memory; durable app mail is a 3a job — auth mails hold live tokens that must not be on disk — a mail lost at a crash costs the user a new request.
+21. Ruling: SMTP is `lettre` 0.11.26 with rustls and `ring` — the workspace's TLS stack — none known.
+22. Ruling: templates use `minijinja` 3.1.0 with HTML escape, no loader, and fuel — a known engine with a sandbox; a home-made syntax would grow — a template syntax is a public API for apps.
+23. Ruling: logs go to a second SQLite file, not to the main database — no wait on the single writer, no change capture, no backup of logs — two files in `db/`.
+24. Ruling: Sentry is `sentry` 0.49.6 with the `tracing` layer and the workspace's `reqwest` 0.13 — it uses the same HTTP client version — none known.
+25. Ruling: S3 is `rusty-s3` 0.12.0 over `reqwest`, not `aws-sdk-s3` — a small signer with no second HTTP stack — some S3 extensions are not covered.
+26. Ruling: a download from S3 is a 302 to a presigned URL of 5 minutes after the access check — the server does not carry the bytes — the URL works for anyone who has it for 5 minutes.
+27. Ruling: thumbnails use `image` 0.25.10 with jpeg, png, gif and webp only, with decode limits — the formats of uploads from phones and browsers, without the decoders of rare formats — HEIC photos of iPhones get no thumbnail until sub-project 6.
+28. Ruling: backups use the SQLite online backup API from their own connection — the master spec says so; it does not stop the writer — a busy database makes a backup restart its steps.
+29. Ruling: S3 backup sets are encrypted with a key from the env only, `FERROBASE_BACKUP_KEY`, with XChaCha20-Poly1305 STREAM; local sets are not encrypted — a restore runs before any database exists, so the key cannot be in it; the bucket is another party — a lost backup key loses each S3 set.
+30. Ruling: a restore gives a new database id — clients must not resume from sequence numbers that went back — each client takes snapshots after a restore.
+31. Ruling: scheduled backups use the cron text of 3b, in UTC — one syntax — 1e-6 waits for 3b.
+32. Ruling: APNs and FCM are written over `reqwest` (with `http2`) and `jsonwebtoken`, not the crates `a2` or `fcm_v1` — those are stale (2024, 2023) and bring other HTTP stacks — about 400 lines of our own code.
+33. Ruling: the device table is the private `_push_devices`, reached through routes — a push token must not be readable by other users through a rule mistake — an app cannot query devices in a sync query.
+34. Ruling: ACME is `instant-acme` 0.8.6 with `ring`; TLS-ALPN-01 by default — no port 80 needed; same crypto provider as dev TLS — a host that cannot take port 443 uses HTTP-01.
+35. Ruling: certificates and the ACME account are in the database, sealed — one place for state, covered by rotation and backup — a restore with another master key needs a new certificate (Let's Encrypt rate limits apply).
+36. Ruling (pre-flight S13 of the 1e-1 plan): a key whose value is JSON (`http.csp`) is one TOML string that holds the JSON, as in the env; a TOML table below it is refused — one parse for the env and the file — an operator writes JSON inside TOML for the CSP.
+37. Ruling (pre-flight S15): the `config secret` commands also take `--public-url` and `--app` for the direct path — the direct path loads the settings of auth, which refuse a start with no public URL — one more option for an operator with no server running.
+38. Ruling (pre-flight S4): `config show` and `config secret list` change nothing on disk; the direct `secret list` reads the keys with a read-only connection and no master key — a typo in `--data` must not make a new deployment — a list on the direct path cannot say if a stored value still opens.
+39. Ruling (pre-flight N12): the configuration file follows one link and refuses a link to a link; the open does not wait — a chain of links hides where the file is; a FIFO would hold the start — an operator who links through two links gets a refusal.
+40. Ruling (pre-flight N18): a named flag and `--set` for one key are refused as a key given two times (except for a key that repeats) — two values on one command line are a mistake — none.
+
+## 13. For the owner
+
+These rulings are hard to reverse. Each is decided; the owner can veto.
+
+1. Ruling 3: the configuration file format (TOML) and its key names (stored by operators in each deployment).
+2. Ruling 7 and section 5.2: the env names of the new keys (`FERROBASE_SERVER_CODE_*`, `FERROBASE_SYNC_*`, …) are a public interface.
+3. Ruling 10: the table `_secrets`, its sealing and the HKDF label `ferrobase/1/wrap/config-secret` (a stored data format).
+4. Ruling 15: the `file` field type and `FORMAT_VERSION` + 1 (a public API and a schema format).
+5. Ruling 16: the on-disk layout of blobs (`files/sha256/aa/bb/<hash>`).
+6. Ruling 17 and section 6.1: the HTTP shape of upload and download (`/api/files`, `X-File-Name`, signed URL parameters `exp`, `sig`).
+7. Ruling 18: the signed URL MAC (HMAC-SHA-256 over id and end time; a crypto choice).
+8. Ruling 22: the template syntax for app mail (minijinja).
+9. Ruling 29: backup encryption (XChaCha20-Poly1305 STREAM, a key from env only; a crypto choice and a stored format), and the backup manifest format 1.
+10. Ruling 33: the push device table and its routes.
+11. Ruling 35: TLS state in the database, sealed with `ferrobase/1/wrap/tls`.
+
+## 14. Crates
+
+Checked on crates.io on 2026-12-12.
+
+| Crate | Version | Sub-part | Note |
+|---|---|---|---|
+| `toml` | 1.2.3 | 1e-1 | `default-features = false`, features `std`, `serde`, `parse`. `Cargo.lock` has `toml_edit` 0.25.21 already |
+| `lettre` | 0.11.26 | 1e-3 | `default-features = false`, features `builder`, `smtp-transport`, `pool`, `hostname`, `tokio1`, `tokio1-rustls`, `ring`, `webpki-roots`. Minimum Rust 1.85 |
+| `minijinja` | 3.1.0 | 1e-3 | `default-features = false`, features `builtins`, `fuel` |
+| `sentry` | 0.49.6 | 1e-4 | `default-features = false`, features `backtrace`, `contexts`, `panic`, `reqwest`, `rustls`, `tracing`. Uses `reqwest` 0.13. Minimum Rust 1.89 |
+| `rusty-s3` | 0.12.0 | 1e-5 | Default features (`rustcrypto`, `full`). Minimum Rust 1.89 |
+| `image` | 0.25.10 | 1e-5 | `default-features = false`, features `jpeg`, `png`, `gif`, `webp`. Minimum Rust 1.88 |
+| `infer` | 0.22.0 | 1e-2 | In `Cargo.lock` already |
+| `rusqlite` | 0.37 | 1e-6 | Add the feature `backup` |
+| `aead` | 0.6.1 | 1e-6 | In `Cargo.lock` (through `chacha20poly1305`); feature `stream` |
+| `reqwest` | =0.13.5 | 1e-7 | Add the feature `http2` |
+| `jsonwebtoken` | =12.0.0 | 1e-7 | In the workspace |
+| `instant-acme` | 0.8.6 | 1e-8 | `default-features = false`, features `ring`, `hyper-rustls`. Minimum Rust 1.70 |
+| `rustls`, `tokio-rustls`, `rcgen` | the workspace's | 1e-8 | Dev TLS of 5e uses them |
+
+Not used: `aws-sdk-s3` (large, its own HTTP stack), `object_store` (does more than a blob store), `a2` and `fcm_v1` (stale), `rustls-acme` (owns the listener), `tera` and `handlebars` (no fuel limit).

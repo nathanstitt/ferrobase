@@ -70,6 +70,46 @@ cargo run --release -p ferrobase -- auth end-sessions --data /tmp/ferrobase-data
 cargo run --release -p ferrobase -- auth events --data /tmp/ferrobase-data --limit 5
 ```
 
+## Configuration
+
+Part 1e-1 gives each setting of `serve` that an operator sets for a deployment one key with a camel-case dotted name (`http.publicUrl`, `serverCode.writeRuntimes`, `sync.maxConnections`, `retention.tombstoneDays`, `storage.walCeilingMb`). The spec is `docs/specs/2026-12-12-services-1e-design.md`, section 5.
+
+**The sources.** A key takes its value from the first source that has it:
+
+1. a flag: the named flag (`--write-runtimes 4`) or `--set serverCode.writeRuntimes=4`;
+2. the process environment (`FERROBASE_SERVER_CODE_WRITE_RUNTIMES`);
+3. the file `<data>/.env`, or `--env-file <path>`;
+4. the configuration file;
+5. the key `"ferrobase"` of the `package.json` of the app (the app settings only);
+6. for a secret key only: the stored secret (see below);
+7. the default.
+
+The env name of a key is `FERROBASE_` and the parts of the key in capitals, with `_` before each capital of a camel-case part. An env name that starts with the prefix of a section and names no key stops the start. A value changes at a restart. A secret changes at once.
+
+**The file.** The configuration file is `--config <path>`, else `<data>/ferrobase.toml` when it exists. A `--config` path that does not exist stops the start. The format is TOML (`toml` 1.2.3, which reads TOML 1.1). A table is a section, and a dotted key is a key:
+
+```toml
+[serverCode]
+writeRuntimes = 4
+
+[sync]
+maxConnections = 2000
+```
+
+An unknown key, a value of the wrong type and a secret key stop the start with the path of the file and the key. A key whose value is JSON in the env (`http.csp`) is one TOML string that holds the JSON. The file holds no secret, but it can name a trusted proxy, so the server refuses a file that another user owns or that the group or others can write. The size limit is 1 MiB. `ferrobase dev` reads no configuration file. The paths of a run (`--app`, `--data`, `--config`, `--env-file`), the check overrides and `--log-format` are flags only.
+
+**`ferrobase config show`.** `config show --data <data> --public-url <url>` prints each key with its value and its source, in key order: `serverCode.hookDepth = 4  # <path> (the configuration file)`. A value that the server derives from other settings is `<derived: …>`. A secret shows only its source (`<key>: secret  # the database (set <time> by <actor>)`, `<NAME> of the process environment`, `<NAME> of the .env file`, or `not set`), and a stored value that an env value hides is marked `(the stored value is hidden)`. `--json` gives one JSON object. The command changes nothing on disk: it makes no data directory and no key file.
+
+**Secrets.** A secret key (a credential of a service) comes only from the process environment, from `.env` or from the stored secrets. The environment wins over a stored value. The stored secrets are in the private table `_secrets`, sealed with the master key. Set one with a value from stdin or from a file, never from an argument:
+
+```bash
+printf '%s\n' "$VALUE" | ferrobase config secret set <key> --value-stdin --data /var/lib/ferrobase --public-url https://app.example
+ferrobase config secret list --data /var/lib/ferrobase --public-url https://app.example
+ferrobase config secret remove <key> --data /var/lib/ferrobase --public-url https://app.example
+```
+
+The commands go through the control socket when a server runs. With no server, they open the data directory directly (`list` only reads). `list` shows the source of each key, and the time and the writer of a stored value, and never a value. A value is at most 64 KiB.
+
 ## Develop: `ferrobase dev`
 
 ```bash

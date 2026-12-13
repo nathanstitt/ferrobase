@@ -115,7 +115,11 @@ pub async fn run(args: TestServerArgs) -> anyhow::Result<()> {
     };
     // As `dev` (1c spec 24): the public URL is the server's own address. The port is 0 (a free one) and not known yet, so
     // the URL has none; a local origin may open a socket on any port.
-    let auth = crate::AuthStart { flags: vec![("http.publicUrl".to_string(), "http://127.0.0.1".to_string())], env_file: None };
+    let auth = crate::AuthStart {
+        flags: vec![("http.publicUrl".to_string(), "http://127.0.0.1".to_string())],
+        no_config: true,
+        ..crate::AuthStart::default()
+    };
     let settings = Settings {
         harness: Some(Harness { clock: Arc::new(ShiftedClock::new()) }),
         server_code: args.server_code,

@@ -1,11 +1,12 @@
 //! The control socket (spec 26.1, 26.2): a Unix domain socket `<data>/control.sock` with mode 0600, through which the
 //! CLI changes users, sessions, keys and org settings while a server runs. One request for each connection: one line of
-//! JSON (at most 64 KiB), one line of JSON back, then the close. The authority is access to the data directory; the
+//! JSON (at most [`MAX_LINE`] bytes), one line of JSON back, then the close. The authority is access to the data directory; the
 //! server also takes only its own uid and root as the peer (fact B13).
 //!
 //! [`reach`] is the order of spec 26.1 for the CLI: the socket, else the lock of the data directory (no server runs),
 //! else `server_unreachable`.
 use std::{
+    fmt,
     future::Future,
     io::ErrorKind,
     os::unix::fs::PermissionsExt as _,
@@ -27,7 +28,9 @@ use tokio::{
 use zeroize::Zeroizing;
 
 use crate::{
-    AuthError, AuthResult, ops,
+    AuthError, AuthResult,
+    config_secrets::MAX_SECRET_BYTES,
+    ops,
     service::{Actor, Auth},
 };
 
@@ -296,8 +299,9 @@ fn write_pointer(data: &Path, socket: &Path) -> AuthResult<()> {
     write_small_file(data, CONTROL_POINTER, socket.as_os_str().as_bytes())
 }
 
-/// The longest request line, without its line feed (spec 26.2).
-pub const MAX_LINE: usize = 64 * 1024;
+/// The longest request line, without its line feed (spec 26.2): room for a secret value of the largest size with each
+/// byte escaped to the most bytes (a control character is 6 bytes in JSON), and for the rest of the request.
+pub const MAX_LINE: usize = MAX_SECRET_BYTES * 6 + 4096;
 
 /// The time that a request has to arrive whole (spec 26.2).
 pub const REQUEST_TIME: Duration = Duration::from_secs(10);
@@ -329,6 +333,9 @@ pub const OPS: &[&str] = &[
     "settings.get",
     "settings.set",
     "events.list",
+    "secret.set",
+    "secret.remove",
+    "secret.list",
 ];
 
 /// How long the accept loop waits, after an accept error with no free descriptor and no reserve, before it tries the
@@ -336,7 +343,7 @@ pub const OPS: &[&str] = &[
 pub const ACCEPT_RETRY: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// One request.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ControlRequest {
     /// The version of the format: 1.
@@ -346,6 +353,13 @@ pub struct ControlRequest {
     /// The arguments of the op.
     #[serde(default)]
     pub args: Value,
+}
+
+/// The arguments can hold a password or a secret value: `Debug` names the version and the op only.
+impl fmt::Debug for ControlRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ControlRequest").field("v", &self.v).field("op", &self.op).finish_non_exhaustive()
+    }
 }
 
 /// The effective uid of this process: the uid of a server, and the actor of the direct path of the CLI.
@@ -411,6 +425,20 @@ struct TokenArgs {
     user: String,
     #[serde(default)]
     refresh: bool,
+}
+
+/// No `Debug`: `value` is a secret.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SecretSetArgs {
+    key: String,
+    value: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SecretRemoveArgs {
+    key: String,
 }
 
 #[derive(Deserialize)]
@@ -582,6 +610,22 @@ async fn run(auth: &Auth, actor: &Actor, request: ControlRequest) -> AuthResult<
             let filter: ops::EventFilter = args(&op, given)?;
             let events = auth.blocking(move |auth| ops::events_list(auth, filter)).await?;
             Ok(json!({"events": events}))
+        }
+        "secret.set" => {
+            let SecretSetArgs { key, value } = args(&op, given)?;
+            let value = Zeroizing::new(value);
+            let view = auth.blocking(move |auth| auth.secrets().set(auth, &actor, &key, value)).await?;
+            serde_json::to_value(view).map_err(|error| AuthError::storage(format!("an answer does not serialize: {error}")))
+        }
+        "secret.remove" => {
+            let SecretRemoveArgs { key } = args(&op, given)?;
+            let removed = auth.blocking(move |auth| auth.secrets().remove(auth, &actor, &key)).await?;
+            Ok(json!({"removed": removed}))
+        }
+        "secret.list" => {
+            let NoArgs {} = args(&op, given)?;
+            let secrets = auth.blocking(|auth| auth.secrets().list(auth)).await?;
+            Ok(json!({"secrets": secrets}))
         }
         _ => Err(AuthError::new("unknown_op", 400, "this server has no such op")),
     }
@@ -957,7 +1001,8 @@ async fn read_request(auth: &Auth, stream: &mut UnixStream) -> AuthResult<Contro
 
 /// The bytes of one line, without its line feed: at most [`MAX_LINE`] bytes, and nothing after the line feed.
 async fn read_line(stream: &mut UnixStream) -> AuthResult<Zeroizing<Vec<u8>>> {
-    let mut buffer = Zeroizing::new(Vec::with_capacity(1024));
+    // The most that it can hold (the limit and one chunk), so that a growth never leaves an unerased copy of a value.
+    let mut buffer = Zeroizing::new(Vec::with_capacity(MAX_LINE + 8192 + 1));
     let mut chunk = Zeroizing::new([0_u8; 8192]);
     loop {
         let count = stream.read(chunk.as_mut_slice()).await.map_err(|error| invalid(format!("the request cannot be read: {error}")))?;
@@ -967,7 +1012,7 @@ async fn read_line(stream: &mut UnixStream) -> AuthResult<Zeroizing<Vec<u8>>> {
         buffer.extend_from_slice(&chunk[..count]);
         if let Some(end) = buffer.iter().position(|byte| *byte == b'\n') {
             if end > MAX_LINE {
-                return Err(AuthError::new("too_large", 413, "the request line is larger than 64 KiB"));
+                return Err(AuthError::new("too_large", 413, "the request line is too long"));
             }
             if buffer.len() > end + 1 {
                 return Err(invalid("the request is more than one line"));
@@ -976,7 +1021,7 @@ async fn read_line(stream: &mut UnixStream) -> AuthResult<Zeroizing<Vec<u8>>> {
             return Ok(buffer);
         }
         if buffer.len() > MAX_LINE {
-            return Err(AuthError::new("too_large", 413, "the request line is larger than 64 KiB"));
+            return Err(AuthError::new("too_large", 413, "the request line is too long"));
         }
     }
 }
@@ -993,6 +1038,41 @@ pub enum Reach {
         /// Why the server has no control socket, when it wrote the cause ([`CONTROL_REFUSED`]).
         cause: Option<String>,
     },
+}
+
+/// A connection to the control socket of the server on `data`, or `None` when no server listens. It makes no file and
+/// takes no lock: a command that must write nothing (`config secret list`, spec ruling 38) uses it in place of [`reach`].
+///
+/// # Errors
+///
+/// `storage` when the socket is a link or cannot be read.
+pub fn reach_socket(data: &Path) -> AuthResult<Option<std::os::unix::net::UnixStream>> {
+    connect_socket(data, &short_dirs())
+}
+
+fn connect_socket(data: &Path, dirs: &[PathBuf]) -> AuthResult<Option<std::os::unix::net::UnixStream>> {
+    use std::os::unix::fs::FileTypeExt as _;
+    // The pointer is read at each try: a server that is starting writes it after its bind.
+    let Some(socket) = socket_path_with(data, dirs)? else { return Ok(None) };
+    // A link is refused: the CLI must not send a request, which can hold a password, to another place. A file that
+    // is not a socket is what a crash left: no server listens (review 11, item 4).
+    match std::fs::symlink_metadata(&socket) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(AuthError::storage(format!(
+                "{} is a symbolic link, not the control socket of a server: remove it",
+                socket.display()
+            )));
+        }
+        Ok(meta) if !meta.file_type().is_socket() => return Ok(None),
+        Ok(_) => {}
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(AuthError::storage(format!("cannot read {}: {error}", socket.display()))),
+    }
+    match std::os::unix::net::UnixStream::connect(&socket) {
+        Ok(stream) => Ok(Some(stream)),
+        Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused) => Ok(None),
+        Err(error) => Err(AuthError::storage(format!("cannot connect to {}: {error}", socket.display()))),
+    }
 }
 
 /// The order of spec 26.1: connect to `<data>/control.sock` (or to the socket that the pointer file names, for a long
@@ -1014,30 +1094,7 @@ pub fn reach(data: &Path) -> AuthResult<Reach> {
 ///
 /// As [`reach`].
 pub fn reach_with(data: &Path, dirs: &[PathBuf]) -> AuthResult<Reach> {
-    use std::os::unix::fs::FileTypeExt as _;
-    let connect = || {
-        // The pointer is read at each try: a server that is starting writes it after its bind.
-        let Some(socket) = socket_path_with(data, dirs)? else { return Ok(None) };
-        // A link is refused: the CLI must not send a request, which can hold a password, to another place. A file that
-        // is not a socket is what a crash left: no server listens (review 11, item 4).
-        match std::fs::symlink_metadata(&socket) {
-            Ok(meta) if meta.file_type().is_symlink() => {
-                return Err(AuthError::storage(format!(
-                    "{} is a symbolic link, not the control socket of a server: remove it",
-                    socket.display()
-                )));
-            }
-            Ok(meta) if !meta.file_type().is_socket() => return Ok(None),
-            Ok(_) => {}
-            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(AuthError::storage(format!("cannot read {}: {error}", socket.display()))),
-        }
-        match std::os::unix::net::UnixStream::connect(&socket) {
-            Ok(stream) => Ok(Some(stream)),
-            Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused) => Ok(None),
-            Err(error) => Err(AuthError::storage(format!("cannot connect to {}: {error}", socket.display()))),
-        }
-    };
+    let connect = || connect_socket(data, dirs);
     if let Some(stream) = connect()? {
         return Ok(Reach::Socket(stream));
     }
@@ -1089,7 +1146,9 @@ pub async fn call_as(stream: std::os::unix::net::UnixStream, request: &Value, ow
             format!("the control socket belongs to the user {peer}, not to this user ({own}) or root: nothing was sent"),
         ));
     }
-    let mut line = Zeroizing::new(request.to_string().into_bytes());
+    // One allocation of the size that the server accepts: a growth would leave an unerased copy of a value.
+    let mut line = Zeroizing::new(Vec::with_capacity(MAX_LINE + 1));
+    serde_json::to_writer(&mut *line, request).map_err(|_| unreachable("cannot be written"))?;
     line.push(b'\n');
     stream.write_all(&line).await.map_err(|_| unreachable("closed before the request was sent"))?;
     let mut answer = Vec::new();

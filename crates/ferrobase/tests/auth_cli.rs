@@ -357,12 +357,13 @@ fn cli_password_from_stdin_only() {
 #[tokio::test(flavor = "multi_thread")]
 async fn cli_password_hash_stdin() {
     let data = tempfile::tempdir().expect("data");
-    let settings = ferrobase_auth::settings::AuthSettings::load(&ferrobase_auth::settings::Sources {
+    let layers = ferrobase_config::Layers {
         flags: vec![("http.publicUrl".into(), PUBLIC_URL.into())],
-        env: ferrobase_auth::secrets::EnvValues::default(),
-        package_json: Value::Null,
-    })
-    .expect("the settings");
+        flag_names: ferrobase_auth::settings::AuthSettings::flag_names(),
+        ..Default::default()
+    };
+    let settings = ferrobase_auth::settings::AuthSettings::load(&layers, &ferrobase_auth::settings::AuthSettings::test_registry())
+        .expect("the settings");
     let hasher = ferrobase_auth::password::Hasher::new(&settings).expect("a hasher");
     let phc = hasher.hash(PASSWORD).await.expect("a hash");
     let created = ok(&auth(
@@ -1029,4 +1030,55 @@ fn cli_reset_secrets_needs_a_stopped_server() {
     let server = start_app(Path::new(EXAMPLE), data.path());
     let (status, body) = post(&format!("{}/api/auth/sign-in", server.url), &json!({"name": "alice@example.test", "password": PASSWORD}));
     assert_eq!(status, 200, "{body}");
+}
+
+/// Task 8 of 1e-1: `reset-secrets` names the keys of `_secrets` that it deleted, and never a value.
+#[test]
+fn cli_reset_secrets_names_the_deleted_keys() {
+    let data = tempfile::tempdir().expect("data");
+    create(data.path(), "alice@example.test", "member");
+    let marker = "fb-marker-cli-secret-value-31f0";
+    {
+        let conn =
+            ferrobase_data::connection::open_with_flags(data.path().join("db/data.sqlite"), rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
+                .expect("the database");
+        conn.execute(
+            "INSERT INTO _secrets (key, value, updated_at, updated_by) VALUES ('probe.secret', ?1, 1, 'cli')",
+            [marker.as_bytes()],
+        )
+        .expect("a secret");
+    }
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        std::fs::remove_file(data.path().join("secret.key")).expect("remove");
+        let mut file =
+            std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(data.path().join("secret.key")).expect("a key file");
+        file.write_all(&[3_u8; 32]).expect("another key");
+    }
+    let output = auth(data.path(), &["reset-secrets", "--yes"], "");
+    assert_eq!(output.status.code(), Some(0), "stderr {:?}", String::from_utf8_lossy(&output.stderr));
+    let stdout = String::from_utf8(output.stdout).expect("text");
+    assert!(stdout.contains("deleted the stored secrets: probe.secret"), "{stdout}");
+    assert!(stdout.contains("ferrobase config secret set"), "{stdout}");
+    assert!(!stdout.contains(marker));
+    let left: i64 = read_db(data.path()).query_row("SELECT count(*) FROM _secrets", [], |row| row.get(0)).expect("a count");
+    assert_eq!(left, 0);
+}
+
+/// M4 of the review of tasks 7 and 8: a reset that deleted no stored secret says so in a sentence, not as JSON.
+#[test]
+fn cli_reset_secrets_with_no_stored_secret_says_so() {
+    let data = tempfile::tempdir().expect("data");
+    create(data.path(), "alice@example.test", "member");
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        std::fs::remove_file(data.path().join("secret.key")).expect("remove");
+        let mut file =
+            std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(data.path().join("secret.key")).expect("a key file");
+        file.write_all(&[3_u8; 32]).expect("another key");
+    }
+    let output = auth(data.path(), &["reset-secrets", "--yes"], "");
+    assert_eq!(output.status.code(), Some(0), "stderr {:?}", String::from_utf8_lossy(&output.stderr));
+    let stdout = String::from_utf8(output.stdout).expect("text");
+    assert!(stdout.contains("no stored configuration secret was deleted") && !stdout.contains('{'), "{stdout}");
 }

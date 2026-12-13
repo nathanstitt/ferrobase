@@ -10,6 +10,7 @@ use std::{
     },
 };
 
+use ferrobase_config::Layers;
 use ferrobase_data::{
     Clock as _, CollectionName, Database, Op, Options, PackageName, Row, Schema, UserChange, Value as DataValue, test_id,
 };
@@ -28,7 +29,7 @@ use crate::{
     names,
     secrets::{EnvValues, MasterKey},
     service::{Auth, AuthParts},
-    settings::{AuthSettings, Sources},
+    settings::AuthSettings,
     user_changes::UserChanges,
 };
 
@@ -110,8 +111,10 @@ impl SettingsPatch {
             flags.push(("http.publicUrl".to_string(), TEST_PUBLIC_URL.to_string()));
         }
         let process = self.env.iter().cloned().collect();
-        let sources = Sources { flags, env: EnvValues::new(process, Default::default()), package_json: Value::Null };
-        AuthSettings::load(&sources).unwrap_or_else(|error| panic!("the test settings do not load: {}", error.message))
+        let layers =
+            Layers { flags, flag_names: AuthSettings::flag_names(), env: EnvValues::new(process, Default::default()), ..Layers::default() };
+        AuthSettings::load(&layers, &AuthSettings::test_registry())
+            .unwrap_or_else(|error| panic!("the test settings do not load: {}", error.message))
     }
 }
 
@@ -425,6 +428,12 @@ impl TestAuth {
             timer,
             mailer: Arc::new(SwitchMailer { capture: mailer.clone(), failing: mail_fails.clone(), gate: mail_gate.clone() }),
             sockets: hub.sockets(),
+            secret_keys: ferrobase_config::test_keys()
+                .into_iter()
+                .filter(|spec| spec.place == ferrobase_config::Place::Secret)
+                .map(|spec| spec.key)
+                .collect(),
+            env: EnvValues::new(patch.env.iter().cloned().collect(), Default::default()),
         });
         let auth = match opened {
             Ok(auth) => auth,

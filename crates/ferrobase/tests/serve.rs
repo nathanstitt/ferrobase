@@ -664,7 +664,7 @@ async fn serve_stops_in_order_with_a_failure_status_when_the_kept_runtimes_are_f
     let (app_dir, data_dir, woken) = (app.path().to_path_buf(), data.path().to_path_buf(), kept.clone());
     let server = tokio::spawn(async move {
         let flags = vec![("http.publicUrl".to_string(), PUBLIC_URL.to_string())];
-        let settings = ferrobase::Settings { auth: ferrobase::AuthStart { flags, env_file: None }, ..ferrobase::Settings::default() };
+        let settings = ferrobase::Settings { auth: ferrobase::AuthStart { flags, ..Default::default() }, ..ferrobase::Settings::default() };
         let serve = ferrobase::Serve {
             app_dir: &app_dir,
             data: &data_dir,
@@ -1400,6 +1400,80 @@ fn serve_needs_public_url() {
     assert!(output.stdout.is_empty(), "no ready line: {}", String::from_utf8_lossy(&output.stdout));
     // The positive control: the variable in the process env gives it.
     let _server = start_command(serve_without_public_url(data.path()).env("FERROBASE_HTTP_PUBLIC_URL", PUBLIC_URL));
+}
+
+/// I4: the start gives its layers to auth, so the file and the env are read one time. The file is made unreadable
+/// after the layers were built: a second read would stop the start.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn serve_reads_the_layers_one_time_and_auth_takes_them() {
+    let app = example_copy();
+    let data = tempfile::tempdir().unwrap();
+    let path = data.path().join("ferrobase.toml");
+    write_env_file(&path, "[auth]\npasswordMinLength = 20\n", 0o600);
+    let flags = vec![("http.publicUrl".to_string(), PUBLIC_URL.to_string())];
+    let auth = ferrobase::AuthStart { flags, ..Default::default() };
+    let layers = ferrobase::serve_settings::layers(data.path(), Some(app.path()), None, &auth).unwrap();
+    write_env_file(&path, "this is {{ not toml", 0o600);
+    let settings = ferrobase::Settings { auth, layers: Some(layers), ..ferrobase::Settings::default() };
+    let (sent, ready) = tokio::sync::oneshot::channel::<()>();
+    let (stop_sender, stop_receiver) = tokio::sync::oneshot::channel::<()>();
+    let (app_dir, data_dir) = (app.path().to_path_buf(), data.path().to_path_buf());
+    let server = tokio::spawn(async move {
+        let serve = ferrobase::Serve {
+            app_dir: &app_dir,
+            data: &data_dir,
+            port: 0,
+            source_maps: false,
+            prebuilt: None,
+            settings,
+            auth: ferrobase::AuthServe::product(),
+        };
+        let sent = std::sync::Mutex::new(Some(sent));
+        let ends = ferrobase::Ends {
+            stop: async move {
+                let _ = stop_receiver.await;
+                "SIGTERM"
+            },
+            kept: std::future::pending::<()>(),
+            ready: Box::new(move |_: &serde_json::Value| {
+                if let Some(sent) = sent.lock().unwrap().take() {
+                    let _ = sent.send(());
+                }
+                Ok(())
+            }),
+        };
+        ferrobase::serve_until(serve, ends).await
+    });
+    let started = tokio::time::timeout(ferrobase_sync::test_support::HANG_GUARD, ready).await;
+    let reads = ferrobase::serve_settings::layer_reads(data.path());
+    let _ = stop_sender.send(());
+    let ended = tokio::time::timeout(ferrobase_sync::test_support::HANG_GUARD, server).await.expect("serve ended").unwrap();
+    assert!(started.is_ok_and(|ready| ready.is_ok()), "the start did not come to its ready line: {ended:?}");
+    assert_eq!(reads, 1, "the sources were read one time");
+}
+
+/// `serve` with the example and a public URL, and no `--port`: the port comes from the layers.
+fn serve_without_port(data: &Path) -> std::process::Command {
+    let mut command = ferrobase(&["serve", "--app", EXAMPLE, "--data", data.to_str().unwrap(), "--public-url", PUBLIC_URL]);
+    command.arg("--test-held-limits");
+    command
+}
+
+/// Spec 5.3: `<data>/ferrobase.toml` sets the keys of `serve`, and a wrong value stops the start with the key and the
+/// file. The twin: port 0 in the file gives a free port, so the ready line comes.
+#[test]
+fn s5_serve_reads_the_configuration_file() {
+    let data = tempfile::tempdir().unwrap();
+    let path = data.path().join("ferrobase.toml");
+    write_env_file(&path, "[sync]\nmaxConnections = 0\n", 0o600);
+    let output = exit_output(&mut serve_command(Path::new(EXAMPLE), data.path()));
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("sync.maxConnections") && stderr.contains(&*path.display().to_string()), "{stderr}");
+    assert!(output.stdout.is_empty(), "no ready line: {}", String::from_utf8_lossy(&output.stdout));
+    write_env_file(&path, "[http]\nport = 0\n", 0o600);
+    let _server = start_command(&mut serve_without_port(data.path()));
 }
 
 fn write_env_file(path: &Path, text: &str, mode: u32) {

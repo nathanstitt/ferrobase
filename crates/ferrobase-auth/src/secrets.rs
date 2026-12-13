@@ -14,7 +14,6 @@
 #[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::{
-    collections::BTreeMap,
     fmt,
     io::{Read, Write},
     path::{Path, PathBuf},
@@ -55,7 +54,7 @@ const KEY_CHECK_TEXT: &[u8] = b"ferrobase/1/key-check";
 
 /// The tables whose rows hold a value that the master key wraps or keys. A database with a row in one of them is
 /// bound to its key. A table that does not exist yet counts as empty. `reset-secrets` deletes their rows.
-pub(crate) const KEYED_TABLES: [&str; 6] = ["_signing_keys", "_totp", "_oauth_providers", "_oauth_flows", "_pending", "_otp"];
+pub(crate) const KEYED_TABLES: [&str; 7] = ["_signing_keys", "_totp", "_oauth_providers", "_oauth_flows", "_pending", "_otp", "_secrets"];
 
 /// The file of a new master key while a rotation runs (spec 10). A start that finds it beside [`SECRET_KEY_FILE`] keeps
 /// the key that fits the check value ([`MasterKey::settle`]).
@@ -96,6 +95,8 @@ pub static WRAPPED: &[Wrapped] = &[
     Wrapped { table: "_pending", key_column: "hash", value_column: "secret", label: WrapLabel::Totp, bound_columns: &["user", "purpose"] },
     Wrapped { table: "_oauth_providers", key_column: "id", value_column: "client_secret", label: WrapLabel::Oauth, bound_columns: &[] },
     Wrapped { table: "_oauth_flows", key_column: "state_hash", value_column: "verifier", label: WrapLabel::Oauth, bound_columns: &[] },
+    // The associated data is the table and the key name, so a value cannot move to the row of another key.
+    Wrapped { table: "_secrets", key_column: "key", value_column: "value", label: WrapLabel::ConfigSecret, bound_columns: &[] },
 ];
 
 /// The associated data of a row from several parts: each part as its length (4 bytes, big endian) and its bytes, so
@@ -155,7 +156,14 @@ pub fn rewrap_all(tx: &rusqlite::Transaction<'_>, old: &MasterKey, new: &MasterK
                 let parts = std::iter::once(&key).chain(&extra).map(key_bytes).collect::<AuthResult<Vec<_>>>()?;
                 row_parts(&parts.iter().map(Vec::as_slice).collect::<Vec<_>>())
             };
-            let plain = old.wrap_key(label).open(table, &row, &sealed)?;
+            // The key of a `_secrets` row is a name of the operator, who can then remove that row; the keys of the other
+            // tables are ids, which stay out of a message.
+            let plain = old.wrap_key(label).open(table, &row, &sealed).map_err(|error| match &key {
+                rusqlite::types::Value::Text(name) if table == "_secrets" => {
+                    AuthError::storage(format!("the stored secret {name:?} does not open with the current master key: {}", error.message))
+                }
+                _ => error,
+            })?;
             let resealed = new.wrap_key(label).seal(table, &row, &plain)?;
             tx.execute(&update, rusqlite::params![resealed, key]).map_err(failed)?;
             count += 1;
@@ -319,57 +327,8 @@ const NONCE_BYTES: usize = 24;
 /// The length of the tag of a wrapped value.
 const TAG_BYTES: usize = 16;
 
-/// Where a value of the environment came from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum EnvSource {
-    /// The environment of the process.
-    Process,
-    /// The `.env` file.
-    File,
-}
-
-/// The `FERROBASE_` values of the process environment and of the `.env` file. The process environment wins. The value
-/// texts are erased when the value is dropped.
-#[derive(Clone, Default)]
-pub struct EnvValues {
-    process: BTreeMap<String, Zeroizing<String>>,
-    file: BTreeMap<String, Zeroizing<String>>,
-}
-
-impl EnvValues {
-    /// Keeps the names that start with `FERROBASE_` of each map.
-    #[must_use]
-    pub fn new(process: BTreeMap<String, String>, file: BTreeMap<String, String>) -> EnvValues {
-        let ours = |map: BTreeMap<String, String>| {
-            map.into_iter().filter(|(name, _)| name.starts_with("FERROBASE_")).map(|(name, value)| (name, Zeroizing::new(value))).collect()
-        };
-        EnvValues { process: ours(process), file: ours(file) }
-    }
-
-    /// The value of `name` and its source: the process environment first, then the `.env` file.
-    #[must_use]
-    pub fn get(&self, name: &str) -> Option<(&str, EnvSource)> {
-        self.process
-            .get(name)
-            .map(|value| (value.as_str(), EnvSource::Process))
-            .or_else(|| self.file.get(name).map(|value| (value.as_str(), EnvSource::File)))
-    }
-
-    /// Each name with its source: the names of the process environment, then those of the `.env` file.
-    pub fn names(&self) -> impl Iterator<Item = (&str, EnvSource)> {
-        self.process
-            .keys()
-            .map(|name| (name.as_str(), EnvSource::Process))
-            .chain(self.file.keys().map(|name| (name.as_str(), EnvSource::File)))
-    }
-}
-
-/// The names only: a value can be a secret.
-impl fmt::Debug for EnvValues {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("EnvValues").field("process", &self.process.keys()).field("file", &self.file.keys()).finish()
-    }
-}
+// The env values moved to the config crate; the paths `ferrobase_auth::secrets::EnvValues` keep working.
+pub use ferrobase_config::{EnvSource, EnvValues};
 
 /// Where the master key came from.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -398,11 +357,19 @@ pub enum WrapLabel {
     /// Encrypts the family key of a session, from which the secret of each generation of its refresh token comes
     /// (spec 8, the ruling after Task 11).
     RefreshFamily,
+    /// Encrypts the configuration secrets of the table `_secrets` (`ferrobase config secret set`).
+    ConfigSecret,
 }
 
 impl WrapLabel {
-    const ALL: [WrapLabel; 5] =
-        [WrapLabel::SigningKey, WrapLabel::Totp, WrapLabel::Oauth, WrapLabel::RefreshGrace, WrapLabel::RefreshFamily];
+    const ALL: [WrapLabel; 6] = [
+        WrapLabel::SigningKey,
+        WrapLabel::Totp,
+        WrapLabel::Oauth,
+        WrapLabel::RefreshGrace,
+        WrapLabel::RefreshFamily,
+        WrapLabel::ConfigSecret,
+    ];
 
     fn index(self) -> usize {
         match self {
@@ -411,6 +378,7 @@ impl WrapLabel {
             WrapLabel::Oauth => 2,
             WrapLabel::RefreshGrace => 3,
             WrapLabel::RefreshFamily => 4,
+            WrapLabel::ConfigSecret => 5,
         }
     }
 
@@ -423,6 +391,7 @@ impl WrapLabel {
             WrapLabel::Oauth => "ferrobase/1/wrap/oauth",
             WrapLabel::RefreshGrace => "ferrobase/1/wrap/refresh-grace",
             WrapLabel::RefreshFamily => "ferrobase/1/wrap/refresh-family",
+            WrapLabel::ConfigSecret => "ferrobase/1/wrap/config-secret",
         }
     }
 }
@@ -1118,7 +1087,7 @@ impl fmt::Display for BindError {
 }
 
 /// The directory of the database in the data directory, as the binary opens it.
-const DATABASE_DIR: &str = "db";
+pub(crate) const DATABASE_DIR: &str = "db";
 
 /// True when the database of the data directory `data` exists and has a row in a table of [`KEYED_TABLES`]. At a start
 /// the database is not open yet, so it is read with a connection of its own, which writes nothing (`query_only`).
@@ -1150,7 +1119,8 @@ fn missing_key_file(path: &Path) -> AuthError {
         "the master key file {} is missing, and the database of this data directory holds secrets that only that key \
          opens; no new key was made. Restore {SECRET_KEY_FILE} from the backup of this data directory that holds this \
          database, or give its key in {SECRET_KEY_ENV}. Only as a last resort: `ferrobase auth reset-secrets` deletes the \
-         TOTP and provider secrets, the signing keys and each session, and starts again with a new key",
+         TOTP and provider secrets, the stored configuration secrets, the signing keys and each session, and starts again \
+         with a new key",
         path.display()
     ))
 }

@@ -1,15 +1,15 @@
 //! The settings of server code of `serve` (spec section 13): 26 flags, one for each line of the table, the 8
 //! flags of routes and of `fetch` (`RouteFlags`, which `dev` and `test-server` have too), and the defaults that follow
-//! the flags that a command line gives.
+//! the flags that a command line gives. Each flag is a key too (`serverCode.*`, `routes.*`, `fetch.*`).
 //!
 //! The sources of a setting (auth spec 1c, section 24.1) are, in order: a flag, the process env, the `.env` file,
 //! `package.json`, the default. These settings have the first source and the last one now; [`ServerCodeFlags`] holds
 //! the given values as options, so that the other sources fill the same options before [`ServerCodeFlags::settings`]
 //! makes the defaults.
-use std::num::NonZero;
-use std::time::Duration;
+use std::{collections::BTreeMap, num::NonZero, time::Duration};
 
 use anyhow::bail;
+use ferrobase_config::{KeySpec, Layers, Place, Raw, Registry, Source};
 use ferrobase_data::HookLimits;
 use ferrobase_js::{EgressSettings, JobSettings, PoolSettings, RuntimeSettings};
 use ipnet::IpNet;
@@ -131,7 +131,81 @@ impl Default for ServerCodeSettings {
     }
 }
 
+/// The flag of each key of routes and of `fetch` (`RouteFlags`).
+const ROUTE_FLAGS: [(&str, &str); 8] = [
+    ("routes.calls", "--route-calls"),
+    ("routes.waitMs", "--route-wait-ms"),
+    ("routes.bodyLimitMb", "--route-body-limit-mb"),
+    ("routes.streamLimitMb", "--route-stream-limit-mb"),
+    ("routes.streamLimitMs", "--route-stream-limit-ms"),
+    ("fetch.allowCidr", "--fetch-allow-cidr"),
+    ("fetch.calls", "--fetch-calls"),
+    ("fetch.connections", "--fetch-connections"),
+];
+
+/// The key of a server code setting that is not repeated: a deployment value, so a flag, the env or the file.
+const fn code_key(key: &'static str) -> KeySpec {
+    KeySpec { key, place: Place::Deployment, repeat: false }
+}
+
 impl ServerCodeSettings {
+    /// The 26 keys `serverCode.<camelCase of the field of ServerCodeFlags>`, then the 8 keys of routes and of `fetch`
+    /// (`routes.*`, `fetch.*`, named in [`ROUTE_FLAGS`]), each a deployment value.
+    pub const KEYS: &'static [KeySpec] = &[
+        code_key("serverCode.writeRuntimes"),
+        code_key("serverCode.sharedThreads"),
+        code_key("serverCode.runtimeMemoryMb"),
+        code_key("serverCode.sharedCallMemoryMb"),
+        code_key("serverCode.sharedThreadMemoryMb"),
+        code_key("serverCode.sharedTurnLimitMs"),
+        code_key("serverCode.sharedIdleRuntimes"),
+        code_key("serverCode.serverSessions"),
+        code_key("serverCode.afterHookConcurrency"),
+        code_key("serverCode.runtimeLoadLimitMs"),
+        code_key("serverCode.hookLimitMs"),
+        code_key("serverCode.beforeCommitLimitMs"),
+        code_key("serverCode.transactionHookLimitMs"),
+        code_key("serverCode.guardLimitMs"),
+        code_key("serverCode.callLimitMs"),
+        code_key("serverCode.transactionLimitMs"),
+        code_key("serverCode.migrationStepLimitMs"),
+        code_key("serverCode.hookDepth"),
+        code_key("serverCode.runtimeQueueLimit"),
+        code_key("serverCode.runtimeQueueWaitMs"),
+        code_key("serverCode.afterHookBacklog"),
+        code_key("serverCode.jobConcurrency"),
+        code_key("serverCode.jobAttempts"),
+        code_key("serverCode.jobRetryBaseMs"),
+        code_key("serverCode.jobRetryMaxMs"),
+        code_key("serverCode.failedJobRetentionDays"),
+        code_key("routes.calls"),
+        code_key("routes.waitMs"),
+        code_key("routes.bodyLimitMb"),
+        code_key("routes.streamLimitMb"),
+        code_key("routes.streamLimitMs"),
+        KeySpec { key: "fetch.allowCidr", place: Place::Deployment, repeat: true },
+        code_key("fetch.calls"),
+        code_key("fetch.connections"),
+    ];
+
+    /// The flag of each key, by key: for `serverCode.*` the kebab-case of the last part (`serverCode.jobRetryBaseMs` is
+    /// `--job-retry-base-ms`), for the others the line of [`ROUTE_FLAGS`].
+    #[must_use]
+    pub fn flag_names() -> BTreeMap<String, String> {
+        Self::KEYS
+            .iter()
+            .filter_map(|spec| {
+                let Some(name) = spec.key.strip_prefix("serverCode.") else {
+                    let (_, flag) = ROUTE_FLAGS.iter().find(|(key, _)| *key == spec.key)?;
+                    return Some((spec.key.to_string(), (*flag).to_string()));
+                };
+                let kebab: String =
+                    name.chars().flat_map(|c| if c.is_ascii_uppercase() { vec!['-', c.to_ascii_lowercase()] } else { vec![c] }).collect();
+                Some((spec.key.to_string(), format!("--{kebab}")))
+            })
+            .collect()
+    }
+
     /// The settings of the pool.
     #[must_use]
     pub fn pool(&self) -> PoolSettings {
@@ -341,6 +415,18 @@ pub struct RouteFlags {
     pub fetch_connections: Option<usize>,
 }
 
+/// Fills `$self.$field` from the key `$key`, when no flag gave it, with the range of its flag.
+macro_rules! fill {
+    ($flags:ident, $layers:ident, $registry:ident, $filled:ident, $field:ident, $key:literal, $flag:literal, $min:expr, $max:expr) => {
+        if $flags.$field.is_none()
+            && let Some((value, source)) = crate::serve_settings::whole($layers, $registry, $key, $min, $max)?
+        {
+            $flags.$field = Some(value.try_into()?);
+            $filled.0.insert($flag, source);
+        }
+    };
+}
+
 impl RouteFlags {
     /// The settings of a command (`dev`, `test-server`) that has these flags and no others of server code.
     ///
@@ -350,6 +436,57 @@ impl RouteFlags {
     pub fn settings(self) -> anyhow::Result<ServerCodeSettings> {
         ServerCodeFlags { routes: self, ..ServerCodeFlags::default() }.settings()
     }
+
+    /// Whether a flag gave the value of each key of routes and of `fetch`.
+    fn given_keys(&self) -> [(bool, &'static str); 8] {
+        [
+            (self.route_calls.is_some(), "routes.calls"),
+            (self.route_wait_ms.is_some(), "routes.waitMs"),
+            (self.route_body_limit_mb.is_some(), "routes.bodyLimitMb"),
+            (self.route_stream_limit_mb.is_some(), "routes.streamLimitMb"),
+            (self.route_stream_limit_ms.is_some(), "routes.streamLimitMs"),
+            (!self.fetch_allow_cidr.is_empty(), "fetch.allowCidr"),
+            (self.fetch_calls.is_some(), "fetch.calls"),
+            (self.fetch_connections.is_some(), "fetch.connections"),
+        ]
+    }
+
+    /// Fills each field that no flag gave from the layers, as [`ServerCodeFlags::fill_from`] does, with the largest value
+    /// of its flag (checked later by [`ServerCodeFlags::settings_with_sources`], which names the source).
+    fn fill_from(&mut self, layers: &Layers, registry: &Registry, filled: &mut FilledFrom) -> anyhow::Result<()> {
+        let this = self;
+        let size = u64::MAX;
+        fill!(this, layers, registry, filled, route_calls, "routes.calls", "--route-calls", 1, size);
+        fill!(this, layers, registry, filled, route_wait_ms, "routes.waitMs", "--route-wait-ms", 1, size);
+        fill!(this, layers, registry, filled, route_body_limit_mb, "routes.bodyLimitMb", "--route-body-limit-mb", 1, size);
+        fill!(this, layers, registry, filled, route_stream_limit_mb, "routes.streamLimitMb", "--route-stream-limit-mb", 1, size);
+        fill!(this, layers, registry, filled, route_stream_limit_ms, "routes.streamLimitMs", "--route-stream-limit-ms", 1, size);
+        fill!(this, layers, registry, filled, fetch_calls, "fetch.calls", "--fetch-calls", 1, size);
+        fill!(this, layers, registry, filled, fetch_connections, "fetch.connections", "--fetch-connections", 1, size);
+        if this.fetch_allow_cidr.is_empty()
+            && let Some((ranges, source)) = ranges_from(layers, registry, "fetch.allowCidr")?
+        {
+            this.fetch_allow_cidr = ranges;
+            filled.0.insert("--fetch-allow-cidr", source);
+        }
+        Ok(())
+    }
+}
+
+/// The ranges of a key of a list kind from the layers (a list, or one text with the ranges between commas); `None`
+/// when no layer has the key. Each range has the rule of `--fetch-allow-cidr`.
+fn ranges_from(layers: &Layers, registry: &Registry, key: &str) -> anyhow::Result<Option<(Vec<IpNet>, Source)>> {
+    let Some((raw, source)) = layers.raw(registry, key) else { return Ok(None) };
+    let Raw::Texts(texts) = raw else { bail!("the setting {key} ({}): must be a list of texts", source.describe(key)) };
+    let parse = cidr();
+    let ranges = texts
+        .iter()
+        .flat_map(|text| text.split(','))
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(|text| parse(text).map_err(|failure| anyhow::anyhow!("the setting {key} ({}): {failure}", source.describe(key))))
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    Ok(Some((ranges, source)))
 }
 
 /// The addresses that a range of `--fetch-allow-cidr` must not open by chance, with their kind: server code that reaches
@@ -388,8 +525,178 @@ fn millis() -> clap::builder::RangedU64ValueParser<u64> {
     clap::builder::RangedU64ValueParser::<u64>::new().range(1..)
 }
 
+/// For each field that the layers filled: the flag, and the source of its value.
+#[derive(Debug, Clone, Default)]
+pub struct FilledFrom(pub BTreeMap<&'static str, Source>);
+
+impl FilledFrom {
+    /// `flag`, and `(from <source>)` after it when the layers gave its value.
+    fn named(&self, flag: &str) -> String {
+        match self.0.get(flag) {
+            Some(source) => format!("{flag} (from {})", source.describe("")),
+            None => flag.to_string(),
+        }
+    }
+}
+
 impl ServerCodeFlags {
+    /// Fills each field that no flag gave from the layers (the env, the `.env` file, the configuration file), with the
+    /// range of its flag. It returns the flag and the source of each field that it filled.
+    ///
+    /// # Errors
+    ///
+    /// A value that is not a whole number in the range of its flag, or a list for a key of one value; the message
+    /// names the key and its source.
+    pub fn fill_from(&mut self, layers: &Layers, registry: &Registry) -> anyhow::Result<FilledFrom> {
+        let mut filled = FilledFrom::default();
+        let this = self;
+        let size = u64::MAX;
+        fill!(this, layers, registry, filled, write_runtimes, "serverCode.writeRuntimes", "--write-runtimes", 1, size);
+        fill!(this, layers, registry, filled, shared_threads, "serverCode.sharedThreads", "--shared-threads", 1, size);
+        fill!(this, layers, registry, filled, runtime_memory_mb, "serverCode.runtimeMemoryMb", "--runtime-memory-mb", 1, size);
+        fill!(this, layers, registry, filled, shared_call_memory_mb, "serverCode.sharedCallMemoryMb", "--shared-call-memory-mb", 1, size);
+        fill!(
+            this,
+            layers,
+            registry,
+            filled,
+            shared_thread_memory_mb,
+            "serverCode.sharedThreadMemoryMb",
+            "--shared-thread-memory-mb",
+            1,
+            size
+        );
+        fill!(this, layers, registry, filled, shared_turn_limit_ms, "serverCode.sharedTurnLimitMs", "--shared-turn-limit-ms", 1, size);
+        fill!(this, layers, registry, filled, shared_idle_runtimes, "serverCode.sharedIdleRuntimes", "--shared-idle-runtimes", 0, size);
+        fill!(this, layers, registry, filled, server_sessions, "serverCode.serverSessions", "--server-sessions", 1, size);
+        fill!(
+            this,
+            layers,
+            registry,
+            filled,
+            after_hook_concurrency,
+            "serverCode.afterHookConcurrency",
+            "--after-hook-concurrency",
+            1,
+            size
+        );
+        fill!(this, layers, registry, filled, runtime_load_limit_ms, "serverCode.runtimeLoadLimitMs", "--runtime-load-limit-ms", 1, size);
+        fill!(this, layers, registry, filled, hook_limit_ms, "serverCode.hookLimitMs", "--hook-limit-ms", 1, size);
+        fill!(
+            this,
+            layers,
+            registry,
+            filled,
+            before_commit_limit_ms,
+            "serverCode.beforeCommitLimitMs",
+            "--before-commit-limit-ms",
+            1,
+            size
+        );
+        fill!(
+            this,
+            layers,
+            registry,
+            filled,
+            transaction_hook_limit_ms,
+            "serverCode.transactionHookLimitMs",
+            "--transaction-hook-limit-ms",
+            1,
+            size
+        );
+        fill!(this, layers, registry, filled, guard_limit_ms, "serverCode.guardLimitMs", "--guard-limit-ms", 1, size);
+        fill!(this, layers, registry, filled, call_limit_ms, "serverCode.callLimitMs", "--call-limit-ms", 1, size);
+        fill!(this, layers, registry, filled, transaction_limit_ms, "serverCode.transactionLimitMs", "--transaction-limit-ms", 1, size);
+        fill!(
+            this,
+            layers,
+            registry,
+            filled,
+            migration_step_limit_ms,
+            "serverCode.migrationStepLimitMs",
+            "--migration-step-limit-ms",
+            1,
+            size
+        );
+        fill!(this, layers, registry, filled, hook_depth, "serverCode.hookDepth", "--hook-depth", 1, u64::from(u8::MAX));
+        fill!(this, layers, registry, filled, runtime_queue_limit, "serverCode.runtimeQueueLimit", "--runtime-queue-limit", 1, size);
+        fill!(this, layers, registry, filled, runtime_queue_wait_ms, "serverCode.runtimeQueueWaitMs", "--runtime-queue-wait-ms", 1, size);
+        fill!(this, layers, registry, filled, after_hook_backlog, "serverCode.afterHookBacklog", "--after-hook-backlog", 1, size);
+        fill!(this, layers, registry, filled, job_concurrency, "serverCode.jobConcurrency", "--job-concurrency", 1, size);
+        fill!(
+            this,
+            layers,
+            registry,
+            filled,
+            job_attempts,
+            "serverCode.jobAttempts",
+            "--job-attempts",
+            1,
+            u64::from(ferrobase_js::MAX_JOB_ATTEMPTS)
+        );
+        fill!(this, layers, registry, filled, job_retry_base_ms, "serverCode.jobRetryBaseMs", "--job-retry-base-ms", 1, size);
+        fill!(this, layers, registry, filled, job_retry_max_ms, "serverCode.jobRetryMaxMs", "--job-retry-max-ms", 1, size);
+        fill!(
+            this,
+            layers,
+            registry,
+            filled,
+            failed_job_retention_days,
+            "serverCode.failedJobRetentionDays",
+            "--failed-job-retention-days",
+            1,
+            u64::from(u32::MAX)
+        );
+        this.routes.fill_from(layers, registry, &mut filled)?;
+        Ok(filled)
+    }
+
+    /// The key of each field that a flag gave.
+    #[must_use]
+    pub fn given_keys(&self) -> Vec<&'static str> {
+        let given = [
+            (self.write_runtimes.is_some(), "serverCode.writeRuntimes"),
+            (self.shared_threads.is_some(), "serverCode.sharedThreads"),
+            (self.runtime_memory_mb.is_some(), "serverCode.runtimeMemoryMb"),
+            (self.shared_call_memory_mb.is_some(), "serverCode.sharedCallMemoryMb"),
+            (self.shared_thread_memory_mb.is_some(), "serverCode.sharedThreadMemoryMb"),
+            (self.shared_turn_limit_ms.is_some(), "serverCode.sharedTurnLimitMs"),
+            (self.shared_idle_runtimes.is_some(), "serverCode.sharedIdleRuntimes"),
+            (self.server_sessions.is_some(), "serverCode.serverSessions"),
+            (self.after_hook_concurrency.is_some(), "serverCode.afterHookConcurrency"),
+            (self.runtime_load_limit_ms.is_some(), "serverCode.runtimeLoadLimitMs"),
+            (self.hook_limit_ms.is_some(), "serverCode.hookLimitMs"),
+            (self.before_commit_limit_ms.is_some(), "serverCode.beforeCommitLimitMs"),
+            (self.transaction_hook_limit_ms.is_some(), "serverCode.transactionHookLimitMs"),
+            (self.guard_limit_ms.is_some(), "serverCode.guardLimitMs"),
+            (self.call_limit_ms.is_some(), "serverCode.callLimitMs"),
+            (self.transaction_limit_ms.is_some(), "serverCode.transactionLimitMs"),
+            (self.migration_step_limit_ms.is_some(), "serverCode.migrationStepLimitMs"),
+            (self.hook_depth.is_some(), "serverCode.hookDepth"),
+            (self.runtime_queue_limit.is_some(), "serverCode.runtimeQueueLimit"),
+            (self.runtime_queue_wait_ms.is_some(), "serverCode.runtimeQueueWaitMs"),
+            (self.after_hook_backlog.is_some(), "serverCode.afterHookBacklog"),
+            (self.job_concurrency.is_some(), "serverCode.jobConcurrency"),
+            (self.job_attempts.is_some(), "serverCode.jobAttempts"),
+            (self.job_retry_base_ms.is_some(), "serverCode.jobRetryBaseMs"),
+            (self.job_retry_max_ms.is_some(), "serverCode.jobRetryMaxMs"),
+            (self.failed_job_retention_days.is_some(), "serverCode.failedJobRetentionDays"),
+        ];
+        let given = given.into_iter().chain(self.routes.given_keys());
+        given.filter_map(|(is_given, key)| is_given.then_some(key)).collect()
+    }
+
     /// The settings: each given value, and the default of each other one, which follows the given values.
+    ///
+    /// # Errors
+    ///
+    /// As [`ServerCodeFlags::settings_with_sources`].
+    pub fn settings(&self) -> anyhow::Result<ServerCodeSettings> {
+        self.settings_with_sources(&FilledFrom::default())
+    }
+
+    /// [`ServerCodeFlags::settings`], and a message that names a flag whose value `filled` has gets
+    /// `(from <source>)` after the flag.
     ///
     /// # Errors
     ///
@@ -397,19 +704,23 @@ impl ServerCodeFlags {
     /// `--job-retry-base-ms` above `--job-retry-max-ms` (the given values or their defaults): the first retry delay would
     /// be above the largest. A given count above its largest value (`MAX_WRITE_RUNTIMES` and the others); a derived one
     /// is clamped. A given `--server-sessions` that is not below `--write-runtimes`.
-    pub fn settings(&self) -> anyhow::Result<ServerCodeSettings> {
+    pub fn settings_with_sources(&self, filled: &FilledFrom) -> anyhow::Result<ServerCodeSettings> {
         let settings = self.resolve();
         if settings.shared_thread_memory_mb < settings.shared_call_memory_mb {
             bail!(
-                "--shared-thread-memory-mb ({}) is below --shared-call-memory-mb ({}): a shared thread would have no place for a call",
+                "{} ({}) is below {} ({}): a shared thread would have no place for a call",
+                filled.named("--shared-thread-memory-mb"),
                 settings.shared_thread_memory_mb,
+                filled.named("--shared-call-memory-mb"),
                 settings.shared_call_memory_mb
             );
         }
         if settings.job_retry_base > settings.job_retry_max {
             bail!(
-                "--job-retry-base-ms ({}) is above --job-retry-max-ms ({}): the first retry delay would be above the largest",
+                "{} ({}) is above {} ({}): the first retry delay would be above the largest",
+                filled.named("--job-retry-base-ms"),
                 settings.job_retry_base.as_millis(),
+                filled.named("--job-retry-max-ms"),
                 settings.job_retry_max.as_millis()
             );
         }
@@ -434,7 +745,7 @@ impl ServerCodeFlags {
             if let Some(value) = value
                 && value > largest
             {
-                bail!("{flag} ({value}) is above its largest value, {largest}");
+                bail!("{} ({value}) is above its largest value, {largest}", filled.named(flag));
             }
         }
         let times = [
@@ -445,7 +756,7 @@ impl ServerCodeFlags {
             if let Some(value) = value
                 && value > largest
             {
-                bail!("{flag} ({value}) is above its largest value, {largest}");
+                bail!("{} ({value}) is above its largest value, {largest}", filled.named(flag));
             }
         }
         // One write runtime always stays free of server sessions, for the sessions of client batches (review 6 of 3a,
@@ -453,8 +764,10 @@ impl ServerCodeFlags {
         // above it (the ruling of review 7 of 3a, item 6).
         if self.server_sessions.is_some() && settings.server_sessions >= settings.write_runtimes {
             bail!(
-                "--server-sessions ({}) is not below --write-runtimes ({}): one write runtime must stay free for the writes of clients",
+                "{} ({}) is not below {} ({}): one write runtime must stay free for the writes of clients",
+                filled.named("--server-sessions"),
                 settings.server_sessions,
+                filled.named("--write-runtimes"),
                 settings.write_runtimes
             );
         }

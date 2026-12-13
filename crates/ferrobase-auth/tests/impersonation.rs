@@ -478,13 +478,14 @@ async fn impersonation_token_survives_key_rotation_for_its_life() {
 fn the_retired_key_outlives_the_longest_impersonation() {
     let longest = i64::from(ferrobase_auth::settings::IMPERSONATION_MAX_MINUTES) * 60_000;
     assert!(ferrobase_auth::keys::RETIRED_LIFE_MS >= longest);
-    let refused = ferrobase_auth::settings::AuthSettings::load(&ferrobase_auth::settings::Sources {
+    let layers = ferrobase_config::Layers {
         flags: vec![
             ("http.publicUrl".into(), "https://app.example.test".into()),
             ("auth.impersonation.minutes".into(), (ferrobase_auth::settings::IMPERSONATION_MAX_MINUTES + 1).to_string()),
         ],
         ..Default::default()
-    });
+    };
+    let refused = ferrobase_auth::settings::AuthSettings::load(&layers, &ferrobase_auth::settings::AuthSettings::test_registry());
     assert!(refused.is_err(), "a cap above the retired key's life is refused");
 }
 

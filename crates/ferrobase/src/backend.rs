@@ -33,6 +33,8 @@ pub(crate) struct AuthInputs {
     pub data: PathBuf,
     pub settings: AuthSettings,
     env: EnvValues,
+    /// The secret keys of the registry of the start: the auth service keeps the env values of these keys only.
+    secret_keys: Vec<&'static str>,
     /// The master key that the start loaded: the first backend takes it; a later one (a restart of `dev`) loads it again.
     first: std::sync::Mutex<Option<(MasterKey, KeySource)>>,
     pub timer: Arc<dyn Timer>,
@@ -44,10 +46,11 @@ impl AuthInputs {
         data: &Path,
         settings: AuthSettings,
         env: EnvValues,
+        secret_keys: Vec<&'static str>,
         master: (MasterKey, KeySource),
         timer: Arc<dyn Timer>,
     ) -> AuthInputs {
-        AuthInputs { data: data.to_path_buf(), settings, env, first: std::sync::Mutex::new(Some(master)), timer }
+        AuthInputs { data: data.to_path_buf(), settings, env, secret_keys, first: std::sync::Mutex::new(Some(master)), timer }
     }
 
     /// The master key and its source for a backend: the key of the start for the first, else the key as the data
@@ -534,6 +537,8 @@ fn open_auth(database: &Arc<Database>, hub: &Arc<Hub>, inputs: &AuthInputs, user
         timer: inputs.timer.clone(),
         mailer,
         sockets: hub.sockets(),
+        secret_keys: inputs.secret_keys.clone(),
+        env: inputs.env.clone(),
     })
     .map_err(|error| anyhow::anyhow!(error.message))?;
     // The changes that a stop left end their sessions, so the ended-session set has them before the first `hello`.
@@ -754,14 +759,16 @@ mod tests {
     fn auth_inputs(data: &Path) -> AuthInputs {
         let key = [("FERROBASE_SECRET_KEY".to_string(), "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY".to_string())];
         let env = EnvValues::new(key.into_iter().collect(), std::collections::BTreeMap::new());
-        let sources = ferrobase_auth::settings::Sources {
+        let layers = ferrobase_config::Layers {
             flags: vec![("http.publicUrl".to_string(), "http://localhost".to_string())],
+            flag_names: AuthSettings::flag_names(),
             env: env.clone(),
-            package_json: serde_json::Value::Null,
+            ..Default::default()
         };
-        let settings = AuthSettings::load(&sources).unwrap();
+        let settings = AuthSettings::load(&layers, &AuthSettings::test_registry()).unwrap();
         let master = MasterKey::load(data, &env).unwrap();
-        AuthInputs::new(data, settings, env, master, Arc::new(ferrobase_sync::time::SystemTimer))
+        let secret_keys = AuthSettings::test_registry().secret_keys().collect();
+        AuthInputs::new(data, settings, env, secret_keys, master, Arc::new(ferrobase_sync::time::SystemTimer))
     }
 
     /// The user `u1` of the rows of the tests, made through the auth service, and an access token of it.

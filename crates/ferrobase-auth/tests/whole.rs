@@ -162,13 +162,13 @@ fn spec_events() -> BTreeSet<String> {
     section(&spec, "## 23.", "## 24.").iter().filter(|line| line.starts_with("| `")).flat_map(|line| quoted(&cells(line)[0])).collect()
 }
 
-/// Spec 26.2 and plan Task 36 `ops_table_is_the_spec`: `OPS` equals the 19 ops of spec 26.2.
+/// Spec 26.2 and plan Task 36 `ops_table_is_the_spec`: `OPS` equals the 22 ops of spec 26.2.
 #[test]
 fn ops_table_is_the_spec() {
     let spec = spec();
     let rows = section(&spec, "### 26.2", "### 26.3");
     let names: BTreeSet<String> = rows.iter().filter(|line| line.starts_with("| `")).flat_map(|line| quoted(&cells(line)[0])).collect();
-    assert_eq!(names.len(), 19, "spec 26.2 has 19 ops: {names:?}");
+    assert_eq!(names.len(), 22, "spec 26.2 has 22 ops: {names:?}");
     let code: BTreeSet<String> = OPS.iter().map(ToString::to_string).collect();
     assert_eq!(OPS.len(), code.len(), "no op two times");
     assert_eq!(code, names, "OPS and spec 26.2");
@@ -700,6 +700,14 @@ async fn scripted_run() -> (TestAuth, Seen) {
     auth.clock().advance(30 * DAY);
     auth.auth().trim().expect("the trim");
 
+    // A stored configuration secret (secret.set, secret.removed), and one that `reset-secrets` then deletes.
+    let cli = ferrobase_auth::Actor::Cli { uid: ferrobase_auth::control::own_uid() };
+    let secrets = auth.auth().secrets();
+    let stored = |text: &str| zeroize::Zeroizing::new(text.to_string());
+    secrets.set(auth.auth(), &cli, "probe.secret", stored("fb-scripted-secret-value-7c29")).expect("a stored secret");
+    assert!(secrets.remove(auth.auth(), &cli, "probe.secret").expect("a remove"));
+    secrets.set(auth.auth(), &cli, "probe.secret", stored("fb-scripted-secret-value-7c2a")).expect("a stored secret");
+
     // `reset-secrets` needs a stopped server and a lost key (secrets.reset).
     let stopped = auth.stop().await;
     write_key(&stopped.data_dir().join("secret.key"), &[3_u8; 32]);
@@ -847,6 +855,19 @@ async fn rotate_master_key_online() {
     let at_go = browser.server(&auth, started.json()["url"].as_str().expect("the URL")).await;
     assert_eq!(at_go.status, 302, "{at_go:?}");
     let old_key = std::fs::read(auth.data_dir().join("secret.key")).expect("the key file");
+    // A stored configuration secret, sealed as `ferrobase config secret set` seals it.
+    let value = auth
+        .auth()
+        .master()
+        .wrap_key(ferrobase_auth::secrets::WrapLabel::ConfigSecret)
+        .seal("_secrets", b"probe.secret", b"fb-marker-whole-secret-4410")
+        .expect("sealed");
+    auth.database()
+        .system_write(Vec::new(), move |tx| {
+            tx.execute("INSERT INTO _secrets (key, value, updated_at, updated_by) VALUES ('probe.secret', ?1, 1, 'cli')", [value])?;
+            Ok::<(), ferrobase_data::WriteError>(())
+        })
+        .expect("a stored secret");
     // The sealed values of each row of WRAPPED. Each row but `_pending.secret` (no enrolment step is open) has one.
     let sealed: Vec<(&str, i64)> = WRAPPED
         .iter()
@@ -868,6 +889,7 @@ async fn rotate_master_key_online() {
             ("_pending", "secret"),
             ("_oauth_providers", "client_secret"),
             ("_oauth_flows", "verifier"),
+            ("_secrets", "value"),
         ],
         "the wrapped values of spec 10"
     );

@@ -1,0 +1,378 @@
+//! `ferrobase config secret` (Task 10 of part 1e-1), with the test binary `ferrobase-test` (it has the test key
+//! `probe.secret`) and with the shipped binary `ferrobase` (it has none). No test sleeps.
+use std::{
+    io::Write as _,
+    os::unix::fs::PermissionsExt as _,
+    path::Path,
+    process::{Command, Output, Stdio},
+};
+
+use serde_json::{Value, json};
+
+#[allow(dead_code, reason = "this binary uses a part of the helpers")]
+mod common;
+use common::{EXAMPLE, ferrobase, ferrobase_test, start_test_server};
+
+const MARKER: &str = "fb-marker-stored-7c27";
+const URL: &str = "https://a.example";
+
+/// Runs `command` with `stdin` as its standard input.
+fn run(mut command: Command, stdin: &str) -> Output {
+    let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().expect("spawn");
+    // A command that refuses a value that is too long stops reading: the write may end with a broken pipe.
+    let _ = child.stdin.take().expect("stdin").write_all(stdin.as_bytes());
+    child.wait_with_output().expect("output")
+}
+
+/// The value that a command stored, read with the key file of the directory.
+fn stored(data: &Path) -> String {
+    ferrobase_auth::config_secrets::stored_value_for_tests(data, "probe.secret").to_string()
+}
+
+/// M2, M5: a refusal makes nothing; a value over the bound is refused.
+#[test]
+fn a_refusal_makes_nothing_and_a_value_has_a_bound() {
+    let parent = tempfile::tempdir().expect("parent");
+    let missing = parent.path().join("typo");
+    for args in [
+        &["set", "nope.key", "--value-stdin"][..],
+        &["set", "probe.secret", "--value-stdin"],
+        &["remove", "probe.secret"],
+        &["remove", "nope.key"],
+    ] {
+        let output = secret(&missing, args, &format!("{MARKER}\n"));
+        assert_eq!(output.status.code(), Some(1), "{args:?}: {}", text(&output));
+        assert_eq!(answer(&output)["error"]["code"], "invalid_request", "{args:?}");
+        assert!(!missing.exists(), "{args:?} made the data directory");
+    }
+    // The twin: the same command on a directory that exists works.
+    let data = tempfile::tempdir().expect("data");
+    let huge = "a".repeat(ferrobase_auth::config_secrets::MAX_SECRET_BYTES + 10);
+    let refused = secret(data.path(), &["set", "probe.secret", "--value-stdin"], &huge);
+    assert_eq!(refused.status.code(), Some(1), "{}", text(&refused));
+    assert_eq!(answer(&refused)["error"]["code"], "invalid_request");
+    let file = data.path().join("huge.txt");
+    std::fs::write(&file, &huge).expect("the file");
+    let refused = secret(data.path(), &["set", "probe.secret", "--value-file", file.to_str().expect("path")], "");
+    assert_eq!(refused.status.code(), Some(1), "{}", text(&refused));
+    assert_eq!(answer(&secret(data.path(), &["list"], ""))["result"]["secrets"], json!([]), "nothing was stored");
+    let exact = "b".repeat(ferrobase_auth::config_secrets::MAX_SECRET_BYTES);
+    assert_eq!(secret(data.path(), &["set", "probe.secret", "--value-stdin"], &format!("{exact}\n")).status.code(), Some(0));
+    assert_eq!(stored(data.path()), exact);
+}
+
+/// M3, M4, M7: a stored value that the env hides is said so, and an empty env value is marked.
+#[test]
+fn a_hidden_or_empty_env_is_said() {
+    let data = tempfile::tempdir().expect("data");
+    let with_env = |args: &[&str], env: &str, json: bool| {
+        let mut command = ferrobase_test(&["config", "secret"]);
+        command.args(args).args(["--data", data.path().to_str().expect("path"), "--public-url", URL]);
+        if json {
+            command.arg("--json");
+        }
+        command.env("FERROBASE_PROBE_SECRET", env);
+        run(command, &format!("{MARKER}\n"))
+    };
+    let set = with_env(&["set", "probe.secret", "--value-stdin"], "fb-marker-env-7c32", true);
+    assert_eq!(set.status.code(), Some(0), "{}", text(&set));
+    assert_eq!((answer(&set)["result"]["source"].clone(), answer(&set)["result"]["hiddenBy"].clone()), (json!("database"), json!("env")));
+    let said = with_env(&["set", "probe.secret", "--value-stdin"], "fb-marker-env-7c32", false);
+    assert!(text(&said).contains("hidden by env"), "{}", text(&said));
+    assert!(!text(&said).contains("fb-marker-env-7c32"));
+    let empty = with_env(&["list"], "", false);
+    assert!(text(&empty).contains("empty"), "{}", text(&empty));
+    let shown = with_env(&["list"], "", true);
+    let entry = answer(&shown)["result"]["secrets"][0].clone();
+    assert_eq!((entry["empty"].clone(), entry["hiddenBy"].clone()), (json!(true), json!("env")), "{entry}");
+}
+
+/// I1 through the CLI: the largest values go through the socket of a running server and read back equal.
+#[test]
+fn the_largest_values_reach_a_running_server() {
+    let data = tempfile::tempdir().expect("data");
+    let _server = start_test_server(Path::new(EXAMPLE), data.path());
+    let largest = "a".repeat(ferrobase_auth::config_secrets::MAX_SECRET_BYTES);
+    for value in [largest, "\u{1}".repeat(12_000)] {
+        let set = secret(data.path(), &["set", "probe.secret", "--value-stdin"], &format!("{value}\n"));
+        assert_eq!(set.status.code(), Some(0), "{} bytes: {}", value.len(), text(&set));
+        assert!(stored(data.path()) == value, "the value reads back equal ({} bytes)", value.len());
+    }
+}
+
+/// `ferrobase-test config secret <args> --data <data> --public-url <URL> --json`.
+fn secret(data: &Path, args: &[&str], stdin: &str) -> Output {
+    let mut command = ferrobase_test(&["config", "secret"]);
+    command.args(args).args(["--data", data.to_str().expect("path"), "--public-url", URL, "--json"]);
+    run(command, stdin)
+}
+
+fn answer(output: &Output) -> Value {
+    serde_json::from_slice(&output.stdout).unwrap_or_else(|_| panic!("no JSON: {}", String::from_utf8_lossy(&output.stdout)))
+}
+
+fn text(output: &Output) -> String {
+    format!("{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr))
+}
+
+/// X1: a set with no server stores a sealed row; no file of the database holds the value.
+#[test]
+fn cli_secret_without_server() {
+    let data = tempfile::tempdir().expect("data");
+    let stdin = format!("{MARKER}\n");
+    let set = secret(data.path(), &["set", "probe.secret", "--value-stdin"], &stdin);
+    assert_eq!(set.status.code(), Some(0), "{}", text(&set));
+    assert_eq!(answer(&set)["ok"], true);
+    let listed = secret(data.path(), &["list"], "");
+    assert_eq!(listed.status.code(), Some(0), "{}", text(&listed));
+    let secrets = answer(&listed)["result"]["secrets"].as_array().expect("a list").clone();
+    assert_eq!(secrets.len(), 1, "{secrets:?}");
+    assert_eq!((secrets[0]["key"].as_str(), secrets[0]["source"].as_str()), (Some("probe.secret"), Some("database")));
+    assert!(!text(&set).contains(MARKER) && !text(&listed).contains(MARKER));
+    assert_eq!(stored(data.path()), MARKER, "the line end is not part of the value");
+    let mut files = 0;
+    for entry in std::fs::read_dir(data.path().join("db")).expect("the database directory") {
+        let bytes = std::fs::read(entry.expect("entry").path()).expect("a file");
+        files += 1;
+        assert!(!bytes.windows(MARKER.len()).any(|window| window == MARKER.as_bytes()), "a database file holds the value");
+    }
+    assert!(files > 0, "the database files were read");
+    // The twin: the check sees the marker where it is.
+    assert!(stdin.as_bytes().windows(MARKER.len()).any(|window| window == MARKER.as_bytes()));
+}
+
+/// X2: through the socket of a running server.
+#[test]
+fn cli_secret_beside_server() {
+    let data = tempfile::tempdir().expect("data");
+    let _server = start_test_server(Path::new(EXAMPLE), data.path());
+    let set = secret(data.path(), &["set", "probe.secret", "--value-stdin"], &format!("{MARKER}\n"));
+    assert_eq!(set.status.code(), Some(0), "{}", text(&set));
+    assert_eq!(stored(data.path()), MARKER);
+    let listed = answer(&secret(data.path(), &["list"], ""));
+    let entry = listed["result"]["secrets"].as_array().expect("a list").iter().find(|entry| entry["key"] == "probe.secret").cloned();
+    assert_eq!(entry.expect("the entry")["source"], "database", "{listed}");
+    assert_eq!(answer(&secret(data.path(), &["remove", "probe.secret"], ""))["result"], json!({"removed": true}));
+    assert_eq!(answer(&secret(data.path(), &["remove", "probe.secret"], ""))["result"], json!({"removed": false}));
+}
+
+/// X3: a value is never an argument, and no output holds it.
+#[test]
+fn the_value_is_never_an_argument_or_in_output() {
+    let data = tempfile::tempdir().expect("data");
+    let usage = secret(data.path(), &["set", "probe.secret", MARKER], "");
+    assert_eq!(usage.status.code(), Some(2), "{}", text(&usage));
+    assert!(!data.path().join("db").exists(), "a usage error makes nothing");
+    let none = secret(data.path(), &["set", "probe.secret"], "");
+    assert_eq!(none.status.code(), Some(2), "one of --value-stdin and --value-file is needed: {}", text(&none));
+    let file = data.path().join("value.txt");
+    std::fs::write(&file, format!("{MARKER}\n")).expect("the value file");
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).expect("mode");
+    let set = secret(data.path(), &["set", "probe.secret", "--value-file", file.to_str().expect("path")], "");
+    assert_eq!(set.status.code(), Some(0), "{}", text(&set));
+    let listed = secret(data.path(), &["list"], "");
+    assert!(!text(&set).contains(MARKER) && !text(&listed).contains(MARKER));
+    assert!(!text(&set).contains("readable"), "a private file gets no warning: {}", text(&set));
+    assert_eq!(stored(data.path()), MARKER, "the value is the one in the file, with its line end removed");
+    // The twin: a file that others can read gets the warning.
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).expect("mode");
+    let warned = secret(data.path(), &["set", "probe.secret", "--value-file", file.to_str().expect("path")], "");
+    assert_eq!(warned.status.code(), Some(0), "{}", text(&warned));
+    assert!(String::from_utf8_lossy(&warned.stderr).contains("readable"), "a file that others read is warned: {}", text(&warned));
+    assert!(!text(&warned).contains(MARKER));
+}
+
+/// X4: a key that nothing reads is refused with the list of keys.
+#[test]
+fn an_unknown_key() {
+    let data = tempfile::tempdir().expect("data");
+    let output = secret(data.path(), &["set", "nope.key", "--value-stdin"], &format!("{MARKER}\n"));
+    assert_eq!(output.status.code(), Some(1), "{}", text(&output));
+    let failed = answer(&output);
+    assert_eq!(failed["error"]["code"], "invalid_request", "{failed}");
+    assert!(failed["error"]["message"].as_str().expect("message").contains("probe.secret"), "{failed}");
+    assert!(!text(&output).contains(MARKER));
+    let rows = secret(data.path(), &["list"], "");
+    assert_eq!(answer(&rows)["result"]["secrets"], json!([]), "no row was written");
+}
+
+/// Final review M3, M6: a key of no key form is not echoed (the text can be a secret typed in its place), and `list`
+/// prints the time as `show` does.
+#[test]
+fn a_name_that_is_not_a_key_is_not_echoed_and_list_prints_the_time_as_text() {
+    let data = tempfile::tempdir().expect("data");
+    let typed = "sk_live_MARKER_7c56";
+    for args in [&["set", typed, "--value-stdin"][..], &["remove", typed]] {
+        let output = secret(data.path(), args, &format!("{MARKER}\n"));
+        assert_eq!(output.status.code(), Some(1), "{args:?}: {}", text(&output));
+        assert!(!text(&output).contains(typed), "{args:?}: {}", text(&output));
+        assert_eq!(answer(&output)["error"]["code"], "invalid_request", "{args:?}");
+    }
+    // The twin: a name of the form of a key is named.
+    let output = secret(data.path(), &["set", "nope.key", "--value-stdin"], &format!("{MARKER}\n"));
+    assert!(text(&output).contains("nope.key"), "{}", text(&output));
+    let set = secret(data.path(), &["set", "probe.secret", "--value-stdin"], &format!("{MARKER}\n"));
+    assert_eq!(set.status.code(), Some(0), "{}", text(&set));
+    let mut command = ferrobase_test(&["config", "secret", "list", "--data", data.path().to_str().expect("path"), "--public-url", URL]);
+    command.stdin(Stdio::null());
+    let listed = command.output().expect("list");
+    let line = text(&listed);
+    assert!(line.contains("stored at 20") && line.contains('T') && line.contains("Z by cli"), "{line}");
+    assert!(!line.contains("(ms)"), "{line}");
+}
+
+/// X6: the shipped binary has no test key.
+#[test]
+fn the_shipped_binary_has_no_test_key() {
+    let data = tempfile::tempdir().expect("data");
+    let mut command = ferrobase(&["config", "secret", "set", "probe.secret", "--value-stdin", "--public-url", URL, "--json"]);
+    command.args(["--data", data.path().to_str().expect("path")]);
+    let output = run(command, &format!("{MARKER}\n"));
+    assert_eq!(output.status.code(), Some(1), "{}", text(&output));
+    assert_eq!(answer(&output)["error"]["code"], "invalid_request");
+    assert!(!text(&output).contains(MARKER));
+}
+
+/// A stored row whose key the server does not read any more is listed as unknown, and removed by its key.
+#[test]
+fn a_stale_row_is_listed_and_removed() {
+    let data = tempfile::tempdir().expect("data");
+    assert_eq!(secret(data.path(), &["set", "probe.secret", "--value-stdin"], &format!("{MARKER}\n")).status.code(), Some(0));
+    {
+        let conn =
+            ferrobase_data::connection::open_with_flags(data.path().join("db/data.sqlite"), rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
+                .expect("the database");
+        conn.execute("INSERT INTO _secrets (key, value, updated_at, updated_by) VALUES ('old.key', x'0102', 7, 'cli')", []).expect("a row");
+    }
+    let listed = answer(&secret(data.path(), &["list"], ""));
+    let secrets = listed["result"]["secrets"].as_array().expect("a list").clone();
+    let find = |key: &str| secrets.iter().find(|entry| entry["key"] == key).cloned().unwrap_or_else(|| panic!("no {key}: {listed}"));
+    assert_eq!((find("old.key")["unknown"].clone(), find("probe.secret")["unknown"].clone()), (json!(true), json!(false)));
+    assert_eq!(answer(&secret(data.path(), &["remove", "old.key"], ""))["result"], json!({"removed": true}));
+    let after = answer(&secret(data.path(), &["list"], ""));
+    assert!(after["result"]["secrets"].as_array().expect("a list").iter().all(|entry| entry["key"] != "old.key"), "{after}");
+    // A key that is neither registered nor stored is still refused.
+    assert_eq!(answer(&secret(data.path(), &["remove", "old.key"], ""))["error"]["code"], "invalid_request");
+}
+
+const STORED_LONG: &str = "fb-marker-stored-long-7c29-aaaa";
+const ENV_LONG: &str = "fb-marker-env-long-7c30-bbbbbbb";
+const FILE_LONG: &str = "fb-marker-file-long-7c31-ccccccc";
+
+/// Each path of `data` with its size and its modification time, in path order.
+fn listing(data: &Path) -> Vec<(String, u64, std::time::SystemTime)> {
+    walkdir::WalkDir::new(data)
+        .sort_by_file_name()
+        .into_iter()
+        .map(|entry| {
+            let entry = entry.expect("entry");
+            let meta = entry.metadata().expect("metadata");
+            (entry.path().display().to_string(), meta.len(), meta.modified().expect("mtime"))
+        })
+        .collect()
+}
+
+/// `ferrobase-test config show` with `env`, with no check.
+fn run_show(data: &Path, env: &[(&str, &str)], json: bool) -> Output {
+    let mut command = ferrobase_test(&["config", "show", "--data", data.to_str().expect("path"), "--public-url", URL]);
+    if json {
+        command.arg("--json");
+    }
+    for (name, value) in env {
+        command.env(name, value);
+    }
+    // The twin: each marker is in the environment of the command that this test built.
+    for (name, value) in env {
+        assert!(command.get_envs().any(|(set, given)| set.to_str() == Some(*name) && given.and_then(|v| v.to_str()) == Some(*value)));
+    }
+    run(command, "")
+}
+
+/// `run_show`, and asserts that no file of `data` changed and that no marker is printed.
+fn show_secrets(data: &Path, env: &[(&str, &str)], json: bool) -> Output {
+    let before = listing(data);
+    let output = run_show(data, env, json);
+    assert_eq!(listing(data), before, "show changed a file of the data directory");
+    for marker in [STORED_LONG, ENV_LONG, FILE_LONG] {
+        assert!(!text(&output).contains(marker), "{marker} is printed: {}", text(&output));
+    }
+    output
+}
+
+fn secret_entry(output: &Output) -> Value {
+    answer(output)["keys"].as_array().expect("keys").iter().find(|e| e["key"] == "probe.secret").expect("the key").clone()
+}
+
+/// X7: `show` names the source of a stored secret, and says that the env hides it. Nothing on disk changes.
+#[test]
+fn show_names_the_source_of_each_secret() {
+    let data = tempfile::tempdir().expect("data");
+    let line_of = |output: &Output| {
+        let all = text(output);
+        let found = all.lines().find(|line| line.starts_with("probe.secret:"));
+        found.map_or_else(|| panic!("{all}"), str::to_string)
+    };
+    assert_eq!(line_of(&show_secrets(data.path(), &[], false)), "probe.secret: not set");
+    let set = secret(data.path(), &["set", "probe.secret", "--value-stdin"], &format!("{STORED_LONG}\n"));
+    assert_eq!(set.status.code(), Some(0), "{}", text(&set));
+
+    let stored = show_secrets(data.path(), &[], false);
+    assert_eq!(stored.status.code(), Some(0), "{}", text(&stored));
+    let line = line_of(&stored);
+    assert!(line.starts_with("probe.secret: secret  # the database (set "), "{line}");
+    assert!(line.ends_with(" by cli)"), "{line}");
+    assert!(!line.contains("hidden"), "{line}");
+    let entry = secret_entry(&show_secrets(data.path(), &[], true));
+    assert_eq!(entry["secret"], true, "{entry}");
+    assert!(entry["source"].as_str().expect("source").starts_with("the database (set "), "{entry}");
+    assert!(entry.get("value").is_none(), "{entry}");
+
+    let hidden = show_secrets(data.path(), &[("FERROBASE_PROBE_SECRET", ENV_LONG)], false);
+    let line = line_of(&hidden);
+    assert!(line.contains("FERROBASE_PROBE_SECRET of the process environment"), "{line}");
+    assert!(line.contains("(the stored value is hidden)"), "{line}");
+    let entry = secret_entry(&show_secrets(data.path(), &[("FERROBASE_PROBE_SECRET", ENV_LONG)], true));
+    assert_eq!(entry["hidden"], true, "{entry}");
+
+    let env_file = data.path().join(".env");
+    std::fs::write(&env_file, format!("FERROBASE_PROBE_SECRET={FILE_LONG}\n")).expect("the .env file");
+    std::fs::set_permissions(&env_file, std::fs::Permissions::from_mode(0o600)).expect("mode");
+    let filed = line_of(&show_secrets(data.path(), &[], false));
+    assert!(filed.contains("FERROBASE_PROBE_SECRET of the .env file") && filed.contains("(the stored value is hidden)"), "{filed}");
+    std::fs::remove_file(&env_file).expect("remove");
+
+    // With no stored value, the env is the source and nothing is hidden.
+    let empty = tempfile::tempdir().expect("empty");
+    let line = line_of(&show_secrets(empty.path(), &[("FERROBASE_PROBE_SECRET", ENV_LONG)], false));
+    assert!(line.contains("of the process environment") && !line.contains("hidden"), "{line}");
+}
+
+/// X8: a stored secret is shown through the socket of a running server too.
+#[test]
+fn show_reads_the_secrets_through_a_running_server() {
+    let data = tempfile::tempdir().expect("data");
+    let _server = start_test_server(Path::new(EXAMPLE), data.path());
+    let set = secret(data.path(), &["set", "probe.secret", "--value-stdin"], &format!("{STORED_LONG}\n"));
+    assert_eq!(set.status.code(), Some(0), "{}", text(&set));
+    // A running server writes its own files, so this run checks the output only.
+    let output = run_show(data.path(), &[], false);
+    assert!(text(&output).contains("probe.secret: secret  # the database (set "), "{}", text(&output));
+    assert!(!text(&output).contains(STORED_LONG), "{}", text(&output));
+}
+
+/// X9: when the stored secrets cannot be read, `show` prints the other keys and ends with exit 1 and the error.
+#[test]
+fn show_prints_the_other_keys_when_the_list_fails() {
+    let data = tempfile::tempdir().expect("data");
+    let set = secret(data.path(), &["set", "probe.secret", "--value-stdin"], &format!("{STORED_LONG}\n"));
+    assert_eq!(set.status.code(), Some(0), "{}", text(&set));
+    std::fs::write(data.path().join("db/data.sqlite"), "this is not a database, this is long text to fill a page").expect("garbage");
+    let output = show_secrets(data.path(), &[], false);
+    assert_eq!(output.status.code(), Some(1), "{}", text(&output));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("http.port = 8080  # the default"), "{stdout}");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("error: storage: "), "{}", text(&output));
+    let json = answer(&show_secrets(data.path(), &[], true));
+    assert_eq!(json["ok"], false, "{json}");
+    assert!(json["error"]["code"].is_string() && json["keys"].is_array(), "{json}");
+}

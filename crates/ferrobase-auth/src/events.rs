@@ -48,6 +48,8 @@ pub const EVENTS: &[&str] = &[
     "key.rotated",
     "key.master_rotated",
     "secrets.reset",
+    "secret.set",
+    "secret.removed",
     "setup.completed",
     "setup.locked",
     "token.cli",

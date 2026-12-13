@@ -8,6 +8,7 @@ pub mod auth_command;
 mod backend;
 pub mod build_command;
 pub mod build_native_command;
+pub mod config_command;
 pub mod core_package;
 pub mod data_command;
 pub mod dev;
@@ -23,6 +24,7 @@ mod reload;
 pub mod routes_http;
 mod schema;
 pub mod schema_version;
+pub mod serve_settings;
 mod server_code_settings;
 mod static_files;
 #[cfg(feature = "test-support")]
@@ -44,13 +46,9 @@ use std::{
 use anyhow::{Context, bail};
 use app::App;
 use backend::{AuthInputs, BackendInputs, StartFailure};
-use ferrobase_auth::{
-    Auth,
-    http::HttpState,
-    secrets::EnvValues,
-    settings::{AuthSettings, Sources},
-};
+use ferrobase_auth::{Auth, http::HttpState, secrets::EnvValues, settings::AuthSettings};
 use ferrobase_build::{BuildOptions, SourceMaps};
+use ferrobase_config::{Layers, Registry};
 use ferrobase_data::{Database, HookTimer, SystemTimer};
 use ferrobase_js::{Bundle, Cron, Jobs, Pool};
 use ferrobase_sync::{
@@ -60,7 +58,7 @@ use ferrobase_sync::{
 };
 pub use schema::load_schema;
 pub use server_code_settings::{
-    LogFormat, MAX_AFTER_HOOK_BACKLOG, MAX_AFTER_HOOK_CONCURRENCY, MAX_FETCH_CALLS, MAX_FETCH_CONNECTIONS, MAX_IDLE_RUNTIMES,
+    FilledFrom, LogFormat, MAX_AFTER_HOOK_BACKLOG, MAX_AFTER_HOOK_CONCURRENCY, MAX_FETCH_CALLS, MAX_FETCH_CONNECTIONS, MAX_IDLE_RUNTIMES,
     MAX_JOB_CONCURRENCY, MAX_ROUTE_BODY_LIMIT_MB, MAX_ROUTE_CALLS, MAX_ROUTE_STREAM_LIMIT_MB, MAX_ROUTE_STREAM_LIMIT_MS, MAX_ROUTE_WAIT_MS,
     MAX_RUNTIME_QUEUE_LIMIT, MAX_SHARED_THREADS, MAX_WRITE_RUNTIMES, RouteFlags, ServerCodeFlags, ServerCodeSettings,
 };
@@ -155,6 +153,11 @@ pub struct Settings {
     pub harness: Option<test_server::Harness>,
     /// The flags of the start-time settings and the `.env` file.
     pub auth: AuthStart,
+    /// The registry of the keys that the start checks: the caller's, or [`serve_settings::registry`] when `None`.
+    pub registry: Option<Registry>,
+    /// The layers of the start, built one time by the caller (`serve`); auth takes them, so that the file and the env
+    /// are read one time. `None`: the start builds them.
+    pub layers: Option<ferrobase_config::Layers>,
     /// Start also when [`acl_paths`] finds an extended ACL (`--allow-acl`); without it such a start is refused.
     pub allow_acl: bool,
     /// The seams of the tests (feature `test-support`).
@@ -163,13 +166,29 @@ pub struct Settings {
 }
 
 /// What the command line gives to the start-time settings (spec section 24): the flags as (key, value) pairs
-/// (`--public-url`, `--trusted-proxy`, `--set`), and `--env-file`.
+/// (`--public-url`, `--trusted-proxy`, `--set`), `--env-file` and `--config`.
 #[derive(Debug, Clone, Default)]
 pub struct AuthStart {
-    /// `http.publicUrl` from `--public-url`, `http.trustedProxy` from each `--trusted-proxy`, and each `--set`.
+    /// `http.publicUrl` from `--public-url` and `http.trustedProxy` from each `--trusted-proxy`: the named flags.
     pub flags: Vec<(String, String)>,
+    /// Each `--set <key>=<value>`, apart from the named flags so that a message names the flag that was typed.
+    pub set: Vec<(String, String)>,
     /// `--env-file`; else `<data>/.env` when it exists.
     pub env_file: Option<PathBuf>,
+    /// `--config`; else `<data>/ferrobase.toml` when it exists.
+    pub config: Option<PathBuf>,
+    /// Read no configuration file, also not `<data>/ferrobase.toml` (`dev`, spec ruling 12).
+    pub no_config: bool,
+}
+
+impl Settings {
+    /// The registry of the caller, else the one of the binary.
+    fn registry_or_default(&self) -> anyhow::Result<Registry> {
+        match &self.registry {
+            Some(registry) => Ok(registry.clone()),
+            None => serve_settings::registry().map_err(anyhow::Error::new),
+        }
+    }
 }
 
 /// The `FERROBASE_` variables of the process environment. A variable of another program is not read, also when it is
@@ -178,7 +197,7 @@ pub struct AuthStart {
 /// # Errors
 ///
 /// A `FERROBASE_` variable whose value is not UTF-8; the message names it and holds no value.
-fn ferrobase_environment() -> anyhow::Result<BTreeMap<String, String>> {
+pub(crate) fn ferrobase_environment() -> anyhow::Result<BTreeMap<String, String>> {
     let mut values = BTreeMap::new();
     for (name, value) in std::env::vars_os() {
         let Some(name) = name.to_str() else { continue };
@@ -193,42 +212,25 @@ fn ferrobase_environment() -> anyhow::Result<BTreeMap<String, String>> {
     Ok(values)
 }
 
-/// Loads the start-time settings from the flags, the process env, the `.env` file and the app's `package.json`
-/// (spec section 24.1), and the `FERROBASE_` values of the env and the `.env` file (the master key reads them).
-fn load_auth_settings(app: &Path, data: &Path, prebuilt: Option<&Path>, start: &AuthStart) -> anyhow::Result<(AuthSettings, EnvValues)> {
-    load_auth_settings_of(Some(app), data, prebuilt, start)
+/// Loads the start-time settings from `layers` (the flags, the process env, the `.env` file, the configuration file and
+/// the app's `package.json`, spec section 24.1), and gives the `FERROBASE_` values of the env and the `.env` file (the
+/// master key reads them). The layers are read by the caller, so that one start reads its sources one time.
+fn load_auth_settings(layers: Layers, registry: &Registry) -> anyhow::Result<(AuthSettings, EnvValues)> {
+    // The error keeps its code, so that the CLI can answer it (review 11, item 6).
+    let settings = AuthSettings::load(&layers, registry).map_err(anyhow::Error::new)?;
+    Ok((settings, layers.env))
 }
 
-/// As [`load_auth_settings`], for a command that may have no app directory (`ferrobase auth` with no `--app`): then
-/// no `package.json` is read.
+/// As [`load_auth_settings`], and it reads the layers: for a command that may have no app directory (`ferrobase auth`
+/// with no `--app`): then no `package.json` is read.
 pub(crate) fn load_auth_settings_of(
     app: Option<&Path>,
     data: &Path,
     prebuilt: Option<&Path>,
     start: &AuthStart,
+    registry: &Registry,
 ) -> anyhow::Result<(AuthSettings, EnvValues)> {
-    let process = ferrobase_environment()?;
-    let default_file = data.join(".env");
-    let env_file = match &start.env_file {
-        Some(path) => Some(path.clone()),
-        None => std::fs::symlink_metadata(&default_file).is_ok().then_some(default_file),
-    };
-    let file = match env_file {
-        Some(path) => ferrobase_auth::envfile::read_with(&path, app, prebuilt).map_err(|error| anyhow::anyhow!(error.message))?,
-        None => BTreeMap::new(),
-    };
-    let package_json = match app.map(|app| app.join("package.json")) {
-        None => serde_json::Value::Null,
-        Some(package_path) => match std::fs::read_to_string(&package_path) {
-            Ok(text) => serde_json::from_str(&text).with_context(|| format!("{} is not valid JSON", package_path.display()))?,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => serde_json::Value::Null,
-            Err(error) => return Err(anyhow::Error::new(error).context(format!("cannot read {}", package_path.display()))),
-        },
-    };
-    let sources = Sources { flags: start.flags.clone(), env: EnvValues::new(process, file), package_json };
-    // The error keeps its code, so that the CLI can answer it (review 11, item 6).
-    let settings = AuthSettings::load(&sources).map_err(anyhow::Error::new)?;
-    Ok((settings, sources.env))
+    load_auth_settings(serve_settings::layers(data, app, prebuilt, start)?, registry)
 }
 
 /// [`secure_data_dir_as`] for the effective user of this process. `serve`, `dev` and the direct path of `ferrobase
@@ -456,10 +458,9 @@ pub(crate) fn check_data_dir(data: &Path, allow_acl: bool) -> anyhow::Result<()>
 /// A temporary key file that cannot be removed, settings that do not load, a wrong source of the master key, and a
 /// public URL whose origin does not parse.
 pub(crate) fn auth_start(
-    app_dir: &Path,
     data: &Path,
-    prebuilt: Option<&Path>,
-    start: &AuthStart,
+    layers: Layers,
+    registry: &Registry,
     timer: Arc<dyn Timer>,
     allowed_origins: &mut Vec<AllowedOrigin>,
 ) -> anyhow::Result<AuthInputs> {
@@ -469,7 +470,7 @@ pub(crate) fn auth_start(
         tracing::info!(count = stale, "removed temporary key files that an earlier start left");
     }
     // The start-time settings stop a wrong start before anything is built.
-    let (auth_settings, env) = load_auth_settings(app_dir, data, prebuilt, start)?;
+    let (auth_settings, env) = load_auth_settings(layers, registry)?;
     // The master key (spec 10): a wrong key source stops the start here, before anything is built. The first backend
     // takes it; a backend that `dev` starts again loads it again (`AuthInputs::master`).
     let master = ferrobase_auth::secrets::MasterKey::load(data, &env).map_err(|error| anyhow::anyhow!(error.message))?;
@@ -486,7 +487,7 @@ pub(crate) fn auth_start(
         AllowedOrigin::parse(&public_origin).map_err(|error| anyhow::anyhow!("the origin {public_origin} of the public URL: {error}"))?,
     );
     tracing::info!(public_url = %public_origin, "start-time settings loaded");
-    Ok(AuthInputs::new(data, auth_settings, env, master, timer))
+    Ok(AuthInputs::new(data, auth_settings, env, registry.secret_keys().collect(), master, timer))
 }
 
 /// The native side of `serve`: the platforms whose bundles it builds and releases at start, their channel, prebuilt
@@ -1167,7 +1168,13 @@ async fn start(
     // First, before anything reads or writes the data directory; held until the process ends.
     let lock = lock_data_dir(data)?;
     tracing::info!(data = %data.display(), "data directory locked");
-    let auth_inputs = auth_start(app_dir, data, prebuilt, &settings.auth, auth_timer, &mut settings.sync.allowed_origins)?;
+    let registry = settings.registry_or_default()?;
+    // The caller's layers (`serve` read them to check its own keys), else the start reads them now.
+    let layers = match settings.layers.take() {
+        Some(layers) => layers,
+        None => serve_settings::layers(data, Some(app_dir), prebuilt, &settings.auth)?,
+    };
+    let auth_inputs = auth_start(data, layers, &registry, auth_timer, &mut settings.sync.allowed_origins)?;
     // A directory that does not verify stops the start before anything is built: no fallback to a build.
     let prebuilt_build = match prebuilt {
         Some(dir) => Some(load_build(dir, &auth_inputs.settings).await?),

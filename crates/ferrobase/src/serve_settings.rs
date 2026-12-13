@@ -1,0 +1,331 @@
+//! The settings of `serve` as keys of the configuration file (spec section 5): the registry of all the keys, the layers
+//! of one start, and the values of the keys of `serve` that have a flag.
+//!
+//! A flag that the command line gives wins (spec 5.2, source 1); [`ServeGiven`] holds those. Each other value comes
+//! from the layers: the process env, the `.env` file, the configuration file, then the default.
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+use anyhow::{Context as _, anyhow, bail};
+use ferrobase_auth::settings::{AuthSettings, PROVIDER_SECRET_PREFIX, PROVIDER_SECRET_SUFFIX};
+use ferrobase_config::{ConfigError, ConfigFile, EnvValues, KeySpec, Layers, Place, Raw, Registry, Source};
+use ferrobase_sync::limits::AllowedOrigin;
+
+use crate::{AuthStart, Retention, ServerCodeSettings, StorageSettings};
+
+const fn key(key: &'static str) -> KeySpec {
+    KeySpec { key, place: Place::Deployment, repeat: false }
+}
+
+/// The keys of `serve` that are not server code and not auth, each one a deployment value (env, flag or file).
+pub const SERVE_KEYS: &[KeySpec] = &[
+    key("http.port"),
+    key("http.sourceMaps"),
+    KeySpec { key: "http.allowOrigin", place: Place::Deployment, repeat: true },
+    key("sync.maxConnections"),
+    key("sync.maxConnectionsPerUser"),
+    key("sync.maxClosingSockets"),
+    key("retention.tombstoneDays"),
+    key("retention.writeKeyDays"),
+    key("storage.walCeilingMb"),
+];
+
+/// The flag of each key of [`SERVE_KEYS`] that has one.
+const SERVE_FLAGS: [(&str, &str); 9] = [
+    ("http.port", "--port"),
+    ("http.sourceMaps", "--source-maps"),
+    ("http.allowOrigin", "--allow-origin"),
+    ("sync.maxConnections", "--max-connections"),
+    ("sync.maxConnectionsPerUser", "--max-connections-per-user"),
+    ("sync.maxClosingSockets", "--max-closing-sockets"),
+    ("retention.tombstoneDays", "--tombstone-retention-days"),
+    ("retention.writeKeyDays", "--write-key-retention-days"),
+    ("storage.walCeilingMb", "--wal-ceiling-mb"),
+];
+
+/// The registry of the keys of the binary: `serve`, server code and auth, with the family of the provider secrets.
+///
+/// # Errors
+/// A `ConfigError` when two keys clash; the keys are constants, so it is a defect of the binary.
+pub fn registry() -> Result<Registry, ConfigError> {
+    registry_with(None)
+}
+
+/// [`registry`] and the keys `extra` (the test binary's).
+///
+/// # Errors
+/// As [`registry`].
+pub fn registry_with(extra: impl IntoIterator<Item = KeySpec>) -> Result<Registry, ConfigError> {
+    let keys = SERVE_KEYS.iter().chain(ServerCodeSettings::KEYS).copied().chain(AuthSettings::key_specs()).chain(extra);
+    let mut registry = Registry::new(keys)?;
+    registry.allow_env_family(PROVIDER_SECRET_PREFIX, PROVIDER_SECRET_SUFFIX);
+    Ok(registry)
+}
+
+/// The registry of `dev` (spec ruling 12): the keys of auth only. `dev` refuses a `--set` of a key that it does not use.
+///
+/// # Errors
+/// As [`registry`].
+pub fn dev_registry() -> Result<Registry, ConfigError> {
+    let mut registry = Registry::new(AuthSettings::key_specs())?;
+    registry.allow_env_family(PROVIDER_SECRET_PREFIX, PROVIDER_SECRET_SUFFIX);
+    // A shell that is set up for `serve` has these names: `dev` does not read them, and does not stop for them.
+    registry.ignore_env_of(SERVE_KEYS.iter().chain(ServerCodeSettings::KEYS).map(|spec| spec.key));
+    Ok(registry)
+}
+
+/// The checks of a start before anything reads a value: the 1c refusal of a secret in a flag, `--set` or the file (also
+/// below an unknown key), then the checks of the layers.
+///
+/// # Errors
+/// A secret key in a source that must not hold it, or a refusal of [`Layers::check`].
+pub fn check(layers: &Layers, registry: &Registry) -> anyhow::Result<()> {
+    ferrobase_auth::settings::check_secret_names(layers).map_err(|error| anyhow!(error.message))?;
+    layers.check(registry).map_err(anyhow::Error::new)
+}
+
+impl ServeGiven {
+    /// The key of each flag that is given.
+    fn given_keys(&self) -> Vec<&'static str> {
+        let given = [
+            (self.port.is_some(), "http.port"),
+            (self.source_maps, "http.sourceMaps"),
+            (!self.allow_origin.is_empty(), "http.allowOrigin"),
+            (self.max_connections.is_some(), "sync.maxConnections"),
+            (self.max_connections_per_user.is_some(), "sync.maxConnectionsPerUser"),
+            (self.max_closing_sockets.is_some(), "sync.maxClosingSockets"),
+            (self.tombstone_retention_days.is_some(), "retention.tombstoneDays"),
+            (self.write_key_retention_days.is_some(), "retention.writeKeyDays"),
+            (self.wal_ceiling_mb.is_some(), "storage.walCeilingMb"),
+        ];
+        given.into_iter().filter_map(|(is_given, key)| is_given.then_some(key)).collect()
+    }
+}
+
+/// Refuses a `--set <key>` when the named flag of the same key is given too (ruling 40). [`Layers::check`] counts the
+/// named flags that are in its `flags`; the flags of `serve` and of server code are held apart, so this counts them.
+///
+/// # Errors
+/// A message that names the key, the flag and `--set`.
+pub fn refuse_doubled(given: &ServeGiven, code: &crate::ServerCodeFlags, set: &[(String, String)]) -> anyhow::Result<()> {
+    let names = flag_names();
+    for key in given.given_keys().into_iter().chain(code.given_keys()) {
+        if set.iter().any(|(name, _)| name == key) {
+            let flag = names.get(key).map_or("a flag", String::as_str);
+            bail!("the key {key} is given more than one time on the command line ({flag} and --set {key})");
+        }
+    }
+    Ok(())
+}
+
+/// The number of times [`layers`] read the sources of `data` in this process.
+#[cfg(feature = "test-support")]
+#[must_use]
+pub fn layer_reads(data: &Path) -> usize {
+    READS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(data).copied().unwrap_or(0)
+}
+
+#[cfg(feature = "test-support")]
+static READS: std::sync::Mutex<BTreeMap<PathBuf, usize>> = std::sync::Mutex::new(BTreeMap::new());
+
+/// What the command line gives to `serve` for the keys of [`SERVE_KEYS`]: a flag that is not given is `None`, `false`
+/// or empty, and the layers decide.
+#[derive(Debug, Clone, Default)]
+pub struct ServeGiven {
+    /// `--port`.
+    pub port: Option<u16>,
+    /// `--source-maps`: given means true.
+    pub source_maps: bool,
+    /// `--prebuilt` is given.
+    pub prebuilt: bool,
+    /// Each `--allow-origin`.
+    pub allow_origin: Vec<String>,
+    /// `--max-connections`.
+    pub max_connections: Option<u32>,
+    /// `--max-connections-per-user`.
+    pub max_connections_per_user: Option<u32>,
+    /// `--max-closing-sockets`.
+    pub max_closing_sockets: Option<u32>,
+    /// `--tombstone-retention-days`.
+    pub tombstone_retention_days: Option<u32>,
+    /// `--write-key-retention-days`.
+    pub write_key_retention_days: Option<u32>,
+    /// `--wal-ceiling-mb`.
+    pub wal_ceiling_mb: Option<u64>,
+}
+
+/// The values of the keys of [`SERVE_KEYS`].
+#[derive(Debug, Clone)]
+pub struct ServeValues {
+    /// `http.port`.
+    pub port: u16,
+    /// `http.sourceMaps`.
+    pub source_maps: bool,
+    /// `http.allowOrigin`.
+    pub allowed_origins: Vec<AllowedOrigin>,
+    /// `sync.maxConnections`.
+    pub max_connections: usize,
+    /// `sync.maxConnectionsPerUser`.
+    pub max_connections_per_user: usize,
+    /// `sync.maxClosingSockets`.
+    pub max_closing_sockets: usize,
+    /// `retention.tombstoneDays` and `retention.writeKeyDays`.
+    pub retention: Retention,
+    /// `storage.walCeilingMb`.
+    pub storage: StorageSettings,
+}
+
+/// The one text of a value that the layers give, or an error that names the key and the source.
+pub(crate) fn one_text(key: &str, raw: &Raw, source: &Source) -> anyhow::Result<String> {
+    match raw {
+        Raw::Texts(texts) if texts.len() == 1 => Ok(texts[0].clone()),
+        Raw::Texts(_) => bail!("the setting {key} ({}): takes one value, not a list", source.describe(key)),
+        Raw::Json(_) => bail!("the setting {key} ({}): must be a text, a number or true or false", source.describe(key)),
+    }
+}
+
+/// A whole number of `key` from `min` to `max`, from the layers; `None` when no layer has the key.
+pub(crate) fn whole(layers: &Layers, registry: &Registry, key: &str, min: u64, max: u64) -> anyhow::Result<Option<(u64, Source)>> {
+    let Some((raw, source)) = layers.raw(registry, key) else { return Ok(None) };
+    let text = one_text(key, &raw, &source)?;
+    let wrong = || anyhow!("the setting {key} ({}): must be a whole number from {min} to {max}", source.describe(key));
+    let value: u64 = text.trim().parse().map_err(|_| wrong())?;
+    if value < min || value > max {
+        return Err(wrong());
+    }
+    Ok(Some((value, source)))
+}
+
+fn boolean(layers: &Layers, registry: &Registry, key: &str) -> anyhow::Result<Option<(bool, Source)>> {
+    let Some((raw, source)) = layers.raw(registry, key) else { return Ok(None) };
+    match one_text(key, &raw, &source)?.as_str() {
+        "true" => Ok(Some((true, source))),
+        "false" => Ok(Some((false, source))),
+        _ => bail!("the setting {key} ({}): must be true or false", source.describe(key)),
+    }
+}
+
+fn days(count: u64) -> Duration {
+    Duration::from_secs(count.saturating_mul(24 * 3600))
+}
+
+/// The value of each key of [`SERVE_KEYS`]: the flag if given, else the layers, else the default.
+///
+/// # Errors
+/// A value that does not fit its key (the message names the key and its source), `http.sourceMaps` true with
+/// `--prebuilt`, or an origin that does not parse.
+pub fn resolve(given: &ServeGiven, layers: &Layers, registry: &Registry) -> anyhow::Result<ServeValues> {
+    let from = |key: &str, min: u64, max: u64, flag: Option<u64>, default: u64| -> anyhow::Result<u64> {
+        match flag {
+            Some(value) => Ok(value),
+            None => Ok(whole(layers, registry, key, min, max)?.map_or(default, |(value, _)| value)),
+        }
+    };
+    let port = from("http.port", 0, u64::from(u16::MAX), given.port.map(u64::from), 8080)?;
+    let source_maps = match (given.source_maps, boolean(layers, registry, "http.sourceMaps")?) {
+        (true, _) => true,
+        (false, Some((true, source))) if given.prebuilt => {
+            bail!(
+                "http.sourceMaps is true ({}) and --prebuilt is given: the maps of a prebuilt directory are those that its build.json lists",
+                source.describe("http.sourceMaps")
+            )
+        }
+        (false, Some((value, _))) => value,
+        (false, None) => false,
+    };
+    let limits = ferrobase_sync::limits::Limits::default();
+    let count = |key: &str, flag: Option<u32>, default: usize| -> anyhow::Result<usize> {
+        let default = u64::try_from(default).unwrap_or(u64::MAX);
+        let value = from(key, 1, u64::from(u32::MAX), flag.map(u64::from), default)?;
+        usize::try_from(value).with_context(|| format!("the setting {key} does not fit this machine"))
+    };
+    let tombstone_days = from("retention.tombstoneDays", 1, u64::from(u32::MAX), given.tombstone_retention_days.map(u64::from), 7)?;
+    let write_key_days = from("retention.writeKeyDays", 1, u64::from(u32::MAX), given.write_key_retention_days.map(u64::from), 7)?;
+    let wal_mb = from("storage.walCeilingMb", 1, u64::MAX, given.wal_ceiling_mb, 256)?;
+    Ok(ServeValues {
+        port: u16::try_from(port).with_context(|| "the setting http.port is not a port")?,
+        source_maps,
+        allowed_origins: origins(given, layers, registry)?,
+        max_connections: count("sync.maxConnections", given.max_connections, limits.max_connections)?,
+        max_connections_per_user: count("sync.maxConnectionsPerUser", given.max_connections_per_user, limits.max_connections_per_user)?,
+        max_closing_sockets: count("sync.maxClosingSockets", given.max_closing_sockets, limits.max_closing_sockets)?,
+        retention: Retention { tombstones: days(tombstone_days), write_keys: days(write_key_days) },
+        storage: storage_settings(wal_mb),
+    })
+}
+
+/// The settings of the writer and the disk for a WAL ceiling of `wal_ceiling_mb` MiB.
+#[must_use]
+pub fn storage_settings(wal_ceiling_mb: u64) -> StorageSettings {
+    StorageSettings { wal_ceiling: wal_ceiling_mb.saturating_mul(1024 * 1024) }
+}
+
+/// The allowed origins: each `--allow-origin` if one is given, else the list of the layers.
+fn origins(given: &ServeGiven, layers: &Layers, registry: &Registry) -> anyhow::Result<Vec<AllowedOrigin>> {
+    let key = "http.allowOrigin";
+    let (texts, source) = if given.allow_origin.is_empty() {
+        match layers.raw(registry, key) {
+            Some((Raw::Texts(texts), source)) => {
+                (texts.iter().flat_map(|text| text.split(',')).map(|item| item.trim().to_string()).collect(), Some(source))
+            }
+            Some((Raw::Json(_), source)) => bail!("the setting {key} ({}): must be a list of texts", source.describe(key)),
+            None => (Vec::new(), None),
+        }
+    } else {
+        (given.allow_origin.clone(), None)
+    };
+    let place = source.map_or_else(|| "--allow-origin".to_string(), |source| source.describe(key));
+    texts
+        .iter()
+        .filter(|text| !text.is_empty())
+        .map(|text| AllowedOrigin::parse(text).map_err(|failure| anyhow!("the setting {key} ({place}): {failure}")))
+        .collect()
+}
+
+/// The named flag of each key that has one, by key, for the messages of the layers.
+fn flag_names() -> BTreeMap<String, String> {
+    let serve = SERVE_FLAGS.iter().map(|(key, flag)| ((*key).to_string(), (*flag).to_string()));
+    serve.chain(AuthSettings::flag_names()).chain(ServerCodeSettings::flag_names()).collect()
+}
+
+/// The layers of one start: the flags of `start`, the process env, the `.env` file, the configuration file and the
+/// `package.json` of `app`.
+///
+/// # Errors
+/// A `FERROBASE_` variable that is not UTF-8, an `.env` file or a configuration file that the checks refuse, and a
+/// `package.json` that cannot be read or is not JSON.
+pub fn layers(data: &Path, app: Option<&Path>, prebuilt: Option<&Path>, start: &AuthStart) -> anyhow::Result<Layers> {
+    #[cfg(feature = "test-support")]
+    {
+        *READS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).entry(data.to_path_buf()).or_default() += 1;
+    }
+    let process = crate::ferrobase_environment()?;
+    let default_file = data.join(".env");
+    let env_file: Option<PathBuf> = match &start.env_file {
+        Some(path) => Some(path.clone()),
+        None => std::fs::symlink_metadata(&default_file).is_ok().then_some(default_file),
+    };
+    let file = match env_file {
+        Some(path) => ferrobase_auth::envfile::read_with(&path, app, prebuilt).map_err(|error| anyhow!(error.message))?,
+        None => BTreeMap::new(),
+    };
+    let package_json = match app.map(|app| app.join("package.json")) {
+        None => serde_json::Value::Null,
+        Some(package_path) => match std::fs::read_to_string(&package_path) {
+            Ok(text) => serde_json::from_str(&text).with_context(|| format!("{} is not valid JSON", package_path.display()))?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => serde_json::Value::Null,
+            Err(error) => return Err(anyhow::Error::new(error).context(format!("cannot read {}", package_path.display()))),
+        },
+    };
+    Ok(Layers {
+        flags: start.flags.clone(),
+        flag_names: flag_names(),
+        set_flags: start.set.clone(),
+        env: EnvValues::new(process, file),
+        file: if start.no_config { None } else { ConfigFile::find(data, start.config.as_deref()).map_err(anyhow::Error::new)? },
+        package_json,
+    })
+}

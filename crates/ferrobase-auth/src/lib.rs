@@ -10,6 +10,7 @@ compile_error!(
 pub mod account;
 pub mod api_tokens;
 pub mod authenticator;
+pub mod config_secrets;
 pub mod control;
 pub mod envfile;
 pub mod error;

@@ -1051,9 +1051,9 @@ impl DevSession {
             tls,
         } = options;
         #[cfg(feature = "test-support")]
-        let lan_port = lan_port.unwrap_or(port);
+        let lan_listen_port = lan_port.unwrap_or(port);
         #[cfg(not(feature = "test-support"))]
-        let lan_port = port;
+        let lan_listen_port = port;
         let app = app.canonicalize().with_context(|| format!("the app directory {}", app.display()))?;
         let platforms = native::platforms(&native)?;
         crate::check_data_dir(&data, settings.allow_acl)?;
@@ -1062,12 +1062,14 @@ impl DevSession {
         // The public URL of dev is its own address unless `--public-url` gave one (1c spec 24: the origin of the cookie
         // and of the checks of the auth routes). Port 0 (a free port) is not known yet and is not a port of an origin:
         // the URL then has no port. A local origin may open a socket on any port.
-        if !settings.auth.flags.iter().any(|(key, _)| key == "http.publicUrl") {
+        if !settings.auth.flags.iter().chain(&settings.auth.set).any(|(key, _)| key == "http.publicUrl") {
             let url = if port == 0 { "http://127.0.0.1".to_string() } else { format!("http://127.0.0.1:{port}") };
             settings.auth.flags.push(("http.publicUrl".to_string(), url));
         }
         let timer: Arc<dyn ferrobase_sync::time::Timer> = Arc::new(ferrobase_sync::time::SystemTimer);
-        let auth = Arc::new(crate::auth_start(&app, &data, None, &settings.auth, timer, &mut settings.sync.allowed_origins)?);
+        let registry = crate::serve_settings::dev_registry()?;
+        let layers = crate::serve_settings::layers(&data, Some(&app), None, &settings.auth)?;
+        let auth = Arc::new(crate::auth_start(&data, layers, &registry, timer, &mut settings.sync.allowed_origins)?);
         let inputs = Arc::new(BackendInputs::load(&app, &auth.settings.manager_roles).await?);
         // Each step that can fail comes before the backend start, so an error here leaves no backend that has no stop
         // (review 30).
@@ -1080,7 +1082,7 @@ impl DevSession {
         // The hub has one list, so it gets the union of the lists of the listeners (Task 17); the guard of each listener
         // applies its own list first. Each start of a backend, also a restart of the backend procedure, takes these
         // settings, so each new hub has the list. `dev` has no `--allow-origin`: the list replaces the settings' own.
-        let lan_lists = lan.as_ref().map(|lan| lan.lists(lan_port));
+        let lan_lists = lan.as_ref().map(|lan| lan.lists(lan_listen_port));
         // The HTTPS listeners have the lists of their HTTP twins with the TLS port (spec 13 of 5e).
         let tls_lists = tls.iter().flat_map(|tls| {
             let loopback = Lists { port: tls.port, ..lists.clone() };

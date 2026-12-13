@@ -121,6 +121,34 @@ pub fn ferrobase(args: &[&str]) -> Command {
     command
 }
 
+/// The binary `ferrobase-test` (the registry of the test keys, such as `probe.secret`), with the same empty `PATH` and
+/// test home as [`ferrobase`].
+#[allow(dead_code, reason = "only tests/config_secret_cli.rs runs the test binary")]
+pub fn ferrobase_test(args: &[&str]) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_ferrobase-test"));
+    command.args(args).env_clear().env("PATH", empty_path_dir());
+    ferrobase_auth::test_support::process_home().apply(&mut command);
+    command
+}
+
+/// Starts `ferrobase-test serve` of `app` on `data` (port 0, the public URL [`PUBLIC_URL`]) and waits for its ready
+/// line.
+#[allow(dead_code, reason = "only tests/config_secret_cli.rs runs the test binary")]
+pub fn start_test_server(app: &Path, data: &Path) -> Server {
+    let mut command = ferrobase_test(&[
+        "serve",
+        "--app",
+        app.to_str().unwrap(),
+        "--data",
+        data.to_str().unwrap(),
+        "--port",
+        "0",
+        "--public-url",
+        PUBLIC_URL,
+    ]);
+    start_command(&mut command)
+}
+
 /// The public URL of the test servers: the port is 0, so the URL has none. A local origin, which the sync server
 /// lets in anyway.
 pub const PUBLIC_URL: &str = "http://localhost";
