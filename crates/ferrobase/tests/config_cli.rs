@@ -43,7 +43,7 @@ fn x1_show_prints_each_key_with_its_source() {
 }
 
 #[test]
-fn the_password_of_mail_is_named_never_shown() {
+fn x5_the_password_of_mail_is_named_never_shown() {
     let dir = tempfile::tempdir().unwrap();
     let data = dir.path().join("data");
     std::fs::create_dir_all(&data).unwrap();

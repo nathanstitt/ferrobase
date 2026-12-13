@@ -63,7 +63,7 @@ pub struct SmtpConfig {
     pub username: Option<String>,
     /// The bound of the wait for the permits and the send together (not zero).
     pub timeout: Duration,
-    /// The most SMTP connections open at once (1 to 64). The mail of server code gets at most `pool - 1` of them.
+    /// The most SMTP connections open at once (1 to 64). The mail of server code gets at most `max(1, pool - 1)` of them.
     pub pool: usize,
     /// The name or the address literal for `EHLO`.
     pub hello: String,
@@ -83,19 +83,15 @@ impl std::fmt::Debug for SmtpConfig {
 
 impl SmtpConfig {
     /// Checks the settings: `none` only for a loopback host; `pool` 1 to 64; `host` and `hello` not empty and with no
-    /// control character.
+    /// control character (see [`host_fault`]).
     ///
     /// # Errors
     /// A text that names the key; it holds no value.
     pub fn check(&self) -> Result<(), String> {
+        if let Some(rule) = host_fault(&self.host) {
+            return Err(format!("mail.smtp.host {rule}"));
+        }
         let plain = |text: &str| !text.is_empty() && !text.chars().any(char::is_control);
-        if !plain(&self.host) {
-            return Err("mail.smtp.host is empty or holds a control character".to_owned());
-        }
-        // `lettre` cannot connect to a host in brackets: an IPv6 address is written bare.
-        if self.host.starts_with('[') {
-            return Err("mail.smtp.host must be an IPv6 address without brackets".to_owned());
-        }
         if !plain(&self.hello) {
             return Err("the EHLO name is empty or holds a control character".to_owned());
         }
@@ -113,6 +109,24 @@ impl SmtpConfig {
         }
         Ok(())
     }
+}
+
+/// The rule that `host` breaks, or `None`: 1 to 253 bytes of ASCII letters, digits, `.` and `-`, or an IPv6 literal
+/// without brackets (`lettre` cannot connect to a host in brackets). `mail.smtp.host` and [`SmtpConfig::check`] both use
+/// it, so they always agree. The text holds no value.
+#[must_use]
+pub fn host_fault(host: &str) -> Option<&'static str> {
+    if host.is_empty() || host.len() > 253 {
+        return Some("must be 1 to 253 bytes");
+    }
+    if host.starts_with('[') {
+        return Some("must be an IPv6 address without brackets");
+    }
+    let name = host.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'.' || byte == b'-');
+    if name || host.parse::<Ipv6Addr>().is_ok() {
+        return None;
+    }
+    Some("must be ASCII letters, digits, dots and hyphens, or an IPv6 address")
 }
 
 /// `localhost`, an IPv4 literal in 127.0.0.0/8, or `::1` (also `[::1]`). No DNS lookup.

@@ -6,11 +6,10 @@ use std::time::Duration;
 use anyhow::{anyhow, bail};
 use ferrobase_config::{KeySpec, Layers, Place, Registry, Source};
 use ferrobase_mail::message::{parse_address, parse_mailbox};
-use ferrobase_mail::smtp::{Roots, Security, SmtpConfig, is_loopback_host};
+use ferrobase_mail::smtp::{Roots, Security, SmtpConfig, host_fault, is_loopback_host};
 
-use crate::serve_settings::{one_text, whole};
+use crate::serve_settings::{scalar, whole};
 
-const MAX_HOST_BYTES: usize = 253;
 const MAX_USERNAME_BYTES: usize = 255;
 const MAX_TIMEOUT_SECONDS: u64 = 300;
 const MAX_POOL: u64 = 64;
@@ -48,7 +47,7 @@ pub struct MailSettings {
     pub username: Option<String>,
     /// `mail.smtp.timeoutSeconds`.
     pub timeout_seconds: u64,
-    /// `mail.smtp.pool`: the most SMTP connections open at once (server code gets at most `pool - 1`).
+    /// `mail.smtp.pool`: the most SMTP connections open at once (server code gets at most `max(1, pool - 1)`).
     pub pool: usize,
     /// `mail.sendsPerMinute`: the sends of server code in one minute.
     pub sends_per_minute: u32,
@@ -86,9 +85,7 @@ impl Default for MailSettings {
 
 /// The one text of `key`, with its source.
 fn text_of(layers: &Layers, registry: &Registry, key: &str) -> anyhow::Result<Option<(String, Source)>> {
-    let Some((raw, source)) = layers.raw(registry, key) else { return Ok(None) };
-    let text = one_text(key, &raw, &source)?;
-    Ok(Some((text, source)))
+    scalar(layers, registry, key)
 }
 
 /// A refusal with the key, the source and the rule, and no value.
@@ -152,9 +149,8 @@ impl MailSettings {
         let host = match text_of(layers, registry, "mail.smtp.host")? {
             None => None,
             Some((text, source)) => {
-                let bad = |c: char| c.is_whitespace() || c.is_control() || c == '/';
-                if text.is_empty() || text.len() > MAX_HOST_BYTES || text.chars().any(bad) {
-                    return Err(refusal("mail.smtp.host", &source, "must be 1 to 253 bytes with no space, control character or slash"));
+                if let Some(rule) = host_fault(&text) {
+                    return Err(refusal("mail.smtp.host", &source, rule));
                 }
                 if security.0 == Security::None && !is_loopback_host(&text) {
                     let source = security.1.as_ref().unwrap_or(&source);

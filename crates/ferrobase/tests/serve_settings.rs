@@ -121,6 +121,14 @@ fn s10_mail_refusals() {
         ("[mail.smtp]\nhost = \"mk-77 x\"\n", "mail.smtp.host"),
         ("[mail.smtp]\nusername = \"mk-77\\u0001\"\n", "mail.smtp.username"),
         ("[mail.smtp]\nusername = \"\"\n", "mail.smtp.username"),
+        ("[mail.smtp]\nhost = \"\"\n", "mail.smtp.host"),
+        ("[mail.smtp]\nhost = \"[::1]\"\n", "mail.smtp.host"),
+        ("[mail.smtp]\nhost = \"mk-77.example:25\"\n", "mail.smtp.host"),
+        ("[mail.smtp]\nhost = \"mk-77.example\\u200b\"\n", "mail.smtp.host"),
+        ("[mail.smtp]\nhost = \"mk-77@example\"\n", "mail.smtp.host"),
+        ("[mail.smtp]\ntimeoutSeconds = 0\n", "mail.smtp.timeoutSeconds"),
+        ("[mail.smtp]\nhost = \"localhost.\"\nsecurity = \"none\"\n", "mail.smtp.security"),
+        ("[mail.smtp]\nhost = \"0.0.0.0\"\nsecurity = \"none\"\n", "mail.smtp.security"),
     ];
     for (text, key) in refused {
         let error = format!("{:#}", resolve(text).expect_err(text));
@@ -138,6 +146,18 @@ fn s10_mail_refusals() {
     let error = format!("{:#}", serve_settings::check(&layers, &registry).unwrap_err());
     assert!(error.contains("mail.smtp.password") && error.contains("FERROBASE_MAIL_SMTP_PASSWORD"), "{error}");
     assert!(error.contains("ferrobase config secret set") && !error.contains("mk-77"), "{error}");
+    // A list of one for a key of one value is refused, with the key and the file.
+    let error = format!("{:#}", resolve("[mail]\nreplyTo = [\"mk-77@b.example\"]\n").unwrap_err());
+    assert!(error.contains("mail.replyTo") && error.contains("ferrobase.toml") && error.contains("list"), "{error}");
+    // The password in `--set` is refused with no value.
+    let mut start = config(dir.path(), "");
+    start.set = vec![("mail.smtp.password".into(), "mk-77".into())];
+    let layers = serve_settings::layers(dir.path(), None, None, &start).unwrap();
+    let error = format!("{:#}", serve_settings::check(&layers, &registry).unwrap_err());
+    assert!(error.contains("mail.smtp.password") && !error.contains("mk-77"), "{error}");
+    // The twin: a plain IPv6 literal and a name with hyphens are accepted.
+    assert!(resolve("[mail.smtp]\nhost = \"2001:db8::1\"\n").is_ok());
+    assert!(resolve("[mail.smtp]\nhost = \"smtp-1.a.example\"\n").is_ok());
     // `dev` does not stop for the env name of a key of mail.
     let dev = serve_settings::dev_registry().unwrap();
     let start = AuthStart { no_config: true, ..Default::default() };
