@@ -17,14 +17,14 @@ use crate::{
     authority::{Authority, check_on},
     capture::has_net_change,
     database::{
-        Batch, Begun, Database, Deadline, Feed, Keyed, Op, Place, QueryError, Tools, WriteClaim, WriteError, WriterCommand, Writing, apply,
-        begin_batch, finish_batch, log_slow, run_before_commit, store_keyed_refusal, store_unchanged, stored_key, transaction_gone,
-        write_storage,
+        Batch, Begun, Database, Deadline, Feed, Keyed, Op, Place, QueryError, Tools, WriteClaim, WriteError, WriterCommand, Writing,
+        aggregate_on, apply, begin_batch, finish_batch, log_slow, run_before_commit, store_keyed_refusal, store_unchanged, stored_key,
+        transaction_gone, write_storage,
     },
     names::CollectionName,
     raw_sql::{RawFailure, SqlValue, raw_on_writer},
     scalar::User,
-    server_read::{find_on, get_on},
+    server_read::{expanded_on, find_on, get_on},
     session::{DbError, HookSession, Limit, Origin, TxReply, TxRequest, TxServer},
 };
 
@@ -88,10 +88,12 @@ impl<'s, 'a, 'f> TxScope<'s, 'a, 'f> {
             TxRequest::Kv(_) => Some(unavailable("a guard reads the request; it cannot read or change KV")),
             // Raw SQL needs full authority (spec section 6.5); a guard's handle is the caller's view.
             TxRequest::Sql { .. } => Some(unavailable("a guard cannot run raw SQL: its database handle is the caller's view")),
-            TxRequest::Get { authority, .. } | TxRequest::Find { authority, .. } if !as_caller(authority) => {
+            TxRequest::Get { authority, .. } | TxRequest::Find { authority, .. } | TxRequest::Aggregate { authority, .. }
+                if !as_caller(authority) =>
+            {
                 Some(unavailable("a guard reads only as its caller: use the caller's view"))
             }
-            TxRequest::Get { .. } | TxRequest::Find { .. } | TxRequest::Check { .. } => None,
+            TxRequest::Get { .. } | TxRequest::Find { .. } | TxRequest::Aggregate { .. } | TxRequest::Check { .. } => None,
         }
     }
 
@@ -117,9 +119,20 @@ impl<'s, 'a, 'f> TxScope<'s, 'a, 'f> {
                 Ok(record) => TxReply::Record(record),
                 Err(error) => self.read_failure(error),
             },
-            TxRequest::Find { authority, collection, filter, order, limit } => {
-                match find_on(conn, schema, &authority, &collection, filter.as_ref(), &order, limit) {
+            TxRequest::Find { authority, collection, filter, order, limit, expand } => {
+                let found = find_on(conn, schema, &authority, &collection, filter.as_ref(), &order, limit);
+                let found = match &expand {
+                    Some(plan) => found.and_then(|rows| expanded_on(conn, schema, &authority, &collection, rows, plan)),
+                    None => found,
+                };
+                match found {
                     Ok(records) => TxReply::Records(records),
+                    Err(error) => self.read_failure(error),
+                }
+            }
+            TxRequest::Aggregate { authority, collection, filter, query } => {
+                match aggregate_on(conn, schema, &authority, &collection, filter.as_ref(), &query) {
+                    Ok(groups) => TxReply::Groups(groups),
                     Err(error) => self.read_failure(error),
                 }
             }
@@ -699,7 +712,14 @@ mod tests {
         let tx = begin(&db);
         assert!(matches!(tx.request(TxRequest::Write { authority: Authority::Full, ops: vec![note("own")] }), TxReply::Written(_)));
         let waiting: Vec<_> = ["w1", "w2", "w3"].into_iter().map(|id| queued(&db, id)).collect();
-        let find = || TxRequest::Find { authority: Authority::Full, collection: notes(), filter: None, order: Vec::new(), limit: None };
+        let find = || TxRequest::Find {
+            authority: Authority::Full,
+            collection: notes(),
+            filter: None,
+            order: Vec::new(),
+            limit: None,
+            expand: None,
+        };
         assert_eq!(titles(tx.request(find())), vec![Value::Text("own".into())], "no queued write ran inside the transaction");
         let TxReply::Committed(seq) = tx.request(TxRequest::Commit { key: None }) else { panic!("the commit fails") };
         let seqs: Vec<u64> = waiting.into_iter().map(|answer| answer.recv_timeout(HANG_GUARD).unwrap().unwrap().seq).collect();

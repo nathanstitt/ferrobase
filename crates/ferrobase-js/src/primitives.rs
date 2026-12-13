@@ -12,9 +12,9 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Instant;
 
 use ferrobase_data::{
-    Authority, CheckOperation, CollectionName, Database, DbError, HookSession, JobCommit, JobWriteKey, KvAnswer, KvOp, NewJob, Op,
-    OrderTerm, Origin, Row, RowId, SqlValue, TxHandle, TxReply, TxRequest, User, Value as RowValue, WriteClaim, WriteKey,
-    condition_from_str,
+    AggregateQuery, Authority, CheckOperation, CollectionName, Database, DbError, ExpandPlan, HookSession, JobCommit, JobWriteKey,
+    KvAnswer, KvOp, Measure, NewJob, Op, OrderTerm, Origin, QueryError, Row, RowId, Schema, SqlValue, TxHandle, TxReply, TxRequest, User,
+    Value as RowValue, WriteClaim, WriteKey, condition_from_str,
 };
 use serde_json::{Map, Value, json};
 
@@ -255,6 +255,47 @@ fn limit_of(value: Option<&Value>, name: &str) -> Result<Option<usize>, DbError>
     }
 }
 
+/// The expand plan of `db.find`, from the paths as a `sub` has them, made against the schema as a `sub` makes it (the
+/// plan depends on the schema and the paths only, never on a user or a row).
+fn expand_of(
+    value: Option<&Value>,
+    schema: Option<&Schema>,
+    collection: &CollectionName,
+    name: &str,
+) -> Result<Option<ExpandPlan>, DbError> {
+    let paths = match value {
+        None | Some(Value::Null) => return Ok(None),
+        Some(Value::Array(items)) => items
+            .iter()
+            .map(|item| item.as_str().map(str::to_string).ok_or_else(|| invalid(name, "an expand path is text")))
+            .collect::<Result<Vec<_>, _>>()?,
+        Some(_) => return Err(invalid(name, "expand is a list of paths")),
+    };
+    let Some(schema) = schema else {
+        return Err(unavailable(name, "the database is not attached to the pool"));
+    };
+    schema.expand_plan(collection, &paths).map(Some).map_err(|cause| DbError::from(&QueryError::InvalidExpand(cause)))
+}
+
+/// The group fields and the measures of `db.aggregate`, in the JSON shape of the `agg` frame. The data core checks the
+/// counts and each field.
+fn aggregate_of(message: &Map<String, Value>, name: &str) -> Result<AggregateQuery, DbError> {
+    let refusal = |why: String| error("invalid_aggregate", format!("{name}: {why}"));
+    let group_by = match message.get("groupBy") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(items)) => items
+            .iter()
+            .map(|item| item.as_str().map(str::to_string).ok_or_else(|| refusal("a group field is text".to_string())))
+            .collect::<Result<Vec<_>, _>>()?,
+        Some(_) => return Err(refusal("groupBy is a list of fields".to_string())),
+    };
+    let measures = match message.get("measures") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(value) => serde_json::from_value::<Vec<Measure>>(value.clone()).map_err(|cause| refusal(format!("measures: {cause}")))?,
+    };
+    Ok(AggregateQuery { group_by, measures })
+}
+
 fn check_of(text: &str, name: &str) -> Result<CheckOperation, DbError> {
     match text {
         "read" => Ok(CheckOperation::Read),
@@ -281,7 +322,7 @@ fn sql_value(value: &Value, name: &str) -> Result<SqlValue, DbError> {
 }
 
 /// Parses one request.
-fn parse(text: &str) -> Result<Parsed, DbError> {
+fn parse(text: &str, schema: Option<&Schema>) -> Result<Parsed, DbError> {
     let message: Map<String, Value> =
         serde_json::from_str(text).map_err(|cause| invalid("db", &format!("the request is not a JSON object: {cause}")))?;
     let name = message.get("name").and_then(Value::as_str).unwrap_or("db").to_string();
@@ -307,12 +348,22 @@ fn parse(text: &str) -> Result<Parsed, DbError> {
             collection: collection_of(&message, &name)?,
             id: RowId::from(text_of(&message, "id", &name)?),
         }),
-        "find" => Request::Data(TxRequest::Find {
+        "find" => {
+            let collection = collection_of(&message, &name)?;
+            Request::Data(TxRequest::Find {
+                authority,
+                filter: filter_of(message.get("where"), &name)?,
+                order: order_of(message.get("orderBy"), &name)?,
+                limit: limit_of(message.get("limit"), &name)?,
+                expand: expand_of(message.get("expand"), schema, &collection, &name)?,
+                collection,
+            })
+        }
+        "aggregate" => Request::Data(TxRequest::Aggregate {
             authority,
             collection: collection_of(&message, &name)?,
             filter: filter_of(message.get("where"), &name)?,
-            order: order_of(message.get("orderBy"), &name)?,
-            limit: limit_of(message.get("limit"), &name)?,
+            query: aggregate_of(&message, &name)?,
         }),
         "write" => {
             let Some(Value::Array(items)) = message.get("ops") else {
@@ -433,8 +484,8 @@ fn kv_of(message: &Map<String, Value>, name: &str) -> Result<KvOp, DbError> {
 /// Turns one request of a guard or a hook into a `TxRequest`, or gives the refusal as the answer text. A guard reads
 /// as its user (`get` and `find` only); a hook reads and writes in the transaction of its write. A request of the
 /// global `db`, a `tx` request and the begin or end of a transaction are refused.
-pub(crate) fn hook_request(scope: &CallScope, request: &str) -> Result<TxRequest, String> {
-    let parsed = parse(request).map_err(|refusal| error_text(&refusal))?;
+pub(crate) fn hook_request(scope: &CallScope, request: &str, schema: Option<&Schema>) -> Result<TxRequest, String> {
+    let parsed = parse(request, schema).map_err(|refusal| error_text(&refusal))?;
     let refuse = |refusal: DbError| Err(error_text(&refusal));
     let name = parsed.name.as_str();
     if parsed.key.is_some() {
@@ -453,8 +504,8 @@ pub(crate) fn hook_request(scope: &CallScope, request: &str) -> Result<TxRequest
         (CallScope::Guard { user }, _, Request::Data(TxRequest::Get { collection, id, .. })) => {
             Ok(TxRequest::Get { authority: Authority::User(user.clone()), collection, id })
         }
-        (CallScope::Guard { user }, _, Request::Data(TxRequest::Find { collection, filter, order, limit, .. })) => {
-            Ok(TxRequest::Find { authority: Authority::User(user.clone()), collection, filter, order, limit })
+        (CallScope::Guard { user }, _, Request::Data(TxRequest::Find { collection, filter, order, limit, expand, .. })) => {
+            Ok(TxRequest::Find { authority: Authority::User(user.clone()), collection, filter, order, limit, expand })
         }
         (CallScope::Guard { .. }, _, Request::Data(TxRequest::Kv(_))) => {
             refuse(unavailable(name, "a guard reads the request; it cannot read or change KV"))
@@ -482,7 +533,7 @@ async fn blocking<T: Send + 'static>(work: impl FnOnce() -> Result<T, DbError> +
 /// After a divergence of the job run, each answer says so (`diverged: true`): the JS half then makes the ids of the
 /// rest of the run random (spec 11.4).
 pub(crate) async fn serve_outside(scope: &mut CallScope, outside: &Outside, request: &str) -> String {
-    let text = match parse(request) {
+    let text = match parse(request, Some(outside.database.schema())) {
         Ok(parsed) => match serve_parsed(scope, outside, parsed).await {
             Answer::Reply(reply) => reply_text(&reply),
             Answer::Replayed(result) => json!({ "replayed": result }).to_string(),
@@ -668,11 +719,22 @@ async fn outside_request(outside: &Outside, request: TxRequest, key: Option<JobW
             blocking(move || database.get_record(&authority, &collection, &id).map(TxReply::Record).map_err(|cause| DbError::from(&cause)))
                 .await
         }
-        TxRequest::Find { authority, collection, filter, order, limit } => {
+        TxRequest::Find { authority, collection, filter, order, limit, expand } => {
+            blocking(move || {
+                match &expand {
+                    Some(plan) => database.find_records_expanded(&authority, &collection, filter.as_ref(), &order, limit, plan),
+                    None => database.find_records(&authority, &collection, filter.as_ref(), &order, limit),
+                }
+                .map(TxReply::Records)
+                .map_err(|cause| DbError::from(&cause))
+            })
+            .await
+        }
+        TxRequest::Aggregate { authority, collection, filter, query } => {
             blocking(move || {
                 database
-                    .find_records(&authority, &collection, filter.as_ref(), &order, limit)
-                    .map(TxReply::Records)
+                    .aggregate_records(&authority, &collection, filter.as_ref(), &query)
+                    .map(TxReply::Groups)
                     .map_err(|cause| DbError::from(&cause))
             })
             .await
@@ -925,6 +987,12 @@ pub(crate) fn reply_text(reply: &TxReply) -> String {
     let value = match reply {
         TxReply::Record(record) => record.as_ref().map_or(Ok(Value::Null), serde_json::to_value).map(|record| json!({ "record": record })),
         TxReply::Records(records) => serde_json::to_value(records).map(|records| json!({ "records": records })),
+        TxReply::Groups(snapshot) => snapshot
+            .groups
+            .iter()
+            .map(|group| Ok(json!({ "group": serde_json::to_value(&group.key)?, "values": serde_json::to_value(&group.values)? })))
+            .collect::<Result<Vec<Value>, serde_json::Error>>()
+            .map(|groups| json!({ "groups": groups })),
         TxReply::Written(records) => serde_json::to_value(records).map(|records| json!({ "written": records })),
         TxReply::Allowed(allowed) => Ok(json!({ "allowed": allowed })),
         TxReply::SqlRows(rows) => Ok(json!({ "rows": rows })),

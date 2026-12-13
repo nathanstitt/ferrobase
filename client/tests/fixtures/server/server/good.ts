@@ -92,6 +92,16 @@ export async function sectionSix(user: User, id: string, authorId: string, autho
     // 6.6
     const visible = await db.as(user).find('notes/notes', { where: eq(note.private, false) })
     await db.as(user).update('notes/notes', id, { title: 'Jam' })
+    const expanded = await db.as(user).find('notes/notes', { expand: ['author', 'comments_via_note.author'], limit: 5 })
+    const related: Record<string, unknown> | undefined = expanded[0]?.expand
+    const groups = await db.as(user).aggregate('notes/notes', {
+        where: eq(note.private, false),
+        groupBy: ['owner'],
+        measures: [{ fn: 'count', as: 'n' }, { fn: 'sum', field: 'count', as: 'total' }],
+    })
+    const everyone = await db.aggregate('notes/notes', { measures: [{ fn: 'max', field: 'due', as: 'last' }] })
+    const firstValue: string | number | boolean | null = groups[0]?.values.n ?? null
+    const firstGroup: readonly (string | number | boolean | null)[] = everyone[0]?.group ?? []
     const showDelete: boolean = await can(user, 'delete', 'notes/notes', stored)
     const showRead: boolean = await can(user, 'read', 'notes/notes', stored)
     const mayCreate: boolean = await can(user, 'create', 'notes/notes', draft)
@@ -129,7 +139,7 @@ export async function sectionSix(user: User, id: string, authorId: string, autho
 
     const where: Where<'notes/notes'> = eq(note.owner, user.id)
     const operations: BatchOperation[] = [{ delete: 'notes/notes', id }]
-    log.info('notes.counts', 'done', { one, notes, made, next, page, number, totals, visible, showDelete, showRead, mayCreate, mayUpdate, fresh, jobId, where, operations, values, order })
+    log.info('notes.counts', 'done', { related, firstValue, firstGroup, one, notes, made, next, page, number, totals, visible, showDelete, showRead, mayCreate, mayUpdate, fresh, jobId, where, operations, values, order })
 }
 
 // 6.1 and section 9: one context type for each kind and operation.

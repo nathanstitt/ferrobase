@@ -35,8 +35,13 @@ declare module 'ferrobase:server' {
     type Specs<A extends Address> = FieldsOf<Handle<A>>
     type IsJson<S> = KindOf<S> extends 'json' ? true : false
 
-    /** The record of a collection, as the database returns it: `id`, each field, and the read-only `_version`. */
-    export type Rec<A extends Address> = InferRow<Handle<A>> & { readonly _version: number }
+    /**
+     * The record of a collection, as the database returns it: `id`, each field, and the read-only `_version`. A record of
+     * `db.find` with `expand` also has `expand`: the related records that the reader may see, by the last segment of each
+     * path. A forward relation gives the record (the key is missing when the link is null or its target is hidden); a back
+     * relation (`comments_via_note`) gives a list. A related record has its own `expand` for the paths below it.
+     */
+    export type Rec<A extends Address> = InferRow<Handle<A>> & { readonly _version: number; readonly expand?: Record<string, unknown> }
 
     /** A record to create: a field with a default, and a field that is not required, can be left out; `id` too. */
     export type New<A extends Address> = Omit<InferInsert<Handle<A>>, 'id'> & { id?: string }
@@ -105,7 +110,39 @@ declare module 'ferrobase:server' {
 
     export interface ReadDb {
         get<A extends Address>(collection: A, id: string): Promise<Rec<A> | null>
-        find<A extends Address>(collection: A, query?: { readonly where?: Where<NoInfer<A>>; readonly orderBy?: OrderBy<NoInfer<A>>; readonly limit?: number }): Promise<Rec<A>[]>
+        find<A extends Address>(
+            collection: A,
+            query?: {
+                readonly where?: Where<NoInfer<A>>
+                readonly orderBy?: OrderBy<NoInfer<A>>
+                readonly limit?: number
+                /** 1 to 16 relation paths, as a subscription's `expand`, such as `author` or `comments_via_note.author`. */
+                readonly expand?: readonly string[]
+            }
+        ): Promise<Rec<A>[]>
+    }
+    /** The function of a measure of `db.aggregate`. */
+    export type AggregateFn = 'count' | 'sum' | 'avg' | 'min' | 'max'
+    /** One measure: `count` with no `field` counts rows. `as` names its value in each group. */
+    export interface Measure<A extends Address> {
+        readonly fn: AggregateFn
+        readonly field?: FieldName<A>
+        readonly as: string
+    }
+    /** One group of an aggregate: the value of each `groupBy` field in order, and each measure's value by its `as`. */
+    export interface AggregateGroup {
+        readonly group: readonly (string | number | boolean | null)[]
+        readonly values: { readonly [measure: string]: string | number | boolean | null }
+    }
+    export interface AggregateDb {
+        /**
+         * The groups of the rows that the reader may see (the same groups as an `agg` frame of the same user), in key order.
+         * With no `groupBy`, one group with `group: []`. 0 to 2 group fields and 1 to 8 measures; no field with a field read rule.
+         */
+        aggregate<A extends Address>(
+            collection: A,
+            query: { readonly where?: Where<NoInfer<A>>; readonly groupBy?: readonly FieldName<NoInfer<A>>[]; readonly measures: readonly Measure<NoInfer<A>>[] }
+        ): Promise<AggregateGroup[]>
     }
     /**
      * The options of a write. `key` is the own write key of a write of a job run (spec section 11.4): 16 to 64
@@ -116,7 +153,7 @@ declare module 'ferrobase:server' {
     export interface WriteOptions {
         readonly key?: string
     }
-    export interface UserDb extends ReadDb {
+    export interface UserDb extends ReadDb, AggregateDb {
         create<A extends Address>(collection: A, record: New<NoInfer<A>>, options?: WriteOptions): Promise<Rec<A>>
         update<A extends Address>(collection: A, id: string, set: Partial<New<NoInfer<A>>>, options?: WriteOptions): Promise<Rec<A>>
         delete<A extends Address>(collection: A, id: string, options?: WriteOptions): Promise<void>

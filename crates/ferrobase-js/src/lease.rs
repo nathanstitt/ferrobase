@@ -83,7 +83,9 @@ impl Lease {
             return refused_in_hook();
         }
         let request = if is_primitive(text) {
-            hook_request(scope, text)
+            // The schema plans an `expand`. The pool is attached to the database before any call.
+            let database = self.shared.pool.get().and_then(Weak::upgrade).and_then(|pool| pool.database());
+            hook_request(scope, text, database.as_ref().map(|database| database.schema()))
         } else {
             // A request of `__test` (feature `test-support`): a gate of the test, or a `Sql` request with the text
             // (`wait:<name>`, `mark:<name>`), which the transaction server of a test reads. With no test functions,

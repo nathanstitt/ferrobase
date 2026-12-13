@@ -9,8 +9,10 @@ use std::{
 };
 
 use crate::{
+    aggregate::{AggregateQuery, AggregateSnapshot},
     authority::{Authority, CheckOperation},
     database::{MAX_STORED_MESSAGE, MAX_STORED_NAME, Op, QueryError, WriteError, capped},
+    expand::ExpandPlan,
     expr::Expr,
     names::{CollectionName, RowId},
     order::OrderTerm,
@@ -343,6 +345,20 @@ pub enum TxRequest {
         order: Vec<OrderTerm>,
         /// The most records.
         limit: Option<usize>,
+        /// The related records to give with each record, under its key `expand`; the answer is still [`TxReply::Records`].
+        expand: Option<ExpandPlan>,
+    },
+    /// `db.aggregate`: the groups of an aggregate of `collection`, as `authority` sees its rows. The answer is
+    /// [`TxReply::Groups`].
+    Aggregate {
+        /// Who reads.
+        authority: Authority,
+        /// The collection.
+        collection: CollectionName,
+        /// The filter.
+        filter: Option<Expr>,
+        /// The group fields and the measures.
+        query: AggregateQuery,
     },
     /// A record write (`db.create`, `db.update`, `db.delete`, `db.batch`): the ops in order, all or none.
     Write {
@@ -400,6 +416,8 @@ pub enum TxReply {
     Record(Option<Row>),
     /// The answer of `Find`.
     Records(Vec<Row>),
+    /// The answer of `Aggregate`.
+    Groups(AggregateSnapshot),
     /// The stored record of each insert and update, in op order.
     Written(Vec<Row>),
     /// The answer of `Check`.

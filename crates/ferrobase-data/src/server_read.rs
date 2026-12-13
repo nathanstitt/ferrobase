@@ -5,14 +5,117 @@
 use rusqlite::Connection;
 
 use crate::{
+    aggregate::{AggregateQuery, AggregateSnapshot},
     authority::Authority,
-    database::{Database, QueryError, condition_in, projected, rows_by_ids, select_rows},
+    database::{Database, QueryError, aggregate_on, condition_in, expand_on, projected, rows_by_ids, select_rows},
+    expand::{ExpandError, ExpandLimits, ExpandPlan, Link, NodeRows},
     expr::Expr,
     names::{CollectionName, RowId},
     order::{CheckedOrder, Extent, OrderError, OrderTerm},
-    scalar::{Row, User},
+    scalar::{Row, User, Value},
     schema::{Collection, Schema},
 };
+
+/// The key of a record of `db.find` that holds its related records.
+const EXPAND_KEY: &str = "expand";
+
+/// Refuses a plan whose root or node collections have a field that the key `expand` would hide.
+fn check_reserved(schema: &Schema, root: &CollectionName, plan: &ExpandPlan) -> Result<(), QueryError> {
+    let collections = std::iter::once(root).chain(plan.nodes().iter().map(|node| &node.collection));
+    for collection in collections {
+        if definition(schema, collection)?.fields.contains_key(EXPAND_KEY) {
+            return Err(QueryError::InvalidExpand(ExpandError::ReservedField { collection: collection.clone() }));
+        }
+    }
+    Ok(())
+}
+
+/// What a node of the plan gives for the rows that it was read for, by index in the plan.
+struct Related<'a> {
+    plan: &'a ExpandPlan,
+    nodes: Vec<Option<&'a NodeRows>>,
+}
+
+impl Related<'_> {
+    fn new<'a>(plan: &'a ExpandPlan, nodes: &'a [NodeRows]) -> Related<'a> {
+        let mut by_index: Vec<Option<&NodeRows>> = vec![None; plan.nodes().len()];
+        for node in nodes {
+            if let Some(slot) = by_index.get_mut(node.node) {
+                *slot = Some(node);
+            }
+        }
+        Related { plan, nodes: by_index }
+    }
+
+    /// The `expand` object of `parent_row`, a row of the node `parent` (`None`: the root): one key for each child node
+    /// that was read, named by the last segment of its path. A forward node gives the related row, and no key for a link
+    /// that is null or whose target the user may not read (the two look the same); a back node gives the list of the
+    /// readable children, empty for none. A node that was left out, and a back node of a parent that has more readable
+    /// children than the cap, give no key: an absent key is never a complete empty list.
+    fn of(&self, parent: Option<usize>, parent_row: &Row) -> Result<serde_json::Map<String, serde_json::Value>, QueryError> {
+        let mut object = serde_json::Map::new();
+        for (index, node) in self.plan.children(parent) {
+            let Some(read) = self.nodes.get(index).copied().flatten() else {
+                continue;
+            };
+            let key = node.path.rsplit('.').next().unwrap_or(&node.path).to_string();
+            match &node.link {
+                Link::Forward { field } => {
+                    let Some(Value::Text(target)) = parent_row.get(field) else {
+                        continue;
+                    };
+                    if let Some(related) = read.rows.iter().find(|row| matches!(row.get("id"), Some(Value::Text(id)) if id == target)) {
+                        object.insert(key, self.record(index, related)?);
+                    }
+                }
+                Link::Back { field } => {
+                    let Some(Value::Text(parent_id)) = parent_row.get("id") else {
+                        continue;
+                    };
+                    if read.capped.iter().any(|capped| capped.as_str() == parent_id) {
+                        continue;
+                    }
+                    let children = read.rows.iter().filter(|row| matches!(row.get(field), Some(Value::Text(id)) if id == parent_id));
+                    let list = children.map(|child| self.record(index, child)).collect::<Result<Vec<_>, _>>()?;
+                    object.insert(key, serde_json::Value::Array(list));
+                }
+            }
+        }
+        Ok(object)
+    }
+
+    /// A related row as JSON, with its own `expand` when the plan goes deeper from its node.
+    fn record(&self, index: usize, row: &Row) -> Result<serde_json::Value, QueryError> {
+        let mut record = serde_json::to_value(row).map_err(|cause| QueryError::Internal(format!("a related row as JSON: {cause}")))?;
+        if self.plan.children(Some(index)).next().is_some()
+            && let Some(fields) = record.as_object_mut()
+        {
+            fields.insert(EXPAND_KEY.to_string(), serde_json::Value::Object(self.of(Some(index), row)?));
+        }
+        Ok(record)
+    }
+}
+
+/// The related records of `plan` for `rows`, which `find_on` read for `authority` on `conn`: each row gets the key `expand` (see
+/// `Related::of`). The related rows pass the read rule of their own collections and the field rules of the user, so a row
+/// that the user may not read is nowhere in the answer.
+pub(crate) fn expanded_on(
+    conn: &Connection,
+    schema: &Schema,
+    authority: &Authority,
+    collection: &CollectionName,
+    mut rows: Vec<Row>,
+    plan: &ExpandPlan,
+) -> Result<Vec<Row>, QueryError> {
+    check_reserved(schema, collection, plan)?;
+    let nodes = expand_on(conn, schema, authority, collection, &rows, plan, ExpandLimits::default())?;
+    let related = Related::new(plan, &nodes);
+    for row in &mut rows {
+        let object = related.of(None, row)?;
+        row.insert(EXPAND_KEY.to_string(), Value::Json(serde_json::Value::Object(object)));
+    }
+    Ok(rows)
+}
 
 /// The definition of `collection`, or `UnknownCollection`.
 fn definition<'a>(schema: &'a Schema, collection: &CollectionName) -> Result<&'a Collection, QueryError> {
@@ -106,6 +209,60 @@ impl Database {
         limit: Option<usize>,
     ) -> Result<Vec<Row>, QueryError> {
         self.with_reader(|conn| find_on(conn, self.schema(), authority, collection, filter, order, limit))
+    }
+
+    /// `find_records` with the related records of `plan`: each record has the key `expand`, with the related records by
+    /// the last segment of their path (a forward relation gives the record, and no key when its link is null or its target is
+    /// hidden; a back relation gives the list). The rows and the related rows come from one read transaction.
+    ///
+    /// # Errors
+    ///
+    /// As `find_on`; also a collection of the read that has a field named `expand` (`invalid_expand`), and a plan that does not
+    /// fit the schema.
+    pub fn find_records_expanded(
+        &self,
+        authority: &Authority,
+        collection: &CollectionName,
+        filter: Option<&Expr>,
+        order: &[OrderTerm],
+        limit: Option<usize>,
+        plan: &ExpandPlan,
+    ) -> Result<Vec<Row>, QueryError> {
+        self.with_reader(|conn| {
+            let rows = find_on(conn, self.schema(), authority, collection, filter, order, limit)?;
+            expanded_on(conn, self.schema(), authority, collection, rows, plan)
+        })
+    }
+
+    /// The groups of an aggregate of `collection` for `authority`: with a user, the read rule and the field read rules apply
+    /// as for an `agg` frame; with full authority, none.
+    ///
+    /// # Errors
+    ///
+    /// As `query_aggregate`.
+    pub fn aggregate_records(
+        &self,
+        authority: &Authority,
+        collection: &CollectionName,
+        filter: Option<&Expr>,
+        query: &AggregateQuery,
+    ) -> Result<AggregateSnapshot, QueryError> {
+        self.with_reader(|conn| aggregate_on(conn, self.schema(), authority, collection, filter, query))
+    }
+
+    /// The related rows of `rows` along `plan`, for `authority`, with `ExpandLimits::default()` and no `only` filter.
+    ///
+    /// # Errors
+    ///
+    /// A plan that does not fit the schema and `collection` (`invalid_expand`), or a SQLite failure.
+    pub fn expand_records(
+        &self,
+        authority: &Authority,
+        collection: &CollectionName,
+        rows: &[Row],
+        plan: &ExpandPlan,
+    ) -> Result<Vec<NodeRows>, QueryError> {
+        self.with_reader(|conn| expand_on(conn, self.schema(), authority, collection, rows, plan, ExpandLimits::default()))
     }
 
     /// The stored rows of `ids` for `old` of the guards of a write by `user`, from one read transaction. `None` for

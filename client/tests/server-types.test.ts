@@ -21,7 +21,7 @@ const client = fileURLToPath(new URL('..', import.meta.url))
 const fixture = join(client, 'tests/fixtures/server')
 const tsc = join(client, 'node_modules/.bin/tsc')
 const shared = ['server/ferrobase-env.d.ts', 'server/ferrobase-fields.ts', 'packages/notes/schema.ts']
-const checked = ['good.ts', 'bad-field.ts', 'bad-order.ts', 'bad-null.ts', 'bad-collection.ts', 'bad-bare-field.ts', 'bad-other-field.ts', 'bad-user-literal.ts', 'bad-kv.ts', 'bad-cron.ts']
+const checked = ['good.ts', 'bad-field.ts', 'bad-order.ts', 'bad-null.ts', 'bad-collection.ts', 'bad-bare-field.ts', 'bad-other-field.ts', 'bad-user-literal.ts', 'bad-kv.ts', 'bad-cron.ts', 'bad-aggregate.ts']
 const MARK = '// error here'
 
 const app = mkdtempSync(join(tmpdir(), 'ferrobase-server-types-'))
@@ -110,6 +110,8 @@ describe('the declarations of ferrobase:server', () => {
         ['bad-kv.ts', 'TS2322', `Type 'string' is not assignable to type 'number'`],
         // A schedule whose spec is a number.
         ['bad-cron.ts', 'TS2345', `Argument of type 'number' is not assignable to parameter of type 'string'`],
+        // A measure function that is not one of the five.
+        ['bad-aggregate.ts', 'TS2322', `Type '"median"' is not assignable to type 'AggregateFn'`],
     ]
     for (const [file, code, reason] of refusals) {
         it(`S2 refuses ${file} on its marked line with ${code}`, () => {

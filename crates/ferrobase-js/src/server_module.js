@@ -797,20 +797,55 @@ function whereValue(name, collection, where) {
     return plainValue(where, 'where')
 }
 
+/**
+ * The value of the own data property `key` of `options`, or `undefined`. A property that app code put on a prototype
+ * (`Object.prototype.expand = ...`) is not an option, and an accessor is refused: its getter would run app code at a
+ * point where the request is half made.
+ */
+function ownOption(name, options, key) {
+    const descriptor = ReflectGetOwnPropertyDescriptor(options, key)
+    if (descriptor === undefined) return undefined
+    if (ReflectGetOwnPropertyDescriptor(descriptor, 'value') === undefined) throw typeError(name, `${key} must be a data property`)
+    return descriptor.value
+}
+
+/** The `where` of the options of a read, as the JSON of the request, or null for none. */
+function whereOption(name, collection, options) {
+    const where = ownOption(name, options, 'where')
+    return where === undefined || where === null ? null : whereValue(name, collection, where)
+}
+
+/** A list option (`orderBy`, `expand`, `groupBy`, `measures`) as plain JSON, or null when it is not given. */
+function listOption(name, options, key, nullAllowed) {
+    const list = ownOption(name, options, key)
+    if (list === undefined || (nullAllowed && list === null)) return null
+    if (!ArrayIsArray(list)) throw typeError(name, `${key} must be an array`)
+    return plainValue(list, key)
+}
+
 function findOptions(name, collection, options) {
-    const out = { where: null, orderBy: null, limit: null }
+    const out = { where: null, orderBy: null, limit: null, expand: null }
     if (options === undefined || options === null) return out
     if (typeof options !== 'object') throw typeError(name, 'the options must be an object')
-    if (options.where !== undefined && options.where !== null) out.where = whereValue(name, collection, options.where)
-    if (options.orderBy !== undefined) {
-        if (!ArrayIsArray(options.orderBy)) throw typeError(name, 'orderBy must be an array')
-        out.orderBy = plainValue(options.orderBy, 'orderBy')
-    }
-    if (options.limit !== undefined) {
-        if (typeof options.limit !== 'number' || !NumberIsFinite(options.limit)) throw typeError(name, 'limit must be a number')
-        out.limit = options.limit
+    out.where = whereOption(name, collection, options)
+    out.orderBy = listOption(name, options, 'orderBy', false)
+    out.expand = listOption(name, options, 'expand', true)
+    const limit = ownOption(name, options, 'limit')
+    if (limit !== undefined) {
+        if (typeof limit !== 'number' || !NumberIsFinite(limit)) throw typeError(name, 'limit must be a number')
+        out.limit = limit
     }
     return out
+}
+
+/** The options of `db.aggregate`: `where`, `groupBy` and `measures`, as the `agg` frame has them. */
+function aggregateOptions(name, collection, options) {
+    if (options === null || typeof options !== 'object') throw typeError(name, 'the options must be an object')
+    return {
+        where: whereOption(name, collection, options),
+        groupBy: listOption(name, options, 'groupBy', true),
+        measures: listOption(name, options, 'measures', true),
+    }
 }
 
 function opValue(name, item) {
@@ -910,6 +945,13 @@ function makeView(view, as, prefix) {
             const fields = findOptions(name('find'), collection, options)
             defineValue(fields, 'collection', collection)
             return (await request('find', 'find', fields)).records
+        },
+        async aggregate(collection, options) {
+            checkScope(name('aggregate'), view)
+            collectionArg(name('aggregate'), collection)
+            const fields = aggregateOptions(name('aggregate'), collection, options)
+            defineValue(fields, 'collection', collection)
+            return (await request('aggregate', 'aggregate', fields)).groups
         },
         async create(collection, record, options) {
             checkScope(name('create'), view)

@@ -763,8 +763,14 @@ fn not_found() -> WriteError {
 /// A keyed write of one note whose hook reads `authors`, ignores what it gets, and keeps the record.
 fn write_with_a_reading_hook(fx: &Fx, k: &str) -> Result<Written, WriteError> {
     let hook = script(|call, tx, session, _| {
-        let find =
-            TxRequest::Find { authority: Authority::Full, collection: name("authors"), filter: None, order: Vec::new(), limit: None };
+        let find = TxRequest::Find {
+            authority: Authority::Full,
+            collection: name("authors"),
+            filter: None,
+            order: Vec::new(),
+            limit: None,
+            expand: None,
+        };
         let _ignored = tx.serve(find, session);
         Ok(HookReply::Record(record_of(call).unwrap()))
     });
@@ -844,7 +850,14 @@ fn a_guard_cannot_write_and_reads_only_as_its_caller() {
     let sink = replies.clone();
     let guard = script(move |call, tx, session, _| {
         let HookInput::Guard { user, .. } = &call.input else { panic!("a guard call") };
-        let find = |authority| TxRequest::Find { authority, collection: name("notes"), filter: None, order: Vec::new(), limit: None };
+        let find = |authority| TxRequest::Find {
+            authority,
+            collection: name("notes"),
+            filter: None,
+            order: Vec::new(),
+            limit: None,
+            expand: None,
+        };
         let mut replies = sink.lock().unwrap();
         replies.push(tx.serve(TxRequest::Write { authority: Authority::Full, ops: vec![author("by-guard")] }, session));
         replies.push(tx.serve(find(Authority::Full), session));

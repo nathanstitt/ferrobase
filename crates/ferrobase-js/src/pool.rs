@@ -1390,8 +1390,12 @@ impl TxServer for Reader<'_> {
                 Ok(record) => TxReply::Record(record),
                 Err(error) => TxReply::Failed(DbError::from(&error)),
             },
-            TxRequest::Find { collection, filter, order, limit, .. } => {
-                match database.find_records(&authority, &collection, filter.as_ref(), &order, limit) {
+            TxRequest::Find { collection, filter, order, limit, expand, .. } => {
+                let found = match &expand {
+                    Some(plan) => database.find_records_expanded(&authority, &collection, filter.as_ref(), &order, limit, plan),
+                    None => database.find_records(&authority, &collection, filter.as_ref(), &order, limit),
+                };
+                match found {
                     Ok(records) => TxReply::Records(records),
                     Err(error) => TxReply::Failed(DbError::from(&error)),
                 }

@@ -3723,6 +3723,148 @@ impl Expander<'_> {
     }
 }
 
+/// The definition of `collection` in `schema`, or `UnknownCollection`.
+fn definition_in<'a>(schema: &'a Schema, collection: &CollectionName) -> Result<&'a Collection, QueryError> {
+    schema.collections.get(collection).ok_or_else(|| QueryError::UnknownCollection(collection.clone()))
+}
+
+/// Checks that each node of `plan` fits `schema` with `root` as its root: its collection exists,
+/// its parent comes before it, and its link is a relation field with no read rule, of the parent's
+/// collection to the node's (forward) or of the node's collection to the parent's (back), and a back
+/// field is the first column of an index. So the SQL of a node names only fields of the schema, no
+/// link value that a field rule hides drives a node, and no node scans a table. Only
+/// `Schema::expand_plan` makes a plan, so a plan of another root is the one refusal that a caller can
+/// cause; a parent at or after its node is a fault of the server (`QueryError::Internal`).
+fn check_plan_in(schema: &Schema, root: &CollectionName, plan: &ExpandPlan) -> Result<(), QueryError> {
+    for (index, node) in plan.nodes.iter().enumerate() {
+        let parent = match node.parent {
+            None => root,
+            Some(parent) if parent < index => &plan.nodes[parent].collection,
+            Some(_) => {
+                return Err(QueryError::Internal(format!("the node \"{}\" of an expand plan comes before its parent", node.path)));
+            }
+        };
+        let target = definition_in(schema, &node.collection)?;
+        match &node.link {
+            Link::Forward { field } => check_link_field(definition_in(schema, parent)?, field, Some(&node.collection), &node.path)?,
+            Link::Back { field } => {
+                check_link_field(target, field, Some(parent), &node.path)?;
+                check_back_index(target, &node.collection, field, &node.path)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The checked plan and the condition of each node for `authority`, for `Expander::read`. With a user, a node of a
+/// dependent collection gets no condition: it is left out. With full authority no rule applies, so no node is.
+fn expander_in<'a>(
+    schema: &'a Schema,
+    authority: &Authority,
+    root: &CollectionName,
+    plan: &'a ExpandPlan,
+    only: Option<&'a BTreeSet<String>>,
+    limits: ExpandLimits,
+) -> Result<Expander<'a>, QueryError> {
+    check_plan_in(schema, root, plan)?;
+    // The nodes have no filter and the id order: the condition is the read rule over the table.
+    let conditions = plan
+        .nodes
+        .iter()
+        .map(|node| {
+            if matches!(authority, Authority::User(_)) && schema.is_dependent(&node.collection) {
+                return Ok(None);
+            }
+            condition_in(schema, definition_in(schema, &node.collection)?, authority, &node.collection, None, CheckedOrder::ID).map(Some)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(Expander { plan, conditions, only, limits })
+}
+
+/// The nodes of `plan` for `rows` of `root` as `authority` reads them, on `conn` (a reader's transaction, or the open
+/// transaction of the writer): `Database::expand_rows` for a connection and a schema. Each node's rows pass the read rule
+/// of the node's own collection and are projected with its field rules, so a row that the user cannot read is in no node
+/// and gives no link to a deeper one.
+pub(crate) fn expand_on(
+    conn: &Connection,
+    schema: &Schema,
+    authority: &Authority,
+    root: &CollectionName,
+    rows: &[Row],
+    plan: &ExpandPlan,
+    limits: ExpandLimits,
+) -> Result<Vec<NodeRows>, QueryError> {
+    let nodes = expander_in(schema, authority, root, plan, None, limits)?.read(conn, authority, rows)?;
+    let (node_rows, capped) = node_counts(&nodes);
+    tracing::debug!(collection = %root, rows = rows.len(), nodes = nodes.len(), left_out = plan.nodes.len() - nodes.len(), node_rows, capped, "expanded rows");
+    Ok(nodes)
+}
+
+/// The groups of an aggregate of `collection` for `authority`, on `conn`: `Database::query_aggregate` for a connection and a
+/// schema. The read rule of the collection is in the one statement, so a row that the rule hides is never counted, summed,
+/// or compared, and no group exists for it. Nothing in an error holds a value of a row.
+pub(crate) fn aggregate_on(
+    conn: &Connection,
+    schema: &Schema,
+    authority: &Authority,
+    collection: &CollectionName,
+    filter: Option<&Expr>,
+    query: &AggregateQuery,
+) -> Result<AggregateSnapshot, QueryError> {
+    let definition = definition_in(schema, collection)?;
+    let aggregate = definition.checked_aggregate(query).map_err(QueryError::InvalidAggregate)?;
+    if let Some(filter) = filter {
+        definition.check_filter_for(filter, authority).map_err(QueryError::InvalidExpression)?;
+    }
+    let condition = condition_in(schema, definition, authority, collection, filter, CheckedOrder::ID)?;
+    let text = aggregate.statement(&condition.source, &condition.sql);
+    let mut params = condition.params.clone();
+    params.push(Scalar::Int(i64::try_from(MAX_GROUPS + 1).map_err(storage)?));
+    // The first read of the transaction fixes its snapshot; the groups come from the same one.
+    let seq = read_seq(conn)?;
+    let overflowed = |error: rusqlite::Error| match &error {
+        rusqlite::Error::SqliteFailure(_, Some(message)) if message == "integer overflow" => match aggregate.int_sum_measure() {
+            Some(measure) => QueryError::AggregateOverflow { measure },
+            None => storage(error),
+        },
+        _ => storage(error),
+    };
+    let mut statement = conn.prepare(&text).map_err(storage)?;
+    let mut rows = statement.query(rusqlite::params_from_iter(params.iter())).map_err(overflowed)?;
+    let (mut groups, mut overflow, mut bytes) = (Vec::new(), None, 0_usize);
+    while let Some(raw) = rows.next().map_err(overflowed)? {
+        let (group, overflowed) = aggregate.group(raw)?;
+        overflow = overflow.or(overflowed);
+        // The groups as the JSON array of a frame: each group and a comma, counted as they come, so that
+        // reading stops at the cap.
+        let budget = MAX_AGGREGATE_BYTES.saturating_sub(bytes);
+        let Some(size) = group_bytes(&group, budget) else {
+            return Err(QueryError::AggregateTooLarge { limit: MAX_AGGREGATE_BYTES });
+        };
+        bytes = bytes.saturating_add(size).saturating_add(1);
+        groups.push(group);
+    }
+    let dependent = schema.is_dependent(collection);
+    if groups.len() > MAX_GROUPS {
+        tracing::debug!(collection = %collection, dependent, limit = MAX_GROUPS, "an aggregate has too many groups");
+        return Err(QueryError::TooManyGroups { limit: MAX_GROUPS });
+    }
+    if let Some(measure) = overflow {
+        tracing::debug!(collection = %collection, dependent, measure = %measure, "an aggregate overflows");
+        return Err(QueryError::AggregateOverflow { measure });
+    }
+    tracing::debug!(
+        collection = %collection,
+        dependent,
+        group_fields = query.group_by.len(),
+        measures = query.measures.len(),
+        groups = groups.len(),
+        seq,
+        "aggregate query"
+    );
+    Ok(AggregateSnapshot { groups, seq })
+}
+
 /// What the checks of an ordered query give (`Database::ordered_read`), for its read in a transaction
 /// (`Database::read_window`).
 struct OrderedRead<'a> {
@@ -4720,62 +4862,8 @@ impl Database {
         filter: Option<&Expr>,
         query: &AggregateQuery,
     ) -> Result<AggregateSnapshot, QueryError> {
-        let definition = self.definition(collection)?;
-        let aggregate = definition.checked_aggregate(query).map_err(QueryError::InvalidAggregate)?;
-        let authority = &Authority::User(user.clone());
-        if let Some(filter) = filter {
-            definition.check_filter_for(filter, authority).map_err(QueryError::InvalidExpression)?;
-        }
-        let condition = self.condition(definition, authority, collection, filter, CheckedOrder::ID)?;
-        let text = aggregate.statement(&condition.source, &condition.sql);
-        let mut params = condition.params.clone();
-        params.push(Scalar::Int(i64::try_from(MAX_GROUPS + 1).map_err(storage)?));
-        let (groups, overflow, seq) = self.with_reader(|conn| {
-            // The first read of the transaction fixes its snapshot; the groups come from the same one.
-            let seq = read_seq(conn)?;
-            let overflowed = |error: rusqlite::Error| match &error {
-                rusqlite::Error::SqliteFailure(_, Some(message)) if message == "integer overflow" => match aggregate.int_sum_measure() {
-                    Some(measure) => QueryError::AggregateOverflow { measure },
-                    None => storage(error),
-                },
-                _ => storage(error),
-            };
-            let mut statement = conn.prepare(&text).map_err(storage)?;
-            let mut rows = statement.query(rusqlite::params_from_iter(params.iter())).map_err(overflowed)?;
-            let (mut groups, mut overflow, mut bytes) = (Vec::new(), None, 0_usize);
-            while let Some(raw) = rows.next().map_err(overflowed)? {
-                let (group, overflowed) = aggregate.group(raw)?;
-                overflow = overflow.or(overflowed);
-                // The groups as the JSON array of a frame: each group and a comma, counted as they come, so that
-                // reading stops at the cap.
-                let budget = MAX_AGGREGATE_BYTES.saturating_sub(bytes);
-                let Some(size) = group_bytes(&group, budget) else {
-                    return Ok(Err(QueryError::AggregateTooLarge { limit: MAX_AGGREGATE_BYTES }));
-                };
-                bytes = bytes.saturating_add(size).saturating_add(1);
-                groups.push(group);
-            }
-            Ok(Ok((groups, overflow, seq)))
-        })??;
-        let dependent = self.schema.is_dependent(collection);
-        if groups.len() > MAX_GROUPS {
-            tracing::debug!(collection = %collection, dependent, limit = MAX_GROUPS, "an aggregate has too many groups");
-            return Err(QueryError::TooManyGroups { limit: MAX_GROUPS });
-        }
-        if let Some(measure) = overflow {
-            tracing::debug!(collection = %collection, dependent, measure = %measure, "an aggregate overflows");
-            return Err(QueryError::AggregateOverflow { measure });
-        }
-        tracing::debug!(
-            collection = %collection,
-            dependent,
-            group_fields = query.group_by.len(),
-            measures = query.measures.len(),
-            groups = groups.len(),
-            seq,
-            "aggregate query"
-        );
-        Ok(AggregateSnapshot { groups, seq })
+        let authority = Authority::User(user.clone());
+        self.with_reader(|conn| aggregate_on(conn, &self.schema, &authority, collection, filter, query))
     }
 
     /// The rows among `ids` that the read rule lets `user` see and that match `filter`, with the
@@ -4940,19 +5028,7 @@ impl Database {
         only: Option<&'a BTreeSet<String>>,
         limits: ExpandLimits,
     ) -> Result<Expander<'a>, QueryError> {
-        self.check_plan(root, plan)?;
-        // The nodes have no filter and the id order: the condition is the read rule over the table.
-        let conditions = plan
-            .nodes
-            .iter()
-            .map(|node| {
-                if self.schema.is_dependent(&node.collection) {
-                    return Ok(None);
-                }
-                self.condition(self.definition(&node.collection)?, authority, &node.collection, None, CheckedOrder::ID).map(Some)
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(Expander { plan, conditions, only, limits })
+        expander_in(&self.schema, authority, root, plan, only, limits)
     }
 
     /// The condition of a key read (spec section 9.1): the read rule of the key's collection AND
@@ -5017,34 +5093,6 @@ impl Database {
         });
         log_keys(key, values, answer.as_ref().map(|answer| (answer.rows.len(), answer.seq)));
         answer
-    }
-
-    /// Checks that each node of `plan` fits the schema with `root` as its root: its collection exists,
-    /// its parent comes before it, and its link is a relation field with no read rule, of the parent's
-    /// collection to the node's (forward) or of the node's collection to the parent's (back), and a back
-    /// field is the first column of an index. So the SQL of a node names only fields of the schema, no
-    /// link value that a field rule hides drives a node, and no node scans a table. Only
-    /// `Schema::expand_plan` makes a plan, so a plan of another root is the one refusal that a caller can
-    /// cause; a parent at or after its node is a fault of the server (`QueryError::Internal`).
-    fn check_plan(&self, root: &CollectionName, plan: &ExpandPlan) -> Result<(), QueryError> {
-        for (index, node) in plan.nodes.iter().enumerate() {
-            let parent = match node.parent {
-                None => root,
-                Some(parent) if parent < index => &plan.nodes[parent].collection,
-                Some(_) => {
-                    return Err(QueryError::Internal(format!("the node \"{}\" of an expand plan comes before its parent", node.path)));
-                }
-            };
-            let target = self.definition(&node.collection)?;
-            match &node.link {
-                Link::Forward { field } => check_link_field(self.definition(parent)?, field, Some(&node.collection), &node.path)?,
-                Link::Back { field } => {
-                    check_link_field(target, field, Some(parent), &node.path)?;
-                    check_back_index(target, &node.collection, field, &node.path)?;
-                }
-            }
-        }
-        Ok(())
     }
 
     /// What changed for a subscription (the client's `filter`, no window) after `since` (spec section 8):
