@@ -68,7 +68,8 @@ pub use pool::{Pool, PoolCounts, PoolError, PoolSettings, RouteHold, SessionFor,
 pub use pure::{MAX_RESULT_BYTES, evaluate_pure};
 pub use queue::QUEUE_FULL_LOG_PERIOD;
 pub use route_call::{
-    BodyEnd, RouteBody, RouteChannels, RouteIdentity, RouteLimits, RouteRequest, RouteResponse, RouteResponseBody, RouteScopes,
+    BodyEnd, CallerCheck, CallerGone, Recheck, RouteBody, RouteChannels, RouteIdentity, RouteLimits, RouteRequest, RouteResponse,
+    RouteResponseBody, RouteScopes,
 };
 pub use routes::{MAX_ROUTE_PATH_BYTES, MAX_ROUTE_SEGMENTS, RouteEntry, RouteLookup, RouteMatch, RouteMethod, RoutePattern, RouteTable};
 pub use runtime::{

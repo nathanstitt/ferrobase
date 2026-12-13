@@ -1344,16 +1344,20 @@ impl DevSession {
     fn router_on(&self, lists: Lists, tls: bool) -> Router {
         let shared = self.shared.clone();
         let port = shared.lists.port;
-        let routes = routes_http::router(Arc::new(routes_http::RouteService::new(
-            Box::new({
-                let pool = shared.pool.clone();
-                move || pool.read().unwrap_or_else(PoisonError::into_inner).clone()
-            }),
-            shared.callers.clone(),
-            self.settings.server_code.routes(),
-            format!("http://127.0.0.1:{port}"),
-            Arc::new(ferrobase_data::SystemClock),
-        )));
+        // The rule of plain HTTP of `/api/auth` holds for a bearer of a route too.
+        let routes = routes_http::router(Arc::new(
+            routes_http::RouteService::new(
+                Box::new({
+                    let pool = shared.pool.clone();
+                    move || pool.read().unwrap_or_else(PoisonError::into_inner).clone()
+                }),
+                shared.callers.clone(),
+                self.settings.server_code.routes(),
+                format!("http://127.0.0.1:{port}"),
+                Arc::new(ferrobase_data::SystemClock),
+            )
+            .with_plain_http(shared.plain_http.clone()),
+        ));
         let lists = Arc::new(lists);
         let router = Router::new()
             .merge(routes)

@@ -17,8 +17,10 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
+use bytes::Bytes;
 use ferrobase::routes_http::{AuthRouteCaller, RouteService, RouteSettings, router};
 use ferrobase_auth::http::address::limit_key;
+use ferrobase_auth::http::{PlainHttpPeers, TlsTransport};
 use ferrobase_auth::test_support::{SettingsPatch, TestAuth, TestUser};
 use ferrobase_auth::throttle::{LimitClass, ThrottleKey};
 use ferrobase_data::{CollectionName, FrozenTimer, Op, PackageName, Row, Schema, Value as DataValue, WriteError};
@@ -26,6 +28,7 @@ use ferrobase_js::{Pool, PoolSettings};
 use ferrobase_sync::test_support::{CORE_SCHEMA, HANG_GUARD, test_id};
 use reqwest::header::{AUTHORIZATION, COOKIE, RETRY_AFTER};
 use serde_json::{Value, json};
+use tokio::sync::mpsc;
 
 /// Waits for `future`; a future that does not end in `HANG_GUARD` fails the test.
 async fn guard<T>(what: &str, future: impl Future<Output = T>) -> T {
@@ -94,6 +97,51 @@ impl Scene {
         Scene { auth, base, client: reqwest::Client::new(), _pool: pool, _app: app }
     }
 
+    /// A route router of the same pool and auth service with the rule `plain_http`, for requests that a test sends with
+    /// the peer address of its choice.
+    fn router_with(&self, plain_http: PlainHttpPeers) -> axum::Router {
+        let current = self._pool.clone();
+        router(Arc::new(
+            RouteService::new(
+                Box::new(move || Some(current.clone())),
+                Arc::new(AuthRouteCaller::of(self.auth.auth())),
+                RouteSettings::standard(Duration::from_secs(10)),
+                self.auth.auth().settings().public_origin(),
+                Arc::new(self.auth.clock().clone()),
+            )
+            .with_plain_http(plain_http),
+        ))
+    }
+
+    /// The number of rows of the table `table` of the app.
+    fn count(&self, table: &'static str) -> i64 {
+        self.auth.database().read_for_tests(|conn| conn.query_row(&format!("SELECT count(*) FROM {table}"), [], |row| row.get(0))).unwrap()
+    }
+
+    /// A system write of `sql` with the text `id`: no auth function runs.
+    async fn system_sql(&self, sql: &'static str, id: &str) {
+        let (database, id) = (self.auth.database().clone(), id.to_string());
+        tokio::task::spawn_blocking(move || {
+            database.system_write(Vec::new(), move |tx| {
+                tx.execute(sql, [&id])?;
+                Ok::<(), WriteError>(())
+            })
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    }
+
+    /// A call of the route `path` (a `POST` of a stream route) that is open: it answered `ready` and waits for its body.
+    async fn open_gate(&self, path: &str, token: &str) -> Gate {
+        let (sender, mut receiver) = mpsc::channel::<Result<Bytes, std::io::Error>>(1);
+        let body = reqwest::Body::wrap_stream(futures_util::stream::poll_fn(move |context| receiver.poll_recv(context)));
+        let mut answer = guard("the head", self.request(reqwest::Method::POST, path, Some(token)).body(body).send()).await.unwrap();
+        assert_eq!(answer.status().as_u16(), 200);
+        assert_eq!(guard("a chunk", answer.chunk()).await.unwrap().unwrap(), "ready");
+        Gate { answer, sender }
+    }
+
     fn url(&self, path: &str) -> String {
         format!("{}/api/app{path}", self.base)
     }
@@ -151,9 +199,30 @@ impl Scene {
 
     /// A member with a session, and the rows that the rules of `proved` and `kinds` show or hide.
     async fn member(&self) -> (TestUser, String) {
+        let (user, signed) = self.member_signed().await;
+        (user, signed.access_token)
+    }
+
+    async fn member_signed(&self) -> (TestUser, ferrobase_auth::test_support::Signed) {
         let user = self.auth.make_user("member").await;
         let signed = self.auth.sign_in(&user).await;
-        (user, signed.access_token)
+        (user, signed)
+    }
+}
+
+/// An open call: the client sends its body and reads what the route did after the wait.
+struct Gate {
+    answer: reqwest::Response,
+    sender: mpsc::Sender<Result<Bytes, std::io::Error>>,
+}
+
+impl Gate {
+    /// Sends the first chunk of the body, ends it, and gives the next chunk of the answer.
+    async fn go(mut self) -> String {
+        self.sender.send(Ok(Bytes::from_static(b"go"))).await.unwrap();
+        drop(self.sender);
+        let chunk = guard("a chunk", self.answer.chunk()).await.unwrap().unwrap();
+        String::from_utf8(chunk.to_vec()).unwrap()
     }
 }
 
@@ -362,4 +431,169 @@ async fn a_cookie_gives_no_caller_and_the_bearer_and_the_cookie_never_reach_the_
     let names: Vec<&str> = names.as_array().unwrap().iter().filter_map(Value::as_str).collect();
     assert!(!names.contains(&"authorization") && !names.contains(&"cookie"), "{names:?}");
     assert!(names.contains(&"host"), "the positive control: other headers arrive: {names:?}");
+}
+
+/// One request to `router` as the peer `peer`, with a bearer, over plain HTTP or over TLS. The answer: status and JSON.
+async fn from_peer(router: &axum::Router, peer: &str, path: &str, token: Option<&str>, tls: bool) -> (u16, Value) {
+    let mut request = axum::http::Request::builder().uri(format!("/api/app{path}"));
+    if let Some(token) = token {
+        request = request.header(AUTHORIZATION, format!("Bearer {token}"));
+    }
+    let mut request = request.body(axum::body::Body::empty()).unwrap();
+    request.extensions_mut().insert(axum::extract::ConnectInfo(peer.parse::<SocketAddr>().unwrap()));
+    if tls {
+        request.extensions_mut().insert(TlsTransport);
+    }
+    let response = guard("a request", tower::ServiceExt::oneshot(router.clone(), request)).await.unwrap();
+    let status = response.status().as_u16();
+    let bytes = guard("a body", axum::body::to_bytes(response.into_body(), usize::MAX)).await.unwrap();
+    (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+}
+
+/// I1 (ruling after Task 17): over plain HTTP from a peer that is not loopback and not a listed device, a request that
+/// carries a bearer is `insecure_transport` before any route runs; no bearer, a listed device, TLS and loopback pass.
+#[tokio::test]
+async fn a_bearer_over_plain_http_from_an_unlisted_peer_is_refused_insecure_transport() {
+    let scene = Scene::start().await;
+    let (_, token) = scene.member().await;
+    let lan = scene.router_with(PlainHttpPeers::LoopbackAnd(vec!["192.168.1.7".parse().unwrap()]));
+    let (status, body) = from_peer(&lan, "192.168.1.9:5000", "/me", Some(&token), false).await;
+    assert_eq!((status, body["error"]["code"].as_str()), (403, Some("insecure_transport")), "{body}");
+    let (status, body) = from_peer(&lan, "192.168.1.9:5000", "/pub", Some("not a token"), false).await;
+    assert_eq!((status, body["error"]["code"].as_str()), (403, Some("insecure_transport")), "a public route too: {body}");
+    assert_eq!(from_peer(&lan, "192.168.1.9:5000", "/pub", None, false).await.0, 200, "no bearer: the route is public");
+    assert_eq!(from_peer(&lan, "192.168.1.7:5000", "/me", Some(&token), false).await.0, 200, "a listed device");
+    assert_eq!(from_peer(&lan, "192.168.1.9:5000", "/me", Some(&token), true).await.0, 200, "TLS");
+    assert_eq!(from_peer(&lan, "127.0.0.1:5000", "/me", Some(&token), false).await.0, 200, "loopback");
+    let open = scene.router_with(PlainHttpPeers::Any);
+    assert_eq!(from_peer(&open, "192.168.1.9:5000", "/me", Some(&token), false).await.0, 200, "serve takes each peer");
+}
+
+/// I2: `can` and `authorize` of `ctx.user` read the session of the caller, as `ctx.db` does: a rule on `session.kind` and
+/// one on `session.mfa` give the same answer through the three.
+#[tokio::test]
+async fn can_and_authorize_of_the_caller_see_its_session_as_ctx_db_does() {
+    let scene = Scene::start().await;
+    scene.seed("app/kinds", "kind row").await;
+    scene.seed("app/proved", "proved row").await;
+    let (user, signed) = scene.member_signed().await;
+    let (_, body) = scene.get("/can", &signed.access_token).await;
+    assert_eq!(body, json!({ "can": true, "authorized": true, "db": 1, "canProved": false, "dbProved": 0 }), "a session of kind user");
+    scene.system_sql("UPDATE _sessions SET mfa_at = 1 WHERE id = ?1", &signed.session).await;
+    let (_, body) = scene.get("/can", &signed.access_token).await;
+    assert_eq!(body["canProved"], true, "a session that proved a second factor: {body}");
+    assert_eq!(body["dbProved"], 1, "{body}");
+    let api = scene.auth.api_token(&user, &["read"]).await;
+    let (status, body) = scene.get("/can", &api).await;
+    assert_eq!(status, 200);
+    assert_eq!(body, json!({ "can": false, "authorized": false, "db": 0, "canProved": false, "dbProved": 0 }), "an API token: {body}");
+    let actor = scene.auth.make_superuser().await;
+    let acting = scene.auth.impersonation_session(&user, &actor).await;
+    let (_, body) = scene.get("/can", &acting.access_token).await;
+    assert_eq!(body, json!({ "can": false, "authorized": false, "db": 0, "canProved": false, "dbProved": 0 }), "impersonation: {body}");
+}
+
+/// I3 control: a call that changes nothing while it is open writes after its wait.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_open_call_of_an_unchanged_caller_writes() {
+    let scene = Scene::start().await;
+    let (_, token) = scene.member().await;
+    assert_eq!(scene.open_gate("/gated?to=notes", &token).await.go().await, "wrote");
+    assert_eq!(scene.count("app_notes"), 1);
+}
+
+/// I3: the session ends while the call is open: the next write is refused with `session_ended`, and so is the next begin.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_write_after_the_session_ended_is_refused_session_ended() {
+    let scene = Scene::start().await;
+    for to in ["notes", "begin"] {
+        let (_, token) = scene.member().await;
+        let gate = scene.open_gate(&format!("/gated?to={to}"), &token).await;
+        let out = scene.auth.http().with_bearer(&token).post("/api/auth/sign-out", &json!({})).await;
+        assert_eq!(out.status, 204, "{out:?}");
+        assert_eq!(gate.go().await, "refused:session_ended", "{to}");
+    }
+    assert_eq!(scene.count("app_notes"), 0);
+}
+
+/// I3: the user is disabled while the call is open.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_write_after_the_user_was_disabled_is_refused_session_ended() {
+    let scene = Scene::start().await;
+    let (user, token) = scene.member().await;
+    let gate = scene.open_gate("/gated?to=notes", &token).await;
+    scene.auth.auth().fail_next_user_change();
+    scene.system_sql("UPDATE users SET disabled = 1 WHERE id = ?1", &user.id).await;
+    scene.auth.user_changes_settled().await;
+    assert_eq!(gate.go().await, "refused:session_ended");
+    assert_eq!(scene.count("app_notes"), 0);
+}
+
+/// I3: the actor of an impersonation caller is no superuser any more while the call is open.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_write_after_the_actor_was_demoted_is_refused_session_ended() {
+    let scene = Scene::start().await;
+    let (user, _) = scene.member().await;
+    let actor = scene.auth.make_superuser().await;
+    // The last superuser cannot be demoted.
+    let _other = scene.auth.make_superuser().await;
+    let acting = scene.auth.impersonation_session(&user, &actor).await;
+    let gate = scene.open_gate("/gated?to=notes", &acting.access_token).await;
+    scene.auth.auth().fail_next_user_change();
+    scene.system_sql("UPDATE users SET superuser = 0 WHERE id = ?1", &actor.id).await;
+    scene.auth.user_changes_settled().await;
+    assert_eq!(gate.go().await, "refused:session_ended");
+    assert_eq!(scene.count("app_notes"), 0);
+}
+
+/// I3: a write after a role change uses the new role: a member is refused by the rule of `admins`; the same call after
+/// the role became `admin` writes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_write_after_a_role_change_uses_the_new_role() {
+    let scene = Scene::start().await;
+    let (_, token) = scene.member().await;
+    assert_eq!(scene.open_gate("/gated?to=admins", &token).await.go().await, "refused:rule_denied", "the member role");
+    let (user, token) = scene.member().await;
+    let gate = scene.open_gate("/gated?to=admins", &token).await;
+    let changed = scene.auth.control(&json!({"v": 1, "op": "user.set_role", "args": {"user": user.id, "role": "admin"}})).await;
+    assert_eq!(changed["ok"], true, "{changed}");
+    assert_eq!(gate.go().await, "wrote", "the role of now");
+    assert_eq!(scene.count("app_admins"), 1);
+}
+
+/// Minor 1: `X-Forwarded-For` of a peer that is no trusted proxy is not read: it cannot move a request to another bucket.
+#[tokio::test]
+async fn a_forwarded_for_header_of_an_untrusted_peer_does_not_change_the_counted_address() {
+    let scene = Scene::start().await;
+    let key = ThrottleKey::Address(limit_key(IpAddr::V4(Ipv4Addr::LOCALHOST)));
+    for _ in 0..599 {
+        scene.auth.auth().throttle().check(LimitClass::G, &key).unwrap();
+    }
+    let forged = || scene.request(reqwest::Method::GET, "/nothing", None).header("x-forwarded-for", "10.9.9.9");
+    assert_eq!(json_of(guard("a request", forged().send()).await.unwrap()).await.0, 404, "the 600th request passes");
+    assert_eq!(json_of(guard("a request", forged().send()).await.unwrap()).await.0, 429, "the forged address gives no new bucket");
+}
+
+/// Minor 2: the positive control of A7: a session that proved a second factor reads the row.
+#[tokio::test]
+async fn a_session_with_a_second_factor_reads_a_row_that_a_rule_on_mfa_guards() {
+    let scene = Scene::start().await;
+    scene.seed("app/proved", "proved row").await;
+    let (_, signed) = scene.member_signed().await;
+    scene.system_sql("UPDATE _sessions SET mfa_at = 1 WHERE id = ?1", &signed.session).await;
+    let (_, body) = scene.get("/seen", &signed.access_token).await;
+    assert_eq!(body["proved"], 1, "{body}");
+}
+
+/// Minor 3: the commit of a transaction of an impersonation caller has the mark.
+#[tokio::test]
+async fn a_transaction_of_an_impersonation_caller_has_its_mark() {
+    let scene = Scene::start().await;
+    let (user, _) = scene.member().await;
+    let actor = scene.auth.make_superuser().await;
+    let acting = scene.auth.impersonation_session(&user, &actor).await;
+    assert_eq!(scene.post("/write-tx", &acting.access_token).await.0, 200);
+    let notes = scene.notes();
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert_eq!(scene.marks(), vec![(notes[0].0, acting.session.clone(), actor.id.clone(), user.id.clone())]);
 }

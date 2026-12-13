@@ -19,7 +19,7 @@ use ferrobase_data::{
 use serde_json::{Map, Value, json};
 use zeroize::Zeroizing;
 
-use crate::route_call::RouteScope;
+use crate::route_call::{CallerGone, RouteIdentity, RouteScope};
 use crate::tokens::{self, SignRequest};
 use crate::{Lease, Pool, SessionFor};
 
@@ -499,6 +499,31 @@ fn authority_of(request: &mut Request) -> Option<&mut Authority> {
     }
 }
 
+/// A `can` or `authorize` of the caller's own id checks the caller with its session values (kind, second factor), as
+/// `ctx.db` does: the text of `{ id, role }` only names the caller, it never gives the session of server code.
+fn caller_check(request: &mut Request, caller: &User) {
+    if let Request::Data(TxRequest::Check { user, .. }) = request
+        && user.id == caller.id
+    {
+        *user = caller.clone();
+    }
+}
+
+/// The caller of a route call as it is now, for a request that writes, begins or commits: the identity that
+/// [`RouteIdentity::recheck`] reads again. A caller that is gone (its session ended, its user disabled, its actor demoted,
+/// its token ended) gets `session_ended`. `None` for a request that needs no check, and for a call with no caller.
+async fn fresh_caller(outside: &Outside, parsed: &Parsed) -> Result<Option<RouteIdentity>, DbError> {
+    let recheck = outside.route.as_ref().and_then(|route| route.caller.as_ref()).and_then(|caller| caller.recheck.clone());
+    let needs = matches!(parsed.request, Request::Begin | Request::Commit | Request::Data(TxRequest::Write { .. }));
+    let (Some(recheck), true) = (recheck, needs && parsed.view != View::Global) else { return Ok(None) };
+    let name = parsed.name.clone();
+    blocking(move || {
+        recheck.0.check().map_err(|CallerGone| error("session_ended", format!("{name}: the session of this request has ended")))
+    })
+    .await
+    .map(Some)
+}
+
 /// The rules of the views of a route call (ruling 6 as pre-flight B1 changed it; S1, S16, B2). Server code is trusted
 /// (spec 15.1), so these checks stop a mistake, not an attack: the host decides from the call, not from the text.
 ///
@@ -509,7 +534,11 @@ fn authority_of(request: &mut Request) -> Option<&mut Authority> {
 /// - A transaction that `route` began is bound to the caller: its `tx` requests must name the caller too.
 /// - `ctx` and `tx` keep their 3a meaning for the requests that carry no authority (`enqueue`, `check`, `kv`); a `ctx`
 ///   request that reads or writes records has no use in a route and is refused.
-fn route_rules(scope: &CallScope, outside: &Outside, parsed: &mut Parsed) -> Result<(), DbError> {
+///
+/// `fresh` is the caller as it is now, read for a write, a begin or a commit (`fresh_caller`); it takes the place of the
+/// caller that the call started with, so a role or a scope that changed meanwhile is the one that the write uses. `can`
+/// and `authorize` of the caller's id check the identity of the caller, with its session values, as `ctx.db` does.
+fn route_rules(scope: &CallScope, outside: &Outside, parsed: &mut Parsed, fresh: Option<&RouteIdentity>) -> Result<(), DbError> {
     let name = parsed.name.clone();
     let Some(route) = &outside.route else {
         if matches!(parsed.view, View::Route | View::Admin) {
@@ -524,7 +553,7 @@ fn route_rules(scope: &CallScope, outside: &Outside, parsed: &mut Parsed) -> Res
         )),
         View::Admin => Ok(()),
         View::Route => {
-            let Some(identity) = &route.caller else {
+            let Some(identity) = fresh.or(route.caller.as_ref()) else {
                 return Err(unavailable(
                     &name,
                     "a public route with no caller has no ctx.db; check the token or the code, then use ctx.admin.db",
@@ -543,10 +572,12 @@ fn route_rules(scope: &CallScope, outside: &Outside, parsed: &mut Parsed) -> Res
             if let Some(authority) = authority_of(&mut parsed.request) {
                 *authority = Authority::User(identity.user.clone());
             }
+            caller_check(&mut parsed.request, &identity.user);
             Ok(())
         }
         View::Transaction => {
             let CallScope::InTransaction { bound: Some(caller), .. } = scope else { return Ok(()) };
+            let caller = fresh.map_or(caller, |fresh| &fresh.user);
             if matches!(parsed.request, Request::Data(TxRequest::Sql { .. })) {
                 return Err(unavailable(&name, "a transaction of ctx.db has no sql: it acts for the caller"));
             }
@@ -557,6 +588,7 @@ fn route_rules(scope: &CallScope, outside: &Outside, parsed: &mut Parsed) -> Res
                 }
                 *authority = Authority::User(caller.clone());
             }
+            caller_check(&mut parsed.request, caller);
             Ok(())
         }
         View::Context => {
@@ -565,6 +597,9 @@ fn route_rules(scope: &CallScope, outside: &Outside, parsed: &mut Parsed) -> Res
                     &name,
                     "in a route use ctx.db, which acts for the caller, or ctx.admin.db, which has full authority",
                 ));
+            }
+            if let Some(identity) = &route.caller {
+                caller_check(&mut parsed.request, &identity.user);
             }
             Ok(())
         }
@@ -824,8 +859,13 @@ async fn blocking<T: Send + 'static>(work: impl FnOnce() -> Result<T, DbError> +
 /// After a divergence of the job run, each answer says so (`diverged: true`): the JS half then makes the ids of the
 /// rest of the run random (spec 11.4).
 pub(crate) async fn serve_outside(scope: &mut CallScope, outside: &Outside, request: &str) -> String {
-    let ruled =
-        parse(request, Some(outside.database.schema())).and_then(|mut parsed| route_rules(scope, outside, &mut parsed).map(|()| parsed));
+    let ruled = match parse(request, Some(outside.database.schema())) {
+        Ok(mut parsed) => match fresh_caller(outside, &parsed).await {
+            Ok(fresh) => route_rules(scope, outside, &mut parsed, fresh.as_ref()).map(|()| parsed),
+            Err(refusal) => Err(refusal),
+        },
+        Err(refusal) => Err(refusal),
+    };
     let text = match ruled {
         Ok(parsed) => match serve_parsed(scope, outside, parsed).await {
             Answer::Reply(reply) => reply_text(&reply),

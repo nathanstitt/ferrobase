@@ -28,6 +28,40 @@ pub struct RouteIdentity {
     pub scopes: Option<RouteScopes>,
     /// The impersonation mark of the caller's session (fact F38); `None` else. Each write of the call carries it.
     pub mark: Option<CommitMark>,
+    /// Reads the caller again: before each write, each begin and each commit of the call. `None` for a caller that cannot
+    /// change (a test).
+    pub recheck: Option<Recheck>,
+}
+
+/// The caller of a call is gone: its session ended, its user is disabled, or the actor of an impersonation may no longer act.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CallerGone;
+
+/// Who the caller is now (the check of 1c's `check_actor`, with the role and the scopes of now). It reads the database:
+/// the call runs it on a blocking thread.
+pub trait CallerCheck: Send + Sync {
+    /// The caller as it is now.
+    ///
+    /// # Errors
+    ///
+    /// [`CallerGone`] when the caller may not go on.
+    fn check(&self) -> Result<RouteIdentity, CallerGone>;
+}
+
+/// A [`CallerCheck`] that a [`RouteIdentity`] holds.
+#[derive(Clone)]
+pub struct Recheck(pub Arc<dyn CallerCheck>);
+
+impl std::fmt::Debug for Recheck {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("Recheck")
+    }
+}
+
+impl PartialEq for Recheck {
+    fn eq(&self, other: &Recheck) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
 }
 
 /// The scopes of an API token that the call needs (ruling 28; pre-flight B2).
@@ -363,7 +397,7 @@ fn answer_of(error: &CallError) -> RouteResponse {
     let app = |status: u16| error_response(status, code, message.clone(), field.clone(), reason.clone());
     match code.as_str() {
         "rejected" | "invalid_row" | "invalid_code" => app(400),
-        "invalid_token" | "token_expired" => app(401),
+        "invalid_token" | "token_expired" | "session_ended" => app(401),
         "rule_denied" => error_response(403, code, "this request is not permitted", field.clone(), None),
         "insufficient_scope" => app(403),
         "not_found" => app(404),

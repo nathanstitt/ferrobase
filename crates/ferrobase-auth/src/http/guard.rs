@@ -119,24 +119,16 @@ async fn check(state: &HttpState, mut request: Request) -> AuthResult<Request> {
 ///
 /// `insecure_transport` (403).
 fn plain_http_peer_allowed(state: &HttpState, peer: IpAddr, request: &Request) -> AuthResult<()> {
-    let super::PlainHttpPeers::LoopbackAnd(listed) = &state.plain_http else { return Ok(()) };
-    if request.extensions().get::<super::TlsTransport>().is_some() {
+    let tls = request.extensions().get::<super::TlsTransport>().is_some();
+    if state.plain_http.allows(peer, tls, request.headers().contains_key(header::ORIGIN)) {
         return Ok(());
     }
-    let peer = peer.to_canonical();
-    if peer.is_loopback() {
-        return Ok(());
-    }
-    let browser = request.headers().contains_key(header::ORIGIN);
-    if !browser && listed.iter().any(|device| device.to_canonical() == peer) {
-        return Ok(());
-    }
-    Err(AuthError::new(
-        "insecure_transport",
-        403,
-        "over plain http this server signs in only a browser on this host and a native client of this host or a listed device",
-    ))
+    Err(AuthError::new("insecure_transport", 403, INSECURE_TRANSPORT))
 }
+
+/// The message of `insecure_transport`.
+pub const INSECURE_TRANSPORT: &str =
+    "over plain http this server signs in only a browser on this host and a native client of this host or a listed device";
 
 /// The check of an API token on its route (spec 12.7, 22), before the body is read: on a route of [`ROUTES`] that
 /// reads a bearer, an API token is `not_allowed` where the route's `api_token` column is `No`; else the token is checked

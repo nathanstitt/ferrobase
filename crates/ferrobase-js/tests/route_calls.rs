@@ -80,7 +80,7 @@ fn user(name: &str, role: &str) -> User {
 
 /// Alice, a member, who signed in with a session (no scopes).
 fn alice() -> RouteIdentity {
-    RouteIdentity { user: user("alice", "member"), scopes: None, mark: None }
+    RouteIdentity { user: user("alice", "member"), scopes: None, mark: None, recheck: None }
 }
 
 fn limits() -> RouteLimits {
@@ -926,7 +926,7 @@ routes.get('/use', async (request, ctx) => {{
     ));
     server.insert("notes/notes", "x", "alice's", Some(&alice_id()));
     head(&server, server.route("GET", "/save", Some(alice())));
-    let bob = RouteIdentity { user: user("bob", "member"), scopes: None, mark: None };
+    let bob = RouteIdentity { user: user("bob", "member"), scopes: None, mark: None, recheck: None };
     for caller in [Some(bob), None] {
         let (_, _, body) = head(&server, server.route("GET", "/use", caller));
         assert!(!String::from_utf8_lossy(&body).contains("alice's"), "{}", String::from_utf8_lossy(&body));

@@ -16,8 +16,8 @@ use axum::Router;
 use axum::body::Body;
 use axum::extract::{ConnectInfo, Request, State};
 use axum::http::header::{
-    ALLOW, AUTHORIZATION, CACHE_CONTROL, CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, COOKIE, RETRY_AFTER, SET_COOKIE, WWW_AUTHENTICATE,
-    X_CONTENT_TYPE_OPTIONS,
+    ALLOW, AUTHORIZATION, CACHE_CONTROL, CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, COOKIE, ORIGIN, RETRY_AFTER, SET_COOKIE,
+    WWW_AUTHENTICATE, X_CONTENT_TYPE_OPTIONS,
 };
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use axum::response::Response;
@@ -25,21 +25,23 @@ use axum::routing::any;
 use bytes::Bytes;
 use ferrobase_auth::AuthAuthenticator;
 use ferrobase_auth::http::address::{client_address, limit_key};
-use ferrobase_auth::http::guard::forwarded_for;
+use ferrobase_auth::http::guard::{INSECURE_TRANSPORT, forwarded_for};
+use ferrobase_auth::http::{PlainHttpPeers, TlsTransport};
 use ferrobase_auth::service::Auth;
 use ferrobase_auth::throttle::{LimitClass, Throttle, ThrottleKey};
 use ferrobase_data::Clock;
 use ferrobase_js::{
-    BodyEnd, CHUNK_BYTES, Pool, RouteBody, RouteIdentity, RouteLimits, RouteLookup, RouteRequest, RouteResponse, RouteResponseBody,
-    RouteScopes,
+    BodyEnd, CHUNK_BYTES, CallerCheck, CallerGone, Pool, Recheck, RouteBody, RouteIdentity, RouteLimits, RouteLookup, RouteRequest,
+    RouteResponse, RouteResponseBody, RouteScopes,
 };
-use ferrobase_sync::auth::{AuthRefusal, Authenticator};
+use ferrobase_sync::auth::{AuthRefusal, Authenticator, Identity};
 use futures_util::StreamExt;
 use http_body_util::{BodyStream, StreamBody};
 use hyper::body::Frame;
 use ipnet::IpNet;
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
+use zeroize::Zeroizing;
 
 /// The path below which the routes of the app are.
 const PREFIX: &str = "/api/app";
@@ -149,7 +151,8 @@ impl RouteCaller for AuthRouteCaller {
 
     fn caller<'a>(&'a self, token: &'a str) -> Pin<Box<dyn Future<Output = Result<RouteIdentity, CallerRefusal>> + Send + 'a>> {
         let authenticator = self.authenticator.clone();
-        let token = token.to_string();
+        let token_text = token.to_string();
+        let token = token_text.clone();
         Box::pin(async move {
             let identity = match tokio::task::spawn_blocking(move || authenticator.authenticate(&token)).await {
                 Ok(Ok(identity)) => identity,
@@ -159,9 +162,28 @@ impl RouteCaller for AuthRouteCaller {
                     return Err(storage_refusal());
                 }
             };
-            let scopes = identity.scopes.map(|scopes| RouteScopes { read: scopes.read, write: scopes.write });
-            Ok(RouteIdentity { user: identity.user, scopes, mark: identity.mark })
+            // The call reads the caller again before each write: the check holds the token for the life of the call.
+            let recheck = Recheck(Arc::new(TokenCheck { authenticator: self.authenticator.clone(), token: Zeroizing::new(token_text) }));
+            Ok(route_identity(identity, Some(recheck)))
         })
+    }
+}
+
+fn route_identity(identity: Identity, recheck: Option<Recheck>) -> RouteIdentity {
+    let scopes = identity.scopes.map(|scopes| RouteScopes { read: scopes.read, write: scopes.write });
+    RouteIdentity { user: identity.user, scopes, mark: identity.mark, recheck }
+}
+
+/// The caller of a token as it is now. Each refusal of the authenticator (an ended session, a disabled user, an actor who
+/// may not act, a token that ended, a failed read) is a caller that is gone: a write fails closed.
+struct TokenCheck {
+    authenticator: Arc<dyn Authenticator>,
+    token: Zeroizing<String>,
+}
+
+impl CallerCheck for TokenCheck {
+    fn check(&self) -> Result<RouteIdentity, CallerGone> {
+        self.authenticator.authenticate(&self.token).map(|identity| route_identity(identity, None)).map_err(|_| CallerGone)
     }
 }
 
@@ -215,6 +237,8 @@ pub struct RouteService {
     pub settings: RouteSettings,
     /// The origin of `request.url`: the public URL of 1c (`dev` sets it to its own address).
     pub origin: String,
+    /// Which peers may send a bearer over plain HTTP: the rule of `/api/auth`, for the routes too (`serve`: any peer).
+    plain_http: PlainHttpPeers,
     /// The clock of the time limits of the body (the clock of the database, so that a test moves it).
     clock: Arc<dyn Clock>,
     /// The bytes of bodies that wait for a place, over all requests.
@@ -231,7 +255,14 @@ impl RouteService {
         origin: String,
         clock: Arc<dyn Clock>,
     ) -> RouteService {
-        RouteService { pool, caller, settings, origin, clock, buffered: AtomicU64::new(0) }
+        RouteService { pool, caller, settings, origin, plain_http: PlainHttpPeers::Any, clock, buffered: AtomicU64::new(0) }
+    }
+
+    /// The service with the rule of plain HTTP of `dev`: a request that carries a bearer needs a peer that the rule allows.
+    #[must_use]
+    pub fn with_plain_http(mut self, plain_http: PlainHttpPeers) -> RouteService {
+        self.plain_http = plain_http;
+        self
     }
 
     /// The bytes of bodies that wait for a place now.
@@ -561,6 +592,11 @@ async fn serve(service: &Arc<RouteService>, parts: &axum::http::request::Parts, 
     // Each request counts in the limit of 1c before anything is read, also one that no route matches (ruling 28).
     if let Err(refusal) = service.caller.admit(peer, forwarded_for(&parts.headers).as_deref()) {
         return refused(&refusal);
+    }
+    // A bearer must not cross a plain HTTP link from a peer that the rule of `dev` does not allow (as `/api/auth`).
+    let tls = parts.extensions.get::<TlsTransport>().is_some();
+    if parts.headers.contains_key(AUTHORIZATION) && !service.plain_http.allows(peer, tls, parts.headers.contains_key(ORIGIN)) {
+        return refuse(403, "insecure_transport", INSECURE_TRANSPORT);
     }
     // `dev` has no backend between a failed load and the next good one: the client sends the request again.
     let Some(pool) = (service.pool)() else { return busy() };

@@ -705,6 +705,24 @@ pub enum PlainHttpPeers {
     LoopbackAnd(Vec<std::net::IpAddr>),
 }
 
+impl PlainHttpPeers {
+    /// True when a request from the socket peer `peer` may go on: `tls` is true when the listener put the
+    /// [`TlsTransport`] marker on it, `has_origin` when it has an `Origin` header. The one rule of `/api/auth` and of the
+    /// routes of an app.
+    #[must_use]
+    pub fn allows(&self, peer: std::net::IpAddr, tls: bool, has_origin: bool) -> bool {
+        let PlainHttpPeers::LoopbackAnd(listed) = self else { return true };
+        if tls {
+            return true;
+        }
+        let peer = peer.to_canonical();
+        if peer.is_loopback() {
+            return true;
+        }
+        !has_origin && listed.iter().any(|device| device.to_canonical() == peer)
+    }
+}
+
 impl HttpState {
     /// The state of `auth` and `hub`.
     #[must_use]

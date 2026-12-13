@@ -1,6 +1,6 @@
 // The schema of the tests of the caller of a route (`tests/routes_auth.rs`): the package `app` of the auth test server.
-// `notes` is open; `proved` and `kinds` read by a value of the session of the caller.
-import { and, collection, defineSchema, eq, session, text } from '@ferrobase/client/schema'
+// `notes` is open; `proved`, `kinds` and `admins` rule by a value of the session or of the user of the caller.
+import { and, collection, defineSchema, eq, session, text, user } from '@ferrobase/client/schema'
 
 export default defineSchema({
     notes: collection({
@@ -34,6 +34,18 @@ export default defineSchema({
         rules: {
             read: () => eq(session.kind, 'user'),
             create: () => and(),
+            update: () => and(),
+            delete: () => and(),
+        },
+    }),
+    // A row is created only by a user whose role is `admin` now.
+    admins: collection({
+        fields: {
+            title: text(),
+        },
+        rules: {
+            read: () => and(),
+            create: () => eq(user.role, 'admin'),
             update: () => and(),
             delete: () => and(),
         },
