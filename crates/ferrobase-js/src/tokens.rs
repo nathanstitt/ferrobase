@@ -142,8 +142,12 @@ fn read_existing(path: &Path) -> io::Result<Zeroizing<[u8; 32]>> {
         }
     }
     #[cfg(unix)]
-    if std::os::unix::fs::PermissionsExt::mode(&metadata.permissions()) & 0o077 != 0 {
-        return Err(refuse(io::ErrorKind::PermissionDenied, "the key file can be read by another user: set its mode to 0600"));
+    {
+        use std::os::unix::fs::MetadataExt;
+        let directory = path.parent().filter(|directory| !directory.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+        if let Some(why) = unsafe_owner_or_mode(metadata.mode(), metadata.uid(), Some(std::fs::metadata(directory)?.uid())) {
+            return Err(refuse(io::ErrorKind::PermissionDenied, why));
+        }
     }
     if metadata.len() != 32 {
         return Err(refuse(io::ErrorKind::InvalidData, "the key file does not hold 32 bytes"));
@@ -151,6 +155,19 @@ fn read_existing(path: &Path) -> io::Result<Zeroizing<[u8; 32]>> {
     let mut root = Zeroizing::new([0_u8; 32]);
     file.read_exact(&mut root[..])?;
     Ok(root)
+}
+
+/// Why a key file of this mode and owner is refused, or `None`: any access for the group or others, or an owner other than
+/// the owner of the data directory (a file that another user made could hold a key that user knows).
+#[cfg(unix)]
+fn unsafe_owner_or_mode(mode: u32, file_uid: u32, directory_uid: Option<u32>) -> Option<&'static str> {
+    if mode & 0o077 != 0 {
+        return Some("the key file can be read by another user: set its mode to 0600");
+    }
+    if directory_uid.is_some_and(|directory| directory != file_uid) {
+        return Some("the key file has another owner than the data directory");
+    }
+    None
 }
 
 /// A source of random bytes: [`SystemBytes`] in production, a fixed list in a test.
@@ -372,6 +389,20 @@ pub(crate) fn code_hash(key: &dyn TokenKey, package: &str, id: &str, code: &str)
 #[cfg(test)]
 mod tests {
     use super::{FileTokenKey, TokenKey};
+
+    /// The uid cannot be made different without root, so the rule is checked on injected metadata.
+    #[cfg(unix)]
+    #[test]
+    fn a_key_file_of_another_owner_or_with_group_or_other_access_is_refused() {
+        use super::unsafe_owner_or_mode;
+        assert_eq!(unsafe_owner_or_mode(0o100_600, 501, Some(501)), None);
+        assert_eq!(unsafe_owner_or_mode(0o100_400, 501, Some(501)), None);
+        assert!(unsafe_owner_or_mode(0o100_600, 0, Some(501)).unwrap().contains("another owner"));
+        assert!(unsafe_owner_or_mode(0o100_600, 501, Some(0)).unwrap().contains("another owner"));
+        for mode in [0o100_644, 0o100_640, 0o100_604, 0o100_660, 0o100_601, 0o100_610] {
+            assert!(unsafe_owner_or_mode(mode, 501, Some(501)).unwrap().contains("another user"), "{mode:o}");
+        }
+    }
 
     #[test]
     fn the_two_keys_differ_and_a_part_that_moves_gives_another_mac() {
