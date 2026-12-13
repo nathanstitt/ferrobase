@@ -357,15 +357,15 @@ async fn a_rule_on_session_mfa_sees_the_session_of_the_caller() {
     assert_eq!((status, &body["proved"], &body["provedAdmin"]), (200, &json!(0), &json!(1)), "{body}");
 }
 
-/// A8: the counters are those of 1c. A request that no route matches counts too, and the answer past the limit is 429 with
-/// `Retry-After` and `retryAfter`.
+/// A8: the counters are those of 1c, in the class of the routes (R). A request that no route matches counts too, and the
+/// answer past the limit is 429 with `Retry-After` and `retryAfter`.
 #[tokio::test]
-async fn the_throttle_answers_429_after_the_limit_of_class_g() {
+async fn the_throttle_answers_429_after_the_limit_of_class_r() {
     let scene = Scene::start().await;
     let key = ThrottleKey::Address(limit_key(IpAddr::V4(Ipv4Addr::LOCALHOST)));
-    // The limit of class G is 600 requests: two are left for the route requests below.
-    for _ in 0..598 {
-        scene.auth.auth().throttle().check(LimitClass::G, &key).unwrap();
+    // The limit of class R is 3000 requests: two are left for the route requests below.
+    for _ in 0..2998 {
+        scene.auth.auth().throttle().check(LimitClass::R, &key).unwrap();
     }
     for _ in 0..2 {
         let (status, body) = json_of(guard("a request", scene.request(reqwest::Method::GET, "/nothing", None).send()).await.unwrap()).await;
@@ -422,7 +422,7 @@ async fn a_read_token_on_a_get_route_that_writes_through_ctx_db_is_403() {
 async fn a_cookie_gives_no_caller_and_the_bearer_and_the_cookie_never_reach_the_route() {
     let scene = Scene::start().await;
     let (_, token) = scene.member().await;
-    let cookie_only = scene.request(reqwest::Method::GET, "/me", None).header(COOKIE, "__Host-ferrobase-refresh=x");
+    let cookie_only = scene.request(reqwest::Method::GET, "/me", None).header(COOKIE, "__Host-fb_refresh=x");
     let (status, body) = json_of(guard("a GET", cookie_only.send()).await.unwrap()).await;
     assert_eq!((status, code(&body)), (401, "invalid_token"), "{body}");
     let both = scene.request(reqwest::Method::GET, "/headers", Some(&token)).header(COOKIE, "a=b");
@@ -566,12 +566,40 @@ async fn a_write_after_a_role_change_uses_the_new_role() {
 async fn a_forwarded_for_header_of_an_untrusted_peer_does_not_change_the_counted_address() {
     let scene = Scene::start().await;
     let key = ThrottleKey::Address(limit_key(IpAddr::V4(Ipv4Addr::LOCALHOST)));
-    for _ in 0..599 {
-        scene.auth.auth().throttle().check(LimitClass::G, &key).unwrap();
+    for _ in 0..2999 {
+        scene.auth.auth().throttle().check(LimitClass::R, &key).unwrap();
     }
     let forged = || scene.request(reqwest::Method::GET, "/nothing", None).header("x-forwarded-for", "10.9.9.9");
-    assert_eq!(json_of(guard("a request", forged().send()).await.unwrap()).await.0, 404, "the 600th request passes");
+    assert_eq!(json_of(guard("a request", forged().send()).await.unwrap()).await.0, 404, "the 3000th request passes");
     assert_eq!(json_of(guard("a request", forged().send()).await.unwrap()).await.0, 429, "the forged address gives no new bucket");
+}
+
+/// I2 of the final review: route requests and the sign-in of 1c have each their own budget for one address.
+#[tokio::test]
+async fn route_requests_and_auth_requests_do_not_spend_one_budget() {
+    let scene = Scene::start().await;
+    let key = ThrottleKey::Address(limit_key(IpAddr::V4(Ipv4Addr::LOCALHOST)));
+    let throttle = scene.auth.auth().throttle();
+    for _ in 0..3000 {
+        throttle.check(LimitClass::R, &key).unwrap();
+    }
+    let (status, body) = json_of(guard("a request", scene.request(reqwest::Method::GET, "/nothing", None).send()).await.unwrap()).await;
+    assert_eq!((status, code(&body)), (429, "rate_limited"), "the budget of the routes is spent: {body}");
+    // Sign-in and refresh of 1c count in class G (`/api/auth` checks it per request).
+    throttle.check(LimitClass::G, &key).expect("the budget of 1c (sign-in, refresh) is not spent by the routes");
+}
+
+/// I2, the reverse: a spent budget of 1c does not stop the routes.
+#[tokio::test]
+async fn a_spent_budget_of_1c_does_not_stop_the_routes() {
+    let scene = Scene::start().await;
+    let key = ThrottleKey::Address(limit_key(IpAddr::V4(Ipv4Addr::LOCALHOST)));
+    for _ in 0..600 {
+        scene.auth.auth().throttle().check(LimitClass::G, &key).unwrap();
+    }
+    assert!(scene.auth.auth().throttle().check(LimitClass::G, &key).is_err(), "the positive control: class G is spent");
+    let (status, body) = json_of(guard("a request", scene.request(reqwest::Method::GET, "/nothing", None).send()).await.unwrap()).await;
+    assert_eq!((status, code(&body)), (404, "not_found"), "{body}");
 }
 
 /// Minor 2: the positive control of A7: a session that proved a second factor reads the row.

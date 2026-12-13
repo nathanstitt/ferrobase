@@ -28,8 +28,9 @@ routes.get(
     '/cookies',
     async () => {
         const headers = new Headers()
-        headers.append('set-cookie', '__Host-ferrobase-refresh=evil; Path=/')
-        headers.append('set-cookie', '__HOST-FERROBASE-x=evil')
+        headers.append('set-cookie', '__Host-fb_refresh=evil; Path=/; Secure; HttpOnly')
+        headers.append('set-cookie', '__Host-fb_refresh=; Path=/; Secure; HttpOnly; Max-Age=0')
+        headers.append('set-cookie', '__HOST-FB_oauth=evil')
         headers.append('set-cookie', 'session=ok')
         return new Response('cookies', { headers })
     },

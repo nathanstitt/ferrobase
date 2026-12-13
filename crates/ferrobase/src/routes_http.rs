@@ -50,8 +50,9 @@ const PREFIX: &str = "/api/app";
 /// The chunks of a request body that wait for the route: the HTTP side reads ahead by at most this many.
 const BODY_CHUNKS: usize = 4;
 
-/// The start of the name of a cookie that a route must not set: the refresh cookie of 1c.
-const RESERVED_COOKIE: &str = "__host-ferrobase";
+/// The start of the name of a cookie that a route must not set, in lower case: the cookies of 1c (`__Host-fb_refresh`,
+/// `__Host-fb_oauth`). A test compares it with the constants of 1c.
+const RESERVED_COOKIE: &str = "__host-fb_";
 
 /// Why a bearer gives no caller.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -179,7 +180,7 @@ fn storage_refusal() -> CallerRefusal {
 impl RouteCaller for AuthRouteCaller {
     fn admit(&self, peer: IpAddr, forwarded_for: Option<&str>) -> Result<(), CallerRefusal> {
         let client = client_address(peer, forwarded_for, &self.trusted_proxies);
-        self.throttle.check(LimitClass::G, &ThrottleKey::Address(limit_key(client))).map_err(|error| CallerRefusal {
+        self.throttle.check(LimitClass::R, &ThrottleKey::Address(limit_key(client))).map_err(|error| CallerRefusal {
             code: error.code,
             status: error.status,
             message: error.message,
@@ -852,11 +853,18 @@ mod tests {
     /// M3: a cookie with no name hides its value from a name check.
     #[test]
     fn a_cookie_of_the_auth_prefix_is_reserved_also_with_no_name() {
-        for reserved in ["__Host-ferrobase-refresh=x; Path=/", "__HOST-FERROBASE-x=1", " __host-ferrobase=1", "=__Host-ferrobase-refresh=x"]
-        {
+        let refresh = ferrobase_auth::http::session_routes::REFRESH_COOKIE;
+        let flow = ferrobase_auth::oidc::flow::FLOW_COOKIE;
+        for real in [refresh, flow] {
+            assert!(reserved_cookie(&format!("{real}=x; Path=/")), "{real}");
+            assert!(reserved_cookie(&format!("{real}=; Path=/; Max-Age=0")), "{real} cleared");
+            assert!(reserved_cookie(&format!("={real}=x")), "{real} with no name");
+            assert!(reserved_cookie(&format!("{}=1", real.to_ascii_uppercase())), "{real} in upper case");
+        }
+        for reserved in ["__HOST-FB_x=1", " __host-fb_=1", "=__Host-fb_refresh=x"] {
             assert!(reserved_cookie(reserved), "{reserved:?}");
         }
-        for free in ["session=ok", "a=__Host-ferrobase", "=session=1", ""] {
+        for free in ["session=ok", "a=__Host-fb_refresh", "=session=1", "__Host-ferrobase-refresh=x", ""] {
             assert!(!reserved_cookie(free), "{free:?}");
         }
     }

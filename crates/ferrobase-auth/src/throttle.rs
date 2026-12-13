@@ -44,6 +44,9 @@ pub enum LimitClass {
     S,
     /// Each route: each request, by client address.
     G,
+    /// Each request of a route of server code (part 3b), by client address. A class of its own, so that route traffic
+    /// never spends the budget of sign-in and refresh (class G).
+    R,
 }
 
 /// What a counter counts.
@@ -217,6 +220,7 @@ impl Throttle {
             ((LimitClass::P, KeyKind::Pending), failures(5, minutes(60))),
             ((LimitClass::S, KeyKind::Server), Rule { limit: 5, window: minutes(10), each_request: false, lock: Some(minutes(10)) }),
             ((LimitClass::G, KeyKind::Address), requests(600, minutes(5))),
+            ((LimitClass::R, KeyKind::Address), requests(3000, minutes(5))),
         ]
         .into_iter()
         .collect();

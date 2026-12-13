@@ -2054,7 +2054,7 @@ Each limit is a flag of `serve`. The route flags and the `fetch` flags (the last
 | Call of a `stream` route | 10 min. At most 1 day | `--route-stream-limit-ms` |
 | Range of addresses that `fetch` can reach though it is not public, as a CIDR such as `10.0.0.0/8`. Give the flag again for each range | None. A range that is not a CIDR refuses the start, and so does a range of 0 bits (`0.0.0.0/0`, `::/0`). A range that reaches loopback, link-local or a cloud metadata address starts with a warning | `--fetch-allow-cidr` |
 | Fetches in flight for one call | 8. At most 1,000 | `--fetch-calls` |
-| Fetch connections in the process | 256. At most 100,000 | `--fetch-connections` |
+| Fetches in flight in the process (the idle connections of the pool are not counted) | 256. At most 100,000 | `--fetch-connections` |
 
 A route is a function of server code that answers an HTTP request below `/api/app`. A body over its limit gets 413 (`too_large`). A route call that gets no place in `--route-wait-ms` gets 503 (`server_busy`, with `Retry-After`). `ferrobase dev` gives the same 503 on a path below `/api/app` while no backend runs (after a failed load). `fetch` reaches public addresses only: loopback, private, link-local and the other special ranges are refused, unless `--fetch-allow-cidr` opens the range. The part "Server code: routes, globals, KV, cron, tests" of `client/README.md` has the details.
 
