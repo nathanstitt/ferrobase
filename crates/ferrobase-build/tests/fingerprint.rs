@@ -1327,6 +1327,28 @@ fn native_app_name_is_an_input_of_both_platforms() {
     assert_eq!(error.code(), "native_app_name", "{error}");
 }
 
+#[test]
+fn the_debug_network_file_is_not_an_input_of_the_release_fingerprint() {
+    // The e2e fixture keeps the release config at e2e-network/network_security_config.xml (listed) and the debug
+    // overlay under e2e-network/debug/ (not listed): the overlay only reaches the debug build type.
+    let work = tempfile::tempdir().unwrap();
+    let app = app(&work.path().join("app"));
+    write(&app, "android-extra/debug/network_security_config.xml", "<network-security-config/>\n");
+    let before = both(&app);
+    write(
+        &app,
+        "android-extra/debug/network_security_config.xml",
+        "<network-security-config><base-config cleartextTrafficPermitted=\"true\"/></network-security-config>\n",
+    );
+    write(&app, "android-extra/debug/AndroidManifest.xml", "<manifest/>\n");
+    assert_eq!(both(&app), before);
+
+    // The real fixture lists the one release file and no directory that holds the debug overlay.
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../e2e-native/fixture/package.json");
+    let json: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(fixture).unwrap()).unwrap();
+    assert_eq!(json["ferrobase"]["nativeFiles"]["android"], serde_json::json!(["e2e-network/network_security_config.xml"]));
+}
+
 /// Writes `file` in pkg-a and gives whether the write moved the iOS and the Android value.
 fn added(app: &Path, file: &str) -> (bool, bool) {
     let before = both(app);

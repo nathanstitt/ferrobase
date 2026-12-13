@@ -121,13 +121,15 @@ pub use ferrobase_build::printable;
 
 /// `value` as one line of JSON. The serialiser escapes the C0 characters in a string; this line also escapes DEL, the
 /// C1 characters and the format characters of [`ferrobase_build::hides_text`] (for example `\u007f` and `\u009b`),
-/// which JSON lets pass, so that no such character of the build data reaches the terminal. A parser reads the same text.
+/// which JSON lets pass, so that no such character of the build data reaches the terminal. It also escapes the line and
+/// paragraph separators (U+2028, U+2029), which some readers take as line ends (Review 13 of 5e). A parser reads the
+/// same text.
 #[must_use]
 pub fn json_line(value: &serde_json::Value) -> String {
     // Outside its strings, the serialiser writes none of these characters, so each one here is inside a string. Each
     // one is in the Basic Multilingual Plane, so four hex digits hold it.
     let mut line = value.to_string().chars().fold(String::new(), |mut out, c| {
-        if ferrobase_build::hides_text(c) {
+        if ferrobase_build::hides_text(c) || matches!(c, '\u{2028}' | '\u{2029}') {
             out.push_str(&format!("\\u{:04x}", u32::from(c)));
         } else {
             out.push(c);

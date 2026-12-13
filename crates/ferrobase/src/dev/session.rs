@@ -6,45 +6,60 @@
 //! `public/` again, runs the styles step, and then sends one frame to each page by the table of spec 10, and one event.
 //! The router of the session reads the site, the current backend and the sockets; it sends each lazy request to the
 //! loop, which owns the engine.
+mod native;
+
+// Only the test hooks (feature `test-support`) name the gates outside the session.
+#[cfg(feature = "test-support")]
+pub(crate) use native::NativeGates;
+use native::{NativeRoutes, NativeSide};
+
 use std::{
     collections::{BTreeMap, BTreeSet},
+    net::SocketAddr,
     path::{Path, PathBuf},
-    sync::{Arc, PoisonError, RwLock},
+    sync::{Arc, Mutex, PoisonError, RwLock},
     time::Instant,
 };
 
 use anyhow::Context;
 use axum::{
     Router,
-    extract::{Query, Request, WebSocketUpgrade},
+    extract::{ConnectInfo, Query, RawQuery, Request, WebSocketUpgrade},
     http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{any, get},
 };
 use ferrobase_build::{
-    Diagnostic, ReactCompilerReport,
+    Diagnostic, Platform, ReactCompilerReport,
     dev::{
         ClientUpdate, DevOptions, DevOutput, DevStyles, DevStylesheet, DevWeb, ExternalIds, LazyError, PageChange, StyleStep, Task,
         payload_url,
     },
     process_environment,
 };
+use ferrobase_sync::limits::AllowedOrigin;
 use ferrobase_sync::server::{Hub, upgrade_on};
 use tokio::sync::{broadcast, mpsc, oneshot};
 
 use super::change::{ChangeKind, ChangeSource, FileChange, Waiting, merge};
 use super::classify::{Classes, Layout, app_path, classify};
 use super::clients::{ClientEvent, Clients, DEV_SHELL, PageState, is_client_id};
-use super::events::{BackendState, BuildState, CompilerCounts, Event};
-use super::frames::{CssUpdate, ErrorBody, ErrorKind, JsUpdate, ServerFrame, page_errors};
-use super::guard;
+use super::events::{Address, BackendState, BuildState, CompilerCounts, Event, NativeState};
+use super::frames::{ClientPlatform, CssUpdate, ErrorBody, ErrorKind, JsUpdate, ServerFrame, page_errors};
+use super::guard::{self, Lists};
+use super::lan::Lan;
+use super::native_sockets::{MessageQuery, StockSockets};
 use super::rules::{Action, Decision, Facts, PageUpdate, decide};
+use super::secret::SessionSecret;
 use super::site::DevSite;
+use super::symbolicate::NativeMaps;
 use crate::backend::{
     AuthInputs, Backend, BackendInputs, Control, STOP_LIMIT, StartFailure, Stop, StopError, schema_pending, start_backend_with,
     start_control,
 };
+#[cfg(feature = "test-support")]
+use crate::test_hooks::NativeHooks;
 use crate::{
     Settings,
     build_command::{printable, printable_lines},
@@ -67,6 +82,25 @@ pub struct SessionOptions {
     /// The threads of the backend that a stop cancelled. A caller that cancels [`DevSession::start`] waits for them with
     /// [`BackendThreads::end`]; [`DevSession::run_until`] waits for them itself.
     pub threads: BackendThreads,
+    /// The platforms that get a native engine (`--native`, spec 6 of 5e), sorted, with no duplicate.
+    pub native: Vec<Platform>,
+    /// The LAN listener (`--lan` and `--device`, spec 13 of 5e), or none. The caller binds it on the same port.
+    pub lan: Option<Lan>,
+    /// The port of the LAN listener when a test binds it on a port of its own (a second loopback port): the sync origins
+    /// of the hub name this port for the LAN address. `None`: the port of the loopback listener.
+    #[cfg(feature = "test-support")]
+    pub lan_port: Option<u16>,
+    /// The HTTPS listeners of `--tls` (spec 14 of 5e), or none. The caller binds them before the start.
+    pub tls: Option<SessionTls>,
+}
+
+/// The HTTPS listeners of a session (`--tls`): one beside each HTTP listener, on one port.
+#[derive(Debug, Clone)]
+pub struct SessionTls {
+    /// The port of each HTTPS listener (bound already, so never 0).
+    pub port: u16,
+    /// The certificate of the development CA, as PEM text (never the key): the answer of [`super::tls::CA_PATH`].
+    pub ca_pem: String,
 }
 
 /// The threads of the backend of one session (rulings after Task 29): a start or a stop of a backend whose future a stop
@@ -615,7 +649,10 @@ struct LazyQuery {
 /// What the router shares with the loop.
 #[derive(Clone)]
 struct Shared {
-    port: u16,
+    /// What the listener accepts (spec 13 of 5e). Stage 1 has the loopback listener only.
+    lists: Arc<Lists>,
+    /// The session secret (spec 9 of 5e): a payload of a native engine needs it.
+    secret: Arc<SessionSecret>,
     clients: Arc<Clients>,
     site: Arc<RwLock<DevSite>>,
     /// The hub of the backend that runs; `None` while no backend runs (`/ws` is 503).
@@ -623,7 +660,14 @@ struct Shared {
     /// The router of `/api/` of the auth service of the backend that runs (part 1c); `None` while no backend runs
     /// (`/api/` is 503).
     api: Arc<tokio::sync::RwLock<Option<Router>>>,
+    /// The peers that a request to `/api/auth` over plain HTTP may come from (part 5e, Task 35): the loopback host, and
+    /// the devices of `--lan` for a native client. Each router of `/api/` has it.
+    plain_http: ferrobase_auth::http::PlainHttpPeers,
     lazy: mpsc::Sender<LazyRequest>,
+    /// The native engines and the stock React Native paths (5e).
+    native: NativeRoutes,
+    /// The CA certificate (PEM) of `--tls`; `None`: [`super::tls::CA_PATH`] is 404.
+    ca_pem: Option<Arc<str>>,
 }
 
 /// The database of the backend that runs, as a weak reference: it keeps no stopped database alive. A clone shares it.
@@ -697,8 +741,11 @@ pub struct DevSession {
     /// The state of React Compiler in the engine (`on`, `off (…)`), from its first task: a `built` event with no task
     /// gives it.
     compiler_state: String,
-    /// The number of the engine: each `DevWeb::start` adds 1.
+    /// The last number of an engine of the session: each `DevWeb::start` and each native engine adds 1.
     engine: u64,
+    /// The number of the web engine that runs (the `payload_url` of its patches has it; native engines take numbers of
+    /// the same sequence, so `engine` is not it).
+    web_engine: u64,
     external: ExternalIds,
     /// The errors of the last start of an engine that failed; the batches give them again until a config change.
     start_errors: Vec<Diagnostic>,
@@ -722,6 +769,21 @@ pub struct DevSession {
     /// The pages whose route did not open, with the error of the route: they reload after the next good build. The entry
     /// stays when the socket of the page closes, so a page that connects again shows the error again (D34, review 26).
     lazy_failed: BTreeMap<String, ErrorBody>,
+    /// The native engines of the `--native` platforms (5e), in their worker.
+    natives: NativeSide,
+    /// The debug fingerprint of the app for each native platform (spec 20, F3): the `hello` of a native client is
+    /// compared with it. Computed at the start and again after each Config batch.
+    fingerprints: BTreeMap<ClientPlatform, String>,
+    /// The port of the listener, for the addresses of the `ready` event.
+    port: u16,
+    /// The URL of the LAN listener, for the `ready` event.
+    lan_url: Option<String>,
+    /// The port of the HTTPS listeners (`--tls`), for the `ready` event.
+    tls_port: Option<u16>,
+    /// The SHA-256 fingerprint of the development CA (`--tls`), for the `ready` event.
+    ca_fingerprint: Option<String>,
+    /// The host of the LAN listener (an IP literal, in brackets for IPv6), for the HTTPS address of the LAN.
+    lan_host: Option<String>,
     /// Each turn of the loop, in order (a test hook).
     #[cfg(feature = "test-support")]
     turns: Arc<std::sync::Mutex<Vec<TurnRecord>>>,
@@ -734,6 +796,9 @@ pub struct DevSession {
     /// The test hooks of the backend procedure.
     #[cfg(feature = "test-support")]
     hooks: BackendHooks,
+    /// The test hooks of the native engines.
+    #[cfg(feature = "test-support")]
+    native_hooks: NativeHooks,
 }
 
 /// What a session keeps for its pages, counted (a test hook, final review, item 1).
@@ -789,8 +854,9 @@ impl Drop for DevSession {
 }
 
 /// The router of `/api/` of the auth service of `backend` (part 1c).
-fn api_router(backend: &Backend) -> Router {
-    ferrobase_auth::http::api(ferrobase_auth::http::HttpState::new(backend.auth.clone(), backend.hub.clone()))
+fn api_router(backend: &Backend, plain_http: &ferrobase_auth::http::PlainHttpPeers) -> Router {
+    let state = ferrobase_auth::http::HttpState::new(backend.auth.clone(), backend.hub.clone());
+    ferrobase_auth::http::api(state.with_plain_http(plain_http.clone()))
 }
 
 /// The handler of each `/api/` path: the request goes to the router of the auth service of the backend that runs, with
@@ -798,14 +864,9 @@ fn api_router(backend: &Backend) -> Router {
 fn api_answer(
     api: Arc<tokio::sync::RwLock<Option<Router>>>,
 ) -> impl Fn(Request) -> std::pin::Pin<Box<dyn Future<Output = Response> + Send>> + Clone + Send + Sync + 'static {
-    move |mut request: Request| {
+    move |request: Request| {
         let api = api.clone();
         Box::pin(async move {
-            // The auth guard reads the peer address as `ConnectInfo<SocketAddr>`.
-            let peer = request.extensions().get::<axum::extract::ConnectInfo<super::PeerAddr>>().map(|info| info.0.0);
-            if let Some(peer) = peer {
-                request.extensions_mut().insert(axum::extract::ConnectInfo(peer));
-            }
             let current = api.read().await.clone();
             match current {
                 Some(router) => match tower::ServiceExt::oneshot(router, request).await {
@@ -933,8 +994,23 @@ impl DevSession {
     /// The app directory or the data directory cannot be used, the data directory is locked, the backend does not
     /// load or start, or no session id can be made.
     pub async fn start(options: SessionOptions, source: Box<dyn ChangeSource>) -> anyhow::Result<DevSession> {
-        let SessionOptions { app, data, fast_refresh, mut settings, port, threads } = options;
+        let SessionOptions {
+            app,
+            data,
+            fast_refresh,
+            mut settings,
+            port,
+            threads,
+            native,
+            lan,
+            #[cfg(feature = "test-support")]
+            lan_port,
+            tls,
+        } = options;
+        #[cfg(not(feature = "test-support"))]
+        let lan_port = None::<u16>;
         let app = app.canonicalize().with_context(|| format!("the app directory {}", app.display()))?;
+        let platforms = native::platforms(&native)?;
         crate::check_data_dir(&data, settings.allow_acl)?;
         let lock = Arc::new(lock_data_dir(&data)?);
         tracing::info!(data = %data.display(), "data directory locked");
@@ -951,8 +1027,26 @@ impl DevSession {
         // Each step that can fail comes before the backend start, so an error here leaves no backend that has no stop
         // (review 30).
         let session = session_id()?;
+        let secret = SessionSecret::new().context("cannot make the session secret")?;
         let mut layout = layout_of(&app)?;
         layout.server_read.clone_from(&inputs.read);
+        let lists = Lists::loopback(port, platforms.iter().any(|(platform, _)| *platform == ClientPlatform::Android));
+        // The sync socket accepts the origins of the listeners only (spec 13 of 5e): no loopback name with another port.
+        // The hub has one list, so it gets the union of the lists of the listeners (Task 17); the guard of each listener
+        // applies its own list first. Each start of a backend, also a restart of the backend procedure, takes these
+        // settings, so each new hub has the list. `dev` has no `--allow-origin`: the list replaces the settings' own.
+        let lan_lists = lan.as_ref().map(|lan| lan.lists(lan_port.unwrap_or(port)));
+        // The HTTPS listeners have the lists of their HTTP twins with the TLS port (spec 13 of 5e).
+        let tls_lists = tls.iter().flat_map(|tls| {
+            let loopback = Lists { port: tls.port, ..lists.clone() };
+            std::iter::once(loopback).chain(lan.as_ref().map(|lan| lan.tls_lists(tls.port)))
+        });
+        let listeners: Vec<Lists> = std::iter::once(lists.clone()).chain(lan_lists.clone()).chain(tls_lists).collect();
+        settings.sync.allowed_origins = guard::sync_origins_of(&listeners)
+            .iter()
+            .map(|origin| AllowedOrigin::parse(origin).with_context(|| format!("the sync origin {origin}")))
+            .collect::<anyhow::Result<_>>()?;
+        settings.sync.local_origins = false;
         // A caller that drops this future during the start waits for the start's thread with `threads` (ruling 1 after
         // Task 29): the thread keeps the lock.
         let backend = spawn_start(inputs.clone(), &data, &auth, &settings, &threads, &lock).await.map_err(StartFailure::into_error)?;
@@ -970,15 +1064,53 @@ impl DevSession {
             }
         };
         let stop_limit = Limit::default();
-        let (clients, client_events) = Clients::new(session.clone(), port);
+        let secret = Arc::new(secret);
+        let (clients, client_events) = Clients::new(session.clone(), secret.clone());
         let (lazy, lazy_requests) = mpsc::channel(LAZY_QUEUE);
+        let events = broadcast::channel(EVENTS).0;
+        #[cfg(feature = "test-support")]
+        let native_hooks = NativeHooks::default();
+        let gates = native::gates(&platforms);
+        let fingerprints = native::debug_fingerprints(&app, &platforms.iter().map(|(client, _)| *client).collect::<Vec<_>>()).await;
+        #[cfg(feature = "test-support")]
+        native_hooks.set_gates(gates.clone());
+        let maps = Arc::new(Mutex::new(NativeMaps::default()));
+        #[cfg(feature = "test-support")]
+        native_hooks.set_maps(maps.clone());
+        let stock = StockSockets::new();
+        // The app's native ids filter the reloads by `/message` from the first build, before a bundle request names the
+        // app (Review 16, item 2).
+        if !platforms.is_empty() {
+            for (platform, id) in super::app_ids::native_app_ids(&app) {
+                tracing::info!(id = %id, "the {platform} id of the app", platform = platform.as_str());
+                stock.bundle_asked(platform, &id);
+            }
+        }
+        let native = NativeRoutes {
+            gates,
+            session: session.clone(),
+            secret: secret.clone(),
+            app: Arc::new(app.clone()),
+            events: events.clone(),
+            warned: Arc::default(),
+            stock,
+            maps,
+            symbolicate_gates: super::symbolicate::SymbolicateGates::default(),
+            #[cfg(feature = "test-support")]
+            hooks: native_hooks.clone(),
+        };
+        let plain_http = ferrobase_auth::http::PlainHttpPeers::LoopbackAnd(lan.map(|lan| lan.devices).unwrap_or_default());
         let shared = Shared {
-            port,
+            lists: Arc::new(lists),
+            secret,
             clients,
             site: Arc::new(RwLock::new(DevSite::new(&session))),
             hub: Arc::new(tokio::sync::RwLock::new(Some(backend.hub.clone()))),
-            api: Arc::new(tokio::sync::RwLock::new(Some(api_router(&backend)))),
+            api: Arc::new(tokio::sync::RwLock::new(Some(api_router(&backend, &plain_http)))),
+            plain_http,
             lazy,
+            native,
+            ca_pem: tls.as_ref().map(|tls| Arc::from(tls.ca_pem.as_str())),
         };
         let mut dev = DevSession {
             app,
@@ -991,7 +1123,7 @@ impl DevSession {
             threads,
             stop_limit,
             running_database: RunningDatabase::default(),
-            events: broadcast::channel(EVENTS).0,
+            events,
             shared,
             client_events,
             lazy_requests,
@@ -1008,6 +1140,7 @@ impl DevSession {
             web: None,
             compiler_state: String::new(),
             engine: 0,
+            web_engine: 0,
             external: ExternalIds::default(),
             start_errors: Vec::new(),
             styles: DevStyles::default(),
@@ -1021,8 +1154,17 @@ impl DevSession {
             pages: BTreeMap::new(),
             stale: BTreeSet::new(),
             lazy_failed: BTreeMap::new(),
+            natives: NativeSide::default(),
+            fingerprints,
+            port,
+            lan_url: lan_lists.as_ref().and_then(|lists| lists.hosts.first().map(|host| format!("http://{host}:{}", lists.port))),
+            tls_port: tls.as_ref().map(|tls| tls.port),
+            ca_fingerprint: tls.as_ref().and_then(|tls| super::ca::fingerprint_of_pem(&tls.ca_pem)),
+            lan_host: lan_lists.as_ref().and_then(|lists| lists.hosts.first().cloned()),
             #[cfg(feature = "test-support")]
             turns: Arc::default(),
+            #[cfg(feature = "test-support")]
+            native_hooks,
             #[cfg(feature = "test-support")]
             kept_pages: Arc::default(),
             #[cfg(feature = "test-support")]
@@ -1039,6 +1181,7 @@ impl DevSession {
                 dev.fail(Vec::new(), errors);
             }
         }
+        dev.start_native(&platforms).await?;
         Ok(dev)
     }
 
@@ -1052,6 +1195,12 @@ impl DevSession {
     #[must_use]
     pub fn clients(&self) -> Arc<Clients> {
         self.shared.clients.clone()
+    }
+
+    /// The `/message` and `/hot` sockets of the stock binaries (their test hooks).
+    #[must_use]
+    pub fn stock_sockets(&self) -> Arc<StockSockets> {
+        self.shared.native.stock.clone()
     }
 
     /// The turns of the loop, in order. A test hook.
@@ -1073,6 +1222,13 @@ impl DevSession {
     #[must_use]
     pub fn backend_hooks(&self) -> BackendHooks {
         self.hooks.clone()
+    }
+
+    /// The test hooks of the native engines.
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn native_hooks(&self) -> NativeHooks {
+        self.native_hooks.clone()
     }
 
     /// The database of the backend that runs, for a last close when the process exits at once (a second signal).
@@ -1104,12 +1260,40 @@ impl DevSession {
         let _ = turn;
     }
 
-    /// The router: the guard for each request (`guard::check`, and `guard::protect` on each answer), `/ws` on the
-    /// current backend, the dev paths of spec 13, then the site.
+    /// The router: the guard for each request (`guard::check` with the lists of the listener and the peer, and
+    /// `guard::protect` on each answer), `/ws` on the current backend, the dev paths of spec 13, then the site.
+    ///
+    /// The router needs the peer of each connection: serve it with
+    /// `into_make_service_with_connect_info::<SocketAddr>()`. A request with no peer is refused with 500 (a server that
+    /// was not made so), never let in.
     pub fn router(&self) -> Router {
+        self.router_for((*self.shared.lists).clone())
+    }
+
+    /// The router of `/api/` of the backend that runs, with no guard of a listener before it (a test hook: the tests of
+    /// the rule of a native sign-in call the auth router alone, so the rule does not depend on the guard).
+    #[cfg(feature = "test-support")]
+    pub async fn api_router_for_tests(&self) -> Option<Router> {
+        self.shared.api.read().await.clone()
+    }
+
+    /// The router of one listener whose lists are `lists`: the guard of that listener applies its own peers, hosts and
+    /// origins to each request, also to the dev socket and to `/ws` (spec 13 of 5e). The routers of the listeners share
+    /// the session.
+    pub fn router_for(&self, lists: Lists) -> Router {
+        self.router_on(lists, false)
+    }
+
+    /// [`DevSession::router_for`] for a listener of TLS: each request has the [`ferrobase_auth::http::TlsTransport`]
+    /// marker, which the auth router reads (a router with no marker is plain HTTP).
+    pub fn router_for_tls(&self, lists: Lists) -> Router {
+        self.router_on(lists, true)
+    }
+
+    fn router_on(&self, lists: Lists, tls: bool) -> Router {
         let shared = self.shared.clone();
-        let port = shared.port;
-        Router::new()
+        let lists = Arc::new(lists);
+        let router = Router::new()
             .route(
                 "/ws",
                 any({
@@ -1124,9 +1308,43 @@ impl DevSession {
                 "/__ferrobase/dev/ws",
                 get({
                     let clients = shared.clients.clone();
-                    move |headers: HeaderMap, upgrade: WebSocketUpgrade| {
+                    let lists = lists.clone();
+                    move |ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: HeaderMap, upgrade: WebSocketUpgrade| {
                         let clients = clients.clone();
-                        async move { clients.upgrade(headers, upgrade).await }
+                        let lists = lists.clone();
+                        async move { clients.upgrade(&lists, headers, peer.ip(), upgrade).await }
+                    }
+                }),
+            )
+            // The sockets of the stock binary (spec 7 and 16 of 5e). They pass the guard as each path does; they cannot
+            // carry the secret.
+            .route(
+                "/message",
+                get({
+                    let stock = shared.native.stock.clone();
+                    move |RawQuery(query): RawQuery, upgrade: WebSocketUpgrade| {
+                        let stock = stock.clone();
+                        async move { stock.message(MessageQuery::parse(query.as_deref()), upgrade).await }
+                    }
+                }),
+            )
+            .route(
+                "/hot",
+                get({
+                    let stock = shared.native.stock.clone();
+                    move |upgrade: WebSocketUpgrade| {
+                        let stock = stock.clone();
+                        async move { stock.hot(upgrade).await }
+                    }
+                }),
+            )
+            .route(
+                "/symbolicate",
+                any({
+                    let native = shared.native.clone();
+                    move |ConnectInfo(peer): ConnectInfo<SocketAddr>, method: Method, body: axum::body::Body| {
+                        let native = native.clone();
+                        async move { native.symbolicate(&method, peer.ip(), body).await }
                     }
                 }),
             )
@@ -1134,6 +1352,16 @@ impl DevSession {
             .route("/api/", any(api_answer(shared.api.clone())))
             .route("/api/{*rest}", any(api_answer(shared.api.clone())))
             .route("/__ferrobase/dev/client.js", get(shell))
+            .route(
+                super::tls::CA_PATH,
+                get({
+                    let ca_pem = shared.ca_pem.clone();
+                    move || {
+                        let ca_pem = ca_pem.clone();
+                        async move { ca_certificate(ca_pem.as_deref()) }
+                    }
+                }),
+            )
             .route(
                 "/__ferrobase/dev/lazy",
                 get({
@@ -1146,19 +1374,83 @@ impl DevSession {
             )
             .fallback({
                 let site = shared.site.clone();
-                move |method: Method, uri: Uri, headers: HeaderMap| {
+                let secret = shared.secret.clone();
+                let native = shared.native.clone();
+                let phones_only = lists.phones_only;
+                move |ConnectInfo(peer): ConnectInfo<SocketAddr>, method: Method, uri: Uri, headers: HeaderMap| {
                     let site = site.clone();
-                    async move { read_site(&site).respond(&method, &uri, &headers) }
+                    let secret = secret.clone();
+                    let native = native.clone();
+                    async move {
+                        if phones_only && read_site(&site).is_web_payload(uri.path()) {
+                            return StatusCode::FORBIDDEN.into_response();
+                        }
+                        // The stock React Native paths first (spec 7 of 5e), then the site.
+                        if let Some(answer) = native.answer(&method, &uri, &headers, peer.ip()).await {
+                            return answer;
+                        }
+                        read_site(&site).respond(&method, &uri, &headers, &secret)
+                    }
                 }
             })
-            .layer(middleware::from_fn(move |request: Request, next: Next| async move {
-                let mut response = match guard::check(request.headers(), port) {
-                    Ok(()) => next.run(request).await,
-                    Err(status) => status.into_response(),
-                };
-                guard::protect(response.headers_mut());
-                response
+            .layer(middleware::from_fn(move |request: Request, next: Next| {
+                let lists = lists.clone();
+                async move {
+                    let peer = request.extensions().get::<ConnectInfo<SocketAddr>>().map(|ConnectInfo(peer)| peer.ip());
+                    let mut response = match peer {
+                        Some(peer) => match guard::check(request.headers(), &lists, peer) {
+                            Ok(()) => next.run(request).await,
+                            Err(status) => status.into_response(),
+                        },
+                        None => {
+                            tracing::error!("a request of the dev server has no peer address: it is refused");
+                            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+                        }
+                    };
+                    guard::protect(response.headers_mut());
+                    response
+                }
+            }));
+        if tls {
+            router.layer(middleware::map_request(|mut request: Request| async move {
+                request.extensions_mut().insert(ferrobase_auth::http::TlsTransport);
+                request
             }))
+        } else {
+            router
+        }
+    }
+
+    /// Serves the router of `lists` on `tcp` (a second listener of a test, spec 13 of 5e). A test hook.
+    #[cfg(feature = "test-support")]
+    pub fn serve_on(&self, tcp: tokio::net::TcpListener, lists: Lists) -> tokio::task::JoinHandle<()> {
+        let router = self.router_for(lists);
+        tokio::spawn(async move {
+            let _ = axum::serve(tcp, router.into_make_service_with_connect_info::<SocketAddr>()).await;
+        })
+    }
+
+    /// The lists of the loopback listener with the port `port`: the lists of its HTTPS twin (spec 13 of 5e).
+    #[must_use]
+    pub fn loopback_lists_on(&self, port: u16) -> Lists {
+        Lists { port, ..(*self.shared.lists).clone() }
+    }
+
+    /// Serves the router of `lists` on an HTTPS listener on `tcp` with `config` and the same lists, as `dev --tls` does
+    /// (a test hook).
+    #[cfg(feature = "test-support")]
+    pub fn serve_tls_on(
+        &self,
+        tcp: tokio::net::TcpListener,
+        config: Arc<rustls::ServerConfig>,
+        lists: Lists,
+    ) -> tokio::task::JoinHandle<()> {
+        let listener = super::tls::TlsListener::with_config(tcp, config, lists.clone());
+        let router = self.router_for_tls(lists);
+        let listener = axum::serve::ListenerExt::tap_io(listener, |_| {});
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, router.into_make_service_with_connect_info::<SocketAddr>()).await;
+        })
     }
 
     /// The `ready` event for the address `url`.
@@ -1171,7 +1463,41 @@ impl DevSession {
             session: self.shared.clients.session().to_string(),
             build: self.build,
             state: self.first,
+            native: self.native_ready(),
+            addresses: self.addresses(),
+            lan_url: self.lan_url.clone(),
+            tls_url: self.tls_port.map(|port| format!("https://127.0.0.1:{port}")),
+            ca_url: self.tls_port.map(|_| format!("{url}{}", super::tls::CA_PATH)),
+            ca_fingerprint: self.ca_fingerprint.clone(),
         }
+    }
+
+    /// The address of the server for each kind of device that a native engine serves (spec 12 of 5e). The emulator
+    /// and the USB phone are two targets of Android: the first needs no `adb reverse` when the binary has the port.
+    fn addresses(&self) -> Vec<Address> {
+        let port = self.port;
+        let mut addresses = Vec::new();
+        for ready in self.native_ready() {
+            match ready.platform {
+                ClientPlatform::Ios => addresses.push(Address { target: "ios-simulator", url: format!("http://localhost:{port}") }),
+                ClientPlatform::Android => {
+                    addresses.push(Address { target: "android-emulator", url: format!("http://10.0.2.2:{port}") });
+                    addresses.push(Address { target: "android-usb", url: format!("http://localhost:{port}") });
+                }
+                ClientPlatform::Web => {}
+            }
+        }
+        if let Some(url) = &self.lan_url {
+            addresses.push(Address { target: "lan", url: url.clone() });
+        }
+        // The HTTPS twins (spec 14 of 5e): the loopback one and the LAN one.
+        if let Some(tls_port) = self.tls_port {
+            addresses.push(Address { target: "tls", url: format!("https://127.0.0.1:{tls_port}") });
+            if let Some(host) = &self.lan_host {
+                addresses.push(Address { target: "lan-tls", url: format!("https://{host}:{tls_port}") });
+            }
+        }
+        addresses
     }
 
     /// The loop. Ends with `Ok` when the change source ended; then it closes the engine and stops the backend.
@@ -1201,8 +1527,9 @@ impl DevSession {
         tokio::pin!(stop);
         if let Some(errors) = self.error.clone() {
             // The `failed` event of the first build, after `ready`.
-            self.emit(Event::failed(Vec::new(), errors));
+            self.emit(Event::failed(ClientPlatform::Web, Vec::new(), errors));
         }
+        self.native_first_failures();
         // A batch that waits goes next after each turn that was no batch (review of Task 23): the events of the sockets
         // and the lazy requests go first otherwise, but they cannot hold off the batches.
         let mut batch_first = false;
@@ -1240,11 +1567,13 @@ impl DevSession {
         }
         close_listener.await;
         self.shared.clients.close_all();
+        self.shared.native.stock.close_all();
         if let Some(web) = self.web.take()
             && let Err(error) = web.close().await
         {
             tracing::warn!(error = %error, "the web engine did not close cleanly");
         }
+        self.close_native().await;
         // No upgrade reaches the old hub after this; the lock is not held while the backend stops.
         *self.shared.hub.write().await = None;
         self.close_auth().await;
@@ -1326,7 +1655,8 @@ impl DevSession {
             tracing::warn!(error = %error, "the web engine did not close cleanly");
         }
         self.engine += 1;
-        write_site(&self.shared.site).set_engine(self.engine);
+        self.web_engine = self.engine;
+        write_site(&self.shared.site).set_engine(ClientPlatform::Web, self.engine);
         let pages = std::mem::take(&mut self.pages);
         match DevWeb::start(&self.app, self.dev_options()).await {
             Ok((web, task)) => {
@@ -1419,7 +1749,9 @@ impl DevSession {
             .as_ref()
             .map(|errors| ErrorBody { kind: ErrorKind::Build, errors: page_errors(&self.app, errors) })
             .or_else(|| self.backend_error.clone());
-        self.shared.clients.set_state(PageState { build: site.build(), error, route_errors: self.lazy_failed.clone() });
+        self.shared
+            .clients
+            .set_state(ClientPlatform::Web, PageState { build: site.build(), error, route_errors: self.lazy_failed.clone() });
     }
 
     /// A failed batch (rule 1 of spec 10): the site keeps its files, each page gets the error, and the `failed` event.
@@ -1428,10 +1760,10 @@ impl DevSession {
         self.error = Some(errors.clone());
         self.publish();
         let body = ErrorBody { kind: ErrorKind::Build, errors: page_errors(&self.app, &errors) };
-        for client in self.shared.clients.ids() {
+        for client in self.shared.clients.ids_of(ClientPlatform::Web) {
             self.shared.clients.send(&client, ServerFrame::Error(body.clone()));
         }
-        self.emit(Event::failed(changed, errors));
+        self.emit(Event::failed(ClientPlatform::Web, changed, errors));
     }
 
     /// The paths that the session knows, for the merge: the modules of the engine and the files of the classes.
@@ -1439,6 +1771,7 @@ impl DevSession {
         let mut known = self.web.as_ref().map(DevWeb::module_files).unwrap_or_default();
         known.extend(self.layout.server_read.iter().cloned());
         known.extend(self.layout.style_read.iter().cloned());
+        known.extend(self.native_modules());
         known
     }
 
@@ -1470,13 +1803,22 @@ impl DevSession {
             None => false,
         };
         match web {
-            Ok((task, css_changed)) => self.good(changed, classes, task.as_ref(), css_changed, schema_changed, started).await,
-            Err(errors) => self.fail(changed, errors),
+            Ok((task, css_changed)) => self.good(changed.clone(), classes, task.as_ref(), css_changed, schema_changed, started).await,
+            Err(errors) => self.fail(changed.clone(), errors),
         }
         // The event of the web task first, then that of the backend procedure (the order of the steps of spec 15).
         if let Some(event) = self.backend_event.take() {
             self.emit(event);
         }
+        // The tasks of the native engines (5e) run in their worker, after the web frames and the backend procedure
+        // (Review 15, item 3): the next turn of the loop (a lazy request, a socket event, the next batch's web task)
+        // does not wait for them.
+        // A config file (a `package.json`, a lockfile) can change the native set, so the next `hello` is compared with the
+        // new debug fingerprint. It is computed before the native job, so the events of the job come after it.
+        if classes.config {
+            self.refresh_fingerprints().await;
+        }
+        self.native_job(classified, classes, changed, schema_changed, started);
         self.hooks_after_batch();
     }
 
@@ -1672,7 +2014,7 @@ impl DevSession {
     /// (part 1c). A control socket that does not start is a warning: the CLI then works on a stopped server only.
     async fn run_backend(&mut self, inputs: Arc<BackendInputs>, backend: Backend) {
         *self.shared.hub.write().await = Some(backend.hub.clone());
-        *self.shared.api.write().await = Some(api_router(&backend));
+        *self.shared.api.write().await = Some(api_router(&backend, &self.shared.plain_http));
         match start_control(backend.auth.clone(), &self.data).await {
             Ok(control) => self.control = Some(control),
             Err(error) => tracing::warn!(error = %format!("{error:#}"), "the control socket of the new backend did not start"),
@@ -1856,7 +2198,7 @@ impl DevSession {
             css_changed,
         };
         let page_change = task.map_or(PageChange::None, |task| task.page_change.clone());
-        let ids = self.shared.clients.ids();
+        let ids = self.shared.clients.ids_of(ClientPlatform::Web);
         let decisions: Vec<(String, Decision, Option<&ClientUpdate>)> = ids
             .into_iter()
             .map(|client| {
@@ -1896,12 +2238,12 @@ impl DevSession {
             decisions.iter().filter(|(client, ..)| self.lazy_failed.remove(client).is_some()).map(|(client, ..)| client.clone()).collect();
         self.drop_away_pages(task, bumped).await;
         self.publish();
-        let engine = self.engine;
+        let engine = self.web_engine;
         if let Some(task) = task {
             let mut site = write_site(&self.shared.site);
             for update in &task.updates {
                 if let ClientUpdate::Patch { patch, .. } = update {
-                    site.add_patch(&patch.file, &patch.code, patch.map_file.as_deref().zip(patch.map.as_deref()));
+                    site.add_patch(ClientPlatform::Web, &patch.file, &patch.code, patch.map_file.as_deref().zip(patch.map.as_deref()));
                 }
             }
         }
@@ -1949,6 +2291,7 @@ impl DevSession {
         );
         let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         self.emit(Event::Built {
+            platform: ClientPlatform::Web,
             build: self.build,
             changed,
             action,
@@ -1998,7 +2341,18 @@ impl DevSession {
     /// Step 10: an event of a dev socket.
     async fn client_event(&mut self, event: ClientEvent) {
         match event {
-            ClientEvent::Joined { client } => {
+            // A native client is registered with its engine by its bundle request (`DevNative::bundle_for`).
+            ClientEvent::Joined { client, platform, fingerprint } if platform != ClientPlatform::Web => {
+                self.native_client(client, platform, NativeState::Connected, fingerprint);
+            }
+            ClientEvent::Gone { client, platform, .. } if platform != ClientPlatform::Web => {
+                self.native_client(client, platform, NativeState::Gone, None);
+            }
+            ClientEvent::Delivered { file, platform, .. } if platform != ClientPlatform::Web => {
+                self.native_delivered(platform, file);
+            }
+            ClientEvent::Log { client, platform, level, message } => self.emit(Event::Log { client, platform, level, message }),
+            ClientEvent::Joined { client, .. } => {
                 if self.stale.remove(&client) {
                     self.shared.clients.send(&client, ServerFrame::Reload { build: self.build, reason: AWAY_DURING_A_BUILD.to_string() });
                     return;
@@ -2012,7 +2366,7 @@ impl DevSession {
                 }
                 self.pages.insert(client, true);
             }
-            ClientEvent::Gone { client, left } => {
+            ClientEvent::Gone { client, left, .. } => {
                 // A page that the browser unloaded (a reload is a new page) never comes back with its id: the engine
                 // drops its state, and its chunks go when no other page holds them (final review, item 1). A page
                 // restored from the back-forward cache reloads (the shell).
@@ -2026,12 +2380,14 @@ impl DevSession {
                 // The error of a route that did not open stays with the page until the next good build (D34, review
                 // 26): the page can connect again with its id, and `ready` then carries the error.
             }
-            ClientEvent::Delivered { client, file } => {
+            ClientEvent::Delivered { client, file, .. } => {
                 if let Some(web) = &self.web {
                     web.delivered_by(&client, &file).await;
                 }
             }
-            ClientEvent::Applied { client, build, result } => self.emit(Event::Applied { client, build, result }),
+            ClientEvent::Applied { client, platform, build, result } => {
+                self.emit(Event::Applied { client, platform, build, result });
+            }
         }
     }
 
@@ -2053,7 +2409,7 @@ impl DevSession {
                 // A build error for the tools too (review 26): the `error:` lines and the `failed` event. The page gets
                 // the module that waits; the session's own state stays good, as the rest of the app builds.
                 log_errors(&errors);
-                self.emit(Event::failed(Vec::new(), errors));
+                self.emit(Event::failed(ClientPlatform::Web, Vec::new(), errors));
                 return LazyAnswer::Failed;
             }
         };
@@ -2129,6 +2485,22 @@ async fn shell() -> Response {
         DEV_SHELL,
     )
         .into_response()
+}
+
+/// `GET /__ferrobase/dev/ca.pem`: the certificate of the development CA (never its key) with `--tls`, else 404. A
+/// phone installs it by hand from this URL (spec 14 of 5e).
+fn ca_certificate(ca_pem: Option<&str>) -> Response {
+    match ca_pem {
+        Some(pem) => (
+            [
+                (header::CONTENT_TYPE, HeaderValue::from_static("application/x-pem-file")),
+                (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
+            ],
+            pem.to_string(),
+        )
+            .into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
 }
 
 /// The answer of the lazy path for a route that did not compile (Task 26). The page has the `error` frame (the overlay

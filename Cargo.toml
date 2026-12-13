@@ -45,6 +45,8 @@ rolldown_common = "=1.3.2"
 rolldown_dev = { version = "=1.3.2", features = ["testing"] }
 # The map type that the dev engine takes for a batch of changed files (`indexmap::FxIndexMap`).
 rolldown_utils = "=1.3.2"
+# The join of two source maps (`collapse_sourcemaps`) for the maps of the native dev build (part 5e, fact N6).
+rolldown_sourcemap = "=1.3.2"
 # The file watcher of `ferrobase dev` (and of the scratch server of the spikes U1 and U2).
 rolldown_fs_watcher = "=1.3.2"
 # The resolver of the rolldown crate: the web build reads the app's tsconfig with it, for the messages of an unresolved alias.
@@ -71,6 +73,9 @@ tempfile = "3"
 tokio-tungstenite = "0.29"
 futures-util = "0.3"
 hyper = "1"
+# `ServiceExt::oneshot`: the tests of `ferrobase dev` send a request to the router with no listener (the version that
+# axum uses already).
+tower = { version = "=0.5.3", features = ["util"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 walkdir = "2"
 clap = { version = "4", features = ["derive"] }
@@ -130,6 +135,18 @@ swc_ecma_transforms_base = { version = "=49.0.1", features = ["inline-helpers"] 
 swc_ecma_transforms_typescript = "=55.0.4"
 swc_ecma_transforms_compat = "=57.0.3"
 swc_ecma_visit = "=29.0.0"
+# Dev TLS (part 5e, stage 5): the development CA and the server certificate of `ferrobase dev`. The crypto provider
+# is `ring` (no `aws-lc-rs`). `x509-parser` reads a certificate; `rustls-webpki` verifies a chain in tests. The HTTPS
+# listener of `dev --tls` uses `rustls` and `tokio-rustls`, with TLS 1.2 and 1.3 only. `ring` =0.17.14 comes through
+# `rustls` and `rcgen` (Cargo.lock pins it); no crate uses it directly, and Cargo warns about a workspace dependency
+# that no crate uses, so it has no line here.
+rustls = { version = "=0.23.48", default-features = false, features = ["ring", "std", "tls12"] }
+tokio-rustls = { version = "=0.26.6", default-features = false, features = ["ring", "tls12"] }
+rustls-pki-types = "=1.16.0"
+rustls-webpki = { version = "=0.103.17", default-features = false, features = ["ring", "std"] }
+time = "=0.3.47"
+rcgen = { version = "=0.14.12", default-features = false, features = ["ring", "pem", "x509-parser"] }
+x509-parser = "=0.18.1"
 
 [workspace.lints.rust]
 # The workspace has no unsafe code; a dependency that needs it keeps it there.
@@ -176,6 +193,20 @@ opt-level = 3
 
 [profile.dev.package.blake2]
 opt-level = 3
+
+# The fingerprint of an app (`ferrobase-build`, `fingerprint.rs`) hashes each file of its native tree, 100 000 files
+# for the example fixture. SHA-256 with no optimization takes about 30 s of the start of `ferrobase dev --native` on
+# x86 Linux (a machine with no hardware SHA in an unoptimized build), which is more than the hang guard of the tests.
+[profile.dev.package.sha2]
+opt-level = 3
+
+# Unoptimized dependencies (oxc, rolldown, lightningcss and the rest) made the native dev builds of the tests about 4x
+# slower (162 s against 40 s for four tests on x86 Linux) and tripped the hang guard of the tests. The workspace crates
+# stay unoptimized; the release profile is unchanged. The `test` profile only: `cargo run` of the example generator in
+# the e2e job builds every dependency from scratch, and optimized dependencies made that build 3x slower on macOS
+# (a setup of more than 11 minutes against 3.5 minutes), which ended the 10 minute hook timeout of its spec.
+[profile.test.package."*"]
+opt-level = 1
 
 [profile.release]
 debug = false

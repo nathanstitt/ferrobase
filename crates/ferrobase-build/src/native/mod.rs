@@ -19,15 +19,16 @@ use std::{
 };
 
 use rolldown::{
-    Bundler, BundlerOptions, BundlerTransformOptions, Either, InputItem, JsxOptions, ModuleType, OutputFormat, RawMinifyOptions,
+    Bundler, BundlerOptions, BundlerTransformOptions, DevModeOptions, Either, ExperimentalOptions, InputItem, JsxOptions, ModuleType,
+    OutputFormat, RawMinifyOptions, SourceMapType,
     plugin::{
         __inner::Pluginable, HookGenerateBundleArgs, HookLoadArgs, HookLoadOutput, HookLoadReturn, HookNoopReturn, HookRenderChunkArgs,
         HookRenderChunkOutput, HookRenderChunkReturn, HookResolveIdArgs, HookResolveIdOutput, HookResolveIdReturn, HookTransformArgs,
-        HookTransformOutput, HookTransformReturn, HookUsage, Plugin, PluginContext, PluginContextResolveOptions, SharedLoadPluginContext,
-        SharedTransformPluginContext,
+        HookTransformOutput, HookTransformOutputMap, HookTransformReturn, HookUsage, Plugin, PluginContext, PluginContextResolveOptions,
+        SharedLoadPluginContext, SharedTransformPluginContext,
     },
 };
-use rolldown_common::{Output, ResolvedId, TsConfig};
+use rolldown_common::{EcmaModuleAstUsage, ModuleInfo, NormalModule, Output, ResolvedId, TsConfig};
 use rolldown_error::BuildDiagnostic;
 
 use crate::assets::extension;
@@ -43,15 +44,18 @@ use crate::resolve::{Tsconfig, explain_unresolved};
 use crate::routes::scan_routes_for;
 use crate::sources::{Refusal, check_read, check_script, display, is_hidden_without_extension, path_from};
 use crate::uniwind::native_resolve::{NativeRule, ResolutionLog, UniwindResolutions, is_uniwind_request};
-use crate::uniwind::{NativeStyles, Uniwind};
+use crate::uniwind::{NativeStyles, StyleMode, Uniwind};
 use crate::web::{
     SERVER_MODULE, app_name, imports_uniwind, is_app_code, is_dependency_missing_export, is_script, split_query, uniwind_entry,
 };
 
 pub(crate) mod assets;
+pub mod dev;
+pub(crate) mod dev_stubs;
 pub(crate) mod entry;
 pub(crate) mod hermes;
 pub(crate) mod link_set;
+pub(crate) mod maps;
 pub(crate) mod one_members;
 pub(crate) mod output;
 pub(crate) mod resolve;
@@ -59,13 +63,17 @@ pub(crate) mod swc;
 pub(crate) mod update;
 mod worklet_sites;
 
+use crate::dev::preamble::FOOTER;
+use crate::web::Resolutions;
 use assets::{NativeAsset, is_native_asset_extension};
+use dev_stubs::{HMR_CLIENT_STUB, NATIVE_PREAMBLE, NATIVE_PREAMBLE_RESOLVED, hmr_client_stub, is_hmr_client, native_preamble_module};
 use entry::{ENTRY, ENTRY_RESOLVED, entry_module};
 pub use hermes::{BYTECODE_VERSION, HERMES_COMMIT, HERMES_TAG, HermesCompiler, bytecode_version};
 pub use link_set::{
     IosLinkSet, LinkCatalog, LinkUsage, LinkedSet, SdkManifest, app_ios_link_set, app_link_catalog, check_linked, compiled_link_set,
     is_dom_component,
 };
+use maps::Stepped;
 pub use output::{
     Bytecode, KnownBytecode, NATIVE_FORMAT_VERSION, NativeManifest, NativeOutput, build_native, build_native_with_report,
     read_native_manifest, read_native_manifest_allowing,
@@ -75,8 +83,54 @@ pub use update::{
     check_update_fields, update_id, update_id_of, update_manifest, update_manifest_json,
 };
 
-/// One's native prelude (vxrn's `native-prelude.ts`, MIT), with `__PLATFORM__` in place of the platform.
+/// One's native prelude (vxrn's `native-prelude.ts`, MIT), with `__PLATFORM__` in place of the platform, and
+/// `__DEV_VALUE__` and `__NODE_ENV_VALUE__` in place of the values of `__DEV__` and `process.env.NODE_ENV`.
 const PRELUDE: &str = include_str!("prelude.js");
+
+/// The mode of a native build.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NativeMode {
+    /// `ferrobase build-native`: production values, block scoping lowered in `render_chunk`.
+    Production,
+    /// `ferrobase dev --native`: development values, the dev runtime of Rolldown, and no lowering in `render_chunk`
+    /// (the dev engine lowers the chunk and each patch, `dev::lower`).
+    Dev {
+        /// Whether the build prepares React Fast Refresh.
+        fast_refresh: bool,
+    },
+}
+
+/// The prelude of a bundle for `platform` in `mode`. A production bundle has the values of vxrn's prelude
+/// (`__DEV__` false, `NODE_ENV` `production`); a dev bundle has `true` and `development`, and after the prelude phase 1
+/// of the native shell (`dev_stubs::SHELL_HEAD`, spec 9), then the marker of the module scope
+/// (`swc::MODULE_SCOPE_MARKER`): the text for Hermes runs each statement after it in a function.
+fn prelude(platform: Platform, mode: NativeMode) -> String {
+    let (dev, node_env) = match mode {
+        NativeMode::Production => ("false", "production"),
+        NativeMode::Dev { .. } => ("true", "development"),
+    };
+    let prelude = PRELUDE.replace("__PLATFORM__", platform.as_str()).replace("__DEV_VALUE__", dev).replace("__NODE_ENV_VALUE__", node_env);
+    match mode {
+        NativeMode::Production => prelude,
+        NativeMode::Dev { .. } => {
+            // The first line is the notice; a dev bundle's notice names development values.
+            let rest = prelude.strip_prefix(notice(NativeMode::Production)).unwrap_or(&prelude);
+            format!("{}{rest}\n{}\n{}\n", notice(mode), dev_stubs::SHELL_HEAD, swc::MODULE_SCOPE_MARKER)
+        }
+    }
+}
+
+/// The first line of the prelude: vxrn's notice. The file's line says production values; a dev bundle's line says
+/// development values (the ruling of 2026-12-11), and the production line stays as it is.
+fn notice(mode: NativeMode) -> &'static str {
+    match mode {
+        NativeMode::Production => PRELUDE.lines().next().unwrap_or_default(),
+        NativeMode::Dev { .. } => DEV_NOTICE,
+    }
+}
+
+/// The notice line of a dev bundle.
+const DEV_NOTICE: &str = "// Copied from vxrn 2.24.0 src/runtime/native-prelude.ts (MIT), development values.";
 
 /// The platform of a native bundle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -181,17 +235,87 @@ fn take<T: Default>(lock: &Mutex<T>) -> T {
     std::mem::take(&mut *lock.lock().unwrap_or_else(PoisonError::into_inner))
 }
 
+/// What the plugin of one bundle run (or of one dev engine) finds; the plugin and its caller share it.
+#[derive(Debug, Default, Clone)]
+struct Findings {
+    /// The first error of a hook, by a key to sort them: refusals, unsupported imports, SWC errors.
+    errors: Arc<Mutex<Vec<(String, BuildError)>>>,
+    /// The imports of server code that were refused: `(importer as the app shows it, import as written)`.
+    refused: Arc<Mutex<Vec<(String, String)>>>,
+    /// One line for each import of app code that did not resolve.
+    unresolved: Arc<Mutex<Vec<Diagnostic>>>,
+    /// What app code uses of `process.env` and `import.meta.env`.
+    env_report: Arc<Mutex<EnvReport>>,
+    /// The assets that the build loaded (`assets::asset_module`), each with the id of its module.
+    assets: Arc<Mutex<Vec<(String, NativeAsset)>>>,
+    /// The modules for which the `transform` hook ran, relative to the app.
+    transformed: Arc<Mutex<BTreeSet<String>>>,
+    /// The id of each module that the `load` hook saw. The dev engine clears the load mark of each after a run
+    /// (`dev::Core::settle`).
+    loaded: Arc<Mutex<BTreeSet<String>>>,
+    /// In dev mode, what each import resolved to: the importer search of a missing export reads it (`dev::exports`).
+    resolved: Arc<Mutex<Resolutions>>,
+    /// In dev mode, the id of each module whose last parse had a top-level `await` (Rolldown's flag of the module). The
+    /// production IIFE refuses such a module, so the dev engine refuses a build whose graph reaches one (Review 11). The
+    /// value is the text that Rolldown parsed, where the error finds the place of the first `await` as production does.
+    top_level_await: Arc<Mutex<BTreeMap<String, String>>>,
+}
+
+impl Findings {
+    /// The first error that the plugin found, each list taken, in the order of a bundle run: a refused import of server
+    /// code, then the first error of a hook, then the env rule, then the imports of app code that did not resolve.
+    fn take_error(&self) -> Option<BuildError> {
+        let mut refused = take(&self.refused);
+        refused.sort();
+        if let Some((importer, import)) = refused.into_iter().next() {
+            return Some(BuildError::ServerCodeImported { importer, import });
+        }
+        let mut errors = take(&self.errors);
+        errors.sort_by(|a, b| a.0.cmp(&b.0));
+        if let Some((_, error)) = errors.into_iter().next() {
+            return Some(error);
+        }
+        if let Some(error) = self.env_report.lock().unwrap_or_else(PoisonError::into_inner).error() {
+            return Some(error);
+        }
+        let mut unresolved = take(&self.unresolved);
+        if !unresolved.is_empty() {
+            unresolved.sort_by(|a, b| (&a.file, a.line, a.column, &a.message).cmp(&(&b.file, b.line, b.column, &b.message)));
+            unresolved.dedup();
+            return Some(BuildError::Native(unresolved));
+        }
+        None
+    }
+
+    /// The assets that the run loaded, sorted, each once; the list is taken.
+    fn take_assets(&self) -> Vec<NativeAsset> {
+        let mut assets: Vec<NativeAsset> = take(&self.assets).into_iter().map(|(_, asset)| asset).collect();
+        assets.sort_by(|a, b| (&a.dir, &a.name, &a.kind, &a.files).cmp(&(&b.dir, &b.name, &b.kind, &b.files)));
+        assets.dedup();
+        assets
+    }
+}
+
 #[derive(Debug)]
 struct NativePlugin {
     app: PathBuf,
     platform: Platform,
     minify: bool,
-    /// The assets that the build loaded (`assets::asset_module`).
-    assets: Arc<Mutex<Vec<NativeAsset>>>,
+    mode: NativeMode,
+    /// The modules for which the `transform` hook ran ([`Findings::transformed`]).
+    transformed: Arc<Mutex<BTreeSet<String>>>,
+    /// The modules that the `load` hook saw ([`Findings::loaded`]).
+    loaded: Arc<Mutex<BTreeSet<String>>>,
+    /// The assets that the build loaded (`assets::asset_module`), each with the id of its module.
+    assets: Arc<Mutex<Vec<(String, NativeAsset)>>>,
+    /// In dev mode, what each import resolved to ([`Findings::resolved`]).
+    resolved: Arc<Mutex<Resolutions>>,
+    /// In dev mode, the modules with a top-level `await` and their parsed text ([`Findings::top_level_await`]).
+    top_level_await: Arc<Mutex<BTreeMap<String, String>>>,
     /// The app's server code by canonical path (`crate::server_module::ServerCode`).
     server_code: crate::server_module::ServerCode,
-    /// The source of `virtual:one-entry-native`.
-    entry_code: String,
+    /// The source of `virtual:one-entry-native`. A full build of dev mode replaces it (`dev::DevNative::full_build`).
+    entry_code: Arc<Mutex<String>>,
     /// The app's tsconfig, for the read rule of an alias and the message of an import that does not resolve.
     tsconfig: Option<Tsconfig>,
     /// The first error of a hook, by a key to sort them: refusals, unsupported imports, SWC errors.
@@ -216,11 +340,30 @@ struct NativePlugin {
     resolutions: Arc<Mutex<ResolutionLog>>,
     /// The React Compiler step, when the setting is on.
     react_compiler: Option<Arc<Step>>,
+    /// The package roots of the app, for the source test (`react_compiler::is_source`) that picks the modules that get
+    /// the dev footer. Empty when there is no footer.
+    sources: BTreeMap<PathBuf, String>,
+    /// In dev mode with Fast Refresh: the `runtime.js` that the native preamble imports. `None`: no preamble, no footer.
+    refresh_runtime: Option<PathBuf>,
+    /// Whether the `transform` hook gives the map of its steps (dev mode with maps, stage 3).
+    maps: bool,
     /// The analysis of One's iOS link set (`link_set`): iOS only, when the app's One has a catalog.
     link_scan: Option<Arc<link_set::LinkScan>>,
 }
 
 impl NativePlugin {
+    /// In dev mode, records that `specifier` of `importer` resolved to the module `id` (as the web plugin does).
+    fn record(&self, importer: &str, specifier: &str, id: &str) {
+        if matches!(self.mode, NativeMode::Dev { .. }) {
+            self.resolved
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .entry(importer.to_string())
+                .or_default()
+                .insert(specifier.to_string(), id.to_string());
+        }
+    }
+
     /// Records `error` under `key` and gives the error for the hook to return.
     fn fail(&self, key: String, error: BuildError) -> anyhow::Error {
         let message = error.to_string();
@@ -252,18 +395,39 @@ impl NativePlugin {
     /// app lists uniwind, else empty. Each file with the import is recorded: the CSS entry rule of the web build
     /// (`web::uniwind_entry`) is checked after the bundle. One build makes the style module once, also when the bundle
     /// runs a second time with shimmed exports.
-    async fn css_module(&self, file: &Path) -> Result<String, anyhow::Error> {
+    ///
+    /// In dev mode, the module is uniwind's module of Metro's dev mode, and each input of the module (the CSS entry,
+    /// each file that Tailwind read, each directory of the class scan) is a watch path of the module: a batch that
+    /// names one of them, or a file below one of them, makes the module again in the same task (5d fact R12). One task
+    /// makes the module once: the engine empties `styles` at the start of each task (`dev::Core::begin`).
+    async fn css_module(&self, ctx: &SharedLoadPluginContext, file: &Path) -> Result<String, anyhow::Error> {
         let file = file.canonicalize().unwrap_or_else(|_| file.to_path_buf());
         if !imports_uniwind(&file) {
             return Ok(String::new());
         }
         self.css_entries.lock().unwrap_or_else(PoisonError::into_inner).insert(file.clone());
         let Some(uniwind) = &self.uniwind else { return Ok(String::new()) };
+        let dev = matches!(self.mode, NativeMode::Dev { .. });
+        let style_mode = match self.mode {
+            NativeMode::Production => StyleMode::Production,
+            NativeMode::Dev { fast_refresh } => StyleMode::Dev { hot: fast_refresh },
+        };
+        let watch = |styles: &NativeStyles| {
+            if dev {
+                for input in &styles.inputs {
+                    ctx.add_watch_file(&input.to_string_lossy());
+                }
+            }
+        };
         if let Some(styles) = self.styles.lock().unwrap_or_else(PoisonError::into_inner).get(&file) {
+            watch(styles);
             return Ok(styles.module.clone());
         }
-        let styles =
-            uniwind.native_module(&self.app, &file, self.platform).await.map_err(|error| self.fail(display(&self.app, &file), error))?;
+        let styles = uniwind
+            .native_module(&self.app, &file, self.platform, style_mode)
+            .await
+            .map_err(|error| self.fail(display(&self.app, &file), error))?;
+        watch(&styles);
         let module = styles.module.clone();
         self.styles.lock().unwrap_or_else(PoisonError::into_inner).insert(file, styles);
         Ok(module)
@@ -343,6 +507,12 @@ impl Plugin for NativePlugin {
         if args.specifier == ENTRY {
             return Ok(Some(HookResolveIdOutput::from_id(ENTRY_RESOLVED)));
         }
+        if args.specifier == NATIVE_PREAMBLE && self.refresh_runtime.is_some() {
+            return Ok(Some(HookResolveIdOutput::from_id(NATIVE_PREAMBLE_RESOLVED)));
+        }
+        if args.specifier == dev_stubs::SHELL_ID && matches!(self.mode, NativeMode::Dev { .. }) {
+            return Ok(Some(HookResolveIdOutput::from_id(dev_stubs::SHELL_RESOLVED)));
+        }
         let Some(importer) = args.importer else { return Ok(None) };
         if importer == ENTRY_RESOLVED {
             if let Some(file) = args.specifier.strip_prefix("./") {
@@ -364,8 +534,10 @@ impl Plugin for NativePlugin {
         if args.specifier == SERVER_MODULE {
             return Err(self.refuse(importer, args.specifier));
         }
-        // No import skips the read rule because its importer is virtual (see `crate::sources::virtual_importer`).
-        if let Some(label) = crate::sources::virtual_importer(importer) {
+        // No import skips the read rule because its importer is virtual (see `crate::sources::virtual_importer`). The
+        // dev shell and the native preamble are not app text: the build writes them and fixes their imports.
+        let own_dev_module = importer == dev_stubs::SHELL_RESOLVED || importer == NATIVE_PREAMBLE_RESOLVED;
+        if let Some(label) = crate::sources::virtual_importer(importer).filter(|_| !own_dev_module) {
             let error = BuildError::UnsupportedImport {
                 importer: label.to_string(),
                 import: args.specifier.to_string(),
@@ -391,6 +563,7 @@ impl Plugin for NativePlugin {
             Err(error) => match scaled_asset(origin, args.specifier) {
                 Some(found) => {
                     self.check_target(origin, args.specifier, &found)?;
+                    self.record(importer, args.specifier, &found);
                     return Ok(Some(HookResolveIdOutput::from_id(found)));
                 }
                 None => Err(error),
@@ -399,6 +572,11 @@ impl Plugin for NativePlugin {
         };
         match resolution {
             Ok(resolved) if self.is_server_file(resolved.id.as_str()) => Err(self.refuse(importer, args.specifier)),
+            // Spec 8: in dev mode no client speaks Metro's protocol, so React Native's HMR client is a stub.
+            Ok(resolved) if matches!(self.mode, NativeMode::Dev { .. }) && is_hmr_client(Path::new(resolved.id.as_str())) => {
+                self.record(importer, args.specifier, HMR_CLIENT_STUB);
+                Ok(Some(HookResolveIdOutput::from_id(HMR_CLIENT_STUB)))
+            }
             Ok(resolved) => {
                 // An import that One's member rewrite wrote is the build's, not the app's.
                 let rewrite = self.link_scan.as_ref().is_some_and(|scan| scan.is_rewrite_import(args.specifier));
@@ -406,8 +584,10 @@ impl Plugin for NativePlugin {
                     self.check_target(origin, args.specifier, resolved.id.as_str())?;
                 }
                 if let Some(redirected) = self.uniwind_rule(ctx, importer, args, &resolved).await? {
+                    self.record(importer, args.specifier, &redirected.id);
                     return Ok(Some(redirected));
                 }
+                self.record(importer, args.specifier, resolved.id.as_str());
                 // Rolldown would resolve the request again from the importer, not from the app.
                 Ok(pinned.then(|| HookResolveIdOutput::from_resolved_id(resolved)))
             }
@@ -438,9 +618,22 @@ impl Plugin for NativePlugin {
         }
     }
 
-    async fn load(&self, _ctx: SharedLoadPluginContext, args: &HookLoadArgs<'_>) -> HookLoadReturn {
+    async fn load(&self, ctx: SharedLoadPluginContext, args: &HookLoadArgs<'_>) -> HookLoadReturn {
+        self.loaded.lock().unwrap_or_else(PoisonError::into_inner).insert(args.id.to_string());
         if args.id == ENTRY_RESOLVED {
-            return Ok(Some(HookLoadOutput { code: self.entry_code.clone().into(), ..Default::default() }));
+            let code = self.entry_code.lock().unwrap_or_else(PoisonError::into_inner).clone();
+            return Ok(Some(HookLoadOutput { code: code.into(), ..Default::default() }));
+        }
+        if args.id == HMR_CLIENT_STUB {
+            return Ok(Some(HookLoadOutput { code: hmr_client_stub().into(), ..Default::default() }));
+        }
+        if args.id == dev_stubs::SHELL_RESOLVED && matches!(self.mode, NativeMode::Dev { .. }) {
+            return Ok(Some(HookLoadOutput { code: dev_stubs::SHELL.into(), ..Default::default() }));
+        }
+        if args.id == NATIVE_PREAMBLE_RESOLVED
+            && let Some(runtime) = &self.refresh_runtime
+        {
+            return Ok(Some(HookLoadOutput { code: native_preamble_module(runtime).into(), ..Default::default() }));
         }
         if args.id.starts_with('\0') {
             return Ok(None);
@@ -461,14 +654,14 @@ impl Plugin for NativePlugin {
         // Native has no stylesheet: uniwind's CSS entry is its native style module, and any other CSS file is an empty
         // module (uniwind's Metro transformer, `transformer.ts` 58-76).
         if ext == "css" {
-            let code = self.css_module(Path::new(file)).await?;
+            let code = self.css_module(&ctx, Path::new(file)).await?;
             return Ok(Some(HookLoadOutput { code: code.into(), module_type: Some(ModuleType::Js), ..Default::default() }));
         }
         // An asset registers itself with React Native's asset registry, as Metro's asset module does.
         if is_native_asset_extension(&ext) {
             return match assets::asset_module(&self.app, Path::new(file), self.platform) {
                 Ok((code, asset)) => {
-                    self.assets.lock().unwrap_or_else(PoisonError::into_inner).push(asset);
+                    self.assets.lock().unwrap_or_else(PoisonError::into_inner).push((args.id.to_string(), asset));
                     Ok(Some(HookLoadOutput { code: code.into(), module_type: Some(ModuleType::Js), ..Default::default() }))
                 }
                 Err(error) => Err(self.fail(display(&self.app, Path::new(file)), error)),
@@ -482,6 +675,7 @@ impl Plugin for NativePlugin {
     /// [`source_transforms`]: React Compiler on app and package source, the view-config codegen of a spec, then
     /// the Flow strip or else the worklets transform.
     async fn transform(&self, _ctx: SharedTransformPluginContext, args: &HookTransformArgs<'_>) -> HookTransformReturn {
+        self.transformed.lock().unwrap_or_else(PoisonError::into_inner).insert(crate::resolve::relative(&self.app, Path::new(args.id)));
         // iOS: One's analysis reads the source, and One's member rewrite gives the module that the next steps read.
         let rewritten = self.link_scan.as_ref().and_then(|scan| scan.module(args.id, args.code));
         let source = rewritten.as_deref().unwrap_or(args.code);
@@ -501,11 +695,38 @@ impl Plugin for NativePlugin {
         if self.worklets_version.is_none() && is_worklets_package_code(args.id) {
             return Err(self.fail(file(), worklets_missing(&self.app, file())));
         }
-        match source_transforms(self.react_compiler.as_deref(), args.id, code, self.worklets_version.as_deref(), file) {
-            Ok(Some(code)) => Ok(Some(HookTransformOutput { code: Some(code), ..Default::default() })),
-            Ok(None) => Ok(patched.or(rewritten).map(|code| HookTransformOutput { code: Some(code), ..Default::default() })),
-            Err(error) => Err(self.fail(file(), error)),
-        }
+        // With maps (dev mode, stage 3) the steps also give the joined map of React Compiler and the SWC steps; the
+        // text is the same. One's dependency patches give no map: they change files of `node_modules` only.
+        let transformed = if self.maps {
+            match source_transforms_mapped(self.react_compiler.as_deref(), args.id, code, self.worklets_version.as_deref(), file) {
+                Ok(Some(stepped)) => Some(stepped),
+                Ok(None) => patched.or_else(|| rewritten.clone()).map(|code| Stepped { code, map: None }),
+                Err(error) => return Err(self.fail(file(), error)),
+            }
+        } else {
+            match source_transforms(self.react_compiler.as_deref(), args.id, code, self.worklets_version.as_deref(), file) {
+                Ok(Some(code)) => Some(Stepped { code, map: None }),
+                Ok(None) => patched.or_else(|| rewritten.clone()).map(|code| Stepped { code, map: None }),
+                Err(error) => return Err(self.fail(file(), error)),
+            }
+        };
+        // The dev footer goes last, after the compiler step and the SWC steps, so that it is the last statement before
+        // the registrations of the refresh transform (5d fact F3). It follows the last line, so no position moves.
+        let footer = self.refresh_runtime.is_some() && crate::react_compiler::is_source(&self.app, &self.sources, args.id);
+        let map = |map: Option<maps::Map>| map.map_or(HookTransformOutputMap::Omitted, Into::into);
+        Ok(match (transformed, footer) {
+            (Some(stepped), false) => Some(HookTransformOutput { code: Some(stepped.code), map: map(stepped.map), ..Default::default() }),
+            (None, false) => None,
+            (Some(stepped), true) => {
+                Some(HookTransformOutput { code: Some(format!("{}{FOOTER}", stepped.code)), map: map(stepped.map), ..Default::default() })
+            }
+            // `map: null` (not an omitted map): the module keeps its mappings (5d fact U9).
+            (None, true) => Some(HookTransformOutput {
+                code: Some(format!("{}{FOOTER}", source)),
+                map: HookTransformOutputMap::Null,
+                ..Default::default()
+            }),
+        })
     }
 
     /// iOS: One's rule for the SDK frameworks of the link set, on the output chunk and the module graph.
@@ -524,16 +745,40 @@ impl Plugin for NativePlugin {
         Ok(())
     }
 
-    /// Lowers block scoping in the one chunk, always: Hermes gives a loop one binding for all its turns.
+    /// Lowers block scoping in the one chunk of a production build: Hermes gives a loop one binding for all its turns.
+    /// A dev build does not lower here: the dev engine lowers the chunk at a bundle request and each patch when it is
+    /// made (`dev::lower`).
     async fn render_chunk(&self, _ctx: &PluginContext, args: &HookRenderChunkArgs<'_>) -> HookRenderChunkReturn {
+        if matches!(self.mode, NativeMode::Dev { .. }) {
+            return Ok(None);
+        }
         match swc::lower_block_scoping(&args.code, self.minify) {
             Ok(code) => Ok(Some(HookRenderChunkOutput { code, map: Default::default() })),
             Err(error) => Err(self.fail(String::new(), error)),
         }
     }
 
+    /// In dev mode: the module's top-level `await`, by Rolldown's own flag of the parse (not by the shape of the dev
+    /// text, which gives such a module an `async` initializer). Each parse sets or clears the mark of its module.
+    async fn module_parsed(&self, _ctx: &PluginContext, info: Arc<ModuleInfo>, module: &NormalModule) -> HookNoopReturn {
+        if matches!(self.mode, NativeMode::Dev { .. }) {
+            let mut marked = self.top_level_await.lock().unwrap_or_else(PoisonError::into_inner);
+            if module.ecma_view.ast_usage.contains(EcmaModuleAstUsage::TopLevelAwait) {
+                marked.insert(info.id.to_string(), module.ecma_view.source.to_string());
+            } else {
+                marked.remove(info.id.as_str());
+            }
+        }
+        Ok(())
+    }
+
     fn register_hook_usage(&self) -> HookUsage {
-        HookUsage::ResolveId | HookUsage::Load | HookUsage::Transform | HookUsage::RenderChunk | HookUsage::GenerateBundle
+        HookUsage::ResolveId
+            | HookUsage::Load
+            | HookUsage::Transform
+            | HookUsage::RenderChunk
+            | HookUsage::ModuleParsed
+            | HookUsage::GenerateBundle
     }
 }
 
@@ -572,7 +817,8 @@ fn scaled_asset(importer: &str, specifier: &str) -> Option<String> {
 struct NativeInputs<'a> {
     app: &'a Path,
     options: &'a NativeOptions,
-    entry_code: &'a str,
+    /// The source of the entry, shared with the plugin: a full build of dev mode replaces it.
+    entry_code: &'a Arc<Mutex<String>>,
     tsconfig: Option<&'a Tsconfig>,
     defines: &'a [(String, String)],
     worklets_version: Option<&'a str>,
@@ -583,9 +829,61 @@ struct NativeInputs<'a> {
     react_compiler: Setting,
     /// The React Compiler cache of the build, for both bundle runs.
     cache: Option<&'a Arc<Cache>>,
+    mode: NativeMode,
+    /// In dev mode with Fast Refresh: the `runtime.js` of `react-refresh` that the native preamble imports
+    /// (`dev_stubs::native_refresh_runtime`). `None`: no preamble and no dev footer.
+    refresh_runtime: Option<&'a Path>,
+    /// Whether the build makes source maps (dev mode, `NativeDevOptions::maps`; stage 3). Production makes none.
+    maps: bool,
     /// One's catalog of iOS feature groups, its SDK manifest and the directories of One's package, for an iOS build
-    /// whose One has a catalog: each bundle run reads its modules.
+    /// whose One has a catalog: each bundle run reads its modules. A dev build has none.
     link_files: Option<&'a link_set::OneLinkFiles>,
+}
+
+/// The plugin of one bundle run, or of one dev engine, with `findings` as its shared state and `step` as its React
+/// Compiler step.
+///
+/// # Errors
+///
+/// The error of `react_compiler::source_packages`.
+fn plugin(
+    inputs: &NativeInputs<'_>,
+    step: Option<Arc<Step>>,
+    findings: &Findings,
+    link_scan: Option<Arc<link_set::LinkScan>>,
+) -> Result<NativePlugin, BuildError> {
+    let app = inputs.app;
+    // Only the dev footer reads the package roots of the app.
+    let sources = if inputs.refresh_runtime.is_some() { crate::react_compiler::source_packages(app)? } else { BTreeMap::new() };
+    Ok(NativePlugin {
+        sources,
+        refresh_runtime: inputs.refresh_runtime.map(Path::to_path_buf),
+        maps: inputs.maps,
+        app: app.to_path_buf(),
+        platform: inputs.options.platform,
+        minify: inputs.options.minify,
+        mode: inputs.mode,
+        transformed: findings.transformed.clone(),
+        loaded: findings.loaded.clone(),
+        assets: findings.assets.clone(),
+        resolved: findings.resolved.clone(),
+        top_level_await: findings.top_level_await.clone(),
+        server_code: crate::server_module::ServerCode::load(app),
+        entry_code: inputs.entry_code.clone(),
+        tsconfig: inputs.tsconfig.cloned(),
+        errors: findings.errors.clone(),
+        refused: findings.refused.clone(),
+        unresolved: findings.unresolved.clone(),
+        defined: DefinedNames::of(inputs.defines),
+        env_report: findings.env_report.clone(),
+        worklets_version: inputs.worklets_version.map(String::from),
+        uniwind: inputs.uniwind.cloned(),
+        css_entries: inputs.css_entries.clone(),
+        styles: inputs.styles.clone(),
+        resolutions: inputs.resolutions.clone(),
+        react_compiler: step,
+        link_scan,
+    })
 }
 
 /// The transforms of the native build on the source of the module `id` (after One's patches and the env scan),
@@ -696,6 +994,49 @@ fn native_transforms(file: &str, code: &str, is_spec: bool, flow: bool, worklets
     }
 }
 
+/// [`native_transforms`] with the map of the steps (dev mode with maps, stage 3). The text is the same.
+fn native_transforms_mapped(file: &str, code: &str, is_spec: bool, flow: bool, worklets: Option<&str>) -> Result<Stepped, BuildError> {
+    match (is_spec, flow, worklets) {
+        (true, true, _) => swc::codegen_and_strip_flow_mapped(file, code),
+        (true, false, None) => swc::codegen_mapped(file, code),
+        (true, false, Some(version)) => {
+            let spec = swc::codegen_mapped(file, code)?;
+            let worklets = swc::worklets_mapped(file, &spec.code, version)?;
+            Ok(Stepped { map: maps::join(spec.map.as_ref(), worklets.map.as_ref()), code: worklets.code })
+        }
+        (false, true, _) => swc::strip_flow_mapped(file, code),
+        (false, false, Some(version)) => swc::worklets_mapped(file, code, version),
+        (false, false, None) => Ok(Stepped { code: code.to_string(), map: None }),
+    }
+}
+
+/// [`source_transforms`] with the joined map of React Compiler and the SWC steps (dev mode with maps). `None`: no
+/// step changed the module.
+///
+/// # Errors
+///
+/// As [`source_transforms`].
+fn source_transforms_mapped(
+    step: Option<&Step>,
+    id: &str,
+    code: &str,
+    worklets_version: Option<&str>,
+    file: impl FnOnce() -> String,
+) -> Result<Option<Stepped>, BuildError> {
+    let file = std::cell::LazyCell::new(file);
+    let compiled = compile(step, id, code, worklets_version, || file.clone())?;
+    let code = compiled.as_ref().map_or(code, |module| module.code.as_str());
+    let is_spec = swc::is_codegen_spec(id, code);
+    let flow = is_flow_module(id, code);
+    let worklets = worklets_version.filter(|_| !flow && swc::needs_worklets(id, code));
+    if !is_spec && !flow && worklets.is_none() {
+        return Ok(compiled.map(|module| Stepped { code: module.code, map: module.map }));
+    }
+    let stepped = native_transforms_mapped(&file, code, is_spec, flow, worklets)?;
+    let compiler_map = compiled.and_then(|module| module.map);
+    Ok(Some(Stepped { map: maps::join(compiler_map.as_ref(), stepped.map.as_ref()), code: stepped.code }))
+}
+
 /// The name under which the bundle registers the app (`ONE_APP_NAME`, read by One's `createApp`). The native
 /// binary starts the component of its module name, which One's `prebuild` takes from `native.app.name` in
 /// `vite.config.ts`; Ferrobase does not read that file, so an app gives the same name in `package.json` as
@@ -786,8 +1127,47 @@ fn worklets_missing(app: &Path, file: String) -> BuildError {
 }
 
 /// The Rolldown options of a native build. `shim` turns a missing export into `undefined`.
+///
+/// In dev mode: no minify (the names stay), the development JSX transform (`dev::preamble::jsx_options`), Rolldown's
+/// dev mode with its runtime and the incremental build. The routes are not lazy and the code is not split (spec 8):
+/// the build is one chunk with each route, as in production.
 fn bundler_options(inputs: &NativeInputs<'_>, shim: bool) -> BundlerOptions {
-    let NativeInputs { app, options, tsconfig, defines, .. } = *inputs;
+    let production = production_options(inputs, shim);
+    match inputs.mode {
+        NativeMode::Production => production,
+        NativeMode::Dev { fast_refresh } => BundlerOptions {
+            // Rolldown's dev mode builds only the ESM form (fact N2); `dev::lower` makes the text that Hermes runs.
+            format: Some(OutputFormat::Esm),
+            // Dead code only, with no other minify step: the define of `NODE_ENV` then drops the production builds of
+            // React (their `require` is in a branch that is never taken), and each name stays.
+            minify: Some(RawMinifyOptions::DeadCodeEliminationOnly),
+            // The intro keeps the notice as its first line: no SWC pass prints the chunk in the build.
+            post_banner: None,
+            keep_names: Some(true),
+            // Stage 3: a map of the chunk and of each patch, with the source names of the web build (relative to the
+            // app; a linked package by its label), so that no name is absolute.
+            sourcemap: inputs.maps.then_some(SourceMapType::File),
+            sourcemap_path_transform: inputs.maps.then(|| crate::web::map_path_transform(inputs.app)),
+            transform: Some(BundlerTransformOptions {
+                jsx: Some(Either::Right(crate::dev::preamble::jsx_options(fast_refresh))),
+                ..production.transform.clone().unwrap_or_default()
+            }),
+            experimental: Some(ExperimentalOptions {
+                incremental_build: Some(true),
+                dev_mode: Some(DevModeOptions {
+                    implement: Some(crate::dev::DEV_RUNTIME.to_string()),
+                    lazy: Some(false),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..production
+        },
+    }
+}
+
+fn production_options(inputs: &NativeInputs<'_>, shim: bool) -> BundlerOptions {
+    let NativeInputs { app, options, tsconfig, defines, mode, .. } = *inputs;
     BundlerOptions {
         input: Some(vec![InputItem { name: Some("main".into()), import: ENTRY.into() }]),
         cwd: Some(app.to_path_buf()),
@@ -795,10 +1175,10 @@ fn bundler_options(inputs: &NativeInputs<'_>, shim: bool) -> BundlerOptions {
         format: Some(OutputFormat::Iife),
         shim_missing_exports: Some(shim),
         code_splitting: Some(rolldown::CodeSplittingMode::Bool(false)),
-        intro: Some(rolldown::AddonOutputOption::String(Some(PRELUDE.replace("__PLATFORM__", options.platform.as_str())))),
+        intro: Some(rolldown::AddonOutputOption::String(Some(prelude(options.platform, mode)))),
         // The prelude's first line is vxrn's notice. The SWC pass of `render_chunk` prints no comment;
         // the post-banner is added after that pass and after minification, so the notice is the bundle's first line.
-        post_banner: Some(rolldown::AddonOutputOption::String(PRELUDE.lines().next().map(String::from))),
+        post_banner: Some(rolldown::AddonOutputOption::String(Some(notice(NativeMode::Production).to_string()))),
         minify: Some(RawMinifyOptions::Bool(options.minify)),
         keep_names: Some(!options.minify),
         define: Some(defines.iter().cloned().collect()),
@@ -842,33 +1222,9 @@ async fn run(
         Setting::On => Ok(Arc::new(Step::new(app, false, Build::Native, inputs.cache.cloned())?.watched(&inputs.options.watch))),
         Setting::Off(state) => Err(state),
     };
-    let errors = Arc::new(Mutex::new(Vec::new()));
-    let refused = Arc::new(Mutex::new(Vec::new()));
-    let unresolved = Arc::new(Mutex::new(Vec::new()));
-    let env_report = Arc::new(Mutex::new(EnvReport::default()));
-    let assets = Arc::new(Mutex::new(Vec::new()));
+    let findings = Findings::default();
     let link_scan = inputs.link_files.map(|files| Arc::new(link_set::LinkScan::new(files.clone())));
-    let plugin = Pluginable::new(NativePlugin {
-        app: app.to_path_buf(),
-        platform: inputs.options.platform,
-        minify: inputs.options.minify,
-        assets: assets.clone(),
-        server_code: crate::server_module::ServerCode::load(app),
-        entry_code: inputs.entry_code.to_string(),
-        tsconfig: inputs.tsconfig.cloned(),
-        errors: errors.clone(),
-        refused: refused.clone(),
-        unresolved: unresolved.clone(),
-        defined: DefinedNames::of(inputs.defines),
-        env_report: env_report.clone(),
-        worklets_version: inputs.worklets_version.map(String::from),
-        uniwind: inputs.uniwind.cloned(),
-        css_entries: inputs.css_entries.clone(),
-        styles: inputs.styles.clone(),
-        resolutions: inputs.resolutions.clone(),
-        react_compiler: step.as_ref().ok().cloned(),
-        link_scan: link_scan.clone(),
-    });
+    let plugin = Pluginable::new(plugin(inputs, step.as_ref().ok().cloned(), &findings, link_scan.clone())?);
     let plugins = vec![Arc::new(plugin)];
     #[cfg(feature = "test-support")]
     let plugins = plugins.into_iter().chain(crate::module_order::plugin()).collect();
@@ -880,29 +1236,11 @@ async fn run(
         Err(state) => (off_report(state), Vec::new()),
     };
     collected.bundle_run(report.clone(), react_compiler_warnings);
-    let mut refused = take(&refused);
-    refused.sort();
-    if let Some((importer, import)) = refused.into_iter().next() {
-        return Err(BuildError::ServerCodeImported { importer, import });
-    }
-    let mut errors = take(&errors);
-    errors.sort_by(|a, b| a.0.cmp(&b.0));
-    if let Some((_, error)) = errors.into_iter().next() {
+    if let Some(error) = findings.take_error() {
         return Err(error);
     }
-    let env_report = take(&env_report);
-    if let Some(error) = env_report.error() {
-        return Err(error);
-    }
-    let mut unresolved = take(&unresolved);
-    if !unresolved.is_empty() {
-        unresolved.sort_by(|a, b| (&a.file, a.line, a.column, &a.message).cmp(&(&b.file, b.line, b.column, &b.message)));
-        unresolved.dedup();
-        return Err(BuildError::Native(unresolved));
-    }
-    let mut assets: Vec<NativeAsset> = take(&assets);
-    assets.sort_by(|a, b| (&a.dir, &a.name, &a.kind, &a.files).cmp(&(&b.dir, &b.name, &b.kind, &b.files)));
-    assets.dedup();
+    let env_report = take(&findings.env_report);
+    let assets = findings.take_assets();
     Ok(match result {
         Ok(output) => Ok(Bundled {
             output,
@@ -957,7 +1295,7 @@ pub(crate) async fn bundle_native(
     let public = PublicEnv::load(app, &options.env, EnvMode::Production)?;
     let (native_name, name_warning) = native_app_name(app)?;
     let defines = client_defines(target, &native_name, &public, EnvMode::Production);
-    let entry_code = entry_module(&scan.routes);
+    let entry_code = Arc::new(Mutex::new(entry_module(&scan.routes, NativeMode::Production)));
     let worklets_version = worklets_version(app)?;
     let uniwind = Uniwind::detect(app)?;
     // One's files of the iOS link set are read before the bundle, so a bad file fails first.
@@ -983,6 +1321,9 @@ pub(crate) async fn bundle_native(
         resolutions: &resolutions,
         react_compiler,
         cache: cache.as_ref(),
+        mode: NativeMode::Production,
+        refresh_runtime: None,
+        maps: false,
         link_files: link_files.as_ref(),
     };
     let bundled = match run(&inputs, false, collected).await? {
@@ -1094,6 +1435,35 @@ mod tests {
         assert_eq!(error.code(), "native_app_name");
         assert!(error.to_string().starts_with("package.json: not valid JSON"), "{error}");
         assert!(!error.to_string().contains(&app.display().to_string()), "no absolute path: {error}");
+    }
+
+    /// A production bundle keeps vxrn's values; a dev bundle has the development values, then phase 1 of the native
+    /// shell and the marker of the module scope as its last line.
+    #[test]
+    fn the_prelude_has_the_values_of_its_mode() {
+        let production = prelude(Platform::Ios, NativeMode::Production);
+        assert!(production.contains("globalThis.__DEV__ = false;\n") && production.contains("process.env.NODE_ENV = \"production\";\n"));
+        assert!(!production.contains("__ferrobase_dev__") && !production.contains(swc::MODULE_SCOPE_MARKER));
+        let dev = prelude(Platform::Android, NativeMode::Dev { fast_refresh: false });
+        assert!(dev.contains("globalThis.__DEV__ = true;\n") && dev.contains("process.env.NODE_ENV = \"development\";\n"));
+        assert!(dev.contains("process.env.ONE_PLATFORM = \"android\";"));
+        assert!(dev.contains(dev_stubs::SHELL_HEAD));
+        assert_eq!(dev.trim_end().lines().last(), Some(swc::MODULE_SCOPE_MARKER));
+        for text in [&production, &dev] {
+            assert!(!text.contains("__DEV_VALUE__") && !text.contains("__NODE_ENV_VALUE__") && !text.contains("__PLATFORM__"));
+        }
+    }
+
+    /// The ruling of 2026-12-11: the notice line of a dev bundle says development values; production is unchanged.
+    #[test]
+    fn the_notice_line_names_the_values_of_its_mode() {
+        let production = "// Copied from vxrn 2.24.0 src/runtime/native-prelude.ts (MIT), production values.";
+        let dev = "// Copied from vxrn 2.24.0 src/runtime/native-prelude.ts (MIT), development values.";
+        assert_eq!(notice(NativeMode::Production), production);
+        assert_eq!(notice(NativeMode::Dev { fast_refresh: true }), dev);
+        assert_eq!(prelude(Platform::Ios, NativeMode::Production).lines().next(), Some(production));
+        assert_eq!(prelude(Platform::Ios, NativeMode::Dev { fast_refresh: false }).lines().next(), Some(dev));
+        assert_eq!(prelude(Platform::Ios, NativeMode::Dev { fast_refresh: false }).matches("Copied from vxrn").count(), 1);
     }
 
     #[test]

@@ -1,12 +1,23 @@
 //! The dev socket (`docs/specs/2026-12-07-build-5d-web-dev-design.md`, section 13): `hello`, the frames of a page, the
 //! limits, and the checks of an upgrade. Each test serves `Clients::upgrade` on a port of its own and waits on frames
 //! and events, never on time (`HANG_GUARD` is a failure, not a wait).
-use std::sync::Arc;
+use std::{net::SocketAddr, sync::Arc};
 
-use axum::{Router, extract::WebSocketUpgrade, http::HeaderMap, routing::get};
+use axum::{
+    Router,
+    extract::{ConnectInfo, WebSocketUpgrade},
+    http::HeaderMap,
+    routing::get,
+};
 use ferrobase::dev::clients::{CLOSE_BEHIND, ClientEvent, Clients, PAGE_QUEUE, PageState};
-use ferrobase::dev::frames::{ErrorBody, ErrorKind, MAX_CLIENT_FRAME, MAX_DEV_SOCKETS, PageError, ServerFrame};
+use ferrobase::dev::frames::{
+    ClientPlatform, ErrorBody, ErrorKind, MAX_CLIENT_FRAME, MAX_DEV_SOCKETS, MAX_LOG_MESSAGE, PageError, ServerFrame,
+};
+use ferrobase::dev::guard::Lists;
+use ferrobase::dev::native_log::LOG_LINES_PER_WINDOW;
 use ferrobase::dev::rules::Action;
+use ferrobase::dev::secret::SessionSecret;
+use ferrobase::test_log::Capture;
 use ferrobase_build::Diagnostic;
 use ferrobase_sync::test_support::HANG_GUARD;
 use futures_util::{SinkExt, StreamExt};
@@ -32,16 +43,19 @@ impl Server {
     async fn start() -> Server {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        let (clients, events) = Clients::new(SESSION.to_string(), port);
+        let secret = Arc::new(SessionSecret::new().unwrap());
+        let (clients, events) = Clients::new(SESSION.to_string(), secret);
         let handler = clients.clone();
+        let lists = Arc::new(Lists::loopback(port, false));
         let router = Router::new().route(
             "/__ferrobase/dev/ws",
-            get(move |headers: HeaderMap, upgrade: WebSocketUpgrade| {
+            get(move |ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: HeaderMap, upgrade: WebSocketUpgrade| {
                 let clients = handler.clone();
-                async move { clients.upgrade(headers, upgrade).await }
+                let lists = lists.clone();
+                async move { clients.upgrade(&lists, headers, peer.ip(), upgrade).await }
             }),
         );
-        tokio::spawn(async move { axum::serve(listener, router).await });
+        tokio::spawn(async move { axum::serve(listener, router.into_make_service_with_connect_info::<SocketAddr>()).await });
         Server { port, clients, events }
     }
 
@@ -72,7 +86,7 @@ impl Server {
         socket.hello(client, SESSION, 1).await;
         assert_eq!(socket.next().await, json!({"t": "ready", "build": 1}));
         match self.event().await {
-            ClientEvent::Joined { client: joined } => assert_eq!(joined, client),
+            ClientEvent::Joined { client: joined, .. } => assert_eq!(joined, client),
             other => panic!("not Joined: {other:?}"),
         }
         socket
@@ -128,7 +142,7 @@ impl DevSocket {
 fn build_error() -> ErrorBody {
     ErrorBody {
         kind: ErrorKind::Build,
-        errors: vec![PageError { diagnostic: Diagnostic::new("syntax_error", "Unexpected token"), source: Vec::new() }],
+        errors: vec![PageError { diagnostic: Diagnostic::new("syntax_error", "Unexpected token"), source: Vec::new(), frame: None }],
     }
 }
 
@@ -141,7 +155,7 @@ async fn a_hello_of_the_current_build_is_registered_and_gets_ready() {
     // A closed socket is a page that is gone: the loop removes it from the engine (`remove_client`).
     drop(socket);
     match server.event().await {
-        ClientEvent::Gone { client, left } => assert_eq!((client.as_str(), left), (PAGE_A, false)),
+        ClientEvent::Gone { client, left, .. } => assert_eq!((client.as_str(), left), (PAGE_A, false)),
         other => panic!("not Gone: {other:?}"),
     }
     assert!(server.clients.ids().is_empty());
@@ -157,7 +171,7 @@ async fn a_close_with_going_away_is_a_page_that_left() {
         let mut socket = server.joined(page).await;
         socket.socket.close(Some(CloseFrame { code, reason: "".into() })).await.unwrap();
         match server.event().await {
-            ClientEvent::Gone { client, left: gone_left } => assert_eq!((client.as_str(), gone_left), (page, left), "{code}"),
+            ClientEvent::Gone { client, left: gone_left, .. } => assert_eq!((client.as_str(), gone_left), (page, left), "{code}"),
             other => panic!("not Gone: {other:?}"),
         }
     }
@@ -166,7 +180,7 @@ async fn a_close_with_going_away_is_a_page_that_left() {
 #[tokio::test]
 async fn a_ready_frame_has_the_current_error() {
     let server = Server::start().await;
-    server.clients.set_state(PageState { build: 1, error: Some(build_error()), route_errors: Default::default() });
+    server.clients.set_state(ClientPlatform::Web, PageState { build: 1, error: Some(build_error()), route_errors: Default::default() });
     let mut socket = server.socket().await;
     socket.hello(PAGE_A, SESSION, 1).await;
     let ready = socket.next().await;
@@ -178,7 +192,7 @@ async fn a_ready_frame_has_the_current_error() {
 #[tokio::test]
 async fn a_hello_with_an_old_build_gets_reload() {
     let mut server = Server::start().await;
-    server.clients.set_state(PageState { build: 5, error: None, route_errors: Default::default() });
+    server.clients.set_state(ClientPlatform::Web, PageState { build: 5, error: None, route_errors: Default::default() });
     let mut old = server.socket().await;
     old.hello(PAGE_A, SESSION, 3).await;
     assert_eq!(old.next().await, json!({"t": "reload", "build": 5, "reason": "another build"}));
@@ -187,7 +201,7 @@ async fn a_hello_with_an_old_build_gets_reload() {
     good.hello(PAGE_B, SESSION, 5).await;
     assert_eq!(good.next().await, json!({"t": "ready", "build": 5}));
     match server.event().await {
-        ClientEvent::Joined { client } => assert_eq!(client, PAGE_B),
+        ClientEvent::Joined { client, .. } => assert_eq!(client, PAGE_B),
         other => panic!("not the Joined of the good page: {other:?}"),
     }
     assert_eq!(server.clients.ids(), [PAGE_B]);
@@ -209,14 +223,119 @@ async fn delivered_and_applied_reach_the_loop() {
     let mut socket = server.joined(PAGE_A).await;
     socket.send(json!({"t": "delivered", "file": "hmr_patch_1.js"})).await;
     match server.event().await {
-        ClientEvent::Delivered { client, file } => assert_eq!((client.as_str(), file.as_str()), (PAGE_A, "hmr_patch_1.js")),
+        ClientEvent::Delivered { client, file, .. } => assert_eq!((client.as_str(), file.as_str()), (PAGE_A, "hmr_patch_1.js")),
         other => panic!("not Delivered: {other:?}"),
     }
     socket.send(json!({"t": "applied", "build": 2, "result": "refresh"})).await;
     match server.event().await {
-        ClientEvent::Applied { client, build, result } => assert_eq!((client.as_str(), build, result), (PAGE_A, 2, Action::Refresh)),
+        ClientEvent::Applied { client, build, result, .. } => assert_eq!((client.as_str(), build, result), (PAGE_A, 2, Action::Refresh)),
         other => panic!("not Applied: {other:?}"),
     }
+}
+
+/// Review 13, item 2: a `log` frame is text of the app. One that does not parse (a lone surrogate, a level that is not
+/// known, a message over the limit) is dropped with one warn line, and the socket stays open; a good one too stays open.
+#[tokio::test]
+async fn a_log_frame_that_does_not_parse_is_dropped_and_the_socket_stays_open() {
+    let mut server = Server::start().await;
+    let mut socket = server.joined(PAGE_A).await;
+    let long = "a".repeat(MAX_LOG_MESSAGE + 1);
+    for text in [
+        r#"{"t":"log","level":"log","message":"\ud83d"}"#.to_string(),
+        r#"{"t":"log","level":"trace","message":"m"}"#.to_string(),
+        json!({"t": "log", "level": "log", "message": long}).to_string(),
+        json!({"t": "log", "level": "warn", "message": "good"}).to_string(),
+    ] {
+        socket.send_text(text).await;
+    }
+    socket.send(json!({"t": "delivered", "file": "hmr_patch_1.js"})).await;
+    match server.event().await {
+        ClientEvent::Log { message, .. } => assert_eq!(message, "good"),
+        other => panic!("not the Log of the good frame: {other:?}"),
+    }
+    match server.event().await {
+        ClientEvent::Delivered { file, .. } => assert_eq!(file, "hmr_patch_1.js"),
+        other => panic!("not Delivered: {other:?}"),
+    }
+    assert_eq!(server.clients.ids(), [PAGE_A]);
+}
+
+/// Review 14, item 1: the line of a `log` frame that does not parse is a fixed text, with no text of the frame or of the
+/// parser: a frame cannot put a line end, an escape or a bidi control on stderr (the reviewer's frames).
+#[tokio::test]
+async fn the_line_of_a_log_frame_that_does_not_parse_has_no_text_of_the_frame() {
+    let capture = Capture::start();
+    let mut server = Server::start().await;
+    let mut socket = server.joined(PAGE_A).await;
+    for text in [
+        "{\"t\":\"log\",\"level\":\"x\\nFAKE: second line \\u001b[31mred\",\"message\":\"m\"}",
+        "{\"t\":\"log\",\"level\":\"log\",\"message\":\"m\",\"x\\u001b]0;title\\u0007\\n\\u202eevil\":1}",
+        "{\"t\":\"log\",\"level\":\"log\",\"message\":\"\\ud800\"}",
+        "{\"t\":\"log\",\"level\":\"log\"}",
+        "{\"t\":\"log\",\"level\":\"log\",\"message\":7}",
+    ] {
+        socket.send_text(text.to_string()).await;
+    }
+    socket.send(json!({"t": "delivered", "file": "hmr_patch_1.js"})).await;
+    match server.event().await {
+        ClientEvent::Delivered { file, .. } => assert_eq!(file, "hmr_patch_1.js"),
+        other => panic!("not Delivered: {other:?}"),
+    }
+    let log = capture.text();
+    let lines: Vec<&str> = log.lines().filter(|line| line.contains("does not parse")).collect();
+    assert_eq!(lines.len(), 5, "{log}");
+    for forbidden in ["FAKE", "\u{1b}", "\u{202e}", "evil", "title", "unknown", "expected"] {
+        assert!(!log.contains(forbidden), "{forbidden:?} in {log}");
+    }
+}
+
+/// The first bad-log-frame line of the server text: the reviewer's first frame.
+const BAD_LOG_FRAME: &str = "{\"t\":\"log\",\"level\":\"x\",\"message\":\"m\"}";
+
+/// A server and a page that sends `count` `log` frames that do not parse, then `delivered`; ends when the server took
+/// the `delivered` frame, so each line of the bad frames is written.
+async fn send_bad_log_frames(count: usize) {
+    let mut server = Server::start().await;
+    let mut socket = server.joined(PAGE_A).await;
+    for _ in 0..count {
+        socket.send_text(BAD_LOG_FRAME.to_string()).await;
+    }
+    socket.send(json!({"t": "delivered", "file": "hmr_patch_1.js"})).await;
+    match server.event().await {
+        ClientEvent::Delivered { file, .. } => assert_eq!(file, "hmr_patch_1.js"),
+        other => panic!("not Delivered: {other:?}"),
+    }
+}
+
+/// Review 15, item 2: the cause of the flaky test above. `tracing` caches the interest of a call site at its first hit.
+/// While only one subscriber is registered (a scoped capture of one test thread), that cache asks the default of the
+/// thread that hits the site first: a thread with no subscriber (another test) caches "never", and the capture then
+/// misses its own line. The order here is that of the parallel runs that failed: the capture starts, another thread
+/// hits the warn line, then the test's own thread. With a scoped subscriber (`set_default`) this test failed
+/// (`left: 0 right: 1`); the capture of `ferrobase::test_log` is one global subscriber.
+#[tokio::test]
+async fn a_warning_that_another_thread_hit_first_is_in_the_capture() {
+    let capture = Capture::start();
+    std::thread::spawn(|| tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(send_bad_log_frames(1)))
+        .join()
+        .unwrap();
+    send_bad_log_frames(1).await;
+    let log = capture.text();
+    assert_eq!(log.lines().filter(|line| line.contains("does not parse")).count(), 1, "{log}");
+}
+
+/// Review 15, item 2: the line of a `log` frame that does not parse counts in the rate limit of the `log` lines (at most
+/// 200 in one window of 1 s for a client). Twice the limit and more frames come within much less than 2 windows, so
+/// some lines are dropped; with no limit, each frame has its line.
+#[tokio::test]
+async fn the_lines_of_log_frames_that_do_not_parse_are_rate_limited() {
+    let capture = Capture::start();
+    let frames = 2 * LOG_LINES_PER_WINDOW as usize + 10;
+    send_bad_log_frames(frames).await;
+    let log = capture.text();
+    let lines = log.lines().filter(|line| line.contains("does not parse")).count();
+    assert!(lines > 0, "{log:.500}");
+    assert!(lines < frames, "each of the {frames} frames that do not parse has its line: the rate limit does not count them");
 }
 
 /// A socket that `refused` closes, and the page that it had joined is gone.

@@ -21,7 +21,7 @@ pub const DEV_FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../e2e/fi
 /// `node_modules` has a link to each entry of the example's, and `tailwindcss` of the uniwind fixture of the build crate
 /// (the stylesheet of the fixture has Tailwind). Returns the directory, the app (canonical) and the data directory.
 pub fn dev_copy() -> (tempfile::TempDir, PathBuf, PathBuf) {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = super::dev::private_tempdir();
     let app = dir.path().join("app");
     copy_dir(Path::new(DEV_FIXTURE), &app);
     let modules = app.join("node_modules");

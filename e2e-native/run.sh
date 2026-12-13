@@ -67,6 +67,10 @@ case "$PLATFORM" in
 esac
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
+# One device run at a time on this machine (lib/lock.sh): a held lock stops this run (code 75).
+# shellcheck source=lib/lock.sh
+source "$HERE/lib/lock.sh"
+device_lock "$PLATFORM" "$@"
 REPO="$(cd "$HERE/.." && pwd)"
 FIXTURE="$HERE/fixture"
 RUN="$HERE/out/run-$PLATFORM"
@@ -79,7 +83,9 @@ ERRORS='View config (not found|getter)|both static and native view config are mi
 # The build warnings that the fixture has on purpose or from a dependency; any other warning is a failed check.
 # lib/app-log.ts reads three names that this build does not set: FIXTURE_NOT_SET, and the two values of the bundles
 # of the flow `ota` (FERROBASE_PUBLIC_E2E_LABEL and FERROBASE_PUBLIC_E2E_FAIL).
+# app/dev.tsx (the dev lab of part 5e) reads FERROBASE_PUBLIC_E2E_TLS_PORT, which only `run-dev.sh` sets.
 EXPECTED_WARNINGS='eval node_modules/react-native-worklets/src/memory/valueUnpacker.native.ts
+env_not_public app/dev.tsx
 env_not_public lib/app-log.ts
 env_not_public lib/app-log.ts
 env_not_public lib/app-log.ts'
@@ -525,7 +531,7 @@ PREV_TIME=$(date '+%Y-%m-%d %H:%M:%S')
 runner_log "begin $NONCE" > /dev/null || fail_setup "cannot write the runner's begin marker to the device log"
 
 start_line() { # start_line <update id>: the start line of an embedded launch of that bundle (a regex)
-    echo "^\\[fixture\\] start updateId=$1 embedded=true runtimeVersion=$RV hbc=99 nonce=$NONCE label=undefined\$"
+    echo "^\\[fixture\\] start updateId=$1 embedded=true runtimeVersion=$RV hbc=99 at=[0-9]+ nonce=$NONCE label=undefined\$"
 }
 # The start line of a step that launches the app: of the installed copy (memo_steps changes it for memo-off).
 START_LINE=$(start_line "$UPDATE_ID")

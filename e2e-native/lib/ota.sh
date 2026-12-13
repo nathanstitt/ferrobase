@@ -26,7 +26,7 @@
 #  5. A check that steps ran, and the line `a whole ota run: <steps> steps and <checks> checks`.
 #
 # A step's start lines name the update: `[fixture] start updateId=<id> embedded=<true for E> runtimeVersion=<the
-# fingerprint> hbc=99 nonce=<the run's nonce> label=<the bundle>`.
+# fingerprint> hbc=99 at=<ms> nonce=<the run's nonce> label=<the bundle>`.
 
 EXPECTED_STEPS_OTA=19
 # 4 runner checks before the device, 150 of the 19 steps, 1 that steps ran.
@@ -229,7 +229,7 @@ print(index["channels"]["production"][sys.argv[1]][sys.argv[2]]["current"])' "$P
 start_of() {
     local embedded=false
     [ "$1" != E ] || embedded=true
-    echo "^\\[fixture\\] start updateId=${ID[$1]} embedded=$embedded runtimeVersion=$RV hbc=99 nonce=$NONCE label=$1\$"
+    echo "^\\[fixture\\] start updateId=${ID[$1]} embedded=$embedded runtimeVersion=$RV hbc=99 at=[0-9]+ nonce=$NONCE label=$1\$"
 }
 
 # state_is <text>: the last state line of the window is `[fixture-ota] state <text>` (and maybe more after a space).

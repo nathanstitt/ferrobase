@@ -12,7 +12,7 @@ export default function Second() {
         return { width: width.value }
     })
     return (
-        <View style={{ flex: 1, alignItems: 'center', justifyContent: 'center' }}>
+        <View nativeID="MARKER_SECOND" style={{ flex: 1, alignItems: 'center', justifyContent: 'center' }}>
             <Animated.View testID="second-box" style={[{ height: 40, backgroundColor: 'teal' }, style]} />
         </View>
     )

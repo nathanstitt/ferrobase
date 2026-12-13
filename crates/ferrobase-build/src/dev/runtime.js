@@ -312,7 +312,10 @@ class FerrobaseDevRuntime extends DevRuntime {
         // The modules that an update that threw left pending run again (rule 9): the walk starts from them too. The
         // changed ids go last, so the walk takes them first.
         const changed = changedIds.filter((id) => this.isExecuted(id) && !this.pending.has(id));
-        let starts = [...this.pending.keys(), ...changed];
+        // A style module (a CSS entry) goes last of all, so that the walk runs it first: the components that use its
+        // classes run after it, also when it is pending from an update that threw and this update names no CSS. The sort
+        // is stable: the other modules keep their order.
+        let starts = [...this.pending.keys(), ...changed].sort((a, b) => Number(a.endsWith('.css')) - Number(b.endsWith('.css')));
         if (starts.length === 0) {
             return 'none';
         }

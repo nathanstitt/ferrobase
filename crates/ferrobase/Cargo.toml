@@ -27,10 +27,13 @@ anyhow.workspace = true
 tokio.workspace = true
 axum.workspace = true
 clap.workspace = true
-# The stream of blocks of an asset answer below `/ota/v1` (`ota::http`).
+# The stream of blocks of an asset answer below `/ota/v1` (`ota::http`), and the body of the multipart bundle answer of
+# `ferrobase dev`.
 futures-util.workspace = true
 # The update store's `index.json` (`ota::store`) and the JSON events of `ferrobase dev`.
 serde.workspace = true
+# The source maps that `/symbolicate` reads (the version that `ferrobase-build` pins).
+oxc_sourcemap.workspace = true
 serde_json.workspace = true
 ferrobase-data = { path = "../ferrobase-data" }
 # The random session id of `ferrobase dev` (the version that `ferrobase-data` pins; no new crate).
@@ -55,13 +58,24 @@ rolldown_common.workspace = true
 rolldown_utils.workspace = true
 # The search for the directories that hold a `CACHEDIR.TAG` when the watcher starts.
 walkdir.workspace = true
+# Dev TLS: the development CA and the server certificates (`dev/ca.rs`).
+rcgen.workspace = true
+rustls-pki-types.workspace = true
+# The validity of the certificates of dev TLS (the version that `rcgen` uses).
+time.workspace = true
+# The read of the development CA: its end date and its public key (the version that `rcgen` uses; the tests also read
+# the extensions of a certificate with it).
+x509-parser.workspace = true
+# The HTTPS listener of `dev --tls` (`dev/tls.rs`): TLS 1.2 and 1.3 with the provider `ring`.
+rustls.workspace = true
+tokio-rustls.workspace = true
 # `ferrobase dev` sends each `/api/` request to the router of the auth service of the backend that runs (`oneshot`).
 # The version that axum uses (already in the lock).
 tower = { version = "0.5", default-features = false, features = ["util"] }
 
 # The peak resident size of the process for `ferrobase build`: a safe wrapper of `getrusage`, so that the
 # workspace's `unsafe_code = "forbid"` holds. Used on Unix only. `fs` and `user`: the umask and the owner of the data
-# directory (review 11, item 2).
+# directory (review 11, item 2); `user` is also the owner of the directory of the development CA.
 [target.'cfg(unix)'.dependencies]
 nix = { version = "=0.30.1", default-features = false, features = ["resource", "fs", "user"] }
 
@@ -70,6 +84,8 @@ rquickjs.workspace = true
 # The tests of the dev socket connect as a page does.
 tokio-tungstenite.workspace = true
 futures-util.workspace = true
+# A request to the router of the dev session with no listener (a request with no peer, a body read part by part).
+tower.workspace = true
 rolldown.workspace = true
 # Plain HTTP to the test server only. Its default features (TLS, gzip) would turn on other features of flate2,
 # which the build of Rolldown's resolver depends on: then a test build and a release build of `ferrobase` share no
@@ -90,6 +106,10 @@ ferrobase-build = { path = "../ferrobase-build", features = ["test-support"] }
 ferrobase-auth = { path = "../ferrobase-auth", features = ["test-support"] }
 # The hidden test flags of `serve` for `tests/serve.rs`, and the test hooks of the binary that the tests run.
 ferrobase = { path = ".", features = ["test-support"] }
+# The tests of the development CA verify a chain with the CA as the only trust anchor.
+rustls-webpki.workspace = true
+# The paused clock of tokio: the test of the handshake limit of the TLS listener (no wait on real time).
+tokio = { workspace = true, features = ["test-util"] }
 proptest.workspace = true
 
 # `tests/serve.rs` sends SIGTERM to the server (`nix::sys::signal::kill`).

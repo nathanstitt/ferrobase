@@ -25,7 +25,7 @@ pub mod schema_version;
 mod server_code_settings;
 mod static_files;
 #[cfg(feature = "test-support")]
-mod test_hooks;
+pub mod test_hooks;
 #[cfg(feature = "test-support")]
 pub mod test_log;
 pub mod types_command;
@@ -91,8 +91,11 @@ pub struct SyncSettings {
     pub max_connections_per_user: usize,
     /// The most sockets that the server closes at once (close frame or drain); one past it is dropped at once.
     pub max_closing_sockets: usize,
-    /// The origins that may open a socket, in addition to the local ones.
+    /// The origins that may open a socket, in addition to the local ones when `local_origins` is true.
     pub allowed_origins: Vec<AllowedOrigin>,
+    /// Whether `localhost`, `127.0.0.1` and `[::1]` with any port may open a socket (true by default; `ferrobase dev`
+    /// lists the origins of its listener in `allowed_origins` and turns this off).
+    pub local_origins: bool,
     /// The time between the WebSocket pings of the server. A test setting (`--ping-interval-ms`).
     pub ping_interval: Duration,
     /// The silence after which a connection closes. A test setting (`--idle-timeout-ms`).
@@ -109,6 +112,7 @@ impl Default for SyncSettings {
             max_connections_per_user: limits.max_connections_per_user,
             max_closing_sockets: limits.max_closing_sockets,
             allowed_origins: Vec::new(),
+            local_origins: true,
             ping_interval: limits.ping_interval,
             idle_timeout: limits.idle_timeout,
             aggregate_interval: limits.aggregate_interval,

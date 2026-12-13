@@ -1,0 +1,32 @@
+# The flow helper of e2e-native/run-dev.sh, in two parts: a change of a module that is no component is a Fast Refresh.
+# before: open the dev lab, tap the counter two times.
+# after: the helper changed (no reload): the lab shows the new helper text and the count is still 2; the button `dev-throw`
+# symbolicates the stack of an error of the helper; the step's mark.
+appId: ${APP_ID}
+---
+- runFlow:
+    when:
+      true: ${STEP == "before"}
+    commands:
+      - tapOn:
+          id: "go-dev"
+      - assertVisible: "Dev lab"
+      - repeat:
+          times: 2
+          commands:
+            - tapOn:
+                id: "dev-count"
+      - assertVisible: "count:2"
+      - assertVisible: "helper:HELPER_A"
+- runFlow:
+    when:
+      true: ${STEP == "after"}
+    commands:
+      - assertVisible: "helper:HELPER_B"
+      - assertVisible: "count:2"
+      # The stack of an error of the changed module, symbolicated by the dev server: the lab shows `stack:<file>:<line>`
+      # and logs `dev-stack <file>:<line>` before it shows. This comes before the mark, so the log line is in the window.
+      - tapOn:
+          id: "dev-throw"
+      - assertVisible: "stack:lib/dev-helper.ts:.*"
+      - runFlow: mark.yaml

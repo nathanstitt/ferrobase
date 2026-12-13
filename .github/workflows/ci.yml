@@ -15,7 +15,8 @@ concurrency:
 # The jobs that build the ferrobase binary (the Rust tests of the part `rest`, `release` and `build-numbers`) and the
 # tests of ferrobase-build (part `build`, its native tests run the compiler) first get the Hermes compiler that the
 # binary embeds (tools/build-hermesc.sh), with the stamp that
-# crates/ferrobase/build.rs watches. The compiler is cached for each platform. The key holds the hash of the
+# crates/ferrobase/build.rs watches, and the Hermes VM that the tests of the native dev bundle run (the binary does not
+# embed it). The compiler and the VM are cached for each platform. The key holds the hash of the
 # script, which pins the Hermes tag and commit: a new Hermes version or a changed script makes a new cache. The
 # cache step is after rust-cache: rust-cache restores target/ first, and at the end of the job it deletes the files
 # of target/hermesc/ only after this cache saved them (post steps run in the reverse order). With a cached compiler
@@ -53,6 +54,7 @@ jobs:
               with:
                   path: |
                       target/hermesc/hermesc
+                      target/hermesc/hermes
                       target/hermesc/hermesc.stamp
                   key: hermesc-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/build-hermesc.sh') }}
             - name: Build the Hermes compiler
@@ -86,9 +88,10 @@ jobs:
                   node-version: 26
             # The build tests (part `build`) and the build tests of the ferrobase crate (part `rest`) read the client
             # with its @tanstack/db, the example app and the uniwind fixture (uniwind and Tailwind). The native e2e
-            # fixture (One with the launcher patch) is read by the native tests of ferrobase-build (part `build`) and by
-            # the tests of `ota patch`, `ota embed` and `fingerprint` of the ferrobase crate (part `rest`); CI builds no
-            # native binary.
+            # fixture (One with the launcher patch) is read by the native tests of ferrobase-build (part `build`:
+            # crates/ferrobase-build/tests/native.rs) and by the native dev tests and the tests of `ota patch`, `ota
+            # embed` and `fingerprint` of the ferrobase crate (part `rest`); CI builds no native binary and runs no
+            # device (e2e-native/run-dev.sh is a local command).
             - run: pnpm install --frozen-lockfile
               if: matrix.part != 'sync'
               working-directory: client
@@ -101,6 +104,25 @@ jobs:
             - run: pnpm install --frozen-lockfile
               if: matrix.part != 'sync'
               working-directory: e2e-native/fixture
+            # Part `rest` on the three targets runs the native dev tests of part 5e with the feature `test-support` (the
+            # dev-dependency of the crate on itself turns it on): `dev_lan`, `dev_tls`, `dev_symbolicate`,
+            # `dev_native_socket`, `dev_native`, `dev_command` and the unit tests of `dev::`. No test changes the trust
+            # settings of the runner: the host install of `ferrobase dev trust` is on the checklist of
+            # `docs/checklists/5e-real-phones.md`.
+            # The test `the_listeners_are_loopback_and_the_lan_address_only` (`crates/ferrobase/tests/dev_command.rs`)
+            # needs a private address on an interface; a runner can have none. It fails with no address, so this step
+            # gives one: a dummy interface on Linux and an alias of `lo0` on macOS. (The tests are `cfg(unix)`: there is
+            # no Windows job, and S10 is not built on Windows.)
+            - name: A private address for the LAN listener test
+              if: matrix.part == 'rest'
+              run: |
+                  if [ "$RUNNER_OS" = "Linux" ]; then
+                      sudo ip link add dummy0 type dummy
+                      sudo ip addr add 10.77.0.1/24 dev dummy0
+                      sudo ip link set dummy0 up
+                  else
+                      sudo ifconfig lo0 alias 10.77.0.1
+                  fi
             # The server code fixtures that have a package.json (the boards fixture: the tests of ferrobase-js and
             # crates/ferrobase/tests/boards.rs build it). The other fixtures of crates/ferrobase/tests/fixtures/ have no
             # package.json: they read the node_modules of example/.
@@ -157,6 +179,7 @@ jobs:
               with:
                   path: |
                       target/hermesc/hermesc
+                      target/hermesc/hermes
                       target/hermesc/hermesc.stamp
                   key: hermesc-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/build-hermesc.sh') }}
             - name: Build the Hermes compiler
@@ -231,6 +254,7 @@ jobs:
               with:
                   path: |
                       target/hermesc/hermesc
+                      target/hermesc/hermes
                       target/hermesc/hermesc.stamp
                   key: hermesc-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/build-hermesc.sh') }}
             - name: Build the Hermes compiler

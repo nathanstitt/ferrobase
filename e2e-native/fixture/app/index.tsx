@@ -3,7 +3,7 @@ import { Link } from 'one'
 import { useState } from 'react'
 import { Image, type ImageSourcePropType, Pressable, Text, View } from 'react-native'
 import logo from '../assets/logo.png'
-import { bytecodeVersion, unsetEnv } from '../lib/app-log'
+import { bytecodeVersion, log, unsetEnv } from '../lib/app-log'
 import { buildLabel } from '../lib/build-label'
 import { platformName } from '../lib/platform'
 
@@ -14,10 +14,12 @@ export default function Home() {
     const [lazy, setLazy] = useState('')
     const load = async () => {
         const mod = await import('../lib/lazy')
+        // The dev runner (e2e-native/run-dev.sh, flow start) reads this line: import() works on the device.
+        log(`dynamic-import ${mod.lazyResult}`)
         setLazy(mod.lazyResult)
     }
     return (
-        <View style={{ flex: 1, alignItems: 'center', justifyContent: 'center', gap: 12 }}>
+        <View nativeID="MARKER_HOME" style={{ flex: 1, alignItems: 'center', justifyContent: 'center', gap: 12 }}>
             <Text testID="home-title">Ferrobase fixture</Text>
             <Image testID="home-image" source={logoSource} style={{ width: 64, height: 64 }} />
             <Text testID="platform-name">{platformName}</Text>

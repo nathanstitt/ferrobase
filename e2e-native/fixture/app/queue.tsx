@@ -12,9 +12,11 @@ import { open } from '@op-engineering/op-sqlite'
 import { useEffect, useRef, useState } from 'react'
 import { Pressable, Text, View } from 'react-native'
 import { log } from '../lib/app-log'
+import { serverUrl } from '../lib/server-url'
 
-// e2e-native/run.sh gives each build the address of the server that it starts (a public env value, inlined).
-const SERVER = String(process.env.FERROBASE_PUBLIC_E2E_SERVER)
+// A debug bundle takes its server from its origin; e2e-native/run.sh gives each other build the address of the server
+// that it starts (lib/server-url.ts).
+const SERVER = serverUrl()
 // The HTTP origin of the same server, for the sign-in: the socket address without `ws` and `/ws`.
 const HTTP_SERVER = SERVER.replace(/^ws/, 'http').replace(/\/ws$/, '')
 // Alice of the example app, whom e2e-native/run.sh makes with `ferrobase auth create-user` before `serve`
@@ -203,7 +205,7 @@ function useQueuePage() {
 export default function QueueScreen() {
     const { shown, add } = useQueuePage()
     return (
-        <View style={{ flex: 1, alignItems: 'center', justifyContent: 'center', gap: 12 }}>
+        <View nativeID="MARKER_QUEUE" style={{ flex: 1, alignItems: 'center', justifyContent: 'center', gap: 12 }}>
             <Text testID="queue-status">{shown.status}</Text>
             <Text testID="queue-stored">{`stored:${shown.stored}`}</Text>
             <Text testID="queue-rows">{`rows:${shown.rows}`}</Text>

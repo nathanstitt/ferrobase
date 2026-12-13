@@ -2,15 +2,27 @@
 //! file watcher that is the change source of the product, the rules of what goes to a page, the events, the frames of
 //! the dev socket, the checks of a request, the site in memory, the dev sockets, the session with its loop, and the
 //! command ([`dev`]).
+pub mod app_ids;
+pub mod ca;
 pub mod change;
 pub mod classify;
 pub mod clients;
+pub mod device;
 pub mod events;
 pub mod frames;
 pub mod guard;
+pub mod lan;
+pub mod multipart;
+pub mod native;
+pub mod native_log;
+pub mod native_sockets;
 pub mod rules;
+pub mod secret;
 pub mod session;
 pub mod site;
+pub mod symbolicate;
+pub mod tls;
+pub mod trust;
 pub mod watcher;
 
 use std::{
@@ -30,7 +42,7 @@ use tokio::sync::{
 use crate::{Settings, build_command::Interrupt};
 use change::ChangeSource;
 use events::Event;
-use session::{BackendThreads, DevSession, RunningDatabase, SessionOptions};
+use session::{BackendThreads, DevSession, RunningDatabase, SessionOptions, SessionTls};
 use watcher::{WatchRoots, WatcherSource};
 
 /// What `ferrobase dev` is made from (spec 5).
@@ -45,8 +57,27 @@ pub struct DevArgs {
     pub fast_refresh: bool,
     /// The watcher reads the file system at an interval (`--watch-poll`).
     pub watch_poll: bool,
+    /// The platforms that get a native engine (`--native`), each one time.
+    pub native: Vec<ferrobase_build::Platform>,
+    /// The LAN listener (`--lan` and `--device`), checked already by [`lan::parse`] and [`lan::check_ours`].
+    pub lan: Option<lan::Lan>,
+    /// The port of each HTTPS listener (`--tls`, `--tls-port`; 0 is a free port), or none.
+    pub tls: Option<u16>,
     /// The settings of the backend.
     pub settings: Settings,
+}
+
+/// Reads a file from the disk for an answer of the dev server: the only read site of the dev server for a request (a
+/// public file of the site, the source lines of an error). The test hook `test_hooks::file_reads` counts each read, so
+/// a test can prove that a request read no file.
+///
+/// # Errors
+///
+/// The errors of [`std::fs::read`].
+pub fn read_for_request(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
+    #[cfg(feature = "test-support")]
+    crate::test_hooks::record_read(path);
+    std::fs::read(path)
 }
 
 /// How `ferrobase dev` stopped in order: a signal came (SIGINT or SIGTERM).
@@ -112,18 +143,51 @@ where
     }
 }
 
-/// The peer address of a connection of the dev listener, as the connect info of the router: the `/api/` handler gives
-/// it to the auth routes as `ConnectInfo<SocketAddr>` (axum gives `SocketAddr` itself only for its own listeners).
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct PeerAddr(pub(crate) SocketAddr);
+/// A server of one listener, boxed, so that the HTTP and the HTTPS servers of a start go into one list.
+type Served = std::pin::Pin<Box<dyn std::future::Future<Output = std::io::Result<()>> + Send>>;
 
-impl<L> axum::extract::connect_info::Connected<axum::serve::IncomingStream<'_, UntilStop<L>>> for PeerAddr
+/// The server of `router` on `inner` (a TCP or a TLS listener): it stops taking connections at the stop. The receiver
+/// tells when its socket is gone.
+fn serve_until_stop<L>(inner: L, addr: SocketAddr, stop: watch::Receiver<bool>, router: axum::Router) -> (Served, oneshot::Receiver<()>)
 where
     L: axum::serve::Listener<Addr = SocketAddr>,
 {
-    fn connect_info(stream: axum::serve::IncomingStream<'_, UntilStop<L>>) -> PeerAddr {
-        PeerAddr(*stream.remote_addr())
-    }
+    let (closed, on_closed) = oneshot::channel();
+    let listener = UntilStop { inner: Some(inner), addr, stop, closed: Some(closed) };
+    // axum gives the peer address (`ConnectInfo<SocketAddr>`, for the guard) of a `TapIo` listener of any kind, and of
+    // no other listener of ours: the tap does nothing more.
+    let listener = axum::serve::ListenerExt::tap_io(listener, |_| {});
+    // The guard reads the peer of each connection (spec 13 of 5e).
+    let serve = axum::serve(listener, router.into_make_service_with_connect_info::<SocketAddr>());
+    (Box::pin(std::future::IntoFuture::into_future(serve)), on_closed)
+}
+
+/// What `--tls` binds before the start: the HTTPS twin of the loopback listener, and of the LAN listener.
+struct TlsStart {
+    config: Arc<rustls::ServerConfig>,
+    loopback: (tokio::net::TcpListener, SocketAddr),
+    lan: Option<(tokio::net::TcpListener, SocketAddr)>,
+    ca_pem: String,
+}
+
+/// Loads or makes the CA of this user, makes the server certificate in memory, and binds the HTTPS listeners on
+/// `port` (0: a free port; the LAN twin takes the port that the loopback twin got).
+async fn start_tls(port: u16, lan: Option<&lan::Lan>) -> anyhow::Result<TlsStart> {
+    let home = std::env::home_dir().context("--tls: the home directory of this user is not known")?;
+    let dir = ca::ca_dir(|name| std::env::var(name).ok(), &home, cfg!(target_os = "macos"))?;
+    let (ca, certificate) = tls::prepare(&dir, lan.map(|lan| lan.address), time::OffsetDateTime::now_utc())?;
+    let config = tls::server_config(certificate).context("--tls: rustls refuses the server certificate")?;
+    let tcp = tokio::net::TcpListener::bind(("127.0.0.1", port)).await.with_context(|| format!("cannot listen on 127.0.0.1:{port}"))?;
+    let addr = tcp.local_addr().context("the address of the HTTPS listener")?;
+    let lan = match lan {
+        Some(lan) => {
+            let lan_addr = SocketAddr::new(lan.address, addr.port());
+            let tcp = tokio::net::TcpListener::bind(lan_addr).await.with_context(|| format!("cannot listen on {lan_addr}"))?;
+            Some((tcp, lan_addr))
+        }
+        None => None,
+    };
+    Ok(TlsStart { config, loopback: (tcp, addr), lan, ca_pem: ca.cert_pem().to_string() })
 }
 
 /// After the second signal: a last close of the database (at most [`LAST_CLOSE_LIMIT`]), then the process exits at
@@ -142,6 +206,21 @@ async fn exit_at_second_signal(mut interrupt: Interrupt, database: Arc<OnceLock<
     tokio::join!(running, threads.close_starting_within(LAST_CLOSE_LIMIT));
     let _ = std::io::stdout().flush();
     std::process::exit(i32::from(stopped.exit_code()));
+}
+
+/// The port that a stock React Native debug binary asks for.
+const STOCK_PORT: u16 = 8081;
+
+/// The log lines of a native session: `ferrobase dev device` sets up the running devices, and a stock binary asks on
+/// 8081, so another port needs one of the three ways of spec 12 of 5e.
+fn log_native_help(port: u16) {
+    tracing::info!("run `ferrobase dev device --port {port}` to set up the running simulators and Android devices");
+    if port != STOCK_PORT {
+        tracing::info!(
+            "a stock debug binary asks for port {STOCK_PORT}: start with `--port {STOCK_PORT}`, build the binary for port {port}, \
+             or on iOS let `ferrobase dev device` write `RCT_jsLocation`"
+        );
+    }
 }
 
 /// Writes `line` to stdout and flushes it.
@@ -189,7 +268,7 @@ async fn print_events(mut events: broadcast::Receiver<Event>) {
 /// use, a locked data directory, a backend that does not start), a server that stops, a watcher that ends, or a backend
 /// that does not stop at the end of the loop.
 pub async fn dev(args: DevArgs) -> anyhow::Result<Stopped> {
-    let DevArgs { app, data, port, fast_refresh, watch_poll, settings } = args;
+    let DevArgs { app, data, port, fast_refresh, watch_poll, native, lan, tls, settings } = args;
     tracing::warn!("ferrobase dev is for development only: it serves the source text of the app");
     let mut interrupt = Interrupt::listen().context("cannot catch SIGINT and SIGTERM")?;
     let database = Arc::new(OnceLock::new());
@@ -204,7 +283,35 @@ pub async fn dev(args: DevArgs) -> anyhow::Result<Stopped> {
     let addr = tcp.local_addr().context("the address of the listener")?;
     let port = addr.port();
     let url = format!("http://127.0.0.1:{port}");
-    let options = SessionOptions { app, data, fast_refresh, settings, port, threads: threads.clone() };
+    // The LAN listener binds one address of the machine, never `0.0.0.0`, on the port of the loopback listener. A bind
+    // that fails is a start failure that names the address.
+    let lan_tcp = match &lan {
+        Some(lan) => {
+            let lan_addr = SocketAddr::new(lan.address, port);
+            let tcp = tokio::net::TcpListener::bind(lan_addr).await.with_context(|| format!("cannot listen on {lan_addr}"))?;
+            Some((tcp, lan_addr))
+        }
+        None => None,
+    };
+    // The HTTPS twins of `--tls` (spec 14 of 5e): the CA, the server certificate in memory, and their sockets.
+    let tls_start = match tls {
+        Some(tls_port) => Some(start_tls(tls_port, lan.as_ref()).await?),
+        None => None,
+    };
+    let started_native = !native.is_empty();
+    let options = SessionOptions {
+        app,
+        data,
+        fast_refresh,
+        settings,
+        port,
+        threads: threads.clone(),
+        native,
+        lan: lan.clone(),
+        #[cfg(feature = "test-support")]
+        lan_port: None,
+        tls: tls_start.as_ref().map(|tls| SessionTls { port: tls.loopback.1.port(), ca_pem: tls.ca_pem.clone() }),
+    };
     let session = tokio::select! {
         biased;
         signal = interrupt.wait() => {
@@ -225,11 +332,51 @@ pub async fn dev(args: DevArgs) -> anyhow::Result<Stopped> {
     let events = session.events();
     print_line(&session.ready(&url).line()).context("cannot write the ready line to stdout")?;
     tracing::info!(%url, "listening");
+    if started_native {
+        log_native_help(port);
+    }
+    if let Some(lan) = &lan {
+        let devices = lan.devices.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ");
+        tracing::info!("the LAN listener {} answers only {devices}", SocketAddr::new(lan.address, port));
+    }
+    if let Some(tls) = &tls_start {
+        tracing::info!(url = %format!("https://127.0.0.1:{}", tls.loopback.1.port()), "listening with TLS");
+        // TLS review, item 1: a phone gets the CA over plain HTTP, so the user compares this value on the phone.
+        if let Some(fingerprint) = ca::fingerprint_of_pem(&tls.ca_pem) {
+            tracing::info!(
+                "the development CA has the SHA-256 fingerprint {fingerprint}: compare it on a phone before you trust the CA there"
+            );
+        }
+        if let Some((_, lan_addr)) = &tls.lan {
+            tracing::info!("the LAN listener {lan_addr} (TLS) answers only the same devices, also a browser on them");
+        }
+    }
     tokio::spawn(print_events(events));
-    let router = session.router();
     let (stop_listener, stop) = watch::channel(false);
-    let (closed, on_closed) = oneshot::channel();
-    let listener = UntilStop { inner: Some(ferrobase_sync::server::listener(tcp)), addr, stop, closed: Some(closed) };
+    let mut served: Vec<Served> = Vec::new();
+    let mut closed: Vec<oneshot::Receiver<()>> = Vec::new();
+    let mut add = |(serve, on_closed): (Served, oneshot::Receiver<()>)| {
+        served.push(serve);
+        closed.push(on_closed);
+    };
+    add(serve_until_stop(ferrobase_sync::server::listener(tcp), addr, stop.clone(), session.router()));
+    // The LAN listener has the router of its own lists: the guard applies the devices, the LAN host and the LAN origin.
+    if let (Some(lan), Some((tcp, lan_addr))) = (&lan, lan_tcp) {
+        add(serve_until_stop(ferrobase_sync::server::listener(tcp), lan_addr, stop.clone(), session.router_for(lan.lists(port))));
+    }
+    // Each HTTPS twin has the lists of its HTTP twin with the TLS port (spec 13 of 5e); the TLS twin of the LAN listener
+    // also serves a web client of a listed device (decision D4). The listener applies the peers before the handshake.
+    if let Some(TlsStart { config, loopback: (tcp, tls_addr), lan: lan_tls, .. }) = tls_start {
+        let lists = session.loopback_lists_on(tls_addr.port());
+        let listener = tls::TlsListener::with_config(tcp, config.clone(), lists.clone());
+        add(serve_until_stop(listener, tls_addr, stop.clone(), session.router_for_tls(lists)));
+        if let (Some(lan), Some((tcp, lan_addr))) = (&lan, lan_tls) {
+            let lists = lan.tls_lists(lan_addr.port());
+            let listener = tls::TlsListener::with_config(tcp, config, lists.clone());
+            add(serve_until_stop(listener, lan_addr, stop.clone(), session.router_for_tls(lists)));
+        }
+    }
+    drop(stop);
     let first_signal = {
         let mut interrupt = interrupt.clone();
         async move {
@@ -238,14 +385,14 @@ pub async fn dev(args: DevArgs) -> anyhow::Result<Stopped> {
     };
     let close_listener = async move {
         stop_listener.send_replace(true);
-        // The listener tells when its socket is gone; a listener that is gone already has nothing to close.
-        let _ = on_closed.await;
-        tracing::info!("stopping: the listener is closed");
+        // Each listener tells when its socket is gone; a listener that is gone already has nothing to close.
+        for on_closed in closed {
+            let _ = on_closed.await;
+        }
+        tracing::info!("stopping: the listeners are closed");
     };
-    // The auth routes read the peer address (`ConnectInfo`).
-    let service = router.into_make_service_with_connect_info::<PeerAddr>();
     tokio::select! {
-        served = axum::serve(listener, service) => {
+        (served, _, _) = futures_util::future::select_all(served) => {
             // The loop of the session is dropped here: its drop gives the backend the orderly stop on a thread of
             // `threads`. Wait for it with the lock of the data directory held before the exit (review 30). (axum 0.8's
             // serve loop has no exit today, so no test reaches this branch.)

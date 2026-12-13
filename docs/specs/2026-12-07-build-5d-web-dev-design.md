@@ -365,7 +365,8 @@ What the developer sees:
 
 | Direction | Frame | Fields |
 |---|---|---|
-| Page to server | `hello` | `client` (a UUID that the shell makes), `session`, `build` |
+| Page to server | `hello` | `client` (a UUID that the shell makes), `session`, `build`. Part 5e adds `platform` (`ios` or `android`; absent means `web`), `secret` (required when `platform` is not `web`) and `fingerprint` (the runtime version of a native binary, when it gives one; at most 128 bytes) |
+| Page to server | `log` (part 5e, native clients only) | `level` (`log`, `info`, `warn`, `error`, `debug`), `message` (at most 16 KiB; a longer message is dropped, and a frame of more than 64 KiB closes the socket) |
 | Page to server | `delivered` | `file` (the name of a patch or a lazy chunk that ran) |
 | Page to server | `applied` | `build`, `result` |
 | Server to page | `ready` | `build`, and the current `error` when there is one |
@@ -373,7 +374,9 @@ What the developer sees:
 | Server to page | `reload` | `build`, `reason` |
 | Server to page | `error` | `kind` (`build`, `backend`, `schema`, `update`), `errors` |
 | Server to page | `clear` | `kind` |
+| Server to page | `warn` (part 5e, native clients only) | `message`: the shell gives it to `console.warn`. A web page never gets it |
 
+- Part 5e: a native `hello` with a wrong or missing `secret`, or for a platform that the session has no engine for, is closed with the code 4003 and no frame. A native client has the build number of the engine of its own platform, and the dev socket counts it in the limit of 32. The server compares `fingerprint` with the debug fingerprint of the app and, when it differs, adds `warning` to the `native` event and sends one `warn` frame; the client stays registered.
 - `hello` with another `session`, or with a `build` that is not the current build: the server answers `reload`. A page is then never registered with a state that the server does not know. The session id is random for each start of `ferrobase dev`, so a page of an earlier run reloads.
 - `hello` of the current build registers the page with the engine (`register_client`); a closed socket removes it (`remove_client`).
 - A page that applied each update has the current build: after an `update` it sets its build number to the number of the message.
@@ -458,6 +461,8 @@ The dev server gives the source text of the app (source maps, modules that are n
 10. The `ready` line has `mode: "dev"`, and the log says at start that the server is for development only.
 
 Decision D29 covers rules 2 to 5.
+
+Part 5e (`docs/specs/2026-12-10-native-dev-5e-design.md`, section 13) changes rule 1 and gives each listener its own lists. The loopback listener always exists. `--lan <address>` with `--device <IP>` adds a second listener on a private or link-local address; `--tls` adds an HTTPS twin of each listener. Rules 2 to 5 apply to each listener with the lists of that listener: the peer address must be in the `--device` list on the LAN listener (before the request is read further), the `Host` list is the `--lan` address with the port of the listener, and `Origin` has the same hosts. The LAN listener serves phones only; the HTTPS twin of the LAN listener also serves a web client of a listed device. A native client needs the session secret (`hello` and each native payload). `--lan` with `--insecure-dev-auth` is a usage error until part 1c is merged. The sync upgrade accepts the origins of the lists of all the listeners, because React Native on Android sends an `Origin`.
 
 ## 18. Proof
 

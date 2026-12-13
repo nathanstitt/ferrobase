@@ -56,7 +56,7 @@ export default function SqliteScreen() {
     }
     const status = ready ? 'sqlite ready' : 'sqlite opening'
     return (
-        <View style={{ flex: 1, alignItems: 'center', justifyContent: 'center', gap: 12 }}>
+        <View nativeID="MARKER_SQLITE" style={{ flex: 1, alignItems: 'center', justifyContent: 'center', gap: 12 }}>
             <Text testID="sqlite-status">{status}</Text>
             <Pressable testID="sqlite-add" role="button" disabled={!ready} onPress={press}>
                 <Text>Add a row</Text>

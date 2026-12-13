@@ -7,7 +7,7 @@ var global = typeof globalThis !== 'undefined' ? globalThis
   : this;
 
 globalThis.global = global;
-globalThis.__DEV__ = false;
+globalThis.__DEV__ = __DEV_VALUE__;
 
 // react native polyfills
 global.__FUSEBOX_HAS_FULL_CONSOLE_SUPPORT__ = false;
@@ -46,7 +46,7 @@ if (!global.ErrorUtils) {
 if (typeof process === 'undefined') {
   globalThis.process = { env: {} };
 }
-process.env.NODE_ENV = "production";
+process.env.NODE_ENV = "__NODE_ENV_VALUE__";
 process.env.ONE_PLATFORM = "__PLATFORM__";
 process.env.EXPO_OS = "__PLATFORM__";
 process.env.TAMAGUI_TARGET = 'native';

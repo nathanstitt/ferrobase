@@ -68,6 +68,7 @@ async fn check(state: &HttpState, mut request: Request) -> AuthResult<Request> {
         .get::<ConnectInfo<SocketAddr>>()
         .map(|ConnectInfo(address)| address.ip())
         .ok_or_else(|| AuthError::storage("the request has no peer address: the router is served without connect info"))?;
+    plain_http_peer_allowed(state, peer, &request)?;
     let forwarded = forwarded_for(request.headers());
     let ip = client_address(peer, forwarded.as_deref(), &state.settings.trusted_proxies);
     request.extensions_mut().insert(ClientAddress(ip));
@@ -106,6 +107,35 @@ async fn check(state: &HttpState, mut request: Request) -> AuthResult<Request> {
     // A body past the limit, or one that did not arrive whole: neither is read further.
     let bytes = axum::body::to_bytes(body, BODY_LIMIT).await.map_err(|_| too_large())?;
     Ok(Request::from_parts(parts, Body::from(bytes)))
+}
+
+/// [`super::PlainHttpPeers`], for each request to `/api/auth`: over plain HTTP (the request has no
+/// [`super::TlsTransport`] marker) from a peer that is not loopback, a request with an `Origin` is refused, and one with
+/// no `Origin` passes only from a listed peer. The check reads the transport of the request and the peer of the
+/// connection: not the `Origin` as a proof of anything, not the public URL, and not the client address of
+/// [`client_address`], which a proxy header can change.
+///
+/// # Errors
+///
+/// `insecure_transport` (403).
+fn plain_http_peer_allowed(state: &HttpState, peer: IpAddr, request: &Request) -> AuthResult<()> {
+    let super::PlainHttpPeers::LoopbackAnd(listed) = &state.plain_http else { return Ok(()) };
+    if request.extensions().get::<super::TlsTransport>().is_some() {
+        return Ok(());
+    }
+    let peer = peer.to_canonical();
+    if peer.is_loopback() {
+        return Ok(());
+    }
+    let browser = request.headers().contains_key(header::ORIGIN);
+    if !browser && listed.iter().any(|device| device.to_canonical() == peer) {
+        return Ok(());
+    }
+    Err(AuthError::new(
+        "insecure_transport",
+        403,
+        "over plain http this server signs in only a browser on this host and a native client of this host or a listed device",
+    ))
 }
 
 /// The check of an API token on its route (spec 12.7, 22), before the body is read: on a route of [`ROUTES`] that

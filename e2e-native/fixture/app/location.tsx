@@ -14,7 +14,7 @@ export default function LocationScreen() {
         }
     }
     return (
-        <View style={{ flex: 1, alignItems: 'center', justifyContent: 'center', gap: 12 }}>
+        <View nativeID="MARKER_LOCATION" style={{ flex: 1, alignItems: 'center', justifyContent: 'center', gap: 12 }}>
             <Pressable testID="location-button" role="button" onPress={read}>
                 <Text>Read position</Text>
             </Pressable>

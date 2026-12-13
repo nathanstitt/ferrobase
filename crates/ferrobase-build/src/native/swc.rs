@@ -10,21 +10,27 @@
 use std::sync::{Arc, Mutex, PoisonError};
 
 use swc_common::{
-    BytePos, FileName, GLOBALS, Globals, Mark, SourceMap, Span,
+    BytePos, DUMMY_SP, FileName, GLOBALS, Globals, Mark, SourceMap, Span, SyntaxContext,
     errors::{DiagnosticBuilder, HANDLER, Handler},
     sync::Lrc,
 };
-use swc_ecma_ast::{EsVersion, Pass, Program};
+use swc_ecma_ast::{
+    ArrowExpr, AssignExpr, AssignOp, AssignTarget, Bool, CallExpr, Callee, ClassDecl, ClassExpr, Decl, DefaultDecl, EsVersion, Expr,
+    ExprOrSpread, ExprStmt, FnDecl, FnExpr, ForOfStmt, Function, FunctionBody, Ident, IdentName, Lit, MemberExpr, MemberProp, MetaPropExpr,
+    MetaPropKind, ModuleDecl, ModuleItem, NamedExport, NewExpr, ObjectLit, ParenExpr, Pass, Program, Script, SeqExpr, SimpleAssignTarget,
+    Stmt, Str,
+};
 use swc_ecma_codegen::{Emitter, text_writer::JsWriter};
-use swc_ecma_parser::{EsSyntax, FlowSyntax, Syntax, TsSyntax, parse_file_as_module, parse_file_as_program};
+use swc_ecma_parser::{EsSyntax, FlowSyntax, Syntax, TsSyntax, error::SyntaxError, parse_file_as_module, parse_file_as_program};
 use swc_ecma_transforms_base::{
     fixer::fixer,
     helpers::{HELPERS, Helpers, inject_helpers},
     hygiene::hygiene,
     resolver,
 };
-use swc_ecma_visit::VisitMutWith;
+use swc_ecma_visit::{VisitMut, VisitMutWith};
 
+use super::maps::{self, Stepped};
 use crate::error::BuildError;
 use crate::react_compiler::{Insertion, Insertions};
 
@@ -66,6 +72,25 @@ impl swc_common::errors::Emitter for Collected {
 enum Read {
     Program,
     Module,
+    /// As `Program`, with no error that only strict mode gives: the ESM text of a dev chunk holds the `__commonJS`
+    /// bodies of packages, which are sloppy code ([`hermes_dev_text`]).
+    SloppyProgram,
+}
+
+/// Whether `kind` is an error only in strict mode code. A module is strict, so the parser gives these for sloppy code
+/// inside the ESM text of a dev chunk; the text for Hermes is a script with no added strict mode.
+fn is_strict_mode_only(kind: &SyntaxError) -> bool {
+    matches!(
+        kind,
+        SyntaxError::LegacyOctal
+            | SyntaxError::LegacyDecimal
+            | SyntaxError::InvalidIdentInStrict(_)
+            | SyntaxError::EvalAndArgumentsInStrict
+            | SyntaxError::WithInStrict
+            | SyntaxError::LabelledFunctionInStrict
+            | SyntaxError::TS1100
+            | SyntaxError::TS1102
+    )
 }
 
 /// Parses `code`, runs `pass` between SWC's resolver and its hygiene and fixer passes, and prints the program.
@@ -79,7 +104,20 @@ fn run(
     minify: bool,
     pass: impl FnOnce(Lrc<SourceMap>, Mark, Mark) -> Box<dyn Pass>,
 ) -> Result<String, BuildError> {
-    transform(step, file, code, syntax, Read::Program, minify, |cm, program| {
+    run_mapped(step, file, code, syntax, minify, false, pass).map(|stepped| stepped.code)
+}
+
+/// [`run`], with the map of the step when `maps` (the printer's map; the text is the same).
+fn run_mapped(
+    step: &'static str,
+    file: &str,
+    code: &str,
+    syntax: Syntax,
+    minify: bool,
+    maps: bool,
+    pass: impl FnOnce(Lrc<SourceMap>, Mark, Mark) -> Box<dyn Pass>,
+) -> Result<Stepped, BuildError> {
+    transform_mapped(step, file, code, syntax, Read::Program, minify, maps, |cm, program| {
         let unresolved = Mark::new();
         let top_level = Mark::new();
         resolver(unresolved, top_level, matches!(syntax, Syntax::Flow(_))).process(program);
@@ -101,6 +139,22 @@ fn transform(
     minify: bool,
     work: impl FnOnce(Lrc<SourceMap>, &mut Program) -> Result<(), String>,
 ) -> Result<String, BuildError> {
+    transform_mapped(step, file, code, syntax, read, minify, false, work).map(|stepped| stepped.code)
+}
+
+/// [`transform`], with the map of the printed text to `code` when `maps`. The map's one source is `file`. The printer
+/// is the same with and without the map, so the text is the same.
+#[expect(clippy::too_many_arguments, reason = "the arguments of `transform` and the flag of the map")]
+fn transform_mapped(
+    step: &'static str,
+    file: &str,
+    code: &str,
+    syntax: Syntax,
+    read: Read,
+    minify: bool,
+    maps: bool,
+    work: impl FnOnce(Lrc<SourceMap>, &mut Program) -> Result<(), String>,
+) -> Result<Stepped, BuildError> {
     let failed = |reason: String| BuildError::NativeTransform { step, file: file.to_string(), reason };
     // SWC's parser and passes read thread-local state (marks, the error handler, the helpers), so all
     // the work runs inside the three scopes.
@@ -114,10 +168,15 @@ fn transform(
                 let source = cm.new_source_file(FileName::Custom(file.to_string()).into(), code.to_string());
                 let mut recovered = Vec::new();
                 let parsed = match read {
-                    Read::Program => parse_file_as_program(&source, syntax, EsVersion::latest(), None, &mut recovered),
+                    Read::Program | Read::SloppyProgram => {
+                        parse_file_as_program(&source, syntax, EsVersion::latest(), None, &mut recovered)
+                    }
                     Read::Module => parse_file_as_module(&source, syntax, EsVersion::latest(), None, &mut recovered).map(Program::Module),
                 };
                 let mut program = parsed.map_err(|e| failed(format!("{}{}", place(&cm, swc_common::Spanned::span(&e)), e.kind().msg())))?;
+                if matches!(read, Read::SloppyProgram) {
+                    recovered.retain(|e| !is_strict_mode_only(e.kind()));
+                }
                 if let Some(e) = recovered.first() {
                     return Err(failed(format!("{}{}", place(&cm, swc_common::Spanned::span(e)), e.kind().msg())));
                 }
@@ -131,16 +190,27 @@ fn transform(
                     return Err(failed(reason));
                 }
                 let mut out = Vec::new();
+                let mut places = Vec::new();
                 {
                     let mut emitter = Emitter {
                         cfg: swc_ecma_codegen::Config::default().with_minify(minify),
                         cm: cm.clone(),
                         comments: None,
-                        wr: JsWriter::new(cm.clone(), "\n", &mut out, None),
+                        wr: JsWriter::new(cm.clone(), "\n", &mut out, maps.then_some(&mut places)),
                     };
                     emitter.emit_program(&program).map_err(|e| failed(format!("cannot print the result: {e}")))?;
                 }
-                String::from_utf8(out).map_err(|e| failed(format!("the result is not UTF-8: {e}")))
+                let code = String::from_utf8(out).map_err(|e| failed(format!("the result is not UTF-8: {e}")))?;
+                let map = if maps {
+                    let built = cm.build_source_map(&places, None, swc_common::source_map::DefaultSourceMapGenConfig);
+                    let mut json = Vec::new();
+                    built.to_writer(&mut json).map_err(|e| failed(format!("cannot write the source map: {e}")))?;
+                    let json = String::from_utf8(json).map_err(|e| failed(format!("the source map is not UTF-8: {e}")))?;
+                    Some(maps::parse(&json, file)?)
+                } else {
+                    None
+                };
+                Ok(Stepped { code, map })
             })
         })
     })
@@ -201,7 +271,25 @@ pub(crate) fn is_flow_spec(id: &str) -> bool {
 /// A [`BuildError::NativeTransform`] with the step `codegen` when `code` does not parse, or the spec
 /// has no view config (React Native's generator fails on it too).
 pub(crate) fn codegen(id: &str, code: &str) -> Result<String, BuildError> {
-    transform(CODEGEN, id, code, spec_syntax(id), Read::Module, false, |cm, program| generate_view_config(id, cm, program))
+    codegen_with(id, code, false).map(|stepped| stepped.code)
+}
+
+/// [`codegen`] and its map.
+///
+/// # Errors
+///
+/// As [`codegen`].
+pub(crate) fn codegen_mapped(id: &str, code: &str) -> Result<Stepped, BuildError> {
+    codegen_with(id, code, true)
+}
+
+fn codegen_with(id: &str, code: &str, maps: bool) -> Result<Stepped, BuildError> {
+    transform_mapped(CODEGEN, id, code, spec_syntax(id), Read::Module, false, maps, |cm, program| {
+        let export = maps.then(|| default_export_span(program)).flatten();
+        generate_view_config(id, cm, program)?;
+        place_generated_code(program, export);
+        Ok(())
+    })
 }
 
 /// [`codegen`] and the Flow strip in one pass, for a Flow spec. SWC prints Flow types in a form that
@@ -213,8 +301,23 @@ pub(crate) fn codegen(id: &str, code: &str) -> Result<String, BuildError> {
 ///
 /// As [`codegen`].
 pub(crate) fn codegen_and_strip_flow(id: &str, code: &str) -> Result<String, BuildError> {
-    transform(CODEGEN, id, code, flow_syntax(), Read::Module, false, |cm, program| {
+    codegen_and_strip_flow_with(id, code, false).map(|stepped| stepped.code)
+}
+
+/// [`codegen_and_strip_flow`] and its map.
+///
+/// # Errors
+///
+/// As [`codegen`].
+pub(crate) fn codegen_and_strip_flow_mapped(id: &str, code: &str) -> Result<Stepped, BuildError> {
+    codegen_and_strip_flow_with(id, code, true)
+}
+
+fn codegen_and_strip_flow_with(id: &str, code: &str, maps: bool) -> Result<Stepped, BuildError> {
+    transform_mapped(CODEGEN, id, code, flow_syntax(), Read::Module, false, maps, |cm, program| {
+        let export = maps.then(|| default_export_span(program)).flatten();
         generate_view_config(id, cm, program)?;
+        place_generated_code(program, export);
         let unresolved = Mark::new();
         let top_level = Mark::new();
         resolver(unresolved, top_level, true).process(program);
@@ -243,6 +346,34 @@ fn generate_view_config(id: &str, cm: Lrc<SourceMap>, program: &mut Program) -> 
     visitor.into_result().map_err(|e| format!("{e:#}"))
 }
 
+/// The span of the default export of a module (the `codegenNativeComponent` call of a spec), if it has one.
+fn default_export_span(program: &Program) -> Option<Span> {
+    let Program::Module(module) = program else { return None };
+    module.body.iter().find_map(|item| match item {
+        ModuleItem::ModuleDecl(ModuleDecl::ExportDefaultExpr(export)) => Some(export.span),
+        ModuleItem::ModuleDecl(ModuleDecl::ExportDefaultDecl(export)) => Some(export.span),
+        _ => None,
+    })
+}
+
+/// With the map of the codegen (`export`: the span of the spec's default export), each node that the codegen made has
+/// no place in the spec, so it would map to no source. Each such node gets the place of the default export that it
+/// replaces: the view config maps to the line of `codegenNativeComponent`. Only the mapped form does this; the
+/// production text does not depend on it (the native_swc test `the_production_text_of_each_step_is_unchanged`).
+fn place_generated_code(program: &mut Program, export: Option<Span>) {
+    struct Place(Span);
+    impl VisitMut for Place {
+        fn visit_mut_span(&mut self, span: &mut Span) {
+            if span.is_dummy() {
+                *span = self.0;
+            }
+        }
+    }
+    if let Some(export) = export.filter(|span| !span.is_dummy()) {
+        program.visit_mut_with(&mut Place(Span::new(export.lo, export.lo)));
+    }
+}
+
 /// Parses a spec as [`codegen`] does and prints it with the same printer, with no transform: the two
 /// outputs that the codegen test compares go through it.
 ///
@@ -268,7 +399,22 @@ pub(crate) fn needs_flow_strip(id: &str, code: &str) -> bool {
 ///
 /// A [`BuildError::NativeTransform`] with the step `flow-strip` when `code` does not parse.
 pub(crate) fn strip_flow(id: &str, code: &str) -> Result<String, BuildError> {
-    run(FLOW_STRIP, id, code, flow_syntax(), false, |_, unresolved, top_level| Box::new(strip_flow_types(unresolved, top_level)))
+    strip_flow_with(id, code, false).map(|stepped| stepped.code)
+}
+
+/// [`strip_flow`] and its map.
+///
+/// # Errors
+///
+/// As [`strip_flow`].
+pub(crate) fn strip_flow_mapped(id: &str, code: &str) -> Result<Stepped, BuildError> {
+    strip_flow_with(id, code, true)
+}
+
+fn strip_flow_with(id: &str, code: &str, maps: bool) -> Result<Stepped, BuildError> {
+    run_mapped(FLOW_STRIP, id, code, flow_syntax(), false, maps, |_, unresolved, top_level| {
+        Box::new(strip_flow_types(unresolved, top_level))
+    })
 }
 
 /// The import and export-from sources that stay after [`strip_flow`]'s pass, in order: what the Babel comparison of
@@ -359,6 +505,19 @@ pub(crate) fn needs_worklets(id: &str, code: &str) -> bool {
 /// A [`BuildError::NativeTransform`] with the step `worklets` when `code` does not parse or the
 /// transform reports an error.
 pub(crate) fn worklets(id: &str, code: &str, plugin_version: &str) -> Result<String, BuildError> {
+    worklets_with(id, code, plugin_version, false).map(|stepped| stepped.code)
+}
+
+/// [`worklets`] and its map.
+///
+/// # Errors
+///
+/// As [`worklets`].
+pub(crate) fn worklets_mapped(id: &str, code: &str, plugin_version: &str) -> Result<Stepped, BuildError> {
+    worklets_with(id, code, plugin_version, true)
+}
+
+fn worklets_with(id: &str, code: &str, plugin_version: &str, maps: bool) -> Result<Stepped, BuildError> {
     use swc_react_native_worklets::{CommonOptions, Options, WorkletsOptions};
     let (syntax, is_ts) = worklets_syntax(id);
     // Release mode leaves out the source location and the version; with no bundle mode and no relative
@@ -368,7 +527,7 @@ pub(crate) fn worklets(id: &str, code: &str, plugin_version: &str) -> Result<Str
         plugin_version: plugin_version.to_string(),
         ..Default::default()
     });
-    run(WORKLETS, id, code, syntax, false, |cm, unresolved, top_level| {
+    run_mapped(WORKLETS, id, code, syntax, false, maps, |cm, unresolved, top_level| {
         let worklets = swc_react_native_worklets::worklets(cm, options);
         if is_ts { Box::new((strip_types(unresolved, top_level), worklets)) } else { Box::new(worklets) }
     })
@@ -479,6 +638,364 @@ impl Place {
     }
 }
 
+/// The text of the statement that ends the prelude of a dev chunk (the last line of the dev `intro`). In the text for
+/// Hermes ([`hermes_dev_text`]) each statement after it runs in a function, and the marker goes. It is an assignment,
+/// because the dead-code step of the dev build drops a statement with no effect (a plain string).
+pub(crate) const MODULE_SCOPE_MARKER: &str = "globalThis.__ferrobase_module_scope__ = true;";
+
+/// The property that [`MODULE_SCOPE_MARKER`] sets.
+const MODULE_SCOPE: &str = "__ferrobase_module_scope__";
+
+/// The step name of [`hermes_dev_text`].
+const HERMES_DEV: &str = "hermes-dev";
+
+/// The kind of text of [`hermes_dev_text`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HermesText {
+    /// The whole chunk: the prelude, then [`MODULE_SCOPE_MARKER`], then the runtime and the modules.
+    Chunk,
+    /// A patch: the factories of the changed modules, with no prelude and no marker.
+    Patch,
+}
+
+/// The start of the specifier of the one `import()` of Rolldown's dev runtime (`DevRuntime.loadLazyChunk`). The runtime
+/// part of the dev client overrides that method; the text of the base class stays, and Hermes does not parse `import(`.
+const RUNTIME_IMPORT_PREFIX: &str = "/@vite/lazy?id=";
+
+/// The text that Hermes runs, from the ESM text of a native dev chunk or patch (spec 8, ESM form; ruling R18).
+/// Rolldown's dev mode builds only ESM, and Hermes runs a script:
+/// - each `export` statement goes: a declaration stays as a declaration, `export default <expression>` becomes an
+///   expression statement, and an export list goes;
+/// - `import.meta` becomes `({})` (so `import.meta.hot` is `undefined`);
+/// - the `import()` of Rolldown's dev runtime (its specifier is a template that starts with
+///   [`RUNTIME_IMPORT_PREFIX`]) becomes `globalThis.__ferrobase_dev__.load(x)`, the loader of the shell. Any other
+///   `import()` of app source is an error: the build resolves each `import()` of app code with a plain string into the
+///   chunk, so one that stays has a specifier that the build could not resolve. In a module of a package (`node_modules`)
+///   it becomes a promise that is rejected with an error that names the module, as Metro gives at run time;
+/// - a chunk: each statement after [`MODULE_SCOPE_MARKER`] (the exact statement) runs in a function, so that a
+///   declaration of a module is not a property of the global object (a script-level one can hide a lazy global of React
+///   Native). The prelude before the marker stays at script scope: it sets globals on purpose. A chunk with no marker is
+///   an error;
+/// - a patch: no function. A patch with the marker is an error;
+/// - no strict mode is added, to the chunk or to a patch: the production IIFE adds none, and the `__commonJS` body of a
+///   package is sloppy code (Review 7). The text is read with no error that only strict mode gives;
+/// - top-level `await` is an error: the function of the module scope is not `async`. In a patch, Rolldown gives the
+///   factory of a module with a top-level `await` as an `async` function, and that factory is the error;
+/// - block scoping is lowered, as [`lower_block_scoping`] does.
+///
+/// # Errors
+///
+/// A [`BuildError::NativeTransform`] with the step `hermes-dev` when `code` does not parse, when it imports or
+/// re-exports a module (one chunk has no other module to import), for an `import()` that is not the runtime's, for a
+/// top-level `await`, and for a marker that is missing from a chunk or present in a patch. The error of an `import()`
+/// or of an `await` names its module.
+pub(crate) fn hermes_dev_text(code: &str, kind: HermesText) -> Result<String, BuildError> {
+    hermes_dev_text_with(code, kind, false).map(|stepped| stepped.code)
+}
+
+/// The map of [`hermes_dev_text`] (the text for Hermes and the lowering of block scoping are one SWC pass, so its map
+/// covers the removed exports, the rewrites and the module scope).
+///
+/// # Errors
+///
+/// As [`hermes_dev_text`].
+pub(crate) fn hermes_dev_text_mapped(code: &str, kind: HermesText) -> Result<Stepped, BuildError> {
+    hermes_dev_text_with(code, kind, true)
+}
+
+/// The checks of [`hermes_dev_text`] with no text made: each error of the step for `code`, and no other work after the
+/// parse (no lowering, no printing of the program). The native dev engine runs it when a build ends, so a build that the
+/// step would refuse is a failed build (Review 9).
+///
+/// # Errors
+///
+/// The errors of [`hermes_dev_text`], but an error of the lowering of block scoping or of the printer.
+pub(crate) fn hermes_dev_check(code: &str, kind: HermesText) -> Result<(), BuildError> {
+    transform_mapped(HERMES_DEV, BUNDLE_NAME, code, Syntax::Es(EsSyntax::default()), Read::SloppyProgram, false, false, |_, program| {
+        checked_body(program, kind, Mark::new())?;
+        // Nothing to print: the check gives no text.
+        *program = Program::Script(Script::default());
+        Ok(())
+    })
+    .map(|_| ())
+}
+
+/// The statements of `program` for [`hermes_dev_text`], after the rewrites and the checks of [`HermesSyntax`] and the
+/// module scope of a chunk. `unresolved` is the mark of the global names. `program` is left empty.
+fn checked_body(program: &mut Program, kind: HermesText, unresolved: Mark) -> Result<Vec<Stmt>, String> {
+    let top_level = Mark::new();
+    resolver(unresolved, top_level, false).process(program);
+    let mut body = script_body(std::mem::replace(program, Program::Script(Script::default())))?;
+    let mut syntax = HermesSyntax { unresolved, module: None, depth: 0, errors: Vec::new() };
+    body.visit_mut_with(&mut syntax);
+    if let Some(error) = syntax.errors.into_iter().next() {
+        return Err(error);
+    }
+    match kind {
+        HermesText::Chunk => in_module_scope(body),
+        HermesText::Patch => {
+            if body.iter().any(is_marker) {
+                return Err(format!("a patch has the statement {MODULE_SCOPE_MARKER} of the end of the prelude"));
+            }
+            Ok(body)
+        }
+    }
+}
+
+fn hermes_dev_text_with(code: &str, kind: HermesText, maps: bool) -> Result<Stepped, BuildError> {
+    transform_mapped(HERMES_DEV, BUNDLE_NAME, code, Syntax::Es(EsSyntax::default()), Read::SloppyProgram, false, maps, |_, program| {
+        let unresolved = Mark::new();
+        let mut body = checked_body(program, kind, unresolved)?;
+        let mut script = Program::Script(Script { body: std::mem::take(&mut body), ..Script::default() });
+        swc_ecma_transforms_compat::es2015::block_scoping(unresolved).process(&mut script);
+        hygiene().process(&mut script);
+        fixer(None).process(&mut script);
+        *program = script;
+        Ok(())
+    })
+}
+
+/// The statements of `program` as a script: see [`hermes_dev_text`] for the `export` statements. An import, and an
+/// export with a source, is an error.
+fn script_body(program: Program) -> Result<Vec<Stmt>, String> {
+    let items = match program {
+        Program::Script(script) => return Ok(script.body),
+        Program::Module(module) => module.body,
+    };
+    let mut body = Vec::with_capacity(items.len());
+    for item in items {
+        let decl = match item {
+            ModuleItem::Stmt(stmt) => {
+                body.push(stmt);
+                continue;
+            }
+            ModuleItem::ModuleDecl(decl) => decl,
+        };
+        match decl {
+            ModuleDecl::ExportDecl(export) => body.push(Stmt::Decl(export.decl)),
+            ModuleDecl::ExportNamed(NamedExport { src: None, .. }) => {}
+            ModuleDecl::ExportDefaultExpr(export) => body.push(Stmt::Expr(ExprStmt { span: export.span, expr: export.expr })),
+            ModuleDecl::ExportDefaultDecl(export) => match export.decl {
+                DefaultDecl::Fn(FnExpr { ident: Some(ident), function }) => {
+                    body.push(Stmt::Decl(Decl::Fn(FnDecl { ident, declare: false, function })));
+                }
+                DefaultDecl::Class(ClassExpr { ident: Some(ident), class }) => {
+                    body.push(Stmt::Decl(Decl::Class(ClassDecl { ident, declare: false, class })));
+                }
+                DefaultDecl::Fn(function) => body.push(Stmt::Expr(ExprStmt { span: export.span, expr: Box::new(Expr::Fn(function)) })),
+                DefaultDecl::Class(class) => body.push(Stmt::Expr(ExprStmt { span: export.span, expr: Box::new(Expr::Class(class)) })),
+                DefaultDecl::TsInterfaceDecl(_) => {}
+            },
+            _ => return Err("the dev chunk imports or re-exports a module, and one chunk has no other module".to_string()),
+        }
+    }
+    Ok(body)
+}
+
+/// Whether `stmt` is exactly [`MODULE_SCOPE_MARKER`]: `globalThis.__ferrobase_module_scope__ = true;`.
+fn is_marker(stmt: &Stmt) -> bool {
+    let Stmt::Expr(ExprStmt { expr, .. }) = stmt else { return false };
+    let Expr::Assign(AssignExpr { op: AssignOp::Assign, left: AssignTarget::Simple(SimpleAssignTarget::Member(member)), right, .. }) =
+        &**expr
+    else {
+        return false;
+    };
+    matches!(&*member.obj, Expr::Ident(object) if object.sym == "globalThis")
+        && matches!(&member.prop, MemberProp::Ident(name) if name.sym == MODULE_SCOPE)
+        && matches!(&**right, Expr::Lit(Lit::Bool(Bool { value: true, .. })))
+}
+
+/// `body` with each statement after the marker in `(function() { … })();`, and the marker gone. The function adds no
+/// strict mode, as the production IIFE adds none: the `__commonJS` body of a package stays sloppy code (Review 7).
+///
+/// # Errors
+///
+/// A text when `body` has no marker, or more than one.
+fn in_module_scope(mut body: Vec<Stmt>) -> Result<Vec<Stmt>, String> {
+    let Some(at) = body.iter().position(is_marker) else {
+        return Err(format!("the dev chunk has no statement {MODULE_SCOPE_MARKER} at the end of its prelude"));
+    };
+    let modules = body.split_off(at + 1);
+    if modules.iter().any(is_marker) {
+        return Err(format!("the dev chunk has the statement {MODULE_SCOPE_MARKER} more than one time"));
+    }
+    body.pop();
+    let function = Function { body: Some(FunctionBody { span: DUMMY_SP, stmts: modules }), ..Function::default() };
+    let callee = Expr::Paren(ParenExpr { span: DUMMY_SP, expr: Box::new(Expr::Fn(FnExpr { ident: None, function: Box::new(function) })) });
+    let call = CallExpr { callee: Callee::Expr(Box::new(callee)), ..CallExpr::default() };
+    body.push(Stmt::Expr(ExprStmt { span: DUMMY_SP, expr: Box::new(Expr::Call(call)) }));
+    Ok(body)
+}
+
+/// The rewrite of `import.meta` and of the runtime's `import()` in [`hermes_dev_text`], and the checks of the other
+/// `import()` calls and of top-level `await`.
+struct HermesSyntax {
+    /// The mark of the names that no scope declares (the global object's).
+    unresolved: Mark,
+    /// The module whose code the visit is in: the id of the last `__rolldown_runtime__.createModuleHotContext("<id>")`
+    /// or `registerFactory("<id>", …)` before this place. `None`: the dev runtime, before the first module.
+    module: Option<String>,
+    /// The depth of functions around this place: 0 is the top level of the text.
+    depth: u32,
+    /// The errors, in the order of the text.
+    errors: Vec<String>,
+}
+
+impl HermesSyntax {
+    /// The module of this place, as an error names it.
+    fn module(&self) -> String {
+        self.module.clone().unwrap_or_else(|| "the dev runtime".to_string())
+    }
+
+    fn top_level_await(&mut self) {
+        let module = self.module();
+        self.errors.push(format!(
+            "{module}: top-level await; the native dev text runs the modules in a plain function, and Hermes has no top-level await: move the await into an async function"
+        ));
+    }
+}
+
+/// The module id of a call `__rolldown_runtime__.createModuleHotContext("<id>")` or
+/// `__rolldown_runtime__.registerFactory("<id>", …)`.
+fn module_of_call(call: &CallExpr) -> Option<String> {
+    let Callee::Expr(callee) = &call.callee else { return None };
+    let Expr::Member(MemberExpr { obj, prop: MemberProp::Ident(name), .. }) = &**callee else { return None };
+    let runtime = matches!(&**obj, Expr::Ident(object) if object.sym == "__rolldown_runtime__");
+    if !runtime || !(name.sym == "createModuleHotContext" || name.sym == "registerFactory") {
+        return None;
+    }
+    let first = call.args.first()?;
+    let Expr::Lit(Lit::Str(id)) = &*first.expr else { return None };
+    id.value.as_str().map(String::from)
+}
+
+/// Whether `call` is the `import()` of Rolldown's `DevRuntime.loadLazyChunk`: one argument, a template whose text
+/// starts with [`RUNTIME_IMPORT_PREFIX`].
+fn is_runtime_import(call: &CallExpr) -> bool {
+    let [argument] = call.args.as_slice() else { return false };
+    argument.spread.is_none()
+        && matches!(&*argument.expr, Expr::Tpl(template) if template.quasis.first().is_some_and(|first| first.raw.starts_with(RUNTIME_IMPORT_PREFIX)))
+}
+
+/// Whether `module` (a module id of the dev chunk, relative to the app) is a file of a package.
+fn is_package_module(module: &str) -> bool {
+    module.split('/').any(|part| part == "node_modules")
+}
+
+/// Whether `call` (a `registerFactory` call) gives an `async` factory: Rolldown makes one for a module with top-level
+/// `await`.
+fn is_async_factory(call: &CallExpr) -> bool {
+    call.args.get(1).is_some_and(|factory| match &*factory.expr {
+        Expr::Fn(FnExpr { function, .. }) => function.is_async,
+        Expr::Arrow(arrow) => arrow.is_async,
+        _ => false,
+    })
+}
+
+/// `(<the specifier>, Promise.reject(new Error("<module>: …")))`: the `import()` with a computed specifier of a package,
+/// which fails when it runs, as Metro's does. The specifier is still evaluated, as `import()` does.
+fn rejected_import(call: &CallExpr, module: &str, unresolved: Mark) -> Expr {
+    let global = |name: &str| Expr::Ident(Ident::new(name.into(), DUMMY_SP, SyntaxContext::empty().apply_mark(unresolved)));
+    let message = format!(
+        "{module}: a dynamic import() with a specifier that is not a plain string; the native dev build cannot load it (as Metro, it fails when it runs)"
+    );
+    let error = Expr::New(NewExpr {
+        span: DUMMY_SP,
+        callee: Box::new(global("Error")),
+        args: Some(vec![ExprOrSpread {
+            spread: None,
+            expr: Box::new(Expr::Lit(Lit::Str(Str { span: DUMMY_SP, value: message.into(), raw: None }))),
+        }]),
+        ..NewExpr::default()
+    });
+    let reject = Expr::Call(CallExpr {
+        callee: Callee::Expr(Box::new(Expr::Member(MemberExpr {
+            span: DUMMY_SP,
+            obj: Box::new(global("Promise")),
+            prop: MemberProp::Ident(IdentName::new("reject".into(), DUMMY_SP)),
+        }))),
+        args: vec![ExprOrSpread { spread: None, expr: Box::new(error) }],
+        ..CallExpr::default()
+    });
+    let mut exprs: Vec<Box<Expr>> = call.args.iter().map(|argument| argument.expr.clone()).collect();
+    exprs.push(Box::new(reject));
+    Expr::Paren(ParenExpr { span: DUMMY_SP, expr: Box::new(Expr::Seq(SeqExpr { span: DUMMY_SP, exprs })) })
+}
+
+impl VisitMut for HermesSyntax {
+    fn visit_mut_for_of_stmt(&mut self, stmt: &mut ForOfStmt) {
+        if stmt.is_await && self.depth == 0 {
+            self.top_level_await();
+        }
+        stmt.visit_mut_children_with(self);
+    }
+
+    // A module whose call is inside a function (the `__commonJS` body of a package) ends with that function: the code
+    // after it is of the module before it.
+    fn visit_mut_function(&mut self, function: &mut Function) {
+        let module = self.module.clone();
+        self.depth += 1;
+        function.visit_mut_children_with(self);
+        self.depth -= 1;
+        self.module = module;
+    }
+
+    fn visit_mut_arrow_expr(&mut self, arrow: &mut ArrowExpr) {
+        let module = self.module.clone();
+        self.depth += 1;
+        arrow.visit_mut_children_with(self);
+        self.depth -= 1;
+        self.module = module;
+    }
+
+    fn visit_mut_expr(&mut self, expr: &mut Expr) {
+        if matches!(expr, Expr::Await(_)) && self.depth == 0 {
+            self.top_level_await();
+        }
+        expr.visit_mut_children_with(self);
+        match expr {
+            Expr::MetaProp(MetaPropExpr { kind: MetaPropKind::ImportMeta, .. }) => {
+                *expr = Expr::Object(ObjectLit { span: DUMMY_SP, props: Vec::new() });
+            }
+            Expr::Call(call) if matches!(call.callee, Callee::Import(_)) && !is_runtime_import(call) => {
+                let module = self.module();
+                if is_package_module(&module) {
+                    // As Metro: the build goes on, and the call fails when it runs.
+                    *expr = rejected_import(call, &module, self.unresolved);
+                } else {
+                    self.errors.push(format!(
+                        "{module}: a dynamic import() that the build did not resolve into the chunk (its specifier is not a plain string, or names no module); the native dev text has no loader for it: write import('<path>') with a plain string"
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn visit_mut_call_expr(&mut self, call: &mut CallExpr) {
+        if let Some(module) = module_of_call(call) {
+            if is_async_factory(call) {
+                self.module = Some(module.clone());
+                self.top_level_await();
+            }
+            self.module = Some(module);
+        }
+        // Any other `import()`: `visit_mut_expr` replaces it or records the error.
+        if matches!(call.callee, Callee::Import(_)) && is_runtime_import(call) {
+            let global = Ident::new("globalThis".into(), DUMMY_SP, SyntaxContext::empty().apply_mark(self.unresolved));
+            let member = |obj: Expr, prop: &str| {
+                Expr::Member(MemberExpr {
+                    span: DUMMY_SP,
+                    obj: Box::new(obj),
+                    prop: MemberProp::Ident(IdentName::new(prop.into(), DUMMY_SP)),
+                })
+            };
+            call.callee = Callee::Expr(Box::new(member(member(Expr::Ident(global), "__ferrobase_dev__"), "load")));
+        }
+        call.visit_mut_children_with(self);
+    }
+}
+
 /// Lowers `let` and `const` to `var`, with a function for each loop turn where a closure captures the
 /// binding. Hermes gives a loop one binding, so a closure made in a loop would read the last value.
 ///
@@ -526,5 +1043,159 @@ mod tests {
         let out = codegen_and_strip_flow(id, code).unwrap();
         assert!(out.contains("function codegenNativeComponent(name)"), "{out}");
         assert!(!out.contains("__flow_spread"), "{out}");
+    }
+
+    /// Spec 8 (ESM form): the text of a dev chunk for Hermes. The statements before the marker stay at script scope;
+    /// the rest runs in a function. No `export`, no `import.meta`, no `import()`; block scoping is lowered.
+    /// The `import()` of Rolldown's `DevRuntime.loadLazyChunk`, as the dev chunk has it.
+    const RUNTIME_IMPORT: &str = "class DevRuntime { loadLazyChunk(proxyModuleId) { return import(/* @vite-ignore */ `/@vite/lazy?id=${encodeURIComponent(proxyModuleId)}&clientId=${this.clientId}`); } }\n";
+
+    #[test]
+    fn the_hermes_text_of_a_dev_chunk() {
+        let code = format!(
+            "var kept = 1;\n{MODULE_SCOPE_MARKER}\n{RUNTIME_IMPORT}export const hot = import.meta.hot;\nexport default function load() {{ return 1; }}\nfor (let i = 0; i < 2; i++) f(() => i);\nexport {{ hot as other }};\n"
+        );
+        let out = hermes_dev_text(&code, HermesText::Chunk).unwrap();
+        // Review 7, item 1: no added strict mode, as the production IIFE (a `__commonJS` body stays sloppy).
+        assert!(out.starts_with("var kept = 1;\n(function() {\n"), "{out}");
+        assert!(!out.contains("use strict"), "{out}");
+        assert!(out.trim_end().ends_with("})();"), "{out}");
+        for gone in ["export", "import.meta", "import(", MODULE_SCOPE_MARKER, "let i"] {
+            assert!(!out.contains(gone), "{gone}: {out}");
+        }
+        assert!(out.contains("var hot = {}.hot;"), "{out}");
+        assert!(out.contains("function load()"), "{out}");
+        assert!(out.contains("globalThis.__ferrobase_dev__.load(`/@vite/lazy?id="), "{out}");
+        // A patch has no marker: no function scope and no added strict mode; the rest is the same.
+        let patch = hermes_dev_text("export const a = import.meta.hot;\n", HermesText::Patch).unwrap();
+        assert!(!patch.contains("use strict"), "{patch}");
+        assert!(!patch.contains("(function()") && !patch.contains("export"), "{patch}");
+        // One chunk imports no module: an import or a re-export with a source is an error.
+        for refused in ["import a from \"a\";\n", "export * from \"a\";\n", "export { a } from \"a\";\n"] {
+            let error = hermes_dev_text(refused, HermesText::Patch).unwrap_err();
+            assert_eq!(error.code(), "native_transform", "{refused}");
+        }
+    }
+
+    /// Review 3, item 5: only the runtime's own `import()` is rewritten. An `import()` of app code that the build did
+    /// not resolve (a computed specifier) is an error that names the module and the syntax.
+    #[test]
+    fn an_import_that_is_not_the_runtimes_is_refused_with_its_module() {
+        let cases =
+            [("import(name)", HermesText::Chunk), ("import(`./${name}.js`)", HermesText::Chunk), ("import(\"./x.js\")", HermesText::Patch)];
+        for (call, kind) in cases {
+            let prelude = if kind == HermesText::Chunk { format!("{MODULE_SCOPE_MARKER}\n{RUNTIME_IMPORT}") } else { String::new() };
+            let code = format!(
+                "{prelude}__rolldown_runtime__.registerFactory(\"app/a.tsx\", function() {{}});\n__rolldown_runtime__.createModuleHotContext(\"app/b.tsx\");\nfunction load(name) {{ return {call}; }}\n"
+            );
+            let error = hermes_dev_text(&code, kind).unwrap_err().to_string();
+            assert!(error.contains("app/b.tsx") && error.contains("import()"), "{call}: {error}");
+        }
+        // In a factory of a patch: the module of the factory.
+        let code = "__rolldown_runtime__.registerFactory(\"app/c.tsx\", function() { return import(name); });\n";
+        let error = hermes_dev_text(code, HermesText::Patch).unwrap_err().to_string();
+        assert!(error.contains("app/c.tsx"), "{error}");
+    }
+
+    /// Review 3, item 6: top-level await cannot run in the function of the module scope.
+    #[test]
+    fn a_top_level_await_is_refused_with_its_name() {
+        for body in ["await f();", "for await (const x of xs) f(x);"] {
+            let code = format!("{MODULE_SCOPE_MARKER}\n__rolldown_runtime__.createModuleHotContext(\"app/t.tsx\");\n{body}\n");
+            let error = hermes_dev_text(&code, HermesText::Chunk).unwrap_err().to_string();
+            assert!(error.contains("top-level await") && error.contains("app/t.tsx"), "{body}: {error}");
+        }
+        // An await in an async function is not top-level.
+        let code = format!("{MODULE_SCOPE_MARKER}\nasync function g() {{ await f(); }}\nconst h = async () => {{ await f(); }};\n");
+        hermes_dev_text(&code, HermesText::Chunk).unwrap();
+    }
+
+    /// Review 7, item 2: Rolldown gives the factory of a module with top-level await in a patch as an `async` function.
+    /// So the test is of the module (its factory), not of the depth of the `await` in the text.
+    #[test]
+    fn an_async_factory_of_a_patch_is_a_top_level_await() {
+        let code = "__rolldown_runtime__.registerFactory(\"app/p.tsx\", async function(__rolldown_module_id__) { try { var y = await 1; } finally {} }, 1);\n";
+        let error = hermes_dev_text(code, HermesText::Patch).unwrap_err().to_string();
+        assert!(error.contains("top-level await") && error.contains("app/p.tsx"), "{error}");
+        // An async function inside a plain factory is no top-level await.
+        let code = "__rolldown_runtime__.registerFactory(\"app/q.tsx\", function() { async function g() { await 1; } return g; });\n";
+        hermes_dev_text(code, HermesText::Patch).unwrap();
+    }
+
+    /// Review 7, item 1: a `__commonJS` body of a package keeps sloppy code (a leaked global, a legacy octal,
+    /// `arguments.callee`, `with`), which the production IIFE runs.
+    #[test]
+    fn the_text_for_hermes_keeps_the_sloppy_code_of_a_commonjs_body() {
+        let body = "leaked = 5; var n = 010; function f() { return arguments.callee; } with (o) { p(); }";
+        let code = format!(
+            "{MODULE_SCOPE_MARKER}\nvar require_lib = __commonJSMin(((exports, module) => {{ __rolldown_runtime__.createModuleHotContext(\"node_modules/lib/index.js\"); {body} }}));\nexport {{}};\n"
+        );
+        let out = hermes_dev_text(&code, HermesText::Chunk).unwrap();
+        for kept in ["leaked = 5", "010", "arguments.callee", "with(o)"] {
+            assert!(out.replace("with (o)", "with(o)").contains(kept), "{kept}: {out}");
+        }
+        assert!(!out.contains("use strict"), "{out}");
+        let patch = format!("__rolldown_runtime__.registerFactory(\"node_modules/lib/index.js\", function(module) {{ {body} }});\n");
+        hermes_dev_text(&patch, HermesText::Patch).unwrap();
+    }
+
+    /// Review 7, item 4: a computed `import()` in a package is not refused at the build: as Metro, it throws at run time
+    /// with a message that names the module. App source keeps the refusal, also after the body of a package.
+    #[test]
+    fn a_computed_import_in_a_package_throws_at_run_time() {
+        let package = "var require_lib = __commonJSMin(((exports, module) => { __rolldown_runtime__.createModuleHotContext(\"node_modules/lib/index.js\"); module.exports = function(n) { return import(n); }; }));\n";
+        let code = format!("{MODULE_SCOPE_MARKER}\n{RUNTIME_IMPORT}{package}export {{}};\n");
+        let out = hermes_dev_text(&code, HermesText::Chunk).unwrap();
+        assert!(!out.contains("import(n)"), "{out}");
+        assert!(out.contains("Promise.reject(new Error(") && out.contains("node_modules/lib/index.js"), "{out}");
+        let patch = "__rolldown_runtime__.registerFactory(\"node_modules/lib/index.js\", function() { return import(n); });\n";
+        assert!(hermes_dev_text(patch, HermesText::Patch).unwrap().contains("Promise.reject(new Error("));
+        // The module of the package ends with its function: the code of `app/a.tsx` after it keeps the refusal.
+        let code = format!(
+            "{MODULE_SCOPE_MARKER}\n__rolldown_runtime__.createModuleHotContext(\"app/a.tsx\");\n{package}function load(name) {{ return import(name); }}\nexport {{}};\n"
+        );
+        let error = hermes_dev_text(&code, HermesText::Chunk).unwrap_err().to_string();
+        assert!(error.contains("app/a.tsx: a dynamic import()"), "{error}");
+    }
+
+    /// Review 3, item 7: a chunk must have the marker, as its exact statement; a patch must not have it.
+    #[test]
+    fn the_marker_is_the_exact_statement_and_a_chunk_needs_it() {
+        for code in [
+            "var a = 1;\n",
+            "globalThis.__ferrobase_module_scope__ = false;\nvar a = 1;\n",
+            "globalThis.__ferrobase_module_scope__ += true;\n",
+        ] {
+            let error = hermes_dev_text(code, HermesText::Chunk).unwrap_err().to_string();
+            assert!(error.contains("__ferrobase_module_scope__"), "{code}: {error}");
+        }
+        let error = hermes_dev_text(&format!("{MODULE_SCOPE_MARKER}\nvar a = 1;\n"), HermesText::Patch).unwrap_err().to_string();
+        assert!(error.contains("__ferrobase_module_scope__"), "{error}");
+    }
+
+    /// Review 7, item 1 (it replaces Review 3, item 2): the step adds no strict mode to the module scope or a patch.
+    #[test]
+    fn the_module_scope_and_a_patch_add_no_strict_mode() {
+        let runtime = rquickjs::Runtime::new().unwrap();
+        let context = rquickjs::Context::full(&runtime).unwrap();
+        let chunk = hermes_dev_text(
+            &format!("{MODULE_SCOPE_MARKER}\nglobalThis.chunkStrict = (function () {{ return this === undefined; }})();\n"),
+            HermesText::Chunk,
+        )
+        .unwrap();
+        let patch =
+            hermes_dev_text("globalThis.patchStrict = (function () { return this === undefined; })();\n", HermesText::Patch).unwrap();
+        let result: String = context
+            // An indirect eval for both texts: `Context::eval` of rquickjs runs its text in strict mode.
+            .with(|ctx| {
+                ctx.eval(format!(
+                    "(0, eval)({});\n(0, eval)({});\n'' + chunkStrict + ' ' + patchStrict",
+                    serde_json::Value::from(chunk),
+                    serde_json::Value::from(patch)
+                ))
+            })
+            .unwrap();
+        // Review 7, item 1: as the production IIFE, which adds no strict mode.
+        assert_eq!(result, "false false");
     }
 }

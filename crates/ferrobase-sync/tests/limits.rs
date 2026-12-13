@@ -134,6 +134,26 @@ async fn a_configured_origin_is_let_in_and_a_look_alike_is_not() {
     assert_eq!(status(None).await, Ok(()));
 }
 
+/// With `local_origins` off (the sync socket of `ferrobase dev`), only the listed origins are let in: a loopback name
+/// with another port is not.
+#[tokio::test]
+async fn with_no_local_origins_only_the_listed_origins_are_let_in() {
+    let listed = ["http://localhost:4320", "http://10.0.2.2:4320"].map(|origin| AllowedOrigin::parse(origin).unwrap());
+    let config = HubConfig { allowed_origins: listed.to_vec(), local_origins: false, ..HubConfig::default() };
+    let server = start_with_config(SCHEMA, config).await;
+    let status = |origin: Option<&str>| {
+        let origin = origin.map(str::to_string);
+        async move { Client::try_connect_raw(server.port, origin.as_deref()).await.map(|_| ()) }
+    };
+    assert_eq!(status(Some("http://localhost:4320")).await, Ok(()));
+    assert_eq!(status(Some("http://10.0.2.2:4320")).await, Ok(()));
+    for refused in ["http://localhost:4200", "http://127.0.0.1:4320", "http://[::1]:4320", "http://localhost"] {
+        assert_eq!(status(Some(refused)).await, Err(403), "{refused}");
+    }
+    assert_eq!(status(None).await, Ok(()));
+    assert!(HubConfig::default().local_origins, "the default keeps the local origins");
+}
+
 // ---- ready ----
 
 #[test]

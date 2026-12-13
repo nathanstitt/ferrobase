@@ -1,0 +1,25 @@
+# The flow class of e2e-native/run-dev.sh, in two parts: a new class is a refresh of the style module and of the
+# component, with no reload.
+# before: open the dev lab (its padding box logs the top padding of its child), tap the counter two times.
+# after: the class of the box changed (no reload): the child logged its new place, the count is still 2; the step's mark.
+appId: ${APP_ID}
+---
+- runFlow:
+    when:
+      true: ${STEP == "before"}
+    commands:
+      - tapOn:
+          id: "go-dev"
+      - assertVisible: "Dev lab"
+      - repeat:
+          times: 2
+          commands:
+            - tapOn:
+                id: "dev-count"
+      - assertVisible: "count:2"
+- runFlow:
+    when:
+      true: ${STEP == "after"}
+    commands:
+      - assertVisible: "count:2"
+      - runFlow: mark.yaml

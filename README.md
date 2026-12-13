@@ -90,10 +90,119 @@ The dev server has the auth of `serve`: make each user with `ferrobase auth crea
 | `--allow-acl` | As for `serve`. |
 | `--no-fast-refresh` | No React Fast Refresh: a JavaScript change reloads the page. A style change still swaps the stylesheet. |
 | `--watch-poll` | Read the file system at an interval, for a file system that gives no change events. |
+| `--native <ios\|android>` | One native engine for the platform. Give it once for each platform; the same platform two times is a usage error. See "Native dev mode". |
+
+### Native dev mode
+
+`--native` makes the dev server serve a React Native debug binary beside the web page. The binary loads its bundle from the dev server, and a file change shows on the device with no manual step. A stock debug binary asks for the server on port 8081, so start with `--port 8081`.
+
+A change of the app's code is a hot update on the device, with React Fast Refresh as on the web (see "React Fast Refresh"): the app keeps its state. A build error shows on the device as a red screen (LogBox) with the message and the place of the error; the app stays as it was, and the next good build is a hot update that removes the red screen. A change of a schema or of server code starts the backend again, and the app loads again. With uniwind, the style module of the CSS entry accepts itself: a new class (or a change of the CSS entry) gives the store of uniwind its new styles and one refresh draws them, with no reload, and the state of the app stays. The style module runs before the components of the same update. With `--no-fast-refresh` a style change reloads the app. A client that the app makes with `connect` takes its server from the dev server that the bundle came from: `devServerUrl()` of `@ferrobase/client` gives `{ http, ws }` in a debug bundle, and `null` in a production bundle.
+
+What the developer sees on the device (the rules of "What goes to the page" and "React Fast Refresh" apply to the app on a phone, with each platform as its own engine):
+
+| Change | Result on the device |
+|---|---|
+| The body of a component, in a file that exports only components | The component renders again; its state stays (`applied` has `refresh`) |
+| The hooks of a component | That component mounts again with a new state; no reload |
+| A module that is no component (a helper, a constant) | Each component file that imports it runs again; state stays |
+| A new class (the style module changes, with the component) | The style module runs first, uniwind's store gets the new styles, one refresh draws them; state stays |
+| A route file added or removed, a config file, a schema or server code | Reload (the app loads its bundle again) |
+| A module that throws when it runs again | A LogBox entry; the app stays, and the next update runs the module again |
+| A syntax error, then its fix | The red screen, then a hot update that removes it |
+| `--no-fast-refresh` | Each JavaScript change reloads the app |
+
+Two warnings tell you that a change reloads where it could refresh: `fast_refresh_unavailable` (the app has no `react-refresh` package with its development build) and `fast_refresh_two_copies` (a package has its own copy of `react-refresh`, so each JavaScript change of that engine reloads the app; the message names the files). The first is for a web page; the second is for `--native`. `--no-fast-refresh` turns Fast Refresh off for the web page and for each native engine.
+
+#### Stack traces on a phone
+
+LogBox shows the source file and line of an error, not a place in the bundle. The dev server keeps a source map of each native bundle that it serves (the last 4 builds of each platform) and of each patch, in memory, and answers the `POST /symbolicate` request of React Native with them. **No map is served.** No path gives a native map, because a map holds the source text of the app. A frame only gets a map when its file is a bundle URL or a patch URL of this session. The server reads no file from the name in a frame, shows source lines only for a file inside the app that is not hidden (no `.env`, no `..`), and refuses a body over 1 MiB or a stack of more than 500 frames. A file of `node_modules` is mapped, marked `collapse`, and gives no code frame. `/open-stack-frame` and `/open-url` answer 404: the server starts no program.
+
+The server chooses the bundle for a request by the address of the phone that asks: it uses the last bundle that this address loaded (for a request with a `platform`, the last bundle of that platform). Two simulators of one platform on one Mac have the same address, so the later load wins, and a frame of the other can map to a wrong line until that app loads its bundle again.
+
+```bash
+printf '%s\n' 'alice example password 1' | ./target/release/ferrobase auth create-user --data /tmp/ferrobase-dev --app example --public-url http://127.0.0.1:8081 --id 0616C696365000000000000000 --email alice@example.test --role member --name Alice --password-stdin
+./target/release/ferrobase dev --app example --data /tmp/ferrobase-dev --port 8081 --native ios --native android
+```
+
+Sign-in in `dev` is the sign-in of `serve` (part 1c): make a user with `ferrobase auth create-user` before the start, and sign in through the client. The public URL is `--public-url`; the default is the loopback URL of the listener. The rule reads the listener that a request came in on and its socket peer, never the `Origin` header and never the public URL, and it applies to each request to `/api/auth`. Over plain HTTP, a peer that is not this host gets `403 insecure_transport` when its request has an `Origin` (a browser), and also when it has none (a native client) unless the peer is a device of `--lan`. A browser on this host follows the rule of `serve`: over plain HTTP it signs in only when the public URL is a loopback host. A browser on the LAN needs `--tls` and an `https` public URL. The TLS listener of the LAN still admits only the devices of `--device` (it closes any other peer before the handshake); the auth rule adds no peer limit to a request that came in over TLS.
+
+The `ready` line has an `addresses` list. Each device uses the address of its kind:
+
+| Target | Address | Platform flag |
+|---|---|---|
+| `ios-simulator` | `http://localhost:<port>` | `--native ios` |
+| `android-emulator` | `http://10.0.2.2:<port>` | `--native android` |
+| `android-usb` | `http://localhost:<port>`, after `adb reverse` | `--native android` |
+
+`ferrobase dev` starts no program. When the port is not 8081, use one of three ways: start with `--port 8081`; build the binary for the port; or, on iOS, run `ferrobase dev device`, which writes `RCT_jsLocation` for each running simulator. The log at start names `ferrobase dev device`.
+
+#### `ferrobase dev device`
+
+```bash
+./target/release/ferrobase dev device --port 8081 --ios-bundle-id org.example.app
+```
+
+`dev device` sets up each running device, and then ends. It needs no `--app` or `--data`. It is the only dev command that starts a program (`adb` and `xcrun`, with an argument list and no shell).
+
+- Android: for each device that `adb devices` gives in the state `device`, `adb -s <serial> reverse tcp:<port> tcp:<port>`.
+- iOS: for each booted simulator, `xcrun simctl spawn <udid> defaults write <bundle id> RCT_jsLocation localhost:<port>`. The bundle id is `--ios-bundle-id`, else the key `"ferrobase": { "iosBundleId": "…" }` of the `package.json` of `--app`. With neither, the simulators are skipped and the output says why.
+- `--platform <ios|android>` limits the work to one platform. `--port <n>` is the port of the running dev server (8080 by default).
+- Stdout has one line for each device, or with `--json` one object `{"devices": [{"platform", "id", "name", "action", "ok", "message"}]}`. A program that is not installed gives a line with a message and no error for the other platform. Exit 0: each action passed, also with no device. Exit 1: an action failed. Exit 2: a usage error, for example a bundle id with a character outside `A-Z a-z 0-9 . -`, with no dot, or with an empty label. A device that `adb` lists as `unauthorized` or `offline` is listed with a message, and gets no action.
+
+#### Dev TLS
+
+```bash
+./target/release/ferrobase dev --app ./my-app --data ./data --tls [--tls-port 8443] [--public-url https://localhost:8443]
+```
+
+- `--tls` adds an HTTPS and WSS listener beside each HTTP listener: `127.0.0.1:<tls port>`, and with `--lan` also `<lan address>:<tls port>`. `--tls-port` is 8443 by default; 0 is a free port. `--tls-port` with no `--tls` is a usage error.
+- Each HTTPS listener has the guard of its HTTP twin with its own port: the same peers (the `--device` list on the LAN), the same `Host` names and `Origin` hosts, and the same session secret rules. The HTTPS listener on the LAN also serves a browser on a listed device (the dev page, its dev socket and its payloads); the plain HTTP LAN listener serves phones only. A peer that is not in the `--device` list is closed when it connects, before the TLS handshake.
+- TLS 1.2 and 1.3 only, with the default suites of `rustls` (provider `ring`). No client certificate.
+- The `ready` line has `tlsUrl` (`https://127.0.0.1:<tls port>`), `caUrl` (`http://127.0.0.1:<port>/__ferrobase/dev/ca.pem`) and `caFingerprint`, and `addresses` has the targets `tls` and, with `--lan`, `lan-tls`.
+- **The CA.** One development CA for each user, in `~/Library/Application Support/ferrobase/dev-ca` on macOS, else `$XDG_CONFIG_HOME/ferrobase/dev-ca` or `~/.config/ferrobase/dev-ca`. `FERROBASE_DEV_CA_DIR` names another directory. The first start with `--tls` (or `ferrobase dev trust`) makes it: `ca.pem` and `ca.key` (ECDSA P-256, 730 days). The directory has the mode 0700 and the key 0600; the command refuses a key or a directory that another user can open, a link, and a parent directory that another user can change. A start removes the temporary directories that an interrupted creation of the CA left. A CA that ends in less than 30 days gives a warning at each start.
+- **The server certificate** is made at each start, in memory, for `localhost`, `127.0.0.1`, `::1`, `10.0.2.2` and the `--lan` address (90 days, at most to the end of the CA). Its key is never written to a file.
+- **The risk of the CA key.** A device that trusts the CA trusts each certificate that `ca.key` signs. So the CA has name constraints (critical): it is valid only for `localhost`, the names below `.local`, and the loopback, private and link-local ranges (127/8, 10/8, 172.16/12, 192.168/16, 169.254/16, `::1`, fc00::/7, fe80::/10). Its extended key usage is `serverAuth` only, so it cannot sign for e-mail or code. Even so, a person with `ca.key` can make a server that your devices trust on your local network. Keep the key private, and run `ferrobase dev trust --remove` when you no longer use it.
+- **The URL of the CA.** `GET /__ferrobase/dev/ca.pem` on each listener gives the CA certificate (never the key), as `application/x-pem-file`. Without `--tls` it is 404.
+- **Compare the fingerprint before you trust the CA.** A phone downloads the CA over plain HTTP, so another device on the network could give it a CA of its own. The `ready` line (`caFingerprint`), the log of `ferrobase dev --tls` and the output of `ferrobase dev trust` show the SHA-256 fingerprint of the CA. Before you turn on trust on a phone, compare it with the SHA-256 fingerprint that the phone shows for the profile or the certificate (iOS: Settings > General > VPN & Device Management > the profile > More Details; Android: Settings > Encryption & credentials > the certificate). If they are not the same, do not trust it. After the first trust, the phone can download `ca.pem` again over `https` from the TLS listener, where its browser verifies the server.
+- **iPhone:** open the `caUrl` (on the LAN: `http://<lan address>:<port>/__ferrobase/dev/ca.pem`) in Safari and allow the download. Install the profile in Settings > General > VPN & Device Management. Then turn on full trust in Settings > General > About > Certificate Trust Settings.
+- **Android phone:** download the same URL. Install it in Settings > Security > Encryption & credentials > Install a certificate > CA certificate. Android trusts a user CA only in an app whose network config trusts user CAs: the debug config of the fixture does (see "The network config of your debug binary").
+- **The simulator and the emulator:** `ferrobase dev trust` installs the CA (below).
+
+#### `ferrobase dev trust`
+
+```bash
+./target/release/ferrobase dev trust [--remove] [--udid <ID>]... [--serial <ID>]... [--all-booted] [--json]
+```
+
+- It makes the CA when it does not exist, then installs the CA certificate, and ends. Each program starts with an argument list, never through a shell.
+- **With no `--udid`, `--serial` or `--all-booted` it changes this computer only.** It never changes a simulator or an emulator that you did not name: a simulator can hold the data of another project, and the CA is a root of trust there.
+- **The file that it installs.** The command checks `ca.pem` (exactly one certificate, in the form of this CA), encodes the checked certificate again, and writes it as `ca.install.pem` (mode 0600) in the private CA directory. `security`, `simctl` and `adb` get that file, never `ca.pem`: a change of `ca.pem` between the check and the install does not reach them. `GET /__ferrobase/dev/ca.pem` gives the same checked certificate. A `ca.pem` with a second PEM block, or with anything but one certificate, is refused. `FERROBASE_DEV_CA_DIR` must be an absolute path.
+- **This computer.** On macOS: `security add-trusted-cert -r trustRoot -p ssl -k <login keychain> ca.install.pem`. macOS asks for your password. `-p ssl`: the CA is trusted for TLS only. On Linux it runs nothing (the commands need root): it prints the commands for Debian and Ubuntu (`update-ca-certificates`) and for Fedora (`update-ca-trust`).
+- **An iOS simulator:** `--udid <UDID>` (more than once for more simulators; the UDID is in `xcrun simctl list devices`). It runs `xcrun simctl keychain <udid> add-root-cert ca.install.pem`.
+- **An Android emulator or device:** `--serial <serial>` (a serial of `adb devices`, for example `emulator-5554`). It runs `adb -s <serial> push ca.install.pem /sdcard/Download/ferrobase-dev-ca.pem`. Then install it in the Settings app (the output gives the steps): a stock image installs a user CA only there.
+- **`--all-booted` includes EVERY booted iOS simulator and EVERY running Android emulator**, also the ones that you did not start for this app. Use it only when each of them may trust this CA. Name the devices with `--udid` and `--serial` otherwise.
+- **`--remove`** removes the trust settings of the CA on this computer (`security remove-trusted-cert` with the certificate; the certificate itself stays in the login keychain, with no trust; on Linux it prints the commands), deletes the Download copy on each named Android emulator or device, and deletes the CA directory. On an iOS simulator it only prints the `simctl keychain reset` command and does not run it. It first checks the directory and reads only a `ca.pem` that is one certificate of the form of this CA; with another file it removes nothing from a trust store. No `simctl` command removes one root: `xcrun simctl keychain <udid> reset` erases all the roots of that simulator, so you run it yourself. With no CA, `--remove` does nothing and exits 0. The directory is deleted also when a step failed.
+- A value of `--udid` or `--serial` with a character outside `A-Z a-z 0-9 . _ : -` (also an empty value, one that starts with `-`, or one over 128 bytes) is a usage error (exit 2). An id that `xcrun` or `adb` lists in such a form gets no command and is skipped with a message.
+- Output and exit codes as `dev device`: one line for each result (the host first, then the simulators, then the emulators), or with `--json` one object `{"devices": [...]}`. Exit 0: each step passed. Exit 1: a step failed.
+- No automated test runs `dev trust` on macOS: it changes the trust settings of your user. The tests use stand-in programs, and `e2e-native/trust-check.sh <ios|android>` uses only the device commands.
+- **The debug bundle stays on HTTP.** A stock React Native debug binary loads its bundle from the HTTP listener. TLS is for a browser on the LAN, for the simulator, and for code that must use `https` and `wss`.
 
 There is no `--host`, `--prebuilt`, `--source-maps` or `--allow-origin`. Source maps are always on. React Compiler follows the key `"ferrobase": { "reactCompiler": false }` of `package.json`, as `serve` does. The dev server holds the lock of the data directory, as `serve` does. It writes nothing into the app directory: the web output stays in memory.
 
 Exit codes: never 0. SIGINT (Ctrl-C) and SIGTERM stop the server in this order: the sockets close (each sync socket with the code 1001, "going away"; a backend restart closes them with 1012), the job runner stops, the database closes cleanly, and the pool of the server code ends. The stop does not wait for a job or an `after` run: a job run that the stop cuts stays `running`, and the next start runs it again. The stop starts at once: the server takes no new connection, and a build that runs is cancelled. The exit code is then 130 (SIGINT) or 143 (SIGTERM), from the first signal. A second signal during a stop that takes long exits at once with the code of the first signal, after a last attempt (at most 1 s) to close the database. 1: a failure at start that is not a build error of the app (a locked data directory, a port in use), or a stop that did not end. 2: a usage error. A build error of the app does not stop the server.
+
+#### The debug binary, its fingerprint and updates
+
+- A debug binary has the runtime version of the app's debug fingerprint (`ferrobase fingerprint --configuration debug`: an iOS debug binary links every One feature group, so its link-set line is `all`). Its `hello` carries this value in `fingerprint`, and the `native` event shows it. Updates are off in a debug binary, and `ferrobase dev` serves no `/ota/v1` path (404).
+- **The fingerprint warning.** The server computes the debug fingerprint of the app for each `--native` platform at its start, and again after each change of a config file (`package.json`, a lock file, a `tsconfig`). When a phone says `hello` with another fingerprint, the `native` event has `warning` (`the debug binary was built for another native set (<its value>, now <ours>): build the debug binary again`), the log has the same line as a warning, and the phone gets one `console.warn` with it. The phone stays connected: a JavaScript change must not need a new binary, and the server never refuses a client for its fingerprint. A `hello` with no `fingerprint` gives no warning, and neither does a platform whose debug fingerprint cannot be computed (the log says why).
+- **A release binary beside the dev server.** A release binary that connects to a dev server keeps its embedded bundle and uses only the sync path: it asks for no bundle and gets no update from `ferrobase dev`.
+
+#### What proves native dev mode
+
+- Three layers (the plan's G1): Rust tests in the process (`dev_native`, `dev_native_socket`, `dev_lan`, `dev_tls`, `dev_symbolicate`, `dev_command`, the unit tests of `dev::`, and the QuickJS tests of the native shell), which run on the three CI targets; the device flows of `e2e-native/run-dev.sh` on the simulator and the emulator (a local command); and the checklist of `docs/checklists/5e-real-phones.md` for what only a real phone and the trust settings of a Mac can show.
+- The Rust tests wait on events and hooks, never on a time. No test changes the trust settings of the machine; `dev trust` is tested with stand-in `security`, `xcrun` and `adb` programs on `PATH`.
+- The test `the_listeners_are_loopback_and_the_lan_address_only` (S10 in the spec) needs a private address on an interface and is `cfg(unix)`: it is not built on Windows (there is no Windows job and no Windows host for `dev`). CI gives the Linux and macOS runners a private address (a dummy interface, or an alias of `lo0`).
+- Not proved by a test: a real iPhone or Android phone on the LAN, the local network prompt of iOS, and the host install of `dev trust`. They are on the checklist.
 
 ### Events
 
@@ -106,6 +215,11 @@ Stdout has one JSON line for each event; the log goes to stderr. A test or a too
 | `failed` | `changed`, `errors` (each `{code, message, file?, line?, column?}`, at most 20, and `omittedErrors`) | A change gave a build error, or a route that a page opened did not compile (then `changed` is empty). |
 | `backend` | `state` (`restarted`, `unchanged`, `pending`, `failed`), `schemaVersion`, `message?` | The backend procedure (below) ended. |
 | `applied` | `client`, `build`, `result` (`refresh`, `css`, `none`, `reload`) | A page reported what it did with a change. |
+| `bundle` | `platform`, `build`, `bytes`, `durationMs`, `multipart` | A bundle answer to a phone ended (`--native`). |
+| `native` | `client`, `platform`, `state` (`connected`, `gone`), `fingerprint?`, `warning?` | A native client opened its dev socket, or left it. |
+| `log` | `client`, `platform`, `level`, `message` | The app on a phone wrote a line with `console` (`--native`). |
+
+With `--native`, `built`, `failed` and `applied` also have a `platform` (`web`, `ios` or `android`), and `ready` has `native` (the build number and first state of each native engine) and `addresses`. With `--lan`, `ready` has `lanUrl`; with `--tls`, `tlsUrl`, `caUrl` and `caFingerprint` (the SHA-256 fingerprint of the CA).
 
 `build` is the number of the last good build that a page can see: 1 after a good first build, 0 when the first build failed. A good build whose `action` is not `none` adds 1. A build error has the codes of `ferrobase build` (see "Error codes"). Each error is also one `error:` line on stderr, and each warning one `warning:` line.
 
@@ -324,7 +438,7 @@ The last result: 2026-12-06, Apple M4 Pro (macOS 27, arm64), a large private app
 - `vite.config.ts` (or `.js`, `.mjs`) is not read. The build warns once (`vite_config_ignored`).
 - Server-side rendering, static generation, API routes, middleware and a custom `+html`. The output is a single-page app.
 - For React Compiler: an ESLint rule, a view of the compiled code, the compiler options `compilationMode`, `sources` and `gating`, React 17 and 18, source maps of native bundles, the removal of old cache entries, and a `serve` flag.
-- OTA updates (part 5c of sub-project 5) and a native dev mode (part 5e). For native bundles, see "Build a native bundle".
+- OTA updates (part 5c of sub-project 5). For native bundles, see "Build a native bundle".
 - Tailwind scans `app/`, `lib/` and `packages/` of the app for class names, and no other directory. Put shared components in `lib/`. Use `@source` to add a directory inside the app.
 
 ### Numbers
@@ -403,7 +517,7 @@ A file is named relative to the app with `/`. A line and a column count from 1. 
 | Code | What is wrong |
 |---|---|
 | `syntax_error`, `unresolved_import`, `missing_export` | Rolldown found a syntax error, an import that does not resolve, or an import of a name that app code does not export. They have file, line and column. Any other Rolldown kind has its own name in lower case. |
-| `css_error` | A CSS syntax error, an `@import` or `url()` that cannot be read. |
+| `css_error` | A CSS syntax error, an `@import` or `url()` that cannot be read. A syntax error of uniwind's CSS entry in a native build (`build-native` and `dev --native`) is also `css_error`, with its line and column; a syntax error of a stylesheet that the entry imports stays `tailwind_error` with no line. |
 | `route_conflict`, `invalid_route_file`, `missing_platform_fallback` | The route files of `app/` that One's router cannot hold. |
 | `server_code_imported`, `unsupported_import`, `file_refused` | An import that the web build refuses. `unsupported_import` is also an import inside a `data:` module: such an import has no file, so the read rule cannot judge it. |
 | `env_object`, `env_file_invalid` | `process.env` read as a whole; a bad line in `.env`. |
@@ -442,7 +556,7 @@ The server bundle (`<app>/server/index.ts` and what it imports) has these codes.
 | `server_optional_require` | A warning, not an error. A package of the server bundle calls `require` in a `try` block for a module that the build did not bundle (an optional dependency). The call always throws on the server, so the package runs its `catch` block. The message gives the package and the name. | If the package needs that module on the server, use another package. Else no action is necessary. |
 | `server_install_script` | A warning, not an error. A package of the server bundle has a `preinstall`, `install` or `postinstall` script, and no native addon. Ferrobase never runs an install script. The message gives the script and its text. | If the package needs the result of the script, it does not work on the server: use another package. Else no action is necessary. |
 
-`build-native` can give these error codes: `native_build_failed`, `native_transform`, `unresolved_import` (and the other Rolldown kinds), `stale_patch`, `patch_package`, `native_asset`, `hermes`, `native_app_name`, `no_hermes_compiler`, `hermes_install_failed`, `interrupted`, `time_limit`, `server_code_imported`, `unsupported_import` (an import inside a `data:` module), `file_refused`, `uniwind_error`, `tailwind_error`, `package_missing`, `unsupported_version`, `build_script_failed`, `bundler_setup_failed`, `no_entry_chunk`, `output_not_a_build`, `output_dir_invalid`, `app_dir_unreadable`, `io_error`, `cancelled`, `build_task_failed`, `react_compiler_config`, `react_compiler_react_version`, `react_compiler_other_react` and `cache_dir_invalid`. `fingerprint` can give `fingerprint`, `native_app_name`, `file_refused`, `app_dir_unreadable`, `ios_link_set_missing`, `ios_link_set_invalid` and `ota_patch_missing` (the app's installed One does not have the launcher patch: run `ferrobase ota patch --app <dir>`). `ferrobase ota embed` can also give `ota_bundle_invalid` (the bundle does not verify against its `native.json`), `ota_no_fingerprint` (the bundle was built without `--fingerprint`), `io_error` (the record file cannot be written), `ios_link_set_mismatch`: the set of One feature groups that the Release pod compiled is not the set of `ios/one-link-set.json`, or not the set of the embedded bundle (run `pod install` again, then build the binary again); and `ota_fingerprint_mismatch`: the bundle's fingerprint is not the fingerprint of the binary (release, or debug with `--debug`), so build the bundle with `build-native --fingerprint <the binary's value>`. `ferrobase ota patch` can give `patch_conflict` (the workspace's `patchedDependencies`, in `pnpm-workspace.yaml` or in `package.json`, has another patch for this One), `workspace_invalid` (the workspace's `pnpm-workspace.yaml` or `package.json` cannot be read as pnpm reads it) and `patch_outside_app` (the app's `patches` is a link out of the app).
+`build-native` can give these error codes: `native_build_failed`, `native_transform`, `unresolved_import` (and the other Rolldown kinds, also `invalid_tla_format` for a top-level `await`), `css_error`, `stale_patch`, `patch_package`, `native_asset`, `hermes`, `native_app_name`, `no_hermes_compiler`, `hermes_install_failed`, `interrupted`, `time_limit`, `server_code_imported`, `unsupported_import` (an import inside a `data:` module), `file_refused`, `uniwind_error`, `tailwind_error`, `package_missing`, `unsupported_version`, `build_script_failed`, `bundler_setup_failed`, `no_entry_chunk`, `output_not_a_build`, `output_dir_invalid`, `app_dir_unreadable`, `io_error`, `cancelled`, `build_task_failed`, `react_compiler_config`, `react_compiler_react_version`, `react_compiler_other_react` and `cache_dir_invalid`. `fingerprint` can give `fingerprint`, `native_app_name`, `file_refused`, `app_dir_unreadable`, `ios_link_set_missing`, `ios_link_set_invalid` and `ota_patch_missing` (the app's installed One does not have the launcher patch: run `ferrobase ota patch --app <dir>`). `ferrobase ota embed` can also give `ota_bundle_invalid` (the bundle does not verify against its `native.json`), `ota_no_fingerprint` (the bundle was built without `--fingerprint`), `io_error` (the record file cannot be written), `ios_link_set_mismatch`: the set of One feature groups that the Release pod compiled is not the set of `ios/one-link-set.json`, or not the set of the embedded bundle (run `pod install` again, then build the binary again); and `ota_fingerprint_mismatch`: the bundle's fingerprint is not the fingerprint of the binary (release, or debug with `--debug`), so build the bundle with `build-native --fingerprint <the binary's value>`. `ferrobase ota patch` can give `patch_conflict` (the workspace's `patchedDependencies`, in `pnpm-workspace.yaml` or in `package.json`, has another patch for this One), `workspace_invalid` (the workspace's `pnpm-workspace.yaml` or `package.json` cannot be read as pnpm reads it) and `patch_outside_app` (the app's `patches` is a link out of the app).
 
 Warning codes:
 
@@ -460,6 +574,7 @@ Warning codes:
 | `react_compiler_cache` | The React Compiler cache cannot read or write a file (a read-only directory, a full disk). The message gives the first error. The build compiles the files itself, and its output is the same. |
 | `react_compiler_restart` | A counter of React Compiler for the whole process is at half of its range, so this process does not compile more files. The files that it did not compile are built as they are. Restart the process. |
 | `fast_refresh_unavailable` | `dev`: the app has no `react-refresh` package with its development build (`react-native` brings it), so each JavaScript change reloads the page. Each new dev engine gives it once (at start, in the log). |
+| `fast_refresh_two_copies` | `dev --native`: the bundle has two copies of `react-refresh` (the message names the files), so each JavaScript change reloads the app. A package that has its own `react-refresh` makes the second copy. Each new native dev engine gives it once (at start). |
 | `native_app_name_default` | `build-native`: `package.json` has no `ferrobase.nativeAppName`, so the bundle registers the app under the package name. The native binary must start the same name, or it stops at start. |
 
 Any other warning code comes from the bundler (Rolldown's kind in lower case). Those codes are not stable.
@@ -604,9 +719,20 @@ JAVA_HOME=<JDK 17> ANDROID_HOME=<Android SDK> e2e-native/run.sh android
 - No check waits for a time. Two guards against a hang have a time: Maestro's `extendedWaitUntil … timeout` (the only form of a wait for a text on the screen) and `HANG_GUARD` (120 s) of `e2e-native/lib/ota.sh` (the wait for the line `[fixture] hang` on the live device log). Each one only fails a run that hangs; it is not an assertion on time.
 - `run.sh` stops and names `build-binaries.sh` when the binary is missing or stale: when its runtime version is not the current fingerprint, or (Android) when an asset of the build is not a resource of the APK. A change of JavaScript only needs no new binary.
 - Maestro runs the flows. It needs a JDK 17 in `JAVA_HOME`.
-- The header comments of the two scripts give the tools, the environment variables and each step.
+- The header comments of the scripts give the tools, the environment variables and each step.
+- `run-dev.sh` proves native dev mode (`ferrobase dev --native`) with the stock debug binary (`build-binaries.sh <platform> debug`): `JAVA_HOME=<JDK 17> [ANDROID_HOME=<Android SDK>] e2e-native/run-dev.sh <ios|android> [flow ...]`. Each flow has its own dev server and data directory, and it changes the fixture's files while the app runs (the runner puts them back). The flows are `start` (the binary loads its bundle from the dev server), `refresh` (a changed text is a Fast Refresh: the counter keeps its value and the app does not start again), `hooks` (a new hook starts the state of that component again), `helper` (a changed module that is no component), `error` (a syntax error shows on the screen, and the fix is a Fast Refresh that keeps the counter), `route` (a new route file reloads the app), `class` (a new class is a refresh of the style module and the component) and `server` (a changed rule starts the backend again; a second client writes a row that the app shows). Its reads wait on the dev server's events and never on a time.
+- `trust-check.sh` proves dev TLS on a device: `JAVA_HOME=<JDK 17> [ANDROID_HOME=<Android SDK> FERROBASE_E2E_AVD=<AVD>] e2e-native/trust-check.sh <ios|android>` (the default AVD of the Android check is `ferrobase_e2e_google_apis`, a `google_apis` image; `Medium_Phone` is a Play Store image). It starts `ferrobase dev --tls` with a CA in a temporary directory, checks the host with `curl` (200 with `--cacert`, a certificate error with no CA), and taps the lab's button `dev-tls` (a fetch of `/status` over TLS) before and after the install of the CA on the device of the run. It installs with the device commands of `dev trust` only (iOS: `simctl keychain add-root-cert`; Android: a user CA through `adb root`, so the AVD must have a `google_apis` image, not a Play Store image), and its clean-up takes the CA out again. It never runs `security` or `ferrobase dev trust`, and it refuses the simulator named "Dev iPhone".
 - The flow `sqlite` proves op-sqlite in the binary: rows that stay over a stop of the app. The flow `queue` proves the offline queue on SQLite: two writes with no server, a stop of the app, then a start with a server (`ferrobase serve` of `example/`), which applies each write one time. It needs `example/node_modules`. The runner's relay (`e2e-native/lib/relay.py`) holds the server's address for the whole run, so the build can inline it.
 - The Android binary of the fixture permits cleartext traffic only to `10.0.2.2` and `localhost` (`e2e-native/fixture/e2e-network/network_security_config.xml`), for the local `ws://` and `http://` servers of `run.sh`. This is for the fixture only: a product app uses `wss://` and must not copy the file.
+
+#### The network config of your debug binary
+
+A phone on the LAN loads its bundle over plain HTTP from the second listener of `ferrobase dev`: `--lan <address>` (a private IP address of this machine; no IPv6 link-local address) with one `--device <IP>` for each phone (at most 16). A dev TLS certificate (`ferrobase dev trust`) is a user CA. A debug binary needs a native network config for both. The fixture shows it, and an app can copy it for its debug build type only:
+
+- Android: `e2e-native/fixture/e2e-network/debug/network_security_config.xml` (clear text to each host, system and user CAs) goes to `android/app/src/debug/res/xml/network_security_config.xml`, and `e2e-native/fixture/e2e-network/debug/AndroidManifest.xml` (`android:networkSecurityConfig` with `tools:replace`) goes to `android/app/src/debug/AndroidManifest.xml`. `build-binaries.sh <platform> debug` copies both. The release build type keeps its own file and never gets these. Do not list the debug files in `ferrobase.nativeFiles`: they are no input of the release fingerprint.
+- WARNING: a release binary with the debug file ships with clear text on and trusts user CAs. `build-binaries.sh android` checks the APK: the debug APK must have the debug config, and the release APK must not (`e2e-native/lib/android-network-config.py check-debug|check-release`). A check command for apps comes with sub-project 7.
+- iOS: `NSLocalNetworkUsageDescription` in `Info.plist` ("The development server of this app is on your local network."). iOS asks the user one time. `build-binaries.sh` sets the key in both configurations and checks it. One's prebuild sets `NSAllowsLocalNetworking` in the one `Info.plist` of both configurations: keep it in the debug binary only. `build-binaries.sh ios` removes it before a release build, and checks the built app: a release app with the key is an error (`e2e-native/lib/ios-network-config.sh`).
+- The LAN listener serves phones only, and the device list guards all of it. The session secret stops only a client that never had a bundle of this session: a device that takes the IP address of a listed phone (ARP) is the accepted risk of plain HTTP in development.
 
 Result: a whole run is 28 steps and 246 checks (with the flows `sqlite` and `queue`, and the two runner checks of the updates module: `ota patch --check` and the default server). The run of 24 steps was 210 checks. The flow `memo` runs the React Compiler lab page two times: in the bundle with the compiler on, and in a second bundle with `--no-react-compiler`. The flow `worklet` runs Reanimated worklets with no hand-written directive in compiled components. The run of 21 steps and 180 checks (before React Compiler) passed two times on each platform; the run of 24 steps passed one time on each platform (iPhone 17 Pro Max simulator, iOS 26.5; Android emulator `Medium_Phone`). The flow `ota` (18 steps, 144 checks and the line of the whole run) passed three times on each platform on 2026-12-11 (iPhone 17 Pro Max simulator, iOS 26.5; Android emulator `Medium_Phone`): `ios: 145 checks ok, 0 failed` and `android: 145 checks ok, 0 failed`, three times each. After the merge of parts 2c and 5d and the fixes of review 20 (2026-12-11, binaries built again): `ios: 247 checks ok, 0 failed` and `android: 247 checks ok, 0 failed` (the whole run of 28 steps), and `ios: 156 checks ok, 0 failed` and `android: 156 checks ok, 0 failed` (the flow `ota`: 19 steps and 155 checks). Not proved:
 

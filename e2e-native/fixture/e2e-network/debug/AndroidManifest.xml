@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- DEBUG BUILD TYPE ONLY (src/debug/AndroidManifest.xml). It names the debug network config, which build-binaries.sh
+     copies to src/debug/res/xml/. The release manifest keeps the config of the fixture's test server. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" xmlns:tools="http://schemas.android.com/tools">
+    <application
+        android:networkSecurityConfig="@xml/network_security_config"
+        tools:replace="android:networkSecurityConfig" />
+</manifest>

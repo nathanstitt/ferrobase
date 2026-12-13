@@ -27,7 +27,7 @@ export default function Depfix() {
   }
   let t1;
   if ($[2] === Symbol.for("react.memo_cache_sentinel")) {
-    t1 = <View style={{
+    t1 = <View nativeID="MARKER_DEPFIX" style={{
       flex: 1,
       alignItems: "center",
       justifyContent: "center"

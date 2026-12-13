@@ -52,7 +52,7 @@ export default function Assets() {
     const pixelLoad = useLoadState('pixel')
     const markerLoad = useLoadState('marker')
     return (
-        <View style={{ flex: 1, alignItems: 'center', justifyContent: 'center', gap: 12 }}>
+        <View nativeID="MARKER_ASSETS" style={{ flex: 1, alignItems: 'center', justifyContent: 'center', gap: 12 }}>
             <Image testID="asset-pixel" source={pixelSource} onLoad={pixelLoad.onLoad} onError={pixelLoad.onError} />
             <Text testID="asset-pixel-state">{pixelLoad.label}</Text>
             <Image

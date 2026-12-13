@@ -1,0 +1,32 @@
+# The flow error of e2e-native/run-dev.sh, in three parts.
+# before: open the dev lab, tap the counter two times.
+# red: the app shows the build error (the name of the file is in its text); a screenshot.
+# fixed: the file is right again (a Fast Refresh, no reload): the lab with the count 2; the step's mark.
+appId: ${APP_ID}
+---
+- runFlow:
+    when:
+      true: ${STEP == "before"}
+    commands:
+      - tapOn:
+          id: "go-dev"
+      - assertVisible: "Dev lab"
+      - repeat:
+          times: 2
+          commands:
+            - tapOn:
+                id: "dev-count"
+      - assertVisible: "count:2"
+- runFlow:
+    when:
+      true: ${STEP == "red"}
+    commands:
+      - assertVisible: ".*dev\\.tsx.*"
+      - takeScreenshot: error-red
+- runFlow:
+    when:
+      true: ${STEP == "fixed"}
+    commands:
+      - assertVisible: "Dev lab"
+      - assertVisible: "count:2"
+      - runFlow: mark.yaml

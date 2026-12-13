@@ -18,13 +18,13 @@
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, PoisonError},
+    sync::{Arc, Mutex},
 };
 
 use rolldown::{BundlerConfig, InputItem, plugin::__inner::Pluginable};
 use rolldown_common::{ClientHmrUpdate, HmrUpdate, LAZY_PROXY_QUERY, Output, WatcherChangeKind};
-use rolldown_dev::{BundleOutput, DevEngine, DevWatchOptions, RebuildStrategy};
-use rolldown_error::{BatchedBuildDiagnostic, BuildDiagnostic, BuildResult};
+use rolldown_dev::DevEngine;
+use rolldown_error::BuildDiagnostic;
 use rolldown_utils::indexmap::FxIndexMap;
 
 use crate::assets::AssetSink;
@@ -40,11 +40,13 @@ use crate::web::{
     self, BuildInputs, Mode, PluginState, Resolutions, RouteState, app_name, is_dependency_missing_export, react_compiler_step,
 };
 
-mod exports;
+mod core;
+pub(crate) mod exports;
 mod html;
 pub(crate) mod preamble;
 mod styles;
 
+pub(crate) use self::core::{EngineCore, lock};
 pub use html::{dev_index_html, dev_shell_html};
 pub use styles::{DevStyles, DevStylesheet, StyleStep};
 
@@ -319,17 +321,6 @@ pub enum LazyError {
     Failed(Vec<Diagnostic>),
 }
 
-/// What the callbacks of the engine gave during one task.
-#[derive(Default)]
-struct Pending {
-    output: Option<BuildResult<BundleOutput>>,
-    updates: Vec<ClientHmrUpdate>,
-    hmr_error: Option<BatchedBuildDiagnostic>,
-    /// The assets of the HMR stage, and their warnings.
-    assets: Vec<Output>,
-    asset_warnings: Vec<BuildDiagnostic>,
-}
-
 /// The web build of an app in dev mode: one dev engine, the plugin's shared state, and the React Compiler step.
 ///
 /// Each call that runs the engine (`change`, `full_build`, `lazy`) runs in a task of its own that the caller only
@@ -341,9 +332,10 @@ pub struct DevWeb {
     core: Arc<Core>,
 }
 
-/// The engine and its state, which the task of each call shares.
+/// The engine and its state, which the task of each call shares. What the web and the native build both keep is in
+/// [`EngineCore`] (`Deref`: `engine`, `pending`, `turn`, `clients`, `builds`); this holds the web build's own.
 struct Core {
-    engine: DevEngine,
+    base: EngineCore,
     app: PathBuf,
     /// The option of the start.
     fast_refresh: bool,
@@ -356,19 +348,12 @@ struct Core {
     state: PluginState,
     /// The React Compiler step, or the state of its report when the setting is off.
     step: Result<Arc<Step>, &'static str>,
-    pending: Arc<Mutex<Pending>>,
     /// The importer search of the missing exports, and what it parsed.
     exports: Mutex<exports::Cache>,
-    /// Held by each call that runs a task and reads its results (`change`, `full_build`, `lazy`): the callbacks of
-    /// the engine write into one `pending`, so one call must not take the results of the task of another.
-    turn: tokio::sync::Mutex<()>,
     /// The event "a lazy compile ended" (for a test of a dropped call).
     compiled: tokio::sync::Notify,
     /// The count of the `lazy` calls that waited for the engine's rebuild (for a test of ruling (b) of Task 2).
     waits: std::sync::atomic::AtomicUsize,
-    /// The count of the builds of the engine that ended: each call of its output callback (for the same test).
-    #[cfg(feature = "test-support")]
-    builds: Arc<std::sync::atomic::AtomicUsize>,
     /// Raised by each `change` and `full_build`: the source can differ from that of an earlier visit.
     generation: std::sync::atomic::AtomicU64,
     /// For each route that a visit compiled and judged with no error, by proxy id: the generation of the source then.
@@ -376,12 +361,6 @@ struct Core {
     /// The output and the warnings of the last build of the engine that built (`take_task`). A repeat visit gives
     /// these: a first visit of another route since its own first visit can have added files and stylesheets.
     current: Mutex<Option<(DevOutput, Vec<Diagnostic>)>>,
-    /// For each registered client, the proxy ids of the routes that a visit gave to it (a chunk with no error). While a
-    /// page holds such a route, a later failure of it never takes it out of the build: the error stays an error for the
-    /// pages that hold it, and its fix reaches them as a patch. A client has an entry from `register_client` to
-    /// `remove_client` (a page that goes; a reload is a new client): a visit of a client with no entry holds nothing,
-    /// because nothing would ever remove the hold.
-    held: Mutex<HashMap<String, HashSet<String>>>,
     /// The lazy chunks that pages hold, by file name (final review, item 1).
     chunks: Mutex<HashMap<String, KeptChunk>>,
     /// Raised each time a page gets a kept chunk.
@@ -404,12 +383,16 @@ fn stamps<'a>(record: impl IntoIterator<Item = (&'a arcstr::ArcStr, &'a u32)>) -
     stamps
 }
 
-fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+impl std::ops::Deref for Core {
+    type Target = EngineCore;
+
+    fn deref(&self) -> &EngineCore {
+        &self.base
+    }
 }
 
 /// The result of the task of a call; a panic of the task is a panic of the call, as it was before the task.
-async fn joined<T>(task: tokio::task::JoinHandle<T>) -> T {
+pub(crate) async fn joined<T>(task: tokio::task::JoinHandle<T>) -> T {
     match task.await {
         Ok(value) => value,
         // Nothing aborts the task, so only a panic (or the end of the runtime, which drops the caller too) ends it.
@@ -526,11 +509,7 @@ impl DevWeb {
     /// Registers the client `client`: the HMR stage of each later task gives it one update. [`OBSERVER`] is always
     /// registered; a call with it does nothing.
     pub async fn register_client(&self, client: &str) {
-        if client == OBSERVER {
-            return;
-        }
-        self.core.engine.register_client(client.to_string()).await;
-        lock(&self.core.held).entry(client.to_string()).or_default();
+        self.core.base.register_client(client).await;
     }
 
     /// Whether `path` is a source file of a native platform (`*.native.*`, `*.ios.*`, `*.android.*`), which the web
@@ -586,11 +565,9 @@ impl DevWeb {
     ///
     /// Returns the file names of the lazy chunks that no page holds after the removal: the caller stops serving them.
     pub async fn remove_client(&self, client: &str) -> Vec<String> {
-        if client == OBSERVER {
+        if !self.core.base.remove_client(client).await {
             return Vec::new();
         }
-        self.core.engine.remove_client(client).await;
-        lock(&self.core.held).remove(client);
         let mut chunks = lock(&self.core.chunks);
         let mut released: Vec<String> = chunks
             .iter_mut()
@@ -660,7 +637,7 @@ impl DevWeb {
         let chunks = lock(&core.chunks);
         Kept {
             engine_modules: core.engine.get_module_ids().len(),
-            held_routes: lock(&core.held).values().flatten().collect::<HashSet<_>>().len(),
+            held_routes: lock(&core.clients).values().flatten().collect::<HashSet<_>>().len(),
             resolution_importers: resolved.len(),
             resolutions: resolved.values().map(BTreeMap::len).sum(),
             parsed_modules: lock(&core.exports).len(),
@@ -725,53 +702,13 @@ impl Core {
         if let Some(entry) = plain {
             bundler_options.input = Some(vec![InputItem { name: Some("entry".into()), import: format!("./{entry}") }]);
         }
-        let pending = Arc::new(Mutex::new(Pending::default()));
-        #[cfg(feature = "test-support")]
-        let builds = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let engine = DevEngine::new(
-            BundlerConfig::new(bundler_options, vec![Arc::new(Pluginable::new(plugin))]),
-            rolldown_dev::DevOptions {
-                on_hmr_updates: Some(Arc::new({
-                    let pending = pending.clone();
-                    move |result| match result {
-                        Ok((updates, _files)) => lock(&pending).updates.extend(updates),
-                        Err(error) => lock(&pending).hmr_error = Some(error),
-                    }
-                })),
-                on_output: Some(Arc::new({
-                    let pending = pending.clone();
-                    #[cfg(feature = "test-support")]
-                    let builds = builds.clone();
-                    move |result| {
-                        #[cfg(feature = "test-support")]
-                        builds.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                        let mut pending = lock(&pending);
-                        // A task gives one output; an error is kept over a later output of the same task.
-                        if !matches!(pending.output, Some(Err(_))) {
-                            pending.output = Some(result);
-                        }
-                    }
-                })),
-                on_additional_assets: Some(Arc::new({
-                    let pending = pending.clone();
-                    move |output: BundleOutput| {
-                        let mut pending = lock(&pending);
-                        pending.assets.extend(output.assets);
-                        pending.asset_warnings.extend(output.warnings);
-                    }
-                })),
-                rebuild_strategy: Some(RebuildStrategy::Always),
-                watch: Some(DevWatchOptions { enabled: Some(false), skip_write: true, ..Default::default() }),
-                hot_update: None,
-            },
-        )
-        .map_err(BuildError::Bundler)?;
+        let base = EngineCore::new(BundlerConfig::new(bundler_options, vec![Arc::new(Pluginable::new(plugin))]))?;
         let refresh_script = match runtime.as_deref().filter(|_| fast_refresh) {
             Some(runtime) => Some(Arc::<str>::from(preamble::refresh_script(runtime)?)),
             None => None,
         };
         let dev = Core {
-            engine,
+            base,
             app,
             fast_refresh,
             refresh_script,
@@ -779,17 +716,12 @@ impl Core {
             external: options.external_ids,
             state,
             step,
-            pending,
             exports: Mutex::default(),
-            turn: tokio::sync::Mutex::default(),
             compiled: tokio::sync::Notify::new(),
             waits: std::sync::atomic::AtomicUsize::new(0),
-            #[cfg(feature = "test-support")]
-            builds,
             generation: std::sync::atomic::AtomicU64::new(0),
             judged: Mutex::default(),
             current: Mutex::default(),
-            held: Mutex::default(),
             chunks: Mutex::default(),
             uses: std::sync::atomic::AtomicU64::new(0),
             #[cfg(feature = "test-support")]
@@ -799,8 +731,7 @@ impl Core {
             #[cfg(feature = "test-support")]
             observer_factories: std::sync::atomic::AtomicUsize::new(0),
         };
-        dev.engine.register_client(OBSERVER.to_string()).await;
-        dev.engine.run().await.map_err(BuildError::Bundler)?;
+        dev.run().await?;
         dev.settle(None).await;
         let mut task = dev.take_task().await;
         // The first build: no page holds an earlier output.
@@ -1052,7 +983,7 @@ impl Core {
             None => (Vec::new(), Vec::new(), Carried::Unknown),
         };
         // A client removed while its call ran holds nothing (as in `hold`): its chunk goes at once.
-        let holders = if lock(&self.held).contains_key(client) { HashSet::from([client.to_string()]) } else { HashSet::new() };
+        let holders = if lock(&self.clients).contains_key(client) { HashSet::from([client.to_string()]) } else { HashSet::new() };
         let kept = KeptChunk {
             proxy: id.to_string(),
             generation,
@@ -1134,7 +1065,7 @@ impl Core {
     /// After the build with the route of the proxy `id` failed: a route that a page holds stays in the build (its error
     /// is the error of the pages that hold it, and its fix reaches them as a patch); any other route leaves it.
     async fn after_failure(&self, id: &str) {
-        let held = lock(&self.held).values().any(|routes| routes.contains(id));
+        let held = lock(&self.clients).values().any(|routes| routes.contains(id));
         if held {
             self.settle(None).await;
         } else {
@@ -1148,7 +1079,7 @@ impl Core {
     async fn hold(&self, client: &str, id: &str) {
         #[cfg(feature = "test-support")]
         let _gate = self.lazy_gate.read().await;
-        if let Some(routes) = lock(&self.held).get_mut(client) {
+        if let Some(routes) = lock(&self.clients).get_mut(client) {
             routes.insert(id.to_string());
         }
     }
@@ -1194,29 +1125,23 @@ impl Core {
         let mut task = self.collect();
         let (observer, mut pages): (Vec<ClientUpdate>, Vec<ClientUpdate>) =
             std::mem::take(&mut task.updates).into_iter().partition(|update| update.client() == OBSERVER);
-        let full_build = observer.is_empty() && task.build.is_ok();
-        if full_build {
-            let mut clients: Vec<String> =
-                lock(&self.held).keys().filter(|client| !pages.iter().any(|u| u.client() == *client)).cloned().collect();
-            clients.sort();
-            pages.extend(clients.into_iter().map(|client| ClientUpdate::FullReload { client, reason: FULL_BUILD.to_string() }));
-        }
+        let full_build = self.reload_after_full_build(task.build.is_ok(), &observer, &mut pages);
         task.updates = pages;
         task.page_change = page_change(observer.iter().chain(&task.updates), full_build);
+        #[cfg(feature = "test-support")]
         for update in &observer {
             if let ClientUpdate::Patch { patch, .. } = update {
-                #[cfg(feature = "test-support")]
                 self.observer_factories.store(patch.code.matches("registerFactory(").count(), std::sync::atomic::Ordering::SeqCst);
-                self.engine.notify_payload_delivered(&patch.file).await;
             }
         }
+        self.observer_ran(&observer).await;
         task
     }
 
     /// What the last task gave: the callbacks' results, the plugin's findings and the React Compiler tally, each taken.
     /// Its `page_change` is `None`; `take_task` sets it.
     fn collect(&self) -> Task {
-        let pending = std::mem::take(&mut *lock(&self.pending));
+        let pending = self.take_pending();
         let app = self.app.as_path();
         let (react_compiler, mut warnings) = match &self.step {
             Ok(step) => step.finish(),
@@ -1372,7 +1297,7 @@ impl Core {
 }
 
 /// What the dev build does with a warning of Rolldown.
-enum Kind {
+pub(crate) enum Kind {
     Dropped,
     Error,
     Warning,
@@ -1381,7 +1306,7 @@ enum Kind {
 /// The rules of the production build (`build_web_in_span`): a directive and a broken map are dropped; an unresolved
 /// import is an error; a missing export (found by `exports`) is a warning when its importer is library code and an
 /// error when it is app code.
-fn sort_warning(warning: &BuildDiagnostic, app: &Path) -> Kind {
+pub(crate) fn sort_warning(warning: &BuildDiagnostic, app: &Path) -> Kind {
     match warning.kind().to_string().as_str() {
         "MODULE_LEVEL_DIRECTIVE" | "SOURCEMAP_BROKEN" => Kind::Dropped,
         "UNRESOLVED_IMPORT" => Kind::Error,
@@ -1392,9 +1317,9 @@ fn sort_warning(warning: &BuildDiagnostic, app: &Path) -> Kind {
 }
 
 /// The engine's graph and the plugin's record of the resolutions, for `exports`.
-struct EngineGraph<'a> {
-    engine: &'a DevEngine,
-    resolved: &'a Mutex<Resolutions>,
+pub(crate) struct EngineGraph<'a> {
+    pub(crate) engine: &'a DevEngine,
+    pub(crate) resolved: &'a Mutex<Resolutions>,
 }
 
 impl exports::Graph for EngineGraph<'_> {
@@ -1411,7 +1336,7 @@ impl exports::Graph for EngineGraph<'_> {
     }
 }
 
-fn dedup(mut found: Vec<Diagnostic>) -> Vec<Diagnostic> {
+pub(crate) fn dedup(mut found: Vec<Diagnostic>) -> Vec<Diagnostic> {
     let mut seen = BTreeSet::new();
     found.retain(|d| seen.insert((d.code.clone(), d.file.clone(), d.line, d.column, d.message.clone())));
     found
@@ -1448,11 +1373,11 @@ impl ClientUpdate {
 }
 
 /// The reason of the reload after a full build.
-const FULL_BUILD: &str = "full build";
+pub(crate) const FULL_BUILD: &str = "full build";
 
 /// The strongest of `updates`: a reload (the reason of the first), then a patch; else a reload "full build" when
 /// `reload_for_full_build`; else nothing.
-fn page_change<'a>(updates: impl Iterator<Item = &'a ClientUpdate> + Clone, reload_for_full_build: bool) -> PageChange {
+pub(crate) fn page_change<'a>(updates: impl Iterator<Item = &'a ClientUpdate> + Clone, reload_for_full_build: bool) -> PageChange {
     if let Some(reason) = updates.clone().find_map(|update| match update {
         ClientUpdate::FullReload { reason, .. } => Some(reason),
         _ => None,
@@ -1472,7 +1397,7 @@ fn page_change<'a>(updates: impl Iterator<Item = &'a ClientUpdate> + Clone, relo
 /// R10) on its own line: before the comment of the map when the code has one, else at the end. The comment stays the
 /// last line, so the map still applies, and no line before the statement moves. With `map_url`, the comment names the
 /// map by that URL (a lazy chunk, which does not load from the payload path).
-fn with_delivery(code: &str, file: &str, map_url: Option<&str>) -> String {
+pub(crate) fn with_delivery(code: &str, file: &str, map_url: Option<&str>) -> String {
     const COMMENT: &str = "//# sourceMappingURL=";
     let statement = format!("__rolldown_runtime__.payloadDelivered({});\n", serde_json::Value::String(file.to_string()));
     let body = code.trim_end_matches('\n');
@@ -1573,7 +1498,7 @@ fn canonical(path: &str) -> PathBuf {
 
 /// Whether the build prepares Fast Refresh, from the option and the refresh runtime that the app has
 /// (`preamble::refresh_runtime`), and the warning of the first task when the option is on and the app has none (spec 9).
-fn fast_refresh_state(option: bool, runtime: Option<&Path>) -> (bool, Option<Diagnostic>) {
+pub(crate) fn fast_refresh_state(option: bool, runtime: Option<&Path>) -> (bool, Option<Diagnostic>) {
     match (option, runtime) {
         (true, Some(_)) => (true, None),
         (true, None) => (

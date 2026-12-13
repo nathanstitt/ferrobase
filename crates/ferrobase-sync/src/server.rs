@@ -471,6 +471,8 @@ pub struct Hub {
     connections: Connections,
     pub(crate) limits: Limits,
     allowed_origins: Vec<AllowedOrigin>,
+    /// `HubConfig::local_origins`.
+    local_origins: bool,
     write_key_retention: std::time::Duration,
     next_id: AtomicU64,
     pub(crate) database: OnceLock<Arc<Database>>,
@@ -677,7 +679,7 @@ impl Hub {
     /// When `commit_buffer` is 0, at the first `hello`. When `feed_queries`, `sub_queries` or
     /// `aggregate_queries` is 0, no query of that kind ever runs: give at least 1.
     pub fn with_config(config: HubConfig) -> Arc<Hub> {
-        let HubConfig { limits, allowed_origins, write_key_retention } = config;
+        let HubConfig { limits, allowed_origins, local_origins, write_key_retention } = config;
         Arc::new(Hub {
             connections: Connections::default(),
             feed_permits: Arc::new(Semaphore::new(limits.feed_queries)),
@@ -686,6 +688,7 @@ impl Hub {
             close_places: Arc::new(Semaphore::new(limits.max_closing_sockets)),
             limits,
             allowed_origins,
+            local_origins,
             write_key_retention,
             next_id: AtomicU64::new(1),
             database: OnceLock::new(),
@@ -1294,7 +1297,7 @@ fn is_websocket_request(headers: &HeaderMap) -> bool {
 /// allowed origins). One list for both, so the two checks cannot drift apart.
 #[must_use]
 pub fn origin_is_allowed(hub: &Hub, origin: &str) -> bool {
-    origin_allowed(origin) || hub.allowed_origins.iter().any(|allowed| allowed.matches(origin))
+    (hub.local_origins && origin_allowed(origin)) || hub.allowed_origins.iter().any(|allowed| allowed.matches(origin))
 }
 
 /// True for an `http(s)` origin whose host is exactly `localhost`, `127.0.0.1` or `[::1]`, with an optional port.

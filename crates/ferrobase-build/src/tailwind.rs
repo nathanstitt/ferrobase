@@ -369,7 +369,17 @@ pub(crate) struct EntryScan {
     /// Each file that the compile read from disk (the entry too), by its canonical path and by its resolved path, with
     /// its canonical path and its bytes as it read them.
     pub(crate) inputs: crate::css::Inputs,
+    /// The scan sources of the class scan, for [`candidates_of`] at a later time.
+    pub(crate) sources: Vec<tailwindcss_oxide::PublicSourceEntry>,
     compiler: tailwind::Compiler,
+}
+
+/// The class candidates of a scan of `sources` now, sorted, each once: as the scan of [`scan_entry`] gives them.
+pub(crate) fn candidates_of(sources: &[tailwindcss_oxide::PublicSourceEntry]) -> Vec<String> {
+    let mut candidates = tailwindcss_oxide::Scanner::new(sources.to_vec()).scan();
+    candidates.sort();
+    candidates.dedup();
+    candidates
 }
 
 impl EntryScan {
@@ -414,13 +424,11 @@ pub(crate) fn scan_entry(
     scan_dirs.sort();
     scan_dirs.dedup();
     check_scanner_environment(std::env::var("DEBUG").ok().as_deref(), &file)?;
-    let mut candidates = tailwindcss_oxide::Scanner::new(sources).scan();
-    candidates.sort();
-    candidates.dedup();
+    let candidates = candidates_of(&sources);
     let mut inputs = stylesheets.inputs();
     inputs.insert(canonical.clone(), (canonical.clone(), css.as_bytes().to_vec()));
     inputs.insert(entry.to_path_buf(), (canonical, css.into_bytes()));
-    Ok(EntryScan { candidates, scan_dirs, inputs, compiler })
+    Ok(EntryScan { candidates, scan_dirs, inputs, sources, compiler })
 }
 
 const fn version(major: u32, minor: u32) -> Option<u32> {

@@ -430,8 +430,12 @@ pub(crate) fn open_backend(
         aggregate_interval: sync.aggregate_interval,
         ..Limits::default()
     };
-    let hub =
-        Hub::with_config(HubConfig { limits, allowed_origins: sync.allowed_origins.clone(), write_key_retention: retention.write_keys });
+    let hub = Hub::with_config(HubConfig {
+        limits,
+        allowed_origins: sync.allowed_origins.clone(),
+        local_origins: sync.local_origins,
+        write_key_retention: retention.write_keys,
+    });
     let jobs = server_code.jobs();
     // Each commit goes to the hub first, then to the `after` listener of the pool. Neither waits (spec 9.4 of part 3).
     let (to_hub, after) = (hub.on_commit(), pool.after_listener());
