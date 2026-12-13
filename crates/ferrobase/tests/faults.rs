@@ -696,6 +696,11 @@ fn f12_the_end_of_a_thread_while_a_job_has_a_transaction_open() {
         let timeouts: Vec<Event> =
             events(&log, "hook_timeout").into_iter().filter(|event| event.field("limit") == Some("db_transaction")).collect();
         assert!(timeouts.is_empty(), "{timeouts:?}");
+        // The two runs that the thread took with it must have ended, so that each retry waits on the clock: a clock that
+        // moves before a retry is waiting does not wake it, and `idle()` then reads the rows before A ran again.
+        tokio::time::timeout(HANG_GUARD, built.jobs.ended_for_tests(2))
+            .await
+            .unwrap_or_else(|_| panic!("A and B did not end: {:?} {:?}", loud(&log), job_states(&built)));
         built.pool.open_for_tests("a");
         built.clock.advance(Duration::from_secs(10));
         idle(&built).await;
