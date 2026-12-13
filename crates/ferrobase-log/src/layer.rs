@@ -49,6 +49,9 @@ struct Shared {
     queued: Arc<AtomicUsize>,
     #[cfg(feature = "test-support")]
     hold: Arc<HoldSlot>,
+    /// The busy timeout that the next open gives the writer connection (a test sets it long).
+    #[cfg(feature = "test-support")]
+    busy: Mutex<Option<std::time::Duration>>,
 }
 
 /// Tells on stderr, outside `tracing` (the writer is the one that carries `tracing` lines), that the writer ended in a
@@ -147,6 +150,8 @@ impl Delivery {
             queued: Arc::new(AtomicUsize::new(0)),
             #[cfg(feature = "test-support")]
             hold: Arc::new(Mutex::new(None)),
+            #[cfg(feature = "test-support")]
+            busy: Mutex::new(None),
         });
         let parts: DeliveryParts = DeliveryLayer { shared: Arc::clone(&shared) }.with_filter(filter);
         (Delivery { shared }, parts)
@@ -164,6 +169,10 @@ impl Delivery {
             return Err(LogError::Query("the log database is open already"));
         }
         let opened = open_file(data)?;
+        #[cfg(feature = "test-support")]
+        if let Some(wait) = *lock(&self.shared.busy) {
+            opened.conn.busy_timeout(wait).map_err(|_| LogError::Query("the busy timeout cannot be set"))?;
+        }
         let mut writer = Writer::new(
             opened.conn,
             Arc::clone(&self.shared.clock),
@@ -235,6 +244,13 @@ impl Delivery {
     #[must_use]
     pub fn dropped(&self) -> u64 {
         self.shared.dropped.load(Ordering::SeqCst)
+    }
+
+    /// The busy timeout of the writer connection of the next `open_database`. A test sets it very long, so that a
+    /// stop that waits for a reader hangs and the hang guard shows it.
+    #[cfg(feature = "test-support")]
+    pub fn set_busy_timeout_for_tests(&self, wait: std::time::Duration) {
+        *lock(&self.shared.busy) = Some(wait);
     }
 
     /// The writer stops before its next batch, with the line that it took in its hand, until the hold is released or

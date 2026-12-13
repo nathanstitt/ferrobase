@@ -320,6 +320,8 @@ fn r8_stop_does_not_wait_for_a_reader() {
     let data = data_dir();
     let clock = TestClock::at(T);
     with_delivery(&clock, |delivery| {
+        // A busy wait of an hour: a stop that waits for the reader hangs, and `stop` fails at the hang guard.
+        delivery.set_busy_timeout_for_tests(Duration::from_secs(3_600));
         open(delivery, data.path());
         emit_four(&clock);
         flush(delivery);
@@ -327,10 +329,7 @@ fn r8_stop_does_not_wait_for_a_reader() {
         reader.execute_batch("BEGIN").expect("begin");
         let count: i64 = reader.query_row("SELECT count(*) FROM logs", [], |row| row.get(0)).expect("count");
         assert_eq!(count, 4);
-        // The default busy wait is 5 s; a stop that waits for the reader is far over this bound.
-        let started = std::time::Instant::now();
         stop(delivery);
-        assert!(started.elapsed() < Duration::from_secs(3), "stop waited for a reader: {:?}", started.elapsed());
         drop(reader);
     });
 }
