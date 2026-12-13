@@ -642,7 +642,9 @@ fn mail(n: usize) -> Mail {
         kind: MailKind::Reset,
         subject: format!("subject {n}"),
         text: format!("text {n}"),
+        html: None,
         link: Some(format!("https://app.example.test/reset#token=fb_reset_{n}")),
+        reply_to: None,
     }
 }
 

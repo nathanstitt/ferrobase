@@ -295,9 +295,10 @@ impl Auth {
                     self.sockets.refresh_sessions(std::slice::from_ref(&caller.session));
                 }
                 if left.is_some()
-                    && let Some(email) = self.user_view(&user).ok().and_then(|view| view.email)
+                    && let Ok(view) = self.user_view(&user)
+                    && let Some(email) = &view.email
                 {
-                    self.send_mail(self.notice_mail(MailKind::RecoveryUsed, &email));
+                    self.send_mail(self.notice_mail(MailKind::RecoveryUsed, email, Some(&view.name)));
                 }
                 Ok(Proof { proved_at: now, valid_until: now.saturating_add(self.step_up_ms()) })
             }

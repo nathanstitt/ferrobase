@@ -1,0 +1,3 @@
+Subject: A recovery code was used
+
+A recovery code of your account at {{ issuer }} was used to sign in.

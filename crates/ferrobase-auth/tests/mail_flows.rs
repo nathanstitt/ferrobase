@@ -970,7 +970,8 @@ async fn a_failed_mail_is_one_warning() {
     assert_eq!(count(&auth, "SELECT count(*) FROM _auth_tokens WHERE user = ?1 AND kind = 'verify'", &user.id), 1, "the token commits");
     let warned = lines();
     assert_eq!(warned.len(), 1, "one warning: {warned:?}");
-    assert!(warned[0].contains("WARN") && warned[0].contains("Verify"), "the level and the kind: {}", warned[0]);
+    assert!(warned[0].contains("WARN") && warned[0].contains("verify"), "the level and the kind: {}", warned[0]);
+    assert!(warned[0].contains("transport=\"capture\""), "the transport: {}", warned[0]);
     assert!(!warned[0].contains(&user.email) && !warned[0].contains("fb_verify_"), "no address and no token: {}", warned[0]);
     // Review 22, item 4: the failure is also the event `mail.failed`, with the kind and no address.
     let failed: Vec<_> = auth.events().into_iter().filter(|event| event.event == "mail.failed").collect();
@@ -1017,6 +1018,8 @@ async fn email_change() {
     };
     let bad = request(signed.access_token.clone(), "not an address").await;
     assert_eq!((bad.status, code(&bad).as_str()), (422, "invalid_email"), "{bad:?}");
+    let sender_refuses = request(signed.access_token.clone(), "josé@example.test").await;
+    assert_eq!((sender_refuses.status, code(&sender_refuses).as_str()), (422, "invalid_email"), "{sender_refuses:?}");
     let reply = request(signed.access_token.clone(), "new@example.test").await;
     assert_eq!((reply.status, reply.json()), (202, json!({})), "{reply:?}");
     let token = mailed_token(&auth, "new@example.test", MailKind::EmailChange, "fb_email_").await;

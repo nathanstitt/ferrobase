@@ -27,7 +27,7 @@ use crate::{
     config_secrets::Secrets,
     events::{EventFields, Source, record_in},
     keys::SigningKeys,
-    mail::{Mail, MailKind, Mailer},
+    mail::{Mail, MailDraft, MailKind, Mailer},
     password::Hasher,
     secrets::MasterKey,
     settings::{AuthSettings, SignInWith},
@@ -37,6 +37,9 @@ use crate::{
 
 /// The reports that the channel of the timers keeps for a slow receiver.
 const REPORTS: usize = 64;
+
+/// The time in which a failing mail template is reported one time for each kind.
+const RENDER_FAULT_WINDOW_MS: i64 = 60_000;
 
 /// What [`Auth::open`] takes.
 pub struct AuthParts {
@@ -52,6 +55,8 @@ pub struct AuthParts {
     pub timer: Arc<dyn Timer>,
     /// Where mail goes.
     pub mailer: Arc<dyn Mailer>,
+    /// The templates of the mail of auth: the defaults, with the files of the app over them.
+    pub templates: Arc<ferrobase_mail::templates::Templates>,
     /// How an end reaches the sockets.
     pub sockets: Arc<dyn Sockets>,
     /// The keys of the secrets that this server reads (the secret keys of its registry).
@@ -267,6 +272,9 @@ pub struct Auth {
     pub(crate) key_ops: Mutex<()>,
     pub(crate) timer: Arc<dyn Timer>,
     pub(crate) mailer: Arc<dyn Mailer>,
+    pub(crate) templates: Arc<ferrobase_mail::templates::Templates>,
+    /// For each kind of mail: when its render fault was last reported, and the faults since then that were left out.
+    render_faults: Mutex<HashMap<&'static str, (Option<i64>, u64)>>,
     pub(crate) sockets: Arc<dyn Sockets>,
     pub(crate) keys: SigningKeys,
     pub(crate) hasher: Hasher,
@@ -390,7 +398,7 @@ impl Auth {
     /// `storage` when the master key does not fit the database, a signing key cannot be loaded or made, the hasher
     /// cannot be made, or the database cannot be read.
     pub fn open(parts: AuthParts) -> AuthResult<Arc<Auth>> {
-        let AuthParts { db, data, settings, master, timer, mailer, sockets, secret_keys, env } = parts;
+        let AuthParts { db, data, settings, master, timer, mailer, templates, sockets, secret_keys, env } = parts;
         let secrets = Secrets::new(secret_keys, &env);
         drop(env);
         master.check(&db)?;
@@ -414,6 +422,8 @@ impl Auth {
             key_ops: Mutex::default(),
             timer,
             mailer,
+            templates,
+            render_faults: Mutex::default(),
             sockets,
             keys,
             hasher,
@@ -797,27 +807,31 @@ impl Auth {
             Ok(receiver) => receiver,
             Err(crate::mail_queue::Refused::Full(receiver)) => {
                 tracing::warn!(?kind, "a mail was dropped: the mail queue is full");
-                // The write of the event must not block the caller, which can be a task of the runtime (an async
-                // route): it runs on the blocking pool (review 23, item 2). With no runtime the caller is a thread of
-                // its own, and the write runs there.
-                let write = crate::mail_queue::MailQueue::event_write(&self.outbox);
-                match (tokio::runtime::Handle::try_current(), self.arc()) {
-                    (Ok(runtime), Ok(auth)) => {
-                        runtime.spawn_blocking(move || {
-                            let _write = write;
-                            auth.mail_event("mail.dropped", kind);
-                        });
-                    }
-                    _ => {
-                        let _write = write;
-                        self.mail_event("mail.dropped", kind);
-                    }
-                }
+                self.mail_event_off_thread("mail.dropped", kind);
                 receiver
             }
             Err(crate::mail_queue::Refused::Closed(receiver)) => {
                 tracing::warn!(?kind, "a mail was dropped at shutdown");
                 receiver
+            }
+        }
+    }
+
+    /// [`Auth::mail_event`] that does not block the caller, which can be a task of the runtime (an async route): the
+    /// write runs on the blocking pool (review 23, item 2), and [`Auth::mail_events_settled`] waits for it. With no
+    /// runtime the caller is a thread of its own, and the write runs there.
+    pub(crate) fn mail_event_off_thread(&self, event: &'static str, kind: MailKind) {
+        let write = crate::mail_queue::MailQueue::event_write(&self.outbox);
+        match (tokio::runtime::Handle::try_current(), self.arc()) {
+            (Ok(runtime), Ok(auth)) => {
+                runtime.spawn_blocking(move || {
+                    let _write = write;
+                    auth.mail_event(event, kind);
+                });
+            }
+            _ => {
+                let _write = write;
+                self.mail_event(event, kind);
             }
         }
     }
@@ -844,15 +858,61 @@ impl Auth {
         }
     }
 
-    /// Sends `mail` after the caller's commit, in the mail queue (spec 15.1).
-    pub(crate) fn send_mail(&self, mail: Mail) {
-        self.after_commit(mail.kind, move |auth| auth.deliver(mail));
+    /// The mail of `draft`, rendered from the templates; the link of the draft is the link of the mail line.
+    /// `None`, with one warning and the event `mail.failed`, when the render fails: a mail that is not rendered is not
+    /// sent. The warning holds the kind and the fault, never a value.
+    pub(crate) fn render_mail(&self, draft: MailDraft) -> Option<Mail> {
+        let MailDraft { kind, to, values, link } = draft;
+        let rendered = self.templates.render(kind.name(), &values.json(&self.settings.issuer_name));
+        match rendered {
+            Ok(rendered) => {
+                Some(Mail { to, kind, subject: rendered.subject, text: rendered.text, html: rendered.html, link, reply_to: None })
+            }
+            Err(error) => {
+                self.report_render_fault(kind, &error);
+                None
+            }
+        }
+    }
+
+    /// The warning and the event `mail.failed` of a render that failed: at most one of each for each kind in
+    /// [`RENDER_FAULT_WINDOW_MS`] of the service clock, so a broken template of the app cannot flood the log and the
+    /// event table with one line for each request. The next line tells how many failures the window left out. The
+    /// warning holds the kind and the fault, never a value.
+    fn report_render_fault(&self, kind: MailKind, error: &ferrobase_mail::templates::TemplateError) {
+        let now = self.timer.now_ms();
+        let left_out = {
+            let mut faults = self.render_faults.lock().unwrap_or_else(PoisonError::into_inner);
+            let (reported_at, counted) = faults.entry(kind.name()).or_insert((None, 0));
+            if reported_at.is_some_and(|at| now.saturating_sub(at) < RENDER_FAULT_WINDOW_MS) {
+                *counted += 1;
+                return;
+            }
+            let before = *counted;
+            *reported_at = Some(now);
+            *counted = 0;
+            before
+        };
+        tracing::warn!(?kind, %error, suppressed_before = left_out, "a mail was not rendered");
+        self.mail_event_off_thread("mail.failed", kind);
+    }
+
+    /// Sends `mail` after the caller's commit, in the mail queue (spec 15.1). A mail that was not rendered (`None`) is
+    /// not sent.
+    pub(crate) fn send_mail(&self, draft: MailDraft) {
+        // The render runs in the job, on a worker of the mail queue, so a template render never blocks the task of an
+        // async route. A render that fails keeps its behaviour: one warning, the event, no send.
+        drop(self.after_commit(draft.kind, move |auth| {
+            if let Some(mail) = auth.render_mail(draft) {
+                auth.deliver(mail);
+            }
+        }));
     }
 
     /// Puts a notice mail (`PasswordChanged`) to `to` in the mail queue: a test of the queue.
     #[cfg(feature = "test-support")]
     pub fn send_test_mail(&self, to: &str) {
-        self.send_mail(self.notice_mail(crate::mail::MailKind::PasswordChanged, to));
+        self.send_mail(self.notice_mail(crate::mail::MailKind::PasswordChanged, to, None));
     }
 
     /// Puts a job that panics in the mail queue, for a mail of the kind `PasswordChanged`: a test of the queue.
@@ -877,7 +937,7 @@ impl Auth {
     pub(crate) fn deliver(&self, mail: Mail) {
         let kind = mail.kind;
         if let Err(error) = self.mailer.send(mail) {
-            tracing::warn!(?kind, %error, "a mail was not sent");
+            tracing::warn!(kind = kind.name(), transport = self.mailer.transport(), %error, "a mail was not sent");
             self.mail_event("mail.failed", kind);
         }
     }

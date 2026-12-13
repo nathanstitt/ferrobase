@@ -38,7 +38,24 @@ fn x1_show_prints_each_key_with_its_source() {
     assert!(stdout.contains("http.publicUrl = \"https://a.example\"  # the flag --public-url"), "{stdout}");
     assert!(stdout.contains("http.port = 8080  # the default"), "{stdout}");
     assert!(stdout.contains("serverCode.writeRuntimes = <derived: "), "{stdout}");
-    assert_eq!(stdout.lines().filter(|line| line.contains(" = ")).count(), 92);
+    assert_eq!(stdout.lines().filter(|line| line.contains(" = ")).count(), 102);
+    assert!(stdout.lines().any(|line| line == "mail.smtp.password: not set"), "{stdout}");
+}
+
+#[test]
+fn x5_the_password_of_mail_is_named_never_shown() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let output = show(&data, &[("FERROBASE_MAIL_SMTP_PASSWORD", "mk-pw-5")]);
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        stdout.lines().any(|line| line == "mail.smtp.password: secret  # FERROBASE_MAIL_SMTP_PASSWORD of the process environment"),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("mk-pw-5") && !String::from_utf8_lossy(&output.stderr).contains("mk-pw-5"));
+    assert_eq!(std::fs::read_dir(&data).unwrap().count(), 0, "show made no file in the data directory");
 }
 
 #[test]

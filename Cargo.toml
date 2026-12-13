@@ -157,6 +157,13 @@ rustls-webpki = { version = "=0.103.17", default-features = false, features = ["
 time = "=0.3.47"
 rcgen = { version = "=0.14.12", default-features = false, features = ["ring", "pem", "x509-parser"] }
 x509-parser = "=0.18.1"
+# Mail (part 1e-3, ruling 2): SMTP over rustls with `ring` (no `aws-lc-rs`). No `hostname` (the EHLO name is the public
+# host) and no `tracing` (it would log SMTP lines, which hold addresses). No `pool`: its connections outlive the permit
+# of the sender (it recycles them in a spawned task), so each send owns one connection and closes it.
+lettre = { version = "=0.11.26", default-features = false, features = ["builder", "smtp-transport", "tokio1", "tokio1-rustls", "ring", "webpki-roots"] }
+# Mail templates (part 1e-3, ruling 3): no `multi_template` (no include, extends, import, block), no `macros`, no
+# `serde`, no loader. `fuel` bounds each render.
+minijinja = { version = "=3.1.0", default-features = false, features = ["builtins", "fuel"] }
 
 [workspace.lints.rust]
 # The workspace has no unsafe code; a dependency that needs it keeps it there.

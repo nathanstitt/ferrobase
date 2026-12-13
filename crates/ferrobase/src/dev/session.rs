@@ -451,6 +451,8 @@ pub struct TurnRecord {
 #[derive(Clone)]
 pub struct BackendHooks {
     database: Arc<std::sync::Mutex<Option<Arc<ferrobase_data::Database>>>>,
+    /// The auth service of the backend that runs, weak: a stopped backend is not kept alive.
+    auth: Arc<std::sync::Mutex<std::sync::Weak<ferrobase_auth::Auth>>>,
     stop_limit: tokio::sync::watch::Sender<StopLimit>,
     layout: Arc<std::sync::Mutex<Layout>>,
     /// The threads of the backend: the start hooks, and the waits for cancelled threads.
@@ -541,12 +543,24 @@ impl BackendHooks {
     fn new(layout: Layout, threads: BackendThreads, limit: &Limit) -> BackendHooks {
         BackendHooks {
             database: Arc::default(),
+            auth: Arc::default(),
             stop_limit: limit.hook.clone(),
             layout: Arc::new(std::sync::Mutex::new(layout)),
             threads,
             checks: tokio::sync::watch::Sender::new(0),
             stops: tokio::sync::watch::Sender::new(0),
         }
+    }
+
+    /// Ends when each mail that the auth service of the running backend queued so far has been sent (or has failed). It
+    /// waits for an event of the mail queue, not for a time.
+    ///
+    /// # Panics
+    ///
+    /// When no backend runs.
+    pub async fn mails_settled(&self) {
+        let auth = self.auth.lock().unwrap_or_else(PoisonError::into_inner).upgrade().expect("a backend runs");
+        auth.mails_settled().await;
     }
 
     /// The next start of a backend fails before its migrations (after the starts that hooks hold already).
@@ -1409,6 +1423,8 @@ impl DevSession {
         {
             *self.hooks.database.lock().unwrap_or_else(PoisonError::into_inner) =
                 self.backend.as_ref().map(|backend| backend.database.clone());
+            *self.hooks.auth.lock().unwrap_or_else(PoisonError::into_inner) =
+                self.backend.as_ref().map_or_else(std::sync::Weak::new, |backend| Arc::downgrade(&backend.auth));
             self.hooks.layout.lock().unwrap_or_else(PoisonError::into_inner).clone_from(&self.layout);
         }
     }

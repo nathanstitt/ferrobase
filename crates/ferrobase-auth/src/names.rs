@@ -59,6 +59,9 @@ pub fn email(text: &str) -> AuthResult<String> {
     if email.len() > MAX_EMAIL_BYTES {
         return Err(invalid(&format!("has more than {MAX_EMAIL_BYTES} bytes")));
     }
+    // One address rule for auth and for the mail sender: an address that the sender refuses (a non-ASCII local part, a
+    // label over 63 bytes) is never a user's email, or each mail to that user would fail without a message.
+    ferrobase_mail::message::parse_address(&email).map_err(|_| invalid("is not an address that mail can be sent to"))?;
     Ok(email)
 }
 

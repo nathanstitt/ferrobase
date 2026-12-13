@@ -1,0 +1,3 @@
+Subject: An account has this address
+
+Somebody asked to change the email address of an account at {{ issuer }} to this address, but an account with this address exists. Nothing was changed. If you did not ask for this, do nothing.

@@ -59,6 +59,20 @@ __registerMigrationStep('notes/0003_b', () => {{}})
     assert!(error.contains("notes/0009_none"), "{error}");
 }
 
+/// `mail.send` is `unavailable_here` in a data step (ruling 17), not "mail needs a server".
+#[test]
+fn a_step_cannot_send_mail() {
+    let body = format!(
+        "{REGISTER}import {{ mail }} from 'ferrobase:server'
+__registerMigrationStep('notes/0002_a', async () => {{ await mail.send({{ to: 'a@b.example', subject: 's', text: 't' }}) }})
+"
+    );
+    let (pool, _timer) = pool_timed(&body, pool_settings(2));
+    let mut steps = steps(&pool, Duration::from_secs(3600));
+    let error = steps.run(&database(), &notes(), "0002_a", Direction::Up).unwrap_err();
+    assert!(error.contains("mail.send does not work here"), "{error}");
+}
+
 #[test]
 fn a_throw_of_a_step_is_its_message_and_a_step_has_no_record_api() {
     let body = format!(

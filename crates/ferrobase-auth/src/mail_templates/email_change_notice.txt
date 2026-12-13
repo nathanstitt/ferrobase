@@ -1,0 +1,3 @@
+Subject: Your email address is changing
+
+Somebody asked to change the email address of your account at {{ issuer }} to another address. The change happens only when the new address confirms it. If you did not ask for this, change your password and sign out everywhere.

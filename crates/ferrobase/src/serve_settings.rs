@@ -14,7 +14,7 @@ use ferrobase_auth::settings::{AuthSettings, PROVIDER_SECRET_PREFIX, PROVIDER_SE
 use ferrobase_config::{ConfigError, ConfigFile, EnvValues, KeySpec, Layers, Place, Raw, Registry, Source};
 use ferrobase_sync::limits::AllowedOrigin;
 
-use crate::{AuthStart, Retention, ServerCodeSettings, StorageSettings, file_settings::FileSettings};
+use crate::{AuthStart, Retention, ServerCodeSettings, StorageSettings, file_settings::FileSettings, mail_settings::MailSettings};
 
 const fn key(key: &'static str) -> KeySpec {
     KeySpec { key, place: Place::Deployment, repeat: false }
@@ -59,8 +59,14 @@ pub fn registry() -> Result<Registry, ConfigError> {
 /// # Errors
 /// As [`registry`].
 pub fn registry_with(extra: impl IntoIterator<Item = KeySpec>) -> Result<Registry, ConfigError> {
-    let keys =
-        SERVE_KEYS.iter().chain(ServerCodeSettings::KEYS).chain(FileSettings::KEYS).copied().chain(AuthSettings::key_specs()).chain(extra);
+    let keys = SERVE_KEYS
+        .iter()
+        .chain(ServerCodeSettings::KEYS)
+        .chain(FileSettings::KEYS)
+        .chain(MailSettings::KEYS)
+        .copied()
+        .chain(AuthSettings::key_specs())
+        .chain(extra);
     let mut registry = Registry::new(keys)?;
     registry.allow_env_family(PROVIDER_SECRET_PREFIX, PROVIDER_SECRET_SUFFIX);
     Ok(registry)
@@ -74,7 +80,9 @@ pub fn dev_registry() -> Result<Registry, ConfigError> {
     let mut registry = Registry::new(AuthSettings::key_specs())?;
     registry.allow_env_family(PROVIDER_SECRET_PREFIX, PROVIDER_SECRET_SUFFIX);
     // A shell that is set up for `serve` has these names: `dev` does not read them, and does not stop for them.
-    registry.ignore_env_of(SERVE_KEYS.iter().chain(ServerCodeSettings::KEYS).chain(FileSettings::KEYS).map(|spec| spec.key));
+    registry.ignore_env_of(
+        SERVE_KEYS.iter().chain(ServerCodeSettings::KEYS).chain(FileSettings::KEYS).chain(MailSettings::KEYS).map(|spec| spec.key),
+    );
     Ok(registry)
 }
 
@@ -188,10 +196,22 @@ pub(crate) fn one_text(key: &str, raw: &Raw, source: &Source) -> anyhow::Result<
     }
 }
 
+/// The one text of a key that takes one value, with its source; `None` when no layer has the key. A TOML list in the
+/// file is refused also when it holds one item (`raw` cannot tell a list of one from a text).
+pub(crate) fn scalar(layers: &Layers, registry: &Registry, key: &str) -> anyhow::Result<Option<(String, Source)>> {
+    let Some((raw, source)) = layers.raw(registry, key) else { return Ok(None) };
+    let in_file_list = matches!(&source, Source::File(_))
+        && layers.file.as_ref().is_some_and(|file| matches!(file.entries().get(key), Some(ferrobase_config::FileValue::List(_))));
+    if in_file_list {
+        bail!("the setting {key} ({}): takes one value, not a list", source.describe(key));
+    }
+    let text = one_text(key, &raw, &source)?;
+    Ok(Some((text, source)))
+}
+
 /// A whole number of `key` from `min` to `max`, from the layers; `None` when no layer has the key.
 pub(crate) fn whole(layers: &Layers, registry: &Registry, key: &str, min: u64, max: u64) -> anyhow::Result<Option<(u64, Source)>> {
-    let Some((raw, source)) = layers.raw(registry, key) else { return Ok(None) };
-    let text = one_text(key, &raw, &source)?;
+    let Some((text, source)) = scalar(layers, registry, key)? else { return Ok(None) };
     let wrong = || anyhow!("the setting {key} ({}): must be a whole number from {min} to {max}", source.describe(key));
     let value: u64 = text.trim().parse().map_err(|_| wrong())?;
     if value < min || value > max {
@@ -201,8 +221,8 @@ pub(crate) fn whole(layers: &Layers, registry: &Registry, key: &str, min: u64, m
 }
 
 fn boolean(layers: &Layers, registry: &Registry, key: &str) -> anyhow::Result<Option<(bool, Source)>> {
-    let Some((raw, source)) = layers.raw(registry, key) else { return Ok(None) };
-    match one_text(key, &raw, &source)?.as_str() {
+    let Some((text, source)) = scalar(layers, registry, key)? else { return Ok(None) };
+    match text.as_str() {
         "true" => Ok(Some((true, source))),
         "false" => Ok(Some((false, source))),
         _ => bail!("the setting {key} ({}): must be true or false", source.describe(key)),

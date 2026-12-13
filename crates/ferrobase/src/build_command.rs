@@ -465,6 +465,9 @@ async fn steps(args: BuildArgs, step: Step, cancel: Cancel, watch: CompileWatch)
     set_step(&step, "loading the server code");
     tracing::info!("loading the server code");
     let server_module = check_server_code(&app, &generated.fields, &args.app).await?;
+    // The same load as `serve`: a bad mail template fails the build before the output is written, and the output (which
+    // holds no template) does not change (plan 1e-3, ruling 5).
+    crate::backend::load_templates(&app).map_err(|e| failure_of(&e, "mail_template_invalid"))?;
     set_step(&step, "building the web app");
     tracing::info!("building the web app");
     let stale_types = crate::types_command::stale_declaration_warning(&app.dir, &generated.env, &args.app);

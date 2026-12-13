@@ -81,9 +81,18 @@ pub struct SettingsPatch {
     /// The compiled schema of the package `app` in place of [`APP_SCHEMA`]: a test of the routes of an app gives the
     /// collections that its server code uses.
     pub app_schema: Option<String>,
+    /// The directory of the mail templates of the app (`<app>/mail/`), over the defaults.
+    pub mail_dir: Option<std::path::PathBuf>,
 }
 
 impl SettingsPatch {
+    /// The patch with `dir` as the directory of the mail templates of the app.
+    #[must_use]
+    pub fn mail_dir(mut self, dir: &std::path::Path) -> SettingsPatch {
+        self.mail_dir = Some(dir.to_path_buf());
+        self
+    }
+
     /// The patch with `schema` (compiled JSON) as the package `app`.
     #[must_use]
     pub fn app_schema(mut self, schema: &str) -> SettingsPatch {
@@ -267,7 +276,7 @@ impl StoppedAuth {
     /// When another part does not start: this is a test helper.
     pub async fn start(self) -> Result<TestAuth, (String, StoppedAuth)> {
         let StoppedAuth { dir, clock, patch, with_test_routes, users_made, env_key } = self;
-        match TestAuth::start_in(dir, clock.clone(), (*patch).clone(), with_test_routes, env_key.clone()).await {
+        match TestAuth::start_in(dir, clock.clone(), (*patch).clone(), with_test_routes, env_key.clone(), None).await {
             Ok(started) => {
                 started.users_made.store(users_made, Ordering::SeqCst);
                 Ok(started)
@@ -372,7 +381,21 @@ impl TestAuth {
     /// When a part does not start: this is a test helper.
     pub async fn start(patch: SettingsPatch) -> TestAuth {
         let dir = tempfile::tempdir().expect("a temporary directory");
-        TestAuth::start_in(dir, TestClock::at(1_700_000_000_000), patch, true, None)
+        TestAuth::start_in(dir, TestClock::at(1_700_000_000_000), patch, true, None, None)
+            .await
+            .unwrap_or_else(|(message, _)| panic!("the test server does not start: {message}"))
+    }
+
+    /// As [`TestAuth::start`], with `mailer` as the mailer of the service in place of the capture mailer. A later
+    /// [`StoppedAuth::start`] has the capture mailer again. [`TestAuth::fail_mails`] and [`TestAuth::hold_mails`] have no
+    /// effect on it.
+    ///
+    /// # Panics
+    ///
+    /// As [`TestAuth::start`].
+    pub async fn start_with_mailer(patch: SettingsPatch, mailer: Arc<dyn Mailer>) -> TestAuth {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        TestAuth::start_in(dir, TestClock::at(1_700_000_000_000), patch, true, None, Some(mailer))
             .await
             .unwrap_or_else(|(message, _)| panic!("the test server does not start: {message}"))
     }
@@ -384,7 +407,7 @@ impl TestAuth {
     /// As [`TestAuth::start`].
     pub async fn start_without_test_routes(patch: SettingsPatch) -> TestAuth {
         let dir = tempfile::tempdir().expect("a temporary directory");
-        TestAuth::start_in(dir, TestClock::at(1_700_000_000_000), patch, false, None)
+        TestAuth::start_in(dir, TestClock::at(1_700_000_000_000), patch, false, None, None)
             .await
             .unwrap_or_else(|(message, _)| panic!("the test server does not start: {message}"))
     }
@@ -395,6 +418,7 @@ impl TestAuth {
         patch: SettingsPatch,
         with_test_routes: bool,
         env_key: Option<String>,
+        mailer_override: Option<Arc<dyn Mailer>>,
     ) -> Result<TestAuth, (String, tempfile::TempDir)> {
         let settings = patch.settings();
         let user_changes: Arc<Mutex<Vec<UserChange>>> = Arc::default();
@@ -420,13 +444,23 @@ impl TestAuth {
         let mailer = Arc::new(CaptureMailer::new(dir.path()).expect("the capture mailer"));
         let mail_fails = Arc::new(AtomicBool::new(false));
         let mail_gate: Arc<Mutex<Option<MailGate>>> = Arc::default();
+        let templates = match ferrobase_mail::templates::Templates::load(patch.mail_dir.as_deref(), crate::mail::AUTH_TEMPLATES) {
+            Ok(templates) => Arc::new(templates),
+            Err(error) => {
+                drop(database);
+                return Err((error.to_string(), dir));
+            }
+        };
         let opened = Auth::open(AuthParts {
             db: database.clone(),
             data: dir.path().to_path_buf(),
             settings,
             master,
             timer,
-            mailer: Arc::new(SwitchMailer { capture: mailer.clone(), failing: mail_fails.clone(), gate: mail_gate.clone() }),
+            mailer: mailer_override.unwrap_or_else(|| {
+                Arc::new(SwitchMailer { capture: mailer.clone(), failing: mail_fails.clone(), gate: mail_gate.clone() })
+            }),
+            templates,
             sockets: hub.sockets(),
             secret_keys: ferrobase_config::test_keys()
                 .into_iter()

@@ -21,6 +21,8 @@ ferrobase-data = { path = "../ferrobase-data" }
 ferrobase-config = { path = "../ferrobase-config" }
 # The timer (`Timer`) and the hub, whose list of allowed origins the HTTP guard shares with the WebSocket upgrade.
 ferrobase-sync = { path = "../ferrobase-sync" }
+# The templates of the mail of auth.
+ferrobase-mail = { path = "../ferrobase-mail" }
 rusqlite.workspace = true
 tracing.workspace = true
 sha2.workspace = true

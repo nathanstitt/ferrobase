@@ -40,6 +40,8 @@ pub(crate) enum SideKind {
     FilesUrl,
     /// `files.delete`: the delete of an unattached file.
     FilesDelete,
+    /// `mail.send`: one mail to the mail service (plan 1e-3).
+    MailSend,
     /// A request that the test server of the pool answers with the bytes that it got (`__test.echoBytes`). A side kind
     /// only in a build with the feature `test-support`.
     #[cfg(feature = "test-support")]
@@ -74,6 +76,7 @@ pub(crate) fn side_kind(text: &str) -> Option<SideKind> {
         "files.get" => Some(SideKind::FilesGet),
         "files.url" => Some(SideKind::FilesUrl),
         "files.delete" => Some(SideKind::FilesDelete),
+        "mail.send" => Some(SideKind::MailSend),
         #[cfg(feature = "test-support")]
         "test.echo" => Some(SideKind::TestEcho),
         #[cfg(feature = "test-support")]
@@ -99,6 +102,7 @@ impl SideKind {
             SideKind::FilesGet => "files.get",
             SideKind::FilesUrl => "files.url",
             SideKind::FilesDelete => "files.delete",
+            SideKind::MailSend => "mail.send",
             #[cfg(feature = "test-support")]
             SideKind::TestEcho => "test.echo",
             #[cfg(feature = "test-support")]
@@ -119,7 +123,8 @@ impl SideKind {
             | SideKind::FilesPut
             | SideKind::FilesGet
             | SideKind::FilesUrl
-            | SideKind::FilesDelete => true,
+            | SideKind::FilesDelete
+            | SideKind::MailSend => true,
             SideKind::Cancel | SideKind::BodyOutgoing => false,
             #[cfg(feature = "test-support")]
             SideKind::TestEcho | SideKind::TestIncoming | SideKind::TestOutgoing => false,
@@ -401,6 +406,8 @@ pub(crate) struct SideContext {
     pub(crate) head: crate::route_call::HeadSlot,
     /// The files service that `files.*` use; `None` when none is attached to the pool.
     pub(crate) files: Option<Arc<ferrobase_data::files::Files>>,
+    /// The mail service that `mail.send` uses; `None` when none is attached to the pool.
+    pub(crate) mail: Option<Arc<dyn crate::mail::AppMail>>,
 }
 
 /// A side request in flight: the request that it answers, and its answer.
@@ -479,6 +486,10 @@ impl Side {
             Some(kind @ (SideKind::FilesPut | SideKind::FilesGet | SideKind::FilesUrl | SideKind::FilesDelete)) => {
                 self.files(request, kind, text, bytes, context);
             }
+            Some(SideKind::MailSend) => match crate::mail::prepare(text, context) {
+                Ok(work) => self.running.push(Box::pin(async move { (request, work.await, None) })),
+                Err(answer) => self.answer_now(request, answer),
+            },
             // The test kinds are served by the test server of the pool, not by `Side`. Listed, so that a new kind
             // without an arm does not compile in either build.
             #[cfg(feature = "test-support")]
@@ -706,6 +717,7 @@ mod tests {
             egress: Arc::new(Egress::new(&crate::EgressSettings::default()).unwrap()),
             head: crate::route_call::HeadSlot::default(),
             files: None,
+            mail: None,
         }
     }
 

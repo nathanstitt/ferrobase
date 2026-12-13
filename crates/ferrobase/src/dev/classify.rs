@@ -153,9 +153,13 @@ fn classes_of(layout: &Layout, parts: &[&str], change: &FileChange) -> Classes {
     let beside_server_read = layout.server_read.iter().any(|file| file.parent() == change.path.parent());
     let fix_of_failed_load =
         layout.backend_failed && change.kind == ChangeKind::Create && ((top == "packages" && parts.len() >= 2) || beside_server_read);
+    // The mail templates of the app (plan 1e-3, fact B9): a file that changed is in `server_read`; a file that comes or
+    // goes is not there yet (or no more), and it changes the templates that the backend loads.
+    let mail = top == "mail";
     let server = (package && parts.len() == 3 && name == "schema.ts")
         || server_code
         || migration
+        || (mail && comes_or_goes)
         || (package && parts.len() == 2 && comes_or_goes)
         || (resolves && (parts.len() == 1 || package))
         || server_read
@@ -163,7 +167,7 @@ fn classes_of(layout: &Layout, parts: &[&str], change: &FileChange) -> Classes {
     // The web build never reads a config file of the root, the server code (its guard refuses an import of it) or a
     // migration. A public file can be a module that web code imports: the engine ignores a path that is no module of
     // its graph.
-    let web = !config && !server_code && !migration;
+    let web = !config && !server_code && !migration && !mail;
     // The class scan of Tailwind reads no CSS file; a CSS file is an input only when a stylesheet read it.
     let scanned = !name.ends_with(".css") && layout.scan_dirs.iter().any(|dir| strip_fs_prefix(&in_app, dir).is_some());
     let style = (web && scanned) || style_read;
@@ -446,6 +450,33 @@ mod tests {
                 assert!(got.is_empty(), "{name} {kind:?}: {got:?}");
             }
         }
+    }
+
+    /// Plan 1e-3, fact B9: a changed template is in `server_read` and restarts the backend; a new or a removed file under
+    /// `mail/` does too, though it is not in `server_read`. None of them asks for a web build. The twin: a change of a
+    /// file under another directory that the backend does not read is not `server`.
+    #[test]
+    fn a_new_or_removed_mail_file_is_server() {
+        use ChangeKind::{Create, Delete, Update};
+        let mut layout = layout();
+        layout.server_read.insert("/w/app/mail/welcome.txt".into());
+        let rows: &[(&str, ChangeKind, &str)] = &[
+            ("mail/welcome.txt", Update, "server"),
+            ("mail/new.txt", Create, "server"),
+            ("mail/gone.html", Delete, "server"),
+            ("mail/welcome.txt", Delete, "server"),
+            ("docs/new.txt", Create, "web"),
+            // The directory itself comes or goes (a rename of `mail/`): the watcher reports the directory only.
+            ("mail", Create, "server"),
+            ("mail", Delete, "server"),
+            // The files that the loader skips are in no class: the dev backend does not watch them.
+            ("mail/.welcome.txt.swp", Update, ""),
+            ("mail/.welcome.txt.swp", Create, ""),
+            ("mail/.DS_Store", Update, ""),
+            ("mail/welcome.txt~", Update, ""),
+        ];
+        let wrong = wrong_rows(&layout, rows);
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
     /// Review of Task 18: while the last load of the backend failed, a Create under `packages/` or beside a file that

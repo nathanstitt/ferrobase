@@ -415,8 +415,8 @@ fn email_forms() {
     assert_eq!(email("a@c.d.").expect("an email"), email("a@c.d").expect("an email"));
     assert_eq!(email("a@c.d").expect("an email"), "a@c.d");
     assert_ne!(email("a+tag@c.d").expect("an email"), email("a@c.d").expect("an email"));
-    // A homoglyph local part is another mailbox (spec 5.3, an accepted risk).
-    assert_ne!(email("\u{430}lice@example.com").expect("an email"), email("alice@example.com").expect("an email"));
+    // A homoglyph local part is not ASCII, so the sender cannot use it: it is refused.
+    assert_eq!(code(email("\u{430}lice@example.com")), "invalid_email");
     for bad in [
         "alice\u{200B}@example.com",
         "\u{202E}moc.x@a",
@@ -474,7 +474,16 @@ fn name_rules() {
     for bad in ["\"a\"@b.c", "a\"<b>\"@b.test", "a<b@c.d", "a>b@c.d", "a,b@c.d", "a;b@c.d", "a:b@c.d", "a(b)@c.d", "a\\b@c.d", "a[b]@c.d"] {
         assert_eq!(code(email(bad)), "invalid_email", "{bad:?}");
     }
-    let longest_email = format!("{}@b.c", "a".repeat(250));
+    // Auth and the mail sender share one address rule: an address that the sender refuses is not a user's email.
+    let long_label = format!("a@{}.example", "x".repeat(64));
+    for bad in ["josé@b.example", "jose\u{301}@b.example", long_label.as_str()] {
+        assert_eq!(code(email(bad)), "invalid_email", "{bad:?}");
+    }
+    // An IDN domain is still given in punycode, so it stays valid.
+    assert_eq!(email("a@bücher.example").expect("an email"), "a@xn--bcher-kva.example");
+    // The longest email that the sender takes: a local part of 64 bytes and labels of at most 63 bytes.
+    let longest_email = format!("{}@{}.{}.{}", "a".repeat(64), "x".repeat(63), "x".repeat(63), "x".repeat(61));
+    assert_eq!(longest_email.len(), 254);
     for good in ["a@b", "a@b.c", "first.last+tag@sub.example.org", longest_email.as_str()] {
         email(good).unwrap_or_else(|error| panic!("{good}: {error}"));
     }

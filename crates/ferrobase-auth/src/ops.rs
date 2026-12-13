@@ -733,8 +733,10 @@ pub(crate) fn user_reset_mfa_from(auth: &Auth, actor: &Actor, id: &str, source: 
         .map_err(|error| refusal.or(error, storage))?;
     let count = ended.len();
     auth.after_end(ended);
-    if let Some(email) = auth.user_view(id).ok().and_then(|view| view.email) {
-        auth.send_mail(auth.notice_mail(crate::mail::MailKind::MfaReset, &email));
+    if let Ok(view) = auth.user_view(id)
+        && let Some(email) = &view.email
+    {
+        auth.send_mail(auth.notice_mail(crate::mail::MailKind::MfaReset, email, Some(&view.name)));
     }
     Ok(count)
 }

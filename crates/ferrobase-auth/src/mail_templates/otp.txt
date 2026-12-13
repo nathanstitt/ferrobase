@@ -1,0 +1,5 @@
+Subject: Your sign-in code
+
+Your code to sign in to {{ issuer }} is:
+
+{{ code }}

@@ -893,6 +893,8 @@ async fn direct(data: &Path, inputs: &DirectInputs, line: &Value, lock: std::fs:
         master,
         timer: Arc::new(SystemTimer),
         mailer: Arc::new(CaptureMailer::new(data).map_err(|error| anyhow::anyhow!(error.message))?),
+        // The direct path has the default templates (ruling 10).
+        templates: Arc::new(ferrobase_mail::templates::Templates::load(None, ferrobase_auth::mail::AUTH_TEMPLATES)?),
         sockets: Arc::new(NoSockets),
         secret_keys,
         env,

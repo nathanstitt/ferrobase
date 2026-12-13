@@ -829,3 +829,58 @@ async fn dev_serves_the_files_routes() {
     assert_eq!((status, body["error"]["code"].as_str()), (401, Some("invalid_token")), "after the restart: {body}");
     h.stop().await;
 }
+
+/// V6: a mail of auth in a dev session goes to `<data>/captured-mail.jsonl`, also when the settings of the session ask
+/// for SMTP: `dev` always captures (plan 1e-3, ruling 10). The test cannot set `FERROBASE_MAIL_TRANSPORT` in its own
+/// process (no `unsafe`), so it gives the same value in the settings of the session, which is the one place where a
+/// mail value could reach `dev`. The wait is on the mail queue, not on a time.
+#[tokio::test]
+async fn dev_captures_its_mail() {
+    use ferrobase::mail_settings::{MailSettings, MailTransport};
+    let h = Harness::start(&example(), &[], |options| {
+        options.settings.mail = MailSettings {
+            transport: MailTransport::Smtp,
+            from: Some("noreply@a.example".to_string()),
+            host: Some("127.0.0.1".to_string()),
+            ..MailSettings::default()
+        };
+    })
+    .await;
+    token(&h, "alice").await;
+    let (data, id) = (h.data.clone(), test_id("alice"));
+    let answer = tokio::task::spawn_blocking(move || common::auth_json(&data, &["reset-mfa", "--user", &id], "")).await.unwrap();
+    assert_eq!(answer["ok"], true, "{answer}");
+    h.hooks.mails_settled().await;
+    let captured = std::fs::read_to_string(h.data.join("captured-mail.jsonl")).expect("the capture file");
+    let lines: Vec<Value> = captured.lines().map(|line| serde_json::from_str(line).expect("a JSON line")).collect();
+    assert_eq!(lines.len(), 1, "{captured}");
+    assert_eq!((lines[0]["kind"].as_str(), lines[0]["to"].as_str()), (Some("mfa_reset"), Some("alice@example.test")), "{captured}");
+    h.stop().await;
+}
+
+/// Plan 1e-3, fact B9: a new template, a changed one and a removed one each start the backend again, so that the next
+/// mail uses the new text; a template that the rules refuse is a failed backend that names the file, and its fix starts
+/// the backend again. The twin of the first step is the `Unchanged` of a batch that changes nothing the backend reads.
+#[tokio::test]
+async fn a_template_change_restarts_the_backend() {
+    let mut h = start().await;
+    let good = "Subject: Hi\n\nHello";
+    h.send_one(h.write("mail/welcome.txt", good));
+    let (state, _, message) = backend(&mut h).await;
+    assert_eq!(state, BackendState::Restarted, "a new template: {message:?}");
+    h.send_one(h.write("mail/welcome.txt", "Subject: Hi again\n\nHello"));
+    let (state, _, message) = backend(&mut h).await;
+    assert_eq!(state, BackendState::Restarted, "a changed template: {message:?}");
+    h.send_one(h.write("mail/welcome.txt", "Hello"));
+    let (state, _, message) = backend(&mut h).await;
+    let message = message.unwrap_or_default();
+    assert_eq!(state, BackendState::Failed, "{message}");
+    assert!(message.contains("mail/welcome.txt"), "{message}");
+    h.send_one(h.write("mail/welcome.txt", good));
+    let (state, _, message) = backend(&mut h).await;
+    assert_eq!(state, BackendState::Restarted, "the fix: {message:?}");
+    h.send_one(h.remove("mail/welcome.txt"));
+    let (state, _, message) = backend(&mut h).await;
+    assert_eq!(state, BackendState::Restarted, "a removed template: {message:?}");
+    h.stop().await;
+}
