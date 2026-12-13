@@ -92,6 +92,3 @@ pub use trace::{Entered, TraceContext};
 pub use tx::TxHandle;
 pub use wire::{Json, condition_from_str, read_condition, write_condition};
 pub use write_key::{JobWriteKey, WriteKey, WriteKeyError};
-
-// Task 5 of part 1e-2 uses `infer` (the type of an upload); the lint of unused dependencies needs one use until then.
-use infer as _;

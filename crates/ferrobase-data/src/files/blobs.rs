@@ -1,0 +1,228 @@
+//! The local blob store (part 1e-2, spec 6.1): content-addressed files at `<root>/sha256/aa/bb/<hash>`.
+//!
+//! A path comes only from a hash of 64 lower-case hex characters ([`LocalBlobs::path_of`]); no name, type, id or header
+//! reaches a path. An upload is written to `<root>/tmp/<random>` (mode 0600) and renamed to its blob path, so a reader
+//! never sees a torn blob. Directories have mode 0700 and blobs 0600.
+use std::fs::{DirBuilder, File, OpenOptions};
+use std::io::{Error, ErrorKind, SeekFrom};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
+
+/// The most bytes that one chunk of a [`BlobStream`] holds.
+const CHUNK: u64 = 64 * 1024;
+
+/// A temp file of an upload, in `<root>/tmp`. The file is deleted when the value is dropped, unless
+/// [`LocalBlobs::put`] moved it to its blob path.
+#[derive(Debug)]
+pub struct TempBlob {
+    path: Option<PathBuf>,
+}
+
+impl TempBlob {
+    /// Gives up the delete: the file has moved.
+    fn disarm(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for TempBlob {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            // The file may be gone already; a leftover is removed at the next open of the store.
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+/// A byte range of a blob: `start` and the count of bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ByteRange {
+    /// The first byte.
+    pub start: u64,
+    /// The count of bytes.
+    pub len: u64,
+}
+
+/// The bytes of one blob, read in chunks of at most 64 KiB.
+#[derive(Debug)]
+pub struct BlobStream {
+    file: tokio::fs::File,
+    left: u64,
+}
+
+impl BlobStream {
+    /// The next chunk, or `None` at the end of the range (or of the blob, when it is shorter than the range).
+    ///
+    /// # Errors
+    /// The read failed.
+    pub async fn next_chunk(&mut self) -> std::io::Result<Option<bytes::Bytes>> {
+        if self.left == 0 {
+            return Ok(None);
+        }
+        let size = usize::try_from(self.left.min(CHUNK)).unwrap_or(usize::MAX);
+        let mut buffer = vec![0_u8; size];
+        let read = self.file.read(&mut buffer).await?;
+        if read == 0 {
+            self.left = 0;
+            return Ok(None);
+        }
+        buffer.truncate(read);
+        self.left = self.left.saturating_sub(u64::try_from(read).unwrap_or(u64::MAX));
+        Ok(Some(bytes::Bytes::from(buffer)))
+    }
+}
+
+/// The blobs on the local disk.
+#[derive(Debug, Clone)]
+pub struct LocalBlobs {
+    root: PathBuf,
+}
+
+fn bad_hash() -> Error {
+    Error::new(ErrorKind::InvalidInput, "a blob hash is 64 lower-case hex characters")
+}
+
+fn make_dirs(path: &Path) -> std::io::Result<()> {
+    DirBuilder::new().recursive(true).mode(0o700).create(path)
+}
+
+fn private_dir(path: &Path) -> std::io::Result<()> {
+    make_dirs(path)?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+}
+
+/// Makes the directory entry of a new file durable.
+fn sync_dir(path: &Path) -> std::io::Result<()> {
+    File::open(path)?.sync_all()
+}
+
+impl LocalBlobs {
+    /// Opens the store at `root`: makes `root`, `root/sha256` and `root/tmp` (mode 0700) and empties `root/tmp`, where a
+    /// crash can leave the file of an upload.
+    ///
+    /// # Errors
+    /// A directory cannot be made or `root/tmp` cannot be emptied.
+    pub fn at(root: &Path) -> std::io::Result<LocalBlobs> {
+        private_dir(root)?;
+        private_dir(&root.join("sha256"))?;
+        let tmp = root.join("tmp");
+        match std::fs::remove_dir_all(&tmp) {
+            Ok(()) => {}
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        private_dir(&tmp)?;
+        Ok(LocalBlobs { root: root.to_path_buf() })
+    }
+
+    /// The path of the blob of `hash`: `Some` only for 64 lower-case hex characters. The one place that builds a blob path.
+    #[must_use]
+    pub fn path_of(&self, hash: &str) -> Option<PathBuf> {
+        let valid = hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte));
+        if !valid {
+            return None;
+        }
+        Some(self.root.join("sha256").join(&hash[0..2]).join(&hash[2..4]).join(hash))
+    }
+
+    fn require_path(&self, hash: &str) -> std::io::Result<PathBuf> {
+        self.path_of(hash).ok_or_else(bad_hash)
+    }
+
+    /// Makes a temp file in `root/tmp` for an upload: a random name, `create_new`, mode 0600.
+    ///
+    /// # Errors
+    /// The random name or the file failed.
+    pub async fn temp(&self) -> std::io::Result<(TempBlob, tokio::fs::File)> {
+        let mut random = [0_u8; 16];
+        getrandom::fill(&mut random).map_err(Error::other)?;
+        let path = self.root.join("tmp").join(data_encoding::HEXLOWER.encode(&random));
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true).mode(0o600);
+        let file = options.open(&path)?;
+        // From here the guard deletes the file on each error path.
+        Ok((TempBlob { path: Some(path) }, tokio::fs::File::from_std(file)))
+    }
+
+    /// Moves the temp file to the blob path of `hash`, or deletes it when the blob exists.
+    ///
+    /// # Errors
+    /// `hash` is not a hash, or a file operation failed; the temp file is deleted in each case.
+    pub async fn put(&self, hash: &str, temp: TempBlob) -> std::io::Result<()> {
+        let path = self.require_path(hash)?;
+        tokio::task::spawn_blocking(move || put_sync(&path, temp)).await.map_err(Error::other)?
+    }
+
+    /// Whether the blob of `hash` exists.
+    ///
+    /// # Errors
+    /// `hash` is not a hash, or the check failed.
+    pub async fn exists(&self, hash: &str) -> std::io::Result<bool> {
+        let path = self.require_path(hash)?;
+        exists_at(&path)
+    }
+
+    /// Opens the blob of `hash`, or one range of it.
+    ///
+    /// # Errors
+    /// `hash` is not a hash, or the blob cannot be opened.
+    pub async fn open(&self, hash: &str, range: Option<ByteRange>) -> std::io::Result<BlobStream> {
+        let path = self.require_path(hash)?;
+        let mut file = tokio::fs::File::open(path).await?;
+        let size = file.metadata().await?.len();
+        let left = match range {
+            None => size,
+            Some(range) => {
+                file.seek(SeekFrom::Start(range.start)).await?;
+                range.len.min(size.saturating_sub(range.start))
+            }
+        };
+        Ok(BlobStream { file, left })
+    }
+
+    /// Deletes the blob of `hash`. Gives whether there was a blob.
+    ///
+    /// # Errors
+    /// `hash` is not a hash, or the delete failed.
+    pub async fn delete(&self, hash: &str) -> std::io::Result<bool> {
+        let path = self.require_path(hash)?;
+        tokio::task::spawn_blocking(move || delete_at(&path)).await.map_err(Error::other)?
+    }
+
+    /// [`LocalBlobs::delete`] for a blocking thread.
+    pub(crate) fn delete_blocking(&self, hash: &str) -> std::io::Result<bool> {
+        delete_at(&self.require_path(hash)?)
+    }
+}
+
+fn exists_at(path: &Path) -> std::io::Result<bool> {
+    match std::fs::metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+fn delete_at(path: &Path) -> std::io::Result<bool> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+fn put_sync(path: &Path, mut temp: TempBlob) -> std::io::Result<()> {
+    if exists_at(path)? {
+        // The same content is stored already: the temp file goes when `temp` drops.
+        return Ok(());
+    }
+    let Some(parent) = path.parent() else { return Err(bad_hash()) };
+    make_dirs(parent)?;
+    let Some(from) = temp.path.as_deref() else { return Err(Error::other("the temp file is gone")) };
+    std::fs::rename(from, path)?;
+    temp.disarm();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    sync_dir(parent)
+}
