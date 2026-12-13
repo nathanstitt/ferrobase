@@ -89,6 +89,17 @@ impl FileStep {
         line.starts_with(MOVES) || line.starts_with(FREES)
     }
 
+    /// True when the line is nearly a step line but is not one: indented, another case, other spaces after `--` or
+    /// between the words. As a plain comment it would carry no step, so `parse` refuses it.
+    pub(crate) fn is_near_step_line(line: &str) -> bool {
+        if FileStep::is_step_line(line) {
+            return false;
+        }
+        let Some(rest) = line.trim().strip_prefix("--") else { return false };
+        let words = rest.split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_lowercase();
+        words.starts_with("this step moves the files of") || words.starts_with("this step frees the files of")
+    }
+
     /// Runs the step on `conn`, inside the transaction of the migration.
     pub(crate) fn run(&self, conn: &rusqlite::Connection, now_ms: i64) -> rusqlite::Result<usize> {
         match self {

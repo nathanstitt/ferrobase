@@ -30,7 +30,8 @@
 //!   main database), and `PRAGMA` (the runner manages foreign keys).
 //! - A whole line at the top level that starts with `-- This step moves the files of: ` or `-- This step frees the files
 //!   of: ` is a file step of its section ([`crate::FileStep`]); `render` writes them after the loss lines. `parse`
-//!   refuses such a line of the wrong form, and one outside the two sections.
+//!   refuses such a line of the wrong form, one outside the two sections, one between the lines of a statement, and a
+//!   line that is nearly a step (indented, another case, other spaces), as it refuses a near marker.
 use crate::{
     file_steps::FileStep,
     generate::{Down, Migration},
@@ -139,6 +140,22 @@ pub enum FileError {
         /// The line as written.
         found: String,
     },
+    /// A line that is nearly a file step: indented, another case or other spaces.
+    #[error(
+        "line {line}: \"{found}\" is nearly a file step; write \"-- This step moves the files of: \" or \"-- This step frees the files of: \" exactly, at the start of the line"
+    )]
+    NearFileStep {
+        /// The line.
+        line: usize,
+        /// The line as written, without the spaces around it.
+        found: String,
+    },
+    /// A file step between the lines of a statement: it runs after the whole section, so its place there means nothing.
+    #[error("line {line}: a file step is inside a statement; put it between statements (it runs after the SQL of the section)")]
+    FileStepInStatement {
+        /// The line of the step.
+        line: usize,
+    },
     /// A section that does not tokenize.
     #[error("line {line}: the SQL cannot be read")]
     Lex {
@@ -243,6 +260,8 @@ fn markers(text: &str, from: usize) -> Result<Found, FileError> {
                 let step =
                     FileStep::parse_line(line).ok_or_else(|| FileError::BadFileStep { line: line_of(text, i), found: line.to_string() })?;
                 steps.push((i, step));
+            } else if FileStep::is_near_step_line(line) {
+                return Err(FileError::NearFileStep { line: line_of(text, i), found: line.trim().to_string() });
             }
         }
         line_start = false;
@@ -305,8 +324,8 @@ fn is_trigger(tokens: &[Token<'_>]) -> bool {
     }
 }
 
-/// The statements of one section: `text[from..to]`.
-fn statements(text: &str, from: usize, to: usize) -> Result<Vec<String>, FileError> {
+/// The statements of one section `text[from..to]`, each as the span `(start, end)` of `text`, its `;` included.
+fn statements(text: &str, from: usize, to: usize) -> Result<Vec<(usize, usize)>, FileError> {
     let section = &text[from..to];
     let tokens = lex::tokenize(section).map_err(|source| FileError::Lex { line: line_of(text, from), source })?;
     let mut out = Vec::new();
@@ -329,7 +348,7 @@ fn statements(text: &str, from: usize, to: usize) -> Result<Vec<String>, FileErr
         } else if trigger && token.is_word("END") {
             depth = depth.saturating_sub(1);
         } else if token.kind == TokenKind::Semicolon && depth == 0 {
-            out.push(section[tokens[first].start..=token.start].to_string());
+            out.push((from + tokens[first].start, from + token.start + 1));
             start = None;
         }
     }
@@ -380,8 +399,14 @@ pub fn parse(text: &str) -> Result<ParsedMigration, FileError> {
         return Err(FileError::TextBeforeUp { line: line_of(text, body + token.start) });
     }
     let up_end = down.map_or(text.len(), |(line, _)| line);
+    let up_spans = statements(text, up_after, up_end)?;
+    let down_spans = down.map(|(_, after)| statements(text, after, text.len())).transpose()?;
     let (mut up_files, mut down_files) = (Vec::new(), Vec::new());
     for (at, step) in steps {
+        let inside = |spans: &[(usize, usize)]| spans.iter().any(|(start, end)| *start < at && at < *end);
+        if inside(&up_spans) || down_spans.as_deref().is_some_and(inside) {
+            return Err(FileError::FileStepInStatement { line: line_of(text, at) });
+        }
         match down {
             _ if at < up_after => {
                 return Err(FileError::BadFileStep { line: line_of(text, at), found: step.line() });
@@ -390,10 +415,6 @@ pub fn parse(text: &str) -> Result<ParsedMigration, FileError> {
             _ => up_files.push(step),
         }
     }
-    Ok(ParsedMigration {
-        up: statements(text, up_after, up_end)?,
-        down: down.map(|(_, after)| statements(text, after, text.len())).transpose()?,
-        up_files,
-        down_files,
-    })
+    let texts = |spans: Vec<(usize, usize)>| spans.into_iter().map(|(start, end)| text[start..end].to_string()).collect::<Vec<_>>();
+    Ok(ParsedMigration { up: texts(up_spans), down: down_spans.map(texts), up_files, down_files })
 }
