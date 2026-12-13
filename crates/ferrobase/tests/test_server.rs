@@ -466,9 +466,8 @@ fn a_signed_url_of_the_test_server_has_the_port_of_its_listener() {
     let server = start_test_server(tmp.path());
     let (_, member) = post_user(&server, "{\"role\":\"member\"}");
     let token = member["token"].as_str().unwrap().to_string();
-    let (status, uploaded) = answer_of(
-        ureq::post(&format!("{}/api/files", server.url)).set("Authorization", &format!("Bearer {token}")).send_bytes(b"hello"),
-    );
+    let (status, uploaded) =
+        answer_of(ureq::post(&format!("{}/api/files", server.url)).set("Authorization", &format!("Bearer {token}")).send_bytes(b"hello"));
     assert_eq!(status, 200, "{uploaded}");
     let id = uploaded["id"].as_str().unwrap().to_string();
     let (status, signed) = answer_of(
