@@ -977,10 +977,28 @@ In these commands, `ferrobase` is `./target/release/ferrobase` or the binary on 
 
 - `ferrobase migrate check --app example` compares the migration files of each package with its `schema.ts`. It prints each difference and the `generate` command to run, and exits with code 1. It reads no data directory. CI runs it on the example.
 - `ferrobase migrate status --app example --data <dir>` lists the applied and the pending migrations of each package. It reads the database and does not lock it, so it runs beside a server.
-- `ferrobase migrate down --app example --data <dir> --package <package> --to <name>` reverses the migrations after `<name>`. `--to none` reverses all migrations of the package. It locks the data directory, so it cannot run beside a server. The next start applies the reversed migrations again. To keep them out, delete their files and undo the change of `schema.ts`.
+- `ferrobase migrate down --app example --data <dir> --package <package> --to <name>` reverses the migrations after `<name>`. `--to none` reverses all migrations of the package. It locks the data directory, so it cannot run beside a server. The next start applies the reversed migrations again. To keep them out, delete their files and undo the change of `schema.ts`. A package that has a data step (see "A data step of a migration") needs a full build of the app for `migrate down`, because the step is in the server bundle; the command uses the default of `--migration-step-limit-ms` (10 min).
 - `ferrobase schema print --app example --package <package>` prints the compiled schema of a package as JSON. `--pretty` indents it. `ferrobase schema print --core` prints the core schema that the binary contains.
 - `ferrobase data new-id --data <dir>` writes a new database id (see "Restore a data directory").
 - `ferrobase data reindex --app example --data <dir>` checks or makes again the search indexes (see "Check and repair a search index").
+
+### A data step of a migration
+
+A migration that must change data with code has a second file beside its SQL file: `packages/<package>/migrations/NNNN_<name>.data.ts`, with the same name as the `.sql` file. It default-exports `{ up(ctx), down?(ctx) }`.
+
+```ts
+export default {
+    async up({ sql, newId }) {
+        await sql`UPDATE notes_notes SET slug = lower(title) WHERE slug = ''`
+    },
+}
+```
+
+- `ctx` has `sql` (a tagged template with bound values, under the authorizer of raw SQL), `log`, `newId`, `package` and `migration`. It has no record API: the schema in the middle of a sequence of migrations is not the current schema. A timer in a data step throws `unavailable_here`.
+- `up` runs right after the SQL of its migration, in the same transaction. A throw rolls back the whole start. `--migration-step-limit-ms` limits one call.
+- The checksum of the migration covers both files. A start that ran a data step writes a new database id, so each client takes new snapshots.
+- `ferrobase build` puts each data step into the server bundle. A `.data.ts` file with no SQL file of its name, or with a default export of another shape, is the build error `migration_step_shape`.
+- `ferrobase dev` does not watch a new `.data.ts` file: restart it after you add one.
 
 ### Types of the server code
 
@@ -988,6 +1006,8 @@ In these commands, `ferrobase` is `./target/release/ferrobase` or the binary on 
 
 - `ferrobase-env.d.ts`: the declaration file. It gives the types of `ferrobase:server` (from `@ferrobase/client/server`) the list of the schemas of the app. `tsc` reads it.
 - `ferrobase-fields.ts`: the field references of each collection, also of the core collections. Server code imports `fields` from it and gives a field reference to the filter functions: `eq(fields['notes/notes'].owner, user.id)`. A `json` field has no field reference.
+
+The declaration file does not declare `Request` and `Response`, which the type of a route uses. They come from the TypeScript library of the app: put `"lib": ["DOM"]` in its `tsconfig.json` (the example has it), or declare both classes in the app.
 
 Run the command after each change of a `schema.ts`. It writes only a file whose text changed, and prints the path of each file that it wrote, one on each line. When the files are current, it prints nothing. Exit codes: `0` done, `1` the app does not load or a file cannot be written, `2` a usage error.
 
@@ -2040,7 +2060,7 @@ A route is a function of server code that answers an HTTP request below `/api/ap
 
 When a hook passes its limit, the client write gets `hook_timeout`. When a write cannot get a write runtime in time, it gets `server_busy`, and the client sends it again. The memory limit ends the call: a hook gives `server_error`, and a job run fails. Part "The memory limit of server code is not exact" says what the limit counts.
 
-The other codes of a call in server code are `unavailable_here` (the call does not work in this place: at load, `sql` on `db.as(user)`, and `fetch` and the timers, which throw it everywhere in part 3a), `forbidden_sql` (the authorizer refused a raw statement), `unknown_job` (`jobs.enqueue` of a name that no `jobs.define` made) and `transaction_closed` (a call on a `tx` after its transaction ended).
+The other codes of a call in server code are `unavailable_here` (the call does not work in this place: at load, `sql` on `db.as(user)`, the global `db` in a route, a guard that uses `kv`, and `fetch`, the timers and the body streams while a transaction is open or in a hook), `forbidden_sql` (the authorizer refused a raw statement), `unknown_job` (`jobs.enqueue` of a name that no `jobs.define` made), `transaction_closed` (a call on a `tx` after its transaction ended) and `limit_exceeded` (a call has more than 1,024 timers in flight, more than 8 fetches open, or more than 16 outgoing body streams). A `fetch` that fails rejects with a `TypeError`, as the web standard says, and its `cause` has the code (`egress_refused`, `network` and others). `egress_refused` and `network` differ, so server code can learn whether an inside DNS name resolves to a private address.
 
 ### Jobs
 
@@ -2083,14 +2103,15 @@ hooks.after('notes/notes', 'create', async ({ record }) => {
 - Raw SQL (`db.sql`) has no rule and no validation, and a raw write runs no hook. It still feeds subscriptions. The authorizer of SQLite refuses `CREATE`, `DROP`, `ALTER`, `PRAGMA`, `ATTACH`, `VACUUM`, a write to a table whose name starts with `_`, a read of a table whose name starts with `_` or `sqlite_` (the tables of the server and of SQLite; server code reaches them only through the primitives), and an update of `id`, `_seq` and `_version` in any table (`forbidden_sql`). A new id is a delete and a create. Raw SQL needs full authority: `db.as(user)` has no `sql`.
 - Server code is trusted. It is not a sandbox against the author of the app.
 
-### What part 3a does not have
+### What server code does not have
 
-- Routes, `fetch`, timers, a key-value store, cron and a test harness for server code (part 3b). `fetch` and the timers exist and throw `unavailable_here`.
+- The web classes that part 3b defers: `WritableStream`, `TransformStream`, byte streams, `CompressionStream`, `FormData`, `File`, `WebSocket`, `EventSource`, `navigator` and `performance`, and the `crypto.subtle` algorithms RSA and ECDSA. The part "Server code: routes, globals, KV, cron, tests" of `client/README.md` lists what server code has.
+- Cron in a time zone other than UTC.
+- Files (part 1e): a route can stream an upload and a download, and there is no file store yet.
 - Registries and listeners (part 3c).
 - More than one server directory. The package system comes later.
-- A rebuild on a change of a file. Use `SIGHUP`.
+- A rebuild on a change of a file by `serve`. Use `SIGHUP` (`ferrobase dev` rebuilds; it does not watch a new `.data.ts` file of a migration: restart it).
 - Delivery of the log to Sentry and to SQLite.
-- `expand` and aggregates in `db.find`. Use `db.sql`.
 - A graceful stop of the calls. A stop does not wait for a job or an `after` run.
 - A debugger.
 
@@ -2110,7 +2131,7 @@ What an app author can see differently on the two kinds:
 | A record write with hooks | Runs on the same runtime, on the open transaction | Waits for a write runtime; can throw `server_busy` |
 | The hooks of that write | See the module state of the caller's runtime | Never see the caller's module state |
 | `db.transaction` | Not applicable (the hook is in a transaction) | Works; a loop of another call on the thread can make it time out |
-| `fetch`, timers (3b) | Throw `unavailable_here` | Throw `unavailable_here` in part 3a; part 3b makes them work outside a transaction |
+| `fetch`, timers | Throw `unavailable_here` | Work outside a transaction. A timer that still waits at the end of the call is cancelled with no log event; a `fetch` still in flight ends the call as `Floating` (`floating_promise`) |
 
 ### The writer and the disk
 
@@ -2299,7 +2320,7 @@ spike/                        # the earlier spike and its answers
 - [Sync part 2a: protocol version, ordered queries, reconnect, idempotent writes and limits](docs/specs/2026-12-02-sync-2a-queries-reconnect-design.md)
 - [Sync part 2b: aggregates and expand](docs/specs/2026-12-03-sync-2b-expand-aggregates-design.md)
 - [Sync part 2b revised: ids, filter spelling, key subscriptions and expand as a prefetch](docs/specs/2026-12-04-sync-2b-keys-and-filter-spelling-design.md)
-- [JS runtime, jobs and logs: part 3a](docs/specs/2026-12-06-js-runtime-3-design.md)
+- [JS runtime, jobs and logs: parts 3a and 3b](docs/specs/2026-12-06-js-runtime-3-design.md)
 - [Data core part 1d: full-text search](docs/specs/2026-12-07-data-core-1d-fts-design.md)
 - [Sync part 2c: offline write queue and local persistence](docs/specs/2026-12-07-sync-2c-offline-design.md), with its [facts](docs/plans/2026-12-07-sync-2c-offline-facts.md)
 - [Spike summary](spike/answers/SUMMARY.md)

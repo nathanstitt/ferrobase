@@ -72,6 +72,10 @@ jobs:
                   tools/build-hermesc.sh
             - run: cargo fmt --all --check
               if: matrix.part == 'rest'
+            # crates/ferrobase-js/Cargo.toml copies [workspace.lints] (it changes `unsafe_code` only); a lint that one
+            # table gets and the other does not fails here.
+            - run: tools/check-lint-table.sh
+              if: matrix.part == 'rest'
             # build.warnings (Rust 1.97+) fails on a lint warning from this workspace only, not from a dependency.
             - run: cargo clippy --workspace --all-targets
               if: matrix.part == 'rest'
@@ -414,8 +418,14 @@ jobs:
               working-directory: e2e
             - run: pnpm exec tsc --noEmit
               working-directory: e2e-native/fixture
+            # `vitest run` of the client includes tests/testing.test.ts (the harness `@ferrobase/client/testing`, with the
+            # release binary of the `release` job).
             - run: pnpm exec vitest run
               working-directory: client
+            # The tests of the server code of the example app (routes, cron, KV): each file starts `ferrobase test-server`
+            # from target/release.
+            - run: pnpm run test:server
+              working-directory: example
             # The frame log of each failing seed of the keys property and of the queue property, and the junit results.
             - uses: actions/upload-artifact@v4
               if: failure()
