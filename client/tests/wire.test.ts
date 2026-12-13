@@ -125,8 +125,9 @@ describe('toWire', () => {
             [{ gte: [value(null), field('a')] }, NULL_COMPARISON],
             [{ gt: [user('role'), value(null)] }, NULL_COMPARISON],
             [{ in: [value(1), [value(1)]] }, NOT_VALID],
-            [{ in: [user('id'), [value('x')]] }, NOT_VALID],
-            [{ not: { in: [user('id'), [value('x')]] } }, NOT_VALID],
+            [{ in: [user('name'), [value('x')]] }, NOT_VALID],
+            [{ not: { in: [user('name'), [value('x')]] } }, NOT_VALID],
+            [{ in: [user('role'), [value(null)]] }, NULL_LIST],
             [{ in: [field('a'), [field('b')]] }, NOT_VALID],
             [{ eq: [field('a'), { eq: [field('b'), value(1)] }] }, NOT_VALID],
             [{ and: [field('a')] }, NOT_VALID],
@@ -538,5 +539,40 @@ describe('random trees', () => {
         }
         // The generator must make valid trees too, or the test proves nothing.
         expect(written).toBeGreaterThan(150)
+    })
+})
+
+// Spec 1c, section 22a: the two spellings of a session value, as the Rust writer gives them
+// (`crates/ferrobase-data/tests/wire.rs`, `the_session_values_read_and_write`).
+describe('session values', () => {
+    const mfa: RuleExpr = { session: 'mfa' }
+    const kind: RuleExpr = { session: 'kind' }
+
+    it('writes a session value as the left side and as an operand', () => {
+        expectWire(ruleToWire({ eq: [mfa, { value: true }] }), { _session: { mfa: { _eq: true } } })
+        expectWire(ruleToWire({ eq: [{ field: 'a' }, kind] }), { a: { _eq: { _session: 'kind' } } })
+        expectWire(ruleToWire({ ne: [{ user: 'role' }, kind] }), { _user: { role: { _neq: { _session: 'kind' } } } })
+        expectWire(ruleToWire({ in: [kind, [{ value: 'api_token' }, { value: 'impersonation' }]] }), { _session: { kind: { _in: ['api_token', 'impersonation'] } } })
+        expectWire(ruleToWire({ not: { isNull: mfa } }), { _session: { mfa: { _is_null: false } } })
+    })
+
+    it('puts a field, then a user value, then a session value on the left, and turns a literal', () => {
+        expectWire(ruleToWire({ eq: [{ value: true }, mfa] }), { _session: { mfa: { _eq: true } } })
+        expectWire(ruleToWire({ lt: [{ value: 'a' }, kind] }), { _session: { kind: { _gt: 'a' } } })
+        expectWire(ruleToWire({ eq: [kind, { field: 'a' }] }), { a: { _eq: { _session: 'kind' } } })
+        expectWire(ruleToWire({ eq: [kind, { user: 'role' }] }), { _user: { role: { _eq: { _session: 'kind' } } } })
+        expectWire(ruleToWire({ eq: [kind, mfa] }), { _session: { kind: { _eq: { _session: 'mfa' } } } })
+    })
+
+    it('refuses a session value in a filter, an unknown session value and a session value in a pair of exists', () => {
+        expect(() => toWire({ eq: [{ session: 'mfa' }, { value: true }] } as never)).toThrow(new Error(NOT_VALID))
+        expect(() => toWire({ eq: [{ field: 'a' }, { session: 'kind' }] } as never)).toThrow(new Error(NOT_VALID))
+        expect(() => ruleToWire({ eq: [{ session: 'verified' } as never, { value: true }] })).toThrow(new Error(NOT_VALID))
+        const pair: RuleExpr = { exists: { collection: 'members', where: [[{ other: 'kind' }, kind]] } }
+        expect(() => ruleToWire(pair)).toThrow(new Error(NOT_VALID))
+        // The positive control: the same rule with a user value.
+        expectWire(ruleToWire({ exists: { collection: 'members', where: [[{ other: 'kind' }, { user: 'role' }]] } }), {
+            _exists: { _collection: 'members', _on: { kind: { _user: 'role' } } },
+        })
     })
 })

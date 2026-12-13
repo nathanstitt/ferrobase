@@ -5,10 +5,11 @@ use std::{collections::BTreeMap, fs, path::Path};
 
 use sha2::{Digest, Sha256};
 
-const CORE: [(&str, &str); 3] = [
+const CORE: [(&str, &str); 4] = [
     ("0001_users.sql", "7278373422e0b100ece70c13a1c8a6c2da50f2f9d249f9699b5f5b38b160b1d3"),
     ("0002_role.sql", "85a0b6612393a73413088a60c6ad216cd6a155d655933d97a1f64bb3279d9727"),
     ("0003_seq.sql", "902da430241e81e650cb5fa294eb1d3e174a9be67d5b69435dd52dc3c4e86a2f"),
+    ("0004_users_auth.sql", "4050153bccec6dcbde3947b2737bd9897130ea32ed2db421485dc1c4505df8aa"),
 ];
 
 const EXAMPLE: [(&str, &str); 5] = [

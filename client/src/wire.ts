@@ -14,7 +14,7 @@ export function toWire(expr: Expr): Condition {
     return writeCondition(expr, false)
 }
 
-/** The canonical form of a rule: `toWire`, and `exists` with its `{ other }` pairs as `_exists`. */
+/** The canonical form of a rule: `toWire`, `exists` with its `{ other }` pairs as `_exists`, and session values as `_session`. */
 export function ruleToWire(rule: RuleExpr): Condition {
     return writeCondition(rule, true)
 }

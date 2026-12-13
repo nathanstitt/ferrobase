@@ -17,6 +17,8 @@
     { "name": "user is null", "tree": {"isNull":{"user":"id"}}, "wire": {"_user":{"id":{"_is_null":true}}} },
     { "name": "empty in", "tree": {"in":[{"field":"state"},[]]}, "wire": {"state":{"_in":[]}} },
     { "name": "not in", "tree": {"not":{"in":[{"field":"state"},[{"value":"done"}]]}}, "wire": {"state":{"_nin":["done"]}} },
+    { "name": "user in", "tree": {"in":[{"user":"role"},[{"value":"owner"},{"value":"admin"}]]}, "wire": {"_user":{"role":{"_in":["owner","admin"]}}} },
+    { "name": "user not in", "tree": {"not":{"in":[{"user":"id"},[]]}}, "wire": {"_user":{"id":{"_nin":[]}}} },
     { "name": "not", "tree": {"not":{"eq":[{"field":"a"},{"value":1}]}}, "wire": {"_not":{"a":{"_eq":1}}} },
     { "name": "and", "tree": {"and":[{"eq":[{"field":"a"},{"value":1}]},{"gte":[{"field":"due"},{"value":20261201}]}]}, "wire": {"_and":[{"a":{"_eq":1}},{"due":{"_gte":20261201}}]} },
     { "name": "and of one", "tree": {"and":[{"eq":[{"field":"a"},{"value":1}]}]}, "wire": {"_and":[{"a":{"_eq":1}}]} },

@@ -4,13 +4,13 @@
 //! reverse migrations and print schemas. [`dev`] holds the parts of `ferrobase dev`.
 //! The binary parses the arguments, sets up the log and turns an error into the exit code.
 mod app;
+pub mod auth_command;
 mod backend;
 pub mod build_command;
 pub mod build_native_command;
 pub mod core_package;
 pub mod data_command;
 pub mod dev;
-pub mod dev_users;
 pub mod fingerprint_command;
 pub mod hermesc;
 mod http;
@@ -26,13 +26,14 @@ pub mod schema_version;
 mod server_code_settings;
 mod static_files;
 #[cfg(feature = "test-support")]
-mod test_hooks;
+pub mod test_hooks;
 #[cfg(feature = "test-support")]
 pub mod test_log;
 pub mod test_server;
 pub mod types_command;
 
 use std::{
+    collections::BTreeMap,
     future::Future,
     io::Write,
     path::{Path, PathBuf},
@@ -42,14 +43,20 @@ use std::{
 
 use anyhow::{Context, bail};
 use app::App;
-use backend::{BackendInputs, StartFailure};
-use dev_users::DevUser;
+use backend::{AuthInputs, BackendInputs, StartFailure};
+use ferrobase_auth::{
+    Auth,
+    http::HttpState,
+    secrets::EnvValues,
+    settings::{AuthSettings, Sources},
+};
 use ferrobase_build::{BuildOptions, SourceMaps};
 use ferrobase_data::{Database, HookTimer, SystemTimer};
 use ferrobase_js::{Bundle, Cron, Jobs, Pool};
 use ferrobase_sync::{
     limits::{AllowedOrigin, Limits},
     server::Hub,
+    time::Timer,
 };
 pub use schema::load_schema;
 pub use server_code_settings::{
@@ -87,8 +94,11 @@ pub struct SyncSettings {
     pub max_connections_per_user: usize,
     /// The most sockets that the server closes at once (close frame or drain); one past it is dropped at once.
     pub max_closing_sockets: usize,
-    /// The origins that may open a socket, in addition to the local ones.
+    /// The origins that may open a socket, in addition to the local ones when `local_origins` is true.
     pub allowed_origins: Vec<AllowedOrigin>,
+    /// Whether `localhost`, `127.0.0.1` and `[::1]` with any port may open a socket (true by default; `ferrobase dev`
+    /// lists the origins of its listener in `allowed_origins` and turns this off).
+    pub local_origins: bool,
     /// The time between the WebSocket pings of the server. A test setting (`--ping-interval-ms`).
     pub ping_interval: Duration,
     /// The silence after which a connection closes. A test setting (`--idle-timeout-ms`).
@@ -105,6 +115,7 @@ impl Default for SyncSettings {
             max_connections_per_user: limits.max_connections_per_user,
             max_closing_sockets: limits.max_closing_sockets,
             allowed_origins: Vec::new(),
+            local_origins: true,
             ping_interval: limits.ping_interval,
             idle_timeout: limits.idle_timeout,
             aggregate_interval: limits.aggregate_interval,
@@ -127,7 +138,7 @@ impl Default for StorageSettings {
 }
 
 /// The settings of `serve` that have a default: how long the database keeps its records, what the sync server
-/// limits, the ceiling of the WAL, and the limits of server code.
+/// limits, the ceiling of the WAL, the limits of server code, and the inputs of the start-time settings of auth.
 #[derive(Debug, Clone, Default)]
 pub struct Settings {
     /// Tombstones and write keys.
@@ -142,9 +153,341 @@ pub struct Settings {
     pub native: NativeServe,
     /// Set only by `ferrobase test-server`: the shifted clock of the writer, and the control routes (`test_server`).
     pub harness: Option<test_server::Harness>,
+    /// The flags of the start-time settings and the `.env` file.
+    pub auth: AuthStart,
+    /// Start also when [`acl_paths`] finds an extended ACL (`--allow-acl`); without it such a start is refused.
+    pub allow_acl: bool,
     /// The seams of the tests (feature `test-support`).
     #[cfg(feature = "test-support")]
     pub test: TestSeams,
+}
+
+/// What the command line gives to the start-time settings (spec section 24): the flags as (key, value) pairs
+/// (`--public-url`, `--trusted-proxy`, `--set`), and `--env-file`.
+#[derive(Debug, Clone, Default)]
+pub struct AuthStart {
+    /// `http.publicUrl` from `--public-url`, `http.trustedProxy` from each `--trusted-proxy`, and each `--set`.
+    pub flags: Vec<(String, String)>,
+    /// `--env-file`; else `<data>/.env` when it exists.
+    pub env_file: Option<PathBuf>,
+}
+
+/// The `FERROBASE_` variables of the process environment. A variable of another program is not read, also when it is
+/// not UTF-8 (`std::env::vars` would panic on it).
+///
+/// # Errors
+///
+/// A `FERROBASE_` variable whose value is not UTF-8; the message names it and holds no value.
+fn ferrobase_environment() -> anyhow::Result<BTreeMap<String, String>> {
+    let mut values = BTreeMap::new();
+    for (name, value) in std::env::vars_os() {
+        let Some(name) = name.to_str() else { continue };
+        if !name.starts_with("FERROBASE_") {
+            continue;
+        }
+        let Ok(value) = value.into_string() else {
+            bail!("the environment variable {name} is not UTF-8 text; give its value as UTF-8");
+        };
+        values.insert(name.to_string(), value);
+    }
+    Ok(values)
+}
+
+/// Loads the start-time settings from the flags, the process env, the `.env` file and the app's `package.json`
+/// (spec section 24.1), and the `FERROBASE_` values of the env and the `.env` file (the master key reads them).
+fn load_auth_settings(app: &Path, data: &Path, prebuilt: Option<&Path>, start: &AuthStart) -> anyhow::Result<(AuthSettings, EnvValues)> {
+    load_auth_settings_of(Some(app), data, prebuilt, start)
+}
+
+/// As [`load_auth_settings`], for a command that may have no app directory (`ferrobase auth` with no `--app`): then
+/// no `package.json` is read.
+pub(crate) fn load_auth_settings_of(
+    app: Option<&Path>,
+    data: &Path,
+    prebuilt: Option<&Path>,
+    start: &AuthStart,
+) -> anyhow::Result<(AuthSettings, EnvValues)> {
+    let process = ferrobase_environment()?;
+    let default_file = data.join(".env");
+    let env_file = match &start.env_file {
+        Some(path) => Some(path.clone()),
+        None => std::fs::symlink_metadata(&default_file).is_ok().then_some(default_file),
+    };
+    let file = match env_file {
+        Some(path) => ferrobase_auth::envfile::read_with(&path, app, prebuilt).map_err(|error| anyhow::anyhow!(error.message))?,
+        None => BTreeMap::new(),
+    };
+    let package_json = match app.map(|app| app.join("package.json")) {
+        None => serde_json::Value::Null,
+        Some(package_path) => match std::fs::read_to_string(&package_path) {
+            Ok(text) => serde_json::from_str(&text).with_context(|| format!("{} is not valid JSON", package_path.display()))?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => serde_json::Value::Null,
+            Err(error) => return Err(anyhow::Error::new(error).context(format!("cannot read {}", package_path.display()))),
+        },
+    };
+    let sources = Sources { flags: start.flags.clone(), env: EnvValues::new(process, file), package_json };
+    // The error keeps its code, so that the CLI can answer it (review 11, item 6).
+    let settings = AuthSettings::load(&sources).map_err(anyhow::Error::new)?;
+    Ok((settings, sources.env))
+}
+
+/// [`secure_data_dir_as`] for the effective user of this process. `serve`, `dev` and the direct path of `ferrobase
+/// auth` call it before their first write.
+///
+/// # Errors
+///
+/// As [`secure_data_dir_as`].
+pub fn secure_data_dir(data: &Path) -> anyhow::Result<()> {
+    secure_data_dir_as(data, nix::unistd::geteuid().as_raw())
+}
+
+/// Makes the data directory private to the user `euid` (review 11, item 2): the database holds password hashes, and
+/// the directory holds the key file. It sets the umask of the process to 077, so that each file and directory that
+/// this process makes after it gets mode 0600 or 0700. A directory that does not exist is made with mode 0700. A
+/// directory that another user owns stops the start, whatever its mode and also for root (review 12, item 7). A
+/// directory whose mode lets the group or others in is set to 0700, with a warn line. Each file and directory below
+/// it that `euid` owns loses its group and other bits (review 12, item 6), with one warn line; a link is not followed.
+///
+/// # Errors
+///
+/// A path that is not a directory; a directory that another user owns (its mode does not change); a directory or a
+/// file that cannot be made, read or changed.
+pub fn secure_data_dir_as(data: &Path, euid: u32) -> anyhow::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};
+    nix::sys::stat::umask(nix::sys::stat::Mode::from_bits_truncate(0o077));
+    let meta = match std::fs::metadata(data) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(data)
+                .with_context(|| format!("cannot create the data directory {}", data.display()))?;
+            return Ok(());
+        }
+        Err(error) => return Err(anyhow::Error::new(error).context(format!("cannot read the data directory {}", data.display()))),
+    };
+    if !meta.is_dir() {
+        bail!("the data directory {} is not a directory", data.display());
+    }
+    let mode = meta.mode() & 0o777;
+    if meta.uid() != euid {
+        bail!(
+            "the data directory {} belongs to the user {}, not to the user of this server ({euid}): give the directory to \
+             this user with mode 0700",
+            data.display(),
+            meta.uid()
+        );
+    }
+    if mode & 0o077 != 0 {
+        std::fs::set_permissions(data, std::fs::Permissions::from_mode(0o700))
+            .with_context(|| format!("cannot set the mode of the data directory {}", data.display()))?;
+        tracing::warn!(
+            data = %data.display(),
+            old_mode = %format!("{mode:03o}"),
+            "set the mode of the data directory to 0700: it let other users in, and it holds password hashes and the key file"
+        );
+    }
+    let changed = close_entries(data, euid)?;
+    if changed > 0 {
+        tracing::warn!(
+            data = %data.display(),
+            changed,
+            "removed the group and other bits of files and directories in the data directory: they let other users in"
+        );
+    }
+    Ok(())
+}
+
+/// The secret files of the data directory that keep their mode here: their own start checks refuse a mode that lets
+/// another user read them (spec 10, spec 24.1). A secret that another user could read may have leaked, so the start
+/// stops and says so; a silent fix would hide it.
+const CHECKED_SECRET_FILES: [&str; 4] =
+    [".env", ferrobase_auth::secrets::SECRET_KEY_FILE, ferrobase_auth::secrets::NEW_KEY_FILE, ferrobase_js::KEY_FILE];
+
+/// Removes the group and other bits of each file and directory below `data` that `euid` owns, and returns how many
+/// changed. A link is not followed; an entry of another user is left as it is, and so are the secret files of
+/// [`CHECKED_SECRET_FILES`] at the top.
+fn close_entries(data: &Path, euid: u32) -> anyhow::Result<usize> {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+    let mut changed = 0;
+    let mut todo = vec![data.to_path_buf()];
+    while let Some(dir) = todo.pop() {
+        let entries = std::fs::read_dir(&dir).with_context(|| format!("cannot read {}", dir.display()))?;
+        for entry in entries {
+            let entry = entry.with_context(|| format!("cannot read {}", dir.display()))?;
+            let path = entry.path();
+            if dir == data && entry.file_name().to_str().is_some_and(|name| CHECKED_SECRET_FILES.contains(&name)) {
+                continue;
+            }
+            let meta = std::fs::symlink_metadata(&path).with_context(|| format!("cannot read {}", path.display()))?;
+            if meta.file_type().is_symlink() || meta.uid() != euid {
+                continue;
+            }
+            if meta.is_dir() {
+                todo.push(path.clone());
+            }
+            let mode = meta.mode() & 0o7777;
+            if mode & 0o077 != 0 {
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode & !0o077))
+                    .with_context(|| format!("cannot set the mode of {}", path.display()))?;
+                changed += 1;
+            }
+        }
+    }
+    Ok(changed)
+}
+
+/// What the ACL check found on one path (review 12, item 6; review 13, item 4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AclFinding {
+    /// The path has an extended ACL.
+    Acl,
+    /// The check could not run, or its lister failed: an ACL is not ruled out, so the path counts as one (fail closed).
+    /// The text is the reason.
+    Unchecked(String),
+}
+
+/// The paths among the data directory, `db/` and the key files that have an extended ACL, or whose check failed (review
+/// 12, item 6; review 13, item 4). An ACL can let another user read what the modes keep private. macOS only: the
+/// entries that `/bin/ls -led` prints (no crate is vendored for it, and the code has no `unsafe`). On other systems the
+/// list is empty.
+#[must_use]
+pub fn acl_findings(data: &Path) -> Vec<(std::path::PathBuf, AclFinding)> {
+    acl_findings_with(data, Path::new("/bin/ls"))
+}
+
+/// [`acl_findings`] with the lister `ls` in place of `/bin/ls`, so a test can give one that cannot run or that fails.
+#[must_use]
+pub fn acl_findings_with(data: &Path, ls: &Path) -> Vec<(std::path::PathBuf, AclFinding)> {
+    let candidates = [
+        data.to_path_buf(),
+        data.join("db"),
+        data.join(ferrobase_auth::secrets::SECRET_KEY_FILE),
+        data.join(ferrobase_auth::secrets::NEW_KEY_FILE),
+    ];
+    candidates
+        .into_iter()
+        .filter(|path| path.symlink_metadata().is_ok())
+        .filter_map(|path| {
+            // The ACL that counts is the one on the real directory or file, at the end of each link on the way (review
+            // 14, item 1). A path that does not resolve (a link to nothing) is checked as it is.
+            let real = path.canonicalize().unwrap_or_else(|_| path.clone());
+            acl_of(&real, ls).map(|finding| (path, finding))
+        })
+        .collect()
+}
+
+/// The paths of [`acl_findings`], with no reason.
+#[must_use]
+pub fn acl_paths(data: &Path) -> Vec<std::path::PathBuf> {
+    acl_findings(data).into_iter().map(|(path, _)| path).collect()
+}
+
+/// The paths of `findings` for a person: a path whose check failed has its reason.
+#[must_use]
+pub fn describe_acl_findings(findings: &[(std::path::PathBuf, AclFinding)]) -> String {
+    findings
+        .iter()
+        .map(|(path, finding)| match finding {
+            AclFinding::Acl => path.display().to_string(),
+            AclFinding::Unchecked(reason) => format!("{} (not checked: {reason})", path.display()),
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+#[cfg(target_os = "macos")]
+fn acl_of(path: &Path, ls: &Path) -> Option<AclFinding> {
+    let output = match std::process::Command::new(ls).arg("-led").arg("--").arg(path).output() {
+        Ok(output) => output,
+        Err(error) => return Some(AclFinding::Unchecked(format!("cannot run {}: {error}", ls.display()))),
+    };
+    if !output.status.success() {
+        return Some(AclFinding::Unchecked(format!("{} failed: {}", ls.display(), output.status)));
+    }
+    // `-e` prints each entry of an ACL on its own line after the line of the path: ` 0: group:everyone allow …`. (The
+    // `+` after the mode is not reliable: `@` of extended attributes takes its place.)
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .skip(1)
+        .any(|line| {
+            let line = line.trim_start();
+            let digits = line.bytes().take_while(u8::is_ascii_digit).count();
+            digits > 0 && line.as_bytes().get(digits) == Some(&b':')
+        })
+        .then_some(AclFinding::Acl)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn acl_of(_path: &Path, _ls: &Path) -> Option<AclFinding> {
+    None
+}
+
+/// The checks of the data directory before a start of `serve` or `dev` takes its lock: it is made private to this user
+/// ([`secure_data_dir`]), and an extended ACL stops the start unless `allow_acl`.
+///
+/// # Errors
+///
+/// As [`secure_data_dir`], and an ACL with no `allow_acl`.
+pub(crate) fn check_data_dir(data: &Path, allow_acl: bool) -> anyhow::Result<()> {
+    // The data directory and each file in it are for this user only (review 11, item 2), from the first write on.
+    secure_data_dir(data)?;
+    let acl = acl_findings(data);
+    if !acl.is_empty() {
+        let names = describe_acl_findings(&acl);
+        if !allow_acl {
+            bail!(
+                "an extended access control list is on {names}, or cannot be ruled out: it can let other users read the \
+                 password hashes or the key file. Remove it (chmod -N <path>), or start with --allow-acl"
+            );
+        }
+        tracing::warn!(paths = %names, "an extended access control list is on the data directory; --allow-acl lets the start go on");
+    }
+    Ok(())
+}
+
+/// The start-time settings of auth for a start of `serve` or `dev` under the lock of `data` (spec 24): the settings,
+/// the `FERROBASE_` values, and the check of the master key source, before anything is built. The origin of the public
+/// URL joins the origins that may open a socket (the owner's decision of 2026-12-10: React Native on Android sends the
+/// endpoint's own origin).
+///
+/// # Errors
+///
+/// A temporary key file that cannot be removed, settings that do not load, a wrong source of the master key, and a
+/// public URL whose origin does not parse.
+pub(crate) fn auth_start(
+    app_dir: &Path,
+    data: &Path,
+    prebuilt: Option<&Path>,
+    start: &AuthStart,
+    timer: Arc<dyn Timer>,
+    allowed_origins: &mut Vec<AllowedOrigin>,
+) -> anyhow::Result<AuthInputs> {
+    // Under the lock: no other start makes the key file now, so a temporary key file is what a crash left.
+    let stale = ferrobase_auth::secrets::remove_stale_key_files(data).map_err(|error| anyhow::anyhow!(error.message))?;
+    if stale > 0 {
+        tracing::info!(count = stale, "removed temporary key files that an earlier start left");
+    }
+    // The start-time settings stop a wrong start before anything is built.
+    let (auth_settings, env) = load_auth_settings(app_dir, data, prebuilt, start)?;
+    // The master key (spec 10): a wrong key source stops the start here, before anything is built. The first backend
+    // takes it; a backend that `dev` starts again loads it again (`AuthInputs::master`).
+    let master = ferrobase_auth::secrets::MasterKey::load(data, &env).map_err(|error| anyhow::anyhow!(error.message))?;
+    tracing::info!(source = ?master.1, "master key loaded");
+    for range in auth_settings.open_trusted_proxies() {
+        tracing::warn!(
+            %range,
+            "the trusted proxy range holds each address: each client can set its own address with X-Forwarded-For; give \
+             the range of the proxy only"
+        );
+    }
+    let public_origin = auth_settings.public_origin();
+    allowed_origins.push(
+        AllowedOrigin::parse(&public_origin).map_err(|error| anyhow::anyhow!("the origin {public_origin} of the public URL: {error}"))?,
+    );
+    tracing::info!(public_url = %public_origin, "start-time settings loaded");
+    Ok(AuthInputs::new(data, auth_settings, env, master, timer))
 }
 
 /// The native side of `serve`: the platforms whose bundles it builds and releases at start, their channel, prebuilt
@@ -311,14 +654,18 @@ fn read_server_file(
     String::from_utf8(bytes).with_context(|| format!("{path} is not UTF-8 text"))
 }
 
-/// Verifies the build output in `dir` against its `build.json`, loads its web files for serving and reads its
-/// server bundle.
-async fn load_build(dir: &Path) -> anyhow::Result<LoadedBuild> {
+/// Verifies the build output in `dir` against its `build.json`, loads its web files for serving, with the headers of
+/// the HTML answers (auth spec 11.2: the policy holds the hash of each inline script of the index), and reads its server
+/// bundle.
+async fn load_build(dir: &Path, settings: &AuthSettings) -> anyhow::Result<LoadedBuild> {
     let dir = dir.to_path_buf();
+    let settings = settings.clone();
     tokio::task::spawn_blocking(move || {
         let refused = || format!("the build in {} cannot be served", dir.display());
         let manifest = ferrobase_build::read_manifest(&dir).with_context(refused)?;
-        let site = StaticSite::load(&dir, &manifest).with_context(refused)?;
+        let mut site = StaticSite::load(&dir, &manifest).with_context(refused)?;
+        let headers = static_files::html_headers(&settings, site.script_hashes()).map_err(|error| anyhow::anyhow!(error.message))?;
+        site.set_html_headers(headers);
         let server = Bundle {
             code: read_server_file(&dir, &manifest.server.entry, &manifest.server.files).with_context(refused)?,
             map: Some(read_server_file(&dir, &manifest.server.map, &manifest.server.files).with_context(refused)?),
@@ -384,15 +731,14 @@ fn ready_updates(
 /// `serve` makes the same orderly stop and returns an error, so that the process ends with a failure status and its
 /// supervisor starts it again.
 ///
-/// The order at start: take the data-directory lock; evaluate the schemas (core and packages); build the web app
+/// The order at start: make the data directory private and check its ACL; take the data-directory lock; load the
+/// start-time settings of auth and the master key; evaluate the schemas (core and packages); build the web app
 /// and the server bundle; build or read the native bundles of `settings.native` and release them
 /// ([`ota::release_at_start`]); load the update store; load the server bundle into the pool; open the database; run
-/// the pending migrations of core
-/// and the packages (one transaction); compare the tables with the schema; add the `dev_users` that
-/// `users` lacks and set the roles they give ([`dev_users`]), and raise the horizon when that added or
-/// changed a row (those writes get no `_seq`); listen. Everything that can fail
-/// without the database runs before the migrations, so that such a failure leaves the database as it
-/// was.
+/// the pending migrations of core and the packages (one transaction); make the private tables and the triggers of auth
+/// and set its guard (`ferrobase_auth::schema::install`); compare the tables with the schema, with the auth triggers
+/// skipped; open the auth service; bind the control socket; listen. Everything that can fail without the database runs
+/// before the migrations, so that such a failure leaves the database as it was.
 ///
 /// # Errors
 ///
@@ -411,14 +757,50 @@ pub async fn serve(
     app_dir: &Path,
     data: &Path,
     port: u16,
-    dev_users: &[DevUser],
     source_maps: bool,
     prebuilt: Option<&Path>,
     settings: Settings,
 ) -> anyhow::Result<()> {
+    serve_with(Serve { app_dir, data, port, source_maps, prebuilt, settings, auth: AuthServe::product() }).await
+}
+
+/// [`serve`] for the client tests (the binary `ferrobase-test`, plan Task 16 of 1c): the clock of auth and of the hub is
+/// the wall clock plus an offset, and `POST /api/auth/_test/clock` moves it. Never in the binary `ferrobase`.
+///
+/// With `provider` (plan Task 35), the provider requests of auth also reach the plain HTTP origin of that test
+/// provider, and the provider signs its ID tokens on the server's clock.
+///
+/// # Errors
+///
+/// As [`serve`].
+#[cfg(feature = "test-support")]
+pub async fn serve_for_tests(
+    app_dir: &Path,
+    data: &Path,
+    port: u16,
+    settings: Settings,
+    provider: Option<&ferrobase_auth::test_provider::TestProvider>,
+) -> anyhow::Result<()> {
+    let clock = ferrobase_auth::test_support::ShiftedClock::default();
+    let timer: Arc<dyn Timer> = Arc::new(ferrobase_sync::time::WallTimer(clock.clone()));
+    if let Some(provider) = provider {
+        provider.use_clock(Arc::new(clock.clone()));
+    }
+    let provider_http = provider.map(|provider| provider.http(timer.clone()));
+    let opened = Box::new(move |auth: &Auth| {
+        if let Some(http) = provider_http {
+            auth.set_provider_http(http);
+        }
+    });
+    let api = Box::new(move |state: HttpState| ferrobase_auth::http::api_with_clock(state, clock));
+    let auth = AuthServe { timer, api, opened };
+    serve_with(Serve { app_dir, data, port, source_maps: false, prebuilt: None, settings, auth }).await
+}
+
+/// [`serve`] with its parts: the signals of the process stop it, and the ready line goes to stdout.
+async fn serve_with(serve: Serve<'_>) -> anyhow::Result<()> {
     // Before the start opens the database: a signal during the start is an orderly stop too (spec section 8.10).
     let stop = stop_signal().context("cannot catch SIGTERM and SIGINT")?;
-    let serve = Serve { app_dir, data, port, dev_users, source_maps, prebuilt, settings };
     let ready = |line: &serde_json::Value| -> anyhow::Result<()> {
         print!("{}", build_command::json_line(line));
         std::io::stdout().flush()?;
@@ -435,14 +817,34 @@ pub struct Serve<'a> {
     pub data: &'a Path,
     /// The port on 127.0.0.1; 0 for a free one.
     pub port: u16,
-    /// The dev users to add or change at start.
-    pub dev_users: &'a [DevUser],
     /// Whether the web build has source maps that are served.
     pub source_maps: bool,
     /// A directory of `ferrobase build` to serve in place of a build.
     pub prebuilt: Option<&'a Path>,
     /// The settings with a default.
     pub settings: Settings,
+    /// The parts of auth that differ between the binaries.
+    pub auth: AuthServe,
+}
+
+/// The parts of auth of `serve` that differ between the binaries (1c): the clock and the waits of auth and the hub,
+/// the router of `/api/`, and a step after the auth service opens.
+pub struct AuthServe {
+    /// The clock and the waits of auth and the hub.
+    pub timer: Arc<dyn Timer>,
+    /// The router of `/api/` for the state of the auth service.
+    pub api: Box<dyn FnOnce(HttpState) -> axum::Router + Send>,
+    /// Runs once when the auth service opened.
+    pub opened: Box<dyn FnOnce(&Auth) + Send>,
+}
+
+impl AuthServe {
+    /// The parts of the binary `ferrobase`: the system timer, the routes of `ferrobase_auth::http::api`, nothing at
+    /// the open.
+    #[must_use]
+    pub fn product() -> AuthServe {
+        AuthServe { timer: Arc::new(ferrobase_sync::time::SystemTimer), api: Box::new(ferrobase_auth::http::api), opened: Box::new(|_| ()) }
+    }
 }
 
 /// The ends of `serve_until`, and what it calls when it is ready.
@@ -469,9 +871,10 @@ where
     S: Future<Output = &'static str>,
     K: Future<Output = ()>,
 {
-    let Serve { app_dir, data, port, dev_users, source_maps, prebuilt, settings } = serve;
+    let Serve { app_dir, data, port, source_maps, prebuilt, settings, auth } = serve;
     let harness = settings.harness.clone();
     let route_settings = settings.server_code.routes();
+    let AuthServe { timer: auth_timer, api, opened } = auth;
     #[cfg(feature = "test-support")]
     let (kill_writer, hold_job_ends, panic_at_stop) = (settings.test.kill_writer, settings.test.hold_job_ends, settings.test.panic_at_stop);
     let Ends { stop, kept, ready } = ends;
@@ -485,8 +888,8 @@ where
         Some(hangups) => hangups,
         None => Hangups::new().context("cannot catch SIGHUP")?,
     };
-    let start = start(app_dir, data, port, dev_users, source_maps, prebuilt, settings);
-    let Started { lock: _lock, database, hub, site, listener, seq, build_id, pool, jobs, cron, reloader, ota, updates } = tokio::select! {
+    let start = start(app_dir, data, port, source_maps, prebuilt, settings, auth_timer);
+    let Started { lock: _lock, database, hub, site, listener, seq, build_id, pool, jobs, cron, reloader, ota, updates, auth, control } = tokio::select! {
         started = start => started?,
         signal = &mut stop => {
             // The start future is dropped here, and with it the database: its drop is the orderly stop of the
@@ -501,6 +904,14 @@ where
         }
     };
     let listener_port = listener.local_addr()?.port();
+    opened(&auth);
+    // While no superuser exists: the setup token of this start (1c spec 16.2), on stderr directly and never through the
+    // logger, so it is not in Sentry or in the log database.
+    if let Some(line) = auth.setup_token_line().map_err(|error| anyhow::anyhow!(error.message))? {
+        eprintln!("{line}");
+    }
+    let mail = auth.clone();
+    let auth_http = HttpState::new(auth, hub.clone());
     let url = format!("http://127.0.0.1:{listener_port}");
     tracing::info!(%url, "listening");
     let mut line = serde_json::json!({"event": "ready", "url": url, "seq": seq, "buildId": build_id});
@@ -542,13 +953,12 @@ where
         });
     }
     // The control routes of `ferrobase test-server`, and no other command (ruling 26).
-    let control = harness.map(|harness| {
+    let harness_control = harness.map(|harness| {
         let running =
             test_server::Running { pool: pool.clone(), jobs: Arc::downgrade(&jobs), cron: Arc::downgrade(&cron), clock: harness.clock };
         test_server::control_router(Arc::new(running), listener_port)
     });
-    // Before 1c no bearer gives a caller (`NoCallers`): each private route answers 401. The throttle of Task 17 reads the
-    // peer, so the app is served with the address of each connection.
+    // Before Task 17 no bearer gives a caller (`NoCallers`): each private route answers 401.
     let routes = routes_http::router(Arc::new(routes_http::RouteService::new(
         Box::new({
             let pool = pool.clone();
@@ -559,12 +969,14 @@ where
         url.clone(),
         Arc::new(ferrobase_data::SystemClock),
     )));
-    let routes = match control {
+    let routes = match harness_control {
         Some(control) => routes.merge(control),
         None => routes,
     };
-    let app = http::app_router(hub.clone(), site, ota, routes).into_make_service_with_connect_info::<ferrobase_sync::head_timeout::Peer>();
-    let served = axum::serve(ferrobase_sync::server::listener(listener), app).into_future();
+    // The auth guard and the throttle of routes read the peer address (`ConnectInfo`).
+    let router =
+        http::app_router(hub.clone(), api(auth_http), routes, site, ota).into_make_service_with_connect_info::<std::net::SocketAddr>();
+    let served = axum::serve(ferrobase_sync::server::listener(listener), router).into_future();
     tokio::pin!(served);
     tokio::pin!(writer_end);
     let kept_full = loop {
@@ -600,11 +1012,16 @@ where
     // (spec 2c). The wait is bounded: a hook ends within its limits, and a socket that does not close in time is cut
     // when the process ends. No call of server code is waited for (spec section 8.10): the writer ends the command that
     // runs and removes the mark of an open database. The runner stops first, so that it claims no job; a run that it
-    // cuts stays `running` and the next start recovers it (spec 11.5).
+    // cuts stays `running` and the next start recovers it (spec 11.5). The control socket goes first: a clean exit
+    // removes its file, and no CLI command reaches a server that stops.
+    control.stop().await;
     if tokio::time::timeout(backend::STOP_LIMIT, hub.close_all(ferrobase_sync::server::CLOSE_GOING_AWAY, "the server stops")).await.is_err()
     {
         tracing::warn!(event = "sockets_not_closed", "the sync sockets did not close in time; the database closes now");
     }
+    // Each mail that still waits for a worker is logged as dropped (1c review 22, item 4).
+    mail.close_mail();
+    drop(mail);
     drop(hub);
     drop(cron);
     drop(jobs);
@@ -657,6 +1074,10 @@ struct Started {
     ota: Option<Arc<ota::OtaService>>,
     /// The `updates` of the ready line (`ready_updates`), when the server serves updates.
     updates: Option<serde_json::Map<String, serde_json::Value>>,
+    /// The auth service of the database (1c): the hub checks each `hello` token with it.
+    auth: Arc<Auth>,
+    /// The control socket (1c spec 26.2): the CLI changes users and settings through it while the server runs.
+    control: backend::Control,
 }
 
 /// The `SIGHUP` signals that the first step of `main` catches (`catch_hangups`), for `serve_until` or for
@@ -714,34 +1135,42 @@ impl Hangups {
     }
 }
 
+/// The timer of the limits of the pool and of the writer of a backend, for `serve` and `dev`: the real clock, or with
+/// the feature `test-support` the timer of the test seams (one frozen timer for `--test-held-limits`).
+#[cfg_attr(not(feature = "test-support"), expect(unused_variables, reason = "only the test seams read the settings"))]
+pub(crate) fn hook_timer(settings: &Settings) -> Arc<dyn HookTimer> {
+    #[cfg(feature = "test-support")]
+    match (&settings.test.timer, settings.test.held_limits) {
+        (Some(timer), _) => return timer.clone(),
+        (None, true) => return Arc::new(ferrobase_data::FrozenTimer::new()),
+        (None, false) => {}
+    }
+    Arc::new(SystemTimer)
+}
+
 /// The start of `serve`, up to the bound listener: the build, the database, the migrations, the dev users.
 async fn start(
     app_dir: &Path,
     data: &Path,
     port: u16,
-    dev_users: &[DevUser],
     source_maps: bool,
     prebuilt: Option<&Path>,
-    settings: Settings,
+    mut settings: Settings,
+    auth_timer: Arc<dyn Timer>,
 ) -> anyhow::Result<Started> {
-    // The timer of the limits of the pool and of the writer: one frozen timer for `--test-held-limits`.
-    #[cfg(feature = "test-support")]
-    let timer: Arc<dyn HookTimer> = match (&settings.test.timer, settings.test.held_limits) {
-        (Some(timer), _) => timer.clone(),
-        (None, true) => Arc::new(ferrobase_data::FrozenTimer::new()),
-        (None, false) => Arc::new(SystemTimer),
-    };
-    #[cfg(not(feature = "test-support"))]
-    let timer: Arc<dyn HookTimer> = Arc::new(SystemTimer);
+    let timer = hook_timer(&settings);
+    check_data_dir(data, settings.allow_acl)?;
     // First, before anything reads or writes the data directory; held until the process ends.
     let lock = lock_data_dir(data)?;
     tracing::info!(data = %data.display(), "data directory locked");
+    let auth_inputs = auth_start(app_dir, data, prebuilt, &settings.auth, auth_timer, &mut settings.sync.allowed_origins)?;
     // A directory that does not verify stops the start before anything is built: no fallback to a build.
     let prebuilt_build = match prebuilt {
-        Some(dir) => Some(load_build(dir).await?),
+        Some(dir) => Some(load_build(dir, &auth_inputs.settings).await?),
         None => None,
     };
-    let app = App::load(app_dir).await?;
+    // The manager roles go into the core rules, so the schema version changes with them (1c spec 5.1).
+    let app = App::load(app_dir, &auth_inputs.settings.manager_roles).await?;
     // Before the build: the server code that it bundles imports the field references (spec 6.9).
     let types = prebuilt.is_none().then(|| types_command::write_types_for_serve(&app));
     let (loaded, source) = match (prebuilt_build, prebuilt) {
@@ -768,7 +1197,7 @@ async fn start(
             } else {
                 built?;
             }
-            (load_build(&build).await?, "built now".to_string())
+            (load_build(&build, &auth_inputs.settings).await?, "built now".to_string())
         }
     };
     let LoadedBuild { site, build_id, server } = loaded;
@@ -806,8 +1235,12 @@ async fn start(
         // A failed read or the end of stdin also ends the wait.
         let _ = tokio::io::AsyncBufReadExt::read_line(&mut tokio::io::BufReader::new(tokio::io::stdin()), &mut line).await;
     }
-    let backend::Backend { hub, database, pool, jobs, cron, schema_version: version, ledger, seq } =
-        backend::finish_backend(opened, &inputs, dev_users).map_err(StartFailure::into_error)?;
+    let reload_settings = auth_inputs.settings.clone();
+    let backend::Backend { hub, database, pool, jobs, cron, schema_version: version, ledger, seq, auth } =
+        backend::finish_backend(opened, &inputs, &auth_inputs).map_err(StartFailure::into_error)?;
+    // The control socket (1c spec 26.2), under the lock and before the HTTP listener: the CLI changes users and settings
+    // through it while the server runs.
+    let control = backend::start_control(auth.clone(), data).await?;
 
     let site = Arc::new(static_files::Site::new(site));
     let source = Arc::new(reload::ServeSource {
@@ -817,13 +1250,14 @@ async fn start(
         source_maps,
         ledger,
         builds: std::sync::atomic::AtomicU64::new(0),
+        auth: reload_settings,
     });
     let target = Arc::new(reload::ServeTarget { pool: pool.clone(), site: site.clone() });
     let reloader = Arc::new(reload::Reloader::new(Box::new(source), target, version));
 
     let listener =
         tokio::net::TcpListener::bind(("127.0.0.1", port)).await.with_context(|| format!("cannot listen on 127.0.0.1:{port}"))?;
-    Ok(Started { lock, database, pool, jobs, cron, hub, site, listener, seq, build_id, reloader, ota, updates })
+    Ok(Started { lock, database, pool, jobs, cron, hub, site, listener, seq, build_id, reloader, ota, updates, auth, control })
 }
 
 /// One `info` event with the settings of server code that the start gives to the pool, the writer and the job runner.

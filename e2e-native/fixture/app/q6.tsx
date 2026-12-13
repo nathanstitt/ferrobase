@@ -75,7 +75,7 @@ export default function Q6() {
         log(`window w=${Math.round(width)} h=${Math.round(height)}`)
     }, [width, height])
     return (
-        <View testID="q6-root" className={C.root} onLayout={onLayout('root')}>
+        <View testID="q6-root" nativeID="MARKER_Q6" className={C.root} onLayout={onLayout('root')}>
             {(Object.keys(C) as Probe[]).map((probe) => (
                 <StyleLog key={probe} probe={probe} theme={theme} />
             ))}

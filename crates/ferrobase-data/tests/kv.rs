@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use ferrobase_data::{
     CollectionName, Database, DbError, HookTable, KvAnswer, KvOp, MAX_KV_KEY_BYTES, MAX_KV_LIST, MAX_KV_LIST_BYTES, MAX_KV_TTL_MS,
-    MAX_KV_VALUE_BYTES, Options, Origin, PackageName, QueryError, Schema, TestClock, TxHandle, TxReply, TxRequest, User, test_id,
+    MAX_KV_VALUE_BYTES, Options, Origin, PackageName, QueryError, Schema, TestClock, TxHandle, TxReply, TxRequest, test_id,
 };
 use scripted::Scripted;
 
@@ -52,7 +52,7 @@ fn open() -> Fx {
 }
 
 fn origin() -> Origin {
-    Origin { request_id: "kv-test".into(), caller: None, depth: 0, chain: Vec::new() }
+    Origin { request_id: "kv-test".into(), caller: None, depth: 0, chain: Vec::new(), mark: None }
 }
 
 fn set(package: &str, key: &str, value: &str) -> KvOp {
@@ -380,7 +380,7 @@ fn the_rows_of_one_package_are_not_seen_by_another() {
 fn no_client_frame_reads_kv() {
     let fx = open();
     fx.kv(set("app", "k", "1"));
-    let alice = User { id: test_id("alice").into(), role: "member".into() };
+    let alice = ferrobase_data::test_user(test_id("alice"), "member");
     // The name of the table is not a collection, in any form that a `sub` can carry.
     // A name with a leading underscore is not a collection name at all, so no frame can carry it.
     for name in ["_kv", "app/_kv"] {

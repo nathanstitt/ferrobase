@@ -10,7 +10,7 @@ mod common;
 
 use std::path::Path;
 
-use common::{copy_dir, exit_output, ferrobase, serve_command, start_app, wait_guarded};
+use common::{PUBLIC_URL, copy_dir, exit_output, ferrobase, serve_command, serve_command_public, start_app, wait_guarded};
 use ferrobase_sync::test_support::HANG_GUARD;
 
 const FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/data-step");
@@ -294,18 +294,8 @@ fn the_flag_of_the_step_limit_reaches_the_pool_of_the_start() {
 }
 ";
     put_the_second_migration_back(app.path(), held.path(), Some(forever));
-    let mut command = ferrobase(&[
-        "serve",
-        "--app",
-        app.path().to_str().unwrap(),
-        "--data",
-        data.path().to_str().unwrap(),
-        "--port",
-        "0",
-        "--insecure-dev-auth",
-        "--migration-step-limit-ms",
-        "1",
-    ]);
+    let mut command = serve_command_public(app.path(), data.path(), PUBLIC_URL);
+    command.args(["--migration-step-limit-ms", "1"]);
     let output = exit_output(&mut command);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(output.status.code(), Some(1), "{stderr} (guard {HANG_GUARD:?})");

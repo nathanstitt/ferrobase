@@ -1,0 +1,10 @@
+# The flow start of e2e-native/run-dev.sh: the debug binary shows the home screen of the bundle from the dev server,
+# loads the dynamic import, and marks the step.
+appId: ${APP_ID}
+---
+- assertVisible:
+    id: "home-title"
+- tapOn:
+    id: "load-button"
+- assertVisible: "fixture:ab1A"
+- runFlow: mark.yaml

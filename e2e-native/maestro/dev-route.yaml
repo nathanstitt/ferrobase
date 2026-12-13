@@ -1,0 +1,31 @@
+# The flow route of e2e-native/run-dev.sh, in two parts.
+# before: the dev lab lists the routes; the new route is not in the list.
+# after: the route file was added (a reload): the list has it, and the route opens (a deep link); the step's mark.
+appId: ${APP_ID}
+---
+- runFlow:
+    when:
+      true: ${STEP == "before"}
+    commands:
+      - tapOn:
+          id: "go-dev"
+      - assertVisible: "Dev lab"
+      - assertNotVisible: ".*extra.*"
+- runFlow:
+    when:
+      true: ${STEP == "after"}
+    commands:
+      - tapOn:
+          id: "go-dev"
+      - assertVisible: "routes:.*extra.*"
+      - openLink: "ferrobasefixture:///extra"
+      - extendedWaitUntil:
+          visible: "Open|Extra route"
+          timeout: 15000
+      - runFlow:
+          when:
+            visible: "Open"
+          commands:
+            - tapOn: "Open"
+      - assertVisible: "Extra route"
+      - runFlow: mark.yaml

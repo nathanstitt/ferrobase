@@ -10,7 +10,7 @@ import schema from '../../example/packages/notes/schema.ts'
 import rules from './fixtures/rules/schema.ts'
 import { type Proxy, startProxy } from '../../e2e/proxy.ts'
 import { type Connection, connect, ferrobaseCollection, FerrobaseError, type Row, type WriteOp } from '../src/index.ts'
-import { mounted, note, testId, untilChanged, untilEvent, untilLoaded } from './helpers.ts'
+import { connectAs, mounted, note, testId, untilChanged, untilEvent, untilLoaded } from './helpers.ts'
 import { startServer, type TestServer } from './server.ts'
 import { Gate } from './sockets.ts'
 
@@ -152,14 +152,14 @@ describe('reconnect by sequence number on the real server', () => {
 
     /** Alice, through the proxy, with every frame recorded, and every error that has no caller in `reports`. */
     function aliceThroughProxy(make?: (url: string) => WebSocket): Connection {
-        const connection = connect({ url: `ws://127.0.0.1:${proxy.port}/ws`, userId: testId('alice'), webSocketFactory: recording(make), onProtocolError: (error) => reports.push(error) })
+        const connection = connectAs(server, testId('alice'), { url: `ws://127.0.0.1:${proxy.port}/ws`, webSocketFactory: recording(make), onProtocolError: (error) => reports.push(error) })
         connections.push(connection)
         return connection
     }
 
     // A direct connection of the user named `name`: its user id is `testId(name)`.
     function direct(name: string): Connection {
-        const connection = connect({ url: server.wsUrl, userId: testId(name) })
+        const connection = connectAs(server, testId(name))
         connections.push(connection)
         return connection
     }

@@ -471,7 +471,7 @@ impl Pool {
         let call = TopCall {
             target: TopTarget::Route { entry: entry.clone() },
             input: input.to_string(),
-            origin: Origin { request_id, caller: user, depth: 0, chain: Vec::new() },
+            origin: Origin { request_id, caller: user, depth: 0, chain: Vec::new(), mark: None },
             limit: if entry.stream { limits.stream_call } else { limits.call },
             job: None,
             route: Some(Arc::new(RouteChannels::new(caller, body, sender))),

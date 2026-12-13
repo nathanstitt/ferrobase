@@ -96,19 +96,112 @@
         }
     },
     "example/app/index.tsx": {
+        "reason": "In `useQueue`, a `useMemo` with the dependency `writeQueue` makes `run = latestOnly(...)` and returns a callback over it. The plugin gives the `latestOnly(...)` call a scope of its own with no dependency (made one time, a sentinel check), and then the callback a scope that depends on `writeQueue`; the crate keeps the call and the callback in one scope that depends on `writeQueue`, as the source's `useMemo` says. So the plugin has one slot more (16 and 15), and every later slot index is one higher. At run time the crate makes `run` again when the queue changes, and the plugin keeps the first `run`; the example's queue does not change while the page is mounted. Not a version gap: not checked whether a later plugin revision merges the scopes.",
+        "text": {
+            "rust": [15, 18, 5, 20, 38, 9, 2, 4, 2, 5, 46, 3, 6, 4, 4, 17, 2, 3, 3, 2, 4, 4, 2, 2, 5, 4, 2, 110],
+            "babel": [16, 18, 5, 20, 38, 9, 2, 4, 2, 5, 46, 3, 6, 4, 4, 17, 2, 3, 3, 2, 4, 4, 2, 2, 5, 4, 2, 110],
+            "lines": [
+                "rust: const $ = _c(15);",
+                "babel: const $ = _c(16);",
+                "rust: if ($[1] !== writeQueue) {",
+                "rust: const run = latestOnly((list) => {",
+                "babel: if ($[1] === Symbol.for(\"react.memo_cache_sentinel\")) {",
+                "babel: t1 = latestOnly((list) => {",
+                "rust: t1 = () => run(() => writeQueue.refused());",
+                "rust: $[1] = writeQueue;",
+                "rust: $[2] = t1;",
+                "babel: $[1] = t1;",
+                "rust: t1 = $[2];",
+                "babel: t1 = $[1];",
+                "rust: const loadRefused = t1;",
+                "babel: const run = t1;",
+                "babel: if ($[2] !== writeQueue) {",
+                "babel: t2 = () => run(() => writeQueue.refused());",
+                "babel: $[2] = writeQueue;",
+                "babel: $[3] = t2;",
+                "babel: } else {",
+                "babel: t2 = $[3];",
+                "babel: }",
+                "babel: const loadRefused = t2;",
+                "rust: if ($[3] !== loadRefused || $[4] !== writeQueue) {",
+                "rust: t2 = () => {",
+                "babel: let t4;",
+                "babel: if ($[4] !== loadRefused || $[5] !== writeQueue) {",
+                "babel: t3 = () => {",
+                "rust: t3 = [writeQueue, loadRefused];",
+                "rust: $[3] = loadRefused;",
+                "rust: $[4] = writeQueue;",
+                "rust: $[5] = t2;",
+                "babel: t4 = [writeQueue, loadRefused];",
+                "babel: $[4] = loadRefused;",
+                "babel: $[5] = writeQueue;",
+                "babel: $[7] = t4;",
+                "rust: t2 = $[5];",
+                "babel: t4 = $[7];",
+                "rust: useEffect(t2, t3);",
+                "rust: let t4;",
+                "rust: if ($[7] !== loadRefused || $[8] !== writeQueue) {",
+                "rust: t4 = (key) => writeQueue.dismiss(key).then(() => loadRefused(), (cause_0) => setProblem(messageOf(cause_0)));",
+                "rust: $[7] = loadRefused;",
+                "rust: $[8] = writeQueue;",
+                "rust: $[9] = t4;",
+                "babel: useEffect(t3, t4);",
+                "babel: let t5;",
+                "babel: if ($[8] !== loadRefused || $[9] !== writeQueue) {",
+                "babel: t5 = (key) => writeQueue.dismiss(key).then(() => loadRefused(), (cause_0) => setProblem(messageOf(cause_0)));",
+                "babel: $[8] = loadRefused;",
+                "babel: $[9] = writeQueue;",
+                "babel: $[10] = t5;",
+                "rust: t4 = $[9];",
+                "babel: t5 = $[10];",
+                "rust: const dismiss = t4;",
+                "babel: const dismiss = t5;",
+                "rust: let t5;",
+                "rust: if ($[10] !== dismiss || $[11] !== problem || $[12] !== refused || $[13] !== status) {",
+                "rust: t5 = {",
+                "babel: let t6;",
+                "babel: if ($[11] !== dismiss || $[12] !== problem || $[13] !== refused || $[14] !== status) {",
+                "babel: t6 = {",
+                "rust: $[10] = dismiss;",
+                "rust: $[11] = problem;",
+                "rust: $[12] = refused;",
+                "rust: $[13] = status;",
+                "rust: $[14] = t5;",
+                "babel: $[11] = dismiss;",
+                "babel: $[12] = problem;",
+                "babel: $[13] = refused;",
+                "babel: $[14] = status;",
+                "babel: $[15] = t6;",
+                "rust: t5 = $[14];",
+                "babel: t6 = $[15];",
+                "rust: return t5;",
+                "babel: return t6;"
+            ],
+            "rust_hash": "e5629f25644ee008"
+        }
+    },
+    "example/app/_layout.tsx": {
         "reason": "In a compiled function with no memo cache (the compiler only moves its callbacks out), the crate keeps the return type annotation and Babel removes it; the type has no effect at run time. Not a version gap.",
         "text": {
-            "rust": [11, 18, 1, 2, 13, 25, 5, 2, 4, 5, 46, 3, 6, 4, 4, 17, 2, 3, 3, 2, 2, 2, 3, 2, 113],
-            "babel": [11, 18, 1, 2, 13, 25, 5, 2, 4, 5, 46, 3, 6, 4, 4, 17, 2, 3, 3, 2, 2, 2, 3, 2, 113],
+            "rust": [1, 8],
+            "babel": [1, 8],
             "lines": [
-                "rust: function useSyncProblem(): string {",
-                "babel: function useSyncProblem() {",
-                "rust: function useSearchProblem(): string {",
-                "babel: function useSearchProblem() {",
-                "rust: function useCountProblem(): string {",
-                "babel: function useCountProblem() {"
+                "rust: function useShownUser(): string | null {",
+                "babel: function useShownUser() {"
             ],
-            "rust_hash": "8da89470dd04e001"
+            "rust_hash": "34f72353c9a7d9db"
+        }
+    },
+    "example/lib/db.ts": {
+        "reason": "In a compiled function with no memo cache (the compiler only moves its callbacks out), the crate keeps the return type annotation and Babel removes it; the type has no effect at run time. Not a version gap.",
+        "text": {
+            "rust": [],
+            "babel": [],
+            "lines": [
+                "rust: export function useDb(): Db {",
+                "babel: export function useDb() {"
+            ],
+            "rust_hash": "e1b4a1e217616edb"
         }
     },
     "crates/ferrobase-react-compiler/tests/corpus/custom-hook.ts": {
@@ -617,7 +710,7 @@
                 "babel: text = `url:${t1}:${t2}`;",
                 "babel: } catch (t0) {",
                 "babel: const error = t0;",
-                "rust: return <View style={{",
+                "rust: return <View nativeID=\"MARKER_DEPFIX\" style={{",
                 "rust: flex: 1,",
                 "rust: alignItems: \"center\",",
                 "rust: justifyContent: \"center\"",
@@ -626,7 +719,7 @@
                 "rust: </View>;",
                 "babel: let t1;",
                 "babel: if ($[2] === Symbol.for(\"react.memo_cache_sentinel\")) {",
-                "babel: t1 = <View style={{",
+                "babel: t1 = <View nativeID=\"MARKER_DEPFIX\" style={{",
                 "babel: flex: 1,",
                 "babel: alignItems: \"center\",",
                 "babel: justifyContent: \"center\"",
@@ -637,7 +730,7 @@
                 "babel: }",
                 "babel: return t1;"
             ],
-            "rust_hash": "a7b8ca1659abb171"
+            "rust_hash": "bc98755a077c79bf"
         }
     },
     "crates/ferrobase-react-compiler/tests/corpus/catch-handler.jsx": {
@@ -1058,7 +1151,7 @@
                 "rust: setResult(`error:${String(error)}`);",
                 "rust: }",
                 "rust: };",
-                "rust: return <View style={{",
+                "rust: return <View nativeID=\"MARKER_LOCATION\" style={{",
                 "rust: flex: 1,",
                 "rust: alignItems: \"center\",",
                 "rust: justifyContent: \"center\",",
@@ -1107,7 +1200,7 @@
                 "babel: }",
                 "babel: let t3;",
                 "babel: if ($[3] !== result) {",
-                "babel: t3 = <View style={t1}>{t2}<Text testID=\"location-result\">{result}</Text></View>;",
+                "babel: t3 = <View nativeID=\"MARKER_LOCATION\" style={t1}>{t2}<Text testID=\"location-result\">{result}</Text></View>;",
                 "babel: $[3] = result;",
                 "babel: $[4] = t3;",
                 "babel: } else {",
@@ -1115,7 +1208,7 @@
                 "babel: }",
                 "babel: return t3;"
             ],
-            "rust_hash": "5f0f1c2d215a43bf"
+            "rust_hash": "14eaaf64736824ea"
         }
     },
     "e2e-native/fixture/app/queue.tsx": {
@@ -1124,7 +1217,7 @@
             "rust": [6, 15],
             "babel": [6, 15],
             "lines": ["babel: stored;"],
-            "rust_hash": "c052973ec5d24cb0"
+            "rust_hash": "1ff116c8ad442f7b"
         }
     }
 }

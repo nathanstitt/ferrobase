@@ -62,7 +62,7 @@ fn name(short: &str) -> CollectionName {
 }
 
 fn alice() -> User {
-    User { id: test_id("alice").into(), role: "member".into() }
+    ferrobase_data::test_user(test_id("alice"), "member")
 }
 
 /// A file database with the schema's tables, the two declared indexes (their names are not part of the

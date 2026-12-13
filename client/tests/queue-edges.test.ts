@@ -150,7 +150,7 @@ describe('the fixes of the group review of Tasks 11 to 14', () => {
         slowFaults.release()
         await signingOut
         expect(h.reports.map((error) => error.code)).toEqual([])
-        expect(h.faults.log).toEqual(['open', 'load', 'destroy'])
+        expect(h.faults.log).toEqual(['open', 'load', 'markClear', 'destroy'])
     })
 
     it('an overtaken write: its refusal is stored before answered rejects, and before the later write leaves the store', async () => {

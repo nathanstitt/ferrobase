@@ -12,7 +12,7 @@
 #     bytecode 99, and the seven update ids are different.
 #  2. The stale check of the binary (as run.sh), and the copy of the binary with bundle E and the embedded manifest of
 #     `ota embed`. Two checks.
-#  3. Three servers `ferrobase serve --app example --data <dir> --port 0 --insecure-dev-auth`, with
+#  3. Three servers `ferrobase serve --app example --data <dir> --port 0 --public-url http://localhost`, with
 #     RUST_LOG=info,ota=debug,rolldown=warn (stderr to server-<n>.log; each request below /ota/v1 is one debug line):
 #     S1 (data-1, `--prebuilt-native` A), S2 (data-2, C), S3 (data-3, A in the channel `elsewhere` only: no update for
 #     the channel production; the native flag reserves /ota/v1, final review S10). On iOS each store has the
@@ -26,7 +26,7 @@
 #  5. A check that steps ran, and the line `a whole ota run: <steps> steps and <checks> checks`.
 #
 # A step's start lines name the update: `[fixture] start updateId=<id> embedded=<true for E> runtimeVersion=<the
-# fingerprint> hbc=99 nonce=<the run's nonce> label=<the bundle>`.
+# fingerprint> hbc=99 at=<ms> nonce=<the run's nonce> label=<the bundle>`.
 
 EXPECTED_STEPS_OTA=19
 # 4 runner checks before the device, 150 of the 19 steps, 1 that steps ran.
@@ -78,7 +78,7 @@ ota_server_start() {
     shift 2
     : > "$RUN/server-$n.out"
     (cd "$REPO" && RUST_LOG=info,ota=debug,rolldown=warn exec "$FB" serve --app example --data "$RUN/data-$n" \
-        --port "$port" --insecure-dev-auth "$@" > "$RUN/server-$n.out" 2>> "$RUN/server-$n.log") &
+        --port "$port" --public-url http://localhost "$@" > "$RUN/server-$n.out" 2>> "$RUN/server-$n.log") &
     SERVER_PIDS[n]=$!
     # The first line on stdout is the ready line; the end of the process first is a failure.
     if ! "${ASSERT[@]}" wait "$RUN/server-$n.out" 0 '"event":"ready"' "${SERVER_PIDS[n]}" > /dev/null 2> "$RUN/server-$n.wait"; then
@@ -229,7 +229,7 @@ print(index["channels"]["production"][sys.argv[1]][sys.argv[2]]["current"])' "$P
 start_of() {
     local embedded=false
     [ "$1" != E ] || embedded=true
-    echo "^\\[fixture\\] start updateId=${ID[$1]} embedded=$embedded runtimeVersion=$RV hbc=99 nonce=$NONCE label=$1\$"
+    echo "^\\[fixture\\] start updateId=${ID[$1]} embedded=$embedded runtimeVersion=$RV hbc=99 at=[0-9]+ nonce=$NONCE label=$1\$"
 }
 
 # state_is <text>: the last state line of the window is `[fixture-ota] state <text>` (and maybe more after a space).

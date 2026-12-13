@@ -90,7 +90,7 @@ fn collection(short: &str) -> CollectionName {
 }
 
 fn user(name: &str) -> User {
-    User { id: test_id(name).into(), role: "member".into() }
+    ferrobase_data::test_user(test_id(name), "member")
 }
 
 fn row(fields: Vec<(&str, Value)>) -> Row {

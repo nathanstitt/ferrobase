@@ -1,0 +1,988 @@
+//! The user, session, key, settings and event operations of spec 26.2 (decision P5): one function for each op, which
+//! the control socket and the CLI call with the actor `cli` (and the admin routes of later tasks with a user). Each
+//! write of `users` is a system write on the writer, with its event in the same transaction; an abort of the
+//! last-superuser trigger is the code `last_superuser` ([`map_guard`]).
+use std::{
+    fmt,
+    net::Ipv4Addr,
+    path::Path,
+    sync::{Arc, PoisonError},
+};
+
+use ferrobase_data::{Clock, CollectionName, Database, Op, Row, Value as DataValue, WriteError};
+use ferrobase_sync::auth::SessionKind;
+use rusqlite::{OptionalExtension as _, Transaction, params};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use zeroize::Zeroizing;
+
+use crate::{
+    AuthError, AuthResult,
+    account::{EventView, check_name},
+    events::{EventFields, Source, record_in},
+    invite::{InviteAnswer, InviteArgs, SendMail},
+    manage::{Act, Refusal, allow, check_in},
+    names,
+    password::UserNames,
+    random,
+    secrets::MasterKey,
+    service::{Actor, Auth, Request, SessionAnswer, UserView},
+    sessions::{Ended, Grant, NewSession, Which, storage, user_row},
+    settings::OrgSettings,
+};
+
+/// The most events of one answer of `events.list`, and the count when the request names none.
+pub const EVENTS_LIMIT: u32 = 1000;
+
+/// The error code of a rotation with `--to-env` that committed, and whose marker in place of `secret.key` cannot be
+/// written (review 13, item 3): the data needs the new key, which the caller holds.
+pub const KEY_MARKER_FAILED: &str = "key_marker_failed";
+
+/// The fields of `user.create` (spec 26.2). Exactly one of `password`, `passwordHash` and `invite: true`.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct UserCreate {
+    /// The id (a ULID); a new one when absent.
+    #[serde(default)]
+    pub id: Option<String>,
+    /// The email.
+    pub email: String,
+    /// The shown name.
+    #[serde(default)]
+    pub name: Option<String>,
+    /// The username.
+    #[serde(default)]
+    pub username: Option<String>,
+    /// The role.
+    pub role: String,
+    /// True for a superuser.
+    #[serde(default)]
+    pub superuser: bool,
+    /// The password, which the server hashes.
+    #[serde(default)]
+    pub password: Option<String>,
+    /// An Argon2id PHC text, stored as it is after its check.
+    #[serde(default)]
+    pub password_hash: Option<String>,
+    /// An invite in place of a password: the user gets an invite token and no password (spec 16.1).
+    #[serde(default)]
+    pub invite: Option<bool>,
+}
+
+impl fmt::Debug for UserCreate {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UserCreate").field("email", &self.email).field("role", &self.role).finish_non_exhaustive()
+    }
+}
+
+impl Drop for UserCreate {
+    fn drop(&mut self) {
+        if let Some(password) = self.password.take() {
+            drop(Zeroizing::new(password));
+        }
+    }
+}
+
+/// The answer of `user.create`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct UserCreated {
+    /// The user.
+    pub user: UserView,
+    /// False when a user with this email and the same values existed already (N7).
+    pub created: bool,
+    /// The invite token of `invite: true` (spec 26.2): a new user's, or a new one of a user who has not accepted.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub invite: Option<InviteAnswer>,
+}
+
+/// The filter of `events.list`.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EventFilter {
+    /// The user: an id or an email.
+    #[serde(default)]
+    pub user: Option<String>,
+    /// The event name.
+    #[serde(default)]
+    pub event: Option<String>,
+    /// The earliest time, in milliseconds.
+    #[serde(default)]
+    pub since: Option<i64>,
+    /// The most events (1 to [`EVENTS_LIMIT`]); the default is [`EVENTS_LIMIT`].
+    #[serde(default)]
+    pub limit: Option<u32>,
+}
+
+fn not_found() -> AuthError {
+    AuthError::new("not_found", 404, "no such user")
+}
+
+fn conflict(message: &str) -> AuthError {
+    AuthError::new("conflict", 409, message.to_string())
+}
+
+fn invalid_request(message: impl Into<String>) -> AuthError {
+    AuthError::new("invalid_request", 400, message)
+}
+
+/// The error of a system write of `users` (spec 6): the abort `last_superuser` of the trigger becomes the code
+/// `last_superuser` (409); a row that is not there is `not_found`; a row that exists is `conflict`.
+pub(crate) fn map_guard(error: WriteError) -> AuthError {
+    match &error {
+        WriteError::NotFound { .. } => not_found(),
+        WriteError::Conflict { .. } => conflict("a user with this id exists"),
+        _ if error.to_string().contains("last_superuser") => {
+            AuthError::new("last_superuser", 409, "the last superuser cannot lose the flag, be disabled or be deleted")
+        }
+        _ if error.to_string().contains("UNIQUE constraint failed") => conflict("the email or the username is in use"),
+        _ => storage(error),
+    }
+}
+
+/// The check of `act` of `actor` on the user `target` inside a write ([`check_in`], review 20, item 1), for
+/// [`Database::system_write_checked`], and the refusal that keeps its error.
+pub(crate) fn checked(
+    auth: &Auth,
+    actor: &Actor,
+    target: &str,
+    act: Act<'static>,
+) -> (Refusal, impl FnOnce(&Transaction<'_>) -> Result<(), WriteError> + Send + 'static) {
+    let refusal = Refusal::default();
+    let (settings, actor, target, kept) = (auth.settings.clone(), actor.clone(), target.to_string(), refusal.clone());
+    let timer = auth.timer.clone();
+    let first = move |tx: &Transaction<'_>| {
+        check_in(&settings, tx, &actor, Some(&target), &[act], timer.now_ms()).map_err(|error| kept.refuse(error))
+    };
+    (refusal, first)
+}
+
+/// The acts of an R43 patch: `change` for the name or `disabled`, the role that it gives, and `superuser`.
+fn patch_acts(change: bool, role: Option<&str>, superuser: bool) -> Vec<Act<'_>> {
+    let mut acts = Vec::new();
+    if change {
+        acts.push(Act::Change);
+    }
+    if let Some(role) = role {
+        acts.push(Act::GiveRole(role));
+    }
+    if superuser {
+        acts.push(Act::SetSuperuser);
+    }
+    acts
+}
+
+/// The rule of a role (spec 5.1): `[a-z][a-z0-9_]*`, at most 32 characters.
+pub(crate) fn check_role(role: &str) -> AuthResult<()> {
+    let mut chars = role.chars();
+    let first = chars.next().is_some_and(|c| c.is_ascii_lowercase());
+    if !first || role.len() > 32 || !chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_') {
+        return Err(AuthError::new("invalid_role", 422, "a role is a-z, then a-z, 0-9 and '_', at most 32 characters"));
+    }
+    Ok(())
+}
+
+pub(crate) fn users() -> AuthResult<CollectionName> {
+    CollectionName::parse("users").map_err(|error| AuthError::storage(error.to_string()))
+}
+
+/// The source of an event of the CLI: no address and no user agent.
+fn cli_source() -> Source {
+    Source::default()
+}
+
+/// The request of a session that the CLI starts.
+fn cli_request() -> Request<'static> {
+    Request { ip: Ipv4Addr::LOCALHOST.into(), user_agent: "ferrobase-cli", browser: false }
+}
+
+/// Writes one event of `actor` about `user` in `tx`.
+fn note(tx: &Transaction<'_>, event: &str, user: Option<&str>, actor: &Actor, now: i64, detail: Value) -> Result<(), WriteError> {
+    note_from(tx, event, user, actor, now, detail, &cli_source())
+}
+
+/// [`note`] with the source of a request. A user actor's event also names the actor's session, or its API token.
+pub(crate) fn note_from(
+    tx: &Transaction<'_>,
+    event: &str,
+    user: Option<&str>,
+    actor: &Actor,
+    now: i64,
+    detail: Value,
+    source: &Source,
+) -> Result<(), WriteError> {
+    let (session, api_token) = match actor {
+        Actor::User { session, api_token: false, .. } => (Some(session.as_str()), None),
+        Actor::User { session, api_token: true, .. } => (None, Some(session.as_str())),
+        Actor::Cli { .. } | Actor::System => (None, None),
+    };
+    let fields = EventFields { at: now, user, actor: Some(actor), session, api_token, source, detail };
+    record_in(tx, event, fields)
+}
+
+impl Auth {
+    /// The id of the user that `user` names: an id, or an email in any spelling (spec 26.2).
+    ///
+    /// # Errors
+    ///
+    /// `not_found`, `storage`.
+    pub fn resolve_user(&self, user: &str) -> AuthResult<String> {
+        let (text, email) = (user.to_string(), names::email(user).ok());
+        let found: Option<String> = self
+            .db
+            .auth_read(move |conn| {
+                conn.query_row(
+                    "SELECT id FROM users WHERE id = ?1 OR (?2 IS NOT NULL AND email = ?2) LIMIT 1",
+                    params![text, email],
+                    |row| row.get(0),
+                )
+                .optional()
+            })
+            .map_err(storage)?;
+        found.ok_or_else(not_found)
+    }
+
+    /// The view of the user `id`.
+    pub(crate) fn user_view(&self, id: &str) -> AuthResult<UserView> {
+        let id = id.to_string();
+        let found = self.db.auth_read(move |conn| user_row(conn, &id)).map_err(storage)?;
+        found.map(|(view, _)| view).ok_or_else(not_found)
+    }
+
+    /// Ends each session of `user` and each session that one of them started, and the user's pending steps, in `tx`.
+    pub(crate) fn end_all_in(
+        &self,
+        tx: &Transaction<'_>,
+        user: &ferrobase_data::UserId,
+        reason: &str,
+        now: i64,
+    ) -> Result<Ended, WriteError> {
+        let mut ended = self.ended_in(tx, Which::AllOf(user), reason, now)?;
+        let started: Vec<String> = ended.iter().map(|session| session.id.clone()).collect();
+        for id in started {
+            ended.extend(self.ended_in(tx, Which::StartedBy(&id), reason, now)?);
+        }
+        tx.execute("DELETE FROM _pending WHERE user = ?1", [user.as_str()])?;
+        Ok(ended)
+    }
+
+    /// Ends, in `tx`, the sessions of `user` and the impersonation sessions that `user` started whose session sequence
+    /// number is at most `upto`, and each session that one of them started: the sessions that existed at a disable that
+    /// is applied after a re-enable (review 16, item 6). A later session of the user stays: the sequence never goes back,
+    /// as a row number can (the ruling after Task 17).
+    pub(crate) fn end_older_in(
+        &self,
+        tx: &Transaction<'_>,
+        user: &ferrobase_data::UserId,
+        upto: i64,
+        reason: &str,
+        now: i64,
+    ) -> Result<Ended, WriteError> {
+        let older: Vec<String> = tx
+            .prepare(
+                "SELECT id FROM _sessions WHERE (user = ?1 OR (actor = ?1 AND kind = 'impersonation')) AND seq <= ?2 \
+                 AND ended_at IS NULL",
+            )?
+            .query_map(rusqlite::params![user.as_str(), upto], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        let mut ended = Vec::new();
+        for id in older {
+            let now_ended = self.ended_in(tx, Which::One(&id), reason, now)?;
+            let started: Vec<String> = now_ended.iter().map(|session| session.id.clone()).collect();
+            ended.extend(now_ended);
+            for started_id in started {
+                ended.extend(self.ended_in(tx, Which::StartedBy(&started_id), reason, now)?);
+            }
+        }
+        Ok(ended)
+    }
+
+    /// The change of `patch` to the user `id` (R43 and the CLI ops), in one system write of `users`: the check of the
+    /// actor for each field ([`allow`](crate::manage::allow)), then each field that changes, with its event (`old` and
+    /// `new` in the detail; none for `disabled`), and the end of the sessions when `disabled` becomes true. A field that
+    /// has its value already writes nothing. Returns the view and the count of the sessions that ended.
+    pub(crate) fn update_user(&self, actor: &Actor, id: &str, patch: &UserPatch, source: &Source) -> AuthResult<(UserView, usize)> {
+        if patch.name.is_none() && patch.role.is_none() && patch.disabled.is_none() && patch.superuser.is_none() {
+            return Err(invalid_request("give at least one of name, role, disabled and superuser"));
+        }
+        if let Some(name) = &patch.name {
+            check_name(name)?;
+        }
+        if let Some(role) = &patch.role {
+            check_role(role)?;
+        }
+        // The acts of the patch, checked here and again inside the write (review 20, item 1).
+        let given_role = patch.role.clone();
+        let (change, set_superuser) = (patch.name.is_some() || patch.disabled.is_some(), patch.superuser.is_some());
+        if matches!(actor, Actor::User { .. }) {
+            let target = self.target_row(id)?;
+            for act in patch_acts(change, given_role.as_deref(), set_superuser) {
+                allow(&self.settings, actor, Some(&target), act)?;
+            }
+        }
+        let auth = self.arc()?;
+        let (old, old_disabled) = {
+            let id = id.to_string();
+            self.db.auth_read(move |conn| user_row(conn, &id)).map_err(storage)?.ok_or_else(not_found)?
+        };
+        let mut set = Row::new();
+        let mut notes: Vec<(&'static str, Value)> = Vec::new();
+        if let Some(name) = patch.name.as_ref().filter(|name| **name != old.name) {
+            set.insert("name".into(), DataValue::Text(name.clone()));
+            notes.push(("user.renamed", json!({"old": old.name, "new": name})));
+        }
+        if let Some(role) = patch.role.as_ref().filter(|role| **role != old.role) {
+            set.insert("role".into(), DataValue::Text(role.clone()));
+            notes.push(("user.role_changed", json!({"old": old.role, "new": role})));
+        }
+        if let Some(on) = patch.superuser.filter(|on| *on != old.superuser) {
+            set.insert("superuser".into(), DataValue::Bool(on));
+            notes.push(("user.superuser_changed", json!({"old": old.superuser, "new": on})));
+        }
+        // A role change and a superuser removal change the trust in the account: each open mail token and the OTP code
+        // go (review 23, item 1), in this transaction, so no token works after the answer. The user-change worker does
+        // it again for each path (a system write, raw SQL), where it is a no-op for this one. A disable deletes them in
+        // its trigger.
+        let superuser_removed = patch.superuser == Some(false) && old.superuser;
+        let trust_changed = set.contains_key("role") || superuser_removed;
+        let disable = patch.disabled.filter(|on| *on != old_disabled);
+        if let Some(on) = disable {
+            set.insert("disabled".into(), DataValue::Bool(on));
+            notes.push((if on { "user.disabled" } else { "user.enabled" }, json!({})));
+        }
+        if set.is_empty() {
+            return Ok((old, 0));
+        }
+        self.admin_write_step();
+        let (now, actor, target, source) = (self.timer.now_ms(), actor.clone(), id.to_string(), source.clone());
+        let refusal = Refusal::default();
+        let first = {
+            let (settings, actor, target, refusal) = (self.settings.clone(), actor.clone(), target.clone(), refusal.clone());
+            let timer = self.timer.clone();
+            move |tx: &Transaction<'_>| {
+                let acts = patch_acts(change, given_role.as_deref(), set_superuser);
+                check_in(&settings, tx, &actor, Some(&target), &acts, timer.now_ms()).map_err(|error| refusal.refuse(error))
+            }
+        };
+        let (_, ended) = self
+            .db
+            .system_write_checked(first, vec![Op::Update { collection: users()?, id: target.clone().into(), set }], move |tx| {
+                let target_id = ferrobase_data::UserId::from(target.clone());
+                let mut ended = match disable {
+                    Some(true) => auth.end_all_in(tx, &target_id, "disabled", now)?,
+                    _ => Vec::new(),
+                };
+                // A disable, or the loss of `superuser`, ends each impersonation session that the user started, in this
+                // transaction (spec 21, 29a); the change row of the trigger does the same for each other path.
+                if disable == Some(true) || superuser_removed {
+                    let reason = if disable == Some(true) { "disabled" } else { "superuser_removed" };
+                    ended.extend(auth.ended_in(tx, Which::ImpersonationBy(&target_id), reason, now)?);
+                }
+                if trust_changed {
+                    crate::mail_tokens::revoke_all(tx, &target)?;
+                }
+                for (event, detail) in notes {
+                    note_from(tx, event, Some(&target), &actor, now, detail, &source)?;
+                }
+                Ok(ended)
+            })
+            .map_err(|error| refusal.or(error, map_guard))?;
+        let count = ended.len();
+        self.after_end(ended);
+        Ok((self.user_view(id)?, count))
+    }
+
+    /// The CLI form of [`Auth::update_user`]: `user` is an id or an email.
+    fn change_user(&self, actor: &Actor, user: &str, patch: &UserPatch) -> AuthResult<(UserView, usize)> {
+        let id = self.resolve_user(user)?;
+        self.update_user(actor, &id, patch, &cli_source())
+    }
+}
+
+/// The fields of R43 (`PATCH /admin/users/:id`). An absent field does not change.
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct UserPatch {
+    /// The shown name.
+    #[serde(default)]
+    pub name: Option<String>,
+    /// The role.
+    #[serde(default)]
+    pub role: Option<String>,
+    /// True to disable the user, false to enable.
+    #[serde(default)]
+    pub disabled: Option<bool>,
+    /// The flag `superuser`.
+    #[serde(default)]
+    pub superuser: Option<bool>,
+}
+
+/// `user.create` (spec 26.2, 26.3): a user with a password (hashed here) or an imported Argon2id PHC text. It is
+/// idempotent (N7): a user with this email and the same values is success with `created: false`; other values are
+/// `conflict`, with no change. The first superuser writes `setup.completed`.
+///
+/// # Errors
+///
+/// `invalid_request` (no or two password fields, `invite`, an id that is not a ULID, a hash that fails its check, a
+/// bad name), `invalid_email`, `invalid_username`, `invalid_role`, `weak_password`, `conflict`, `busy`, `storage`.
+pub async fn user_create(auth: &Auth, actor: &Actor, args: UserCreate) -> AuthResult<UserCreated> {
+    let email = names::email(&args.email)?;
+    let username = args.username.as_deref().map(names::username).transpose()?;
+    if let Some(name) = &args.name {
+        check_name(name)?;
+    }
+    check_role(&args.role)?;
+    allow(&auth.settings, actor, None, Act::Invite { role: &args.role })?;
+    if args.superuser {
+        allow(&auth.settings, actor, None, Act::SetSuperuser)?;
+    }
+    let invite = args.invite == Some(true);
+    let secrets = usize::from(args.password.is_some()) + usize::from(args.password_hash.is_some()) + usize::from(invite);
+    if secrets != 1 {
+        return Err(invalid_request("give exactly one of password, passwordHash and invite: true"));
+    }
+    if invite && args.superuser {
+        return Err(invalid_request("a superuser gets a password: give password or passwordHash, not invite"));
+    }
+    if let Some(id) = &args.id
+        && !ferrobase_data::is_ulid(id)
+    {
+        return Err(invalid_request("id must be a ULID"));
+    }
+    // N7: the same values again is success, other values are `conflict`.
+    let existing: Option<(String, String, Option<String>, String, bool)> = {
+        let (email, id) = (email.clone(), args.id.clone());
+        auth.db
+            .auth_read(move |conn| {
+                conn.query_row(
+                    "SELECT id, name, username, role, superuser FROM users WHERE email = ?1 OR id IS ?2 ORDER BY email = ?1 DESC LIMIT 1",
+                    params![email, id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+                )
+                .optional()
+            })
+            .map_err(storage)?
+    };
+    if let Some((id, name, found_username, role, superuser)) = existing {
+        let view = auth.user_view(&id)?;
+        let same = view.email.as_deref() == Some(email.as_str())
+            && args.id.as_ref().is_none_or(|given| *given == id)
+            && args.name.as_ref().is_none_or(|given| *given == name)
+            && username == found_username
+            && args.role == role
+            && args.superuser == superuser;
+        if !same {
+            return Err(conflict("a user with this email or id has other values"));
+        }
+        // An invite again of a user who has not accepted: a new token, and the older one ends (as R41).
+        let invite = if invite && !auth.is_active(&id)? {
+            let (actor, again) = (actor.clone(), id.clone());
+            Some(auth.blocking(move |auth| auth.invite_again(&actor, &again, SendMail::default())).await?.into())
+        } else {
+            None
+        };
+        return Ok(UserCreated { user: view, created: false, invite });
+    }
+    if invite {
+        let now = auth.timer.now_ms();
+        let id = match &args.id {
+            Some(id) => id.clone(),
+            None => random::ulid(now)?,
+        };
+        let new = InviteArgs {
+            id,
+            email: args.email.clone(),
+            name: args.name.clone(),
+            username: args.username.clone(),
+            role: args.role.clone(),
+            send_mail: false,
+        };
+        let actor = actor.clone();
+        let invited = auth.blocking(move |auth| auth.invite(&actor, new)).await?;
+        return Ok(UserCreated { user: invited.user, created: true, invite: Some(invited.invite) });
+    }
+    let phc = match (args.password.as_deref(), args.password_hash.as_deref()) {
+        (Some(password), None) => {
+            let names = UserNames { email: Some(&email), username: username.as_deref(), name: args.name.as_deref().unwrap_or("") };
+            auth.hasher.check_rules(password, &names)?;
+            auth.hasher.hash(password).await?
+        }
+        (None, Some(phc)) => {
+            auth.hasher.check_phc(phc)?;
+            phc.to_string()
+        }
+        _ => return Err(invalid_request("give exactly one of password and passwordHash")),
+    };
+    let now = auth.timer.now_ms();
+    let id = match &args.id {
+        Some(id) => id.clone(),
+        None => random::ulid(now)?,
+    };
+    let mut row: Row = [
+        ("id".to_string(), DataValue::Text(id.clone())),
+        ("email".to_string(), DataValue::Text(email.clone())),
+        ("username".to_string(), username.clone().map_or(DataValue::Null, DataValue::Text)),
+        ("role".to_string(), DataValue::Text(args.role.clone())),
+        ("superuser".to_string(), DataValue::Bool(args.superuser)),
+        ("disabled".to_string(), DataValue::Bool(false)),
+    ]
+    .into_iter()
+    .collect();
+    if let Some(name) = &args.name {
+        row.insert("name".to_string(), DataValue::Text(name.clone()));
+    }
+    let (actor, superuser, target) = (actor.clone(), args.superuser, id.clone());
+    auth.blocking(move |auth| {
+        auth.db
+            .system_write(vec![Op::Insert { collection: users()?, row }], move |tx| {
+                tx.execute(
+                    "INSERT INTO _credentials (user, email, username, password, password_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![target, email, username, phc, now],
+                )?;
+                note(tx, "password.set", Some(&target), &actor, now, json!({}))?;
+                if superuser {
+                    let others: i64 =
+                        tx.query_row("SELECT count(*) FROM users WHERE superuser = 1 AND id <> ?1", [&target], |row| row.get(0))?;
+                    if others == 0 {
+                        note(tx, "setup.completed", Some(&target), &actor, now, json!({"path": "cli"}))?;
+                    }
+                }
+                Ok(())
+            })
+            .map_err(map_guard)?;
+        Ok(())
+    })
+    .await?;
+    Ok(UserCreated { user: auth.user_view(&id)?, created: true, invite: None })
+}
+
+/// `user.set_password`: the password rules, a new hash, and the end of each session and pending step of the user, with
+/// the event `password.set`. Returns the count of the sessions that ended.
+///
+/// # Errors
+///
+/// `not_found`, `weak_password`, `invalid_request`, `busy`, `storage`.
+pub async fn user_set_password(auth: &Auth, actor: &Actor, user: &str, password: &str) -> AuthResult<usize> {
+    let id = auth.resolve_user(user)?;
+    auth.permit(actor, &id, Act::ResetPassword)?;
+    let view = auth.user_view(&id)?;
+    let names = UserNames { email: view.email.as_deref(), username: view.username.as_deref(), name: &view.name };
+    auth.hasher.check_rules(password, &names)?;
+    let phc = auth.hasher.hash(password).await?;
+    let actor = actor.clone();
+    let ended = auth
+        .blocking(move |auth| {
+            let service = auth.arc()?;
+            let now = auth.timer.now_ms();
+            auth.admin_write_step();
+            let (refusal, first) = checked(auth, &actor, &id, Act::ResetPassword);
+            let (_, ended) = auth
+                .db
+                .system_write_checked(first, Vec::new(), move |tx| {
+                    tx.execute(
+                        "INSERT INTO _credentials (user, email, username, password, password_at) VALUES (?1, ?2, ?3, ?4, ?5) \
+                         ON CONFLICT (user) DO UPDATE SET password = excluded.password, password_at = excluded.password_at",
+                        params![id, view.email, view.username, phc, now],
+                    )?;
+                    let ended = service.end_all_in(tx, &ferrobase_data::UserId::from(id.clone()), "password_set", now)?;
+                    // Each open mail token goes (review 22, item 1).
+                    crate::mail_tokens::revoke_all(tx, &id)?;
+                    note(tx, "password.set", Some(&id), &actor, now, json!({}))?;
+                    Ok(ended)
+                })
+                .map_err(|error| refusal.or(error, map_guard))?;
+            Ok(ended)
+        })
+        .await?;
+    let count = ended.len();
+    auth.after_end(ended);
+    Ok(count)
+}
+
+/// `user.set_role`, with the event `user.role_changed`. The sessions stay (spec 29a).
+///
+/// # Errors
+///
+/// `invalid_role`, `not_found`, `storage`.
+pub fn user_set_role(auth: &Auth, actor: &Actor, user: &str, role: &str) -> AuthResult<UserView> {
+    check_role(role)?;
+    let patch = UserPatch { role: Some(role.to_string()), ..UserPatch::default() };
+    auth.change_user(actor, user, &patch).map(|(view, _)| view)
+}
+
+/// `user.set_superuser`, with the event `user.superuser_changed`.
+///
+/// # Errors
+///
+/// `not_found`, `last_superuser`, `storage`.
+pub fn user_set_superuser(auth: &Auth, actor: &Actor, user: &str, on: bool) -> AuthResult<UserView> {
+    let patch = UserPatch { superuser: Some(on), ..UserPatch::default() };
+    auth.change_user(actor, user, &patch).map(|(view, _)| view)
+}
+
+/// `user.disable` and `user.enable`: a disable ends each session and pending step of the user (spec 29a). Returns the
+/// view and the count of the sessions that ended.
+///
+/// # Errors
+///
+/// `not_found`, `last_superuser`, `storage`.
+pub fn user_set_disabled(auth: &Auth, actor: &Actor, user: &str, disabled: bool) -> AuthResult<(UserView, usize)> {
+    let patch = UserPatch { disabled: Some(disabled), ..UserPatch::default() };
+    auth.change_user(actor, user, &patch)
+}
+
+/// `user.delete`: a system delete of the `users` row. The trigger takes the private rows and the refresh secrets; this
+/// op ends the sessions in the same transaction, so each access token of the user fails at once (spec 29a).
+///
+/// # Errors
+///
+/// `not_found`, `forbidden` (a user actor, spec 6), `last_superuser`, `storage`.
+pub fn user_delete(auth: &Auth, actor: &Actor, user: &str) -> AuthResult<()> {
+    let id = auth.resolve_user(user)?;
+    user_delete_from(auth, actor, &id, &cli_source())
+}
+
+/// [`user_delete`] of the user `id`, with the source of the request in the event (R44).
+pub(crate) fn user_delete_from(auth: &Auth, actor: &Actor, id: &str, source: &Source) -> AuthResult<()> {
+    auth.permit(actor, id, Act::Delete)?;
+    let service = auth.arc()?;
+    let email = auth.user_view(id)?.email;
+    auth.admin_write_step();
+    let (now, actor, target, source) = (auth.timer.now_ms(), actor.clone(), id.to_string(), source.clone());
+    let (refusal, first) = checked(auth, &actor, &target, Act::Delete);
+    let (_, ended) = auth
+        .db
+        .system_write_checked(first, vec![Op::Delete { collection: users()?, id: id.to_string().into() }], move |tx| {
+            let ended = service.end_all_in(tx, &ferrobase_data::UserId::from(target.clone()), "deleted", now)?;
+            note_from(tx, "user.deleted", Some(&target), &actor, now, json!({"email": email}), &source)?;
+            Ok(ended)
+        })
+        .map_err(|error| refusal.or(error, map_guard))?;
+    auth.after_end(ended);
+    Ok(())
+}
+
+/// `user.end_sessions`: each session and pending step of the user ends, with the event `sign_out.all`. Returns the
+/// count.
+///
+/// # Errors
+///
+/// `not_found`, `forbidden` (a user actor, spec 6), `storage`.
+pub fn user_end_sessions(auth: &Auth, actor: &Actor, user: &str) -> AuthResult<usize> {
+    let id = auth.resolve_user(user)?;
+    user_end_sessions_from(auth, actor, &id, &cli_source())
+}
+
+/// [`user_end_sessions`] of the user `id`, with the source of the request in the event (R47).
+pub(crate) fn user_end_sessions_from(auth: &Auth, actor: &Actor, id: &str, source: &Source) -> AuthResult<usize> {
+    auth.permit(actor, id, Act::EndSessions)?;
+    let service = auth.arc()?;
+    auth.admin_write_step();
+    let (now, actor, id, source) = (auth.timer.now_ms(), actor.clone(), id.to_string(), source.clone());
+    let (refusal, first) = checked(auth, &actor, &id, Act::EndSessions);
+    let (_, ended) = auth
+        .db
+        .system_write_checked(first, Vec::new(), move |tx| {
+            let ended = service.end_all_in(tx, &ferrobase_data::UserId::from(id.clone()), "sign_out_all", now)?;
+            // Each open mail token goes, as in R5 (review 23, item 1).
+            crate::mail_tokens::revoke_all(tx, &id)?;
+            note_from(tx, "sign_out.all", Some(&id), &actor, now, json!({"apiTokens": false}), &source)?;
+            Ok(ended)
+        })
+        .map_err(|error| refusal.or(error, storage))?;
+    let count = ended.len();
+    auth.after_end(ended);
+    Ok(count)
+}
+
+/// `user.reset_mfa` (`ferrobase auth reset-mfa`, spec 19.4): the TOTP enrolment and the recovery codes of the user go,
+/// each session and pending step ends, each open mail token goes, with the event `mfa.reset` of the actor and the notice
+/// mail `MfaReset` to the user. The CLI may do it to each user, a superuser too. Returns the count of the sessions that
+/// ended.
+///
+/// # Errors
+///
+/// `not_found`, `forbidden` (a user actor, spec 6 and 19.4), `storage`.
+pub fn user_reset_mfa(auth: &Auth, actor: &Actor, user: &str) -> AuthResult<usize> {
+    let id = auth.resolve_user(user)?;
+    user_reset_mfa_from(auth, actor, &id, &cli_source())
+}
+
+/// [`user_reset_mfa`] of the user `id`, with the source of the request in the event (R46). The route checks step-up.
+pub(crate) fn user_reset_mfa_from(auth: &Auth, actor: &Actor, id: &str, source: &Source) -> AuthResult<usize> {
+    auth.permit(actor, id, Act::ResetMfa)?;
+    let service = auth.arc()?;
+    auth.admin_write_step();
+    let (now, actor, target, source) = (auth.timer.now_ms(), actor.clone(), id.to_string(), source.clone());
+    let (refusal, first) = checked(auth, &actor, &target, Act::ResetMfa);
+    let (_, ended) = auth
+        .db
+        .system_write_checked(first, Vec::new(), move |tx| {
+            let ended = service.end_all_in(tx, &ferrobase_data::UserId::from(target.clone()), "mfa_reset", now)?;
+            tx.execute("DELETE FROM _totp WHERE user = ?1", [&target])?;
+            tx.execute("DELETE FROM _recovery_codes WHERE user = ?1", [&target])?;
+            // A change of trust (spec 15.3; plan Correction 29).
+            crate::mail_tokens::revoke_all(tx, &target)?;
+            note_from(tx, "mfa.reset", Some(&target), &actor, now, json!({}), &source)?;
+            Ok(ended)
+        })
+        .map_err(|error| refusal.or(error, storage))?;
+    let count = ended.len();
+    auth.after_end(ended);
+    if let Some(email) = auth.user_view(id).ok().and_then(|view| view.email) {
+        auth.send_mail(auth.notice_mail(crate::mail::MailKind::MfaReset, &email));
+    }
+    Ok(count)
+}
+
+/// `session.token` (`ferrobase auth token`): a session with the method `cli` and the event `token.cli`. The answer
+/// has the refresh token only with `refresh`.
+///
+/// # Errors
+///
+/// `not_found`, `user_disabled`, `storage`.
+pub fn session_token(auth: &Auth, actor: &Actor, user: &str, refresh: bool) -> AuthResult<SessionAnswer> {
+    let id = ferrobase_data::UserId::from(auth.resolve_user(user)?);
+    let request = cli_request();
+    let new = NewSession { user: &id, kind: SessionKind::User, method: "cli", mfa: false, request: &request, actor: Some(actor) };
+    let mut answer =
+        auth.start_session(Grant::Cli, new).map_err(|error| if error.code == "invalid_credentials" { not_found() } else { error })?;
+    if !refresh {
+        answer.refresh_token = None;
+    }
+    Ok(answer)
+}
+
+/// `key.rotate`: a new signing key (spec 10), with the event `key.rotated`. Returns the new `kid`.
+///
+/// # Errors
+///
+/// `storage`.
+pub fn key_rotate(auth: &Auth, actor: &Actor) -> AuthResult<String> {
+    // One key op at a time: a master key rotation must not run between the seal of the new key and its commit.
+    let _one = auth.key_ops.lock().unwrap_or_else(PoisonError::into_inner);
+    let kid = auth.keys.rotate(&auth.db, &auth.master())?;
+    let (now, actor, detail) = (auth.timer.now_ms(), actor.clone(), json!({"kid": kid}));
+    auth.db.system_write(Vec::new(), move |tx| note(tx, "key.rotated", None, &actor, now, detail)).map_err(storage)?;
+    Ok(kid)
+}
+
+/// The answer of `key.rotate_master`. It never holds a key (review 12, item 1).
+#[derive(Debug)]
+pub struct MasterRotated {
+    /// The count of the wrapped values that were sealed again.
+    pub rewrapped: usize,
+}
+
+/// `key.rotate_master` (spec 10): a new master key, while the server runs. With `env_key` (`--to-env`) the new key is
+/// the caller's: the CLI made it and wrote it to its `--key-out` file before it sent the op, so a lost answer loses no
+/// key (review 12, item 1); with `None` the server makes it. The order:
+///
+/// 1. Without `env_key`, `<data>/secret.key` must hold the key of the server (else the next start would not read the
+///    new key), and the new key goes to `<data>/secret.key.new` (mode 0600, synced).
+/// 2. One write transaction: each value of [`WRAPPED`](crate::secrets::WRAPPED) is opened with the old key and sealed
+///    with the new one (the family keys of the sessions too, so reuse detection holds over the rotation); the grace pairs
+///    of the sessions are erased (they are not sealed again); the check value becomes the one of the new key; the event
+///    `key.master_rotated`. A value that does not open rolls it all back. At the end of the transaction, on the writer, the server takes the new key in memory: each write after
+///    the commit seals with the new key, and each one before it sealed with the old key.
+/// 3. After the commit, the new file takes the name `secret.key`. With `env_key`, `secret.key` becomes a marker that
+///    names `FERROBASE_SECRET_KEY` (review 12, item 5): a start without the variable then says where the key is.
+///
+/// With `env_key` no key file is written. Sessions, access tokens and the signing keys stay. On an error nothing
+/// changes: no row, no file, and the key in memory.
+///
+/// # Errors
+///
+/// `invalid_request` when the key file does not hold the key of the server and `env_key` is `None`; `storage` when a
+/// value does not open or a file cannot be written; [`KEY_MARKER_FAILED`] when the rotation with `env_key` committed and
+/// only the marker cannot be written (the only failure after the commit: the data needs the new key now).
+pub fn key_rotate_master(auth: &Auth, actor: &Actor, env_key: Option<Zeroizing<[u8; 32]>>) -> AuthResult<MasterRotated> {
+    let _one = auth.key_ops.lock().unwrap_or_else(PoisonError::into_inner);
+    let to_env = env_key.is_some();
+    let (data, before) = (auth.data_dir().to_path_buf(), auth.master());
+    if !to_env && !crate::secrets::key_file_holds(&data, &before)? {
+        return Err(invalid_request(
+            "the key file of the data directory does not hold the key of this server (its key comes from \
+             FERROBASE_SECRET_KEY): rotate with --to-env",
+        ));
+    }
+    let bytes = match env_key {
+        Some(key) => key,
+        None => Zeroizing::new(random::bytes::<32>()?),
+    };
+    let new = Arc::new(MasterKey::from_bytes(&bytes)?);
+    if to_env {
+        // Before the commit: a failure of the marker after the commit then loses no state (review 14, item 2).
+        crate::secrets::write_pending_env(&data)?;
+    } else {
+        crate::secrets::write_new_key_file(&data, &bytes)?;
+    }
+    let (service, now, actor) = (auth.arc()?, auth.timer.now_ms(), actor.clone());
+    let (old, sealed_by) = (before.clone(), new.clone());
+    let committed = auth.db.system_write(Vec::new(), move |tx| {
+        let failed = |error: AuthError| WriteError::Storage(error.message);
+        if !Arc::ptr_eq(&service.master(), &old) {
+            return Err(WriteError::Storage("the master key changed during the rotation".into()));
+        }
+        let rewrapped = crate::secrets::rewrap_all(tx, &old, &sealed_by).map_err(failed)?;
+        tx.execute("UPDATE _sessions SET grace_pair = NULL WHERE grace_pair IS NOT NULL", [])?;
+        crate::secrets::rebind(tx, &old, &sealed_by).map_err(|error| WriteError::Storage(error.to_string()))?;
+        note(tx, "key.master_rotated", None, &actor, now, json!({"rewrapped": rewrapped, "toEnv": to_env}))?;
+        // The last step on the writer: a write after the commit seals with the new key.
+        service.replace_master(sealed_by);
+        Ok(rewrapped)
+    });
+    let rewrapped = match committed {
+        Ok((_, rewrapped)) => rewrapped,
+        Err(error) => {
+            // A commit that failed after the swap: the old key comes back.
+            if Arc::ptr_eq(&auth.master(), &new) {
+                auth.replace_master(before);
+            }
+            if to_env {
+                if let Err(failure) = crate::secrets::remove_pending_env(&data) {
+                    tracing::warn!(error = %failure.message, "the pending file of a rotation that did not commit stays; the next start removes it");
+                }
+            } else {
+                crate::secrets::remove_new_key_file(&data);
+            }
+            return Err(storage(error));
+        }
+    };
+    if to_env {
+        // Its own code, so the CLI does not say that the --key-out file was not used (review 13, item 3). The pending
+        // file stays then: a start and `reset-secrets` read it.
+        crate::secrets::write_env_marker(&data).map_err(|error| AuthError::new(KEY_MARKER_FAILED, 500, error.message))?;
+        if let Err(failure) = crate::secrets::remove_pending_env(&data) {
+            tracing::warn!(error = %failure.message, "the pending file of a committed rotation stays; the next start with the key removes it");
+        }
+    } else {
+        crate::secrets::install_new_key_file(&data)?;
+    }
+    tracing::info!(rewrapped, to_env, "rotated the master key");
+    Ok(MasterRotated { rewrapped })
+}
+
+/// `ferrobase auth reset-secrets` (spec 10), for a lost master key, with no server: the caller holds the lock of the
+/// data directory and opened `db` with `install`. A new master key and a new signing key; the rows of each keyed table
+/// (TOTP enrolments, provider secrets, open provider flows, pending steps, OTP codes) and each recovery code are
+/// deleted; each live session ends (`secrets_reset`), and the secrets of each session row are erased; the event
+/// `secrets.reset`. The key file is written with the order of a rotation: `secret.key.new`, the commit, the rename.
+///
+/// # Errors
+///
+/// `invalid_request` when `secret.key` holds a key that fits the check value (review 12, item 8: the key is not lost),
+/// or holds the marker of a rotation with `--to-env` (review 13, item 2: the key is in `FERROBASE_SECRET_KEY`);
+/// `storage` when the database or a file cannot be written. Nothing changes then.
+pub fn reset_secrets(data: &Path, db: &Database, clock: &dyn Clock) -> AuthResult<()> {
+    if crate::secrets::key_file_is_env_marker(data) {
+        return Err(invalid_request(
+            "secret.key holds the marker of a rotation with --to-env: the master key is not lost, it is in the variable \
+             FERROBASE_SECRET_KEY (the --key-out file of that rotation holds it). Nothing was changed; start the server \
+             with that variable set",
+        ));
+    }
+    if crate::secrets::key_file_fits(data, db)? {
+        return Err(invalid_request(
+            "the master key in secret.key fits this database: it is not lost, and a reset would only delete the TOTP \
+             enrolments, recovery codes and provider secrets and end each session. Nothing was changed; to replace a key \
+             that is fine, use rotate-master-key",
+        ));
+    }
+    let bytes = Zeroizing::new(random::bytes::<32>()?);
+    let new = Arc::new(MasterKey::from_bytes(&bytes)?);
+    crate::secrets::write_new_key_file(data, &bytes)?;
+    let (now, sealed_by) = (clock.now_ms(), new.clone());
+    let actor = Actor::Cli { uid: crate::control::own_uid() };
+    let committed = db.system_write(Vec::new(), move |tx| {
+        let failed = |error: AuthError| WriteError::Storage(error.message);
+        for table in crate::secrets::KEYED_TABLES {
+            // The table name is a constant of the secrets module.
+            tx.execute(&format!("DELETE FROM \"{table}\""), [])?;
+        }
+        tx.execute("DELETE FROM _recovery_codes", [])?;
+        let kid = crate::keys::insert_new(tx, &sealed_by, now).map_err(failed)?;
+        let ended = tx.execute("UPDATE _sessions SET ended_at = ?1, ended_reason = 'secrets_reset' WHERE ended_at IS NULL", [now])?;
+        tx.execute("UPDATE _sessions SET grace_pair = NULL, family_key = NULL WHERE grace_pair IS NOT NULL OR family_key IS NOT NULL", [])?;
+        tx.execute("DELETE FROM _meta WHERE key = 'auth_key_check'", [])?;
+        sealed_by.binding().write(tx).map_err(|error| WriteError::Storage(error.to_string()))?;
+        note(tx, "secrets.reset", None, &actor, now, json!({"kid": kid, "sessionsEnded": ended}))
+    });
+    if let Err(error) = committed {
+        crate::secrets::remove_new_key_file(data);
+        return Err(storage(error));
+    }
+    crate::secrets::install_new_key_file(data)?;
+    tracing::info!("reset the secrets: a new master key and a new signing key");
+    Ok(())
+}
+
+/// `events.list`: the rows of `_auth_events` that the filter takes, newest first.
+///
+/// # Errors
+///
+/// `invalid_request` for a limit out of range, `storage`.
+pub fn events_list(auth: &Auth, filter: EventFilter) -> AuthResult<Vec<EventView>> {
+    let limit = filter.limit.unwrap_or(EVENTS_LIMIT);
+    if !(1..=EVENTS_LIMIT).contains(&limit) {
+        return Err(invalid_request(format!("limit must be 1 to {EVENTS_LIMIT}")));
+    }
+    // A user that is gone keeps its events: its id is taken as it is.
+    let user = filter.user.map(|user| auth.resolve_user(&user).unwrap_or(user));
+    let (event, since) = (filter.event, filter.since);
+    auth.db
+        .auth_read(move |conn| {
+            conn.prepare(
+                "SELECT id, at, event, actor, session, api_token, ip, user_agent, detail, user FROM _auth_events \
+                 WHERE (?1 IS NULL OR user = ?1) AND (?2 IS NULL OR event = ?2) AND (?3 IS NULL OR at >= ?3) \
+                 ORDER BY id DESC LIMIT ?4",
+            )?
+            .query_map(params![user, event, since, i64::from(limit)], |row| {
+                let detail: String = row.get(8)?;
+                Ok(EventView {
+                    id: row.get(0)?,
+                    at: row.get(1)?,
+                    event: row.get(2)?,
+                    user: row.get(9)?,
+                    actor: row.get(3)?,
+                    session: row.get(4)?,
+                    api_token: row.get(5)?,
+                    ip: row.get(6)?,
+                    user_agent: row.get(7)?,
+                    detail: serde_json::from_str(&detail).unwrap_or(Value::Null),
+                })
+            })?
+            .collect()
+        })
+        .map_err(storage)
+}
+
+/// `settings.get`: the org settings (spec 24.2).
+///
+/// # Errors
+///
+/// `storage`.
+pub fn settings_get(auth: &Auth) -> AuthResult<Value> {
+    Ok(json!({"requireMfa": OrgSettings::require_mfa(&auth.db)?}))
+}
+
+/// `settings.set`: one org setting, with its event (`mfa.required_changed` for `requireMfa`). It has effect at once.
+///
+/// # Errors
+///
+/// `invalid_request` for an unknown key or a value of another type, `storage`.
+pub fn settings_set(auth: &Auth, actor: &Actor, key: &str, value: Value) -> AuthResult<Value> {
+    if key != "requireMfa" {
+        return Err(invalid_request("the org settings are: requireMfa"));
+    }
+    if !value.is_boolean() {
+        return Err(invalid_request("requireMfa is true or false"));
+    }
+    let (now, actor, stored) = (auth.timer.now_ms(), actor.clone(), value.clone());
+    auth.db
+        .system_write(Vec::new(), move |tx| {
+            OrgSettings::set(tx, "requireMfa", &stored, now).map_err(|error| WriteError::Storage(error.message))?;
+            note(tx, "mfa.required_changed", None, &actor, now, json!({"value": stored}))
+        })
+        .map_err(storage)?;
+    Ok(json!({"key": key, "value": value}))
+}

@@ -11,13 +11,15 @@ import type { Condition } from './wire.ts'
  * `keyed` answer, the `n` of an error that answers a `keys`), puts `expanded` on `delta`, `change` and `keyed`,
  * and removes `cap` and the `path` of `change` (2b spec section 8). Version 5 reads a `where` with three
  * values: a comparison with a field that is null is unknown, and `_is_null` is the only test for null.
- * Version 6 holds the additions of three parts (no release spoke 6 before them):
+ * Version 6 holds the additions of four parts (no release spoke 6 before them):
  * - 1d, full-text search (1d spec sections 8 and 13): the `search` of `sub`, the key `_snippets` of a row, the
  *   `ignored` of `snapshot`, the code `invalid_search` and the limit `search` of `too_many_rows`;
  * - 2c, offline writes: `ready.time`, the server's clock in milliseconds;
  * - 3a, the JS runtime (server code): the error of a failed `writeResult` has the optional keys `field` and `reason`;
  *   the write codes `rejected` (with `reason`), `server_error` and `server_busy` are new; the refusal code of the thin
- *   slice's hooks is gone.
+ *   slice's hooks is gone;
+ * - 1c, auth (1c spec section 9): `hello.token`, `ready.user` and `ready.auth`, the `token` frame, and the close codes
+ *   4002 to 4004.
  */
 export const PROTOCOL_VERSION = 6
 
@@ -131,7 +133,8 @@ export type ClientMessage =
     | {
           t: 'hello'
           protocol: number
-          userId: string
+          /** An access token or an API token (1c spec section 9.2). Required. */
+          token: string
           bundleId?: string | null
           schemaVersion?: string | null
           /** The `session` of the last `ready`: the server then says whether it is the same session. */
@@ -180,6 +183,21 @@ export type ClientMessage =
     | { t: 'ping' }
     /** `key`: the write key (16 to 64 of `[A-Za-z0-9_-]`); a write that is sent again with its key applies once. */
     | { t: 'write'; id: string; key: string; ops: WriteOp[] }
+    /** Asks for a new access token of the connection's session (1c spec section 9.2); it takes a token of the rate. */
+    | { t: 'token'; id: string }
+
+/** The user of a connection, from `ready` (1c spec section 9.2). */
+export interface ReadyUser {
+    id: string
+    role: string
+}
+
+/** The session of a connection, from `ready` (1c spec section 9.2). `scopes` is null for a session. */
+export interface ReadyAuth {
+    kind: 'user' | 'api_token' | 'impersonation'
+    mfa: boolean
+    scopes: string[] | null
+}
 
 export interface ErrorBody {
     code: string
@@ -225,8 +243,14 @@ export type ServerMessage =
           resumed: boolean
           /** The server's clock in ms since the Unix epoch, read after `seq`: the queue measures the age of a write key with it. */
           time: number
+          /** The user of the connection and the role that `hello` read (1c spec section 9.2). */
+          user: ReadyUser
+          /** The kind of the session, its MFA state and the scopes of an API token (1c spec section 9.2). */
+          auth: ReadyAuth
           limits: WireLimits
       }
+    /** The answer to a `token` frame: a new access token of the session, and its expiry in ms (1c spec section 9.2). */
+    | { t: 'token'; id: string; token: string; expiresAt: number }
     /** The answer to `ping`. */
     | { t: 'pong' }
     /**
@@ -311,7 +335,6 @@ export type ServerMessage =
 export type ServerErrorCode =
     | 'invalid_message'
     | 'not_ready'
-    | 'unknown_user'
     | 'unknown_collection'
     | 'invalid_expression'
     | 'invalid_order'
@@ -337,6 +360,13 @@ export type ServerErrorCode =
     | 'rate_limited'
     | 'server_busy'
     | 'unsupported_protocol'
+    // 1c spec section 9.3: the refusals of a `hello` token (close 4002 or 4003), and of a frame that the session cannot send.
+    | 'invalid_token'
+    | 'token_expired'
+    | 'session_ended'
+    | 'user_disabled'
+    | 'insufficient_scope'
+    | 'not_allowed'
 
 export class FerrobaseError extends Error {
     /**
@@ -556,6 +586,8 @@ export function parseServerMessage(text: string): ServerMessage | null {
     switch (json.t) {
         case 'ready': {
             const limits = parseLimits(json.limits)
+            const user = parseReadyUser(json.user)
+            const auth = parseReadyAuth(json.auth)
             return typeof json.protocol === 'number' &&
                 typeof json.seq === 'number' &&
                 typeof json.schemaVersion === 'string' &&
@@ -563,6 +595,8 @@ export function parseServerMessage(text: string): ServerMessage | null {
                 typeof json.resumed === 'boolean' &&
                 typeof json.time === 'number' &&
                 Number.isFinite(json.time) &&
+                user &&
+                auth &&
                 limits
                 ? {
                       t: 'ready',
@@ -572,10 +606,16 @@ export function parseServerMessage(text: string): ServerMessage | null {
                       session: json.session,
                       resumed: json.resumed,
                       time: json.time,
+                      user,
+                      auth,
                       limits,
                   }
                 : null
         }
+        case 'token':
+            return typeof json.id === 'string' && typeof json.token === 'string' && typeof json.expiresAt === 'number'
+                ? { t: 'token', id: json.id, token: json.token, expiresAt: json.expiresAt }
+                : null
         case 'pong':
             return { t: 'pong' }
         case 'commit':
@@ -615,6 +655,30 @@ export function parseServerMessage(text: string): ServerMessage | null {
         default:
             return null
     }
+}
+
+function parseReadyUser(value: unknown): ReadyUser | null {
+    if (!isObj(value) || typeof value.id !== 'string' || typeof value.role !== 'string') {
+        return null
+    }
+    return { id: value.id, role: value.role }
+}
+
+const SESSION_KINDS: ReadonlySet<unknown> = new Set(['user', 'api_token', 'impersonation'])
+
+function isSessionKind(value: unknown): value is ReadyAuth['kind'] {
+    return SESSION_KINDS.has(value)
+}
+
+function parseReadyAuth(value: unknown): ReadyAuth | null {
+    if (!isObj(value) || !isSessionKind(value.kind) || typeof value.mfa !== 'boolean') {
+        return null
+    }
+    const { scopes } = value
+    if (scopes !== null && !isStrings(scopes)) {
+        return null
+    }
+    return { kind: value.kind, mfa: value.mfa, scopes }
 }
 
 function parseLimits(value: unknown): WireLimits | null {

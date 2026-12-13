@@ -36,23 +36,24 @@ type Literal = string | number | boolean | null
  * The client's tree of a rule: the shared `Expr` (`in` included), and `exists` with the operand `{ other }` of
  * its pairs. A field rule never has `exists`. The compiled schema holds its JSON form (`ruleToWire`, wire.ts).
  */
-export type RuleExpr =
+export type RuleTree =
     | { field: string }
     | { user: string }
+    | { session: SessionKey }
     | { value: Literal }
     | { other: string }
-    | { eq: [RuleExpr, RuleExpr] }
-    | { ne: [RuleExpr, RuleExpr] }
-    | { lt: [RuleExpr, RuleExpr] }
-    | { lte: [RuleExpr, RuleExpr] }
-    | { gt: [RuleExpr, RuleExpr] }
-    | { gte: [RuleExpr, RuleExpr] }
-    | { in: [RuleExpr, RuleExpr[]] }
-    | { and: RuleExpr[] }
-    | { or: RuleExpr[] }
-    | { not: RuleExpr }
-    | { isNull: RuleExpr }
-    | { exists: { collection: string; where: [RuleExpr, RuleExpr][] } }
+    | { eq: [RuleTree, RuleTree] }
+    | { ne: [RuleTree, RuleTree] }
+    | { lt: [RuleTree, RuleTree] }
+    | { lte: [RuleTree, RuleTree] }
+    | { gt: [RuleTree, RuleTree] }
+    | { gte: [RuleTree, RuleTree] }
+    | { in: [RuleTree, RuleTree[]] }
+    | { and: RuleTree[] }
+    | { or: RuleTree[] }
+    | { not: RuleTree }
+    | { isNull: RuleTree }
+    | { exists: { collection: string; where: [RuleTree, RuleTree][] } }
 
 /**
  * What a rule or a filter can do with a field, by its type: `ordered` fields (text, int, real, date, id) take every
@@ -79,6 +80,14 @@ export type FieldRef<K extends FieldKind = FieldKind, V = unknown, A extends str
 /** A field of the other collection, in the condition of `exists`. */
 export type OtherRef<K extends FieldKind = FieldKind> = { readonly other: string; readonly [refKind]?: K }
 export type UserRef = { readonly user: string }
+
+/** The keys of the session values of a rule (spec 1c, section 22a). */
+export type SessionKey = 'mfa' | 'kind'
+/** The kinds of a session, as `session.kind` gives them. `server` is server code that acts as a user. */
+export type SessionKindName = 'user' | 'api_token' | 'impersonation' | 'server'
+/** A value of the session in a rule. `V` (the value type) is for the type system only. */
+export type SessionRef<V = unknown> = { readonly session: SessionKey; readonly [refValue]?: V }
+
 /** An operand of `eq` and `ne`: any field but a json field. */
 export type Operand = Literal | FieldRef<'ordered' | 'equality'> | UserRef | OtherRef<'ordered' | 'equality'>
 /** An operand of `lt`, `lte`, `gt` and `gte`: no null literal, and only a field whose type has an order. */
@@ -89,7 +98,28 @@ export type OrderedOperand = string | number | boolean | FieldRef<'ordered'> | U
  * declared only (no property at run time) and required: a field reference, a hand-written node of the tree or any
  * other object that has no mark is not a `Filter`.
  */
-export type Filter<A extends string = string> = RuleExpr & { readonly [filterMark]: A }
+export type Filter<A extends string = string> = RuleTree & { readonly [filterMark]: A }
+
+declare const sessionMark: unique symbol
+/**
+ * An expression that reads no session value: a rule and a filter take it. A `SessionExpr` is not assignable to it
+ * (review 30 of 1c, item 3), so a widening cannot lose the session mark.
+ */
+export type RuleExpr = RuleTree & { readonly [sessionMark]?: never }
+/**
+ * The result of a builder function that reads a session value (`session.mfa`, `session.kind`; spec 1c, section 22a). A
+ * rule can hold it; a filter cannot (the server refuses it), so it has no filter mark, and it is not a `FilterExpr`. The
+ * mark is a type only: the JSON is the same.
+ */
+export type SessionExpr = RuleTree & { readonly [sessionMark]: true }
+/** What a rule takes: an expression with or without a session value. */
+export type AnyRuleExpr = RuleExpr | SessionExpr
+/** An expression that reads no session value: what the `where` of a filter of the client returns. */
+export type FilterExpr = RuleExpr
+/** `SessionExpr` when one of the parts `T` reads a session value, else `RuleExpr`. */
+type Marked<T> = [Extract<T, { readonly [sessionMark]: true }>] extends [never] ? RuleExpr : SessionExpr
+/** What a session value can be compared with, apart from a literal of its own type. */
+type SessionPeer = FieldRef<'ordered' | 'equality'> | UserRef | SessionRef
 
 declare const conditionBrand: unique symbol
 
@@ -154,7 +184,7 @@ const FILTER_WRITER = Symbol.for('ferrobase.filter')
  * Brands `expr` as an expression of this module. The cast gives it the filter mark, which exists only as a type.
  * @internal For the builder functions and the schema module (`exists`).
  */
-export function made<A extends string = string>(expr: RuleExpr): Filter<A> {
+export function made<A extends string = string>(expr: RuleTree): Filter<A> {
     madeExpressions.add(expr)
     // The module `ferrobase:server` cannot import this module, so a filter carries its JSON writer (Task 13): a
     // non-enumerable, frozen method under a registered symbol, which `db.find` calls.
@@ -171,7 +201,7 @@ export function made<A extends string = string>(expr: RuleExpr): Filter<A> {
  * True when this module made `value` as an expression.
  * @internal For the schema module.
  */
-export function isMadeExpression(value: unknown): value is RuleExpr {
+export function isMadeExpression(value: unknown): value is RuleTree {
     return typeof value === 'object' && value !== null && madeExpressions.has(value)
 }
 
@@ -206,7 +236,7 @@ function isLiteral(value: unknown): value is Literal {
  */
 export const HELPERS = 'eq, ne, lt, lte, gt, gte, inList, isNull, exists, and, or or not'
 
-function operand(helper: string, value: Operand | OrderedOperand): RuleExpr {
+function operand(helper: string, value: Operand | OrderedOperand | SessionRef): RuleTree {
     if (isLiteral(value)) {
         return { value }
     }
@@ -214,11 +244,11 @@ function operand(helper: string, value: Operand | OrderedOperand): RuleExpr {
         return value
     }
     throw new Error(
-        `${helper}: an operand must be a string, a finite number, a boolean, null, a field of the row, user.id or user.role; got ${describeValue(value)}`
+        `${helper}: an operand must be a string, a finite number, a boolean, null, a field of the row, user.id, user.role, session.mfa or session.kind; got ${describeValue(value)}`
     )
 }
 
-function expression(helper: string, value: RuleExpr): RuleExpr {
+function expression(helper: string, value: RuleTree): RuleTree {
     if (!isMadeExpression(value)) {
         throw new Error(`${helper}: an argument must be an expression made by ${HELPERS}`)
     }
@@ -229,7 +259,7 @@ function expression(helper: string, value: RuleExpr): RuleExpr {
  * The two operands of a comparison. Two literals and a null literal are allowed here: a filter of an aggregate folds
  * them (fold.ts), a rule refuses them in `finishRule` of the schema module, and `toFilterJson` refuses a null literal.
  */
-function sides(helper: string, a: Operand | OrderedOperand, b: Operand | OrderedOperand): [RuleExpr, RuleExpr] {
+function sides(helper: string, a: Operand | OrderedOperand | SessionRef, b: Operand | OrderedOperand | SessionRef): [RuleTree, RuleTree] {
     return [operand(helper, a), operand(helper, b)]
 }
 
@@ -240,14 +270,22 @@ function sides(helper: string, a: Operand | OrderedOperand, b: Operand | Ordered
 // form of a rule takes any operand (a literal, a field, `user.id`, a field of the other collection of `exists`) and
 // gives a `Filter` (of `string`), which a `where` of server code does not take.
 
+// A session value (`session.mfa`, `session.kind`, spec 1c section 22a) is for a rule only: `eq`, `ne`, `inList` and
+// `isNull` take it and give a `SessionExpr`, which a rule takes and a filter does not. The form of a rule stays last, so
+// `ReturnType<typeof eq>` is `Filter`.
+
 export function eq<V, A extends string>(a: FieldRef<'ordered' | 'equality', V, A>, b: NoInfer<NonNullable<V>> | FieldRef<'ordered' | 'equality', NoInfer<V>, NoInfer<A>>): Filter<A>
+export function eq<V>(a: SessionRef<V>, b: NoInfer<V> | SessionPeer): SessionExpr
+export function eq<V>(a: NoInfer<V> | SessionPeer, b: SessionRef<V>): SessionExpr
 export function eq(a: Operand, b: Operand): Filter
-export function eq(a: Operand, b: Operand): Filter {
+export function eq(a: Operand | SessionRef, b: Operand | SessionRef): RuleTree {
     return made({ eq: sides('eq', a, b) })
 }
 export function ne<V, A extends string>(a: FieldRef<'ordered' | 'equality', V, A>, b: NoInfer<NonNullable<V>> | FieldRef<'ordered' | 'equality', NoInfer<V>, NoInfer<A>>): Filter<A>
+export function ne<V>(a: SessionRef<V>, b: NoInfer<V> | SessionPeer): SessionExpr
+export function ne<V>(a: NoInfer<V> | SessionPeer, b: SessionRef<V>): SessionExpr
 export function ne(a: Operand, b: Operand): Filter
-export function ne(a: Operand, b: Operand): Filter {
+export function ne(a: Operand | SessionRef, b: Operand | SessionRef): RuleTree {
     return made({ ne: sides('ne', a, b) })
 }
 export function lt<V, A extends string>(a: FieldRef<'ordered', V, A>, b: NoInfer<NonNullable<V>> | FieldRef<'ordered', NoInfer<V>, NoInfer<A>>): Filter<A>
@@ -270,15 +308,22 @@ export function gte(a: OrderedOperand, b: OrderedOperand): Filter
 export function gte(a: OrderedOperand, b: OrderedOperand): Filter {
     return made({ gte: sides('gte', a, b) })
 }
-/** All of the expressions are true. An `and` of none is true. */
-export function and<A extends string>(...exprs: Filter<A>[]): Filter<A> {
+/** All of the expressions are true. An `and` of none is true. A `SessionExpr` when a part reads a session value. */
+export function and<A extends string>(...exprs: Filter<A>[]): Filter<A>
+export function and<T extends AnyRuleExpr[]>(...exprs: T): Marked<T[number]>
+export function and(...exprs: RuleTree[]): RuleTree {
     return made({ and: exprs.map((expr) => expression('and', expr)) })
 }
-/** One of the expressions is true. An `or` of none is false. */
-export function or<A extends string>(...exprs: Filter<A>[]): Filter<A> {
+/** One of the expressions is true. An `or` of none is false. A `SessionExpr` when a part reads a session value. */
+export function or<A extends string>(...exprs: Filter<A>[]): Filter<A>
+export function or<T extends AnyRuleExpr[]>(...exprs: T): Marked<T[number]>
+export function or(...exprs: RuleTree[]): RuleTree {
     return made({ or: exprs.map((expr) => expression('or', expr)) })
 }
-export function not<A extends string>(expr: Filter<A>): Filter<A> {
+/** The negation. A `SessionExpr` when the part reads a session value. */
+export function not<A extends string>(expr: Filter<A>): Filter<A>
+export function not<T extends AnyRuleExpr>(expr: T): Marked<T>
+export function not(expr: RuleTree): RuleTree {
     return made({ not: expression('not', expr) })
 }
 
@@ -288,10 +333,19 @@ const IN_LIST_LIMIT = 100
 /**
  * The field equals one of the literals. An empty list is always false. The list cannot hold null: to test for null,
  * use `isNull(x)`. A rule with a null in the list is refused when the schema is compiled, and `toFilterJson` refuses it.
+ *
+ * The first argument is a field of the row, or in a rule a user value (`user.id`, `user.role`) or a session value
+ * (`session.kind`, `session.mfa`): `inList(user.role, ['owner', 'admin'])`. A filter refuses a user value and a session
+ * value.
  */
-export function inList<V, A extends string>(field: FieldRef<'ordered' | 'equality', V, A>, values: readonly NoInfer<V>[]): Filter<A> {
-    if (typeof field !== 'object' || field === null || !madeOperands.has(field) || !('field' in field)) {
-        throw new Error(`${inRule('inList')}the first argument must be a field of the row (not a literal, a user value or a field of the other collection of an exists)`)
+export function inList<V, A extends string>(field: FieldRef<'ordered' | 'equality', V, A>, values: readonly NoInfer<V>[]): Filter<A>
+export function inList(field: UserRef, values: readonly string[]): Filter
+export function inList<V>(field: SessionRef<V>, values: readonly NoInfer<V>[]): SessionExpr
+export function inList(field: FieldRef<'ordered' | 'equality'> | UserRef | SessionRef, values: readonly unknown[]): RuleTree {
+    if (typeof field !== 'object' || field === null || !madeOperands.has(field) || !('field' in field || 'user' in field || 'session' in field)) {
+        throw new Error(
+            `${inRule('inList')}the first argument must be a field of the row, a user value or a session value (not a literal or a field of the other collection of an exists)`
+        )
     }
     if (!Array.isArray(values)) {
         throw new Error(`${inRule('inList')}the second argument must be an array of literals; got ${describeValue(values)}`)
@@ -300,7 +354,7 @@ export function inList<V, A extends string>(field: FieldRef<'ordered' | 'equalit
         throw new Error(`${inRule('inList')}the list has ${values.length} literals; at most ${IN_LIST_LIMIT} are allowed`)
     }
     // `Array.from`, not `.map`: `.map` skips a hole, which JSON would write as null.
-    const list = Array.from(values, (value: unknown): RuleExpr => {
+    const list = Array.from(values, (value: unknown): RuleTree => {
         if (!isLiteral(value)) {
             throw new Error(`${inRule('inList')}a literal must be a string, a finite number, a boolean or null; got ${describeValue(value)}`)
         }
@@ -315,8 +369,9 @@ export function inList<V, A extends string>(field: FieldRef<'ordered' | 'equalit
  * "x is not null".
  */
 export function isNull<A extends string>(x: FieldRef<'ordered' | 'equality', unknown, A>): Filter<A>
+export function isNull(x: SessionRef): SessionExpr
 export function isNull(x: Operand): Filter
-export function isNull(x: Operand): Filter {
+export function isNull(x: Operand | SessionRef): RuleTree {
     return made({ isNull: operand('isNull', x) })
 }
 
@@ -423,6 +478,9 @@ function checkServerOperand(helper: string, item: unknown): void {
     if ('user' in item) {
         throw new Error(`toFilterJson: ${helper} uses a value of the user, which is for rules only; give the value (user.id is a string in server code)`)
     }
+    if ('session' in item) {
+        throw new Error(`toFilterJson: ${helper} uses a value of the session, which is for rules only`)
+    }
     if ('other' in item) {
         throw new Error(`toFilterJson: ${helper} uses a field of the other collection of an exists, which is for rules only`)
     }
@@ -482,6 +540,7 @@ const NULL_PAIR = 'a pair of exists with null has no JSON form'
 
 const FIELD_NAME = /^[a-z][a-z0-9_]*$/
 const USER_KEYS: readonly string[] = ['id', 'role']
+const SESSION_KEYS: readonly string[] = ['mfa', 'kind']
 
 /** For each comparison: its operator, and the operator when the two sides change places. */
 const COMPARISONS: Readonly<Record<string, readonly [string, string]>> = {
@@ -494,7 +553,14 @@ const COMPARISONS: Readonly<Record<string, readonly [string, string]>> = {
 }
 
 /** An operand of a comparison, once its node is checked. */
-type Side = { kind: 'field'; name: string } | { kind: 'user'; key: string } | { kind: 'value'; literal: Literal }
+type Side =
+    | { kind: 'field'; name: string }
+    | { kind: 'user'; key: string }
+    | { kind: 'session'; key: string }
+    | { kind: 'value'; literal: Literal }
+
+/** The rank of an operand for the left side of a comparison: a field, then a user value, then a session value, then a literal. */
+const LEFT_RANK: Readonly<Record<Side['kind'], number>> = { field: 0, user: 1, session: 2, value: 3 }
 
 /** The most parts of one `_and` or `_or`, literals of one `_in`, and pairs of one `_exists` (`MAX_NODES`, `MAX_LITERALS`, `MAX_PAIRS` of the server). */
 const MAX_NODES = 256
@@ -556,9 +622,9 @@ function writeNode(node: unknown, rule: boolean): Json {
         case 'not':
             return writeNot(body, rule)
         case 'in':
-            return writeIn(body, '_in')
+            return writeIn(body, '_in', rule)
         case 'isNull':
-            return writeIsNull(body, true)
+            return writeIsNull(body, true, rule)
         case 'exists':
             if (rule) {
                 return writeExists(body)
@@ -569,7 +635,7 @@ function writeNode(node: unknown, rule: boolean): Json {
             if (operators === undefined) {
                 throw new Error(NOT_VALID)
             }
-            return writeComparison(body, operators[0], operators[1])
+            return writeComparison(body, operators[0], operators[1], rule)
         }
     }
 }
@@ -585,31 +651,33 @@ function writeList(body: unknown, rule: boolean, operator: '_and' | '_or'): Json
 function writeNot(body: unknown, rule: boolean): Json {
     const [key, inner] = nodeOf(body)
     if (key === 'in') {
-        return writeIn(inner, '_nin')
+        return writeIn(inner, '_nin', rule)
     }
     if (key === 'isNull') {
-        return writeIsNull(inner, false)
+        return writeIsNull(inner, false, rule)
     }
     return { _not: writeNode(body, rule) }
 }
 
-/** `_is_null` of a field or a user value; a literal or a condition as its operand has no JSON form. */
-function writeIsNull(body: unknown, isNull: boolean): Json {
-    const side = sideOf(body)
+/** `_is_null` of a field, a user value or (in a rule) a session value; a literal or a condition as its operand has no JSON form. */
+function writeIsNull(body: unknown, isNull: boolean, rule: boolean): Json {
+    const side = sideOf(body, rule)
     if (side.kind === 'value') {
         throw new Error(NOT_VALID)
     }
     return entry(side, '_is_null', isNull)
 }
 
-function writeIn(body: unknown, operator: '_in' | '_nin'): Json {
+function writeIn(body: unknown, operator: '_in' | '_nin', rule: boolean): Json {
     const [left, list] = twoOf(body)
-    const side = sideOf(left)
-    if (side.kind !== 'field') {
+    const side = sideOf(left, rule)
+    // A user or a session value in a list is for a rule (the core's manager roles); a filter refuses a user value before
+    // this (`toFilterJson`, `compileFilter`), and `sideOf` refuses a session value in a filter.
+    if (side.kind === 'value') {
         throw new Error(NOT_VALID)
     }
     const literals = listOf(list, MAX_LITERALS, `an ${operator} list takes at most ${MAX_LITERALS} literals`).map((item) => {
-        const literal = sideOf(item)
+        const literal = sideOf(item, rule)
         if (literal.kind !== 'value') {
             throw new Error(NOT_VALID)
         }
@@ -621,15 +689,18 @@ function writeIn(body: unknown, operator: '_in' | '_nin'): Json {
     return entry(side, operator, literals)
 }
 
-/** A comparison: the field goes left, else the user value; `turned` is the operator when the sides swap. */
-function writeComparison(body: unknown, operator: string, turned: string): Json {
+/**
+ * A comparison: the field goes left, else the user value, else the session value; `turned` is the operator when the
+ * sides swap.
+ */
+function writeComparison(body: unknown, operator: string, turned: string, rule: boolean): Json {
     const [first, second] = twoOf(body)
-    const a = sideOf(first)
-    const b = sideOf(second)
+    const a = sideOf(first, rule)
+    const b = sideOf(second, rule)
     if (a.kind === 'value' && b.kind === 'value') {
         throw new Error(TWO_LITERALS)
     }
-    const keep = a.kind === 'field' || (a.kind === 'user' && b.kind !== 'field')
+    const keep = LEFT_RANK[a.kind] <= LEFT_RANK[b.kind]
     const [left, right, written] = keep ? [a, b, operator] : [b, a, turned]
     if (right.kind === 'value' && right.literal === null) {
         throw new Error(NULL_COMPARISON)
@@ -645,6 +716,8 @@ function entry(left: Side, operator: string, value: unknown): Json {
             return { [left.name]: operators }
         case 'user':
             return { _user: { [left.key]: operators } }
+        case 'session':
+            return { _session: { [left.key]: operators } }
         default:
             throw new Error(NOT_VALID)
     }
@@ -657,19 +730,28 @@ function sideJson(side: Side): unknown {
             return { _field: side.name }
         case 'user':
             return { _user: side.key }
+        case 'session':
+            return { _session: side.key }
         case 'value':
             return side.literal
     }
 }
 
-/** Checks an operand node: a field with a field name, `id` or `role` of the user, or a literal that JSON can carry. */
-function sideOf(node: unknown): Side {
+/**
+ * Checks an operand node: a field with a field name, `id` or `role` of the user, in a rule `mfa` or `kind` of the
+ * session, or a literal that JSON can carry. A filter and a pair of `_exists` have no session value (the server refuses
+ * it).
+ */
+function sideOf(node: unknown, rule: boolean): Side {
     const [key, body] = nodeOf(node)
     if (key === 'field' && typeof body === 'string' && FIELD_NAME.test(body)) {
         return { kind: 'field', name: body }
     }
     if (key === 'user' && typeof body === 'string' && USER_KEYS.includes(body)) {
         return { kind: 'user', key: body }
+    }
+    if (rule && key === 'session' && typeof body === 'string' && SESSION_KEYS.includes(body)) {
+        return { kind: 'session', key: body }
     }
     if (key === 'value' && isLiteral(body)) {
         return { kind: 'value', literal: body }
@@ -687,7 +769,7 @@ function writeExists(body: unknown): Json {
         if (Object.hasOwn(on, name)) {
             throw new Error(`an exists names the field "${name}" of the other collection twice`)
         }
-        const side = sideOf(pair[1])
+        const side = sideOf(pair[1], false)
         if (side.kind === 'value' && side.literal === null) {
             throw new Error(NULL_PAIR)
         }

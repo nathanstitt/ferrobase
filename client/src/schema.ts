@@ -8,19 +8,27 @@
 import { type Expr, FerrobaseError } from './protocol.ts'
 import { type ComparisonOperator, constantOf, foldComparison } from './fold.ts'
 import {
+    and,
+    type AnyRuleExpr,
     describeValue,
     eq,
     type FieldKind,
     type FieldRef,
     type Filter,
+    type FilterExpr,
     HELPERS,
+    inList,
     inRule,
     isMadeExpression,
     made,
     madeOperand,
+    or,
     type OtherRef,
     type RuleExpr,
+    type RuleTree,
     runRule,
+    type SessionKindName,
+    type SessionRef,
     type UserRef,
 } from './filter-core.ts'
 import { type Condition, ruleToWire, toWire } from './wire.ts'
@@ -28,7 +36,22 @@ import { type Condition, ruleToWire, toWire } from './wire.ts'
 // The builder functions of a rule are those of the filter module (`@ferrobase/client/filter` exports them from the same
 // file, filter-core.ts): one implementation, and one brand set.
 export { and, eq, gt, gte, inList, isNull, lt, lte, ne, not, or } from './filter-core.ts'
-export type { FieldKind, FieldRef, Filter, Operand, OrderedOperand, OtherRef, RuleExpr, UserRef } from './filter-core.ts'
+export type {
+    AnyRuleExpr,
+    FieldKind,
+    FieldRef,
+    Filter,
+    FilterExpr,
+    Operand,
+    OrderedOperand,
+    OtherRef,
+    RuleExpr,
+    SessionExpr,
+    SessionKey,
+    SessionKindName,
+    SessionRef,
+    UserRef,
+} from './filter-core.ts'
 
 // ---- The compiled schema (the JSON) ----
 
@@ -99,6 +122,16 @@ function fieldRef(field: string): FieldRef {
 /** The signed-in user: `user.id` is the operand `{ user: 'id' }` and `user.role` is `{ user: 'role' }`. */
 export const user: { readonly id: UserRef; readonly role: UserRef } = Object.freeze({ id: madeOperand({ user: 'id' }), role: madeOperand({ user: 'role' }) })
 
+/**
+ * The session of the signed-in user (spec 1c, section 22a): `session.mfa` is true when the session proved a second
+ * factor (false for an API token, impersonation and server code), and `session.kind` is `user`, `api_token`,
+ * `impersonation` or `server`. A rule can read them; a filter cannot.
+ */
+export const session: { readonly mfa: SessionRef<boolean>; readonly kind: SessionRef<SessionKindName> } = Object.freeze({
+    mfa: madeOperand({ session: 'mfa' as const }),
+    kind: madeOperand({ session: 'kind' as const }),
+})
+
 function containsExists(expr: RuleExpr): boolean {
     if ('exists' in expr) {
         return true
@@ -113,7 +146,7 @@ function containsExists(expr: RuleExpr): boolean {
 }
 
 /** The pairs of the condition of one `exists`, each with the field of the other collection first. */
-function existsPairs(condition: unknown, owner: object): [RuleExpr, RuleExpr][] {
+function existsPairs(condition: unknown, owner: object): [RuleTree, RuleTree][] {
     const fail = (problem: string) => new Error(`${inRule('exists')}${problem}`)
     if (!isMadeExpression(condition)) {
         throw fail(`the condition must be an expression made by eq or and; got ${describeValue(condition)}`)
@@ -125,7 +158,7 @@ function existsPairs(condition: unknown, owner: object): [RuleExpr, RuleExpr][] 
     if (items.length === 0) {
         throw fail('the condition is an empty and; it needs at least one eq')
     }
-    return items.map((item): [RuleExpr, RuleExpr] => {
+    return items.map((item): [RuleTree, RuleTree] => {
         if (!('eq' in item)) {
             throw fail(`the condition must be one eq or an and of eq; found "${Object.keys(item)[0]}"`)
         }
@@ -325,7 +358,7 @@ export type ValueOf<S> = S extends { readonly [specType]: { value: infer V } } ?
 
 /** The typed row of the rules of a collection: `id` and each field as a `FieldRef`. */
 export type RowProxy<F extends FieldMap> = { readonly id: FieldRef<'ordered', string> } & { readonly [K in keyof F]: FieldRef<KindOf<F[K]>, ValueOf<F[K]>> }
-type Rule<F extends FieldMap> = (row: RowProxy<F>) => RuleExpr
+type Rule<F extends FieldMap> = (row: RowProxy<F>) => AnyRuleExpr
 
 /** The rules of one field: who can read it (a user who fails does not get the field) and who can change it. No `exists`. */
 export interface FieldRules<F extends FieldMap> {
@@ -448,7 +481,7 @@ interface RuleWalk extends RuleScope {
  * outside its `exists`; `exists` in a field rule. The types refuse the same where they know the field. The builder
  * functions accept a null literal, because a filter of an aggregate folds it (`compileFilter`).
  */
-function finishRule(walk: RuleWalk, expr: RuleExpr): RuleExpr {
+function finishRule(walk: RuleWalk, expr: RuleTree): RuleTree {
     const fail = (problem: string): never => {
         throw new Error(`collection "${walk.collection}": the ${walk.rule} rule ${problem}`)
     }
@@ -456,8 +489,8 @@ function finishRule(walk: RuleWalk, expr: RuleExpr): RuleExpr {
     if (typeof expr !== 'object' || expr === null) {
         return fail('has a part that is not an expression')
     }
-    const each = (list: readonly RuleExpr[]) => Array.from(list, (item) => finishRule(walk, item))
-    const checkField = (item: RuleExpr, operator: string) => {
+    const each = (list: readonly RuleTree[]) => Array.from(list, (item) => finishRule(walk, item))
+    const checkField = (item: RuleTree, operator: string) => {
         if (typeof item !== 'object' || item === null) {
             fail('has a part that is not an expression')
         }
@@ -482,6 +515,9 @@ function finishRule(walk: RuleWalk, expr: RuleExpr): RuleExpr {
     }
     if ('user' in expr) {
         return { user: expr.user }
+    }
+    if ('session' in expr) {
+        return { session: expr.session }
     }
     if ('value' in expr) {
         return { value: expr.value }
@@ -517,7 +553,7 @@ function finishRule(walk: RuleWalk, expr: RuleExpr): RuleExpr {
         if (name === undefined || otherFields === undefined) {
             return fail('uses exists on a collection that is not in this schema and is not a core collection')
         }
-        const where = Array.from(expr.exists.where, (pair): [RuleExpr, RuleExpr] => {
+        const where = Array.from(expr.exists.where, (pair): [RuleTree, RuleTree] => {
             if (!Array.isArray(pair)) {
                 return fail('has a part that is not an expression')
             }
@@ -532,6 +568,9 @@ function finishRule(walk: RuleWalk, expr: RuleExpr): RuleExpr {
             if ('value' in value && value.value === null) {
                 fail('uses exists: a pair cannot hold a null literal: compare with a field of the row or a user value')
             }
+            if ('session' in value) {
+                fail('uses exists: a pair cannot hold a session value')
+            }
             checkField(value, 'eq')
             return [{ other: otherName }, finishRule(walk, value)]
         })
@@ -543,13 +582,13 @@ function finishRule(walk: RuleWalk, expr: RuleExpr): RuleExpr {
             return fail('has a part that is not an expression')
         }
         // Before `checkField`: `isNull(null)` is refused as a literal operand, not as a comparison with null.
-        if (!('field' in operand) && !('user' in operand)) {
-            fail('uses isNull of a value that is not a field or a user value')
+        if (!('field' in operand) && !('user' in operand) && !('session' in operand)) {
+            fail('uses isNull of a value that is not a field, a user value or a session value')
         }
         checkField(operand, 'isNull')
         return { isNull: finishRule(walk, operand) }
     }
-    const [operator, operands] = Object.entries(expr)[0] as [string, [RuleExpr, RuleExpr]]
+    const [operator, operands] = Object.entries(expr)[0] as [string, [RuleTree, RuleTree]]
     const sides = Array.from(operands)
     for (const item of sides) {
         checkField(item, operator)
@@ -558,10 +597,10 @@ function finishRule(walk: RuleWalk, expr: RuleExpr): RuleExpr {
     if (sides.every((item) => 'value' in item)) {
         fail('compares two literals; compare a field or a value of the user')
     }
-    return { [operator]: sides.map((item) => finishRule(walk, item)) } as RuleExpr
+    return { [operator]: sides.map((item) => finishRule(walk, item)) } as RuleTree
 }
 
-function compileRule(scope: RuleScope, rule: string, fn: ((row: never) => unknown) | undefined, fieldRule: boolean): RuleExpr | null {
+function compileRule(scope: RuleScope, rule: string, fn: ((row: never) => unknown) | undefined, fieldRule: boolean): RuleTree | null {
     if (fn === undefined) {
         return null
     }
@@ -590,7 +629,7 @@ function compileRule(scope: RuleScope, rule: string, fn: ((row: never) => unknow
  * The JSON form of a compiled rule tree (after `finishRule`, so each `exists` has its collection name). A rule that
  * is not given stays null. The error names the collection and the rule; the message of `ruleToWire` holds no literal.
  */
-function wireRule(scope: RuleScope, rule: string, tree: RuleExpr | null): Condition | null {
+function wireRule(scope: RuleScope, rule: string, tree: RuleTree | null): Condition | null {
     if (tree === null) {
         return null
     }
@@ -604,16 +643,16 @@ function wireRule(scope: RuleScope, rule: string, tree: RuleExpr | null): Condit
 
 /** The trees of the field rules of one field, kept beside the JSON form for the checks that read their fields. */
 interface FieldRuleTrees {
-    read: RuleExpr | null
-    write: RuleExpr | null
+    read: RuleTree | null
+    write: RuleTree | null
 }
 
 /** The names of the row's fields that a compiled rule reads, in tree order. */
-function ruleFields(expr: RuleExpr): string[] {
+function ruleFields(expr: RuleTree): string[] {
     if ('field' in expr) {
         return [expr.field]
     }
-    if ('user' in expr || 'value' in expr || 'other' in expr) {
+    if ('user' in expr || 'session' in expr || 'value' in expr || 'other' in expr) {
         return []
     }
     if ('and' in expr) {
@@ -634,7 +673,7 @@ function ruleFields(expr: RuleExpr): string[] {
     if ('exists' in expr) {
         return expr.exists.where.flatMap(([, value]) => ruleFields(value))
     }
-    const [, operands] = Object.entries(expr)[0] as [string, RuleExpr[]]
+    const [, operands] = Object.entries(expr)[0] as [string, RuleTree[]]
     return operands.flatMap(ruleFields)
 }
 
@@ -926,7 +965,7 @@ function filterNodes(expr: Expr): number {
 }
 
 /** One operand of a comparison of a filter: a field of the collection (not json; no ordering of a bool, enum or relation) or a literal. */
-function filterOperand(handle: CollectionHandle, operator: string, item: RuleExpr): Expr {
+function filterOperand(handle: CollectionHandle, operator: string, item: RuleTree): Expr {
     if (typeof item !== 'object' || item === null) {
         throw invalidFilter(`collection "${handle.name}": the filter has a part that is not an expression`)
     }
@@ -951,12 +990,15 @@ function filterOperand(handle: CollectionHandle, operator: string, item: RuleExp
     if ('user' in item) {
         throw unsupportedInFilter(`user.${item.user}`)
     }
+    if ('session' in item) {
+        throw unsupportedInFilter(`session.${item.session}`)
+    }
     throw unsupportedInFilter('a field of another collection')
 }
 
 // `Array.from`, not `.map`: a made expression is not frozen, so a list of it can have a hole, which `.map` keeps.
 // `Array.from` gives `undefined` for it, which is refused as a part that is not an expression.
-function filterCondition(handle: CollectionHandle, expr: RuleExpr, negated = false): Expr {
+function filterCondition(handle: CollectionHandle, expr: RuleTree, negated = false): Expr {
     if (typeof expr !== 'object' || expr === null) {
         throw invalidFilter(`collection "${handle.name}": the filter has a part that is not an expression`)
     }
@@ -986,13 +1028,13 @@ function filterCondition(handle: CollectionHandle, expr: RuleExpr, negated = fal
         }
         // The nulls of the list are dropped, as in the live query (fold.ts, `foldList`). An item that is not a literal
         // stays, so that `toWire` refuses it.
-        const items = Array.from(list, (item: RuleExpr) => filterOperand(handle, 'in', item)).filter((item) => !('value' in item) || item.value !== null)
+        const items = Array.from(list, (item: RuleTree) => filterOperand(handle, 'in', item)).filter((item) => !('value' in item) || item.value !== null)
         return { in: [filterOperand(handle, 'in', field), items] }
     }
-    if ('field' in expr || 'user' in expr || 'value' in expr || 'other' in expr) {
+    if ('field' in expr || 'user' in expr || 'session' in expr || 'value' in expr || 'other' in expr) {
         throw invalidFilter(`collection "${handle.name}": a filter must be a comparison, inList, and, or or not`)
     }
-    const [operator, operands] = Object.entries(expr)[0] as [string, [RuleExpr, RuleExpr]]
+    const [operator, operands] = Object.entries(expr)[0] as [string, [RuleTree, RuleTree]]
     const [a, b] = Array.from(operands, (item) => filterOperand(handle, operator, item))
     if (a === undefined || b === undefined) {
         throw invalidFilter(`collection "${handle.name}": the filter has a part that is not an expression`)
@@ -1021,7 +1063,7 @@ function filterCondition(handle: CollectionHandle, expr: RuleExpr, negated = fal
  * `or` of none. A null of an `inList` is dropped. A field with a read rule is allowed:
  * the server reads a hidden value as null.
  */
-export function compileFilter<C extends CollectionHandle>(handle: C, where: (row: RowRefs<C>) => RuleExpr): Expr {
+export function compileFilter<C extends CollectionHandle>(handle: C, where: (row: RowRefs<C>) => FilterExpr): Expr {
     if (typeof where !== 'function') {
         throw invalidFilter(`collection "${handle.name}": where must be a function that returns an expression made by ${HELPERS}`)
     }
@@ -1111,20 +1153,67 @@ export function defineSchema<const S extends SchemaDefinition>(definitions: S): 
 }
 
 /**
+ * The marker of the manager roles in the compiled core schema. The server replaces the list `[MANAGER_ROLES_MARKER]`
+ * by the roles of its setting `auth.managerRoles`. It cannot be a role: a role matches `[a-z][a-z0-9_]*`.
+ */
+export const MANAGER_ROLES_MARKER = '$managerRoles'
+
+/** The read rule of a private field of `users`: the user of the row, or a manager. */
+function userOrManager(row: { readonly id: FieldRef<'ordered', string> }): RuleExpr {
+    return or(eq(row.id, user.id), inList(user.role, [MANAGER_ROLES_MARKER]))
+}
+
+/**
  * The core collections, which every app has. `core.users` is the collection definition of `users`, for `exists`
- * in an app's rule; in an app's compiled schema it is named `core/users`. A user can read the row of that user;
- * no client can create, update or delete a user: a missing rule denies.
+ * in an app's rule; in an app's compiled schema it is named `core/users`. Each signed-in user reads each row's
+ * `id` and `name`. The other fields are private: the user of the row and a manager read them. No client can
+ * create, update or delete a user: a missing rule denies. The server writes `users` (sign-up, invites, the admin
+ * routes).
  *
  * `role` is the user's role, as a rule sees it in `user.role`. It is text of `[a-z][a-z0-9_]*`, at most 32
  * characters; each app names its own roles, so it is not an enum. The server reads it at `hello`.
+ *
+ * A manager is a user whose role is in the server setting `auth.managerRoles`. The builder cannot know that
+ * setting, so each private field's rule holds `inList(user.role, [MANAGER_ROLES_MARKER])`, and the server puts
+ * the roles in place of the marker at start.
  */
-export const core: { readonly users: CollectionDefinition<{ role: TextSpec<true, true> }, never, never, never> } = Object.freeze({
+export const core: {
+    readonly users: CollectionDefinition<
+        {
+            name: TextSpec<true, true>
+            role: TextSpec<true, true>
+            email: TextSpec<false, false>
+            username: TextSpec<false, false>
+            email_verified: FieldSpec<boolean, true, true, 'equality'>
+            disabled: FieldSpec<boolean, true, true, 'equality'>
+            superuser: FieldSpec<boolean, true, true, 'equality'>
+        },
+        'role' | 'email' | 'username' | 'email_verified' | 'disabled' | 'superuser',
+        never,
+        never
+    >
+} = Object.freeze({
     users: collection({
         fields: {
+            name: text({ required: true, default: '' }),
             role: text({ required: true, default: 'member' }),
+            email: text(),
+            username: text(),
+            email_verified: bool({ required: true, default: false }),
+            disabled: bool({ required: true, default: false }),
+            superuser: bool({ required: true, default: false }),
         },
         rules: {
-            read: (u) => eq(u.id, user.id),
+            // Each signed-in user: an `and` of no parts is true.
+            read: () => and(),
+        },
+        fieldRules: {
+            role: { read: userOrManager },
+            email: { read: userOrManager },
+            username: { read: userOrManager },
+            email_verified: { read: userOrManager },
+            disabled: { read: userOrManager },
+            superuser: { read: userOrManager },
         },
     }),
 })

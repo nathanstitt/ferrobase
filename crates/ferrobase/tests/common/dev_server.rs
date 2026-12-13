@@ -12,7 +12,7 @@ use std::{
 use ferrobase_sync::test_support::HANG_GUARD;
 use serde_json::Value;
 
-use super::common::{EXAMPLE, copy_dir, dev_users, ferrobase};
+use super::common::{EXAMPLE, copy_dir, ferrobase};
 
 /// The fixture app of `ferrobase dev`.
 pub const DEV_FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../e2e/fixture-dev");
@@ -21,7 +21,7 @@ pub const DEV_FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../e2e/fi
 /// `node_modules` has a link to each entry of the example's, and `tailwindcss` of the uniwind fixture of the build crate
 /// (the stylesheet of the fixture has Tailwind). Returns the directory, the app (canonical) and the data directory.
 pub fn dev_copy() -> (tempfile::TempDir, PathBuf, PathBuf) {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = super::dev::private_tempdir();
     let app = dir.path().join("app");
     copy_dir(Path::new(DEV_FIXTURE), &app);
     let modules = app.join("node_modules");
@@ -37,12 +37,9 @@ pub fn dev_copy() -> (tempfile::TempDir, PathBuf, PathBuf) {
     (dir, app, data)
 }
 
-/// `ferrobase dev` of `app` on `data`, port 0, with the insecure flag and the dev users.
+/// `ferrobase dev` of `app` on `data`, port 0. A client signs in as with `serve` (`common::token_for`).
 pub fn dev_command(app: &Path, data: &Path) -> Command {
-    let mut command =
-        ferrobase(&["dev", "--app", app.to_str().unwrap(), "--data", data.to_str().unwrap(), "--port", "0", "--insecure-dev-auth"]);
-    command.args(dev_users());
-    command
+    ferrobase(&["dev", "--app", app.to_str().unwrap(), "--data", data.to_str().unwrap(), "--port", "0"])
 }
 
 /// The lines of stderr, and a signal for each new line.

@@ -151,7 +151,7 @@ impl Server {
     }
 
     fn enqueue_with(&self, name: &str, payload: &str, key: Option<&str>, delay_ms: i64) -> String {
-        let origin = Origin { request_id: "jobs-test".to_string(), caller: None, depth: 0, chain: Vec::new() };
+        let origin = Origin { request_id: "jobs-test".to_string(), caller: None, depth: 0, chain: Vec::new(), mark: None };
         let job = NewJob { name: name.to_string(), payload: payload.to_string(), key: key.map(str::to_string), delay_ms };
         self.db.enqueue_job(&origin, job, None).unwrap()
     }
@@ -956,7 +956,7 @@ async fn a_rerun_create_of_an_id_of_the_run_whose_row_another_writer_made_stays_
     let job = server.enqueue("x", "{}");
     server.idle().await;
     let foreign = ferrobase_data::job_ulid(&job, "w:1:0").unwrap();
-    let bob = ferrobase_data::User { id: test_id("bob").into(), role: "member".into() };
+    let bob = ferrobase_data::test_user(test_id("bob"), "member");
     let op = ferrobase_data::Op::Insert {
         collection: results(),
         row: [("id".to_string(), Value::Text(foreign.clone())), ("name".to_string(), Value::Text("bob-row".to_string()))].into(),
@@ -1035,7 +1035,7 @@ fn other_rows(server: &Server) -> Vec<(String, String)> {
 
 /// Bob writes a row `bob-row` with the id `id` in `collection`.
 fn bob_insert(server: &Server, collection: &str, id: &str) {
-    let bob = ferrobase_data::User { id: test_id("bob").into(), role: "member".into() };
+    let bob = ferrobase_data::test_user(test_id("bob"), "member");
     let op = ferrobase_data::Op::Insert {
         collection: CollectionName::parse(collection).unwrap(),
         row: [("id".to_string(), Value::Text(id.to_string())), ("name".to_string(), Value::Text("bob-row".to_string()))].into(),

@@ -132,7 +132,11 @@ export function transientDelay(attempts: number): number {
 
 export interface QueueDeps {
     storage: QueueStorage
-    scope: QueueScope
+    /**
+     * The scope of the store. A promise while the user is not known yet (an `Auth` reads `lastUserId` after `connect`);
+     * null from it means that no user is known: the store never opens, and the connection stops with `signed_out`.
+     */
+    scope: QueueScope | Promise<QueueScope | null>
     owner: string
     now(): number
     report(error: FerrobaseError): void
@@ -418,8 +422,22 @@ export function createQueue(deps: QueueDeps): QueueCore {
     /** Opens the store and loads it (`start`). */
     async function begin(): Promise<QueueEntry[] | null> {
         let opened: QueueStore
+        const known = await scope
+        if (known === null) {
+            // No user: the connection stops with `signed_out` and reports it; this is no failure of the storage.
+            failed = true
+            return null
+        }
         try {
-            opened = await serial(() => storage.open(scope, owner))
+            const first = await serial(() => storage.open(known, owner))
+            // A sign-out whose delete failed left its mark (`signOut`): the scope goes before any of its entries is
+            // loaded or sent, whoever opens it now.
+            if (await serial(() => first.clearPending())) {
+                await serial(() => first.destroy())
+                opened = await serial(() => storage.open(known, owner))
+            } else {
+                opened = first
+            }
         } catch (error) {
             failed = true
             report(storageError('open its store; writes are refused until a restart', error))
@@ -638,9 +656,18 @@ export function createQueue(deps: QueueDeps): QueueCore {
             // A failure is `queue_storage`, reported as the other failures of the storage are; the next call tries again.
             return started.then(() =>
                 serial(async () => {
+                    const known = await scope
                     // A store that `close` ended (or never opened) is opened again, so that the sign-out deletes the scope.
-                    const target = store ?? (await storage.open(scope, owner))
+                    // With no known user no store was opened, and there is no scope to delete.
+                    const target = store ?? (known === null ? null : await storage.open(known, owner))
+                    if (target === null) {
+                        return
+                    }
                     store = null
+                    // The mark first: when the delete fails, the next open deletes the scope before it loads an entry,
+                    // so no write of this user goes out after the sign-out, whoever signs in next. A mark that fails
+                    // leaves it to the delete; a delete that fails is reported below.
+                    await target.markClear().catch(() => undefined)
                     await target.destroy()
                 }).catch((error: unknown) => {
                     const failure = storageError('delete the store at sign-out', error)

@@ -1,4 +1,5 @@
-//! The clock of `ferrobase test-server` (ruling 27): the system time plus an offset that only grows.
+//! The one shifted clock of the tests (ruling 27): the system time plus an offset that `advance` only grows and `set`
+//! can also lower. `ferrobase test-server` and the binary `ferrobase-test` use it.
 use std::{
     future::Future,
     pin::Pin,
@@ -54,6 +55,16 @@ impl ShiftedClock {
         let before = moved.ok()?;
         self.0.moved.send_replace(before.saturating_add(by));
         Some(self.0.now_ms())
+    }
+
+    /// Sets the clock to `now_ms` (milliseconds since the Unix epoch), also to a time before now: the one move back.
+    /// The tests of auth use it (the route `_test/clock` of the binary `ferrobase-test` moves the clock by a signed
+    /// number); `advance` never goes back. Gives the time now.
+    pub fn set(&self, now_ms: i64) -> i64 {
+        let offset = now_ms.saturating_sub(SystemClock.now_ms());
+        self.0.offset.store(offset, Ordering::SeqCst);
+        self.0.moved.send_replace(offset);
+        self.0.now_ms()
     }
 }
 

@@ -35,7 +35,7 @@ export default function NativeViews() {
         return () => clearTimeout(timer)
     }, [])
     return (
-        <View style={{ flex: 1, paddingTop: 60 }}>
+        <View nativeID="MARKER_NATIVE_VIEWS" style={{ flex: 1, paddingTop: 60 }}>
             <Probe name="switch">
                 <Switch value={on} onValueChange={setOn} />
             </Probe>

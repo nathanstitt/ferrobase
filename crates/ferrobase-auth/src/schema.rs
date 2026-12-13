@@ -1,0 +1,286 @@
+//! The private tables of the auth crate, the triggers on `users`, and the guard of the writer (spec 5.2, 5.5 and 6).
+//!
+//! [`install`] makes each object at each start, after the migrations, and makes a trigger again when it is missing or
+//! its SQL text is not the expected text (ruling R-g): a table rebuild of `users` drops its triggers. The shape check of
+//! the migration tools skips exactly the names of [`PRIVATE_OBJECTS`].
+//!
+//! A private table has no foreign key to `users`. The guard refuses each read of a private table outside the auth scope,
+//! and a foreign key makes SQLite read the child table for each delete of a `users` row: a delete by server code would
+//! then be refused. So the trigger `users_auth_change_delete` deletes the private rows of a user who goes, as the
+//! cascade of spec 5.2 would; its statements pass the guard as statements of a listed trigger.
+use ferrobase_data::{AuthGuard, Database, WriteError};
+use rusqlite::OptionalExtension;
+
+use crate::{AuthError, AuthResult};
+
+/// The `revoked_at` that the trigger `users_auth_change_disabled` writes to each live API token of the user (review 28,
+/// item 2): a trigger has no clock, so the change worker writes the time of its run in place of it. Each check of a
+/// token reads `revoked_at IS NULL`, so the token is refused from the commit of the disable.
+pub const DISABLE_REVOKED: i64 = 0;
+
+/// The private tables of spec 5.2, `_auth_changes` and `_session_seq` included.
+pub const PRIVATE_TABLES: &[&str] = &[
+    "_credentials",
+    "_sessions",
+    "_auth_tokens",
+    "_pending",
+    "_otp",
+    "_totp",
+    "_recovery_codes",
+    "_api_tokens",
+    "_signing_keys",
+    "_oauth_providers",
+    "_oauth_identities",
+    "_oauth_flows",
+    "_auth_events",
+    "_impersonation_commits",
+    "_settings",
+    "_auth_changes",
+    "_session_seq",
+];
+
+/// The tables, each `STRICT`, and their indexes (spec 5.2). Times are milliseconds.
+const TABLES: &str = r#"
+CREATE TABLE IF NOT EXISTS "_credentials" (
+    "user" TEXT PRIMARY KEY NOT NULL, "email" TEXT, "username" TEXT, "password" TEXT, "password_at" INTEGER NOT NULL,
+    "lost_method_at" INTEGER
+) STRICT;
+CREATE UNIQUE INDEX IF NOT EXISTS "_credentials_email" ON "_credentials" ("email");
+CREATE UNIQUE INDEX IF NOT EXISTS "_credentials_username" ON "_credentials" ("username");
+CREATE TABLE IF NOT EXISTS "_sessions" (
+    "id" TEXT PRIMARY KEY NOT NULL, "user" TEXT NOT NULL, "kind" TEXT NOT NULL, "actor" TEXT, "actor_session" TEXT,
+    "method" TEXT NOT NULL, "created_at" INTEGER NOT NULL, "last_used_at" INTEGER NOT NULL, "proved_at" INTEGER NOT NULL,
+    "mfa_at" INTEGER, "refresh_hash" BLOB, "prev_hash" BLOB, "prev_until" INTEGER, "expires_at" INTEGER NOT NULL,
+    "ended_at" INTEGER, "ended_reason" TEXT, "user_agent" TEXT NOT NULL, "ip" TEXT NOT NULL, "grace_pair" BLOB,
+    "tokens_until" INTEGER NOT NULL, "grace_replays" INTEGER NOT NULL DEFAULT 0, "generation" INTEGER NOT NULL DEFAULT 0,
+    "family_key" BLOB, "seq" INTEGER NOT NULL
+) STRICT;
+CREATE UNIQUE INDEX IF NOT EXISTS "_sessions_refresh_hash" ON "_sessions" ("refresh_hash");
+CREATE INDEX IF NOT EXISTS "_sessions_prev_hash" ON "_sessions" ("prev_hash");
+CREATE INDEX IF NOT EXISTS "_sessions_user_ended_at" ON "_sessions" ("user", "ended_at");
+CREATE INDEX IF NOT EXISTS "_sessions_ended_at" ON "_sessions" ("ended_at");
+CREATE INDEX IF NOT EXISTS "_sessions_actor_session" ON "_sessions" ("actor_session");
+CREATE INDEX IF NOT EXISTS "_sessions_grace_pair" ON "_sessions" ("prev_until") WHERE "grace_pair" IS NOT NULL;
+CREATE TABLE IF NOT EXISTS "_auth_tokens" (
+    "hash" BLOB PRIMARY KEY NOT NULL, "kind" TEXT NOT NULL, "user" TEXT NOT NULL, "sent_to" TEXT NOT NULL, "new_email" TEXT,
+    "created_by" TEXT, "created_at" INTEGER NOT NULL, "expires_at" INTEGER NOT NULL
+) STRICT;
+CREATE UNIQUE INDEX IF NOT EXISTS "_auth_tokens_user_kind" ON "_auth_tokens" ("user", "kind");
+CREATE INDEX IF NOT EXISTS "_auth_tokens_expires_at" ON "_auth_tokens" ("expires_at");
+CREATE TABLE IF NOT EXISTS "_pending" (
+    "hash" BLOB PRIMARY KEY NOT NULL, "user" TEXT NOT NULL, "purpose" TEXT NOT NULL, "method" TEXT NOT NULL,
+    "tries" INTEGER NOT NULL, "secret" BLOB, "created_at" INTEGER NOT NULL, "expires_at" INTEGER NOT NULL
+) STRICT;
+CREATE INDEX IF NOT EXISTS "_pending_user" ON "_pending" ("user");
+CREATE INDEX IF NOT EXISTS "_pending_expires_at" ON "_pending" ("expires_at");
+CREATE TABLE IF NOT EXISTS "_otp" (
+    "id" TEXT PRIMARY KEY NOT NULL, "user" TEXT, "code_mac" BLOB NOT NULL, "tries" INTEGER NOT NULL,
+    "name_key" BLOB NOT NULL, "known" INTEGER NOT NULL, "expires_at" INTEGER NOT NULL
+) STRICT;
+CREATE UNIQUE INDEX IF NOT EXISTS "_otp_user" ON "_otp" ("user");
+CREATE INDEX IF NOT EXISTS "_otp_expires_at" ON "_otp" ("expires_at");
+CREATE TABLE IF NOT EXISTS "_totp" (
+    "user" TEXT PRIMARY KEY NOT NULL, "secret" BLOB NOT NULL, "last_step" INTEGER, "confirmed_at" INTEGER,
+    "tries" INTEGER NOT NULL DEFAULT 0, "tries_since" INTEGER, "expires_at" INTEGER
+) STRICT;
+CREATE TABLE IF NOT EXISTS "_recovery_codes" (
+    "user" TEXT NOT NULL, "idx" INTEGER NOT NULL CHECK ("idx" BETWEEN 0 AND 9), "hash" TEXT NOT NULL, "used_at" INTEGER,
+    PRIMARY KEY ("user", "idx")
+) STRICT;
+CREATE TABLE IF NOT EXISTS "_api_tokens" (
+    "id" TEXT PRIMARY KEY NOT NULL, "user" TEXT NOT NULL, "kind" TEXT NOT NULL, "name" TEXT NOT NULL, "hash" BLOB NOT NULL,
+    "scopes" TEXT NOT NULL, "created_at" INTEGER NOT NULL, "expires_at" INTEGER, "last_used_at" INTEGER, "revoked_at" INTEGER
+) STRICT;
+CREATE INDEX IF NOT EXISTS "_api_tokens_user" ON "_api_tokens" ("user");
+CREATE TABLE IF NOT EXISTS "_signing_keys" (
+    "kid" TEXT PRIMARY KEY NOT NULL, "public" BLOB NOT NULL, "secret" BLOB, "created_at" INTEGER NOT NULL, "retired_at" INTEGER
+) STRICT;
+CREATE TABLE IF NOT EXISTS "_oauth_providers" (
+    "id" TEXT PRIMARY KEY NOT NULL, "kind" TEXT NOT NULL, "name" TEXT NOT NULL, "issuer" TEXT NOT NULL, "client_id" TEXT NOT NULL,
+    "client_secret" BLOB, "apple" TEXT, "scopes" TEXT NOT NULL, "enabled" INTEGER NOT NULL, "updated_at" INTEGER NOT NULL
+) STRICT;
+CREATE TABLE IF NOT EXISTS "_oauth_identities" (
+    "issuer" TEXT NOT NULL, "subject" TEXT NOT NULL, "provider" TEXT NOT NULL, "user" TEXT NOT NULL, "created_at" INTEGER NOT NULL,
+    PRIMARY KEY ("issuer", "subject")
+) STRICT;
+CREATE INDEX IF NOT EXISTS "_oauth_identities_user" ON "_oauth_identities" ("user");
+CREATE TABLE IF NOT EXISTS "_oauth_flows" (
+    "state_hash" BLOB PRIMARY KEY NOT NULL, "provider" TEXT NOT NULL, "purpose" TEXT NOT NULL, "user" TEXT, "invite_hash" BLOB,
+    "nonce" TEXT NOT NULL, "verifier" BLOB NOT NULL, "browser_hash" BLOB, "client_challenge" TEXT NOT NULL,
+    "native" INTEGER NOT NULL CHECK ("native" IN (0, 1)), "code_hash" BLOB, "result" TEXT, "expires_at" INTEGER NOT NULL
+) STRICT;
+CREATE UNIQUE INDEX IF NOT EXISTS "_oauth_flows_code_hash" ON "_oauth_flows" ("code_hash");
+CREATE INDEX IF NOT EXISTS "_oauth_flows_expires_at" ON "_oauth_flows" ("expires_at");
+CREATE TABLE IF NOT EXISTS "_auth_events" (
+    "id" INTEGER PRIMARY KEY, "at" INTEGER NOT NULL, "event" TEXT NOT NULL, "user" TEXT, "actor" TEXT, "session" TEXT,
+    "api_token" TEXT, "ip" TEXT NOT NULL, "user_agent" TEXT NOT NULL, "detail" TEXT NOT NULL
+) STRICT;
+CREATE INDEX IF NOT EXISTS "_auth_events_user_at" ON "_auth_events" ("user", "at");
+CREATE INDEX IF NOT EXISTS "_auth_events_at" ON "_auth_events" ("at");
+CREATE TABLE IF NOT EXISTS "_impersonation_commits" (
+    "seq" INTEGER PRIMARY KEY NOT NULL, "session" TEXT NOT NULL, "actor" TEXT NOT NULL, "user" TEXT NOT NULL, "at" INTEGER NOT NULL
+) STRICT;
+CREATE INDEX IF NOT EXISTS "_impersonation_commits_session" ON "_impersonation_commits" ("session");
+CREATE TABLE IF NOT EXISTS "_settings" (
+    "key" TEXT PRIMARY KEY NOT NULL, "value" TEXT NOT NULL, "updated_at" INTEGER NOT NULL, "updated_by" TEXT
+) STRICT;
+CREATE TABLE IF NOT EXISTS "_auth_changes" ("n" INTEGER PRIMARY KEY, "user" TEXT NOT NULL, "kind" TEXT NOT NULL, "upto" INTEGER) STRICT;
+CREATE TABLE IF NOT EXISTS "_session_seq" ("one" INTEGER PRIMARY KEY NOT NULL CHECK ("one" = 1), "last" INTEGER NOT NULL) STRICT;
+INSERT OR IGNORE INTO "_session_seq" ("one", "last") VALUES (1, 0);
+"#;
+
+/// Each trigger on `users`: its name and the text that SQLite keeps for it (the text of `CREATE TRIGGER` with no
+/// `IF NOT EXISTS` and no `;`). The texts are fixed: no value is formatted in.
+pub const TRIGGERS: &[(&str, &str)] = &[
+    (
+        "users_last_superuser_update",
+        r#"CREATE TRIGGER "users_last_superuser_update" BEFORE UPDATE OF "superuser", "disabled" ON "users"
+WHEN OLD."superuser" = 1 AND OLD."disabled" = 0 AND (NEW."superuser" = 0 OR NEW."disabled" = 1)
+ AND NOT EXISTS (SELECT 1 FROM "users" WHERE "superuser" = 1 AND "disabled" = 0 AND "id" IS NOT OLD."id")
+BEGIN SELECT RAISE(ABORT, 'last_superuser'); END"#,
+    ),
+    (
+        "users_last_superuser_delete",
+        r#"CREATE TRIGGER "users_last_superuser_delete" BEFORE DELETE ON "users"
+WHEN OLD."superuser" = 1 AND OLD."disabled" = 0
+ AND NOT EXISTS (SELECT 1 FROM "users" WHERE "superuser" = 1 AND "disabled" = 0 AND "id" IS NOT OLD."id")
+BEGIN SELECT RAISE(ABORT, 'last_superuser'); END"#,
+    ),
+    (
+        "users_auth_columns_insert",
+        r#"CREATE TRIGGER "users_auth_columns_insert" BEFORE INSERT ON "users"
+WHEN (NEW."superuser" = 1 OR NEW."disabled" = 1 OR NEW."email" IS NOT NULL) AND ferrobase_auth_scope() = 0
+BEGIN SELECT RAISE(ABORT, 'auth_column'); END"#,
+    ),
+    (
+        "users_auth_change_role",
+        r#"CREATE TRIGGER "users_auth_change_role" AFTER UPDATE OF "role" ON "users" WHEN OLD."role" IS NOT NEW."role"
+BEGIN INSERT INTO "_auth_changes" ("user", "kind") VALUES (OLD."id", 'role'); END"#,
+    ),
+    (
+        // A disable on each path also ends each open mail token and the live OTP code of the user (review 22, item 1;
+        // the ruling after Task 27), and revokes each API token of the user (review 28, item 2), so a re-enable does not
+        // bring them back. A trigger has no clock: `revoked_at` is `DISABLE_REVOKED` until the change worker writes the
+        // time of its run.
+        "users_auth_change_disabled",
+        r#"CREATE TRIGGER "users_auth_change_disabled" AFTER UPDATE OF "disabled" ON "users" WHEN OLD."disabled" = 0 AND NEW."disabled" = 1
+BEGIN
+ INSERT INTO "_auth_changes" ("user", "kind", "upto") VALUES (OLD."id", 'disabled', (SELECT "last" FROM "_session_seq" WHERE "one" = 1));
+ DELETE FROM "_auth_tokens" WHERE "user" = OLD."id";
+ DELETE FROM "_otp" WHERE "user" = OLD."id";
+ UPDATE "_api_tokens" SET "revoked_at" = 0 WHERE "user" = OLD."id" AND "revoked_at" IS NULL;
+END"#,
+    ),
+    (
+        "users_auth_change_superuser",
+        r#"CREATE TRIGGER "users_auth_change_superuser" AFTER UPDATE OF "superuser" ON "users" WHEN OLD."superuser" = 1 AND NEW."superuser" = 0
+BEGIN INSERT INTO "_auth_changes" ("user", "kind") VALUES (OLD."id", 'superuser_removed'); END"#,
+    ),
+    // The private rows of the user go too: the "cascade" of spec 5.2 (see the module documentation).
+    (
+        "users_auth_change_delete",
+        r#"CREATE TRIGGER "users_auth_change_delete" AFTER DELETE ON "users"
+BEGIN
+ INSERT INTO "_auth_changes" ("user", "kind") VALUES (OLD."id", 'deleted');
+ DELETE FROM "_credentials" WHERE "user" = OLD."id";
+ DELETE FROM "_auth_tokens" WHERE "user" = OLD."id";
+ DELETE FROM "_pending" WHERE "user" = OLD."id";
+ DELETE FROM "_otp" WHERE "user" = OLD."id";
+ DELETE FROM "_totp" WHERE "user" = OLD."id";
+ DELETE FROM "_recovery_codes" WHERE "user" = OLD."id";
+ DELETE FROM "_api_tokens" WHERE "user" = OLD."id";
+ DELETE FROM "_oauth_identities" WHERE "user" = OLD."id";
+ UPDATE "_sessions" SET "refresh_hash" = NULL, "prev_hash" = NULL, "prev_until" = NULL, "grace_pair" = NULL,
+ "family_key" = NULL WHERE "user" = OLD."id";
+END"#,
+    ),
+];
+
+/// The names of the triggers on `users` that [`install`] makes (ruling R-g); the names of [`TRIGGERS`].
+pub const PRIVATE_OBJECTS: &[&str] = &[
+    "users_last_superuser_update",
+    "users_last_superuser_delete",
+    "users_auth_columns_insert",
+    "users_auth_change_role",
+    "users_auth_change_disabled",
+    "users_auth_change_superuser",
+    "users_auth_change_delete",
+];
+
+/// The guard of the writer and the readers (spec 5.5).
+pub const AUTH_GUARD: AuthGuard = AuthGuard {
+    private_tables: PRIVATE_TABLES,
+    users_columns: &["superuser", "disabled", "email"],
+    changes_table: "_auth_changes",
+    marks_table: "_impersonation_commits",
+    triggers: PRIVATE_OBJECTS,
+};
+
+/// Drops each trigger on a private table: `install` makes none, so a migration made it, and it would run with the rights
+/// of each auth write (review 8, item 5). The log names each. A name that is not plain text (`[A-Za-z0-9_]`) is not
+/// put into SQL text: the start stops and names it.
+fn drop_unlisted_triggers(tx: &rusqlite::Transaction<'_>) -> Result<(), WriteError> {
+    let found: Vec<(String, String)> = tx
+        .prepare("SELECT name, tbl_name FROM sqlite_schema WHERE type = 'trigger'")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    for (name, table) in found {
+        if !PRIVATE_TABLES.iter().any(|private| private.eq_ignore_ascii_case(&table)) {
+            continue;
+        }
+        if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+            return Err(WriteError::Storage(format!(
+                "the database has a trigger {name:?} on the private table {table}; drop it with a migration"
+            )));
+        }
+        tracing::warn!(trigger = %name, table = %table, "dropped a trigger on a private auth table: auth makes none");
+        // The name is plain text (checked above).
+        tx.execute_batch(&format!("DROP TRIGGER \"{name}\""))?;
+    }
+    Ok(())
+}
+
+/// Makes the private tables, their indexes and the triggers on `users`, makes again each trigger that is missing or
+/// changed, and then sets the guard. All of it is one system write with no op: it makes no commit number. A second call
+/// changes nothing.
+///
+/// # Errors
+///
+/// `storage` on a database error.
+pub fn install(db: &Database) -> AuthResult<()> {
+    db.system_write(Vec::new(), |tx| {
+        // An object that is not a trigger and has a listed name (a view) would read the private tables as the trigger:
+        // the guard takes a statement's accessor by its name (review of Task 6, item 2). SQLite's names ignore ASCII case,
+        // so each look-up by name does too (review of Task 7, item 2).
+        let mut other = tx.prepare("SELECT type, name FROM sqlite_schema WHERE type <> 'trigger' AND name = ?1 COLLATE NOCASE")?;
+        for name in PRIVATE_OBJECTS {
+            let found: Option<(String, String)> = other.query_row([name], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+            if let Some((kind, name)) = found {
+                return Err(WriteError::Storage(format!(
+                    "the database has a {kind} named {name}, the name of an auth trigger on users; drop it with a migration"
+                )));
+            }
+        }
+        drop(other);
+        tx.execute_batch(TABLES)?;
+        drop_unlisted_triggers(tx)?;
+        for (name, text) in TRIGGERS {
+            let stored: Option<Option<String>> = tx
+                .query_row("SELECT sql FROM sqlite_schema WHERE type = 'trigger' AND name = ?1 COLLATE NOCASE", [name], |r| r.get(0))
+                .optional()?;
+            match stored {
+                Some(Some(sql)) if sql == *text => continue,
+                Some(_) => {
+                    tracing::warn!(trigger = name, "an auth trigger on users has another text; it is made again");
+                    // The name is a constant of this module.
+                    tx.execute_batch(&format!("DROP TRIGGER \"{name}\""))?;
+                }
+                None => {}
+            }
+            tx.execute_batch(text)?;
+        }
+        Ok::<(), WriteError>(())
+    })
+    .map_err(|error| AuthError::storage(format!("the auth tables cannot be made: {error}")))?;
+    db.guard_auth(AUTH_GUARD).map_err(|error| AuthError::storage(format!("the auth guard cannot be set: {error}")))
+}

@@ -58,7 +58,7 @@ fn hidden() -> CollectionName {
 }
 
 fn member(name: &str) -> User {
-    User { id: test_id(name).into(), role: "member".into() }
+    ferrobase_data::test_user(test_id(name), "member")
 }
 
 fn alice() -> User {

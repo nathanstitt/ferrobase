@@ -4,10 +4,11 @@ use std::time::{Duration, Instant};
 
 use ferrobase_data::UserId;
 use ferrobase_sync::{
+    auth::{CLOSE_AUTH, CLOSE_SESSION_ENDED, Sockets},
     limits::{AllowedOrigin, HubConfig, Limits, MAX_SEARCH_SUBSCRIPTIONS, OriginError, PRE_HELLO_TIMEOUT},
     protocol::MAX_ID_BYTES,
-    server::{CLOSE_FRAME_TOO_LARGE, CLOSE_IDLE, CLOSE_TRY_AGAIN, CLOSE_UNKNOWN_USER, CLOSE_UNSUPPORTED_PROTOCOL},
-    test_support::{Client, TestServer, start_with_config, test_id},
+    server::{CLOSE_FRAME_TOO_LARGE, CLOSE_IDLE, CLOSE_TRY_AGAIN, CLOSE_UNSUPPORTED_PROTOCOL},
+    test_support::{Client, TestAuthenticator, TestServer, start_with_config, test_id},
 };
 use serde_json::{Value, json};
 
@@ -21,6 +22,11 @@ const SCHEMA: &str = r#"{
         }
     }
 }"#;
+
+/// The token of the test user `name` ([`TestAuthenticator::token`]).
+fn token(name: &str) -> String {
+    TestAuthenticator::token(&test_id(name))
+}
 
 fn config(limits: Limits) -> HubConfig {
     HubConfig { limits, ..HubConfig::default() }
@@ -128,6 +134,26 @@ async fn a_configured_origin_is_let_in_and_a_look_alike_is_not() {
     assert_eq!(status(None).await, Ok(()));
 }
 
+/// With `local_origins` off (the sync socket of `ferrobase dev`), only the listed origins are let in: a loopback name
+/// with another port is not.
+#[tokio::test]
+async fn with_no_local_origins_only_the_listed_origins_are_let_in() {
+    let listed = ["http://localhost:4320", "http://10.0.2.2:4320"].map(|origin| AllowedOrigin::parse(origin).unwrap());
+    let config = HubConfig { allowed_origins: listed.to_vec(), local_origins: false, ..HubConfig::default() };
+    let server = start_with_config(SCHEMA, config).await;
+    let status = |origin: Option<&str>| {
+        let origin = origin.map(str::to_string);
+        async move { Client::try_connect_raw(server.port, origin.as_deref()).await.map(|_| ()) }
+    };
+    assert_eq!(status(Some("http://localhost:4320")).await, Ok(()));
+    assert_eq!(status(Some("http://10.0.2.2:4320")).await, Ok(()));
+    for refused in ["http://localhost:4200", "http://127.0.0.1:4320", "http://[::1]:4320", "http://localhost"] {
+        assert_eq!(status(Some(refused)).await, Err(403), "{refused}");
+    }
+    assert_eq!(status(None).await, Ok(()));
+    assert!(HubConfig::default().local_origins, "the default keeps the local origins");
+}
+
 // ---- ready ----
 
 #[test]
@@ -227,7 +253,7 @@ async fn the_connection_of_a_user_over_the_limit_gets_an_error_and_1013_and_anot
     let alice_id = UserId::from(test_id("alice"));
     assert_eq!(server.hub.user_connections(&alice_id), 3);
     let mut fourth = Client::connect_raw(server.port).await;
-    fourth.send(json!({"t": "hello", "protocol": 6, "userId": test_id("alice")})).await;
+    fourth.send(json!({"t": "hello", "protocol": 6, "token": token("alice")})).await;
     let refusal = fourth.next().await;
     assert_eq!((refusal["t"].as_str(), refusal["code"].as_str()), (Some("error"), Some("too_many_connections")), "{refusal}");
     assert_eq!(fourth.read_close().await.map(|(code, _)| code), Some(CLOSE_TRY_AGAIN));
@@ -279,17 +305,17 @@ async fn a_client_that_read_its_close_frame_connects_again_at_once_at_the_edge_o
     let mut alice = Client::connect(server.port, &test_id("alice")).await;
     // The refused socket is the second of two places.
     let mut refused = Client::connect_raw(server.port).await;
-    refused.send(json!({"t": "hello", "protocol": 6, "userId": test_id("alice")})).await;
+    refused.send(json!({"t": "hello", "protocol": 6, "token": token("alice")})).await;
     assert_eq!(refused.next().await["code"], "too_many_connections");
     assert_eq!(refused.read_close().await.map(|(code, _)| code), Some(CLOSE_TRY_AGAIN));
     let mut bob = Client::try_connect_raw(server.port, None).await.expect("the refused socket held its place after its close frame");
-    bob.send(json!({"t": "hello", "protocol": 6, "userId": test_id("bob")})).await;
+    bob.send(json!({"t": "hello", "protocol": 6, "token": token("bob")})).await;
     assert_eq!(bob.next().await["t"], "ready");
     // Both limits are full now. The server closes alice's connection; alice connects again at once.
     alice.send_text("x".repeat(4097)).await;
     assert_eq!(alice.read_close().await.map(|(code, _)| code), Some(CLOSE_FRAME_TOO_LARGE));
     let mut again = Client::try_connect_raw(server.port, None).await.expect("the closed socket held its place after its close frame");
-    again.send(json!({"t": "hello", "protocol": 6, "userId": test_id("alice")})).await;
+    again.send(json!({"t": "hello", "protocol": 6, "token": token("alice")})).await;
     assert_eq!(again.next().await["t"], "ready", "the closed connection held alice's place after its close frame");
 }
 
@@ -316,14 +342,14 @@ async fn every_way_out_of_a_connection_gives_its_places_back_exactly_once() {
     let counts = || (hub.open_sockets(), hub.user_connections(&alice_id), hub.connection_count());
     let closes = hub.hold_closes().await;
     let ends = hub.hold_task_ends().await;
-    let hello = |user: &str, protocol: u32| json!({"t": "hello", "protocol": protocol, "userId": user});
+    let hello = |token: &str, protocol: u32| json!({"t": "hello", "protocol": protocol, "token": token});
     let all_gone =
         |hub: &ferrobase_sync::server::Hub| hub.open_sockets() == 0 && hub.user_connections(&alice_id) == 0 && hub.connection_count() == 0;
     for round in 0..ROUNDS {
         // A refused hello (the user's limit), then a frame over the limit after hello.
         let mut holder = Client::connect(server.port, &test_id("alice")).await;
         let mut refused = Client::connect_raw(server.port).await;
-        refused.send(hello(&test_id("alice"), 6)).await;
+        refused.send(hello(&token("alice"), 6)).await;
         assert_eq!(refused.next().await["code"], "too_many_connections");
         assert_eq!(refused.read_close().await.map(|(code, _)| code), Some(CLOSE_TRY_AGAIN));
         assert_eq!(counts(), (1, 1, 1), "round {round}: a refused hello");
@@ -335,11 +361,12 @@ async fn every_way_out_of_a_connection_gives_its_places_back_exactly_once() {
         raw.send_text("x".repeat(4097)).await;
         assert_eq!(raw.read_close().await.map(|(code, _)| code), Some(CLOSE_FRAME_TOO_LARGE));
         assert_eq!(counts(), (0, 0, 0), "round {round}: a frame over the limit before hello");
-        // The refusals of a hello: a protocol that the server does not speak, an unknown user, an id that is no ULID.
+        // The refusals of a hello: a protocol that the server does not speak, the token of an unknown user, a token that
+        // the authenticator cannot read.
         for (hello, code, close) in [
-            (hello(&test_id("alice"), 999), "unsupported_protocol", CLOSE_UNSUPPORTED_PROTOCOL),
-            (hello(&test_id("nobody"), 6), "unknown_user", CLOSE_UNKNOWN_USER),
-            (hello("not-a-ulid", 6), "invalid_message", CLOSE_UNKNOWN_USER),
+            (hello(&token("alice"), 999), "unsupported_protocol", CLOSE_UNSUPPORTED_PROTOCOL),
+            (hello(&token("nobody"), 6), "invalid_token", CLOSE_AUTH),
+            (hello("not-a-token", 6), "invalid_token", CLOSE_AUTH),
         ] {
             let mut raw = Client::connect_raw(server.port).await;
             raw.send(hello).await;
@@ -365,7 +392,7 @@ async fn every_way_out_of_a_connection_gives_its_places_back_exactly_once() {
     slow.send(json!({"t": "sub", "id": "s1", "collection": "notes/notes", "where": null})).await;
     // The pong comes after the server read the `sub`, which waits for its permit now and makes the task busy.
     assert_eq!(slow.next_ping().await, json!({"t": "pong"}));
-    let alice = ferrobase_data::User { id: test_id("alice").into(), role: "member".into() };
+    let alice = ferrobase_data::test_user(test_id("alice"), "member");
     for index in 0..3 {
         let row = json!({"id": test_id(&format!("n{index}")), "title": "t"});
         server.write_as(&alice, json!([{"op": "insert", "collection": "notes/notes", "row": row}])).unwrap();
@@ -431,6 +458,31 @@ async fn a_close_past_the_closing_budget_drops_the_socket_at_once() {
     drop(closes);
     drop(first);
     hub.until("the first socket ends its drain", |hub| hub.live_tasks() == 0).await;
+    assert_eq!(hub.closing_sockets(), 0);
+}
+
+/// A frame of the client that comes after the server's close frame does not lose that close frame (the close handshake
+/// of RFC 6455, section 7.1.1). A socket that is dropped with an unread byte ends with a reset (RST), and a reset can
+/// erase the close frame before the client reads it. So the server reads after its close frame until the client's
+/// close frame or the end of the socket, and drops the socket only then. Held step: the task waits just after its close
+/// frame while the client sends a `ping`, so the `ping` always comes after the close frame.
+#[tokio::test]
+async fn a_ping_after_the_close_frame_does_not_lose_the_close_frame() {
+    let server = serve(Limits::default()).await;
+    let hub = &server.hub;
+    let alice = test_id("alice");
+    let mut client = Client::connect(server.port, &alice).await;
+    let closes = hub.hold_closes().await;
+    Sockets::end_user(hub.as_ref(), &UserId::from(alice.clone()));
+    hub.until("the task sent its close frame", |hub| hub.held_closes() == 1).await;
+    client.send(json!({"t": "ping"})).await;
+    drop(closes);
+    // The task reads the ping after its close frame, or (with no handshake) drops the socket with the ping unread.
+    hub.until("the task read the ping or ended", |hub| hub.frames_read_after_close() >= 1 || hub.live_tasks() == 0).await;
+    assert_eq!(hub.live_tasks(), 1, "the server dropped the socket before the client's close frame");
+    assert_eq!(client.read_close().await.map(|(code, _)| code), Some(CLOSE_SESSION_ENDED), "the close frame is lost");
+    // The client's answer to the close frame ends the handshake, and the server drops the socket.
+    hub.until("the task ends after the client's close frame", |hub| hub.live_tasks() == 0).await;
     assert_eq!(hub.closing_sockets(), 0);
 }
 
@@ -590,13 +642,13 @@ async fn a_socket_with_no_valid_hello_is_closed_after_the_pre_hello_time_also_wh
 }
 
 #[tokio::test]
-async fn an_unknown_user_gets_the_error_and_then_close_4002_at_once() {
+async fn an_invalid_token_gets_the_error_and_then_close_4002_at_once() {
     // The pre-hello time and the idle time are long: the close comes from the refusal.
     let server = serve(Limits::default()).await;
     let mut refused = Client::connect_raw(server.port).await;
-    refused.send(json!({"t": "hello", "protocol": 6, "userId": test_id("nobody")})).await;
-    assert_eq!(refused.next().await["code"], "unknown_user");
-    assert_eq!(refused.read_close().await, Some((CLOSE_UNKNOWN_USER, "unknown_user".to_string())));
+    refused.send(json!({"t": "hello", "protocol": 6, "token": token("nobody")})).await;
+    assert_eq!(refused.next().await["code"], "invalid_token");
+    assert_eq!(refused.read_close().await, Some((CLOSE_AUTH, "invalid_token".to_string())));
     until("the socket is gone", || server.hub.open_sockets() == 0).await;
 }
 
@@ -613,7 +665,7 @@ async fn before_hello_every_message_takes_a_token_also_ping_and_unsub() {
     }
     client.send(json!({"t": "ping"})).await;
     client.send(json!({"t": "unsub", "id": "s3"})).await;
-    client.send(json!({"t": "hello", "protocol": 6, "userId": test_id("alice")})).await;
+    client.send(json!({"t": "hello", "protocol": 6, "token": token("alice")})).await;
     for _ in 0..3 {
         assert_eq!(client.next().await["code"], "rate_limited");
     }
@@ -675,7 +727,7 @@ async fn a_client_that_falls_behind_is_closed_with_1013_and_its_queue_is_bounded
     let held = server.hub.hold_sub_permits().await;
     slow.send(json!({"t": "sub", "id": "s1", "collection": "notes/notes", "where": null})).await;
     until("the sub waits", || server.hub.sub_queries().waiting == 1).await;
-    let alice = ferrobase_data::User { id: test_id("alice").into(), role: "member".into() };
+    let alice = ferrobase_data::test_user(test_id("alice"), "member");
     for index in 0..=BUFFER {
         server
             .write_as(

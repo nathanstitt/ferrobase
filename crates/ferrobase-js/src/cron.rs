@@ -193,7 +193,7 @@ impl Inner {
                 tracing::debug!(%error, "no random bytes for the request id of a scheduled run");
             }
         });
-        Origin { request_id, caller: None, depth: 0, chain: Vec::new() }
+        Origin { request_id, caller: None, depth: 0, chain: Vec::new(), mark: None }
     }
 
     /// Fires each schedule that is due. Gives true when a write failed.

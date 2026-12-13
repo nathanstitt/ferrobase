@@ -44,7 +44,7 @@ pub(crate) fn refresh_runtime(app: &Path) -> Result<Option<PathBuf>, BuildError>
 /// The canonical `runtime.js` of the package `package` (the export `./runtime` of `react-refresh`), if it and its
 /// development build (which the refresh script holds) are files. A package with no development build is no refresh
 /// runtime: the dev build warns `fast_refresh_unavailable` and runs without Fast Refresh (review 30).
-fn runtime_file(package: &Path) -> Result<Option<PathBuf>, BuildError> {
+pub(crate) fn runtime_file(package: &Path) -> Result<Option<PathBuf>, BuildError> {
     let Some(found) = existing_file(&package.join("runtime.js"))? else { return Ok(None) };
     let development = found.parent().unwrap_or(Path::new("")).join(DEVELOPMENT);
     Ok(existing_file(&development)?.map(|_| found))

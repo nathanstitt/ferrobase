@@ -1,0 +1,31 @@
+# The flow server of e2e-native/run-dev.sh, in three parts.
+# before: open the dev lab: no notes.
+# reloaded: the backend started again (the app loads again): the lab has no notes still.
+# second: a second client wrote one note: the lab shows it; its own add makes two; the step's mark.
+appId: ${APP_ID}
+---
+- runFlow:
+    when:
+      true: ${STEP == "before"}
+    commands:
+      - tapOn:
+          id: "go-dev"
+      - assertVisible: "Dev lab"
+      - assertVisible: "notes:0"
+- runFlow:
+    when:
+      true: ${STEP == "reloaded"}
+    commands:
+      - tapOn:
+          id: "go-dev"
+      - assertVisible: "Dev lab"
+      - assertVisible: "notes:0"
+- runFlow:
+    when:
+      true: ${STEP == "second"}
+    commands:
+      - assertVisible: "notes:1"
+      - tapOn:
+          id: "dev-add-note"
+      - assertVisible: "notes:2"
+      - runFlow: mark.yaml

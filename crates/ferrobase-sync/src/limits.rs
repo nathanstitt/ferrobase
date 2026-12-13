@@ -17,8 +17,8 @@ pub const MAX_CONNECTIONS: usize = 10_000;
 pub const MAX_CONNECTIONS_PER_USER: usize = 32;
 
 /// The most sockets that the server closes at once (`--max-closing-sockets`): each sends its close frame
-/// (at most 500 ms) or reads and drops the rest of a frame over the limit (at most 2 s) after it stopped
-/// counting in the connection limits. A socket that the server closes when all are taken gets no wait: the
+/// (at most 500 ms), then waits for the client's close frame or reads and drops the rest of a frame over the
+/// limit (at most 2 s), after it stopped counting in the connection limits. A socket that the server closes when all are taken gets no wait: the
 /// server tries its close frame once, with no wait, and drops the socket (the client can see a reset and no
 /// close code). So the server holds at most `max_connections + max_closing_sockets` WebSockets.
 pub const MAX_CLOSING_SOCKETS: usize = 1024;
@@ -160,8 +160,12 @@ impl Default for Limits {
 pub struct HubConfig {
     /// The limits.
     pub limits: Limits,
-    /// The origins that may open a socket, in addition to `localhost`, `127.0.0.1` and `[::1]` (any port).
+    /// The origins that may open a socket, in addition to `localhost`, `127.0.0.1` and `[::1]` (any port) when
+    /// `local_origins` is true.
     pub allowed_origins: Vec<AllowedOrigin>,
+    /// Whether an origin whose host is `localhost`, `127.0.0.1` or `[::1]`, with any port, may open a socket (the
+    /// default). `ferrobase dev` turns it off and lists the origins of its listener (spec 13 of part 5e).
+    pub local_origins: bool,
     /// How long the database keeps a write key. The hub only reports it in `ready.limits`: the database
     /// (`ferrobase_data::Options::write_key_retention`) does the trim, so give both the same value.
     pub write_key_retention: Duration,
@@ -172,6 +176,7 @@ impl Default for HubConfig {
         HubConfig {
             limits: Limits::default(),
             allowed_origins: Vec::new(),
+            local_origins: true,
             write_key_retention: ferrobase_data::DEFAULT_WRITE_KEY_RETENTION,
         }
     }

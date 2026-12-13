@@ -28,7 +28,7 @@ fn notes() -> CollectionName {
 }
 
 fn reader() -> User {
-    User { id: test_id("alice").into(), role: "member".into() }
+    ferrobase_data::test_user(test_id("alice"), "member")
 }
 
 fn id_asc() -> Vec<OrderTerm> {

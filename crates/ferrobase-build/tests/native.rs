@@ -673,3 +673,21 @@ async fn fixture_bundle_builds_for_each_platform() {
         .expect("the installed getShadowNodeFromRef.ts gets the guard");
     assert!(patched.contains("if (internalHandle === null || internalHandle === undefined) {"));
 }
+
+/// The client's `devServerUrl()` looks up React Native's `getDevServer` only in a debug bundle: the production
+/// define makes `__DEV__` false, so the branch with the `require` is gone and the bundle has no such lookup.
+#[tokio::test]
+async fn a_production_bundle_has_no_dev_server_lookup() {
+    let app = fixture();
+    for platform in [Platform::Ios, Platform::Android] {
+        let name = platform.as_str();
+        let code = bundle(&app, &options(platform)).await.unwrap();
+        // The fixture calls `devServerUrl()` (lib/server-url.ts), so the function is in the bundle.
+        assert!(code.contains("devServerUrl"), "{name}: the fixture's call of devServerUrl is not in the bundle");
+        // The client reads the answer of React Native's `getDevServer` from `__ferrobase_dev_server__`, which the dev
+        // shell sets. The field name `bundleLoadedFromServer` is no sign of the client's lookup: the fixture's dev lab
+        // imports React Native's `symbolicateStackTrace`, which calls `getDevServer` in a production bundle too.
+        assert!(!code.contains("__ferrobase_dev_server__"), "{name}: the production bundle reads the dev shell's answer");
+        assert!(!code.contains("Devtools/getDevServer"), "{name}: the production bundle has the module of the dev server lookup");
+    }
+}

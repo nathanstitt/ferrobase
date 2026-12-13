@@ -11,7 +11,7 @@ use std::{
 use crate::{
     aggregate::{AggregateQuery, AggregateSnapshot},
     authority::{Authority, CheckOperation},
-    database::{MAX_STORED_MESSAGE, MAX_STORED_NAME, Op, QueryError, WriteError, capped},
+    database::{CommitMark, MAX_STORED_MESSAGE, MAX_STORED_NAME, Op, QueryError, WriteError, capped},
     expand::ExpandPlan,
     expr::Expr,
     names::{CollectionName, RowId},
@@ -33,6 +33,11 @@ pub struct Origin {
     /// client write and a job. An `after` run has the chain of the commit that fired it plus the collection of its
     /// change, and its writes carry it, so the log of `after_hook_depth` names the exact chain (plan 2, E7).
     pub chain: Vec<crate::names::CollectionName>,
+    /// The impersonation mark (part 1c, spec 21) of the write that led to this one: the client write of an
+    /// impersonation session, and each write of server code that it caused (its hooks, its `after` hooks, the runs of
+    /// the jobs that it enqueued). Each commit with a mark writes one row of the marks table. `None` for every other
+    /// write, also a later job that the system enqueued (ruling 3 of the merge of 3a into 1c).
+    pub mark: Option<CommitMark>,
 }
 
 /// The operation of a record write, as a hook registration names it.

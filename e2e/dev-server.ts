@@ -1,9 +1,10 @@
-import { spawn } from 'node:child_process'
+import { execFile, execFileSync, spawn } from 'node:child_process'
 import { cpSync, mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
 import type { Page } from '@playwright/test'
+import { testHome } from './test-home'
 import { testId } from './test-id'
 
 // The harness of `e2e/dev.spec.ts`: `ferrobase dev` on a copy of `e2e/fixture-dev`, its event lines (spec 5) as a
@@ -19,6 +20,8 @@ export type DevServer = {
     /** The copy of the fixture that the server watches. */
     app: string
     url: string
+    /** An access token of alice (`ferrobase auth token`), for the page of the fixture ({@link giveToken}). */
+    token: string
     stop(): Promise<void>
     /** The next line of the event `name` that the server prints after this call. Make it before the file changes. */
     nextEvent(name: EventName): Promise<Record<string, unknown>>
@@ -67,9 +70,28 @@ async function startIn(
     cpSync(fixture, app, { recursive: true })
     linkModules(app)
     edit?.(app)
-    const args = ['dev', '--app', app, '--data', join(work, 'data'), '--port', String(port), '--insecure-dev-auth', '--dev-user', testId('alice'), ...flags]
-    const child = spawn(join(root, 'target/release/ferrobase'), args, {
-        env: { HOME: process.env.HOME, PATH: emptyPath },
+    const data = join(work, 'data')
+    const binary = join(root, 'target/release/ferrobase')
+    const env = { ...testHome(), PATH: emptyPath }
+    // The user of the page, made while no server runs (the direct path). Each client signs in (part 1c).
+    execFileSync(
+        binary,
+        ['auth', 'create-user', '--data', data, '--app', app, '--public-url', `http://127.0.0.1:${port}`, '--id', testId('alice')].concat([
+            '--email',
+            'alice@example.test',
+            '--role',
+            'member',
+            '--name',
+            'Alice',
+            '--password-stdin',
+        ]),
+        { env, input: `${ALICE_PASSWORD}\n`, stdio: ['pipe', 'ignore', 'pipe'] }
+    )
+    // An access token lives the longest time that the setting allows (an hour): a spec keeps one server and one token
+    // for all its tests, and a page connects again with the same token after each backend restart.
+    const args = ['dev', '--app', app, '--data', data, '--port', String(port), '--set', 'auth.accessTokenSeconds=3600', ...flags]
+    const child = spawn(binary, args, {
+        env,
         stdio: ['ignore', 'pipe', 'pipe'],
     })
     // The log goes into the error message when the server ends before its ready line.
@@ -94,8 +116,11 @@ async function startIn(
         })
     })
     let url: string
+    let token: string
     try {
         url = String((await ready).url)
+        // Through the control socket of the running server.
+        token = await accessToken(binary, data, env)
     } catch (error) {
         if (child.exitCode === null && child.signalCode === null) {
             child.kill('SIGTERM')
@@ -106,6 +131,7 @@ async function startIn(
     return {
         app,
         url,
+        token,
         nextEvent(name) {
             return new Promise((resolve) => waiters.push({ name, resolve }))
         },
@@ -117,6 +143,36 @@ async function startIn(
             remove()
         },
     }
+}
+
+const ALICE_PASSWORD = 'alice example password 1'
+
+/** An access token of alice: `ferrobase auth token --json` against the running server of `data`. */
+function accessToken(binary: string, data: string, env: Record<string, string>): Promise<string> {
+    return new Promise((resolve, reject) => {
+        execFile(binary, ['auth', 'token', '--data', data, '--user', testId('alice'), '--json'], { env }, (error, stdout, stderr) => {
+            if (error !== null) {
+                reject(new Error(`ferrobase auth token failed: ${error.message} ${stderr}`))
+                return
+            }
+            const answer = JSON.parse(stdout) as { ok: boolean; result?: { accessToken?: unknown } }
+            if (!answer.ok || typeof answer.result?.accessToken !== 'string') {
+                reject(new Error(`ferrobase auth token gave no access token: ${stdout}`))
+                return
+            }
+            resolve(answer.result.accessToken)
+        })
+    })
+}
+
+/**
+ * Gives the page the access token of `dev` before each load: `lib/db.ts` of the fixture reads the global
+ * `__ferrobaseE2eToken` for the `hello` of its connection. Call it once, before the page opens.
+ */
+export async function giveToken(page: Page, dev: DevServer): Promise<void> {
+    await page.addInitScript((token) => {
+        ;(globalThis as unknown as { __ferrobaseE2eToken: string }).__ferrobaseE2eToken = token
+    }, dev.token)
 }
 
 /** The listeners of the `ferrobase:dev` events of each page that `watchDevEvents` set up. */

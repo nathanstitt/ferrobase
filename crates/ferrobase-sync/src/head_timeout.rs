@@ -7,8 +7,7 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use axum::extract::connect_info::Connected;
-use axum::serve::{IncomingStream, Listener, ListenerExt, TapIo};
+use axum::serve::{Listener, ListenerExt, TapIo};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::Sleep;
@@ -93,10 +92,6 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for HeadTimeoutIo<T> {
     }
 }
 
-/// The address of the peer of a connection (`ConnectInfo<Peer>`): the throttle of routes reads it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Peer(pub SocketAddr);
-
 /// The listener of the server: `TCP_NODELAY` on each socket, and the limit of the first head.
 pub struct HeadTimeoutListener {
     inner: TapIo<TcpListener, fn(&mut TcpStream)>,
@@ -121,12 +116,6 @@ impl Listener for HeadTimeoutListener {
 
     fn local_addr(&self) -> io::Result<Self::Addr> {
         self.inner.local_addr()
-    }
-}
-
-impl Connected<IncomingStream<'_, HeadTimeoutListener>> for Peer {
-    fn connect_info(stream: IncomingStream<'_, HeadTimeoutListener>) -> Peer {
-        Peer(*stream.remote_addr())
     }
 }
 

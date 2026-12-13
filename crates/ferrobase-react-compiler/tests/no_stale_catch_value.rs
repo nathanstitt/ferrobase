@@ -252,10 +252,14 @@ fn outputs(compile: impl Fn(&Input<'_>) -> Outcome) -> Vec<(String, String)> {
 /// The rule keeps from the port each candidate in which a catch parameter is used, so a compiled output holds such a
 /// clause only in a function that the output prints as the app wrote it: a declined candidate in a file whose other
 /// functions are compiled (`useWrap` of `catch-capture-mixed.tsx`), and a function that is not a candidate and is
-/// not inside one (the module-level `parse` of `catch-module-helper.jsx`). Neither holds a memo block.
+/// not inside one (the module-level `parse` of `catch-module-helper.jsx`). Neither holds a memo block. The native dev
+/// lab has two: `thrownPlace` of `e2e-native/fixture/app/dev.tsx`, a module-level async function (not a candidate) with
+/// a `catch (error)` and a nested `catch (failure)`. It holds no memo block.
 const USED_PARAMETERS_WITH_THE_RULE: &[&str] = &[
     "crates/ferrobase-react-compiler/tests/corpus/catch-capture-mixed.tsx",
     "crates/ferrobase-react-compiler/tests/corpus/catch-module-helper.jsx",
+    "e2e-native/fixture/app/dev.tsx",
+    "e2e-native/fixture/app/dev.tsx",
 ];
 
 /// With the rule on: no failure, and the exact list of the catch clauses that the guard read, so a change is seen.

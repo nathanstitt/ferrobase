@@ -1,9 +1,155 @@
 //! Test hooks of the binary (feature `test-support`). A test of the binary turns each on with an environment
 //! variable, so that it can wait on events in place of time. Each hook does nothing when its variable is not set.
-use std::pin::Pin;
+//!
+//! The hooks of the native engines of a dev session ([`NativeHooks`], part 5e) and the count of the files that the dev
+//! server read for a request ([`file_reads`]) are for the tests in the process.
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    pin::Pin,
+    sync::{Arc, Mutex, OnceLock, PoisonError},
+};
+
+use ferrobase_build::Platform;
+use tokio::sync::{mpsc, oneshot};
 
 use crate::dev::change::{ChangeSource, Waiting};
-use crate::dev::session::BackendHooks;
+use crate::dev::frames::ClientPlatform;
+use crate::dev::session::{BackendHooks, NativeGates};
+use crate::dev::symbolicate::NativeMaps;
+
+/// Each file that the dev server read from the disk for a request ([`crate::dev::read_for_request`]).
+static READS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+/// Records a read of `path` for a request.
+pub(crate) fn record_read(path: &Path) {
+    READS.lock().unwrap_or_else(PoisonError::into_inner).push(path.to_path_buf());
+}
+
+/// The count of the files below `root` that the dev server read from the disk for a request. The count is by
+/// directory, so that the tests of one process, each on its own copy of an app, do not count the reads of the others.
+#[must_use]
+pub fn file_reads(root: &Path) -> usize {
+    READS.lock().unwrap_or_else(PoisonError::into_inner).iter().filter(|path| path.starts_with(root)).count()
+}
+
+/// A task of a native engine that a test holds: the loop tells the test, and waits for the release.
+type TaskHold = (oneshot::Sender<()>, oneshot::Receiver<()>);
+
+/// The test hooks of the native engines of one dev session (part 5e). A clone shares them.
+#[derive(Clone, Default)]
+pub struct NativeHooks {
+    holds: Arc<Mutex<BTreeMap<ClientPlatform, TaskHold>>>,
+    ticks: Arc<Mutex<Option<mpsc::Receiver<()>>>>,
+    boundary: Arc<Mutex<Option<String>>>,
+    gates: Arc<OnceLock<NativeGates>>,
+    maps: Arc<OnceLock<Arc<Mutex<NativeMaps>>>>,
+}
+
+impl NativeHooks {
+    /// The next task of the engine of `platform` waits after its build, with the lock of the engine held, before the
+    /// loop goes on. The receiver ends when the task waits; it goes on when the test sends on (or drops) the sender.
+    ///
+    /// # Panics
+    ///
+    /// For a platform that the session cannot have.
+    #[must_use]
+    pub fn hold_native_task(&self, platform: Platform) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (held, on_held) = oneshot::channel();
+        let (release, on_release) = oneshot::channel();
+        let platform = ClientPlatform::of(platform).expect("a native platform");
+        self.holds.lock().unwrap_or_else(PoisonError::into_inner).insert(platform, (held, on_release));
+        (on_held, release)
+    }
+
+    /// The progress ticks of the next multipart bundle answer come from the returned sender, not from the interval.
+    #[must_use]
+    pub fn bundle_ticks(&self) -> mpsc::Sender<()> {
+        let (sender, receiver) = mpsc::channel(16);
+        *self.ticks.lock().unwrap_or_else(PoisonError::into_inner) = Some(receiver);
+        sender
+    }
+
+    /// The next multipart bundle answer has the boundary `boundary`, not a random one.
+    pub fn next_boundary(&self, boundary: &str) {
+        *self.boundary.lock().unwrap_or_else(PoisonError::into_inner) = Some(boundary.to_string());
+    }
+
+    /// How many times the engine of `platform` that runs now lowered a whole chunk; 0 with no engine.
+    pub async fn lowerings(&self, platform: Platform) -> usize {
+        let Some(gate) = ClientPlatform::of(platform).and_then(|platform| self.gates.get()?.get(&platform).cloned()) else { return 0 };
+        gate.lowerings().await
+    }
+
+    /// Holds the next bundle request of the engine of `platform` after it took its build and before its lowering step
+    /// (`DevNative::hold_next_bundle`): the receiver gets the build number, and the request goes on when the test sends
+    /// on (or drops) the sender.
+    ///
+    /// # Panics
+    ///
+    /// When the session has no engine of `platform` that runs.
+    pub async fn hold_next_bundle(&self, platform: Platform) -> (oneshot::Receiver<u64>, oneshot::Sender<()>) {
+        let gate = ClientPlatform::of(platform)
+            .and_then(|platform| self.gates.get()?.get(&platform).cloned())
+            .expect("the session has an engine of the platform");
+        gate.hold_next_bundle().await.expect("the engine runs")
+    }
+
+    /// The text of each map of a native bundle that the session keeps for `/symbolicate`.
+    #[must_use]
+    pub fn kept_bundle_maps(&self) -> Vec<String> {
+        self.kept(NativeMaps::bundle_maps)
+    }
+
+    /// The text of each map of a native patch that the session keeps for `/symbolicate`.
+    #[must_use]
+    pub fn kept_patch_maps(&self) -> Vec<String> {
+        self.kept(NativeMaps::patch_maps)
+    }
+
+    /// How many times a kept map was parsed for `/symbolicate`, all together.
+    #[must_use]
+    pub fn symbolicate_parses(&self) -> usize {
+        let Some(maps) = self.maps.get() else { return 0 };
+        maps.lock().unwrap_or_else(PoisonError::into_inner).parses()
+    }
+
+    fn kept(&self, read: impl FnOnce(&NativeMaps) -> Vec<Arc<str>>) -> Vec<String> {
+        let Some(maps) = self.maps.get() else { return Vec::new() };
+        let maps = maps.lock().unwrap_or_else(PoisonError::into_inner);
+        read(&maps).iter().map(ToString::to_string).collect()
+    }
+
+    /// Gives the hooks the maps of the session.
+    pub(crate) fn set_maps(&self, maps: Arc<Mutex<NativeMaps>>) {
+        let _ = self.maps.set(maps);
+    }
+
+    /// Gives the hooks the engines of the session.
+    pub(crate) fn set_gates(&self, gates: NativeGates) {
+        let _ = self.gates.set(gates);
+    }
+
+    /// The hold of the next task of the engine of `platform`, when the test asked for one: tells the test and waits.
+    pub(crate) async fn task_held(&self, platform: ClientPlatform) {
+        let hold = self.holds.lock().unwrap_or_else(PoisonError::into_inner).remove(&platform);
+        if let Some((held, release)) = hold {
+            // A test that is gone has no one to tell, and a dropped sender releases the task.
+            let _ = held.send(());
+            let _ = release.await;
+        }
+    }
+
+    /// The ticks that the test gives the next multipart answer, when it asked for them.
+    pub(crate) fn take_ticks(&self) -> Option<mpsc::Receiver<()>> {
+        self.ticks.lock().unwrap_or_else(PoisonError::into_inner).take()
+    }
+
+    /// The boundary that the test gives the next multipart answer, when it asked for one.
+    pub(crate) fn take_boundary(&self) -> Option<String> {
+        self.boundary.lock().unwrap_or_else(PoisonError::into_inner).take()
+    }
+}
 
 /// The variable of [`hold_schema_evaluation`].
 const HOLD_SCHEMA_EVALUATION: &str = "FERROBASE_TEST_HOLD_SCHEMA_EVALUATION";

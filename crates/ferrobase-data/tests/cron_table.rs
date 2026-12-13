@@ -40,7 +40,7 @@ fn open() -> Fx {
 }
 
 fn origin() -> Origin {
-    Origin { request_id: "cron-test".into(), caller: None, depth: 0, chain: Vec::new() }
+    Origin { request_id: "cron-test".into(), caller: None, depth: 0, chain: Vec::new(), mark: None }
 }
 
 fn row(package: &str, name: &str, spec: &str, job: &str, payload: &str) -> CronRow {

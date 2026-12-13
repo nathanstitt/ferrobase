@@ -53,6 +53,10 @@ pub use server_module::{ServerModule, ServerModuleInputs, build_server_module, b
 pub use text::{same_generated_text, shell_word};
 pub use web::{EntryCss, WebOutput, build_web, build_web_with_report, one_artifact_stub, tailwind_entry_css};
 
+pub use native::dev::{
+    BundleError, DevNative, NativeDevBundle, NativeDevOptions, NativeDevOutput, NativeTask, head_line, lower, lower_mapped, lower_patch,
+    style_module_runs_first,
+};
 pub use native::{
     BYTECODE_VERSION, Bytecode, HERMES_COMMIT, HERMES_TAG, HermesCompiler, IosLinkSet, KnownBytecode, LinkCatalog, LinkUsage, LinkedSet,
     NATIVE_FORMAT_VERSION, NativeFingerprint, NativeManifest, NativeOptions, NativeOutput, Platform, SdkManifest, UPDATE_CREATED_AT,
@@ -117,6 +121,67 @@ pub async fn uniwind_native_module_for_tests(app: &std::path::Path, platform: Pl
         .await?
         .styles
         .ok_or_else(|| BuildError::Uniwind { reason: "the app has no uniwind style module: its package.json does not list uniwind".into() })
+}
+
+/// uniwind's native style module of the app's CSS entry for `platform`, as the first build of the native dev engine
+/// makes it, for the tests of the crate.
+///
+/// # Errors
+///
+/// As `DevNative::start`; `BuildError::Uniwind` when the first build made no style module.
+#[doc(hidden)]
+pub async fn uniwind_native_dev_module_for_tests(app: &std::path::Path, platform: Platform) -> Result<String, BuildError> {
+    let options = NativeDevOptions {
+        platform,
+        env: BuildEnv::new(),
+        fast_refresh: false,
+        react_compiler: ReactCompiler::FromApp,
+        cache: None,
+        maps: false,
+        watch: CompileWatch::default(),
+        engine: 1,
+    };
+    let (dev, _) = DevNative::start(app, options).await?;
+    let module = dev.style_module();
+    dev.close().await?;
+    module.ok_or_else(|| BuildError::Uniwind { reason: "the first build of the dev engine made no uniwind style module".into() })
+}
+
+/// The checks of the text for Hermes that the native dev engine runs on the chunk of each good build (Review 9), for
+/// the measurement of the cost of the end of a build.
+///
+/// # Errors
+///
+/// The error of the step for `chunk`.
+#[doc(hidden)]
+pub fn hermes_dev_check_for_tests(chunk: &str) -> Result<(), BuildError> {
+    native::swc::hermes_dev_check(chunk, native::swc::HermesText::Chunk)
+}
+
+/// The two style steps of the end of a native dev build, for a measurement: the time to make uniwind's native style
+/// module of the CSS entry `entry` (Tailwind and uniwind's build code), and the time of the check that the start of a
+/// task runs to keep a module (a class scan and a read of each stylesheet, Review 11).
+///
+/// # Errors
+///
+/// `BuildError::Uniwind` when the app has no uniwind, and the errors of the module.
+#[doc(hidden)]
+pub async fn native_dev_style_costs_for_tests(
+    app: &std::path::Path,
+    entry: &std::path::Path,
+    platform: Platform,
+) -> Result<(std::time::Duration, std::time::Duration), BuildError> {
+    let uniwind = uniwind::Uniwind::detect(app)?.ok_or_else(|| BuildError::Uniwind { reason: "the app has no uniwind".into() })?;
+    let started = std::time::Instant::now();
+    let styles = uniwind.native_module(app, entry, platform, uniwind::StyleMode::Dev { hot: false }).await?;
+    let made = started.elapsed();
+    let started = std::time::Instant::now();
+    let current = styles.still_current();
+    let checked = started.elapsed();
+    if !current {
+        return Err(BuildError::Uniwind { reason: "the module is not current right after it was made".into() });
+    }
+    Ok((made, checked))
 }
 
 pub use uniwind::native_resolve::UniwindResolutions;
@@ -262,6 +327,27 @@ pub fn worklet_directives_for_tests(id: &str, code: &str) -> Result<Option<Strin
 #[doc(hidden)]
 pub fn codegen_for_tests(id: &str, code: &str) -> Result<String, BuildError> {
     native::swc::codegen(id, code)
+}
+
+/// The text of one SWC step of the native build in its production form and in the form that also gives a map (fact N6),
+/// for the tests of the crate: `step` is `flow-strip`, `codegen` (with the Flow strip for a Flow spec, as the build
+/// does), or `worklets` (with `worklets_version`).
+///
+/// # Errors
+///
+/// The error of the production form, then of the mapped form; a `BuildError::NativeTransform` for another `step`.
+#[doc(hidden)]
+pub fn native_step_texts_for_tests(step: &str, id: &str, code: &str, worklets_version: &str) -> Result<(String, String), BuildError> {
+    use native::swc;
+    match step {
+        "flow-strip" => Ok((swc::strip_flow(id, code)?, swc::strip_flow_mapped(id, code)?.code)),
+        "codegen" if swc::is_flow_spec(id) => {
+            Ok((swc::codegen_and_strip_flow(id, code)?, swc::codegen_and_strip_flow_mapped(id, code)?.code))
+        }
+        "codegen" => Ok((swc::codegen(id, code)?, swc::codegen_mapped(id, code)?.code)),
+        "worklets" => Ok((swc::worklets(id, code, worklets_version)?, swc::worklets_mapped(id, code, worklets_version)?.code)),
+        other => Err(BuildError::NativeTransform { step: "test", file: id.to_string(), reason: format!("no step {other}") }),
+    }
 }
 
 /// Parses a spec as the codegen does and prints it with the same printer, with no transform, for the

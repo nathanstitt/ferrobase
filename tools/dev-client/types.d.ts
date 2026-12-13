@@ -10,6 +10,8 @@ interface FerrobaseDevError {
     file?: string
     line?: number
     column?: number
+    /** The code frame that the server made (5e, spec 16): at most five lines, `> ` before the line of the error. */
+    frame?: string
 }
 
 /** The contract between the shell and the runtime. */
@@ -89,8 +91,136 @@ interface RefreshRuntime {
     createSignatureFunctionForTransform(): unknown
 }
 
-/** The shell of the page. */
-declare var __ferrobase_dev__: FerrobaseDevShell
+/** The head line of a native dev bundle (`head_line`): `var __FERROBASE_DEV__={…};` (spec 8 of part 5e). */
+interface FerrobaseDevHead {
+    session: string
+    build: number
+    platform: string
+    client: string
+    secret: string
+}
+
+/** The level of a `log` frame: the `console` function that the app called. */
+type FerrobaseLogLevel = 'log' | 'info' | 'warn' | 'error' | 'debug'
+
+/** A frame that a phone sends on the dev socket (5d spec 13; spec 9 of part 5e). */
+type FerrobaseNativeFrame =
+    | { t: 'delivered'; file: string }
+    | { t: 'applied'; build: number; result: 'refresh' | 'css' | 'none' | 'reload' }
+    | { t: 'log'; level: FerrobaseLogLevel; message: string }
+    | { t: 'hello'; client: string; session: string; build: number; platform: string; secret: string; fingerprint?: string }
+
+/** A frame of the server to a phone. */
+type FerrobaseNativeServerFrame =
+    | { t: 'ready'; build: number; error?: { kind: string; errors: FerrobaseDevError[] } }
+    | { t: 'update'; build: number; js?: { url: string; seq: number; changedIds: string[] } }
+    | { t: 'reload'; build: number; reason: string }
+    | { t: 'error'; kind: string; errors: FerrobaseDevError[] }
+    | { t: 'clear'; kind: string }
+    | { t: 'warn'; message: string }
+
+/** React Native's WebSocket, as the native shell uses it. */
+interface FerrobaseNativeSocket {
+    send(text: string): void
+    onopen: (() => void) | null
+    onmessage: ((event: { data: unknown }) => void) | null
+    onclose: ((event: { code: number }) => void) | null
+}
+
+/** The exception that the native shell gives LogBox (React Native's `ExtendedExceptionData`). */
+interface FerrobaseLogBoxException {
+    message: string
+    originalMessage: string | null
+    name: string | null
+    componentStack: string | null
+    stack: { file?: string; lineNumber?: number; column?: number; methodName: string }[]
+    id: number
+    isFatal: boolean
+    isComponentError: boolean
+    /** The shell's tag: the kind of the error and the count of clears of that kind when it was added. */
+    extraData?: { ferrobaseDev: { kind: string; clears: number } }
+}
+
+/** An entry of LogBox (React Native's `LogBoxLog`), as the native shell reads it. */
+interface FerrobaseLogBoxEntry {
+    extraData?: unknown
+}
+
+/** The parts of React Native that the native shell's `start` takes (stand-ins in a test). */
+interface FerrobaseNativeParts {
+    DevSettings: { reload(reason?: string): void }
+    /** `get('LogBox')` is Android's native LogBox (a dialog that `hide` closes), and null on iOS. */
+    TurboModuleRegistry: { get(name: 'LogBox'): { hide(): void } | null }
+    LogBox: { addException(error: FerrobaseLogBoxException): void; clearAllLogs(): void }
+    /** LogBox's entries (`LogBoxData`): the shell dismisses only its own. */
+    LogBoxData: {
+        observe(observer: (state: { logs: Iterable<FerrobaseLogBoxEntry>; selectedLogIndex?: number }) => void): { unsubscribe(): void }
+        dismiss(entry: FerrobaseLogBoxEntry): void
+        /** Shows the entry at `index`; -1 closes the screen. */
+        setSelectedLog(index: number): void
+    }
+    /** React Native's `URL`, for the origin of a payload URL. */
+    URL: new (url: string) => { origin: string }
+    WebSocket: new (url: string) => FerrobaseNativeSocket
+    fetch: (url: string, init: { headers: Record<string, string> }) => Promise<{ ok: boolean; status: number; text(): Promise<string> }>
+    setTimeout: (run: () => void, ms: number) => unknown
+    /** Ends a timer of `setTimeout`. */
+    clearTimeout: (timer: unknown) => void
+    /** The dev server of the bundle (`getDevServer().url`). */
+    origin: string
+    console: Record<FerrobaseLogLevel, (...args: unknown[]) => void>
+    /** One's package, for the runtime version of its updates module. */
+    one: Record<string, unknown>
+}
+
+/** The members that the native shell adds to the shell contract (phase 1 makes them; phase 2 connects). */
+interface FerrobaseNativeShell {
+    session: string
+    platform: string
+    /** The frames that wait for the socket. */
+    queue: FerrobaseNativeFrame[]
+    /** The calls of `reload`, `load` and `showError` before phase 2: phase 2 runs them. */
+    kept: ((shell: FerrobaseDevShell & FerrobaseNativeShell) => void)[]
+    /** Phase 2's `start`; `null` before phase 2. */
+    connect: ((parts: FerrobaseNativeParts) => void) | null
+    /** Puts a frame into `queue` (at most 256 `log` frames: the oldest `log` frame goes). */
+    enqueue(frame: FerrobaseNativeFrame): void
+}
+
+/**
+ * The shell. On a phone it also has the members of the native shell (React Native has no `Window`). They are optional
+ * here because the web page sets the same global through `Window` (5d); the native shell checks them
+ * (`dev_shell.js`, `isNativeShell`). The runtime reads only the contract of `FerrobaseDevShell`.
+ */
+declare var __ferrobase_dev__: FerrobaseDevShell & Partial<FerrobaseNativeShell>
+/** The head line of a native dev bundle. */
+declare var __FERROBASE_DEV__: FerrobaseDevHead
+/** React Native's `getDevServer()` answer, kept by the native shell for `devServerUrl()` of `@ferrobase/client`. */
+declare var __ferrobase_dev_server__: { url: string; bundleLoadedFromServer: boolean } | undefined
+/** A Hermes host function that runs a script with its URL; neither device of the facts has it. */
+declare var globalEvalWithSourceUrl: ((code: string, url: string) => unknown) | undefined
+
+declare module 'react-native' {
+    export const DevSettings: FerrobaseNativeParts['DevSettings']
+    export const TurboModuleRegistry: FerrobaseNativeParts['TurboModuleRegistry']
+    export const LogBox: FerrobaseNativeParts['LogBox']
+}
+
+declare module 'react-native/Libraries/LogBox/Data/LogBoxData' {
+    export const observe: FerrobaseNativeParts['LogBoxData']['observe']
+    export const dismiss: FerrobaseNativeParts['LogBoxData']['dismiss']
+    export const setSelectedLog: FerrobaseNativeParts['LogBoxData']['setSelectedLog']
+}
+
+declare module 'react-native/Libraries/Core/Devtools/getDevServer' {
+    export default function getDevServer(): { url: string; bundleLoadedFromServer: boolean }
+}
+
+declare module 'one' {
+    export const createApp: unknown
+    /** The `One` object of the package (its `Updates` member is read at run time by `dev_shell.js`). */
+    export const One: unknown
+}
 /**
  * Dev mode only: `@ferrobase/client` calls it when it opens a sync connection; the dev runtime sets it, and reloads the
  * page when an update opened a connection (spec 11, rule 10).

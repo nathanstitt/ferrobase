@@ -7,9 +7,8 @@ mod common;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use common::{example_copy, exit_output, ferrobase, start_app};
+use common::{connect_as, example_copy, exit_output, ferrobase, start_app};
 use ferrobase_data::{connection, engine, test_id};
-use ferrobase_sync::test_support::Client;
 use serde_json::{Value as Json, json};
 
 const NOTES: &str = "notes_notes";
@@ -57,6 +56,14 @@ impl Fixture {
 fn fixture_of(app: tempfile::TempDir) -> Fixture {
     let data = tempfile::tempdir().unwrap();
     drop(start_app(app.path(), data.path()));
+    // The owner of the rows below: a plain connection cannot write `users` (its triggers need the auth scope).
+    let alice = test_id("alice");
+    let created = common::auth_json(
+        data.path(),
+        &["create-user", "--id", &alice, "--email", "alice@example.test", "--role", "member", "--password-stdin"],
+        "a long password of a test user\n",
+    );
+    assert_eq!(created["ok"], true, "{created}");
     let conn = connection::open(file(data.path())).unwrap();
     for n in 0..20 {
         conn.execute(
@@ -217,14 +224,23 @@ fn each_dropped_shadow_table_differs_and_the_repair_makes_the_index_again() {
     }
 }
 
+/// 40 fixed bytes that are not the engine's (the text "garbage" repeated). Random bytes (`randomblob(40)`) made the
+/// test depend on the draw: for some bytes FTS5 reads a huge size in the structure record and answers "out of memory"
+/// where the test wants the check to say "differs".
+const GARBAGE: &str = "x'67617262616765676172626167656761726261676567617262616765676172626167656761726261'";
+
 /// Bytes that are not the engine's: the blocks of the index, and the record that describes their structure (the
-/// block with id 10 in FTS5's data table).
+/// block with id 10 in FTS5's data table). The bytes are fixed, so each run checks the same index. The structure
+/// record has a cookie of 0, 1 level, 1 segment, a write counter of 0, and a level with no segment to merge and
+/// 2147483647 segments: FTS5 reserves memory for that count before it compares it with the count of segments.
 #[test]
 fn garbage_blocks_and_a_garbage_structure_record_differ_and_the_repair_makes_the_index_again() {
     let data = &engine().names(NOTES).shadow_tables[0];
-    for (case, condition) in [("blocks", r#""id" > 10"#), ("structure", r#""id" = 10"#)] {
+    let blocks = format!("X'{}'", "A5".repeat(40));
+    let cases = [("blocks", r#""id" > 10"#, blocks.as_str()), ("structure", r#""id" = 10"#, "X'000000000101000087FFFFFF7F'")];
+    for (case, condition, bytes) in cases {
         let fixture = fixture();
-        fixture.sql(&format!(r#"UPDATE "{data}" SET "block" = randomblob(40) WHERE {condition};"#));
+        fixture.sql(&format!(r#"UPDATE "{data}" SET "block" = {bytes} WHERE {condition};"#));
         let check = fixture.reindex(&["--check"]);
         assert_eq!(
             (check.code, check.stdout.as_str()),
@@ -354,7 +370,7 @@ async fn the_command_is_refused_while_a_server_holds_the_directory() {
         assert_eq!(refused.stdout, "");
     }
     // The server still serves: a client connects.
-    drop(Client::connect(server.port(), &test_id("alice")).await);
+    drop(connect_as(server.port(), fixture.data(), "alice", None).await);
     drop(server);
     fixture.reindex(&["--check"]).assert(0, "ok notes_notes\n");
 }
@@ -479,7 +495,7 @@ fn check_writes_nothing_beside_a_crash_image_with_its_wal_index() {
 
     let garbage = fixture();
     let data = &engine().names(NOTES).shadow_tables[0];
-    let crashed = image(&garbage, &format!(r#"UPDATE "{data}" SET "block" = randomblob(40) WHERE "id" > 10;"#));
+    let crashed = image(&garbage, &format!(r#"UPDATE "{data}" SET "block" = {GARBAGE} WHERE "id" > 10;"#));
     let before = files(crashed.path());
     reindex(garbage.app(), crashed.path(), &["--check"]).assert(1, "differs notes_notes: the index differs from the rows\n");
     assert!(files(crashed.path()) == before, "the check of a damaged index changed the data directory");

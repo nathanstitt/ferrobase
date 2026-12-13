@@ -4,7 +4,18 @@
 
 import type { NewEntry, QueueScope, QueueStorage, QueueStore, RefusedWrite, StoredEntry, StoredLimits } from '../src/queue-storage.ts'
 
-export type StorageOp = 'open' | 'load' | 'add' | 'markSent' | 'markHeld' | 'clearOlder' | 'settle' | 'dismiss' | 'setLimits' | 'destroy'
+export type StorageOp =
+    | 'open'
+    | 'load'
+    | 'add'
+    | 'markSent'
+    | 'markHeld'
+    | 'clearOlder'
+    | 'settle'
+    | 'dismiss'
+    | 'setLimits'
+    | 'markClear'
+    | 'destroy'
 
 export interface Faults {
     /** The operations that started, in order. */
@@ -177,6 +188,15 @@ export function faulty(inner: QueueStorage): { storage: QueueStorage; faults: Fa
         onAdopted(listener: (entries: StoredEntry[]) => void): () => void {
             this.listeners.add(listener)
             return () => this.listeners.delete(listener)
+        }
+
+        markClear() {
+            return run('markClear', () => this.inner.markClear())
+        }
+
+        // Passed through, as `durable` is: a read at each open, which no test fails or holds.
+        clearPending(): Promise<boolean> {
+            return this.inner.clearPending()
         }
 
         destroy() {

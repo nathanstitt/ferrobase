@@ -1,6 +1,7 @@
 import { type Browser, expect, type Page, test, type WebSocket } from '@playwright/test'
 import { contextList } from './contexts'
 import { type Proxy, startProxy } from './proxy'
+import { signIn, type UserName } from './sign-in'
 import { testId } from './test-id'
 
 // Related rows in the browser (docs/specs/2026-12-04-sync-2b-keys-and-filter-spelling-design.md, sections 8 to 12).
@@ -59,7 +60,7 @@ test.afterEach(async ({}, testInfo) => {
 })
 
 /** Opens a page of `user` at `base` in its own context, and records its errors and the frames of each of its WebSockets. */
-async function open(browser: Browser, base: string, user: string): Promise<Opened> {
+async function open(browser: Browser, base: string, user: UserName): Promise<Opened> {
     const page = await (await contexts.newContext(browser)).newPage()
     const errors: string[] = []
     const sockets: Socket[] = []
@@ -77,13 +78,13 @@ async function open(browser: Browser, base: string, user: string): Promise<Opene
         socket.on('framereceived', ({ payload }) => entry.received.push(JSON.parse(String(payload)) as Frame))
         sockets.push(entry)
     })
-    await page.goto(`${base}/?user=${user}`)
+    await signIn(page, user, base)
     await expect(page.getByTestId('notes-count')).toBeVisible()
     return { page, user, errors, sockets }
 }
 
 /** Opens a page of `user` through a new proxy that the test can cut. */
-async function openThroughProxy(browser: Browser, user: string): Promise<{ page: Opened; proxy: Proxy }> {
+async function openThroughProxy(browser: Browser, user: UserName): Promise<{ page: Opened; proxy: Proxy }> {
     const proxy = await startProxy(port)
     proxies.push(proxy)
     return { page: await open(browser, `http://127.0.0.1:${proxy.port}`, user), proxy }

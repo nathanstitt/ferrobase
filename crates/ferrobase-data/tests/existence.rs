@@ -57,7 +57,7 @@ fn name(collection: &str) -> CollectionName {
 }
 
 fn user(name: &str) -> User {
-    User { id: test_id(name).into(), role: "member".into() }
+    ferrobase_data::test_user(test_id(name), "member")
 }
 
 fn text(value: &str) -> Value {
@@ -262,7 +262,7 @@ fn log_row() -> Op {
 }
 
 fn origin() -> Origin {
-    Origin { request_id: "r".into(), caller: None, depth: 0, chain: Vec::new() }
+    Origin { request_id: "r".into(), caller: None, depth: 0, chain: Vec::new(), mark: None }
 }
 
 /// The paths of a user's write.

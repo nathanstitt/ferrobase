@@ -8,24 +8,113 @@
 //! shape that the files before it make. A released file is history and is never written again.
 use ferrobase_data::{PackageName, Schema, SchemaError};
 use ferrobase_migrate::{MigrationFile, PackageMigrations};
+use serde_json::Value;
 
-/// The compiled core schema, as `core/schema.ts` gives it.
+/// The compiled core schema, as `core/schema.ts` gives it: with the marker of the manager roles, not filled in.
 pub const COMPILED_SCHEMA: &str = include_str!("../core/schema.compiled.json");
 
 /// The core migration files, by file name.
-pub const MIGRATIONS: [(&str, &str); 3] = [
+pub const MIGRATIONS: [(&str, &str); 4] = [
     ("0001_users.sql", include_str!("../core/migrations/0001_users.sql")),
     ("0002_role.sql", include_str!("../core/migrations/0002_role.sql")),
     ("0003_seq.sql", include_str!("../core/migrations/0003_seq.sql")),
+    ("0004_users_auth.sql", include_str!("../core/migrations/0004_users_auth.sql")),
 ];
 
-/// The core schema.
+/// The marker of the manager roles in the compiled core schema (spec 1c, section 5.1). `core/schema.ts` writes
+/// each private field's read rule of `users` with `inList(user.role, ['$managerRoles'])`; the server cannot run
+/// the schema builder at start, so it puts the roles of `auth.managerRoles` in place of the marker. A role matches
+/// `[a-z][a-z0-9_]*`, so the marker is never a role.
+pub const MANAGER_ROLES_MARKER: &str = "$managerRoles";
+
+/// The compiled core schema with `manager_roles` in place of each marker: the text that the server validates and
+/// that the schema version hashes.
 ///
 /// # Errors
 ///
-/// A compiled schema that is not valid; a test keeps the embedded one valid.
-pub fn schema() -> Result<Schema, SchemaError> {
-    Schema::from_compiled(&PackageName::core(), COMPILED_SCHEMA)
+/// As [`fill_manager_roles`]; a test keeps the embedded schema right.
+pub fn compiled_schema(manager_roles: &[String]) -> Result<String, SchemaError> {
+    fill_manager_roles(COMPILED_SCHEMA, manager_roles)
+}
+
+/// `text` (a compiled core schema) with each list `{"_user": {"role": {"_in": ["$managerRoles"]}}}` replaced by
+/// `manager_roles`. An empty list makes that part of the rule false.
+///
+/// # Errors
+///
+/// Text that is not JSON; no marker at all; or a marker in another place (a default, a list of a field or of
+/// `_user.id`, a list with other items, a key). Each of these stops the start.
+pub fn fill_manager_roles(text: &str, manager_roles: &[String]) -> Result<String, SchemaError> {
+    let mut json: Value = serde_json::from_str(text).map_err(SchemaError::Parse)?;
+    let filled = fill(&mut json, manager_roles);
+    if let Some(path) = marker_at(&json, &mut Vec::new()) {
+        let message = format!(
+            "the marker \"{MANAGER_ROLES_MARKER}\" is at {}; it is allowed only as the one item of {{\"_user\": {{\"role\": {{\"_in\": [..]}}}}}}",
+            path.join(".")
+        );
+        let collection = path.iter().skip_while(|part| *part != "collections").nth(1).cloned().unwrap_or_else(|| "users".into());
+        let field = path.iter().skip_while(|part| *part != "fields").nth(1).cloned();
+        return Err(SchemaError::Invalid { collection, field, message });
+    }
+    if filled == 0 {
+        return Err(SchemaError::Invalid {
+            collection: "users".into(),
+            field: None,
+            message: format!("the compiled core schema has no marker \"{MANAGER_ROLES_MARKER}\" for the manager roles"),
+        });
+    }
+    serde_json::to_string(&json).map_err(SchemaError::Parse)
+}
+
+/// Replaces each list `_user.role._in` that is exactly `[marker]` by `roles`; the count of the lists replaced.
+fn fill(json: &mut Value, roles: &[String]) -> usize {
+    match json {
+        Value::Object(entries) => {
+            let mut count = 0;
+            if let Some(Value::Array(list)) =
+                entries.get_mut("_user").and_then(|user| user.get_mut("role")).and_then(|role| role.get_mut("_in"))
+                && list.len() == 1
+                && list[0] == Value::String(MANAGER_ROLES_MARKER.into())
+            {
+                *list = roles.iter().cloned().map(Value::String).collect();
+                count += 1;
+            }
+            count + entries.values_mut().map(|value| fill(value, roles)).sum::<usize>()
+        }
+        Value::Array(items) => items.iter_mut().map(|item| fill(item, roles)).sum(),
+        _ => 0,
+    }
+}
+
+/// The path of the first text or key that holds the marker, or `None`.
+fn marker_at(json: &Value, path: &mut Vec<String>) -> Option<Vec<String>> {
+    match json {
+        Value::String(text) if text.contains(MANAGER_ROLES_MARKER) => Some(path.clone()),
+        Value::Object(entries) => entries.iter().find_map(|(key, value)| {
+            path.push(key.clone());
+            let found = if key.contains(MANAGER_ROLES_MARKER) { Some(path.clone()) } else { marker_at(value, path) };
+            path.pop();
+            found
+        }),
+        Value::Array(items) => items.iter().enumerate().find_map(|(index, item)| {
+            path.push(index.to_string());
+            let found = marker_at(item, path);
+            path.pop();
+            found
+        }),
+        _ => None,
+    }
+}
+
+/// The core schema, with `manager_roles` (the setting `auth.managerRoles`) in the read rules of the private
+/// fields of `users`.
+///
+/// # Errors
+///
+/// A marker that is missing or out of place, or a compiled schema that is not valid; a test keeps the embedded
+/// one right.
+pub fn schema(manager_roles: &[String]) -> Result<Schema, SchemaError> {
+    Schema::from_compiled(&PackageName::core(), &compiled_schema(manager_roles)?)
 }
 
 /// The core migrations, for the runner.

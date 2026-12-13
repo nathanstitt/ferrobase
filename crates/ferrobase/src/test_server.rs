@@ -25,7 +25,6 @@ use axum::{
 };
 use ferrobase_data::ShiftedClock;
 use ferrobase_js::{Cron, Jobs, Pool};
-use ferrobase_sync::head_timeout::Peer;
 use futures_util::FutureExt;
 use serde::Deserialize;
 use serde_json::json;
@@ -91,16 +90,23 @@ pub async fn run(args: TestServerArgs) -> anyhow::Result<()> {
         std::io::stdout().flush()?;
         Ok(())
     };
-    let settings =
-        Settings { harness: Some(Harness { clock: Arc::new(ShiftedClock::new()) }), server_code: args.server_code, ..Settings::default() };
+    // As `dev` (1c spec 24): the public URL is the server's own address. The port is 0 (a free one) and not known yet, so
+    // the URL has none; a local origin may open a socket on any port.
+    let auth = crate::AuthStart { flags: vec![("http.publicUrl".to_string(), "http://127.0.0.1".to_string())], env_file: None };
+    let settings = Settings {
+        harness: Some(Harness { clock: Arc::new(ShiftedClock::new()) }),
+        server_code: args.server_code,
+        auth,
+        ..Settings::default()
+    };
     let serve = Serve {
         app_dir: &args.app,
         data: data.path(),
         port: 0,
-        dev_users: &[],
         source_maps: false,
         prebuilt: args.prebuilt.as_deref(),
         settings,
+        auth: crate::AuthServe::product(),
     };
     let served = crate::serve_until(serve, Ends { stop, kept: ferrobase_js::kept_runtimes_full(), ready: Box::new(ready) }).await;
     // The database closed in order before `serve_until` returned: nothing writes in the directory now.
@@ -241,7 +247,7 @@ fn forbidden() -> Response {
 
 /// The extractor reads the peer of the connection (`ConnectInfo`), never a header; a router that no server of this crate
 /// made has no peer, and the extractor refuses the request.
-async fn guard(State(port): State<u16>, ConnectInfo(Peer(peer)): ConnectInfo<Peer>, request: Request, next: Next) -> Response {
+async fn guard(State(port): State<u16>, ConnectInfo(peer): ConnectInfo<SocketAddr>, request: Request, next: Next) -> Response {
     if control_guard(peer, request.headers(), port).is_ok() { next.run(request).await } else { forbidden() }
 }
 

@@ -10,7 +10,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { type Connection, connect, type FerrobaseError, RATE_RETRY_MS } from '../src/index.ts'
 import { KeyLedger } from '../src/key-ledger.ts'
-import { type FakeSocket, fakeSockets, ready } from './fake-socket.ts'
+import { type FakeSocket, fakeSockets, fakeToken, ready } from './fake-socket.ts'
 import { testId } from './helpers.ts'
 
 const SEEDS = Array.from({ length: 200 }, (_, index) => index + 1)
@@ -192,7 +192,7 @@ describe('a model test of the key logic of the connection', () => {
         const reports: FerrobaseError[] = []
         const connection = connect({
             url: 'ws://fake/ws',
-            userId: testId('alice'),
+            auth: () => fakeToken('alice'),
             webSocketFactory: fakes.factory,
             random: () => 0.5,
             pingAfterMs: 1e12,

@@ -51,15 +51,15 @@ fn pay() -> CollectionName {
 }
 
 fn alice() -> User {
-    User { id: test_id("alice").into(), role: "member".into() }
+    ferrobase_data::test_user(test_id("alice"), "member")
 }
 
 fn bob() -> User {
-    User { id: test_id("bob").into(), role: "member".into() }
+    ferrobase_data::test_user(test_id("bob"), "member")
 }
 
 fn carol() -> User {
-    User { id: test_id("carol").into(), role: "admin".into() }
+    ferrobase_data::test_user(test_id("carol"), "admin")
 }
 
 fn open(dir: &Path) -> Database {
@@ -377,7 +377,7 @@ fn set_status(collection: &str, id: &str, status: &str) -> Op {
 }
 
 fn worker(id: &str) -> User {
-    User { id: id.into(), role: "worker".into() }
+    ferrobase_data::test_user(id, "worker")
 }
 
 /// A user who cannot read the stored row gets `not_found` whatever the value in `set`, as for a row that does not

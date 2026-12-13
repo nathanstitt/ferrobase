@@ -108,11 +108,11 @@ fn id(short: &str) -> RowId {
 }
 
 fn origin() -> Origin {
-    Origin { request_id: "raw".into(), caller: None, depth: 0, chain: Vec::new() }
+    Origin { request_id: "raw".into(), caller: None, depth: 0, chain: Vec::new(), mark: None }
 }
 
 fn alice() -> User {
-    User { id: test_id("alice").into(), role: "member".into() }
+    ferrobase_data::test_user(test_id("alice"), "member")
 }
 
 fn note(short: &str, title: &str) -> Op {

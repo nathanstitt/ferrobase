@@ -38,7 +38,7 @@ fn items() -> CollectionName {
 }
 
 fn alice() -> User {
-    User { id: test_id("alice").into(), role: "member".into() }
+    ferrobase_data::test_user(test_id("alice"), "member")
 }
 
 fn open(dir: &Path, wide: usize) -> Database {

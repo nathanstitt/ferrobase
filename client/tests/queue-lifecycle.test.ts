@@ -7,9 +7,10 @@ import { connect, type QueuedWrite } from '../src/connection.ts'
 import { memoryQueue } from '../src/memory-queue.ts'
 import type { FerrobaseError, WriteOp } from '../src/protocol.ts'
 import type { QueueStorage, QueueStore } from '../src/queue-storage.ts'
-import { type FakeSocket, fakeSockets } from './fake-socket.ts'
-import { testId } from './helpers.ts'
+import { type FakeSocket, fakeSockets, fakeToken } from './fake-socket.ts'
+import { testId, untilEvent } from './helpers.ts'
 import {
+    authOf,
     closeConnections,
     connections,
     handlers,
@@ -59,6 +60,8 @@ function unavailableStorage(): QueueStorage {
                 dismiss: (key) => store.dismiss(key),
                 setLimits: (limits) => store.setLimits(limits),
                 onAdopted: (listener) => store.onAdopted(listener),
+                markClear: () => store.markClear(),
+                clearPending: () => store.clearPending(),
                 destroy: () => store.destroy(),
                 close: () => store.close(),
             }
@@ -190,6 +193,65 @@ describe('close and sign-out', () => {
         await connection.signOut()
     })
 
+    it('a write while auth signs out rejects with signed_out and sends nothing, also before the connection stops', async () => {
+        // Final review of 1c, item 7: a listener of the app that was added before `connect` runs first, so the
+        // connection is still open while the state is `signingOut`.
+        const auth = authOf(USER)
+        let release: () => void = () => {}
+        auth.onSignOut(
+            () =>
+                new Promise<void>((resolve) => {
+                    release = resolve
+                })
+        )
+        const { link, sockets, faults } = opened(memoryQueue())
+        await faults.untilDone('load', 1)
+        const socket = online(sockets[0])
+        await faults.untilDone('setLimits', 1)
+        const signingOut = auth.signOut()
+        await untilEvent(
+            (listener) => auth.subscribe(listener),
+            () => auth.state === 'signingOut'
+        )
+        const write = link.write(insert('n1'))
+        write.answered.catch(() => {})
+        const outcome = await write.stored.then(
+            () => 'stored',
+            (error: FerrobaseError) => error.code
+        )
+        expect(outcome).toBe('signed_out')
+        expect(writeFrames(socket)).toEqual([])
+        release()
+        await signingOut
+    })
+
+    it('a write with no queue while auth signs out rejects with signed_out and sends nothing', async () => {
+        const auth = authOf(USER)
+        let release: () => void = () => {}
+        auth.onSignOut(
+            () =>
+                new Promise<void>((resolve) => {
+                    release = resolve
+                })
+        )
+        const { sockets, factory } = fakeSockets()
+        const connection = connect({ url: URL, auth, webSocketFactory: factory })
+        connections.push(connection)
+        const socket = online(sockets[0])
+        const signingOut = auth.signOut()
+        await untilEvent(
+            (listener) => auth.subscribe(listener),
+            () => auth.state === 'signingOut'
+        )
+        const written = connection.write(insert('n1'))
+        written.catch(() => {})
+        // A connection with no queue sends a write at once when the socket is ready.
+        expect(writeFrames(socket)).toEqual([])
+        await expect(written).rejects.toMatchObject({ code: 'signed_out' })
+        release()
+        await signingOut
+    })
+
     it('signOut with an entry on the wire: the entry is not sent again by a later connection', async () => {
         const inner = memoryQueue()
         const first = opened(inner)
@@ -212,7 +274,7 @@ describe('close and sign-out', () => {
         const reports: unknown[] = []
         const make = () => {
             const { factory } = fakeSockets()
-            const made = connect({ url: URL, userId: USER, webSocketFactory: factory, queue: own, onProtocolError: (error) => reports.push(error) })
+            const made = connect({ url: URL, auth: authOf(USER), webSocketFactory: factory, queue: own, onProtocolError: (error) => reports.push(error) })
             connections.push(made)
             return made
         }
@@ -253,6 +315,8 @@ describe('close and sign-out', () => {
                     dismiss: (key) => store.dismiss(key),
                     setLimits: (limits) => store.setLimits(limits),
                     onAdopted: (listener) => store.onAdopted(listener),
+                    markClear: () => store.markClear(),
+                    clearPending: () => store.clearPending(),
                     destroy: () => store.destroy(),
                     close: () => {
                         calls.push('store.close')
@@ -277,7 +341,7 @@ describe('close and sign-out', () => {
         const { factory } = fakeSockets()
         const made = connect({
             url: URL,
-            userId: USER,
+            auth: authOf(USER),
             webSocketFactory: factory,
             queue: failing,
             onProtocolError: (error) => {
@@ -308,7 +372,7 @@ describe('close and sign-out', () => {
 
     it('signOut with no queue closes the connection and resolves', async () => {
         const { factory } = fakeSockets()
-        const connection = connect({ url: URL, userId: USER, webSocketFactory: factory })
+        const connection = connect({ url: URL, auth: () => fakeToken(USER), webSocketFactory: factory })
         connections.push(connection)
         await connection.signOut()
         expect(connection.status()).toBe('closed')
@@ -316,10 +380,8 @@ describe('close and sign-out', () => {
 })
 
 describe('a permanent failure', () => {
-    it.each([
-        ['unsupported_protocol', 4001],
-        ['unknown_user', 4002],
-    ] as const)('%s keeps the entries and their promises, reports one time, and refuses a new write', async (code, closeCode) => {
+    // A refused token is not a permanent failure: see 'signOut after the end of the session deletes the store'.
+    it.each([['unsupported_protocol', 4001]] as const)('%s keeps the entries and their promises, reports one time, and refuses a new write', async (code, closeCode) => {
         const inner = memoryQueue()
         const { connection, link, sockets, faults, reports } = opened(inner)
         await faults.untilDone('load', 1)
@@ -343,7 +405,7 @@ describe('a permanent failure', () => {
         expect(keysOn(again)).toEqual([one.key, two.key])
     })
 
-    it('signOut after unknown_user deletes the store', async () => {
+    it('signOut after the end of the session deletes the store', async () => {
         const inner = memoryQueue()
         const { connection, link, sockets, faults } = opened(inner)
         await faults.untilDone('load', 1)
@@ -351,10 +413,12 @@ describe('a permanent failure', () => {
         await write.stored
         const socket = sockets[0] as FakeSocket
         socket.fireOpen()
-        socket.receive({ t: 'error', code: 'unknown_user', message: 'who' })
-        socket.fireClose(4002)
+        socket.receive({ t: 'error', code: 'session_ended', message: 'the session ended' })
+        socket.fireClose(4003)
+        // The end keeps the store (ruling R-d): the write ends with `closed`, its entry stays.
+        await expect(write.answered).rejects.toMatchObject({ code: 'closed' })
+        expect((await stored(inner)).entries).toHaveLength(1)
         await connection.signOut()
-        await expect(write.answered).rejects.toMatchObject({ code: 'signed_out' })
         expect(await stored(inner)).toEqual({ entries: [], refused: [] })
     })
 })

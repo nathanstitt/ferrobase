@@ -72,7 +72,7 @@ fn members() -> CollectionName {
 
 /// The user whose id is `test_id(name)`.
 fn user(name: &str) -> User {
-    User { id: test_id(name).into(), role: "member".into() }
+    ferrobase_data::test_user(test_id(name), "member")
 }
 
 /// The name of a test id: the inverse of `test_id`.

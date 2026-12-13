@@ -18,7 +18,7 @@ use serde::{
 };
 
 use crate::{
-    expr::{Expr, MAX_LITERALS, USER_KEYS},
+    expr::{Expr, MAX_LITERALS, SessionField, USER_KEYS},
     names::{CollectionName, short_name_ok},
     rule::{Exists, MAX_PAIRS, NULL_PAIR, Operand, Resolve, RuleTree, UserValue},
     scalar::Scalar,
@@ -166,6 +166,8 @@ const OPERAND: &str = r#"an operand is a literal, {"_field": name} or {"_user": 
 
 const USER_KEYS_MESSAGE: &str = r#""_user" takes "id" or "role""#;
 
+const SESSION_KEYS_MESSAGE: &str = r#""_session" takes "mfa" or "kind""#;
+
 /// The entries of an object, sorted by key as text: the order of `And` does not depend on the text. A
 /// key that appears twice is refused.
 fn sorted(entries: &[(String, Json)]) -> Result<Vec<&(String, Json)>, String> {
@@ -231,6 +233,7 @@ fn read_entry(key: &str, value: &Json, resolve: Resolve<'_>) -> Result<RuleTree,
             _ => Err(r#""_not" takes a condition"#.into()),
         },
         "_user" => read_user(value).map(RuleTree::Condition),
+        "_session" => read_session(value).map(RuleTree::Condition),
         "_exists" => match resolve {
             Some(resolve) => read_exists(value, resolve).map(RuleTree::Exists),
             None => Err(r#"a filter or a field rule cannot use "_exists""#.into()),
@@ -258,6 +261,20 @@ fn read_user(value: &Json) -> Result<Expr, String> {
     Ok(if parts.len() == 1 { parts.remove(0) } else { Expr::And(parts) })
 }
 
+/// `{"mfa": {operators}, "kind": {operators}}`: the operators hold for that value of the session (1c spec section 22a).
+fn read_session(value: &Json) -> Result<Expr, String> {
+    let entries = match value {
+        Json::Object(entries) if !entries.is_empty() => entries,
+        _ => return Err(SESSION_KEYS_MESSAGE.into()),
+    };
+    let mut parts = Vec::new();
+    for (key, operators) in sorted(entries)? {
+        let Some(field) = SessionField::parse(key) else { return Err(SESSION_KEYS_MESSAGE.into()) };
+        parts.push(read_operators(&Expr::Session(field), &format!("the session value {}", shown_key(key)), operators)?);
+    }
+    Ok(if parts.len() == 1 { parts.remove(0) } else { Expr::And(parts) })
+}
+
 /// The operators of one left side (a field or a user value), each a comparison; `And` of them when more than one.
 /// `subject` names the left side in a message.
 fn read_operators(left: &Expr, subject: &str, value: &Json) -> Result<Expr, String> {
@@ -279,10 +296,8 @@ fn read_operator(left: &Expr, operator: &str, value: &Json) -> Result<Expr, Stri
         return Ok(node(left_box(), Box::new(read_operand(value)?)));
     }
     match operator {
+        // The left side is a field or a user value (`read_user`); a filter refuses the user value later (`check`).
         "_in" | "_nin" => {
-            if !matches!(left, Expr::Field(_)) {
-                return Err(format!("{} needs a field", shown_key(operator)));
-            }
             let in_list = Expr::In(left_box(), read_literals(operator, value)?);
             Ok(if operator == "_in" { in_list } else { Expr::Not(Box::new(in_list)) })
         }
@@ -330,6 +345,10 @@ fn read_operand(value: &Json) -> Result<Expr, String> {
         }
         (key, Json::Literal(Scalar::Text(name))) if key == "_user" && USER_KEYS.contains(&name.as_str()) => Ok(Expr::User(name.clone())),
         (key, _) if key == "_user" => Err(USER_KEYS_MESSAGE.into()),
+        (key, Json::Literal(Scalar::Text(name))) if key == "_session" => {
+            SessionField::parse(name).map(Expr::Session).ok_or_else(|| SESSION_KEYS_MESSAGE.into())
+        }
+        (key, _) if key == "_session" => Err(SESSION_KEYS_MESSAGE.into()),
         _ => Err(OPERAND.into()),
     }
 }
@@ -375,7 +394,7 @@ fn read_exists(value: &Json, resolve: &dyn Fn(&str) -> Result<CollectionName, St
 /// A comparison of two literals, a comparison with a null literal, a list with null, a masked operand,
 /// a real that is not finite, or a tree that
 /// `Expr::check_shape` would refuse (an operand that is a condition, a condition that is an operand,
-/// an `In` whose first part is not a field, an `IsNull` of a literal or a condition, a user value other
+/// an `In` whose first part is not a field or a user value, an `IsNull` of a literal or a condition, a user value other
 /// than `id` and `role`, a field name that does not match `^[a-z][a-z0-9_]*$`).
 pub fn write_condition(expr: &Expr) -> Result<serde_json::Value, String> {
     let list = |items: &[Expr]| items.iter().map(write_condition).collect::<Result<Vec<_>, _>>();
@@ -396,7 +415,7 @@ pub fn write_condition(expr: &Expr) -> Result<serde_json::Value, String> {
         Expr::Lte(a, b) => write_comparison(a, b, "_lte", "_gte"),
         Expr::Gt(a, b) => write_comparison(a, b, "_gt", "_lt"),
         Expr::Gte(a, b) => write_comparison(a, b, "_gte", "_lte"),
-        Expr::Field(_) | Expr::User(_) | Expr::Value(_) | Expr::Masked { .. } => Err(NOT_VALID.into()),
+        Expr::Field(_) | Expr::User(_) | Expr::Session(_) | Expr::Value(_) | Expr::Masked { .. } => Err(NOT_VALID.into()),
     }
 }
 
@@ -420,6 +439,7 @@ fn write_entry(left: &Expr, operator: &str, value: serde_json::Value) -> Result<
     match left {
         Expr::Field(name) => Ok(serde_json::json!({ name: operators })),
         Expr::User(key) => Ok(serde_json::json!({ "_user": { key: operators } })),
+        Expr::Session(field) => Ok(serde_json::json!({ "_session": { field.as_str(): operators } })),
         _ => Err(NOT_VALID.into()),
     }
 }
@@ -430,7 +450,7 @@ fn write_is_null(operand: &Expr, value: bool) -> Result<serde_json::Value, Strin
         Expr::Masked { .. } => Err(MASKED.into()),
         Expr::Field(name) if !short_name_ok(name) => Err(NOT_VALID.into()),
         Expr::User(key) if !USER_KEYS.contains(&key.as_str()) => Err(NOT_VALID.into()),
-        Expr::Field(_) | Expr::User(_) => write_entry(operand, "_is_null", serde_json::Value::Bool(value)),
+        Expr::Field(_) | Expr::User(_) | Expr::Session(_) => write_entry(operand, "_is_null", serde_json::Value::Bool(value)),
         _ => Err(NOT_VALID.into()),
     }
 }
@@ -444,6 +464,12 @@ fn write_in(left: &Expr, literals: &[Scalar], operator: &str) -> Result<serde_js
         Expr::Field(name) if short_name_ok(name) => {
             write_entry(left, operator, serde_json::Value::Array(literals.iter().map(write_literal).collect::<Result<_, _>>()?))
         }
+        Expr::User(key) if USER_KEYS.contains(&key.as_str()) => {
+            write_entry(left, operator, serde_json::Value::Array(literals.iter().map(write_literal).collect::<Result<_, _>>()?))
+        }
+        Expr::Session(_) => {
+            write_entry(left, operator, serde_json::Value::Array(literals.iter().map(write_literal).collect::<Result<_, _>>()?))
+        }
         _ => Err(NOT_VALID.into()),
     }
 }
@@ -453,25 +479,38 @@ fn write_operand(operand: &Expr) -> Result<serde_json::Value, String> {
     match operand {
         Expr::Field(name) => Ok(serde_json::json!({ "_field": name })),
         Expr::User(key) => Ok(serde_json::json!({ "_user": key })),
+        Expr::Session(field) => Ok(serde_json::json!({ "_session": field.as_str() })),
         Expr::Value(literal) => write_literal(literal),
         _ => Err(NOT_VALID.into()),
     }
 }
 
-/// A comparison: the field goes left, else the user value; `turned` is the operator when the sides swap.
+/// The rank of an operand for the left side of a comparison: a field goes left, else a user value, else a session
+/// value, else a literal.
+fn left_rank(side: &Expr) -> u8 {
+    match side {
+        Expr::Field(_) => 0,
+        Expr::User(_) => 1,
+        Expr::Session(_) => 2,
+        _ => 3,
+    }
+}
+
+/// A comparison: the field goes left, else the user value, else the session value; `turned` is the operator when the
+/// sides swap.
 fn write_comparison(a: &Expr, b: &Expr, operator: &str, turned: &str) -> Result<serde_json::Value, String> {
     for side in [a, b] {
         match side {
             Expr::Masked { .. } => return Err(MASKED.into()),
             Expr::Field(name) if !short_name_ok(name) => return Err(NOT_VALID.into()),
             Expr::User(key) if !USER_KEYS.contains(&key.as_str()) => return Err(NOT_VALID.into()),
-            Expr::Field(_) | Expr::User(_) | Expr::Value(_) => {}
+            Expr::Field(_) | Expr::User(_) | Expr::Session(_) | Expr::Value(_) => {}
             _ => return Err(NOT_VALID.into()),
         }
     }
     let (left, right, operator) = match (a, b) {
         (Expr::Value(_), Expr::Value(_)) => return Err("a comparison of two literals has no JSON form".into()),
-        (Expr::Field(_), _) | (Expr::User(_), Expr::User(_) | Expr::Value(_)) => (a, b, operator),
+        _ if left_rank(a) <= left_rank(b) => (a, b, operator),
         _ => (b, a, turned),
     };
     if matches!(right, Expr::Value(Scalar::Null)) {

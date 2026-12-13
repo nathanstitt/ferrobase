@@ -56,7 +56,7 @@ export default function WorkletScreen() {
     }
     const entering = shown ? <Entering ms={300} onDone={onDone} /> : null
     return (
-        <View style={{ flex: 1, alignItems: 'center', justifyContent: 'center', gap: 12 }}>
+        <View nativeID="MARKER_WORKLET" style={{ flex: 1, alignItems: 'center', justifyContent: 'center', gap: 12 }}>
             <Box size={size} onWidth={onWidth} />
             <Text testID="worklet-width">{`box w=${width}`}</Text>
             <Pressable testID="worklet-size" role="button" onPress={() => setSize(60)}>

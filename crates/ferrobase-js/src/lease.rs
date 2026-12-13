@@ -354,7 +354,7 @@ impl Lease {
         tx: &mut dyn TxServer,
         deadline: Instant,
     ) -> Result<String, HookError> {
-        let origin = ferrobase_data::Origin { request_id: "migration".to_string(), caller: None, depth: 0, chain: Vec::new() };
+        let origin = ferrobase_data::Origin { request_id: "migration".to_string(), caller: None, depth: 0, chain: Vec::new(), mark: None };
         let started = Instant::now();
         let span = tracing::debug_span!("ferrobase.migration_step", package = PACKAGE, build_id = self.generation.build_id());
         let (ended, outcome) = span.in_scope(|| self.drive(target, input, origin, &CallScope::DataStep, tx, deadline));
@@ -475,8 +475,14 @@ fn parse_row(text: &str) -> Result<Row, String> {
     Ok(fields.into_iter().map(|(name, value)| (name, RowValue::from_json(value))).collect())
 }
 
-fn user_value(user: &User) -> Value {
-    json!({ "id": user.id.as_str(), "role": user.role })
+/// A user as server code sees it (`ctx.user`): the id, the role, and the session values that a rule reads
+/// (`session.kind`, `session.mfa`; 1c spec section 22a). Never a credential, a token or a secret of the session.
+pub(crate) fn user_value(user: &User) -> Value {
+    json!({
+        "id": user.id.as_str(),
+        "role": user.role,
+        "session": { "kind": user.session.kind.as_str(), "mfa": user.session.mfa },
+    })
 }
 
 fn row_value(row: Option<&Row>) -> Result<Value, serde_json::Error> {

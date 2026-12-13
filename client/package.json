@@ -8,6 +8,8 @@
     },
     "exports": {
         ".": "./src/index.ts",
+        "./auth": "./src/auth/index.ts",
+        "./auth/native": "./src/auth/native.ts",
         "./schema": "./src/schema.ts",
         "./filter": "./src/filter.ts",
         "./server": {
@@ -20,18 +22,31 @@
             "default": "./src/updates.ts"
         }
     },
+    "imports": {
+        "#dev-server": {
+            "react-native": "./src/dev-server.native.ts",
+            "default": "./src/dev-server.ts"
+        }
+    },
     "scripts": {
         "test": "vitest run",
         "typecheck": "tsc --noEmit",
         "test:react-native": "vitest run --config vitest.react-native.config.ts"
     },
     "peerDependencies": {
-        "@tanstack/db": "1.0.0-rc.1.6"
+        "@tanstack/db": "1.0.0-rc.1.6",
+        "react-native-keychain": "11.0.0"
+    },
+    "peerDependenciesMeta": {
+        "react-native-keychain": {
+            "optional": true
+        }
     },
     "devDependencies": {
         "@tanstack/db": "1.0.0-rc.1.6",
         "@types/node": "^26.6.11",
         "abort-controller": "3.0.0",
+        "react-native-keychain": "11.0.0",
         "typescript": "^7.0.2",
         "vitest": "^5.1.2"
     }

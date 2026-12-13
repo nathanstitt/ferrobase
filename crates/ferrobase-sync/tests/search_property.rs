@@ -577,7 +577,7 @@ async fn check(server: &TestServer, connections: &mut [Connection], subs: &[Sub]
 async fn run(case: Case, coverage: &Coverage) {
     let server = start(SEARCH_SCHEMA).await;
     server.add_users(&[user_id(2)]);
-    let users: Vec<User> = (0..USERS.len()).map(|user| User { id: user_id(user).into(), role: "member".into() }).collect();
+    let users: Vec<User> = (0..USERS.len()).map(|user| ferrobase_data::test_user(user_id(user), "member")).collect();
     let mut fresh = Fresh::default();
     // The first rows, in one commit before any connection.
     let mut first: Vec<Value> = (0..PROJECTS).map(project_insert).collect();

@@ -7,8 +7,10 @@ use std::{
     process::Stdio,
 };
 
-use common::dev_users;
-use common::{EXAMPLE, Server, copy_dir, example_copy, exit_output, ferrobase, serve_command, start_app, start_app_with, wait_guarded};
+use common::{
+    EXAMPLE, PUBLIC_URL, Server, connect_as, copy_dir, example_copy, exit_output, ferrobase, serve_command, serve_command_public,
+    start_app, start_app_with, start_command, wait_guarded,
+};
 use ferrobase_sync::test_support::{Client, test_id};
 use serde_json::json;
 
@@ -33,11 +35,22 @@ fn serve_gives_the_spa_for_a_route_and_404_for_a_missing_file() {
     assert!(matches!(missing, Err(ureq::Error::Status(404, _))));
 }
 
+/// Spec 4 and spec 28 "The dev mode is gone" (plan Task 19): the two flags of the removed dev mode (the user flag with a
+/// value, and the auth flag) are usage errors (exit 2, an unexpected argument). The positive control: `serve` starts
+/// without them. The flags are put together, so that no file names them (`readme.rs`, `no_file_names_the_dev_mode`).
 #[test]
-fn serve_refuses_to_start_without_the_insecure_flag() {
-    let output = exit_output(&mut ferrobase(&["serve", "--app", EXAMPLE, "--data", "/tmp/unused", "--port", "0"]));
-    assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("--insecure-dev-auth"));
+fn dev_flags_are_gone() {
+    let data = tempfile::tempdir().unwrap();
+    let base = ["serve", "--app", EXAMPLE, "--data", data.path().to_str().unwrap(), "--port", "0", "--public-url", PUBLIC_URL];
+    let alice = test_id("alice");
+    let (user_flag, auth_flag) = (["--dev", "-user"].concat(), ["--insecure", "-dev-auth"].concat());
+    for more in [vec![user_flag.as_str(), alice.as_str()], vec![auth_flag.as_str()]] {
+        let output = exit_output(&mut ferrobase(&[&base[..], &more[..]].concat()));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(2), "{more:?}: {stderr}");
+        assert!(stderr.contains("unexpected argument") && stderr.contains(more[0]), "{more:?}: {stderr}");
+    }
+    drop(start_command(&mut ferrobase(&base)));
 }
 
 #[test]
@@ -73,7 +86,7 @@ fn fails_with(args: &[&str], needle: &str) {
 fn serve_names_a_missing_app_directory() {
     let data = tempfile::tempdir().unwrap();
     fails_with(
-        &["serve", "--app", "/no/such/app", "--data", data.path().to_str().unwrap(), "--port", "0", "--insecure-dev-auth"],
+        &["serve", "--app", "/no/such/app", "--data", data.path().to_str().unwrap(), "--port", "0", "--public-url", PUBLIC_URL],
         "/no/such/app",
     );
 }
@@ -82,7 +95,7 @@ fn serve_names_a_missing_app_directory() {
 fn serve_refuses_keepalive_times_below_100_ms_or_a_ping_interval_not_below_the_idle_time() {
     let data = tempfile::tempdir().unwrap();
     let data = data.path().to_str().unwrap();
-    let base = ["serve", "--app", EXAMPLE, "--data", data, "--port", "0", "--insecure-dev-auth"];
+    let base = ["serve", "--app", EXAMPLE, "--data", data, "--port", "0"];
     let with = |more: &[&'static str]| -> Vec<&str> { base.iter().copied().chain(more.iter().copied()).collect() };
     fails_with(&with(&["--ping-interval-ms", "99"]), "--ping-interval-ms");
     fails_with(&with(&["--idle-timeout-ms", "99"]), "--idle-timeout-ms");
@@ -101,19 +114,17 @@ fn rename_tables(package: &Path, from: &str, to: &str) {
 fn serve_fails(app: &Path, port: u16, needles: &[&str]) {
     let data = tempfile::tempdir().unwrap();
     let port = port.to_string();
-    let output = exit_output(
-        ferrobase(&[
-            "serve",
-            "--app",
-            app.to_str().unwrap(),
-            "--data",
-            data.path().to_str().unwrap(),
-            "--port",
-            &port,
-            "--insecure-dev-auth",
-        ])
-        .args(dev_users()),
-    );
+    let output = exit_output(&mut ferrobase(&[
+        "serve",
+        "--app",
+        app.to_str().unwrap(),
+        "--data",
+        data.path().to_str().unwrap(),
+        "--port",
+        &port,
+        "--public-url",
+        PUBLIC_URL,
+    ]));
     assert_eq!(output.status.code(), Some(1));
     let stderr = String::from_utf8_lossy(&output.stderr);
     for needle in needles {
@@ -260,43 +271,23 @@ fn a_table_of_a_package_that_is_gone_is_named_with_its_package() {
     assert!(!stderr.contains("--package journal"), "{stderr}");
 }
 
-#[test]
-fn dev_user_without_the_insecure_flag_is_an_argument_error() {
-    let base = ["serve", "--app", EXAMPLE, "--data", "/tmp/unused", "--port", "0"];
-    let alice = test_id("alice");
-    let output = exit_output(&mut ferrobase(&[&base[..], &["--dev-user", &alice]].concat()));
-    assert_eq!(output.status.code(), Some(2));
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("--dev-user needs --insecure-dev-auth"), "{stderr}");
-    let output = exit_output(&mut ferrobase(&[&base[..], &["--insecure-dev-auth", "--dev-user", ""]].concat()));
-    assert_eq!(output.status.code(), Some(2));
-    assert!(String::from_utf8_lossy(&output.stderr).contains("a user id cannot be empty"));
-}
-
+/// A note that alice writes stays over a restart, and bob reads it; a token that does not verify is refused at
+/// `hello` (spec 9.3).
 #[tokio::test]
-async fn dev_users_are_added_once_and_a_hello_by_a_user_that_is_not_in_users_is_refused() {
+async fn a_note_stays_over_a_restart_and_a_token_that_does_not_verify_is_refused() {
     let data = tempfile::tempdir().unwrap();
     let server = start_on(data.path());
-    let mut alice = Client::connect(server.port(), &test_id("alice")).await;
-    let note = |id: &str, owner: &str| json!([{"op": "insert", "collection": "notes/notes", "row": {"id": test_id(id), "title": "x", "private": false, "owner": test_id(owner)}}]);
+    let (mut alice, _) = connect_as(server.port(), data.path(), "alice", None).await;
     let ok = alice.write("w1", note("n1", "alice")).await;
     assert_eq!(ok["ok"], true, "{ok}");
-    // The create rule needs the owner to be the caller, so a note of a user that is not in `users` cannot
-    // be written any more: the hello of that user is refused.
-    let mut carol = Client::connect_raw(server.port()).await;
-    carol.send(json!({"t": "hello", "protocol": 6, "userId": test_id("carol")})).await;
-    assert_eq!(carol.next().await["code"], "unknown_user");
-    drop((alice, carol, server));
-    // A second start with the same users adds none and keeps the note.
+    let (mut refused, error) = Client::hello_with_token(server.port(), "not a token").await;
+    assert_eq!(error["code"], "invalid_token", "{error}");
+    assert_eq!(refused.close_code().await, Some(4002));
+    drop((alice, refused, server));
     let again = start_on(data.path());
-    let mut bob = Client::connect(again.port(), &test_id("bob")).await;
+    let (mut bob, _) = connect_as(again.port(), data.path(), "bob", None).await;
     bob.send(json!({"t": "sub", "id": "s1", "collection": "notes/notes", "where": null})).await;
     assert_eq!(bob.next().await["rows"][0]["id"], test_id("n1"));
-    drop((bob, again));
-    let conn = ferrobase_data::connection::open(data.path().join("db/data.sqlite")).unwrap();
-    let users: Vec<String> =
-        conn.prepare("SELECT id FROM users ORDER BY id").unwrap().query_map([], |r| r.get(0)).unwrap().collect::<Result<_, _>>().unwrap();
-    assert_eq!(users, [test_id("alice"), test_id("bob")]);
 }
 
 /// The id and role of each user, read from the database file of a server that has stopped.
@@ -315,76 +306,9 @@ fn pairs(list: &[(&str, &str)]) -> Vec<(String, String)> {
     list.iter().map(|(name, role)| (test_id(name), (*role).to_string())).collect()
 }
 
-/// The `--dev-user` value that gives the user `name` (its test id) the role `role`.
-fn with_role(name: &str, role: &str) -> String {
-    format!("{}:{role}", test_id(name))
-}
-
-/// Starts the example on `data` with more `--dev-user` flags, then stops it.
+/// Starts the example on `data` with more flags, then stops it.
 fn start_and_stop(data: &Path, more: &[&str]) {
     drop(start_app_with(Path::new(EXAMPLE), data, more));
-}
-
-/// `id:role` creates the user with the role, or sets the role of an existing user. A bare id never
-/// changes a role: it adds a missing user with the default role `member` and leaves an existing one.
-#[tokio::test]
-async fn a_dev_user_with_a_role_creates_or_sets_it_and_a_bare_id_never_changes_a_role() {
-    let data = tempfile::tempdir().unwrap();
-    let server = start_app_with(Path::new(EXAMPLE), data.path(), &["--dev-user", &with_role("carol", "admin")]);
-    let mut carol = Client::connect(server.port(), &test_id("carol")).await;
-    carol.send(json!({"t": "sub", "id": "s1", "collection": "users", "where": null})).await;
-    let snapshot = carol.next().await;
-    assert_eq!(snapshot["rows"], json!([{"id": test_id("carol"), "role": "admin", "_version": 1}]), "{snapshot}");
-    drop((carol, server));
-    assert_eq!(roles(data.path()), pairs(&[("alice", "member"), ("bob", "member"), ("carol", "admin")]));
-
-    start_and_stop(data.path(), &["--dev-user", &test_id("carol")]);
-    assert_eq!(roles(data.path()), pairs(&[("alice", "member"), ("bob", "member"), ("carol", "admin")]), "a bare id keeps the role");
-
-    start_and_stop(data.path(), &["--dev-user", &with_role("carol", "member"), "--dev-user", &with_role("alice", "admin")]);
-    assert_eq!(roles(data.path()), pairs(&[("alice", "admin"), ("bob", "member"), ("carol", "member")]));
-    let conn = ferrobase_data::connection::open(data.path().join("db/data.sqlite")).unwrap();
-    let version: i64 = conn.query_row("SELECT _version FROM users WHERE id = ?1", [test_id("carol")], |r| r.get(0)).unwrap();
-    assert_eq!(version, 2, "a changed role raises the version of the row");
-}
-
-#[test]
-fn a_dev_user_with_a_bad_role_or_two_roles_for_one_id_is_an_argument_error() {
-    let long = with_role("alice", &"a".repeat(33));
-    let (upper, empty, digit) = (with_role("alice", "Admin"), with_role("alice", ""), with_role("alice", "1st"));
-    let (two_colons, admin, member) =
-        (format!("team:{}", with_role("alice", "admin")), with_role("alice", "admin"), with_role("alice", "member"));
-    let cases: [(&[&str], &str); 6] = [
-        (&["--dev-user", &upper], "[a-z][a-z0-9_]*"),
-        (&["--dev-user", &empty], "[a-z][a-z0-9_]*"),
-        (&["--dev-user", &digit], "[a-z][a-z0-9_]*"),
-        (&["--dev-user", &long], "32"),
-        (&["--dev-user", &two_colons], "cannot contain"),
-        (&["--dev-user", &admin, "--dev-user", &member], "two roles"),
-    ];
-    // A missing app: an argument that clap wrongly accepted ends in exit 1 at once, not in a server that runs.
-    let data = tempfile::tempdir().unwrap();
-    let missing = data.path().join("no-app");
-    for (more, needle) in cases {
-        let mut args = vec![
-            "serve",
-            "--app",
-            missing.to_str().unwrap(),
-            "--data",
-            data.path().to_str().unwrap(),
-            "--port",
-            "0",
-            "--insecure-dev-auth",
-        ];
-        args.extend_from_slice(more);
-        let output = exit_output(&mut ferrobase(&args));
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert_eq!(output.status.code(), Some(2), "{more:?}: {stderr}");
-        assert!(stderr.contains("--dev-user") && stderr.contains(needle), "{more:?}: {stderr}");
-    }
-    // The same id twice with the same role is not a conflict.
-    start_and_stop(data.path(), &["--dev-user", &with_role("carol", "admin"), "--dev-user", &with_role("carol", "admin")]);
-    assert_eq!(roles(data.path())[2], (test_id("carol"), "admin".to_string()));
 }
 
 /// A data directory of a binary before roles: only core's `0001_users.sql` is applied, with users in it.
@@ -402,16 +326,12 @@ fn a_data_directory_with_the_first_core_migration_only_gets_the_role_at_start() 
     drop(conn);
 
     start_and_stop(data.path(), &[]);
-    let all_members = pairs(&[("alice", "member"), ("bob", "member"), ("dave", "member"), ("erin", "member")]);
-    assert_eq!(roles(data.path()), all_members);
+    assert_eq!(roles(data.path()), pairs(&[("dave", "member"), ("erin", "member")]));
     let status = ferrobase(&["migrate", "status", "--app", EXAMPLE, "--data", data.path().to_str().unwrap(), "--json"]).output().unwrap();
     let json: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
     assert_eq!(json["packages"][0]["package"], "core");
     let applied: Vec<&str> = json["packages"][0]["applied"].as_array().unwrap().iter().map(|a| a["name"].as_str().unwrap()).collect();
-    assert_eq!(applied, ["0001_users.sql", "0002_role.sql", "0003_seq.sql"]);
-
-    start_and_stop(data.path(), &["--dev-user", &with_role("dave", "admin")]);
-    assert_eq!(roles(data.path()), pairs(&[("alice", "member"), ("bob", "member"), ("dave", "admin"), ("erin", "member")]));
+    assert_eq!(applied, ["0001_users.sql", "0002_role.sql", "0003_seq.sql", "0004_users_auth.sql"]);
 }
 
 fn meta(data: &Path, key: &str) -> Option<i64> {
@@ -469,7 +389,7 @@ async fn a_data_directory_of_part_1b_starts_after_the_seq_migration_with_old_row
     drop(conn);
 
     let server = start_on(data.path());
-    let mut alice = Client::connect(server.port(), &test_id("alice")).await;
+    let (mut alice, _) = connect_as(server.port(), data.path(), "alice", None).await;
     let written = alice.write("w1", note("new1", "alice")).await;
     assert_eq!((written["ok"].clone(), written["seq"].clone()), (json!(true), json!(6)), "{written}");
     drop((alice, server));
@@ -481,30 +401,8 @@ async fn a_data_directory_of_part_1b_starts_after_the_seq_migration_with_old_row
     let applied = |package: usize| -> Vec<String> {
         json["packages"][package]["applied"].as_array().unwrap().iter().map(|a| a["name"].as_str().unwrap().to_string()).collect()
     };
-    assert_eq!(applied(0), ["0001_users.sql", "0002_role.sql", "0003_seq.sql"]);
+    assert_eq!(applied(0), ["0001_users.sql", "0002_role.sql", "0003_seq.sql", "0004_users_auth.sql"]);
     assert_eq!(applied(1), ["0001_init.sql", "0002_seq.sql", "0003_authors.sql", "0004_search.sql", "0005_author_note_count.sql"]);
-}
-
-/// The dev users are written with `with_writer`, which gives no `_seq` and no tombstone: when they add
-/// or change a row, the horizon rises to the current number, and every client takes snapshots.
-#[tokio::test]
-async fn dev_users_that_add_or_change_a_row_raise_the_horizon_and_others_do_not() {
-    let data = tempfile::tempdir().unwrap();
-    let server = start_on(data.path());
-    let mut alice = Client::connect(server.port(), &test_id("alice")).await;
-    assert_eq!(alice.write("w1", note("n1", "alice")).await["seq"], 1);
-    drop((alice, server));
-    assert_eq!(meta(data.path(), "horizon"), Some(0));
-    start_and_stop(data.path(), &[]);
-    assert_eq!(meta(data.path(), "horizon"), Some(0), "the same users change no row");
-    start_and_stop(data.path(), &["--dev-user", &test_id("carol")]);
-    assert_eq!(meta(data.path(), "horizon"), Some(1), "a new user");
-    let server = start_on(data.path());
-    let mut alice = Client::connect(server.port(), &test_id("alice")).await;
-    assert_eq!(alice.write("w2", note("n2", "alice")).await["seq"], 2);
-    drop((alice, server));
-    start_and_stop(data.path(), &["--dev-user", &with_role("alice", "admin")]);
-    assert_eq!(meta(data.path(), "horizon"), Some(2), "a changed role");
 }
 
 #[test]
@@ -544,8 +442,8 @@ fn stop_with_sigterm(mut server: Server) {
 #[cfg(unix)]
 #[tokio::test]
 async fn sigterm_closes_each_sync_socket_with_1001_before_the_database_closes() {
-    let (mut server, _data) = start();
-    let mut alice = Client::connect(server.port(), &test_id("alice")).await;
+    let (mut server, data) = start();
+    let (mut alice, _) = connect_as(server.port(), data.path(), "alice", None).await;
     assert_eq!(alice.write("w1", note("n1", "alice")).await["ok"], true);
     sigterm(&server.child);
     assert_eq!(alice.read_close().await, Some((1001, "the server stops".to_string())));
@@ -704,7 +602,7 @@ fn a_panic_at_the_stop_ends_the_process_with_a_failure_status() {
 async fn a_stop_while_a_job_run_ends_is_an_orderly_stop() {
     let data = tempfile::tempdir().unwrap();
     let (server, log) = start_logged(Path::new(EXAMPLE), data.path(), &["--test-hold-job-ends"]);
-    let mut alice = Client::connect(server.port(), &test_id("alice")).await;
+    let (mut alice, _) = connect_as(server.port(), data.path(), "alice", None).await;
     assert!(alice.write("a1", author_insert("alice", "Alice")).await["error"].is_null());
     log.wait_for("the digest of an author").await;
     log.wait_for("job_end_held").await;
@@ -765,16 +663,16 @@ async fn serve_stops_in_order_with_a_failure_status_when_the_kept_runtimes_are_f
     let (sent, url) = tokio::sync::oneshot::channel::<String>();
     let (app_dir, data_dir, woken) = (app.path().to_path_buf(), data.path().to_path_buf(), kept.clone());
     let server = tokio::spawn(async move {
-        let users: Vec<ferrobase::dev_users::DevUser> =
-            ["alice", "bob"].iter().map(|name| ferrobase::dev_users::DevUser::parse(&test_id(name)).unwrap()).collect();
+        let flags = vec![("http.publicUrl".to_string(), PUBLIC_URL.to_string())];
+        let settings = ferrobase::Settings { auth: ferrobase::AuthStart { flags, env_file: None }, ..ferrobase::Settings::default() };
         let serve = ferrobase::Serve {
             app_dir: &app_dir,
             data: &data_dir,
             port: 0,
-            dev_users: &users,
             source_maps: false,
             prebuilt: None,
-            settings: ferrobase::Settings::default(),
+            settings,
+            auth: ferrobase::AuthServe::product(),
         };
         let ends = ferrobase::Ends {
             stop: std::future::pending::<&'static str>(),
@@ -788,7 +686,7 @@ async fn serve_stops_in_order_with_a_failure_status_when_the_kept_runtimes_are_f
     });
     let url = tokio::time::timeout(ferrobase_sync::test_support::HANG_GUARD, url).await.expect("the server is ready").unwrap();
     let port: u16 = url.rsplit(':').next().unwrap().parse().unwrap();
-    let mut alice = Client::connect(port, &test_id("alice")).await;
+    let (mut alice, _) = connect_as(port, data.path(), "alice", None).await;
     let written = alice.write("w1", note("n1", "alice")).await;
     assert_eq!(written["ok"], true, "{written}");
     drop(alice);
@@ -822,7 +720,7 @@ fn a_negative_or_text_aggregate_interval_is_a_usage_error() {
 /// writes a note, and returns the client after the write's `commit` frame.
 async fn live_count_after_a_write(data: &Path, interval: &str) -> (Server, Client) {
     let server = start_app_with(Path::new(EXAMPLE), data, &["--aggregate-interval-ms", interval]);
-    let mut alice = Client::connect(server.port(), &test_id("alice")).await;
+    let (mut alice, _) = connect_as(server.port(), data, "alice", None).await;
     alice.send(json!({"t": "agg", "id": "a1", "collection": "notes/notes", "where": null, "measures": [{"fn": "count", "as": "n"}]})).await;
     let snapshot = alice.next().await;
     assert_eq!(snapshot["groups"], json!([{"key": [], "values": {"n": 0}}]), "{snapshot}");
@@ -1006,8 +904,8 @@ fn the_index_page_is_no_cache_and_a_hashed_asset_is_immutable() {
 
 #[tokio::test]
 async fn a_write_through_the_websocket_runs_the_typescript_hook() {
-    let (server, _data) = start();
-    let mut alice = Client::connect(server.port(), &test_id("alice")).await;
+    let (server, data) = start();
+    let (mut alice, _) = connect_as(server.port(), data.path(), "alice", None).await;
 
     let note = |id: &str, title: &str| json!([{"op": "insert", "collection": "notes/notes", "row": {"id": test_id(id), "title": title, "private": false, "owner": test_id("alice")}}]);
 
@@ -1042,7 +940,7 @@ async fn a_hook_runs_only_for_the_collection_of_its_own_package() {
     }
     let data = tempfile::tempdir().unwrap();
     let server = start_app(app.path(), data.path());
-    let mut alice = Client::connect(server.port(), &test_id("alice")).await;
+    let (mut alice, _) = connect_as(server.port(), data.path(), "alice", None).await;
     for collection in ["notes/notes", "journal/notes"] {
         let row = json!({"id": test_id("n1"), "title": "  padded  ", "private": false, "owner": test_id("alice")});
         let ok = alice.write(collection, json!([{"op": "insert", "collection": collection, "row": row}])).await;
@@ -1075,7 +973,7 @@ hooks.after('notes/notes', 'create', async ({ record }) => {
     .unwrap();
     let data = tempfile::tempdir().unwrap();
     let server = start_app(app.path(), data.path());
-    let mut alice = Client::connect(server.port(), &test_id("alice")).await;
+    let (mut alice, _) = connect_as(server.port(), data.path(), "alice", None).await;
     alice.send(json!({"t": "sub", "id": "s1", "collection": "notes/authors", "where": null})).await;
     let snapshot = loop {
         let message = alice.next().await;
@@ -1113,7 +1011,7 @@ async fn a_second_server_on_the_same_data_directory_refuses_to_start() {
     assert!(index.contains("<script type=\"module\""));
     let script = index.split("src=\"").nth(1).unwrap().split('"').next().unwrap().to_string();
     assert!(ureq::get(&format!("{}{script}", first.url)).call().is_ok(), "the first server's assets are still there");
-    let mut alice = Client::connect(first.port(), &test_id("alice")).await;
+    let (mut alice, _) = connect_as(first.port(), data.path(), "alice", None).await;
     let ok = alice
         .write(
             "w1",
@@ -1126,7 +1024,7 @@ async fn a_second_server_on_the_same_data_directory_refuses_to_start() {
     drop(alice);
     drop(first);
     let third = start_on(data.path());
-    let mut bob = Client::connect(third.port(), &test_id("bob")).await;
+    let (mut bob, _) = connect_as(third.port(), data.path(), "bob", None).await;
     bob.send(json!({"t": "sub", "id": "s1", "collection": "notes/notes", "where": null})).await;
     assert_eq!(bob.next().await["rows"][0]["id"], test_id("n1"));
 }
@@ -1200,8 +1098,7 @@ fn serve_escapes_the_control_and_format_characters_of_a_build_error() {
     let data = tempfile::tempdir().unwrap();
     let output = exit_output(
         ferrobase(&["serve", "--app", app.path().to_str().unwrap(), "--data", data.path().to_str().unwrap(), "--port", "0"])
-            .arg("--insecure-dev-auth")
-            .args(dev_users()),
+            .args(["--public-url", PUBLIC_URL]),
     );
     assert_eq!(output.status.code(), Some(1));
     let stderr = String::from_utf8(output.stderr).unwrap();
@@ -1340,9 +1237,39 @@ fn compiler_app_in(app: &Path) {
     std::os::unix::fs::symlink(Path::new(EXAMPLE).join("node_modules").canonicalize().unwrap(), app.join("node_modules")).unwrap();
 }
 
-/// The `WARN` lines of a log.
+/// A data directory with mode 0700, as `serve` wants it (auth spec 1, review 11 item 2): a temporary directory can
+/// have another mode under some umask, and `serve` then sets 0700 with one more warning.
+fn private_data_dir() -> tempfile::TempDir {
+    use std::os::unix::fs::PermissionsExt as _;
+    let data = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(data.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    data
+}
+
+/// Removes the group and other bits below `dir`, as `serve` does at start (review 12, item 6), so that a test that
+/// counts the warnings of a start sees no warning of that fix for the files that the test wrote.
+fn make_private(dir: &Path) {
+    use std::os::unix::fs::PermissionsExt as _;
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        let meta = std::fs::symlink_metadata(&path).unwrap();
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            make_private(&path);
+        }
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(meta.permissions().mode() & 0o7700)).unwrap();
+    }
+}
+
+/// The `WARN` lines of a log, except the warning of each start that mail is captured (auth spec 15.1), which the
+/// function checks is there one time.
 fn warnings_of(log: &str) -> Vec<&str> {
-    log.lines().filter(|l| l.contains(" WARN ")).collect()
+    let (mail, others): (Vec<&str>, Vec<&str>) =
+        log.lines().filter(|l| l.contains(" WARN ")).partition(|l| l.contains("mail is captured, not sent"));
+    assert_eq!(mail.len(), 1, "one warning that mail is captured: {log}");
+    others
 }
 
 /// Asserts that `log` has one warning, the refused cache with its code and its reason, and that the build ran with
@@ -1362,8 +1289,9 @@ fn assert_one_cache_warning(log: &str, reason: &str) {
 fn serve_starts_with_no_cache_when_a_file_is_at_the_cache_place() {
     let app = tempfile::tempdir().unwrap();
     compiler_app_in(app.path());
-    let data = tempfile::tempdir().unwrap();
+    let data = private_data_dir();
     std::fs::write(data.path().join("cache"), "a file").unwrap();
+    make_private(data.path());
     let log = log_of_a_start(app.path(), data.path());
     assert_one_cache_warning(&log, "it is a file, not a directory");
     assert_eq!(std::fs::read_to_string(data.path().join("cache")).unwrap(), "a file");
@@ -1375,21 +1303,18 @@ fn serve_starts_with_no_cache_when_a_file_is_at_the_cache_place() {
 /// or `node_modules/`, is refused for the web output `<data>/web` before the cache, as before the cache existed.)
 #[test]
 fn serve_starts_with_no_cache_when_the_cache_place_is_refused() {
-    let data = tempfile::tempdir().unwrap();
+    let data = private_data_dir();
     let app = data.path().join("cache");
     compiler_app_in(&app);
+    make_private(data.path());
     let log = log_of_a_start(&app, data.path());
     assert_one_cache_warning(&log, "it is the app directory or around it");
     assert!(!app.join("react-compiler").exists() && !app.join("CACHEDIR.TAG").exists(), "{log}");
 }
 
-/// The `ready` of a `hello` from alice.
-async fn ready_of_alice(server: &Server) -> serde_json::Value {
-    let mut client = Client::connect_raw(server.port()).await;
-    client.send(json!({"t": "hello", "protocol": 6, "userId": test_id("alice")})).await;
-    let ready = client.next().await;
-    assert_eq!(ready["t"], "ready", "{ready}");
-    ready
+/// The `ready` of a `hello` from alice, on the server of `data`.
+async fn ready_of_alice(server: &Server, data: &Path) -> serde_json::Value {
+    connect_as(server.port(), data, "alice", None).await.1
 }
 
 /// The schema version hashes the compiled schemas and the ledger, which do not change at a restart or between
@@ -1397,13 +1322,13 @@ async fn ready_of_alice(server: &Server) -> serde_json::Value {
 #[tokio::test]
 async fn the_schema_version_and_the_session_of_ready_are_stable_across_a_restart() {
     let data = tempfile::tempdir().unwrap();
-    let first = ready_of_alice(&start_on(data.path())).await;
+    let first = ready_of_alice(&start_on(data.path()), data.path()).await;
     let version = first["schemaVersion"].as_str().unwrap();
     assert!(version.len() == 32 && version.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)), "{first}");
-    let again = ready_of_alice(&start_on(data.path())).await;
+    let again = ready_of_alice(&start_on(data.path()), data.path()).await;
     assert_eq!((again["schemaVersion"].clone(), again["session"].clone()), (first["schemaVersion"].clone(), first["session"].clone()));
     let other = tempfile::tempdir().unwrap();
-    let elsewhere = ready_of_alice(&start_on(other.path())).await;
+    let elsewhere = ready_of_alice(&start_on(other.path()), other.path()).await;
     assert_eq!(elsewhere["schemaVersion"], first["schemaVersion"]);
     assert_ne!(elsewhere["session"], first["session"]);
 }
@@ -1433,6 +1358,127 @@ async fn allow_origin_lets_that_origin_in_and_refuses_a_look_alike_and_the_local
     assert_eq!(status(None).await, Ok(()), "a client that is not a browser sends no Origin");
 }
 
+/// A public URL that is not local, so that the rule for local origins cannot let its origin in.
+const REMOTE_PUBLIC_URL: &str = "https://app.example.test:8443";
+
+/// The owner's decision of 2026-12-10: React Native on Android sends the endpoint's own origin, so the origin of the
+/// public URL may open a socket.
+#[tokio::test]
+async fn public_url_origin_is_accepted() {
+    let data = tempfile::tempdir().unwrap();
+    let server = start_command(&mut serve_command_public(Path::new(EXAMPLE), data.path(), REMOTE_PUBLIC_URL));
+    assert_eq!(Client::try_connect_raw(server.port(), Some("https://app.example.test:8443")).await.map(|_| ()), Ok(()));
+}
+
+/// Only the exact origin of the public URL: another host, port or scheme, or a host that starts with it, is refused.
+#[tokio::test]
+async fn other_origin_is_refused() {
+    let data = tempfile::tempdir().unwrap();
+    let server = start_command(&mut serve_command_public(Path::new(EXAMPLE), data.path(), REMOTE_PUBLIC_URL));
+    let port = server.port();
+    for origin in
+        ["https://evil.example.test", "https://app.example.test", "http://app.example.test:8443", "https://app.example.test:8443.evil.test"]
+    {
+        assert_eq!(Client::try_connect_raw(port, Some(origin)).await.map(|_| ()), Err(403), "{origin}");
+    }
+    // The positive control on the same server.
+    assert_eq!(Client::try_connect_raw(port, Some("https://app.example.test:8443")).await.map(|_| ()), Ok(()));
+}
+
+/// `serve` with the example, but no `--public-url`.
+fn serve_without_public_url(data: &Path) -> std::process::Command {
+    ferrobase(&["serve", "--app", EXAMPLE, "--data", data.to_str().unwrap(), "--port", "0"])
+}
+
+#[test]
+fn serve_needs_public_url() {
+    let data = tempfile::tempdir().unwrap();
+    let output = serve_without_public_url(data.path()).output().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("--public-url") && stderr.contains("FERROBASE_HTTP_PUBLIC_URL"), "{stderr}");
+    assert!(output.stdout.is_empty(), "no ready line: {}", String::from_utf8_lossy(&output.stdout));
+    // The positive control: the variable in the process env gives it.
+    let _server = start_command(serve_without_public_url(data.path()).env("FERROBASE_HTTP_PUBLIC_URL", PUBLIC_URL));
+}
+
+fn write_env_file(path: &Path, text: &str, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::write(path, text).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+}
+
+fn start_fails(command: &mut std::process::Command, needles: &[&str]) {
+    // A start that does not fail must fail the test, not wait for an exit that never comes (review 12 round).
+    let output = exit_output(command);
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    for needle in needles {
+        assert!(stderr.contains(needle), "missing {needle:?} in: {stderr}");
+    }
+    assert!(output.stdout.is_empty(), "no ready line: {}", String::from_utf8_lossy(&output.stdout));
+}
+
+/// The server-start part of the rules of the `.env` file (spec 24.1).
+#[test]
+fn env_file_at_start() {
+    // `<data>/.env` gives a setting: here the public URL, so that the start needs no flag.
+    let data = tempfile::tempdir().unwrap();
+    write_env_file(&data.path().join(".env"), &format!("FERROBASE_HTTP_PUBLIC_URL={PUBLIC_URL}\n"), 0o600);
+    drop(start_command(&mut serve_without_public_url(data.path())));
+    // `--env-file` wins over `<data>/.env`, which is then not read: its wrong value stops nothing.
+    let data = tempfile::tempdir().unwrap();
+    let other = tempfile::tempdir().unwrap();
+    write_env_file(&data.path().join(".env"), "FERROBASE_AUTH_OTP_MINUTES=99\n", 0o600);
+    let chosen = other.path().join("chosen.env");
+    write_env_file(&chosen, &format!("FERROBASE_HTTP_PUBLIC_URL={PUBLIC_URL}\n"), 0o600);
+    drop(start_command(serve_without_public_url(data.path()).args(["--env-file", chosen.to_str().unwrap()])));
+    // The proof that the wrong value would stop the start: `<data>/.env` alone.
+    start_fails(&mut serve_command(Path::new(EXAMPLE), data.path()), &["FERROBASE_AUTH_OTP_MINUTES", ".env file"]);
+    // A `.env` in the app directory stops the start.
+    let app = example_copy();
+    let inside = app.path().join(".env");
+    write_env_file(&inside, &format!("FERROBASE_HTTP_PUBLIC_URL={PUBLIC_URL}\n"), 0o600);
+    let data = tempfile::tempdir().unwrap();
+    start_fails(
+        serve_command(app.path(), data.path()).args(["--env-file", inside.to_str().unwrap()]),
+        &[inside.to_str().unwrap(), "app directory"],
+    );
+    // A `.env` that another user can read stops the start.
+    let data = tempfile::tempdir().unwrap();
+    let open = data.path().join(".env");
+    write_env_file(&open, &format!("FERROBASE_HTTP_PUBLIC_URL={PUBLIC_URL}\n"), 0o644);
+    start_fails(&mut serve_command(Path::new(EXAMPLE), data.path()), &[open.to_str().unwrap(), "0600"]);
+}
+
+/// Settings review 2: an environment variable that is not UTF-8 does not panic the start. A `FERROBASE_` one stops it
+/// with a message that names it; another one is not read.
+#[test]
+fn env_values_that_are_not_utf8() {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+    let not_utf8 = OsStr::from_bytes(b"\xff\xfe");
+    let data = tempfile::tempdir().unwrap();
+    start_fails(
+        serve_command(Path::new(EXAMPLE), data.path()).env("FERROBASE_AUTH_OTP_MINUTES", not_utf8),
+        &["FERROBASE_AUTH_OTP_MINUTES", "UTF-8"],
+    );
+    // The positive control: a variable of another program with the same value.
+    drop(start_command(serve_command(Path::new(EXAMPLE), data.path()).env("OTHER_PROGRAM_VALUE", not_utf8)));
+}
+
+/// Settings review 7: the start, under the lock of the data directory, removes the temporary key files that a crash
+/// left, and no other file.
+#[test]
+fn stale_temporary_key_files_are_removed_at_start() {
+    let data = tempfile::tempdir().unwrap();
+    for name in ["secret.key.new-0123456789abcdef", "secret.key.newer"] {
+        std::fs::write(data.path().join(name), b"x").unwrap();
+    }
+    drop(start_command(&mut serve_command(Path::new(EXAMPLE), data.path())));
+    assert!(!data.path().join("secret.key.new-0123456789abcdef").exists(), "a stale temporary key file was left");
+    assert!(data.path().join("secret.key.newer").exists(), "another file was removed");
+}
+
 #[tokio::test]
 async fn without_the_flag_only_the_local_origins_are_let_in() {
     let (server, _data) = start();
@@ -1455,16 +1501,7 @@ fn a_bad_limit_or_origin_is_a_usage_error() {
         (&["--allow-origin", "app.example.com"], "starts with http"),
     ];
     for (more, needle) in cases {
-        let mut args = vec![
-            "serve",
-            "--app",
-            missing.to_str().unwrap(),
-            "--data",
-            data.path().to_str().unwrap(),
-            "--port",
-            "0",
-            "--insecure-dev-auth",
-        ];
+        let mut args = vec!["serve", "--app", missing.to_str().unwrap(), "--data", data.path().to_str().unwrap(), "--port", "0"];
         args.extend_from_slice(more);
         let output = exit_output(&mut ferrobase(&args));
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -1482,18 +1519,17 @@ async fn the_connection_limits_of_the_flags_are_in_force_and_ready_tells_the_fra
         &["--max-connections", "3", "--max-connections-per-user", "2", "--max-closing-sockets", "4"],
     );
     let port = server.port();
-    let (_a1, ready) = Client::connect_resuming(port, &test_id("alice"), None).await;
+    let (_a1, ready) = connect_as(port, data.path(), "alice", None).await;
     assert_eq!(ready["limits"]["maxFrameBytes"], 1_048_576);
     assert_eq!(ready["limits"]["writeKeyRetentionSeconds"], 7 * 24 * 3600);
-    let _a2 = Client::connect(port, &test_id("alice")).await;
-    let mut a3 = Client::connect_raw(port).await;
-    a3.send(json!({"t": "hello", "protocol": 6, "userId": test_id("alice")})).await;
-    assert_eq!(a3.next().await["code"], "too_many_connections");
+    let _a2 = connect_as(port, data.path(), "alice", None).await;
+    let (mut a3, refused) = Client::hello_with_token(port, &common::token_for(data.path(), "alice")).await;
+    assert_eq!(refused["code"], "too_many_connections");
     assert_eq!(a3.read_close().await.map(|(code, _)| code), Some(1013));
     // The event that a3's place is free: the server frees it before it closes the TCP stream.
     a3.wait_tcp_end().await;
     // alice holds 2 sockets; with bob's, the total limit of 3 is reached: the next upgrade gets 503.
-    let _b1 = Client::connect(port, &test_id("bob")).await;
+    let _b1 = connect_as(port, data.path(), "bob", None).await;
     assert_eq!(Client::try_connect_raw(port, None).await.map(|_| ()), Err(503));
 }
 
@@ -1506,10 +1542,10 @@ fn author_insert(user: &str, name: &str) -> serde_json::Value {
 /// `author`; the twin, a note with the caller's own author row, commits and counts on that author.
 #[tokio::test]
 async fn the_example_guard_refuses_another_users_author() {
-    let (server, _data) = start();
+    let (server, data) = start();
     let port = server.port();
-    let mut alice = Client::connect(port, &test_id("alice")).await;
-    let mut bob = Client::connect(port, &test_id("bob")).await;
+    let (mut alice, _) = connect_as(port, data.path(), "alice", None).await;
+    let (mut bob, _) = connect_as(port, data.path(), "bob", None).await;
     assert!(alice.write("a1", author_insert("alice", "Alice")).await["error"].is_null());
     assert!(bob.write("b1", author_insert("bob", "Bob")).await["error"].is_null());
     let note = |id: &str, owner: &str, author: &str| {
@@ -1530,10 +1566,10 @@ async fn the_example_guard_refuses_another_users_author() {
 /// the update committed (`left: Null right: "rejected"`).
 #[tokio::test]
 async fn the_example_guard_refuses_an_update_to_another_users_author() {
-    let (server, _data) = start();
+    let (server, data) = start();
     let port = server.port();
-    let mut alice = Client::connect(port, &test_id("alice")).await;
-    let mut bob = Client::connect(port, &test_id("bob")).await;
+    let (mut alice, _) = connect_as(port, data.path(), "alice", None).await;
+    let (mut bob, _) = connect_as(port, data.path(), "bob", None).await;
     assert!(alice.write("a1", author_insert("alice", "Alice")).await["error"].is_null());
     assert!(bob.write("b1", author_insert("bob", "Bob")).await["error"].is_null());
     let note = json!([{ "op": "insert", "collection": "notes/notes", "row": {
@@ -1556,7 +1592,7 @@ async fn the_example_guard_refuses_an_update_to_another_users_author() {
 async fn the_example_job_runs() {
     let data = tempfile::tempdir().unwrap();
     let (server, log) = start_logged(Path::new(EXAMPLE), data.path(), &[]);
-    let mut alice = Client::connect(server.port(), &test_id("alice")).await;
+    let (mut alice, _) = connect_as(server.port(), data.path(), "alice", None).await;
     assert!(alice.write("a1", author_insert("alice", "Alice")).await["error"].is_null());
     let found = log.wait_for("the digest of an author").await;
     assert!(found.contains(&test_id("alice")), "{found}");

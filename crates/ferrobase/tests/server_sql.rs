@@ -123,7 +123,7 @@ fn the_same_inside_db_transaction_and_inside_a_before_hook() {
             let written = alice.write("w", json!([{ "op": "insert", "collection": "notes/members", "row": row }])).await;
             assert_eq!(written["ok"], true, "{index}: {written}");
         }
-        let alice_user = ferrobase_data::User { id: test_id("alice").into(), role: "member".into() };
+        let alice_user = ferrobase_data::test_user(test_id("alice"), "member");
         let members = server.rows_of(&alice_user, "notes/members", &json!({})).unwrap();
         for index in 0..FORBIDDEN {
             assert_eq!(members[&test_id(&format!("h{index}"))]["user"], "forbidden_sql", "statement {index}");
@@ -155,7 +155,7 @@ fn a_raw_write_fires_no_hook() {
     RUNTIME.block_on(async {
         let (server, pool) = seeded().await;
         assert_eq!(run(&pool, "raw_member", &json!({ "id": test_id("m1") })).await, json!("ok"));
-        let alice = ferrobase_data::User { id: test_id("alice").into(), role: "member".into() };
+        let alice = ferrobase_data::test_user(test_id("alice"), "member");
         let member = &server.rows_of(&alice, "notes/members", &json!({})).unwrap()[&test_id("m1")];
         assert_eq!((member["user"].clone(), member["item"].clone()), (json!("raw"), json!(test_id("i1"))), "{member}");
         // A record update of the same row runs the hook: the check above can see it.

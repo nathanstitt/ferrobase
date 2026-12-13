@@ -31,7 +31,7 @@ pub trait TokenKey: Send + Sync {
 }
 
 /// The name of the key file in the data directory.
-const KEY_FILE: &str = "server-code.key";
+pub const KEY_FILE: &str = "server-code.key";
 /// The fixed labels of the two keys that come from the key file.
 const TOKEN_LABEL: &[u8] = b"ferrobase/route-token";
 const CODE_LABEL: &[u8] = b"ferrobase/route-code";

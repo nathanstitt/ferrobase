@@ -312,7 +312,7 @@ impl Run<'_> {
                 })
                 .collect()
         };
-        let writer = User { id: user_id(user).into(), role: "member".into() };
+        let writer = ferrobase_data::test_user(user_id(user), "member");
         let made = self.server().write_as(&writer, Value::Array(ops.iter().map(op_json).collect())).is_ok();
         if made {
             add(&self.counts.commits);
@@ -531,7 +531,7 @@ impl Run<'_> {
         let rows: Vec<Value> = (0..FLOOD_ROWS)
             .map(|index| json!({"op": "insert", "collection": NOTES, "row": {"id": test_id(&format!("f{index:05}")), "title": "z", "owner": test_id("alice"), "private": true, "author": test_id(FLOOD_AUTHOR)}}))
             .collect();
-        let alice = User { id: test_id("alice").into(), role: "member".into() };
+        let alice = ferrobase_data::test_user(test_id("alice"), "member");
         self.server().write_as(&alice, Value::Array(rows)).unwrap();
         add(&self.counts.commits);
     }
@@ -602,7 +602,7 @@ async fn run(case: Case, counts: &Counts) {
                 })
                 .collect();
             Conn {
-                user: User { id: user_id(index).into(), role: "member".into() },
+                user: ferrobase_data::test_user(user_id(index), "member"),
                 client: None,
                 subs,
                 ends: BTreeMap::new(),
@@ -618,7 +618,7 @@ async fn run(case: Case, counts: &Counts) {
         .collect();
     let mut run = Run { server: Some(server), conns, counts, fresh: Fresh::default() };
     // The flood's author first, so that the flood's notes can name it.
-    let alice = User { id: test_id("alice").into(), role: "member".into() };
+    let alice = ferrobase_data::test_user(test_id("alice"), "member");
     run.server()
         .write_as(&alice, json!([{"op": "insert", "collection": AUTHORS, "row": {"id": test_id(FLOOD_AUTHOR), "user": test_id("alice"), "private": true}}]))
         .unwrap();
@@ -873,7 +873,7 @@ fn author_row(id: &str, name: &str) -> Value {
 #[tokio::test]
 async fn a_cut_at_any_frame_of_a_commit_then_a_reconnect_snapshot_equals_a_fresh_query() {
     let server = start_with_back_relation_rows(SCHEMA, CAP).await;
-    let alice = User { id: test_id("alice").into(), role: "member".into() };
+    let alice = ferrobase_data::test_user(test_id("alice"), "member");
     server.write_as(&alice, json!([author_row("a0", "A"), author_row("a1", "B"), note_row("n1", "a0")])).unwrap();
     let paths = ["author", "comments_via_note"];
     let sub = json!({"t": "sub", "id": "s", "collection": NOTES, "where": null, "expand": paths});

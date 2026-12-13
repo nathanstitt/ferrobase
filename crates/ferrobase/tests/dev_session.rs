@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 
 use dev::{DevSocket, Harness, repo};
 use ferrobase::dev::events::{BackendState, BuildState, Event};
+use ferrobase::dev::frames::ClientPlatform;
 use ferrobase::dev::rules::Action;
 use ferrobase::dev::session::Turn;
 use serde_json::{Value, json};
@@ -296,7 +297,7 @@ async fn applied_from_a_page_is_an_event() {
     let (mut socket, _) = h.socket().await;
     socket.send(json!({"t": "applied", "build": 1, "result": "refresh"})).await;
     let event = h.event().await;
-    assert_eq!(event, Event::Applied { client: socket.client.clone(), build: 1, result: Action::Refresh });
+    assert_eq!(event, Event::Applied { client: socket.client.clone(), platform: ClientPlatform::Web, build: 1, result: Action::Refresh });
 }
 
 #[tokio::test]

@@ -7,6 +7,9 @@
 //! stderr or on an answer; `HANG_GUARD` is a failure path only.
 #[allow(dead_code, reason = "this binary uses a part of the helpers")]
 mod common;
+#[allow(dead_code, reason = "the harness of the dev session is shared; this file uses only the app copy")]
+#[path = "common/dev.rs"]
+mod dev;
 #[allow(dead_code, reason = "this binary uses a part of the helpers")]
 #[path = "common/dev_server.rs"]
 mod dev_server;
@@ -16,7 +19,7 @@ use std::net::TcpListener;
 use std::path::Path;
 use std::process::{Child, Stdio};
 
-use common::{Server, dev_users, example_copy, exit_output, ferrobase};
+use common::{PUBLIC_URL, Server, example_copy, exit_output, ferrobase, serve_command_public};
 use dev_server::{dev_copy, start_dev};
 use ferrobase::ServerCodeSettings;
 use ferrobase_sync::test_support::HANG_GUARD;
@@ -55,19 +58,8 @@ fn serve(app: &Path, data: &Path, more: &[&str]) -> (Server, Value) {
 
 /// As `serve`, and the lines of stderr before the event.
 fn serve_with_log(app: &Path, data: &Path, more: &[&str]) -> (Server, Value, Vec<String>) {
-    let mut command = ferrobase(&[
-        "serve",
-        "--app",
-        app.to_str().unwrap(),
-        "--data",
-        data.to_str().unwrap(),
-        "--port",
-        "0",
-        "--insecure-dev-auth",
-        "--log-format",
-        "json",
-    ]);
-    command.args(dev_users()).args(more).env("RUST_LOG", "ferrobase=info");
+    let mut command = serve_command_public(app, data, PUBLIC_URL);
+    command.args(["--log-format", "json"]).args(more).env("RUST_LOG", "ferrobase=info");
     let mut child: Child = command.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
     let stderr = BufReader::new(child.stderr.take().unwrap());
     let mut line = String::new();
@@ -180,7 +172,7 @@ fn refusal(command: &mut std::process::Command) -> String {
 /// The command lines of `serve`, `dev` and `test-server` with the flag `flag value`.
 fn lines_with(app: &str, data: &str, flag: &str, value: &str) -> Vec<Vec<String>> {
     let to_strings = |words: &[&str]| words.iter().map(|word| (*word).to_string()).collect::<Vec<_>>();
-    let common = ["--app", app, "--port", "0", "--insecure-dev-auth", "--data", data, flag, value];
+    let common = ["--app", app, "--port", "0", "--data", data, flag, value];
     let serve = to_strings(&[&["serve"], &common[..]].concat());
     let dev = to_strings(&[&["dev"], &common[..]].concat());
     let test_server = to_strings(&["test-server", "--app", app, flag, value]);

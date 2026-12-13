@@ -18,11 +18,11 @@ const TITLES: [&str; 3] = ["x", "y", "z"];
 const MOVERS: [&str; 2] = ["alice", "bob"];
 
 fn carol() -> User {
-    User { id: test_id("carol").into(), role: "admin".into() }
+    ferrobase_data::test_user(test_id("carol"), "admin")
 }
 
 fn member_user(name: &str) -> User {
-    User { id: test_id(name).into(), role: "member".into() }
+    ferrobase_data::test_user(test_id(name), "member")
 }
 
 fn name(short: &str) -> ferrobase_data::CollectionName {

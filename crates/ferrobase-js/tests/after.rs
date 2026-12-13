@@ -79,7 +79,7 @@ fn comments() -> CollectionName {
 }
 
 fn alice() -> User {
-    User { id: test_id("alice").into(), role: "member".into() }
+    ferrobase_data::test_user(test_id("alice"), "member")
 }
 
 fn text(value: &str) -> Value {
@@ -158,7 +158,7 @@ impl Server {
             let old = vec![None; ops.len()];
             self.pool.guard(session.as_mut(), user, "after-test", &ops, &old)?;
         }
-        let origin = Origin { request_id: "after-test".to_string(), caller: Some(user.clone()), depth: 0, chain: Vec::new() };
+        let origin = Origin { request_id: "after-test".to_string(), caller: Some(user.clone()), depth: 0, chain: Vec::new(), mark: None };
         self.db.write_keyed_with(&Authority::User(user.clone()), origin, None, ops, session)
     }
 
@@ -370,7 +370,7 @@ hooks.after('notes/comments', 'delete', async ({ record }) => {
             .into(),
     };
     server.write(&alice(), vec![insert_note("n1", "a", "alice"), comment]).unwrap();
-    let origin = Origin { request_id: "raw".to_string(), caller: None, depth: 0, chain: Vec::new() };
+    let origin = Origin { request_id: "raw".to_string(), caller: None, depth: 0, chain: Vec::new(), mark: None };
     let raw = server.db.sql(
         origin,
         "UPDATE notes_notes SET title = ? WHERE id = ?",
@@ -412,6 +412,42 @@ hooks.after('notes/notes', 'create', ({ record }) => db.create('notes/notes', { 
     assert!(server.events("after_hook_failed").is_empty(), "{:?}", server.events("after_hook_failed"));
     let counts = server.pool.counts();
     assert_eq!((counts.after_running, counts.after_queued), (0, 0));
+}
+
+/// The guard of part 1c in a small form: the marks table and the changes table that `guard_auth` needs.
+const GUARD: ferrobase_data::AuthGuard = ferrobase_data::AuthGuard {
+    private_tables: &["_marks", "_changes"],
+    users_columns: &[],
+    changes_table: "_changes",
+    marks_table: "_marks",
+    triggers: &[],
+};
+
+/// Ruling 3 of the merge of 3a into 1c: the writes of an `after` hook of an impersonation write carry its mark, so
+/// the commit of the hook has a row of the marks table too.
+#[tokio::test]
+async fn the_writes_of_an_after_hook_of_an_impersonation_write_carry_its_mark() {
+    let server = server(SCHEMA, BUNDLE);
+    let ddl = "CREATE TABLE _marks (seq INTEGER PRIMARY KEY NOT NULL, session TEXT NOT NULL, actor TEXT NOT NULL, \
+               user TEXT NOT NULL, at INTEGER NOT NULL) STRICT; \
+               CREATE TABLE _changes (n INTEGER PRIMARY KEY AUTOINCREMENT, user TEXT NOT NULL, kind TEXT NOT NULL) STRICT;";
+    server.db.with_writer(move |conn| conn.execute_batch(ddl)).unwrap().unwrap();
+    server.db.guard_auth(GUARD).unwrap();
+    let acting =
+        User { session: ferrobase_data::SessionValues { kind: ferrobase_data::SessionKindValue::Impersonation, mfa: false }, ..alice() };
+    let mark = ferrobase_data::CommitMark { session: "s1".into(), actor: test_id("root").into(), user: test_id("alice").into() };
+    let ops = vec![insert_note("n1", "first", "alice")];
+    let session = server.pool.session(&ops).unwrap_or_else(|_| panic!("no session"));
+    let origin = Origin { request_id: "marked".to_string(), caller: Some(acting.clone()), depth: 0, chain: Vec::new(), mark: None };
+    let written = server.db.write_keyed_marked_with(&Authority::User(acting), origin, None, ops, session, Some(mark)).unwrap();
+    settle(&server.pool).await;
+    assert_eq!(server.count(&authors()), 1, "the after hook ran");
+    let seqs: Vec<i64> = server
+        .db
+        .auth_read(|conn| conn.prepare("SELECT seq FROM _marks ORDER BY seq")?.query_map([], |row| row.get(0))?.collect())
+        .unwrap();
+    let first = i64::try_from(written.seq).unwrap();
+    assert_eq!(seqs, vec![first, first + 1], "a mark for the client's commit and one for the commit of its after hook");
 }
 
 /// Task 1 review, item 1 (spec 9.2): the `user` of an `after` hook is the user of the commit, and its writes have full

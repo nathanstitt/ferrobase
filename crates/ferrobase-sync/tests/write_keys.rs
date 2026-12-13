@@ -83,7 +83,7 @@ fn insert(id: &str, title: &str, owner: &str) -> Json {
 }
 
 fn rows(server: &TestServer) -> usize {
-    let user = User { id: test_id("alice").into(), role: "member".into() };
+    let user = ferrobase_data::test_user(test_id("alice"), "member");
     server.rows_of(&user, "notes/notes", &Json::Null).unwrap().len()
 }
 

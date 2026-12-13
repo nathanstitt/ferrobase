@@ -1495,7 +1495,7 @@ impl Run<'_> {
     /// Writes `ops` as one commit of `user`. Returns true when the commit was made (a batch can fail: an id
     /// that a cascade took, for example).
     fn write(&mut self, user: usize, ops: &[Op]) -> bool {
-        let writer = User { id: user_id(user).into(), role: "member".into() };
+        let writer = ferrobase_data::test_user(user_id(user), "member");
         let made = self.server().write_as(&writer, Value::Array(ops.iter().map(op_json).collect())).is_ok();
         if made {
             add(&self.counts.commits);
@@ -2204,7 +2204,7 @@ async fn run(case: Case, counts: &Counts, mode: Mode, defect: Defect) {
     server.add_users(&[test_id("carol")]);
     let conns = (0..case.connections.len())
         .map(|index| Conn {
-            user: User { id: user_id(index).into(), role: "member".into() },
+            user: ferrobase_data::test_user(user_id(index), "member"),
             client: None,
             session: None,
             reference: Reference::new(defect),

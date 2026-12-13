@@ -6,7 +6,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest'
 import { type Connection, connect, type Row } from '../src/index.ts'
 import { FrameGate, type FrameMatch } from './frame-gate.ts'
 import { keyCaller } from './key-caller.ts'
-import { testId } from './helpers.ts'
+import { connectAs, testId } from './helpers.ts'
 import { startServer, type TestServer } from './server.ts'
 
 const COMMENTS = 'expand/comments'
@@ -23,7 +23,7 @@ describe('key subscriptions on the real server', () => {
     beforeAll(async () => {
         server = await startServer()
         // Notes kn1 to kn3; comments kc1 and kc3 on kn1, kc2 on kn2.
-        const writer = connect({ url: server.wsUrl, userId: testId('alice') })
+        const writer = connectAs(server, testId('alice'))
         await writer.write([
             ...['kn1', 'kn2', 'kn3'].map((name) => ({ op: 'insert' as const, collection: NOTES, row: { id: testId(name), title: name } })),
             { op: 'insert', collection: COMMENTS, row: { id: testId('kc1'), note: testId('kn1'), body: 'one' } },
@@ -46,14 +46,14 @@ describe('key subscriptions on the real server', () => {
     // A connection through a gate, open: the test released its first `ready`. The `ready` of a later socket passes at once.
     async function open() {
         const gate = new FrameGate({ pass: (frame, socket) => frame.t === 'ready' && socket > 0 })
-        const connection = connect({ url: server.wsUrl, userId: testId('alice'), webSocketFactory: gate.factory })
+        const connection = connectAs(server, testId('alice'), {webSocketFactory: gate.factory })
         connections.push(connection)
         await releaseThrough(gate, isType('ready'))
         return { gate, connection }
     }
 
     function writer(): Connection {
-        const connection = connect({ url: server.wsUrl, userId: testId('alice') })
+        const connection = connectAs(server, testId('alice'))
         connections.push(connection)
         return connection
     }
@@ -152,7 +152,7 @@ describe('key subscriptions on the real server', () => {
     it('a value that is not a ULID is refused by the client and never sent; an add that passes the server limit of the set is invalid_keys for that keys frame (with its n): onKeysError, and the subscription stays live', async () => {
         // The client's limit of a part is above the server's (10 000 values), so that the server refuses the add.
         const gate = new FrameGate({ pass: (frame, socket) => frame.t === 'ready' && socket > 0 })
-        const connection = connect({ url: server.wsUrl, userId: testId('alice'), webSocketFactory: gate.factory, keyLimits: { values: 20_000 } })
+        const connection = connectAs(server, testId('alice'), {webSocketFactory: gate.factory, keyLimits: { values: 20_000 } })
         connections.push(connection)
         await releaseThrough(gate, isType('ready'))
         const caller = keyCaller(connection, COMMENTS, { field: 'note' })

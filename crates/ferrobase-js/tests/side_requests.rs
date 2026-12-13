@@ -17,7 +17,7 @@ mod events;
 use std::sync::Arc;
 use std::sync::mpsc::Receiver;
 
-use ferrobase_data::{Authority, Database, Durability, Op, Options, Origin, PackageName, Schema, ServerCode, User, Value, test_id};
+use ferrobase_data::{Authority, Database, Durability, Op, Options, Origin, PackageName, Schema, ServerCode, Value, test_id};
 use ferrobase_js::{CallEnd, CallError, Pool, PoolSettings, RuntimeKind};
 use support::{
     CALL_MEMORY, Driver, TestTimer, bundle, collect_events, done, job, pool_with, seen, shared, shared_settings, spawn_job, start,
@@ -109,7 +109,7 @@ impl Server {
 
     /// A write of one note by `owner`, as a client makes it, through the guards and the hooks.
     fn write_note(&self, id: &str) -> Result<ferrobase_data::Written, ferrobase_data::WriteError> {
-        let user = User { id: test_id("alice").into(), role: "member".into() };
+        let user = ferrobase_data::test_user(test_id("alice"), "member");
         let row = [
             ("id".to_string(), Value::Text(test_id(id))),
             ("owner".to_string(), Value::Text(test_id("alice"))),
@@ -122,7 +122,7 @@ impl Server {
             let old = vec![None];
             self.pool.guard(session.as_mut(), &user, "side-test", &ops, &old)?;
         }
-        let origin = Origin { request_id: "side-test".to_string(), caller: Some(user.clone()), depth: 0, chain: Vec::new() };
+        let origin = Origin { request_id: "side-test".to_string(), caller: Some(user.clone()), depth: 0, chain: Vec::new(), mark: None };
         self.db.write_keyed_with(&Authority::User(user), origin, None, ops, session)
     }
 }

@@ -534,6 +534,19 @@ class IdbStore implements QueueStore {
         })
     }
 
+    async markClear(): Promise<void> {
+        this.guard()
+        await inTransaction(this.db, ['meta'], 'readwrite', async (tx) => {
+            tx.objectStore('meta').put(true, 'clear')
+        })
+    }
+
+    async clearPending(): Promise<boolean> {
+        this.guard()
+        const mark: unknown = await inTransaction(this.db, ['meta'], 'readonly', (tx) => request(tx.objectStore('meta').get('clear')))
+        return mark !== undefined
+    }
+
     onAdopted(listener: (entries: StoredEntry[]) => void): () => void {
         this.listeners.add(listener)
         return () => this.listeners.delete(listener)
@@ -631,6 +644,12 @@ class Unavailable implements QueueStore {
     }
     onAdopted(listener: (entries: StoredEntry[]) => void) {
         return this.inner.onAdopted(listener)
+    }
+    markClear() {
+        return this.inner.markClear()
+    }
+    clearPending() {
+        return this.inner.clearPending()
     }
     destroy() {
         return this.inner.destroy()

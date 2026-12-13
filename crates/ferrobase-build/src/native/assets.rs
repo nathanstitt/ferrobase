@@ -121,6 +121,21 @@ impl NativeAsset {
         }
     }
 
+    /// The path below `/assets/` at which a dev server serves each scale, with the index of its file: the URL that
+    /// React Native's `AssetSourceResolver` asks a dev server for, `<httpServerLocation>/<name>@<scale>x.<type>` (no
+    /// suffix for the scale 1), on both platforms. Each registered scale has one.
+    pub(crate) fn served_paths(&self) -> Vec<(String, usize)> {
+        let dir = if self.dir.is_empty() { String::new() } else { format!("{}/", self.dir) };
+        self.scales
+            .iter()
+            .enumerate()
+            .map(|(index, scale)| {
+                let suffix = if *scale == 1.0 { String::new() } else { format!("@{}x", js_number(*scale)) };
+                (format!("{dir}{}{suffix}.{}", self.name, self.kind), index)
+            })
+            .collect()
+    }
+
     /// The Android resource of the asset, as aapt2 names it: the resource type (`drawable` or `raw`, as
     /// `getAndroidResourceFolderName` chooses the folder) and the resource name. Every scale of the asset
     /// is this one resource in another density.
@@ -629,6 +644,29 @@ fn webp_size(bytes: &[u8]) -> Option<(u32, u32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A dev server serves each registered scale at the URL that React Native's `AssetSourceResolver` asks for, on
+    /// both platforms: `/assets/<dir>/<name>@<scale>x.<type>`.
+    #[test]
+    fn the_served_path_of_each_scale_is_the_url_of_react_native() {
+        let asset = |dir: &str, scales: Vec<f64>| NativeAsset {
+            dir: dir.into(),
+            name: "pixel".into(),
+            kind: "png".into(),
+            files: scales.iter().map(|s| PathBuf::from(format!("/a/{s}"))).collect(),
+            shown: Vec::new(),
+            scales,
+        };
+        assert_eq!(
+            asset("lib/media", vec![1.0, 1.5, 3.0]).served_paths(),
+            [
+                ("lib/media/pixel.png".to_string(), 0),
+                ("lib/media/pixel@1.5x.png".to_string(), 1),
+                ("lib/media/pixel@3x.png".to_string(), 2)
+            ]
+        );
+        assert_eq!(asset("", vec![2.0]).served_paths(), [("pixel@2x.png".to_string(), 0)]);
+    }
 
     #[test]
     fn file_names_are_read_as_metro_reads_them() {

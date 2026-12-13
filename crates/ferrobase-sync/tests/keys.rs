@@ -85,7 +85,7 @@ fn id(name: &str) -> String {
 }
 
 fn alice() -> User {
-    User { id: id("alice").into(), role: "member".into() }
+    ferrobase_data::test_user(id("alice"), "member")
 }
 
 fn team(name: &str) -> Value {

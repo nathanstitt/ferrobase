@@ -123,7 +123,7 @@ impl Driver {
             parent,
             target,
             input: input.to_string(),
-            origin: Origin { request_id: format!("call-{id}"), caller: None, depth: 0, chain: Vec::new() },
+            origin: Origin { request_id: format!("call-{id}"), caller: None, depth: 0, chain: Vec::new(), mark: None },
             deadline,
             events: events.into(),
             // The context of the test thread: the events of the turns of the call go to its capture.
@@ -518,7 +518,7 @@ pub fn notes() -> CollectionName {
 
 /// The user `alice`.
 pub fn alice() -> User {
-    User { id: test_id("alice").into(), role: "member".into() }
+    ferrobase_data::test_user(test_id("alice"), "member")
 }
 
 /// A note with the test id of `id`, the title `title`, owned by alice and not private.
@@ -534,7 +534,7 @@ pub fn note(id: &str, title: &str) -> Row {
 
 /// The origin of a client write of alice.
 pub fn origin() -> Origin {
-    Origin { request_id: "pool-test".to_string(), caller: Some(alice()), depth: 0, chain: Vec::new() }
+    Origin { request_id: "pool-test".to_string(), caller: Some(alice()), depth: 0, chain: Vec::new(), mark: None }
 }
 
 /// A call of the `before` hook `index` of a create of `record` in `notes/notes`.
@@ -675,7 +675,7 @@ pub fn job_call(pool: &Pool, name: &str, limit: Duration) -> TopCall {
     TopCall {
         target: TopTarget::Job { name: name.to_string() },
         input: format!("{{\"payload\":null,\"job\":{{\"id\":null,\"name\":\"{name}\",\"attempt\":1}}}}"),
-        origin: Origin { request_id: format!("job-{name}"), caller: None, depth: 0, chain: Vec::new() },
+        origin: Origin { request_id: format!("job-{name}"), caller: None, depth: 0, chain: Vec::new(), mark: None },
         limit,
         job: None,
         route: None,

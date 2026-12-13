@@ -16,8 +16,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ferrobase_data::{
-    Authority, Database, Durability, HookError, HookLimits, HookReply, HookSession, HookTimer, Limit, Op, Options, ServerCode, Value,
-    WriteError, test_id,
+    Authority, Database, Durability, HookError, HookLimits, HookReply, HookSession, HookTimer, Limit, Op, Options, ServerCode,
+    SessionKindValue, SessionValues, User, Value, WriteError, test_id,
 };
 use ferrobase_js::{Lease, Pool, PoolSettings};
 use support::{
@@ -228,6 +228,42 @@ fn a_guard_reads_as_the_user_and_cannot_write() {
             assert_eq!(message, "1 undefined", "alice reads one of the two notes, and the db of a guard has no write");
         }
         other => panic!("expected the rejection of the guard, got {other:?}"),
+    }
+}
+
+/// A caller of the kind `kind`, with `mfa`: alice with the session values of the rules (1c spec section 22a).
+fn alice_in(kind: SessionKindValue, mfa: bool) -> User {
+    User { session: SessionValues { kind, mfa }, ..alice() }
+}
+
+/// The JSON of alice that server code must see: the id, the role and the session values, and no other key (no
+/// credential, token or secret of the session).
+fn alice_json(kind: &str, mfa: bool) -> String {
+    format!(r#"{{"id":"{}","role":"member","session":{{"kind":"{kind}","mfa":{mfa}}}}}"#, test_id("alice"))
+}
+
+/// Ruling 4 of the merge of 3a into 1c: a guard and a `before` hook see their user with the same `session.kind` and
+/// `session.mfa` that a rule reads.
+#[test]
+fn a_hook_sees_the_session_values_of_its_user_and_no_other_key() {
+    let pool = pool_with(
+        "hooks.guard('notes/notes', 'create', ({ user }) => { throw rejectWith('input', JSON.stringify(user)) })
+hooks.before('notes/notes', 'create', ({ user }) => { throw rejectWith('input', JSON.stringify(user)) })
+",
+        pool_settings(1),
+    );
+    let mut session = lease(&pool);
+    let op = Op::Insert { collection: notes(), row: note("n", "t") };
+    let user = alice_in(SessionKindValue::ApiToken, false);
+    match pool.guard(&mut session, &user, "limits-test", &[op], &[None]) {
+        Err(WriteError::Rejected { message, .. }) => assert_eq!(message, alice_json("api_token", false)),
+        other => panic!("expected the rejection of the guard, got {other:?}"),
+    }
+    let mut call = before_at(1, note("n", "t"));
+    call.origin.caller = Some(alice_in(SessionKindValue::User, true));
+    match session.call(call, &mut MemoryTx::default(), far()) {
+        Err(HookError::Rejected { message, .. }) => assert_eq!(message, alice_json("user", true)),
+        other => panic!("expected the rejection of the before hook, got {other:?}"),
     }
 }
 

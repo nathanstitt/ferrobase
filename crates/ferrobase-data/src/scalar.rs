@@ -291,6 +291,60 @@ pub struct User {
     pub id: UserId,
     /// The user's role, as the rules see it in `{"_user": "role"}`: a text.
     pub role: String,
+    /// The values of the session, as the rules see them in `{"_session": "mfa"}` and `{"_session": "kind"}` (1c spec
+    /// section 22a).
+    pub session: SessionValues,
+}
+
+impl User {
+    /// The user of server code that acts as a user (ruling R-b: `db.as(user)`, hooks, jobs): the session kind is
+    /// `server` and `mfa` is false. No connection and no token has this kind.
+    #[must_use]
+    pub fn server(id: UserId, role: String) -> User {
+        User { id, role, session: SessionValues { kind: SessionKindValue::Server, mfa: false } }
+    }
+}
+
+/// The kind of a session, as a rule sees it in `{"_session": "kind"}` (1c spec section 22a).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionKindValue {
+    /// A session of a sign-in.
+    User,
+    /// An API token.
+    ApiToken,
+    /// A session of impersonation.
+    Impersonation,
+    /// Server code that acts as a user (ruling R-b); never a connection.
+    Server,
+}
+
+impl SessionKindValue {
+    /// The text of the kind in a rule: `user`, `api_token`, `impersonation` or `server`.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SessionKindValue::User => "user",
+            SessionKindValue::ApiToken => "api_token",
+            SessionKindValue::Impersonation => "impersonation",
+            SessionKindValue::Server => "server",
+        }
+    }
+}
+
+/// The values of a session that a rule can read (1c spec section 22a). They are fixed for the life of a connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SessionValues {
+    /// The kind of the session.
+    pub kind: SessionKindValue,
+    /// True when the session proved a second factor. False for an API token, impersonation and server code.
+    pub mfa: bool,
+}
+
+/// A user of a test: the session of a sign-in with no second factor.
+#[cfg(any(test, feature = "test-support"))]
+#[must_use]
+pub fn test_user(id: impl Into<UserId>, role: &str) -> User {
+    User { id: id.into(), role: role.to_string(), session: SessionValues { kind: SessionKindValue::User, mfa: false } }
 }
 
 impl rusqlite::ToSql for Scalar {

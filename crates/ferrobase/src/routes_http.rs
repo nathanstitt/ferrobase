@@ -1,5 +1,5 @@
-//! The HTTP layer of routes (plan 3b, Task 13): `/api/app` and `/api/app/{*path}` for each method, and the 404 JSON of
-//! each other path below `/api/`.
+//! The HTTP layer of routes (plan 3b, Task 13): `/api/app` and `/api/app/{*path}` for each method. Each other path below
+//! `/api/` is the 404 JSON of `ferrobase_auth::http::api`.
 //!
 //! A request goes in this order: the pool of now, the match in the table of its generation, the bearer, the body, the
 //! call, and the answer. The layer decides nothing about the data: the call runs the route function, and the rules see
@@ -141,16 +141,13 @@ impl RouteService {
     }
 }
 
-/// The router of `/api/app` and `/api/app/{*path}` for each method, and the 404 JSON of each other path below `/api/`
-/// (`/api`, `/api/`, `/api/{*rest}`), until 1c brings its own (P5).
+/// The router of `/api/app` and `/api/app/{*path}` for each method. The 404 JSON of each other path below `/api/` is
+/// the route `/api/{*rest}` of `ferrobase_auth::http::api`: a router of the server has one copy of it.
 pub fn router(service: Arc<RouteService>) -> Router {
     Router::new()
         .route("/api/app", any(handle))
         .route("/api/app/", any(handle))
         .route("/api/app/{*path}", any(handle))
-        .route("/api", any(unknown))
-        .route("/api/", any(unknown))
-        .route("/api/{*rest}", any(unknown))
         .with_state(service)
         .layer(axum::middleware::map_response(finish))
 }
@@ -163,10 +160,6 @@ async fn finish(mut response: Response) -> Response {
         headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
     }
     response
-}
-
-async fn unknown() -> Response {
-    refuse(404, "not_found", "no such path")
 }
 
 /// An error answer with no field, reason or wait.

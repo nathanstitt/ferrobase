@@ -137,7 +137,7 @@ Part 1a built this section; its spec is `docs/specs/2026-11-30-data-core-1a-sche
 Part 1b built this section; its spec is `docs/specs/2026-12-01-data-core-1b-rules-design.md`.
 
 - One row rule for each operation: read (list, view and subscribe), create, update, delete. A missing rule denies.
-- A rule is an expression tree, the same form as a query filter. It reads the row, `user.id`, `user.role` (read at `hello`, kept for the connection), literals and `inList` (at most 100 values). `@request` waits for part 1c.
+- A rule is an expression tree, the same form as a query filter. It reads the row, `user.id`, `user.role` (read at `hello`, kept for the connection), literals and `inList` (at most 100 values). Part 1c added `session.mfa` and `session.kind` (`{"_session": "mfa"}`); it dropped `@request`, which they replace.
 - `exists(other, ...)` reads another collection of the same package or a core collection: equalities joined by `and`, at most 8, and at most 4 `exists` in a rule. `exists` across packages waits for sub-project 4; `exists` inside `exists` and conditions other than equalities wait for a later part.
 - **Field rules:** a field can have a read rule (a user who fails it gets the row without the field) and a write rule (checked when a write changes the field). A field rule reads only the user and the row, and cannot name a field that has a read rule. A unique index cannot hold a field with a read rule. A client filter sees a hidden field as null.
 - The server compiles a rule to SQL (snapshots, and write checks with `exists`, as an `EXISTS` subquery) and to an in-memory check (change events and write checks without `exists`).
@@ -156,15 +156,18 @@ Part 1b built this section; its spec is `docs/specs/2026-12-01-data-core-1b-rule
 
 ### Auth
 
-- Users are in a core table, with roles.
-- Methods: password (argon2), OAuth2/OIDC, email OTP, TOTP MFA, superuser impersonation.
-- Tokens: short-lived signed access tokens (ed25519) and refresh tokens that the server can revoke.
-- A client refreshes its token over the open WebSocket. A revoke closes the socket.
-- Flows: invite, password reset, email verification.
-- Personal API tokens with scopes.
-- Rate limits on auth endpoints.
-- First-run setup uses a one-time token that the server prints to stderr.
-- Later: passkeys, and the OAuth-provider role.
+Part 1c built this section; its spec is `docs/specs/2026-12-10-auth-1c-design.md`, and the crate is `ferrobase-auth`.
+
+- Users are in the core table `users`, with a role (`user.role`), the flag `superuser`, `disabled`, an email and an optional username. The secrets (password hashes, sessions, TOTP, tokens, keys) are in 17 private tables, which server code and rules cannot read or write. The last enabled superuser cannot be removed (a trigger, on each write path).
+- Methods: a password (Argon2id, 19 MiB, at most `auth.hashConcurrency` hashes at a time), an email OTP code, and a provider: a generic OIDC issuer (Google, Microsoft with one tenant, Apple) and GitHub. A provider links by (issuer, subject) only and never makes a user. TOTP with recovery codes is the second factor; the org setting `requireMfa` makes it necessary. Superuser impersonation, with a record of each commit.
+- Tokens: access tokens of 10 minutes (EdDSA JWT) and refresh tokens that change at each use; a reuse ends the session. On web the refresh token is an HttpOnly `__Host-` cookie; on native it is in the OS key store through `react-native-keychain`.
+- The WebSocket `hello` carries an access token or an API token; a `hello` with no token is refused. A client renews its token over the open socket with a `token` frame. The end of a session (a sign-out, a disable, a delete, a reset, a reuse) closes its sockets with 4003, and a change of the role or of the session's MFA closes them with 4004.
+- Flows: invite, first-run setup, password reset, email verification, email change. Mails go through the `Mailer` interface; in 1c the mailer captures them to a file (SMTP is part 1e).
+- Personal API tokens with scopes. Rules read `session.mfa` and `session.kind`.
+- Rate limits on auth endpoints, in memory, by account, client address and target address; the second-factor counter is in the database.
+- First-run setup uses a one-time token that the server prints to stderr. `ferrobase auth` changes users, sessions, keys and settings, also while the server runs, through the control socket of the data directory.
+- The master key seals each secret at rest; `rotate-master-key` runs while the server runs.
+- Later: passkeys, the OAuth-provider role, SMTP (part 1e), and a superuser bypass of the rules (sub-project 7).
 
 ### FTS
 
@@ -192,7 +195,7 @@ Built (part 1d, `docs/specs/2026-12-07-data-core-1d-fts-design.md`).
 
 - One WebSocket for each client. It carries queries, changes, writes, RPC, channels, and Yjs updates, multiplexed by channel.
 - File upload and download use plain HTTP.
-- Auth: the client sends its access token in the first message, with its bundle id and schema version.
+- Auth: the client sends its access token (or an API token) in the first message, `hello.token` (part 1c). `ready` names the user and the session (`ready.user`, `ready.auth`). A `token` frame renews the token on an open socket. The close codes are 4002 (the token is not valid: refresh and connect again), 4003 (the session ended) and 4004 (the role or the session's MFA changed: connect again). The bundle id and the schema version in the first message wait for a later part.
 - The first message also carries the protocol version. A server serves one version (now 6) and refuses another version with a stable error code (`unsupported_protocol`, part 2a).
 
 ### Queries
@@ -201,7 +204,7 @@ Built (part 1d, `docs/specs/2026-12-07-data-core-1d-fts-design.md`).
 - Ordered and limited queries are built (part 2a): `orderBy` on up to 3 fields and `limit` up to 1000. The server serves an ordered query as a window: every matching row from the start of the order up to a fixed end value of the first order field. The adapter folds a cursor and an `offset` into this form.
 - Related rows are built (part 2b-2, revised by the keys spec of 2026-12-04, Part B), with the pbtsdb names `fetchRelations` and `alwaysFetchRelations`: forward relations and back-relations (`x_via_y`), to a depth of 3. The client owns the membership: it files the link values of the rows that it holds into key sets and keeps the related rows live through key subscriptions (a `sub` with `keys`, changed by `keys` frames and answered by `keyed`), one for each target collection, field and set of paths. The server keeps no membership. `expand` on a `sub` is only a prefetch: the server sends the related rows of an answer's rows (`expanded`), under each collection's own read rule and field rules, at most 1000 children of one parent, and forgets them. The adapter files each row into its own TanStack DB collection, and the lazy loads of a join or an include go to the same key subscriptions, with no limit of 100 keys. A subscription with `expand` resumes with a delta, as any other.
 - Counts and aggregates are a separate live aggregate query (part 2b-1, built): count, sum, avg, min and max; one collection; a `where`; at most 2 `groupBy` fields. The read rule applies, and a field that has a read rule cannot be aggregated. The result is a small live collection. The server runs a dirty aggregate again at most once every 250 ms, so a count can lag a list for a moment.
-- The protocol version is 6: a `where` and a rule are JSON in the spelling of Hasura (`{"owner": {"_eq": {"_user": "id"}}}`), see the 2b revised spec, section 5; version 4 adds key subscriptions (sections 8 and 9 of that spec); version 5 reads a `where` with three values for null; version 6 adds search.
+- The protocol version is 6: a `where` and a rule are JSON in the spelling of Hasura (`{"owner": {"_eq": {"_user": "id"}}}`), see the 2b revised spec, section 5; version 4 adds key subscriptions (sections 8 and 9 of that spec); version 5 reads a `where` with three values for null; version 6 adds search (part 1d), `ready.time` (part 2c), and the token of `hello`, `ready.user`, `ready.auth`, the `token` frame and the close codes 4002 to 4004 (part 1c). No release spoke 6 before these parts, so they share the one number (ruling R-a of part 1c). The compiled schema's `formatVersion` is 5 for the same reason: `search` (1d), and `_in` with a user value first and `{"_session": …}` (1c).
 - Full-text search is built (part 1d): a `sub` can have `search` (a text, and optional `prefix`, `fields` and `snippets`) beside its `where`, `orderBy` and `limit`; the answer has the matching rows that the user may read, live, with no rank and no count.
 - The server converts the tree to SQL with bound values and adds the access rules, also for expanded rows.
 
@@ -409,7 +412,7 @@ The production build has no module cache: a build of 300 modules takes about 15 
 - `ferrobase dev`: file watch, incremental rebuild, and full reload on web and native. This is the v1 minimum.
 - Web: proved with the `rolldown_dev` crate, which has the incremental rebuild; file save to new text on the page takes 0.2 s to 0.3 s (spike Q7). Built in part 5d (`docs/specs/2026-12-07-build-5d-web-dev-design.md`): full reload, stylesheet update, the error overlay and the backend restart (stage 1), and React Fast Refresh (stage 2). The file watcher is Ferrobase's own change source (one watcher for the modules, the styles, the config files and the server code, and a seam for tests), not the watcher of `rolldown_dev`, which is off. Routes are lazy compiles in dev mode: a route compiles when a page first opens it.
 - React Fast Refresh on web: built in part 5d, stage 2. The dev engine gives HMR patches when it is driven from Rust (spike Q7). The Ferrobase dev client (a shell and a runtime, two plain JavaScript files in the binary) gets them on its own WebSocket, the dev socket, and the runtime applies them with the rules of Fast Refresh: a component change keeps the state of the page, with React Compiler on. The page runs the app's `react-refresh` from a refresh script before the entry. `--no-fast-refresh` gives a full reload for each JavaScript change.
-- Native dev mode is not proved at all. It needs debug binaries and the React Native dev-server protocol, and gets its own spike before a plan.
+- Native dev mode: proved and built in part 5e (`docs/specs/2026-12-10-native-dev-5e-design.md`). `ferrobase dev --native ios` (or `android`) serves a stock React Native debug binary: the bundle comes from the dev server at the stock React Native paths (`/status`, `/<entry>.bundle`, `/symbolicate`, `/message`, `/hot`), with no Metro protocol and no change to the binary. The bundle is an ESM chunk of Rolldown's dev engine that a lowering step makes into text for Hermes (the engine's dev mode builds only ESM). A native client uses the dev socket of part 5d with its own shell, and a change of the app's code is a hot update with React Fast Refresh (the state of the app stays); a build error is a LogBox entry. A phone on the LAN needs `--lan <address>` with one `--device <IP>` for each phone: the guard of each listener admits only those peers. A debug binary reports its fingerprint in `hello`; the server compares it with `debug_fingerprint` and warns when it differs, and never refuses it. No OTA from dev: `ferrobase dev` serves no `/ota/v1`, and a release binary that connects to it keeps its embedded bundle. Not built: the debugger, Hermes bytecode in dev, lazy routes on native, an Expo dev client, a tunnel. The proof is three layers: Rust tests in the process (the three CI targets), the device flows of `e2e-native/run-dev.sh` on the simulator and the emulator (a local command, with a device lock), and a checklist for real phones (`docs/checklists/5e-real-phones.md`).
 
 ### Build resources
 
@@ -563,12 +566,12 @@ Agents in scope for v1: (a) a coding agent that builds an app or a package, and 
 ### Dev TLS
 
 - The spike confirmed the need: an Android release binary refuses plain HTTP (spike Q6).
-- Ferrobase makes a local CA and a server certificate in Rust on first use, for `localhost`, `127.0.0.1`, `10.0.2.2`, and the LAN address. No external tool is necessary.
-- `ferrobase dev` and `ferrobase test-server` serve HTTPS and WSS with it.
-- `ferrobase dev trust` installs the CA in the host trust store, in running iOS simulators, and in running Android emulators.
-- The app scaffold writes the Android debug network security configuration that trusts user CAs.
+- Built in part 5e (`docs/specs/2026-12-10-native-dev-5e-design.md`, section 14). Ferrobase makes one local CA for each user of the machine, and a server certificate at each start, in Rust (`rcgen`) on first use. No external tool is necessary. The CA is ECDSA P-256, valid for 730 days, in a private directory (`ca.pem`, `ca.key`; mode 0700 and 0600). It has critical name constraints (`localhost`, `.local`, the loopback, private and link-local ranges), `serverAuth` as its only extended key usage, and path length 0, so a leaked key can make a trusted server only for a local name. The server certificate is for `localhost`, `127.0.0.1`, `::1`, `10.0.2.2` and the LAN address, lives 90 days and is kept in memory only.
+- `ferrobase dev --tls` serves HTTPS and WSS beside each HTTP listener (`--tls-port`, 8443 by default); `ferrobase test-server` of sub-project 8 will use the same code. The bundle of a debug binary stays on plain HTTP (a stock Android binary uses `https` only for a host that ends in `:443`).
+- `ferrobase dev trust` installs the checked CA certificate (one certificate, encoded again, in a private file) in the host trust store (macOS: `security add-trusted-cert -p ssl`, so for TLS only; Linux: it prints the commands and runs none), and only in the iOS simulators and the Android emulators or devices that the user names (`--udid`, `--serial`; `--all-booted` takes every booted one). `--remove` takes it out and deletes the CA directory.
+- The app scaffold writes the Android debug network security configuration that trusts user CAs, and the debug iOS settings (sub-project 7; part 5e has the overlay in the e2e fixture and in the README, and its check command moves to sub-project 7).
 - The scaffold's debug binary also permits plain HTTP to local addresses, so work is possible before the CA is installed. Release binaries never permit it.
-- A real phone on the LAN uses the same CA, installed by hand from a URL that `ferrobase dev` prints. No tunnel service in v1.
+- A real phone on the LAN uses the same CA, installed by hand from the URL that `ferrobase dev` prints. The URL is plain HTTP, so `ferrobase dev` also prints the SHA-256 fingerprint of the CA, and the user compares it with the fingerprint that the phone shows before turning on trust. No tunnel service in v1.
 
 ## 12. Sub-projects
 
@@ -595,9 +598,11 @@ Sub-project 5 can start after the thin slice and run in parallel with 1 to 4. It
 | 5b | Native bundles: `ferrobase build-native`, React Native transforms, Hermes bytecode, assets, the fingerprint (`ferrobase fingerprint`), uniwind on native, a local native e2e runner | 5a, and a native spike | built (the bundle ran in a release binary on an iOS simulator and an Android emulator: 21 Maestro flows, 3 runs each; equal bundle ids on the three CI targets) |
 | 5c | OTA updates: serving bundles for each (platform, fingerprint), run-time update URL, "the connected server's bundle wins", the `check()` patch, channels, rollback | 5b | built (spec `docs/specs/2026-12-07-build-5c-ota-design.md`). Proved: the update id, the manifest and the store by Rust tests; `serve --native` and the `/ota/v1` handler by Rust tests against the binary; the launcher patch by host vectors of its pure functions in Swift and Kotlin; the client module by vitest; the whole path on an iOS simulator and an Android emulator (`e2e-native/run.sh <platform> ota`, 19 steps); the fingerprint and the bytecode of the e2e fixture equal on macOS arm64 and Linux x86_64. Not proved: a real phone (the owner's checklist), a native crash as a test step, `serve --native` on a device, a One upgrade |
 | 5d | Web dev mode: `ferrobase dev`, file watch, incremental rebuild with the module cache, React Fast Refresh | 5a | |
-| 5e | Native dev mode: dev server for phones, dev TLS, Fast Refresh on native | 5b, 5d | |
+| 5e | Native dev mode: dev server for phones, dev TLS, Fast Refresh on native | 5b, 5d | built, except the tasks that wait for other parts (spec `docs/specs/2026-12-10-native-dev-5e-design.md`). Proved: the bundle, the shell, Fast Refresh, the styles, the maps, the guard of the LAN listener, dev TLS and `dev trust` by Rust tests; the debug binary on the iOS simulator and the Android emulator by `e2e-native/run-dev.sh` (8 flows) and the TLS install by `e2e-native/trust-check.sh`. Not proved: a real phone on the LAN, the local network prompt of iOS, and the host install of `dev trust` (the checklist `docs/checklists/5e-real-phones.md` is the owner's). Waits for part 1c: the sign-in of a phone (Task 35), and `--lan` itself, which `dev` refuses until `--insecure-dev-auth` is gone |
 
 Part 5b did not build: One's `one:ios-sdk` resolver, source maps of native bundles, native dev mode and uniwind's dev mode (part 5e), the Android network config by build type, serving bundles and the `check()` patch (part 5c). The native e2e runner is a local command (`e2e-native/run.sh`), not a CI job and not `ferrobase test native`.
+
+Part 1c added one native module to the set of part 5b: `react-native-keychain` (11.0.0), the OS key store of the refresh token (ruling R-h of part 1c; `expo-secure-store` needs Expo, which One's native projects do not have). The fixture `e2e-native/fixture` links it, so its fingerprint changed (at plan Task 18 of 1c: iOS `34d796fff5f5cee655ec`, Android `659717362a2a6477f898`), and each app needs a new store binary one time.
 
 Sub-project 2 is built in four parts (2b is built in two plans). Each part has its own spec, plan and build.
 
@@ -613,8 +618,8 @@ Sub-project 1 is built in five parts. Each part has its own spec, plan and build
 | Part | Contents | Depends on | State |
 |---|---|---|---|
 | 1a | Schema file, field types, relations, indexes, migration generator, migration runner, core `users` table | thin slice | built |
-| 1b | Full rules and validation: `inList`, `user.role`, `exists` on other tables, field read and write rules (`@request` moves to 1c) | 1a | built |
-| 1c | Auth: password, tokens, refresh, flows, MFA, OAuth, API tokens, first-run setup | 1a, 1b | |
+| 1b | Full rules and validation: `inList`, `user.role`, `exists` on other tables, field read and write rules (`@request` moved to 1c, which dropped it for `session.mfa` and `session.kind`) | 1a | built |
+| 1c | Auth: password, tokens, refresh, flows, MFA, OAuth, API tokens, first-run setup | 1a, 1b | built (`docs/specs/2026-12-10-auth-1c-design.md`; not proved: real Safari, `Linking` and a deep link on a simulator or a phone, a real provider) |
 | 1d | FTS5 behind the engine interface | 1a | built |
 | 1e | Other services: files, email, push, backups, ACME, configuration, secrets, and the delivery of logs to SQLite and to Sentry (jobs are in part 3a, cron is in part 3b) | 1a, 1c | |
 

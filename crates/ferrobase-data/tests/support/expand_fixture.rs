@@ -103,7 +103,7 @@ pub fn name(short: &str) -> CollectionName {
 
 /// The user of a short name: its id is `test_id` of the name.
 pub fn user(name: &str) -> User {
-    User { id: test_id(name).as_str().into(), role: "member".into() }
+    ferrobase_data::test_user(test_id(name), "member")
 }
 
 /// The id of a short name (`test_id`) as text, or null for `None`.

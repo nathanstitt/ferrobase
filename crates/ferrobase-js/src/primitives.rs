@@ -214,6 +214,9 @@ fn collection_of(message: &Map<String, Value>, name: &str) -> Result<CollectionN
     CollectionName::parse(text).map_err(|cause| error("unknown_collection", format!("{name}: {cause}")))
 }
 
+/// The user of `db.as(user)`, of a check and of a guard: the id and the role that server code gives. Server code that
+/// acts as a user is a session of the kind `server` with no second factor (1c ruling R-b): the `session` that a hook
+/// sees on its caller is not taken back, so server code cannot act as an impersonation or with a proved factor.
 fn user_of(value: Option<&Value>, name: &str) -> Result<Option<User>, DbError> {
     match value {
         None | Some(Value::Null) => Ok(None),
@@ -221,7 +224,7 @@ fn user_of(value: Option<&Value>, name: &str) -> Result<Option<User>, DbError> {
             let id = user.get("id").and_then(Value::as_str);
             let role = user.get("role").and_then(Value::as_str);
             match (id, role) {
-                (Some(id), Some(role)) => Ok(Some(User { id: id.into(), role: role.into() })),
+                (Some(id), Some(role)) => Ok(Some(User::server(id.into(), role.into()))),
                 _ => Err(invalid(name, "a user has a text id and a text role")),
             }
         }

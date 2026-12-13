@@ -44,7 +44,7 @@ function TapBox() {
 
 export default function GestureScreen() {
     return (
-        <GestureHandlerRootView style={{ flex: 1, alignItems: 'center', justifyContent: 'center' }}>
+        <GestureHandlerRootView nativeID="MARKER_GESTURE" style={{ flex: 1, alignItems: 'center', justifyContent: 'center' }}>
             <Probe name="gesture">
                 <TapBox />
             </Probe>

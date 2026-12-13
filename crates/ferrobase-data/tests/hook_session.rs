@@ -56,7 +56,7 @@ fn name(collection: &str) -> CollectionName {
 }
 
 fn alice() -> User {
-    User { id: test_id("alice").into(), role: "member".into() }
+    ferrobase_data::test_user(test_id("alice"), "member")
 }
 
 fn text(value: &str) -> Value {
@@ -107,7 +107,7 @@ fn open() -> Fx {
 }
 
 fn origin(request_id: &str) -> Origin {
-    Origin { request_id: request_id.into(), caller: Some(alice()), depth: 0, chain: Vec::new() }
+    Origin { request_id: request_id.into(), caller: Some(alice()), depth: 0, chain: Vec::new(), mark: None }
 }
 
 fn as_alice() -> Authority {
@@ -862,7 +862,7 @@ fn a_guard_cannot_write_and_reads_only_as_its_caller() {
         replies.push(tx.serve(TxRequest::Write { authority: Authority::Full, ops: vec![author("by-guard")] }, session));
         replies.push(tx.serve(find(Authority::Full), session));
         replies.push(tx.serve(TxRequest::Get { authority: Authority::Full, collection: name("notes"), id: test_id("x").into() }, session));
-        replies.push(tx.serve(find(Authority::User(User { id: test_id("mallory").into(), role: "admin".into() })), session));
+        replies.push(tx.serve(find(Authority::User(ferrobase_data::test_user(test_id("mallory"), "admin"))), session));
         replies.push(tx.serve(find(Authority::User(user.clone())), session));
         Ok(HookReply::Done)
     });
@@ -905,7 +905,7 @@ fn a_guard_aggregates_only_as_its_caller() {
         };
         let mut replies = sink.lock().unwrap();
         replies.push(tx.serve(aggregate(Authority::Full), session));
-        replies.push(tx.serve(aggregate(Authority::User(User { id: test_id("mallory").into(), role: "admin".into() })), session));
+        replies.push(tx.serve(aggregate(Authority::User(ferrobase_data::test_user(test_id("mallory"), "admin"))), session));
         replies.push(tx.serve(aggregate(Authority::User(user.clone())), session));
         Ok(HookReply::Done)
     });

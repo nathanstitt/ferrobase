@@ -22,9 +22,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use ferrobase::routes_http::{CallerRefusal, RouteCaller, RouteService, RouteSettings, router};
-use ferrobase_data::User;
 use ferrobase_js::{JobSettings, PoolSettings, RouteIdentity, RouteScopes};
-use ferrobase_sync::head_timeout::Peer;
 use ferrobase_sync::test_support::{HANG_GUARD, test_id};
 use reqwest::header::{AUTHORIZATION, HeaderMap};
 use serde_json::{Value, json};
@@ -37,7 +35,7 @@ use tokio::sync::mpsc;
 struct TestCaller;
 
 fn alice(scopes: Option<RouteScopes>) -> RouteIdentity {
-    RouteIdentity { user: User { id: test_id("alice").into(), role: "member".into() }, scopes }
+    RouteIdentity { user: ferrobase_data::test_user(test_id("alice"), "member"), scopes }
 }
 
 impl RouteCaller for TestCaller {
@@ -93,7 +91,7 @@ async fn serve_with(pool: PoolSettings, edit: impl FnOnce(RouteSettings) -> Rout
         base.clone(),
         built.clock.clone(),
     ));
-    let app = router(service.clone()).into_make_service_with_connect_info::<Peer>();
+    let app = router(service.clone()).into_make_service_with_connect_info::<SocketAddr>();
     tokio::spawn(axum::serve(ferrobase_sync::server::listener(listener), app).into_future());
     Served { built, base, addr, service, client: reqwest::Client::new() }
 }
@@ -179,12 +177,6 @@ async fn an_unknown_path_is_404_json_and_a_wrong_method_is_405_with_allow_and_ap
     let answer = served.request(reqwest::Method::OPTIONS, "/notes", Some("t-alice")).send().await.unwrap();
     assert_eq!(json_of(answer).await.0, 405);
 
-    for path in ["/api/nothing", "/api", "/api/", "/api/deep/er/path"] {
-        let answer = guard("a GET", served.client.get(format!("{}{path}", served.base)).send()).await.unwrap();
-        assert_eq!(header(answer.headers(), "content-type"), Some("application/json"), "{path}");
-        let (status, body) = json_of(answer).await;
-        assert_eq!((status, code(&body)), (404, "not_found"), "{path}");
-    }
     // A path that is no valid name: 400, not a match.
     let (status, body) = json_of(served.get("/files/a%2F..%2Fb", Some("t-alice")).await).await;
     assert_eq!((status, code(&body)), (400, "invalid_request"));
@@ -653,6 +645,18 @@ fn serve_answers_private_routes_with_401_until_1c() {
     let (status, body) = get("/nothing", None);
     assert_eq!(status, 404);
     assert!(body.contains("not_found"), "{body}");
+    // The other paths below `/api/` are the one `/api/{*rest}` route of auth (1c): 404 JSON, never the page of the web app,
+    // and the routes of `/api/app` are reached beside it.
+    for path in ["/api/nothing", "/api", "/api/", "/api/deep/er/path", "/api/application"] {
+        match ureq::get(&format!("{}{path}", server.url)).call() {
+            Err(ureq::Error::Status(404, response)) => {
+                assert_eq!(response.content_type(), "application/json", "{path}");
+                let body = response.into_string().unwrap();
+                assert!(body.contains("not_found"), "{path}: {body}");
+            }
+            other => panic!("GET {path}: {other:?}"),
+        }
+    }
 }
 
 /// H13 (ruling 23): the key of tokens and codes is a file of the data directory. The first start makes it with 32 random

@@ -17,7 +17,6 @@ use std::{
 use axum::extract::connect_info::MockConnectInfo;
 use common::{EXAMPLE, copy_dir, exit_output, ferrobase, start_app_with, wait_guarded};
 use ferrobase::test_server::{Control, control_router};
-use ferrobase_sync::head_timeout::Peer;
 use serde_json::{Value, json};
 
 /// The app of these tests and its web build: the example, one more package (`kinds`, which the client tests use too) and
@@ -305,7 +304,7 @@ async fn serve_control(peer: &str) -> u16 {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let peer: SocketAddr = peer.parse().unwrap();
-    let router = control_router(Arc::new(Stub), port).layer(MockConnectInfo(Peer(peer)));
+    let router = control_router(Arc::new(Stub), port).layer(MockConnectInfo(peer));
     tokio::spawn(async move {
         let _ = axum::serve(listener, router).await;
     });

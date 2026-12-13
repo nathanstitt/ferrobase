@@ -19,7 +19,7 @@ import schema from '../../example/packages/notes/schema.ts'
 import { type Connection, connect, createFerrobaseCollection, type FerrobaseCollection, ferrobaseCollection, type Row, type WriteOp } from '../src/index.ts'
 import type { CollectionHandle } from '../src/schema.ts'
 import { FrameGate } from './frame-gate.ts'
-import { mounted, testId, untilChanged } from './helpers.ts'
+import { connectAs, mounted, testId, untilChanged } from './helpers.ts'
 import { type ProbeMutation, restoreProbe, testOverlay } from './overlay-kit.ts'
 import { startServer, type TestServer } from './server.ts'
 
@@ -92,7 +92,7 @@ describe('spike S1: a restored change with the Ferrobase adapter and the real se
     function open(options: { held: boolean }) {
         let passing = !options.held
         const gate = new FrameGate({ pass: () => passing })
-        const connection = connect({ url: server.wsUrl, userId: ALICE, webSocketFactory: gate.factory, pingAfterMs: 1e9 })
+        const connection = connectAs(server, ALICE, { webSocketFactory: gate.factory, pingAfterMs: 1e9 })
         connections.push(connection)
         const notes = createFerrobaseCollection({ connection, package: 'notes', collection: schema.notes })
         const authors = createFerrobaseCollection({ connection, package: 'notes', collection: schema.authors })
@@ -124,7 +124,7 @@ describe('spike S1: a restored change with the Ferrobase adapter and the real se
 
     /** A connection of `user` with no gate, that changes rows on the server. */
     function writer(user = BOB) {
-        const connection = connect({ url: server.wsUrl, userId: user, pingAfterMs: 1e9 })
+        const connection = connectAs(server, user, { pingAfterMs: 1e9 })
         connections.push(connection)
         return connection
     }

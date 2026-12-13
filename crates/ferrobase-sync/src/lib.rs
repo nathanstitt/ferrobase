@@ -1,6 +1,7 @@
 //! The sync server of Ferrobase: the WebSocket protocol, which change goes to which subscription,
 //! and a [`server::Hub`] that serves a `ferrobase_data::Database` to clients and fans each commit out to them.
 mod aggregates;
+pub mod auth;
 mod expand;
 pub mod head_timeout;
 mod keys;
@@ -10,3 +11,4 @@ pub mod protocol;
 pub mod server;
 #[cfg(feature = "test-support")]
 pub mod test_support;
+pub mod time;
