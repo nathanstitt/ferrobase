@@ -72,6 +72,9 @@ pub struct RouteRequest {
     pub body: Option<RouteBody>,
     /// The id of the request.
     pub request_id: String,
+    /// The number of the generation whose table the request matched (`Pool::current_routes`): the call runs on that
+    /// generation, or the answer is 503 `server_busy`. It never runs on another table (ruling 31).
+    pub generation: u64,
 }
 
 /// The limits of a route call.
@@ -377,8 +380,8 @@ fn report(error: &CallError) {
 
 impl Pool {
     /// Waits for a place of the class `Route`: at most `wait`. A held timer holds the wait (a test).
-    async fn route_place(self: &Arc<Self>, wait: Duration) -> Option<Place> {
-        let place = self.place(Class::Route);
+    async fn route_place(self: &Arc<Self>, wait: Duration, generation: u64) -> Option<Place> {
+        let place = self.place_in(Class::Route, generation);
         if wait.is_zero() {
             return tokio::time::timeout(Duration::ZERO, place).await.ok().flatten();
         }
@@ -393,11 +396,21 @@ impl Pool {
     /// when the head of the `Response` comes or the call ends. A stream body goes on after this returns, on a task
     /// that holds the place. The drop of this future before the head cuts the call.
     pub async fn route(self: &Arc<Self>, request: RouteRequest, limits: RouteLimits) -> RouteResponse {
-        let Some(place) = self.route_place(limits.wait).await else {
+        let RouteRequest { matched, method, url, headers, caller, body, request_id, generation } = request;
+        let entry = &matched.entry;
+        // A route that is not public never runs with no caller, whatever the layer above did (I1).
+        if !entry.public && caller.is_none() {
+            return error_response(401, "invalid_token", "sign in to use this route", None, None);
+        }
+        // A route request runs on the generation whose table it matched, or not at all (ruling 31, C1).
+        let Some(place) = self.route_place(limits.wait, generation).await else {
             return error_response(503, "server_busy", "the server is busy; send the request again", None, None);
         };
-        let RouteRequest { matched, method, url, headers, caller, body, request_id } = request;
-        let entry = &matched.entry;
+        // Defense in depth: the HTTP layer drops these; app code never sees a bearer or a cookie.
+        let headers: Vec<(String, String)> = headers
+            .into_iter()
+            .filter(|(name, _)| !name.eq_ignore_ascii_case("authorization") && !name.eq_ignore_ascii_case("cookie"))
+            .collect();
         let user = caller.as_ref().map(|identity| identity.user.clone());
         let span = route_span(&method, entry.pattern.text(), &request_id, user.as_ref().map(|user| user.id.as_str()), place.build_id());
         let input = json!({

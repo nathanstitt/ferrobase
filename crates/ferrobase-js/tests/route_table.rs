@@ -7,12 +7,11 @@
 mod support;
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
 use std::time::Duration;
 
 use ferrobase_js::{
-    Bundle, LoadError, Pool, PoolError, RawRegistration, Registrations, RouteEntry, RouteLookup, RouteMethod, RoutePattern, RouteTable,
-    RuntimeSettings, RuntimeThread,
+    Bundle, LoadError, RawRegistration, Registrations, RouteEntry, RouteLookup, RouteMethod, RoutePattern, RouteTable, RuntimeSettings,
+    RuntimeThread,
 };
 use support::pool_schema;
 
@@ -154,11 +153,10 @@ fn back_tracking_finds_the_route_of_each_path() {
 #[test]
 fn percent_forms_are_decoded_in_parameters_and_dot_segments_are_refused() {
     let table = table(&[(Get, "/files/:name"), (Get, "/g/*p"), (Get, "/notes")]);
-    assert_eq!(found(&table, "GET", "/files/a%2Fb"), (0, params(&[("name", "a/b")])));
     assert_eq!(found(&table, "GET", "/files/caf%C3%A9"), (0, params(&[("name", "caf\u{e9}")])));
     assert_eq!(found(&table, "GET", "/files/a+b"), (0, params(&[("name", "a+b")])));
     assert_eq!(found(&table, "GET", "/files/a%20b"), (0, params(&[("name", "a b")])));
-    assert_eq!(found(&table, "GET", "/g/a%2Fb/c"), (1, params(&[("p", "a/b/c")])));
+    assert_eq!(found(&table, "GET", "/g/a/b/c"), (1, params(&[("p", "a/b/c")])));
     // A literal is compared after the decode.
     assert_eq!(found(&table, "GET", "/%6Eotes"), (2, params(&[])));
     for bad in [
@@ -174,6 +172,23 @@ fn percent_forms_are_decoded_in_parameters_and_dot_segments_are_refused() {
         "/files/%",
         "/nothing/%ff",
         "/g/a/%2e%2e",
+        // A decoded segment with a `/`, a `\` or a NUL is no name, for each kind of parameter (the path of a request
+        // that a function maps to a key or a file).
+        "/files/a%2Fb",
+        "/files/a%2fb",
+        "/files/%2F..%2Fsecret",
+        "/files/..%2Fsecret",
+        "/files/%2e%2e%2fx",
+        "/files/a%5Cb",
+        "/files/a%5cb",
+        "/files/a%00b",
+        "/files/%00",
+        "/g/a%2F..%2F..%2Fetc",
+        "/g/x/a%2Fb",
+        "/g/a%5Cb",
+        "/g/a%00",
+        "/notes%2Fx",
+        "/nothing/a%2Fb",
     ] {
         assert_eq!(table.find("GET", bad), RouteLookup::BadPath, "{bad}");
     }
@@ -319,22 +334,8 @@ fn a_registration_after_the_load_throws_unavailable_here() {
     }
 }
 
-#[test]
-fn two_loads_with_a_different_route_option_differ() {
-    let start =
-        |call: &str| Pool::start(support::bundle(&format!("{PRELUDE}{call}\n")), Arc::new(pool_schema()), support::pool_settings(32));
-    // One bit of random for each runtime: 32 loads give one table with a chance of 2^-31.
-    for option in ["public", "stream"] {
-        let call = format!("routes.get('/a', () => {{}}, {{ {option}: crypto.getRandomValues(new Uint8Array(1))[0] % 2 === 0 }})");
-        match start(&call) {
-            Err(PoolError::Load(LoadError::RegistrationDiffers)) => {}
-            Err(other) => panic!("{option}: expected registration_differs, got {other}"),
-            Ok(_) => panic!("{option}: the pool started with two different tables"),
-        }
-    }
-    // The twin: the same options in each load.
-    assert!(start("routes.get('/a', () => {}, { public: true, stream: false })").is_ok());
-}
+// RT9 (a table that differs between two loads is `registration_differs`, also for `public` and `stream`) is a
+// deterministic unit test of `same_table` and `canonical`: `pool.rs` and `engine.rs`, `mod tests`.
 
 #[test]
 fn a_route_option_is_read_as_an_own_data_property() {

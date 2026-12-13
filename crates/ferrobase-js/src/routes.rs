@@ -255,7 +255,8 @@ impl RouteTable {
 
     /// The route of `method` (`HEAD` reads `Get`) and `path` (the part after `/api/app`, raw, with its percent forms).
     /// Each segment is percent-decoded before it is compared or put in a parameter; a segment that does not decode to
-    /// UTF-8, or a decoded `.` or `..`, or an empty one, gives `BadPath`. An empty path and `/` are the root. A trailing
+    /// UTF-8, or a decoded `.` or `..`, or one with a decoded `/`, `\` or control character, or an empty one, gives
+    /// `BadPath`. An empty path and `/` are the root. A trailing
     /// `/` of a path that is not the root is dropped before the match.
     #[must_use]
     pub fn find(&self, method: &str, path: &str) -> RouteLookup {
@@ -323,7 +324,8 @@ fn split_path(path: &str) -> Option<Vec<String>> {
 }
 
 /// One segment with its percent forms decoded. `None` for an empty segment, a `%` with no two hex digits after it, a
-/// result that is not UTF-8, and a result that is `.` or `..` (a decoded dot segment is not a name).
+/// result that is not UTF-8, a result that is `.` or `..`, and a result with `/`, `\` or a control character (such a
+/// segment is not a name).
 fn decode(part: &str) -> Option<String> {
     if part.is_empty() {
         return None;
@@ -343,7 +345,10 @@ fn decode(part: &str) -> Option<String> {
         }
     }
     let text = String::from_utf8(out).ok()?;
-    (text != "." && text != "..").then_some(text)
+    // A name with a separator or a control character, once decoded, is how `..` gets into a parameter that a function
+    // maps to a key or a file; `a%2Fb` and `a/b` would also give one value.
+    let is_name = text != "." && text != ".." && !text.chars().any(|c| c == '/' || c == '\\' || c.is_control());
+    is_name.then_some(text)
 }
 
 fn hex(digit: u8) -> Option<u8> {

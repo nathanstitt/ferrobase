@@ -992,6 +992,23 @@ impl Pool {
         self.shared.current().registrations.clone()
     }
 
+    /// The number and the registration table of the current generation, read together. A route request that matches in
+    /// this table carries the number (`RouteRequest::generation`): its call runs on that generation or not at all.
+    #[must_use]
+    pub fn current_routes(&self) -> (u64, Arc<Registrations>) {
+        let current = self.shared.current();
+        (current.number, current.registrations.clone())
+    }
+
+    /// Waits for a place of `class` on a thread of the generation `generation`, old or current. `None` when the pool
+    /// ends or no thread of that generation is left (ruling 31: the call never runs on another table).
+    pub(crate) async fn place_in(self: &Arc<Self>, class: Class, generation: u64) -> Option<Place> {
+        match shared::place_of(&self.shared, class, generation).await {
+            shared::PlaceWait::Place(place) => Some(place),
+            shared::PlaceWait::Closed | shared::PlaceWait::Gone => None,
+        }
+    }
+
     /// The limit of an `after` hook run and of a job step (`PoolSettings::call_limit`): the `limit` of their `TopCall`.
     #[must_use]
     pub fn call_limit(&self) -> Duration {
@@ -1441,4 +1458,60 @@ pub(crate) fn same_table(left: &[RawRegistration], right: &[RawRegistration]) ->
                 && left.position == right.position
                 && left.too_long == right.too_long
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::same_table;
+    use crate::table::{RawRegistration, RegistrationKind};
+
+    fn route() -> RawRegistration {
+        RawRegistration {
+            kind: RegistrationKind::Route,
+            collection: None,
+            operation: None,
+            job: None,
+            name: None,
+            spec: None,
+            payload: None,
+            attempts: None,
+            method: Some("GET".to_string()),
+            path: Some("/a".to_string()),
+            public: Some(1.0),
+            stream: Some(0.0),
+            function: true,
+            position: "server/index.js:1:1".to_string(),
+            too_long: None,
+        }
+    }
+
+    /// RT9: two loads that differ in one field of a route are not the same table (`registration_differs`), also in the
+    /// options that decide who may call it.
+    #[test]
+    fn a_table_that_differs_in_one_route_field_is_not_the_same() {
+        let base = route();
+        let variants: Vec<(&str, RawRegistration)> = vec![
+            ("public", RawRegistration { public: Some(0.0), ..route() }),
+            ("public none", RawRegistration { public: None, ..route() }),
+            ("public nan", RawRegistration { public: Some(f64::NAN), ..route() }),
+            ("stream", RawRegistration { stream: Some(1.0), ..route() }),
+            ("stream none", RawRegistration { stream: None, ..route() }),
+            ("method", RawRegistration { method: Some("POST".to_string()), ..route() }),
+            ("path", RawRegistration { path: Some("/b".to_string()), ..route() }),
+            ("function", RawRegistration { function: false, ..route() }),
+            ("position", RawRegistration { position: "server/index.js:2:1".to_string(), ..route() }),
+        ];
+        for (field, other) in variants {
+            assert!(!same_table(std::slice::from_ref(&base), std::slice::from_ref(&other)), "{field}");
+            assert!(!same_table(std::slice::from_ref(&other), std::slice::from_ref(&base)), "{field}");
+        }
+        assert!(!same_table(std::slice::from_ref(&base), &[base.clone(), base.clone()]));
+    }
+
+    #[test]
+    fn an_identical_table_is_the_same_also_with_nan() {
+        let nan = RawRegistration { public: Some(f64::NAN), stream: Some(f64::NAN), ..route() };
+        assert!(same_table(std::slice::from_ref(&nan), std::slice::from_ref(&nan.clone())));
+        assert!(same_table(&[route()], &[route()]));
+    }
 }

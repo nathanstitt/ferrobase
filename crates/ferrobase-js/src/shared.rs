@@ -1148,9 +1148,9 @@ impl Place {
                             Waiting::count(&shared, &mut state, class, true)
                         }
                     };
-                    // An `after` run stays on the generation of its commit (the ruling after review 6 of 3a); a job goes
-                    // to the current generation.
-                    let only = (class == Class::After).then_some(self.generation.number);
+                    // An `after` run stays on the generation of its commit (the ruling after review 6 of 3a), and a route
+                    // call on the generation whose table it matched (ruling 31); a job goes to the current generation.
+                    let only = matches!(class, Class::After | Class::Route).then_some(self.generation.number);
                     drop(self);
                     let next = async {
                         #[cfg(feature = "test-support")]

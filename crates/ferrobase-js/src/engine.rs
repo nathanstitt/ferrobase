@@ -1200,3 +1200,51 @@ fn recreation_reason(end: &CallEnd) -> Option<&'static str> {
         CallEnd::Done { .. } | CallEnd::Thrown { .. } | CallEnd::LoadFailed(_) | CallEnd::Recreated(_) => None,
     }
 }
+
+#[cfg(test)]
+mod table_key_tests {
+    use super::{TableKey, canonical};
+    use crate::table::{RawRegistration, RegistrationKind};
+
+    fn route() -> RawRegistration {
+        RawRegistration {
+            kind: RegistrationKind::Route,
+            collection: None,
+            operation: None,
+            job: None,
+            name: None,
+            spec: None,
+            payload: None,
+            attempts: None,
+            method: Some("GET".to_string()),
+            path: Some("/a".to_string()),
+            public: Some(1.0),
+            stream: Some(0.0),
+            function: true,
+            position: "server/index.js:1:1".to_string(),
+            too_long: None,
+        }
+    }
+
+    /// RT9: the canonical text, and so the hash of a table, differs for each field of a route that the load compares.
+    #[test]
+    fn the_canonical_text_differs_for_each_route_field() {
+        let base = route();
+        let variants: Vec<(&str, RawRegistration)> = vec![
+            ("public", RawRegistration { public: Some(0.0), ..route() }),
+            ("public none", RawRegistration { public: None, ..route() }),
+            ("stream", RawRegistration { stream: Some(1.0), ..route() }),
+            ("stream none", RawRegistration { stream: None, ..route() }),
+            ("method", RawRegistration { method: Some("POST".to_string()), ..route() }),
+            ("path", RawRegistration { path: Some("/b".to_string()), ..route() }),
+            ("function", RawRegistration { function: false, ..route() }),
+        ];
+        for (field, other) in variants {
+            assert_ne!(canonical(&base), canonical(&other), "{field}");
+            assert_ne!(TableKey::of(std::slice::from_ref(&base)), TableKey::of(std::slice::from_ref(&other)), "{field}");
+        }
+        assert_eq!(canonical(&base), canonical(&route()));
+        let nan = RawRegistration { public: Some(f64::NAN), ..route() };
+        assert_eq!(canonical(&nan), canonical(&nan.clone()));
+    }
+}

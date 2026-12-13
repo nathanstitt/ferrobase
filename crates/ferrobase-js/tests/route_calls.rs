@@ -129,11 +129,13 @@ fn server_with(code: &str, settings: PoolSettings) -> Server {
 impl Server {
     /// The request of `method` and `path` of `caller`, matched in the table of the pool.
     fn request(&self, method: &str, path: &str, caller: Option<RouteIdentity>, body: Option<RouteBody>) -> RouteRequest {
-        let matched = match self.pool.registrations().routes.find(method, path) {
+        let (generation, registrations) = self.pool.current_routes();
+        let matched = match registrations.routes.find(method, path) {
             RouteLookup::Found(found) => found,
             other => panic!("{method} {path} finds no route: {other:?}"),
         };
         RouteRequest {
+            generation,
             matched,
             method: method.to_string(),
             url: format!("https://app.test{path}"),
@@ -789,4 +791,100 @@ fn a_prototype_tamper_changes_no_request_of_a_route() {
         .read_for_tests(|conn| conn.query_row("SELECT value FROM _kv WHERE key = 'tamper'", [], |row| row.get::<_, String>(0)))
         .unwrap();
     assert_eq!(stored, r#"{"list":[1]}"#);
+}
+
+/// C1 (ruling 31): a request matched in generation 0 to a public route must never run the private route that has the
+/// same index in generation 1. With the fix the old generation has no thread left, and the answer is 503.
+#[test]
+fn a_swap_between_the_match_and_the_place_never_runs_another_route() {
+    let private = "routes.get('/private', async (request, ctx) => new Response('PRIVATE route ran; user=' + JSON.stringify(ctx.user)))";
+    let public = "routes.get('/pub', async (request, ctx) => new Response('public route'), { public: true })";
+    let server = server(&format!("{public}\n{private}"));
+    let request = server.request("GET", "/pub", None, None);
+    server
+        .pool
+        .swap(ferrobase_js::Bundle { code: format!("{PRELUDE}{private}\n{public}"), map: None, build_id: "b2".to_string() })
+        .unwrap();
+    match server.route_request(request) {
+        RouteResponse::Head { body, .. } => {
+            let bytes = server.runtime.block_on(read_all(body)).unwrap();
+            assert_eq!(String::from_utf8_lossy(&bytes), "public route", "only the route that matched may run");
+        }
+        RouteResponse::Error { status, code, .. } => assert_eq!((status, code.as_str()), (503, "server_busy")),
+    }
+}
+
+/// I1: a route that is not public never runs with no caller, whatever the HTTP layer did.
+#[test]
+fn a_private_route_with_no_caller_is_401_and_never_runs() {
+    let server = server(
+        "routes.get('/private', async (request, ctx) => { await kv.set('ran', 1); return new Response('ran') })
+routes.get('/public', async (request, ctx) => new Response('public'), { public: true })",
+    );
+    let (status, code, ..) = error_of(server.route("GET", "/private", None));
+    assert_eq!((status, code.as_str()), (401, "invalid_token"));
+    assert_eq!(server.count("_kv"), 0, "the function did not run");
+    assert_eq!(head(&server, server.route("GET", "/public", None)).0, 200);
+}
+
+/// A `ctx.db` that an earlier call kept is no way to another caller's data: each call has its own runtime.
+#[test]
+fn a_captured_ctx_db_reaches_no_data_in_a_later_call() {
+    let server = server(&format!(
+        "let saved = null
+routes.get('/save', async (request, ctx) => {{ saved = ctx.db; return new Response('saved') }})
+routes.get('/use', async (request, ctx) => {{
+    let out
+    try {{ out = JSON.stringify(await saved.get('notes/notes', '{id}')) }} catch (error) {{ out = 'threw ' + error.name }}
+    return Response.json({{ out: String(out) }})
+}}, {{ public: true }})",
+        id = test_id("x")
+    ));
+    server.insert("notes/notes", "x", "alice's", Some(&alice_id()));
+    head(&server, server.route("GET", "/save", Some(alice())));
+    let bob = RouteIdentity { user: user("bob", "member"), scopes: None };
+    for caller in [Some(bob), None] {
+        let (_, _, body) = head(&server, server.route("GET", "/use", caller));
+        assert!(!String::from_utf8_lossy(&body).contains("alice's"), "{}", String::from_utf8_lossy(&body));
+    }
+}
+
+/// A `tx` that a callback kept is closed after the commit, for the handle and for a raw request.
+#[test]
+fn a_captured_tx_is_closed_after_the_commit() {
+    let server = server(
+        "routes.get('/t', async (request, ctx) => {
+    let saved
+    await ctx.db.transaction(async (tx) => { saved = tx })
+    let out
+    try { out = await saved.get('notes/notes', 'x') } catch (error) { out = error.code }
+    const raw = JSON.parse(await __test.request(JSON.stringify({ op: 'get', name: 'x', view: 'tx', as: null, collection: 'notes/notes', id: 'x' })))
+    return Response.json({ out, raw: raw.error.code })
+})",
+    );
+    let body = json_of(&server, server.route("GET", "/t", Some(alice())), 200);
+    assert_eq!(body, json!({ "out": "transaction_closed", "raw": "transaction_closed" }));
+}
+
+/// R15 through `ctx.admin.db`: the write has full authority, so only `Origin.caller` can give the hook the user.
+#[test]
+fn an_admin_write_of_a_route_has_the_caller_in_its_origin() {
+    let server = server(
+        "hooks.before('notes/notes', 'create', ({ record, user }) => { record.title = 'by ' + (user === null ? 'nobody' : user.id) })
+routes.post('/make', async (request, ctx) => Response.json(await ctx.admin.db.create('notes/notes', { owner: ctx.user.id })))",
+    );
+    let body = json_of(&server, server.route("POST", "/make", Some(alice())), 200);
+    assert_eq!(server.row_text("notes/notes", body["id"].as_str().unwrap(), "title"), Some(format!("by {}", alice_id())));
+}
+
+/// Minor 1: the headers `authorization` and `cookie` never reach the function of a route.
+#[test]
+fn the_authorization_and_cookie_headers_never_reach_a_route() {
+    let server = server(
+        "routes.get('/h', async (request) => Response.json([request.headers.get('authorization'), request.headers.get('cookie'), request.headers.get('x-test')]))",
+    );
+    let mut request = server.request("GET", "/h", Some(alice()), None);
+    request.headers.push(("authorization".to_string(), "Bearer secret".to_string()));
+    request.headers.push(("cookie".to_string(), "session=secret".to_string()));
+    assert_eq!(json_of(&server, server.route_request(request), 200), json!([null, null, "one"]));
 }
