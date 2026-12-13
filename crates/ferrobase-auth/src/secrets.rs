@@ -156,7 +156,14 @@ pub fn rewrap_all(tx: &rusqlite::Transaction<'_>, old: &MasterKey, new: &MasterK
                 let parts = std::iter::once(&key).chain(&extra).map(key_bytes).collect::<AuthResult<Vec<_>>>()?;
                 row_parts(&parts.iter().map(Vec::as_slice).collect::<Vec<_>>())
             };
-            let plain = old.wrap_key(label).open(table, &row, &sealed)?;
+            // The key of a `_secrets` row is a name of the operator, who can then remove that row; the keys of the other
+            // tables are ids, which stay out of a message.
+            let plain = old.wrap_key(label).open(table, &row, &sealed).map_err(|error| match &key {
+                rusqlite::types::Value::Text(name) if table == "_secrets" => {
+                    AuthError::storage(format!("the stored secret {name:?} does not open with the current master key: {}", error.message))
+                }
+                _ => error,
+            })?;
             let resealed = new.wrap_key(label).seal(table, &row, &plain)?;
             tx.execute(&update, rusqlite::params![resealed, key]).map_err(failed)?;
             count += 1;
@@ -1101,7 +1108,8 @@ fn missing_key_file(path: &Path) -> AuthError {
         "the master key file {} is missing, and the database of this data directory holds secrets that only that key \
          opens; no new key was made. Restore {SECRET_KEY_FILE} from the backup of this data directory that holds this \
          database, or give its key in {SECRET_KEY_ENV}. Only as a last resort: `ferrobase auth reset-secrets` deletes the \
-         TOTP and provider secrets, the signing keys and each session, and starts again with a new key",
+         TOTP and provider secrets, the stored configuration secrets, the signing keys and each session, and starts again \
+         with a new key",
         path.display()
     ))
 }

@@ -66,8 +66,9 @@ enum Entry {
         derived: bool,
         source: String,
     },
-    /// A secret: its source, or none when it is not set.
-    Secret { key: String, source: Option<String> },
+    /// A secret: its source, or none when it is not set. `empty` is true for a set value with no text (only its length
+    /// is read, never its text).
+    Secret { key: String, source: Option<String>, empty: bool },
 }
 
 /// Runs a `config` command. A failure is the outcome with exit code 1, so that `--json` has its own shape.
@@ -77,7 +78,18 @@ enum Entry {
 pub async fn run(command: ConfigCommand, registry: Registry) -> anyhow::Result<Outcome> {
     let ConfigCommand::Show { common } = command;
     Ok(match entries(&common, &registry) {
-        Ok(entries) => Outcome { code: 0, stdout: render(&entries, common.json), stderr: String::new() },
+        Ok(entries) => {
+            // Exit 0 and read-only still: the defaults of a typo in `--data` look like a live configuration.
+            let stderr = if common.data.exists() {
+                String::new()
+            } else {
+                format!(
+                    "note: the data directory {} does not exist; only the flags, the environment and the defaults are shown\n",
+                    printable_lines(&common.data.display().to_string())
+                )
+            };
+            Outcome { code: 0, stdout: render(&entries, common.json), stderr }
+        }
         Err(error) => failure(&error, common.json),
     })
 }
@@ -119,7 +131,8 @@ fn entries(common: &ConfigCommon, registry: &Registry) -> anyhow::Result<Vec<Ent
 fn entry(spec: KeySpec, layers: &Layers, registry: &Registry, defaults: &Defaults) -> Entry {
     let key = spec.key.to_string();
     if spec.place == Place::Secret {
-        return Entry::Secret { key, source: layers.secret_source(registry, spec.key).map(|source| source.describe(spec.key)) };
+        let source = layers.secret_source(registry, spec.key).map(|source| source.describe(spec.key));
+        return Entry::Secret { key, source, empty: false };
     }
     match layers.raw(registry, spec.key) {
         Some((raw, source)) => {
@@ -141,6 +154,8 @@ fn provider_secrets(layers: &Layers, registry: &Registry) -> Vec<Entry> {
         .map(|name| Entry::Secret {
             key: name.to_string(),
             source: layers.env.get(name).map(|(_, from)| Source::Env(name.to_string(), from).describe(name)),
+            // The start takes an empty value as set, and it hides a stored secret.
+            empty: layers.env.get(name).is_some_and(|(value, _)| value.is_empty()),
         })
         .collect()
 }
@@ -260,6 +275,21 @@ fn toml_string(text: &str) -> String {
     out
 }
 
+/// The JSON text of `value`, with each character that a terminal could act on as `\u`. A JSON string accepts the escape;
+/// the other characters of the text are ASCII.
+fn json_text_of(value: &Value) -> String {
+    let text = value.to_string();
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if ferrobase_build::hides_text(c) || matches!(c, '\u{2028}' | '\u{2029}') {
+            out.push_str(&format!("\\u{:04X}", u32::from(c)));
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 fn toml_value(value: &Value) -> String {
     match value {
         Value::String(text) => toml_string(text),
@@ -271,12 +301,14 @@ fn toml_value(value: &Value) -> String {
 fn line(entry: &Entry) -> String {
     match entry {
         Entry::Value { key, value, json_text, derived, source } => {
-            let text = if *json_text { value.to_string() } else { toml_value(value) };
+            let text = if *json_text { json_text_of(value) } else { toml_value(value) };
             let shown = if *derived { format!("<derived: {text}>") } else { text };
             format!("{key} = {shown}  # {}", printable_lines(source))
         }
-        Entry::Secret { key, source: Some(source) } => format!("{key}: secret  # {}", printable_lines(source)),
-        Entry::Secret { key, source: None } => format!("{key}: not set"),
+        Entry::Secret { key, source: Some(source), empty } => {
+            format!("{}: secret{}  # {}", printable_lines(key), if *empty { " (empty)" } else { "" }, printable_lines(source))
+        }
+        Entry::Secret { key, source: None, .. } => format!("{}: not set", printable_lines(key)),
     }
 }
 
@@ -289,7 +321,13 @@ fn json_entry(entry: &Entry) -> Value {
             }
             object
         }
-        Entry::Secret { key, source } => json!({"key": key, "secret": true, "source": source}),
+        Entry::Secret { key, source, empty } => {
+            let mut object = json!({"key": key, "secret": true, "source": source});
+            if *empty {
+                object["empty"] = Value::Bool(true);
+            }
+            object
+        }
     }
 }
 

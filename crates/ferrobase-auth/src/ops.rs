@@ -845,7 +845,8 @@ pub fn key_rotate_master(auth: &Auth, actor: &Actor, env_key: Option<Zeroizing<[
             } else {
                 crate::secrets::remove_new_key_file(&data);
             }
-            return Err(storage(error));
+            // Not the wrapper of the sessions: the message can name the `_secrets` row that stopped the rotation.
+            return Err(AuthError::storage(format!("the master key rotation did not commit: {error}")));
         }
     };
     if to_env {
@@ -864,7 +865,7 @@ pub fn key_rotate_master(auth: &Auth, actor: &Actor, env_key: Option<Zeroizing<[
 
 /// `ferrobase auth reset-secrets` (spec 10), for a lost master key, with no server: the caller holds the lock of the
 /// data directory and opened `db` with `install`. A new master key and a new signing key; the rows of each keyed table
-/// (TOTP enrolments, provider secrets, open provider flows, pending steps, OTP codes) and each recovery code are
+/// (TOTP enrolments, provider secrets, stored configuration secrets, open provider flows, pending steps, OTP codes) and each recovery code are
 /// deleted; each live session ends (`secrets_reset`), and the secrets of each session row are erased; the event
 /// `secrets.reset`. The key file is written with the order of a rotation: `secret.key.new`, the commit, the rename.
 ///

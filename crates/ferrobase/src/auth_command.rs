@@ -672,7 +672,7 @@ fn reset_text(result: &Value) -> String {
     let keys: Vec<&str> =
         result["secretsDeleted"].as_array().map(|keys| keys.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
     if keys.is_empty() {
-        return format!("{result}\n");
+        return "reset the secrets: a new master key; no stored configuration secret was deleted\n".to_string();
     }
     format!(
         "deleted the stored secrets: {}; set them again with ferrobase config secret set\n",

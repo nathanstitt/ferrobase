@@ -50,6 +50,47 @@ async fn k1_the_table_is_private() {
         .auth_read(|conn| conn.query_row("SELECT count(*) FROM (SELECT key FROM _secrets)", [], |row| row.get(0)))
         .expect("the auth scope reads the table");
     assert_eq!(rows, 0);
+    // M7: a write and another spelling of the name are refused too, and the row stays.
+    insert(auth.database(), "probe.secret", sealed(&auth.auth().master(), "probe.secret", MARKER));
+    for sql in [
+        "SELECT key FROM _SECRETS",
+        "UPDATE _secrets SET value = x'00'",
+        "DELETE FROM _secrets",
+        "INSERT INTO _secrets (key, value, updated_at, updated_by) VALUES ('x', x'00', 1, 'cli')",
+    ] {
+        let origin = Origin { request_id: "k1".to_string(), caller: None, depth: 0, chain: Vec::new(), mark: None };
+        let refused = auth.database().sql(origin, sql, &[]).expect_err(sql);
+        assert!(refused.message.to_lowercase().contains("_secrets"), "{sql}: {}", refused.message);
+    }
+    let count: i64 =
+        auth.database().auth_read(|conn| conn.query_row("SELECT count(*) FROM _secrets", [], |row| row.get(0))).expect("a count");
+    assert_eq!(count, 1, "the row stays");
+    let value = value_of(auth.database(), "probe.secret");
+    let plain = auth.auth().master().wrap_key(WrapLabel::ConfigSecret).open("_secrets", b"probe.secret", &value).expect("still opens");
+    assert_eq!(plain.as_slice(), MARKER.as_bytes());
+}
+
+/// K6 (M2, M8): a value that does not open stops a rotation whole, and the error names its row, not a value.
+#[tokio::test]
+async fn k6_a_bad_row_stops_a_rotation_and_is_named() {
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    let old = auth.auth().master();
+    insert(auth.database(), "probe.secret", sealed(&old, "probe.secret", MARKER));
+    // A value sealed for another row.
+    insert(auth.database(), "probe.moved", sealed(&old, "probe.other", MARKER));
+    let key_file = std::fs::read(auth.data_dir().join("secret.key")).expect("the key file");
+    let (before, moved_before) = (value_of(auth.database(), "probe.secret"), value_of(auth.database(), "probe.moved"));
+    let answer = auth.control(&json!({"v": 1, "op": "key.rotate_master"})).await;
+    assert_eq!(answer["ok"], false, "{answer}");
+    let message = answer["error"]["message"].as_str().expect("a message");
+    assert!(message.contains("probe.moved"), "{message}");
+    assert!(!message.contains("the sessions"), "{message}");
+    assert!(!message.contains(MARKER));
+    assert_eq!(value_of(auth.database(), "probe.secret"), before, "nothing was sealed again");
+    assert_eq!(value_of(auth.database(), "probe.moved"), moved_before);
+    assert_eq!(std::fs::read(auth.data_dir().join("secret.key")).expect("the key file"), key_file, "the key file is the same");
+    assert!(!auth.data_dir().join("secret.key.new").exists());
+    assert!(Arc::ptr_eq(&auth.auth().master(), &old), "the key in memory is the old key");
 }
 
 /// K2: a rotation of the master key seals each row of `_secrets` again, in its transaction.
@@ -114,6 +155,7 @@ async fn k4_a_database_with_only_secrets_keeps_its_key() {
         panic!("a new key was made over sealed rows");
     };
     assert!(refused.message.contains("reset-secrets") && refused.message.contains("missing"), "{}", refused.message);
+    assert!(refused.message.contains("stored configuration secrets"), "M3: the refusal names what a reset deletes: {}", refused.message);
     assert!(!key_file.exists(), "no key file was made");
     bare(false);
     MasterKey::load(stopped.data_dir(), &EnvValues::default()).expect("with no keyed row a new key is made");

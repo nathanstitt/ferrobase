@@ -194,3 +194,43 @@ fn x8_an_explicit_config_and_env_file_are_read_and_named() {
     assert_eq!(output.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&output.stderr).contains("none.toml"), "{}", String::from_utf8_lossy(&output.stderr));
 }
+
+/// M1 of the review of tasks 7 and 8: the JSON text of a `package.json` value hides no text from the terminal.
+#[test]
+fn x9_a_package_json_value_is_escaped_for_the_terminal() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let app = dir.path().join("app");
+    std::fs::create_dir_all(&app).unwrap();
+    std::fs::write(app.join("package.json"), "{\"ferrobase\":{\"auth\":{\"issuerName\":\"My\\u202eApp\\u200b\"}}}").unwrap();
+    let stdout = String::from_utf8(show_with(&data, &["--app", app.to_str().unwrap()], &[]).stdout).unwrap();
+    assert!(!stdout.contains('\u{202e}') && !stdout.contains('\u{200b}'), "{stdout:?}");
+    assert!(stdout.contains("auth.issuerName = \"My\\u202EApp\\u200B\"  # "), "{stdout}");
+}
+
+/// M5: a `--data` that does not exist is said on stderr; the exit code stays 0 and nothing is made.
+#[test]
+fn x10_a_missing_data_directory_is_noted() {
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("typo");
+    let output = show(&missing, &[]);
+    assert_eq!(output.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("does not exist"), "{}", String::from_utf8_lossy(&output.stderr));
+    assert!(!missing.exists());
+    let present = dir.path().join("data");
+    std::fs::create_dir_all(&present).unwrap();
+    assert_eq!(String::from_utf8_lossy(&show(&present, &[]).stderr), "", "the twin: no note for a directory that exists");
+}
+
+/// M6: an empty provider secret is a set value (the start takes it), and `show` says that it is empty.
+#[test]
+fn x11_an_empty_provider_secret_is_shown_as_empty() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let stdout = String::from_utf8(show(&data, &[("FERROBASE_AUTH_PROVIDER_GOOGLE_CLIENT_SECRET", "")]).stdout).unwrap();
+    assert!(stdout.contains("FERROBASE_AUTH_PROVIDER_GOOGLE_CLIENT_SECRET: secret (empty)  # "), "{stdout}");
+    let stdout = String::from_utf8(show(&data, &[("FERROBASE_AUTH_PROVIDER_GOOGLE_CLIENT_SECRET", "x")]).stdout).unwrap();
+    assert!(stdout.contains("FERROBASE_AUTH_PROVIDER_GOOGLE_CLIENT_SECRET: secret  # "), "twin: {stdout}");
+}

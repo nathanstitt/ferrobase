@@ -1060,3 +1060,21 @@ fn cli_reset_secrets_names_the_deleted_keys() {
     let left: i64 = read_db(data.path()).query_row("SELECT count(*) FROM _secrets", [], |row| row.get(0)).expect("a count");
     assert_eq!(left, 0);
 }
+
+/// M4 of the review of tasks 7 and 8: a reset that deleted no stored secret says so in a sentence, not as JSON.
+#[test]
+fn cli_reset_secrets_with_no_stored_secret_says_so() {
+    let data = tempfile::tempdir().expect("data");
+    create(data.path(), "alice@example.test", "member");
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        std::fs::remove_file(data.path().join("secret.key")).expect("remove");
+        let mut file =
+            std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(data.path().join("secret.key")).expect("a key file");
+        file.write_all(&[3_u8; 32]).expect("another key");
+    }
+    let output = auth(data.path(), &["reset-secrets", "--yes"], "");
+    assert_eq!(output.status.code(), Some(0), "stderr {:?}", String::from_utf8_lossy(&output.stderr));
+    let stdout = String::from_utf8(output.stdout).expect("text");
+    assert!(stdout.contains("no stored configuration secret was deleted") && !stdout.contains('{'), "{stdout}");
+}
