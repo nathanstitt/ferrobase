@@ -302,8 +302,7 @@ pub fn secure_data_dir_as(data: &Path, euid: u32) -> anyhow::Result<()> {
 /// The secret files of the data directory that keep their mode here: their own start checks refuse a mode that lets
 /// another user read them (spec 10, spec 24.1). A secret that another user could read may have leaked, so the start
 /// stops and says so; a silent fix would hide it.
-const CHECKED_SECRET_FILES: [&str; 4] =
-    [".env", ferrobase_auth::secrets::SECRET_KEY_FILE, ferrobase_auth::secrets::NEW_KEY_FILE, ferrobase_js::KEY_FILE];
+const CHECKED_SECRET_FILES: [&str; 3] = [".env", ferrobase_auth::secrets::SECRET_KEY_FILE, ferrobase_auth::secrets::NEW_KEY_FILE];
 
 /// Removes the group and other bits of each file and directory below `data` that `euid` owns, and returns how many
 /// changed. A link is not followed; an entry of another user is left as it is, and so are the secret files of

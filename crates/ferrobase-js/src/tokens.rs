@@ -12,162 +12,20 @@
 //!
 //! A key, a code and a MAC are never put into a span, an event or an error message. The key bytes and the plain code are
 //! in `Zeroizing` memory while Rust holds them.
-use std::io::{self, Read, Write};
-use std::path::Path;
+use std::io;
 
 use data_encoding::BASE64URL_NOPAD;
 use ferrobase_data::{DbError, mac_eq};
-use hmac::{Hmac, KeyInit, Mac};
 use serde_json::Value;
-use sha2::Sha256;
 use zeroize::Zeroizing;
 
-/// The keys of tokens and codes (ruling 23). Each MAC takes parts, each prefixed by its length.
+/// The keys of tokens and codes (ruling 23). Each MAC takes parts, each prefixed by its length. The server's key is
+/// `MasterTokenKey` (the crate `ferrobase`): two sub-keys of the master key of 1c, read at each use.
 pub trait TokenKey: Send + Sync {
     /// The MAC of a token.
     fn token_mac(&self, parts: &[&[u8]]) -> [u8; 32];
     /// The MAC of a code.
     fn code_mac(&self, parts: &[&[u8]]) -> [u8; 32];
-}
-
-/// The name of the key file in the data directory.
-pub const KEY_FILE: &str = "server-code.key";
-/// The fixed labels of the two keys that come from the key file.
-const TOKEN_LABEL: &[u8] = b"ferrobase/route-token";
-const CODE_LABEL: &[u8] = b"ferrobase/route-code";
-
-type HmacSha256 = Hmac<Sha256>;
-
-/// The key of `<data>/server-code.key` (before 1c, ruling 23): 32 random bytes, made at the first start with mode 0600; a
-/// file that another user can read, or that does not hold 32 bytes, is refused. Two HMAC-SHA-256 keys come from it with the
-/// fixed labels `ferrobase/route-token` and `ferrobase/route-code`. The keys are `Hmac` states that wipe their bytes when
-/// they drop.
-pub struct FileTokenKey {
-    token: HmacSha256,
-    code: HmacSha256,
-}
-
-impl FileTokenKey {
-    /// Opens `<data>/server-code.key`, or makes it (32 random bytes, mode 0600) when it does not exist.
-    ///
-    /// # Errors
-    ///
-    /// A failure of the file system; `PermissionDenied` for a file that a user other than its owner can read (or a link);
-    /// `InvalidData` for a file that does not hold 32 bytes. The error names the file and never holds its bytes.
-    pub fn open_or_create(data: &Path) -> io::Result<FileTokenKey> {
-        std::fs::create_dir_all(data)?;
-        let path = data.join(KEY_FILE);
-        let root = match create_new(&path) {
-            Ok(root) => root,
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => read_existing(&path)?,
-            Err(error) => return Err(error),
-        };
-        FileTokenKey::from_root(&root)
-    }
-
-    /// The two keys of the labels, from the root bytes.
-    fn from_root(root: &[u8; 32]) -> io::Result<FileTokenKey> {
-        let derive = |label: &[u8]| -> io::Result<HmacSha256> {
-            let mut root_mac = <HmacSha256 as KeyInit>::new_from_slice(root).map_err(|_| io::Error::other("the key is not valid"))?;
-            root_mac.update(label);
-            let derived = Zeroizing::new(<[u8; 32]>::from(root_mac.finalize().into_bytes()));
-            <HmacSha256 as KeyInit>::new_from_slice(&derived[..]).map_err(|_| io::Error::other("the derived key is not valid"))
-        };
-        Ok(FileTokenKey { token: derive(TOKEN_LABEL)?, code: derive(CODE_LABEL)? })
-    }
-}
-
-/// The MAC of `parts`, each prefixed by its length (8 bytes, big endian), so that two lists of parts with the same bytes
-/// in another split give another MAC.
-fn mac_over(key: &HmacSha256, parts: &[&[u8]]) -> [u8; 32] {
-    let mut mac = key.clone();
-    for part in parts {
-        mac.update(&u64::try_from(part.len()).unwrap_or(u64::MAX).to_be_bytes());
-        mac.update(part);
-    }
-    mac.finalize().into_bytes().into()
-}
-
-impl TokenKey for FileTokenKey {
-    fn token_mac(&self, parts: &[&[u8]]) -> [u8; 32] {
-        mac_over(&self.token, parts)
-    }
-
-    fn code_mac(&self, parts: &[&[u8]]) -> [u8; 32] {
-        mac_over(&self.code, parts)
-    }
-}
-
-/// Makes the key file with 32 random bytes and mode 0600, and gives the bytes. `AlreadyExists` when the file is there.
-///
-/// The bytes go to a temporary file of the same directory and are synced; a hard link then gives them the final name, and
-/// it fails with `AlreadyExists` when another start was first. So the key file is never visible in part: a crash leaves
-/// no short key file, and a start that loses the race reads a whole file.
-fn create_new(path: &Path) -> io::Result<Zeroizing<[u8; 32]>> {
-    let mut root = Zeroizing::new([0_u8; 32]);
-    getrandom::fill(&mut root[..]).map_err(io::Error::from)?;
-    let mut suffix = [0_u8; 8];
-    getrandom::fill(&mut suffix).map_err(io::Error::from)?;
-    let temporary = path.with_extension(format!("{}.tmp", data_encoding::HEXLOWER.encode(&suffix)));
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    let mut file = options.open(&temporary)?;
-    let placed = file.write_all(&root[..]).and_then(|()| file.sync_all()).and_then(|()| std::fs::hard_link(&temporary, path));
-    let _ = std::fs::remove_file(&temporary);
-    placed?;
-    // The name is in the directory only after the directory is synced.
-    if let Some(directory) = path.parent().filter(|directory| !directory.as_os_str().is_empty()) {
-        std::fs::File::open(directory).and_then(|directory| directory.sync_all())?;
-    }
-    Ok(root)
-}
-
-/// Reads the key file that is there: a file (not a link) that only its owner can read, with 32 bytes.
-fn read_existing(path: &Path) -> io::Result<Zeroizing<[u8; 32]>> {
-    let refuse = |kind: io::ErrorKind, why: &str| io::Error::new(kind, format!("{}: {why}", path.display()));
-    if !std::fs::symlink_metadata(path)?.file_type().is_file() {
-        return Err(refuse(io::ErrorKind::PermissionDenied, "the key file is not a plain file"));
-    }
-    let mut file = std::fs::File::open(path)?;
-    let metadata = file.metadata()?;
-    // The name was a plain file when it was checked: the file that is open must be that file, not a link put there since.
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let named = std::fs::symlink_metadata(path)?;
-        if (named.dev(), named.ino()) != (metadata.dev(), metadata.ino()) || !named.file_type().is_file() {
-            return Err(refuse(io::ErrorKind::PermissionDenied, "the key file changed while it was read"));
-        }
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let directory = path.parent().filter(|directory| !directory.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
-        if let Some(why) = unsafe_owner_or_mode(metadata.mode(), metadata.uid(), Some(std::fs::metadata(directory)?.uid())) {
-            return Err(refuse(io::ErrorKind::PermissionDenied, why));
-        }
-    }
-    if metadata.len() != 32 {
-        return Err(refuse(io::ErrorKind::InvalidData, "the key file does not hold 32 bytes"));
-    }
-    let mut root = Zeroizing::new([0_u8; 32]);
-    file.read_exact(&mut root[..])?;
-    Ok(root)
-}
-
-/// Why a key file of this mode and owner is refused, or `None`: any access for the group or others, or an owner other than
-/// the owner of the data directory (a file that another user made could hold a key that user knows).
-#[cfg(unix)]
-fn unsafe_owner_or_mode(mode: u32, file_uid: u32, directory_uid: Option<u32>) -> Option<&'static str> {
-    if mode & 0o077 != 0 {
-        return Some("the key file can be read by another user: set its mode to 0600");
-    }
-    if directory_uid.is_some_and(|directory| directory != file_uid) {
-        return Some("the key file has another owner than the data directory");
-    }
-    None
 }
 
 /// A source of random bytes: [`SystemBytes`] in production, a fixed list in a test.
@@ -384,34 +242,4 @@ pub(crate) fn code_shape_ok(code: &str) -> bool {
 /// The keyed hash of a code, which is what the row stores.
 pub(crate) fn code_hash(key: &dyn TokenKey, package: &str, id: &str, code: &str) -> Zeroizing<[u8; 32]> {
     Zeroizing::new(key.code_mac(&[CODE_FORM, package.as_bytes(), id.as_bytes(), code.as_bytes()]))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{FileTokenKey, TokenKey};
-
-    /// The uid cannot be made different without root, so the rule is checked on injected metadata.
-    #[cfg(unix)]
-    #[test]
-    fn a_key_file_of_another_owner_or_with_group_or_other_access_is_refused() {
-        use super::unsafe_owner_or_mode;
-        assert_eq!(unsafe_owner_or_mode(0o100_600, 501, Some(501)), None);
-        assert_eq!(unsafe_owner_or_mode(0o100_400, 501, Some(501)), None);
-        assert!(unsafe_owner_or_mode(0o100_600, 0, Some(501)).unwrap().contains("another owner"));
-        assert!(unsafe_owner_or_mode(0o100_600, 501, Some(0)).unwrap().contains("another owner"));
-        for mode in [0o100_644, 0o100_640, 0o100_604, 0o100_660, 0o100_601, 0o100_610] {
-            assert!(unsafe_owner_or_mode(mode, 501, Some(501)).unwrap().contains("another user"), "{mode:o}");
-        }
-    }
-
-    #[test]
-    fn the_two_keys_differ_and_a_part_that_moves_gives_another_mac() {
-        let key = FileTokenKey::from_root(&[7; 32]).unwrap();
-        let parts: [&[u8]; 2] = [b"ab", b"c"];
-        assert_ne!(key.token_mac(&parts), key.code_mac(&parts), "the two labels give two keys");
-        assert_ne!(key.token_mac(&parts), key.token_mac(&[b"a", b"bc"]), "the length of each part is in the MAC");
-        assert_eq!(key.token_mac(&parts), key.token_mac(&parts));
-        let other = FileTokenKey::from_root(&[8; 32]).unwrap();
-        assert_ne!(key.token_mac(&parts), other.token_mac(&parts), "another root gives another key");
-    }
 }

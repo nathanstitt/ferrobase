@@ -329,6 +329,8 @@ The server sends the `error` frame with the code before the close frame of 4002 
 | `ferrobase/1/mac/code` | The keyed hash of OTP codes |
 | `ferrobase/1/mac/throttle` | The keyed hash of names in the throttle maps |
 | `ferrobase/1/mac/log-name` | The keyed hash of an unknown sign-in name in a log line (review of Task 10, item 8): a log line holds no key of the throttle maps |
+| `ferrobase/1/mac/route-token` | The MAC of a signed token of a public route (`tokens.sign`, part 3b, ruling 23). The key is read at each use. A master key rotation makes each token invalid; nothing is stored under it, so nothing is sealed again |
+| `ferrobase/1/mac/route-code` | The keyed hash of a one-time code of a public route (`codes.issue`, part 3b, ruling 23). A master key rotation makes each live code invalid, as for OTP codes: the stored hash is not sealed again, and the person asks for a new code |
 | `ferrobase/1/sign/file-url` | Reserved for part 1e |
 
 Encryption at rest is XChaCha20-Poly1305 with a random nonce of 24 bytes. The table name and the row's key are the associated data, so a value cannot move to another row.

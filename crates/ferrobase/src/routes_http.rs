@@ -27,6 +27,7 @@ use ferrobase_auth::AuthAuthenticator;
 use ferrobase_auth::http::address::{client_address, limit_key};
 use ferrobase_auth::http::guard::{INSECURE_TRANSPORT, forwarded_for};
 use ferrobase_auth::http::{PlainHttpPeers, TlsTransport};
+use ferrobase_auth::secrets::MacLabel;
 use ferrobase_auth::service::Auth;
 use ferrobase_auth::throttle::{LimitClass, Throttle, ThrottleKey};
 use ferrobase_data::Clock;
@@ -116,6 +117,29 @@ impl AuthRouteCaller {
             throttle: auth.throttle().clone(),
             trusted_proxies: auth.settings().trusted_proxies.clone(),
         }
+    }
+}
+
+/// The keys of `tokens` and `codes` (plan 3b, ruling 23) from the master key of 1c: the sub-keys `RouteToken` and
+/// `RouteCode`. The master key is read at each use, so a rotation applies at once: each token and each live code of
+/// before it is invalid, as an OTP code of 1c is (the sub-keys change; no stored hash is sealed again).
+pub struct MasterTokenKey(Arc<Auth>);
+
+impl MasterTokenKey {
+    /// The keys of the auth service `auth`.
+    #[must_use]
+    pub fn of(auth: &Arc<Auth>) -> MasterTokenKey {
+        MasterTokenKey(auth.clone())
+    }
+}
+
+impl ferrobase_js::TokenKey for MasterTokenKey {
+    fn token_mac(&self, parts: &[&[u8]]) -> [u8; 32] {
+        self.0.master().mac_key(MacLabel::RouteToken).mac(parts)
+    }
+
+    fn code_mac(&self, parts: &[&[u8]]) -> [u8; 32] {
+        self.0.master().mac_key(MacLabel::RouteCode).mac(parts)
     }
 }
 

@@ -16,7 +16,7 @@ use ferrobase_auth::{
     settings::AuthSettings,
 };
 use ferrobase_data::{Commit, Database, Durability, HookTimer, Options, Schema, SystemTimer, WriterPanicked};
-use ferrobase_js::{Bundle, Cron, FileTokenKey, Jobs, Pool, PoolDataSteps, PoolSettings};
+use ferrobase_js::{Bundle, Cron, Jobs, Pool, PoolDataSteps, PoolSettings};
 use ferrobase_migrate::{PackageMigrations, ShapeCheckError, ShapeMismatch, check_shape, file_checksum, up_with};
 use ferrobase_sync::{
     limits::{HubConfig, Limits},
@@ -24,7 +24,7 @@ use ferrobase_sync::{
     time::Timer,
 };
 
-use crate::{Settings, app::App, core_package, schema_version, types_command};
+use crate::{Settings, app::App, core_package, routes_http::MasterTokenKey, schema_version, types_command};
 
 /// What each backend of a process needs to open its auth service (part 1c): the data directory, the start-time
 /// settings, the `FERROBASE_` values (the master key reads them), the master key of the start, and the clock and the
@@ -426,12 +426,6 @@ pub(crate) fn open_backend(
 ) -> Result<OpenedBackend, StartFailure> {
     // The native side is `serve`'s, before the backend starts (`ota::release_at_start`); the test seams are `serve`'s.
     let Settings { retention, sync, storage, server_code, harness, .. } = settings;
-    // The key of `tokens` and `codes` (ruling 23), before the database opens: a key file that others can read, or that does
-    // not hold 32 bytes, stops the start with nothing changed. `serve` and `dev` both start here.
-    let key = FileTokenKey::open_or_create(data)
-        .with_context(|| format!("the key file {} cannot be used", data.join(ferrobase_js::KEY_FILE).display()))
-        .map_err(StartFailure::Unchanged)?;
-    pool.attach_token_key(Arc::new(key));
     let limits = Limits {
         max_connections: sync.max_connections,
         max_connections_per_user: sync.max_connections_per_user,
@@ -498,6 +492,9 @@ pub(crate) fn finish_backend(opened: OpenedBackend, inputs: &BackendInputs, auth
         pool.attach(database.clone());
         hub.attach_server_code(pool.clone());
         let service = open_auth(&database, &hub, auth, &user_changes).map_err(StartFailure::After)?;
+        // The keys of `tokens` and `codes` are sub-keys of the master key of the service (plan 3b, ruling 23): there is no
+        // key file of their own. A route that runs before this point cannot, because the hub takes no connection yet.
+        pool.attach_token_key(Arc::new(MasterTokenKey::of(&service)));
         let jobs = Jobs::start(pool.clone(), database.clone(), jobs)
             .map_err(|error| StartFailure::After(anyhow::anyhow!("the job runner did not start: {error}")))?;
         // After the job runner (ruling 22): a run that the stop missed is enqueued one time, and the runner wakes for it.

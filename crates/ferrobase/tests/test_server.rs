@@ -242,7 +242,8 @@ fn the_temporary_data_directory_and_its_files_are_private() {
     let data = std::fs::read_dir(tmp.path()).unwrap().next().unwrap().unwrap().path();
     assert_eq!(mode_of(&data), 0o700, "the data directory");
     assert_eq!(mode_of(&data.join("db")), 0o700, "the database directory");
-    assert_eq!(mode_of(&data.join("server-code.key")), 0o600, "the key file");
+    assert_eq!(mode_of(&data.join("secret.key")), 0o600, "the master key file: the keys of tokens and codes come from it");
+    assert!(!data.join("server-code.key").exists(), "no key file of its own for tokens and codes");
     let files: Vec<_> = std::fs::read_dir(data.join("db")).unwrap().map(|entry| entry.unwrap().path()).collect();
     assert!(files.iter().any(|file| file.to_string_lossy().ends_with("-wal")), "a write made the WAL: {files:?}");
     for file in files {
