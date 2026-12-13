@@ -211,6 +211,34 @@ fn s11_dev_reads_no_configuration_file_and_refuses_the_keys_of_serve() {
     serve_settings::layers(dir.path(), None, None, &auth).unwrap().check(&registry).unwrap();
 }
 
+/// Final review M1: `dev` starts when the env names of the keys of `serve` are set (a shell that is set up for `serve`),
+/// and it still stops for a name of a section that is no key at all.
+#[test]
+fn s12_dev_ignores_the_env_names_of_the_keys_of_serve() {
+    let dir = tempfile::tempdir().unwrap();
+    let registry = serve_settings::dev_registry().unwrap();
+    let write_env = |text: &str| {
+        let path = dir.path().join(".env");
+        std::fs::write(&path, text).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    };
+    let start = AuthStart { no_config: true, ..Default::default() };
+    let serve_only: Vec<&str> = serve_settings::SERVE_KEYS
+        .iter()
+        .chain(ferrobase::ServerCodeSettings::KEYS)
+        .map(|spec| spec.key)
+        .filter(|key| registry.spec(key).is_none())
+        .collect();
+    assert!(serve_only.contains(&"http.port") && serve_only.contains(&"sync.maxConnections"), "{serve_only:?}");
+    let names: String = serve_only.iter().map(|key| format!("{}=1\n", ferrobase_config::Registry::env_name(key))).collect();
+    write_env(&names);
+    serve_settings::layers(dir.path(), None, None, &start).unwrap().check(&registry).unwrap();
+    // The twin: a name of the section `http` that is no key stops.
+    write_env("FERROBASE_HTTP_NOT_A_KEY=1\n");
+    let message = serve_settings::layers(dir.path(), None, None, &start).unwrap().check(&registry).err().unwrap().message;
+    assert!(message.contains("FERROBASE_HTTP_NOT_A_KEY"), "{message}");
+}
+
 #[test]
 fn s7_each_flag_of_server_code_is_a_key() {
     use clap::Args as _;

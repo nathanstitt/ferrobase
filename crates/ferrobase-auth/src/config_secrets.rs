@@ -261,7 +261,12 @@ impl Secrets {
             return Ok(());
         }
         let keys: Vec<&str> = self.keys.iter().copied().collect();
-        Err(invalid(format!("{} is not a secret key of this server; the secret keys are: {}", key.escape_debug(), keys.join(", "))))
+        // A text that is not of the form of a key can be a secret that was typed in the place of a key: it is not echoed.
+        Err(invalid(format!(
+            "{} is not a secret key of this server; the secret keys are: {}",
+            ferrobase_config::shown_key(key),
+            keys.join(", ")
+        )))
     }
 }
 

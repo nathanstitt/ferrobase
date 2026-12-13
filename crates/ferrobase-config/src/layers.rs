@@ -8,7 +8,7 @@ use std::{collections::BTreeMap, fmt, path::PathBuf};
 
 use crate::{
     ConfigError, ConfigFile, EnvSource, EnvValues, FileValue, KeySpec, Place, Registry,
-    registry::{is_below, is_key_text},
+    registry::{is_below, shown_key as shown},
 };
 
 /// A value as a layer gives it.
@@ -95,11 +95,6 @@ impl fmt::Debug for Layers {
 
 fn refuse(message: String) -> ConfigError {
     ConfigError { message }
-}
-
-/// The text of a key for a message: a text that is not of the key form can be a secret, so it is not printed.
-fn shown(key: &str) -> &str {
-    if is_key_text(key) { key } else { "<a name that is not of the form of a key>" }
 }
 
 /// The refusal of a secret key in a source that must not hold it.
@@ -226,7 +221,11 @@ impl Layers {
 
     fn check_env(&self, registry: &Registry) -> Result<(), ConfigError> {
         for (name, from) in self.env.names() {
-            if registry.by_env_name(name).is_none() && registry.is_section_env_name(name) && !registry.is_family_env_name(name) {
+            if registry.by_env_name(name).is_none()
+                && registry.is_section_env_name(name)
+                && !registry.is_family_env_name(name)
+                && !registry.is_ignored_env_name(name)
+            {
                 let source = Source::Env(name.to_string(), from);
                 return Err(refuse(format!(
                     "{} starts with the env prefix of a section and is not the name of a key",
@@ -240,6 +239,14 @@ impl Layers {
     fn check_file(&self, registry: &Registry) -> Result<(), ConfigError> {
         let Some(file) = &self.file else { return Ok(()) };
         let source = Source::File(file.path().to_path_buf());
+        // A secret is refused first: the other refusals would hide it until the next run.
+        for key in file.entries().keys() {
+            let secret = registry.spec(key).filter(|spec| spec.place == Place::Secret).map(|spec| spec.key);
+            let below = registry.keys().find(|spec| spec.place == Place::Secret && is_below(key, spec.key)).map(|spec| spec.key);
+            if let Some(secret) = secret.or(below) {
+                return Err(secret_refusal(secret, &source));
+            }
+        }
         for (key, value) in file.entries() {
             if let Some(spec) = registry.spec(key) {
                 if spec.place == Place::Secret {
@@ -275,7 +282,7 @@ impl Layers {
                 Place::Secret => return Err(secret_refusal(spec.key, &Source::Package)),
                 Place::Deployment => {
                     return Err(refuse(format!(
-                        "the key {} is a value of the deployment and must not be set in {}: give it with a flag or in the environment",
+                        "the key {} is a value of the deployment and must not be set in {}: give it with a flag, in the environment or in the configuration file",
                         spec.key,
                         Source::Package.describe(spec.key)
                     )));

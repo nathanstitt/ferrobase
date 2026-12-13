@@ -72,6 +72,8 @@ pub fn registry_with(extra: impl IntoIterator<Item = KeySpec>) -> Result<Registr
 pub fn dev_registry() -> Result<Registry, ConfigError> {
     let mut registry = Registry::new(AuthSettings::key_specs())?;
     registry.allow_env_family(PROVIDER_SECRET_PREFIX, PROVIDER_SECRET_SUFFIX);
+    // A shell that is set up for `serve` has these names: `dev` does not read them, and does not stop for them.
+    registry.ignore_env_of(SERVE_KEYS.iter().chain(ServerCodeSettings::KEYS).map(|spec| spec.key));
     Ok(registry)
 }
 

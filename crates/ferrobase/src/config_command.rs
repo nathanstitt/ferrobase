@@ -189,7 +189,8 @@ async fn secret_answer(command: &SecretCommand, common: &ConfigCommon, registry:
 fn refuse_before_send(command: &SecretCommand, data: &Path, keys: &[&str]) -> Option<Value> {
     let (SecretCommand::Set { key, .. } | SecretCommand::Remove { key, .. }) = command else { return None };
     if matches!(command, SecretCommand::Set { .. }) && !keys.contains(&key.as_str()) {
-        let message = format!("{} is not a secret key of this server; the secret keys are: {}", key.escape_debug(), keys.join(", "));
+        let message =
+            format!("{} is not a secret key of this server; the secret keys are: {}", ferrobase_config::shown_key(key), keys.join(", "));
         return Some(answer_failure("invalid_request", &message));
     }
     if !data.exists() {
@@ -244,7 +245,7 @@ fn secret_line(secret: &Value) -> String {
     let mut line =
         format!("{}: {}", printable_lines(secret["key"].as_str().unwrap_or("")), text("source").unwrap_or_else(|| "not set".into()));
     if let (Some(at), Some(by)) = (secret["updatedAt"].as_i64(), text("updatedBy")) {
-        line.push_str(&format!("  # stored at {at} (ms) by {by}"));
+        line.push_str(&format!("  # stored at {} by {by}", crate::ota::rfc3339(u64::try_from(at / 1000).unwrap_or(0))));
     }
     line.push_str(&secret_notes(secret));
     if secret["unknown"] == true {

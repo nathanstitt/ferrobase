@@ -281,3 +281,35 @@ fn l13_a_name_that_is_not_a_key_is_not_printed() {
     let named = Layers { flags: vec![("probe.nope".to_string(), "x".to_string())], ..Layers::default() };
     assert!(named.check(&registry).err().unwrap().message.contains("probe.nope"), "a key of the key form is named");
 }
+
+/// Final review M4: the refusal of a secret key in the file comes before the other checks of the file.
+#[test]
+fn l14_a_secret_in_the_file_is_refused_before_an_unknown_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let registry = Registry::new(test_keys()).unwrap();
+    let layers = Layers { file: Some(file(dir.path(), &format!("aaa.b = 1\n[probe]\nsecret = \"{MARKER}\"\n"))), ..Layers::default() };
+    let message = layers.check(&registry).err().unwrap().message;
+    assert!(message.contains("probe.secret") && message.contains("ferrobase config secret set"), "{message}");
+    assert!(!message.contains(MARKER), "{message}");
+}
+
+/// Final review M9: the text for a deployment key in `package.json` names each other place.
+#[test]
+fn l15_a_deployment_key_in_package_json_names_the_file() {
+    let registry = Registry::new(test_keys()).unwrap();
+    let layers = Layers { package_json: json!({"ferrobase": {"probe": {"host": "x"}}}), ..Layers::default() };
+    let message = layers.check(&registry).err().unwrap().message;
+    assert!(message.contains("probe.host") && message.contains("configuration file"), "{message}");
+}
+
+/// Dev ignores the env names of the keys that it does not use, and still refuses a name that is no key.
+#[test]
+fn l16_ignored_env_names_pass_and_other_names_of_the_section_stop() {
+    let mut registry = Registry::new(test_keys()).unwrap();
+    let layers = Layers { env: env(&[("FERROBASE_PROBE_NUMBR", "1")], &[]), ..Layers::default() };
+    assert!(layers.check(&registry).is_err(), "the twin: without the ignore the name stops");
+    registry.ignore_env_of(["probe.numbr"]);
+    layers.check(&registry).unwrap();
+    let other = Layers { env: env(&[("FERROBASE_PROBE_NUMBX", "1")], &[]), ..Layers::default() };
+    assert!(other.check(&registry).is_err());
+}

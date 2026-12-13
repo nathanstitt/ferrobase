@@ -128,6 +128,27 @@ fn c8_a_quoted_dot_key_and_a_table_key_do_not_merge() {
     assert!(error.message.contains("a.b") && error.message.contains("two times"), "{}", error.message);
 }
 
+/// Final review M2: the messages of the reader do not print a name that is not of the form of a key.
+#[test]
+fn c10_a_name_that_is_not_a_key_is_not_printed_by_the_reader() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ferrobase.toml");
+    let marker = "sk_live_MARKER_7c55";
+    for (text, what) in [
+        (format!("\"{marker}\" = 1.5\n"), "a float"),
+        (format!("\"{marker}\" = [1, 2]\n"), "an array"),
+        (format!("\"{marker}.x\" = 1\n[\"{marker}\"]\nx = 2\n"), "two times"),
+    ] {
+        write(&path, &text, 0o600);
+        let error = ConfigFile::read(&path).err().unwrap();
+        assert!(!error.message.contains(marker), "{what}: {}", error.message);
+        assert!(error.message.contains("ferrobase.toml"), "{what}: {}", error.message);
+    }
+    // The twin: a name of the form of a key is named.
+    write(&path, "a.b = 1.5\n", 0o600);
+    assert!(ConfigFile::read(&path).err().unwrap().message.contains("a.b"));
+}
+
 #[test]
 fn c9_a_dangling_link_is_not_called_a_link_to_a_link() {
     let dir = tempfile::tempdir().unwrap();

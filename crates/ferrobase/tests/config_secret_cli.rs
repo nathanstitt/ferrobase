@@ -196,6 +196,31 @@ fn an_unknown_key() {
     assert_eq!(answer(&rows)["result"]["secrets"], json!([]), "no row was written");
 }
 
+/// Final review M3, M6: a key of no key form is not echoed (the text can be a secret typed in its place), and `list`
+/// prints the time as `show` does.
+#[test]
+fn a_name_that_is_not_a_key_is_not_echoed_and_list_prints_the_time_as_text() {
+    let data = tempfile::tempdir().expect("data");
+    let typed = "sk_live_MARKER_7c56";
+    for args in [&["set", typed, "--value-stdin"][..], &["remove", typed]] {
+        let output = secret(data.path(), args, &format!("{MARKER}\n"));
+        assert_eq!(output.status.code(), Some(1), "{args:?}: {}", text(&output));
+        assert!(!text(&output).contains(typed), "{args:?}: {}", text(&output));
+        assert_eq!(answer(&output)["error"]["code"], "invalid_request", "{args:?}");
+    }
+    // The twin: a name of the form of a key is named.
+    let output = secret(data.path(), &["set", "nope.key", "--value-stdin"], &format!("{MARKER}\n"));
+    assert!(text(&output).contains("nope.key"), "{}", text(&output));
+    let set = secret(data.path(), &["set", "probe.secret", "--value-stdin"], &format!("{MARKER}\n"));
+    assert_eq!(set.status.code(), Some(0), "{}", text(&set));
+    let mut command = ferrobase_test(&["config", "secret", "list", "--data", data.path().to_str().expect("path"), "--public-url", URL]);
+    command.stdin(Stdio::null());
+    let listed = command.output().expect("list");
+    let line = text(&listed);
+    assert!(line.contains("stored at 20") && line.contains('T') && line.contains("Z by cli"), "{line}");
+    assert!(!line.contains("(ms)"), "{line}");
+}
+
 /// X6: the shipped binary has no test key.
 #[test]
 fn the_shipped_binary_has_no_test_key() {

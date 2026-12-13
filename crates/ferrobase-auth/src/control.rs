@@ -1001,7 +1001,8 @@ async fn read_request(auth: &Auth, stream: &mut UnixStream) -> AuthResult<Contro
 
 /// The bytes of one line, without its line feed: at most [`MAX_LINE`] bytes, and nothing after the line feed.
 async fn read_line(stream: &mut UnixStream) -> AuthResult<Zeroizing<Vec<u8>>> {
-    let mut buffer = Zeroizing::new(Vec::with_capacity(1024));
+    // The most that it can hold (the limit and one chunk), so that a growth never leaves an unerased copy of a value.
+    let mut buffer = Zeroizing::new(Vec::with_capacity(MAX_LINE + 8192 + 1));
     let mut chunk = Zeroizing::new([0_u8; 8192]);
     loop {
         let count = stream.read(chunk.as_mut_slice()).await.map_err(|error| invalid(format!("the request cannot be read: {error}")))?;
@@ -1145,7 +1146,9 @@ pub async fn call_as(stream: std::os::unix::net::UnixStream, request: &Value, ow
             format!("the control socket belongs to the user {peer}, not to this user ({own}) or root: nothing was sent"),
         ));
     }
-    let mut line = Zeroizing::new(request.to_string().into_bytes());
+    // One allocation of the size that the server accepts: a growth would leave an unerased copy of a value.
+    let mut line = Zeroizing::new(Vec::with_capacity(MAX_LINE + 1));
+    serde_json::to_writer(&mut *line, request).map_err(|_| unreachable("cannot be written"))?;
     line.push(b'\n');
     stream.write_all(&line).await.map_err(|_| unreachable("closed before the request was sent"))?;
     let mut answer = Vec::new();

@@ -55,6 +55,8 @@ pub struct Registry {
     /// The env prefix of each section, such as `FERROBASE_SERVER_CODE_`.
     section_prefixes: Vec<String>,
     families: Vec<Family>,
+    /// Env names of keys that the command does not read (see [`Registry::ignore_env_of`]).
+    ignored_env: Vec<String>,
 }
 
 impl Registry {
@@ -66,7 +68,13 @@ impl Registry {
     /// a key is the prefix of another key, two keys have one env name, or the env prefix of a section is the start of
     /// the env prefix of another section.
     pub fn new(keys: impl IntoIterator<Item = KeySpec>) -> Result<Registry, ConfigError> {
-        let mut registry = Registry { keys: BTreeMap::new(), by_env: BTreeMap::new(), section_prefixes: Vec::new(), families: Vec::new() };
+        let mut registry = Registry {
+            keys: BTreeMap::new(),
+            by_env: BTreeMap::new(),
+            section_prefixes: Vec::new(),
+            families: Vec::new(),
+            ignored_env: Vec::new(),
+        };
         let mut sections: BTreeMap<String, &'static str> = BTreeMap::new();
         for spec in keys {
             check_form(spec.key)?;
@@ -102,6 +110,18 @@ impl Registry {
     /// Allows the env names `<prefix>…<suffix>`: they are not keys, and an unknown one is not an error.
     pub fn allow_env_family(&mut self, prefix: &'static str, suffix: &'static str) {
         self.families.push(Family { prefix, suffix });
+    }
+
+    /// Marks the env names of `keys` as known and unused: a command that does not read a key (`dev` and the keys of
+    /// `serve`) does not stop for its env name. A name of a section that is no key at all still stops.
+    pub fn ignore_env_of(&mut self, keys: impl IntoIterator<Item = &'static str>) {
+        self.ignored_env.extend(keys.into_iter().map(Registry::env_name));
+    }
+
+    /// True when `name` is the env name of a key that the command does not read.
+    #[must_use]
+    pub fn is_ignored_env_name(&self, name: &str) -> bool {
+        self.ignored_env.iter().any(|ignored| ignored == name)
     }
 
     /// The env name of a key: `FERROBASE_`, then each part in capitals with `_` between, and `_` before each capital
@@ -166,6 +186,12 @@ pub(crate) fn is_key_text(key: &str) -> bool {
         let mut chars = part.chars();
         chars.next().is_some_and(|first| first.is_ascii_lowercase()) && chars.all(|c| c.is_ascii_alphanumeric())
     })
+}
+
+/// The text of a key for a message: a text that is not of the key form can be a secret, so it is not printed.
+#[must_use]
+pub fn shown_key(key: &str) -> &str {
+    if is_key_text(key) { key } else { "<a name that is not of the form of a key>" }
 }
 
 /// A key has two parts at least, and each part is `[a-z][A-Za-z0-9]*`.

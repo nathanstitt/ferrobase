@@ -14,7 +14,7 @@ use std::{
 
 use zeroize::Zeroizing;
 
-use crate::ConfigError;
+use crate::{ConfigError, shown_key};
 
 /// The name of the configuration file in the data directory.
 pub const CONFIG_FILE: &str = "ferrobase.toml";
@@ -203,7 +203,7 @@ fn walk(path: &Path, prefix: &str, table: &toml::Table, entries: &mut BTreeMap<S
         };
         // A quoted key with a dot (`"a.b"`) and a table path (`[a] b`) are two keys of TOML and one dotted key here.
         if entries.insert(key.clone(), entry).is_some() {
-            return Err(refuse(format!("the key {key} is given two times in the configuration file {}", path.display())));
+            return Err(refuse(format!("the key {} is given two times in the configuration file {}", shown_key(&key), path.display())));
         }
     }
     Ok(())
@@ -211,7 +211,8 @@ fn walk(path: &Path, prefix: &str, table: &toml::Table, entries: &mut BTreeMap<S
 
 fn wrong_type(path: &Path, key: &str, what: &str) -> ConfigError {
     refuse(format!(
-        "the key {key} in the configuration file {} is {what}; a value is a string, an integer, a boolean or an array of strings",
+        "the key {} in the configuration file {} is {what}; a value is a string, an integer, a boolean or an array of strings",
+        shown_key(key),
         path.display()
     ))
 }
