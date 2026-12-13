@@ -6,7 +6,10 @@
 
 use std::{collections::BTreeMap, fmt, path::PathBuf};
 
-use crate::{ConfigError, ConfigFile, EnvSource, EnvValues, FileValue, KeySpec, Place, Registry};
+use crate::{
+    ConfigError, ConfigFile, EnvSource, EnvValues, FileValue, KeySpec, Place, Registry,
+    registry::{is_below, is_key_text},
+};
 
 /// A value as a layer gives it.
 #[derive(Clone, PartialEq)]
@@ -90,9 +93,9 @@ fn refuse(message: String) -> ConfigError {
     ConfigError { message }
 }
 
-/// True when `inner` is a key below `outer` (`a.b.c` is below `a.b`).
-fn is_below(inner: &str, outer: &str) -> bool {
-    inner.strip_prefix(outer).is_some_and(|rest| rest.starts_with('.'))
+/// The text of a key for a message: a text that is not of the key form can be a secret, so it is not printed.
+fn shown(key: &str) -> &str {
+    if is_key_text(key) { key } else { "<a name that is not of the form of a key>" }
 }
 
 /// The refusal of a secret key in a source that must not hold it.
@@ -163,7 +166,7 @@ impl Layers {
 
     /// The flag of `key` as it was written: the named flag, else `--set <key>`.
     fn flag_source(&self, key: &str) -> Source {
-        Source::Flag(self.flag_names.get(key).cloned().unwrap_or_else(|| format!("--set {key}")))
+        Source::Flag(self.flag_names.get(key).cloned().unwrap_or_else(|| format!("--set {}", shown(key))))
     }
 
     fn flag_value(&self, spec: KeySpec) -> Option<(Raw, Source)> {
@@ -191,7 +194,7 @@ impl Layers {
         for (key, _) in &self.flags {
             let source = self.flag_source(key);
             let Some(spec) = registry.spec(key) else {
-                return Err(refuse(format!("{} names the key {key}, which does not exist", source.describe(key))));
+                return Err(refuse(format!("{} names the key {}, which does not exist", source.describe(key), shown(key))));
             };
             if spec.place == Place::Secret {
                 return Err(secret_refusal(key, &source));
@@ -241,7 +244,7 @@ impl Layers {
             if *value == FileValue::Table && registry.keys().any(|spec| is_below(spec.key, key)) {
                 continue;
             }
-            return Err(refuse(format!("the key {key} in {} is not a known key", source.describe(key))));
+            return Err(refuse(format!("the key {} in {} is not a known key", shown(key), source.describe(key))));
         }
         Ok(())
     }

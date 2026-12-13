@@ -125,10 +125,13 @@ fn read_checked(path: &Path, euid: u32) -> Result<Zeroizing<Vec<u8>>, ConfigErro
         path.to_path_buf()
     };
     // `O_NOFOLLOW`: a link to a link is refused. `O_NONBLOCK`: a FIFO cannot hold the open; the type check refuses it.
-    let flags = nix::fcntl::OFlag::O_NOFOLLOW | nix::fcntl::OFlag::O_NONBLOCK;
+    // `O_NOCTTY`: the open of a terminal device does not make it the terminal of this process.
+    let flags = nix::fcntl::OFlag::O_NOFOLLOW | nix::fcntl::OFlag::O_NONBLOCK | nix::fcntl::OFlag::O_NOCTTY;
     let file = std::fs::OpenOptions::new().read(true).custom_flags(flags.bits()).open(&to_open).map_err(|error| {
-        if is_link {
-            refuse(format!("the configuration file {shown} is a link whose target cannot be opened (a link to a link is refused): {error}"))
+        if is_link && error.raw_os_error() == Some(nix::errno::Errno::ELOOP as i32) {
+            refuse(format!("the configuration file {shown} is a link to a link, which is refused"))
+        } else if is_link {
+            refuse(format!("the configuration file {shown} is a link whose target cannot be opened: {error}"))
         } else {
             unreadable(&error)
         }
@@ -198,7 +201,10 @@ fn walk(path: &Path, prefix: &str, table: &toml::Table, entries: &mut BTreeMap<S
             toml::Value::Float(_) => return Err(wrong_type(path, &key, "a float")),
             toml::Value::Datetime(_) => return Err(wrong_type(path, &key, "a date or time")),
         };
-        entries.insert(key, entry);
+        // A quoted key with a dot (`"a.b"`) and a table path (`[a] b`) are two keys of TOML and one dotted key here.
+        if entries.insert(key.clone(), entry).is_some() {
+            return Err(refuse(format!("the key {key} is given two times in the configuration file {}", path.display())));
+        }
     }
     Ok(())
 }

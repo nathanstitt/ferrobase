@@ -155,21 +155,25 @@ fn refuse(message: String) -> ConfigError {
 }
 
 /// True when `inner` is a key below `outer` (`a.b.c` is below `a.b`).
-fn is_below(inner: &str, outer: &str) -> bool {
+pub(crate) fn is_below(inner: &str, outer: &str) -> bool {
     inner.strip_prefix(outer).is_some_and(|rest| rest.starts_with('.'))
+}
+
+/// True when each part of `key` is `[a-z][A-Za-z0-9]*`. A text of another form is not printed in a message: it can be
+/// a secret that was typed in the place of a key.
+pub(crate) fn is_key_text(key: &str) -> bool {
+    key.split('.').all(|part| {
+        let mut chars = part.chars();
+        chars.next().is_some_and(|first| first.is_ascii_lowercase()) && chars.all(|c| c.is_ascii_alphanumeric())
+    })
 }
 
 /// A key has two parts at least, and each part is `[a-z][A-Za-z0-9]*`.
 fn check_form(key: &str) -> Result<(), ConfigError> {
-    let parts: Vec<&str> = key.split('.').collect();
-    let part_ok = |part: &&str| {
-        let mut chars = part.chars();
-        chars.next().is_some_and(|first| first.is_ascii_lowercase()) && chars.all(|c| c.is_ascii_alphanumeric())
-    };
-    if parts.len() < 2 {
+    if key.split('.').count() < 2 {
         return Err(refuse(format!("the key {key} has one part: a key has two parts at least")));
     }
-    if !parts.iter().all(part_ok) {
+    if !is_key_text(key) {
         return Err(refuse(format!("the key {key} has a part that is not a lower-case letter and then letters or digits")));
     }
     Ok(())

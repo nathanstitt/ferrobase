@@ -118,3 +118,21 @@ fn c7_a_fifo_and_a_link_to_a_link_are_refused_with_no_wait() {
     let error = ConfigFile::read(&second).err().unwrap();
     assert!(error.message.contains("second.toml") && error.message.contains("link"), "{}", error.message);
 }
+
+#[test]
+fn c8_a_quoted_dot_key_and_a_table_key_do_not_merge() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ferrobase.toml");
+    write(&path, "\"a.b\" = 1\n[a]\nb = 2\n", 0o600);
+    let error = ConfigFile::read(&path).err().unwrap();
+    assert!(error.message.contains("a.b") && error.message.contains("two times"), "{}", error.message);
+}
+
+#[test]
+fn c9_a_dangling_link_is_not_called_a_link_to_a_link() {
+    let dir = tempfile::tempdir().unwrap();
+    let link = dir.path().join("ferrobase.toml");
+    std::os::unix::fs::symlink(dir.path().join("gone.toml"), &link).unwrap();
+    let error = ConfigFile::read(&link).err().unwrap();
+    assert!(error.message.contains("ferrobase.toml") && !error.message.contains("link to a link"), "{}", error.message);
+}

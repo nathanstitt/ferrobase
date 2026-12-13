@@ -245,3 +245,18 @@ fn l12_a_key_of_another_section_in_package_json_is_not_checked_here() {
     layers.check(&registry).unwrap();
     assert!(layers.raw(&registry, "probe.number").is_none());
 }
+
+#[test]
+fn l13_a_name_that_is_not_a_key_is_not_printed() {
+    let dir = tempfile::tempdir().unwrap();
+    let registry = Registry::new(test_keys()).unwrap();
+    let marker = "fb-marker-token-7c23";
+    let in_file = Layers { file: Some(file(dir.path(), &format!("{marker} = true\n"))), ..Layers::default() };
+    let message = in_file.check(&registry).err().unwrap().message;
+    assert!(!message.contains(marker) && message.contains("ferrobase.toml"), "{message}");
+    let in_flag = Layers { flags: vec![(marker.to_string(), "x".to_string())], ..Layers::default() };
+    let message = in_flag.check(&registry).err().unwrap().message;
+    assert!(!message.contains(marker), "{message}");
+    let named = Layers { flags: vec![("probe.nope".to_string(), "x".to_string())], ..Layers::default() };
+    assert!(named.check(&registry).err().unwrap().message.contains("probe.nope"), "a key of the key form is named");
+}
