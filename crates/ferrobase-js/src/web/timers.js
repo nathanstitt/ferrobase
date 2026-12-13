@@ -21,6 +21,7 @@ const queueMicrotaskIntrinsic = queueMicrotask
 
 const TIMERS_IN_A_TRANSACTION = 'a transaction is open: the call holds the single writer'
 const TIMERS_IN_A_HOOK = 'a guard or a hook holds a write runtime'
+const TIMERS_IN_A_STEP = 'a data step of a migration has only sql'
 
 // The timers that have not ended in this call, by id. An id is a positive integer, new in the runtime.
 const pendingTimers = new MapConstructor()
@@ -35,6 +36,7 @@ function resetTimers() {
 function checkTimers(name) {
     if (!native.inCall()) throw unavailable(name, AT_LOAD)
     if (callKind === 'guard' || callKind === 'before' || callKind === 'beforeCommit') throw unavailable(name, TIMERS_IN_A_HOOK)
+    if (callKind === 'migrationStep') throw unavailable(name, TIMERS_IN_A_STEP)
     if (openTransactions > 0) throw unavailable(name, TIMERS_IN_A_TRANSACTION)
 }
 

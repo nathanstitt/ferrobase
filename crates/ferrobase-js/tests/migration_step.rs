@@ -84,6 +84,45 @@ __registerMigrationStep('notes/0004_c', () => {{ __registerMigrationStep('notes/
 }
 
 #[test]
+fn a_sql_statement_that_never_ends_is_stopped_at_the_limit_and_the_step_fails_even_when_it_catches_the_error() {
+    // The statement has no end (the bound is out of reach); the progress handler stops it when the test moves the timer.
+    let body = format!(
+        "{REGISTER}__registerMigrationStep('notes/0002_a', async ({{ sql }}) => {{
+    __test.mark('cte')
+    try {{
+        await sql`WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 1000000000000) SELECT count(*) AS n FROM c`
+    }} catch (error) {{ /* the step goes on, and the limit still fails it */ }}
+}})
+"
+    );
+    let (pool, timer) = pool_timed(&body, pool_settings(2));
+    let limit = Duration::from_millis(30);
+    let runner = steps(&pool, limit);
+    let running = on_thread(move || {
+        let mut runner = runner;
+        runner.run(&database(), &notes(), "0002_a", Direction::Up)
+    });
+    seen(&pool, "mark:cte");
+    timer.advance(limit);
+    let error = within_guard(&running, "the end of the statement").unwrap_err();
+    assert!(error.contains("--migration-step-limit-ms") && error.contains("30"), "{error}");
+}
+
+#[test]
+fn a_timer_in_a_step_is_unavailable_here() {
+    let body = format!(
+        "{REGISTER}__registerMigrationStep('notes/0002_a', async () => {{
+    try {{ await new Promise((resolve) => setTimeout(resolve, 0)) }} catch (error) {{ throw new Error(error.code + ': ' + error.message) }}
+}})
+"
+    );
+    let (pool, _timer) = pool_timed(&body, pool_settings(2));
+    let mut steps = steps(&pool, Duration::from_secs(3600));
+    let error = steps.run(&database(), &notes(), "0002_a", Direction::Up).unwrap_err();
+    assert!(error.contains("unavailable_here") && error.contains("data step"), "{error}");
+}
+
+#[test]
 fn a_step_past_its_limit_ends_with_the_limit_on_the_clock_of_the_test() {
     let body = format!("{REGISTER}__registerMigrationStep('notes/0002_a', () => {{ __test.mark('loop'); for (;;) {{}} }})\n");
     let (pool, timer) = pool_timed(&body, pool_settings(2));

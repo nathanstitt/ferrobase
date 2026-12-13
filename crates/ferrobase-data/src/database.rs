@@ -4081,8 +4081,17 @@ pub fn replace_database_id(conn: &mut Connection) -> Result<(u64, u64), Database
     Ok(ids)
 }
 
-/// The body of [`replace_database_id`], inside the caller's transaction: the old id and the new one.
-fn replace_id_in(tx: &rusqlite::Transaction<'_>) -> Result<(u64, u64), DatabaseIdError> {
+/// The body of [`replace_database_id`], inside the caller's open transaction: the old id and the new one. The migration
+/// runner calls it in the transaction of a migration with a data step, so the id and the migration commit together.
+///
+/// # Errors
+///
+/// As [`replace_database_id`].
+pub fn replace_database_id_in(tx: &Connection) -> Result<(u64, u64), DatabaseIdError> {
+    replace_id_in(tx)
+}
+
+fn replace_id_in(tx: &Connection) -> Result<(u64, u64), DatabaseIdError> {
     let old: i64 = tx.query_row("SELECT value FROM _meta WHERE key = 'database_id'", [], |r| r.get(0)).map_err(DatabaseIdError::Storage)?;
     let new = loop {
         let candidate = random_database_id().map_err(DatabaseIdError::Random)?;

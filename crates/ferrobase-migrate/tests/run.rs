@@ -899,6 +899,64 @@ fn up_without_a_runner_refuses_a_pending_data_step() {
     assert!(ledger(&conn).is_empty(), "nothing ran, not even the files before the step");
 }
 
+/// A runner whose `up` and `down` run the SQL `sql` (`None`: nothing).
+struct SqlStep(Option<&'static str>);
+
+impl ferrobase_migrate::DataStep for SqlStep {
+    fn run(&mut self, conn: &Connection, _: &PackageName, _: &str, _: ferrobase_migrate::Direction) -> Result<(), String> {
+        self.0.map_or(Ok(()), |sql| conn.execute_batch(sql).map_err(|error| error.to_string()))
+    }
+}
+
+fn database_id(conn: &Connection) -> i64 {
+    conn.query_row("SELECT value FROM _meta WHERE key = 'database_id'", [], |r| r.get(0)).expect("id")
+}
+
+fn with_meta() -> Connection {
+    let conn = open();
+    conn.execute_batch(
+        "CREATE TABLE _meta (key TEXT PRIMARY KEY, value INTEGER NOT NULL) STRICT; INSERT INTO _meta VALUES ('database_id', 7);",
+    )
+    .expect("meta");
+    conn
+}
+
+fn data_step_packages() -> Vec<PackageMigrations> {
+    let dir = directory_with_a_data_step();
+    let loaded = PackageMigrations::from_dir(notes_package(), dir.path()).expect("load");
+    vec![core(vec![users_file()]), loaded]
+}
+
+/// I3: the database id changes in the transaction of the migration, for `up` and for `down`; a failure at the commit
+/// leaves the old id and no ledger row.
+#[test]
+fn a_data_step_changes_the_database_id_in_the_migration_transaction() {
+    let packages = data_step_packages();
+    let mut conn = with_meta();
+    ferrobase_migrate::up_with(&mut conn, &packages, &mut SqlStep(None)).expect("up");
+    let after_up = database_id(&conn);
+    assert_ne!(after_up, 7, "a data step ran: the id changed");
+    ferrobase_migrate::down_with(&mut conn, &packages[1], Some("0001_init.sql"), &mut SqlStep(None)).expect("down");
+    assert_ne!(database_id(&conn), after_up, "the down of a data step changes the id too");
+
+    // The step leaves a row that breaks a foreign key: the commit check fails after the id was written, and the whole
+    // transaction (ledger, rows and id) rolls back.
+    let mut conn = with_meta();
+    let broken = SqlStep(Some("INSERT INTO notes_notes (id, owner) VALUES ('n', 'nobody');"));
+    let error = ferrobase_migrate::up_with(&mut conn, &packages, &mut { broken }).expect_err("the foreign key breaks");
+    assert!(matches!(error, RunError::ForeignKeys { .. }), "{error:?}");
+    assert_eq!(database_id(&conn), 7, "the id is as it was");
+    assert!(ledger(&conn).is_empty(), "no migration is recorded");
+}
+
+/// A migration with no data step leaves the id alone.
+#[test]
+fn a_migration_with_no_data_step_keeps_the_database_id() {
+    let mut conn = with_meta();
+    up(&mut conn, &[core(vec![users_file()]), notes(vec![notes_file()])]).expect("up");
+    assert_eq!(database_id(&conn), 7);
+}
+
 /// `from_dir` reads `NNNN_<name>.data.ts` beside its SQL file, and refuses one with no SQL file of the same stem.
 #[test]
 fn from_dir_reads_the_data_step_beside_its_sql_file_and_refuses_one_with_no_sql_file() {

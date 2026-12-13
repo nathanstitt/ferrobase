@@ -29,7 +29,7 @@ use std::{
 };
 
 use ferrobase_data::{PackageName, Schema};
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 use sha2::{Digest, Sha256};
 
 use crate::{
@@ -478,6 +478,9 @@ pub enum RunError {
         #[source]
         source: rusqlite::Error,
     },
+    /// The database id cannot be replaced after a data step; the migration rolls back.
+    #[error("cannot replace the database id after a data step")]
+    DatabaseId(#[source] ferrobase_data::DatabaseIdError),
     /// The migrations directory cannot be read.
     #[error("cannot read the migrations directory {}", dir.display())]
     ReadDir {
@@ -738,8 +741,29 @@ fn run_files(
                     .map_err(step("remove the migration from the ledger"))?;
             }
         }
-        Ok(())
+        replace_id_after_steps(conn, work)
     })
+}
+
+/// A data step writes rows with no `_seq` stamp, so no client can get them as a delta: the database id changes in the
+/// same transaction, and each client then takes a new snapshot. A crash cannot leave the steps committed and the id old.
+/// A connection with no `_meta` table is not a database of a server (a bare test database or a build copy): it has no
+/// client, so it has no id to change.
+fn replace_id_after_steps(conn: &Connection, work: &[Work]) -> Result<(), RunError> {
+    if work.iter().all(|item| item.data_step.is_none()) {
+        return Ok(());
+    }
+    let has_meta = conn
+        .query_row("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = '_meta'", [], |_| Ok(()))
+        .optional()
+        .map_err(step("look for the _meta table"))?
+        .is_some();
+    if !has_meta {
+        return Ok(());
+    }
+    let (old, new) = ferrobase_data::replace_database_id_in(conn).map_err(RunError::DatabaseId)?;
+    tracing::info!(event = "database_id_replaced", old, new, "a data step ran: clients take new snapshots");
+    Ok(())
 }
 
 /// Applies every pending migration of `packages`, core first, then the packages in name order, each

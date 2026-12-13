@@ -278,17 +278,18 @@ fn migrate_down_runs_the_down_of_the_step_and_stops_at_a_step_with_no_down() {
     assert_eq!(titles(data.path()), ["Hello World (down)", "  A  Second Note!  (down)"], "the down of the step ran before the SQL");
 }
 
-/// D8: a step that never ends stops at its limit, and the start fails with the limit. The process runs on the real
-/// clock (no `--test-held-limits`), and the step has no end of its own: only its limit ends it. The test waits for the
-/// end of the process (`HANG_GUARD` is a failure path).
+/// D8: the flag `--migration-step-limit-ms` reaches the pool of the start. The limit is the least one (1 ms), and the
+/// statement of the step needs far more time on any machine (it counts to a billion): it is stopped, and the start fails
+/// with the limit. The test asserts no time; the limit itself (a held clock, a statement with no end) is tested in
+/// `ferrobase-js/tests/migration_step.rs`.
 #[test]
-fn a_data_step_past_its_limit_fails_the_start_with_the_limit() {
+fn the_flag_of_the_step_limit_reaches_the_pool_of_the_start() {
     let (app, held) = app_with_the_first_migration_only();
     let data = tempfile::tempdir().unwrap();
     start_and_stop(app.path(), data.path());
     let forever = "export default {
-    async up() {
-        for (;;) {}
+    async up({ sql }) {
+        await sql`WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 1000000000) SELECT count(*) AS n FROM c`
     },
 }
 ";
@@ -303,12 +304,12 @@ fn a_data_step_past_its_limit_fails_the_start_with_the_limit() {
         "0",
         "--insecure-dev-auth",
         "--migration-step-limit-ms",
-        "50",
+        "1",
     ]);
     let output = exit_output(&mut command);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(output.status.code(), Some(1), "{stderr} (guard {HANG_GUARD:?})");
-    for needle in ["notes", "0002_titles.data.ts", "--migration-step-limit-ms", "50"] {
+    for needle in ["notes", "0002_titles.data.ts", "--migration-step-limit-ms", "limit of 1 ms"] {
         assert!(stderr.contains(needle), "missing {needle:?} in: {stderr}");
     }
     assert_eq!(columns(data.path()), ["id", "title", "_version", "_seq"], "the SQL of the migration rolled back");

@@ -5,9 +5,9 @@
 //! as the migration SQL does: no change capture, no `_seq` stamp. A record request would check the current schema, which
 //! the migration does not have yet, so it is refused.
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use ferrobase_data::{DbError, HookError, HookSession, TxReply, TxRequest, TxServer, run_unstamped};
+use ferrobase_data::{DbError, HookError, HookSession, HookTimer, TxReply, TxRequest, TxServer, run_unstamped};
 use ferrobase_migrate::{DataStep, Direction};
 use rusqlite::Connection;
 
@@ -47,8 +47,13 @@ impl DataStep for PoolDataSteps {
         let mut lease = self.pool.lease().map_err(|busy| format!("no runtime of server code is free for the data step: {busy:?}"))?;
         let input = serde_json::json!({ "package": package.as_str(), "migration": migration }).to_string();
         let deadline = lease.deadline_after(self.limit);
-        let mut server = StepServer { conn };
-        match lease.call_target(CallTarget::MigrationStep { index }, input, &mut server, deadline) {
+        let mut server = StepServer { conn, deadline, timer: lease.timer(), timed_out: false };
+        let result = lease.call_target(CallTarget::MigrationStep { index }, input, &mut server, deadline);
+        // A statement that the limit stopped fails the step even when the step caught the error and went on.
+        if server.timed_out {
+            return Err(failure_text(&HookError::Timeout, self.limit));
+        }
+        match result {
             Ok(_) => Ok(()),
             Err(error) => Err(failure_text(&error, self.limit)),
         }
@@ -76,14 +81,22 @@ fn failure_text(error: &HookError, limit: Duration) -> String {
 /// Serves the requests of a step on the connection of the migration.
 struct StepServer<'c> {
     conn: &'c Connection,
+    /// The end of the whole call of the step, on the clock of `timer`: each statement stops at it.
+    deadline: Instant,
+    timer: Arc<dyn HookTimer>,
+    /// A statement was stopped by the limit.
+    timed_out: bool,
 }
 
 impl TxServer for StepServer<'_> {
     fn serve(&mut self, request: TxRequest, _session: &mut dyn HookSession) -> TxReply {
         match request {
-            TxRequest::Sql { text, params } => match run_unstamped(self.conn, &text, &params) {
+            TxRequest::Sql { text, params } => match run_unstamped(self.conn, &text, &params, self.deadline, &self.timer) {
                 Ok(rows) => TxReply::SqlRows(rows),
-                Err(error) => TxReply::Failed(error),
+                Err(error) => {
+                    self.timed_out |= error.code == "hook_timeout";
+                    TxReply::Failed(error)
+                }
             },
             _ => TxReply::Failed(DbError {
                 code: "unavailable_here",

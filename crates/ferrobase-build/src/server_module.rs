@@ -372,6 +372,14 @@ fn data_steps(app: &Path) -> Result<Vec<DataStepFile>, BuildError> {
         for name in names {
             let file = migrations.join(&name);
             let shown = display(app, &file);
+            let stem = name.strip_suffix(DATA_STEP_SUFFIX).unwrap_or(&name);
+            // The rule of `PackageMigrations::from_dir`, so that a misnamed step fails the build and not the start.
+            if !is_migration_stem(stem) {
+                return Err(BuildError::MigrationStepShape {
+                    file: shown,
+                    reason: "the name is not NNNN_<name>.data.ts (four digits, then a name of a-z, 0-9 and _)".to_string(),
+                });
+            }
             let path = check_app_read(app, &file).map_err(|refusal| BuildError::FileRefused {
                 importer: shown.clone(),
                 import: shown.clone(),
@@ -380,11 +388,23 @@ fn data_steps(app: &Path) -> Result<Vec<DataStepFile>, BuildError> {
             })?;
             let text = std::fs::read_to_string(&path).map_err(io("read", &path))?;
             check_step_shape(&shown, &text)?;
-            let stem = name.strip_suffix(DATA_STEP_SUFFIX).unwrap_or(&name);
             steps.push(DataStepFile { key: format!("{package}/{stem}"), path });
         }
     }
     Ok(steps)
+}
+
+/// Whether `stem` is `NNNN_<name>`: four digits, `_`, and a name of a-z, 0-9 and `_` (the rule of the migration files).
+fn is_migration_stem(stem: &str) -> bool {
+    let Some((digits, name)) = stem.split_at_checked(4) else {
+        return false;
+    };
+    let Some(name) = name.strip_prefix('_') else {
+        return false;
+    };
+    digits.bytes().all(|b| b.is_ascii_digit())
+        && !name.is_empty()
+        && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
 }
 
 /// The text of the generated entry: `server/index.ts` first, so that its registrations come first, then each data step,

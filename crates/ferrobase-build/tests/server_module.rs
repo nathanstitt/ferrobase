@@ -670,6 +670,17 @@ async fn a_data_step_with_no_up_fails_the_build_with_migration_step_shape() {
     }
 }
 
+/// A data step whose name is not `NNNN_<name>.data.ts` fails the build (the start would fail with `BadName`).
+#[tokio::test]
+async fn a_misnamed_data_step_fails_the_build() {
+    for name in ["titles.data.ts", "002_titles.data.ts", "0002-titles.data.ts", "0002_Titles.data.ts", "0002_.data.ts"] {
+        let dir = app(&[(&format!("packages/notes/migrations/{name}"), "export default { up() {} }\n")]);
+        let error = build_error(dir.path()).await;
+        assert_eq!(error.code(), "migration_step_shape", "{name}: {error}");
+        assert!(error.to_string().contains(name), "{name}: {error}");
+    }
+}
+
 /// A data step may import files and npm modules as server code does, and not the value of a schema.
 #[tokio::test]
 async fn a_data_step_follows_the_rules_of_server_imports() {

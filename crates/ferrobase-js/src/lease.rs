@@ -365,6 +365,12 @@ impl Lease {
         })
     }
 
+    /// The timer of the pool: the clock of the deadline of `deadline_after`, for the work that a call serves on its own.
+    #[must_use]
+    pub fn timer(&self) -> Arc<dyn ferrobase_data::HookTimer> {
+        self.shared.timer.clone()
+    }
+
     /// The deadline of a call of `limit` from now, as `call` and `call_target` take it: on the real clock, or on the
     /// clock of the timer of the pool when that timer is held (tests only).
     #[must_use]

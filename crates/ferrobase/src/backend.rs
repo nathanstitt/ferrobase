@@ -9,7 +9,7 @@ use std::{
 };
 
 use anyhow::Context;
-use ferrobase_data::{Commit, Database, Durability, HookTimer, Options, Schema, SystemTimer, WriterPanicked, replace_database_id};
+use ferrobase_data::{Commit, Database, Durability, HookTimer, Options, Schema, SystemTimer, WriterPanicked};
 use ferrobase_js::{Bundle, Cron, Jobs, Pool, PoolDataSteps, PoolSettings};
 use ferrobase_migrate::{PackageMigrations, ShapeCheckError, ShapeMismatch, check_shape, file_checksum, up_with};
 use ferrobase_sync::{
@@ -418,17 +418,12 @@ fn after_open(
     let app = &inputs.app;
     // No client is connected yet: `with_writer` runs these with change capture off. The migrations run in one
     // transaction: a failure leaves the database as it was. A data step writes with no `_seq` stamp, so a start that ran
-    // one gives the database a new id before it accepts a client: each client takes new snapshots (ruling 2). The id is
-    // written right after the commit of the migrations, by the same writer, before anything else reads the database.
+    // one gives the database a new id in that same transaction: each client takes new snapshots (ruling 2).
     let migrations = inputs.migrations.clone();
     database
         .with_writer(move |conn| {
-            let applied = up_with(conn, &migrations, &mut steps).map_err(anyhow::Error::from)?;
-            if applied.iter().any(|migration| migration.data_step) {
-                let (old, new) = replace_database_id(conn).context("the database id was not replaced after a data step")?;
-                tracing::info!(event = "database_id_replaced", old, new, "a data step ran: clients take new snapshots");
-            }
-            Ok::<_, anyhow::Error>(applied)
+            // The database id changes inside the migration transaction when a data step ran (`ferrobase_migrate`).
+            up_with(conn, &migrations, &mut steps).map_err(anyhow::Error::from)
         })
         .context("the migrations did not run")
         .map_err(StartFailure::Unchanged)?

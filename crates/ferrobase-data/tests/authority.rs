@@ -437,6 +437,12 @@ const ENTRIES: &[(&str, Bound)] = &[
     ("database::Database::drop", Bound::NoRows),
     ("database::Database::trim_now", Bound::Unruled("deletes old tombstones and write keys, tables of the server only")),
     ("database::replace_database_id", Bound::Unruled("writes `_meta` only, for a copy of a data directory")),
+    ("database::replace_database_id_in", Bound::Unruled("writes `_meta` only, in the transaction of a migration with a data step")),
+    ("raw_sql::run_unstamped", Bound::Unruled("raw SQL of a data step: no rule, under the raw layer of the authorizer, in a migration")),
+    ("database::Database::kv", Bound::Unruled("the `_kv` table of the server only: no row of a collection")),
+    ("database::Database::cron_rows", Bound::Unruled("reads the cron table of the server only: no row of a collection")),
+    ("database::Database::cron_sync", Bound::Unruled("writes the cron table of the server only: no row of a collection")),
+    ("database::Database::cron_fire", Bound::Unruled("writes the cron table and one job row of the server: no row of a collection")),
     // Part 1d (the merge of 2026-12-11): the search reads take the user, as the other reads of a client do.
     ("database::search_read::Database::search", Bound::User),
     ("database::search_read::Database::search_window", Bound::User),
