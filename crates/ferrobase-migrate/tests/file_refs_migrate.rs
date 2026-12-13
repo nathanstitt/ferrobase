@@ -65,6 +65,20 @@ impl Fx {
         self.db.with_writer(move |conn| up(conn, &[all]).unwrap()).unwrap();
     }
 
+    /// Runs a hand-written migration with this up section; gives the error of the runner, and keeps the file when it ran.
+    fn hand_written(&mut self, up_section: &str) -> Result<(), String> {
+        let name = format!("{:04}_hand.sql", self.files.len() + 1);
+        let file = MigrationFile::new(name, format!("-- ferrobase migration, format 1\n-- up\n{up_section}\n"));
+        let mut files = self.files.clone();
+        files.push(file.clone());
+        let all = PackageMigrations { package: package(), files };
+        let result = self.db.with_writer(move |conn| up(conn, &[all]).map(|_| ()).map_err(|error| error.to_string())).unwrap();
+        if result.is_ok() {
+            self.files.push(file);
+        }
+        result
+    }
+
     /// Reverses the last migration with the runner.
     fn down_one(&mut self) {
         let to = self.files[self.files.len() - 2].name.clone();
@@ -193,4 +207,43 @@ fn m6_the_down_of_an_added_file_field_frees_its_files() {
     fx.down_one();
     assert!(fx.get("f1").is_none(), "the down freed the file");
     assert_eq!(fx.trash(), vec![hash_of("f1")]);
+}
+
+/// A hand-written step line is checked before it runs (re-review N1): its collection is of the package of the file, a
+/// free names a field that is no `file` column after the SQL of the section, and a move goes from a field that is no
+/// longer a `file` column to one that is. A refused step fails the migration, which changes nothing.
+#[test]
+fn m7_a_step_line_that_does_not_fit_the_tables_is_refused() {
+    let mut fx = Fx::new(schema("notes", Some("photo")));
+    fx.attach("f1", "notes", "photo");
+    let refusals = [
+        ("-- This step frees the files of: users.avatar\nSELECT 1;", "of another package"),
+        ("-- This step frees the files of: app/notes.photo\nSELECT 1;", "is still a file field"),
+        ("-- This step moves the files of: app/notes.photo to app/notes.title\nSELECT 1;", "is still a file field"),
+        (
+            "-- This step moves the files of: app/notes.photo to app/notes.title\n\
+             ALTER TABLE app_notes RENAME COLUMN photo TO old_photo;",
+            "is not a file field",
+        ),
+    ];
+    for (section, reason) in refusals {
+        let error = fx.hand_written(section).expect_err(section);
+        let line = section.lines().next().unwrap();
+        assert!(error.contains(line) && error.contains(reason), "{section}: {error}");
+        assert_eq!(fx.get("f1").expect("nothing changed").place, place("notes", "photo"), "{section}");
+        assert!(fx.trash().is_empty(), "{section}");
+    }
+}
+
+/// The twin of m7: a hand-written rename with its move line passes the checks and keeps the file.
+#[test]
+fn m8_a_hand_written_rename_with_its_move_line_keeps_the_file() {
+    let mut fx = Fx::new(schema("notes", Some("photo")));
+    fx.attach("f1", "notes", "photo");
+    fx.hand_written(
+        "-- This step moves the files of: app/notes.photo to app/notes.picture\n\
+         ALTER TABLE app_notes RENAME COLUMN photo TO picture;",
+    )
+    .unwrap();
+    assert_eq!(fx.get("f1").expect("the file").place, place("notes", "picture"));
 }

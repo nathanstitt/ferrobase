@@ -20,7 +20,9 @@
 //!   name: the start sweep keeps them and logs them, and never frees a file for that alone.
 use std::fmt;
 
-use ferrobase_data::CollectionName;
+use ferrobase_data::{CollectionName, PackageName};
+
+use crate::{generate::is_file_column, shape::Shape};
 
 pub(crate) const MOVES: &str = "-- This step moves the files of: ";
 pub(crate) const FREES: &str = "-- This step frees the files of: ";
@@ -98,6 +100,37 @@ impl FileStep {
         let Some(rest) = line.trim().strip_prefix("--") else { return false };
         let words = rest.split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_lowercase();
         words.starts_with("this step moves the files of") || words.starts_with("this step frees the files of")
+    }
+
+    /// Checks the step against the package of its migration file and against `shape`, the tables after the SQL of its
+    /// section; `Err` says why it does not fit. Each collection is of `package`. A free names a field that is no `file`
+    /// column now (dropped, or cast away). A move goes from a field that is no `file` column now to one that is.
+    pub(crate) fn check(&self, package: &PackageName, shape: &Shape) -> Result<(), String> {
+        let is_file = |field: &FileField| {
+            shape.tables.get(&field.collection.table()).and_then(|table| table.column(&field.field)).is_some_and(is_file_column)
+        };
+        let fields = match self {
+            FileStep::Move { from, to } => vec![from, to],
+            FileStep::Free(field) => vec![field],
+        };
+        for field in &fields {
+            let of_package = field.collection.package().map_or(package.is_core(), |owner| owner == package);
+            if !of_package {
+                return Err(format!("names {}, a collection of another package than {package}", field.collection));
+            }
+        }
+        match self {
+            FileStep::Free(field) if is_file(field) => {
+                Err(format!("frees {field}, which is still a file field after the SQL of the section"))
+            }
+            FileStep::Move { from, .. } if is_file(from) => {
+                Err(format!("moves from {from}, which is still a file field after the SQL of the section"))
+            }
+            FileStep::Move { to, .. } if !is_file(to) => {
+                Err(format!("moves to {to}, which is not a file field after the SQL of the section"))
+            }
+            _ => Ok(()),
+        }
     }
 
     /// Runs the step on `conn`, inside the transaction of the migration.

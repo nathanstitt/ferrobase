@@ -22,7 +22,9 @@
 //!   rows of the tables that reference it, and the commit succeeds), runs
 //!   `PRAGMA foreign_key_check` before the commit, and turns foreign keys on again on every path out.
 //! - The file steps of a section ([`crate::FileStep`]) run right after its statements, in the same transaction, with
-//!   bound values: a rename of a `file` field moves its references, a drop frees its files.
+//!   bound values: a rename of a `file` field moves its references, a drop frees its files. Each step is checked first
+//!   ([`RunError::FileStep`]): its collections are of the package of the file, a free names no `file` column of the
+//!   tables after the SQL, and a move goes from no `file` column to a `file` column.
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
@@ -432,6 +434,21 @@ pub enum RunError {
         /// The core table.
         table: String,
     },
+    /// A file step that does not fit the package of its file or the tables after the SQL of its section.
+    #[error("package {package}: the migration {file} has the file step \"{step}\", which {reason}; nothing was changed")]
+    FileStep {
+        /// The package.
+        package: PackageName,
+        /// The file name.
+        file: String,
+        /// The line of the step.
+        step: String,
+        /// Why it does not fit.
+        reason: String,
+    },
+    /// The tables cannot be read, to check the file steps of a migration.
+    #[error("cannot read the tables to check the file steps of a migration")]
+    StepShape(#[source] ShapeError),
     /// The shape of the core tables cannot be read, to check that a package did not change them.
     #[error("cannot read the core tables to check that no package changes them")]
     CoreShape(#[source] ShapeError),
@@ -727,7 +744,19 @@ fn run_files(
             for statement in &item.statements {
                 conn.execute_batch(statement).map_err(failed)?;
             }
-            // The references of files follow a rename or a drop of their field in this same transaction.
+            // The references of files follow a rename or a drop of their field in this same transaction. Each step is
+            // checked against the tables that the SQL of the section left first: a step that does not fit fails it all.
+            if !item.file_steps.is_empty() {
+                let shape = read_shape(conn).map_err(RunError::StepShape)?;
+                for file_step in &item.file_steps {
+                    file_step.check(&item.package, &shape).map_err(|reason| RunError::FileStep {
+                        package: item.package.clone(),
+                        file: item.name.clone(),
+                        step: file_step.line(),
+                        reason,
+                    })?;
+                }
+            }
             for file_step in &item.file_steps {
                 let count = file_step.run(conn, applied_at).map_err(failed)?;
                 tracing::debug!(package = %item.package, name = %item.name, step = %file_step.line(), count, "file step");

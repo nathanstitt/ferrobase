@@ -1002,7 +1002,7 @@ The generator does not guess. When a change can lose data or has two meanings, i
 - `--allow-cast notes.count`: change the type of the field and convert each value.
 - `--allow-lossy notes.count`: the conversion can lose values. Give it with `--allow-cast`.
 
-A `file` field keeps its files through a rename: the migration file has the line `-- This step moves the files of: notes/notes.cover to notes/notes.image`, and the migration moves the references of the files in its transaction. A drop of a `file` field or of its collection, or a cast to another type, frees its files in the same way (`-- This step frees the files of: notes/notes.cover`). A hand-written migration that renames a `file` field writes the move line itself.
+A `file` field keeps its files through a rename: the migration file has the line `-- This step moves the files of: notes/notes.cover to notes/notes.image`, and the migration moves the references of the files in its transaction. A drop of a `file` field or of its collection, or a cast to another type, frees its files in the same way (`-- This step frees the files of: notes/notes.cover`). A hand-written migration that renames a `file` field writes the move line itself, at the start of a line and between statements. The runner checks each step after the SQL of its section: the collection is of the package of the migration, a freed field is no longer a `file` field, and a move goes to a `file` field from a field that is no longer one. Else the migration fails and changes nothing.
 
 ### Exit codes and JSON
 

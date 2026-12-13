@@ -793,6 +793,11 @@ impl Plan {
     }
 }
 
+/// True when the column is the column of a `file` field: `TEXT` with the check `length(<column>) = 26`.
+pub(crate) fn is_file_column(column: &Column) -> bool {
+    Kind::of(column) == Kind::File
+}
+
 /// The kind of a column, as the cast matrix sees it (see the module documentation).
 #[derive(Debug, Clone, PartialEq)]
 enum Kind {
