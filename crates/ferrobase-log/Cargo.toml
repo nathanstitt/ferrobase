@@ -9,8 +9,8 @@ description = "Log delivery: the line of an event, the log database and the Sent
 
 [features]
 # Each dependency that the library does not use yet is left out or optional (an unused dependency fails the build with
-# warnings denied): Task 2 added `rusqlite` and `thiserror` and made `ferrobase-data` plain; Task 4 adds `zeroize` and
-# makes `sentry` plain.
+# warnings denied): Task 2 added `rusqlite` and `thiserror` and made `ferrobase-data` plain; Task 4 made `sentry` plain
+# and added `zeroize`.
 test-support = ["ferrobase-data/test-support", "dep:ferrobase-testlog"]
 
 [dependencies]
@@ -23,7 +23,8 @@ rusqlite.workspace = true
 thiserror.workspace = true
 # The flags `O_NOFOLLOW`, `O_NONBLOCK` and `O_DIRECTORY` of the checks of the log file (the version of ferrobase-build).
 libc = "=0.2.191"
-sentry = { workspace = true, optional = true }
+sentry.workspace = true
+zeroize.workspace = true
 ferrobase-data = { path = "../ferrobase-data" }
 ferrobase-testlog = { path = "../ferrobase-testlog", optional = true }
 

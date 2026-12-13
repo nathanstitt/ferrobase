@@ -18,12 +18,17 @@ use tracing_subscriber::{Registry, filter::Filtered, reload};
 
 use crate::database::{CHANNEL_LINES, DatabaseConfig, LogError, Message, QUEUE_BYTES, Writer, lock, open_file};
 use crate::filter::DeliveryFilter;
-use crate::line::{SpanStore, line_of};
+use crate::line::{Line, SpanStore, line_of};
+use crate::sentry::SentryClient;
 
 /// The name of the writer thread.
 const WRITER_THREAD: &str = "ferrobase-log-writer";
+/// The name of the thread of the Sentry transport (fact F8).
+const TRANSPORT_THREAD: &str = "sentry-transport";
 
 thread_local! {
+    /// True while this thread hands a line to Sentry: an event of that call is not handed again.
+    static IN_SENTRY: Cell<bool> = const { Cell::new(false) };
     /// True on the writer thread: a line that the writer emits itself is never queued, so a report cannot loop.
     static IN_WRITER: Cell<bool> = const { Cell::new(false) };
 }
@@ -42,6 +47,8 @@ struct Shared {
     handle: reload::Handle<DeliveryFilter, Registry>,
     /// None until the first open.
     queue: RwLock<Option<Queue>>,
+    /// The Sentry client, if any. The layer reads it on each event, from each thread (ruling 7).
+    sentry: RwLock<Option<SentryClient>>,
     /// The writer thread; the lock also orders an open and a stop.
     writer: Mutex<Option<JoinHandle<()>>>,
     dropped: Arc<AtomicU64>,
@@ -108,29 +115,50 @@ impl<S: tracing::Subscriber + for<'a> LookupSpan<'a>> Layer<S> for DeliveryLayer
         if IN_WRITER.get() {
             return;
         }
-        let guard = self.shared.queue.read().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(queue) = guard.as_ref() else { return };
-        if *event.metadata().level() > queue.level {
+        let level = *event.metadata().level();
+        let database_guard = self.shared.queue.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let database = database_guard.as_ref().filter(|queue| level <= queue.level);
+        // Not on the thread of the transport (ruling 18): a failed send would log and send again. Not inside a capture
+        // of this thread either.
+        let sentry_guard = self.shared.sentry.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let sentry = sentry_guard
+            .as_ref()
+            .filter(|_| level <= tracing::Level::INFO && !IN_SENTRY.get() && std::thread::current().name() != Some(TRANSPORT_THREAD));
+        if database.is_none() && sentry.is_none() {
             return;
         }
+        // One line for both parts.
+        let line = line_of(event, &ctx, self.shared.clock.now_ms());
+        if let Some(client) = sentry {
+            IN_SENTRY.set(true);
+            client.deliver(&line);
+            IN_SENTRY.set(false);
+        }
+        if let Some(queue) = database {
+            self.shared.enqueue(queue, line);
+        }
+    }
+}
+
+impl Shared {
+    /// Queues `line`; the caller never waits, and a line that cannot be queued counts as dropped.
+    fn enqueue(&self, queue: &Queue, line: Line) {
         let Some(sender) = queue.sender.as_ref() else {
-            self.shared.dropped.fetch_add(1, Ordering::SeqCst);
+            self.dropped.fetch_add(1, Ordering::SeqCst);
             return;
         };
-        let line = line_of(event, &ctx, self.shared.clock.now_ms());
         let size = line.size();
         // The queue has a bound in bytes too: a line over the budget is dropped like a line for a full queue.
-        if self.shared.queued.fetch_add(size, Ordering::SeqCst).saturating_add(size) > QUEUE_BYTES {
-            self.shared.queued.fetch_sub(size, Ordering::SeqCst);
-            self.shared.dropped.fetch_add(1, Ordering::SeqCst);
+        if self.queued.fetch_add(size, Ordering::SeqCst).saturating_add(size) > QUEUE_BYTES {
+            self.queued.fetch_sub(size, Ordering::SeqCst);
+            self.dropped.fetch_add(1, Ordering::SeqCst);
             return;
         }
-        // The caller never waits: a full or closed queue drops the line and counts it.
         match sender.try_send(Message::Line(line)) {
             Ok(()) => {}
             Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => {
-                self.shared.queued.fetch_sub(size, Ordering::SeqCst);
-                self.shared.dropped.fetch_add(1, Ordering::SeqCst);
+                self.queued.fetch_sub(size, Ordering::SeqCst);
+                self.dropped.fetch_add(1, Ordering::SeqCst);
             }
         }
     }
@@ -145,6 +173,7 @@ impl Delivery {
             clock,
             handle,
             queue: RwLock::new(None),
+            sentry: RwLock::new(None),
             writer: Mutex::new(None),
             dropped: Arc::new(AtomicU64::new(0)),
             queued: Arc::new(AtomicUsize::new(0)),
@@ -203,6 +232,19 @@ impl Delivery {
             note.emit();
         }
         Ok(())
+    }
+
+    /// Binds `client` (or none), turns the `sentry` part of the filter on or off, and closes the old client. Blocking:
+    /// never call it on an async worker. The old client closes after the lock is free, so a thread that logs never
+    /// waits for the transport.
+    pub fn set_sentry(&self, client: Option<SentryClient>) {
+        let on = client.is_some();
+        let old = std::mem::replace(&mut *self.shared.sentry.write().unwrap_or_else(std::sync::PoisonError::into_inner), client);
+        // The handle fails only when the subscriber is gone; then no event reaches the layer.
+        let _ = self.shared.handle.modify(|filter| filter.sentry = on);
+        if let Some(old) = old {
+            old.close();
+        }
     }
 
     /// Returns when each line that was queued before the call is written (or dropped). With no database: at once.
