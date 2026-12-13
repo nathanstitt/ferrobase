@@ -131,6 +131,20 @@ fn a_bad_template_stops_serve_and_build() {
     assert_eq!(built.status.code(), Some(1), "{stderr}");
     assert!(stderr.contains("mail/welcome.txt"), "{stderr}");
     assert!(!out.path().join("web").exists(), "a failed check writes no output");
+    // The error code is public: `--json` gives it with the path of the file.
+    let json = exit_output(&mut ferrobase(&[
+        "build",
+        "--app",
+        app.path().to_str().unwrap(),
+        "--out",
+        out.path().join("web").to_str().unwrap(),
+        "--json",
+    ]));
+    assert_eq!(json.status.code(), Some(1), "{}", String::from_utf8_lossy(&json.stderr));
+    let answer: serde_json::Value = serde_json::from_slice(&json.stdout).expect("one JSON object");
+    assert_eq!(answer["error"]["code"], "mail_template_invalid", "{answer}");
+    assert!(answer["error"]["message"].as_str().is_some_and(|text| text.contains("mail/welcome.txt")), "{answer}");
+    assert!(!out.path().join("web").exists(), "a failed check writes no output (--json)");
 
     std::fs::write(dir.join("welcome.txt"), "Subject: Hi\n\nHello").unwrap();
     let built = build(out.path());
@@ -158,14 +172,15 @@ fn service(settings: &MailSettings, credentials: &Arc<AuthCredentials>) -> Arc<M
 }
 
 /// V4: a refusal of the server is one warning with the kind and the code, one event `mail.failed` with the kind, and no
-/// address anywhere. The warning comes from a thread of the mail queue, so the capture is the default of the process,
-/// not of this thread alone.
+/// address anywhere. The warning comes from a thread of the mail queue, which no scoped subscriber reaches, so the
+/// capture is the default of the process. The test in this binary that runs beside it (V5) sends no mail through the
+/// queue, and V4 counts only the warnings with its own marker: the reply code 551, which no other test here gives.
 #[tokio::test]
 async fn a_refusal_is_one_warning_and_mail_failed() {
     let log = Capturing::start();
     // This test is the one in this binary that sets the default of the process; a second set is a failure.
     tracing::dispatcher::set_global_default(log.dispatch().clone()).expect("no other default of the process");
-    let sink = SmtpSink::start(SinkOptions { refuse_rcpt: Some(550), ..SinkOptions::default() }).await.unwrap();
+    let sink = SmtpSink::start(SinkOptions { refuse_rcpt: Some(551), ..SinkOptions::default() }).await.unwrap();
     let credentials = AuthCredentials::new("probe.secret");
     let service = service(&smtp_settings(sink.port(), None), &credentials);
     let auth = TestAuth::start_with_mailer(SettingsPatch::default(), service.mailer()).await;
@@ -175,11 +190,13 @@ async fn a_refusal_is_one_warning_and_mail_failed() {
     assert_eq!(failed.len(), 1, "{failed:?}");
     assert_eq!(failed[0].detail["kind"], "password_changed");
     let events = log.all();
-    let warnings: Vec<_> = events.iter().filter(|event| event.message == "a mail was not sent").collect();
+    let warnings: Vec<_> =
+        events.iter().filter(|event| event.message == "a mail was not sent" && format!("{:?}", event.fields).contains("551")).collect();
     assert_eq!(warnings.len(), 1, "{events:?}");
     assert_eq!(warnings[0].level, tracing::Level::WARN);
-    let fields = format!("{:?}", warnings[0].fields);
-    assert!(fields.contains("550") && fields.contains("PasswordChanged"), "the code and the kind: {fields}");
+    // The kind has the same name as in the event row, and the transport is there (ruling 16).
+    assert_eq!(warnings[0].field("kind"), Some("password_changed"), "{:?}", warnings[0].fields);
+    assert_eq!(warnings[0].field("transport"), Some("smtp"), "{:?}", warnings[0].fields);
     for event in &events {
         let text = format!("{} {} {:?} {:?}", event.target, event.message, event.fields, event.spans);
         assert!(!text.contains("ann@b.example"), "an address is in a log record: {text}");

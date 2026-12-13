@@ -138,27 +138,26 @@ pub(crate) struct BackendInputs {
 /// The most bytes of a file of `<app>/mail/` that [`mail_files`] keeps: one over the limit of the loader.
 const MAIL_FILE_READ: u64 = 64 * 1024 + 1;
 
-/// The files of `<app>/mail/` as the dev session watches them (canonical paths), and their name and bytes. A file
-/// that cannot be read is kept with no bytes: the load of the templates names it. Sorted by name.
+/// The files of `<app>/mail/` as the dev session watches them (canonical paths), and their name and bytes: exactly the
+/// entries that the loader reads (its own list, [`ferrobase_mail::templates::template_entries`]: no dot file, no backup,
+/// at most its cap). Only a regular file is opened, so a FIFO cannot block the load; any other entry is kept with no
+/// bytes, and the load of the templates refuses it by name. When the list cannot be made (too many entries, or the
+/// directory cannot be read) it is empty, and the load gives the error. Sorted by name.
 fn mail_files(app_dir: &Path) -> (Vec<PathBuf>, Vec<(String, Vec<u8>)>) {
     use std::io::Read as _;
-    let dir = app_dir.join("mail");
-    let Ok(entries) = std::fs::read_dir(&dir) else { return (Vec::new(), Vec::new()) };
-    let mut files: Vec<(PathBuf, String, Vec<u8>)> = entries
-        .filter_map(Result::ok)
-        .map(|entry| {
-            let path = entry.path();
+    let Ok(entries) = ferrobase_mail::templates::template_entries(&app_dir.join("mail")) else { return (Vec::new(), Vec::new()) };
+    entries
+        .into_iter()
+        .map(|path| {
             let mut bytes = Vec::new();
-            if let Ok(file) = std::fs::File::open(&path) {
-                // A read of a directory gives no bytes: the load refuses it by its name.
+            let regular = std::fs::symlink_metadata(&path).is_ok_and(|kind| kind.file_type().is_file());
+            if regular && let Ok(file) = std::fs::File::open(&path) {
                 let _ = file.take(MAIL_FILE_READ).read_to_end(&mut bytes);
             }
-            let watched = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
-            (watched, entry.file_name().to_string_lossy().into_owned(), bytes)
+            let name = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+            (std::fs::canonicalize(&path).unwrap_or(path), (name, bytes))
         })
-        .collect();
-    files.sort();
-    files.into_iter().map(|(path, name, bytes)| (path, (name, bytes))).unzip()
+        .unzip()
 }
 
 impl BackendInputs {
@@ -207,7 +206,8 @@ impl BackendInputs {
     }
 
     /// True when the compiled schemas, the server module (its code and its map) and the list of migration files
-    /// (package, name, text) are equal.
+    /// (package, name, text) are equal, and so are the files of `<app>/mail/` that the loader reads (their names and
+    /// bytes: a changed, new or removed template is a change).
     pub(crate) fn same_as(&self, other: &BackendInputs) -> bool {
         self.app.compiled == other.app.compiled
             && (&self.bundle.code, &self.bundle.map) == (&other.bundle.code, &other.bundle.map)
@@ -836,6 +836,55 @@ mod tests {
     use ferrobase_sync::test_support::{Client, HANG_GUARD};
 
     use super::*;
+
+    /// A directory with `<dir>/mail/` that holds the files `names` (each with a valid template as its text).
+    fn app_with_mail(names: &[&str]) -> tempfile::TempDir {
+        let app = tempfile::tempdir().unwrap();
+        std::fs::create_dir(app.path().join("mail")).unwrap();
+        for name in names {
+            std::fs::write(app.path().join("mail").join(name), "Subject: Hi\n\nHello").unwrap();
+        }
+        app
+    }
+
+    /// Fix round 1, item 1: the dev session watches and compares the files that the loader reads, and no others. A swap
+    /// file, a dot file and a backup change on each save of an editor; they must not restart the backend. The twin: the
+    /// template itself is in both lists.
+    #[test]
+    fn mail_files_are_the_files_that_the_loader_reads() {
+        let app = app_with_mail(&["welcome.txt", ".welcome.txt.swp", ".DS_Store", "welcome.txt~"]);
+        let (watched, kept) = mail_files(app.path());
+        assert_eq!(kept.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(), ["welcome.txt"]);
+        assert_eq!(watched.len(), 1, "{watched:?}");
+        assert!(watched[0].ends_with("mail/welcome.txt"), "{watched:?}");
+        assert!(!kept[0].1.is_empty(), "the bytes of the template are kept");
+    }
+
+    /// Fix round 1, item 4: a FIFO in `mail/` is not opened (an open would block the load of the dev backend for ever);
+    /// the loader refuses it by its type. The entry is still watched. Over the cap of the loader the list is empty and
+    /// the load gives the error.
+    #[cfg(unix)]
+    #[test]
+    fn mail_files_open_only_regular_files_and_stop_at_the_cap() {
+        let app = app_with_mail(&["welcome.txt"]);
+        nix::unistd::mkfifo(&app.path().join("mail/pipe.txt"), nix::sys::stat::Mode::S_IRWXU).unwrap();
+        let (done, answer) = std::sync::mpsc::channel();
+        let path = app.path().to_path_buf();
+        std::thread::spawn(move || {
+            let _ = done.send(mail_files(&path));
+        });
+        let (watched, kept) = answer.recv_timeout(HANG_GUARD).expect("the read of mail/ did not end: a FIFO was opened");
+        assert_eq!(watched.len(), 2, "{watched:?}");
+        let pipe = kept.iter().find(|(name, _)| name == "pipe.txt").expect("the entry is kept");
+        assert!(pipe.1.is_empty(), "no bytes are read from a FIFO");
+
+        let many = app_with_mail(&[]);
+        for n in 0..=ferrobase_mail::templates::MAX_TEMPLATE_FILES {
+            std::fs::write(many.path().join(format!("mail/m{n}.txt")), "x").unwrap();
+        }
+        assert_eq!(mail_files(many.path()), (Vec::new(), Vec::new()));
+        assert!(Templates::load(Some(&many.path().join("mail")), &[]).is_err(), "the loader names the cap");
+    }
 
     fn copy_dir(from: &Path, to: &Path) {
         std::fs::create_dir_all(to).unwrap();

@@ -937,7 +937,7 @@ impl Auth {
     pub(crate) fn deliver(&self, mail: Mail) {
         let kind = mail.kind;
         if let Err(error) = self.mailer.send(mail) {
-            tracing::warn!(?kind, %error, "a mail was not sent");
+            tracing::warn!(kind = kind.name(), transport = self.mailer.transport(), %error, "a mail was not sent");
             self.mail_event("mail.failed", kind);
         }
     }

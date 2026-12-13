@@ -159,7 +159,7 @@ fn classes_of(layout: &Layout, parts: &[&str], change: &FileChange) -> Classes {
     let server = (package && parts.len() == 3 && name == "schema.ts")
         || server_code
         || migration
-        || (mail && parts.len() >= 2 && comes_or_goes)
+        || (mail && comes_or_goes)
         || (package && parts.len() == 2 && comes_or_goes)
         || (resolves && (parts.len() == 1 || package))
         || server_read
@@ -466,6 +466,14 @@ mod tests {
             ("mail/gone.html", Delete, "server"),
             ("mail/welcome.txt", Delete, "server"),
             ("docs/new.txt", Create, "web"),
+            // The directory itself comes or goes (a rename of `mail/`): the watcher reports the directory only.
+            ("mail", Create, "server"),
+            ("mail", Delete, "server"),
+            // The files that the loader skips are in no class: the dev backend does not watch them.
+            ("mail/.welcome.txt.swp", Update, ""),
+            ("mail/.welcome.txt.swp", Create, ""),
+            ("mail/.DS_Store", Update, ""),
+            ("mail/welcome.txt~", Update, ""),
         ];
         let wrong = wrong_rows(&layout, rows);
         assert!(wrong.is_empty(), "{wrong:#?}");

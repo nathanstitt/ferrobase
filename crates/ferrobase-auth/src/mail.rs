@@ -241,6 +241,11 @@ pub trait Mailer: Send + Sync {
     ///
     /// [`MailError`] when the mail did not go.
     fn send(&self, mail: Mail) -> Result<(), MailError>;
+
+    /// The name of the transport, for a log line (`capture` or `smtp`): a fixed word, never a host.
+    fn transport(&self) -> &'static str {
+        "capture"
+    }
 }
 
 /// The mailer of part 1c: it captures each mail and sends none.

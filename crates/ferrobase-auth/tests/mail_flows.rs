@@ -970,7 +970,8 @@ async fn a_failed_mail_is_one_warning() {
     assert_eq!(count(&auth, "SELECT count(*) FROM _auth_tokens WHERE user = ?1 AND kind = 'verify'", &user.id), 1, "the token commits");
     let warned = lines();
     assert_eq!(warned.len(), 1, "one warning: {warned:?}");
-    assert!(warned[0].contains("WARN") && warned[0].contains("Verify"), "the level and the kind: {}", warned[0]);
+    assert!(warned[0].contains("WARN") && warned[0].contains("verify"), "the level and the kind: {}", warned[0]);
+    assert!(warned[0].contains("transport=\"capture\""), "the transport: {}", warned[0]);
     assert!(!warned[0].contains(&user.email) && !warned[0].contains("fb_verify_"), "no address and no token: {}", warned[0]);
     // Review 22, item 4: the failure is also the event `mail.failed`, with the kind and no address.
     let failed: Vec<_> = auth.events().into_iter().filter(|event| event.event == "mail.failed").collect();

@@ -157,6 +157,13 @@ fn failed(error: impl std::fmt::Display) -> MailError {
 }
 
 impl Mailer for MailService {
+    fn transport(&self) -> &'static str {
+        match &self.transport {
+            Transport::Capture(_) => "capture",
+            Transport::Smtp(_) => "smtp",
+        }
+    }
+
     /// Runs on a worker of the mail queue (a thread of its own), so a wait on the sender blocks no async worker.
     fn send(&self, mail: Mail) -> Result<(), MailError> {
         match &self.transport {

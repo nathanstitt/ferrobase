@@ -218,6 +218,16 @@ fn read_part(path: &Path) -> Result<Part, TemplateError> {
     Ok(Part { name: stem.to_owned(), html, text, path: path.to_path_buf() })
 }
 
+/// The entries of `dir` that the loader reads, sorted by name: it leaves out the stray files of an editor or the system,
+/// and it stops at [`MAX_TEMPLATE_FILES`]. A `dir` that does not exist has none. The dev session watches exactly these
+/// entries, so it shares this rule with the loader. It opens no entry.
+///
+/// # Errors
+/// [`TemplateError::File`] when `dir` cannot be read or holds too many entries.
+pub fn template_entries(dir: &Path) -> Result<Vec<PathBuf>, TemplateError> {
+    entries_of(dir)
+}
+
 /// The entries of `dir`, sorted by name. A `dir` that does not exist has none.
 fn entries_of(dir: &Path) -> Result<Vec<PathBuf>, TemplateError> {
     let listing = match std::fs::read_dir(dir) {
