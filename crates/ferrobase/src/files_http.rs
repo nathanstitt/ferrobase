@@ -521,7 +521,13 @@ pub(crate) async fn can_read(database: &Arc<Database>, user: &User, record: &Fil
     }
     let (database, user, place, file) = (database.clone(), user.clone(), place.clone(), record.id.clone());
     let held = tokio::task::spawn_blocking(move || {
-        let snapshot = database.query_ids(&user, &place.collection, None, std::slice::from_ref(&place.record))?;
+        let snapshot = match database.query_ids(&user, &place.collection, None, std::slice::from_ref(&place.record)) {
+            Ok(snapshot) => snapshot,
+            // A reference that the start sweep kept names a collection that the schema no longer has: no record of the
+            // schema holds the file, so it is hidden, as in `signed_urls`.
+            Err(QueryError::UnknownCollection(_)) => return Ok(false),
+            Err(error) => return Err(error),
+        };
         Ok(snapshot.rows.first().is_some_and(|row| holds(row, &place.field, &file)))
     })
     .await;

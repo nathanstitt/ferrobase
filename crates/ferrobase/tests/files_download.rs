@@ -332,6 +332,27 @@ async fn a_name_with_a_quote_and_non_ascii_text() {
     assert_eq!(header(&headers, "content-disposition"), Some("inline; filename=\"a_b __.txt\"; filename*=UTF-8''a%22b%20%C3%A9.txt"));
 }
 
+/// The start sweep keeps a reference whose collection the schema no longer has (a rename that no migration step
+/// carried): a download by bearer gives the answer of a hidden file, not a fault.
+#[tokio::test]
+async fn a_kept_reference_of_an_unknown_collection_hides_the_file() {
+    let (scene, (a_id, a), (_, b)) = start().await;
+    let id = upload_id(&scene, &a, "kept.txt", "text/plain", b"kept").await;
+    scene.attach(&a_id, "doc", &id);
+    let file = id.clone();
+    scene
+        .files
+        .database()
+        .with_writer(move |conn| conn.execute("UPDATE _file_refs SET collection = 'notes/gone' WHERE file = ?1", [file]))
+        .unwrap()
+        .unwrap();
+    let (missing_status, _, missing) = get(&scene, Some(&b), &test_id("none")).await;
+    for token in [&a, &b] {
+        let (status, _, body) = get(&scene, Some(token), &id).await;
+        assert_eq!((status, &body), (missing_status, &missing), "{}", String::from_utf8_lossy(&body));
+    }
+}
+
 #[tokio::test]
 async fn a_record_that_stops_the_read_hides_the_file() {
     let (scene, (a_id, a), (b_id, b)) = start().await;
