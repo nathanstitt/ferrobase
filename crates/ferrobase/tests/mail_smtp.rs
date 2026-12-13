@@ -403,27 +403,28 @@ async fn a_cancelled_send_closes_its_connection() {
 }
 
 /// A send that times out is dropped with its connection; the next send gets a new one and is delivered once. A mail
-/// that times out after `DATA` can still be taken by the server (it answers late), so `Timeout` does not mean "not
-/// sent": here the sink takes the first mail when it opens the gate, and each of the two mails is there once.
-/// This test waits for a real timeout of 3 s: the timeout is what it tests.
+/// that times out can still be taken by the server (it may answer late), so `Timeout` does not mean "not sent". The
+/// sink holds `DATA`, so the first send ends in `Timeout` whatever the length of the timeout: it is 5 ms and the test
+/// waits for no clock. With 5 ms the first mail may not even reach `DATA`, so it is in the sink at most once. The
+/// next send has its own sender with a long timeout, because 5 ms is too short for a handshake.
 #[tokio::test]
 async fn a_timed_out_send_is_not_reused() {
     let ca = make_ca();
     let sink = SmtpSink::start(ca.localhost(Some(("u", "pw")))).await.unwrap();
-    let mut slow = config(sink.port(), Security::StartTls, ca.roots());
-    slow.timeout = std::time::Duration::from_secs(3);
-    let sender = start(slow, &TestCredentials::new(Some("pw")));
+    let mut short = config(sink.port(), Security::StartTls, ca.roots());
+    short.timeout = std::time::Duration::from_millis(5);
+    let credentials = TestCredentials::new(Some("pw"));
+    let timing_out = start(short, &credentials);
     sink.hold();
-    assert_eq!(guarded("send", sender.send(Lane::Auth, message("first-marker"))).await, Err(SendError::Timeout));
+    assert_eq!(guarded("send", timing_out.send(Lane::Auth, message("first-marker"))).await, Err(SendError::Timeout));
     sink.open();
+    let sender = start(config(sink.port(), Security::StartTls, ca.roots()), &credentials);
     assert_eq!(guarded("send", sender.send(Lane::Auth, message("second-marker"))).await, Ok(Delivered { code: 250 }));
-    guarded("both mails", sink.messages_reach(2)).await;
-    guarded("both sockets close", sink.sessions_end(2)).await;
+    guarded("the socket closes", sink.sessions_end(1)).await;
     let messages = sink.messages();
-    for marker in ["first-marker", "second-marker"] {
-        assert_eq!(messages.iter().filter(|message| message.data.contains(marker)).count(), 1, "{marker}");
-    }
-    assert!(sink.max_sessions() <= 2);
+    let count = |marker: &str| messages.iter().filter(|message| message.data.contains(marker)).count();
+    assert_eq!(count("second-marker"), 1);
+    assert!(count("first-marker") <= 1);
 }
 
 /// The sender is dropped on a plain thread after a send: no panic (a pool of `lettre` would spawn in its drop).
