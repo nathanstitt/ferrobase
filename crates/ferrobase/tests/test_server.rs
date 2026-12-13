@@ -458,6 +458,32 @@ fn the_user_route_makes_a_user_whose_token_reaches_a_private_route() {
     assert_eq!(status, 422, "an unknown field is refused: {refused}");
 }
 
+/// The test server listens on a free port: a signed URL of a file carries that port, so a client of the test server can
+/// fetch it (final review of 1e-2, finding 2).
+#[test]
+fn a_signed_url_of_the_test_server_has_the_port_of_its_listener() {
+    let tmp = tempfile::tempdir().unwrap();
+    let server = start_test_server(tmp.path());
+    let (_, member) = post_user(&server, "{\"role\":\"member\"}");
+    let token = member["token"].as_str().unwrap().to_string();
+    let (status, uploaded) = answer_of(
+        ureq::post(&format!("{}/api/files", server.url)).set("Authorization", &format!("Bearer {token}")).send_bytes(b"hello"),
+    );
+    assert_eq!(status, 200, "{uploaded}");
+    let id = uploaded["id"].as_str().unwrap().to_string();
+    let (status, signed) = answer_of(
+        ureq::post(&format!("{}/api/files/sign", server.url))
+            .set("Authorization", &format!("Bearer {token}"))
+            .set("Content-Type", "application/json")
+            .send_string(&json!({ "ids": [&id] }).to_string()),
+    );
+    assert_eq!(status, 200, "{signed}");
+    let url = signed["urls"][&id].as_str().unwrap();
+    assert!(url.starts_with(&format!("{}/api/files/{id}?", server.url)), "{url} is not on {}", server.url);
+    let response = ureq::get(url).call().unwrap();
+    assert_eq!(response.into_string().unwrap(), "hello");
+}
+
 /// X9: `serve` has no `/_test/user`: its static-file fallback answers a POST with 405, as for the other control routes.
 #[test]
 fn the_user_route_is_not_on_serve() {

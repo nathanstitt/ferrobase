@@ -167,6 +167,8 @@ pub struct Files {
     key: Arc<dyn FileUrlKey>,
     limits: FileLimits,
     origin: String,
+    /// The origin of the listener, set once after it binds ([`Files::bind_origin`]); it replaces `origin`.
+    bound_origin: std::sync::OnceLock<String>,
     /// The uploads that run at one time in the process: the upload route and the `files` of server code take one each.
     upload_slots: Arc<tokio::sync::Semaphore>,
 }
@@ -230,6 +232,7 @@ impl Files {
             key,
             limits,
             origin,
+            bound_origin: std::sync::OnceLock::new(),
             upload_slots: Arc::new(tokio::sync::Semaphore::new(DEFAULT_UPLOAD_SLOTS)),
         })
     }
@@ -434,7 +437,15 @@ impl Files {
     /// The public origin that signed URLs start with.
     #[must_use]
     pub fn origin(&self) -> &str {
-        &self.origin
+        self.bound_origin.get().map_or(&self.origin, String::as_str)
+    }
+
+    /// Sets the origin of URLs to the address of the listener, once it is bound: a server that listens on a free port
+    /// (port 0) does not know its port when the service opens. Only the first call counts.
+    pub fn bind_origin(&self, origin: String) {
+        if self.bound_origin.set(origin).is_err() {
+            tracing::debug!("the origin of file URLs is set already");
+        }
     }
 
     /// The database that holds the rows of the files: the download route reads the records that hold a file with it.

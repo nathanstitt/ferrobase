@@ -926,6 +926,11 @@ where
         }
     };
     let listener_port = listener.local_addr()?.port();
+    // `ferrobase test-server` listens on a free port and has no public URL of its own: the URLs of its files name the
+    // address of the listener, so that a client of the test server can fetch them.
+    if harness.is_some() {
+        files.bind_origin(format!("http://127.0.0.1:{listener_port}"));
+    }
     opened(&auth);
     // While no superuser exists: the setup token of this start (1c spec 16.2), on stderr directly and never through the
     // logger, so it is not in Sentry or in the log database.
