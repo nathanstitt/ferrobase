@@ -150,6 +150,15 @@ pub enum BuildError {
         /// The import as written.
         import: String,
     },
+    /// The default export of a data step of a migration (`packages/<package>/migrations/NNNN_<name>.data.ts`) is not an
+    /// object with a function `up`.
+    #[error("{file}: {reason}; the default export of a data step is an object with a function `up` and, optionally, a function `down`")]
+    MigrationStepShape {
+        /// The data step file, relative to the app.
+        file: String,
+        /// What is wrong with the default export.
+        reason: String,
+    },
     /// Server code imports `server/ferrobase-fields.ts`, and the file is not the text that `ferrobase types` writes for
     /// the schemas of the app (spec 6.9): the module is code of the bundle.
     #[error(
@@ -539,6 +548,7 @@ impl BuildError {
             BuildError::ServerNodeBuiltin { .. } => "server_node_builtin",
             BuildError::ServerNativeAddon { .. } => "server_native_addon",
             BuildError::ServerImportsSchema { .. } => "server_imports_schema",
+            BuildError::MigrationStepShape { .. } => "migration_step_shape",
             BuildError::ServerFieldsStale { .. } => "server_fields_stale",
             BuildError::ServerExternalImport { .. } => "server_external_import",
             BuildError::ServerRequire { .. } => "server_require",
@@ -621,6 +631,7 @@ impl BuildError {
             }
             BuildError::RouteConflict { first, .. } => vec![whole(Some(first))],
             BuildError::InvalidRouteFile { file, .. }
+            | BuildError::MigrationStepShape { file, .. }
             | BuildError::MissingPlatformFallback { file, .. }
             | BuildError::Tsconfig { file, .. }
             | BuildError::TsconfigOutsideApp { file, .. }
@@ -753,6 +764,7 @@ mod tests {
             BuildError::ServerNodeBuiltin { module: text(), package: None, chain: vec![text()] },
             BuildError::ServerNativeAddon { package: text(), check: "file", chain: vec![] },
             BuildError::ServerImportsSchema { importer: text(), import: text() },
+            BuildError::MigrationStepShape { file: text(), reason: text() },
             BuildError::ServerFieldsStale { reason: "absent", app: text() },
             BuildError::ServerExternalImport { import: text(), chain: vec![] },
             BuildError::ServerRequire { call: text(), chain: vec![] },
@@ -812,6 +824,7 @@ mod tests {
                 | BuildError::ServerNodeBuiltin { .. }
                 | BuildError::ServerNativeAddon { .. }
                 | BuildError::ServerImportsSchema { .. }
+                | BuildError::MigrationStepShape { .. }
                 | BuildError::ServerFieldsStale { .. }
                 | BuildError::ServerExternalImport { .. }
                 | BuildError::ServerRequire { .. }

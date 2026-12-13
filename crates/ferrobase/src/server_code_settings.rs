@@ -1,4 +1,4 @@
-//! The settings of server code of `serve` (spec section 13): 25 flags, one for each line of the table, and the
+//! The settings of server code of `serve` (spec section 13): 26 flags, one for each line of the table, and the
 //! defaults that follow the flags that a command line gives.
 //!
 //! The sources of a setting (auth spec 1c, section 24.1) are, in order: a flag, the process env, the `.env` file,
@@ -67,6 +67,8 @@ pub struct ServerCodeSettings {
     pub call_limit: Duration,
     /// `--transaction-limit-ms`: `db.transaction`, 1 s.
     pub transaction_limit: Duration,
+    /// `--migration-step-limit-ms`: one call of the data step of a migration, `up` or `down`, 10 min.
+    pub migration_step_limit: Duration,
     /// `--hook-depth`: the deepest hook chain, 8.
     pub hook_depth: u8,
     /// `--runtime-queue-limit`: the write sessions that can wait, 1,000.
@@ -203,6 +205,10 @@ pub struct ServerCodeFlags {
     /// A `db.transaction` of server code, in ms (default 1000).
     #[arg(long, value_name = "MS", value_parser = millis())]
     pub transaction_limit_ms: Option<u64>,
+    /// One call of the data step of a migration (`up` or `down`), in ms (default 600000). A step that runs longer fails
+    /// the start, and its migration rolls back.
+    #[arg(long, value_name = "MS", value_parser = millis())]
+    pub migration_step_limit_ms: Option<u64>,
     /// The deepest chain of hooks that write (default 8).
     #[arg(long, value_name = "N", value_parser = clap::value_parser!(u8).range(1..))]
     pub hook_depth: Option<u8>,
@@ -327,6 +333,7 @@ impl ServerCodeFlags {
             guard_limit: ms(self.guard_limit_ms, 100),
             call_limit: ms(self.call_limit_ms, 10_000),
             transaction_limit: ms(self.transaction_limit_ms, 1000),
+            migration_step_limit: ms(self.migration_step_limit_ms, 600_000),
             hook_depth: self.hook_depth.unwrap_or(8),
             runtime_queue_limit: self.runtime_queue_limit.unwrap_or(1000),
             runtime_queue_wait: ms(self.runtime_queue_wait_ms, 5000),

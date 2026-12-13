@@ -519,7 +519,12 @@ fn the_module_exports_exactly_the_names_that_the_declarations_give() {
     assert_eq!(declared.len(), 10, "{declared:?}");
     let runtime = runtime("");
     let exported = eval(&runtime, "import('ferrobase:server').then((module) => Object.keys(module).sort().join(','))");
-    assert_eq!(exported, declared.join(","));
+    // The one name that the declarations leave out: the entry that the build generates for the data steps of the
+    // migrations calls it (`migration_step.rs`); app code does not.
+    let hidden = "__registerMigrationStep";
+    let visible: Vec<&str> = exported.split(',').filter(|name| *name != hidden).collect();
+    assert_eq!(visible.join(","), declared.join(","));
+    assert!(exported.split(',').any(|name| name == hidden), "{exported}");
 }
 
 /// The names of `globalThis` after the load, sorted. A binding upgrade that adds a global fails here. The tests build

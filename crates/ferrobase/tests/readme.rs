@@ -396,8 +396,9 @@ fn server_code_part() -> String {
     part.split("\n## ").next().unwrap().to_string()
 }
 
-/// The 25 flags of the server code settings (spec section 13, task 6), the flag of the log, and the flag of the WAL.
-const SERVER_CODE_FLAGS: [&str; 27] = [
+/// The 26 flags of the server code settings (spec section 13, task 6, and the data step of a migration), the flag of the
+/// log, and the flag of the WAL.
+const SERVER_CODE_FLAGS: [&str; 28] = [
     "--write-runtimes",
     "--shared-threads",
     "--runtime-memory-mb",
@@ -414,6 +415,7 @@ const SERVER_CODE_FLAGS: [&str; 27] = [
     "--guard-limit-ms",
     "--call-limit-ms",
     "--transaction-limit-ms",
+    "--migration-step-limit-ms",
     "--hook-depth",
     "--runtime-queue-limit",
     "--runtime-queue-wait-ms",

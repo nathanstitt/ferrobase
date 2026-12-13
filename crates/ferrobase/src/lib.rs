@@ -816,6 +816,7 @@ fn log_server_code_settings(settings: &ServerCodeSettings) {
         guard_limit_ms = ms(settings.guard_limit),
         call_limit_ms = ms(settings.call_limit),
         transaction_limit_ms = ms(settings.transaction_limit),
+        migration_step_limit_ms = ms(settings.migration_step_limit),
         hook_depth = settings.hook_depth,
         runtime_queue_limit = settings.runtime_queue_limit,
         runtime_queue_wait_ms = ms(settings.runtime_queue_wait),

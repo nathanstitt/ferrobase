@@ -200,7 +200,8 @@ function register(kind, name, collection, operation, job, attempts, run, cronNam
     }
     putText(record, 'collection', collection, MAX_ADDRESS_UNITS)
     putText(record, 'operation', operation, MAX_OPERATION_UNITS)
-    putText(record, 'job', job, MAX_JOB_UNITS)
+    // The key of a data step, `<package>/<file stem>`, is longer than a job name.
+    putText(record, 'job', job, kind === 'migrationStep' ? MAX_ADDRESS_UNITS : MAX_JOB_UNITS)
     putText(record, 'name', cronName, MAX_JOB_UNITS)
     putText(record, 'spec', cronSpec, MAX_CRON_SPEC_UNITS)
     putText(record, 'payload', cronPayload, MAX_CRON_PAYLOAD_UNITS)
@@ -209,6 +210,19 @@ function register(kind, name, collection, operation, job, attempts, run, cronNam
     if (index === -2) throw new RangeErrorConstructor(`${name}: the bundle makes too many registrations`)
     MapSet(table, index, { __proto__: null, kind, operation, run })
     if (kind === 'job' && typeof job === 'string') MapSet(jobNames, job, true)
+}
+
+/**
+ * The hidden registration of a data step of a migration (ruling 2 of part 3b): the entry that the build generates calls it
+ * for each `NNNN_<name>.data.ts` file, with the key `<package>/<file stem>` and the `up` and `down` of the default export.
+ * It is not in `server.d.ts`: app code does not call it, and a call after the load throws `unavailable_here`.
+ */
+export function __registerMigrationStep(key, up, down) {
+    if (typeof up !== 'function') {
+        throw new TypeErrorConstructor(`the data step ${StringConstructor(key)} has no function \`up\``)
+    }
+    register('migrationStep', 'a data step', null, 'up', key, null, up)
+    if (typeof down === 'function') register('migrationStep', 'a data step', null, 'down', key, null, down)
 }
 
 /** The `attempts` option as Rust reads it: null when it is not given, NaN when it cannot be a number of attempts. */
@@ -1110,6 +1124,9 @@ const guardDb = (() => {
 /** The `db` of a `before` or `beforeCommit` hook: the transaction of its write. */
 const hookDb = makeView('ctx', null, 'db')
 
+/** The `sql` of a data step: the one tagged template, served on the connection of the migration. */
+const stepSql = makeView('ctx', null, 'ctx').sql
+
 /** The `db` of the context of a call of `kind`. */
 function dbFor(kind) {
     if (kind === 'guard') return guardDb
@@ -1142,7 +1159,15 @@ async function runCall(kind, index, input) {
     newIdCount = 0
     txScope = null
     txIndex = 0
-    defineValue(context, 'db', dbFor(kind))
+    if (kind === 'migrationStep') {
+        // A data step has `sql` only: no record API (it checks the current schema, which the migration does not have yet),
+        // no `db`, no `kv`, no `jobs.enqueue`.
+        defineValue(context, 'sql', stepSql)
+        defineValue(context, 'log', log)
+        defineValue(context, 'newId', newId)
+    } else {
+        defineValue(context, 'db', dbFor(kind))
+    }
     const value = await entry.run(context)
     const result = JSONStringify(value)
     let record = null

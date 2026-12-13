@@ -515,6 +515,7 @@ fn canonical(registration: &RawRegistration) -> String {
         RegistrationKind::After => "after",
         RegistrationKind::Job => "job",
         RegistrationKind::Cron => "cron",
+        RegistrationKind::MigrationStep => "migrationStep",
     };
     let text = |text: Option<&str>| text.map_or_else(|| "-".to_string(), |text| format!("{}:{text}", text.len()));
     let attempts = registration.attempts.map_or_else(|| "-".to_string(), |attempts| format!("{:016x}", attempts.to_bits()));

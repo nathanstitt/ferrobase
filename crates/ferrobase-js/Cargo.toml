@@ -15,6 +15,9 @@ thiserror.workspace = true
 rquickjs.workspace = true
 serde_json.workspace = true
 ferrobase-data = { path = "../ferrobase-data" }
+# The data step of a migration (`migration_step.rs`) implements `ferrobase_migrate::DataStep` on the migration connection.
+ferrobase-migrate = { path = "../ferrobase-migrate" }
+rusqlite.workspace = true
 # The current-thread runtime of each runtime thread (it drives the QuickJS job queue) and its mailbox.
 tokio.workspace = true
 # `crypto.getRandomValues` and `crypto.randomUUID` of server code. Cargo.lock pins the version.

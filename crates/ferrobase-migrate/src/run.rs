@@ -44,19 +44,109 @@ const LEDGER: &str = "CREATE TABLE IF NOT EXISTS _migrations (package TEXT NOT N
 /// The most foreign-key violations that an error lists.
 const MAX_VIOLATIONS: usize = 10;
 
-/// One migration file: its file name and its exact bytes.
+/// The end of the name of a data step file: `NNNN_<name>.data.ts` belongs to `NNNN_<name>.sql`.
+const DATA_STEP_SUFFIX: &str = ".data.ts";
+
+/// One migration file: its file name and its exact bytes, and the bytes of its data step when it has one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MigrationFile {
     /// The file name, such as `0001_init.sql`.
     pub name: String,
-    /// The bytes of the file. The checksum is taken of these.
+    /// The bytes of the file. The checksum is taken of these, and of the data step.
     pub bytes: Vec<u8>,
+    /// The bytes of the TypeScript data step beside the file (`0001_init.data.ts`), which a pool runs right after the
+    /// SQL; the checksum covers them (see [`file_checksum`]).
+    pub data: Option<Vec<u8>>,
 }
 
 impl MigrationFile {
-    /// A file with this name and these bytes.
+    /// A file with this name and these bytes, and no data step.
     pub fn new(name: impl Into<String>, bytes: impl Into<Vec<u8>>) -> MigrationFile {
-        MigrationFile { name: name.into(), bytes: bytes.into() }
+        MigrationFile { name: name.into(), bytes: bytes.into(), data: None }
+    }
+
+    /// The same file with the data step `data`.
+    #[must_use]
+    pub fn with_data(self, data: impl Into<Vec<u8>>) -> MigrationFile {
+        MigrationFile { data: Some(data.into()), ..self }
+    }
+
+    /// The name of the file of the data step: `0002_titles.sql` has `0002_titles.data.ts`.
+    #[must_use]
+    pub fn data_name(&self) -> String {
+        format!("{}{DATA_STEP_SUFFIX}", self.stem())
+    }
+
+    /// The name without `.sql`: the migration as a data step names it.
+    #[must_use]
+    pub fn stem(&self) -> &str {
+        self.name.strip_suffix(".sql").unwrap_or(&self.name)
+    }
+}
+
+/// The checksum that the ledger records for a file: the SHA-256 of its bytes; for a file with a data step, the SHA-256 of
+/// the SQL bytes, one 0 byte and the bytes of the data step. A change of either file is a change of the migration.
+#[must_use]
+pub fn file_checksum(file: &MigrationFile) -> String {
+    match &file.data {
+        None => checksum(&file.bytes),
+        Some(data) => {
+            let mut both = Vec::with_capacity(file.bytes.len() + 1 + data.len());
+            both.extend_from_slice(&file.bytes);
+            both.push(0);
+            both.extend_from_slice(data);
+            checksum(&both)
+        }
+    }
+}
+
+/// Which way a data step runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Direction {
+    /// `up`, right after the SQL of the migration.
+    Up,
+    /// `down`, right before the SQL down section of the migration.
+    Down,
+}
+
+impl Direction {
+    /// The name of the function of the step.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Direction::Up => "up",
+            Direction::Down => "down",
+        }
+    }
+}
+
+/// The runner of the data steps (ruling 2 of part 3b): it runs the `up` (or `down`) of the data step of
+/// `package`/`migration` on `conn`, inside the open migration transaction. `Err` is the message of the failure; the
+/// runner then rolls the whole start back.
+pub trait DataStep {
+    /// Runs the step. `migration` is the file name of the migration without `.sql`.
+    ///
+    /// # Errors
+    ///
+    /// The message of the failure of the step.
+    fn run(&mut self, conn: &Connection, package: &PackageName, migration: &str, direction: Direction) -> Result<(), String>;
+
+    /// True when the step of `package`/`migration` has a `down`. [`down_with`] asks before it runs anything, so that a
+    /// step with no `down` stops the reversal at its migration with nothing changed. A runner that cannot tell answers
+    /// true (the default), and its `run` then fails.
+    fn has_down(&self, _package: &PackageName, _migration: &str) -> bool {
+        true
+    }
+}
+
+/// A runner that runs no step: for the paths that read only the tables that the SQL of the migrations makes (the shape
+/// that `migrate generate` and `migrate check` compare), where a data step cannot change a table.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SkipDataSteps;
+
+impl DataStep for SkipDataSteps {
+    fn run(&mut self, _conn: &Connection, _package: &PackageName, _migration: &str, _direction: Direction) -> Result<(), String> {
+        Ok(())
     }
 }
 
@@ -70,29 +160,50 @@ pub struct PackageMigrations {
 }
 
 impl PackageMigrations {
-    /// Reads the `.sql` files of `dir`. A file that does not end in `.sql` is ignored; a missing
-    /// directory gives no files.
+    /// Reads the `.sql` files of `dir`, and the data step `NNNN_<name>.data.ts` beside each one that has it. A file that
+    /// ends in neither is ignored; a missing directory gives no files.
     ///
     /// # Errors
     ///
-    /// [`RunError::BadName`] for a `.sql` file whose name is not `NNNN_<name>.sql`, and an I/O error.
+    /// [`RunError::BadName`] for a `.sql` file whose name is not `NNNN_<name>.sql`, and for a `.data.ts` file that has no
+    /// `.sql` file of the same name; and an I/O error.
     pub fn from_dir(package: PackageName, dir: &Path) -> Result<PackageMigrations, RunError> {
         if !dir.exists() {
             return Ok(PackageMigrations { package, files: Vec::new() });
         }
         let read_dir = |source| RunError::ReadDir { dir: dir.to_path_buf(), source };
         let mut files = Vec::new();
+        // The data steps by the name of their SQL file: (the name of the step file, its bytes).
+        let mut steps: BTreeMap<String, (String, Vec<u8>)> = BTreeMap::new();
         for entry in std::fs::read_dir(dir).map_err(read_dir)? {
             let path = entry.map_err(read_dir)?.path();
             let name = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
-            if !name.ends_with(".sql") || !path.is_file() {
+            if !path.is_file() {
+                continue;
+            }
+            if let Some(stem) = name.strip_suffix(DATA_STEP_SUFFIX) {
+                let sql_name = format!("{stem}.sql");
+                if number_of(&sql_name).is_none() {
+                    return Err(RunError::BadName { package, file: name });
+                }
+                let bytes = std::fs::read(&path).map_err(|source| RunError::ReadFile { path: path.clone(), source })?;
+                steps.insert(sql_name, (name, bytes));
+                continue;
+            }
+            if !name.ends_with(".sql") {
                 continue;
             }
             if number_of(&name).is_none() {
                 return Err(RunError::BadName { package, file: name });
             }
             let bytes = std::fs::read(&path).map_err(|source| RunError::ReadFile { path: path.clone(), source })?;
-            files.push(MigrationFile { name, bytes });
+            files.push(MigrationFile { name, bytes, data: None });
+        }
+        for (sql_name, (step_name, bytes)) in steps {
+            match files.iter_mut().find(|file| file.name == sql_name) {
+                Some(file) => file.data = Some(bytes),
+                None => return Err(RunError::BadName { package, file: step_name }),
+            }
         }
         files.sort_by(|a, b| a.name.cmp(&b.name));
         Ok(PackageMigrations { package, files })
@@ -106,6 +217,8 @@ pub struct Applied {
     pub package: PackageName,
     /// The file name.
     pub name: String,
+    /// True when the migration has a data step (its writes are not stamped: the clients take new snapshots).
+    pub data_step: bool,
 }
 
 /// An applied migration as [`status`] reports it.
@@ -171,8 +284,10 @@ fn files_text(files: &[Applied]) -> String {
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum RunError {
-    /// A `.sql` file whose name is not `NNNN_<name>.sql`.
-    #[error("package {package}: the migration file {file} must be named NNNN_<name>.sql, with four digits and a name of a-z, 0-9 and _")]
+    /// A `.sql` file whose name is not `NNNN_<name>.sql`, or a `.data.ts` file with no `.sql` file of the same name.
+    #[error(
+        "package {package}: the migration file {file} must be named NNNN_<name>.sql, with four digits and a name of a-z, 0-9 and _ (a data step is NNNN_<name>.data.ts, beside the .sql file of the same name)"
+    )]
     BadName {
         /// The package.
         package: PackageName,
@@ -255,6 +370,34 @@ pub enum RunError {
         package: PackageName,
         /// The file name.
         file: String,
+    },
+    /// `up` or `down` with no runner of data steps, for a migration that has a data step.
+    #[error(
+        "package {package}: the migration {file} has a data step, and this path has no runner for data steps (they run when the server starts, and in `migrate down`); nothing was changed"
+    )]
+    NeedsDataStep {
+        /// The package.
+        package: PackageName,
+        /// The file name of the data step.
+        file: String,
+    },
+    /// `down` of a migration whose data step has no `down` function.
+    #[error("package {package}: the data step {file} has no `down` function, so its migration cannot be reversed; nothing was changed")]
+    NoDataDown {
+        /// The package.
+        package: PackageName,
+        /// The file name of the data step.
+        file: String,
+    },
+    /// A data step failed, ran past its limit or ran out of memory.
+    #[error("package {package}: the data step {file} failed: {message}")]
+    DataStep {
+        /// The package.
+        package: PackageName,
+        /// The file name of the data step.
+        file: String,
+        /// The message of the runner, with the mapped stack of a throw.
+        message: String,
     },
     /// `down` to a migration that is not applied.
     #[error("package {package}: no applied migration is named {target}")]
@@ -443,7 +586,7 @@ fn plan<'a>(migrations: &'a PackageMigrations, ledger: &BTreeMap<String, Vec<Led
         let Some(checked) = files.iter_mut().find(|checked| checked.file.name == row.name) else {
             return Err(RunError::AppliedMissing { package: package.clone(), file: row.name.clone() });
         };
-        if checksum(&checked.file.bytes) != row.checksum {
+        if file_checksum(checked.file) != row.checksum {
             return Err(RunError::ChangedChecksum { package: package.clone(), file: row.name.clone() });
         }
         checked.applied = true;
@@ -480,6 +623,31 @@ struct Work {
     name: String,
     checksum: String,
     statements: Vec<String>,
+    /// The file name of the data step of the migration, when it has one.
+    data_step: Option<String>,
+}
+
+impl Work {
+    fn applied(&self) -> Applied {
+        Applied { package: self.package.clone(), name: self.name.clone(), data_step: self.data_step.is_some() }
+    }
+
+    /// The name of the migration for a data step: the file name without `.sql`.
+    fn stem(&self) -> &str {
+        self.name.strip_suffix(".sql").unwrap_or(&self.name)
+    }
+
+    /// Runs the data step in `direction`, and maps its failure to the error that names the package and the file.
+    fn run_step(&self, conn: &Connection, steps: &mut dyn DataStep, direction: Direction) -> Result<(), RunError> {
+        let Some(file) = &self.data_step else {
+            return Ok(());
+        };
+        steps.run(conn, &self.package, self.stem(), direction).map_err(|message| RunError::DataStep {
+            package: self.package.clone(),
+            file: file.clone(),
+            message,
+        })
+    }
 }
 
 /// The names of the tables that core's files make, run alone in a scratch in-memory database. Empty
@@ -525,9 +693,15 @@ fn changed_core_table(before: &CoreShape, after: &CoreShape) -> Option<String> {
 /// Runs the statements of each file and records it in (or removes it from) the ledger, in one
 /// transaction with the foreign-key procedure. With `core_tables`, a package file that changes one of
 /// them fails the transaction.
-fn run_files(conn: &Connection, work: &[Work], record: bool, core_tables: &BTreeSet<String>) -> Result<(), RunError> {
+fn run_files(
+    conn: &Connection,
+    work: &[Work],
+    record: bool,
+    core_tables: &BTreeSet<String>,
+    steps: &mut dyn DataStep,
+) -> Result<(), RunError> {
     let applied_at = now_ms();
-    let files: Vec<Applied> = work.iter().map(|item| Applied { package: item.package.clone(), name: item.name.clone() }).collect();
+    let files: Vec<Applied> = work.iter().map(Work::applied).collect();
     in_migration_transaction(conn, &files, |conn| {
         conn.execute_batch(LEDGER).map_err(step("create the migration ledger"))?;
         // Taken before the first package file: core's files come first.
@@ -535,6 +709,10 @@ fn run_files(conn: &Connection, work: &[Work], record: bool, core_tables: &BTree
         for item in work {
             if !item.package.is_core() && !core_tables.is_empty() && core_before.is_none() {
                 core_before = Some(core_shape(conn, core_tables)?);
+            }
+            // The `down` of a data step runs before the SQL down section: it reads the columns that the section drops.
+            if !record {
+                item.run_step(conn, steps, Direction::Down)?;
             }
             for statement in &item.statements {
                 conn.execute_batch(statement).map_err(|source| RunError::Sql {
@@ -549,6 +727,7 @@ fn run_files(conn: &Connection, work: &[Work], record: bool, core_tables: &BTree
                 return Err(RunError::CoreTableChanged { package: item.package.clone(), file: item.name.clone(), table });
             }
             if record {
+                item.run_step(conn, steps, Direction::Up)?;
                 conn.execute(
                     "INSERT INTO _migrations (package, name, checksum, applied_at) VALUES (?1, ?2, ?3, ?4)",
                     rusqlite::params![item.package.as_str(), item.name, item.checksum, applied_at],
@@ -572,6 +751,21 @@ fn run_files(conn: &Connection, work: &[Work], record: bool, core_tables: &BTree
 /// the package and the file); a foreign-key violation; and a failure to turn foreign keys on again,
 /// after which the connection must not be used. On every error but the last, nothing is changed.
 pub fn up(conn: &mut Connection, packages: &[PackageMigrations]) -> Result<Vec<Applied>, RunError> {
+    up_inner(conn, packages, None)
+}
+
+/// As [`up`], with a runner of data steps: the `up` of the data step of a migration runs right after its SQL, on the same
+/// connection, in the same transaction. A failure of a step rolls everything back.
+///
+/// # Errors
+///
+/// Those of [`up`], and [`RunError::DataStep`].
+pub fn up_with(conn: &mut Connection, packages: &[PackageMigrations], steps: &mut dyn DataStep) -> Result<Vec<Applied>, RunError> {
+    up_inner(conn, packages, Some(steps))
+}
+
+/// `up` (no runner: a pending data step is refused) and `up_with`.
+fn up_inner(conn: &mut Connection, packages: &[PackageMigrations], steps: Option<&mut dyn DataStep>) -> Result<Vec<Applied>, RunError> {
     let started = Instant::now();
     let span =
         tracing::info_span!("migrate_up", packages = packages.len(), pending = tracing::field::Empty, duration_ms = tracing::field::Empty);
@@ -583,22 +777,33 @@ pub fn up(conn: &mut Connection, packages: &[PackageMigrations]) -> Result<Vec<A
             work.push(Work {
                 package: migrations.package.clone(),
                 name: checked.file.name.clone(),
-                checksum: checksum(&checked.file.bytes),
+                checksum: file_checksum(checked.file),
                 statements: parsed(&migrations.package, checked.file)?.up,
+                data_step: checked.file.data.as_ref().map(|_| checked.file.data_name()),
             });
         }
     }
     span.record("pending", work.len());
+    let mut skipped = SkipDataSteps;
+    let steps: &mut dyn DataStep = match steps {
+        Some(steps) => steps,
+        None => {
+            if let Some(Work { package, data_step: Some(file), .. }) = work.iter().find(|item| item.data_step.is_some()) {
+                return Err(RunError::NeedsDataStep { package: package.clone(), file: file.clone() });
+            }
+            &mut skipped
+        }
+    };
     if !work.is_empty() {
         let core_tables = if work.iter().any(|item| !item.package.is_core()) { core_tables(packages)? } else { BTreeSet::new() };
-        run_files(conn, &work, true, &core_tables)?;
+        run_files(conn, &work, true, &core_tables, steps)?;
     }
     for item in &work {
         tracing::debug!(package = %item.package, name = %item.name, "migration applied");
     }
     span.record("duration_ms", u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
     tracing::info!(applied = work.len(), "migrations applied");
-    Ok(work.into_iter().map(|item| Applied { package: item.package, name: item.name }).collect())
+    Ok(work.iter().map(Work::applied).collect())
 }
 
 /// Reverses the applied migrations of `package` that come after `to` (a file name, with or without
@@ -616,6 +821,30 @@ pub fn up(conn: &mut Connection, packages: &[PackageMigrations]) -> Result<Vec<A
 /// a foreign-key violation, and a failure to turn foreign keys on again. On every error but the last,
 /// nothing is changed.
 pub fn down(conn: &mut Connection, package: &PackageMigrations, to: Option<&str>) -> Result<Vec<Applied>, RunError> {
+    down_inner(conn, package, to, None)
+}
+
+/// As [`down`], with a runner of data steps: the `down` of the data step of a migration runs right before its SQL down
+/// section. A migration whose step has no `down` stops the reversal, before anything runs.
+///
+/// # Errors
+///
+/// Those of [`down`], [`RunError::NoDataDown`] and [`RunError::DataStep`].
+pub fn down_with(
+    conn: &mut Connection,
+    package: &PackageMigrations,
+    to: Option<&str>,
+    steps: &mut dyn DataStep,
+) -> Result<Vec<Applied>, RunError> {
+    down_inner(conn, package, to, Some(steps))
+}
+
+fn down_inner(
+    conn: &mut Connection,
+    package: &PackageMigrations,
+    to: Option<&str>,
+    steps: Option<&mut dyn DataStep>,
+) -> Result<Vec<Applied>, RunError> {
     let span = tracing::info_span!("migrate_down", package = %package.package);
     let _entered = span.enter();
     let ledger = read_ledger(conn)?;
@@ -636,13 +865,35 @@ pub fn down(conn: &mut Connection, package: &PackageMigrations, to: Option<&str>
         let statements = parsed(&package.package, checked.file)?
             .down
             .ok_or_else(|| RunError::NoDown { package: package.package.clone(), file: checked.file.name.clone() })?;
-        work.push(Work { package: package.package.clone(), name: checked.file.name.clone(), checksum: String::new(), statements });
+        let data_step = checked.file.data.as_ref().map(|_| checked.file.data_name());
+        if let Some(file) = &data_step {
+            let stem = checked.file.stem();
+            match &steps {
+                None => return Err(RunError::NeedsDataStep { package: package.package.clone(), file: file.clone() }),
+                Some(runner) if !runner.has_down(&package.package, stem) => {
+                    return Err(RunError::NoDataDown { package: package.package.clone(), file: file.clone() });
+                }
+                Some(_) => {}
+            }
+        }
+        work.push(Work {
+            package: package.package.clone(),
+            name: checked.file.name.clone(),
+            checksum: String::new(),
+            statements,
+            data_step,
+        });
     }
+    let mut skipped = SkipDataSteps;
+    let steps: &mut dyn DataStep = match steps {
+        Some(steps) => steps,
+        None => &mut skipped,
+    };
     if !work.is_empty() {
-        run_files(conn, &work, false, &BTreeSet::new())?;
+        run_files(conn, &work, false, &BTreeSet::new(), steps)?;
     }
     tracing::info!(reversed = work.len(), "migrations reversed");
-    Ok(work.into_iter().map(|item| Applied { package: item.package, name: item.name }).collect())
+    Ok(work.iter().map(Work::applied).collect())
 }
 
 /// The applied and pending migrations of each package, core first. A pure read: it creates no ledger.
@@ -666,7 +917,7 @@ pub fn status(conn: &Connection, packages: &[PackageMigrations]) -> Result<Vec<P
             .iter()
             .map(|row| {
                 let file = files.iter().find(|(_, file)| file.name == row.name);
-                let checksum_ok = file.is_some_and(|(_, file)| checksum(&file.bytes) == row.checksum);
+                let checksum_ok = file.is_some_and(|(_, file)| file_checksum(file) == row.checksum);
                 (number_of(&row.name), AppliedStatus { name: row.name.clone(), applied_at: row.applied_at, checksum_ok })
             })
             .collect();

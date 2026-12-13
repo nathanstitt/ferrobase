@@ -62,12 +62,17 @@ pub enum RegistrationKind {
     Job,
     /// `cron.schedule`.
     Cron,
+    /// The `up` or the `down` of a data step of a migration, which the entry of the build registers with the hidden
+    /// function `__registerMigrationStep` (`job` is `<package>/<file stem>`; `operation` is `up` or `down`).
+    MigrationStep,
 }
 
 impl RegistrationKind {
-    /// The kind of the name that `server_module.js` sends: `guard`, `before`, `beforeCommit`, `after`, `job` or `cron`.
+    /// The kind of the name that `server_module.js` sends: `guard`, `before`, `beforeCommit`, `after`, `job`, `cron` or
+    /// `migrationStep`.
     pub(crate) fn of_name(name: &str) -> Option<RegistrationKind> {
         match name {
+            "migrationStep" => Some(RegistrationKind::MigrationStep),
             "guard" => Some(RegistrationKind::Guard),
             "before" => Some(RegistrationKind::Before),
             "beforeCommit" => Some(RegistrationKind::BeforeCommit),
@@ -88,6 +93,7 @@ impl RegistrationKind {
             RegistrationKind::After => "hooks.after",
             RegistrationKind::Job => "jobs.define",
             RegistrationKind::Cron => "cron.schedule",
+            RegistrationKind::MigrationStep => "migration step",
         }
     }
 
@@ -143,6 +149,8 @@ pub struct Registration {
     pub attempts: Option<u32>,
     /// The schedule of a `cron.schedule` call.
     pub cron: Option<CronEntry>,
+    /// For a migration step: true for its `down`, false for its `up`. The key `<package>/<file stem>` is `job`.
+    pub step_down: bool,
     /// The index of the function in the runtime: the order of the call in the load.
     pub index: usize,
     /// "server/index.js:12:7", as QuickJS gives it; in the table of a pool, mapped through the source map of the
@@ -176,6 +184,8 @@ pub struct Registrations {
     pub jobs: BTreeMap<String, usize>,
     /// The schedules, by name.
     pub cron: BTreeMap<String, CronEntry>,
+    /// The data steps of migrations, by `<package>/<file stem>`: the index of the `up` and of the `down` (when it has one).
+    pub migration_steps: BTreeMap<String, (usize, Option<usize>)>,
 }
 
 impl Registrations {
@@ -206,13 +216,21 @@ impl Registrations {
             }
             _ => registration,
         });
-        let mut table =
-            Registrations { all: Vec::with_capacity(raw.len()), hooks: HookTable::default(), jobs: BTreeMap::new(), cron: BTreeMap::new() };
+        let mut table = Registrations {
+            all: Vec::with_capacity(raw.len()),
+            hooks: HookTable::default(),
+            jobs: BTreeMap::new(),
+            cron: BTreeMap::new(),
+            migration_steps: BTreeMap::new(),
+        };
         for (index, registration) in raw.into_iter().enumerate() {
             let checked = check_one(registration, index, schema)?;
             table.add(checked)?;
         }
         table.check_cron_jobs()?;
+        if let Some((key, _)) = table.migration_steps.iter().find(|(_, (up, _))| *up == usize::MAX) {
+            return Err(refuse(format!("the data step `{}` has a `down` and no `up`", shown(key)), ""));
+        }
         Ok(table)
     }
 
@@ -251,6 +269,18 @@ impl Registrations {
             (RegistrationKind::Job, _, _, Some(job)) => {
                 if self.jobs.insert(job.clone(), index).is_some() {
                     return Err(refuse(format!("jobs.define: the job `{job}` is defined twice"), &registration.position));
+                }
+            }
+            (RegistrationKind::MigrationStep, _, _, Some(key)) => {
+                let slot = self.migration_steps.entry(key.clone()).or_insert((usize::MAX, None));
+                let taken = if registration.step_down { slot.1.is_some() } else { slot.0 != usize::MAX };
+                if taken {
+                    return Err(refuse(format!("the data step `{}` is registered twice", shown(key)), &registration.position));
+                }
+                if registration.step_down {
+                    slot.1 = Some(index);
+                } else {
+                    slot.0 = index;
                 }
             }
             (RegistrationKind::Cron, _, _, _) if registration.cron.is_some() => {
@@ -298,10 +328,20 @@ fn job_name_ok(name: &str) -> bool {
 fn check_one(raw: RawRegistration, index: usize, schema: &Schema) -> Result<Registration, LoadError> {
     let function = raw.kind.function_name();
     let position = raw.position;
-    let mut checked =
-        Registration { kind: raw.kind, collection: None, operation: None, job: None, attempts: None, cron: None, index, position };
+    let mut checked = Registration {
+        kind: raw.kind,
+        collection: None,
+        operation: None,
+        job: None,
+        attempts: None,
+        cron: None,
+        step_down: false,
+        index,
+        position,
+    };
     if let Some(argument) = raw.too_long {
         let (name, limit) = match argument {
+            "job" if raw.kind == RegistrationKind::MigrationStep => ("data step key", MAX_ADDRESS_BYTES),
             "collection" => ("collection", MAX_ADDRESS_BYTES),
             "operation" => ("operation", MAX_OPERATION_BYTES),
             "name" => ("schedule name", MAX_JOB_NAME_BYTES),
@@ -310,6 +350,24 @@ fn check_one(raw: RawRegistration, index: usize, schema: &Schema) -> Result<Regi
             _ => ("job name", MAX_JOB_NAME_BYTES),
         };
         return Err(refuse(format!("{function}: the {name} is longer than {limit} bytes"), &checked.position));
+    }
+    if raw.kind == RegistrationKind::MigrationStep {
+        let Some(key) = raw.job.filter(|key| key.contains('/') && !key.chars().any(char::is_control)) else {
+            return Err(refuse(format!("{function}: the key is not `<package>/<file>`"), &checked.position));
+        };
+        checked.step_down = match raw.operation.as_deref() {
+            Some("up") => false,
+            Some("down") => true,
+            _ => return Err(refuse(format!("{function}: `{}` is not `up` or `down`", shown(&key)), &checked.position)),
+        };
+        if !raw.function {
+            return Err(refuse(
+                format!("{function}: the `{}` of the data step `{}` is not a function", checked_name(checked.step_down), shown(&key)),
+                &checked.position,
+            ));
+        }
+        checked.job = Some(key);
+        return Ok(checked);
     }
     if raw.kind == RegistrationKind::Cron {
         checked.cron = Some(check_cron(&raw.name, &raw.spec, &raw.job, &raw.payload, function, &checked.position)?);
@@ -376,6 +434,10 @@ fn check_one(raw: RawRegistration, index: usize, schema: &Schema) -> Result<Regi
     }
     checked.collection = Some(collection);
     Ok(checked)
+}
+
+fn checked_name(down: bool) -> &'static str {
+    if down { "down" } else { "up" }
 }
 
 /// The checks of a `cron.schedule` call, in the order of its arguments: the name, the schedule, the job, the payload.

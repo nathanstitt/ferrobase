@@ -1012,7 +1012,7 @@ async fn run(command: Command) -> anyhow::Result<Outcome> {
             }
             MigrateCommand::Check { app, package, json } => migrate::check(&app, package.as_deref(), json).await,
             MigrateCommand::Status { app, data, json } => migrate::status(&app, &data, json),
-            MigrateCommand::Down { app, data, package, to, json } => migrate::down(&app, &data, &package, &to, json),
+            MigrateCommand::Down { app, data, package, to, json } => migrate::down(&app, &data, &package, &to, json).await,
         },
         Command::Data { command: DataCommand::NewId { data, json } } => ferrobase::data_command::new_id(&data, json),
         Command::Data { command: DataCommand::Reindex { app, data, collection, check, json } } => {

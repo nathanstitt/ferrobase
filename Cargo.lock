@@ -1315,6 +1315,7 @@ dependencies = [
  "ed25519-dalek",
  "ferrobase-data",
  "ferrobase-js",
+ "ferrobase-migrate",
  "ferrobase-testlog",
  "futures-util",
  "getrandom 0.3.4",

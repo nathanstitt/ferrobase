@@ -1856,6 +1856,7 @@ Each limit is a flag of `serve`. A value that is not valid is refused at the sta
 | Guards of one op | 100 ms | `--guard-limit-ms` |
 | An `after` hook, or one run of a job | 10 s | `--call-limit-ms` |
 | One `db.transaction` | 1 s | `--transaction-limit-ms` |
+| One call of the data step of a migration (`up` or `down`) | 10 min | `--migration-step-limit-ms` |
 | Depth of hooks that write | 8 | `--hook-depth` |
 | Client writes that wait for a write runtime | 1,000 | `--runtime-queue-limit` |
 | Wait of a client write for a write runtime | 5 s | `--runtime-queue-wait-ms` |

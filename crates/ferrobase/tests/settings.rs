@@ -21,7 +21,7 @@ use serde_json::json;
 const MIB: usize = 1024 * 1024;
 
 /// The flags of server code of `serve`, in the order of the table of spec section 13.
-const FLAGS: [&str; 25] = [
+const FLAGS: [&str; 26] = [
     "--write-runtimes",
     "--shared-threads",
     "--runtime-memory-mb",
@@ -38,6 +38,7 @@ const FLAGS: [&str; 25] = [
     "--guard-limit-ms",
     "--call-limit-ms",
     "--transaction-limit-ms",
+    "--migration-step-limit-ms",
     "--hook-depth",
     "--runtime-queue-limit",
     "--runtime-queue-wait-ms",
@@ -97,6 +98,7 @@ fn the_defaults_are_those_of_the_spec() {
         guard_limit,
         call_limit,
         transaction_limit,
+        migration_step_limit,
         hook_depth,
         runtime_queue_limit,
         runtime_queue_wait,
@@ -123,6 +125,7 @@ fn the_defaults_are_those_of_the_spec() {
     assert_eq!(guard_limit, ms(100));
     assert_eq!(call_limit, ms(10_000));
     assert_eq!(transaction_limit, ms(1000));
+    assert_eq!(migration_step_limit, ms(600_000));
     assert_eq!(hook_depth, 8);
     assert_eq!(runtime_queue_limit, 1000);
     assert_eq!(runtime_queue_wait, ms(5000));
@@ -282,8 +285,8 @@ fn jobs_with_no_server_session_refuse_the_start() {
 #[test]
 fn each_flag_sets_its_field() {
     let values = [
-        "47", "5", "7", "9", "99", "11", "2", "13", "15", "17", "19", "21", "23", "25", "27", "29", "4", "31", "33", "35", "37", "39",
-        "41", "43", "45",
+        "47", "5", "7", "9", "99", "11", "2", "13", "15", "17", "19", "21", "23", "25", "27", "29", "61", "4", "31", "33", "35", "37",
+        "39", "41", "43", "45",
     ];
     let args: Vec<&str> = FLAGS.iter().zip(values).flat_map(|(flag, value)| [*flag, value]).collect();
     let settings = settings_of(&args);
@@ -305,6 +308,7 @@ fn each_flag_sets_its_field() {
         guard_limit: ms(25),
         call_limit: ms(27),
         transaction_limit: ms(29),
+        migration_step_limit: ms(61),
         hook_depth: 4,
         runtime_queue_limit: 31,
         runtime_queue_wait: ms(33),
@@ -341,6 +345,7 @@ fn each_flag_sets_its_field() {
         "--hook",
         "--before-commit",
         "--transaction",
+        "--migration-step",
         "--guard",
         "--call",
         "--after-hook",

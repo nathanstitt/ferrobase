@@ -1056,7 +1056,8 @@ impl State {
         };
         let collection = text("collection", MAX_ADDRESS_BYTES)?;
         let operation = text("operation", MAX_OPERATION_BYTES)?;
-        let job = text("job", MAX_JOB_NAME_BYTES)?;
+        // The key of a data step, `<package>/<file stem>`, is longer than a job name.
+        let job = text("job", if kind == RegistrationKind::MigrationStep { MAX_ADDRESS_BYTES } else { MAX_JOB_NAME_BYTES })?;
         let name = text("name", MAX_JOB_NAME_BYTES)?;
         let spec = text("spec", MAX_CRON_SPEC_BYTES)?;
         let payload = text("payload", ferrobase_data::MAX_JOB_PAYLOAD)?;

@@ -10,6 +10,7 @@ import {
     type BeforeDeleteContext,
     type BeforeUpdateContext,
     type Change,
+    type DataStep,
     type Db,
     type GuardCreateContext,
     type GuardDeleteContext,
@@ -204,3 +205,15 @@ jobs.define<{ step: number }>('import-step', async ({ payload }) => {
 }, { attempts: 3 })
 cron.schedule('nightly-import', '0 3 * * *', 'import-step', { payload: { step: 1 } })
 cron.schedule('weekday-notice', '*/15 9-17 * * mon-fri', 'send-notice')
+
+// A data step of a migration: `sql` only, with the package and the migration.
+export const step = {
+    async up({ sql, log: stepLog, newId, package: name, migration }) {
+        const rows = await sql<{ id: string }>`SELECT id FROM notes_notes WHERE title = ${name}`
+        for (const row of rows) await sql`UPDATE notes_notes SET title = ${newId()} WHERE id = ${row.id}`
+        stepLog.info('notes.step', 'ran', { migration, count: rows.length })
+    },
+    async down({ sql }) {
+        await sql`DELETE FROM notes_notes`
+    },
+} satisfies DataStep

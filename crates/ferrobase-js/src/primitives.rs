@@ -30,6 +30,9 @@ pub(crate) enum CallScope {
     },
     /// A `before` or `beforeCommit` hook: `ctx.db` goes to the lease loop, which serves it on the write's transaction.
     Hook,
+    /// The `up` or `down` of the data step of a migration: `ctx.sql` goes to the lease loop, which serves it on the
+    /// connection of the migration. The step has no record API, no transaction of its own and no `db`.
+    DataStep,
     /// A call on a shared thread, outside a transaction.
     Outside,
     /// The same call inside its `db.transaction`: a request on `tx` goes to the handle. The handle is shared with the
@@ -513,7 +516,13 @@ pub(crate) fn hook_request(scope: &CallScope, request: &str, schema: Option<&Sch
         (CallScope::Guard { .. }, _, Request::Data(_)) => {
             refuse(unavailable(name, "a guard reads as the user of the write; it can only get and find"))
         }
-        (CallScope::Hook, _, Request::Data(request)) => Ok(request),
+        (CallScope::DataStep, View::Global | View::Transaction, _) => {
+            refuse(unavailable(name, "a data step has only ctx.sql: db is not available (the migration has no record API)"))
+        }
+        (CallScope::DataStep, _, Request::Begin | Request::Commit | Request::Rollback) => {
+            refuse(unavailable(name, "a data step runs in the transaction of the migration: it cannot open or end one"))
+        }
+        (CallScope::Hook | CallScope::DataStep, _, Request::Data(request)) => Ok(request),
         (CallScope::Outside | CallScope::InTransaction { .. }, ..) => refuse(unavailable(name, "the request is not of a guard or a hook")),
     }
 }
@@ -566,8 +575,8 @@ async fn serve_parsed(scope: &mut CallScope, outside: &Outside, parsed: Parsed) 
     let (in_transaction, transaction_key) = match scope {
         CallScope::InTransaction { tx, key } => (Some(tx.clone()), key.clone()),
         CallScope::Outside => (None, None),
-        CallScope::Guard { .. } | CallScope::Hook => {
-            return Answer::Reply(TxReply::Failed(unavailable(&name, "a guard or a hook is served by its lease")));
+        CallScope::Guard { .. } | CallScope::Hook | CallScope::DataStep => {
+            return Answer::Reply(TxReply::Failed(unavailable(&name, "a guard, a hook or a data step is served by its lease")));
         }
     };
     // The writes of a job run that take a key (plan 2, Task 2B): a record write outside a transaction and the begin of

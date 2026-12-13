@@ -250,6 +250,36 @@ declare module 'ferrobase:server' {
         readonly db: Db
     }
 
+    /**
+     * The context of a data step of a migration. A step has `sql` only: no `db`, no `kv`, no `jobs.enqueue`, no
+     * `fetch`, no timers. The record API checks the current schema, which the migration does not have yet.
+     */
+    export interface DataStepContext {
+        /**
+         * One statement on the connection of the migration, in its one transaction, with foreign keys off. It writes as the
+         * SQL of the migration does: no change feed, no `_seq`, no `_version` raise. No DDL (the `.sql` file does that),
+         * no table of the server (`_` and `sqlite_`).
+         */
+        sql<R = Record<string, unknown>>(text: TemplateStringsArray, ...values: SqlValue[]): Promise<R[]>
+        readonly log: typeof log
+        newId(): string
+        /** The package of the migration, such as `notes`. */
+        readonly package: string
+        /** The file of the migration without `.sql`, such as `0002_titles`. */
+        readonly migration: string
+    }
+
+    /**
+     * The default export of `packages/<package>/migrations/NNNN_<name>.data.ts`: it runs right after the SQL of
+     * `NNNN_<name>.sql`, in the same transaction. A throw, a timeout (`--migration-step-limit-ms`) or an out of memory
+     * rolls the whole start back. `down` runs before the SQL down section in `migrate down`; with no `down`, the
+     * migration cannot be reversed.
+     */
+    export interface DataStep {
+        up(ctx: DataStepContext): Promise<void> | void
+        down?(ctx: DataStepContext): Promise<void> | void
+    }
+
     type Run<C> = (context: C) => void | Promise<void>
 
     /** The registration of hooks. It works only while the entry module loads. The collection alone gives `A`. */

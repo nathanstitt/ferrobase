@@ -9,9 +9,9 @@ use std::{
 };
 
 use anyhow::Context;
-use ferrobase_data::{Commit, Database, Durability, HookTimer, Options, Schema, SystemTimer, WriterPanicked};
-use ferrobase_js::{Bundle, Cron, Jobs, Pool, PoolSettings};
-use ferrobase_migrate::{PackageMigrations, ShapeCheckError, ShapeMismatch, check_shape, up};
+use ferrobase_data::{Commit, Database, Durability, HookTimer, Options, Schema, SystemTimer, WriterPanicked, replace_database_id};
+use ferrobase_js::{Bundle, Cron, Jobs, Pool, PoolDataSteps, PoolSettings};
+use ferrobase_migrate::{PackageMigrations, ShapeCheckError, ShapeMismatch, check_shape, file_checksum, up_with};
 use ferrobase_sync::{
     limits::{HubConfig, Limits},
     server::{CLOSE_GOING_AWAY, CLOSE_SERVICE_RESTART, Hub},
@@ -86,11 +86,11 @@ impl BackendInputs {
     }
 }
 
-/// Each migration file as (package, name, bytes), sorted.
-fn migration_files(migrations: &[PackageMigrations]) -> Vec<(String, &str, &[u8])> {
-    let mut files: Vec<(String, &str, &[u8])> = migrations
+/// Each migration file as (package, name, checksum), sorted. The checksum covers the data step of the file too.
+fn migration_files(migrations: &[PackageMigrations]) -> Vec<(String, &str, String)> {
+    let mut files: Vec<(String, &str, String)> = migrations
         .iter()
-        .flat_map(|package| package.files.iter().map(|file| (package.package.to_string(), file.name.as_str(), file.bytes.as_slice())))
+        .flat_map(|package| package.files.iter().map(|file| (package.package.to_string(), file.name.as_str(), file_checksum(file))))
         .collect();
     files.sort_unstable();
     files
@@ -295,6 +295,8 @@ pub(crate) struct OpenedBackend {
     pub(crate) pool: Arc<Pool>,
     db_dir: PathBuf,
     jobs: ferrobase_js::JobSettings,
+    /// `--migration-step-limit-ms`.
+    step_limit: Duration,
 }
 
 /// Starts the pool of the server code `bundle` with `settings` and the timer of its limits, on the blocking pool: each
@@ -366,7 +368,7 @@ pub(crate) fn open_backend(
         .with_context(|| format!("cannot open the database in {}", db_dir.display()))
         .map_err(StartFailure::Unchanged)?;
     tracing::info!(db = %db_dir.display(), "database open");
-    Ok(OpenedBackend { hub, database: Arc::new(database), pool, db_dir, jobs })
+    Ok(OpenedBackend { hub, database: Arc::new(database), pool, db_dir, jobs, step_limit: server_code.migration_step_limit })
 }
 
 /// The last steps of a start: migrate, compare, add the dev users, read the schema version, attach the hub and the pool
@@ -377,8 +379,9 @@ pub(crate) fn open_backend(
 ///
 /// [`StartFailure`], by what the database is now.
 pub(crate) fn finish_backend(opened: OpenedBackend, inputs: &BackendInputs, dev_users: &[DevUser]) -> Result<Backend, StartFailure> {
-    let OpenedBackend { hub, database, pool, db_dir, jobs } = opened;
-    let started = after_open(inputs, &database, &db_dir, dev_users).and_then(|(schema_version, ledger, seq)| {
+    let OpenedBackend { hub, database, pool, db_dir, jobs, step_limit } = opened;
+    let steps = PoolDataSteps { pool: pool.clone(), limit: step_limit };
+    let started = after_open(inputs, &database, &db_dir, dev_users, steps).and_then(|(schema_version, ledger, seq)| {
         hub.attach(database.clone(), schema_version.clone());
         pool.attach(database.clone());
         hub.attach_server_code(pool.clone());
@@ -410,13 +413,23 @@ fn after_open(
     database: &Database,
     db_dir: &Path,
     dev_users: &[DevUser],
+    mut steps: PoolDataSteps,
 ) -> Result<(String, Ledger, u64), StartFailure> {
     let app = &inputs.app;
     // No client is connected yet: `with_writer` runs these with change capture off. The migrations run in one
-    // transaction: a failure leaves the database as it was.
+    // transaction: a failure leaves the database as it was. A data step writes with no `_seq` stamp, so a start that ran
+    // one gives the database a new id before it accepts a client: each client takes new snapshots (ruling 2). The id is
+    // written right after the commit of the migrations, by the same writer, before anything else reads the database.
     let migrations = inputs.migrations.clone();
     database
-        .with_writer(move |conn| up(conn, &migrations))
+        .with_writer(move |conn| {
+            let applied = up_with(conn, &migrations, &mut steps).map_err(anyhow::Error::from)?;
+            if applied.iter().any(|migration| migration.data_step) {
+                let (old, new) = replace_database_id(conn).context("the database id was not replaced after a data step")?;
+                tracing::info!(event = "database_id_replaced", old, new, "a data step ran: clients take new snapshots");
+            }
+            Ok::<_, anyhow::Error>(applied)
+        })
         .context("the migrations did not run")
         .map_err(StartFailure::Unchanged)?
         .with_context(|| format!("the migrations of the database in {} failed", db_dir.display()))

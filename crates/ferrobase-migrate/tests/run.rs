@@ -871,3 +871,45 @@ fn after_up_through_the_writer_foreign_keys_are_on_and_a_delete_cascades() {
     db.write(&user, vec![Op::Delete { collection: parents, id: test_id("p1").into() }]).expect("delete");
     assert!(db.query(&user, &kids, None).expect("query").rows.is_empty(), "the kid is deleted by the cascade");
 }
+
+/// A migration directory of the package `notes`: `0001_init.sql`, and `0002_title.sql` with the data step
+/// `0002_title.data.ts`.
+fn directory_with_a_data_step() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().expect("dir");
+    std::fs::write(dir.path().join("0001_init.sql"), &notes_file().bytes).expect("write");
+    let second =
+        file("0002_title.sql", "ALTER TABLE notes_notes ADD COLUMN title TEXT;", Some("ALTER TABLE notes_notes DROP COLUMN title;"));
+    std::fs::write(dir.path().join("0002_title.sql"), &second.bytes).expect("write");
+    std::fs::write(dir.path().join("0002_title.data.ts"), "export default { up() {} }\n").expect("write");
+    dir
+}
+
+/// D9: `up` has no runner of data steps, so it refuses a pending migration that has one, before anything runs: a path
+/// with no pool never skips a step.
+#[test]
+fn up_without_a_runner_refuses_a_pending_data_step() {
+    let dir = directory_with_a_data_step();
+    let loaded = PackageMigrations::from_dir(notes_package(), dir.path()).expect("load");
+    let mut conn = open();
+    let error = up(&mut conn, &[core(vec![users_file()]), loaded]).expect_err("a pending data step is refused");
+    assert!(format!("{error:?}").starts_with("NeedsDataStep"), "{error:?}");
+    for needle in ["notes", "0002_title.data.ts"] {
+        assert!(chain(&error).contains(needle), "missing {needle:?} in {error}");
+    }
+    assert!(ledger(&conn).is_empty(), "nothing ran, not even the files before the step");
+}
+
+/// `from_dir` reads `NNNN_<name>.data.ts` beside its SQL file, and refuses one with no SQL file of the same stem.
+#[test]
+fn from_dir_reads_the_data_step_beside_its_sql_file_and_refuses_one_with_no_sql_file() {
+    let dir = directory_with_a_data_step();
+    let loaded = PackageMigrations::from_dir(notes_package(), dir.path()).expect("load");
+    assert_eq!(loaded.files.len(), 2, "the data step is not a file of its own");
+    assert_eq!(loaded.files[0].data, None);
+    assert_eq!(loaded.files[1].data.as_deref(), Some(b"export default { up() {} }\n".as_slice()));
+
+    std::fs::write(dir.path().join("0003_lonely.data.ts"), "export default { up() {} }\n").expect("write");
+    let error = PackageMigrations::from_dir(notes_package(), dir.path()).expect_err("no sql file");
+    assert!(matches!(error, RunError::BadName { .. }), "{error:?}");
+    assert!(chain(&error).contains("0003_lonely.data.ts") && chain(&error).contains("notes"), "{error}");
+}

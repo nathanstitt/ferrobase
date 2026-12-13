@@ -736,6 +736,24 @@ pub(crate) fn run_raw(
     prepare_raw(conn, text, params, end, timer, None)?.run(capture)
 }
 
+/// One statement of server code on `conn` under the raw layer of the authorizer (no DDL, no `_` table, no `PRAGMA`),
+/// with no change capture, no `_seq` stamp and no `_version` raise: a data step of a migration writes as the migration
+/// SQL does, and the clients take new snapshots after it. The statement is not in a savepoint of its own: the migration
+/// transaction holds it.
+///
+/// The statement has a far deadline on the real clock: the time of a data step is the limit of its whole call, which the
+/// caller of the step keeps (a statement that runs past it is not stopped by this function).
+///
+/// # Errors
+///
+/// The refusals of `prepare_raw` (`forbidden_sql`, and the others of the raw layer) and the failures of `Prepared::run`.
+pub fn run_unstamped(conn: &Connection, text: &str, values: &[SqlValue]) -> Result<Vec<SqlRow>, DbError> {
+    const FAR: std::time::Duration = std::time::Duration::from_secs(7 * 24 * 3600);
+    let timer: Arc<dyn HookTimer> = Arc::new(crate::database::SystemTimer);
+    let end = Deadline::after(timer.as_ref(), FAR, Limit::DbTransaction);
+    run_raw(conn, text, values, end, &timer, None).map_err(RawFailure::into_db_error)
+}
+
 /// A raw statement on the writer's open transaction, in a savepoint: the changes of a refused or failed statement
 /// are undone and the capture forgets them, so the transaction goes on. After the statement each row that it left
 /// in a collection must be one that the change feed can send (`check_new_rows`). A fatal error runs no statement

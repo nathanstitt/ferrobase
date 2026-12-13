@@ -34,6 +34,7 @@ mod error;
 mod fetch;
 mod jobs;
 mod lease;
+mod migration_step;
 mod pool;
 mod primitives;
 mod pure;
@@ -57,6 +58,7 @@ pub use egress::EgressSettings;
 pub use error::LoadError;
 pub use jobs::{JobSettings, Jobs};
 pub use lease::Lease;
+pub use migration_step::PoolDataSteps;
 #[cfg(feature = "test-support")]
 pub use pool::OutgoingEvent;
 pub use pool::{Pool, PoolCounts, PoolError, PoolSettings, SessionFor, WAIT_GUARD, default_server_sessions};
