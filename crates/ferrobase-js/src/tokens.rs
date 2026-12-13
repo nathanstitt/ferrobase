@@ -99,19 +99,27 @@ impl TokenKey for FileTokenKey {
 }
 
 /// Makes the key file with 32 random bytes and mode 0600, and gives the bytes. `AlreadyExists` when the file is there.
+///
+/// The bytes go to a temporary file of the same directory and are synced; a hard link then gives them the final name, and
+/// it fails with `AlreadyExists` when another start was first. So the key file is never visible in part: a crash leaves
+/// no short key file, and a start that loses the race reads a whole file.
 fn create_new(path: &Path) -> io::Result<Zeroizing<[u8; 32]>> {
+    let mut root = Zeroizing::new([0_u8; 32]);
+    getrandom::fill(&mut root[..]).map_err(io::Error::from)?;
+    let mut suffix = [0_u8; 8];
+    getrandom::fill(&mut suffix).map_err(io::Error::from)?;
+    let temporary = path.with_extension(format!("{}.tmp", data_encoding::HEXLOWER.encode(&suffix)));
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    let mut file = options.open(path)?;
-    let mut root = Zeroizing::new([0_u8; 32]);
-    let written =
-        getrandom::fill(&mut root[..]).map_err(io::Error::from).and_then(|()| file.write_all(&root[..])).and_then(|()| file.sync_all());
-    if let Err(error) = written {
-        // A part of a key is not a key: the next start must make a new one.
-        let _ = std::fs::remove_file(path);
-        return Err(error);
+    let mut file = options.open(&temporary)?;
+    let placed = file.write_all(&root[..]).and_then(|()| file.sync_all()).and_then(|()| std::fs::hard_link(&temporary, path));
+    let _ = std::fs::remove_file(&temporary);
+    placed?;
+    // The name is in the directory only after the directory is synced.
+    if let Some(directory) = path.parent().filter(|directory| !directory.as_os_str().is_empty()) {
+        std::fs::File::open(directory).and_then(|directory| directory.sync_all())?;
     }
     Ok(root)
 }
@@ -124,6 +132,15 @@ fn read_existing(path: &Path) -> io::Result<Zeroizing<[u8; 32]>> {
     }
     let mut file = std::fs::File::open(path)?;
     let metadata = file.metadata()?;
+    // The name was a plain file when it was checked: the file that is open must be that file, not a link put there since.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let named = std::fs::symlink_metadata(path)?;
+        if (named.dev(), named.ino()) != (metadata.dev(), metadata.ino()) || !named.file_type().is_file() {
+            return Err(refuse(io::ErrorKind::PermissionDenied, "the key file changed while it was read"));
+        }
+    }
     #[cfg(unix)]
     if std::os::unix::fs::PermissionsExt::mode(&metadata.permissions()) & 0o077 != 0 {
         return Err(refuse(io::ErrorKind::PermissionDenied, "the key file can be read by another user: set its mode to 0600"));
@@ -299,7 +316,13 @@ pub(crate) fn sign(key: &dyn TokenKey, package: &str, request: &SignRequest<'_>,
     );
     let payload = BASE64URL_NOPAD.encode(payload.as_bytes());
     let mac = key.token_mac(&[TOKEN_FORM, package.as_bytes(), payload.as_bytes()]);
-    Ok(format!("{TOKEN_HEAD}.{payload}.{}", BASE64URL_NOPAD.encode(&mac)))
+    let token = format!("{TOKEN_HEAD}.{payload}.{}", BASE64URL_NOPAD.encode(&mac));
+    // `verify` refuses a longer text, so a longer token could never work. The escapes of a subject or of the data can
+    // make a token longer than its inputs say.
+    if token.len() > MAX_TOKEN_BYTES {
+        return Err(malformed(&format!("the token would be {} bytes; the most is {MAX_TOKEN_BYTES}", token.len())));
+    }
+    Ok(token)
 }
 
 /// Checks `text` as a token of `purpose` at `now_ms`: the shape, the MAC, the payload, the purpose and then the expiry.

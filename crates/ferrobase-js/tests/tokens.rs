@@ -213,6 +213,15 @@ fn parts(token: &str) -> Vec<String> {
     token.split('.').map(str::to_string).collect()
 }
 
+/// `mac` with its last character changed in its two spare bits only (`bits` 1 to 3): the same bytes in another text.
+fn spare_bits(mac: &str, bits: usize) -> String {
+    const ALPHABET: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let last = mac.chars().last().unwrap();
+    let at = ALPHABET.find(last).unwrap();
+    let changed = ALPHABET.chars().nth(at ^ bits).unwrap();
+    format!("{}{changed}", &mac[..mac.len() - 1])
+}
+
 /// The code that differs from `code` in its first digit.
 fn other_than(code: &str) -> String {
     let first = if code.starts_with('0') { '1' } else { '0' };
@@ -298,6 +307,11 @@ fn a_token_of_another_purpose_or_with_one_changed_byte_is_invalid_token() {
         (format!("{head}.{other_purpose}.{mac}"), "admin"),
         (format!("{head}.{later}.{mac}"), "login"),
         (format!("{head}.{payload}.{mac}.extra"), "login"),
+        // The MAC must be canonical base64url: spare bits that are set, and padding, are refused.
+        (format!("{head}.{payload}.{}", spare_bits(&mac, 1)), "login"),
+        (format!("{head}.{payload}.{}", spare_bits(&mac, 2)), "login"),
+        (format!("{head}.{payload}.{}", spare_bits(&mac, 3)), "login"),
+        (format!("{head}.{payload}.{mac}="), "login"),
         (format!("{head}.{payload}"), "login"),
         (String::new(), "login"),
         (".".to_string(), "login"),
@@ -713,7 +727,6 @@ fn the_limits_are_a_type_error_and_a_code_is_never_issued_for_a_bad_option() {
             out.noOptions = await name(() => tokens.sign())
             out.verifyNoPurpose = await name(() => tokens.verify('fb1.a.b', {}))
             out.verifyNoOptions = await name(() => tokens.verify('fb1.a.b'))
-            out.verifyNotText = await name(() => tokens.verify(5, { purpose: 'login' }))
             out.digitsLow = await name(issue({ digits: 5 }))
             out.digitsHigh = await name(issue({ digits: 11 }))
             out.digitsFraction = await name(issue({ digits: 6.5 }))
@@ -721,7 +734,6 @@ fn the_limits_are_a_type_error_and_a_code_is_never_issued_for_a_bad_option() {
             out.codeTtlLow = await name(issue({ ttl: 999 }))
             out.codeTtlHigh = await name(issue({ ttl: 3600001 }))
             out.codeTtlMax = await name(issue({ ttl: 3600000 }))
-            out.redeemNoCode = await name(() => codes.redeem({ id: '01JKKEYSTEST00000000000000', purpose: 'login' }))
             // An option on a prototype is no option.
             Object.prototype.ttl = 60000
             out.inherited = await name(() => tokens.sign({ purpose: 'login', subject: 'u' }))
@@ -746,13 +758,11 @@ fn the_limits_are_a_type_error_and_a_code_is_never_issued_for_a_bad_option() {
         "noOptions",
         "verifyNoPurpose",
         "verifyNoOptions",
-        "verifyNotText",
         "digitsLow",
         "digitsHigh",
         "digitsFraction",
         "codeTtlLow",
         "codeTtlHigh",
-        "redeemNoCode",
         "inherited",
     ];
     let good = ["purposeMax", "purposeChars", "subjectMax", "dataMax", "ttlMin", "ttlMax", "digitsMax", "codeTtlMax"];
@@ -763,6 +773,103 @@ fn the_limits_are_a_type_error_and_a_code_is_never_issued_for_a_bad_option() {
         assert_eq!(out[name], "worked", "{name}: {out}");
     }
     assert_eq!(server.code_rows().len(), 2, "only the two good codes of the limits are stored");
+}
+
+/// Review I1: a value that is not text (a missing header or query value reads as `null`) is a client fault.
+#[test]
+fn a_value_that_is_not_text_is_invalid_token_or_invalid_code_and_changes_no_row() {
+    let server = server(
+        r"
+        const attempt = async (call) => {
+            try { await call(); return 'worked' } catch (error) { return `${error.name}|${error.code}|${error.message}` }
+        }
+        jobs.define('j', async () => {
+            const issued = await codes.issue({ purpose: 'login', subject: 'u', ttl: 60000 })
+            const out = { verify: [], redeem: [] }
+            for (const text of [null, undefined, 42, {}, ['a']]) {
+                out.verify.push(await attempt(() => tokens.verify(text, { purpose: 'login' })))
+            }
+            for (const [id, code] of [[null, issued.code], [issued.id, null], [issued.id, 123456], [undefined, undefined], [{}, []]]) {
+                out.redeem.push(await attempt(() => codes.redeem({ id, code, purpose: 'login' })))
+            }
+            return out
+        })
+        ",
+    );
+    let out = server.run("j", &json!({}));
+    for answer in out["verify"].as_array().unwrap() {
+        assert_eq!(answer, "FerrobaseError|invalid_token|the token is not valid");
+    }
+    for answer in out["redeem"].as_array().unwrap() {
+        assert_eq!(answer, "FerrobaseError|invalid_code|the code is not valid");
+    }
+    let rows = server.code_rows();
+    assert_eq!(rows.len(), 1);
+    assert_eq!((rows[0].tries, rows[0].used_at), (0, None), "no try is counted for a value that is not text");
+}
+
+/// Review I1: a public route that passes a missing header answers 401 or 400 and logs no error.
+#[test]
+fn a_route_that_passes_a_missing_header_answers_401_or_400_with_no_error_line() {
+    let server = server(
+        r"
+        routes.get('/confirm', async (request) => {
+            await tokens.verify(request.headers.get('x-token'), { purpose: 'login' })
+            return new Response('ok')
+        }, { public: true })
+        routes.get('/redeem', async (request) => {
+            await codes.redeem({ id: request.headers.get('x-id'), code: request.headers.get('x-code'), purpose: 'login' })
+            return new Response('ok')
+        }, { public: true })
+        ",
+    );
+    for (path, status, code) in [("/confirm", 401, "invalid_token"), ("/redeem", 400, "invalid_code")] {
+        let answer = server.route(server.request("GET", path));
+        let (got_status, got_code) = server.runtime.block_on(async move {
+            match tokio::time::timeout(HANG_GUARD, answer).await.expect("a route did not answer").unwrap() {
+                RouteResponse::Error { status, code, .. } => (status, code),
+                RouteResponse::Head { status, .. } => (status, String::new()),
+            }
+        });
+        assert_eq!((got_status, got_code.as_str()), (status, code), "{path}");
+    }
+    let log = server.events.captured();
+    let errors: Vec<_> = log.events.iter().filter(|event| event.level == tracing::Level::ERROR).collect();
+    assert!(errors.is_empty(), "a client fault is no error line: {errors:?}");
+}
+
+/// Review m1: a token that `verify` would refuse for its length is not made. The escapes of a control character make a
+/// subject six times as long in the payload.
+#[test]
+fn sign_refuses_a_token_longer_than_4_kib_and_each_token_it_makes_verifies() {
+    let server = server(
+        r"
+        jobs.define('j', async () => {
+            const data = 'x'.repeat(2040)
+            const out = { made: 0, refusedAt: null, message: null, unverified: [] }
+            for (let n = 1; n <= 256; n += 1) {
+                let token
+                try {
+                    token = await tokens.sign({ purpose: 'login', subject: '\u0001'.repeat(n), data, ttl: 60000 })
+                } catch (error) {
+                    out.refusedAt = n
+                    out.message = `${error.code}|${error.message}`
+                    break
+                }
+                out.made += 1
+                if (token.length > 4096) out.unverified.push(n)
+                try { await tokens.verify(token, { purpose: 'login' }) } catch { out.unverified.push(n) }
+            }
+            return out
+        })
+        ",
+    );
+    let out = server.run("j", &json!({}));
+    assert!(out["refusedAt"].is_number(), "256 control characters and 2040 bytes of data are over the limit: {out}");
+    assert!(out["made"].as_i64().unwrap() > 10, "the shorter subjects are made: {out}");
+    assert_eq!(out["unverified"], json!([]), "each token that is made is at most 4096 bytes and verifies: {out}");
+    let message = out["message"].as_str().unwrap();
+    assert!(message.contains("4096") && message.starts_with("server_error|"), "{message}");
 }
 
 /// T6 (Review Focus 5).

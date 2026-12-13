@@ -685,10 +685,10 @@ async function tokenSign(options) {
  */
 async function tokenVerify(text, options) {
     const name = 'tokens.verify'
-    if (typeof text !== 'string') throw typeError(name, 'the token must be a string')
     secretOptions(name, options)
     const purpose = secretPurpose(name, options)
-    if (utf8Bytes(text) > MAX_TOKEN_BYTES || StringToWellFormed(text) !== text) throw new FerrobaseError('invalid_token', INVALID_TOKEN)
+    // A header or query value that is missing reads as `null`: that is a bad token from the client, not a fault of the app.
+    if (typeof text !== 'string' || utf8Bytes(text) > MAX_TOKEN_BYTES || StringToWellFormed(text) !== text) throw new FerrobaseError('invalid_token', INVALID_TOKEN)
     const answer = await ask(secretRequest(name, 'token.verify', { text, purpose }))
     return { subject: answer.subject, data: answer.data, expiresAt: answer.expiresAt }
 }
@@ -719,8 +719,8 @@ async function codeRedeem(options) {
     const purpose = secretPurpose(name, options)
     const id = ownOption(name, options, 'id')
     const code = ownOption(name, options, 'code')
-    if (typeof id !== 'string') throw typeError(name, 'the id must be a string')
-    if (typeof code !== 'string') throw typeError(name, 'the code must be a string')
+    // A missing query value reads as `null`: that is a bad code from the client, not a fault of the app.
+    if (typeof id !== 'string' || typeof code !== 'string') throw new FerrobaseError('invalid_code', INVALID_CODE)
     const shaped = code.length >= MIN_CODE_DIGITS && code.length <= MAX_CODE_DIGITS && RegExpTest(CODE_DIGITS, code)
     if (!shaped || id.length > MAX_CODE_ID_BYTES || StringToWellFormed(id) !== id) throw new FerrobaseError('invalid_code', INVALID_CODE)
     return (await ask(secretRequest(name, 'code.redeem', { id, code, purpose }))).subject
