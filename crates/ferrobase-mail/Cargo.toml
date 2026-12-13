@@ -1,0 +1,27 @@
+[package]
+name = "ferrobase-mail"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[features]
+# The SMTP sink for tests (Task 3 of part 1e-3). Empty until then.
+test-support = []
+
+[dependencies]
+minijinja.workspace = true
+lettre.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+tokio.workspace = true
+zeroize.workspace = true
+getrandom.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true
