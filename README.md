@@ -2045,7 +2045,9 @@ Each key is a deployment value (see "Configuration"). A key has no flag.
 | `mail.smtp.pool` | 2 | 1 to 64 | The most connections open at one time |
 | `mail.sendsPerMinute` | 60 | 1 to 10 000 | The most `mail.send` calls in one minute |
 
-An address is ASCII only. A host name with other letters must be written as punycode (`xn--…`).
+An address is ASCII only. A host name with other letters must be written as punycode (`xn--…`). Auth uses the same rule: a sign-up, an invite, an email change or a created user with a non-ASCII local part (`josé@example.test`) or a label of more than 63 bytes is refused with `invalid_email`.
+
+**Commands on a stopped server.** `ferrobase auth` operations that send mail (`reset-mfa`, `invite --send-mail` and the others), when the server is stopped, never send it. They write the mail to `captured-mail.jsonl` with the default templates, also when `mail.transport` is `smtp` and also when the app replaces a template. To send the mail, use the running server.
 
 ```toml
 [mail]
@@ -2139,7 +2141,7 @@ export async function welcome(address: string, name: string): Promise<void> {
 - The answer is `{ transport, code }`. `transport` is `smtp` or `capture`. `code` is the SMTP code of the answer, or null when the transport has none.
 - Server code cannot use the name of a template of auth: `template: 'reset'` is refused, so a forged link cannot go out in a mail of auth. This does not stop server code from writing a mail that looks like a mail of auth with `subject` and `text`. Server code is trusted: it can send any text from `mail.from`.
 - A call throws `unavailable_here` while the module loads, in a guard, in a hook, in a migration step and in `db.transaction`, because it waits on the network.
-- `mail.sendsPerMinute` limits the calls of the whole server in a fixed window of one minute. A call counts when it starts, also when it fails. The mail of auth is not counted.
+- `mail.sendsPerMinute` limits the calls of the whole server in a fixed window of one minute. A call counts when it starts, also when it fails. The mail of auth is not counted. The window is in memory: each start of `serve` and each restart of the `ferrobase dev` backend begins a new window.
 
 | Code | When |
 |---|---|
