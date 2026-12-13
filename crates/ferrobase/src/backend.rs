@@ -279,8 +279,8 @@ impl Backend {
         auth.close_mail();
         drop(auth);
         // This is one holder of the files service. The pool (`files` of server code) keeps one until its drop below, and the
-        // file router and the trim of `serve` and `dev` hold it too (the trim only weakly: it ends at its next hour). None
-        // of them stops the database: `database.shutdown()` below does not wait for the count of its holders.
+        // file router of `serve` and `dev` holds it too; the trim task has ended before this stop (its `TrimGuard` aborts
+        // it). None of them stops the database: `database.shutdown()` below does not wait for the count of its holders.
         drop(files);
         // No connection is left; the hub gives the pool back, so that the drop below is its last.
         hub.attach_server_code(Arc::new(ferrobase_data::NoServerCode));
