@@ -353,9 +353,10 @@ fn cancelling_a_stream_with_a_read_in_flight_ends_the_read() {
     assert_eq!(events.named("floating_promise").len(), 0, "{:?}", events.all());
 }
 
-/// B4: the JS writes 10 chunks to a stream that Rust takes. The channel holds 4 chunks: the fifth write waits until the
-/// test reads the first (the request of the fifth write is seen before its answer: the JS does not read its source
-/// again, `mark:pull6`, until the fifth write is answered).
+/// B4: the JS writes 10 chunks to a stream that Rust takes, then the end. The channel holds 4 chunks. The sink has one
+/// write in flight, so the request of a write is in the log after the answer of the write before it. The test holds
+/// the reader: when it took `k` chunks and the request of write `k + 5` is there, exactly `k + 4` writes are answered
+/// (write `k + 5` waits for a place). The end takes no place: it is answered while 4 chunks wait in the channel.
 #[test]
 fn an_outgoing_stream_writes_with_back_pressure() {
     let server = server(
@@ -377,33 +378,24 @@ fn an_outgoing_stream_writes_with_back_pressure() {
     );
     let runtime = tokio_runtime();
     let job = server.job(&runtime, "pipe");
-    server.pool.wait_for_requests_containing_for_tests(r#""op":"body.write""#, 5);
+    let answered = || server.pool.requests_for_tests().iter().filter(|seen| *seen == "answer:body.write").count();
     let mut chunks = Vec::new();
-    for _ in 0..10 {
-        // The note comes before the read, so a write that the log shows answered after k notes had k chunks to take.
-        server.pool.note_for_tests("test:read");
+    for taken in 0..6 {
+        server.pool.wait_for_requests_containing_for_tests(r#""op":"body.write""#, taken + 5);
+        assert_eq!(answered(), taken + 4, "{taken} chunks taken: {:?}", server.pool.requests_for_tests());
+        let OutgoingEvent::Chunk(chunk) = server.pool.outgoing_event_for_tests() else { panic!("a chunk") };
+        chunks.push(chunk);
+    }
+    // The eleventh request is the end. The job ends while chunks 7 to 10 wait in the channel.
+    server.pool.wait_for_requests_containing_for_tests(r#""op":"body.write""#, 11);
+    assert_eq!(result(&job, "pipe"), ok(serde_json::json!("piped")));
+    assert_eq!(answered(), 11, "ten chunks and the end, 6 chunks taken: {:?}", server.pool.requests_for_tests());
+    for _ in 6..10 {
         let OutgoingEvent::Chunk(chunk) = server.pool.outgoing_event_for_tests() else { panic!("a chunk") };
         chunks.push(chunk);
     }
     assert_eq!(server.pool.outgoing_event_for_tests(), OutgoingEvent::Complete, "the end of the stream");
     assert_eq!(chunks, (1..=10u8).map(|n| vec![n]).collect::<Vec<_>>());
-    assert_eq!(result(&job, "pipe"), ok(serde_json::json!("piped")));
-    let seen = server.pool.requests_for_tests();
-    // The channel holds 4 chunks: the answer of write k (from the fifth) comes after the test took k - 4 chunks. The
-    // fifth write is the first that waits, and its request is in the log before the test reads its first chunk.
-    let mut reads = 0;
-    let mut answered = 0;
-    for entry in &seen {
-        match entry.as_str() {
-            "test:read" => reads += 1,
-            "answer:body.write" => {
-                answered += 1;
-                assert!(answered <= reads + 4, "write {answered} was answered after only {reads} reads: {seen:?}");
-            }
-            _ => {}
-        }
-    }
-    assert_eq!(answered, 11, "ten chunks and the end: {seen:?}");
 }
 
 /// I1: the source of `pipeTo` errors after one chunk. The call goes on (it waits for a promise that the test never
