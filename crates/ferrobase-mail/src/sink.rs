@@ -1,0 +1,592 @@
+//! An SMTP sink in the process, for tests: it records each message that a client sends.
+//!
+//! No wait here has a time bound: a count or a gate is a `tokio::sync::watch`, and the caller wraps a wait in its own
+//! guard.
+
+use std::io;
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::watch;
+use tokio::task::{JoinHandle, JoinSet};
+use tokio_rustls::TlsAcceptor;
+
+/// The longest line that a client can send.
+const MAX_LINE: usize = 4096;
+/// The most data bytes of one message.
+const MAX_MESSAGE: usize = 4 * 1024 * 1024;
+
+/// How the sink acts.
+#[derive(Clone, Default)]
+pub struct SinkOptions {
+    /// The TLS config of STARTTLS (and of implicit TLS); `None`: no TLS.
+    pub tls: Option<Arc<rustls::ServerConfig>>,
+    /// TLS from the first byte (port 465 style); needs `tls`.
+    pub implicit_tls: bool,
+    /// EHLO names STARTTLS (when `tls` is set and the session is plain).
+    pub offer_starttls: bool,
+    /// The one user and password that `AUTH PLAIN` and `AUTH LOGIN` take; `None`: EHLO names no AUTH.
+    pub auth: Option<(String, String)>,
+    /// The reply code to each `RCPT TO` (else 250).
+    pub refuse_rcpt: Option<u16>,
+    /// The reply code to the end of `DATA` (else 250).
+    pub refuse_data: Option<u16>,
+}
+
+/// One message that the sink took.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SunkMessage {
+    /// The `MAIL FROM` address.
+    pub from: String,
+    /// The `RCPT TO` addresses.
+    pub to: Vec<String>,
+    /// The data, with the dot-stuffing removed.
+    pub data: String,
+    /// Whether the session was in TLS.
+    pub tls: bool,
+    /// The user and password of a good `AUTH`.
+    pub auth: Option<(String, String)>,
+}
+
+/// One step of a session, in order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SinkEvent {
+    /// A client connected.
+    Connected,
+    /// `EHLO` or `HELO`.
+    Ehlo,
+    /// `STARTTLS`.
+    StartTls,
+    /// A good `AUTH`.
+    Auth,
+    /// `MAIL FROM`.
+    MailFrom,
+    /// `RCPT TO`.
+    RcptTo,
+    /// `DATA`.
+    Data,
+    /// `QUIT`.
+    Quit,
+    /// The session ended.
+    Closed,
+}
+
+/// The gate before the answer to the end of `DATA`.
+#[derive(Clone, Copy, Default)]
+struct Gate {
+    held: bool,
+    /// How many held sessions `release` let go on.
+    permits: usize,
+}
+
+/// The state that all sessions share.
+struct Shared {
+    options: SinkOptions,
+    messages: Mutex<Vec<SunkMessage>>,
+    events: Mutex<Vec<SinkEvent>>,
+    /// The count of messages that were taken.
+    taken: watch::Sender<usize>,
+    open: Mutex<usize>,
+    /// The most sessions that were open at one time.
+    most: watch::Sender<usize>,
+    gate: watch::Sender<Gate>,
+}
+
+fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().expect("the state of the sink")
+}
+
+impl Shared {
+    fn event(&self, event: SinkEvent) {
+        locked(&self.events).push(event);
+    }
+
+    fn session_opened(&self) {
+        let mut open = locked(&self.open);
+        *open += 1;
+        let now = *open;
+        self.most.send_if_modified(|most| {
+            let more = now > *most;
+            if more {
+                *most = now;
+            }
+            more
+        });
+    }
+
+    fn session_closed(&self) {
+        *locked(&self.open) -= 1;
+    }
+
+    fn take(&self, message: SunkMessage) {
+        locked(&self.messages).push(message);
+        self.taken.send_modify(|count| *count += 1);
+    }
+
+    /// Returns when the gate lets this session answer: at once when it is not held, else when `release` or `open`.
+    async fn pass_gate(&self) {
+        let mut changes = self.gate.subscribe();
+        loop {
+            let mut passed = false;
+            self.gate.send_if_modified(|gate| {
+                if !gate.held {
+                    passed = true;
+                    false
+                } else if gate.permits > 0 {
+                    gate.permits -= 1;
+                    passed = true;
+                    true
+                } else {
+                    false
+                }
+            });
+            if passed || changes.changed().await.is_err() {
+                return;
+            }
+        }
+    }
+}
+
+/// The sink: a listener task on `127.0.0.1`, which serves each client in a task of its own.
+pub struct SmtpSink {
+    port: u16,
+    shared: Arc<Shared>,
+    task: JoinHandle<()>,
+}
+
+impl SmtpSink {
+    /// Binds `127.0.0.1:0` and serves until the drop.
+    ///
+    /// # Errors
+    /// The error of the bind.
+    pub async fn start(options: SinkOptions) -> io::Result<SmtpSink> {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+        let port = listener.local_addr()?.port();
+        let shared = Arc::new(Shared {
+            options,
+            messages: Mutex::new(Vec::new()),
+            events: Mutex::new(Vec::new()),
+            taken: watch::channel(0).0,
+            open: Mutex::new(0),
+            most: watch::channel(0).0,
+            gate: watch::channel(Gate::default()).0,
+        });
+        let task = tokio::spawn(accept_loop(listener, shared.clone()));
+        Ok(SmtpSink { port, shared, task })
+    }
+
+    /// The port of the listener.
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
+    /// The messages that the sink took, in order.
+    pub fn messages(&self) -> Vec<SunkMessage> {
+        locked(&self.shared.messages).clone()
+    }
+
+    /// The events of all sessions, in the order that they happened.
+    pub fn events(&self) -> Vec<SinkEvent> {
+        locked(&self.shared.events).clone()
+    }
+
+    /// Ends when the sink has taken `count` messages.
+    pub async fn messages_reach(&self, count: usize) {
+        // The sink owns the sender, so the wait ends by the count and never by a closed channel.
+        let _ = self.shared.taken.subscribe().wait_for(|taken| *taken >= count).await;
+    }
+
+    /// From now on each session waits before it answers the end of `DATA`, until `release` (one session) or `open`.
+    pub fn hold(&self) {
+        self.shared.gate.send_modify(|gate| gate.held = true);
+    }
+
+    /// Lets one waiting session (or the next one that arrives) go on.
+    pub fn release(&self) {
+        self.shared.gate.send_modify(|gate| gate.permits += 1);
+    }
+
+    /// Lets every session go on, now and later.
+    pub fn open(&self) {
+        self.shared.gate.send_modify(|gate| *gate = Gate::default());
+    }
+
+    /// Ends when `count` sessions are open at one time; the most at one time so far.
+    pub async fn sessions_reach(&self, count: usize) {
+        let _ = self.shared.most.subscribe().wait_for(|most| *most >= count).await;
+    }
+
+    /// The most sessions that were open at one time.
+    pub fn max_sessions(&self) -> usize {
+        *self.shared.most.borrow()
+    }
+}
+
+impl Drop for SmtpSink {
+    fn drop(&mut self) {
+        // The listener task owns the `JoinSet` of the sessions: the abort drops it and ends them all.
+        self.task.abort();
+    }
+}
+
+async fn accept_loop(listener: TcpListener, shared: Arc<Shared>) {
+    let mut sessions = JoinSet::new();
+    loop {
+        tokio::select! {
+            accepted = listener.accept() => {
+                let Ok((stream, _)) = accepted else { return };
+                sessions.spawn(serve(stream, shared.clone()));
+            }
+            Some(_) = sessions.join_next(), if !sessions.is_empty() => {}
+        }
+    }
+}
+
+async fn serve(stream: TcpStream, shared: Arc<Shared>) {
+    shared.session_opened();
+    shared.event(SinkEvent::Connected);
+    let mut session = Session::new(stream, shared.clone());
+    // An error here is a client that went away or sent bad bytes: the session ends, and the sink has nothing to say.
+    let _ = session.run().await;
+    shared.event(SinkEvent::Closed);
+    shared.session_closed();
+}
+
+trait Stream: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> Stream for T {}
+
+enum Line {
+    Text(String),
+    Eof,
+    TooLong,
+}
+
+/// One line without its line end, at most `limit` bytes.
+async fn read_line<R: AsyncBufRead + Unpin>(reader: &mut R, limit: usize) -> io::Result<Line> {
+    let mut line = Vec::new();
+    loop {
+        let buffered = reader.fill_buf().await?;
+        if buffered.is_empty() {
+            return Ok(Line::Eof);
+        }
+        if let Some(end) = buffered.iter().position(|byte| *byte == b'\n') {
+            line.extend_from_slice(&buffered[..end]);
+            reader.consume(end + 1);
+            break;
+        }
+        let all = buffered.len();
+        line.extend_from_slice(buffered);
+        reader.consume(all);
+        if line.len() > limit {
+            return Ok(Line::TooLong);
+        }
+    }
+    if line.last() == Some(&b'\r') {
+        line.pop();
+    }
+    if line.len() > limit {
+        return Ok(Line::TooLong);
+    }
+    Ok(Line::Text(String::from_utf8_lossy(&line).into_owned()))
+}
+
+/// The address inside `<…>` after `keyword` (`FROM:` or `TO:`).
+fn path_after(line: &str, keyword: &str) -> Option<String> {
+    let rest = line.get(keyword.len()..)?.trim_start();
+    let inner = rest.strip_prefix('<')?;
+    let (address, _parameters) = inner.split_once('>')?;
+    Some(address.to_owned())
+}
+
+fn decode_base64(text: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut bits: u32 = 0;
+    let mut count = 0;
+    for byte in text.trim_end_matches('=').bytes() {
+        let value = match byte {
+            b'A'..=b'Z' => byte - b'A',
+            b'a'..=b'z' => byte - b'a' + 26,
+            b'0'..=b'9' => byte - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        };
+        bits = (bits << 6) | u32::from(value);
+        count += 6;
+        if count >= 8 {
+            count -= 8;
+            out.push(u8::try_from((bits >> count) & 0xff).ok()?);
+        }
+    }
+    Some(out)
+}
+
+fn decode_text(text: &str) -> Option<String> {
+    String::from_utf8(decode_base64(text)?).ok()
+}
+
+/// What the loop of a session does after a command.
+#[derive(PartialEq, Eq)]
+enum Next {
+    Go,
+    End,
+}
+
+struct Session {
+    reader: BufReader<Box<dyn Stream>>,
+    shared: Arc<Shared>,
+    tls: bool,
+    greeted: bool,
+    auth: Option<(String, String)>,
+    from: Option<String>,
+    to: Vec<String>,
+}
+
+impl Session {
+    fn new(stream: TcpStream, shared: Arc<Shared>) -> Session {
+        Session { reader: BufReader::new(Box::new(stream)), shared, tls: false, greeted: false, auth: None, from: None, to: Vec::new() }
+    }
+
+    async fn run(&mut self) -> io::Result<()> {
+        if self.shared.options.implicit_tls {
+            self.upgrade().await?;
+        }
+        self.say("220 sink").await?;
+        while let Some(line) = self.next_line().await? {
+            if self.command(&line).await? == Next::End {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    async fn say(&mut self, text: &str) -> io::Result<()> {
+        self.reader.write_all(text.as_bytes()).await?;
+        self.reader.write_all(b"\r\n").await?;
+        self.reader.flush().await
+    }
+
+    /// The next line, or `None` at the end of the input. A line over the limit ends the session.
+    async fn next_line(&mut self) -> io::Result<Option<String>> {
+        match read_line(&mut self.reader, MAX_LINE).await? {
+            Line::Text(text) => Ok(Some(text)),
+            Line::Eof => Ok(None),
+            Line::TooLong => {
+                self.say("500 line too long").await?;
+                Err(io::Error::other("line too long"))
+            }
+        }
+    }
+
+    /// The TLS handshake on the stream of the session; the session starts again.
+    async fn upgrade(&mut self) -> io::Result<()> {
+        let config = self.shared.options.tls.clone().ok_or_else(|| io::Error::other("the sink has no TLS config"))?;
+        if !self.reader.buffer().is_empty() {
+            return Err(io::Error::other("input before the TLS handshake"));
+        }
+        let idle: Box<dyn Stream> = Box::new(tokio::io::join(tokio::io::empty(), tokio::io::sink()));
+        let plain = std::mem::replace(&mut self.reader, BufReader::new(idle)).into_inner();
+        let secured = TlsAcceptor::from(config).accept(plain).await?;
+        self.reader = BufReader::new(Box::new(secured));
+        self.tls = true;
+        self.greeted = false;
+        self.auth = None;
+        self.reset_transaction();
+        Ok(())
+    }
+
+    fn reset_transaction(&mut self) {
+        self.from = None;
+        self.to.clear();
+    }
+
+    async fn command(&mut self, line: &str) -> io::Result<Next> {
+        let upper = line.to_ascii_uppercase();
+        let verb = upper.split_whitespace().next().unwrap_or("");
+        match verb {
+            "EHLO" | "HELO" => self.ehlo(verb == "EHLO").await?,
+            "STARTTLS" => self.start_tls().await?,
+            "AUTH" => self.authenticate(line.split_whitespace().skip(1).collect()).await?,
+            "MAIL" if upper.starts_with("MAIL FROM:") => self.mail_from(line).await?,
+            "RCPT" if upper.starts_with("RCPT TO:") => self.rcpt_to(line).await?,
+            "DATA" => self.data().await?,
+            "RSET" => {
+                self.reset_transaction();
+                self.say("250 ok").await?;
+            }
+            "NOOP" => self.say("250 ok").await?,
+            "QUIT" => {
+                self.shared.event(SinkEvent::Quit);
+                self.say("221 bye").await?;
+                return Ok(Next::End);
+            }
+            "" => self.say("500 empty command").await?,
+            "MAIL" | "RCPT" => self.say("501 bad syntax").await?,
+            _ => self.say("502 not implemented").await?,
+        }
+        Ok(Next::Go)
+    }
+
+    async fn ehlo(&mut self, extended: bool) -> io::Result<()> {
+        self.shared.event(SinkEvent::Ehlo);
+        self.greeted = true;
+        self.reset_transaction();
+        if !extended {
+            return self.say("250 sink").await;
+        }
+        let options = &self.shared.options;
+        let mut lines = vec!["250-sink"];
+        if options.tls.is_some() && options.offer_starttls && !self.tls {
+            lines.push("250-STARTTLS");
+        }
+        if options.auth.is_some() {
+            lines.push("250-AUTH PLAIN LOGIN");
+        }
+        lines.push("250 8BITMIME");
+        self.say(&lines.join("\r\n")).await
+    }
+
+    async fn start_tls(&mut self) -> io::Result<()> {
+        let options = &self.shared.options;
+        if options.tls.is_none() || !options.offer_starttls || self.tls {
+            return self.say("502 STARTTLS is not offered").await;
+        }
+        if !self.greeted {
+            return self.say("503 EHLO first").await;
+        }
+        self.say("220 ready").await?;
+        self.shared.event(SinkEvent::StartTls);
+        self.upgrade().await
+    }
+
+    async fn authenticate(&mut self, words: Vec<&str>) -> io::Result<()> {
+        let Some(expected) = self.shared.options.auth.clone() else {
+            return self.say("502 AUTH is not offered").await;
+        };
+        if !self.greeted || self.auth.is_some() {
+            return self.say("503 bad sequence").await;
+        }
+        let mechanism = words.first().map(|word| word.to_ascii_uppercase()).unwrap_or_default();
+        let initial = words.get(1).map(|word| (*word).to_owned());
+        let given = match mechanism.as_str() {
+            "PLAIN" => self.plain_credentials(initial).await?,
+            "LOGIN" => self.login_credentials(initial).await?,
+            _ => return self.say("504 unknown mechanism").await,
+        };
+        match given {
+            Err(reply) => self.say(reply).await,
+            Ok(given) if given == expected => {
+                self.auth = Some(given);
+                self.shared.event(SinkEvent::Auth);
+                self.say("235 ok").await
+            }
+            Ok(_) => self.say("535 bad credentials").await,
+        }
+    }
+
+    /// The user and password of `AUTH PLAIN`, or the reply that refuses them.
+    async fn plain_credentials(&mut self, initial: Option<String>) -> io::Result<Result<(String, String), &'static str>> {
+        let encoded = match initial {
+            Some(text) => text,
+            None => {
+                self.say("334 ").await?;
+                match self.next_line().await? {
+                    Some(text) => text,
+                    None => return Err(io::ErrorKind::UnexpectedEof.into()),
+                }
+            }
+        };
+        let Some(decoded) = decode_base64(&encoded) else {
+            return Ok(Err("501 bad base64"));
+        };
+        // authorization id, user, password
+        let parts: Vec<&[u8]> = decoded.split(|byte| *byte == 0).collect();
+        let credentials = match parts.as_slice() {
+            [_, user, password] => String::from_utf8(user.to_vec()).ok().zip(String::from_utf8(password.to_vec()).ok()),
+            _ => None,
+        };
+        Ok(credentials.ok_or("501 bad credentials"))
+    }
+
+    /// The user and password of `AUTH LOGIN` (two steps), or the reply that refuses them.
+    async fn login_credentials(&mut self, initial: Option<String>) -> io::Result<Result<(String, String), &'static str>> {
+        let user = match initial {
+            Some(text) => text,
+            None => self.prompt("334 VXNlcm5hbWU6").await?,
+        };
+        let password = self.prompt("334 UGFzc3dvcmQ6").await?;
+        Ok(decode_text(&user).zip(decode_text(&password)).ok_or("501 bad base64"))
+    }
+
+    async fn prompt(&mut self, text: &str) -> io::Result<String> {
+        self.say(text).await?;
+        self.next_line().await?.ok_or_else(|| io::ErrorKind::UnexpectedEof.into())
+    }
+
+    async fn mail_from(&mut self, line: &str) -> io::Result<()> {
+        if !self.greeted || self.from.is_some() {
+            return self.say("503 bad sequence").await;
+        }
+        let Some(address) = path_after(line, "MAIL FROM:") else {
+            return self.say("501 bad syntax").await;
+        };
+        self.from = Some(address);
+        self.shared.event(SinkEvent::MailFrom);
+        self.say("250 ok").await
+    }
+
+    async fn rcpt_to(&mut self, line: &str) -> io::Result<()> {
+        if self.from.is_none() {
+            return self.say("503 bad sequence").await;
+        }
+        let Some(address) = path_after(line, "RCPT TO:") else {
+            return self.say("501 bad syntax").await;
+        };
+        self.shared.event(SinkEvent::RcptTo);
+        if let Some(code) = self.shared.options.refuse_rcpt {
+            return self.say(&format!("{code} refused")).await;
+        }
+        self.to.push(address);
+        self.say("250 ok").await
+    }
+
+    async fn data(&mut self) -> io::Result<()> {
+        let Some(from) = self.from.clone().filter(|_| !self.to.is_empty()) else {
+            return self.say("503 bad sequence").await;
+        };
+        self.shared.event(SinkEvent::Data);
+        self.say("354 end with a dot").await?;
+        let Some(data) = self.read_data().await? else {
+            return Err(io::Error::other("message too long"));
+        };
+        self.shared.pass_gate().await;
+        if let Some(code) = self.shared.options.refuse_data {
+            self.reset_transaction();
+            return self.say(&format!("{code} refused")).await;
+        }
+        let message = SunkMessage { from, to: std::mem::take(&mut self.to), data, tls: self.tls, auth: self.auth.clone() };
+        self.reset_transaction();
+        self.shared.take(message);
+        self.say("250 ok").await
+    }
+
+    /// The data up to the line `.`, with the dot-stuffing removed; `None` (after a `500`) when it is over the limit.
+    async fn read_data(&mut self) -> io::Result<Option<String>> {
+        let mut data = String::new();
+        loop {
+            let Some(line) = self.next_line().await? else {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            };
+            if line == "." {
+                return Ok(Some(data));
+            }
+            data.push_str(line.strip_prefix('.').unwrap_or(&line));
+            data.push_str("\r\n");
+            if data.len() > MAX_MESSAGE {
+                self.say("500 message too long").await?;
+                return Ok(None);
+            }
+        }
+    }
+}

@@ -1,0 +1,161 @@
+//! The SMTP sink of `test-support`, with `lettre` as its client (fact F5).
+
+use std::future::Future;
+use std::sync::Arc;
+use std::time::Duration;
+
+use ferrobase_mail::message::{OutgoingMail, Sender, build, parse_address};
+use ferrobase_mail::sink::{SinkEvent, SinkOptions, SmtpSink};
+use lettre::transport::smtp::authentication::Credentials;
+use lettre::transport::smtp::client::{Certificate, CertificateStore, Tls, TlsParameters};
+use lettre::transport::smtp::response::Response;
+use lettre::{AsyncSmtpTransport, AsyncTransport, Tokio1Executor};
+use rcgen::{BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair, KeyUsagePurpose};
+use rustls::ServerConfig;
+use rustls_pki_types::PrivateKeyDer;
+
+/// The longest wait for one event. It is a failure path only: no passing test waits this long.
+const HANG_GUARD: Duration = Duration::from_secs(60);
+const ID: [u8; 16] = [0xab; 16];
+
+type Transport = AsyncSmtpTransport<Tokio1Executor>;
+
+async fn guarded<T>(what: &str, future: impl Future<Output = T>) -> T {
+    tokio::time::timeout(HANG_GUARD, future).await.unwrap_or_else(|_| panic!("{what} did not end"))
+}
+
+fn message() -> lettre::Message {
+    let sender = Sender::new("noreply@a.example", None).expect("sender");
+    let mail = OutgoingMail {
+        to: parse_address("ann@b.example").expect("to"),
+        reply_to: None,
+        subject: "Hi".to_owned(),
+        text: "Hello\r\n.dotted line\r\n".to_owned(),
+        html: None,
+    };
+    build(&sender, &mail, ID).expect("builds")
+}
+
+fn plain_client(port: u16) -> Transport {
+    Transport::builder_dangerous("127.0.0.1").port(port).tls(Tls::None).build()
+}
+
+#[expect(
+    deprecated,
+    reason = "rustls 0.23.48 marks the ring provider deprecated because it has no post-quantum key exchange; the plan pins ring and no aws-lc-rs, and a test on loopback does not need it"
+)]
+fn provider() -> Arc<rustls::crypto::CryptoProvider> {
+    Arc::new(rustls::crypto::ring::default_provider())
+}
+
+/// A server config for `localhost`, and the DER of the CA that signed it.
+fn localhost_tls() -> (Arc<ServerConfig>, Vec<u8>) {
+    let ca_key = KeyPair::generate().expect("ca key");
+    let mut ca = CertificateParams::new(Vec::<String>::new()).expect("ca params");
+    ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    ca.key_usages = vec![KeyUsagePurpose::KeyCertSign];
+    let ca_der = ca.self_signed(&ca_key).expect("ca").der().clone();
+    let issuer = Issuer::from_ca_cert_der(&ca_der, ca_key).expect("issuer");
+
+    let leaf_key = KeyPair::generate().expect("leaf key");
+    let mut leaf = CertificateParams::new(vec!["localhost".to_owned()]).expect("leaf params");
+    leaf.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+    leaf.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+    let leaf_der = leaf.signed_by(&leaf_key, &issuer).expect("leaf").der().clone();
+
+    let key = PrivateKeyDer::Pkcs8(leaf_key.serialize_der().into());
+    let config = ServerConfig::builder_with_provider(provider())
+        .with_safe_default_protocol_versions()
+        .expect("versions")
+        .with_no_client_auth()
+        .with_single_cert(vec![leaf_der], key)
+        .expect("cert");
+    (Arc::new(config), ca_der.to_vec())
+}
+
+async fn send(client: &Transport) -> Result<Response, lettre::transport::smtp::Error> {
+    guarded("a send", client.send(message())).await
+}
+
+#[tokio::test]
+async fn k1_a_plain_session() {
+    let sink = SmtpSink::start(SinkOptions::default()).await.expect("sink");
+    let response = send(&plain_client(sink.port())).await.expect("sent");
+    assert_eq!(response.code().to_string(), "250");
+
+    let messages = sink.messages();
+    assert_eq!(messages.len(), 1, "{messages:?}");
+    assert_eq!(messages[0].from, "noreply@a.example");
+    assert_eq!(messages[0].to, vec!["ann@b.example".to_owned()]);
+    assert!(!messages[0].tls);
+    assert_eq!(messages[0].auth, None);
+    assert!(messages[0].data.contains("Subject: Hi"), "{}", messages[0].data);
+    assert!(messages[0].data.contains("\r\n.dotted line"), "dot-stuffing is removed: {}", messages[0].data);
+
+    let events = sink.events();
+    assert_eq!(events[..2], [SinkEvent::Connected, SinkEvent::Ehlo], "{events:?}");
+    let position =
+        |wanted: SinkEvent| events.iter().position(|event| *event == wanted).unwrap_or_else(|| panic!("{wanted:?} in {events:?}"));
+    assert!(position(SinkEvent::MailFrom) < position(SinkEvent::RcptTo));
+    assert!(position(SinkEvent::RcptTo) < position(SinkEvent::Data));
+}
+
+#[tokio::test]
+async fn k2_a_refusal_at_rcpt() {
+    let sink = SmtpSink::start(SinkOptions { refuse_rcpt: Some(550), ..SinkOptions::default() }).await.expect("sink");
+    let error = send(&plain_client(sink.port())).await.expect_err("refused");
+    assert!(error.is_permanent(), "{error:?}");
+    assert_eq!(error.status().map(|code| code.to_string()), Some("550".to_owned()));
+    assert!(sink.messages().is_empty());
+}
+
+#[tokio::test]
+async fn k3_starttls_and_auth() {
+    let (tls, ca) = localhost_tls();
+    let options =
+        SinkOptions { tls: Some(tls), offer_starttls: true, auth: Some(("u".to_owned(), "p".to_owned())), ..SinkOptions::default() };
+    let sink = SmtpSink::start(options).await.expect("sink");
+
+    let parameters = TlsParameters::builder("localhost".to_owned())
+        .certificate_store(CertificateStore::None)
+        .add_root_certificate(Certificate::from_der(ca).expect("ca der"))
+        .build()
+        .expect("parameters");
+    let client = Transport::builder_dangerous("localhost")
+        .port(sink.port())
+        .tls(Tls::Required(parameters))
+        .credentials(Credentials::new("u".to_owned(), "p".to_owned()))
+        .build();
+    send(&client).await.expect("sent");
+
+    let messages = sink.messages();
+    assert_eq!(messages.len(), 1, "{messages:?}");
+    assert!(messages[0].tls);
+    assert_eq!(messages[0].auth, Some(("u".to_owned(), "p".to_owned())));
+    let events = sink.events();
+    let position =
+        |wanted: SinkEvent| events.iter().position(|event| *event == wanted).unwrap_or_else(|| panic!("{wanted:?} in {events:?}"));
+    assert!(position(SinkEvent::StartTls) < position(SinkEvent::Auth));
+}
+
+#[tokio::test]
+async fn k4_hold_and_count() {
+    let sink = SmtpSink::start(SinkOptions::default()).await.expect("sink");
+    sink.hold();
+    let client = plain_client(sink.port());
+    let first = tokio::spawn({
+        let client = client.clone();
+        async move { send(&client).await }
+    });
+    let second = tokio::spawn(async move { send(&client).await });
+
+    guarded("two open sessions", sink.sessions_reach(2)).await;
+    assert_eq!(sink.max_sessions(), 2);
+    assert!(sink.messages().is_empty());
+
+    sink.open();
+    first.await.expect("task").expect("first sent");
+    second.await.expect("task").expect("second sent");
+    guarded("two messages", sink.messages_reach(2)).await;
+    assert_eq!(sink.messages().len(), 2);
+}

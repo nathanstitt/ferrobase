@@ -7,17 +7,25 @@ license.workspace = true
 publish = false
 
 [features]
-# The SMTP sink for tests (Task 3 of part 1e-3). Empty until then.
-test-support = []
+# The SMTP sink for tests (Task 3 of part 1e-3).
+test-support = ["dep:tokio-rustls", "dep:rustls"]
 
 [dependencies]
 minijinja.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 lettre.workspace = true
+tokio.workspace = true
+rustls = { workspace = true, optional = true }
+tokio-rustls = { workspace = true, optional = true }
 
 [dev-dependencies]
 tempfile.workspace = true
+rcgen.workspace = true
+rustls.workspace = true
+tokio-rustls.workspace = true
+rustls-pki-types.workspace = true
+ferrobase-mail = { path = ".", features = ["test-support"] }
 
 [lints]
 workspace = true

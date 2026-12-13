@@ -1638,11 +1638,17 @@ dependencies = [
 name = "ferrobase-mail"
 version = "0.0.1"
 dependencies = [
+ "ferrobase-mail",
  "lettre",
  "minijinja",
+ "rcgen",
+ "rustls",
+ "rustls-pki-types",
  "serde_json",
  "tempfile",
  "thiserror",
+ "tokio",
+ "tokio-rustls",
 ]
 
 [[package]]
