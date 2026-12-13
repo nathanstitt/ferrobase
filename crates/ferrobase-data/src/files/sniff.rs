@@ -1,7 +1,8 @@
 //! The stored type of an upload and the checks of a name (plan 1e-2, rulings 15 and 16).
 
 /// The stored type: the type that `infer` finds in the first bytes (lower case); else the claim of the client, when it is
-/// a `type/subtype` of token characters (parameters dropped, lower case); else `application/octet-stream`.
+/// a `type/subtype` of token characters (parameters dropped, lower case) in at most 255 bytes; else
+/// `application/octet-stream`.
 #[must_use]
 pub fn sniff(first: &[u8], claimed: Option<&str>) -> String {
     if let Some(kind) = infer::get(first) {
@@ -20,13 +21,18 @@ const MAX_CLAIM_BYTES: usize = 255;
 /// # Errors
 /// The message for the caller.
 pub fn check_claim(claim: &str) -> Result<(), String> {
-    if claim.len() <= MAX_CLAIM_BYTES && claimed_type(claim).is_some() {
+    if claimed_type(claim).is_some() {
         return Ok(());
     }
     Err(format!("the type of a file is a type/subtype of at most {MAX_CLAIM_BYTES} bytes"))
 }
 
+/// The claim as a stored type; `None` for a claim over 255 bytes (parameters included) or one that is no `type/subtype`.
+/// The one rule of the upload route and of `files.put`: both give `application/octet-stream` for `None`.
 fn claimed_type(claim: &str) -> Option<String> {
+    if claim.len() > MAX_CLAIM_BYTES {
+        return None;
+    }
     let claim = claim.split(';').next()?.trim().to_ascii_lowercase();
     let (kind, subtype) = claim.split_once('/')?;
     (is_token(kind) && is_token(subtype)).then_some(claim)

@@ -511,7 +511,10 @@ async fn puts_take_the_upload_slots_of_the_process() {
     // Five puts one after the other in a pool of two slots: each put gives its slot back; and the slots of the held
     // uploads came back with the end of their call.
     assert_eq!(server.json("seq", "{}").await, json!([1, 1, 1, 1, 1]));
-    assert!(server.files.upload_slot().is_some(), "no slot is left held");
+    // Every slot is back: the two of the pool can be taken at once, and no third exists.
+    let (first, second) = (server.files.upload_slot(), server.files.upload_slot());
+    assert!(first.is_some() && second.is_some(), "no slot is left held");
+    assert!(server.files.upload_slot().is_none(), "the pool has two slots, not more");
 }
 
 /// F3: a stream that the app locked during the put aborts the upload at once, with `upload_cut`, and does not hang.

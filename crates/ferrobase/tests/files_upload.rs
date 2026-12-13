@@ -98,6 +98,22 @@ async fn an_upload_gives_its_row() {
     assert_eq!(scene.file_rows(), 1);
 }
 
+/// U1b: a claimed type over 255 bytes is not stored, as any other bad claim: the type is `application/octet-stream`. The
+/// twin: a claim of 255 bytes is stored.
+#[tokio::test]
+async fn a_long_claimed_type_falls_back() {
+    let scene = Scene::start(settings()).await;
+    let (_, token) = scene.member().await;
+    let long = format!("{}/{}", "a".repeat(150), "b".repeat(149));
+    let (status, body) = scene.upload(&token, "a.bin", &long, b"hello").await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["type"], json!("application/octet-stream"), "300 bytes: {body}");
+    let kept = format!("{}/{}", "a".repeat(150), "b".repeat(104));
+    let (status, body) = scene.upload(&token, "a.bin", &kept, b"hello").await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["type"], json!(kept), "255 bytes: {body}");
+}
+
 /// U2: no bearer and an API token without `write` are refused, and no row is made; the twin (a token with `write`)
 /// uploads.
 #[tokio::test]
