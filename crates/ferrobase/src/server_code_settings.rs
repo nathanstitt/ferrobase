@@ -101,7 +101,7 @@ impl ServerCodeSettings {
     /// The settings of the pool.
     #[must_use]
     pub fn pool(&self) -> PoolSettings {
-        PoolSettings {
+        let mut pool = PoolSettings {
             write_runtimes: self.write_runtimes,
             shared_threads: self.shared_threads,
             runtime: RuntimeSettings { memory_bytes: self.runtime_memory_mb.saturating_mul(MIB), load_limit: self.runtime_load_limit },
@@ -115,12 +115,16 @@ impl ServerCodeSettings {
             server_sessions: self.server_sessions,
             after_backlog: self.after_hook_backlog,
             after_calls: self.after_hook_concurrency,
+            route_calls: 1,
             // The guards read `guard` (one op) and `transaction` (one batch).
             guard_limits: self.hooks(),
             // The flags `--fetch-allow-cidr`, `--fetch-calls` and `--fetch-connections` (ruling 33) come with the settings
             // of the routes; until then fetch is closed to every non-public address.
             egress: ferrobase_js::EgressSettings::default(),
-        }
+        };
+        // The routes get no flag of their own yet: half of the places, as the default of the pool.
+        pool.route_calls = pool.half_of_the_places();
+        pool
     }
 
     /// The limits of the hooks of the writer, and the hook depth.

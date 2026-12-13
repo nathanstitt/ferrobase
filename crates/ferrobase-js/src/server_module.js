@@ -600,6 +600,7 @@ const ReflectOwnKeys = Reflect.ownKeys
 const NumberIsFinite = Number.isFinite
 const OPERATIONS = ObjectFreeze(['read', 'create', 'update', 'delete'])
 const HOLDS_THE_WRITER = 'db is not available while a transaction is open: use ctx.db or tx; the call holds the single writer'
+const IN_A_ROUTE = 'in a route use ctx.db, which acts for the caller, or ctx.admin.db, which has full authority'
 
 // The transactions of the call that are open. A call on a shared thread has a runtime of its own, so this count is
 // the call's own (its writer scope).
@@ -941,7 +942,9 @@ async function ask(message) {
 
 /** Throws before anything when the module's `db` is used while a transaction of the call is open (spec 8.6). */
 function checkScope(name, view) {
-    if (view === 'global' && openTransactions > 0) throw unavailable(name, HOLDS_THE_WRITER)
+    // A route acts for its caller (`ctx.db`) or with full authority (`ctx.admin.db`): the module's `db` has no place in it.
+    if (view === 'global' && callKind === 'route') throw unavailable(name, IN_A_ROUTE)
+    if ((view === 'global' || view === 'route' || view === 'admin') && openTransactions > 0) throw unavailable(name, HOLDS_THE_WRITER)
 }
 
 /** The value of a bound parameter of `sql`: an array or a plain object binds as its JSON text. */
@@ -979,7 +982,7 @@ function sqlRequest(name, strings, values) {
  * names the functions in messages (`db` or `tx`).
  */
 function makeView(view, as, prefix) {
-    const name = (fn) => `${prefix}${as === null ? '' : '.as(user)'}.${fn}`
+    const name = (fn) => `${prefix}${as === null || view === 'route' ? '' : '.as(user)'}.${fn}`
     const request = (fn, op, fields) => {
         const message = { op, name: name(fn), view, as }
         const keys = ReflectOwnKeys(fields)
@@ -1046,7 +1049,10 @@ function makeView(view, as, prefix) {
     if (as === null) {
         defineValue(functions, 'as', (user) => makeView(view, userArg(`${prefix}.as`, user), prefix))
     }
-    if (view === 'global' && as === null) defineValue(functions, 'transaction', transaction)
+    // `ctx.db` of a route (`route`, `as` is the caller) has a transaction that acts for the caller; `ctx.admin.db` (`admin`)
+    // has the one of the global `db`.
+    if ((view === 'global' || view === 'admin') && as === null) defineValue(functions, 'transaction', transactionOf(view, null, `${prefix}.transaction`))
+    if (view === 'route') defineValue(functions, 'transaction', transactionOf(view, as, `${prefix}.transaction`))
     const guarded = {}
     const keys = ReflectOwnKeys(functions)
     for (let i = 0; i < keys.length; i++) defineValue(guarded, keys[i], inCallOnly(name(keys[i]), functions[keys[i]]))
@@ -1072,34 +1078,39 @@ const txDb = makeView('tx', null, 'tx')
  * key holds an answer, `run` does not run again, and the result is the JSON value of `run`'s result in the run that
  * committed (spec 11.4). So in a job run the result of `run` must be JSON: the commit stores it with the key.
  */
-async function transaction(run, options) {
-    if (typeof run !== 'function') throw typeError('db.transaction', 'the argument must be a function')
-    checkScope('db.transaction', 'global')
-    const key = writeKeyOption('db.transaction', 'global', options)
-    // The transaction takes its order number as the first run did, also when its key holds an answer.
-    const scope = writeScope('global', key)
-    const begun = await ask({ op: 'begin', name: 'db.transaction', view: 'global', as: null, key })
-    if (begun.replayed !== undefined) return JSONParse(begun.replayed)
-    openTransactions++
-    txScope = scope
-    txIndex = 0
-    let result
-    let stored = null
-    try {
-        result = await run(txDb)
-        if (jobRun) stored = storedResult(result)
-    } catch (error) {
+function transactionOf(view, caller, fullName) {
+    // The handle of the callback: for `ctx.db` of a route it acts for the caller, and Rust holds each request of it to that
+    // user (the transaction is bound to the caller at its begin).
+    const handle = () => (caller === null ? txDb : txDb.as(caller))
+    return async function (run, options) {
+        if (typeof run !== 'function') throw typeError(fullName, 'the argument must be a function')
+        checkScope(fullName, view)
+        const key = writeKeyOption(fullName, view, options)
+        // The transaction takes its order number as the first run did, also when its key holds an answer.
+        const scope = writeScope(view, key)
+        const begun = await ask({ op: 'begin', name: fullName, view, as: caller, key })
+        if (begun.replayed !== undefined) return JSONParse(begun.replayed)
+        openTransactions++
+        txScope = scope
+        txIndex = 0
+        let result
+        let stored = null
+        try {
+            result = await run(handle())
+            if (jobRun) stored = storedResult(result)
+        } catch (error) {
+            openTransactions--
+            txScope = null
+            try {
+                await ask({ op: 'rollback', name: 'tx.rollback', view: 'tx', as: null })
+            } catch {}
+            throw error
+        }
         openTransactions--
         txScope = null
-        try {
-            await ask({ op: 'rollback', name: 'tx.rollback', view: 'tx', as: null })
-        } catch {}
-        throw error
+        await ask({ op: 'commit', name: 'tx.commit', view: 'tx', as: null, result: stored })
+        return result
     }
-    openTransactions--
-    txScope = null
-    await ask({ op: 'commit', name: 'tx.commit', view: 'tx', as: null, result: stored })
-    return result
 }
 
 /** The JSON text of the result of the callback of a `db.transaction` of a job run, which its key stores. */
@@ -1173,8 +1184,22 @@ const hookDb = makeView('ctx', null, 'db')
 /** The `sql` of a data step: the one tagged template, served on the connection of the migration. */
 const stepSql = makeView('ctx', null, 'ctx').sql
 
+/** The `db` that a route call gets in place of the module's: each function throws `unavailable_here`. */
+const routeStubDb = (() => {
+    const names = ['get', 'find', 'aggregate', 'create', 'update', 'delete', 'batch', 'sql', 'as', 'transaction']
+    const stub = {}
+    for (let i = 0; i < names.length; i++) {
+        const name = `db.${names[i]}`
+        defineValue(stub, names[i], () => {
+            throw unavailable(name, IN_A_ROUTE)
+        })
+    }
+    return ObjectFreeze(stub)
+})()
+
 /** The `db` of the context of a call of `kind`. */
 function dbFor(kind) {
+    if (kind === 'route') return routeStubDb
     if (kind === 'guard') return guardDb
     if (kind === 'before' || kind === 'beforeCommit') return hookDb
     return db
@@ -1205,6 +1230,9 @@ async function runCall(kind, index, input) {
     newIdCount = 0
     txScope = null
     txIndex = 0
+    // A route has its own context (`ctx.db` acts for the caller; `ctx.admin.db` has full authority) and answers with a
+    // `Response`: `web/route.js`. The module's `db` has no place in it, so `dbFor('route')` gives an object that throws.
+    if (kind === 'route') return runRoute(entry, context)
     if (kind === 'migrationStep') {
         // A data step has `sql` only: no record API (it checks the current schema, which the migration does not have yet),
         // no `db`, no `kv`, no `jobs.enqueue`.
@@ -1530,6 +1558,10 @@ if (native.test !== undefined) {
         // the answer (a refusal is in the text as `{ error }`, not thrown).
         request(text) {
             return native.request(StringConstructor(text))
+        },
+        // fail(code, message, { field, reason }): the `FerrobaseError` with that code, for a test of the error map of a route.
+        fail(code, message, options) {
+            return new FerrobaseError(StringConstructor(code), StringConstructor(message), options)
         },
         wait(name) {
             return native.request('wait:' + StringConstructor(name))

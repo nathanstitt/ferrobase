@@ -48,6 +48,11 @@ pub enum CallTarget {
         /// The index of the registration.
         index: usize,
     },
+    /// The function of a route.
+    Route {
+        /// The index of the registration.
+        index: usize,
+    },
     /// The `up` or the `down` of a data step of a migration.
     MigrationStep {
         /// The index of the registration.
@@ -64,6 +69,7 @@ impl CallTarget {
             CallTarget::Hook { kind: HookKind::BeforeCommit, index } => ("beforeCommit", index),
             CallTarget::After { index } => ("after", index),
             CallTarget::Job { index } => ("job", index),
+            CallTarget::Route { index } => ("route", index),
             CallTarget::MigrationStep { index } => ("migrationStep", index),
         }
     }

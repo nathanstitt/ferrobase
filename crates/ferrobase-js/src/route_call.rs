@@ -1,0 +1,467 @@
+//! Route calls on the shared threads (plan 3b, Task 12): the types of a route request and its answer, the `respond`
+//! side request, and `Pool::route`.
+//!
+//! A route call is a top-level call of the class `Route`. The HTTP side gives `Pool::route` the request; the call runs
+//! on a task that holds its place; the first `respond` of the call fills a `oneshot` with the head of the answer, and
+//! `Pool::route` returns it. A body that is a stream goes on after that, on the same task.
+use std::io;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+use bytes::Bytes;
+use ferrobase_data::{Origin, User};
+use serde_json::{Value, json};
+use tokio::sync::{mpsc, oneshot};
+
+use crate::pool::Pool;
+use crate::shared::{CallError, Class, Place, TopCall, TopTarget};
+use crate::side::{Incoming, OUTGOING_CHUNKS, Permits, StreamError, StreamTable, unavailable_here};
+use crate::trace::{Outcome, record_end, route_span};
+use crate::{RouteMatch, TraceContext};
+
+/// The caller of a route: the user, as the rules see it, and the scopes of an API token (`None` for a session and
+/// before 1c). Task 17 adds the mark of 1c, and the user gets 1c's session values (P8).
+#[derive(Debug, Clone, PartialEq)]
+pub struct RouteIdentity {
+    /// The user, as the rules see it.
+    pub user: User,
+    /// The scopes of an API token; `None` for a session.
+    pub scopes: Option<RouteScopes>,
+}
+
+/// The scopes of an API token that the call needs (ruling 28; pre-flight B2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RouteScopes {
+    /// The token may read.
+    pub read: bool,
+    /// The token may write.
+    pub write: bool,
+}
+
+/// The body of a route request, which the HTTP side fills. The HTTP side ends it with a `BodyEnd` when it did not read
+/// the whole body: a sender that is dropped with no `BodyEnd` is a body that ended clean.
+pub struct RouteBody {
+    /// The chunks of the body; an `Err` ends it early.
+    pub chunks: mpsc::Receiver<Result<Bytes, BodyEnd>>,
+    /// The most bytes that the body may have.
+    pub limit: u64,
+}
+
+/// How a body that the HTTP side read ended early.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BodyEnd {
+    /// The body is larger than its limit.
+    TooLarge,
+    /// The client went away.
+    Cut,
+}
+
+/// One route request.
+pub struct RouteRequest {
+    /// The route that the request matched, and its parameters.
+    pub matched: RouteMatch,
+    /// The method.
+    pub method: String,
+    /// The URL of the request as the JS sees it: the origin of the server and the path and query of the request.
+    pub url: String,
+    /// The request headers, in order, with their names in lower case; `authorization` and `cookie` are removed.
+    pub headers: Vec<(String, String)>,
+    /// The caller; `None` for a public route with no caller.
+    pub caller: Option<RouteIdentity>,
+    /// `None` for `GET` and `HEAD` and for a request with no body.
+    pub body: Option<RouteBody>,
+    /// The id of the request.
+    pub request_id: String,
+}
+
+/// The limits of a route call.
+#[derive(Debug, Clone, Copy)]
+pub struct RouteLimits {
+    /// The limit of a route call.
+    pub call: Duration,
+    /// The limit of a route call of a route with `stream`.
+    pub stream_call: Duration,
+    /// The longest wait for a place.
+    pub wait: Duration,
+}
+
+/// The answer of a route call.
+pub enum RouteResponse {
+    /// The head of the `Response` of the route.
+    Head {
+        /// The status.
+        status: u16,
+        /// The headers, in order.
+        headers: Vec<(String, String)>,
+        /// The body.
+        body: RouteResponseBody,
+    },
+    /// An answer of ruling 13. `message` is the text for the client: fixed for `server_error`.
+    Error {
+        /// The status.
+        status: u16,
+        /// The code.
+        code: String,
+        /// The message.
+        message: String,
+        /// The field of the error.
+        field: Option<String>,
+        /// The reason of the error.
+        reason: Option<String>,
+    },
+}
+
+/// The body of a route answer.
+pub enum RouteResponseBody {
+    /// No body.
+    Empty,
+    /// A body in memory.
+    Bytes(Bytes),
+    /// A body that the route writes while the client reads. An `Err` chunk is a body that was cut: the client must see
+    /// a cut answer, not a clean end.
+    Stream(mpsc::Receiver<Result<Bytes, io::Error>>),
+}
+
+/// The caller of a route call, as the primitives of the call see it.
+#[derive(Debug, Clone)]
+pub(crate) struct RouteScope {
+    pub(crate) caller: Option<RouteIdentity>,
+}
+
+/// The head of a route answer, from the `respond` request.
+struct RouteHead {
+    status: u16,
+    headers: Vec<(String, String)>,
+    body: RouteResponseBody,
+}
+
+/// The state of the head of the answer of one attempt of a call.
+#[derive(Default)]
+enum HeadState {
+    /// Not a route call (or the attempt did not start): `respond` is refused.
+    #[default]
+    NotRoute,
+    /// The call may answer.
+    Open(oneshot::Sender<RouteHead>),
+    /// The call answered: a second `respond` is refused.
+    Sent,
+}
+
+/// Where the `respond` of an attempt puts the head.
+#[derive(Default)]
+pub(crate) struct HeadSlot(Mutex<HeadState>);
+
+impl HeadSlot {
+    fn state(&self) -> std::sync::MutexGuard<'_, HeadState> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn open(&self, sender: oneshot::Sender<RouteHead>) {
+        *self.state() = HeadState::Open(sender);
+    }
+
+    /// The sender of the head, once; the refusal text when the call is not a route call or answered already.
+    fn take(&self) -> Result<oneshot::Sender<RouteHead>, String> {
+        let mut state = self.state();
+        match std::mem::replace(&mut *state, HeadState::Sent) {
+            HeadState::Open(sender) => Ok(sender),
+            HeadState::Sent => Err(unavailable_here("a route answers one time: respond ran already".to_string())),
+            HeadState::NotRoute => {
+                *state = HeadState::NotRoute;
+                Err(unavailable_here("respond works only in a route call".to_string()))
+            }
+        }
+    }
+
+    /// True while the call may still answer.
+    fn is_open(&self) -> bool {
+        matches!(*self.state(), HeadState::Open(_))
+    }
+}
+
+/// What `Pool::route` gives the attempt that starts the call: the caller, the body, and the head sender.
+pub struct RouteChannels {
+    caller: Option<RouteIdentity>,
+    parts: Mutex<Option<(Option<RouteBody>, oneshot::Sender<RouteHead>)>>,
+}
+
+impl std::fmt::Debug for RouteChannels {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_struct("RouteChannels").field("caller", &self.caller).finish_non_exhaustive()
+    }
+}
+
+impl RouteChannels {
+    fn new(caller: Option<RouteIdentity>, body: Option<RouteBody>, head: oneshot::Sender<RouteHead>) -> RouteChannels {
+        RouteChannels { caller, parts: Mutex::new(Some((body, head))) }
+    }
+
+    /// The caller, for the primitives of the call.
+    pub(crate) fn scope(&self) -> RouteScope {
+        RouteScope { caller: self.caller.clone() }
+    }
+
+    /// The first attempt that starts takes the body (it becomes the incoming stream 1 of the attempt) and the head
+    /// sender. A later attempt finds nothing: its `respond` is refused.
+    pub(crate) fn start(&self, streams: &StreamTable, head: &HeadSlot) {
+        let Some((body, sender)) = self.parts.lock().unwrap_or_else(PoisonError::into_inner).take() else { return };
+        if let Some(body) = body {
+            let id = streams.add_incoming(pumped(body));
+            debug_assert_eq!(id, 1, "the body of a route is the first stream of its attempt");
+        }
+        head.open(sender);
+    }
+}
+
+/// The body of a route request as an `Incoming` stream: a task maps the ends of the HTTP side to the errors of a stream.
+fn pumped(body: RouteBody) -> Incoming {
+    let RouteBody { chunks: mut source, limit } = body;
+    let (sender, receiver) = mpsc::channel(OUTGOING_CHUNKS);
+    let pump = tokio::spawn(async move {
+        while let Some(item) = source.recv().await {
+            let item = item.map_err(|end| match end {
+                BodyEnd::TooLarge => StreamError::TooLarge { limit },
+                BodyEnd::Cut => StreamError::Cut,
+            });
+            let ended = item.is_err();
+            if sender.send(item).await.is_err() || ended {
+                return;
+            }
+        }
+    });
+    Incoming::new(receiver, limit).pumped_by(pump.abort_handle(), Permits::new(Vec::new()))
+}
+
+/// The status and the headers of a `respond` request.
+fn head_of(json: &Value) -> Result<(u16, Vec<(String, String)>), String> {
+    let status = json
+        .get("status")
+        .and_then(Value::as_u64)
+        .and_then(|status| u16::try_from(status).ok())
+        .filter(|status| (200..=599).contains(status))
+        .ok_or("the status of a response is a whole number from 200 to 599")?;
+    // The headers are one text of lines `name: value`: the request has no array that a `toJSON` could rewrite. A header
+    // value has no line break (`Headers` refuses it), so a line is one header.
+    let Some(text) = json.get("headers").and_then(Value::as_str) else {
+        return Err("the headers of a response are text, one `name: value` line for each".to_string());
+    };
+    let mut headers = Vec::new();
+    for line in text.split('\n').filter(|line| !line.is_empty()) {
+        let Some((name, value)) = line.split_once(": ") else {
+            return Err("each header of a response is a line `name: value`".to_string());
+        };
+        // A line break in a header would split the answer.
+        if name.is_empty() || name.bytes().any(|byte| byte <= b' ' || byte == b':') || value.bytes().any(|byte| matches!(byte, 0 | b'\r')) {
+            return Err("a header of a response has a name or a value that is not valid".to_string());
+        }
+        headers.push((name.to_string(), value.to_string()));
+    }
+    Ok((status, headers))
+}
+
+/// The `respond` request `{ op, h, status, headers, body: 'none' | 'bytes' | 'stream' }`: gives the head to
+/// `Pool::route`. The answer is `{ "stream": id }` for a stream body (the JS writes it with `body.write`), else
+/// `{ "done": true }`.
+pub(crate) fn respond(text: &str, bytes: Option<Bytes>, streams: &StreamTable, head: &HeadSlot) -> String {
+    let refuse = |why: &str| unavailable_here(format!("respond: {why}"));
+    let Ok(json) = serde_json::from_str::<Value>(text) else { return refuse("the request is not JSON") };
+    let (status, headers) = match head_of(&json) {
+        Ok(parts) => parts,
+        Err(why) => return refuse(&why),
+    };
+    let mode = json.get("body").and_then(Value::as_str);
+    if !matches!(mode, Some("none" | "bytes" | "stream")) {
+        return refuse("the body is none, bytes or stream");
+    }
+    if !head.is_open() {
+        return match head.take() {
+            Ok(_) => refuse("the call cannot answer"),
+            Err(answer) => answer,
+        };
+    }
+    let (body, answer) = match mode {
+        Some("bytes") => (RouteResponseBody::Bytes(bytes.unwrap_or_default()), r#"{"done":true}"#.to_string()),
+        Some("stream") => {
+            let Some(stream) = streams.new_outgoing() else {
+                return crate::side::error_message(
+                    "limit_exceeded",
+                    "a call keeps at most 16 streams that a fetch body or an answer writes",
+                );
+            };
+            let Some(source) = streams.take_body(stream) else { return refuse("the stream of the answer is gone") };
+            let (sender, receiver) = mpsc::channel(OUTGOING_CHUNKS);
+            tokio::spawn(async move {
+                let mut source = source;
+                while let Some(item) = source.next().await {
+                    let cut = item.is_err();
+                    if sender.send(item).await.is_err() || cut {
+                        return;
+                    }
+                }
+            });
+            (RouteResponseBody::Stream(receiver), json!({ "stream": stream }).to_string())
+        }
+        _ => (RouteResponseBody::Empty, r#"{"done":true}"#.to_string()),
+    };
+    match head.take() {
+        // The receiver is gone when the client went away before the head: the call is cut by then.
+        Ok(sender) => {
+            let _ = sender.send(RouteHead { status, headers, body });
+            answer
+        }
+        Err(answer) => answer,
+    }
+}
+
+/// Cuts the call (its task) when it is dropped while armed: the client went away before the head.
+struct AbortOnDrop(Option<tokio::task::AbortHandle>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
+    }
+}
+
+const SERVER_ERROR_MESSAGE: &str = "the server could not answer this request";
+
+fn error_response(status: u16, code: &str, message: impl Into<String>, field: Option<String>, reason: Option<String>) -> RouteResponse {
+    RouteResponse::Error { status, code: code.to_string(), message: message.into(), field, reason }
+}
+
+fn server_error() -> RouteResponse {
+    error_response(500, "server_error", SERVER_ERROR_MESSAGE, None, None)
+}
+
+/// The answer of ruling 13 for a call that ended with `error` and no head.
+fn answer_of(error: &CallError) -> RouteResponse {
+    let CallError::Thrown { code: Some(code), reason, field, message, .. } = error else {
+        return server_error();
+    };
+    let app = |status: u16| error_response(status, code, message.clone(), field.clone(), reason.clone());
+    match code.as_str() {
+        "rejected" | "invalid_row" | "invalid_code" => app(400),
+        "invalid_token" | "token_expired" => app(401),
+        "rule_denied" => error_response(403, code, "this request is not permitted", field.clone(), None),
+        "insufficient_scope" => app(403),
+        "not_found" => app(404),
+        "conflict" => app(409),
+        "too_large" => app(413),
+        "server_busy" | "hook_timeout" => app(503),
+        _ => server_error(),
+    }
+}
+
+/// True when the end of a call is a `server_error` answer: it is logged with its full text.
+fn is_server_error(error: &CallError) -> bool {
+    matches!(answer_of(error), RouteResponse::Error { status: 500, .. })
+}
+
+/// The `error` event of a call that ended with a failure that the client does not see. Its span is the one of the call.
+fn report(error: &CallError) {
+    let (what, detail, stack) = match error {
+        CallError::Thrown { code, message, stack, .. } => {
+            ("threw", format!("{}{message}", code.as_deref().map_or(String::new(), |code| format!("{code}: "))), stack.as_str())
+        }
+        CallError::Timeout(_) => ("ran out of time", String::new(), ""),
+        CallError::OutOfMemory => ("ran out of memory", String::new(), ""),
+        CallError::NeverEnds => ("awaits a promise that nothing resolves", String::new(), ""),
+        CallError::LoadFailed(reason) => ("did not load", reason.clone(), ""),
+        CallError::Recreated(reason) => ("lost its thread", (*reason).to_string(), ""),
+        CallError::Abandoned => ("ran on an abandoned thread", String::new(), ""),
+        CallError::UnknownJob(name) => ("is not in the table of its generation", name.clone(), ""),
+    };
+    tracing::error!(error = %detail, stack, "route_failed: the route {what}");
+}
+
+impl Pool {
+    /// Waits for a place of the class `Route`: at most `wait`. A held timer holds the wait (a test).
+    async fn route_place(self: &Arc<Self>, wait: Duration) -> Option<Place> {
+        let place = self.place(Class::Route);
+        if wait.is_zero() {
+            return tokio::time::timeout(Duration::ZERO, place).await.ok().flatten();
+        }
+        if self.timer_is_held() {
+            return place.await;
+        }
+        tokio::time::timeout(wait, place).await.ok().flatten()
+    }
+
+    /// Runs one route call: waits at most `limits.wait` for a place of `Class::Route` (else `server_busy` 503), runs
+    /// the call with the limit `limits.call` (or `limits.stream_call` for a route with `stream`), and gives the answer
+    /// when the head of the `Response` comes or the call ends. A stream body goes on after this returns, on a task
+    /// that holds the place. The drop of this future before the head cuts the call.
+    pub async fn route(self: &Arc<Self>, request: RouteRequest, limits: RouteLimits) -> RouteResponse {
+        let Some(place) = self.route_place(limits.wait).await else {
+            return error_response(503, "server_busy", "the server is busy; send the request again", None, None);
+        };
+        let RouteRequest { matched, method, url, headers, caller, body, request_id } = request;
+        let entry = &matched.entry;
+        let user = caller.as_ref().map(|identity| identity.user.clone());
+        let span = route_span(&method, entry.pattern.text(), &request_id, user.as_ref().map(|user| user.id.as_str()), place.build_id());
+        let input = json!({
+            "request": { "method": method, "url": url, "headers": headers, "body": body.as_ref().map(|_| 1) },
+            "params": matched.params,
+            "route": entry.pattern.text(),
+            "user": user.as_ref().map(|user| json!({ "id": user.id.as_str(), "role": user.role })),
+        });
+        let (sender, head) = oneshot::channel();
+        let call = TopCall {
+            target: TopTarget::Route { index: entry.index },
+            input: input.to_string(),
+            origin: Origin { request_id, caller: user, depth: 0, chain: Vec::new() },
+            limit: if entry.stream { limits.stream_call } else { limits.call },
+            job: None,
+            route: Some(Arc::new(RouteChannels::new(caller, body, sender))),
+        };
+        let trace = span.in_scope(TraceContext::capture);
+        let started = Instant::now();
+        let task_span = span.clone();
+        let mut task = tokio::spawn(async move {
+            trace
+                .instrument(async {
+                    let result = place.run(call).await;
+                    if let Err(error) = &result
+                        && is_server_error(error)
+                    {
+                        report(error);
+                    }
+                    record_end(&task_span, started, Outcome::of_result(&result));
+                    result
+                })
+                .await
+        });
+        let mut guard = AbortOnDrop(Some(task.abort_handle()));
+        let mut head = head;
+        let (head, ended) = tokio::select! {
+            head = &mut head => (head.ok(), None),
+            // The call ended: its head, when it sent one, is in the channel.
+            ended = &mut task => (head.try_recv().ok(), Some(ended)),
+        };
+        guard.0 = None;
+        if let Some(head) = head {
+            span.record("status", head.status);
+            return RouteResponse::Head { status: head.status, headers: head.headers, body: head.body };
+        }
+        // No head: the call ended with no `respond`, or is about to end (its sender went away).
+        let ended = match ended {
+            Some(ended) => ended,
+            None => task.await,
+        };
+        match ended {
+            Ok(Err(error)) => {
+                let answer = answer_of(&error);
+                if let RouteResponse::Error { status, .. } = &answer {
+                    span.record("status", *status);
+                }
+                answer
+            }
+            // The call ended with no head and no error, or its task failed: nothing was answered.
+            Ok(Ok(_)) | Err(_) => {
+                span.record("status", 500_u16);
+                server_error()
+            }
+        }
+    }
+}

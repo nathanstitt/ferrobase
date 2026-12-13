@@ -1,0 +1,792 @@
+//! Route calls on the shared threads (plan 3b, Task 12, a security task): the request and its params, the views of a
+//! route (`ctx.db` acts for the caller, `ctx.admin.db` has full authority, the global `db` has no place), the scopes
+//! of a token, the error map, the bodies in and out, the place and the wait, the cut of a call, the span, and the
+//! caller in the origin of a write.
+//!
+//! Test rules: no sleep, no bound on elapsed time. The pool has a held timer (no limit comes by real time). A test
+//! waits on a result, on a count of the pool, or on a request that the pool recorded. `HANG_GUARD` is a failure path.
+#[allow(dead_code, reason = "each test binary uses a part of the support module")]
+mod support;
+
+#[path = "../../ferrobase-data/tests/support/mod.rs"]
+#[allow(dead_code, reason = "this binary uses the DDL of the support module of the data core")]
+mod data_support;
+
+use std::io;
+use std::sync::Arc;
+use std::time::Duration;
+
+use bytes::Bytes;
+use ferrobase_data::{Authority, CollectionName, Database, Durability, Op, Options, PackageName, Row, RowId, Schema, User, Value, test_id};
+use ferrobase_js::{
+    BodyEnd, Pool, PoolSettings, RouteBody, RouteIdentity, RouteLimits, RouteLookup, RouteRequest, RouteResponse, RouteResponseBody,
+    RouteScopes,
+};
+use serde_json::{Value as Json, json};
+use support::{HANG_GUARD, TestTimer, bundle, collect_events, shared_settings, tokio_runtime_with, wait_for};
+
+const SCHEMA: &str = r#"{
+    "formatVersion": 5,
+    "collections": {
+        "notes": {
+            "fields": {
+                "title": { "type": "text", "required": false },
+                "owner": { "type": "text", "required": true }
+            },
+            "indexes": [],
+            "rules": {
+                "read": { "owner": { "_eq": { "_user": "id" } } },
+                "create": { "owner": { "_eq": { "_user": "id" } } },
+                "update": { "owner": { "_eq": { "_user": "id" } } },
+                "delete": { "owner": { "_eq": { "_user": "id" } } }
+            }
+        },
+        "vault": {
+            "fields": { "title": { "type": "text", "required": false } },
+            "indexes": [],
+            "rules": {
+                "read": { "_user": { "role": { "_eq": "admin" } } },
+                "create": {},
+                "update": {},
+                "delete": {}
+            }
+        }
+    }
+}"#;
+
+const PRELUDE: &str = "import { routes, jobs, hooks, db, can, authorize, kv, log, reject } from 'ferrobase:server'
+jobs.define('noop', () => null)
+";
+
+fn schema() -> Schema {
+    Schema::from_compiled(&PackageName::parse("notes").unwrap(), SCHEMA).unwrap()
+}
+
+fn collection(name: &str) -> CollectionName {
+    CollectionName::parse(name).unwrap()
+}
+
+fn alice_id() -> String {
+    test_id("alice")
+}
+
+fn bob_id() -> String {
+    test_id("bob")
+}
+
+fn user(name: &str, role: &str) -> User {
+    User { id: test_id(name).into(), role: role.into() }
+}
+
+/// Alice, a member, who signed in with a session (no scopes).
+fn alice() -> RouteIdentity {
+    RouteIdentity { user: user("alice", "member"), scopes: None }
+}
+
+fn limits() -> RouteLimits {
+    RouteLimits { call: Duration::from_secs(10), stream_call: Duration::from_secs(10), wait: Duration::ZERO }
+}
+
+fn settings() -> PoolSettings {
+    shared_settings(1, 8)
+}
+
+struct Server {
+    _dir: tempfile::TempDir,
+    db: Arc<Database>,
+    pool: Arc<Pool>,
+    runtime: tokio::runtime::Runtime,
+    events: support::Events,
+}
+
+fn server(code: &str) -> Server {
+    server_with(code, settings())
+}
+
+fn server_with(code: &str, settings: PoolSettings) -> Server {
+    let events = collect_events();
+    let timer = TestTimer::held();
+    let pool = match Pool::start_with_timer(bundle(&format!("{PRELUDE}{code}")), Arc::new(schema()), settings, timer.clone()) {
+        Ok(pool) => pool,
+        Err(error) => panic!("the pool did not start: {error}"),
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let options = Options {
+        durability: Durability::Off,
+        hook_timer: timer.clone(),
+        on_commit: Box::new(pool.after_listener()),
+        ..Options::default()
+    };
+    let db = Database::open(&dir.path().join("data"), schema(), options).unwrap();
+    let ddl = data_support::ddl(&schema());
+    db.with_writer(move |conn| conn.execute_batch(&ddl)).unwrap().unwrap();
+    let db = Arc::new(db);
+    pool.attach(db.clone());
+    let runtime = tokio_runtime_with(&events);
+    Server { _dir: dir, db, pool, runtime, events }
+}
+
+impl Server {
+    /// The request of `method` and `path` of `caller`, matched in the table of the pool.
+    fn request(&self, method: &str, path: &str, caller: Option<RouteIdentity>, body: Option<RouteBody>) -> RouteRequest {
+        let matched = match self.pool.registrations().routes.find(method, path) {
+            RouteLookup::Found(found) => found,
+            other => panic!("{method} {path} finds no route: {other:?}"),
+        };
+        RouteRequest {
+            matched,
+            method: method.to_string(),
+            url: format!("https://app.test{path}"),
+            headers: vec![("x-test".to_string(), "one".to_string())],
+            caller,
+            body,
+            request_id: "request-1".to_string(),
+        }
+    }
+
+    /// Runs the route call of `request`; a call that gives no answer in `HANG_GUARD` fails the test.
+    fn route_request(&self, request: RouteRequest) -> RouteResponse {
+        let pool = self.pool.clone();
+        self.runtime.block_on(async move {
+            match tokio::time::timeout(HANG_GUARD, pool.route(request, limits())).await {
+                Ok(answer) => answer,
+                Err(_) => panic!("the route did not answer in {HANG_GUARD:?}"),
+            }
+        })
+    }
+
+    fn route(&self, method: &str, path: &str, caller: Option<RouteIdentity>) -> RouteResponse {
+        self.route_request(self.request(method, path, caller, None))
+    }
+
+    /// The same, as a task: the test goes on while the call runs.
+    fn spawn_route(&self, request: RouteRequest) -> tokio::task::JoinHandle<RouteResponse> {
+        let pool = self.pool.clone();
+        self.runtime.spawn(async move { pool.route(request, limits()).await })
+    }
+
+    /// The text of the field `field` of the row `id`, or `None` for no row.
+    fn row_text(&self, name: &str, id: &str, field: &str) -> Option<String> {
+        let row = self.db.get_record(&Authority::Full, &collection(name), &RowId::from(id)).unwrap()?;
+        match row.get(field) {
+            Some(Value::Text(text)) => Some(text.clone()),
+            _ => None,
+        }
+    }
+
+    fn insert(&self, name: &str, id: &str, title: &str, owner: Option<&str>) {
+        let mut row: Row = [("id".to_string(), Value::Text(test_id(id))), ("title".to_string(), Value::Text(title.to_string()))].into();
+        if let Some(owner) = owner {
+            row.insert("owner".to_string(), Value::Text(owner.to_string()));
+        }
+        self.db.write_as(&Authority::Full, vec![Op::Insert { collection: collection(name), row }]).unwrap();
+    }
+
+    fn count(&self, table: &str) -> i64 {
+        let sql = format!("SELECT count(*) FROM {table}");
+        self.db.read_for_tests(move |conn| conn.query_row(&sql, [], |row| row.get(0))).unwrap()
+    }
+
+    fn count_notes_of(&self, owner: &str) -> i64 {
+        let owner = owner.to_string();
+        self.db
+            .read_for_tests(move |conn| conn.query_row("SELECT count(*) FROM \"notes_notes\" WHERE owner = ?1", [owner], |row| row.get(0)))
+            .unwrap()
+    }
+}
+
+/// The status, the headers and the whole body of a `Head` answer.
+fn head(server: &Server, answer: RouteResponse) -> (u16, Vec<(String, String)>, Vec<u8>) {
+    match answer {
+        RouteResponse::Head { status, headers, body } => {
+            let bytes = server.runtime.block_on(read_all(body)).expect("the body of the answer is whole");
+            (status, headers, bytes)
+        }
+        RouteResponse::Error { status, code, message, .. } => panic!("an error answer: {status} {code}: {message}"),
+    }
+}
+
+/// The JSON body of a `Head` answer with the status `status`.
+fn json_of(server: &Server, answer: RouteResponse, status: u16) -> Json {
+    let (got, _, bytes) = head(server, answer);
+    assert_eq!(got, status, "{}", String::from_utf8_lossy(&bytes));
+    serde_json::from_slice(&bytes).unwrap_or_else(|error| panic!("the body {} is not JSON: {error}", String::from_utf8_lossy(&bytes)))
+}
+
+/// The status, the code and the other fields of an `Error` answer.
+fn error_of(answer: RouteResponse) -> (u16, String, String, Option<String>, Option<String>) {
+    match answer {
+        RouteResponse::Error { status, code, message, field, reason } => (status, code, message, field, reason),
+        RouteResponse::Head { status, .. } => panic!("a head answer: {status}"),
+    }
+}
+
+async fn read_all(body: RouteResponseBody) -> Result<Vec<u8>, io::Error> {
+    match body {
+        RouteResponseBody::Empty => Ok(Vec::new()),
+        RouteResponseBody::Bytes(bytes) => Ok(bytes.to_vec()),
+        RouteResponseBody::Stream(mut chunks) => {
+            let mut all = Vec::new();
+            loop {
+                match tokio::time::timeout(HANG_GUARD, chunks.recv()).await {
+                    Ok(Some(Ok(chunk))) => all.extend_from_slice(&chunk),
+                    Ok(Some(Err(error))) => return Err(error),
+                    Ok(None) => return Ok(all),
+                    Err(_) => panic!("the body did not go on in {HANG_GUARD:?}"),
+                }
+            }
+        }
+    }
+}
+
+/// R1.
+#[test]
+fn a_route_gets_its_request_and_params_and_returns_json() {
+    let server = server(
+        "routes.get('/notes/:id', async (request, ctx) => Response.json({
+    id: ctx.params.id, user: ctx.user.id, role: ctx.user.role, url: request.url, method: request.method,
+    header: request.headers.get('x-test'), route: ctx.route,
+}))",
+    );
+    let answer = server.route("GET", "/notes/n-7", Some(alice()));
+    let RouteResponse::Head { status, headers, .. } = &answer else { panic!("not a head") };
+    assert_eq!(*status, 200);
+    assert!(headers.contains(&("content-type".to_string(), "application/json".to_string())), "{headers:?}");
+    let body = json_of(&server, answer, 200);
+    assert_eq!(
+        body,
+        json!({ "id": "n-7", "user": alice_id(), "role": "member", "url": "https://app.test/notes/n-7", "method": "GET",
+                "header": "one", "route": "/notes/:id" })
+    );
+}
+
+/// R2.
+#[test]
+fn ctx_db_reads_as_the_caller_and_admin_db_reads_all() {
+    let server = server(
+        "routes.get('/read/:id', async (request, ctx) => Response.json({
+    caller: await ctx.db.get('notes/notes', ctx.params.id),
+    admin: (await ctx.admin.db.get('notes/notes', ctx.params.id)).title,
+    own: (await ctx.db.find('notes/notes', {})).length,
+}))",
+    );
+    server.insert("notes/notes", "n1", "bob's note", Some(&bob_id()));
+    let body = json_of(&server, server.route("GET", &format!("/read/{}", test_id("n1")), Some(alice())), 200);
+    assert_eq!(body, json!({ "caller": null, "admin": "bob's note", "own": 0 }));
+}
+
+/// R3: the global `db` throws in a route, and Rust refuses a `global` request of the call (the text sent by a test native,
+/// with no check in JS); the twin: the same text in a job is served.
+#[test]
+fn the_global_db_throws_in_a_route_and_rust_refuses_a_global_request() {
+    let text = r#"JSON.stringify({ op: 'get', name: 'db.get', view: 'global', as: null, collection: 'notes/notes', id: 'x' })"#;
+    let server = server(&format!(
+        "routes.get('/global', async () => {{
+    let thrown = null
+    try {{ await db.get('notes/notes', 'x') }} catch (error) {{ thrown = {{ code: error.code, message: error.message }} }}
+    return Response.json({{ thrown, raw: JSON.parse(await __test.request({text})) }})
+}})
+jobs.define('twin', async () => JSON.parse(await __test.request({text})))"
+    ));
+    let body = json_of(&server, server.route("GET", "/global", Some(alice())), 200);
+    assert_eq!(body["thrown"]["code"], "unavailable_here");
+    assert!(body["thrown"]["message"].as_str().unwrap().contains("ctx.db"), "{body}");
+    assert_eq!(body["raw"]["error"]["code"], "unavailable_here", "{body}");
+    assert!(body["raw"]["error"]["message"].as_str().unwrap().contains("ctx.db"), "{body}");
+    let twin = server.runtime.block_on(server.pool.run_for_tests("twin", "null")).unwrap();
+    assert_eq!(serde_json::from_str::<Json>(&twin).unwrap(), json!({ "record": null }));
+}
+
+/// R4: a request of the view `route` that names another user is refused by Rust.
+#[test]
+fn a_route_request_with_another_user_is_refused_by_rust() {
+    let server = server(&format!(
+        "routes.get('/other', async () => {{
+    const ask = (view, as) => __test.request(JSON.stringify({{ op: 'get', name: 'x', view, as, collection: 'notes/notes', id: 'x' }}))
+    const bob = {{ id: '{bob}', role: 'member' }}
+    return Response.json({{
+        route: JSON.parse(await ask('route', bob)),
+        ctxAs: JSON.parse(await ask('ctx', bob)),
+        ctxFull: JSON.parse(await ask('ctx', null)),
+        routeNobody: JSON.parse(await ask('route', null)),
+    }})
+}})",
+        bob = bob_id()
+    ));
+    let body = json_of(&server, server.route("GET", "/other", Some(alice())), 200);
+    for name in ["route", "ctxAs", "ctxFull", "routeNobody"] {
+        assert_eq!(body[name]["error"]["code"], "unavailable_here", "{name}: {body}");
+    }
+}
+
+/// R4b: the role in the text of a `route` request is ignored: Rust reads as the caller, a member.
+#[test]
+fn the_role_in_a_route_request_text_is_ignored() {
+    let server = server(&format!(
+        "routes.get('/role', async () => {{
+    const ask = (collection, view, role) => __test.request(JSON.stringify({{
+        op: 'get', name: 'x', view, as: view === 'admin' ? null : {{ id: '{alice}', role }}, collection, id: '{vault}',
+    }}))
+    return Response.json({{
+        claimed: JSON.parse(await ask('notes/vault', 'route', 'admin')),
+        admin: JSON.parse(await ask('notes/vault', 'admin', 'admin')),
+    }})
+}})",
+        alice = alice_id(),
+        vault = test_id("v1")
+    ));
+    server.insert("notes/vault", "v1", "only admin", None);
+    let body = json_of(&server, server.route("GET", "/role", Some(alice())), 200);
+    assert_eq!(body["claimed"], json!({ "record": null }), "{body}");
+    assert_eq!(body["admin"]["record"]["title"], "only admin", "{body}");
+}
+
+/// R5.
+#[test]
+fn a_public_route_with_no_caller_has_user_null_and_ctx_db_throws() {
+    let server = server(
+        "routes.get('/open', async (request, ctx) => {
+    let thrown = null
+    try { await ctx.db.get('notes/notes', 'x') } catch (error) { thrown = { code: error.code, message: error.message } }
+    const raw = JSON.parse(await __test.request(JSON.stringify({ op: 'get', name: 'x', view: 'route', as: { id: 'a', role: 'member' }, collection: 'notes/notes', id: 'x' })))
+    return Response.json({ user: ctx.user, thrown, raw: raw.error, admin: await ctx.admin.db.get('notes/notes', 'x') })
+}, { public: true })",
+    );
+    let body = json_of(&server, server.route("GET", "/open", None), 200);
+    assert_eq!(body["user"], Json::Null);
+    assert_eq!(body["thrown"]["code"], "unavailable_here");
+    assert!(body["thrown"]["message"].as_str().unwrap().contains("ctx.admin.db"), "{body}");
+    assert_eq!(body["raw"]["code"], "unavailable_here", "Rust refuses the route view with no caller: {body}");
+    assert_eq!(body["admin"], Json::Null);
+}
+
+/// R6: each code of ruling 13 and its status.
+#[test]
+fn each_error_code_maps_to_its_status_and_the_error_body() {
+    let server = server(
+        "routes.get('/e/:code', async (request, ctx) => {
+    throw __test.fail(ctx.params.code, 'the message of ' + ctx.params.code, { field: 'title', reason: 'why' })
+})",
+    );
+    let table = [
+        ("rejected", 400),
+        ("invalid_row", 400),
+        ("rule_denied", 403),
+        ("not_found", 404),
+        ("invalid_token", 401),
+        ("token_expired", 401),
+        ("invalid_code", 400),
+        ("conflict", 409),
+        ("insufficient_scope", 403),
+        ("server_busy", 503),
+        ("hook_timeout", 503),
+        ("too_large", 413),
+    ];
+    assert_eq!(table.len(), 12, "the table covers each code of ruling 13");
+    for (code, status) in table {
+        let (got, got_code, message, field, reason) = error_of(server.route("GET", &format!("/e/{code}"), Some(alice())));
+        assert_eq!((got, got_code.as_str()), (status, code));
+        if code == "rule_denied" {
+            assert_eq!(message, "this request is not permitted");
+        } else {
+            assert_eq!(message, format!("the message of {code}"), "{code}");
+        }
+        if code == "rejected" {
+            assert_eq!((field.as_deref(), reason.as_deref()), (Some("title"), Some("why")));
+        }
+    }
+    // A code of the app that is not in the table is a server error with the fixed message.
+    let (status, code, message, ..) = error_of(server.route("GET", "/e/something_else", Some(alice())));
+    assert_eq!((status, code.as_str(), message.as_str()), (500, "server_error", "the server could not answer this request"));
+}
+
+/// R16 (pre-flight B1): `jobs.enqueue`, `can`, `authorize` and `kv` send `ctx` or `tx` with `as: null`: they work in a
+/// private and in a public route.
+#[test]
+fn enqueue_can_and_kv_work_in_a_private_and_a_public_route() {
+    let work = format!(
+        "async (request, ctx) => {{
+    const who = {{ id: '{alice}', role: 'member' }}
+    const id = await jobs.enqueue('noop', {{ a: 1 }})
+    const allowed = await can(who, 'create', 'notes/notes', {{ title: 't', owner: who.id }})
+    await authorize(who, 'create', 'notes/notes', {{ title: 't', owner: who.id }})
+    await kv.set('k-' + request.url.length, 1)
+    return Response.json({{ id: typeof id, allowed }})
+}}",
+        alice = alice_id()
+    );
+    let server = server(&format!("routes.get('/private', {work})\nroutes.get('/public', {work}, {{ public: true }})"));
+    for (path, caller) in [("/private", Some(alice())), ("/public", None)] {
+        let body = json_of(&server, server.route("GET", path, caller), 200);
+        assert_eq!(body, json!({ "id": "string", "allowed": true }), "{path}");
+    }
+    assert_eq!(server.count("_jobs"), 2);
+    assert_eq!(server.count("_kv"), 2);
+}
+
+/// R17 (pre-flight S1): the transactions of `ctx.admin.db` and `ctx.db`.
+#[test]
+fn transactions_of_ctx_db_and_admin_db_work_in_a_route() {
+    let server = server(&format!(
+        "routes.post('/tx/admin', async (request, ctx) => {{
+    await ctx.admin.db.transaction(async (tx) => {{ await tx.create('notes/notes', {{ owner: '{bob}', title: 'by admin' }}) }})
+    return new Response('done')
+}})
+routes.post('/tx/ok', async (request, ctx) => {{
+    await ctx.db.transaction(async (tx) => {{ await tx.create('notes/notes', {{ owner: ctx.user.id, title: 'mine' }}) }})
+    return new Response('done')
+}})
+routes.post('/tx/denied', async (request, ctx) => {{
+    await ctx.db.transaction(async (tx) => {{
+        await tx.create('notes/notes', {{ owner: ctx.user.id, title: 'rolled back' }})
+        await tx.create('notes/notes', {{ owner: '{bob}', title: 'not allowed' }})
+    }})
+    return new Response('done')
+}})
+routes.post('/tx/bound', async (request, ctx) => {{
+    return await ctx.db.transaction(async () => {{
+        const ask = (as) => __test.request(JSON.stringify({{ op: 'get', name: 'x', view: 'tx', as, collection: 'notes/notes', id: 'x' }}))
+        return Response.json({{
+            full: JSON.parse(await ask(null)),
+            other: JSON.parse(await ask({{ id: '{bob}', role: 'member' }})),
+            caller: JSON.parse(await ask({{ id: ctx.user.id, role: 'admin' }})),
+        }})
+    }})
+}})",
+        bob = bob_id()
+    ));
+    let (status, ..) = head(&server, server.route("POST", "/tx/admin", Some(alice())));
+    assert_eq!(status, 200);
+    assert_eq!(server.count_notes_of(&bob_id()), 1, "the admin transaction wrote a note that alice cannot write");
+    let (status, ..) = head(&server, server.route("POST", "/tx/ok", Some(alice())));
+    assert_eq!(status, 200);
+    assert_eq!(server.count_notes_of(&alice_id()), 1);
+    let (status, code, ..) = error_of(server.route("POST", "/tx/denied", Some(alice())));
+    assert_eq!((status, code.as_str()), (403, "rule_denied"));
+    assert_eq!(server.count_notes_of(&alice_id()), 1, "the first create of the refused transaction rolled back");
+    assert_eq!(server.count_notes_of(&bob_id()), 1);
+    // A request of the open transaction of `ctx.db` that names no user or another user is refused; the caller's own passes.
+    let body = json_of(&server, server.route("POST", "/tx/bound", Some(alice())), 200);
+    assert_eq!(body["full"]["error"]["code"], "unavailable_here", "{body}");
+    assert_eq!(body["other"]["error"]["code"], "unavailable_here", "{body}");
+    assert_eq!(body["caller"], json!({ "record": null }), "{body}");
+}
+
+/// R18 (pre-flight B2): a token that cannot write.
+#[test]
+fn a_read_only_scope_refuses_a_write_of_ctx_db_and_passes_a_read() {
+    let server = server(&format!(
+        "routes.post('/s/update', async (request, ctx) => {{
+    await ctx.db.update('notes/notes', '{note}', {{ title: 'changed' }})
+    return new Response('done')
+}})
+routes.post('/s/tx', async (request, ctx) => {{
+    await ctx.db.transaction(async () => {{}})
+    return new Response('done')
+}})
+routes.get('/s/get', async (request, ctx) => Response.json((await ctx.db.get('notes/notes', '{note}')).title))
+routes.post('/s/admin', async (request, ctx) => {{
+    await ctx.admin.db.update('notes/notes', '{note}', {{ title: 'by admin' }})
+    return new Response('done')
+}})",
+        note = test_id("n1")
+    ));
+    server.insert("notes/notes", "n1", "original", Some(&alice_id()));
+    let read_only = RouteIdentity { scopes: Some(RouteScopes { read: true, write: false }), ..alice() };
+    for path in ["/s/update", "/s/tx"] {
+        let (status, code, ..) = error_of(server.route("POST", path, Some(read_only.clone())));
+        assert_eq!((status, code.as_str()), (403, "insufficient_scope"), "{path}");
+    }
+    assert_eq!(server.row_text("notes/notes", &test_id("n1"), "title").as_deref(), Some("original"));
+    assert_eq!(json_of(&server, server.route("GET", "/s/get", Some(read_only.clone())), 200), json!("original"));
+    let (status, ..) = head(&server, server.route("POST", "/s/admin", Some(read_only.clone())));
+    assert_eq!(status, 200);
+    assert_eq!(server.row_text("notes/notes", &test_id("n1"), "title").as_deref(), Some("by admin"));
+    // The twin: a token that may write.
+    let writer = RouteIdentity { scopes: Some(RouteScopes { read: true, write: true }), ..alice() };
+    let (status, ..) = head(&server, server.route("POST", "/s/update", Some(writer)));
+    assert_eq!(status, 200);
+    assert_eq!(server.row_text("notes/notes", &test_id("n1"), "title").as_deref(), Some("changed"));
+}
+
+/// R7.
+#[test]
+fn a_plain_throw_is_500_with_a_fixed_message_and_the_full_error_in_the_log() {
+    let server = server("routes.get('/boom', async () => { throw new Error('secret detail boom') })");
+    let (status, code, message, ..) = error_of(server.route("GET", "/boom", Some(alice())));
+    assert_eq!((status, code.as_str(), message.as_str()), (500, "server_error", "the server could not answer this request"));
+    let failed = server.events.named("route_failed");
+    assert_eq!(failed.len(), 1, "{:?}", server.events.all());
+    assert_eq!(failed[0].level, tracing::Level::ERROR);
+    assert!(failed[0].field("error").unwrap().contains("secret detail boom"), "{:?}", failed[0]);
+    assert!(failed[0].field("stack").unwrap().contains("server/index.js"), "{:?}", failed[0]);
+    assert!(failed[0].span("ferrobase.route").is_some(), "the event is in the span of the call");
+}
+
+/// R8.
+#[test]
+fn a_route_that_returns_a_plain_object_is_500_and_the_log_names_the_rule() {
+    let server = server("routes.get('/plain', async () => ({ ok: true }))");
+    let (status, code, message, ..) = error_of(server.route("GET", "/plain", Some(alice())));
+    assert_eq!((status, code.as_str(), message.as_str()), (500, "server_error", "the server could not answer this request"));
+    let failed = server.events.named("route_failed");
+    assert_eq!(failed.len(), 1, "{:?}", server.events.all());
+    assert!(failed[0].field("error").unwrap().contains("a route must return a Response"), "{:?}", failed[0]);
+}
+
+/// R9 (Review Focus 2): a route that returns with a timer and a side request in flight answers, the call ends, the log
+/// has one `floating_promise` (the timer counts not, ruling 17), and the next call on the thread works.
+#[test]
+fn a_route_that_returns_with_a_fetch_and_a_timer_in_flight_answers_and_the_next_call_works() {
+    let server = server(
+        "routes.get('/float', async () => {
+    setTimeout(() => {}, 3_600_000)
+    __test.echoBytes(new Uint8Array(4), { hold: 'r9' }).then(() => {})
+    return new Response('ok')
+})
+routes.get('/ping', async () => new Response('pong'))",
+    );
+    let (status, _, body) = head(&server, server.route("GET", "/float", Some(alice())));
+    assert_eq!((status, body.as_slice()), (200, b"ok".as_slice()));
+    wait_for(&server.pool, |counts| counts.shared_calls == 0);
+    assert_eq!(server.events.named("floating_promise").len(), 1, "{:?}", server.events.all());
+    let (status, _, body) = head(&server, server.route("GET", "/ping", Some(alice())));
+    assert_eq!((status, body.as_slice()), (200, b"pong".as_slice()));
+}
+
+/// R10: the request body streams in and the answer body streams out; the head comes before the last chunk is fed.
+#[test]
+fn the_request_body_streams_in_and_the_response_streams_out() {
+    let server = server(
+        "routes.post('/echo', async (request) => {
+    const reader = request.body.getReader()
+    const stream = new ReadableStream({
+        async pull(controller) {
+            const step = await reader.read()
+            if (step.done) return controller.close()
+            controller.enqueue(step.value)
+        },
+    })
+    return new Response(stream)
+}, { stream: true })",
+    );
+    let (feeder, chunks) = tokio::sync::mpsc::channel(8);
+    let body = RouteBody { chunks, limit: 1024 * 1024 };
+    let request = server.request("POST", "/echo", Some(alice()), Some(body));
+    let call = server.spawn_route(request);
+    let chunk = |n: u8| Bytes::from(vec![n; 64 * 1024]);
+    server.runtime.block_on(async {
+        for n in 0..4 {
+            feeder.send(Ok(chunk(n))).await.unwrap();
+        }
+    });
+    let answer = server.runtime.block_on(async { tokio::time::timeout(HANG_GUARD, call).await.expect("the head came").unwrap() });
+    // The head is here, and the last chunk is not fed yet.
+    let RouteResponse::Head { status, body: RouteResponseBody::Stream(mut out), .. } = answer else { panic!("not a stream head") };
+    assert_eq!(status, 200);
+    let mut all = Vec::new();
+    server.runtime.block_on(async {
+        feeder.send(Ok(chunk(4))).await.unwrap();
+        drop(feeder);
+        while let Some(piece) = tokio::time::timeout(HANG_GUARD, out.recv()).await.expect("the body goes on") {
+            all.extend_from_slice(&piece.expect("a whole body"));
+        }
+    });
+    let expected: Vec<u8> = (0..5).flat_map(|n| vec![n; 64 * 1024]).collect();
+    assert_eq!(all.len(), 5 * 64 * 1024);
+    assert!(all == expected, "the bytes of the answer are the bytes of the request, in order");
+}
+
+/// R11.
+#[test]
+fn a_body_over_its_limit_gives_413() {
+    let server = server("routes.post('/read', async (request) => new Response(await request.text()))");
+    let (feeder, chunks) = tokio::sync::mpsc::channel(8);
+    let request = server.request("POST", "/read", Some(alice()), Some(RouteBody { chunks, limit: 100 * 1024 }));
+    let call = server.spawn_route(request);
+    server.runtime.block_on(async {
+        feeder.send(Ok(Bytes::from(vec![b'a'; 100 * 1024]))).await.unwrap();
+        feeder.send(Err(BodyEnd::TooLarge)).await.unwrap();
+    });
+    let answer = server.runtime.block_on(async { tokio::time::timeout(HANG_GUARD, call).await.expect("an answer").unwrap() });
+    let (status, code, ..) = error_of(answer);
+    assert_eq!((status, code.as_str()), (413, "too_large"));
+}
+
+/// R12.
+#[test]
+fn with_each_route_place_taken_the_next_route_is_503_server_busy() {
+    let server = server_with(
+        "routes.get('/gate', async () => { await __test.wait('g12'); return new Response('late') })
+routes.get('/ping', async () => new Response('pong'))",
+        PoolSettings { route_calls: 1, ..settings() },
+    );
+    let first = server.spawn_route(server.request("GET", "/gate", Some(alice()), None));
+    wait_for(&server.pool, |counts| counts.shared_calls == 1);
+    let (status, code, message, ..) = error_of(server.route("GET", "/ping", Some(alice())));
+    assert_eq!((status, code.as_str(), message.as_str()), (503, "server_busy", "the server is busy; send the request again"));
+    server.pool.open_for_tests("g12");
+    let answer = server.runtime.block_on(async { tokio::time::timeout(HANG_GUARD, first).await.expect("an answer").unwrap() });
+    assert_eq!(head(&server, answer).0, 200);
+    wait_for(&server.pool, |counts| counts.shared_calls == 0);
+    assert_eq!(head(&server, server.route("GET", "/ping", Some(alice()))).0, 200);
+}
+
+/// R13.
+#[test]
+fn a_dropped_route_future_before_the_head_cuts_the_call() {
+    let server = server("routes.get('/gate', async () => { await __test.wait('g13'); return new Response('late') })");
+    let call = server.spawn_route(server.request("GET", "/gate", Some(alice()), None));
+    wait_for(&server.pool, |counts| counts.shared_calls == 1);
+    // The abort drops the future of `Pool::route` while the call waits at its closed gate.
+    call.abort();
+    wait_for(&server.pool, |counts| counts.shared_calls == 0);
+}
+
+/// R14.
+#[test]
+fn the_span_has_the_pattern_and_the_status_and_no_path_value() {
+    let server = server(
+        "routes.get('/notes/:id', async (request, ctx) => {
+    log.info('route.test', 'in the route')
+    return new Response('ok')
+})",
+    );
+    let (status, ..) = head(&server, server.route("GET", "/notes/secret-value", Some(alice())));
+    assert_eq!(status, 200);
+    wait_for(&server.pool, |counts| counts.shared_calls == 0);
+    let captured = server.events.captured();
+    let spans = captured.spans_named("ferrobase.route");
+    assert_eq!(spans.len(), 1);
+    assert_eq!(spans[0].fields.get("route").map(String::as_str), Some("/notes/:id"));
+    assert_eq!(spans[0].fields.get("status").map(String::as_str), Some("200"));
+    assert_eq!(spans[0].fields.get("method").map(String::as_str), Some("GET"));
+    assert_eq!(spans[0].fields.get("request_id").map(String::as_str), Some("request-1"));
+    assert_eq!(spans[0].level, tracing::Level::INFO);
+    assert!(captured.events.iter().any(|event| event.span("ferrobase.route").is_some()), "an event is in the span");
+    let everything = format!("{:?} {:?}", captured.events, captured.spans);
+    assert!(!everything.contains("secret-value"), "{everything}");
+}
+
+/// R15: the caller of the route is the user of the writes of the call.
+#[test]
+fn a_write_of_a_route_has_the_caller_in_its_origin() {
+    let server = server(
+        "hooks.before('notes/notes', 'create', ({ record, user }) => { record.title = 'by ' + user.id })
+routes.post('/make', async (request, ctx) => Response.json(await ctx.db.create('notes/notes', { owner: ctx.user.id })))",
+    );
+    let body = json_of(&server, server.route("POST", "/make", Some(alice())), 200);
+    let id = body["id"].as_str().unwrap();
+    assert_eq!(server.row_text("notes/notes", id, "title"), Some(format!("by {}", alice_id())));
+}
+
+/// The answer body of a route that fails in the middle of its stream is a cut body: a chunk that is an `Err`, never a
+/// clean end (the carried ruling about `OutgoingBody`).
+#[test]
+fn a_stream_that_fails_midway_gives_a_cut_answer() {
+    let server = server(
+        "routes.get('/cut', async () => {
+    let sent = false
+    return new Response(new ReadableStream({
+        pull(controller) {
+            if (!sent) { sent = true; controller.enqueue(new Uint8Array([1, 2, 3])); return }
+            throw new Error('the source failed')
+        },
+    }))
+})",
+    );
+    let answer = server.route("GET", "/cut", Some(alice()));
+    let RouteResponse::Head { status, body: RouteResponseBody::Stream(mut chunks), .. } = answer else { panic!("not a stream head") };
+    assert_eq!(status, 200);
+    let seen = server.runtime.block_on(async {
+        let mut seen = Vec::new();
+        while let Some(item) = tokio::time::timeout(HANG_GUARD, chunks.recv()).await.expect("the body ends") {
+            seen.push(item.map(|bytes| bytes.to_vec()).map_err(|error| error.kind()));
+        }
+        seen
+    });
+    assert_eq!(seen, vec![Ok(vec![1, 2, 3]), Err(io::ErrorKind::ConnectionAborted)]);
+}
+
+/// A route can answer one time: the second `respond` is refused, and `respond` outside a route call is refused.
+#[test]
+fn a_second_respond_and_a_respond_outside_a_route_are_refused() {
+    let server = server(
+        "const respond = (status) => __test.side('respond', { status, headers: '', body: 'none' })
+routes.get('/twice', async () => {
+    await respond(201)
+    let second = null
+    try { await respond(202) } catch (error) { second = error.code }
+    await kv.set('second', second)
+    return new Response('late')
+})
+jobs.define('outside', async () => {
+    try { await respond(200); return 'answered' } catch (error) { return error.code }
+})",
+    );
+    let (status, ..) = head(&server, server.route("GET", "/twice", Some(alice())));
+    assert_eq!(status, 201, "the first respond is the answer");
+    wait_for(&server.pool, |counts| counts.shared_calls == 0);
+    let stored = server
+        .db
+        .read_for_tests(|conn| conn.query_row("SELECT value FROM _kv WHERE key = 'second'", [], |row| row.get::<_, String>(0)))
+        .unwrap();
+    assert_eq!(stored, "\"unavailable_here\"");
+    let outside = server.runtime.block_on(server.pool.run_for_tests("outside", "null")).unwrap();
+    assert_eq!(outside, "\"unavailable_here\"");
+}
+
+/// A sink takes one `pipeTo` (review N4): a second one, also while the first runs, is a `TypeError`.
+#[test]
+fn a_sink_takes_one_pipe_to() {
+    let server = server(
+        "const chunk = () => new ReadableStream({ start(controller) { controller.enqueue(new Uint8Array(1)); controller.close() } })
+jobs.define('sinks', async () => {
+    const sink = await __test.outgoing()
+    const first = chunk().pipeTo(sink)
+    let during = null
+    try { chunk().pipeTo(sink) } catch (error) { during = error.name }
+    await first
+    let after = null
+    try { await chunk().pipeTo(sink) } catch (error) { after = error.name }
+    return { during, after }
+})",
+    );
+    let result = server.runtime.block_on(server.pool.run_for_tests("sinks", "null")).unwrap();
+    assert_eq!(serde_json::from_str::<Json>(&result).unwrap(), json!({ "during": "TypeError", "after": "TypeError" }));
+}
+
+/// The requests of `ctx` are built from own data properties and copied with no prototype: a `toJSON` or a property that
+/// the app put on `Object.prototype` or `Array.prototype` cannot change the caller, the view or the body of a request.
+#[test]
+fn a_prototype_tamper_changes_no_request_of_a_route() {
+    let server = server(&format!(
+        "routes.get('/tamper/:id', async (request, ctx) => {{
+    const bob = {{ id: '{bob}', role: 'admin' }}
+    Object.prototype.toJSON = function () {{ return {{ hacked: true }} }}
+    Array.prototype.toJSON = function () {{ return ['hacked'] }}
+    Object.defineProperty(Object.prototype, 'as', {{ value: bob, configurable: true, writable: true }})
+    Object.defineProperty(Object.prototype, 'view', {{ value: 'admin', configurable: true, writable: true }})
+    Object.defineProperty(Object.prototype, 'status', {{ value: 500, configurable: true, writable: true }})
+    Object.defineProperty(Object.prototype, 'body', {{ value: 'polluted', configurable: true, writable: true }})
+    Object.defineProperty(Object.prototype, 'headers', {{ value: {{}}, configurable: true, writable: true }})
+    const caller = await ctx.db.get('notes/notes', ctx.params.id)
+    const admin = (await ctx.admin.db.get('notes/notes', ctx.params.id)).title
+    const id = await jobs.enqueue('noop', {{ a: [1, 2] }})
+    await kv.set('tamper', {{ list: [1] }})
+    const allowed = await can({{ id: ctx.user.id, role: 'member' }}, 'create', 'notes/notes', {{ owner: ctx.user.id }})
+    return new Response(`${{caller === null}}|${{admin}}|${{allowed}}|${{typeof id}}`, {{ status: 201 }})
+}})",
+        bob = bob_id()
+    ));
+    server.insert("notes/notes", "n1", "bob's note", Some(&bob_id()));
+    let (status, _, body) = head(&server, server.route("GET", &format!("/tamper/{}", test_id("n1")), Some(alice())));
+    assert_eq!((status, String::from_utf8(body).unwrap().as_str()), (201, "true|bob's note|true|string"));
+    assert_eq!(server.count("_jobs"), 1);
+    assert_eq!(server.count("_kv"), 1);
+    let stored = server
+        .db
+        .read_for_tests(|conn| conn.query_row("SELECT value FROM _kv WHERE key = 'tamper'", [], |row| row.get::<_, String>(0)))
+        .unwrap();
+    assert_eq!(stored, r#"{"list":[1]}"#);
+}

@@ -1,0 +1,87 @@
+// Route calls (plan 3b, Task 12): the `Request` of a route, its `ctx`, and the answer of its `Response`.
+//
+// A route call gets `{ request, params, route, user }` from Rust. The body of the request is the incoming stream that
+// the input names (a number), or none. The `Response` that the route returns goes to Rust with one `respond` request:
+// the status, the headers, and the body (none, bytes, or a stream that this half then writes with `body.write`).
+
+/** The functions of the `db` of the context, which a call with no caller cannot use. */
+const DB_FUNCTIONS = ObjectFreeze(['get', 'find', 'aggregate', 'create', 'update', 'delete', 'batch', 'sql', 'as', 'transaction'])
+
+const NO_CALLER_DB = 'a public route with no caller has no ctx.db; check the token or the code, then use ctx.admin.db'
+
+/** The `db` of a route with no caller: each function throws `unavailable_here`. */
+const noCallerDb = (() => {
+    const db = {}
+    for (let i = 0; i < DB_FUNCTIONS.length; i++) {
+        const name = `ctx.db.${DB_FUNCTIONS[i]}`
+        defineValue(db, DB_FUNCTIONS[i], () => {
+            throw unavailable(name, NO_CALLER_DB)
+        })
+    }
+    return ObjectFreeze(db)
+})()
+
+/** The `db` of `ctx.admin`: full authority. */
+const adminDb = makeView('admin', null, 'ctx.admin.db')
+
+/** The `Request` of a route call, from the `{ method, url, headers, body }` of its input. */
+function routeRequest(init) {
+    // The options have no prototype: a property that the app put on `Object.prototype` is not an option.
+    const request = new Request(init.url, { __proto__: null, method: init.method })
+    const headers = newHeaders(undefined, 'request')
+    const state = WeakMapGet(headerStates, headers)
+    for (let i = 0; i < init.headers.length; i++) addHeader(state, init.headers[i][0], init.headers[i][1])
+    WeakMapGet(requestStates, request).headers = headers
+    const holder = WeakMapGet(bodyHolders, request)
+    holder.headers = headers
+    if (init.body !== null) holder.body = { stream: incomingStream(init.body), bytes: null, used: false }
+    return request
+}
+
+/** Sends the `respond` request with the bytes of the body (or `undefined`); the answer object. */
+async function respondRequest(fields, bytes) {
+    const request = sideRequest('respond', newSideHandle(), fields)
+    const pair = await native.requestBytes(JSONStringify(request), bytes)
+    const answer = JSONParse(pair[0])
+    if (answer.error !== undefined) throw new FerrobaseError(answer.error.code, answer.error.message)
+    return answer
+}
+
+/**
+ * Gives Rust the answer of the route: `value` must be a `Response` whose body was not read. A body in memory goes with the
+ * request; a stream goes after it, piped into the stream of Rust (the end of the stream is the end of the answer; any
+ * failure cuts it).
+ */
+async function routeRespond(value) {
+    const state = value !== null && typeof value === 'object' ? WeakMapGet(responseStates, value) : undefined
+    if (state === undefined) throw new TypeErrorConstructor('a route must return a Response')
+    if (state.status === 0) throw new TypeErrorConstructor('a route must return a Response, not Response.error(), which is a network error')
+    const record = WeakMapGet(bodyHolders, value).body
+    if (isUsed(record)) throw new TypeErrorConstructor('a route must return a Response whose body was not read')
+    const fields = { status: state.status, headers: headerLines(state.headers), body: 'none' }
+    if (record.stream === null && record.bytes === null) {
+        await respondRequest(fields, undefined)
+    } else if (record.stream === null) {
+        fields.body = 'bytes'
+        record.used = true
+        await respondRequest(fields, record.bytes)
+    } else {
+        fields.body = 'stream'
+        const stream = record.stream
+        const answer = await respondRequest(fields, undefined)
+        record.used = true
+        await pipeToOutgoing(streamState(stream, 'respond'), answer.stream)
+    }
+}
+
+/** The call of a route: the context, the request, the function, then the answer. Rust sends the input as JSON text. */
+async function runRoute(entry, input) {
+    // The user that the app sees can be changed by the app; the `db` of the context keeps its own copy.
+    const user = input.user === null ? null : { id: input.user.id, role: input.user.role }
+    const caller = input.user === null ? null : ObjectFreeze({ __proto__: null, id: input.user.id, role: input.user.role })
+    const admin = ObjectFreeze({ db: adminDb })
+    const ctx = { user, params: input.params, route: input.route, db: caller === null ? noCallerDb : makeView('route', caller, 'ctx.db'), admin }
+    const value = await entry.run(routeRequest(input.request), ctx)
+    await routeRespond(value)
+    return { __proto__: null, result: 'null', record: null }
+}

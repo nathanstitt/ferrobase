@@ -331,7 +331,7 @@ impl StreamTable {
 
     /// Makes a stream that the JS writes, and keeps its consumer end for [`StreamTable::take_body`]; the id. `None` when
     /// the call already has `MAX_OUTGOING_STREAMS` such streams: their channels are outside the memory of the call.
-    fn new_outgoing(&self) -> Option<u64> {
+    pub(crate) fn new_outgoing(&self) -> Option<u64> {
         if self.streams().outgoing.len() >= MAX_OUTGOING_STREAMS {
             return None;
         }
@@ -379,6 +379,8 @@ pub(crate) struct SideContext {
     pub(crate) fetches: Arc<tokio::sync::Semaphore>,
     /// The HTTP client of the pool, and its limits.
     pub(crate) egress: Arc<Egress>,
+    /// Where the `respond` of a route call puts the head of its answer.
+    pub(crate) head: crate::route_call::HeadSlot,
 }
 
 /// A side request in flight: the request that it answers, and its answer.
@@ -452,7 +454,7 @@ impl Side {
                 self.answer_now(request, answer);
             }
             Some(SideKind::Respond) => {
-                self.answer_now(request, unavailable_here("respond does not work here yet: Task 12 adds it".to_string()));
+                self.answer_now(request, crate::route_call::respond(text, bytes, &context.streams, &context.head));
             }
             // The test kinds are served by the test server of the pool, not by `Side`. Listed, so that a new kind
             // without an arm does not compile in either build.
@@ -672,6 +674,7 @@ mod tests {
             streams: StreamTable::default(),
             fetches: Arc::new(tokio::sync::Semaphore::new(8)),
             egress: Arc::new(Egress::new(&crate::EgressSettings::default()).unwrap()),
+            head: crate::route_call::HeadSlot::default(),
         }
     }
 

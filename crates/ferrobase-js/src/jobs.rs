@@ -496,6 +496,7 @@ async fn run_on_place(inner: &Inner, job: &ClaimedJob, place: Place, request_id:
         origin: Origin { request_id, caller: None, depth: 0, chain: Vec::new() },
         limit: inner.pool.call_limit(),
         job: Some(job.id.clone()),
+        route: None,
     };
     let result = place.run(call).await;
     let outcome = Outcome::of_result(&result);

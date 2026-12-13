@@ -39,6 +39,7 @@ mod pool;
 mod primitives;
 mod pure;
 mod queue;
+mod route_call;
 mod routes;
 mod runtime;
 mod shared;
@@ -65,6 +66,9 @@ pub use pool::OutgoingEvent;
 pub use pool::{Pool, PoolCounts, PoolError, PoolSettings, SessionFor, WAIT_GUARD, default_server_sessions};
 pub use pure::{MAX_RESULT_BYTES, evaluate_pure};
 pub use queue::QUEUE_FULL_LOG_PERIOD;
+pub use route_call::{
+    BodyEnd, RouteBody, RouteChannels, RouteIdentity, RouteLimits, RouteRequest, RouteResponse, RouteResponseBody, RouteScopes,
+};
 pub use routes::{MAX_ROUTE_PATH_BYTES, MAX_ROUTE_SEGMENTS, RouteEntry, RouteLookup, RouteMatch, RouteMethod, RoutePattern, RouteTable};
 pub use runtime::{
     LOG_BUDGET_BYTES, MAX_KEPT_RUNTIMES, MAX_LOG_TEXT_BYTES, RuntimeSettings, RuntimeThread, THREAD_GRACE, abandoned_threads,

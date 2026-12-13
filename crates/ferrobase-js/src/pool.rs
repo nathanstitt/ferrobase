@@ -66,6 +66,8 @@ pub struct PoolSettings {
     pub after_backlog: usize,
     /// The `after` runs at one time: half of the places of the shared threads, at least 1.
     pub after_calls: usize,
+    /// The route calls at one time: half of the places of the shared threads, at least 1.
+    pub route_calls: usize,
     /// `guard` is the limit of the guards of one op; `transaction` is the limit of the guards of one batch.
     pub guard_limits: HookLimits,
     /// The limits of `fetch`: the open ranges, the fetches of one call, the connections of the process.
@@ -91,15 +93,23 @@ impl Default for PoolSettings {
             server_sessions: default_server_sessions(write_runtimes),
             after_backlog: 10_000,
             after_calls: 1,
+            route_calls: 1,
             guard_limits: HookLimits::default(),
             egress: EgressSettings::default(),
         };
-        settings.after_calls = (shared_threads.saturating_mul(settings.places_of_a_thread()) / 2).max(1);
+        settings.after_calls = settings.half_of_the_places();
+        settings.route_calls = settings.half_of_the_places();
         settings
     }
 }
 
 impl PoolSettings {
+    /// Half of the places of the shared threads, at least 1: the default of `after_calls` and of `route_calls`.
+    #[must_use]
+    pub fn half_of_the_places(&self) -> usize {
+        (self.shared_threads.saturating_mul(self.places_of_a_thread()) / 2).max(1)
+    }
+
     /// The calls at one time on one shared thread: `shared_thread_memory_bytes / shared_call_memory_bytes`
     /// (128 with the defaults). 0 when the total is below the memory of one call: `Pool::start` refuses that.
     #[must_use]
@@ -513,7 +523,7 @@ impl Pool {
                 shared_threads,
                 &generation,
                 settings.places_of_a_thread(),
-                settings.after_calls,
+                (settings.after_calls, settings.route_calls),
                 shared_start(&settings),
             ),
             generations: Mutex::new(vec![Arc::downgrade(&generation)]),
@@ -699,6 +709,7 @@ impl Pool {
             origin: ferrobase_data::Origin { request_id: "test".to_string(), caller: None, depth: 0, chain: Vec::new() },
             limit: self.call_limit,
             job: id.map(str::to_string),
+            route: None,
         };
         place.run(call).await
     }
@@ -1283,6 +1294,11 @@ impl Pool {
     /// (`HookTimer::held`).
     fn session_now(&self) -> Instant {
         if ferrobase_data::timer_is_held(self.shared.timer.as_ref()) { self.shared.timer.now() } else { Instant::now() }
+    }
+
+    /// True when the timer of the pool is held (a test): no wait of the pool ends by the wall clock.
+    pub(crate) fn timer_is_held(&self) -> bool {
+        ferrobase_data::timer_is_held(self.shared.timer.as_ref())
     }
 
     /// The guards of `ServerCode::guard`; `call_end` (on the clock of `session_now`) also ends the guards of the batch.

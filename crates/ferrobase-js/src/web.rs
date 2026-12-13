@@ -7,7 +7,8 @@
 
 /// The files of the web script, in the order that they run: `prelude.js` captures the intrinsics, and each later file
 /// may use the ones before it: `streams.js` (the body streams) before `blob.js`, `body.js` (`Headers`, the body mixin)
-/// and `request.js`; `subtle.js` (`crypto.subtle`) and `fetch.js` (`fetch`, which uses `Request` and `Response`) come last.
+/// and `request.js`; `subtle.js` (`crypto.subtle`), `fetch.js` (`fetch`, which uses `Request` and `Response`) and
+/// `route.js` (the `Request` and the answer of a route call) come last.
 pub(crate) const SCRIPT: &str = concat!(
     include_str!("web/prelude.js"),
     "\n",
@@ -32,6 +33,8 @@ pub(crate) const SCRIPT: &str = concat!(
     include_str!("web/subtle.js"),
     "\n",
     include_str!("web/fetch.js"),
+    "\n",
+    include_str!("web/route.js"),
 );
 
 /// The text of the module `ferrobase:server`: the JS half of the server module, then the web script.
@@ -103,6 +106,8 @@ mod tests {
             ("web/body.js", include_str!("web/body.js")),
             ("web/request.js", include_str!("web/request.js")),
             ("web/subtle.js", include_str!("web/subtle.js")),
+            ("web/fetch.js", include_str!("web/fetch.js")),
+            ("web/route.js", include_str!("web/route.js")),
         ];
         assert_eq!(duplicate_names(&files), Vec::<String>::new());
         let joined: String = files.iter().map(|(_, text)| *text).collect();

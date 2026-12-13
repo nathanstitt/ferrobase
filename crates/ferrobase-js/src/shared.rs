@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 
 use ferrobase_data::{Origin, WriteClaim};
 
+use crate::RouteChannels;
 use crate::pool::{Generation, Shared, same_table};
 use crate::primitives::{CallScope, JobRun, Outside, is_primitive, serve_outside};
 #[cfg(feature = "test-support")]
@@ -30,6 +31,8 @@ pub enum Class {
     After,
     /// A job step: no cap here (the job runner has its permit).
     Job,
+    /// A route call: at most `PoolSettings::route_calls` at one time.
+    Route,
 }
 
 impl Class {
@@ -38,6 +41,7 @@ impl Class {
         match self {
             Class::After => 0,
             Class::Job => 1,
+            Class::Route => 2,
         }
     }
 }
@@ -57,6 +61,12 @@ pub enum TopTarget {
         /// The name of `jobs.define`.
         name: String,
     },
+    /// A route function, by its index in the table of the generation of the place that the request matched. A call
+    /// that a thread end moves to a place of a newer generation fails: the index is of the old table.
+    Route {
+        /// The index of the registration.
+        index: usize,
+    },
 }
 
 /// One top-level call for a shared thread.
@@ -74,6 +84,8 @@ pub struct TopCall {
     /// The id of the job (`_jobs.id`) of a job run: each write of the run has a key from it and its order number in the
     /// attempt (plan 2, Task 2B). `None` for a call that is not a job run.
     pub job: Option<String>,
+    /// The body, the head sender and the caller of a route call; `None` for each other call.
+    pub route: Option<Arc<RouteChannels>>,
 }
 
 /// Why a top-level call failed.
@@ -83,6 +95,10 @@ pub enum CallError {
     Thrown {
         /// The code of a `FerrobaseError`.
         code: Option<String>,
+        /// The reason of a `FerrobaseError`.
+        reason: Option<String>,
+        /// The field of a `FerrobaseError`.
+        field: Option<String>,
         /// The message of the thrown value.
         message: String,
         /// The stack of the thrown value; empty when it has none.
@@ -143,7 +159,9 @@ fn result_of(end: CallEnd, generation: &Generation) -> Result<String, CallError>
     match end {
         CallEnd::Done { result, .. } => Ok(result),
         CallEnd::Floating(inner) => result_of(*inner, generation),
-        CallEnd::Thrown { code, message, stack, .. } => Err(CallError::Thrown { code, message, stack: generation.map_stack(&stack) }),
+        CallEnd::Thrown { code, reason, field, message, stack } => {
+            Err(CallError::Thrown { code, reason, field, message, stack: generation.map_stack(&stack) })
+        }
         CallEnd::OutOfMemory => Err(CallError::OutOfMemory),
         CallEnd::Timeout(of) => Err(CallError::Timeout(of)),
         CallEnd::NeverEnds => Err(CallError::NeverEnds),
@@ -285,11 +303,13 @@ struct State {
     slots: Slots,
     /// The callers of `place` that wait.
     waiting: usize,
-    /// The calls of each class (`After`, `Job`) that wait to start again, at the head of their class: their thread
-    /// ended before it started them.
-    head: [usize; 2],
+    /// The calls of each class (`After`, `Job`, `Route`) that wait to start again, at the head of their class: their
+    /// thread ended before it started them.
+    head: [usize; 3],
     /// The places that `after` runs hold.
     after: usize,
+    /// The places that route calls hold.
+    route: usize,
     /// The id of the next place.
     next_place: u64,
     /// The places whose call has not started (no `Started` event seen yet): their slot and class.
@@ -398,6 +418,8 @@ pub(crate) struct Threads {
     places: usize,
     /// The places that `after` runs take at most.
     after_calls: usize,
+    /// The places that route calls take at most.
+    route_calls: usize,
     /// How a new thread starts.
     start: ThreadStart,
 }
@@ -417,7 +439,7 @@ impl Threads {
         threads: Vec<RuntimeThread>,
         generation: &Arc<Generation>,
         places: usize,
-        after_calls: usize,
+        (after_calls, route_calls): (usize, usize),
         start: ThreadStart,
     ) -> Threads {
         let mut slots = Slots::default();
@@ -428,8 +450,9 @@ impl Threads {
             state: Mutex::new(State {
                 slots,
                 waiting: 0,
-                head: [0, 0],
+                head: [0, 0, 0],
                 after: 0,
+                route: 0,
                 next_place: 0,
                 unstarted: HashMap::new(),
                 reserved: HashSet::new(),
@@ -445,6 +468,7 @@ impl Threads {
             limits: tokio::sync::Notify::new(),
             places,
             after_calls,
+            route_calls,
             start,
         }
     }
@@ -546,6 +570,9 @@ impl Threads {
         if class == Class::After && state.after >= self.after_calls {
             return None;
         }
+        if class == Class::Route && state.route >= self.route_calls {
+            return None;
+        }
         let mut best: Option<(usize, usize)> = None;
         for (index, slot) in state.slots.iter() {
             let wanted = match only {
@@ -617,6 +644,9 @@ impl Drop for Place {
             state.slots.forget_done();
             if self.class == Class::After {
                 state.after = state.after.saturating_sub(1);
+            }
+            if self.class == Class::Route {
+                state.route = state.route.saturating_sub(1);
             }
             state.unstarted.remove(&self.id);
             // A count at the head that no wait took over (the future of the call was dropped) is given back.
@@ -743,6 +773,9 @@ async fn wait_for_place<'a>(shared: &'a Arc<Shared>, class: Class, mut waiting: 
                 state.slots[slot].calls += 1;
                 if class == Class::After {
                     state.after += 1;
+                }
+                if class == Class::Route {
+                    state.route += 1;
                 }
                 let id = state.next_place;
                 state.next_place += 1;
@@ -1147,6 +1180,14 @@ impl Place {
                 Some(index) => CallTarget::Job { index: *index },
                 None => return Attempt::Ended(Err(CallError::UnknownJob(name.clone()))),
             },
+            // The index is of the table that the request matched. A call that moved to a newer generation finds
+            // another table: it must not run another function.
+            TopTarget::Route { index } => {
+                if !self.generation.registrations.all.get(*index).is_some_and(|registration| registration.route.is_some()) {
+                    return Attempt::Ended(Err(CallError::UnknownJob(format!("route {index}"))));
+                }
+                CallTarget::Route { index: *index }
+            }
         };
         let id = shared.call_id();
         let clock = self.database_clock();
@@ -1210,6 +1251,9 @@ impl Place {
                 Some(CallEvent::Started) => {
                     started = true;
                     self.started();
+                    if let Some(route) = &call.route {
+                        route.start(&context.streams, &context.head);
+                    }
                 }
                 Some(CallEvent::Request { text, .. })
                     if is_database(&text) && self.thread.runtime().as_ref().is_some_and(|runtime| runtime.call_over(id)) =>
@@ -1344,6 +1388,7 @@ impl Place {
             streams: StreamTable::default(),
             fetches: Arc::new(tokio::sync::Semaphore::new(self.shared.egress.per_call())),
             egress: self.shared.egress.clone(),
+            head: crate::route_call::HeadSlot::default(),
         }
     }
 
@@ -1400,7 +1445,8 @@ impl Place {
             Ok(database) => database,
             Err(answer) => return answer,
         };
-        let outside = Outside { database, pool, origin: call.origin.clone(), ends, claim, job };
+        let route = call.route.as_ref().map(|route| route.scope());
+        let outside = Outside { database, pool, origin: call.origin.clone(), ends, claim, job, route };
         let answer = serve_outside(scope, &outside, text).await;
         // This `Arc` of the pool can be the last one, and this future can run on the runtime of the watchdog's thread
         // (an `after` run): the drop of the pool joins the threads of the pool, so it goes to a helper thread.

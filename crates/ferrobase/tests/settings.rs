@@ -415,6 +415,7 @@ fn the_pool_settings_come_from_the_server_code_settings() {
         server_sessions,
         after_backlog,
         after_calls,
+        route_calls,
         guard_limits,
         egress,
     } = pool;
@@ -431,6 +432,8 @@ fn the_pool_settings_come_from_the_server_code_settings() {
     assert_eq!(server_sessions, 1);
     assert_eq!(after_backlog, 31);
     assert_eq!(after_calls, 6);
+    // 2 shared threads of 7 places: half of 14.
+    assert_eq!(route_calls, 7);
     assert_eq!(guard_limits, settings.hooks());
     assert_eq!((egress.allow.len(), egress.per_call, egress.connections), (0, 8, 256), "the defaults of fetch until its flags exist");
     let hooks = settings.hooks();

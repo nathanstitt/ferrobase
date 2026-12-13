@@ -439,7 +439,7 @@ async function abortOutgoing(id) {
  */
 function outgoingSink(id) {
     const sink = ObjectFreeze({ __proto__: null, abort: () => abortOutgoing(id) })
-    WeakMapSet(outgoingSinks, sink, id)
+    WeakMapSet(outgoingSinks, sink, { id, used: false })
     return sink
 }
 
@@ -635,9 +635,12 @@ class ReadableStream {
     /** Only a sink of Rust takes the chunks of a stream: the server has no `WritableStream` (ruling 15). */
     pipeTo(destination) {
         const state = streamState(this, 'ReadableStream.pipeTo')
-        const id = destination === null || typeof destination !== 'object' ? undefined : WeakMapGet(outgoingSinks, destination)
-        if (id === undefined) throw new TypeErrorConstructor('WritableStream is not in this server')
-        return pipeToOutgoing(state, id)
+        const sink = destination === null || typeof destination !== 'object' ? undefined : WeakMapGet(outgoingSinks, destination)
+        if (sink === undefined) throw new TypeErrorConstructor('WritableStream is not in this server')
+        // A sink is one body: two pipes into it would write the chunks of both into one stream.
+        if (sink.used) throw new TypeErrorConstructor('ReadableStream.pipeTo: the sink has taken a pipeTo already; a sink takes one')
+        sink.used = true
+        return pipeToOutgoing(state, sink.id)
     }
 
     static from(iterable) {

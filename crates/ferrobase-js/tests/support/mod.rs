@@ -678,6 +678,7 @@ pub fn job_call(pool: &Pool, name: &str, limit: Duration) -> TopCall {
         origin: Origin { request_id: format!("job-{name}"), caller: None, depth: 0, chain: Vec::new() },
         limit,
         job: None,
+        route: None,
     }
 }
 

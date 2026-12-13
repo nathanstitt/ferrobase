@@ -18,6 +18,7 @@ use ferrobase_data::{
 };
 use serde_json::{Map, Value, json};
 
+use crate::route_call::RouteScope;
 use crate::{Lease, Pool, SessionFor};
 
 /// Where a call is, for the route of its requests and for the writer scope (spec 8.6). It is a state of one call.
@@ -43,6 +44,9 @@ pub(crate) enum CallScope {
         tx: Arc<TxHandle>,
         /// The key of the transaction of a job run, which its commit sends (plan 2, Task 2B).
         key: Option<JobWriteKey>,
+        /// The caller of a route, when `ctx.db.transaction` began the transaction: each request of it acts for the
+        /// caller (the text names the caller, and Rust uses this user). `None` for each other transaction.
+        bound: Option<User>,
     },
 }
 
@@ -117,6 +121,8 @@ pub(crate) struct Outside {
     pub(crate) claim: Arc<WriteClaim>,
     /// The job run of the call: its writes have keys. `None` for a call that is not a job run.
     pub(crate) job: Option<JobRun>,
+    /// The caller of a route call; `None` for each other call.
+    pub(crate) route: Option<RouteScope>,
 }
 
 /// True when `text` is a request of the database primitive (a JSON object), not a request of `__test`.
@@ -133,6 +139,10 @@ enum View {
     Global,
     Context,
     Transaction,
+    /// `ctx.db` of a route: acts for the caller of the route.
+    Route,
+    /// `ctx.admin.db` of a route: full authority.
+    Admin,
 }
 
 /// One request of the JS half.
@@ -157,6 +167,10 @@ struct Parsed {
     result: Option<String>,
     /// The places of the create ops of a write whose id the run made (`makeId`).
     generated: Vec<usize>,
+    /// The user that the text names in `as`.
+    named: Option<User>,
+    /// The caller of a route that the transaction of this `begin` acts for (`route_rules` sets it).
+    bound: Option<User>,
 }
 
 fn error(code: &'static str, message: impl Into<String>) -> DbError {
@@ -333,10 +347,13 @@ fn parse(text: &str, schema: Option<&Schema>) -> Result<Parsed, DbError> {
         Some("global") => View::Global,
         Some("ctx") => View::Context,
         Some("tx") => View::Transaction,
+        Some("route") => View::Route,
+        Some("admin") => View::Admin,
         _ => return Err(invalid(&name, "the request names no view")),
     };
-    let authority = match user_of(message.get("as"), &name)? {
-        Some(user) => Authority::User(user),
+    let named = user_of(message.get("as"), &name)?;
+    let authority = match &named {
+        Some(user) => Authority::User(user.clone()),
         None => Authority::Full,
     };
     let op = text_of(&message, "op", &name)?;
@@ -442,7 +459,92 @@ fn parse(text: &str, schema: Option<&Schema>) -> Result<Parsed, DbError> {
         (Some(Value::String(result)), Request::Commit) => Some(result.clone()),
         (Some(_), _) => return Err(invalid(&name, "only a commit has a result, and a result is JSON text")),
     };
-    Ok(Parsed { name, view, request, key, result, generated })
+    Ok(Parsed { name, view, request, key, result, generated, named, bound: None })
+}
+
+/// The authority of a request that reads or writes records.
+fn authority_of(request: &mut Request) -> Option<&mut Authority> {
+    match request {
+        Request::Data(
+            TxRequest::Get { authority, .. }
+            | TxRequest::Find { authority, .. }
+            | TxRequest::Aggregate { authority, .. }
+            | TxRequest::Write { authority, .. },
+        ) => Some(authority),
+        _ => None,
+    }
+}
+
+/// The rules of the views of a route call (ruling 6 as pre-flight B1 changed it; S1, S16, B2). Server code is trusted
+/// (spec 15.1), so these checks stop a mistake, not an attack: the host decides from the call, not from the text.
+///
+/// - `global` is refused in a route; `route` and `admin` are refused outside one.
+/// - `route` acts for the caller: the text must name the caller's id, and Rust uses the user of the identity (never the
+///   role of the text). A route with no caller has no `route` view. A caller whose token cannot write has no write and
+///   no `begin`.
+/// - A transaction that `route` began is bound to the caller: its `tx` requests must name the caller too.
+/// - `ctx` and `tx` keep their 3a meaning for the requests that carry no authority (`enqueue`, `check`, `kv`); a `ctx`
+///   request that reads or writes records has no use in a route and is refused.
+fn route_rules(scope: &CallScope, outside: &Outside, parsed: &mut Parsed) -> Result<(), DbError> {
+    let name = parsed.name.clone();
+    let Some(route) = &outside.route else {
+        if matches!(parsed.view, View::Route | View::Admin) {
+            return Err(unavailable(&name, "the views route and admin work only in a route call"));
+        }
+        return Ok(());
+    };
+    match parsed.view {
+        View::Global => Err(unavailable(
+            &name,
+            "the global db has no place in a route: use ctx.db, which acts for the caller, or ctx.admin.db, which has full authority",
+        )),
+        View::Admin => Ok(()),
+        View::Route => {
+            let Some(identity) = &route.caller else {
+                return Err(unavailable(
+                    &name,
+                    "a public route with no caller has no ctx.db; check the token or the code, then use ctx.admin.db",
+                ));
+            };
+            if parsed.named.as_ref().map(|user| &user.id) != Some(&identity.user.id) {
+                return Err(unavailable(&name, "ctx.db acts for the caller of the route, and for no other user"));
+            }
+            let writes = matches!(parsed.request, Request::Begin | Request::Data(TxRequest::Write { .. }));
+            if writes && identity.scopes.is_some_and(|scopes| !scopes.write) {
+                return Err(error("insufficient_scope", format!("{name}: the token of this request may not write")));
+            }
+            if matches!(parsed.request, Request::Begin) {
+                parsed.bound = Some(identity.user.clone());
+            }
+            if let Some(authority) = authority_of(&mut parsed.request) {
+                *authority = Authority::User(identity.user.clone());
+            }
+            Ok(())
+        }
+        View::Transaction => {
+            let CallScope::InTransaction { bound: Some(caller), .. } = scope else { return Ok(()) };
+            if matches!(parsed.request, Request::Data(TxRequest::Sql { .. })) {
+                return Err(unavailable(&name, "a transaction of ctx.db has no sql: it acts for the caller"));
+            }
+            let named = parsed.named.as_ref().map(|user| &user.id);
+            if let Some(authority) = authority_of(&mut parsed.request) {
+                if named != Some(&caller.id) {
+                    return Err(unavailable(&name, "this transaction acts for the caller of the route, and for no other user"));
+                }
+                *authority = Authority::User(caller.clone());
+            }
+            Ok(())
+        }
+        View::Context => {
+            if authority_of(&mut parsed.request).is_some() || matches!(parsed.request, Request::Data(TxRequest::Sql { .. })) {
+                return Err(unavailable(
+                    &name,
+                    "in a route use ctx.db, which acts for the caller, or ctx.admin.db, which has full authority",
+                ));
+            }
+            Ok(())
+        }
+    }
 }
 
 /// The package of the KV rows that server code reaches: sub-project 4 replaces it with the package of the call (ruling 21).
@@ -495,6 +597,7 @@ pub(crate) fn hook_request(scope: &CallScope, request: &str, schema: Option<&Sch
         return refuse(invalid(name, "only a job run has write keys"));
     }
     match (scope, parsed.view, parsed.request) {
+        (_, View::Route | View::Admin, _) => refuse(unavailable(name, "the views route and admin work only in a route call")),
         (CallScope::Guard { .. } | CallScope::Hook, View::Global, _) => {
             refuse(unavailable(name, "db is not available in a guard or a hook: use ctx.db; the call holds the single writer"))
         }
@@ -542,7 +645,9 @@ async fn blocking<T: Send + 'static>(work: impl FnOnce() -> Result<T, DbError> +
 /// After a divergence of the job run, each answer says so (`diverged: true`): the JS half then makes the ids of the
 /// rest of the run random (spec 11.4).
 pub(crate) async fn serve_outside(scope: &mut CallScope, outside: &Outside, request: &str) -> String {
-    let text = match parse(request, Some(outside.database.schema())) {
+    let ruled =
+        parse(request, Some(outside.database.schema())).and_then(|mut parsed| route_rules(scope, outside, &mut parsed).map(|()| parsed));
+    let text = match ruled {
         Ok(parsed) => match serve_parsed(scope, outside, parsed).await {
             Answer::Reply(reply) => reply_text(&reply),
             Answer::Replayed(result) => json!({ "replayed": result }).to_string(),
@@ -571,9 +676,9 @@ enum Answer {
 }
 
 async fn serve_parsed(scope: &mut CallScope, outside: &Outside, parsed: Parsed) -> Answer {
-    let Parsed { name, view, request, key, result, generated } = parsed;
+    let Parsed { name, view, request, key, result, generated, bound, .. } = parsed;
     let (in_transaction, transaction_key) = match scope {
-        CallScope::InTransaction { tx, key } => (Some(tx.clone()), key.clone()),
+        CallScope::InTransaction { tx, key, .. } => (Some(tx.clone()), key.clone()),
         CallScope::Outside => (None, None),
         CallScope::Guard { .. } | CallScope::Hook | CallScope::DataStep => {
             return Answer::Reply(TxReply::Failed(unavailable(&name, "a guard, a hook or a data step is served by its lease")));
@@ -610,7 +715,7 @@ async fn serve_parsed(scope: &mut CallScope, outside: &Outside, parsed: Parsed) 
             };
             match begin(outside).await {
                 Ok(tx) => {
-                    *scope = CallScope::InTransaction { tx: Arc::new(tx), key: job_key };
+                    *scope = CallScope::InTransaction { tx: Arc::new(tx), key: job_key, bound };
                     TxReply::Done
                 }
                 Err(refusal) => TxReply::Failed(refusal),
