@@ -4,15 +4,18 @@
 mod env;
 #[cfg(unix)]
 mod file;
+#[cfg(unix)]
+mod layers;
 mod registry;
 
 pub use env::{EnvSource, EnvValues};
 #[cfg(unix)]
 pub use file::{CONFIG_FILE, ConfigFile, FileValue, MAX_CONFIG_BYTES};
+#[cfg(unix)]
+pub use layers::{Layers, Raw, Source};
 #[cfg(feature = "test-support")]
 pub use registry::test_keys;
 pub use registry::{ConfigError, KeySpec, Place, Registry};
 
-// The later tasks of part 1e-1 use these crates; the lint of unused dependencies needs one use until then.
+// The later tasks of part 1e-1 use this crate; the lint of unused dependencies needs one use until then.
 use serde as _;
-use serde_json as _;
