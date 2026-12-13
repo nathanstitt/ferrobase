@@ -87,8 +87,9 @@ A key gets its value from the first source that has it:
 - The path is `--config <path>`, else `<data>/ferrobase.toml` when it exists. With no file, the source is empty. A `--config` path that does not exist stops the start.
 - TOML 1.0. A table is a section; a dotted key is a key: `[serverCode] writeRuntimes = 4` and `serverCode.writeRuntimes = 4` are the same. Key names are the camel-case names of the registry.
 - A value has the TOML type of its key: an integer, a boolean, a string, or an array of strings. A string is also accepted for an integer key, as in the env.
+- A key whose value is JSON in the env (`http.csp`) is one TOML string that holds the same JSON. A TOML table below such a key (`[http.csp]`) is refused, with a message that names the key and says "give it as one JSON string" (ruling 36).
 - An unknown key, a wrong type and a secret key stop the start, with the path of the file and the key.
-- The file holds no secret, so its mode is not 0600. But another user must not change it: it can name a trusted proxy or an SMTP host. A file that another user owns (except root), or that the group or others can write, stops the start. A link is followed one time, and the target gets the same checks.
+- The file holds no secret, so its mode is not 0600. But another user must not change it: it can name a trusted proxy or an SMTP host. A file that another user owns (except root), or that the group or others can write, stops the start. A link is followed one time; a link to a link is refused. The target is opened with no wait (a FIFO cannot hold the start), and the checks are made on the open file, which must be a regular file. Messages name the path as it was given, not the path of the target.
 - At most 1 MiB. A file over the limit stops the start.
 
 ### 5.4 The registry
@@ -105,7 +106,8 @@ impl Registry {
 pub struct Layers { pub flags: Vec<(String, String)>, pub env: EnvValues, pub file: Option<ConfigFile>, pub package_json: serde_json::Value }
 impl Layers {
     pub fn check(&self, registry: &Registry) -> Result<(), ConfigError>;          // unknown keys and names, secrets in a wrong source
-    pub fn raw(&self, registry: &Registry, key: &str) -> Option<(Raw, Source)>;   // sources 1 to 5
+    pub fn raw(&self, registry: &Registry, key: &str) -> Option<(Raw, Source)>;   // sources 1 to 5; None for a secret key
+    pub fn secret_source(&self, registry: &Registry, key: &str) -> Option<Source>; // the env source of a secret key, no value
 }
 ```
 
@@ -119,7 +121,7 @@ impl Layers {
 
 | Table | Columns | Keys |
 |---|---|---|
-| `_secrets` | `key` (text: a registered secret key), `value` (blob: sealed), `updated_at`, `updated_by` (`cli`, or a user id) | PK `key` |
+| `_secrets` | `key` (text: a registered secret key), `value` (blob: sealed), `updated_at`, `updated_by` (`cli` for each CLI actor, or a user id) | PK `key` |
 
 - The auth crate makes it with its other private tables (`ferrobase_auth::schema::install`), and it is in `PRIVATE_TABLES`: the guard of 1c section 5.5 denies each read and write of it outside the auth scope, so server code and rules never read it.
 - A value is sealed with XChaCha20-Poly1305 and the sub-key of the new HKDF label `ferrobase/1/wrap/config-secret`. The associated data is the table name and the key, so a value cannot move to another key.
@@ -154,7 +156,11 @@ impl Secrets {
 | `secret.remove` | `{key}` | `{removed}` |
 | `secret.list` | | `{secrets: [{key, source, updatedAt, updatedBy, hiddenBy}]}` |
 
-`ferrobase config secret set <key> (--value-stdin | --value-file <path>)`, `ferrobase config secret remove <key>`, `ferrobase config secret list`, each with `--data`, `--json`, `--config`, `--env-file`. A value never comes from an argument. The CLI scrubs `value` from the request line as it scrubs `password` (1c).
+`ferrobase config secret set <key> (--value-stdin | --value-file <path>)`, `ferrobase config secret remove <key>`, `ferrobase config secret list`, each with `--data`, `--json`, `--config`, `--env-file`, and, for the direct path with no server, `--public-url` and `--app` (the direct path loads the settings of auth, which need the public URL; ruling 37). A value never comes from an argument. The CLI scrubs `value` from the request line as it scrubs `password` (1c).
+
+- **Reads change nothing (ruling 38).** `config show` and `config secret list` on the direct path make no file and no directory: they do not secure the data directory, load or make a master key, run migrations or call `install`. `secret list` opens `<data>/db` with a read-only connection (`query_only`) and reads the keys and times of `_secrets`, never a value. A missing database or table is an empty list.
+- In the JSON of the ops, a source is `"env"`, `".env"` or `"database"`.
+- Each value of a secret key reaches code only through `Secrets::get`. The layers of section 5.4 give no value of a secret key, only its source.
 
 ### 5.6 Security rules
 
@@ -312,6 +318,11 @@ Format: `Ruling: <what> — <why> — <cost if wrong>`.
 33. Ruling: the device table is the private `_push_devices`, reached through routes — a push token must not be readable by other users through a rule mistake — an app cannot query devices in a sync query.
 34. Ruling: ACME is `instant-acme` 0.8.6 with `ring`; TLS-ALPN-01 by default — no port 80 needed; same crypto provider as dev TLS — a host that cannot take port 443 uses HTTP-01.
 35. Ruling: certificates and the ACME account are in the database, sealed — one place for state, covered by rotation and backup — a restore with another master key needs a new certificate (Let's Encrypt rate limits apply).
+36. Ruling (pre-flight S13 of the 1e-1 plan): a key whose value is JSON (`http.csp`) is one TOML string that holds the JSON, as in the env; a TOML table below it is refused — one parse for the env and the file — an operator writes JSON inside TOML for the CSP.
+37. Ruling (pre-flight S15): the `config secret` commands also take `--public-url` and `--app` for the direct path — the direct path loads the settings of auth, which refuse a start with no public URL — one more option for an operator with no server running.
+38. Ruling (pre-flight S4): `config show` and `config secret list` change nothing on disk; the direct `secret list` reads the keys with a read-only connection and no master key — a typo in `--data` must not make a new deployment — a list on the direct path cannot say if a stored value still opens.
+39. Ruling (pre-flight N12): the configuration file follows one link and refuses a link to a link; the open does not wait — a chain of links hides where the file is; a FIFO would hold the start — an operator who links through two links gets a refusal.
+40. Ruling (pre-flight N18): a named flag and `--set` for one key are refused as a key given two times (except for a key that repeats) — two values on one command line are a mistake — none.
 
 ## 13. For the owner
 

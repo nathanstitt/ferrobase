@@ -36,7 +36,20 @@ This file belongs to `docs/plans/2026-12-12-services-1e-config.md`. Part A holds
 
 ### Other users of `FERROBASE_` names
 
-- **F19.** Names in the code that are not settings: `FERROBASE_SECRET_KEY`, `FERROBASE_PUBLIC_*` (env values of the build, part 5a), `FERROBASE_E2E_*`, `FERROBASE_DEV_CA_DIR`, `FERROBASE_DEVICE_LOCK_*`, `FERROBASE_BLESS`, `FERROBASE_TEST_*`, `FERROBASE_HERMESC`, `FERROBASE_CHILD`, `FERROBASE_WRITE_VECTORS`, `FERROBASE_ROW`. None starts with the prefix of a section of the plan (`FERROBASE_HTTP_`, `FERROBASE_AUTH_`, `FERROBASE_SERVER_CODE_`, `FERROBASE_SYNC_`, `FERROBASE_RETENTION_`, `FERROBASE_STORAGE_`).
+- **F19.** Names in the code that are not settings: `FERROBASE_SECRET_KEY`, `FERROBASE_PUBLIC_*` (env values of the build, part 5a), `FERROBASE_E2E_*`, `FERROBASE_DEV_CA_DIR`, `FERROBASE_DEVICE_LOCK_*`, `FERROBASE_BLESS`, `FERROBASE_TEST_*`, `FERROBASE_HERMESC`, `FERROBASE_CHILD`, `FERROBASE_WRITE_VECTORS`, `FERROBASE_ROW`. None starts with the prefix of a section of the plan (`FERROBASE_HTTP_`, `FERROBASE_AUTH_`, `FERROBASE_SERVER_CODE_`, `FERROBASE_SYNC_`, `FERROBASE_RETENTION_`, `FERROBASE_STORAGE_`) or of the test section `probe` (`FERROBASE_PROBE_`). The names `FERROBASE_TEST_HOLD_MAIN`, `FERROBASE_TEST_DEV_END_ON_STDIN` and others exist, so no section, also of a test, is named `test` (pre-flight S1).
+
+### Checked by the pre-flight review (2026-12-12)
+
+- **F21.** `crates/ferrobase-auth/tests/rotate_master.rs` line 510 asserts `WRAPPED.len() == 6`.
+- **F22.** `crates/ferrobase-auth/src/envfile.rs` lines 24 to 32: the `.env` file is opened with `O_NOFOLLOW | O_NONBLOCK`, and the type check is on the open file (`file.metadata()`).
+- **F23.** `crates/ferrobase/src/test_main.rs`: the binary `ferrobase-test` (`crates/ferrobase/Cargo.toml` lines 18 to 20, `required-features = ["test-support"]`) has one subcommand, `Serve` (line 21). `crates/ferrobase/tests/common/mod.rs`: `start_app` (line 225) and `start_app_with` (line 230) run `CARGO_BIN_EXE_ferrobase` (line 118).
+- **F24.** Each `AuthParts { … }` literal: `crates/ferrobase-auth/src/test_support.rs:409`, `crates/ferrobase/src/auth_command.rs:744`, `crates/ferrobase/src/backend.rs:509`. The direct path drops `env` after `MasterKey::load` (`auth_command.rs:737`).
+- **F25.** `--source-maps` has `conflicts_with = "prebuilt"` (`main.rs` line 179).
+- **F26.** `crates/ferrobase/tests/settings.rs` tests `ServerCodeFlags` and its messages.
+- **F27.** `read_secret_file` (`auth_command.rs` line 379) has no mode check, and its message says "client secret file".
+- **F28.** `origin/js-runtime-3b` does not exist (3b is not pushed). In 3b (`/Users/nas/code/ferrobase-3b`, `85b420da`) the route and fetch flags are a nested `#[command(flatten)] routes: RouteFlags` of `ServerCodeFlags` (lines 309 to 343), `migration_step_limit_ms` is a field of `ServerCodeFlags` (line 280), and `fetch_allow_cidr` is a `Vec<IpNet>`.
+- **F29.** The guard tests of `crates/ferrobase-auth/tests/guard.rs` (lines 121, 526, 557) test DDL and triggers; no test there loops over raw reads of private tables through a reader. The log helper `log_lines` of `rotate_master.rs` (line 42) is private to that file.
+- **F30.** The master spec line 161 says "17 private tables".
 
 ### Part 3b (branch `js-runtime-3b`, not merged)
 
@@ -44,10 +57,10 @@ This file belongs to `docs/plans/2026-12-12-services-1e-config.md`. Part A holds
 
 ## Part B. Task 1 checks these and writes each answer here
 
-- **B1.** `git merge-base --is-ancestor eec1f3e7 HEAD` is true, and `git log --oneline -1 origin/main` names the base. Is `js-runtime-3b` merged to `main` at this time? (It decides Task 12.)
+- **B1.** `git merge-base --is-ancestor eec1f3e7 HEAD` is true, and `git log --oneline -1 origin/main` names the base. Is 3b merged to `main` at this time? Decide by content, not by a branch name (fact F28): `git grep -q route_calls origin/main -- crates/ferrobase/src/server_code_settings.rs && echo merged`. (Task 12 asks again.)
 - **B2.** A `toml::from_str::<toml::Table>` of a file with an integer, a boolean, a string, an array of strings and a nested table, converted to `serde_json::Value` with `serde_json::to_value`, gives the integer as a JSON number whose text is the TOML text (with `arbitrary_precision`). Answer with the output of the probe test.
 - **B3.** A TOML text with one key two times (`a = 1` and `a = 2`) is an error of `toml::from_str`. A TOML date value converts to what in JSON? (The reader refuses it if the answer is an object.)
 - **B4.** `cargo tree -p ferrobase-config -e normal` after Task 1 shows no other crate of the workspace.
 - **B5.** The count of the `#[arg(long …)]` items of `ServerCodeFlags` is 25, and their flag names are the kebab-case form of the field names (`write_runtimes` is `--write-runtimes`). Write the list.
 - **B6.** No test of `crates/ferrobase/tests/` sets a `FERROBASE_SERVER_CODE_`, `FERROBASE_SYNC_`, `FERROBASE_RETENTION_` or `FERROBASE_STORAGE_` variable today (`rg`).
-- **B7.** The guard refuses a raw read of a private table through the reader connections of server code (1c section 5.5): name the test of `crates/ferrobase-auth/tests/guard.rs` that proves it for one table, so Task 8 can add `_secrets` to the same loop.
+- **B7.** The guard refuses a raw read of a private table through the reader connections of server code (1c section 5.5). Fact F29 says no test loops over such reads. Write the call that a test uses for a raw read as server code (`db.sql(origin, …)` or the reader function of `crates/ferrobase-data/src/raw_sql.rs`), with its file and line, so Task 8 can write its own test K1.
