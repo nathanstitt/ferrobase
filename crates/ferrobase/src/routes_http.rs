@@ -329,7 +329,7 @@ pub fn router(service: Arc<RouteService>) -> Router {
 }
 
 /// The headers of each answer of this router (ruling 14).
-async fn finish(mut response: Response) -> Response {
+pub(crate) async fn finish(mut response: Response) -> Response {
     let headers = response.headers_mut();
     headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
     if !headers.contains_key(CACHE_CONTROL) {
@@ -339,17 +339,17 @@ async fn finish(mut response: Response) -> Response {
 }
 
 /// An error answer with no field, reason or wait.
-fn refuse(status: u16, code: &str, message: &str) -> Response {
+pub(crate) fn refuse(status: u16, code: &str, message: &str) -> Response {
     error_answer(status, &json!({ "code": code, "message": message }), None)
 }
 
 /// `503 server_busy` with `Retry-After: 1`: a client sends the request again.
-fn busy() -> Response {
+pub(crate) fn busy() -> Response {
     error_answer(503, &json!({ "code": "server_busy", "message": "the server is busy; send the request again", "retryAfter": 1 }), Some(1))
 }
 
 /// An error answer: `{"error": {...}}` with the JSON content type; `Retry-After` for a wait, `WWW-Authenticate` for a 401.
-fn error_answer(status: u16, error: &Value, retry_after: Option<u64>) -> Response {
+pub(crate) fn error_answer(status: u16, error: &Value, retry_after: Option<u64>) -> Response {
     let status = StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     let mut response = Response::new(Body::from(json!({ "error": error }).to_string()));
     *response.status_mut() = status;
@@ -367,7 +367,7 @@ fn error_answer(status: u16, error: &Value, retry_after: Option<u64>) -> Respons
 static NEXT_REQUEST: AtomicU64 = AtomicU64::new(1);
 
 /// The `Authorization` header: nothing, a bearer token, or the refusal to answer.
-fn bearer(headers: &HeaderMap) -> Result<Option<String>, Box<Response>> {
+pub(crate) fn bearer(headers: &HeaderMap) -> Result<Option<String>, Box<Response>> {
     let mut values = headers.get_all(AUTHORIZATION).iter();
     let Some(value) = values.next() else { return Ok(None) };
     if values.next().is_some() {
@@ -388,7 +388,7 @@ fn reads(method: &Method) -> bool {
 }
 
 /// The answer of a refusal of the caller source; a wait gives `Retry-After` and `retryAfter` (ruling 13).
-fn refused(refusal: &CallerRefusal) -> Response {
+pub(crate) fn refused(refusal: &CallerRefusal) -> Response {
     let mut error = json!({ "code": refusal.code, "message": refusal.message });
     if let Some(seconds) = refusal.retry_after {
         error["retryAfter"] = json!(seconds);
@@ -399,19 +399,25 @@ fn refused(refusal: &CallerRefusal) -> Response {
 /// The caller of a bearer: the refusal of the caller, or of its scopes (an API token needs `read` for `GET` and `HEAD`,
 /// else `write`).
 async fn caller_of(service: &RouteService, token: &str, method: &Method) -> Result<RouteIdentity, Box<Response>> {
-    let identity = service.caller.caller(token).await.map_err(|refusal| Box::new(refused(&refusal)))?;
+    caller_with(service.caller.as_ref(), token, method).await
+}
+
+/// The caller of a bearer from the caller source `caller`, with the scope check of [`caller_of`]: the file routes use it
+/// with no route service.
+pub(crate) async fn caller_with(caller: &dyn RouteCaller, token: &str, method: &Method) -> Result<RouteIdentity, Box<Response>> {
+    let identity = caller.caller(token).await.map_err(|refusal| Box::new(refused(&refusal)))?;
     let allowed = identity.scopes.is_none_or(|scopes| if reads(method) { scopes.read } else { scopes.write });
     if allowed { Ok(identity) } else { Err(Box::new(refuse(403, "insufficient_scope", "the token has no scope for this method"))) }
 }
 
 /// The answer is the last one on its connection: the client sends no more request on it.
-fn closing(mut response: Response) -> Response {
+pub(crate) fn closing(mut response: Response) -> Response {
     response.headers_mut().insert(CONNECTION, HeaderValue::from_static("close"));
     response
 }
 
 /// Runs `future`, or gives `None` when `limit` passes first on `clock`.
-async fn before<T>(clock: &dyn Clock, limit: Duration, future: impl Future<Output = T>) -> Option<T> {
+pub(crate) async fn before<T>(clock: &dyn Clock, limit: Duration, future: impl Future<Output = T>) -> Option<T> {
     let at = clock.now_ms().saturating_add(i64::try_from(limit.as_millis()).unwrap_or(i64::MAX));
     let limit = clock.sleep_until(at);
     tokio::select! {
@@ -424,18 +430,23 @@ async fn before<T>(clock: &dyn Clock, limit: Duration, future: impl Future<Outpu
 /// Reads and drops the rest of a body that the layer refused, at most `drain_bytes` and `drain_wait`, and then drops it.
 /// A server that closes a connection with the request body unread makes the kernel reset it, and the client then often
 /// loses the answer that the server sent (the lingering close of nginx).
-async fn drain(mut frames: BodyStream<Body>, service: &RouteService) {
+async fn drain(frames: BodyStream<Body>, service: &RouteService) {
     let settings = &service.settings;
+    drain_with(frames, service.clock.as_ref(), settings.drain_bytes, settings.drain_wait).await;
+}
+
+/// [`drain`] with its limits given: the file routes use it with no route service.
+pub(crate) async fn drain_with(mut frames: BodyStream<Body>, clock: &dyn Clock, bytes: u64, wait: Duration) {
     let reading = async {
         let mut seen = 0_u64;
-        while seen < settings.drain_bytes {
+        while seen < bytes {
             match frames.next().await {
                 Some(Ok(frame)) => seen += frame.data_ref().map_or(0, |data| data.len() as u64),
                 _ => break,
             }
         }
     };
-    let _ = before(service.clock.as_ref(), settings.drain_wait, reading).await;
+    let _ = before(clock, wait, reading).await;
 }
 
 /// Drains `body` on a task of its own, so that the answer goes out first.

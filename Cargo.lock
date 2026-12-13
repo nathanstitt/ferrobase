@@ -1416,6 +1416,7 @@ dependencies = [
  "ipnet",
  "nix",
  "oxc_sourcemap",
+ "percent-encoding",
  "proptest",
  "rcgen",
  "reqwest",

@@ -1,0 +1,231 @@
+//! The scene of the file route tests (part 1e-2): a `TestAuth` with the schema `SCHEMA`, a `Files` service at
+//! `<data>/files` with the file-URL key of the master key, and the file router.
+//!
+//! The clock of the router is a wrapper of the clock of the auth service that tells each wait it is given, so that a test
+//! moves the clock only after the upload waits for its next frame (an event, never a poll or a sleep).
+use std::future::Future;
+use std::io;
+use std::net::SocketAddr;
+use std::pin::Pin;
+use std::sync::Arc;
+
+use axum::Router;
+use axum::body::Body;
+use axum::http::{HeaderMap, Request};
+use bytes::Bytes;
+use ferrobase::file_settings::FileSettings;
+use ferrobase::files_http::{FileService, MasterFileKey, router};
+use ferrobase::routes_http::AuthRouteCaller;
+use ferrobase_auth::test_support::{SettingsPatch, TestAuth};
+use ferrobase_data::Clock;
+use ferrobase_data::files::Files;
+use ferrobase_sync::test_support::HANG_GUARD;
+use serde_json::{Value, json};
+use tokio::sync::{Mutex, mpsc};
+
+/// The schema of the file tests: format 6, a package `app` with the collections `notes` and `private_notes`.
+pub const SCHEMA: &str = r#"{
+    "formatVersion": 6,
+    "collections": {
+        "notes": {
+            "fields": {
+                "owner": { "type": "text", "required": false },
+                "doc": { "type": "file", "required": false, "public": false, "maxBytes": null, "types": [], "thumbs": [] },
+                "photo": { "type": "file", "required": false, "public": true, "maxBytes": null, "types": [], "thumbs": [] },
+                "secret": {
+                    "type": "file", "required": false, "public": false, "maxBytes": null, "types": [], "thumbs": [],
+                    "read": { "owner": { "_eq": { "_user": "id" } } }
+                }
+            },
+            "indexes": [],
+            "rules": { "read": {}, "create": {}, "update": {}, "delete": {} }
+        },
+        "private_notes": {
+            "fields": {
+                "owner": { "type": "text", "required": false },
+                "doc": { "type": "file", "required": false, "public": false, "maxBytes": null, "types": [], "thumbs": [] }
+            },
+            "indexes": [],
+            "rules": { "read": { "owner": { "_eq": { "_user": "id" } } }, "create": {}, "update": {}, "delete": {} }
+        }
+    }
+}"#;
+
+/// The wait of the upload for its next frame: the time between the wait and its end.
+pub const IDLE_MS: i64 = 30_000;
+
+/// The chunks that a held upload sends: more than the 4 that the channel of the service holds.
+const HELD_CHUNKS: usize = 5;
+
+/// The clock of the auth service that tells, for each wait it is given, the length of the wait.
+struct WatchedClock {
+    inner: ferrobase_sync::test_support::TestClock,
+    waits: mpsc::UnboundedSender<i64>,
+}
+
+impl Clock for WatchedClock {
+    fn now_ms(&self) -> i64 {
+        self.inner.now_ms()
+    }
+
+    fn sleep_until(&self, at_ms: i64) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+        // The receiver is gone only when the scene is dropped.
+        let _ = self.waits.send(at_ms - self.inner.now_ms());
+        self.inner.sleep_until(at_ms)
+    }
+}
+
+pub struct Scene {
+    pub auth: TestAuth,
+    pub files: Arc<Files>,
+    pub router: Router,
+    waits: Mutex<mpsc::UnboundedReceiver<i64>>,
+}
+
+/// Waits for `future`; a future that does not end in `HANG_GUARD` fails the test.
+pub async fn guard<T>(what: &str, future: impl Future<Output = T>) -> T {
+    match tokio::time::timeout(HANG_GUARD, future).await {
+        Ok(value) => value,
+        Err(_) => panic!("{what} did not end in {HANG_GUARD:?}"),
+    }
+}
+
+/// An upload that a test holds open: its body is a channel that the test fills.
+pub struct Held {
+    sender: mpsc::Sender<Result<Bytes, io::Error>>,
+    answer: tokio::task::JoinHandle<(u16, HeaderMap, Bytes)>,
+}
+
+impl Held {
+    /// Cuts the body with a read error, as a client that goes away, and gives the answer.
+    pub async fn cut(self) -> (u16, Value) {
+        let _ = self.sender.send(Err(io::Error::other("the client went away"))).await;
+        self.answer().await
+    }
+
+    /// Drops the request, as a client that closes its connection does, and returns when its handler is gone.
+    pub async fn abort(self) {
+        self.answer.abort();
+        let _ = guard("the dropped upload", self.answer).await;
+    }
+
+    /// Gives the answer of the upload that the test did not end by itself (an idle upload).
+    pub async fn answer(self) -> (u16, Value) {
+        let (status, _, bytes) = guard("the held upload", self.answer).await.unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+    }
+}
+
+impl Scene {
+    pub async fn start(settings: FileSettings) -> Scene {
+        let auth = TestAuth::start(SettingsPatch::default().app_schema(SCHEMA)).await;
+        let root = auth.data_dir().join("files");
+        let key = Arc::new(MasterFileKey::of(auth.auth()));
+        let files = Arc::new(
+            Files::open(&root, auth.database().clone(), key, settings.limits(), auth.auth().settings().public_origin())
+                .unwrap_or_else(|error| panic!("the files service does not open: {error}")),
+        );
+        let (waits_in, waits) = mpsc::unbounded_channel();
+        let clock = Arc::new(WatchedClock { inner: auth.clock().clone(), waits: waits_in });
+        let current = files.clone();
+        let service =
+            FileService::new(Box::new(move || Some(current.clone())), Arc::new(AuthRouteCaller::of(auth.auth())), &settings, clock);
+        Scene { auth, files, router: router(Arc::new(service)), waits: Mutex::new(waits) }
+    }
+
+    /// One request from a loopback peer: the status, the headers and the body.
+    pub async fn send(&self, request: Request<Body>) -> (u16, HeaderMap, Bytes) {
+        send_to(&self.router, request).await
+    }
+
+    /// `POST /api/files` with `bytes`: the status and the JSON body.
+    pub async fn upload(&self, token: &str, name: &str, content_type: &str, bytes: &[u8]) -> (u16, Value) {
+        let request = Request::builder()
+            .method("POST")
+            .uri("/api/files")
+            .header("authorization", format!("Bearer {token}"))
+            .header("x-file-name", name)
+            .header("content-type", content_type)
+            .body(Body::from(bytes.to_vec()))
+            .unwrap();
+        let (status, _, body) = self.send(request).await;
+        (status, serde_json::from_slice(&body).unwrap_or(Value::Null))
+    }
+
+    /// Starts an upload of `token` whose body sends `HELD_CHUNKS` chunks and then waits, and returns when the upload
+    /// waits for its next frame.
+    ///
+    /// # Panics
+    /// When the upload does not wait for a frame: it was refused (use `upload` for a refusal).
+    pub async fn hold(&self, token: &str) -> Held {
+        let (sender, chunks) = mpsc::channel::<Result<Bytes, io::Error>>(8);
+        let stream = futures_util::stream::unfold(chunks, |mut chunks| async move { chunks.recv().await.map(|item| (item, chunks)) });
+        let request = Request::builder()
+            .method("POST")
+            .uri("/api/files")
+            .header("authorization", format!("Bearer {token}"))
+            .header("x-file-name", "held.txt")
+            .header("content-type", "text/plain")
+            .body(Body::from_stream(stream))
+            .unwrap();
+        let mut waits = self.waits.lock().await;
+        // The waits of the uploads that ended before this one are of no interest: each ended upload told its last wait
+        // before its answer.
+        while waits.try_recv().is_ok() {}
+        let router = self.router.clone();
+        let answer = tokio::spawn(async move { send_to(&router, request).await });
+        // More chunks than the channel of the service holds (4): the upload waits for the sixth frame only after the
+        // service took the first chunk, so the temp file exists and the service holds the upload when the test goes on.
+        for _ in 0..HELD_CHUNKS {
+            sender.send(Ok(Bytes::from_static(b"chunk"))).await.unwrap();
+        }
+        // One wait of the idle length before the first frame and one after each frame: the last is the wait that the
+        // clock of the test ends.
+        let mut seen = 0;
+        while seen <= HELD_CHUNKS {
+            let wait = guard("the wait of the upload for a frame", waits.recv()).await.expect("the clock lives");
+            if wait == IDLE_MS {
+                seen += 1;
+            }
+        }
+        Held { sender, answer }
+    }
+
+    /// The count of rows of `_files`.
+    pub fn file_rows(&self) -> i64 {
+        self.auth
+            .database()
+            .read_for_tests(|connection| connection.query_row("SELECT count(*) FROM _files", [], |row| row.get(0)))
+            .unwrap_or_else(|error| panic!("{error:?}"))
+    }
+
+    /// The names of the entries of `<data>/files/tmp`.
+    pub fn tmp_entries(&self) -> Vec<String> {
+        let tmp = self.auth.data_dir().join("files").join("tmp");
+        std::fs::read_dir(tmp)
+            .unwrap_or_else(|error| panic!("the temp directory does not read: {error}"))
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect()
+    }
+
+    /// A member with a session: the user id and the access token.
+    pub async fn member(&self) -> (String, String) {
+        let user = self.auth.make_user("member").await;
+        let signed = self.auth.sign_in(&user).await;
+        (user.id, signed.access_token)
+    }
+}
+
+/// One request to `router` from a loopback peer.
+pub async fn send_to(router: &Router, mut request: Request<Body>) -> (u16, HeaderMap, Bytes) {
+    request.extensions_mut().insert(axum::extract::ConnectInfo("127.0.0.1:5000".parse::<SocketAddr>().unwrap()));
+    let response = guard("a request", tower::ServiceExt::oneshot(router.clone(), request)).await.unwrap();
+    let (parts, body) = response.into_parts();
+    let bytes = guard("a body", axum::body::to_bytes(body, usize::MAX)).await.unwrap();
+    (parts.status.as_u16(), parts.headers, bytes)
+}
+
+/// The error code of an answer body.
+pub fn code(body: &Value) -> &str {
+    body.pointer("/error/code").and_then(Value::as_str).unwrap_or_else(|| panic!("no error code in {}", json!(body)))
+}

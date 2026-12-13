@@ -51,6 +51,8 @@ serde.workspace = true
 oxc_sourcemap.workspace = true
 serde_json.workspace = true
 ferrobase-data = { path = "../ferrobase-data" }
+# `files_http`: the name of an upload in the header `X-File-Name`.
+percent-encoding.workspace = true
 # The random session id of `ferrobase dev` (the version that `ferrobase-data` pins; no new crate).
 getrandom = { version = "=0.3.4", features = ["std"] }
 ferrobase-js = { path = "../ferrobase-js" }
