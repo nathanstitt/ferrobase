@@ -21,6 +21,8 @@
 //!   `BEGIN IMMEDIATE` (with foreign keys on, the `DROP TABLE` of a table rebuild deletes or nulls the
 //!   rows of the tables that reference it, and the commit succeeds), runs
 //!   `PRAGMA foreign_key_check` before the commit, and turns foreign keys on again on every path out.
+//! - The file steps of a section ([`crate::FileStep`]) run right after its statements, in the same transaction, with
+//!   bound values: a rename of a `file` field moves its references, a drop frees its files.
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
@@ -36,6 +38,7 @@ use crate::{
     compare::{Difference, compare},
     ddl::wanted_shape,
     file::{FileError, parse},
+    file_steps::FileStep,
     read::{ShapeError, read_shape},
     shape::ObjectKind,
 };
@@ -627,6 +630,8 @@ struct Work {
     name: String,
     checksum: String,
     statements: Vec<String>,
+    /// The file steps of the section, run right after its statements (see [`crate::FileStep`]).
+    file_steps: Vec<FileStep>,
     /// The file name of the data step of the migration, when it has one.
     data_step: Option<String>,
 }
@@ -718,12 +723,14 @@ fn run_files(
             if !record {
                 item.run_step(conn, steps, Direction::Down)?;
             }
+            let failed = |source| RunError::Sql { package: item.package.clone(), file: item.name.clone(), source };
             for statement in &item.statements {
-                conn.execute_batch(statement).map_err(|source| RunError::Sql {
-                    package: item.package.clone(),
-                    file: item.name.clone(),
-                    source,
-                })?;
+                conn.execute_batch(statement).map_err(failed)?;
+            }
+            // The references of files follow a rename or a drop of their field in this same transaction.
+            for file_step in &item.file_steps {
+                let count = file_step.run(conn, applied_at).map_err(failed)?;
+                tracing::debug!(package = %item.package, name = %item.name, step = %file_step.line(), count, "file step");
             }
             if let Some(before) = core_before.as_ref().filter(|_| !item.package.is_core())
                 && let Some(table) = changed_core_table(before, &core_shape(conn, core_tables)?)
@@ -799,11 +806,13 @@ fn up_inner(conn: &mut Connection, packages: &[PackageMigrations], steps: Option
     let mut work = Vec::new();
     for migrations in ordered(packages) {
         for checked in plan(migrations, &ledger)?.into_iter().filter(|checked| !checked.applied) {
+            let parsed = parsed(&migrations.package, checked.file)?;
             work.push(Work {
                 package: migrations.package.clone(),
                 name: checked.file.name.clone(),
                 checksum: file_checksum(checked.file),
-                statements: parsed(&migrations.package, checked.file)?.up,
+                statements: parsed.up,
+                file_steps: parsed.up_files,
                 data_step: checked.file.data.as_ref().map(|_| checked.file.data_name()),
             });
         }
@@ -887,9 +896,10 @@ fn down_inner(
     };
     let mut work = Vec::new();
     for checked in applied[keep..].iter().rev() {
-        let statements = parsed(&package.package, checked.file)?
-            .down
-            .ok_or_else(|| RunError::NoDown { package: package.package.clone(), file: checked.file.name.clone() })?;
+        let parsed = parsed(&package.package, checked.file)?;
+        let file_steps = parsed.down_files;
+        let statements =
+            parsed.down.ok_or_else(|| RunError::NoDown { package: package.package.clone(), file: checked.file.name.clone() })?;
         let data_step = checked.file.data.as_ref().map(|_| checked.file.data_name());
         if let Some(file) = &data_step {
             let stem = checked.file.stem();
@@ -906,6 +916,7 @@ fn down_inner(
             name: checked.file.name.clone(),
             checksum: String::new(),
             statements,
+            file_steps,
             data_step,
         });
     }

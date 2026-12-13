@@ -383,11 +383,35 @@ fn a7_the_sweep_of_references() {
     let photo = get(&fx.db, "f_photo").expect("the file");
     assert!(!photo.public);
     assert_eq!(photo.place, Some(place("notes", "n1", "photo")));
-    // A migration dropped `doc`.
+    // The schema no longer names `doc` (a rename or a drop that no migration step carried to the references): the
+    // sweep cannot tell a rename from a drop, so it keeps the file.
     let fx = reopen(fx, schema(false, false));
-    assert_eq!(swept(&fx.db), 1);
-    assert!(get(&fx.db, "f_doc").is_none(), "no field names the file any more");
+    assert_eq!(swept(&fx.db), 0);
+    assert_eq!(get(&fx.db, "f_doc").expect("the file is kept").place, Some(place("notes", "n1", "doc")));
     assert!(get(&fx.db, "f_photo").is_some());
+    assert!(trash(&fx.db).iter().all(|hash| *hash != hash_of("f_doc")));
+}
+
+#[test]
+fn a7b_the_sweep_keeps_a_reference_of_an_unknown_collection_and_frees_a_mark() {
+    let fx = open();
+    let db = &fx.db;
+    small(db, "f_moved", "u1");
+    small(db, "f_mark", "u1");
+    let (moved, mark) = (test_id("f_moved"), test_id("f_mark"));
+    let record = test_id("n1");
+    db.with_writer(move |conn| {
+        conn.execute("INSERT INTO _file_refs (file, collection, record, field) VALUES (?1, 'app/gone', ?2, 'photo')", [&moved, &record])?;
+        conn.execute(
+            "INSERT INTO _file_refs (file, collection, record, field) VALUES (?1, 'app/notes', ?2, '!photo:' || ?1)",
+            [&mark, &record],
+        )
+    })
+    .unwrap()
+    .unwrap();
+    assert_eq!(swept(db), 1, "the unsettled mark goes");
+    assert!(get(db, "f_mark").is_none());
+    assert!(get(db, "f_moved").is_some(), "a reference of a collection that the schema does not name stays");
 }
 
 #[test]

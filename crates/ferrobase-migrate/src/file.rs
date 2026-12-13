@@ -28,7 +28,11 @@
 //!   one transaction),
 //!   `VACUUM` (it cannot run in a transaction), `ATTACH` and `DETACH` (a migration changes only the
 //!   main database), and `PRAGMA` (the runner manages foreign keys).
+//! - A whole line at the top level that starts with `-- This step moves the files of: ` or `-- This step frees the files
+//!   of: ` is a file step of its section ([`crate::FileStep`]); `render` writes them after the loss lines. `parse`
+//!   refuses such a line of the wrong form, and one outside the two sections.
 use crate::{
+    file_steps::FileStep,
     generate::{Down, Migration},
     lex::{self, LexError, Token, TokenKind},
 };
@@ -49,6 +53,10 @@ pub struct ParsedMigration {
     pub up: Vec<String>,
     /// The statements of the down section, or `None` when the file has none.
     pub down: Option<Vec<String>>,
+    /// The file steps of the up section, in file order.
+    pub up_files: Vec<FileStep>,
+    /// The file steps of the down section, in file order.
+    pub down_files: Vec<FileStep>,
 }
 
 /// Why a migration file was refused. A line number counts from 1.
@@ -121,6 +129,16 @@ pub enum FileError {
         /// Why.
         reason: &'static str,
     },
+    /// A file step line of the wrong form, or outside the up and down sections.
+    #[error(
+        "line {line}: the file step \"{found}\" must be \"-- This step moves the files of: <collection>.<field> to <collection>.<field>\" or \"-- This step frees the files of: <collection>.<field>\", inside a section"
+    )]
+    BadFileStep {
+        /// The line.
+        line: usize,
+        /// The line as written.
+        found: String,
+    },
     /// A section that does not tokenize.
     #[error("line {line}: the SQL cannot be read")]
     Lex {
@@ -147,7 +165,14 @@ pub fn render(migration: &Migration) -> String {
             out.push_str(&format!("{LOSES}{}\n", comment_text(&loses.join(", "))));
         }
     };
+    let steps = |out: &mut String, steps: &[FileStep]| {
+        for step in steps {
+            out.push_str(&step.line());
+            out.push('\n');
+        }
+    };
     loses(&mut out, &migration.loses_on_up);
+    steps(&mut out, &migration.files_on_up);
     for statement in &migration.up {
         out.push_str(statement);
         out.push('\n');
@@ -160,6 +185,7 @@ pub fn render(migration: &Migration) -> String {
             if !migration.reads_json_on_down.is_empty() {
                 out.push_str(&format!("{READS_JSON}{}\n", comment_text(&migration.reads_json_on_down.join(", "))));
             }
+            steps(&mut out, &migration.files_on_down);
             for statement in statements {
                 out.push_str(statement);
                 out.push('\n');
@@ -187,11 +213,18 @@ fn near_marker(line: &str) -> Option<&'static str> {
     }
 }
 
+/// A section marker: (marker, offset of the line, offset after the line).
+type Marker = (&'static str, usize, usize);
+
+/// What [`markers`] finds: the section markers, and the file steps as (offset of the line, step).
+type Found = (Vec<Marker>, Vec<(usize, FileStep)>);
+
 /// The section markers of the text after the header: each `-- up` or `-- down` that is a whole line
-/// at the top level, as (marker, offset of the line, offset after the line).
-fn markers(text: &str, from: usize) -> Result<Vec<(&'static str, usize, usize)>, FileError> {
+/// at the top level; and the file steps, each a whole line at the top level.
+fn markers(text: &str, from: usize) -> Result<Found, FileError> {
     let bytes = text.as_bytes();
     let mut found = Vec::new();
+    let mut steps = Vec::new();
     let mut i = from;
     let mut line_start = true;
     while i < bytes.len() {
@@ -205,6 +238,11 @@ fn markers(text: &str, from: usize) -> Result<Vec<(&'static str, usize, usize)>,
             }
             if let Some(marker) = near_marker(line) {
                 return Err(FileError::NearMarker { line: line_of(text, i), found: line.trim().to_string(), marker: marker.to_string() });
+            }
+            if FileStep::is_step_line(line) {
+                let step =
+                    FileStep::parse_line(line).ok_or_else(|| FileError::BadFileStep { line: line_of(text, i), found: line.to_string() })?;
+                steps.push((i, step));
             }
         }
         line_start = false;
@@ -238,7 +276,7 @@ fn markers(text: &str, from: usize) -> Result<Vec<(&'static str, usize, usize)>,
             _ => i += 1,
         }
     }
-    Ok(found)
+    Ok((found, steps))
 }
 
 /// The statements that a migration cannot contain, and why.
@@ -323,7 +361,7 @@ pub fn parse(text: &str) -> Result<ParsedMigration, FileError> {
         }
     }
     let body = (header_end + 1).min(text.len());
-    let found = markers(text, body)?;
+    let (found, steps) = markers(text, body)?;
     let mut up: Option<(usize, usize)> = None;
     let mut down: Option<(usize, usize)> = None;
     for (marker, line, after) in &found {
@@ -342,8 +380,20 @@ pub fn parse(text: &str) -> Result<ParsedMigration, FileError> {
         return Err(FileError::TextBeforeUp { line: line_of(text, body + token.start) });
     }
     let up_end = down.map_or(text.len(), |(line, _)| line);
+    let (mut up_files, mut down_files) = (Vec::new(), Vec::new());
+    for (at, step) in steps {
+        match down {
+            _ if at < up_after => {
+                return Err(FileError::BadFileStep { line: line_of(text, at), found: step.line() });
+            }
+            Some((_, down_after)) if at >= down_after => down_files.push(step),
+            _ => up_files.push(step),
+        }
+    }
     Ok(ParsedMigration {
         up: statements(text, up_after, up_end)?,
         down: down.map(|(_, after)| statements(text, after, text.len())).transpose()?,
+        up_files,
+        down_files,
     })
 }

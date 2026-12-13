@@ -1002,6 +1002,8 @@ The generator does not guess. When a change can lose data or has two meanings, i
 - `--allow-cast notes.count`: change the type of the field and convert each value.
 - `--allow-lossy notes.count`: the conversion can lose values. Give it with `--allow-cast`.
 
+A `file` field keeps its files through a rename: the migration file has the line `-- This step moves the files of: notes/notes.cover to notes/notes.image`, and the migration moves the references of the files in its transaction. A drop of a `file` field or of its collection, or a cast to another type, frees its files in the same way (`-- This step frees the files of: notes/notes.cover`). A hand-written migration that renames a `file` field writes the move line itself.
+
 ### Exit codes and JSON
 
 - `0`: success.
@@ -1996,7 +1998,7 @@ Each key is a deployment value (see "Configuration"). A key has no flag. Each va
 
 ### The trim
 
-Once each hour the server deletes each file that no record holds and that is older than `files.unattachedHours`. It then deletes each blob that no row names. At the start, after the migrations, the server also checks each reference: a reference whose collection or field is no longer a `file` field, or whose record no longer holds the file, goes with its file. The `public` mark of a file follows its field, so a migration that makes a field private makes its files private at the next start. The server then sweeps the blobs. One sweep runs at a time.
+Once each hour the server deletes each file that no record holds and that is older than `files.unattachedHours`. It then deletes each blob that no row names. At the start, after the migrations, the server also checks each reference: a reference whose record no longer holds the file goes with its file. A reference whose collection or field is no longer a `file` field stays, and the server logs a warning that names the collection and the field: the migration of a rename or a drop carries its files (see Decisions). The `public` mark of a file follows its field, so a migration that makes a field private makes its files private at the next start. The server then sweeps the blobs. One sweep runs at a time.
 
 ### Files in server code
 

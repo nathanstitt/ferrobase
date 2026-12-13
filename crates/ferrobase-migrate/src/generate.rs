@@ -169,9 +169,15 @@
 //! columns whose values a lossy cast or a backfill of an enum replaces, and the columns that become
 //! `NOT NULL` with a default or a backfill for their nulls (a round trip cannot give the nulls back).
 //! `loses_on_down` lists the same for the down.
+//!
+//! # Files
+//!
+//! A `file` column that a rename keeps (a field rename, a collection rename, or both) gets a move step, and a `file`
+//! column that the plan drops (alone or with its table) or casts to another kind gets a free step, in `files_on_up`;
+//! the down plan gives `files_on_down` the same way ([`crate::FileStep`]).
 use std::collections::{BTreeMap, BTreeSet};
 
-use ferrobase_data::{Field, FieldType, MAX_DATE, MAX_INT, PackageName, Schema, Value};
+use ferrobase_data::{CollectionName, Field, FieldType, MAX_DATE, MAX_INT, PackageName, Schema, Value};
 
 use crate::{
     compare::{Difference, compare},
@@ -181,6 +187,7 @@ use crate::{
         shape_column_addable, shape_column_definition, shape_index_statement, shape_table_statement, wanted_shape,
     },
     decisions::{Alternative, Decisions, Needed, Path, backfill_flag, rename_flag, value_text},
+    file_steps::{FileField, FileStep},
     lex::{self, TokenKind},
     read::ShapeError,
     shape::{Column, IndexShape, ObjectKind, SchemaObject, SearchObject, Shape, Table},
@@ -207,6 +214,10 @@ pub struct Migration {
     /// The tables whose search index `down` fills (the down of a change that removes or changes an index);
     /// empty when the down section is omitted.
     pub down_fills: Vec<String>,
+    /// The file steps of `up`: the `file` fields whose references a rename moves or a drop frees.
+    pub files_on_up: Vec<FileStep>,
+    /// The file steps of `down`; empty when the down section is omitted.
+    pub files_on_down: Vec<FileStep>,
 }
 
 /// The down section of a migration.
@@ -356,20 +367,24 @@ pub fn generate_part(
     let up = emit(&forward, &Source::Schema(schema)).map_err(GenerateError::Ddl)?;
     let old = Source::Shape(current);
     let backward = Planner::plan(&wanted, current, &choices.reversed(), &names, &old)?;
-    let (down, loses_on_down, reads_json_on_down, down_fills) = if backward.needed.is_empty() {
+    let (down, loses_on_down, reads_json_on_down, down_fills, files_on_down) = if backward.needed.is_empty() {
         match emit(&backward, &old) {
             Ok(statements) => {
                 let down_fills = backward.fills();
-                (Down::Statements(statements), backward.loses, backward.reads_json, down_fills)
+                (Down::Statements(statements), backward.loses, backward.reads_json, down_fills, backward.files)
             }
-            Err(DdlError::NotWritable { table, reason }) => {
-                (Down::Omitted(format!("the down cannot write the table {table} as it was: {reason}")), Vec::new(), Vec::new(), Vec::new())
-            }
+            Err(DdlError::NotWritable { table, reason }) => (
+                Down::Omitted(format!("the down cannot write the table {table} as it was: {reason}")),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+            ),
             Err(error) => return Err(GenerateError::Ddl(error)),
         }
     } else {
         let reason = backward.needed.iter().map(|needed| needed.reason.clone()).collect::<Vec<_>>().join("; ");
-        (Down::Omitted(reason), Vec::new(), Vec::new(), Vec::new())
+        (Down::Omitted(reason), Vec::new(), Vec::new(), Vec::new(), Vec::new())
     };
     tracing::debug!(
         package = %package,
@@ -381,7 +396,17 @@ pub fn generate_part(
         "generated a migration"
     );
     let fills = forward.fills();
-    Ok(Some(Migration { up, down, loses_on_up: forward.loses, loses_on_down, reads_json_on_down, fills, down_fills }))
+    Ok(Some(Migration {
+        up,
+        down,
+        loses_on_up: forward.loses,
+        loses_on_down,
+        reads_json_on_down,
+        fills,
+        down_fills,
+        files_on_up: forward.files,
+        files_on_down,
+    }))
 }
 
 /// Maps the short names of decisions to the tables of the package.
@@ -396,6 +421,12 @@ impl Names<'_> {
         let prefix = format!("{}_", self.0);
         let collection = if self.0.is_core() { table } else { table.strip_prefix(&prefix).unwrap_or(table) };
         Path { collection: collection.to_string(), field: column.map(str::to_string) }
+    }
+
+    /// The `file` field of a column, by the collection address that the references of files use.
+    fn file_field(&self, table: &str, column: &str) -> Option<FileField> {
+        let collection = CollectionName::new(self.0, &self.path(table, None).collection).ok()?;
+        Some(FileField { collection, field: column.to_string() })
     }
 }
 
@@ -743,6 +774,8 @@ struct Plan {
     reads_json: Vec<String>,
     needed: Vec<Needed>,
     used: Used,
+    /// The `file` columns whose references the plan moves (a rename) or frees (a drop, a cast to another kind).
+    files: Vec<FileStep>,
 }
 
 impl Plan {
@@ -961,6 +994,9 @@ impl Planner<'_> {
                 _ => {
                     planner.plan.drops.push((old.clone(), search_drop(&current.tables[old])));
                     planner.plan.loses.push(old.clone());
+                    for column in &current.tables[old].columns {
+                        planner.free_files(old, column);
+                    }
                 }
             }
         }
@@ -1041,7 +1077,10 @@ impl Planner<'_> {
                     offered.extend(fresh.iter().filter(|column| Kind::of(column).same(&kind)).map(|column| column.name.clone()));
                     self.gone_column(old, new, gone, &fresh);
                 }
-                _ => self.plan.loses.push(format!("{old}.{}", gone.name)),
+                _ => {
+                    self.plan.loses.push(format!("{old}.{}", gone.name));
+                    self.free_files(old, gone);
+                }
             }
         }
         let mut copies = Vec::new();
@@ -1055,7 +1094,17 @@ impl Planner<'_> {
                     }
                 }
                 None => {}
-                Some(source) => copies.push((column.name.clone(), self.convert(&key, source, column)?)),
+                Some(source) => {
+                    copies.push((column.name.clone(), self.convert(&key, source, column)?));
+                    if Kind::of(column) != Kind::File {
+                        self.free_files(old, source);
+                    } else if Kind::of(source) == Kind::File
+                        && (old != new || source.name != column.name)
+                        && let (Some(from), Some(to)) = (self.names.file_field(old, &source.name), self.names.file_field(new, &column.name))
+                    {
+                        self.plan.files.push(FileStep::Move { from, to });
+                    }
+                }
             }
         }
         if !rebuild {
@@ -1079,6 +1128,15 @@ impl Planner<'_> {
         let search = SearchChange { drop: search_drop(current), create: self.search_create(new, wanted)? };
         self.plan.ops.push(TableOp::Rebuild { old: old.to_string(), new: new.to_string(), copies, search });
         Ok(())
+    }
+
+    /// A free of the files of `column` of the old table `table`, when it is a `file` column.
+    fn free_files(&mut self, table: &str, column: &Column) {
+        if Kind::of(column) == Kind::File
+            && let Some(field) = self.names.file_field(table, &column.name)
+        {
+            self.plan.files.push(FileStep::Free(field));
+        }
     }
 
     /// The statements that make the wanted search objects of `table`, with the fill; none when it has none.

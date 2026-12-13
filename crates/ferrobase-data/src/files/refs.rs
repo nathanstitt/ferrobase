@@ -253,10 +253,70 @@ pub(crate) fn settle(conn: &Connection, feed: &Feed<'_>, at: i64) -> Result<(), 
     Ok(())
 }
 
+/// True when the database has the table of references. A scratch database (the generator's, a bare test database) has
+/// none, and so has no file to move or free.
+fn has_refs(conn: &Connection) -> rusqlite::Result<bool> {
+    conn.prepare_cached("SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = '_file_refs')")?
+        .query_row([], |row| row.get(0))
+}
+
+/// The step of a migration that renames a `file` field or its collection: the references (and the replace marks) of
+/// `from`/`from_field` name `to`/`to_field` after it. It runs in the transaction of the migration, after its SQL. Gives
+/// the count of references that it moved; 0 on a database with no table of references.
+///
+/// # Errors
+///
+/// SQLite's error, such as a reference that names the new place already.
+pub fn move_field_refs(
+    conn: &Connection,
+    from: &CollectionName,
+    from_field: &str,
+    to: &CollectionName,
+    to_field: &str,
+) -> rusqlite::Result<usize> {
+    if !has_refs(conn)? {
+        return Ok(0);
+    }
+    let (from, to) = (from.to_string(), to.to_string());
+    let moved = conn
+        .prepare_cached("UPDATE _file_refs SET collection = ?3, field = ?4 WHERE collection = ?1 AND field = ?2")?
+        .execute(rusqlite::params![from, from_field, to, to_field])?;
+    let marks = conn
+        .prepare_cached(
+            "UPDATE _file_refs SET collection = ?3, field = '!' || ?4 || ':' || file WHERE collection = ?1 AND field = '!' || ?2 || ':' || file",
+        )?
+        .execute(rusqlite::params![from, from_field, to, to_field])?;
+    Ok(moved + marks)
+}
+
+/// The step of a migration that drops a `file` field or its collection (or casts the field to another type): each file
+/// that the field holds is freed (its row and its reference go, its hash goes to the trash), as a record write that
+/// clears the field would. It runs in the transaction of the migration, after its SQL. Gives the count of files freed;
+/// 0 on a database with no table of references.
+///
+/// # Errors
+///
+/// SQLite's error.
+pub fn free_field_refs(conn: &Connection, collection: &CollectionName, field: &str, now_ms: i64) -> rusqlite::Result<usize> {
+    if !has_refs(conn)? {
+        return Ok(0);
+    }
+    let files: Vec<String> = conn
+        .prepare_cached("SELECT file FROM _file_refs WHERE collection = ?1 AND (field = ?2 OR field = '!' || ?2 || ':' || file)")?
+        .query_map(rusqlite::params![collection.to_string(), field], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    for file in &files {
+        forget(conn, file, now_ms)?;
+    }
+    Ok(files.len())
+}
+
 /// The sweep of references at a start (ruling 26): the count of references that it freed, which is the count of files
-/// freed too, because a file has one reference (`file` is the key). A reference whose collection or field is no longer
-/// a `file` field (a replace mark that no commit settled is such a field), whose record is gone, or whose field holds
-/// another value, goes with its file; `public` of the other files follows the field.
+/// freed too, because a file has one reference (`file` is the key). A replace mark that no commit settled, and a
+/// reference whose record is gone or whose field holds another value, go with their file; `public` of the other files
+/// follows the field. A reference whose collection or field the schema does not name as a `file` field stays: the sweep
+/// cannot tell a rename from a drop, and a migration carries both to the references in its own transaction
+/// (`move_field_refs`, `free_field_refs`). It is logged at each start.
 pub(crate) fn sweep_refs(conn: &Connection, schema: &Schema, now: i64) -> Result<usize, WriteError> {
     let pairs: Vec<(String, String)> = conn
         .prepare_cached("SELECT DISTINCT collection, field FROM _file_refs")
@@ -273,11 +333,20 @@ pub(crate) fn sweep_refs(conn: &Connection, schema: &Schema, now: i64) -> Result
             let FieldType::File(options) = &spec.fields.get(&field)?.field_type else { return None };
             Some((name, spec, options.public))
         });
-        let Some((name, spec, public)) = target else {
+        if field.starts_with('!') {
             for (file, _) in &refs {
                 forget(conn, file, now).map_err(write_storage)?;
                 freed += 1;
             }
+            continue;
+        }
+        let Some((name, spec, public)) = target else {
+            tracing::warn!(
+                collection = %address,
+                field = %field,
+                references = refs.len(),
+                "the schema has no file field for these file references; they are kept"
+            );
             continue;
         };
         for (file, record) in &refs {

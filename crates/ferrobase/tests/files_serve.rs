@@ -64,8 +64,9 @@ fn the_routes_are_served() {
     assert_eq!(nosniff.as_deref(), Some("nosniff"));
 }
 
-/// A stray file of a data step or a migration (a reference to a record that does not exist, a row of the trash of no
-/// blob): the next start of `serve` sweeps both, before it serves.
+/// A stray file (a replace mark that no commit settled, a row of the trash of no blob): the next start of `serve` sweeps
+/// both, before it serves. The example app has no `file` field, and the sweep keeps a reference of a field that the schema
+/// does not name, so the stray reference is a mark.
 #[test]
 fn a_start_sweeps_the_references_and_the_blobs() {
     let data = tempfile::tempdir().unwrap();
@@ -87,7 +88,10 @@ fn a_start_sweeps_the_references_and_the_blobs() {
             )
             .unwrap();
         connection
-            .execute("INSERT INTO _file_refs (file, collection, record, field) VALUES (?1, 'notes/notes', 'nothere', 'cover')", [&id])
+            .execute(
+                "INSERT INTO _file_refs (file, collection, record, field) VALUES (?1, 'notes/notes', 'nothere', '!cover:' || ?1)",
+                [&id],
+            )
             .unwrap();
         connection.execute("INSERT INTO _file_trash (hash, at) VALUES (?1, 0)", [&trash]).unwrap();
     }

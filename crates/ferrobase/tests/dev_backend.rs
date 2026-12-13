@@ -781,7 +781,7 @@ async fn the_hub_of_a_restarted_backend_keeps_the_origin_list() {
 }
 
 /// A start of the backend, also each restart of `dev`, runs the sweep of the references and of the blobs: a stray file
-/// (a reference to a record that does not exist, and a row of the trash of no blob) is gone after the restart.
+/// (a replace mark that no commit settled, and a row of the trash of no blob) is gone after the restart.
 #[tokio::test]
 async fn a_restart_sweeps_the_files() {
     let mut h = start().await;

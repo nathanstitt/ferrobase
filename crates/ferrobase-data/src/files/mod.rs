@@ -8,6 +8,7 @@ mod sniff;
 mod urls;
 
 pub use blobs::{BlobStream, ByteRange, LocalBlobs, TempBlob};
+pub use refs::{free_field_refs, move_field_refs};
 pub(crate) use rows::{FILES_DDL, apply_on, forget};
 pub use rows::{FilePlace, FileRecord, FilesAnswer, FilesOp, NewFile};
 pub use service::{FileLimits, Files, FilesTrim, PutError, PutFile};

@@ -618,7 +618,7 @@ impl BackendHooks {
     }
 
     /// Writes a stray file in the running database, as a migration or a data step can leave one: a row of `_files` with its
-    /// hash in no blob, a reference of it to a record that does not exist, and a row of the trash of a hash that no row
+    /// hash in no blob, a replace mark of it that no commit settled, and a row of the trash of a hash that no row
     /// names. The write bypasses the checks of a record write, as a step does.
     ///
     /// # Panics
@@ -637,7 +637,8 @@ impl BackendHooks {
                     rusqlite::params![id, hash],
                 )?;
                 connection.execute(
-                    "INSERT INTO _file_refs (file, collection, record, field) VALUES (?1, 'notes/notes', 'nothere', 'cover')",
+                    // A replace mark that no commit settled: the sweep frees it whatever the schema names.
+                    "INSERT INTO _file_refs (file, collection, record, field) VALUES (?1, 'notes/notes', 'nothere', '!cover:' || ?1)",
                     rusqlite::params![id],
                 )?;
                 connection.execute("INSERT INTO _file_trash (hash, at) VALUES (?1, 0)", rusqlite::params![trash])
