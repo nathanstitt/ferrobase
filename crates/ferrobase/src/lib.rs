@@ -8,6 +8,7 @@ pub mod auth_command;
 mod backend;
 pub mod build_command;
 pub mod build_native_command;
+pub mod config_command;
 pub mod core_package;
 pub mod data_command;
 pub mod dev;

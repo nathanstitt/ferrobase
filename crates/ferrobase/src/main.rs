@@ -330,6 +330,13 @@ enum Command {
         #[command(subcommand)]
         command: ferrobase::auth_command::AuthCommand,
     },
+    /// The settings of a start: each key with its value and the source of the value. A command here changes nothing
+    /// on disk. A secret is named with its source, never shown. Exit 0: done. Exit 1: `error:` on stderr; with --json
+    /// stdout holds {"ok": false, "error": {code, message}}. Exit 2: a usage error.
+    Config {
+        #[command(subcommand)]
+        command: ferrobase::config_command::ConfigCommand,
+    },
     /// Over-the-air updates of native apps: the update store of a data directory. Each command takes only the lock
     /// of the store, so it works beside a running server. Exit 0: one result line, or with --json one JSON object.
     /// Exit 1: `error:` on stderr; with --json stdout holds `{"error": {code, message}}`. Exit 2: a usage error.
@@ -755,6 +762,7 @@ impl Command {
             | Command::Fingerprint { .. }
             | Command::Types { .. }
             | Command::Ota { .. }
+            | Command::Config { .. }
             | Command::Auth { .. } => "warn",
         }
     }
@@ -1239,6 +1247,7 @@ async fn run(command: Command, lan: Option<ferrobase::dev::lan::Lan>) -> anyhow:
             ferrobase::data_command::reindex(&app, &data, collection.as_deref(), check, json).await
         }
         Command::Auth { command } => ferrobase::auth_command::run(command).await,
+        Command::Config { command } => ferrobase::config_command::run(command, ferrobase::serve_settings::registry()?).await,
         Command::Types { app } => ferrobase::types_command::run(&app).await,
         Command::Schema { command: SchemaCommand::Print { app, package, core, pretty } } => match (app, package) {
             (Some(app), Some(package)) if !core => migrate::print_schema(&app, &package, pretty).await,
