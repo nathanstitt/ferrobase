@@ -15,7 +15,8 @@ use axum::http::{HeaderMap, Request};
 use bytes::Bytes;
 use ferrobase::file_settings::FileSettings;
 use ferrobase::files_http::{FileService, MasterFileKey, router};
-use ferrobase::routes_http::AuthRouteCaller;
+use ferrobase::routes_http::{AuthRouteCaller, RouteCaller};
+use ferrobase_auth::http::PlainHttpPeers;
 use ferrobase_auth::test_support::{SettingsPatch, TestAuth};
 use ferrobase_data::Clock;
 use ferrobase_data::files::Files;
@@ -80,6 +81,8 @@ pub struct Scene {
     pub files: Arc<Files>,
     pub router: Router,
     waits: Mutex<mpsc::UnboundedReceiver<i64>>,
+    settings: FileSettings,
+    clock: Arc<dyn Clock>,
 }
 
 /// Waits for `future`; a future that does not end in `HANG_GUARD` fails the test.
@@ -98,9 +101,31 @@ pub struct Held {
 
 impl Held {
     /// Cuts the body with a read error, as a client that goes away, and gives the answer.
+    ///
+    /// The cut is an explicit `Err` and not a dropped sender: in this harness (`oneshot` with a channel body) a dropped
+    /// sender is a clean end of the body, which is a whole upload. A real connection that drops gives a read error from
+    /// hyper, and that is what the `Err` stands for.
     pub async fn cut(self) -> (u16, Value) {
+        let (status, _, bytes) = self.cut_full().await;
+        (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+    }
+
+    /// [`Held::cut`] with the headers and the raw body.
+    pub async fn cut_full(self) -> (u16, HeaderMap, Bytes) {
         let _ = self.sender.send(Err(io::Error::other("the client went away"))).await;
-        self.answer().await
+        guard("the held upload", self.answer).await.unwrap()
+    }
+
+    /// Ends the body clean (the whole upload) and gives the answer.
+    pub async fn finish(self) -> (u16, Value) {
+        drop(self.sender);
+        let (status, _, bytes) = guard("the held upload", self.answer).await.unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+    }
+
+    /// [`Held::answer`] with the headers and the raw body.
+    pub async fn answer_full(self) -> (u16, HeaderMap, Bytes) {
+        guard("the held upload", self.answer).await.unwrap()
     }
 
     /// Drops the request, as a client that closes its connection does, and returns when its handler is gone.
@@ -126,11 +151,24 @@ impl Scene {
                 .unwrap_or_else(|error| panic!("the files service does not open: {error}")),
         );
         let (waits_in, waits) = mpsc::unbounded_channel();
-        let clock = Arc::new(WatchedClock { inner: auth.clock().clone(), waits: waits_in });
+        let clock: Arc<dyn Clock> = Arc::new(WatchedClock { inner: auth.clock().clone(), waits: waits_in });
         let current = files.clone();
         let service =
-            FileService::new(Box::new(move || Some(current.clone())), Arc::new(AuthRouteCaller::of(auth.auth())), &settings, clock);
-        Scene { auth, files, router: router(Arc::new(service)), waits: Mutex::new(waits) }
+            FileService::new(Box::new(move || Some(current.clone())), Arc::new(AuthRouteCaller::of(auth.auth())), &settings, clock.clone());
+        Scene { auth, files, router: router(Arc::new(service)), waits: Mutex::new(waits), settings, clock }
+    }
+
+    /// A second router over the same files and clock, with another caller source and rule of plain HTTP.
+    pub fn router_with(&self, caller: Arc<dyn RouteCaller>, plain_http: PlainHttpPeers) -> Router {
+        let current = self.files.clone();
+        let service = FileService::new(Box::new(move || Some(current.clone())), caller, &self.settings, self.clock.clone())
+            .with_plain_http(plain_http);
+        router(Arc::new(service))
+    }
+
+    /// The caller source of the auth service.
+    pub fn caller(&self) -> Arc<AuthRouteCaller> {
+        Arc::new(AuthRouteCaller::of(self.auth.auth()))
     }
 
     /// One request from a loopback peer: the status, the headers and the body.
@@ -217,8 +255,13 @@ impl Scene {
 }
 
 /// One request to `router` from a loopback peer.
-pub async fn send_to(router: &Router, mut request: Request<Body>) -> (u16, HeaderMap, Bytes) {
-    request.extensions_mut().insert(axum::extract::ConnectInfo("127.0.0.1:5000".parse::<SocketAddr>().unwrap()));
+pub async fn send_to(router: &Router, request: Request<Body>) -> (u16, HeaderMap, Bytes) {
+    send_from(router, "127.0.0.1:5000", request).await
+}
+
+/// One request to `router` from the peer `peer`.
+pub async fn send_from(router: &Router, peer: &str, mut request: Request<Body>) -> (u16, HeaderMap, Bytes) {
+    request.extensions_mut().insert(axum::extract::ConnectInfo(peer.parse::<SocketAddr>().unwrap()));
     let response = guard("a request", tower::ServiceExt::oneshot(router.clone(), request)).await.unwrap();
     let (parts, body) = response.into_parts();
     let bytes = guard("a body", axum::body::to_bytes(body, usize::MAX)).await.unwrap();

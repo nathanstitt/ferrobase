@@ -158,14 +158,15 @@ impl LocalBlobs {
         let mut random = [0_u8; 16];
         getrandom::fill(&mut random).map_err(Error::other)?;
         let path = self.root.join("tmp").join(data_encoding::HEXLOWER.encode(&random));
-        let file = tokio::task::spawn_blocking({
-            let path = path.clone();
-            move || OpenOptions::new().write(true).create_new(true).mode(0o600).open(path)
+        // The guard is made inside the blocking task: a cancelled caller drops the task result, and with it the guard, so
+        // no cancel leaves the file behind.
+        let (guard, file) = tokio::task::spawn_blocking(move || {
+            let file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path)?;
+            Ok::<_, Error>((TempBlob { path: Some(path) }, file))
         })
         .await
         .map_err(Error::other)??;
-        // From here the guard deletes the file on each error path.
-        Ok((TempBlob { path: Some(path) }, tokio::fs::File::from_std(file)))
+        Ok((guard, tokio::fs::File::from_std(file)))
     }
 
     /// Moves the temp file to the blob path of `hash`, or deletes it when the blob exists.

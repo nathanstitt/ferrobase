@@ -9,12 +9,45 @@
 #[path = "common/files_scene.rs"]
 mod files_scene;
 
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+
 use axum::body::Body;
-use axum::http::Request;
+use axum::http::{HeaderMap, Request};
 use bytes::Bytes;
 use ferrobase::file_settings::FileSettings;
-use files_scene::{Scene, code};
+use ferrobase::routes_http::{CallerRefusal, RouteCaller};
+use ferrobase_auth::http::PlainHttpPeers;
+use ferrobase_data::WriteError;
+use ferrobase_js::RouteIdentity;
+use files_scene::{Scene, code, send_from};
 use serde_json::{Value, json};
+
+fn header<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    headers.get(name).and_then(|value| value.to_str().ok())
+}
+
+/// Each answer has `nosniff`; each error answer has `no-store`.
+fn assert_safe_headers(status: u16, headers: &HeaderMap) {
+    assert_eq!(header(headers, "x-content-type-options"), Some("nosniff"), "{status}");
+    if status >= 400 {
+        assert_eq!(header(headers, "cache-control"), Some("no-store"), "{status}");
+    }
+}
+
+/// A caller source whose throttle refuses each request, and that gives the real callers.
+struct Throttled(Arc<dyn RouteCaller>);
+
+impl RouteCaller for Throttled {
+    fn admit(&self, _peer: std::net::IpAddr, _forwarded_for: Option<&str>) -> Result<(), CallerRefusal> {
+        Err(CallerRefusal { code: "rate_limited", status: 429, message: "slow down".to_string(), retry_after: Some(7) })
+    }
+
+    fn caller<'a>(&'a self, token: &'a str) -> Pin<Box<dyn Future<Output = Result<RouteIdentity, CallerRefusal>> + Send + 'a>> {
+        self.0.caller(token)
+    }
+}
 
 /// The settings of the tests: 1 MiB, two uploads at one time, one for each user.
 fn settings() -> FileSettings {
@@ -81,6 +114,7 @@ async fn no_bearer_and_a_read_only_token() {
 
     let (status, body) = scene.upload("not-a-token", "a.txt", "text/plain", b"hello").await;
     assert_eq!(status, 401, "{body}");
+    assert_eq!(code(&body), "invalid_token");
     assert_eq!(scene.file_rows(), 0, "no refused upload makes a row");
 
     let writer = scene.auth.api_token(&user, &["write"]).await;
@@ -255,4 +289,149 @@ async fn nosniff_and_no_store() {
             assert_eq!(headers.get("cache-control").and_then(|value| value.to_str().ok()), Some("no-store"), "{status}");
         }
     }
+}
+
+/// U8: the headers on the answers of a full set of slots (429), an idle upload (408) and a cut upload (400).
+#[tokio::test]
+async fn the_headers_on_429_408_and_a_cut() {
+    let scene = Scene::start(settings()).await;
+    let (_, token) = scene.member().await;
+    let held = scene.hold(&token).await;
+    let (status, headers, _) = scene.send(post(Some(&token), &[], Body::from("hello"))).await;
+    assert_eq!(status, 429);
+    assert_safe_headers(status, &headers);
+
+    scene.auth.clock().advance(std::time::Duration::from_millis(files_scene::IDLE_MS as u64));
+    let (status, headers, _) = held.answer_full().await;
+    assert_eq!(status, 408);
+    assert_safe_headers(status, &headers);
+
+    let held = scene.hold(&token).await;
+    let (status, headers, _) = held.cut_full().await;
+    assert_eq!(status, 400);
+    assert_safe_headers(status, &headers);
+}
+
+/// U9: an impersonation session may not upload (spec 21: no write of an impersonation session without a mark of its actor);
+/// the refusal comes before the body is read, and no row is made. The twin: the target's own session uploads.
+#[tokio::test]
+async fn an_impersonation_session_cannot_upload() {
+    let scene = Scene::start(settings()).await;
+    let (_, own) = scene.member().await;
+    let target = scene.auth.make_user("member").await;
+    let actor = scene.auth.make_superuser().await;
+    let acting = scene.auth.impersonation_session(&target, &actor).await;
+
+    let (status, headers, bytes) = scene.send(post(Some(&acting.access_token), &[], Body::from("hello"))).await;
+    let body = json_of(&bytes);
+    assert_eq!(status, 403, "{body}");
+    assert_eq!(code(&body), "not_allowed");
+    assert_safe_headers(status, &headers);
+    assert_eq!(scene.file_rows(), 0);
+
+    let (status, body) = scene.upload(&own, "a.txt", "text/plain", b"hello").await;
+    assert_eq!(status, 200, "the twin: a plain session uploads: {body}");
+}
+
+/// U10: the session ends while the body waits: the whole body then stores no row. The twin: the same upload with a live
+/// session stores its row.
+#[tokio::test]
+async fn a_session_that_ended_during_the_upload_stores_nothing() {
+    let scene = Scene::start(settings()).await;
+    let (_, token) = scene.member().await;
+    let held = scene.hold(&token).await;
+    let (status, body) = held.finish().await;
+    assert_eq!(status, 200, "the twin: {body}");
+    assert_eq!(scene.file_rows(), 1);
+
+    let (_, token) = scene.member().await;
+    let held = scene.hold(&token).await;
+    let out = scene.auth.http().with_bearer(&token).post("/api/auth/sign-out", &json!({})).await;
+    assert_eq!(out.status, 204);
+    let (status, body) = held.finish().await;
+    assert_eq!(status, 401, "{body}");
+    assert_eq!(code(&body), "session_ended");
+    assert_eq!(scene.file_rows(), 1, "only the row of the twin");
+    assert_eq!(scene.tmp_entries(), Vec::<String>::new());
+}
+
+/// U11: the user is disabled while the body waits: no row.
+#[tokio::test]
+async fn a_user_disabled_during_the_upload_stores_nothing() {
+    let scene = Scene::start(settings()).await;
+    let (user, token) = scene.member().await;
+    let held = scene.hold(&token).await;
+    scene.auth.auth().fail_next_user_change();
+    let (database, id) = (scene.auth.database().clone(), user);
+    tokio::task::spawn_blocking(move || {
+        database.system_write(Vec::new(), move |tx| {
+            tx.execute("UPDATE users SET disabled = 1 WHERE id = ?1", [&id])?;
+            Ok::<(), WriteError>(())
+        })
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    scene.auth.user_changes_settled().await;
+    let (status, body) = held.finish().await;
+    assert_eq!(status, 401, "{body}");
+    assert_eq!(code(&body), "session_ended");
+    assert_eq!(scene.file_rows(), 0);
+}
+
+/// U12: a bearer over plain HTTP from a peer that the rule refuses is 403 `insecure_transport` before the token is read.
+/// The twin: a loopback peer passes.
+#[tokio::test]
+async fn a_bearer_over_plain_http_from_a_refused_peer() {
+    let scene = Scene::start(settings()).await;
+    let (_, token) = scene.member().await;
+    let router = scene.router_with(scene.caller(), PlainHttpPeers::LoopbackAnd(Vec::new()));
+    let request = || post(Some(&token), &[("x-file-name", "a.txt")], Body::from("hello"));
+    let (status, headers, bytes) = send_from(&router, "192.0.2.1:5000", request()).await;
+    assert_eq!(status, 403, "{}", json_of(&bytes));
+    assert_eq!(code(&json_of(&bytes)), "insecure_transport");
+    assert_safe_headers(status, &headers);
+    assert_eq!(scene.file_rows(), 0);
+
+    let (status, _, bytes) = send_from(&router, "127.0.0.1:5000", request()).await;
+    assert_eq!(status, 200, "the twin: {}", json_of(&bytes));
+}
+
+/// U13: the throttle of the caller source refuses before the token is read, with its wait. The twin: the real source passes.
+#[tokio::test]
+async fn the_throttle_refuses() {
+    let scene = Scene::start(settings()).await;
+    let (_, token) = scene.member().await;
+    let router = scene.router_with(Arc::new(Throttled(scene.caller())), PlainHttpPeers::Any);
+    let (status, headers, bytes) = send_from(&router, "127.0.0.1:5000", post(Some(&token), &[], Body::from("hello"))).await;
+    assert_eq!(status, 429, "{}", json_of(&bytes));
+    assert_eq!(code(&json_of(&bytes)), "rate_limited");
+    assert_eq!(header(&headers, "retry-after"), Some("7"));
+    assert_safe_headers(status, &headers);
+    assert_eq!(scene.file_rows(), 0);
+
+    let (status, _) = scene.upload(&token, "a.txt", "text/plain", b"hello").await;
+    assert_eq!(status, 200);
+}
+
+/// U14: a fault of the disk is 500 `server_error` with the id of the log line, and no path. The twin: the same upload
+/// when the disk works.
+#[tokio::test]
+async fn a_storage_fault_is_500_with_a_request_id() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let scene = Scene::start(settings()).await;
+    let (_, token) = scene.member().await;
+    let tmp = scene.auth.data_dir().join("files").join("tmp");
+    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let (status, body) = scene.upload(&token, "a.txt", "text/plain", b"hello").await;
+    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(status, 500, "{body}");
+    assert_eq!(code(&body), "server_error");
+    let id = body["error"]["requestId"].as_str().unwrap_or_else(|| panic!("no requestId in {body}"));
+    assert!(id.starts_with("upload-"), "{id}");
+    assert!(!body.to_string().contains(scene.auth.data_dir().to_str().unwrap()), "no path in the answer: {body}");
+    assert_eq!(scene.file_rows(), 0);
+
+    let (status, body) = scene.upload(&token, "a.txt", "text/plain", b"hello").await;
+    assert_eq!(status, 200, "the twin: {body}");
 }

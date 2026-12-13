@@ -34,7 +34,9 @@ use serde_json::json;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::file_settings::FileSettings;
-use crate::routes_http::{RouteCaller, bearer, before, busy, caller_with, closing, drain_with, error_answer, master_mac, refuse, refused};
+use crate::routes_http::{
+    RouteCaller, bearer, before, busy, caller_with, closing, drain_later_with, drain_with, error_answer, master_mac, refuse, refused,
+};
 
 /// The chunks of an upload body that wait for the files service: the HTTP side reads ahead by at most this many.
 const UPLOAD_CHUNKS: usize = 4;
@@ -154,16 +156,11 @@ async fn upload(State(service): State<Arc<FileService>>, ConnectInfo(peer): Conn
     // byte makes the kernel reset it.
     match body {
         Some(body) if !axum::body::HttpBody::is_end_stream(&body) => {
-            drain_later(&service, BodyStream::new(body));
+            drain_later_with(BodyStream::new(body), service.clock.clone(), DRAIN_BYTES, DRAIN_WAIT);
             closing(response)
         }
         _ => response,
     }
-}
-
-fn drain_later(service: &Arc<FileService>, frames: BodyStream<Body>) {
-    let clock = service.clock.clone();
-    tokio::spawn(async move { drain_with(frames, clock.as_ref(), DRAIN_BYTES, DRAIN_WAIT).await });
 }
 
 async fn answer(service: &Arc<FileService>, parts: &axum::http::request::Parts, peer: IpAddr, body: &mut Option<Body>) -> Response {
@@ -186,6 +183,12 @@ async fn answer(service: &Arc<FileService>, parts: &axum::http::request::Parts, 
         Ok(identity) => identity,
         Err(refusal) => return *refusal,
     };
+    // An impersonation session may not upload: the row would be owned by the target with no mark of the actor (spec 21),
+    // and the bytes would use the target's slots and disk. The refusal comes before the body is read.
+    if identity.mark.is_some() {
+        return refuse(403, "not_allowed", "an impersonation session cannot upload files");
+    }
+    let recheck = identity.recheck;
     let Some(files) = (service.files)() else { return busy() };
     let limit = service.max_upload_bytes;
     let declared = headers.get(CONTENT_LENGTH).and_then(|value| value.to_str().ok()).and_then(|text| text.parse::<u64>().ok());
@@ -210,6 +213,17 @@ async fn answer(service: &Arc<FileService>, parts: &axum::http::request::Parts, 
     let put = PutFile { owner: Some(&user), name: &name, claimed_type: claimed };
     match files.put(put, chunks).await {
         Ok(record) => {
+            // The upload can be long: the caller is read again now that the body is whole, as a route does before a write.
+            // `Files::put` has no hook between the body and the row, so a caller that is gone loses the row it just made.
+            if let Some(recheck) = recheck {
+                let id = record.id.clone();
+                let gone = tokio::task::spawn_blocking(move || recheck.0.check().is_err()).await.unwrap_or(true);
+                if gone {
+                    let files = files.clone();
+                    let _ = tokio::task::spawn_blocking(move || files.delete_unattached(&id)).await;
+                    return refuse(401, "session_ended", "the session ended during the upload");
+                }
+            }
             let body = json!({ "id": record.id, "size": record.size, "type": record.file_type, "name": record.name });
             let mut response = Response::new(Body::from(body.to_string()));
             response.headers_mut().insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
@@ -222,9 +236,10 @@ async fn answer(service: &Arc<FileService>, parts: &axum::http::request::Parts, 
         Err(PutError::Cut) => closing(refuse(400, "upload_cut", "the upload was cut before its end")),
         Err(PutError::Invalid(message)) => refuse(400, "invalid_request", &message),
         Err(PutError::Storage(detail)) => {
-            let request = NEXT_UPLOAD.fetch_add(1, Ordering::Relaxed);
-            tracing::error!(request = %format!("upload-{request}"), %detail, "an upload could not be stored");
-            refuse(500, "server_error", "the server could not store the file")
+            let request = format!("upload-{}", NEXT_UPLOAD.fetch_add(1, Ordering::Relaxed));
+            tracing::error!(%request, %detail, "an upload could not be stored");
+            let error = json!({ "code": "server_error", "message": "the server could not store the file", "requestId": request });
+            error_answer(500, &error, None)
         }
     }
 }

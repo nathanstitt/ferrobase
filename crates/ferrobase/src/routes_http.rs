@@ -455,6 +455,11 @@ fn drain_later(service: &Arc<RouteService>, frames: BodyStream<Body>) {
     tokio::spawn(async move { drain(frames, &service).await });
 }
 
+/// [`drain_later`] with the clock and the limits given: the file routes use it with no route service.
+pub(crate) fn drain_later_with(frames: BodyStream<Body>, clock: Arc<dyn Clock>, bytes: u64, wait: Duration) {
+    tokio::spawn(async move { drain_with(frames, clock.as_ref(), bytes, wait).await });
+}
+
 /// The bytes of one body that wait for a place: counted in the total of the service until the call has its answer.
 struct Reservation<'a> {
     service: &'a RouteService,
