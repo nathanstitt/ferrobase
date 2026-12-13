@@ -22,7 +22,7 @@ use crate::shared::{self, ThreadStart, Threads};
 use crate::shared::{CallError, SharedTestCounts, TopCall};
 use crate::watchdog;
 use crate::{Bundle, LoadError, RawRegistration, Registrations, RuntimeKind, RuntimeSettings, RuntimeThread, StackMap};
-use crate::{Class, Place};
+use crate::{Class, Place, RouteLookup};
 
 /// One MiB.
 const MIB: usize = 1024 * 1024;
@@ -236,6 +236,39 @@ pub(crate) struct Generation {
     pub(crate) holds: AtomicUsize,
 }
 
+/// A hold on a generation (`Generation::holds`) for a matched route request: until it is dropped, the threads of the
+/// generation stay, even when a swap makes it old and they are idle.
+pub struct RouteHold {
+    shared: Arc<Shared>,
+    generation: Arc<Generation>,
+}
+
+impl RouteHold {
+    /// The number of the generation that is held.
+    #[must_use]
+    pub fn generation(&self) -> u64 {
+        self.generation.number
+    }
+}
+
+impl std::fmt::Debug for RouteHold {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_struct("RouteHold").field("generation", &self.generation.number).finish()
+    }
+}
+
+impl PartialEq for RouteHold {
+    fn eq(&self, other: &RouteHold) -> bool {
+        self.generation.number == other.generation.number
+    }
+}
+
+impl Drop for RouteHold {
+    fn drop(&mut self) {
+        self.shared.release(&self.generation);
+    }
+}
+
 impl Generation {
     /// `stack` mapped through the source map of the bundle (spec 12.3).
     pub(crate) fn map_stack(&self, stack: &str) -> String {
@@ -440,7 +473,9 @@ fn load(
     if tables.iter().any(|raw| !same_table(raw, &table)) {
         return Err(LoadError::RegistrationDiffers.into());
     }
-    let registrations = Arc::new(Registrations::check_mapped(table.clone(), schema, stacks.as_deref())?);
+    let mut checked = Registrations::check_mapped(table.clone(), schema, stacks.as_deref())?;
+    checked.routes.set_generation(number);
+    let registrations = Arc::new(checked);
     if let Some(refusal) = sessions_refusal(settings, &registrations) {
         return Err(PoolError::Settings(refusal));
     }
@@ -992,12 +1027,28 @@ impl Pool {
         self.shared.current().registrations.clone()
     }
 
-    /// The number and the registration table of the current generation, read together. A route request that matches in
-    /// this table carries the number (`RouteRequest::generation`): its call runs on that generation or not at all.
+    /// The route of `method` and `path` in the table of the current generation (`RouteTable::find`). The match carries
+    /// the number of that generation, which the table itself names, so the table and the number are one value. It also
+    /// holds the generation (`Generation::holds`) until `route` takes a place: a swap in between does not end the idle
+    /// threads that the call needs.
     #[must_use]
-    pub fn current_routes(&self) -> (u64, Arc<Registrations>) {
-        let current = self.shared.current();
-        (current.number, current.registrations.clone())
+    pub fn find_route(&self, method: &str, path: &str) -> RouteLookup {
+        // The hold is counted under the lock of the current generation: a swap cannot install a new one between the read
+        // and the count, so it sees the hold (`Shared::release` reads the count after a swap).
+        let generation = {
+            let current = self.shared.current_locked();
+            let generation = current.clone();
+            Shared::hold(&generation);
+            generation
+        };
+        let hold = Arc::new(RouteHold { shared: self.shared.clone(), generation });
+        match hold.generation.registrations.routes.find(method, path) {
+            RouteLookup::Found(mut found) => {
+                found.hold = Some(hold);
+                RouteLookup::Found(found)
+            }
+            other => other,
+        }
     }
 
     /// Waits for a place of `class` on a thread of the generation `generation`, old or current. `None` when the pool

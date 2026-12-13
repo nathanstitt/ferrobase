@@ -129,13 +129,11 @@ fn server_with(code: &str, settings: PoolSettings) -> Server {
 impl Server {
     /// The request of `method` and `path` of `caller`, matched in the table of the pool.
     fn request(&self, method: &str, path: &str, caller: Option<RouteIdentity>, body: Option<RouteBody>) -> RouteRequest {
-        let (generation, registrations) = self.pool.current_routes();
-        let matched = match registrations.routes.find(method, path) {
+        let matched = match self.pool.find_route(method, path) {
             RouteLookup::Found(found) => found,
             other => panic!("{method} {path} finds no route: {other:?}"),
         };
         RouteRequest {
-            generation,
             matched,
             method: method.to_string(),
             url: format!("https://app.test{path}"),
@@ -218,7 +216,7 @@ fn json_of(server: &Server, answer: RouteResponse, status: u16) -> Json {
 /// The status, the code and the other fields of an `Error` answer.
 fn error_of(answer: RouteResponse) -> (u16, String, String, Option<String>, Option<String>) {
     match answer {
-        RouteResponse::Error { status, code, message, field, reason } => (status, code, message, field, reason),
+        RouteResponse::Error { status, code, message, field, reason, .. } => (status, code, message, field, reason),
         RouteResponse::Head { status, .. } => panic!("a head answer: {status}"),
     }
 }
@@ -738,6 +736,32 @@ jobs.define('outside', async () => {
     assert_eq!(outside, "\"unavailable_here\"");
 }
 
+/// Minor 3: `respond` refuses a header name that is not a token and a framing header that the app must not set; a name
+/// that is a token goes through.
+#[test]
+fn respond_refuses_bad_header_names_and_framing_headers() {
+    let server = server(
+        "routes.get('/hdr', async () => {
+    const out = []
+    for (const line of ['content-length: 5', 'Transfer-Encoding: chunked', 'CONNECTION: close', 'keep-alive: 1', 'upgrade: x', 'te: x',
+        'trailer: x', 'proxy-connection: x', 'x(y): z', 'na me: z', '\\u00e9: z', 'x[y]: z', 'x@y: z']) {
+        try {
+            await __test.side('respond', { status: 200, headers: line, body: 'none' })
+            out.push('answered: ' + line)
+        } catch (error) { out.push(error.code) }
+    }
+    return new Response(JSON.stringify(out), { headers: { 'x-ok': 'fine', 'x_token.1~': 'a' } })
+})",
+    );
+    let answer = server.route("GET", "/hdr", Some(alice()));
+    let (status, headers, body) = head(&server, answer);
+    assert_eq!(status, 200);
+    let refused = vec!["unavailable_here"; 13];
+    assert_eq!(serde_json::from_slice::<Vec<String>>(&body).unwrap(), refused);
+    assert!(headers.contains(&("x-ok".to_string(), "fine".to_string())), "{headers:?}");
+    assert!(headers.contains(&("x_token.1~".to_string(), "a".to_string())), "{headers:?}");
+}
+
 /// A sink takes one `pipeTo` (review N4): a second one, also while the first runs, is a `TypeError`.
 #[test]
 fn a_sink_takes_one_pipe_to() {
@@ -812,6 +836,41 @@ fn a_swap_between_the_match_and_the_place_never_runs_another_route() {
         }
         RouteResponse::Error { status, code, .. } => assert_eq!((status, code.as_str()), (503, "server_busy")),
     }
+}
+
+/// N1 (probe P1): a request that matched and has no place yet keeps its generation alive, also when the old threads are
+/// idle at the swap: the call runs on the generation that matched, and the answer is not 503.
+#[test]
+fn a_swap_after_the_match_does_not_end_the_idle_threads_of_a_matched_request() {
+    let private = "routes.get('/private', async (request, ctx) => new Response('PRIVATE route ran'))";
+    let public = "routes.get('/pub', async (request, ctx) => new Response('public route'), { public: true })";
+    let server = server(&format!("{public}\n{private}"));
+    let request = server.request("GET", "/pub", None, None);
+    server
+        .pool
+        .swap(ferrobase_js::Bundle { code: format!("{PRELUDE}{private}\n{public}"), map: None, build_id: "b2".to_string() })
+        .unwrap();
+    let (status, _, body) = head(&server, server.route_request(request));
+    assert_eq!((status, String::from_utf8_lossy(&body).as_ref()), (200, "public route"));
+}
+
+/// N3: the generation is a part of the match. A match that a caller pairs with another generation never runs: the
+/// entry is compared with the table of the place, and a difference is 503 (fail closed).
+#[test]
+fn a_match_that_disagrees_with_its_generation_never_runs_the_route() {
+    let private = "routes.get('/private', async (request, ctx) => { await kv.set('ran', 1); return new Response('PRIVATE route ran') })";
+    let public = "routes.get('/pub', async (request, ctx) => new Response('public route'), { public: true })";
+    let server = server(&format!("{public}\n{private}"));
+    let mut request = server.request("GET", "/pub", None, None);
+    server
+        .pool
+        .swap(ferrobase_js::Bundle { code: format!("{PRELUDE}{private}\n{public}"), map: None, build_id: "b2".to_string() })
+        .unwrap();
+    // The forged pairing: the entry of generation 0, run on the threads of generation 1.
+    request.matched.generation = 1;
+    let (status, code, ..) = error_of(server.route_request(request));
+    assert_eq!((status, code.as_str()), (503, "server_busy"));
+    assert_eq!(server.count("_kv"), 0, "the private function did not run");
 }
 
 /// I1: a route that is not public never runs with no caller, whatever the HTTP layer did.

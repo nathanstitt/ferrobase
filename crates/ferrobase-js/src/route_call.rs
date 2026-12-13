@@ -58,7 +58,8 @@ pub enum BodyEnd {
 
 /// One route request.
 pub struct RouteRequest {
-    /// The route that the request matched, and its parameters.
+    /// The route that the request matched, its parameters, and the generation whose table gave the match (`Pool::find_route`):
+    /// the call runs on that generation, or the answer is 503 `server_busy`. It never runs on another table (ruling 31).
     pub matched: RouteMatch,
     /// The method.
     pub method: String,
@@ -72,9 +73,6 @@ pub struct RouteRequest {
     pub body: Option<RouteBody>,
     /// The id of the request.
     pub request_id: String,
-    /// The number of the generation whose table the request matched (`Pool::current_routes`): the call runs on that
-    /// generation, or the answer is 503 `server_busy`. It never runs on another table (ruling 31).
-    pub generation: u64,
 }
 
 /// The limits of a route call.
@@ -111,6 +109,8 @@ pub enum RouteResponse {
         field: Option<String>,
         /// The reason of the error.
         reason: Option<String>,
+        /// The seconds after which the client may send the request again: a 503 and a 429 have it (ruling 13).
+        retry_after: Option<u64>,
     },
 }
 
@@ -235,6 +235,15 @@ fn pumped(body: RouteBody) -> Incoming {
     Incoming::new(receiver, limit).pumped_by(pump.abort_handle(), Permits::new(Vec::new()))
 }
 
+/// The headers of the framing of a message (RFC 9110, 9112) that the server sets and an app must not.
+const FRAMING_HEADERS: [&str; 8] =
+    ["content-length", "transfer-encoding", "connection", "keep-alive", "proxy-connection", "te", "trailer", "upgrade"];
+
+/// True when `name` is a token (RFC 9110, 5.6.2): the only form that a header name can have.
+fn is_token(name: &str) -> bool {
+    !name.is_empty() && name.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte))
+}
+
 /// The status and the headers of a `respond` request.
 fn head_of(json: &Value) -> Result<(u16, Vec<(String, String)>), String> {
     let status = json
@@ -254,8 +263,12 @@ fn head_of(json: &Value) -> Result<(u16, Vec<(String, String)>), String> {
             return Err("each header of a response is a line `name: value`".to_string());
         };
         // A line break in a header would split the answer.
-        if name.is_empty() || name.bytes().any(|byte| byte <= b' ' || byte == b':') || value.bytes().any(|byte| matches!(byte, 0 | b'\r')) {
+        if !is_token(name) || value.bytes().any(|byte| matches!(byte, 0 | b'\r')) {
             return Err("a header of a response has a name or a value that is not valid".to_string());
+        }
+        // The server frames the answer itself: a header that the app sets for this would split or stall it.
+        if FRAMING_HEADERS.iter().any(|framing| name.eq_ignore_ascii_case(framing)) {
+            return Err(format!("the header {name} belongs to the server: a route does not set it"));
         }
         headers.push((name.to_string(), value.to_string()));
     }
@@ -330,7 +343,7 @@ impl Drop for AbortOnDrop {
 const SERVER_ERROR_MESSAGE: &str = "the server could not answer this request";
 
 fn error_response(status: u16, code: &str, message: impl Into<String>, field: Option<String>, reason: Option<String>) -> RouteResponse {
-    RouteResponse::Error { status, code: code.to_string(), message: message.into(), field, reason }
+    RouteResponse::Error { status, code: code.to_string(), message: message.into(), field, reason, retry_after: None }
 }
 
 fn server_error() -> RouteResponse {
@@ -339,8 +352,12 @@ fn server_error() -> RouteResponse {
 
 /// The answer of ruling 13 for a call that ended with `error` and no head.
 fn answer_of(error: &CallError) -> RouteResponse {
-    let CallError::Thrown { code: Some(code), reason, field, message, .. } = error else {
-        return server_error();
+    let (code, reason, field, message) = match error {
+        CallError::Thrown { code: Some(code), reason, field, message, .. } => (code, reason, field, message),
+        // The thread of a call that is pinned to its generation ended before the call started, and a table that does not
+        // hold the matched entry: the request is no fault of the app, and the same request can work a moment later.
+        CallError::Recreated(_) | CallError::UnknownJob(_) => return busy("server_busy", "the server is busy; send the request again"),
+        _ => return server_error(),
     };
     let app = |status: u16| error_response(status, code, message.clone(), field.clone(), reason.clone());
     match code.as_str() {
@@ -351,14 +368,33 @@ fn answer_of(error: &CallError) -> RouteResponse {
         "not_found" => app(404),
         "conflict" => app(409),
         "too_large" => app(413),
-        "server_busy" | "hook_timeout" => app(503),
+        "rate_limited" => with_retry_after(429, app(429)),
+        "server_busy" | "hook_timeout" => with_retry_after(503, app(503)),
         _ => server_error(),
     }
 }
 
-/// True when the end of a call is a `server_error` answer: it is logged with its full text.
+/// How long a client waits before it sends again a request that got a 503 or a 429.
+const RETRY_AFTER_SECONDS: u64 = 1;
+
+fn with_retry_after(status: u16, answer: RouteResponse) -> RouteResponse {
+    match answer {
+        RouteResponse::Error { code, message, field, reason, .. } => {
+            RouteResponse::Error { status, code, message, field, reason, retry_after: Some(RETRY_AFTER_SECONDS) }
+        }
+        head @ RouteResponse::Head { .. } => head,
+    }
+}
+
+fn busy(code: &str, message: &str) -> RouteResponse {
+    with_retry_after(503, error_response(503, code, message, None, None))
+}
+
+/// True when the end of a call is an answer that the client sees as a fixed text, though the cause is on the server: it
+/// is logged with its full text.
 fn is_server_error(error: &CallError) -> bool {
-    matches!(answer_of(error), RouteResponse::Error { status: 500, .. })
+    matches!(error, CallError::Recreated(_) | CallError::UnknownJob(_))
+        || matches!(answer_of(error), RouteResponse::Error { status: 500, .. })
 }
 
 /// The `error` event of a call that ended with a failure that the client does not see. Its span is the one of the call.
@@ -396,7 +432,9 @@ impl Pool {
     /// when the head of the `Response` comes or the call ends. A stream body goes on after this returns, on a task
     /// that holds the place. The drop of this future before the head cuts the call.
     pub async fn route(self: &Arc<Self>, request: RouteRequest, limits: RouteLimits) -> RouteResponse {
-        let RouteRequest { matched, method, url, headers, caller, body, request_id, generation } = request;
+        let RouteRequest { mut matched, method, url, headers, caller, body, request_id } = request;
+        let generation = matched.generation;
+        let hold = matched.hold.take();
         let entry = &matched.entry;
         // A route that is not public never runs with no caller, whatever the layer above did (I1).
         if !entry.public && caller.is_none() {
@@ -404,8 +442,10 @@ impl Pool {
         }
         // A route request runs on the generation whose table it matched, or not at all (ruling 31, C1).
         let Some(place) = self.route_place(limits.wait, generation).await else {
-            return error_response(503, "server_busy", "the server is busy; send the request again", None, None);
+            return busy("server_busy", "the server is busy; send the request again");
         };
+        // The place keeps the thread of the generation from here on.
+        drop(hold);
         // Defense in depth: the HTTP layer drops these; app code never sees a bearer or a cookie.
         let headers: Vec<(String, String)> = headers
             .into_iter()
@@ -421,7 +461,7 @@ impl Pool {
         });
         let (sender, head) = oneshot::channel();
         let call = TopCall {
-            target: TopTarget::Route { index: entry.index },
+            target: TopTarget::Route { entry: entry.clone() },
             input: input.to_string(),
             origin: Origin { request_id, caller: user, depth: 0, chain: Vec::new() },
             limit: if entry.stream { limits.stream_call } else { limits.call },
@@ -476,5 +516,45 @@ impl Pool {
                 server_error()
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CallError, RouteResponse, answer_of};
+
+    fn thrown(code: &str) -> CallError {
+        CallError::Thrown { code: Some(code.to_string()), reason: None, field: None, message: "m".to_string(), stack: String::new() }
+    }
+
+    fn answer(error: &CallError) -> (u16, String, Option<u64>) {
+        match answer_of(error) {
+            RouteResponse::Error { status, code, retry_after, .. } => (status, code, retry_after),
+            RouteResponse::Head { .. } => panic!("a head"),
+        }
+    }
+
+    /// N2: a pinned call whose thread ended before it started is `server_busy` 503, with `Retry-After`; so is a match
+    /// that the table of its generation does not have (N3).
+    #[test]
+    fn a_call_that_lost_its_thread_or_its_table_is_503_server_busy() {
+        let errors = [
+            CallError::Recreated("thread_ended"),
+            CallError::Recreated("thread_abandoned"),
+            CallError::UnknownJob("route GET /a".to_string()),
+        ];
+        for error in errors {
+            assert_eq!(answer(&error), (503, "server_busy".to_string(), Some(1)), "{error:?}");
+        }
+    }
+
+    /// Minor 6 and ruling 13: a 503 and a 429 carry `retryAfter`; the other answers do not.
+    #[test]
+    fn a_503_and_a_429_have_retry_after_and_the_others_have_none() {
+        assert_eq!(answer(&thrown("server_busy")), (503, "server_busy".to_string(), Some(1)));
+        assert_eq!(answer(&thrown("hook_timeout")), (503, "hook_timeout".to_string(), Some(1)));
+        assert_eq!(answer(&thrown("rate_limited")), (429, "rate_limited".to_string(), Some(1)));
+        assert_eq!(answer(&thrown("not_found")), (404, "not_found".to_string(), None));
+        assert_eq!(answer(&CallError::OutOfMemory), (500, "server_error".to_string(), None));
     }
 }

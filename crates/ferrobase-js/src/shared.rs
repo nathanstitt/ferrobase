@@ -47,7 +47,7 @@ impl Class {
 }
 
 /// The function of a top-level call.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum TopTarget {
     /// An `after` hook, by its index in the table of the generation of the place: an `after` run never leaves the
     /// generation of its commit, so the index stays valid for each attempt.
@@ -61,11 +61,11 @@ pub enum TopTarget {
         /// The name of `jobs.define`.
         name: String,
     },
-    /// A route function, by its index in the table of the generation of the place that the request matched. A call
-    /// that a thread end moves to a place of a newer generation fails: the index is of the old table.
+    /// A route function: the entry that the request matched. The attempt compares it with the entry at its index in the
+    /// table of the generation of its place, and fails closed on any difference (ruling 31).
     Route {
-        /// The index of the registration.
-        index: usize,
+        /// The entry of the match: method, pattern, `public`, `stream` and the index of the registration.
+        entry: crate::RouteEntry,
     },
 }
 
@@ -1180,13 +1180,15 @@ impl Place {
                 Some(index) => CallTarget::Job { index: *index },
                 None => return Attempt::Ended(Err(CallError::UnknownJob(name.clone()))),
             },
-            // The index is of the table that the request matched. A call that moved to a newer generation finds
-            // another table: it must not run another function.
-            TopTarget::Route { index } => {
-                if !self.generation.registrations.all.get(*index).is_some_and(|registration| registration.route.is_some()) {
-                    return Attempt::Ended(Err(CallError::UnknownJob(format!("route {index}"))));
+            // The entry is of the table that the request matched. The table of this place must have the same entry at
+            // the same index (method, pattern, `public`, `stream`), else the call fails: it must never run another
+            // function than the one that the request matched.
+            TopTarget::Route { entry } => {
+                let held = self.generation.registrations.all.get(entry.index).and_then(|registration| registration.route.as_ref());
+                if held != Some(entry) {
+                    return Attempt::Ended(Err(CallError::UnknownJob(format!("route {} {}", entry.method.as_str(), entry.pattern.text()))));
                 }
-                CallTarget::Route { index: *index }
+                CallTarget::Route { index: entry.index }
             }
         };
         let id = shared.call_id();

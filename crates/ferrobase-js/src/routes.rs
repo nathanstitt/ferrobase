@@ -5,6 +5,9 @@
 //! `:name`, which wins over `*name`. The table is a tree for each method; a walk visits each node at most one time, so
 //! the back-tracking costs at most the number of nodes.
 use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use crate::pool::RouteHold;
 
 /// The most segments of a pattern.
 pub const MAX_ROUTE_SEGMENTS: usize = 32;
@@ -189,6 +192,8 @@ struct Node {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct RouteTable {
     tries: BTreeMap<RouteMethod, Node>,
+    /// The number of the generation of this table (0 for a table that no pool made); each match carries it.
+    generation: u64,
 }
 
 /// The answer of a lookup.
@@ -214,6 +219,12 @@ pub struct RouteMatch {
     pub entry: RouteEntry,
     /// Each `:name` and `*name` of the pattern, with its decoded value; a rest is its segments joined with `/`.
     pub params: BTreeMap<String, String>,
+    /// The number of the generation whose table gave this match: the call runs on that generation, or the answer is 503
+    /// `server_busy` (ruling 31). It comes from the table itself, so it is never a second read of the pool.
+    pub generation: u64,
+    /// A hold on that generation (`Pool::find_route`): it keeps the threads of the generation until the call takes a
+    /// place.
+    pub hold: Option<Arc<RouteHold>>,
 }
 
 impl RouteTable {
@@ -266,7 +277,12 @@ impl RouteTable {
         if let Some(wanted) = RouteMethod::of_request(method)
             && let Some(entry) = self.lookup(wanted, &segments)
         {
-            return RouteLookup::Found(RouteMatch { params: parameters(entry, &segments), entry: entry.clone() });
+            return RouteLookup::Found(RouteMatch {
+                params: parameters(entry, &segments),
+                entry: entry.clone(),
+                generation: self.generation,
+                hold: None,
+            });
         }
         let mut allow = Vec::new();
         for held in [RouteMethod::Get, RouteMethod::Post, RouteMethod::Put, RouteMethod::Patch, RouteMethod::Delete] {
@@ -278,6 +294,11 @@ impl RouteTable {
             }
         }
         if allow.is_empty() { RouteLookup::NotFound } else { RouteLookup::MethodNotAllowed { allow } }
+    }
+
+    /// Names the generation that owns this table: the pool does it when it makes a generation.
+    pub(crate) fn set_generation(&mut self, number: u64) {
+        self.generation = number;
     }
 
     fn lookup(&self, method: RouteMethod, segments: &[String]) -> Option<&RouteEntry> {

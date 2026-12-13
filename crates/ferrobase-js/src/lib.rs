@@ -63,7 +63,7 @@ pub use lease::Lease;
 pub use migration_step::PoolDataSteps;
 #[cfg(feature = "test-support")]
 pub use pool::OutgoingEvent;
-pub use pool::{Pool, PoolCounts, PoolError, PoolSettings, SessionFor, WAIT_GUARD, default_server_sessions};
+pub use pool::{Pool, PoolCounts, PoolError, PoolSettings, RouteHold, SessionFor, WAIT_GUARD, default_server_sessions};
 pub use pure::{MAX_RESULT_BYTES, evaluate_pure};
 pub use queue::QUEUE_FULL_LOG_PERIOD;
 pub use route_call::{
