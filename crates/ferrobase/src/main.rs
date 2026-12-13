@@ -814,7 +814,8 @@ fn init_tracing(default: &str, format: ferrobase::LogFormat) {
     use tracing_subscriber::layer::SubscriberExt;
     use tracing_subscriber::util::SubscriberInitExt;
     use tracing_subscriber::{Layer, filter::FilterExt};
-    let filter = tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(default));
+    let filter =
+        capped(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(default)));
     match format {
         ferrobase::LogFormat::Text => tracing_subscriber::fmt()
             .with_writer(std::io::stderr)
@@ -839,6 +840,15 @@ fn init_tracing(default: &str, format: ferrobase::LogFormat) {
                 .with_filter(filter.or(spans));
             tracing_subscriber::registry().with(layer).init();
         }
+    }
+}
+
+/// `filter` with the target `rustls` held at `info`, also under `RUST_LOG=debug` or `RUST_LOG=rustls=trace`: its debug
+/// records of a handshake hold the host name of the SMTP server (plan 1e-3, Task 4).
+fn capped(filter: tracing_subscriber::EnvFilter) -> tracing_subscriber::EnvFilter {
+    match "rustls=info".parse::<tracing_subscriber::filter::Directive>() {
+        Ok(directive) => filter.add_directive(directive),
+        Err(_) => filter,
     }
 }
 
@@ -1290,6 +1300,49 @@ async fn run(command: Command, lan: Option<ferrobase::dev::lan::Lan>) -> anyhow:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The text that a subscriber with `filter` writes for one debug record and one info record of `rustls`, and one
+    /// debug record of another target.
+    fn written_with(filter: tracing_subscriber::EnvFilter) -> String {
+        struct Sink(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Sink {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().expect("lock").extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let bytes = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let writer = {
+            let bytes = bytes.clone();
+            move || Sink(bytes.clone())
+        };
+        let subscriber = tracing_subscriber::fmt().with_writer(writer).with_ansi(false).with_env_filter(filter).finish();
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::debug!(target: "rustls::client::hs", "rustls-debug-marker");
+            tracing::info!(target: "rustls::client::hs", "rustls-info-marker");
+            tracing::debug!(target: "other", "other-debug-marker");
+        });
+        let written = std::mem::take(&mut *bytes.lock().expect("lock"));
+        String::from_utf8(written).expect("text")
+    }
+
+    /// Task 7: the debug records of `rustls` hold the host name, so no `RUST_LOG` shows them; the other targets keep
+    /// the level that `RUST_LOG` gives (the twin: without the cap the debug record is written).
+    #[test]
+    fn rustls_is_held_at_info() {
+        let uncapped = written_with(tracing_subscriber::EnvFilter::new("debug"));
+        assert!(uncapped.contains("rustls-debug-marker"), "the twin sees the debug record: {uncapped}");
+        for given in ["debug", "trace", "rustls=trace,debug", "rustls=debug"] {
+            let text = written_with(capped(tracing_subscriber::EnvFilter::new(given)));
+            assert!(!text.contains("rustls-debug-marker"), "{given}: {text}");
+            assert!(text.contains("rustls-info-marker"), "{given}: {text}");
+        }
+        let other = written_with(capped(tracing_subscriber::EnvFilter::new("debug")));
+        assert!(other.contains("other-debug-marker"), "{other}");
+    }
 
     fn serve_args(extra: &[&str]) -> Result<Cli, clap::Error> {
         let mut args = vec!["ferrobase", "serve", "--app", "app", "--data", "data"];

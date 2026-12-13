@@ -11,7 +11,6 @@ use std::{
 use anyhow::Context;
 use ferrobase_auth::{
     Auth, AuthParts, UserChanges,
-    mail::CaptureMailer,
     secrets::{EnvValues, KeySource, MasterKey},
     settings::AuthSettings,
 };
@@ -25,9 +24,18 @@ use ferrobase_sync::{
     time::Timer,
 };
 
+use ferrobase_mail::templates::Templates;
+
 use crate::{
-    Settings, app::App, core_package, file_settings::FileSettings, files_http::MasterFileKey, routes_http::MasterTokenKey, schema_version,
-    types_command,
+    Settings,
+    app::App,
+    core_package,
+    file_settings::FileSettings,
+    files_http::MasterFileKey,
+    mail_service::{AuthCredentials, MailService, PASSWORD_KEY},
+    mail_settings::MailSettings,
+    routes_http::MasterTokenKey,
+    schema_version, types_command,
 };
 
 /// What each backend of a process needs to open its auth service (part 1c): the data directory, the start-time
@@ -120,6 +128,37 @@ pub(crate) struct BackendInputs {
     /// Each file that the schema bundles and the server module read, canonical (with the paths that a missing
     /// relative import would have read).
     pub read: BTreeSet<PathBuf>,
+    /// The templates of auth and of the app (`<app>/mail/`), which the load checked (plan 1e-3, ruling 5).
+    pub templates: Arc<Templates>,
+    /// The name and the bytes of each file of `<app>/mail/`, for [`BackendInputs::same_as`]: a dev backend starts again
+    /// when a template changes. Empty for `serve`, which compares no inputs.
+    mail_files: Vec<(String, Vec<u8>)>,
+}
+
+/// The most bytes of a file of `<app>/mail/` that [`mail_files`] keeps: one over the limit of the loader.
+const MAIL_FILE_READ: u64 = 64 * 1024 + 1;
+
+/// The files of `<app>/mail/` as the dev session watches them (canonical paths), and their name and bytes. A file
+/// that cannot be read is kept with no bytes: the load of the templates names it. Sorted by name.
+fn mail_files(app_dir: &Path) -> (Vec<PathBuf>, Vec<(String, Vec<u8>)>) {
+    use std::io::Read as _;
+    let dir = app_dir.join("mail");
+    let Ok(entries) = std::fs::read_dir(&dir) else { return (Vec::new(), Vec::new()) };
+    let mut files: Vec<(PathBuf, String, Vec<u8>)> = entries
+        .filter_map(Result::ok)
+        .map(|entry| {
+            let path = entry.path();
+            let mut bytes = Vec::new();
+            if let Ok(file) = std::fs::File::open(&path) {
+                // A read of a directory gives no bytes: the load refuses it by its name.
+                let _ = file.take(MAIL_FILE_READ).read_to_end(&mut bytes);
+            }
+            let watched = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+            (watched, entry.file_name().to_string_lossy().into_owned(), bytes)
+        })
+        .collect();
+    files.sort();
+    files.into_iter().map(|(path, name, bytes)| (path, (name, bytes))).unzip()
 }
 
 impl BackendInputs {
@@ -145,10 +184,14 @@ impl BackendInputs {
         read: &mut BTreeSet<PathBuf>,
         manager_roles: &[String],
     ) -> anyhow::Result<BackendInputs> {
+        // Watched also when a later step fails, so that the fix of a template loads the backend again.
+        let (watched, mail_files) = mail_files(app_dir);
+        read.extend(watched);
         let app = App::load_with_files(app_dir, read, manager_roles).await?;
         let bundle = build_server(&app, read).await?;
         let migrations = migrations_of(&app)?;
-        Ok(BackendInputs { app, bundle, migrations, read: read.clone() })
+        let templates = load_templates(&app)?;
+        Ok(BackendInputs { app, bundle, migrations, read: read.clone(), templates, mail_files })
     }
 
     /// The inputs of `serve`: the app, the server module of its build (`bundle`), and the migrations. Nothing is read
@@ -156,10 +199,11 @@ impl BackendInputs {
     ///
     /// # Errors
     ///
-    /// Migrations that cannot be read.
-    pub(crate) fn of_build(app: App, bundle: Bundle) -> anyhow::Result<BackendInputs> {
+    /// Migrations that cannot be read. `templates` is [`load_templates`] of `app`, which `serve` runs before its builds,
+    /// so that a bad template stops the start before the long steps.
+    pub(crate) fn of_build(app: App, bundle: Bundle, templates: Arc<Templates>) -> anyhow::Result<BackendInputs> {
         let migrations = migrations_of(&app)?;
-        Ok(BackendInputs { app, bundle, migrations, read: BTreeSet::new() })
+        Ok(BackendInputs { app, bundle, migrations, read: BTreeSet::new(), templates, mail_files: Vec::new() })
     }
 
     /// True when the compiled schemas, the server module (its code and its map) and the list of migration files
@@ -168,6 +212,7 @@ impl BackendInputs {
         self.app.compiled == other.app.compiled
             && (&self.bundle.code, &self.bundle.map) == (&other.bundle.code, &other.bundle.map)
             && migration_files(&self.migrations) == migration_files(&other.migrations)
+            && self.mail_files == other.mail_files
     }
 
     /// True when both have the same migration files by (package, name): no migration file is new or gone (the bytes
@@ -178,6 +223,16 @@ impl BackendInputs {
         };
         names(self) == names(other)
     }
+}
+
+/// The templates of auth and the files of `<app>/mail/` (plan 1e-3, ruling 5). `ferrobase build` runs the same load.
+///
+/// # Errors
+///
+/// A template that the rules refuse: the message names the file and the line.
+pub(crate) fn load_templates(app: &App) -> anyhow::Result<Arc<Templates>> {
+    let dir = app.dir.join("mail");
+    Ok(Arc::new(Templates::load(Some(&dir), ferrobase_auth::mail::AUTH_TEMPLATES)?))
 }
 
 /// Each migration file as (package, name, checksum), sorted. The checksum covers the data step of the file too.
@@ -217,6 +272,8 @@ pub(crate) struct Backend {
     pub auth: Arc<Auth>,
     /// The files service: its references and blobs are swept, and its temp directory is empty, when the backend starts.
     pub files: Arc<Files>,
+    /// The mail of the backend: the capture file or the SMTP sender, and the templates.
+    pub mail: Arc<MailService>,
 }
 
 /// The longest time that the stop of a backend ([`Backend::stop_until`]) waits for the sync sockets and the database.
@@ -267,7 +324,7 @@ impl Backend {
     pub(crate) async fn stop_until(self, stop: Stop, limit: impl Future<Output = ()>) -> Result<(), StopError> {
         tokio::pin!(limit);
         let (code, reason) = stop.close();
-        let Backend { hub, database, pool, jobs, cron, auth, files, .. } = self;
+        let Backend { hub, database, pool, jobs, cron, auth, files, mail, .. } = self;
         tokio::select! {
             biased;
             () = hub.close_all(code, reason) => {}
@@ -278,6 +335,8 @@ impl Backend {
         // route request in flight) can outlive this drop; the pool's key of tokens and codes does not, as it is weak.
         auth.close_mail();
         drop(auth);
+        // The sender ends its runtime without a wait (`shutdown_background`), so this drop blocks no worker.
+        drop(mail);
         // This is one holder of the files service. The pool (`files` of server code) keeps one until its drop below, and the
         // file router of `serve` and `dev` holds it too; the trim task has ended before this stop (its `TrimGuard` aborts
         // it). None of them stops the database: `database.shutdown()` below does not wait for the count of its holders.
@@ -388,7 +447,9 @@ pub(crate) fn start_backend_with(
             .map_err(StartFailure::Unchanged)?;
     let opened_backend = open_backend(inputs, data, settings, pool, timer)?;
     opened(&opened_backend.database);
-    finish_backend(opened_backend, inputs, auth, &settings.files)
+    // `dev` always captures its mail (plan 1e-3, ruling 10): a mail value in the settings is not used here, so a dev
+    // server never sends a mail out of the machine.
+    finish_backend(opened_backend, inputs, auth, &settings.files, &MailSettings::default())
 }
 
 /// A backend whose database is open and has not run its migrations ([`open_backend`]).
@@ -503,6 +564,7 @@ pub(crate) fn finish_backend(
     inputs: &BackendInputs,
     auth: &AuthInputs,
     file_settings: &FileSettings,
+    mail_settings: &MailSettings,
 ) -> Result<Backend, StartFailure> {
     let OpenedBackend { hub, database, pool, db_dir, jobs, step_limit, user_changes } = opened;
     let steps = PoolDataSteps { pool: pool.clone(), limit: step_limit };
@@ -510,7 +572,14 @@ pub(crate) fn finish_backend(
         hub.attach(database.clone(), schema_version.clone());
         pool.attach(database.clone());
         hub.attach_server_code(pool.clone());
-        let service = open_auth(&database, &hub, auth, &user_changes).map_err(StartFailure::After)?;
+        // Synchronous, under the lock of the data directory: it opens the capture file or starts the sender.
+        let credentials = AuthCredentials::new(PASSWORD_KEY);
+        let hello = auth.settings.public_url.host_str().unwrap_or("localhost");
+        let mail = MailService::open(mail_settings, &auth.data, inputs.templates.clone(), hello, credentials.clone(), database.clock())
+            .map_err(StartFailure::After)?;
+        let service = open_auth(&database, &hub, auth, &user_changes, &mail).map_err(StartFailure::After)?;
+        // The sender reads the password from the service at its next send, and again when a secret changed (ruling 12).
+        credentials.bind(&service);
         // The keys of `tokens` and `codes` are sub-keys of the master key of the service (plan 3b, ruling 23): there is no
         // key file of their own. A route that runs before this point cannot, because the hub takes no connection yet.
         pool.attach_token_key(Arc::new(MasterTokenKey::of(&service)));
@@ -521,11 +590,11 @@ pub(crate) fn finish_backend(
         // After the job runner (ruling 22): a run that the stop missed is enqueued one time, and the runner wakes for it.
         let cron = Cron::start(pool.clone(), database.clone())
             .map_err(|error| StartFailure::After(anyhow::anyhow!("the scheduler did not start: {}", error.message)))?;
-        Ok((schema_version, ledger, seq, jobs, cron, service, files))
+        Ok((schema_version, ledger, seq, jobs, cron, service, files, mail))
     });
     match started {
-        Ok((schema_version, ledger, seq, jobs, cron, auth, files)) => {
-            Ok(Backend { hub, database, pool, jobs, cron, schema_version, ledger, seq, auth, files })
+        Ok((schema_version, ledger, seq, jobs, cron, auth, files, mail)) => {
+            Ok(Backend { hub, database, pool, jobs, cron, schema_version, ledger, seq, auth, files, mail })
         }
         Err(failure) => {
             // The hub can hold the pool, and the pool the database: neither is used again.
@@ -569,20 +638,23 @@ fn open_files(database: &Arc<Database>, service: &Arc<Auth>, inputs: &AuthInputs
 /// Opens the auth service of `database` (part 1c): the master key that fits the check value (a rotation that a stop cut
 /// settles here, spec 10), the service with the hub's sockets, the user changes that waited for it, and the hub's
 /// authenticator of `hello` tokens (1c spec 9). Before the hub takes a connection.
-fn open_auth(database: &Arc<Database>, hub: &Arc<Hub>, inputs: &AuthInputs, user_changes: &UserChanges) -> anyhow::Result<Arc<Auth>> {
+fn open_auth(
+    database: &Arc<Database>,
+    hub: &Arc<Hub>,
+    inputs: &AuthInputs,
+    user_changes: &UserChanges,
+    mail: &Arc<MailService>,
+) -> anyhow::Result<Arc<Auth>> {
     let (master, key_source) = inputs.master()?;
     let master = master.settle(&inputs.data, database, &key_source).map_err(|error| anyhow::anyhow!(error.message))?;
-    let mailer = Arc::new(CaptureMailer::new(&inputs.data).map_err(|error| anyhow::anyhow!(error.message))?);
-    // Task 7 gives the templates of the app here.
-    let templates = ferrobase_mail::templates::Templates::load(None, ferrobase_auth::mail::AUTH_TEMPLATES)?;
     let auth = Auth::open(AuthParts {
         db: database.clone(),
         data: inputs.data.clone(),
         settings: inputs.settings.clone(),
         master,
         timer: inputs.timer.clone(),
-        mailer,
-        templates: Arc::new(templates),
+        mailer: mail.mailer(),
+        templates: mail.templates().clone(),
         sockets: hub.sockets(),
         secret_keys: inputs.secret_keys.clone(),
         env: inputs.env.clone(),

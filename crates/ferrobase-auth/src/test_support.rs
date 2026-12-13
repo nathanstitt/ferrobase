@@ -276,7 +276,7 @@ impl StoppedAuth {
     /// When another part does not start: this is a test helper.
     pub async fn start(self) -> Result<TestAuth, (String, StoppedAuth)> {
         let StoppedAuth { dir, clock, patch, with_test_routes, users_made, env_key } = self;
-        match TestAuth::start_in(dir, clock.clone(), (*patch).clone(), with_test_routes, env_key.clone()).await {
+        match TestAuth::start_in(dir, clock.clone(), (*patch).clone(), with_test_routes, env_key.clone(), None).await {
             Ok(started) => {
                 started.users_made.store(users_made, Ordering::SeqCst);
                 Ok(started)
@@ -381,7 +381,21 @@ impl TestAuth {
     /// When a part does not start: this is a test helper.
     pub async fn start(patch: SettingsPatch) -> TestAuth {
         let dir = tempfile::tempdir().expect("a temporary directory");
-        TestAuth::start_in(dir, TestClock::at(1_700_000_000_000), patch, true, None)
+        TestAuth::start_in(dir, TestClock::at(1_700_000_000_000), patch, true, None, None)
+            .await
+            .unwrap_or_else(|(message, _)| panic!("the test server does not start: {message}"))
+    }
+
+    /// As [`TestAuth::start`], with `mailer` as the mailer of the service in place of the capture mailer. A later
+    /// [`StoppedAuth::start`] has the capture mailer again. [`TestAuth::fail_mails`] and [`TestAuth::hold_mails`] have no
+    /// effect on it.
+    ///
+    /// # Panics
+    ///
+    /// As [`TestAuth::start`].
+    pub async fn start_with_mailer(patch: SettingsPatch, mailer: Arc<dyn Mailer>) -> TestAuth {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        TestAuth::start_in(dir, TestClock::at(1_700_000_000_000), patch, true, None, Some(mailer))
             .await
             .unwrap_or_else(|(message, _)| panic!("the test server does not start: {message}"))
     }
@@ -393,7 +407,7 @@ impl TestAuth {
     /// As [`TestAuth::start`].
     pub async fn start_without_test_routes(patch: SettingsPatch) -> TestAuth {
         let dir = tempfile::tempdir().expect("a temporary directory");
-        TestAuth::start_in(dir, TestClock::at(1_700_000_000_000), patch, false, None)
+        TestAuth::start_in(dir, TestClock::at(1_700_000_000_000), patch, false, None, None)
             .await
             .unwrap_or_else(|(message, _)| panic!("the test server does not start: {message}"))
     }
@@ -404,6 +418,7 @@ impl TestAuth {
         patch: SettingsPatch,
         with_test_routes: bool,
         env_key: Option<String>,
+        mailer_override: Option<Arc<dyn Mailer>>,
     ) -> Result<TestAuth, (String, tempfile::TempDir)> {
         let settings = patch.settings();
         let user_changes: Arc<Mutex<Vec<UserChange>>> = Arc::default();
@@ -442,7 +457,9 @@ impl TestAuth {
             settings,
             master,
             timer,
-            mailer: Arc::new(SwitchMailer { capture: mailer.clone(), failing: mail_fails.clone(), gate: mail_gate.clone() }),
+            mailer: mailer_override.unwrap_or_else(|| {
+                Arc::new(SwitchMailer { capture: mailer.clone(), failing: mail_fails.clone(), gate: mail_gate.clone() })
+            }),
             templates,
             sockets: hub.sockets(),
             secret_keys: ferrobase_config::test_keys()

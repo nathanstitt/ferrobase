@@ -18,6 +18,7 @@ pub mod fingerprint_command;
 pub mod hermesc;
 mod http;
 pub mod log_format;
+pub mod mail_service;
 pub mod mail_settings;
 pub mod memory;
 pub mod migrate;
@@ -1230,6 +1231,11 @@ async fn start(
         None => serve_settings::layers(data, Some(app_dir), prebuilt, &settings.auth)?,
     };
     let auth_inputs = auth_start(data, layers, &registry, auth_timer, &mut settings.sync.allowed_origins)?;
+    // A mail value that the sender refuses stops the start here, not at the first send.
+    let public_host = auth_inputs.settings.public_url.host_str().unwrap_or("localhost").to_owned();
+    if settings.mail.transport == mail_settings::MailTransport::Smtp {
+        settings.mail.smtp_config(&public_host)?;
+    }
     // A directory that does not verify stops the start before anything is built: no fallback to a build.
     let prebuilt_build = match prebuilt {
         Some(dir) => Some(load_build(dir, &auth_inputs.settings).await?),
@@ -1237,6 +1243,9 @@ async fn start(
     };
     // The manager roles go into the core rules, so the schema version changes with them (1c spec 5.1).
     let app = App::load(app_dir, &auth_inputs.settings.manager_roles).await?;
+    // The mail templates of the app (plan 1e-3, ruling 5): a bad one stops the start here, before the long builds and
+    // before the database opens; the message names the file and the line.
+    let templates = backend::load_templates(&app)?;
     // Before the build: the server code that it bundles imports the field references (spec 6.9).
     let types = prebuilt.is_none().then(|| types_command::write_types_for_serve(&app));
     let (loaded, source) = match (prebuilt_build, prebuilt) {
@@ -1271,7 +1280,7 @@ async fn start(
     // format quotes and escapes each text field (`log_format.rs`): an escape here again would double each backslash.
     tracing::info!(%build_id, files = site.len(), %source, "web files ready");
     let code_bytes = server.code.len();
-    let inputs = BackendInputs::of_build(app, server)?;
+    let inputs = BackendInputs::of_build(app, server, templates)?;
     // The native bundles of `--native` and `--prebuilt-native`: built (or read), imported and released, after the web
     // build and before the database opens. A failed build stops the start, as a failed web build does; a store that is
     // damaged does not (`release_at_start`).
@@ -1305,8 +1314,11 @@ async fn start(
     // The migrations and the sweeps of files block this worker on purpose: a signal is seen only after them, so the lock of
     // the data directory (held by this future) is never let go while a step still writes. `spawn_blocking` would let a
     // signal drop the lock while its thread still migrates.
-    let backend::Backend { hub, database, pool, jobs, cron, schema_version: version, ledger, seq, auth, files } =
-        backend::finish_backend(opened, &inputs, &auth_inputs, &settings.files).map_err(StartFailure::into_error)?;
+    // The service of mail lives as long as the auth service, which holds its mailer.
+    let backend::Backend { hub, database, pool, jobs, cron, schema_version: version, ledger, seq, auth, files, .. } =
+        backend::finish_backend(opened, &inputs, &auth_inputs, &settings.files, &settings.mail).map_err(StartFailure::into_error)?;
+    // Synchronous, as the steps above: the start holds the lock of the data directory.
+    mail_service::warn_at_start(&settings.mail, &public_host, &auth);
     // The control socket (1c spec 26.2), under the lock and before the HTTP listener: the CLI changes users and settings
     // through it while the server runs.
     let control = backend::start_control(auth.clone(), data).await?;
