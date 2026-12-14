@@ -117,6 +117,29 @@ fn g5_close_returns_when_the_server_never_answers() {
     close_guarded(delivery);
 }
 
+#[test]
+fn g9_close_gives_up_at_its_deadline_and_says_so() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("a listener");
+    let port = listener.local_addr().expect("an address").port();
+    let (accepted, wait_accepted) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut held = Vec::new();
+        while let Ok((stream, _)) = listener.accept() {
+            held.push(stream);
+            let _ = accepted.send(());
+        }
+    });
+    // The default timeouts: the request stays in flight far longer than the test; only the cut ends the close.
+    let delivery = deliver(format!("http://key-g9@127.0.0.1:{port}/1"), transport(), warn_other);
+    wait_accepted.recv_timeout(HANG_GUARD).expect("the request is in flight");
+    let (log, ()) = ferrobase_testlog::capture(|| {
+        delivery.close_sentry_until(|cut| {
+            let _ = cut.send(false);
+        });
+    });
+    assert_eq!(log.events_named("sentry_close_deadline").len(), 1, "one warn line says that the close gave up: {:?}", log.events);
+}
+
 /// Reads a request head from `stream`.
 fn read_head(stream: &mut impl Read) {
     let mut seen = Vec::new();

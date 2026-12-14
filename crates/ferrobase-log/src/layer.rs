@@ -282,17 +282,30 @@ impl Delivery {
         Ok(())
     }
 
-    /// Binds `client` (or none), turns the `sentry` part of the filter on or off, and closes the old client. Blocking:
-    /// never call it on an async worker. The old client closes after the lock is free, so a thread that logs never
-    /// waits for the transport.
+    /// Like `set_sentry(None)`, but the deadline is a message that `cut` sends on the channel it gets (`false`), not a
+    /// time (a test fires it).
+    #[cfg(feature = "test-support")]
+    pub fn close_sentry_until(&self, cut: impl FnOnce(std::sync::mpsc::Sender<bool>)) {
+        if let Some(old) = self.swap_sentry(None) {
+            old.close_until(cut);
+        }
+    }
+
+    /// Binds `client` (or none), turns the `sentry` part of the filter on or off, and closes the old client within its
+    /// total deadline of 5 s. Blocking: never call it on an async worker. The old client closes after the lock is free,
+    /// so a thread that logs never waits for the transport.
     pub fn set_sentry(&self, client: Option<SentryClient>) {
+        if let Some(old) = self.swap_sentry(client) {
+            old.close();
+        }
+    }
+
+    fn swap_sentry(&self, client: Option<SentryClient>) -> Option<SentryClient> {
         let on = client.is_some();
         let old = std::mem::replace(&mut *self.shared.sentry.write().unwrap_or_else(std::sync::PoisonError::into_inner), client);
         // The handle fails only when the subscriber is gone; then no event reaches the layer.
         let _ = self.shared.handle.modify(|filter| filter.sentry = on);
-        if let Some(old) = old {
-            old.close();
-        }
+        old
     }
 
     /// Returns when each line that was queued before the call is written (or dropped). With no database: at once.

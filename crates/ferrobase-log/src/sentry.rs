@@ -44,6 +44,8 @@ pub const SENTRY_TEXT_FIELDS: &[&str] = &[
 /// The value of a text field that is not on the list.
 pub const REMOVED: &str = "[in the log database]";
 
+/// The total time that a close of the client takes, whatever the transport does (the stop and a change of the DSN).
+const CLOSE_DEADLINE: Duration = Duration::from_secs(5);
 /// The longest text of an allowed field.
 const MAX_TEXT_BYTES: usize = 256;
 /// How long a close waits for the transport.
@@ -256,9 +258,40 @@ impl SentryClient {
         Ok(SentryClient { hub, client })
     }
 
-    /// Sends what waits, for at most 2 s, and ends the client. Blocking.
+    /// Sends what waits and ends the client, and returns after `CLOSE_DEADLINE` at the latest. Blocking.
+    ///
+    /// The close runs on a thread of its own: the end of a transport joins its thread, and a request in flight against
+    /// a stalled server holds that join up to the request timeout, for each envelope that waits. When the deadline
+    /// passes, this returns, the thread ends on its own, and one warn line says that the envelopes that were left are
+    /// dropped.
     pub fn close(&self) {
-        self.client.close(Some(CLOSE_WAIT));
+        self.close_within(|_| {}, Some(CLOSE_DEADLINE));
+    }
+
+    /// `close` with a deadline that `cut` fires by sending `false` on the channel (a test, no time).
+    #[cfg(feature = "test-support")]
+    pub fn close_until(&self, cut: impl FnOnce(std::sync::mpsc::Sender<bool>)) {
+        self.close_within(cut, None);
+    }
+
+    /// Closes on a thread and waits for its message (`true`), or for a message `false` from `cut`, or for `limit`.
+    fn close_within(&self, cut: impl FnOnce(std::sync::mpsc::Sender<bool>), limit: Option<Duration>) {
+        let (events, wait) = std::sync::mpsc::channel();
+        cut(events.clone());
+        let client = Arc::clone(&self.client);
+        let closer = std::thread::Builder::new().name("sentry-close".to_owned()).spawn(move || {
+            client.close(Some(CLOSE_WAIT));
+            // The waiter may have gone: then nobody needs the message.
+            let _ = events.send(true);
+        });
+        let done = match (closer, limit) {
+            (Err(_), _) => false,
+            (Ok(_), Some(limit)) => wait.recv_timeout(limit).unwrap_or(false),
+            (Ok(_), None) => wait.recv().unwrap_or(false),
+        };
+        if !done {
+            tracing::warn!(target: "ferrobase::log", "sentry_close_deadline");
+        }
     }
 
     /// The hub of the client. The layer takes a clone under its lock and captures after it let the lock go.
