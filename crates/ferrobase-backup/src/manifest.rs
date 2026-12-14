@@ -54,7 +54,7 @@ pub struct SetId {
 }
 
 /// `YYYYMMDDTHHMMSSZ` of `at_ms`; `BadName` before 1970 or after the year 9999.
-fn stamp_of(at_ms: i64) -> Result<String, BackupError> {
+pub(crate) fn stamp_of(at_ms: i64) -> Result<String, BackupError> {
     if at_ms < 0 {
         return Err(BackupError::BadName);
     }

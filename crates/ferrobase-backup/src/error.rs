@@ -80,6 +80,19 @@ pub enum BackupError {
         /// The HTTP status, for the code `status`.
         status: Option<u16>,
     },
+    /// A database exists in the data directory, and the restore was not told to move it aside.
+    #[error("a database exists in the data directory: give --replace to move it aside")]
+    Exists,
+    /// A set has a part that no registered backup part can take.
+    #[error("the set has the part {name}, and no registered backup part takes it")]
+    PartMissing {
+        /// The name of the part (a form that passed its check).
+        name: String,
+    },
+    /// A place of the data directory that the restore needs is a link, is not a directory or a file as it must be, or
+    /// belongs to another user.
+    #[error("a place of the data directory is a link or has a form that the restore refuses")]
+    UnsafeData,
     /// The target holds the sets of another database.
     #[error(
         "this backup target belongs to another database; use another dir or prefix (to take it over, remove its `owner` file or object only if it really is yours)"
@@ -122,6 +135,9 @@ impl BackupError {
             BackupError::S3 { .. } => "s3",
             BackupError::NoKey => "no_key",
             BackupError::OtherOwner => "other_owner",
+            BackupError::Exists => "exists",
+            BackupError::PartMissing { .. } => "part_missing",
+            BackupError::UnsafeData => "unsafe_data",
         }
     }
 }

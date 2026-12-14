@@ -849,19 +849,8 @@ impl MasterKey {
     }
 
     fn load_with(data: &Path, env: &EnvValues, offline: bool) -> AuthResult<(MasterKey, KeySource)> {
-        if let Some((value, source)) = env.get(SECRET_KEY_ENV) {
-            let (place, key_source) = match source {
-                EnvSource::Process => ("the process environment", KeySource::Env),
-                EnvSource::File => ("the .env file", KeySource::EnvFile),
-            };
-            let decoded = Zeroizing::new(BASE64URL_NOPAD.decode(value.as_bytes()).map_err(|_| {
-                AuthError::storage(format!("{SECRET_KEY_ENV} of {place} is not base64url with no padding; it must be 32 bytes"))
-            })?);
-            let bytes: Zeroizing<[u8; 32]> =
-                Zeroizing::new(decoded.as_slice().try_into().map_err(|_| {
-                    AuthError::storage(format!("{SECRET_KEY_ENV} of {place} holds {} bytes; it must hold 32", decoded.len()))
-                })?);
-            return Ok((MasterKey::from_bytes(&bytes)?, key_source));
+        if let Some(found) = key_of_env(env)? {
+            return Ok(found);
         }
         let path = data.join(SECRET_KEY_FILE);
         // A rotation with --to-env may have committed (review 14, item 2): only a key in the file can still be the key
@@ -1123,6 +1112,85 @@ fn missing_key_file(path: &Path) -> AuthError {
          with a new key",
         path.display()
     ))
+}
+
+/// How the master key of a data directory fits a database file (1e-6 ruling 19).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyFit {
+    /// The database holds wrapped secrets and its check value is the check value of the key.
+    Fits,
+    /// The database holds no wrapped secret: each key fits.
+    NoWrappedSecrets,
+    /// The directory has no usable key (no variable, no file, or the marker of a key in the environment).
+    NoKey,
+    /// The database holds wrapped secrets, and its check value is the check value of another key.
+    OtherKey,
+}
+
+/// Compares the master key of `data` (`FERROBASE_SECRET_KEY` of `env`, else `<data>/secret.key`) with
+/// `_meta('auth_key_check')` of the database `file`. Makes no file, takes no lock, opens `file` with
+/// `connection::open_unchanged`.
+///
+/// # Errors
+///
+/// `storage` when the key or the file cannot be read (the message holds no key byte).
+pub fn key_fits(data: &Path, env: &EnvValues, file: &Path) -> AuthResult<KeyFit> {
+    let Some(check) = key_check_of(data, env)? else { return Ok(KeyFit::NoKey) };
+    let failed = |error: &dyn fmt::Display| AuthError::storage(format!("the database cannot be read to check the master key: {error}"));
+    // `open_unchanged` makes no file. The data directory may sit behind a link, so the path is not no-follow.
+    let conn = ferrobase_data::connection::open_unchanged(file, false).map_err(|error| failed(&error))?;
+    let stored: Option<Vec<u8>> = conn
+        .query_row("SELECT value FROM _meta WHERE key = ?1", [KEY_CHECK], |row| row.get(0))
+        .optional()
+        .map_err(|error| failed(&error))?;
+    if !has_keyed_rows(&conn).map_err(|error| failed(&error))? {
+        return Ok(KeyFit::NoWrappedSecrets);
+    }
+    Ok(match stored {
+        Some(stored) if bool::from(stored.ct_eq(&check)) => KeyFit::Fits,
+        _ => KeyFit::OtherKey,
+    })
+}
+
+/// The master key of `FERROBASE_SECRET_KEY` of `env`, or `None` when the variable is not set.
+///
+/// # Errors
+///
+/// `storage`, with a message that names the variable and holds no key byte, for a value that is not base64url of 32 bytes.
+fn key_of_env(env: &EnvValues) -> AuthResult<Option<(MasterKey, KeySource)>> {
+    let Some((value, source)) = env.get(SECRET_KEY_ENV) else { return Ok(None) };
+    let (place, key_source) = match source {
+        EnvSource::Process => ("the process environment", KeySource::Env),
+        EnvSource::File => ("the .env file", KeySource::EnvFile),
+    };
+    let decoded =
+        Zeroizing::new(BASE64URL_NOPAD.decode(value.as_bytes()).map_err(|_| {
+            AuthError::storage(format!("{SECRET_KEY_ENV} of {place} is not base64url with no padding; it must be 32 bytes"))
+        })?);
+    let bytes: Zeroizing<[u8; 32]> = Zeroizing::new(
+        decoded
+            .as_slice()
+            .try_into()
+            .map_err(|_| AuthError::storage(format!("{SECRET_KEY_ENV} of {place} holds {} bytes; it must hold 32", decoded.len())))?,
+    );
+    Ok(Some((MasterKey::from_bytes(&bytes)?, key_source)))
+}
+
+/// The check value of the key of `data`: the environment first, then the key file. `None` for no key, and for a file that
+/// holds the marker of a key in the environment. It makes and changes no file.
+fn key_check_of(data: &Path, env: &EnvValues) -> AuthResult<Option<[u8; 32]>> {
+    if let Some(found) = key_of_env(env)? {
+        return Ok(Some(found.0.check));
+    }
+    let path = data.join(SECRET_KEY_FILE);
+    match std::fs::symlink_metadata(&path) {
+        Ok(_) => match read_key_or_marker(&path)? {
+            KeyFile::Key(key) => Ok(Some(MasterKey::from_bytes(&key)?.check)),
+            KeyFile::EnvMarker => Ok(None),
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(unreadable(&path, &error)),
+    }
 }
 
 /// True when a table of [`KEYED_TABLES`] exists and has a row.

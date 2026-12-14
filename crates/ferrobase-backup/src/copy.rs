@@ -101,7 +101,7 @@ pub fn open_source(file: &Path) -> Result<Connection, BackupError> {
     Ok(conn)
 }
 
-fn sqlite_error(error: rusqlite::Error) -> BackupError {
+pub(crate) fn sqlite_error(error: rusqlite::Error) -> BackupError {
     match error {
         rusqlite::Error::SqliteFailure(failure, _) => BackupError::Sqlite(failure.extended_code),
         _ => BackupError::Sqlite(rusqlite::ffi::SQLITE_ERROR),
@@ -180,7 +180,7 @@ fn run_steps(
     }
 }
 
-fn check_integrity(target: &Connection) -> Result<(), BackupError> {
+pub(crate) fn check_integrity(target: &Connection) -> Result<(), BackupError> {
     let rows = integrity_rows(target).map_err(|error| match error {
         rusqlite::Error::SqliteFailure(failure, _) if matches!(failure.code, ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase) => {
             BackupError::Integrity

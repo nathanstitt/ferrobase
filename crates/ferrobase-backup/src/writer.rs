@@ -99,7 +99,7 @@ struct BlobList {
     count: u64,
 }
 
-fn hash12(hash: &str) -> String {
+pub(crate) fn hash12(hash: &str) -> String {
     hash.chars().take(12).collect()
 }
 
