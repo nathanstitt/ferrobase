@@ -490,6 +490,51 @@ async fn a_disable_that_a_stop_cuts_is_no_error() {
     assert_eq!(lines[0].level, tracing::Level::WARN);
 }
 
+/// An operator that removes a device or sends a test push leaves one `info` line with fixed fields (no id, token or text),
+/// the answer of `push.test` names the transport, and the error of an unknown argument does not echo its name.
+#[tokio::test]
+async fn the_operator_ops_leave_a_line_and_a_fixed_error() {
+    use ferrobase::server_ops::ServerOps;
+    use ferrobase_auth::control::ExtraOps as _;
+
+    ferrobase_testlog::keep_call_sites_open();
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    let (service, _dir) = capture_service(&auth, 600);
+    let ops = ServerOps { backup: None, push: Some(service) };
+    let actor = ferrobase_auth::Actor::Cli { uid: ferrobase_auth::control::own_uid() };
+    let user = member(&auth).await;
+    let id = register(&auth, &user, "android", "tok-ops-secret-1");
+
+    let log = Capturing::start();
+    let tested = ops.run(&actor, "push.test", json!({ "user": user })).await.expect("a test push");
+    assert_eq!(tested, json!({ "transport": "capture", "sent": 1, "failed": 0, "disabled": 0 }));
+    let removed = ops.run(&actor, "push.remove", json!({ "id": id })).await.expect("a removal");
+    assert_eq!(removed, json!({ "removed": true }));
+    let missing = ops.run(&actor, "push.remove", json!({ "id": id })).await.expect("a second removal");
+    assert_eq!(missing, json!({ "removed": false }));
+
+    let line = |event: &str| log.all().into_iter().filter(|line| line.field("event") == Some(event)).collect::<Vec<_>>();
+    let tests = line("push_operator_test");
+    assert_eq!(tests.len(), 1, "{:?}", log.all());
+    assert_eq!(tests[0].level, tracing::Level::INFO);
+    assert_eq!((tests[0].field("sent"), tests[0].field("failed"), tests[0].field("disabled")), (Some("1"), Some("0"), Some("0")));
+    let removals = line("push_operator_remove");
+    assert_eq!(removals.len(), 2, "{:?}", log.all());
+    assert_eq!(removals[0].level, tracing::Level::INFO);
+    assert_eq!((removals[0].field("removed"), removals[1].field("removed")), (Some("true"), Some("false")));
+    for line in log.all() {
+        let text = format!("{} {:?}", line.message, line.fields);
+        for value in ["tok-ops-secret-1", id.as_str(), user.as_str(), "A test push"] {
+            assert!(!text.contains(value), "{value} in {text}");
+        }
+    }
+
+    let refused =
+        ops.run(&actor, "push.devices", json!({ "user": user, "mk-unknown-argument": 1 })).await.expect_err("an unknown argument");
+    assert_eq!(refused.code, "invalid_request");
+    assert!(!refused.message.contains("mk-unknown-argument"), "{}", refused.message);
+}
+
 /// P8: no secret, token or value is in a log line, and a failed call is one `warn` line with fixed fields.
 #[tokio::test]
 async fn no_secret_or_value_in_the_log() {

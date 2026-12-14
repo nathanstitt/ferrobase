@@ -444,6 +444,32 @@ async fn a_bearer_over_plain_http_from_a_refused_peer() {
     assert_eq!(status, 200, "a trusted proxy peer: {body}");
 }
 
+/// The routes that `serve` builds (`serve_router`) take the rule of plain HTTP of `serve`: loopback and `http.trustedProxy`.
+/// A peer that is neither gets `403 insecure_transport`; a loopback peer and a trusted proxy pass. A router that took any
+/// peer would pass the first request.
+#[tokio::test]
+async fn the_routes_of_serve_take_the_rule_of_serve() {
+    let auth = TestAuth::start(SettingsPatch::default().set("http.trustedProxy", "198.51.100.0/24")).await;
+    let access = auth.sign_in(&auth.make_user("member").await).await.access_token;
+    let router = ferrobase::push_http::serve_router(auth.auth(), Arc::new(auth.clock().clone()), None);
+    let send_from = |peer: &'static str| {
+        let router = router.clone();
+        let access = access.clone();
+        async move {
+            let mut request = request("GET", "/api/push/devices", &access, Body::empty());
+            request.extensions_mut().insert(ConnectInfo(peer.parse::<SocketAddr>().unwrap()));
+            let response = guard("a request", router.oneshot(request)).await.unwrap();
+            let status = response.status().as_u16();
+            let bytes = guard("a body", axum::body::to_bytes(response.into_body(), usize::MAX)).await.unwrap();
+            (status, serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null))
+        }
+    };
+    let (status, body) = send_from("192.0.2.9:5000").await;
+    assert_eq!((status, body["error"]["code"].as_str()), (403, Some("insecure_transport")), "{body}");
+    assert_eq!(send_from("127.0.0.1:5000").await.0, 200, "a loopback peer");
+    assert_eq!(send_from("198.51.100.7:5000").await.0, 200, "a trusted proxy");
+}
+
 /// The body of a registration is read within 30 s of the clock: a body that stops is `408 request_timeout` (the model is
 /// `a_body_that_stops_ends_after_the_wait` of the sign route). The twin: the clock at 29 s ends nothing, and the body that
 /// then comes is read.

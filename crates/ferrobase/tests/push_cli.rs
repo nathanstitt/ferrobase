@@ -79,7 +79,7 @@ fn devices_test_captured_remove() {
     assert!(!line.contains("disabled"), "a live device: {line}");
 
     let sent = push(data.path(), &["test", "--user", email], false);
-    assert_eq!(String::from_utf8_lossy(&sent.stdout), "sent 1, failed 0, disabled 0\n", "{}", all_output(&sent));
+    assert_eq!(String::from_utf8_lossy(&sent.stdout), "captured 1, failed 0, disabled 0\n", "{}", all_output(&sent));
 
     let captured = push(data.path(), &["captured"], true);
     assert_eq!(captured.status.code(), Some(0), "{}", all_output(&captured));

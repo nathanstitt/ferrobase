@@ -2390,7 +2390,7 @@ The commands go through the control socket of the running server and only there.
 
 - `ferrobase push devices --user <id-or-email>`: the devices of a user (no token).
 - `ferrobase push remove <id>`: removes a device.
-- `ferrobase push test --user <id-or-email> [--title <text>] [--body <text>]`: sends a test push to the devices of a user and prints `sent N, failed N, disabled N`. It counts in `push.sendsPerMinute`.
+- `ferrobase push test --user <id-or-email> [--title <text>] [--body <text>]`: sends a test push to the devices of a user and prints `sent N, failed N, disabled N` (`captured N, ...` with the transport `capture`). The command exits 1 with `bad_answer` when the answer of the server lacks a member. An operator `push remove` or `push test` writes one `info` line in the log of the server, with no id and no token. It counts in `push.sendsPerMinute`.
 - `ferrobase push captured`: the last 100 captured pushes, the oldest first. With `push.transport` set to `send` the list is empty.
 
 ### Protocol and what is not proved

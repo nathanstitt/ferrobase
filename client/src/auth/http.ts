@@ -274,7 +274,7 @@ export interface ProviderForce {
 /** One request to a route. */
 export interface RouteRequest {
     method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE'
-    /** The path below `/api/auth`, with its query. */
+    /** The path below `/api/auth`, or below `/api/push` when `api` is `push`, with its query. */
     path: string
     body?: unknown
     bearer?: string

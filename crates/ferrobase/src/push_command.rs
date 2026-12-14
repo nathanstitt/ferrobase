@@ -60,28 +60,37 @@ impl PushCommand {
     }
 
     /// The text form of the `result` of the op.
-    fn text(&self, result: &Value) -> String {
+    ///
+    /// # Errors
+    /// The failure answer `bad_answer` (fixed text) when the result does not have the members of the op: a number that is
+    /// not there is never printed as 0.
+    fn text(&self, result: &Value) -> Result<String, Value> {
+        let bad = || failure("bad_answer", "the answer of the server is not valid");
         match self {
-            PushCommand::Devices { .. } => lines(result["devices"].as_array(), device_line),
-            PushCommand::Remove { .. } => {
-                if result["removed"] == true {
-                    "removed\n".to_owned()
-                } else {
-                    "no such device\n".to_owned()
-                }
-            }
+            PushCommand::Devices { .. } => lines(result["devices"].as_array(), device_line).ok_or_else(bad),
+            PushCommand::Remove { .. } => match result["removed"].as_bool() {
+                Some(true) => Ok("removed\n".to_owned()),
+                Some(false) => Ok("no such device\n".to_owned()),
+                None => Err(bad()),
+            },
             PushCommand::Test { .. } => {
-                let number = |name: &str| result[name].as_u64().unwrap_or(0);
-                format!("sent {}, failed {}, disabled {}\n", number("sent"), number("failed"), number("disabled"))
+                let number = |name: &str| result[name].as_u64().ok_or_else(bad);
+                // With `capture` the push went to the file: say so, not "sent".
+                let verb = match result["transport"].as_str() {
+                    Some("capture") => "captured",
+                    Some("send") => "sent",
+                    _ => return Err(bad()),
+                };
+                Ok(format!("{verb} {}, failed {}, disabled {}\n", number("sent")?, number("failed")?, number("disabled")?))
             }
-            PushCommand::Captured => lines(result["pushes"].as_array(), push_line),
+            PushCommand::Captured => lines(result["pushes"].as_array(), push_line).ok_or_else(bad),
         }
     }
 }
 
-/// One line for each item.
-fn lines(items: Option<&Vec<Value>>, line: fn(&Value) -> String) -> String {
-    items.map(|items| items.iter().map(|item| format!("{}\n", line(item))).collect()).unwrap_or_default()
+/// One line for each item; `None` when there is no list.
+fn lines(items: Option<&Vec<Value>>, line: fn(&Value) -> String) -> Option<String> {
+    items.map(|items| items.iter().map(|item| format!("{}\n", line(item))).collect())
 }
 
 /// RFC 3339 of a time in milliseconds.
@@ -122,7 +131,7 @@ fn push_line(push: &Value) -> String {
 /// # Errors
 /// None: each failure is an `Outcome` with exit 1.
 pub async fn run(data: &Path, json: bool, command: PushCommand) -> anyhow::Result<Outcome> {
-    Ok(outcome(json, ask(data, &command).await.map(|result| (command.text(&result), result))))
+    Ok(outcome(json, ask(data, &command).await.and_then(|result| command.text(&result).map(|text| (text, result)))))
 }
 
 /// The `result` of the op on the server that runs on `data`, or the failure answer.
@@ -145,6 +154,50 @@ fn outcome(json: bool, result: Result<(String, Value), Value>) -> Outcome {
             let code = answer["error"]["code"].as_str().unwrap_or("storage");
             let message = answer["error"]["message"].as_str().unwrap_or("");
             Outcome { code: 1, stdout: String::new(), stderr: format!("error: {code}: {message}\n") }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_command() -> PushCommand {
+        PushCommand::Test { user: "a".to_owned(), title: None, body: None }
+    }
+
+    /// An answer that lacks a member is a failure with a fixed text, never a count of 0 or an empty list.
+    #[test]
+    fn a_malformed_answer_fails() {
+        let commands = [
+            (test_command(), json!({})),
+            (test_command(), json!({ "transport": "send", "sent": 1, "failed": 0 })),
+            (test_command(), json!({ "transport": "other", "sent": 1, "failed": 0, "disabled": 0 })),
+            (test_command(), json!({ "sent": "1", "failed": 0, "disabled": 0 })),
+            (PushCommand::Devices { user: "a".to_owned() }, json!({})),
+            (PushCommand::Captured, json!({ "pushes": "none" })),
+            (PushCommand::Remove { id: "x".to_owned() }, json!({ "removed": "yes" })),
+        ];
+        for (command, result) in commands {
+            let answer = command.text(&result).expect_err(&format!("{result}"));
+            let outcome = outcome(false, Err(answer));
+            assert_eq!(outcome.code, 1, "{result}");
+            assert_eq!(outcome.stderr, "error: bad_answer: the answer of the server is not valid\n", "{result}");
+        }
+        // The twin: a good answer of each command is text.
+        let good = [
+            (test_command(), json!({ "transport": "send", "sent": 2, "failed": 1, "disabled": 0 }), "sent 2, failed 1, disabled 0\n"),
+            (
+                test_command(),
+                json!({ "transport": "capture", "sent": 1, "failed": 0, "disabled": 0 }),
+                "captured 1, failed 0, disabled 0\n",
+            ),
+            (PushCommand::Devices { user: "a".to_owned() }, json!({ "devices": [] }), ""),
+            (PushCommand::Captured, json!({ "pushes": [] }), ""),
+            (PushCommand::Remove { id: "x".to_owned() }, json!({ "removed": false }), "no such device\n"),
+        ];
+        for (command, result, text) in good {
+            assert_eq!(command.text(&result), Ok(text.to_owned()), "{result}");
         }
     }
 }

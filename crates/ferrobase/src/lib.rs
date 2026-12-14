@@ -65,12 +65,7 @@ use std::{
 use anyhow::{Context, bail};
 use app::App;
 use backend::{AuthInputs, BackendInputs, StartFailure};
-use ferrobase_auth::{
-    Auth,
-    http::{HttpState, PlainHttpPeers},
-    secrets::EnvValues,
-    settings::AuthSettings,
-};
+use ferrobase_auth::{Auth, http::HttpState, secrets::EnvValues, settings::AuthSettings};
 use ferrobase_build::{BuildOptions, SourceMaps};
 use ferrobase_config::{Layers, Registry};
 use ferrobase_data::{Database, HookTimer, SystemTimer};
@@ -1004,7 +999,7 @@ where
     }
     // The rule of plain HTTP of each route that reads or gives a session: loopback, a trusted proxy (which ends TLS in
     // front of the server) or TLS. One value for `/api/auth`, the routes, the files and the sync socket.
-    let plain_http = PlainHttpPeers::LoopbackAndProxies(auth.settings().trusted_proxies.clone());
+    let plain_http = http::serve_plain_http(&auth);
     let mail = auth.clone();
     let auth_http = HttpState::new(auth, hub.clone()).with_plain_http(plain_http.clone());
     let url = format!("http://127.0.0.1:{listener_port}");
@@ -1095,16 +1090,7 @@ where
         .with_plain_http(plain_http.clone()),
     ));
     // The push device routes: the same caller source and the same rule of plain HTTP as the file routes.
-    let push_routes = push_http::router(Arc::new(push_http::PushRoutes {
-        auth: Box::new({
-            let auth = mail.clone();
-            move || Some(auth.clone())
-        }),
-        caller: Arc::new(routes_http::AuthRouteCaller::of(&mail)),
-        clock: files_clock.clone(),
-        apns_topic,
-        plain_http: plain_http.clone(),
-    }));
+    let push_routes = push_http::serve_router(&mail, files_clock.clone(), apns_topic);
     // Ended at the stop below, before the database closes; dropped (aborted) at each other exit of this function.
     let trim = files_http::TrimGuard::new(files_http::start_trim(&files, files_clock));
     let routes = routes.merge(file_routes).merge(push_routes);

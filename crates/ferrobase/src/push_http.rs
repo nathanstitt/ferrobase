@@ -50,6 +50,21 @@ pub struct PushRoutes {
     pub plain_http: PlainHttpPeers,
 }
 
+/// The push routes of `serve` and `test-server`: the caller of the route layer and the rule of plain HTTP of `serve`
+/// (`serve_plain_http`), which the rest of the routes use too. One function, so that a test holds the wiring.
+pub fn serve_router(auth: &Arc<Auth>, clock: Arc<dyn Clock>, apns_topic: Option<String>) -> Router {
+    router(Arc::new(PushRoutes {
+        auth: Box::new({
+            let auth = auth.clone();
+            move || Some(auth.clone())
+        }),
+        caller: Arc::new(crate::routes_http::AuthRouteCaller::of(auth)),
+        clock,
+        apns_topic,
+        plain_http: crate::http::serve_plain_http(auth),
+    }))
+}
+
 /// `POST` and `GET /api/push/devices`, `DELETE /api/push/devices/{id}` (ruling 6).
 pub fn router(routes: Arc<PushRoutes>) -> Router {
     Router::new()

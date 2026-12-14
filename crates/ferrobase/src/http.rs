@@ -43,6 +43,13 @@ pub fn app_router(
     })
 }
 
+/// The rule of plain HTTP of `serve`: loopback, a trusted proxy (which ends TLS in front of the server) or TLS. One value
+/// for `/api/auth`, the routes, the files, the push routes and the sync socket.
+#[must_use]
+pub fn serve_plain_http(auth: &ferrobase_auth::service::Auth) -> PlainHttpPeers {
+    PlainHttpPeers::LoopbackAndProxies(auth.settings().trusted_proxies.clone())
+}
+
 /// `/ws`: the sync socket of `hub`. Each socket sends a token in its `hello`, so over plain HTTP an upgrade needs a peer
 /// that `plain_http` allows, as a bearer does; the refusal comes before the hub reads anything or counts a place.
 fn sync_router(hub: Arc<Hub>, plain_http: PlainHttpPeers) -> Router {

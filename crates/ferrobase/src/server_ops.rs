@@ -54,6 +54,8 @@ impl ServerOps {
                 let id = Arguments::read(op, args, &["id"])?.required("id")?;
                 let auth = auth_of(service)?;
                 let removed = blocking(move || auth.push_device_remove(None, &id)).await?;
+                // The operator acts on any user's row: the line is the trace. No id and no token is in it.
+                tracing::info!(event = "push_operator_remove", removed, "an operator removed a push device");
                 Ok(json!({ "removed": removed }))
             }
             "push.test" => {
@@ -71,7 +73,15 @@ impl ServerOps {
                     ttl_seconds: None,
                 };
                 let counts = service.send(request).await.map_err(refusal)?;
-                Ok(json!({ "sent": counts.sent, "failed": counts.failed, "disabled": counts.disabled }))
+                tracing::info!(
+                    event = "push_operator_test",
+                    sent = counts.sent,
+                    failed = counts.failed,
+                    disabled = counts.disabled,
+                    "an operator sent a test push"
+                );
+                // The transport is in the answer: with `capture`, `sent` means that the push was written to the capture file.
+                Ok(json!({ "transport": service.transport(), "sent": counts.sent, "failed": counts.failed, "disabled": counts.disabled }))
             }
             "push.captured" => {
                 Arguments::read(op, args, &[])?;
@@ -135,8 +145,9 @@ impl Arguments {
             Value::Object(members) => members,
             _ => return Err(invalid(op, "the arguments are an object")),
         };
-        if let Some(name) = members.keys().find(|name| !allowed.contains(&name.as_str())) {
-            return Err(invalid(op, &format!("no argument {name}")));
+        // The name of the argument is the caller's text: it is not echoed.
+        if members.keys().any(|name| !allowed.contains(&name.as_str())) {
+            return Err(invalid(op, "an argument is not known"));
         }
         Ok(Arguments { op: op.to_owned(), members })
     }
