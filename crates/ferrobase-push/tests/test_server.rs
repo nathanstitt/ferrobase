@@ -8,19 +8,19 @@ use std::sync::Arc;
 use std::task::Poll;
 use std::time::Duration;
 
-use data_encoding::BASE64;
 use ferrobase_data::{Clock, TestClock};
 use ferrobase_push::PushError;
 use ferrobase_push::deadline::before;
 use ferrobase_push::endpoints::{Endpoints, Roots};
 use ferrobase_push::secret::{PushSecret, StaticSecret};
-use ferrobase_push::test_server::{ApnsAnswer, ApnsServer, FcmAnswer, FcmServer, pkcs1_public_of_pkcs8_pem, sec1_of_pkcs8_pem};
+use ferrobase_push::test_server::{ApnsAnswer, ApnsServer, FcmAnswer, FcmServer, der_of_pem, pkcs1_public_of_pkcs8_pem, sec1_of_pkcs8_pem};
 use ferrobase_sync::test_support::HANG_GUARD;
 use jsonwebtoken::{Algorithm, EncodingKey, Header};
-use rcgen::{BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair, KeyUsagePurpose, PKCS_ECDSA_P256_SHA256};
-use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use serde_json::{Value, json};
 use url::Url;
+
+mod common;
+use common::{Chain, chain};
 
 const P256: &str = include_str!("fixtures/test-only-p256.pem");
 const P256_B: &str = include_str!("fixtures/test-only-p256-b.pem");
@@ -33,49 +33,11 @@ const SCOPE: &str = "https://www.googleapis.com/auth/firebase.messaging";
 const AUDIENCE: &str = "https://oauth2.googleapis.com/token";
 const DEVICE: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
-fn der_of(pem: &str) -> Vec<u8> {
-    let body: String = pem.lines().filter(|line| !line.starts_with("-----")).collect();
-    BASE64.decode(body.as_bytes()).expect("the fixture is base64")
-}
-
-/// The chain of the test: a CA, and a server certificate for `localhost` that the CA signs.
-struct Chain {
-    server: Arc<rustls::ServerConfig>,
-    ca: CertificateDer<'static>,
-}
-
-#[expect(
-    deprecated,
-    reason = "rustls 0.23.48 marks the ring provider deprecated (no post-quantum key exchange); a test server on loopback needs none"
-)]
-fn chain() -> Chain {
-    let ca_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).expect("a CA key");
-    let mut ca_params = CertificateParams::default();
-    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-    ca_params.key_usages = vec![KeyUsagePurpose::KeyCertSign];
-    let ca = ca_params.self_signed(&ca_key).expect("a CA certificate").der().clone();
-    let issuer = Issuer::from_ca_cert_der(&ca, ca_key).expect("an issuer");
-    let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).expect("a server key");
-    let mut params = CertificateParams::new(vec!["localhost".to_owned()]).expect("the names");
-    params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
-    params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
-    let leaf = params.signed_by(&key, &issuer).expect("a server certificate").der().clone();
-    let private = PrivateKeyDer::try_from(key.serialize_der()).expect("a private key");
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let server = rustls::ServerConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .expect("protocol versions")
-        .with_no_client_auth()
-        .with_single_cert(vec![leaf], private)
-        .expect("a server config");
-    Chain { server: Arc::new(server), ca }
-}
-
 fn es256(pem: &str, kid: &str, iss: &str) -> String {
     let mut header = Header::new(Algorithm::ES256);
     header.kid = Some(kid.to_owned());
     let claims = json!({"iss": iss, "iat": 1_700_000_000_i64});
-    jsonwebtoken::encode(&header, &claims, &EncodingKey::from_ec_der(&der_of(pem))).expect("ES256 signs")
+    jsonwebtoken::encode(&header, &claims, &EncodingKey::from_ec_der(&der_of_pem(pem))).expect("ES256 signs")
 }
 
 fn grant_jwt(audience: &str) -> String {
@@ -87,7 +49,7 @@ fn grant_jwt(audience: &str) -> String {
 fn rsa_private_der() -> Vec<u8> {
     use rsa::pkcs1::EncodeRsaPrivateKey;
     use rsa::pkcs8::DecodePrivateKey;
-    let key = rsa::PrivateKey::from_pkcs8_der(&der_of(RSA)).expect("the RSA fixture is PKCS #8");
+    let key = rsa::PrivateKey::from_pkcs8_der(&der_of_pem(RSA)).expect("the RSA fixture is PKCS #8");
     key.to_pkcs1_der().expect("PKCS #1 private").as_bytes().to_vec()
 }
 
@@ -146,11 +108,12 @@ async fn access_token(client: &reqwest::Client, server: &FcmServer) -> String {
 
 #[test]
 fn s1_endpoints_are_https_or_loopback_http() {
-    assert!(Endpoints::apple_and_google().check().is_ok());
+    let defaults = || Endpoints::apple_and_google().expect("the endpoints of Apple and Google");
+    assert!(defaults().check().is_ok());
     let with = |url: &str| {
         let mut all = Vec::new();
         for field in 0..4 {
-            let mut endpoints = Endpoints::apple_and_google();
+            let mut endpoints = defaults();
             let url = Url::parse(url).expect("a URL");
             match field {
                 0 => endpoints.apns_production = url,
@@ -168,12 +131,12 @@ fn s1_endpoints_are_https_or_loopback_http() {
     for accepted in ["http://127.0.0.1:9", "http://[::1]:9", "http://localhost:9", "http://127.9.9.9:9", "https://push.example"] {
         assert!(with(accepted).iter().all(Result::is_ok), "{accepted} is accepted");
     }
-    let mut endpoints = Endpoints::apple_and_google();
+    let mut endpoints = defaults();
     endpoints.roots = Roots::Only(vec![]);
     assert_eq!(endpoints.check(), Err(PushError::Endpoint));
     endpoints.roots = Roots::Only(vec![chain().ca]);
     assert_eq!(endpoints.check(), Ok(()));
-    let shown = format!("{:?}", Endpoints::apple_and_google());
+    let shown = format!("{:?}", defaults());
     assert!(shown.contains("api.push.apple.com") && !shown.contains("https://"), "Debug shows the hosts only: {shown}");
 }
 
@@ -202,7 +165,6 @@ async fn s2_the_apns_server_speaks_h2_only() {
         .build()
         .expect("an h1 client");
     let refused = http1.post(server.url().join("/3/device/bb").expect("a URL")).send().await.expect_err("no shared ALPN");
-    println!("B4 http1_only client: is_connect={}", refused.is_connect());
     assert!(refused.is_connect());
     assert_eq!(server.requests().len(), 1, "the refused client recorded nothing");
 }

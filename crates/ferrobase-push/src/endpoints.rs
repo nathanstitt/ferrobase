@@ -55,15 +55,17 @@ impl fmt::Debug for Endpoints {
 impl Endpoints {
     /// `https://api.push.apple.com`, `https://api.sandbox.push.apple.com`, `https://oauth2.googleapis.com/token`,
     /// `https://fcm.googleapis.com`, the system roots.
-    #[must_use]
-    pub fn apple_and_google() -> Endpoints {
-        Endpoints {
-            apns_production: fixed("https://api.push.apple.com"),
-            apns_sandbox: fixed("https://api.sandbox.push.apple.com"),
-            fcm_token: fixed("https://oauth2.googleapis.com/token"),
-            fcm_send: fixed("https://fcm.googleapis.com"),
+    ///
+    /// # Errors
+    /// `PushError::Endpoint` when a constant does not parse; the tests show it never does.
+    pub fn apple_and_google() -> Result<Endpoints, PushError> {
+        Ok(Endpoints {
+            apns_production: fixed("https://api.push.apple.com")?,
+            apns_sandbox: fixed("https://api.sandbox.push.apple.com")?,
+            fcm_token: fixed("https://oauth2.googleapis.com/token")?,
+            fcm_send: fixed("https://fcm.googleapis.com")?,
             roots: Roots::System,
-        }
+        })
     }
 
     /// Checks the scheme and the host of each endpoint, with no DNS lookup.
@@ -95,9 +97,6 @@ fn check_url(url: &Url) -> Result<(), PushError> {
 }
 
 /// A constant of this file; it is a valid URL, and the test of `check` reads each one.
-fn fixed(text: &str) -> Url {
-    match Url::parse(text) {
-        Ok(url) => url,
-        Err(_) => unreachable!("a constant URL of the crate is valid"),
-    }
+fn fixed(text: &str) -> Result<Url, PushError> {
+    Url::parse(text).map_err(|_| PushError::Endpoint)
 }

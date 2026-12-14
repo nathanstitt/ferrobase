@@ -14,7 +14,7 @@ use serde_json::json;
 use url::Url;
 use zeroize::Zeroizing;
 
-use crate::deadline::before;
+use crate::deadline::{DEVICE_LIMIT, before, millis};
 use crate::endpoints::{Endpoints, Roots};
 use crate::message::PushMessage;
 use crate::secret::PushSecret;
@@ -43,9 +43,6 @@ pub struct DeviceAddress<'a> {
 pub const RENEW_AFTER: Duration = Duration::from_secs(50 * 60);
 /// The youngest provider token that a 403 `ExpiredProviderToken` renews.
 pub const MIN_RENEW: Duration = Duration::from_secs(20 * 60);
-/// The deadline of one device request (ruling 12).
-pub const DEVICE_LIMIT: Duration = Duration::from_secs(10);
-
 /// The most bytes of an answer that are read (ruling 12).
 const MAX_ANSWER_BYTES: usize = 16 * 1024;
 /// The fewest and the most hex characters of a device token.
@@ -62,6 +59,7 @@ struct Cached {
 pub struct Apns {
     client: reqwest::Client,
     config: ApnsConfig,
+    topic: HeaderValue,
     production: Url,
     sandbox: Url,
     secret: Arc<dyn PushSecret>,
@@ -89,10 +87,6 @@ enum Reason {
     Other,
 }
 
-fn millis(duration: Duration) -> i64 {
-    i64::try_from(duration.as_millis()).unwrap_or(i64::MAX)
-}
-
 /// The fixed word of a `reqwest` error (fact B5).
 fn transport_fault(error: &reqwest::Error) -> PushError {
     if error.is_timeout() {
@@ -108,9 +102,11 @@ impl Apns {
     /// A client for `endpoints`.
     ///
     /// # Errors
-    /// `PushError::Endpoint` for a bad endpoint, `PushError::Client` when the HTTP client cannot be made.
+    /// `PushError::Endpoint` for a bad endpoint, `PushError::Client` when the HTTP client cannot be made or the topic
+    /// is not a valid header value.
     pub fn new(config: ApnsConfig, secret: Arc<dyn PushSecret>, endpoints: &Endpoints, clock: Arc<dyn Clock>) -> Result<Apns, PushError> {
         endpoints.check()?;
+        let topic = HeaderValue::from_str(&config.topic).map_err(|_| PushError::Client)?;
         let mut builder = reqwest::Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
@@ -129,6 +125,7 @@ impl Apns {
         Ok(Apns {
             client,
             config,
+            topic,
             production: endpoints.apns_production.clone(),
             sandbox: endpoints.apns_sandbox.clone(),
             secret,
@@ -154,12 +151,12 @@ impl Apns {
     /// `NotConfigured` when the secret is not set, `BadApnsKey` for a key that is not a `.p8` file, `Secret` when the
     /// secret cannot be read.
     pub async fn provider_token(&self) -> Result<Zeroizing<String>, PushError> {
-        self.token(false).await
+        self.token(false).await.map(|(jwt, _)| jwt)
     }
 
     async fn deliver(&self, device: &DeviceAddress<'_>, message: &PushMessage) -> Delivery {
         let mut jwt = match self.token(false).await {
-            Ok(jwt) => jwt,
+            Ok((jwt, _)) => jwt,
             Err(fault) => return Delivery::Failed(fault.code()),
         };
         let mut renewed = false;
@@ -171,12 +168,12 @@ impl Apns {
             if reply.status == 403 && reply.reason == Reason::ExpiredProviderToken && !renewed {
                 renewed = true;
                 match self.token(true).await {
-                    // A token that was kept (younger than `MIN_RENEW`) is not tried again.
-                    Ok(next) if *next != *jwt => {
+                    Ok((next, true)) => {
                         jwt = next;
                         continue;
                     }
-                    Ok(_) => return Delivery::Failed("auth"),
+                    // A token that was kept (younger than `MIN_RENEW`) is not tried again.
+                    Ok((_, false)) => return Delivery::Failed("auth"),
                     Err(fault) => return Delivery::Failed(fault.code()),
                 }
             }
@@ -197,7 +194,7 @@ impl Apns {
             .client
             .post(url)
             .header(CONTENT_TYPE, "application/json")
-            .header("apns-topic", HeaderValue::from_str(&self.config.topic).map_err(rejected)?)
+            .header("apns-topic", self.topic.clone())
             .header("apns-push-type", headers.push_type)
             .header("apns-priority", headers.priority);
         if let Some(expiration) = &headers.expiration {
@@ -225,7 +222,8 @@ impl Apns {
         Ok(Reply { status, reason: reason_of(&body) })
     }
 
-    async fn token(&self, after_expired: bool) -> Result<Zeroizing<String>, PushError> {
+    /// The provider token, and whether this call signed it (`false`: the cached one).
+    async fn token(&self, after_expired: bool) -> Result<(Zeroizing<String>, bool), PushError> {
         let mut cache = self.cache.lock().await;
         let (now, generation) = (self.clock.now_ms(), self.secret.generation());
         if let Some(cached) = cache.as_ref() {
@@ -233,7 +231,7 @@ impl Apns {
             let fresh = cached.generation == generation && now >= cached.made_at && age < millis(RENEW_AFTER);
             let keep_after_expired = after_expired && age < millis(MIN_RENEW);
             if fresh && (!after_expired || keep_after_expired) {
-                return Ok(cached.jwt.clone());
+                return Ok((cached.jwt.clone(), false));
             }
         }
         let secret = Arc::clone(&self.secret);
@@ -241,7 +239,7 @@ impl Apns {
             tokio::task::spawn_blocking(move || secret.read()).await.map_err(|_| PushError::Secret)??.ok_or(PushError::NotConfigured)?;
         let jwt = sign_es256(&self.config, &pem, now)?;
         *cache = Some(Cached { jwt: jwt.clone(), made_at: now, generation });
-        Ok(jwt)
+        Ok((jwt, true))
     }
 }
 

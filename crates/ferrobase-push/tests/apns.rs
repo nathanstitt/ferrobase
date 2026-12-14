@@ -11,11 +11,13 @@ use ferrobase_push::endpoints::{Endpoints, Roots};
 use ferrobase_push::message::{MessageParts, PushMessage};
 use ferrobase_push::secret::StaticSecret;
 use ferrobase_push::test_server::{ApnsAnswer, ApnsRequest, ApnsServer, sec1_of_pkcs8_pem};
-use ferrobase_push::{Delivery, DisableReason, Environment};
+use ferrobase_push::{Delivery, DisableReason, Environment, PushError};
 use ferrobase_sync::test_support::HANG_GUARD;
-use rcgen::{BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair, KeyUsagePurpose, PKCS_ECDSA_P256_SHA256};
-use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use rustls::pki_types::CertificateDer;
 use serde_json::Value;
+
+mod common;
+use common::chain;
 
 const P256: &str = include_str!("fixtures/test-only-p256.pem");
 const P256_B: &str = include_str!("fixtures/test-only-p256-b.pem");
@@ -23,39 +25,6 @@ const TEAM: &str = "TEAM123456";
 const KEY: &str = "KEY1234567";
 const TOPIC: &str = "org.example.app";
 const T0: i64 = 1_700_000_000_000;
-
-/// The chain of the test: a CA, and a server certificate for `localhost` that the CA signs.
-struct Chain {
-    server: Arc<rustls::ServerConfig>,
-    ca: CertificateDer<'static>,
-}
-
-#[expect(
-    deprecated,
-    reason = "rustls 0.23.48 marks the ring provider deprecated (no post-quantum key exchange); a test server on loopback needs none"
-)]
-fn chain() -> Chain {
-    let ca_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).expect("a CA key");
-    let mut ca_params = CertificateParams::default();
-    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-    ca_params.key_usages = vec![KeyUsagePurpose::KeyCertSign];
-    let ca = ca_params.self_signed(&ca_key).expect("a CA certificate").der().clone();
-    let issuer = Issuer::from_ca_cert_der(&ca, ca_key).expect("an issuer");
-    let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).expect("a server key");
-    let mut params = CertificateParams::new(vec!["localhost".to_owned()]).expect("the names");
-    params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
-    params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
-    let leaf = params.signed_by(&key, &issuer).expect("a server certificate").der().clone();
-    let private = PrivateKeyDer::try_from(key.serialize_der()).expect("a private key");
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let server = rustls::ServerConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .expect("protocol versions")
-        .with_no_client_auth()
-        .with_single_cert(vec![leaf], private)
-        .expect("a server config");
-    Chain { server: Arc::new(server), ca }
-}
 
 struct Rig {
     production: ApnsServer,
@@ -74,7 +43,7 @@ async fn rig_with(secret: Arc<StaticSecret>, trusted: Option<CertificateDer<'sta
     let chain = chain();
     let production = ApnsServer::start(Arc::clone(&chain.server), TEAM, KEY, sec1_of_pkcs8_pem(P256)).await.expect("a production server");
     let sandbox = ApnsServer::start(Arc::clone(&chain.server), TEAM, KEY, sec1_of_pkcs8_pem(P256)).await.expect("a sandbox server");
-    let mut endpoints = Endpoints::apple_and_google();
+    let mut endpoints = Endpoints::apple_and_google().expect("the endpoints of Apple and Google");
     endpoints.apns_production = production.url();
     endpoints.apns_sandbox = sandbox.url();
     endpoints.roots = Roots::Only(vec![trusted.unwrap_or_else(|| chain.ca.clone())]);
@@ -206,6 +175,8 @@ async fn a5_a_new_key_makes_a_new_token() {
 
     let twin = rig_with(StaticSecret::new(Some(P256)), None).await;
     assert_eq!(send(&twin).await, Delivery::Sent);
+    // One second on, a new token would carry another `iat`: the same text proves the token was reused.
+    twin.clock.advance(Duration::from_secs(1));
     assert_eq!(send(&twin).await, Delivery::Sent);
     let requests = twin.production.requests();
     assert_eq!(requests.len(), 2);
@@ -276,6 +247,17 @@ async fn a8_faults_with_no_request() {
     let untrusted = rig_with(StaticSecret::new(Some(P256)), Some(other.ca)).await;
     assert_eq!(send(&untrusted).await, Delivery::Failed("connect"));
     assert!(untrusted.production.requests().is_empty());
+}
+
+#[tokio::test]
+async fn a10_a_topic_that_is_no_header_value_is_a_config_error() {
+    let endpoints = Endpoints::apple_and_google().expect("the endpoints of Apple and Google");
+    let new = |topic: &str| {
+        let config = ApnsConfig { topic: topic.into(), ..config() };
+        Apns::new(config, StaticSecret::new(Some(P256)), &endpoints, Arc::new(TestClock::at(T0))).map(|_| ())
+    };
+    assert_eq!(new("org.example\napp"), Err(PushError::Client));
+    assert_eq!(new(TOPIC), Ok(()));
 }
 
 /// Fact B5: the error of a failed TLS handshake.

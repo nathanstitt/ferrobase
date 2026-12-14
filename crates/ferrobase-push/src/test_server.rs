@@ -41,7 +41,11 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 /// The DER bytes of the PEM text of one key.
-fn der_of_pem(pem: &str) -> Vec<u8> {
+///
+/// # Panics
+/// When the text has no base64 body (a helper of tests).
+#[must_use]
+pub fn der_of_pem(pem: &str) -> Vec<u8> {
     let body: String = pem.lines().filter(|line| !line.starts_with("-----")).collect();
     BASE64.decode(body.as_bytes()).expect("a PEM key has base64 text")
 }
