@@ -1,10 +1,11 @@
-//! The rows of `_files`, `_file_refs` and `_file_trash` (plan 1e-2, Task 3).
+//! The rows of `_files`, `_file_refs`, `_file_trash` (plan 1e-2, Task 3), `_file_thumbs` and `_file_store` (plan 1e-5).
 //!
 //! The names start with `_`, so the change capture ignores the tables and raw SQL of server code cannot read or write
 //! them. Outside a transaction, a write op is its own small write transaction on the writer, with no sequence number and
 //! no `Commit`; a read op runs on a reader. The statements are constants with bound values.
 use rusqlite::Connection;
 
+use super::store::StoreIdentity;
 use crate::names::{CollectionName, RowId, UserId};
 use crate::session::DbError;
 
@@ -33,7 +34,21 @@ CREATE TABLE IF NOT EXISTS _file_trash (
     hash TEXT PRIMARY KEY,
     at INTEGER NOT NULL
 ) STRICT, WITHOUT ROWID;
-CREATE INDEX IF NOT EXISTS _file_trash_at ON _file_trash (at);";
+CREATE INDEX IF NOT EXISTS _file_trash_at ON _file_trash (at);
+CREATE TABLE IF NOT EXISTS _file_thumbs (
+    hash TEXT NOT NULL CHECK (length(hash) = 64),
+    size TEXT NOT NULL,
+    thumb_hash TEXT CHECK (thumb_hash IS NULL OR length(thumb_hash) = 64),
+    bytes INTEGER CHECK ((thumb_hash IS NULL) = (bytes IS NULL) AND (bytes IS NULL OR bytes >= 0)),
+    at INTEGER NOT NULL,
+    PRIMARY KEY (hash, size)
+) STRICT, WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS _file_thumbs_thumb ON _file_thumbs (thumb_hash) WHERE thumb_hash IS NOT NULL;
+CREATE TABLE IF NOT EXISTS _file_store (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    identity TEXT NOT NULL,
+    at INTEGER NOT NULL
+) STRICT;";
 
 /// A new row of `_files`: what an upload made.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -147,12 +162,56 @@ pub enum FilesOp {
     },
     /// A writer op: the sweep of the references.
     SweepRefs,
+    /// A reader op: the thumbnail of `hash` at `size`: `None` no row; `Some(None)` a failed decode; `Some(Some((h, n)))`
+    /// the blob `h` of `n` bytes.
+    ThumbGet {
+        /// The hash of the source blob.
+        hash: String,
+        /// The size text (`<w>x<h>`).
+        size: String,
+    },
+    /// A writer op: records a thumbnail (`Some((thumb_hash, bytes))`) or a failed decode (`None`), only while a `_files`
+    /// row names `hash` and no row of (`hash`, `size`) exists.
+    ThumbDone {
+        /// The hash of the source blob.
+        hash: String,
+        /// The size text (`<w>x<h>`).
+        size: String,
+        /// The thumbnail blob and its length, or `None` for a failed decode.
+        thumb: Option<(String, u64)>,
+    },
+    /// A reader op: the identity text of `_file_store`, if a row exists.
+    StoreGet,
+    /// A writer op: sets the identity text (checked by `StoreIdentity::parse`).
+    StoreSet {
+        /// The identity text.
+        identity: String,
+    },
+    /// A reader op: the distinct hashes of `_files.hash` and `_file_thumbs.thumb_hash` above `after`, in order, at most
+    /// `limit`.
+    BlobPage {
+        /// The last hash of the page before.
+        after: Option<String>,
+        /// The most hashes.
+        limit: usize,
+    },
+    /// A reader op: whether any `_files` row or any thumbnail blob exists.
+    HasBlobs,
 }
 
 impl FilesOp {
     /// Whether the op writes (it runs on the writer).
     pub(crate) fn writes(&self) -> bool {
-        !matches!(self, FilesOp::Get { .. } | FilesOp::TrashPage { .. } | FilesOp::HashInUse { .. })
+        !matches!(
+            self,
+            FilesOp::Get { .. }
+                | FilesOp::TrashPage { .. }
+                | FilesOp::HashInUse { .. }
+                | FilesOp::ThumbGet { .. }
+                | FilesOp::StoreGet
+                | FilesOp::BlobPage { .. }
+                | FilesOp::HasBlobs
+        )
     }
 }
 
@@ -175,6 +234,12 @@ pub enum FilesAnswer {
     Trimmed(usize),
     /// The number of references that `SweepRefs` deleted.
     Swept(usize),
+    /// The answer of `ThumbGet`.
+    Thumb(Option<Option<(String, u64)>>),
+    /// The answer of `ThumbDone`: true when the row of (`hash`, `size`) exists after the op.
+    ThumbStored(bool),
+    /// The answer of `StoreGet`.
+    Store(Option<String>),
 }
 
 fn fail(code: &'static str, message: String) -> DbError {
@@ -204,7 +269,116 @@ pub(crate) fn forget(conn: &Connection, id: &str, now_ms: i64) -> rusqlite::Resu
         .or_else(none_for_no_rows)?;
     let Some(hash) = hash else { return Ok(false) };
     conn.prepare_cached("INSERT OR IGNORE INTO _file_trash (hash, at) VALUES (?1, ?2)")?.execute(rusqlite::params![hash, now_ms])?;
+    // The last row of a blob takes its thumbnails with it: their blobs go to the trash in the same transaction.
+    let kept: bool = conn.prepare_cached("SELECT EXISTS (SELECT 1 FROM _files WHERE hash = ?1)")?.query_row([&hash], |row| row.get(0))?;
+    if !kept {
+        let thumbs: Vec<Option<String>> = conn
+            .prepare_cached("DELETE FROM _file_thumbs WHERE hash = ?1 RETURNING thumb_hash")?
+            .query_map([&hash], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        for thumb in thumbs.into_iter().flatten() {
+            conn.prepare_cached("INSERT OR IGNORE INTO _file_trash (hash, at) VALUES (?1, ?2)")?
+                .execute(rusqlite::params![thumb, now_ms])?;
+        }
+    }
     Ok(true)
+}
+
+/// A thumbnail size text: `<w>x<h>` of 1 to 4 digits each side (the schema checks the rest).
+///
+/// # Errors
+/// `invalid_row` for any other text.
+pub fn check_size(size: &str) -> Result<(), DbError> {
+    let side = |text: &str| (1..=4).contains(&text.len()) && text.bytes().all(|byte| byte.is_ascii_digit());
+    if size.split_once('x').is_some_and(|(width, height)| side(width) && side(height)) {
+        return Ok(());
+    }
+    Err(fail("invalid_row", "a thumbnail size is <width>x<height> of 1 to 4 digits each".into()))
+}
+
+fn thumb_get(conn: &Connection, hash: &str, size: &str) -> Result<FilesAnswer, DbError> {
+    check_hash(hash)?;
+    check_size(size)?;
+    let found: Option<(Option<String>, Option<i64>)> = conn
+        .prepare_cached("SELECT thumb_hash, bytes FROM _file_thumbs WHERE hash = ?1 AND size = ?2")
+        .and_then(|mut statement| {
+            statement.query_row([hash, size], |row| Ok((row.get(0)?, row.get(1)?))).map(Some).or_else(none_for_no_rows)
+        })
+        .map_err(|error| storage(&error))?;
+    let answer = match found {
+        None => None,
+        Some((Some(thumb), Some(bytes))) => {
+            let bytes = u64::try_from(bytes).map_err(|_| fail("storage", "a thumbnail has a negative length".into()))?;
+            Some(Some((thumb, bytes)))
+        }
+        Some(_) => Some(None),
+    };
+    Ok(FilesAnswer::Thumb(answer))
+}
+
+fn thumb_done(conn: &Connection, hash: &str, size: &str, thumb: Option<&(String, u64)>, now_ms: i64) -> Result<FilesAnswer, DbError> {
+    check_hash(hash)?;
+    check_size(size)?;
+    let (thumb_hash, bytes) = match thumb {
+        Some((thumb_hash, bytes)) => {
+            check_hash(thumb_hash)?;
+            let bytes = i64::try_from(*bytes).map_err(|_| fail("invalid_row", "a thumbnail length is at most i64::MAX".into()))?;
+            (Some(thumb_hash.as_str()), Some(bytes))
+        }
+        None => (None, None),
+    };
+    conn.prepare_cached(
+        "INSERT INTO _file_thumbs (hash, size, thumb_hash, bytes, at) SELECT ?1, ?2, ?3, ?4, ?5 \
+         WHERE EXISTS (SELECT 1 FROM _files WHERE hash = ?1) ON CONFLICT (hash, size) DO NOTHING",
+    )
+    .and_then(|mut statement| statement.execute(rusqlite::params![hash, size, thumb_hash, bytes, now_ms]))
+    .map_err(|error| storage(&error))?;
+    let stored = conn
+        .prepare_cached("SELECT EXISTS (SELECT 1 FROM _file_thumbs WHERE hash = ?1 AND size = ?2)")
+        .and_then(|mut statement| statement.query_row([hash, size], |row| row.get(0)))
+        .map_err(|error| storage(&error))?;
+    Ok(FilesAnswer::ThumbStored(stored))
+}
+
+fn store_get(conn: &Connection) -> Result<FilesAnswer, DbError> {
+    let identity = conn
+        .prepare_cached("SELECT identity FROM _file_store WHERE id = 1")
+        .and_then(|mut statement| statement.query_row([], |row| row.get(0)).map(Some).or_else(none_for_no_rows))
+        .map_err(|error| storage(&error))?;
+    Ok(FilesAnswer::Store(identity))
+}
+
+fn store_set(conn: &Connection, identity: &str, now_ms: i64) -> Result<FilesAnswer, DbError> {
+    if StoreIdentity::parse(identity).is_none() {
+        return Err(fail("invalid_row", "a store identity is `local` or `s3 <endpoint> <bucket> <prefix>`".into()));
+    }
+    conn.prepare_cached(
+        "INSERT INTO _file_store (id, identity, at) VALUES (1, ?1, ?2) \
+         ON CONFLICT (id) DO UPDATE SET identity = excluded.identity, at = excluded.at",
+    )
+    .and_then(|mut statement| statement.execute(rusqlite::params![identity, now_ms]))
+    .map_err(|error| storage(&error))?;
+    Ok(FilesAnswer::Done)
+}
+
+fn blob_page(conn: &Connection, after: Option<&str>, limit: usize) -> Result<FilesAnswer, DbError> {
+    let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+    let hashes = conn
+        .prepare_cached(
+            "SELECT hash FROM (SELECT hash FROM _files UNION SELECT thumb_hash FROM _file_thumbs WHERE thumb_hash IS NOT NULL) \
+             WHERE hash > ?1 ORDER BY hash LIMIT ?2",
+        )
+        .and_then(|mut statement| statement.query_map(rusqlite::params![after.unwrap_or(""), limit], |row| row.get(0))?.collect())
+        .map_err(|error| storage(&error))?;
+    Ok(FilesAnswer::Hashes(hashes))
+}
+
+fn has_blobs(conn: &Connection) -> Result<FilesAnswer, DbError> {
+    let any = conn
+        .prepare_cached("SELECT EXISTS (SELECT 1 FROM _files) OR EXISTS (SELECT 1 FROM _file_thumbs WHERE thumb_hash IS NOT NULL)")
+        .and_then(|mut statement| statement.query_row([], |row| row.get(0)))
+        .map_err(|error| storage(&error))?;
+    Ok(FilesAnswer::InUse(any))
 }
 
 fn create(conn: &Connection, file: &NewFile, now_ms: i64) -> Result<FileRecord, DbError> {
@@ -319,7 +493,9 @@ pub(crate) fn apply_on(conn: &Connection, op: &FilesOp, now_ms: i64) -> Result<F
         FilesOp::HashInUse { hash } => {
             check_hash(hash)?;
             let in_use = conn
-                .prepare_cached("SELECT EXISTS (SELECT 1 FROM _files WHERE hash = ?1)")
+                .prepare_cached(
+                    "SELECT EXISTS (SELECT 1 FROM _files WHERE hash = ?1) OR EXISTS (SELECT 1 FROM _file_thumbs WHERE thumb_hash = ?1)",
+                )
                 .and_then(|mut statement| statement.query_row([hash], |row| row.get(0)))
                 .map_err(|error| storage(&error))?;
             Ok(FilesAnswer::InUse(in_use))
@@ -331,6 +507,17 @@ pub(crate) fn apply_on(conn: &Connection, op: &FilesOp, now_ms: i64) -> Result<F
                 .map_err(|error| storage(&error))?;
             Ok(FilesAnswer::Done)
         }
+        FilesOp::ThumbGet { hash, size } => thumb_get(conn, hash, size),
+        FilesOp::ThumbDone { hash, size, thumb } => thumb_done(conn, hash, size, thumb.as_ref(), now_ms),
+        FilesOp::StoreGet => store_get(conn),
+        FilesOp::StoreSet { identity } => store_set(conn, identity, now_ms),
+        FilesOp::BlobPage { after, limit } => {
+            if let Some(after) = after {
+                check_hash(after)?;
+            }
+            blob_page(conn, after.as_deref(), *limit)
+        }
+        FilesOp::HasBlobs => has_blobs(conn),
         FilesOp::Trim { before } => trim(conn, *before, now_ms).map(FilesAnswer::Trimmed),
         // The sweep needs the schema: the writer runs it (`files_alone`).
         FilesOp::SweepRefs => Err(fail("storage", "the sweep of references runs on the writer, with the schema".into())),

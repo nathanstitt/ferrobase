@@ -160,7 +160,20 @@ fn serve_names_the_package_and_file_of_a_migration_with_a_sql_error_and_applies_
     // files too), and none of a migration.
     assert_eq!(
         tables,
-        ["_cron", "_file_refs", "_file_trash", "_files", "_jobs", "_kv", "_meta", "_route_codes", "_tombstones", "_writes"],
+        [
+            "_cron",
+            "_file_refs",
+            "_file_store",
+            "_file_thumbs",
+            "_file_trash",
+            "_files",
+            "_jobs",
+            "_kv",
+            "_meta",
+            "_route_codes",
+            "_tombstones",
+            "_writes"
+        ],
         "{stderr}"
     );
 }

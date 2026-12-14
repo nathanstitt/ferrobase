@@ -1,5 +1,5 @@
-//! The files of the data core (part 1e-2, spec 6): the private tables `_files`, `_file_refs` and `_file_trash`, the
-//! writer ops on them, the local blob store and the `Files` service.
+//! The files of the data core (part 1e-2, spec 6): the private tables `_files`, `_file_refs`, `_file_trash`,
+//! `_file_thumbs` and `_file_store`, the writer ops on them, the local blob store and the `Files` service.
 mod blobs;
 pub(crate) mod refs;
 mod rows;
@@ -11,7 +11,7 @@ mod urls;
 pub use blobs::{BlobStream, ByteRange, LocalBlobs, TempBlob};
 pub use refs::{free_field_refs, move_field_refs};
 pub(crate) use rows::{FILES_DDL, apply_on, forget};
-pub use rows::{FilePlace, FileRecord, FilesAnswer, FilesOp, NewFile};
+pub use rows::{FilePlace, FileRecord, FilesAnswer, FilesOp, NewFile, check_size};
 pub use service::{FileLimits, Files, FilesTrim, PutError, PutFile};
 pub use sniff::{check_claim, check_name, inline_type, sniff};
 pub use store::{BlobStore, PresignGet, StoreFuture, StoreIdentity};
