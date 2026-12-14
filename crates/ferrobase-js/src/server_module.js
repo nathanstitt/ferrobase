@@ -379,6 +379,98 @@ export const cron = ObjectFreeze({
     },
 })
 
+// The longest fault text of a value of a registry, in UTF-8 bytes: the limit of the `spec` field (256) that Rust checks.
+const MAX_FAULT_BYTES = 256
+
+/** The longest start of `text` that has at most `limit` bytes of UTF-8, cut at a character border. */
+function cutUtf8(text, limit) {
+    let bytes = 0
+    for (let i = 0; i < text.length; i++) {
+        const unit = StringCharCodeAt(text, i)
+        let size = unit < 0x80 ? 1 : unit < 0x800 ? 2 : 3
+        let width = 1
+        if (unit >= 0xd800 && unit <= 0xdbff && i + 1 < text.length) {
+            const next = StringCharCodeAt(text, i + 1)
+            if (next >= 0xdc00 && next <= 0xdfff) {
+                size = 4
+                width = 2
+            }
+        }
+        if (bytes + size > limit) return StringSlice(text, 0, i)
+        bytes += size
+        i += width - 1
+    }
+    return text
+}
+
+/**
+ * The copy of a value of a registry (a data value of `registries.provide`) into objects and arrays with no prototype
+ * (plan 3c-1, ruling 9). It reads own data properties only, so no getter and no `toJSON` of the app runs and a change of a
+ * prototype has no effect. An accessor, a hole of an array, a value that JSON cannot hold (`undefined`, a function, a
+ * symbol, a `bigint`, a number that is not finite, an object that is not plain), a depth over `MAX_VALUE_DEPTH` and a
+ * cycle are faults. It gives `{ value, fault }`: `fault` is null, or `{ path, why }` of the first fault (`$`, `$.name`,
+ * `$[2]`).
+ */
+function registryCopy(root) {
+    let fault = null
+    const fail = (path, why) => {
+        if (fault === null) fault = { __proto__: null, path, why }
+        return null
+    }
+    const copy = (value, path, depth) => {
+        if (value === null || typeof value === 'string' || typeof value === 'boolean') return value
+        if (typeof value === 'number') return NumberIsFinite(value) ? value : fail(path, 'is a number that is not finite')
+        if (typeof value !== 'object') return fail(path, `is ${typeof value === 'undefined' ? 'undefined' : 'a ' + typeof value}`)
+        if (depth >= MAX_VALUE_DEPTH) return fail(path, `is nested deeper than ${MAX_VALUE_DEPTH} levels, or has a cycle`)
+        if (ArrayIsArray(value)) {
+            const length = ReflectGetOwnPropertyDescriptor(value, 'length')
+            if (length === undefined || typeof length.value !== 'number') return fail(path, 'is not a plain object or an array')
+            const list = nullList()
+            for (let i = 0; i < length.value && fault === null; i++) {
+                const at = `${path}[${i}]`
+                const descriptor = ReflectGetOwnPropertyDescriptor(value, i)
+                if (descriptor === undefined) return fail(at, 'is a hole')
+                if (ReflectGetOwnPropertyDescriptor(descriptor, 'value') === undefined) return fail(at, 'is an accessor')
+                append(list, copy(descriptor.value, at, depth + 1))
+            }
+            return list
+        }
+        if (!isPlainObject(value)) return fail(path, 'is not a plain object or an array')
+        const object = { __proto__: null }
+        const keys = ReflectOwnKeys(value)
+        for (let i = 0; i < keys.length && fault === null; i++) {
+            if (typeof keys[i] !== 'string') continue
+            const descriptor = ReflectGetOwnPropertyDescriptor(value, keys[i])
+            // JSON leaves out a key that is not enumerable.
+            if (descriptor === undefined || descriptor.enumerable !== true) continue
+            const at = `${path}.${keys[i]}`
+            if (ReflectGetOwnPropertyDescriptor(descriptor, 'value') === undefined) return fail(at, 'is an accessor')
+            defineValue(object, keys[i], copy(descriptor.value, at, depth + 1))
+        }
+        return object
+    }
+    const value = copy(root, '$', 0)
+    return { __proto__: null, value: fault === null ? value : null, fault }
+}
+
+/**
+ * `registries.provide(name, value)` (part 3c-1): at the load only. A function is a function entry; any other value is a
+ * data entry, sent as the JSON text of its copy (`registryCopy`), or with the fault of the copy. Rust checks the name
+ * against the catalogue and the value against its registry, and names the position of the call in a refusal.
+ */
+export const registries = ObjectFreeze({
+    provide(name, value) {
+        if (typeof value === 'function') {
+            register('registry', 'registries.provide', null, null, null, null, value, name)
+            return
+        }
+        const copied = registryCopy(value)
+        const fault = copied.fault === null ? null : cutUtf8(`${copied.fault.path}: ${copied.fault.why}`, MAX_FAULT_BYTES)
+        const text = copied.fault === null ? JSONStringify(copied.value) : null
+        register('registry', 'registries.provide', null, null, null, null, null, name, fault, text)
+    },
+})
+
 /**
  * A boolean option of a route as Rust reads it: null when it is not given, 1 or 0, NaN for another value. The key is an
  * own data property only (`ownOption`), so `Object.prototype.public = true` is no option.

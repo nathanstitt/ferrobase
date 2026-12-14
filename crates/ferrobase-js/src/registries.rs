@@ -10,6 +10,8 @@ use std::time::Duration;
 
 use serde_json::Value;
 
+use crate::Pool;
+
 /// The longest registry name, in bytes.
 pub const MAX_REGISTRY_NAME_BYTES: usize = 64;
 
@@ -144,6 +146,53 @@ impl Catalogue {
     #[must_use]
     pub fn decls(&self) -> &[RegistryDecl] {
         &self.decls
+    }
+}
+
+/// Why a consumer's request of a registry is refused: a fault of the consumer's code, not of the app (ruling 14).
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum RegistryError {
+    /// The catalogue has no registry of the name.
+    #[error("the catalogue has no registry `{0}`")]
+    Unknown(String),
+    /// A data registry was called, or a function registry was read as data.
+    #[error("the registry `{0}` has the other form: read data with registry_data, call a function with call_registry")]
+    Form(String),
+}
+
+impl RegistryError {
+    /// The stable code: `unknown_registry` or `registry_form`.
+    #[must_use]
+    pub fn code(&self) -> &'static str {
+        match self {
+            RegistryError::Unknown(_) => "unknown_registry",
+            RegistryError::Form(_) => "registry_form",
+        }
+    }
+}
+
+impl Pool {
+    /// The declaration of `name`.
+    pub(crate) fn registry_decl(&self, name: &str) -> Result<RegistryDecl, RegistryError> {
+        self.catalogue().find(name).copied().ok_or_else(|| RegistryError::Unknown(name.to_string()))
+    }
+
+    /// The values of the data entries of the registry `name` in the current generation, in registration order; an empty
+    /// list when the bundle gives none. A consumer reads them again after each change of `Pool::swapped` (ruling 8).
+    ///
+    /// # Errors
+    ///
+    /// `RegistryError::Unknown` when the catalogue has no `name`; `RegistryError::Form` for a function registry.
+    pub fn registry_data(&self, name: &str) -> Result<Vec<Value>, RegistryError> {
+        if self.registry_decl(name)?.form != RegistryForm::Data {
+            return Err(RegistryError::Form(name.to_string()));
+        }
+        let registrations = self.registrations();
+        Ok(registrations
+            .registries
+            .get(name)
+            .map(|entries| entries.iter().filter_map(|entry| entry.value.clone()).collect())
+            .unwrap_or_default())
     }
 }
 

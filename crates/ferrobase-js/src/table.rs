@@ -2,8 +2,11 @@
 use std::collections::BTreeMap;
 
 use ferrobase_data::{CollectionName, HookTable, Operation, Schema};
+use serde_json::Value;
 
+use crate::error::RegistryRefusal;
 use crate::error::escape_control;
+use crate::registries::{Cardinality, Catalogue, MAX_REGISTRY_NAME_BYTES, MAX_REGISTRY_VALUE_BYTES, RegistryDecl, RegistryForm};
 use crate::routes::{MAX_ROUTE_PATH_BYTES, RouteEntry, RouteMethod, RoutePattern, RouteTable};
 use crate::{CronSpec, LoadError, StackMap};
 
@@ -68,6 +71,9 @@ pub enum RegistrationKind {
     /// The `up` or the `down` of a data step of a migration, which the entry of the build registers with the hidden
     /// function `__registerMigrationStep` (`job` is `<package>/<file stem>`; `operation` is `up` or `down`).
     MigrationStep,
+    /// `registries.provide` (part 3c-1): `name` is the registry; a data entry has the JSON text of its value in `payload`
+    /// and the fault that the JS half found in `spec`; a function entry has `function` true.
+    Registry,
 }
 
 impl RegistrationKind {
@@ -83,6 +89,7 @@ impl RegistrationKind {
             "after" => Some(RegistrationKind::After),
             "job" => Some(RegistrationKind::Job),
             "cron" => Some(RegistrationKind::Cron),
+            "registry" => Some(RegistrationKind::Registry),
             _ => None,
         }
     }
@@ -100,6 +107,7 @@ impl RegistrationKind {
             // A message of a route names its method (`routes.get`).
             RegistrationKind::Route => "routes",
             RegistrationKind::MigrationStep => "migration step",
+            RegistrationKind::Registry => "registries.provide",
         }
     }
 
@@ -166,6 +174,8 @@ pub struct Registration {
     pub cron: Option<CronEntry>,
     /// The route of a `routes.*` call.
     pub route: Option<RouteEntry>,
+    /// The registry of a `registries.provide` call.
+    pub registry: Option<String>,
     /// For a migration step: true for its `down`, false for its `up`. The key `<package>/<file stem>` is `job`.
     pub step_down: bool,
     /// The index of the function in the runtime: the order of the call in the load.
@@ -190,6 +200,15 @@ pub struct CronEntry {
     pub payload: String,
 }
 
+/// One entry of a registry, as the bundle gave it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RegistryEntry {
+    /// The index of the registration in `Registrations::all`: the order of the call in the load.
+    pub index: usize,
+    /// The checked value of a data entry; `None` for a function entry.
+    pub value: Option<serde_json::Value>,
+}
+
 /// The registration table of a bundle, checked against the schema.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Registrations {
@@ -205,6 +224,8 @@ pub struct Registrations {
     pub cron: BTreeMap<String, CronEntry>,
     /// The data steps of migrations, by `<package>/<file stem>`: the index of the `up` and of the `down` (when it has one).
     pub migration_steps: BTreeMap<String, (usize, Option<usize>)>,
+    /// The entries of each registry, in the order of the calls.
+    pub registries: BTreeMap<String, Vec<RegistryEntry>>,
 }
 
 impl Registrations {
@@ -228,6 +249,21 @@ impl Registrations {
     ///
     /// As for `check`.
     pub fn check_mapped(raw: Vec<RawRegistration>, schema: &Schema, map: Option<&StackMap>) -> Result<Registrations, LoadError> {
+        Registrations::check_with(raw, schema, map, &Catalogue::empty())
+    }
+
+    /// As `check_mapped`, with the registries of `catalogue`: each `registries.provide` names a registry of it, a registry
+    /// of cardinality `One` gets one entry at most, and each data value passes the check of its registry.
+    ///
+    /// # Errors
+    ///
+    /// As for `check`, and `LoadError::Registry` for a refused entry.
+    pub fn check_with(
+        raw: Vec<RawRegistration>,
+        schema: &Schema,
+        map: Option<&StackMap>,
+        catalogue: &Catalogue,
+    ) -> Result<Registrations, LoadError> {
         // A position is escaped already; a mapped one (a path of the map) is escaped here, one time.
         let raw = raw.into_iter().map(|registration| match map.map(|map| map.map_position(&registration.position)) {
             Some(mapped) if mapped != registration.position => {
@@ -242,10 +278,16 @@ impl Registrations {
             jobs: BTreeMap::new(),
             cron: BTreeMap::new(),
             migration_steps: BTreeMap::new(),
+            registries: BTreeMap::new(),
         };
         for (index, registration) in raw.into_iter().enumerate() {
-            let checked = check_one(registration, index, schema)?;
-            table.add(checked)?;
+            if registration.kind == RegistrationKind::Registry {
+                let (checked, value) = check_registry(registration, index, catalogue)?;
+                table.add_registry(checked, value, catalogue)?;
+            } else {
+                let checked = check_one(registration, index, schema)?;
+                table.add(checked)?;
+            }
         }
         table.check_cron_jobs()?;
         if let Some((key, _)) = table.migration_steps.iter().find(|(_, (up, _))| *up == usize::MAX) {
@@ -270,6 +312,25 @@ impl Registrations {
                 ));
             }
         }
+        Ok(())
+    }
+
+    /// Adds a checked entry of a registry, in the order of the calls. A second entry of a registry of one is refused.
+    fn add_registry(&mut self, registration: Registration, value: Option<Value>, catalogue: &Catalogue) -> Result<(), LoadError> {
+        let Some(name) = registration.registry.clone() else {
+            return Err(refuse("registries.provide: the registration is not complete".to_string(), &registration.position));
+        };
+        let one = catalogue.find(&name).is_some_and(|decl| decl.cardinality == Cardinality::One);
+        let entries = self.registries.entry(name.clone()).or_default();
+        if one && !entries.is_empty() {
+            return Err(registry_refusal(
+                RegistryRefusal::Conflict,
+                format!("registries.provide: the registry `{name}` takes one entry, and the bundle gives a second one"),
+                &registration.position,
+            ));
+        }
+        entries.push(RegistryEntry { index: registration.index, value });
+        self.all.push(registration);
         Ok(())
     }
 
@@ -336,9 +397,71 @@ fn refuse(message: String, position: &str) -> LoadError {
     LoadError::Registration { message, position: position.to_string() }
 }
 
+/// The error of a refused `registries.provide` call. `position` is escaped already, and each text of server code in
+/// `message` is escaped (`shown`).
+fn registry_refusal(refusal: RegistryRefusal, message: String, position: &str) -> LoadError {
+    LoadError::Registry { refusal, message, position: position.to_string() }
+}
+
 /// A text of server code for a message: its control characters escaped.
 fn shown(text: &str) -> String {
     escape_control(text, usize::MAX)
+}
+
+/// The checks of a `registries.provide` call, in the order of its arguments: the name, then the value. A name of the
+/// catalogue is valid already; a name that is not in it is escaped in the message.
+fn check_registry(raw: RawRegistration, index: usize, catalogue: &Catalogue) -> Result<(Registration, Option<Value>), LoadError> {
+    let function = RegistrationKind::Registry.function_name();
+    let unknown = |message: String| registry_refusal(RegistryRefusal::Unknown, message, &raw.position);
+    let name = match (raw.too_long, &raw.name) {
+        (Some("name"), _) => return Err(unknown(format!("{function}: the registry name is longer than {MAX_REGISTRY_NAME_BYTES} bytes"))),
+        (_, Some(name)) => name.clone(),
+        (_, None) => return Err(unknown(format!("{function}: the registry name is not a text"))),
+    };
+    let Some(decl) = catalogue.find(&name) else {
+        return Err(unknown(format!("{function}: the core declares no registry `{}`", shown(&name))));
+    };
+    let refused = |why: String| {
+        registry_refusal(RegistryRefusal::Value, format!("{function}: the value of the registry `{name}` {why}"), &raw.position)
+    };
+    let value = match decl.form {
+        RegistryForm::Function if raw.function => None,
+        RegistryForm::Function => return Err(refused("is not a function: the registry takes a function".to_string())),
+        RegistryForm::Data if raw.function => return Err(refused("is a function: the registry takes data".to_string())),
+        RegistryForm::Data => Some(data_value(&raw, decl).map_err(refused)?),
+    };
+    let checked = Registration {
+        kind: RegistrationKind::Registry,
+        collection: None,
+        operation: None,
+        job: None,
+        attempts: None,
+        cron: None,
+        route: None,
+        registry: Some(name),
+        step_down: false,
+        index,
+        position: raw.position.clone(),
+    };
+    Ok((checked, value))
+}
+
+/// The value of a data entry: its JSON text, parsed again (Rust trusts no text of the JS half) and checked.
+fn data_value(raw: &RawRegistration, decl: &RegistryDecl) -> Result<Value, String> {
+    match raw.too_long {
+        Some("payload") => return Err(format!("is longer than {MAX_REGISTRY_VALUE_BYTES} bytes of JSON")),
+        Some(_) => return Err("is not JSON".to_string()),
+        None => {}
+    }
+    if let Some(fault) = &raw.spec {
+        return Err(format!("is not JSON: {}", shown(fault)));
+    }
+    let Some(text) = &raw.payload else {
+        return Err("is not JSON".to_string());
+    };
+    let value: Value = serde_json::from_str(text).map_err(|_| "is not JSON".to_string())?;
+    (decl.check)(&value).map_err(|fault| format!("is not valid at `{}`: {}", shown(&fault.path), shown(&fault.why)))?;
+    Ok(value)
 }
 
 /// True when `name` matches `[a-z][a-z0-9_.:-]*` and has at most `MAX_JOB_NAME_BYTES`.
@@ -365,6 +488,7 @@ fn check_one(raw: RawRegistration, index: usize, schema: &Schema) -> Result<Regi
         attempts: None,
         cron: None,
         route: None,
+        registry: None,
         step_down: false,
         index,
         position,

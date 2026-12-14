@@ -227,6 +227,8 @@ impl ServerCodeSettings {
             // The guards read `guard` (one op) and `transaction` (one batch).
             guard_limits: self.hooks(),
             egress: self.egress(),
+            // A Rust package of the server adds its declarations here later; the core declares none.
+            registries: ferrobase_js::Catalogue::empty(),
         }
     }
 

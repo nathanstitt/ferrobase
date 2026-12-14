@@ -20,6 +20,7 @@ use crate::lease::{Lease, NoRuntime};
 use crate::mail::AppMail;
 use crate::push::AppPush;
 use crate::queue::{Changes, Grant, Kind, Queue};
+use crate::registries::Catalogue;
 use crate::shared::{self, ThreadStart, Threads};
 #[cfg(feature = "test-support")]
 use crate::shared::{CallError, SharedTestCounts, TopCall};
@@ -76,6 +77,8 @@ pub struct PoolSettings {
     pub guard_limits: HookLimits,
     /// The limits of `fetch`: the open ranges, the fetches of one call, the connections of the process.
     pub egress: EgressSettings,
+    /// The registries that the embedder declares (part 3c-1). Empty by default: the core declares none.
+    pub registries: Catalogue,
 }
 
 impl Default for PoolSettings {
@@ -100,6 +103,7 @@ impl Default for PoolSettings {
             route_calls: 1,
             guard_limits: HookLimits::default(),
             egress: EgressSettings::default(),
+            registries: Catalogue::empty(),
         };
         settings.after_calls = settings.half_of_the_places();
         settings.route_calls = settings.half_of_the_places();
@@ -483,7 +487,7 @@ fn load(
     if tables.iter().any(|raw| !same_table(raw, &table)) {
         return Err(LoadError::RegistrationDiffers.into());
     }
-    let mut checked = Registrations::check_mapped(table.clone(), schema, stacks.as_deref())?;
+    let mut checked = Registrations::check_with(table.clone(), schema, stacks.as_deref(), &settings.registries)?;
     checked.routes.set_generation(number);
     let registrations = Arc::new(checked);
     if let Some(refusal) = sessions_refusal(settings, &registrations) {
@@ -498,7 +502,10 @@ fn load(
 /// each write with hooks of such a call would get `server_busy` at once. 0 server sessions is allowed for a bundle
 /// with neither.
 fn sessions_refusal(settings: &PoolSettings, registrations: &Registrations) -> Option<String> {
-    let needs = !registrations.jobs.is_empty() || !registrations.hooks.after.is_empty();
+    // A function entry of a registry writes with `ctx.db`, as a job step does.
+    let needs = !registrations.jobs.is_empty()
+        || !registrations.hooks.after.is_empty()
+        || registrations.registries.values().flatten().any(|entry| entry.value.is_none());
     (needs && settings.server_sessions == 0).then(|| {
         format!(
             "server_sessions is 0 (--server-sessions; the default is 0 with --write-runtimes 1, now {}), and the bundle has jobs or after hooks, whose writes with hooks need a server session: raise --write-runtimes to 2 or more, or give --server-sessions above 0",
@@ -708,6 +715,11 @@ impl Pool {
     /// The number of the current generation.
     pub(crate) fn current_generation(&self) -> u64 {
         self.shared.current().number
+    }
+
+    /// The registries of the pool (`PoolSettings::registries`).
+    pub(crate) fn catalogue(&self) -> &Catalogue {
+        &self.settings.registries
     }
 
     /// A receiver that changes after each swap, with the number of the new generation. A registration table that a

@@ -497,7 +497,9 @@ fn the_pool_settings_come_from_the_server_code_settings() {
         route_calls,
         guard_limits,
         egress,
+        registries,
     } = pool;
+    assert!(registries.decls().is_empty());
     assert_eq!(write_runtimes, 3);
     assert_eq!(shared_threads, 2);
     assert_eq!(runtime, RuntimeSettings { memory_bytes: 5 * MIB, load_limit: ms(13) });
