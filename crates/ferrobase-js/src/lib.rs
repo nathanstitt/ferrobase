@@ -71,7 +71,9 @@ pub use pool::OutgoingEvent;
 pub use pool::{Pool, PoolCounts, PoolError, PoolSettings, RouteHold, SessionFor, WAIT_GUARD, default_server_sessions};
 pub use pure::{MAX_RESULT_BYTES, evaluate_pure};
 pub use queue::QUEUE_FULL_LOG_PERIOD;
-pub use registries::{Cardinality, Catalogue, CatalogueError, RegistryDecl, RegistryError, RegistryForm, ValueCheck, ValueFault};
+pub use registries::{
+    Cardinality, Catalogue, CatalogueError, EntryOutcome, RegistryDecl, RegistryError, RegistryForm, ValueCheck, ValueFault,
+};
 pub use route_call::{
     BodyEnd, CallerCheck, CallerGone, Recheck, RouteBody, RouteChannels, RouteIdentity, RouteLimits, RouteRequest, RouteResponse,
     RouteResponseBody, RouteScopes,

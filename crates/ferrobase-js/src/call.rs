@@ -53,6 +53,11 @@ pub enum CallTarget {
         /// The index of the registration.
         index: usize,
     },
+    /// A function entry of a registry.
+    Registry {
+        /// The index of the registration.
+        index: usize,
+    },
     /// The `up` or the `down` of a data step of a migration.
     MigrationStep {
         /// The index of the registration.
@@ -70,6 +75,7 @@ impl CallTarget {
             CallTarget::After { index } => ("after", index),
             CallTarget::Job { index } => ("job", index),
             CallTarget::Route { index } => ("route", index),
+            CallTarget::Registry { index } => ("registry", index),
             CallTarget::MigrationStep { index } => ("migrationStep", index),
         }
     }

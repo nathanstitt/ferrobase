@@ -1475,6 +1475,21 @@ function dbFor(kind) {
 }
 
 /**
+ * A function entry of a registry (part 3c-1, ruling 11): `run(input, ctx)`. `ctx.db` is the global `db` (full
+ * authority); `ctx.as` is `db.as(ctx.user)` when the server gave a user, else null. The result goes to Rust in a wrapper
+ * that this module makes (ruling 10): `{ value }`, the copy of `registryCopy`, or `{ fault }` when the value is not JSON.
+ * `undefined` is `null`.
+ */
+async function runRegistry(entry, context) {
+    const user = context.user
+    const ctx = ObjectFreeze({ registry: context.registry, entry: context.entry, user, db, as: user === null ? null : db.as(user) })
+    const value = await entry.run(context.input, ctx)
+    const copied = registryCopy(value === undefined ? null : value)
+    const answer = copied.fault === null ? { __proto__: null, value: copied.value } : { __proto__: null, fault: copied.fault }
+    return { __proto__: null, result: JSONStringify(answer), record: null }
+}
+
+/**
  * The entry function of the calls. Rust calls it with the kind and the index of the registration and the context
  * object as JSON text; its promise gives the JSON text of the result (`null` for `undefined`), and for a create or
  * update `before` hook the JSON text of the record after the call. The function of the registration runs at once, so
@@ -1502,6 +1517,7 @@ async function runCall(kind, index, input) {
     // A route has its own context (`ctx.db` acts for the caller; `ctx.admin.db` has full authority) and answers with a
     // `Response`: `web/route.js`. The module's `db` has no place in it, so `dbFor('route')` gives an object that throws.
     if (kind === 'route') return runRoute(entry, context)
+    if (kind === 'registry') return runRegistry(entry, context)
     if (kind === 'migrationStep') {
         // A data step has `sql` only: no record API (it checks the current schema, which the migration does not have yet),
         // no `db`, no `kv`, no `jobs.enqueue`.

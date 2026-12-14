@@ -8,9 +8,10 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use serde_json::Value;
+use ferrobase_data::{Origin, User};
+use serde_json::{Value, json};
 
-use crate::Pool;
+use crate::{CallError, Class, Place, Pool, TopCall, TopTarget};
 
 /// The longest registry name, in bytes.
 pub const MAX_REGISTRY_NAME_BYTES: usize = 64;
@@ -194,6 +195,149 @@ impl Pool {
             .map(|entries| entries.iter().filter_map(|entry| entry.value.clone()).collect())
             .unwrap_or_default())
     }
+}
+
+/// The outcome of one function entry of a registry (spec 6.4).
+#[derive(Debug, Clone, PartialEq)]
+pub enum EntryOutcome {
+    /// The result, checked against the declaration.
+    Answered(Value),
+    /// The entry found no place in `PoolSettings::registry_wait` (`server_busy`).
+    Busy,
+    /// The result is not JSON, is too large, or fails the check of the declaration (`registry_result_invalid`).
+    Invalid(ValueFault),
+    /// The call failed: a throw, a limit, the memory limit, the end of its thread (`registry_entry_failed`).
+    Failed(CallError),
+}
+
+impl EntryOutcome {
+    /// The code of a failed entry; `None` for an answer.
+    #[must_use]
+    pub fn code(&self) -> Option<&'static str> {
+        match self {
+            EntryOutcome::Answered(_) => None,
+            EntryOutcome::Busy => Some("server_busy"),
+            EntryOutcome::Invalid(_) => Some("registry_result_invalid"),
+            EntryOutcome::Failed(_) => Some("registry_entry_failed"),
+        }
+    }
+}
+
+/// One function entry to call.
+struct EntryCall<'a> {
+    decl: &'a RegistryDecl,
+    /// The place of the entry among the entries of its registry, from 0.
+    entry: usize,
+    /// The index of the registration.
+    index: usize,
+    generation: u64,
+    input: &'a Value,
+    caller: Option<&'a User>,
+    limit: Duration,
+}
+
+impl Pool {
+    /// Calls each function entry of the registry `name`, one after the other in registration order (ruling 7), with
+    /// `input` and the user that the server acts for (`None` for none). Each entry waits at most `registry_wait` for a
+    /// place of `Class::Registry`, runs with the limit of the declaration, and gives one outcome; a failed entry does not
+    /// stop the others. The call holds the generation that is current at its start, and each entry runs on it.
+    ///
+    /// # Errors
+    ///
+    /// `RegistryError::Unknown` when the catalogue has no `name`; `RegistryError::Form` for a data registry.
+    pub async fn call_registry(
+        self: &Arc<Self>,
+        name: &str,
+        input: &Value,
+        caller: Option<&User>,
+    ) -> Result<Vec<EntryOutcome>, RegistryError> {
+        let decl = self.registry_decl(name)?;
+        if decl.form != RegistryForm::Function {
+            return Err(RegistryError::Form(name.to_string()));
+        }
+        let hold = self.hold_current();
+        let generation = hold.generation();
+        let indices: Vec<usize> = hold
+            .registrations()
+            .registries
+            .get(name)
+            .map(|entries| entries.iter().filter(|entry| entry.value.is_none()).map(|entry| entry.index).collect())
+            .unwrap_or_default();
+        let limit = decl.limit;
+        let mut outcomes = Vec::with_capacity(indices.len());
+        for (entry, index) in indices.into_iter().enumerate() {
+            outcomes.push(self.call_entry(EntryCall { decl: &decl, entry, index, generation, input, caller, limit }).await);
+        }
+        drop(hold);
+        Ok(outcomes)
+    }
+
+    /// Waits for a place of `Class::Registry` on the generation `generation`: at most `registry_wait`; with a held timer
+    /// (a test) with no bound.
+    async fn registry_place(self: &Arc<Self>, generation: u64) -> Option<Place> {
+        let wait = self.registry_wait();
+        let place = self.place_in(Class::Registry, generation);
+        if wait.is_zero() {
+            return tokio::time::timeout(Duration::ZERO, place).await.ok().flatten();
+        }
+        if self.timer_is_held() {
+            return place.await;
+        }
+        tokio::time::timeout(wait, place).await.ok().flatten()
+    }
+
+    /// Runs one function entry and reads its result.
+    async fn call_entry(self: &Arc<Self>, call: EntryCall<'_>) -> EntryOutcome {
+        let Some(place) = self.registry_place(call.generation).await else {
+            return EntryOutcome::Busy;
+        };
+        let input = json!({
+            "input": call.input,
+            "registry": call.decl.name,
+            "entry": call.entry,
+            "user": call.caller.map(crate::lease::user_value),
+        });
+        let top = TopCall {
+            target: TopTarget::Registry { name: call.decl.name.to_string(), index: call.index },
+            input: input.to_string(),
+            origin: Origin { request_id: String::new(), caller: call.caller.cloned(), depth: 0, chain: Vec::new(), mark: None },
+            limit: call.limit,
+            job: None,
+            route: None,
+        };
+        match place.run(top).await {
+            Ok(text) => match read_result(&text, call.decl) {
+                Ok(value) => EntryOutcome::Answered(value),
+                Err(fault) => EntryOutcome::Invalid(fault),
+            },
+            Err(error) => EntryOutcome::Failed(error),
+        }
+    }
+}
+
+/// The value of the result text of a function entry: the wrapper of the JS half (`{"value": …}` or
+/// `{"fault": {"path", "why"}}`), read as untrusted JSON, then the check of the declaration (ruling 10).
+fn read_result(text: &str, decl: &RegistryDecl) -> Result<Value, ValueFault> {
+    if text.len() > MAX_REGISTRY_RESULT_BYTES {
+        return Err(ValueFault::new("$", format!("is longer than {MAX_REGISTRY_RESULT_BYTES} bytes of JSON")));
+    }
+    let not_ours = || ValueFault::new("$", "is not a result of the module");
+    let wrapper: Value = serde_json::from_str(text).map_err(|_| not_ours())?;
+    let Some(object) = wrapper.as_object().filter(|object| object.len() == 1) else {
+        return Err(not_ours());
+    };
+    if let Some(fault) = object.get("fault") {
+        let text = |key: &str| fault.get(key).and_then(Value::as_str).map(str::to_string);
+        return Err(match (text("path"), text("why")) {
+            (Some(path), Some(why)) => ValueFault { path, why },
+            _ => not_ours(),
+        });
+    }
+    let Some(value) = object.get("value") else {
+        return Err(not_ours());
+    };
+    (decl.check)(value)?;
+    Ok(value.clone())
 }
 
 /// True when `name` matches `[a-z][a-z0-9]*(\.[a-z][a-z0-9]*)*` and has at most [`MAX_REGISTRY_NAME_BYTES`].

@@ -73,6 +73,11 @@ pub struct PoolSettings {
     pub after_calls: usize,
     /// The route calls at one time: half of the places of the shared threads, at least 1.
     pub route_calls: usize,
+    /// The registry calls at one time: a quarter of the places of the shared threads, at least 1. Route calls and registry
+    /// calls together hold at most `route_calls`, so `after` runs keep the other half.
+    pub registry_calls: usize,
+    /// The longest wait of one function entry for a place: 5 s; then the entry is `EntryOutcome::Busy`.
+    pub registry_wait: Duration,
     /// `guard` is the limit of the guards of one op; `transaction` is the limit of the guards of one batch.
     pub guard_limits: HookLimits,
     /// The limits of `fetch`: the open ranges, the fetches of one call, the connections of the process.
@@ -101,12 +106,15 @@ impl Default for PoolSettings {
             after_backlog: 10_000,
             after_calls: 1,
             route_calls: 1,
+            registry_calls: 1,
+            registry_wait: Duration::from_secs(5),
             guard_limits: HookLimits::default(),
             egress: EgressSettings::default(),
             registries: Catalogue::empty(),
         };
         settings.after_calls = settings.half_of_the_places();
         settings.route_calls = settings.half_of_the_places();
+        settings.registry_calls = settings.quarter_of_the_places();
         settings
     }
 }
@@ -116,6 +124,12 @@ impl PoolSettings {
     #[must_use]
     pub fn stream_route_calls(&self) -> usize {
         (self.route_calls / 4).max(1)
+    }
+
+    /// The registry calls at one time by default: a quarter of the places of the shared threads, at least 1.
+    #[must_use]
+    pub fn quarter_of_the_places(&self) -> usize {
+        (self.shared_threads.saturating_mul(self.places_of_a_thread()) / 4).max(1)
     }
 
     /// Half of the places of the shared threads, at least 1: the default of `after_calls` and of `route_calls`.
@@ -147,6 +161,9 @@ impl PoolSettings {
         }
         if self.egress.per_call == 0 || self.egress.connections == 0 {
             return Some("fetch_calls and fetch_connections must be above 0: no fetch could ever start".to_string());
+        }
+        if self.registry_calls == 0 {
+            return Some("registry_calls is 0: no function entry of a registry could ever get a place".to_string());
         }
         if self.shared_threads > 0 && self.places_of_a_thread() == 0 {
             return Some(format!(
@@ -262,6 +279,11 @@ impl RouteHold {
     #[must_use]
     pub fn generation(&self) -> u64 {
         self.generation.number
+    }
+
+    /// The table of the held generation.
+    pub(crate) fn registrations(&self) -> Arc<Registrations> {
+        self.generation.registrations.clone()
     }
 }
 
@@ -586,7 +608,7 @@ impl Pool {
                 shared_threads,
                 &generation,
                 settings.places_of_a_thread(),
-                (settings.after_calls, settings.route_calls, settings.stream_route_calls()),
+                (settings.after_calls, settings.route_calls, settings.stream_route_calls(), settings.registry_calls),
                 shared_start(&settings),
             ),
             generations: Mutex::new(vec![Arc::downgrade(&generation)]),
@@ -1130,15 +1152,7 @@ impl Pool {
     /// threads that the call needs.
     #[must_use]
     pub fn find_route(&self, method: &str, path: &str) -> RouteLookup {
-        // The hold is counted under the lock of the current generation: a swap cannot install a new one between the read
-        // and the count, so it sees the hold (`Shared::release` reads the count after a swap).
-        let generation = {
-            let current = self.shared.current_locked();
-            let generation = current.clone();
-            Shared::hold(&generation);
-            generation
-        };
-        let hold = Arc::new(RouteHold { shared: self.shared.clone(), generation });
+        let hold = Arc::new(self.hold_current());
         match hold.generation.registrations.routes.find(method, path) {
             RouteLookup::Found(mut found) => {
                 found.hold = Some(hold);
@@ -1146,6 +1160,25 @@ impl Pool {
             }
             other => other,
         }
+    }
+
+    /// A hold on the current generation, taken under the lock of the current generation (as `find_route` takes it): until
+    /// its drop, the threads of the generation stay, also after a swap. The hold is counted under that lock: a swap cannot
+    /// install a new generation between the read and the count, so it sees the hold (`Shared::release` reads the count
+    /// after a swap).
+    pub(crate) fn hold_current(&self) -> RouteHold {
+        let generation = {
+            let current = self.shared.current_locked();
+            let generation = current.clone();
+            Shared::hold(&generation);
+            generation
+        };
+        RouteHold { shared: self.shared.clone(), generation }
+    }
+
+    /// The longest wait of a function entry for a place (`PoolSettings::registry_wait`).
+    pub(crate) fn registry_wait(&self) -> Duration {
+        self.settings.registry_wait
     }
 
     /// Waits for a place of `class` on a thread of the generation `generation`, old or current. `None` when the pool

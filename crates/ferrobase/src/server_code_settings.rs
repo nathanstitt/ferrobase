@@ -209,7 +209,7 @@ impl ServerCodeSettings {
     /// The settings of the pool.
     #[must_use]
     pub fn pool(&self) -> PoolSettings {
-        PoolSettings {
+        let mut pool = PoolSettings {
             write_runtimes: self.write_runtimes,
             shared_threads: self.shared_threads,
             runtime: RuntimeSettings { memory_bytes: self.runtime_memory_mb.saturating_mul(MIB), load_limit: self.runtime_load_limit },
@@ -224,12 +224,17 @@ impl ServerCodeSettings {
             after_backlog: self.after_hook_backlog,
             after_calls: self.after_hook_concurrency,
             route_calls: self.route_calls,
+            // Set below from the places of the threads (ruling 6).
+            registry_calls: 1,
+            registry_wait: Duration::from_secs(5),
             // The guards read `guard` (one op) and `transaction` (one batch).
             guard_limits: self.hooks(),
             egress: self.egress(),
             // A Rust package of the server adds its declarations here later; the core declares none.
             registries: ferrobase_js::Catalogue::empty(),
-        }
+        };
+        pool.registry_calls = pool.quarter_of_the_places();
+        pool
     }
 
     /// The limits of the HTTP side of routes.
