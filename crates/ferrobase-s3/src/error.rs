@@ -28,6 +28,9 @@ pub enum S3Error {
     /// The service answered with something that the store cannot use.
     #[error("the S3 service gave an answer that the store cannot use")]
     BadAnswer,
+    /// A call had an argument that breaks its rule (a name, a start, a count, a temp file that is gone). Nothing was sent.
+    #[error("a call of the S3 store had an argument that is not valid")]
+    BadArgument,
     /// The object does not exist.
     #[error("the S3 object does not exist")]
     NotFound,

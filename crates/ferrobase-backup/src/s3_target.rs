@@ -3,10 +3,18 @@
 //!
 //! Each object is sealed with the name it is stored under as associated data (`<set id>/<file>` for a file of a set,
 //! `blob/<hash>` for a blob), so an object that was moved or renamed does not open. The name of a pool object is
-//! [`BackupKey::pool_name`] of the content hash (never the hash itself), so the owner of the bucket cannot test for a known
-//! file; the names map back to hashes only through the `blobs.txt` of a set, which is sealed. The seal of a set is the
-//! one plain object. A file is sealed through a private temp file (no whole file in memory), and each temp file goes on
-//! every path.
+//! [`BackupKey::pool_name`] of the content hash (never the hash itself), so the owner of the bucket cannot test a content
+//! hash against the names; the names map back to hashes only through the `blobs.txt` of a set, which is sealed. The seal
+//! of a set is the one plain object. A file is sealed through a private temp file (no whole file in memory), and each temp
+//! file goes on every path.
+//!
+//! What the owner of the bucket still sees: the exact size of each object (the sealed size is the plain size plus 40
+//! bytes and 16 bytes for each 64 KiB chunk, so a file of a distinctive size can be guessed), the number of blobs, the
+//! size of the database of each set, and the time and kind of each set (a set id is plain). No padding is added. The
+//! README of the backups (Task 12) says so.
+//!
+//! Each target has its own spool below `work`: `work/<id>/`, with the lock file `work/<id>.lock` that the target holds for
+//! its life. A target removes only its own spool, and the spools whose lock nobody holds (the owner is gone).
 
 use crate::manifest::{MANIFEST_MAX_BYTES, SetId, is_lower_hex};
 use crate::sealed::{CHUNK, HEADER_LEN, TAG_LEN, open_file, seal_file};
@@ -15,16 +23,21 @@ use crate::{BackupError, BackupKey};
 use data_encoding::HEXLOWER;
 use ferrobase_data::files::{BlobStream, LocalBlobs, TempBlob};
 use ferrobase_s3::{ObjectName, S3Blobs, S3Config, S3Error, S3Limits, S3Secret};
+use nix::fcntl::OFlag;
 use std::collections::BTreeMap;
-use std::fs::DirBuilder;
+use std::fs::{DirBuilder, File, OpenOptions, TryLockError};
 use std::io::ErrorKind;
-use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
+use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::io::AsyncWriteExt as _;
 
 /// The most keys of one list page of S3.
 const LIST_PAGE: usize = 1_000;
+/// The length of the id of a spool: 12 random bytes in hex.
+const SPOOL_ID_LEN: usize = 24;
+/// The most list pages that `sets` follows (1 000 keys each): a service that lists for ever ends in an error.
+pub const SETS_MAX_PAGES: usize = 100;
 /// The most bytes of the plain seal text that this target reads.
 const SEAL_READ_MAX: u64 = 128;
 
@@ -37,10 +50,22 @@ struct Inner {
     objects: S3Blobs,
     pool: S3Blobs,
     key: Arc<BackupKey>,
-    /// Temp files of sealed and downloaded objects: made 0700 and emptied by `new`.
+    /// Temp files of sealed and downloaded objects, in the spool of this target.
     spool: LocalBlobs,
-    work: PathBuf,
+    /// The directory of this target below `work` (its spool and the work files of its sets).
+    dir: PathBuf,
+    lock_path: PathBuf,
     describe: String,
+    // Held while the target lives: the lock goes with the file. A lock that nobody holds marks a spool of a dead owner.
+    _lock: File,
+}
+
+impl Drop for Inner {
+    fn drop(&mut self) {
+        // The spool is ours. A failure leaves a stale spool, which the next target removes (its lock is free then).
+        let _ = std::fs::remove_dir_all(&self.dir);
+        let _ = std::fs::remove_file(&self.lock_path);
+    }
 }
 
 impl std::fmt::Debug for S3Target {
@@ -61,6 +86,7 @@ fn s3_error(error: S3Error) -> BackupError {
         S3Error::Body => ("body", None),
         S3Error::Busy => ("busy", None),
         S3Error::BadAnswer => ("bad_answer", None),
+        S3Error::BadArgument => ("bad_argument", None),
         S3Error::NotFound => ("not_found", None),
     };
     BackupError::S3 { code, status }
@@ -127,26 +153,92 @@ fn sealed_limit(plain: u64) -> u64 {
     plain.saturating_add(HEADER_LEN as u64).saturating_add(chunks.saturating_mul(TAG_LEN as u64))
 }
 
-fn private_work_dir(work: &Path) -> Result<(), BackupError> {
+fn lock_file(path: &Path, create_new: bool) -> std::io::Result<File> {
+    OpenOptions::new()
+        .write(true)
+        .create_new(create_new)
+        .create(!create_new)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(OFlag::O_NOFOLLOW.bits())
+        .open(path)
+}
+
+/// Makes `work` (0700) when it is absent. A `work` that is a link, is not a directory, belongs to another user or can be
+/// written by the group or others is refused. Nothing in it is removed here.
+fn private_work_root(work: &Path) -> Result<(), BackupError> {
     match std::fs::symlink_metadata(work) {
-        Ok(meta) if meta.file_type().is_symlink() => return Err(BackupError::UnsafeTarget),
-        Ok(_) => std::fs::remove_dir_all(work)?,
-        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        Ok(meta) => {
+            let ours = meta.uid() == nix::unistd::geteuid().as_raw();
+            if !meta.is_dir() || !ours || meta.mode() & 0o022 != 0 {
+                return Err(BackupError::UnsafeTarget);
+            }
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            DirBuilder::new().recursive(true).mode(0o700).create(work)?;
+            // The umask can only remove bits, but the mode of the directory is the rule, so it is set.
+            std::fs::set_permissions(work, std::fs::Permissions::from_mode(0o700))?;
+        }
         Err(error) => return Err(error.into()),
     }
-    DirBuilder::new().recursive(true).mode(0o700).create(work)?;
-    // The umask can only remove bits, but the mode of the directory is the rule, so it is set.
-    std::fs::set_permissions(work, std::fs::Permissions::from_mode(0o700))?;
     Ok(())
+}
+
+/// Removes each spool below `work` whose lock nobody holds. Each target holds the lock of its spool for its life, so a
+/// lock that can be taken belongs to a process that is gone. The caller holds the gate, so no new spool is half made.
+fn remove_stale_spools(work: &Path) -> Result<(), BackupError> {
+    for entry in std::fs::read_dir(work)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(id) = name.to_str().and_then(|name| name.strip_suffix(".lock")) else { continue };
+        if !is_lower_hex(id, SPOOL_ID_LEN) || !entry.file_type()?.is_file() {
+            continue;
+        }
+        let lock = lock_file(&entry.path(), false)?;
+        match lock.try_lock() {
+            Ok(()) => {
+                std::fs::remove_dir_all(work.join(id))
+                    .or_else(|error| if error.kind() == ErrorKind::NotFound { Ok(()) } else { Err(error) })?;
+                std::fs::remove_file(entry.path())?;
+            }
+            Err(TryLockError::WouldBlock) => {}
+            Err(TryLockError::Error(error)) => return Err(error.into()),
+        }
+    }
+    Ok(())
+}
+
+/// Makes the spool of a new target below `work`: removes the stale spools, then makes `work/<id>.lock` (held) and
+/// `work/<id>/`. A short lock on `work/new.lock` makes the two steps one step for the targets of other processes.
+fn make_spool(work: &Path) -> Result<(PathBuf, PathBuf, File), BackupError> {
+    private_work_root(work)?;
+    let gate = lock_file(&work.join("new.lock"), false)?;
+    gate.lock()?;
+    remove_stale_spools(work)?;
+    let mut random = [0_u8; SPOOL_ID_LEN / 2];
+    getrandom::fill(&mut random).map_err(|_| BackupError::Random)?;
+    let id = HEXLOWER.encode(&random);
+    let lock_path = work.join(format!("{id}.lock"));
+    let lock = lock_file(&lock_path, true)?;
+    match lock.try_lock() {
+        Ok(()) => {}
+        Err(TryLockError::WouldBlock) => return Err(BackupError::Running),
+        Err(TryLockError::Error(error)) => return Err(error.into()),
+    }
+    let dir = work.join(&id);
+    DirBuilder::new().mode(0o700).create(&dir)?;
+    drop(gate);
+    Ok((dir, lock_path, lock))
 }
 
 impl S3Target {
     /// The target. `config` is the configuration of `backup.s3.*` (its prefix is the root); `work` is a private local
-    /// directory of temp files (made 0700, emptied).
+    /// directory (made 0700 when absent) that targets of other processes can share: this target makes its own spool in it
+    /// and removes only that spool, and the spools of owners that are gone.
     ///
     /// # Errors
     /// `S3` with the code of the fault (`client` for a configuration that cannot make the pool prefix), `UnsafeTarget` for a
-    /// `work` that is a link, `Io`.
+    /// `work` that is a link or that others can write, `Io`.
     pub fn new(
         config: S3Config,
         secret: Arc<dyn S3Secret>,
@@ -154,8 +246,10 @@ impl S3Target {
         key: Arc<BackupKey>,
         work: &Path,
     ) -> Result<S3Target, BackupError> {
-        private_work_dir(work)?;
-        let spool = LocalBlobs::at(&work.join("spool"))?;
+        let (dir, lock_path, lock) = make_spool(work)?;
+        // From here the `Inner` is the owner of the spool; before it exists, a failure leaves a spool with a free lock,
+        // which the next target removes.
+        let spool = LocalBlobs::at(&dir.join("spool"))?;
         let pool_prefix = if config.prefix().is_empty() { "blobs".to_string() } else { format!("{}/blobs", config.prefix()) };
         let pool_config = S3Config::new(
             config.endpoint().as_str(),
@@ -169,7 +263,7 @@ impl S3Target {
         let describe = config.identity().as_str().to_string();
         let objects = S3Blobs::new(config, secret.clone(), clock.clone()).map_err(s3_error)?.with_limits(S3Limits::default());
         let pool = S3Blobs::new(pool_config, secret, clock).map_err(s3_error)?.with_limits(S3Limits::default());
-        Ok(S3Target { inner: Arc::new(Inner { objects, pool, key, spool, work: work.to_path_buf(), describe }) })
+        Ok(S3Target { inner: Arc::new(Inner { objects, pool, key, spool, dir, lock_path, describe, _lock: lock }) })
     }
 
     /// One HEAD of the bucket (the probe of 1e-5).
@@ -298,13 +392,19 @@ impl Inner {
     async fn get_manifest_stored(&self, set: &SetId) -> Result<Vec<u8>, BackupError> {
         let object = Inner::set_object(set, "manifest.json")?;
         let limit = sealed_limit(MANIFEST_MAX_BYTES as u64);
-        self.read_small(&object, limit).await?.ok_or(BackupError::S3 { code: "not_found", status: None })
+        self.read_small(&object, limit).await?.ok_or(BackupError::Io(ErrorKind::NotFound))
     }
 
     async fn sets(&self) -> Result<Vec<(SetId, bool)>, BackupError> {
         let mut found: BTreeMap<SetId, bool> = BTreeMap::new();
         let mut after: Option<String> = None;
+        let mut pages = 0_usize;
         loop {
+            // A service that lists for ever (or a bucket that is far too large) is an error, not a loop.
+            if pages == SETS_MAX_PAGES {
+                return Err(BackupError::S3 { code: "bad_answer", status: None });
+            }
+            pages += 1;
             let (page, more) = self.objects.list("sets/", after.as_deref(), LIST_PAGE).await.map_err(s3_error)?;
             for (name, _) in &page {
                 match set_and_file(name.as_str()) {
@@ -376,19 +476,26 @@ impl Inner {
     }
 
     async fn pool_page(&self, after: Option<&str>) -> Result<Vec<String>, BackupError> {
-        let start = match after {
+        let mut start = match after {
             Some(after) => Some(pool_object(after)?),
             None => None,
         };
-        let (page, _more) = self.pool.list("sha256/", start.as_ref().map(ObjectName::as_str), LIST_PAGE).await.map_err(s3_error)?;
-        let mut names = Vec::with_capacity(page.len());
-        for (object, _) in &page {
-            match pool_name_of_object(object.as_str()) {
-                Some(name) => names.push(name.to_string()),
-                None => warn_stray(),
+        for _ in 0..SETS_MAX_PAGES {
+            let (page, more) = self.pool.list("sha256/", start.as_ref().map(ObjectName::as_str), LIST_PAGE).await.map_err(s3_error)?;
+            let mut names = Vec::with_capacity(page.len());
+            for (object, _) in &page {
+                match pool_name_of_object(object.as_str()) {
+                    Some(name) => names.push(name.to_string()),
+                    None => warn_stray(),
+                }
+            }
+            // An empty answer is the end of the pool only when the list has no more: a page of strays goes on.
+            match page.last() {
+                Some((last, _)) if names.is_empty() && more => start = Some(last.clone()),
+                _ => return Ok(names),
             }
         }
-        Ok(names)
+        Err(BackupError::S3 { code: "bad_answer", status: None })
     }
 
     async fn pool_delete(&self, name: &str) -> Result<(), BackupError> {
@@ -458,6 +565,10 @@ impl Target for S3Target {
     }
 
     fn work_dir(&self) -> &Path {
-        &self.inner.work
+        &self.inner.dir
+    }
+
+    fn key_check(&self) -> Option<String> {
+        Some(self.inner.key.check_hex())
     }
 }

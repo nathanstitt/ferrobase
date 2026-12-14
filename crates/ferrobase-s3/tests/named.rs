@@ -220,7 +220,7 @@ async fn a_list_asks_only_what_is_checked() {
         ("sets/", None, 1001),
     ] {
         let error = guard(scene.store.list(under, after, max)).await.expect_err("a bad argument");
-        assert_eq!(error, S3Error::BadAnswer, "{under:?} {after:?} {max}");
+        assert_eq!(error, S3Error::BadArgument, "{under:?} {after:?} {max}");
     }
     assert_eq!(scene.server.count("LIST"), 0, "no request was sent");
     // The twin: the same call with good arguments is a request.

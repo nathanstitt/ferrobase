@@ -8,8 +8,9 @@ use bytes::Bytes;
 use ferrobase_backup::copy::open_source;
 use ferrobase_backup::manifest::{Kind, Manifest, SetId, seal_text};
 use ferrobase_backup::parts::{BackupParts, BackupSource};
+use ferrobase_backup::s3_target::SETS_MAX_PAGES;
 use ferrobase_backup::sealed::{HEADER_LEN, open_file};
-use ferrobase_backup::target::{FileSum, Target};
+use ferrobase_backup::target::{FileSum, LocalTarget, Target};
 use ferrobase_backup::writer::{SetReport, SetSource, write_set};
 use ferrobase_backup::{BackupError, BackupKey, S3Target};
 use ferrobase_data::files::{FileLimits, FileRecord, FileUrlKey, Files, PutFile};
@@ -392,17 +393,106 @@ async fn no_secret_leaks() {
     }
 }
 
-/// E6: a set with no key check on an encrypted target stops before any request.
+/// E6: a set whose key check is not the check of the key of the target stops before any request.
 #[tokio::test]
 async fn no_key_no_request() {
     let scene = Scene::new().await;
     scene.upload(b"one").await;
     let parts = probe_parts();
     let cancel = Arc::new(AtomicBool::new(false));
-    let error = write_set(&scene.target, scene.source(&parts, AT_MS, None), &cancel).await.unwrap_err();
-    assert!(matches!(error, BackupError::NoKey), "{error:?}");
+    let other = key(4).check_hex();
+    assert_ne!(other, scene.key.check_hex());
+    let error = write_set(&scene.target, scene.source(&parts, AT_MS, Some(other)), &cancel).await.unwrap_err();
+    assert!(matches!(error, BackupError::WrongKey), "{error:?}");
     assert_eq!(scene.server.count("PUT"), 0);
     assert!(scene.server.seen().is_empty());
+}
+
+/// The `keyCheck` of the manifest is the check of the key of the target, also when the caller gives none.
+#[tokio::test]
+async fn the_manifest_names_the_key_of_the_target() {
+    let scene = Scene::new().await;
+    scene.upload(b"one").await;
+    assert_eq!(scene.target.key_check(), Some(scene.key.check_hex()));
+    let parts = probe_parts();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let report = write_set(&scene.target, scene.source(&parts, AT_MS, None), &cancel).await.unwrap();
+    let work = private_dir();
+    let (sealed, plain) = (work.path().join("m.sealed"), work.path().join("m.json"));
+    std::fs::write(&sealed, scene.object(&scene.set_key(&report.set, "manifest.json"))).unwrap();
+    open_file(&scene.key, &format!("{}/manifest.json", report.set.as_str()), &sealed, &plain, 65_536).unwrap();
+    let manifest = Manifest::parse(&std::fs::read(&plain).unwrap()).unwrap();
+    assert_eq!(manifest.key_check, Some(scene.key.check_hex()));
+    // The twin: a local target has no key.
+    let local_dir = private_dir();
+    assert_eq!(LocalTarget::open(&local_dir.path().join("t")).unwrap().key_check(), None);
+}
+
+/// Two targets on one `work` do not remove the temp files of each other; a spool whose owner is gone is removed; a
+/// dropped target removes its own.
+#[tokio::test]
+async fn targets_share_a_work_directory_safely() {
+    let scene = Scene::new().await;
+    let work = scene._dir.path().join("work");
+    let first_file = scene.target.work_dir().join("in-flight.tmp");
+    std::fs::write(&first_file, b"temp of the first target").unwrap();
+
+    // A spool that a dead process left: its lock file is not held.
+    let stale_id = "0".repeat(24);
+    std::fs::create_dir_all(work.join(&stale_id).join("spool")).unwrap();
+    std::fs::write(work.join(&stale_id).join("old.tmp"), b"old").unwrap();
+    std::fs::write(work.join(format!("{stale_id}.lock")), b"").unwrap();
+
+    let second = Scene::target_of(&scene.server, &scene.clock, &scene.key, &work);
+    assert_ne!(second.work_dir(), scene.target.work_dir());
+    assert!(first_file.exists(), "the second target removed a file of the first");
+    assert!(!work.join(&stale_id).exists(), "a stale spool stays");
+    assert!(!work.join(format!("{stale_id}.lock")).exists());
+
+    let second_dir = second.work_dir().to_path_buf();
+    assert!(second_dir.is_dir());
+    drop(second);
+    assert!(!second_dir.exists(), "a dropped target leaves its spool");
+    assert!(first_file.exists());
+}
+
+/// A service that lists for ever ends in an error after a bounded number of pages.
+#[tokio::test]
+async fn an_endless_list_ends_in_an_error() {
+    let scene = Scene::new().await;
+    scene.server.endless_list(|n| format!("{PREFIX}/sets/20250101T000000Z-manual-{n:08x}/seal"));
+    let error = guard(scene.target.sets()).await.unwrap_err();
+    assert!(matches!(error, BackupError::S3 { code: "bad_answer", .. }), "{error:?}");
+    assert_eq!(scene.server.count("LIST"), SETS_MAX_PAGES);
+}
+
+/// A page of only stray names is not the end of the pool.
+#[tokio::test]
+async fn a_page_of_strays_is_not_the_end_of_the_pool() {
+    let scene = Scene::new().await;
+    let first = scene.upload(b"one").await;
+    let second = scene.upload(b"two").await;
+    scene.write().await;
+    for n in 0..1_000 {
+        scene.server.insert(&format!("{PREFIX}/blobs/sha256/00/00/x{n:04}"), Bytes::from_static(b"1"));
+    }
+    let mut names = vec![scene.key.pool_name(&raw_hash(&first.hash)), scene.key.pool_name(&raw_hash(&second.hash))];
+    names.sort();
+    assert!(names.iter().all(|name| &name[0..4] != "0000"));
+    assert_eq!(scene.target.pool_page(None).await.unwrap(), names);
+}
+
+/// A missing manifest is the same error on both targets.
+#[tokio::test]
+async fn a_missing_manifest_is_the_same_error_on_both_targets() {
+    let scene = Scene::new().await;
+    let missing = SetId::new(AT_MS + 9_000, Kind::Manual).unwrap();
+    let local_dir = private_dir();
+    let local = LocalTarget::open(&local_dir.path().join("t")).unwrap();
+    let on_s3 = scene.target.get_manifest_stored(&missing).await.unwrap_err();
+    let on_disk = local.get_manifest_stored(&missing).await.unwrap_err();
+    assert!(matches!(on_disk, BackupError::Io(std::io::ErrorKind::NotFound)), "{on_disk:?}");
+    assert!(matches!(on_s3, BackupError::Io(std::io::ErrorKind::NotFound)), "{on_s3:?}");
 }
 
 /// A file that changed after its hash was taken is not stored (the carried rule of the local target).

@@ -65,9 +65,15 @@ const REFUSAL_BYTES: usize = 8 * 1024;
 /// The most bytes of an XML answer (create and complete of a multipart upload) that the store reads into memory.
 const XML_BYTES: usize = 64 * 1024;
 
-/// The most bytes of the answer of a list that the store reads: 1 000 keys of 512 bytes, with room for the rest of the
-/// XML.
-pub const LIST_BYTES: usize = 1024 * 1024;
+/// The most bytes of the key of a listed object: the prefix (256), a `/` and the name (512).
+const LIST_KEY_BYTES: usize = 256 + 1 + 512;
+
+/// The XML around a key in a `Contents` (the tags, the time, the ETag, the size, the storage class), with room.
+const LIST_XML_PER_KEY: usize = 320;
+
+/// The most bytes of the answer of a list that the store reads: a full page of keys of the longest allowed size, each
+/// with its XML, and room for the rest of the answer.
+pub const LIST_BYTES: usize = LIST_MAX_KEYS * (LIST_KEY_BYTES + LIST_XML_PER_KEY) + 64 * 1024;
 
 /// The most keys of one page of a list (the limit of S3).
 const LIST_MAX_KEYS: usize = 1_000;
@@ -195,6 +201,9 @@ impl S3Blobs {
     /// # Errors
     /// The `S3Error` of the request.
     pub async fn put_named(&self, name: &ObjectName, temp: TempBlob) -> Result<(), S3Error> {
+        if temp.path().is_none() {
+            return Err(S3Error::BadArgument);
+        }
         let key = self.inner.config.named_key(name);
         let sent = async {
             let (path, size) = Inner::stage(&temp).await.map_err(|_| S3Error::Body)?;
@@ -239,22 +248,22 @@ impl S3Blobs {
     /// The answer is not trusted: it is read to [`LIST_BYTES`], holds at most `max` keys, and each key must be below
     /// the requested prefix, be a checked [`ObjectName`] and come after the one before it (and after `start_after`).
     /// A key that breaks a rule makes the whole page `BadAnswer`, so a caller never reads or deletes a name that it did
-    /// not ask for. An `under`, a `start_after` or a `max` that breaks its rule is `BadAnswer` and sends nothing.
+    /// not ask for. An `under`, a `start_after` or a `max` that breaks its rule is `BadArgument` and sends nothing.
     ///
     /// # Errors
-    /// The `S3Error` of the request, or `BadAnswer`.
+    /// The `S3Error` of the request, `BadAnswer` for an answer that breaks a rule, or `BadArgument`.
     pub async fn list(&self, under: &str, start_after: Option<&str>, max: usize) -> Result<(Vec<(ObjectName, u64)>, bool), S3Error> {
         let inner = &self.inner;
-        let prefix = inner.config.list_prefix(under).ok_or(S3Error::BadAnswer)?;
+        let prefix = inner.config.list_prefix(under).ok_or(S3Error::BadArgument)?;
         let after = match start_after {
             Some(after) => {
-                let name = ObjectName::new(after).filter(|name| name.as_str().starts_with(under)).ok_or(S3Error::BadAnswer)?;
+                let name = ObjectName::new(after).filter(|name| name.as_str().starts_with(under)).ok_or(S3Error::BadArgument)?;
                 Some(inner.config.named_key(&name))
             }
             None => None,
         };
         if !(1..=LIST_MAX_KEYS).contains(&max) {
-            return Err(S3Error::BadAnswer);
+            return Err(S3Error::BadArgument);
         }
         inner.list_page(&prefix, after.as_deref(), max).await
     }
@@ -334,6 +343,7 @@ fn kind_of(error: S3Error) -> (&'static str, u16) {
         S3Error::Body => ("body", 0),
         S3Error::Busy => ("busy", 0),
         S3Error::BadAnswer => ("bad_answer", 0),
+        S3Error::BadArgument => ("bad_argument", 0),
         S3Error::NotFound => ("not_found", 0),
     }
 }

@@ -36,7 +36,8 @@ pub struct SetSource<'a> {
     pub binary: &'a str,
     /// The schema version that the server serves.
     pub schema_version: Option<&'a str>,
-    /// The check value of the backup key, for an encrypted target.
+    /// The check value of the backup key that the caller holds, or `None`. The manifest takes the check value from the
+    /// target; a value that is not the check value of the target's key stops the set with `WrongKey`.
     pub key_check: Option<String>,
 }
 
@@ -171,9 +172,14 @@ async fn make_set(
     work: &mut WorkFiles,
 ) -> Result<SetReport, BackupError> {
     check_stop(cancel)?;
-    // Before the hold, the copy and any request: a set of an encrypted target with no key check would name no key.
-    if target.encrypted() && source.key_check.is_none() {
+    // Before the hold, the copy and any request. The manifest names the key of the target, so it is right by
+    // construction; a caller that gives another check value has the wrong key.
+    let target_check = if target.encrypted() { target.key_check() } else { None };
+    if target.encrypted() && target_check.is_none() {
         return Err(BackupError::NoKey);
+    }
+    if source.key_check.as_ref().is_some_and(|given| target_check.as_ref().is_some_and(|own| given != own)) {
+        return Err(BackupError::WrongKey);
     }
     let set = SetId::new(source.at_ms, source.kind)?;
     // The hold comes before the copy, so no blob that the copy names is swept until the last blob is in the pool.
@@ -181,7 +187,7 @@ async fn make_set(
         Some(files) => Some(files.hold_sweeps().await),
         None => None,
     };
-    let SetSource { database, files, parts, kind, at_ms, binary, schema_version, key_check } = source;
+    let SetSource { database, files, parts, kind, at_ms, binary, schema_version, key_check: _ } = source;
     let work_dir = target.work_dir();
     let work_name = |what: &str| work_dir.join(format!("{}.{what}", set.as_str()));
 
@@ -265,7 +271,7 @@ async fn make_set(
         schema_version: schema_version.map(str::to_string),
         database_id: copy.database_id,
         encrypted,
-        key_check: if encrypted { key_check } else { None },
+        key_check: target_check,
         parts: entries,
         blob_bytes,
     };

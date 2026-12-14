@@ -108,7 +108,12 @@ struct Book {
     stall_bytes: Option<usize>,
     ignore_range: bool,
     list_extra: Option<String>,
+    /// The key of the n-th object of an endless list, and the next n.
+    endless: Option<(EndlessKeys, u64)>,
 }
+
+/// The key (with the prefix of the deployment) of the n-th object of an endless list: it must grow with n.
+type EndlessKeys = Arc<dyn Fn(u64) -> String + Send + Sync>;
 
 impl Book {
     fn stored_bytes(&self) -> usize {
@@ -275,6 +280,12 @@ impl S3Server {
     /// The next list answers with one more `Contents` for `key` (a service that gives a key it should not).
     pub fn answer_list_with_key(&self, key: &str) {
         self.shared.state().list_extra = Some(key.to_string());
+    }
+
+    /// Every list answers a page of new keys `keys(0)`, `keys(1)`, … and says that more follow, for ever (a hostile
+    /// service). `keys` gives the whole key and must grow with its argument.
+    pub fn endless_list(&self, keys: impl Fn(u64) -> String + Send + Sync + 'static) {
+        self.shared.state().endless = Some((Arc::new(keys), 0));
     }
 
     /// The query text of the last request (the test reads the credential and the signature on the wire).
@@ -483,11 +494,18 @@ fn list_objects(shared: &Shared, call: &Call) -> Response {
     let after = [value("start-after"), value("continuation-token")].into_iter().flatten().max().unwrap_or("").to_string();
     let (mut listed, more, extra) = {
         let mut state = shared.state();
-        let mut matching = state.objects.iter().filter(|(key, _)| key.starts_with(prefix) && key.as_str() > after.as_str());
-        let listed: Vec<(String, usize, String)> =
-            matching.by_ref().take(max).map(|(key, bytes)| (key.clone(), bytes.len(), etag_of(bytes))).collect();
-        let more = matching.next().is_some();
-        (listed, more, state.list_extra.take())
+        if let Some((keys, next)) = state.endless.as_mut() {
+            // A service that never ends its list: each page is `max` new keys, and there is always more.
+            let page: Vec<(String, usize, String)> = (*next..*next + max as u64).map(|n| (keys(n), 1, etag_of(b"x"))).collect();
+            *next += max as u64;
+            (page, true, None)
+        } else {
+            let mut matching = state.objects.iter().filter(|(key, _)| key.starts_with(prefix) && key.as_str() > after.as_str());
+            let listed: Vec<(String, usize, String)> =
+                matching.by_ref().take(max).map(|(key, bytes)| (key.clone(), bytes.len(), etag_of(bytes))).collect();
+            let more = matching.next().is_some();
+            (listed, more, state.list_extra.take())
+        }
     };
     let token = listed.last().map(|(key, _, _)| key.clone());
     if let Some(extra) = extra {

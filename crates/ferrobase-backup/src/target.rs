@@ -74,8 +74,13 @@ pub trait Target: Send + Sync + std::fmt::Debug {
     fn pool_name_of(&self, hash: &str) -> Result<String, BackupError> {
         if is_hash(hash) { Ok(hash.to_string()) } else { Err(BackupError::BadName) }
     }
-    /// A local directory of this target for work files (private; emptied at each open).
+    /// A local directory of this target for work files (private; no other target removes what is in it).
     fn work_dir(&self) -> &Path;
+    /// The check value (32 lower-case hex characters) of the key of an encrypted target, for the `keyCheck` of the
+    /// manifest; `None` for a target that has no key.
+    fn key_check(&self) -> Option<String> {
+        None
+    }
 }
 
 /// Whether a name is a set file: a part name (`db.sqlite`, `blobs.txt`, `parts/<name>`) or `manifest.json`.
