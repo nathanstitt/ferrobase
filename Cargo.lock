@@ -1831,13 +1831,28 @@ dependencies = [
 name = "ferrobase-push"
 version = "0.0.1"
 dependencies = [
+ "axum",
+ "bytes",
  "data-encoding",
+ "ferrobase-data",
  "ferrobase-push",
+ "ferrobase-sync",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "jsonwebtoken",
  "p256",
+ "rcgen",
+ "reqwest",
  "rsa",
+ "rustls",
+ "rustls-pki-types",
  "serde_json",
  "thiserror",
+ "tokio",
+ "tokio-rustls",
+ "url",
+ "zeroize",
 ]
 
 [[package]]
