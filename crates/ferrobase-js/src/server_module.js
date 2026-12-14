@@ -403,10 +403,33 @@ function cutUtf8(text, limit) {
     return text
 }
 
+/** True when `text` has a surrogate unit with no partner: JSON text of it is not valid UTF-8. */
+function hasLoneSurrogate(text) {
+    for (let i = 0; i < text.length; i++) {
+        const unit = StringCharCodeAt(text, i)
+        if (unit >= 0xdc00 && unit <= 0xdfff) return true
+        if (unit >= 0xd800 && unit <= 0xdbff) {
+            const next = i + 1 < text.length ? StringCharCodeAt(text, i + 1) : 0
+            if (next < 0xdc00 || next > 0xdfff) return true
+            i++
+        }
+    }
+    return false
+}
+
+/** The text of a fault, at most `MAX_FAULT_BYTES` of UTF-8: the path is cut, and the reason (ASCII) stays whole. */
+function faultText(fault) {
+    const room = MAX_FAULT_BYTES - 2 - fault.why.length
+    return `${cutUtf8(fault.path, room)}: ${fault.why}`
+}
+
 /**
  * The copy of a value of a registry (a data value of `registries.provide`) into objects and arrays with no prototype
- * (plan 3c-1, ruling 9). It reads own data properties only, so no getter and no `toJSON` of the app runs and a change of a
- * prototype has no effect. An accessor, a hole of an array, a value that JSON cannot hold (`undefined`, a function, a
+ * (plan 3c-1, ruling 9). It reads own data properties only, so no getter of a property and no `toJSON` of the app runs and
+ * a change of a prototype has no effect. The traps of a Proxy (`getPrototypeOf`, `ownKeys`, `getOwnPropertyDescriptor`) do
+ * run, as app code at load; that is safe, because the output is plain data that Rust checks again, and a trap that is
+ * not deterministic gives another table hash (`registration_differs`). A text with a lone surrogate (JSON cannot hold
+ * it) is a fault too. An accessor, a hole of an array, a value that JSON cannot hold (`undefined`, a function, a
  * symbol, a `bigint`, a number that is not finite, an object that is not plain), a depth over `MAX_VALUE_DEPTH` and a
  * cycle are faults. It gives `{ value, fault }`: `fault` is null, or `{ path, why }` of the first fault (`$`, `$.name`,
  * `$[2]`).
@@ -418,7 +441,8 @@ function registryCopy(root) {
         return null
     }
     const copy = (value, path, depth) => {
-        if (value === null || typeof value === 'string' || typeof value === 'boolean') return value
+        if (typeof value === 'string') return hasLoneSurrogate(value) ? fail(path, 'contains a lone surrogate') : value
+        if (value === null || typeof value === 'boolean') return value
         if (typeof value === 'number') return NumberIsFinite(value) ? value : fail(path, 'is a number that is not finite')
         if (typeof value !== 'object') return fail(path, `is ${typeof value === 'undefined' ? 'undefined' : 'a ' + typeof value}`)
         if (depth >= MAX_VALUE_DEPTH) return fail(path, `is nested deeper than ${MAX_VALUE_DEPTH} levels, or has a cycle`)
@@ -443,6 +467,7 @@ function registryCopy(root) {
             const descriptor = ReflectGetOwnPropertyDescriptor(value, keys[i])
             // JSON leaves out a key that is not enumerable.
             if (descriptor === undefined || descriptor.enumerable !== true) continue
+            if (hasLoneSurrogate(keys[i])) return fail(path, 'has a key with a lone surrogate')
             const at = `${path}.${keys[i]}`
             if (ReflectGetOwnPropertyDescriptor(descriptor, 'value') === undefined) return fail(at, 'is an accessor')
             defineValue(object, keys[i], copy(descriptor.value, at, depth + 1))
@@ -465,7 +490,7 @@ export const registries = ObjectFreeze({
             return
         }
         const copied = registryCopy(value)
-        const fault = copied.fault === null ? null : cutUtf8(`${copied.fault.path}: ${copied.fault.why}`, MAX_FAULT_BYTES)
+        const fault = copied.fault === null ? null : faultText(copied.fault)
         const text = copied.fault === null ? JSONStringify(copied.value) : null
         register('registry', 'registries.provide', null, null, null, null, null, name, fault, text)
     },

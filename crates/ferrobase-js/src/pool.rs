@@ -498,7 +498,7 @@ fn load(
     Ok(Loaded { write: threads, shared, generation })
 }
 
-/// The refusal of a bundle with a job or an `after` hook when the pool has no server session (review 8 of 3a, item 3):
+/// The refusal of a bundle with a job, an `after` hook or a function registry entry when the pool has no server session (review 8 of 3a, item 3):
 /// each write with hooks of such a call would get `server_busy` at once. 0 server sessions is allowed for a bundle
 /// with neither.
 fn sessions_refusal(settings: &PoolSettings, registrations: &Registrations) -> Option<String> {
@@ -508,7 +508,7 @@ fn sessions_refusal(settings: &PoolSettings, registrations: &Registrations) -> O
         || registrations.registries.values().flatten().any(|entry| entry.value.is_none());
     (needs && settings.server_sessions == 0).then(|| {
         format!(
-            "server_sessions is 0 (--server-sessions; the default is 0 with --write-runtimes 1, now {}), and the bundle has jobs or after hooks, whose writes with hooks need a server session: raise --write-runtimes to 2 or more, or give --server-sessions above 0",
+            "server_sessions is 0 (--server-sessions; the default is 0 with --write-runtimes 1, now {}), and the bundle has jobs, after hooks or function registry entries, whose writes with hooks need a server session: raise --write-runtimes to 2 or more, or give --server-sessions above 0",
             settings.write_runtimes
         )
     })

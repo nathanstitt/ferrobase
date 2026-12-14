@@ -312,7 +312,7 @@ fn jobs_with_no_server_session_refuse_the_start() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(!output.status.success(), "the example started with 0 server sessions: {stderr}");
     assert!(stderr.contains("--server-sessions") && stderr.contains("--write-runtimes"), "{stderr}");
-    assert!(stderr.contains("jobs or after hooks"), "{stderr}");
+    assert!(stderr.contains("jobs, after hooks or function registry entries"), "{stderr}");
 }
 
 #[test]

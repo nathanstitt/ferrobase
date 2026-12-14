@@ -175,3 +175,63 @@ fn the_codes_of_the_refusals_are_stable() {
     assert_eq!(RegistryError::Unknown("a".to_string()).code(), "unknown_registry");
     assert_eq!(RegistryError::Form("a".to_string()).code(), "registry_form");
 }
+
+/// R1: a function entry writes with `ctx.db`, so with no server session the bundle is refused and the text says why.
+#[test]
+fn a_function_entry_with_no_server_session_is_refused_and_a_data_entry_is_not() {
+    let no_sessions = || PoolSettings { server_sessions: 0, ..settings() };
+    match start_with("registries.provide('test.greeters', () => ({ greeting: 'hi' }))\n", no_sessions()) {
+        Err(PoolError::Settings(text)) => assert!(text.contains("jobs, after hooks or function registry entries"), "{text}"),
+        Err(other) => panic!("expected a settings refusal, got {other}"),
+        Ok(_) => panic!("the bundle loaded"),
+    }
+    assert!(start_with("registries.provide('test.labels', ['a'])\n", no_sessions()).is_ok());
+}
+
+/// R2: the reason of a fault stays whole when the path is long and not ASCII.
+#[test]
+fn a_long_path_is_cut_and_the_reason_stays() {
+    let key = "é".repeat(300);
+    let (code, message, _) = refusal(&format!("registries.provide('test.labels', {{ '{key}': () => 1 }})\n"));
+    assert_eq!(code, "registry_value");
+    let fault = message.split_once("is not JSON: ").map(|(_, fault)| fault).unwrap_or_default();
+    assert!(fault.ends_with(": is a function"), "{message}");
+    assert!(fault.starts_with("$.éé"), "{message}");
+    assert!(fault.len() <= 256, "{} bytes", fault.len());
+}
+
+/// R3: a lone surrogate in a value, or in a key, is a fault with its path.
+#[test]
+fn a_lone_surrogate_is_a_fault_with_its_path() {
+    let (code, message, _) = refusal("registries.provide('test.labels', ['a', '\\ud800'])\n");
+    assert_eq!(code, "registry_value");
+    assert!(message.contains("is not JSON: $[1]: contains a lone surrogate"), "{message}");
+    let (_, message, _) = refusal("registries.provide('test.theme', '\\udc00x')\n");
+    assert!(message.contains("is not JSON: $: contains a lone surrogate"), "{message}");
+    // The twin: a pair of surrogates is one character and loads.
+    assert!(start_with("registries.provide('test.theme', '\\ud83d\\ude00')\n", settings()).is_ok());
+}
+
+/// R4: a Proxy runs its traps, but only own data properties reach the copy; the value is plain data.
+#[test]
+fn a_proxy_value_is_copied_as_plain_data() {
+    let pool = start("registries.provide('test.labels', new Proxy(['a', 'b'], {}))\n");
+    assert_eq!(pool.registry_data("test.labels").unwrap(), vec![json!(["a", "b"])]);
+}
+
+/// R5: a `toJSON` on `String.prototype` has no effect on a text.
+#[test]
+fn a_to_json_on_the_string_prototype_has_no_effect() {
+    let pool = start("String.prototype.toJSON = () => 'stolen'\nregistries.provide('test.theme', 'dark')\n");
+    assert_eq!(pool.registry_data("test.theme").unwrap(), vec![json!("dark")]);
+}
+
+/// R6: a getter at an index of `Array.prototype` does not fill a hole.
+#[test]
+fn a_getter_on_the_array_prototype_does_not_fill_a_hole() {
+    let (code, message, _) = refusal(
+        "Object.defineProperty(Array.prototype, 1, { get: () => 'x', configurable: true })\nconst list = ['a']\nlist.length = 2\nregistries.provide('test.labels', list)\n",
+    );
+    assert_eq!(code, "registry_value");
+    assert!(message.contains("is not JSON: $[1]: is a hole"), "{message}");
+}
