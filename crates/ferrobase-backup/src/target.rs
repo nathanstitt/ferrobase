@@ -1,0 +1,536 @@
+//! The places of sets (ruling 8 of the plan): the [`Target`] trait and the local target.
+//!
+//! The local target keeps the sets below `sets/<id>/` and the pool below `blobs/sha256/<2>/<2>/<hash>` of its root. Each
+//! name that reaches a path passes its form check first (a [`SetId`], a set file name, a 64-hex hash), so no path leaves the
+//! root. A file is written to `work/`, synced, renamed to its place, and its directory is synced.
+
+use crate::BackupError;
+use crate::copy::{Pacer, copy_database};
+use crate::manifest::{Kind, MANIFEST_MAX_BYTES, Manifest, PartEntry, SetId, part_name_is_valid, seal_text};
+use crate::writer::{SetReport, WorkFiles, checked_manifest_bytes};
+use data_encoding::HEXLOWER;
+use ferrobase_data::files::LocalBlobs;
+use nix::fcntl::OFlag;
+use sha2::{Digest as _, Sha256};
+use std::fs::{DirBuilder, File, OpenOptions, TryLockError};
+use std::io::{ErrorKind, Read, Write};
+use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+
+/// The most pool hashes of one page.
+pub const POOL_PAGE_MAX: usize = 1_000;
+/// The most bytes of a seal.
+const SEAL_MAX_BYTES: u64 = 256;
+/// The most bytes of a stored manifest: the manifest and the overhead of the encrypted format.
+const MANIFEST_STORED_MAX: u64 = MANIFEST_MAX_BYTES as u64 + 1024;
+/// The bytes of one read or write of a copy.
+const COPY_CHUNK: usize = 64 * 1024;
+
+/// The future of a target method.
+pub type TargetFuture<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = Result<T, BackupError>> + Send + 'a>>;
+
+/// A place of sets (ruling 8). Names are relative to the root and passed their form check.
+pub trait Target: Send + Sync + std::fmt::Debug {
+    /// `local <dir>` or `s3 <endpoint> <bucket> <prefix>`, for messages and answers.
+    fn describe(&self) -> String;
+    /// Whether the files of the target are encrypted.
+    fn encrypted(&self) -> bool;
+    /// Stores the local file `from` (plain) as the set file `name` of `set`; it is encrypted on an encrypted target.
+    fn put_set_file<'a>(&'a self, set: &'a SetId, name: &'a str, from: &'a Path) -> TargetFuture<'a, ()>;
+    /// Stores the text of a seal (never encrypted).
+    fn put_seal<'a>(&'a self, set: &'a SetId, text: &'a str) -> TargetFuture<'a, ()>;
+    /// Reads the set file `name` of `set` into the new local file `to` (plain), at most `max_bytes`; gives the SHA-256
+    /// (hex) and length of the plain bytes.
+    fn get_set_file<'a>(&'a self, set: &'a SetId, name: &'a str, to: &'a Path, max_bytes: u64) -> TargetFuture<'a, (String, u64)>;
+    /// The text of the seal of `set`, or `None`.
+    fn get_seal<'a>(&'a self, set: &'a SetId) -> TargetFuture<'a, Option<String>>;
+    /// The stored (as stored: encrypted on S3) bytes of the manifest of `set`, at most 64 KiB + overhead.
+    fn get_manifest_stored<'a>(&'a self, set: &'a SetId) -> TargetFuture<'a, Vec<u8>>;
+    /// Each set id of the target, sealed or not, in id order, with whether it has a seal.
+    fn sets<'a>(&'a self) -> TargetFuture<'a, Vec<(SetId, bool)>>;
+    /// Deletes the seal of `set`, then each of its other files.
+    fn delete_set<'a>(&'a self, set: &'a SetId) -> TargetFuture<'a, ()>;
+    /// Whether the pool has `hash`.
+    fn pool_has<'a>(&'a self, hash: &'a str) -> TargetFuture<'a, bool>;
+    /// Stores the local plain file `from` as the pool blob `hash` (the caller checked its hash).
+    fn pool_put<'a>(&'a self, hash: &'a str, from: &'a Path) -> TargetFuture<'a, ()>;
+    /// Reads the pool blob `hash` into the new local file `to` (plain); gives the SHA-256 (hex) and length.
+    fn pool_get<'a>(&'a self, hash: &'a str, to: &'a Path, max_bytes: u64) -> TargetFuture<'a, (String, u64)>;
+    /// The pool hashes after `after`, in order, at most 1 000.
+    fn pool_page<'a>(&'a self, after: Option<&'a str>) -> TargetFuture<'a, Vec<String>>;
+    /// Deletes the pool blob `hash`.
+    fn pool_delete<'a>(&'a self, hash: &'a str) -> TargetFuture<'a, ()>;
+    /// A local directory of this target for work files (private; emptied at each open).
+    fn work_dir(&self) -> &Path;
+}
+
+/// Whether a name is a set file: a part name (`db.sqlite`, `blobs.txt`, `parts/<name>`) or `manifest.json`.
+#[must_use]
+pub fn set_file_name_is_valid(name: &str) -> bool {
+    name == "manifest.json" || part_name_is_valid(name)
+}
+
+/// Whether a text is 64 lower-case hex characters.
+fn is_hash(text: &str) -> bool {
+    text.len() == 64 && text.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+fn is_two_hex(text: &str) -> bool {
+    text.len() == 2 && text.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+/// Copies `reader` to `writer` in chunks of 64 KiB, with the SHA-256 and the length of the bytes. More than `max` bytes
+/// is `TooLarge`.
+pub(crate) fn copy_hashed(reader: &mut impl Read, writer: &mut impl Write, max: u64) -> Result<(String, u64), BackupError> {
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0_u8; COPY_CHUNK];
+    let mut total = 0_u64;
+    loop {
+        let read = match reader.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(read) => read,
+            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error.into()),
+        };
+        total += read as u64;
+        if total > max {
+            return Err(BackupError::TooLarge);
+        }
+        hasher.update(&buffer[..read]);
+        writer.write_all(&buffer[..read])?;
+    }
+    Ok((HEXLOWER.encode(&hasher.finalize()), total))
+}
+
+/// The length and SHA-256 of a file, read in chunks.
+pub(crate) fn hash_file(path: &Path) -> Result<(u64, String), BackupError> {
+    let mut file = open_plain(path)?;
+    let (hash, length) = copy_hashed(&mut file, &mut std::io::sink(), u64::MAX)?;
+    Ok((length, hash))
+}
+
+/// A new file with mode 0600 (`create_new`, no link followed).
+pub(crate) fn create_private(path: &Path) -> std::io::Result<File> {
+    OpenOptions::new().write(true).create_new(true).mode(0o600).custom_flags(OFlag::O_NOFOLLOW.bits()).open(path)
+}
+
+/// A file for reading; a link is refused.
+pub(crate) fn open_plain(path: &Path) -> std::io::Result<File> {
+    OpenOptions::new().read(true).custom_flags(OFlag::O_NOFOLLOW.bits()).open(path)
+}
+
+fn private_dirs(path: &Path) -> std::io::Result<()> {
+    DirBuilder::new().recursive(true).mode(0o700).create(path)
+}
+
+fn sync_dir(path: &Path) -> std::io::Result<()> {
+    File::open(path)?.sync_all()
+}
+
+fn random_name() -> Result<String, BackupError> {
+    let mut random = [0_u8; 12];
+    getrandom::fill(&mut random).map_err(|_| BackupError::Random)?;
+    Ok(HEXLOWER.encode(&random))
+}
+
+fn ignore_missing(result: std::io::Result<()>) -> std::io::Result<()> {
+    match result {
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+        other => other,
+    }
+}
+
+/// The names in `dir` that `accept` takes, sorted, of entries that are directories (`want_dir`) or plain files. A link
+/// is never taken. A missing directory has no names.
+fn sorted_names(dir: &Path, want_dir: bool, accept: fn(&str) -> bool) -> Result<Vec<String>, BackupError> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error.into()),
+    };
+    let mut names = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        let Some(name) = entry.file_name().to_str().map(str::to_string) else { continue };
+        let kind = entry.file_type()?;
+        let right_kind = if want_dir { kind.is_dir() } else { kind.is_file() };
+        if right_kind && accept(&name) {
+            names.push(name);
+        }
+    }
+    names.sort();
+    Ok(names)
+}
+
+#[derive(Debug)]
+struct Inner {
+    root: PathBuf,
+    blobs: LocalBlobs,
+    work: PathBuf,
+    // Held while the target lives: the lock goes with the file.
+    _lock: File,
+}
+
+/// The local target (rulings 5, 8). Its methods also have blocking forms for the pre-migration set (ruling 11).
+#[derive(Debug)]
+pub struct LocalTarget {
+    inner: Arc<Inner>,
+}
+
+impl LocalTarget {
+    /// Opens (and makes, 0700) the root; refuses a root that another user owns or that the group or others can write
+    /// (`BackupError::UnsafeTarget`), and a root whose `lock` another process holds (`BackupError::Running`). The lock is
+    /// held while the value lives. Empties `blobs/tmp/` and `work/`.
+    ///
+    /// # Errors
+    /// `UnsafeTarget`, `Running`, or `Io`.
+    pub fn open(root: &Path) -> Result<LocalTarget, BackupError> {
+        private_dirs(root)?;
+        let meta = std::fs::symlink_metadata(root)?;
+        let owner_ok = meta.uid() == nix::unistd::geteuid().as_raw();
+        if !meta.is_dir() || !owner_ok || meta.mode() & 0o022 != 0 {
+            return Err(BackupError::UnsafeTarget);
+        }
+        let lock = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(OFlag::O_NOFOLLOW.bits())
+            .open(root.join("lock"))?;
+        match lock.try_lock() {
+            Ok(()) => {}
+            Err(TryLockError::WouldBlock) => return Err(BackupError::Running),
+            Err(TryLockError::Error(error)) => return Err(error.into()),
+        }
+        // The lock is ours: nothing else uses the work area or the temp area of the pool.
+        let work = root.join("work");
+        ignore_missing(std::fs::remove_dir_all(&work))?;
+        private_dirs(&work)?;
+        private_dirs(&root.join("sets"))?;
+        let blobs = LocalBlobs::at(&root.join("blobs"))?;
+        blobs.clean_tmp()?;
+        sync_dir(root)?;
+        Ok(LocalTarget { inner: Arc::new(Inner { root: root.to_path_buf(), blobs, work, _lock: lock }) })
+    }
+
+    /// The blocking form of a database-only set (pre-migration, ruling 11): copy from `source`, then manifest and seal.
+    ///
+    /// # Errors
+    /// Each error of a set; the set stays with no seal.
+    pub fn write_db_only_set_blocking(
+        &self,
+        source: &rusqlite::Connection,
+        at_ms: i64,
+        kind: Kind,
+        binary: &str,
+        cancel: &AtomicBool,
+        pacer: &dyn Pacer,
+    ) -> Result<SetReport, BackupError> {
+        let inner = &self.inner;
+        let set = SetId::new(at_ms, kind)?;
+        let mut work = WorkFiles::default();
+        let name = |what: &str| inner.work.join(format!("{}.{what}", set.as_str()));
+        let db_path = work.track(name("db.sqlite"));
+        let copy = copy_database(source, &db_path, cancel, pacer, None)?;
+        inner.put_file(&set, "db.sqlite", &db_path)?;
+        work.remove(&db_path);
+
+        let blobs_path = work.track(name("blobs.txt"));
+        create_private(&blobs_path)?.sync_all()?;
+        inner.put_file(&set, "blobs.txt", &blobs_path)?;
+        work.remove(&blobs_path);
+
+        let empty_hash = HEXLOWER.encode(&Sha256::digest([]));
+        let manifest = Manifest {
+            id: set.clone(),
+            kind,
+            at: at_ms,
+            binary: binary.to_string(),
+            schema_version: None,
+            database_id: copy.database_id,
+            encrypted: false,
+            key_check: None,
+            parts: vec![
+                PartEntry { name: "db.sqlite".into(), bytes: copy.bytes, sha256: copy.sha256, count: None },
+                PartEntry { name: "blobs.txt".into(), bytes: 0, sha256: empty_hash, count: Some(0) },
+            ],
+            blob_bytes: 0,
+        };
+        let manifest_bytes = checked_manifest_bytes(&manifest)?;
+        let manifest_path = work.track(name("manifest.json"));
+        let mut file = create_private(&manifest_path)?;
+        file.write_all(&manifest_bytes)?;
+        file.sync_all()?;
+        inner.put_file(&set, "manifest.json", &manifest_path)?;
+        work.remove(&manifest_path);
+
+        let stored = inner.manifest_stored(&set)?;
+        inner.put_bytes(&set, "seal", seal_text(&stored).as_bytes())?;
+        tracing::info!(event = "backup_set_done", kind = kind.as_str(), blobs = 0_u64, bytes = copy.bytes, "backup_set_done");
+        Ok(SetReport { set, bytes: copy.bytes + manifest_bytes.len() as u64, blobs: 0, blobs_copied: 0, blobs_present: 0 })
+    }
+}
+
+impl Inner {
+    fn set_dir(&self, set: &SetId) -> PathBuf {
+        self.root.join("sets").join(set.as_str())
+    }
+
+    fn set_file_path(&self, set: &SetId, name: &str) -> Result<PathBuf, BackupError> {
+        if !set_file_name_is_valid(name) {
+            return Err(BackupError::BadName);
+        }
+        Ok(self.set_dir(set).join(name))
+    }
+
+    fn pool_path(&self, hash: &str) -> Result<PathBuf, BackupError> {
+        self.blobs.path_of(hash).ok_or(BackupError::BadName)
+    }
+
+    /// Moves the synced work file `tmp` to `dest` and makes the move durable.
+    fn place(&self, tmp: &Path, dest: &Path) -> Result<(), BackupError> {
+        let Some(dir) = dest.parent() else { return Err(BackupError::BadName) };
+        private_dirs(dir)?;
+        std::fs::rename(tmp, dest)?;
+        sync_dir(dir)?;
+        // A new set directory, or a new `parts/`, is an entry of the directory above it.
+        let mut up = dir;
+        while up != self.root.join("sets") {
+            let Some(parent) = up.parent() else { break };
+            sync_dir(parent)?;
+            up = parent;
+        }
+        Ok(())
+    }
+
+    fn put_file(&self, set: &SetId, name: &str, from: &Path) -> Result<(), BackupError> {
+        let dest = self.set_file_path(set, name)?;
+        let tmp = self.work.join(format!("put-{}", random_name()?));
+        let mut work = WorkFiles::default();
+        work.track(tmp.clone());
+        let mut input = open_plain(from)?;
+        let mut output = create_private(&tmp)?;
+        copy_hashed(&mut input, &mut output, u64::MAX)?;
+        output.sync_all()?;
+        self.place(&tmp, &dest)
+    }
+
+    fn put_bytes(&self, set: &SetId, name: &str, bytes: &[u8]) -> Result<(), BackupError> {
+        let dest = if name == "seal" { self.set_dir(set).join("seal") } else { self.set_file_path(set, name)? };
+        let tmp = self.work.join(format!("put-{}", random_name()?));
+        let mut work = WorkFiles::default();
+        work.track(tmp.clone());
+        let mut output = create_private(&tmp)?;
+        output.write_all(bytes)?;
+        output.sync_all()?;
+        self.place(&tmp, &dest)
+    }
+
+    fn get_file(&self, set: &SetId, name: &str, to: &Path, max: u64) -> Result<(String, u64), BackupError> {
+        let from = self.set_file_path(set, name)?;
+        copy_out(&from, to, max)
+    }
+
+    fn read_small(&self, path: &Path, max: u64) -> Result<Option<Vec<u8>>, BackupError> {
+        let file = match open_plain(path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        let mut bytes = Vec::new();
+        file.take(max + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > max {
+            return Err(BackupError::TooLarge);
+        }
+        Ok(Some(bytes))
+    }
+
+    fn seal(&self, set: &SetId) -> Result<Option<String>, BackupError> {
+        let Some(bytes) = self.read_small(&self.set_dir(set).join("seal"), SEAL_MAX_BYTES)? else { return Ok(None) };
+        String::from_utf8(bytes).map(Some).map_err(|_| BackupError::Tampered)
+    }
+
+    fn manifest_stored(&self, set: &SetId) -> Result<Vec<u8>, BackupError> {
+        let path = self.set_file_path(set, "manifest.json")?;
+        self.read_small(&path, MANIFEST_STORED_MAX)?.ok_or(BackupError::Io(ErrorKind::NotFound))
+    }
+
+    fn sets(&self) -> Result<Vec<(SetId, bool)>, BackupError> {
+        let mut found = Vec::new();
+        for entry in std::fs::read_dir(self.root.join("sets"))? {
+            let entry = entry?;
+            let is_dir = entry.file_type()?.is_dir();
+            let Some(id) = entry.file_name().to_str().and_then(SetId::parse).filter(|_| is_dir) else {
+                // A name that is not a set is not ours: it is skipped and never deleted. The name is not logged.
+                tracing::warn!(event = "backup_stray_name", "backup_stray_name: an entry of sets/ is not a set and is skipped");
+                continue;
+            };
+            let sealed = std::fs::symlink_metadata(entry.path().join("seal")).is_ok_and(|meta| meta.is_file());
+            found.push((id, sealed));
+        }
+        found.sort();
+        Ok(found)
+    }
+
+    fn delete_set(&self, set: &SetId) -> Result<(), BackupError> {
+        let dir = self.set_dir(set);
+        // The seal goes first, so a set that is half deleted never counts.
+        ignore_missing(std::fs::remove_file(dir.join("seal")))?;
+        ignore_missing(sync_dir(&dir))?;
+        ignore_missing(std::fs::remove_dir_all(&dir))?;
+        sync_dir(&self.root.join("sets"))?;
+        Ok(())
+    }
+
+    fn pool_has(&self, hash: &str) -> Result<bool, BackupError> {
+        let path = self.pool_path(hash)?;
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) => Ok(meta.is_file()),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    fn pool_get(&self, hash: &str, to: &Path, max: u64) -> Result<(String, u64), BackupError> {
+        let from = self.pool_path(hash)?;
+        copy_out(&from, to, max)
+    }
+
+    fn pool_page(&self, after: Option<&str>) -> Result<Vec<String>, BackupError> {
+        if let Some(after) = after {
+            self.pool_path(after)?;
+        }
+        let base = self.root.join("blobs").join("sha256");
+        let mut page = Vec::new();
+        for first in sorted_names(&base, true, is_two_hex)? {
+            if after.is_some_and(|after| first.as_str() < &after[0..2]) {
+                continue;
+            }
+            for second in sorted_names(&base.join(&first), true, is_two_hex)? {
+                if after.is_some_and(|after| (first.as_str(), second.as_str()) < (&after[0..2], &after[2..4])) {
+                    continue;
+                }
+                for name in sorted_names(&base.join(&first).join(&second), false, is_hash)? {
+                    let in_place = name[0..2] == first && name[2..4] == second;
+                    if in_place && after.is_none_or(|after| name.as_str() > after) {
+                        page.push(name);
+                    }
+                    if page.len() == POOL_PAGE_MAX {
+                        return Ok(page);
+                    }
+                }
+            }
+        }
+        Ok(page)
+    }
+}
+
+/// Copies the file `from` into the new file `to`, with its hash and length. A failure removes `to`.
+fn copy_out(from: &Path, to: &Path, max: u64) -> Result<(String, u64), BackupError> {
+    let mut input = open_plain(from)?;
+    let mut output = create_private(to)?;
+    let result = copy_hashed(&mut input, &mut output, max).and_then(|done| output.sync_all().map(|()| done).map_err(Into::into));
+    if result.is_err() {
+        // Best effort: the error that the caller gets is the one that matters.
+        let _ = std::fs::remove_file(to);
+    }
+    result
+}
+
+/// Runs blocking work of the target on a blocking thread.
+fn blocking<'a, T: Send + 'static>(work: impl FnOnce() -> Result<T, BackupError> + Send + 'static) -> TargetFuture<'a, T> {
+    Box::pin(async move { tokio::task::spawn_blocking(work).await.map_err(|_| BackupError::Io(ErrorKind::Other))? })
+}
+
+impl Target for LocalTarget {
+    fn describe(&self) -> String {
+        format!("local {}", self.inner.root.display())
+    }
+
+    fn encrypted(&self) -> bool {
+        false
+    }
+
+    fn put_set_file<'a>(&'a self, set: &'a SetId, name: &'a str, from: &'a Path) -> TargetFuture<'a, ()> {
+        let (inner, set, name, from) = (self.inner.clone(), set.clone(), name.to_string(), from.to_path_buf());
+        blocking(move || inner.put_file(&set, &name, &from))
+    }
+
+    fn put_seal<'a>(&'a self, set: &'a SetId, text: &'a str) -> TargetFuture<'a, ()> {
+        let (inner, set, text) = (self.inner.clone(), set.clone(), text.to_string());
+        blocking(move || inner.put_bytes(&set, "seal", text.as_bytes()))
+    }
+
+    fn get_set_file<'a>(&'a self, set: &'a SetId, name: &'a str, to: &'a Path, max_bytes: u64) -> TargetFuture<'a, (String, u64)> {
+        let (inner, set, name, to) = (self.inner.clone(), set.clone(), name.to_string(), to.to_path_buf());
+        blocking(move || inner.get_file(&set, &name, &to, max_bytes))
+    }
+
+    fn get_seal<'a>(&'a self, set: &'a SetId) -> TargetFuture<'a, Option<String>> {
+        let (inner, set) = (self.inner.clone(), set.clone());
+        blocking(move || inner.seal(&set))
+    }
+
+    fn get_manifest_stored<'a>(&'a self, set: &'a SetId) -> TargetFuture<'a, Vec<u8>> {
+        let (inner, set) = (self.inner.clone(), set.clone());
+        blocking(move || inner.manifest_stored(&set))
+    }
+
+    fn sets<'a>(&'a self) -> TargetFuture<'a, Vec<(SetId, bool)>> {
+        let inner = self.inner.clone();
+        blocking(move || inner.sets())
+    }
+
+    fn delete_set<'a>(&'a self, set: &'a SetId) -> TargetFuture<'a, ()> {
+        let (inner, set) = (self.inner.clone(), set.clone());
+        blocking(move || inner.delete_set(&set))
+    }
+
+    fn pool_has<'a>(&'a self, hash: &'a str) -> TargetFuture<'a, bool> {
+        let (inner, hash) = (self.inner.clone(), hash.to_string());
+        blocking(move || inner.pool_has(&hash))
+    }
+
+    fn pool_put<'a>(&'a self, hash: &'a str, from: &'a Path) -> TargetFuture<'a, ()> {
+        Box::pin(async move {
+            self.inner.pool_path(hash)?;
+            if self.pool_has(hash).await? {
+                return Ok(());
+            }
+            // The file is copied to the temp area of the pool and synced; `LocalBlobs::put` moves it and syncs the
+            // directories. A temp file that an error leaves is removed by its guard.
+            let (temp, mut output) = self.inner.blobs.temp().await?;
+            let mut input = tokio::fs::File::from_std(open_plain(from)?);
+            tokio::io::copy(&mut input, &mut output).await?;
+            output.sync_all().await?;
+            drop(output);
+            self.inner.blobs.put(hash, temp).await?;
+            Ok(())
+        })
+    }
+
+    fn pool_get<'a>(&'a self, hash: &'a str, to: &'a Path, max_bytes: u64) -> TargetFuture<'a, (String, u64)> {
+        let (inner, hash, to) = (self.inner.clone(), hash.to_string(), to.to_path_buf());
+        blocking(move || inner.pool_get(&hash, &to, max_bytes))
+    }
+
+    fn pool_page<'a>(&'a self, after: Option<&'a str>) -> TargetFuture<'a, Vec<String>> {
+        let (inner, after) = (self.inner.clone(), after.map(str::to_string));
+        blocking(move || inner.pool_page(after.as_deref()))
+    }
+
+    fn pool_delete<'a>(&'a self, hash: &'a str) -> TargetFuture<'a, ()> {
+        Box::pin(async move {
+            self.inner.pool_path(hash)?;
+            self.inner.blobs.delete(hash).await?;
+            Ok(())
+        })
+    }
+
+    fn work_dir(&self) -> &Path {
+        &self.inner.work
+    }
+}

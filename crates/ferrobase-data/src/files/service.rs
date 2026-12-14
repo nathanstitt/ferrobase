@@ -299,6 +299,12 @@ impl Files {
         &self.store
     }
 
+    /// Holds the sweep: no blob of the trash is deleted while the guard lives (1e-6 ruling 14). A sweep that starts
+    /// during the hold waits for it.
+    pub async fn hold_sweeps(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.sweep_lock.lock().await
+    }
+
     /// The local area of temp files (`<root>/tmp`), also with an S3 store.
     #[must_use]
     pub fn temp_area(&self) -> &LocalBlobs {

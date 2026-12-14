@@ -35,6 +35,39 @@ pub enum BackupError {
     /// SQLite failed. Only the extended result code is kept: the message of SQLite can hold a path.
     #[error("the database failed: code {0}")]
     Sqlite(i32),
+    /// The root of a local target is a link, is owned by another user, or can be written by the group or others.
+    #[error("the target directory is not private to this user")]
+    UnsafeTarget,
+    /// Another process holds the lock of the target.
+    #[error("another backup holds the target")]
+    Running,
+    /// A manifest has a fault. The text of the input is never kept.
+    #[error("the manifest of the set is not valid")]
+    BadManifest,
+    /// A name of a set file, a part, a place or a hash has a form that is not permitted.
+    #[error("a name has a form that is not permitted")]
+    BadName,
+    /// The files store has no blob of a hash that the copy names.
+    #[error("the files store has no blob {hash12}")]
+    BlobMissing {
+        /// The first 12 characters of the hash.
+        hash12: String,
+    },
+    /// The bytes of a blob do not have its hash.
+    #[error("the blob {hash12} does not have its hash")]
+    BlobCorrupt {
+        /// The first 12 characters of the hash.
+        hash12: String,
+    },
+    /// A backup part could not write its file.
+    #[error("the backup part {name} failed")]
+    PartFailed {
+        /// The name of the part.
+        name: String,
+    },
+    /// The files store failed. Only the kind is kept.
+    #[error("the files store failed: {0:?}")]
+    Store(std::io::ErrorKind),
 }
 
 impl BackupError {
@@ -53,6 +86,14 @@ impl BackupError {
             BackupError::Busy => "busy",
             BackupError::Integrity => "integrity",
             BackupError::Sqlite(_) => "sqlite",
+            BackupError::UnsafeTarget => "unsafe_target",
+            BackupError::Running => "running",
+            BackupError::BadManifest => "bad_manifest",
+            BackupError::BadName => "bad_name",
+            BackupError::BlobMissing { .. } => "blob_missing",
+            BackupError::BlobCorrupt { .. } => "blob_corrupt",
+            BackupError::PartFailed { .. } => "part_failed",
+            BackupError::Store(_) => "store",
         }
     }
 }

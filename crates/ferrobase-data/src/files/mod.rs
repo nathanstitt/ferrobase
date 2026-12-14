@@ -12,7 +12,7 @@ mod urls;
 pub use blobs::{BlobStream, ByteRange, LocalBlobs, TempBlob};
 pub use migrate::{COPY_PAGE, CopyError, CopyReport, copy_blobs};
 pub use refs::{free_field_refs, move_field_refs};
-pub use rows::{BLOB_PAGE_MAX, FilePlace, FileRecord, FilesAnswer, FilesOp, NewFile, check_size};
+pub use rows::{BLOB_PAGE_MAX, FilePlace, FileRecord, FilesAnswer, FilesOp, NewFile, blob_page_on, check_size};
 pub(crate) use rows::{FILES_DDL, apply_on, forget};
 pub use service::{FileLimits, Files, FilesTrim, PutError, PutFile, SourceCopy, SourceError};
 pub use sniff::{check_claim, check_name, inline_type, sniff};
