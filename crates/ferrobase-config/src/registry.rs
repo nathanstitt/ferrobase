@@ -57,6 +57,8 @@ pub struct Registry {
     families: Vec<Family>,
     /// Env names of keys that the command does not read (see [`Registry::ignore_env_of`]).
     ignored_env: Vec<String>,
+    /// The exact env names that are no key and that the section check does not refuse (see [`Registry::allow_env_name`]).
+    allowed_env: Vec<&'static str>,
 }
 
 impl Registry {
@@ -74,6 +76,7 @@ impl Registry {
             section_prefixes: Vec::new(),
             families: Vec::new(),
             ignored_env: Vec::new(),
+            allowed_env: Vec::new(),
         };
         let mut sections: BTreeMap<String, &'static str> = BTreeMap::new();
         for spec in keys {
@@ -110,6 +113,17 @@ impl Registry {
     /// Allows the env names `<prefix>…<suffix>`: they are not keys, and an unknown one is not an error.
     pub fn allow_env_family(&mut self, prefix: &'static str, suffix: &'static str) {
         self.families.push(Family { prefix, suffix });
+    }
+
+    /// Allows the one env name `name`: it is not a key, and the section check does not refuse it (1e-6 ruling 3).
+    pub fn allow_env_name(&mut self, name: &'static str) {
+        self.allowed_env.push(name);
+    }
+
+    /// True when `name` was allowed by `allow_env_name`.
+    #[must_use]
+    pub fn is_allowed_env_name(&self, name: &str) -> bool {
+        self.allowed_env.contains(&name)
     }
 
     /// Marks the env names of `keys` as known and unused: a command that does not read a key (`dev` and the keys of

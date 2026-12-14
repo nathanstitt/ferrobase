@@ -1526,6 +1526,7 @@ dependencies = [
  "data-encoding",
  "ferrobase",
  "ferrobase-auth",
+ "ferrobase-backup",
  "ferrobase-build",
  "ferrobase-config",
  "ferrobase-data",

@@ -19,6 +19,7 @@ use zeroize::Zeroizing;
 use crate::{
     AuthStart, ServerCodeFlags, ServerCodeSettings,
     auth_command::{DirectInputs, failure as answer_failure, read_secret_file, read_stdin, scrub_secrets, secure_data, send},
+    backup_settings::BackupSettings,
     build_command::{json_line, printable_lines},
     file_settings::FileSettings,
     log_settings::LogSettings,
@@ -362,6 +363,9 @@ struct Defaults {
     files: FileSettings,
     mail: MailSettings,
     log: LogSettings,
+    backup: BackupSettings,
+    /// The default of `backup.dir`, whatever the target is.
+    backup_dir: std::path::PathBuf,
 }
 
 fn entries(common: &ConfigCommon, registry: &Registry) -> anyhow::Result<Vec<Entry>> {
@@ -378,7 +382,9 @@ fn entries(common: &ConfigCommon, registry: &Registry) -> anyhow::Result<Vec<Ent
     let files = FileSettings::resolve(&layers, registry)?;
     let mail = MailSettings::resolve(&layers, registry)?;
     let log = LogSettings::resolve(&layers, registry)?;
-    let defaults = Defaults { serve, code, auth, files, mail, log };
+    let backup = BackupSettings::resolve(&layers, registry, &common.data)?;
+    let backup_dir = BackupSettings::default_dir(&common.data);
+    let defaults = Defaults { serve, code, auth, files, mail, log, backup, backup_dir };
     let mut entries: Vec<Entry> = registry.keys().map(|spec| entry(spec, &layers, registry, &defaults)).collect();
     entries.extend(provider_secrets(&layers, registry));
     Ok(entries)
@@ -473,7 +479,7 @@ fn level_name(level: tracing::level_filters::LevelFilter) -> &'static str {
 
 /// The value of a key that no layer gives, and whether the server derives it from other settings.
 fn default_of(key: &str, defaults: &Defaults) -> (Value, bool) {
-    let Defaults { serve, code, auth, files, mail, log } = defaults;
+    let Defaults { serve, code, auth, files, mail, log, backup, backup_dir } = defaults;
     let derived = |value: Value| (value, true);
     let plain = |value: Value| (value, false);
     match key {
@@ -552,6 +558,14 @@ fn default_of(key: &str, defaults: &Defaults) -> (Value, bool) {
         "log.keepDays" => plain(json!(log.keep_days)),
         "log.sentry.environment" => plain(json!(log.sentry_environment)),
         "log.sentry.sampleRate" => plain(json!(log.sentry_sample_rate)),
+        "backup.schedule" => plain(json!(backup.schedule)),
+        "backup.target" => plain(json!("local")),
+        "backup.dir" => derived(json!(backup_dir.display().to_string())),
+        "backup.keep" => plain(json!(backup.keep)),
+        "backup.s3.region" => plain(json!("us-east-1")),
+        "backup.s3.prefix" => plain(json!("")),
+        "backup.s3.pathStyle" => plain(json!(false)),
+        "backup.s3.endpoint" | "backup.s3.bucket" | "backup.s3.accessKeyId" => plain(Value::Null),
         "auth.firstRole" => derived(json!(auth.first_role)),
         "auth.issuerName" => derived(json!(auth.issuer_name)),
         _ => plain(auth_default(key)),

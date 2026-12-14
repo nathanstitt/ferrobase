@@ -1253,6 +1253,7 @@ async fn run(
             let files = ferrobase::file_settings::FileSettings::resolve(&layers, &registry)?;
             let mail = ferrobase::mail_settings::MailSettings::resolve(&layers, &registry)?;
             let log = ferrobase::log_settings::LogSettings::resolve(&layers, &registry)?;
+            let backup = ferrobase::backup_settings::BackupSettings::resolve(&layers, &registry, &data)?;
             let mut server_code = *server_code;
             let filled = server_code.fill_from(&layers, &registry)?;
             let defaults = ferrobase::SyncSettings::default();
@@ -1283,6 +1284,7 @@ async fn run(
                 files,
                 mail,
                 log,
+                backup,
                 delivery,
                 native,
                 harness: None,

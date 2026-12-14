@@ -225,6 +225,7 @@ impl Layers {
                 && registry.is_section_env_name(name)
                 && !registry.is_family_env_name(name)
                 && !registry.is_ignored_env_name(name)
+                && !registry.is_allowed_env_name(name)
             {
                 let source = Source::Env(name.to_string(), from);
                 return Err(refuse(format!(

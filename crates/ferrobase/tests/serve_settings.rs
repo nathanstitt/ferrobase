@@ -65,14 +65,15 @@ fn s3_the_registry_holds_each_flag_of_serve_once() {
     assert_eq!(keys.iter().filter(|key| key.starts_with("serverCode.")).count(), 26);
     assert_eq!(keys.iter().filter(|key| key.starts_with("routes.") || key.starts_with("fetch.")).count(), 8);
     assert_eq!(keys.iter().filter(|key| key.starts_with("files.")).count(), 14);
-    assert_eq!(keys.len(), 44 + 26 + 8 + 9 + 5 + 11 + 5 + 9);
+    assert_eq!(keys.len(), 44 + 26 + 8 + 9 + 5 + 11 + 5 + 9 + 11);
+    assert_eq!(keys.iter().filter(|key| key.starts_with("backup.")).count(), 11);
     assert_eq!(keys.iter().filter(|key| key.starts_with("mail.")).count(), 11);
     assert_eq!(keys.iter().filter(|key| key.starts_with("log.")).count(), 5);
     assert!(registry.spec("serverCode.jobRetryBaseMs").is_some());
     assert_eq!(
         registry.secret_keys().collect::<Vec<_>>(),
-        vec!["files.s3.secretAccessKey", "log.sentry.dsn", "mail.smtp.password"],
-        "the shipped registry has the secret keys of files, of the log and of mail"
+        vec!["backup.s3.secretAccessKey", "files.s3.secretAccessKey", "log.sentry.dsn", "mail.smtp.password"],
+        "the shipped registry has the secret keys of the backups, of files, of the log and of mail"
     );
 }
 

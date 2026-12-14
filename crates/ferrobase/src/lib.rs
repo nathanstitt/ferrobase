@@ -6,6 +6,7 @@
 mod app;
 pub mod auth_command;
 mod backend;
+pub mod backup_settings;
 pub mod build_command;
 pub mod build_native_command;
 pub mod config_command;
@@ -163,6 +164,8 @@ pub struct Settings {
     pub mail: mail_settings::MailSettings,
     /// The log database and Sentry (`log.*`); `dev` and `test-server` keep the default.
     pub log: log_settings::LogSettings,
+    /// The backups (`backup.*`). The `Default` takes no data directory, so its `dir` is empty; `serve` always resolves.
+    pub backup: backup_settings::BackupSettings,
     /// The delivery of log lines that `serve` starts with; `None` for each other start. Its layer is on the subscriber
     /// from the first step of `main`, with its filter off until the start opens the log database.
     pub delivery: Option<ferrobase_log::layer::Delivery>,
@@ -1391,6 +1394,12 @@ async fn start(
         tracing::warn!(
             event = "files_s3_keys_unused",
             "files_s3_keys_unused: a files.s3.* key is set and files.store is local; the key has no effect"
+        );
+    }
+    if settings.backup.s3_keys_unused {
+        tracing::warn!(
+            event = "backup_s3_keys_unused",
+            "backup_s3_keys_unused: a backup.s3.* key is set and backup.target is local; the key has no effect"
         );
     }
     // Synchronous, as the steps above: the start holds the lock of the data directory.

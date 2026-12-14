@@ -220,7 +220,7 @@ async fn open_s3(keys: &S3Keys, auth: &Arc<Auth>, database: &Arc<Database>) -> R
         return Err(failure("invalid_request", &format!("{SECRET_KEY} is not set: set it with ferrobase config secret set {SECRET_KEY}")));
     }
     drop(secret);
-    let store = S3Blobs::new(keys.config.clone(), AuthS3Secret::of(auth), database.clock())
+    let store = S3Blobs::new(keys.config.clone(), AuthS3Secret::of(auth, SECRET_KEY), database.clock())
         .map_err(|error| failure("storage", &format!("the S3 store cannot be made: {error}")))?;
     // The text of an `S3Error` is fixed: no URL, query or answer.
     store.probe().await.map_err(|error| {

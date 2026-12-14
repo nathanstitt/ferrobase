@@ -15,7 +15,10 @@ use ferrobase_config::{ConfigError, ConfigFile, EnvValues, KeySpec, Layers, Plac
 use ferrobase_sync::limits::AllowedOrigin;
 
 use crate::{
-    AuthStart, Retention, ServerCodeSettings, StorageSettings, file_settings::FileSettings, log_settings::LogSettings,
+    AuthStart, Retention, ServerCodeSettings, StorageSettings,
+    backup_settings::{BACKUP_KEY_ENV, BackupSettings},
+    file_settings::FileSettings,
+    log_settings::LogSettings,
     mail_settings::MailSettings,
 };
 
@@ -68,11 +71,14 @@ pub fn registry_with(extra: impl IntoIterator<Item = KeySpec>) -> Result<Registr
         .chain(FileSettings::KEYS)
         .chain(MailSettings::KEYS)
         .chain(LogSettings::KEYS)
+        .chain(BackupSettings::KEYS)
         .copied()
         .chain(AuthSettings::key_specs())
         .chain(extra);
     let mut registry = Registry::new(keys)?;
     registry.allow_env_family(PROVIDER_SECRET_PREFIX, PROVIDER_SECRET_SUFFIX);
+    // The backup key is an env name, not a key (1e-6 ruling 3): the section `backup` must not refuse it.
+    registry.allow_env_name(BACKUP_KEY_ENV);
     Ok(registry)
 }
 
@@ -83,6 +89,7 @@ pub fn registry_with(extra: impl IntoIterator<Item = KeySpec>) -> Result<Registr
 pub fn dev_registry() -> Result<Registry, ConfigError> {
     let mut registry = Registry::new(AuthSettings::key_specs())?;
     registry.allow_env_family(PROVIDER_SECRET_PREFIX, PROVIDER_SECRET_SUFFIX);
+    registry.allow_env_name(BACKUP_KEY_ENV);
     // A shell that is set up for `serve` has these names: `dev` does not read them, and does not stop for them.
     registry.ignore_env_of(
         SERVE_KEYS
@@ -91,6 +98,7 @@ pub fn dev_registry() -> Result<Registry, ConfigError> {
             .chain(FileSettings::KEYS)
             .chain(MailSettings::KEYS)
             .chain(LogSettings::KEYS)
+            .chain(BackupSettings::KEYS)
             .map(|spec| spec.key),
     );
     Ok(registry)
