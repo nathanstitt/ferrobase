@@ -18,7 +18,7 @@ use crate::pool::{Generation, Shared, same_table};
 use crate::primitives::{CallScope, JobRun, Outside, is_primitive, serve_outside};
 #[cfg(feature = "test-support")]
 use crate::side::SideKind;
-use crate::side::{Side, SideContext, StreamTable, refused_in_transaction, side_kind};
+use crate::side::{Side, SideContext, StreamTable, Taken, refused_in_transaction, side_kind};
 use crate::{
     CallEnd, CallEvent, CallStart, CallTarget, EventSink, LoadError, RawRegistration, Registrations, RuntimeKind, RuntimeSettings,
     RuntimeThread, TimeoutOf, TraceContext,
@@ -1227,6 +1227,7 @@ impl Place {
         let services = self.attached_services();
         // The engine sends the events of the call to this future's tokio channel: no thread waits for them.
         let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let fetches = Arc::new(tokio::sync::Semaphore::new(self.shared.egress.per_call()));
         let start = CallStart {
             id,
             parent: None,
@@ -1238,6 +1239,7 @@ impl Place {
             // The caller polls `run` in the span of the call (`ferrobase.after`, `ferrobase.job`).
             trace: TraceContext::capture(),
             clock: services.clock.clone(),
+            permits: Some(fetches.clone()),
         };
         let begun = match self.thread.runtime().as_ref() {
             Some(runtime) => runtime.begin(start).is_ok(),
@@ -1258,7 +1260,7 @@ impl Place {
         // The side requests of the call that are in flight (ruling 11). Declared after `guard`, so that its drop (the
         // futures in flight) comes before the cut of the call, and no side answer reaches a call after its end.
         let mut side = Side::default();
-        let context = self.side_context(services);
+        let context = self.side_context(services, fetches);
         // The events that came while a request of the database primitive waited, and that the call serves after it:
         // the database requests of one call keep their order (fact F2).
         let mut later: VecDeque<CallEvent> = VecDeque::new();
@@ -1397,6 +1399,8 @@ impl Place {
         if side_kind(&text) == Some(SideKind::BodyWrite) {
             self.shared.threads.track_write(call, request);
         }
+        // Taken here for each path below, so that a request that is refused or dropped gives its permit back.
+        let taken = self.thread.runtime().as_ref().map_or(Taken::Unclaimed, |runtime| runtime.take_permit(call, request));
         match side_kind(&text) {
             #[cfg(feature = "test-support")]
             Some(SideKind::TestEcho) => self.serve(call, request, &text, bytes),
@@ -1408,19 +1412,19 @@ impl Place {
             // The call is over its memory limit and ends `OutOfMemory`: no side request of it starts.
             Some(_) if self.thread.runtime().as_ref().is_some_and(|runtime| runtime.call_over(call)) => {}
             Some(kind) if in_transaction && kind.waits_on_a_peer() => side.answer_now(request, refused_in_transaction(kind)),
-            Some(_) => side.start(request, &text, bytes, context),
+            Some(_) => side.start_taken(request, &text, bytes, context, taken),
             None => self.serve(call, request, &text, bytes),
         }
     }
 
     /// What the side requests of an attempt of this place use.
-    fn side_context(&self, services: AttachedServices) -> SideContext {
+    fn side_context(&self, services: AttachedServices, fetches: Arc<tokio::sync::Semaphore>) -> SideContext {
         SideContext {
             clock: services.clock,
             files: services.files,
             mail: services.mail,
             streams: StreamTable::default(),
-            fetches: Arc::new(tokio::sync::Semaphore::new(self.shared.egress.per_call())),
+            fetches,
             egress: self.shared.egress.clone(),
             head: crate::route_call::HeadSlot::default(),
         }

@@ -21,6 +21,7 @@ use crate::call::{Begun, CallEnd, CallEvent, CallStart, EventSink, RuntimeKind, 
 use crate::engine::{Engine, Fired};
 use crate::error::{Thrown, cut, escape_control};
 use crate::routes::MAX_ROUTE_PATH_BYTES;
+use crate::side::Taken;
 use crate::table::{
     MAX_ADDRESS_BYTES, MAX_CRON_SPEC_BYTES, MAX_JOB_NAME_BYTES, MAX_OPERATION_BYTES, MAX_POSITION_BYTES, MAX_REGISTRATIONS,
 };
@@ -238,6 +239,11 @@ struct ControlState {
     /// The calls whose bytes in Rust went over `answer_limit`: each ends `OutOfMemory`, and gets no more answers and
     /// sends no more requests.
     over: HashSet<u64>,
+    /// The in-flight permits of each call that has them (`CallStart::permits`).
+    call_permits: HashMap<u64, Arc<tokio::sync::Semaphore>>,
+    /// The permit that each `fetch` or `mail.send` request took when the JS made it; `None` when the call had none left.
+    /// The caller takes it when it serves the request (`take_permit`); the end of the call drops what is left.
+    taken: HashMap<(u64, u64), Option<tokio::sync::OwnedSemaphorePermit>>,
     /// The gates of `__test.block`.
     #[cfg(feature = "test-support")]
     gates: HashMap<String, Receiver<()>>,
@@ -320,6 +326,26 @@ impl Control {
         state.queued.remove(&call);
         state.requests.retain(|(of, _), _| *of != call);
         state.over.remove(&call);
+        state.call_permits.remove(&call);
+        state.taken.retain(|(of, _), _| *of != call);
+    }
+
+    /// Takes the in-flight permit of the request `request` of the call `call` now, in the order of the JS. A call with no
+    /// permits (`CallStart::permits`) takes none: its caller takes one when it serves the request.
+    fn hold_permit(&self, call: u64, request: u64) {
+        let mut state = self.state();
+        if let Some(permits) = state.call_permits.get(&call).cloned() {
+            state.taken.insert((call, request), permits.try_acquire_owned().ok());
+        }
+    }
+
+    /// What the request `request` of the call `call` took when the JS made it.
+    pub(crate) fn take_permit(&self, call: u64, request: u64) -> Taken {
+        match self.state().taken.remove(&(call, request)) {
+            Some(Some(permit)) => Taken::Held(permit),
+            Some(None) => Taken::Refused,
+            None => Taken::Unclaimed,
+        }
     }
 
     /// The state. A panic of a thread that held the lock leaves it whole: each change is one statement.
@@ -361,7 +387,9 @@ impl Control {
 
     /// Drops the channel of the call `call` with no end.
     pub(crate) fn forget(&self, call: u64) {
-        self.state().senders.remove(&call);
+        let mut state = self.state();
+        state.senders.remove(&call);
+        state.call_permits.remove(&call);
     }
 
     /// Drops the channel of each call.
@@ -605,9 +633,14 @@ impl RuntimeThread {
     ///
     /// The thread ended.
     pub fn begin(&self, call: CallStart) -> Result<(), ThreadGone> {
-        let CallStart { id, parent, target, input, origin: _, deadline, events, trace, clock } = call;
+        let CallStart { id, parent, target, input, origin: _, deadline, events, trace, clock, permits } = call;
         // The owner holds the channel, so that it disconnects when the thread is abandoned.
-        self.control.state().senders.insert(id, events);
+        let mut state = self.control.state();
+        state.senders.insert(id, events);
+        if let Some(permits) = permits {
+            state.call_permits.insert(id, permits);
+        }
+        drop(state);
         let sent = self.message(Message::Begin(Begun { id, parent, target, input, deadline, trace, clock }));
         if sent.is_err() {
             self.control.forget(id);
@@ -651,6 +684,11 @@ impl RuntimeThread {
     #[must_use]
     pub fn call_over(&self, call: u64) -> bool {
         self.control.is_over(call)
+    }
+
+    /// What the request `request` of the call `call` took when the JS made it (see `Control::take_permit`).
+    pub(crate) fn take_permit(&self, call: u64, request: u64) -> Taken {
+        self.control.take_permit(call, request)
     }
 
     /// Ends a call. When it waits: no JS of it runs after this. When it runs: the interrupt handler stops its JS.
@@ -1246,11 +1284,17 @@ impl State {
             return Err(native_error(function, "a primitive does not work while the entry module loads"));
         }
         let (call, request) = self.new_request(function)?;
-        let quiet = matches!(crate::side::side_kind(&text), Some(crate::side::SideKind::Timer | crate::side::SideKind::Cancel));
+        let kind = crate::side::side_kind(&text);
+        let quiet = matches!(kind, Some(crate::side::SideKind::Timer | crate::side::SideKind::Cancel));
+        let counted = matches!(kind, Some(crate::side::SideKind::Fetch | crate::side::SideKind::MailSend));
         // The text counts against the memory limit of the call while Rust holds it (final review of 3a, item 3). Over
         // the limit it is dropped here, and the call ends `OutOfMemory`.
         if !self.control.queue_request(call, request, text, bytes) {
             return Err(native_error(function, "the call is over its memory limit"));
+        }
+        // The cap of in-flight requests is the order of the JS calls, not the order in which the caller serves them.
+        if counted {
+            self.control.hold_permit(call, request);
         }
         let (promise, resolve, reject) = ctx.promise()?;
         let open = Open { resolve: Persistent::save(ctx, resolve), reject: Persistent::save(ctx, reject), pair, quiet };

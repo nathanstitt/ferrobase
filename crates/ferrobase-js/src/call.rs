@@ -97,6 +97,10 @@ pub struct CallStart {
     /// The clock of the database that the call runs on: the time of `native.nowMs()` and of the timers. `None` on a write
     /// runtime and before the pool has a database; `native.nowMs()` then gives the time of the system.
     pub clock: Option<Arc<dyn Clock>>,
+    /// The in-flight permits of the call, which `fetch` and `mail.send` share. The thread takes one when the JS makes
+    /// the request, so that the cap does not depend on when the caller serves the request. `None` for a call whose
+    /// caller takes the permit when it serves the request.
+    pub permits: Option<Arc<tokio::sync::Semaphore>>,
 }
 
 impl std::fmt::Debug for CallStart {

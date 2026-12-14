@@ -392,6 +392,27 @@ impl StreamTable {
     }
 }
 
+/// The in-flight permit of a `fetch` or a `mail.send`, as the JS of the call left it.
+pub(crate) enum Taken {
+    /// The request took a permit when the JS made it.
+    Held(tokio::sync::OwnedSemaphorePermit),
+    /// The call had no permit left when the JS made the request.
+    Refused,
+    /// The call has no permits on its thread: the permit is taken when the request is served.
+    Unclaimed,
+}
+
+impl Taken {
+    /// The permit of the request; `None` when the call had none for it.
+    pub(crate) fn permit(self, calls: &Arc<tokio::sync::Semaphore>) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        match self {
+            Taken::Held(permit) => Some(permit),
+            Taken::Refused => None,
+            Taken::Unclaimed => calls.clone().try_acquire_owned().ok(),
+        }
+    }
+}
+
 /// What a side request may use: the clock of the database (the clock itself, not the database or the pool: an attempt
 /// does not keep an `Arc` of the pool, whose drop joins the threads), the files service, the streams and the fetch count
 /// of the call.
@@ -463,13 +484,19 @@ impl Side {
     /// `timer` waits for the clock of the call; `cancel` ends the request with its handle, and is answered at once:
     /// `{ "done": true }`; `body.read` and `body.write` serve the body streams of the call. Each other kind is refused
     /// with `unavailable_here` until its task builds it.
+    #[cfg(test)]
     pub(crate) fn start(&mut self, request: u64, text: &str, bytes: Option<Bytes>, context: &SideContext) {
+        self.start_taken(request, text, bytes, context, Taken::Unclaimed);
+    }
+
+    /// As `start`, for a request that took its in-flight permit when the JS made it (`Taken`).
+    pub(crate) fn start_taken(&mut self, request: u64, text: &str, bytes: Option<Bytes>, context: &SideContext, taken: Taken) {
         match side_kind(text) {
             Some(SideKind::Cancel) => self.cancel(request, text, context),
             Some(SideKind::Timer) => self.timer(request, text, context),
             Some(SideKind::BodyRead) => self.body_read(request, text, context),
             Some(SideKind::BodyWrite) => self.body_write(request, text, bytes, context),
-            Some(SideKind::Fetch) => self.fetch(request, text, bytes, context),
+            Some(SideKind::Fetch) => self.fetch(request, text, bytes, context, taken),
             Some(SideKind::BodyOutgoing) => {
                 let answer = match context.streams.new_outgoing() {
                     Some(stream) => format!(r#"{{"stream":{stream}}}"#),
@@ -486,7 +513,7 @@ impl Side {
             Some(kind @ (SideKind::FilesPut | SideKind::FilesGet | SideKind::FilesUrl | SideKind::FilesDelete)) => {
                 self.files(request, kind, text, bytes, context);
             }
-            Some(SideKind::MailSend) => match crate::mail::prepare(text, context) {
+            Some(SideKind::MailSend) => match crate::mail::prepare(text, context, taken) {
                 Ok(work) => self.running.push(Box::pin(async move { (request, work.await, None) })),
                 Err(answer) => self.answer_now(request, answer),
             },
@@ -528,7 +555,7 @@ impl Side {
 
     /// `{ op: 'fetch', h, method, url, headers, body, redirect }` (see `fetch.rs`): the answer comes when the headers of
     /// the final response do. A `cancel` of `h` ends it as it ends a body read, and the end of the call drops it.
-    fn fetch(&mut self, request: u64, text: &str, bytes: Option<Bytes>, context: &SideContext) {
+    fn fetch(&mut self, request: u64, text: &str, bytes: Option<Bytes>, context: &SideContext, taken: Taken) {
         let (Some(h), Some(json)) = (id_field(text, "h"), request_json(text)) else {
             self.answer_now(request, unavailable_here("a fetch request has an integer h".to_string()));
             return;
@@ -536,7 +563,7 @@ impl Side {
         // A call has at most `per_call` fetches open (in flight, or with a body that is not at its end). The one past the
         // cap is refused at once: it must not wait for a permit that its own call holds.
         let prepared = fetch::Prepared::new(&json, bytes, &context.streams);
-        let permit = match prepared.and_then(|prepared| fetch::call_permit(&context.fetches).map(|permit| (prepared, permit))) {
+        let permit = match prepared.and_then(|prepared| fetch::call_permit(taken, &context.fetches).map(|permit| (prepared, permit))) {
             Ok(both) => both,
             Err(failure) => {
                 self.answer_now(request, failure.answer());
