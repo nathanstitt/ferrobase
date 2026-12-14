@@ -16,9 +16,7 @@ use ferrobase_data::{Origin, WriteClaim};
 use crate::RouteChannels;
 use crate::pool::{Generation, Shared, same_table};
 use crate::primitives::{CallScope, JobRun, Outside, is_primitive, serve_outside};
-#[cfg(feature = "test-support")]
-use crate::side::SideKind;
-use crate::side::{Side, SideContext, StreamTable, Taken, refused_in_transaction, side_kind};
+use crate::side::{Side, SideContext, SideKind, StreamTable, Taken, refused_in_transaction, side_kind};
 use crate::{
     CallEnd, CallEvent, CallStart, CallTarget, EventSink, LoadError, RawRegistration, Registrations, RuntimeKind, RuntimeSettings,
     RuntimeThread, TimeoutOf, TraceContext,
