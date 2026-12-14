@@ -62,6 +62,60 @@ pub fn release() -> String {
     format!("ferrobase@{}", env!("CARGO_PKG_VERSION"))
 }
 
+/// The transport of `serve`: `sentry`'s reqwest transport (fact B3). It makes its HTTP client from the options of the
+/// client alone, which this module leaves at their defaults: the certificate check stays on, and no proxy and no
+/// `SSL_VERIFY` is read (fact F4).
+#[must_use]
+pub fn default_transport() -> Arc<dyn TransportFactory> {
+    Arc::new(sentry::transports::DefaultTransportFactory)
+}
+
+/// How long the panic hook waits for the transport (ruling 13).
+const PANIC_FLUSH: Duration = Duration::from_secs(2);
+/// The fixed text of a panic report. The text of a panic can hold data (a value, an address): it never goes.
+const PANIC_TEXT: &str = "panic";
+
+/// The event of a panic: the fixed text and the location, never the text of the payload and no stack.
+fn panic_event(info: &std::panic::PanicHookInfo<'_>) -> Event<'static> {
+    let location = info.location().and_then(|location| {
+        let file = short_path(location.file());
+        is_plain(file).then(|| format!("{PANIC_TEXT} {file}:{}", location.line()))
+    });
+    Event {
+        level: Level::Fatal,
+        logger: Some(PANIC_TEXT.to_owned()),
+        message: Some(location.unwrap_or_else(|| PANIC_TEXT.to_owned())),
+        exception: vec![sentry::protocol::Exception {
+            ty: PANIC_TEXT.to_owned(),
+            value: Some(PANIC_TEXT.to_owned()),
+            mechanism: Some(sentry::protocol::Mechanism { ty: PANIC_TEXT.to_owned(), handled: Some(false), ..Default::default() }),
+            ..Default::default()
+        }]
+        .into(),
+        ..Event::default()
+    }
+}
+
+/// Installs the panic hook of ruling 13 once for the process; the hook reads the client of `delivery`.
+///
+/// The hook sends the event of [`panic_event`] on the hub of the bound client and flushes for at most 2 s, then runs
+/// the hook that was there. It takes the lock of the client with `try_read`: a panic while the lock is held is not sent.
+pub fn install_panic_hook(delivery: &crate::layer::Delivery) {
+    static INSTALLED: std::sync::Once = std::sync::Once::new();
+    INSTALLED.call_once(|| {
+        let delivery = delivery.clone();
+        let integration = sentry::integrations::panic::PanicIntegration::new().add_extractor(|info| Some(panic_event(info)));
+        let next = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            if let Some((hub, client)) = delivery.live_client() {
+                hub.capture_event(integration.event_from_panic_info(info));
+                client.flush(Some(PANIC_FLUSH));
+            }
+            next(info);
+        }));
+    });
+}
+
 /// What a client needs. `Debug` prints the environment and the rate, never the DSN.
 #[derive(Clone)]
 pub struct SentryConfig {
@@ -164,6 +218,11 @@ impl SentryClient {
     /// The hub of the client. The layer takes a clone under its lock and captures after it let the lock go.
     pub(crate) fn hub(&self) -> Arc<Hub> {
         Arc::clone(&self.hub)
+    }
+
+    /// The client, for the flush of the panic hook.
+    pub(crate) fn client(&self) -> Arc<Client> {
+        Arc::clone(&self.client)
     }
 
     /// The options of the client (a test reads them). Its `Debug` prints no DSN.

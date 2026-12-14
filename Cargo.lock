@@ -1693,6 +1693,7 @@ dependencies = [
 name = "ferrobase-log"
 version = "0.0.1"
 dependencies = [
+ "axum",
  "ferrobase-data",
  "ferrobase-log",
  "ferrobase-testlog",
@@ -1703,6 +1704,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "thiserror",
+ "tokio",
  "tracing",
  "tracing-log",
  "tracing-subscriber",
