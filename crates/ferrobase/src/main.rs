@@ -383,6 +383,83 @@ enum Command {
         #[command(subcommand)]
         command: BackupCli,
     },
+    /// Push devices of a running server, through its control socket (with no server: exit 1, `server_not_running`). No
+    /// output shows a device token. Exit 0: done. Exit 1: an error; with --json stdout holds {"ok": false, "error":
+    /// {code, message}}. Exit 2: a usage error.
+    Push {
+        #[command(subcommand)]
+        command: PushCli,
+    },
+}
+
+#[derive(Subcommand)]
+enum PushCli {
+    /// List the devices of a user. Stdout holds one line for each device: `<id>  <platform>  <environment>  <bundle>
+    /// seen <RFC 3339 time>  [disabled <reason>]`; with --json `{devices: [...]}`.
+    Devices {
+        /// A user id or an email.
+        #[arg(long)]
+        user: String,
+        /// The data directory.
+        #[arg(long)]
+        data: PathBuf,
+        /// Print one JSON document.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Remove a device. Stdout holds `removed` or `no such device`; with --json `{removed}`.
+    Remove {
+        /// The id of the device.
+        id: String,
+        /// The data directory.
+        #[arg(long)]
+        data: PathBuf,
+        /// Print one JSON document.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Send a test push to the devices of a user. Stdout holds `sent N, failed N, disabled N`; with --json `{sent,
+    /// failed, disabled}`.
+    Test {
+        /// A user id or an email.
+        #[arg(long)]
+        user: String,
+        /// The title (default `Test`).
+        #[arg(long)]
+        title: Option<String>,
+        /// The text (default `A test push from ferrobase`).
+        #[arg(long)]
+        body: Option<String>,
+        /// The data directory.
+        #[arg(long)]
+        data: PathBuf,
+        /// Print one JSON document.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show the last 100 captured pushes, the oldest first (the transport `capture`; none with `send`). Stdout holds one
+    /// line for each push: `<RFC 3339 time>  <platform>  <device>  <payload JSON>`; with --json `{transport, pushes}`.
+    Captured {
+        /// The data directory.
+        #[arg(long)]
+        data: PathBuf,
+        /// Print one JSON document.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+impl PushCli {
+    /// The data directory, `--json` and the command.
+    fn into_parts(self) -> (PathBuf, bool, ferrobase::push_command::PushCommand) {
+        use ferrobase::push_command::PushCommand;
+        match self {
+            PushCli::Devices { user, data, json } => (data, json, PushCommand::Devices { user }),
+            PushCli::Remove { id, data, json } => (data, json, PushCommand::Remove { id }),
+            PushCli::Test { user, title, body, data, json } => (data, json, PushCommand::Test { user, title, body }),
+            PushCli::Captured { data, json } => (data, json, PushCommand::Captured),
+        }
+    }
 }
 
 #[derive(Subcommand)]
@@ -917,6 +994,12 @@ impl Command {
                 BackupCli::Now { json, .. } | BackupCli::List { json, .. } | BackupCli::Restore { json, .. } => *json,
                 BackupCli::NewKey => false,
             },
+            Command::Push { command } => match command {
+                PushCli::Devices { json, .. }
+                | PushCli::Remove { json, .. }
+                | PushCli::Test { json, .. }
+                | PushCli::Captured { json, .. } => *json,
+            },
             _ => false,
         }
     }
@@ -958,6 +1041,7 @@ impl Command {
             | Command::Logs(_)
             | Command::Files { .. }
             | Command::Backup { .. }
+            | Command::Push { .. }
             | Command::Auth { .. } => "warn",
         }
     }
@@ -1367,6 +1451,7 @@ async fn run(
             let values = ferrobase::serve_settings::resolve(&given, &layers, &registry)?;
             let files = ferrobase::file_settings::FileSettings::resolve(&layers, &registry)?;
             let mail = ferrobase::mail_settings::MailSettings::resolve(&layers, &registry)?;
+            let push = ferrobase::push_settings::PushSettings::resolve(&layers, &registry)?;
             let log = ferrobase::log_settings::LogSettings::resolve(&layers, &registry)?;
             let backup = ferrobase::backup_settings::BackupSettings::resolve(&layers, &registry, &data)?;
             let mut server_code = *server_code;
@@ -1398,6 +1483,7 @@ async fn run(
                 server_code: server_code.settings_with_sources(&filled)?,
                 files,
                 mail,
+                push,
                 log,
                 backup,
                 delivery,
@@ -1504,6 +1590,10 @@ async fn run(
         Command::Config { command } => ferrobase::config_command::run(command, ferrobase::serve_settings::registry()?).await,
         Command::Logs(args) => Ok(ferrobase::logs_command::run(&args)),
         Command::Backup { command } => ferrobase::backup_command::run(command.into_command()).await,
+        Command::Push { command } => {
+            let (data, json, command) = command.into_parts();
+            ferrobase::push_command::run(&data, json, command).await
+        }
         Command::Files { command: FilesCommand::MigrateStore { to, data, config, env_file, public_url, app, json } } => {
             ferrobase::files_command::migrate_store(ferrobase::files_command::MigrateArgs {
                 to,

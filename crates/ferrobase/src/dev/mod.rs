@@ -153,6 +153,9 @@ where
     L: axum::serve::Listener<Addr = SocketAddr>,
 {
     let (closed, on_closed) = oneshot::channel();
+    // HTTP/1.1 only: the workspace turns on `hyper/http2` for push (1e-7 ruling 2), and the guards of the server are
+    // designs of HTTP/1.
+    let inner = ferrobase_sync::http1_only::Http1Listener::new(inner);
     let listener = UntilStop { inner: Some(inner), addr, stop, closed: Some(closed) };
     // axum gives the peer address (`ConnectInfo<SocketAddr>`, for the guard) of a `TapIo` listener of any kind, and of
     // no other listener of ours: the tap does nothing more.
@@ -410,5 +413,39 @@ pub async fn dev(args: DevArgs) -> anyhow::Result<Stopped> {
                 None => bail!("the file watcher stopped: start ferrobase dev again"),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::routing::get;
+
+    use super::serve_until_stop;
+
+    /// Serves a router with `serve_until_stop` on a plain TCP listener (which has no head guard of its own, so the
+    /// check of the dev server is what the test sees) and gives the port.
+    async fn dev_server() -> (u16, tokio::sync::watch::Sender<bool>) {
+        let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = tcp.local_addr().unwrap();
+        let (stop, stopped) = tokio::sync::watch::channel(false);
+        let router = axum::Router::new().route("/", get(|| async { "ok" }));
+        let (served, _closed) = serve_until_stop(tcp, addr, stopped, router);
+        tokio::spawn(served);
+        (addr.port(), stop)
+    }
+
+    /// Part 1e-7, ruling 2: `reqwest` turns on `hyper/http2` for the build, and the dev server stays on HTTP/1.1.
+    #[tokio::test]
+    async fn the_dev_server_gives_no_http2_answer() {
+        let (port, _stop) = dev_server().await;
+        let url = format!("http://127.0.0.1:{port}/");
+        let h2 = reqwest::Client::builder().no_proxy().http2_prior_knowledge().build().unwrap();
+        let answer = h2.get(&url).send().await;
+        assert!(answer.is_err(), "an HTTP/2 request with prior knowledge is not answered: {:?}", answer.map(|r| r.version()));
+        // The twin: an HTTP/1.1 request to the same server is answered.
+        let h1 = reqwest::Client::builder().no_proxy().http1_only().build().unwrap();
+        let answer = h1.get(&url).send().await.unwrap();
+        assert_eq!(answer.status(), 200);
+        assert_eq!(answer.version(), reqwest::Version::HTTP_11);
     }
 }

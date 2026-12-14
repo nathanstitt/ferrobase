@@ -461,6 +461,42 @@ declare module 'ferrobase:server' {
         }): Promise<MailSent>
     }
 
+    /** The options of `push.send`: the devices (exactly one of `users` and `devices`) and the message. */
+    export interface PushSendOptions {
+        /** The ids of 1 to 100 users: each device of each user gets the message. */
+        users?: string[]
+        /** The ids of 1 to 500 devices (`_push_devices`). */
+        devices?: string[]
+        title?: string
+        body?: string
+        /** At most 64 pairs of texts; the key and value rules are those of the push services. */
+        data?: Record<string, string>
+        badge?: number
+        sound?: string
+        collapseKey?: string
+        ttlSeconds?: number
+    }
+
+    /** The answer of `push.send`: `sent + failed + disabled` is the number of devices. */
+    export interface PushSent {
+        /** The devices that the push service took the message for. */
+        readonly sent: number
+        /** The devices that failed. */
+        readonly failed: number
+        /** The devices that the push service called invalid and that the call disabled. */
+        readonly disabled: number
+    }
+
+    /**
+     * Push notifications of the server. Like `fetch`, a call throws `unavailable_here` while the module loads, in a guard or
+     * a hook, and in `db.transaction` (it waits on the network), and on a server that has no push service. A value that the
+     * checks refuse is `invalid_request`.
+     */
+    export const push: {
+        /** Sends one message to the devices of `users` or to the `devices` (exactly one of the two). */
+        send(options: PushSendOptions): Promise<PushSent>
+    }
+
     /**
      * Signed tokens for public routes: stateless (no table), so a token cannot be revoked before its end; a use that must be
      * revocable is a code (`codes`). The token is HMAC-SHA-256 signed with a key that the server holds and that server code

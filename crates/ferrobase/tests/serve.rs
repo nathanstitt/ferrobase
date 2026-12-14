@@ -35,6 +35,21 @@ fn serve_gives_the_spa_for_a_route_and_404_for_a_missing_file() {
     assert!(matches!(missing, Err(ureq::Error::Status(404, _))));
 }
 
+/// Part 1e-7, ruling 2: the workspace turns on `hyper/http2` for the push client, and `serve` stays on HTTP/1.1. A client
+/// with HTTP/2 prior knowledge gets no answer; the twin on HTTP/1.1 is answered by the same server.
+#[tokio::test]
+async fn serve_gives_no_http2_answer() {
+    let (server, _data) = start();
+    let url = format!("{}/", server.url);
+    let h2 = reqwest::Client::builder().no_proxy().http2_prior_knowledge().build().unwrap();
+    let answer = h2.get(&url).send().await;
+    assert!(answer.is_err(), "an HTTP/2 request with prior knowledge is not answered: {:?}", answer.map(|r| r.version()));
+    let h1 = reqwest::Client::builder().no_proxy().http1_only().build().unwrap();
+    let answer = h1.get(&url).send().await.unwrap();
+    assert_eq!(answer.status(), 200);
+    assert_eq!(answer.version(), reqwest::Version::HTTP_11);
+}
+
 /// Spec 4 and spec 28 "The dev mode is gone" (plan Task 19): the two flags of the removed dev mode (the user flag with a
 /// value, and the auth flag) are usage errors (exit 2, an unexpected argument). The positive control: `serve` starts
 /// without them. The flags are put together, so that no file names them (`readme.rs`, `no_file_names_the_dev_mode`).
@@ -1284,12 +1299,14 @@ fn make_private(dir: &Path) {
     }
 }
 
-/// The `WARN` lines of a log, except the warning of each start that mail is captured (auth spec 15.1), which the
-/// function checks is there one time.
+/// The `WARN` lines of a log, except the warnings of each start that mail and push are captured (auth spec 15.1; plan
+/// 1e-7, ruling 11), which the function checks are there one time each.
 fn warnings_of(log: &str) -> Vec<&str> {
     let (mail, others): (Vec<&str>, Vec<&str>) =
         log.lines().filter(|l| l.contains(" WARN ")).partition(|l| l.contains("mail is captured, not sent"));
     assert_eq!(mail.len(), 1, "one warning that mail is captured: {log}");
+    let (push, others): (Vec<&str>, Vec<&str>) = others.into_iter().partition(|l| l.contains("push is captured, not sent"));
+    assert_eq!(push.len(), 1, "one warning that push is captured: {log}");
     others
 }
 

@@ -578,7 +578,18 @@ async fn provider_change_that_ends_an_only_method_needs_force() {
     assert_eq!(asked.status, 202, "{asked:?}");
     auth.mails().await;
     assert_eq!(mail_tokens(&auth, &only.id), 1, "an open reset token");
+    for (number, user) in [&only, &two, &with_password].into_iter().enumerate() {
+        let device = ferrobase_auth::push_devices::NewPushDevice {
+            platform: "android".into(),
+            token: format!("tok-lost-{number}"),
+            bundle: "org.example.app".into(),
+            environment: "production".into(),
+        };
+        auth.auth().push_device_register(&user.id, device, None).expect("a device");
+    }
     assert_eq!(set("gh", false, "?force=true").await.status, 200, "a forced disable");
+    let devices = |id: &str| auth.auth().push_devices(id).expect("the devices").len();
+    assert_eq!((devices(&only.id), devices(&two.id), devices(&with_password.id)), (0, 0, 1), "the devices of a marked user go");
     let now = ferrobase_data::Clock::now_ms(auth.clock());
     assert_eq!((lost_method_at(&auth, &only.id), lost_method_at(&auth, &two.id)), (Some(now), Some(now)));
     assert_eq!(lost_method_at(&auth, &with_password.id), None, "a user with a password keeps a method");

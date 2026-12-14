@@ -31,12 +31,18 @@ pub mod memory;
 pub mod migrate;
 pub mod ota;
 pub mod ota_command;
+pub mod push_command;
+pub mod push_http;
+pub mod push_service;
+pub mod push_settings;
+pub mod rate_window;
 mod reload;
 pub mod routes_http;
 mod schema;
 pub mod schema_version;
 pub mod serve_settings;
 mod server_code_settings;
+pub mod server_ops;
 mod static_files;
 pub mod store_service;
 #[cfg(feature = "test-support")]
@@ -59,12 +65,7 @@ use std::{
 use anyhow::{Context, bail};
 use app::App;
 use backend::{AuthInputs, BackendInputs, StartFailure};
-use ferrobase_auth::{
-    Auth,
-    http::{HttpState, PlainHttpPeers},
-    secrets::EnvValues,
-    settings::AuthSettings,
-};
+use ferrobase_auth::{Auth, http::HttpState, secrets::EnvValues, settings::AuthSettings};
 use ferrobase_build::{BuildOptions, SourceMaps};
 use ferrobase_config::{Layers, Registry};
 use ferrobase_data::{Database, HookTimer, SystemTimer};
@@ -169,6 +170,8 @@ pub struct Settings {
     pub files: file_settings::FileSettings,
     /// The mail transport and its limits (`mail.*`); `dev` and `test-server` keep the default (capture).
     pub mail: mail_settings::MailSettings,
+    /// The push transport and its keys (`push.*`); `dev` and `test-server` keep the default (capture).
+    pub push: push_settings::PushSettings,
     /// The log database and Sentry (`log.*`); `dev` and `test-server` keep the default.
     pub log: log_settings::LogSettings,
     /// The backups (`backup.*`). The `Default` takes no data directory, so its `dir` is empty; `serve` always resolves.
@@ -927,6 +930,9 @@ where
     let harness = settings.harness.clone();
     let route_settings = settings.server_code.routes();
     let file_settings = settings.files.clone();
+    // `serve` does not reload its settings: SIGHUP builds the app again and nothing else, so the topic of the start is the
+    // current one for the life of the process.
+    let apns_topic = settings.push.apns_topic().map(str::to_owned);
     let AuthServe { timer: auth_timer, api, opened } = auth;
     #[cfg(feature = "test-support")]
     let (kill_writer, hold_job_ends, panic_at_stop) = (settings.test.kill_writer, settings.test.hold_job_ends, settings.test.panic_at_stop);
@@ -962,6 +968,7 @@ where
         auth,
         files,
         mailer,
+        push,
         backup,
         control,
     } = tokio::select! {
@@ -992,7 +999,7 @@ where
     }
     // The rule of plain HTTP of each route that reads or gives a session: loopback, a trusted proxy (which ends TLS in
     // front of the server) or TLS. One value for `/api/auth`, the routes, the files and the sync socket.
-    let plain_http = PlainHttpPeers::LoopbackAndProxies(auth.settings().trusted_proxies.clone());
+    let plain_http = http::serve_plain_http(&auth);
     let mail = auth.clone();
     let auth_http = HttpState::new(auth, hub.clone()).with_plain_http(plain_http.clone());
     let url = format!("http://127.0.0.1:{listener_port}");
@@ -1082,9 +1089,11 @@ where
         .with_redirect(redirect)
         .with_plain_http(plain_http.clone()),
     ));
+    // The push device routes: the same caller source and the same rule of plain HTTP as the file routes.
+    let push_routes = push_http::serve_router(&mail, files_clock.clone(), apns_topic);
     // Ended at the stop below, before the database closes; dropped (aborted) at each other exit of this function.
     let trim = files_http::TrimGuard::new(files_http::start_trim(&files, files_clock));
-    let routes = routes.merge(file_routes);
+    let routes = routes.merge(file_routes).merge(push_routes);
     let routes = match harness_control {
         Some(control) => routes.merge(control),
         None => routes,
@@ -1149,6 +1158,8 @@ where
     // mail that waits for a worker; a mail that a worker already sends ends with it or at that drop. The sender ends its
     // runtime without a wait, so a send in progress is not waited for.
     drop(mailer);
+    // As the mail service: the pool holds the push service too, and a send in progress ends with its call.
+    drop(push);
     // This is one holder of the files service, as in the stop of a backend of `dev`: the pool and the file router
     // hold it too, and none of them stops the close of the database.
     drop(files);
@@ -1217,6 +1228,8 @@ struct Started {
     files: Arc<ferrobase_data::files::Files>,
     /// The mail service (capture file or SMTP sender): kept for the stop in order, after the mail queue of auth.
     mailer: Arc<mail_service::MailService>,
+    /// The push service: kept for the stop in order, with the mail service. It has no task to end.
+    push: Arc<push_service::PushService>,
     /// The task of the backup schedule; it ends first at the stop. The service itself is held by the ops of the control
     /// socket (the auth service), so a `backup.now` of the CLI reaches it.
     backup: Option<backup_service::BackupGuard>,
@@ -1418,8 +1431,12 @@ async fn start(
         .harness
         .is_none()
         .then(|| backend::PreMigration { root: data.join("backups").join("pre-migration"), keep: backend::PRE_MIGRATION_KEEP });
-    let backend::Backend { hub, database, pool, jobs, cron, schema_version: version, ledger, seq, auth, files, mail: mailer } =
-        backend::finish_backend(opened, &inputs, &auth_inputs, &settings.files, &settings.mail, pre_migration.as_ref())
+    // `test-server` always captures its push (plan 1e-7, ruling 7): a `push.*` value of its settings, from the env or a file,
+    // is not used here, so a test server never sends a push out of the machine.
+    let capture_only = push_settings::PushSettings::default();
+    let push_settings = if settings.harness.is_some() { &capture_only } else { &settings.push };
+    let backend::Backend { hub, database, pool, jobs, cron, schema_version: version, ledger, seq, auth, files, mail: mailer, push } =
+        backend::finish_backend(opened, &inputs, &auth_inputs, &settings.files, &settings.mail, push_settings, pre_migration.as_ref())
             .map_err(StartFailure::into_error)?;
     if settings.files.s3_keys_unused {
         tracing::warn!(
@@ -1435,6 +1452,9 @@ async fn start(
     }
     // Synchronous, as the steps above: the start holds the lock of the data directory.
     mail_service::warn_at_start(&settings.mail, &public_host, &auth);
+    if settings.harness.is_none() {
+        push_service::warn_at_start(&settings.push, &public_host, &auth);
+    }
     // The DSN is a secret: it is read when the auth service is open. Synchronous, as the steps above.
     if let Some(log) = &mut log {
         let watch = log_service::start_sentry(log.delivery(), &auth, &settings.log);
@@ -1442,26 +1462,22 @@ async fn start(
     }
     // The control socket (1c spec 26.2), under the lock and before the HTTP listener: the CLI changes users and settings
     // through it while the server runs.
-    // The ops of the backup service are set before the socket starts: the set of ops is fixed at the start. `dev` and
-    // `test-server` have no backup service.
-    let backup = match settings.harness.is_none() {
-        true => {
-            let service = backup_service::BackupService::open(
-                &settings.backup,
-                data,
-                database.clone(),
-                files.clone(),
-                &auth,
-                auth_inputs.env(),
-                Some(version.clone()),
-            )?;
-            if !auth.set_extra_ops(Arc::new(backup_service::BackupOps(service.clone()))) {
-                bail!("the control ops of the backups could not be set: another part of the server holds the hook of the extra ops");
-            }
-            Some(backup_service::start_schedule(&service, database.clock()))
-        }
+    // The ops of the backup and push services are set before the socket starts: the set of ops is fixed at the start. `dev`
+    // and `test-server` have no backup service.
+    let backup_open = match settings.harness.is_none() {
+        true => Some(backup_service::BackupService::open(
+            &settings.backup,
+            data,
+            database.clone(),
+            files.clone(),
+            &auth,
+            auth_inputs.env(),
+            Some(version.clone()),
+        )?),
         false => None,
     };
+    server_ops::ServerOps { backup: backup_open.clone(), push: Some(push.clone()) }.install(&auth)?;
+    let backup = backup_open.map(|service| backup_service::start_schedule(&service, database.clock()));
     let control = backend::start_control(auth.clone(), data).await?;
 
     let site = Arc::new(static_files::Site::new(site));
@@ -1497,6 +1513,7 @@ async fn start(
         auth,
         files,
         mailer,
+        push,
         backup,
         control,
     })

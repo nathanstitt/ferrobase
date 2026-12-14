@@ -239,15 +239,15 @@ async fn upload(State(service): State<Arc<FileService>>, ConnectInfo(peer): Conn
     let (parts, body) = request.into_parts();
     let mut body = Some(body);
     let response = answer(&service, &parts, peer.ip(), &mut body).await;
-    finish_unread(&service, body, response)
+    finish_unread(&service.clock, body, response)
 }
 
 /// A body that the answer did not read is read and dropped, and the connection closes after the answer: no unread byte
-/// makes the kernel reset it.
-fn finish_unread(service: &FileService, body: Option<Body>, response: Response) -> Response {
+/// makes the kernel reset it. The push routes use it too.
+pub(crate) fn finish_unread(clock: &Arc<dyn Clock>, body: Option<Body>, response: Response) -> Response {
     match body {
         Some(body) if !axum::body::HttpBody::is_end_stream(&body) => {
-            drain_later_with(BodyStream::new(body), service.clock.clone(), DRAIN_BYTES, DRAIN_WAIT);
+            drain_later_with(BodyStream::new(body), clock.clone(), DRAIN_BYTES, DRAIN_WAIT);
             closing(response)
         }
         _ => response,
@@ -256,11 +256,11 @@ fn finish_unread(service: &FileService, body: Option<Body>, response: Response) 
 
 /// Whether the request carries a bearer across a plain HTTP link from a peer that the rule of the server does not allow (as
 /// `/api/auth`). The rule comes before the check of the token, so that the server does not read a token that crossed such
-/// a link.
-fn insecure_bearer(service: &FileService, parts: &axum::http::request::Parts, peer: IpAddr) -> bool {
+/// a link. The push routes use it too.
+pub(crate) fn insecure_bearer(plain_http: &PlainHttpPeers, parts: &axum::http::request::Parts, peer: IpAddr) -> bool {
     let headers = &parts.headers;
     let tls = parts.extensions.get::<TlsTransport>().is_some();
-    headers.contains_key(AUTHORIZATION) && !service.plain_http.allows(peer, tls, headers.contains_key(ORIGIN))
+    headers.contains_key(AUTHORIZATION) && !plain_http.allows(peer, tls, headers.contains_key(ORIGIN))
 }
 
 async fn answer(service: &Arc<FileService>, parts: &axum::http::request::Parts, peer: IpAddr, body: &mut Option<Body>) -> Response {
@@ -268,7 +268,7 @@ async fn answer(service: &Arc<FileService>, parts: &axum::http::request::Parts, 
     if let Err(refusal) = service.caller.admit(peer, forwarded_for(headers).as_deref()) {
         return refused(&refusal);
     }
-    if insecure_bearer(service, parts, peer) {
+    if insecure_bearer(&service.plain_http, parts, peer) {
         return refuse(403, "insecure_transport", INSECURE_TRANSPORT);
     }
     let token = match bearer(headers) {
@@ -373,7 +373,7 @@ async fn sign(State(service): State<Arc<FileService>>, ConnectInfo(peer): Connec
     let (parts, body) = request.into_parts();
     let mut body = Some(body);
     let response = sign_answer(&service, &parts, peer.ip(), &mut body).await;
-    finish_unread(&service, body, response)
+    finish_unread(&service.clock, body, response)
 }
 
 async fn sign_answer(service: &Arc<FileService>, parts: &axum::http::request::Parts, peer: IpAddr, body: &mut Option<Body>) -> Response {
@@ -381,7 +381,7 @@ async fn sign_answer(service: &Arc<FileService>, parts: &axum::http::request::Pa
     if let Err(refusal) = service.caller.admit(peer, forwarded_for(headers).as_deref()) {
         return refused(&refusal);
     }
-    if insecure_bearer(service, parts, peer) {
+    if insecure_bearer(&service.plain_http, parts, peer) {
         return refuse(403, "insecure_transport", INSECURE_TRANSPORT);
     }
     let token = match bearer(headers) {
@@ -434,9 +434,15 @@ async fn sign_answer(service: &Arc<FileService>, parts: &axum::http::request::Pa
 
 /// `500 server_error` for a sign request, with the request id in the answer and in the one log line.
 fn sign_fault(cause: &str) -> Response {
-    let request = request_id("sign");
-    tracing::error!(%request, %cause, "a sign request failed");
-    let error = json!({ "code": "server_error", "message": "the server could not sign the files", "requestId": request });
+    route_fault("sign", "a sign request failed", "the server could not sign the files", cause)
+}
+
+/// `500 server_error` for the route `route`: the answer has `message` and a request id, and the one log line has the text
+/// `log`, the same id and `cause` (an id, a code: no value of the request). The push routes use it too.
+pub(crate) fn route_fault(route: &str, log: &str, message: &str, cause: &str) -> Response {
+    let request = request_id(route);
+    tracing::error!(%request, %route, %cause, "{log}");
+    let error = json!({ "code": "server_error", "message": message, "requestId": request });
     error_answer(500, &error, None)
 }
 
@@ -650,7 +656,7 @@ pub(crate) async fn access_of(
     files: &Arc<Files>,
     id: &str,
 ) -> Result<(FileRecord, Access), Box<Response>> {
-    if insecure_bearer(service, parts, peer) {
+    if insecure_bearer(&service.plain_http, parts, peer) {
         return Err(Box::new(refuse(403, "insecure_transport", INSECURE_TRANSPORT)));
     }
     let Some((exp, sig)) = signature_of(parts.uri.query()) else {

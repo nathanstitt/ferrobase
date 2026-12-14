@@ -1,0 +1,61 @@
+[package]
+name = "ferrobase-push"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[features]
+# The test APNs server (HTTP/2 over TLS) and the test FCM server (part 1e-7, Task 2).
+test-support = [
+    "dep:hyper",
+    "dep:hyper-util",
+    "dep:http-body-util",
+    "dep:tokio-rustls",
+    "dep:rustls",
+    "dep:axum",
+    "dep:p256",
+    "dep:bytes",
+]
+
+[dependencies]
+ferrobase-data = { path = "../ferrobase-data" }
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+url.workspace = true
+rustls-pki-types.workspace = true
+zeroize.workspace = true
+jsonwebtoken.workspace = true
+data-encoding.workspace = true
+reqwest.workspace = true
+hyper = { workspace = true, features = ["server", "http2"], optional = true }
+hyper-util = { workspace = true, features = ["server"], optional = true }
+http-body-util = { workspace = true, optional = true }
+tokio-rustls = { workspace = true, optional = true }
+rustls = { workspace = true, optional = true }
+axum = { workspace = true, optional = true }
+rsa.workspace = true
+p256 = { workspace = true, optional = true }
+bytes = { workspace = true, optional = true }
+serde.workspace = true
+futures-util.workspace = true
+tracing.workspace = true
+
+# `O_NOFOLLOW` and the file mode are Unix only; the same line as `ferrobase-auth`.
+[target.'cfg(unix)'.dependencies]
+nix = { version = "=0.30.1", default-features = false, features = ["fs"] }
+
+[dev-dependencies]
+tempfile.workspace = true
+# The fact test B3 and the tests of the test servers (ES256 and RS256 with the test keys).
+p256.workspace = true
+rcgen.workspace = true
+rustls.workspace = true
+ferrobase-data = { path = "../ferrobase-data", features = ["test-support"] }
+ferrobase-sync = { path = "../ferrobase-sync", features = ["test-support"] }
+ferrobase-push = { path = ".", features = ["test-support"] }
+
+[lints]
+workspace = true

@@ -39,6 +39,8 @@ pub(crate) const SCRIPT: &str = concat!(
     "\n",
     include_str!("web/mail.js"),
     "\n",
+    include_str!("web/push.js"),
+    "\n",
     include_str!("web/route.js"),
 );
 
@@ -114,6 +116,7 @@ mod tests {
             ("web/fetch.js", include_str!("web/fetch.js")),
             ("web/files.js", include_str!("web/files.js")),
             ("web/mail.js", include_str!("web/mail.js")),
+            ("web/push.js", include_str!("web/push.js")),
             ("web/route.js", include_str!("web/route.js")),
         ];
         assert_eq!(duplicate_names(&files), Vec::<String>::new());

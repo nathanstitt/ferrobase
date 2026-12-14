@@ -64,6 +64,8 @@ ferrobase-auth = { path = "../ferrobase-auth" }
 ferrobase-mail = { path = "../ferrobase-mail" }
 # The backup key and its env name (`backup_settings`).
 ferrobase-backup = { path = "../ferrobase-backup" }
+# The keys `push.*` (`push_settings`): `ApnsConfig`.
+ferrobase-push = { path = "../ferrobase-push" }
 # The checks of the keys `files.s3.*` (`S3Config`).
 ferrobase-s3 = { path = "../ferrobase-s3" }
 # `thumbs_http`: the size of a thumbnail, the source formats and the decode.
@@ -142,6 +144,8 @@ ferrobase-build = { path = "../ferrobase-build", features = ["test-support"] }
 ferrobase-auth = { path = "../ferrobase-auth", features = ["test-support"] }
 # `tests/mail_smtp.rs`: the SMTP sink.
 ferrobase-mail = { path = "../ferrobase-mail", features = ["test-support"] }
+# The tests of the keys `push.*` and the test servers of push.
+ferrobase-push = { path = "../ferrobase-push", features = ["test-support"] }
 # `tests/files_s3_serve.rs`: the S3 server in the process of the test.
 ferrobase-s3 = { path = "../ferrobase-s3", features = ["test-support"] }
 # `tests/files_thumbs.rs`: the test images (made from fixed pixels) and the read of a thumbnail.

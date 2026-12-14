@@ -519,6 +519,18 @@ fn rows(db: &Database, table: &'static str) -> i64 {
         .expect("count")
 }
 
+/// Part 1e-7 (ruling 4): the push tokens are private. Server code cannot read or write `_push_devices`.
+#[test]
+fn raw_sql_cannot_read_push_devices() {
+    let dir = tempfile::tempdir().expect("dir");
+    let (db, _) = open(dir.path());
+    refused(&db, "SELECT token FROM _push_devices", "_push_devices");
+    refused(&db, "UPDATE _push_devices SET token = 'x'", "_push_devices");
+    refused(&db, "DELETE FROM _push_devices", "_push_devices");
+    // The twin: a table that is not private reads fine on the same path.
+    raw_batch(&db, "SELECT id FROM users").expect("a table that is not private");
+}
+
 /// Review 7, item 1 (probe N1): in the auth scope, a trigger of the app that a system write sets off (here through a
 /// foreign key with `ON DELETE CASCADE`) cannot read a private table. Only a direct statement of the auth code and a
 /// listed trigger use one.

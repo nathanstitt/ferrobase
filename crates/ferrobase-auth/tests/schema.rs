@@ -131,7 +131,7 @@ fn indexes(db: &Database, table: &'static str) -> BTreeSet<(bool, String)> {
 fn install_makes_each_table() {
     let dir = tempfile::tempdir().expect("dir");
     let (db, _) = open(dir.path());
-    assert_eq!(PRIVATE_TABLES.len(), 18);
+    assert_eq!(PRIVATE_TABLES.len(), 19);
     let tables: BTreeSet<String> = objects(&db).into_iter().filter(|(kind, _, _)| kind == "table").map(|(_, name, _)| name).collect();
     for table in PRIVATE_TABLES {
         assert!(tables.contains(*table), "{table} is missing: {tables:?}");
@@ -414,7 +414,7 @@ fn the_shape_check_skips_the_listed_objects() {
 /// The private tables whose rows of a user go with the user: the "cascade" of spec 5.2. The trigger
 /// `users_auth_change_delete` deletes them, because the private tables have no foreign key (see `schema.rs`).
 const USER_ROWS_DELETED: &[&str] =
-    &["_credentials", "_auth_tokens", "_pending", "_otp", "_totp", "_recovery_codes", "_api_tokens", "_oauth_identities"];
+    &["_credentials", "_auth_tokens", "_pending", "_otp", "_totp", "_recovery_codes", "_api_tokens", "_oauth_identities", "_push_devices"];
 
 /// The private tables with a `user` column whose rows stay after the user goes, by spec 5.2: ended sessions (the
 /// ended-session set after a restart), history, a flow that ends by its own expiry, and the change itself.
@@ -464,6 +464,9 @@ fn the_delete_trigger_covers_each_private_table_with_a_user_column() {
                     .iter()
                     .map(|(name, kind, _)| match (name.as_str(), kind.as_str()) {
                         ("user", _) => rusqlite::types::Value::Text(id(who)),
+                        // The CHECKs of `_push_devices` take these names only.
+                        ("platform", _) => rusqlite::types::Value::Text("ios".into()),
+                        ("environment", _) => rusqlite::types::Value::Text("production".into()),
                         (_, "INTEGER") => rusqlite::types::Value::Integer(i64::try_from(n).unwrap_or(0)),
                         (_, "BLOB") => rusqlite::types::Value::Blob(vec![u8::try_from(n).unwrap_or(0)]),
                         _ => rusqlite::types::Value::Text(format!("{who}-{name}")),

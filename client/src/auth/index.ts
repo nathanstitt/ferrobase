@@ -31,6 +31,7 @@ import { impersonation } from './impersonate.ts'
 import { setAuthLink, type TokenReason } from './link.ts'
 import { type MfaHelpers, mfaHelpers } from './mfa.ts'
 import { type ProviderHelpers, providerHelpers } from './provider.ts'
+import { type PushHelpers, pushHelpers } from './push.ts'
 import { shared, underRefreshLock } from './refresh.ts'
 import { type AuthState, createAuthStore } from './state.ts'
 import { keysOf, localStorageOf, memoryStorage, signedOutKeyOf, type TokenStorage } from './storage.ts'
@@ -74,6 +75,7 @@ export type {
 export { tokenFromLocation } from './account.ts'
 export type { AdminHelpers } from './admin.ts'
 export type { MfaHelpers } from './mfa.ts'
+export type { NewPushDevice, PushDevice, PushHelpers } from './push.ts'
 export type { FinishProviderOptions, ProviderHelpers, ProviderPurpose, StartProviderOptions } from './provider.ts'
 export type { TokenReason } from './link.ts'
 export { REFRESH_LOCK } from './refresh.ts'
@@ -185,6 +187,8 @@ export interface CreateAuthOptions {
 export interface Auth extends AccountHelpers, MfaHelpers, ProviderHelpers {
     /** The helpers of the admin routes (1c spec section 12.7). */
     readonly admin: AdminHelpers
+    /** The helpers of the push device routes. `signOut` leaves the devices: call `push.removeDevice` before it. */
+    readonly push: PushHelpers
     /** `unknown` until the first refresh answers, then `signedOut`, `pending` (a pending step) or `signedIn`. */
     readonly state: AuthState
     /** The user of the last session answer. */
@@ -726,6 +730,7 @@ export function createAuth(options: CreateAuthOptions): Auth {
         ...mfa,
         ...providerHelpers({ ...context, base }),
         admin: adminHelpers(authed),
+        push: pushHelpers(authed),
         async signOut() {
             const bearer = access?.token
             // The stored token is read with the server call, in the background: the local sign-out waits for no store

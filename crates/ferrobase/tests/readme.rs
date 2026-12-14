@@ -904,3 +904,30 @@ fn the_readme_has_an_email_section() {
         assert!(section.contains(&format!("`{}`", key.key)), "the section \"Email\" has no row for {}", key.key);
     }
 }
+
+/// The part "Push" of README.md has a row for each key and names the routes, the call, the files and the commands.
+#[test]
+fn the_readme_has_a_push_section() {
+    let readme = std::fs::read_to_string(Path::new(ROOT).join("README.md")).unwrap();
+    let (_, after) = readme.split_once("\n## Push\n").expect("README.md has a section \"Push\"");
+    let section = after.split("\n## ").next().unwrap_or(after);
+    for needle in [
+        "/api/push/devices",
+        "push.send",
+        "captured-push.jsonl",
+        "ferrobase push captured",
+        "registerDevice",
+        "removeDevice",
+        "push.sendsPerMinute",
+        "FERROBASE_PUSH_APNS_KEY",
+        "config secret set push.apns.key",
+        "server_not_running",
+    ] {
+        assert!(section.contains(needle), "the section \"Push\" does not name {needle}");
+    }
+    assert!(!ferrobase::push_settings::PushSettings::KEYS.is_empty());
+    for key in ferrobase::push_settings::PushSettings::KEYS {
+        let row = section.lines().find(|line| line.starts_with('|') && line.contains(&format!("`{}`", key.key)));
+        assert!(row.is_some(), "the section \"Push\" has no table row for {}", key.key);
+    }
+}

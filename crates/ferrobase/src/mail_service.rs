@@ -21,6 +21,7 @@ use ferrobase_mail::templates::{Rendered, TemplateError, Templates};
 use zeroize::Zeroizing;
 
 use crate::mail_settings::{MailSettings, MailTransport};
+use crate::rate_window::RateWindow;
 
 /// The key of the secret that holds the SMTP password.
 pub const PASSWORD_KEY: &str = "mail.smtp.password";
@@ -74,34 +75,6 @@ enum Transport {
     Capture(Arc<CaptureMailer>),
     /// An SMTP server.
     Smtp(Arc<SmtpParts>),
-}
-
-/// The length of the window of `mail.sendsPerMinute`, in milliseconds.
-const RATE_WINDOW_MS: i64 = 60_000;
-
-/// A fixed window of 60 s from the first send of the window (ruling 19).
-#[derive(Default)]
-struct RateWindow {
-    /// The clock time of the first send of the window; none before the first send.
-    start: Option<i64>,
-    sends: u32,
-}
-
-impl RateWindow {
-    /// Counts one send at `now` (milliseconds). False when the window already holds `limit` sends. A clock that went
-    /// back starts a window: the old start is in the future of `now`, and a window never lasts longer than 60 s.
-    fn take(&mut self, now: i64, limit: u32) -> bool {
-        let open = self.start.is_some_and(|start| now >= start && now - start < RATE_WINDOW_MS);
-        if !open {
-            self.start = Some(now);
-            self.sends = 0;
-        }
-        if self.sends >= limit {
-            return false;
-        }
-        self.sends += 1;
-        true
-    }
 }
 
 /// The sender of the SMTP transport and the From of each mail.
@@ -334,7 +307,7 @@ impl MailService {
     /// Counts one send of server code in the window; the refusal when the window is full.
     fn take_send(&self) -> Result<(), AppMailRefusal> {
         let limit = self.settings.sends_per_minute;
-        let taken = self.rate.lock().unwrap_or_else(PoisonError::into_inner).take(self.clock.now_ms(), limit);
+        let taken = self.rate.lock().unwrap_or_else(PoisonError::into_inner).take(self.clock.now_ms(), 1, limit);
         if taken {
             return Ok(());
         }
@@ -375,7 +348,7 @@ pub fn warn_at_start(settings: &MailSettings, public_host: &str, auth: &Auth) {
 
 #[cfg(test)]
 mod tests {
-    use super::{RateWindow, failed_mail, unbuilt};
+    use super::{failed_mail, unbuilt};
 
     /// Each `mail_failed` that is no SMTP error is one warn line with the kind and a reason, and no value.
     #[test]
@@ -390,20 +363,5 @@ mod tests {
             assert_eq!(event.level, tracing::Level::WARN);
             assert_eq!((event.field("kind"), event.field("code")), (Some("app"), Some(code)), "{:?}", event.fields);
         }
-    }
-
-    /// The window is fixed: it starts at the first send, ends 60 000 ms later, and a clock that went back starts one.
-    #[test]
-    fn the_window_is_fixed_and_a_clock_that_went_back_starts_one() {
-        let mut window = RateWindow::default();
-        assert!(window.take(1_000, 2));
-        assert!(window.take(30_000, 2));
-        assert!(!window.take(60_999, 2), "the window of 1 000 ends at 61 000");
-        assert!(window.take(61_000, 2), "a new window");
-        assert!(window.take(61_001, 2));
-        assert!(!window.take(61_002, 2));
-        assert!(window.take(500, 2), "a clock that went back starts a window");
-        assert!(window.take(501, 2));
-        assert!(!window.take(502, 2));
     }
 }

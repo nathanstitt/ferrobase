@@ -38,7 +38,9 @@ fn x1_show_prints_each_key_with_its_source() {
     assert!(stdout.contains("http.publicUrl = \"https://a.example\"  # the flag --public-url"), "{stdout}");
     assert!(stdout.contains("http.port = 8080  # the default"), "{stdout}");
     assert!(stdout.contains("serverCode.writeRuntimes = <derived: "), "{stdout}");
-    assert_eq!(stdout.lines().filter(|line| line.contains(" = ")).count(), 124);
+    assert_eq!(stdout.lines().filter(|line| line.contains(" = ")).count(), 129);
+    assert!(stdout.lines().any(|line| line == "push.apns.key: not set"), "{stdout}");
+    assert!(stdout.lines().any(|line| line == "push.sendsPerMinute = 600  # the default"), "{stdout}");
     assert!(stdout.lines().any(|line| line == "files.s3.secretAccessKey: not set"), "{stdout}");
     assert!(stdout.lines().any(|line| line == "backup.s3.secretAccessKey: not set"), "{stdout}");
     assert!(stdout.lines().any(|line| line == "backup.keep = 7  # the default"), "{stdout}");

@@ -31,6 +31,7 @@ pub mod oidc;
 pub mod ops;
 pub mod otp;
 pub mod password;
+pub mod push_devices;
 pub mod random;
 pub mod recovery;
 pub mod schema;

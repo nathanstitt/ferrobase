@@ -91,8 +91,14 @@ fn start_test_server(tmp: &Path) -> TestServer {
 
 /// As `start_test_server`, on the app `app` and its build `web` (the server code is the one of the build).
 fn start_test_server_on(app: &Path, web: &Path, tmp: &Path) -> TestServer {
+    start_test_server_with_env(app, web, tmp, &[])
+}
+
+/// As `start_test_server_on`, with more variables in the environment of the child.
+fn start_test_server_with_env(app: &Path, web: &Path, tmp: &Path, env: &[(&str, &str)]) -> TestServer {
     let mut child = ferrobase(&["test-server", "--app", app.to_str().unwrap(), "--prebuilt", web.to_str().unwrap()])
         .env("TMPDIR", tmp)
+        .envs(env.iter().copied())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
@@ -257,6 +263,46 @@ fn the_temporary_data_directory_and_its_files_are_private() {
     for file in files {
         assert_eq!(mode_of(&file), 0o600, "{}", file.display());
     }
+    server.end_stdin();
+}
+
+/// `test-server` always captures its push (plan 1e-7, ruling 7): the env names `FERROBASE_PUSH_*` have no effect, so it
+/// opens the capture file. (The twin is in `tests/push_serve.rs`: `serve` with the same transport opens none.)
+#[test]
+fn the_push_env_names_are_ignored() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let tmp = tempfile::Builder::new().permissions(std::fs::Permissions::from_mode(0o700)).tempdir().unwrap();
+    let harness = harness();
+    let mut server = start_test_server_with_env(&harness.app, &harness.web, tmp.path(), &[("FERROBASE_PUSH_TRANSPORT", "send")]);
+    let data = std::fs::read_dir(tmp.path()).unwrap().next().unwrap().unwrap().path();
+    assert!(
+        data.join("captured-push.jsonl").exists(),
+        "the capture transport: {:?}",
+        std::fs::read_dir(&data).unwrap().collect::<Vec<_>>()
+    );
+    server.end_stdin();
+}
+
+/// L5 (plan 1e-7, Task 11): `test-server` has the push ops and no backup ops: `push captured` answers an empty list; the
+/// twin: `backup now` is `unknown_op`.
+#[test]
+fn the_test_server_has_the_push_ops() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let tmp = tempfile::Builder::new().permissions(std::fs::Permissions::from_mode(0o700)).tempdir().unwrap();
+    let harness = harness();
+    let mut server = start_test_server_on(&harness.app, &harness.web, tmp.path());
+    let data = std::fs::read_dir(tmp.path()).unwrap().next().unwrap().unwrap().path();
+    let data = data.to_str().unwrap();
+
+    let captured = ferrobase(&["push", "captured", "--data", data, "--json"]).output().unwrap();
+    assert_eq!(captured.status.code(), Some(0), "{}", String::from_utf8_lossy(&captured.stderr));
+    let document: Value = serde_json::from_slice(&captured.stdout).unwrap();
+    assert_eq!(document, json!({ "transport": "capture", "pushes": [] }));
+
+    let backup = ferrobase(&["backup", "now", "--data", data, "--json"]).output().unwrap();
+    assert_eq!(backup.status.code(), Some(1), "{}", String::from_utf8_lossy(&backup.stdout));
+    let answer: Value = serde_json::from_slice(&backup.stdout).unwrap();
+    assert_eq!(answer["error"]["code"], "unknown_op", "{answer}");
     server.end_stdin();
 }
 

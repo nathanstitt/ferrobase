@@ -253,6 +253,29 @@ async fn reset_effects() {
     assert_eq!((used.status, code(&used).as_str()), (400, "invalid_token"), "{used:?}");
 }
 
+/// A reset (R14) deletes the push devices of the user, and no other user's: a phone that an intruder registered gets no
+/// more titles after the owner takes the account back.
+#[tokio::test]
+async fn reset_deletes_the_push_devices() {
+    let auth = TestAuth::start(tinycld()).await;
+    let (user, other) = (auth.make_user("member").await, auth.make_user("member").await);
+    for (person, token) in [(&user, "tok-user"), (&other, "tok-other")] {
+        let device = ferrobase_auth::push_devices::NewPushDevice {
+            platform: "android".into(),
+            token: token.into(),
+            bundle: "org.example.app".into(),
+            environment: "production".into(),
+        };
+        auth.auth().push_device_register(&person.id, device, None).expect("a device");
+    }
+    let devices = |id: &str| auth.auth().push_devices(id).expect("the devices").len();
+    assert_eq!((devices(&user.id), devices(&other.id)), (1, 1));
+    assert_eq!(reset_request(&auth, &user.email).await.status, 202);
+    let token = mailed_token(&auth, &user.email, MailKind::Reset, "fb_reset_").await;
+    assert_eq!(reset_confirm(&auth, &token, NEW_PASSWORD).await.status, 204);
+    assert_eq!((devices(&user.id), devices(&other.id)), (0, 1));
+}
+
 /// Spec 15.4: R13 makes a token only for a user who exists, is not disabled, and has accepted the invite. The positive
 /// control: an active user gets the mail.
 #[tokio::test]

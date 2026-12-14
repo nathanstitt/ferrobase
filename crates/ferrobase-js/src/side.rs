@@ -42,6 +42,8 @@ pub(crate) enum SideKind {
     FilesDelete,
     /// `mail.send`: one mail to the mail service (plan 1e-3).
     MailSend,
+    /// `push.send`: one push message to the push service (plan 1e-7).
+    PushSend,
     /// A request that the test server of the pool answers with the bytes that it got (`__test.echoBytes`). A side kind
     /// only in a build with the feature `test-support`.
     #[cfg(feature = "test-support")]
@@ -77,6 +79,7 @@ pub(crate) fn side_kind(text: &str) -> Option<SideKind> {
         "files.url" => Some(SideKind::FilesUrl),
         "files.delete" => Some(SideKind::FilesDelete),
         "mail.send" => Some(SideKind::MailSend),
+        "push.send" => Some(SideKind::PushSend),
         #[cfg(feature = "test-support")]
         "test.echo" => Some(SideKind::TestEcho),
         #[cfg(feature = "test-support")]
@@ -103,6 +106,7 @@ impl SideKind {
             SideKind::FilesUrl => "files.url",
             SideKind::FilesDelete => "files.delete",
             SideKind::MailSend => "mail.send",
+            SideKind::PushSend => "push.send",
             #[cfg(feature = "test-support")]
             SideKind::TestEcho => "test.echo",
             #[cfg(feature = "test-support")]
@@ -115,7 +119,7 @@ impl SideKind {
     /// True for a kind that holds one of the in-flight permits of its call (8): the JS takes it when it makes the request,
     /// so that the cap follows the order of the JS and not the order in which the caller serves the requests.
     pub(crate) fn takes_permit(self) -> bool {
-        matches!(self, SideKind::Fetch | SideKind::MailSend | SideKind::FilesPut | SideKind::FilesGet)
+        matches!(self, SideKind::Fetch | SideKind::MailSend | SideKind::PushSend | SideKind::FilesPut | SideKind::FilesGet)
     }
 
     /// True for a kind that waits on the network or on a peer: the writer scope refuses it (ruling 34).
@@ -130,7 +134,8 @@ impl SideKind {
             | SideKind::FilesGet
             | SideKind::FilesUrl
             | SideKind::FilesDelete
-            | SideKind::MailSend => true,
+            | SideKind::MailSend
+            | SideKind::PushSend => true,
             SideKind::Cancel | SideKind::BodyOutgoing => false,
             #[cfg(feature = "test-support")]
             SideKind::TestEcho | SideKind::TestIncoming | SideKind::TestOutgoing => false,
@@ -417,6 +422,8 @@ pub(crate) struct SideContext {
     pub(crate) files: Option<Arc<ferrobase_data::files::Files>>,
     /// The mail service that `mail.send` uses; `None` when none is attached to the pool.
     pub(crate) mail: Option<Arc<dyn crate::mail::AppMail>>,
+    /// The push service that `push.send` uses; `None` when none is attached to the pool.
+    pub(crate) push: Option<Arc<dyn crate::push::AppPush>>,
 }
 
 /// A side request in flight: the request that it answers, and its answer.
@@ -502,6 +509,10 @@ impl Side {
                 self.files(request, kind, text, bytes, context, taken);
             }
             Some(SideKind::MailSend) => match crate::mail::prepare(text, context, taken) {
+                Ok(work) => self.running.push(Box::pin(async move { (request, work.await, None) })),
+                Err(answer) => self.answer_now(request, answer),
+            },
+            Some(SideKind::PushSend) => match crate::push::prepare(text, context, taken) {
                 Ok(work) => self.running.push(Box::pin(async move { (request, work.await, None) })),
                 Err(answer) => self.answer_now(request, answer),
             },
@@ -732,6 +743,7 @@ mod tests {
             head: crate::route_call::HeadSlot::default(),
             files: None,
             mail: None,
+            push: None,
         }
     }
 

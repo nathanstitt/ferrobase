@@ -25,6 +25,8 @@ pub const READ_TIMEOUT: Duration = Duration::from_secs(150);
 pub fn http_client() -> Result<reqwest::Client, S3Error> {
     reqwest::Client::builder()
         .no_proxy()
+        // HTTP/1.1 only: the workspace turns on `http2` for push (1e-7 ruling 2).
+        .http1_only()
         .redirect(Policy::none())
         .connect_timeout(CONNECT_TIMEOUT)
         .read_timeout(READ_TIMEOUT)

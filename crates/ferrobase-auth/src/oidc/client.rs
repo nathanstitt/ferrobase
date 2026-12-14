@@ -55,6 +55,9 @@ impl std::fmt::Debug for ProviderHttp {
     }
 }
 
+/// The text of the fault when the client cannot be made. It holds no text of the reqwest error.
+const CLIENT_FAILED: &str = "the HTTPS client of the providers cannot be made";
+
 impl ProviderHttp {
     /// A client whose time limit runs on `timer`. `http_origin` is the one origin that plain HTTP may reach: the test
     /// provider's, in tests; `None` in a server.
@@ -64,11 +67,19 @@ impl ProviderHttp {
     /// `storage` when the TLS client cannot be made, or `http_origin` is not a URL.
     pub fn new(timer: Arc<dyn Timer>, http_origin: Option<&str>) -> AuthResult<ProviderHttp> {
         let client = reqwest::Client::builder()
+            // A proxy of the environment would get each request of a provider and bypass the check of the URL.
+            .no_proxy()
+            // HTTP/1.1 only: the workspace turns on `http2` for push (1e-7 ruling 2).
+            .http1_only()
             .redirect(reqwest::redirect::Policy::none())
             // GitHub's API refuses a request with no User-Agent.
             .user_agent(USER_AGENT)
             .build()
-            .map_err(|error| AuthError::storage(format!("the HTTPS client of the providers cannot be made: {error}")))?;
+            .map_err(|_| {
+                // The text of a reqwest error can name a URL or a path: only the static call site and this text go out.
+                tracing::warn!(event = "provider_client_failed", "the HTTPS client of the providers cannot be made");
+                AuthError::storage(CLIENT_FAILED)
+            })?;
         let http_origin = match http_origin {
             Some(text) => Some(
                 Url::parse(text).map_err(|_| AuthError::storage("the plain HTTP origin of the provider client is not a URL"))?.origin(),

@@ -127,11 +127,17 @@ miniz_oxide = "0.9"
 # same version.
 idna = "=1.1.0"
 # The HTTPS client of the auth crate for the providers (part 1c, spec section 20; fact B18). Redirects are turned off in
-# the code; the time limit is the auth crate's timer, not a reqwest timeout.
-reqwest = { version = "=0.13.5", default-features = false, features = ["rustls", "json", "form", "stream"] }
+# the code; the time limit is the auth crate's timer, not a reqwest timeout. `http2` is for push (part 1e-7 ruling 2):
+# the other owned clients call `http1_only()`.
+reqwest = { version = "=0.13.5", default-features = false, features = ["rustls", "json", "form", "stream", "http2"] }
 # The ID token checks of the auth crate (part 1c, spec section 20.3; fact B18): RS256, PS256, ES256 and EdDSA with the
 # RustCrypto crates, and the JWK sets of the providers.
 jsonwebtoken = { version = "=12.0.0", default-features = false, features = ["rust_crypto"] }
+# PKCS #8 to PKCS #1 of the FCM service account key (part 1e-7 ruling 3; already in the lock through `jsonwebtoken`).
+rsa = { version = "0.10", default-features = false, features = ["std", "encoding"] }
+# The public key of the test EC key (part 1e-7 ruling 3; already in the lock through `jsonwebtoken`): the SEC1 point that
+# verifies an ES256 token. `arithmetic` is for `SecretKey::public_key`, `pkcs8` for `from_pkcs8_der`.
+p256 = { version = "0.14", default-features = false, features = ["pkcs8", "arithmetic"] }
 # NFC of update paths (already in the lock through `url`).
 icu_normalizer = "2.4"
 # A YAML 1.2 parser for `pnpm-workspace.yaml` (the fingerprint and `ota patch`). No `encoding` feature: the file is read as UTF-8 text.

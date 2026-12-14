@@ -4,6 +4,7 @@ mod aggregates;
 pub mod auth;
 mod expand;
 pub mod head_timeout;
+pub mod http1_only;
 mod keys;
 pub mod limits;
 pub mod matching;
