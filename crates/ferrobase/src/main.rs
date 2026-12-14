@@ -1351,44 +1351,14 @@ mod tests {
     /// The text that a subscriber with `filter` writes for one debug record and one info record of `rustls`, and one
     /// debug record of another target.
     fn written_with(filter: tracing_subscriber::EnvFilter) -> String {
-        struct Sink(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
-        impl std::io::Write for Sink {
-            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-                self.0.lock().expect("lock").extend_from_slice(bytes);
-                Ok(bytes.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-        let bytes = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let writer = {
-            let bytes = bytes.clone();
-            move || Sink(bytes.clone())
-        };
-        let subscriber = tracing_subscriber::fmt().with_writer(writer).with_ansi(false).with_env_filter(filter).finish();
+        let buffer = Buffer::default();
+        let subscriber = tracing_subscriber::fmt().with_writer(buffer.writer()).with_ansi(false).with_env_filter(filter).finish();
         tracing::subscriber::with_default(subscriber, || {
             tracing::debug!(target: "rustls::client::hs", "rustls-debug-marker");
             tracing::info!(target: "rustls::client::hs", "rustls-info-marker");
             tracing::debug!(target: "other", "other-debug-marker");
         });
-        let written = std::mem::take(&mut *bytes.lock().expect("lock"));
-        String::from_utf8(written).expect("text")
-    }
-
-    /// Task 7: the debug records of `rustls` hold the host name, so no `RUST_LOG` shows them; the other targets keep
-    /// the level that `RUST_LOG` gives (the twin: without the cap the debug record is written).
-    #[test]
-    fn rustls_is_held_at_info() {
-        let uncapped = written_with(tracing_subscriber::EnvFilter::new("debug"));
-        assert!(uncapped.contains("rustls-debug-marker"), "the twin sees the debug record: {uncapped}");
-        for given in ["debug", "trace", "rustls=trace,debug", "rustls=debug"] {
-            let text = written_with(capped(tracing_subscriber::EnvFilter::new(given)));
-            assert!(!text.contains("rustls-debug-marker"), "{given}: {text}");
-            assert!(text.contains("rustls-info-marker"), "{given}: {text}");
-        }
-        let other = written_with(capped(tracing_subscriber::EnvFilter::new("debug")));
-        assert!(other.contains("other-debug-marker"), "{other}");
+        buffer.text()
     }
 
     /// A shared buffer that a subscriber writes to.
@@ -1414,6 +1384,21 @@ mod tests {
         fn text(&self) -> String {
             String::from_utf8(self.0.lock().expect("lock").clone()).expect("text")
         }
+    }
+
+    /// Task 7: the debug records of `rustls` hold the host name, so no `RUST_LOG` shows them; the other targets keep
+    /// the level that `RUST_LOG` gives (the twin: without the cap the debug record is written).
+    #[test]
+    fn rustls_is_held_at_info() {
+        let uncapped = written_with(tracing_subscriber::EnvFilter::new("debug"));
+        assert!(uncapped.contains("rustls-debug-marker"), "the twin sees the debug record: {uncapped}");
+        for given in ["debug", "trace", "rustls=trace,debug", "rustls=debug"] {
+            let text = written_with(capped(tracing_subscriber::EnvFilter::new(given)));
+            assert!(!text.contains("rustls-debug-marker"), "{given}: {text}");
+            assert!(text.contains("rustls-info-marker"), "{given}: {text}");
+        }
+        let other = written_with(capped(tracing_subscriber::EnvFilter::new("debug")));
+        assert!(other.contains("other-debug-marker"), "{other}");
     }
 
     /// The line without its time stamp (the first word) and with the elapsed times of a span replaced by `X`.
@@ -1468,28 +1453,161 @@ mod tests {
         ferrobase_log::database::DatabaseConfig { level, keep_days: 14 }
     }
 
-    /// M1: the bytes on stderr are the bytes that the subscriber wrote before the delivery layer (global filter).
-    #[test]
-    fn the_stderr_text_is_the_same() {
+    /// What the text subscriber that `init_tracing` built before the delivery layer (a global filter) writes for `work`.
+    fn old_text(work: impl FnOnce()) -> String {
         ferrobase_testlog::keep_call_sites_open();
-        let old = Buffer::default();
+        let buffer = Buffer::default();
         let subscriber = tracing_subscriber::fmt()
-            .with_writer(old.writer())
+            .with_writer(buffer.writer())
             .log_internal_errors(false)
             .with_ansi(false)
             .fmt_fields(ferrobase::log_format::LogFields)
             .with_env_filter(capped(tracing_subscriber::EnvFilter::new("info")))
             .with_span_events(tracing_subscriber::fmt::format::FmtSpan::CLOSE)
             .finish();
-        tracing::subscriber::with_default(subscriber, sequence);
-        let new = Buffer::default();
-        let (_delivery, parts) = delivery();
+        tracing::subscriber::with_default(subscriber, work);
+        buffer.text()
+    }
+
+    /// What the JSON subscriber that `init_tracing` built before the delivery layer writes for `work`.
+    fn old_json(work: impl FnOnce()) -> String {
+        use tracing_subscriber::layer::SubscriberExt;
+        use tracing_subscriber::{Layer, filter::FilterExt};
+        ferrobase_testlog::keep_call_sites_open();
+        let buffer = Buffer::default();
+        let layer = tracing_subscriber::fmt::layer()
+            .json()
+            .with_current_span(true)
+            .with_span_list(true)
+            .with_span_events(tracing_subscriber::fmt::format::FmtSpan::CLOSE)
+            .with_writer(buffer.writer())
+            .log_internal_errors(false)
+            .with_filter(capped(tracing_subscriber::EnvFilter::new("info")).or(tracing_subscriber::filter::filter_fn(is_span)));
+        tracing::subscriber::with_default(tracing_subscriber::registry().with(layer), work);
+        buffer.text()
+    }
+
+    /// What `subscriber_of` writes for `work` with the stderr filter `filter`, and the messages in the log database
+    /// when `database_level` is given: the delivery is on from the start of `work` at that level, and off otherwise.
+    fn new_output(
+        format: ferrobase::LogFormat,
+        filter: &str,
+        database_level: Option<tracing::level_filters::LevelFilter>,
+        work: impl FnOnce(),
+    ) -> (String, Vec<String>) {
+        ferrobase_testlog::keep_call_sites_open();
+        let data = data_dir();
+        let buffer = Buffer::default();
+        let (delivery, parts) = delivery();
+        let subscriber = subscriber_of(tracing_subscriber::EnvFilter::new(filter), format, buffer.writer(), false, Some(parts));
+        tracing::subscriber::with_default(subscriber, || {
+            if let Some(level) = database_level {
+                delivery.open_database(data.path(), database(level)).expect("the log database opens");
+            }
+            work();
+            delivery.flush();
+        });
+        delivery.stop();
+        let rows = if database_level.is_some() { stored(data.path()) } else { Vec::new() };
+        (buffer.text(), rows)
+    }
+
+    /// The objects of a JSON output with no time stamp and with the elapsed times of a span replaced by `X`.
+    fn steady_json(text: &str) -> Vec<serde_json::Value> {
+        text.lines()
+            .map(|line| {
+                let mut object: serde_json::Value = serde_json::from_str(line).expect("a JSON object");
+                object.as_object_mut().expect("an object").remove("timestamp");
+                for key in ["time.busy", "time.idle"] {
+                    if let Some(value) = object["fields"].get_mut(key) {
+                        *value = serde_json::Value::from("X");
+                    }
+                }
+                object
+            })
+            .collect()
+    }
+
+    /// `sequence` inside a debug span of Ferrobase, which only the delivery at a low level lets through.
+    fn wrapped_sequence() {
+        tracing::debug_span!(target: "ferrobase.x", "ferrobase.wrap", wrap = 1).in_scope(sequence);
+    }
+
+    /// M1: the bytes on stderr are the bytes that the subscriber wrote before the delivery layer (global filter).
+    #[test]
+    fn the_stderr_text_is_the_same() {
+        let old = old_text(sequence);
+        let (new, _) = new_output(ferrobase::LogFormat::Text, "info", None, sequence);
+        assert!(old.contains("outcome=\"ok\""), "{old}");
+        assert!(!old.contains("debug-line"), "{old}");
+        assert_eq!(steady(&new), steady(&old));
+    }
+
+    /// M1 with the delivery on: the debug span of Ferrobase that only the delivery enables is not on stderr.
+    #[test]
+    fn the_stderr_text_is_the_same_with_the_database_open() {
+        let old = old_text(wrapped_sequence);
+        let (new, rows) =
+            new_output(ferrobase::LogFormat::Text, "info", Some(tracing::level_filters::LevelFilter::TRACE), wrapped_sequence);
+        assert!(!old.contains("ferrobase.wrap"), "{old}");
+        assert!(rows.iter().any(|row| row == "debug-line"), "the database holds the debug line: {rows:?}");
+        assert_eq!(steady(&new), steady(&old));
+    }
+
+    /// The JSON twin of M1, with the delivery off and on.
+    #[test]
+    fn the_stderr_json_is_the_same() {
+        let old = steady_json(&old_json(wrapped_sequence));
+        assert!(old.iter().any(|object| object["fields"]["message"] == "inside"), "{old:?}");
+        let (off, _) = new_output(ferrobase::LogFormat::Json, "info", None, wrapped_sequence);
+        assert_eq!(steady_json(&off), old);
+        let (on, rows) = new_output(ferrobase::LogFormat::Json, "info", Some(tracing::level_filters::LevelFilter::TRACE), wrapped_sequence);
+        assert_eq!(steady_json(&on), old);
+        assert!(rows.iter().any(|row| row == "inside"), "the database holds the line of a JSON subscriber: {rows:?}");
+    }
+
+    /// A call site that is hit while the delivery is off, and again after the database opens: the early line is on stderr
+    /// only, the later one is in both (fact B4 in the real composition).
+    #[test]
+    fn a_call_site_hit_before_the_open_reaches_the_database_after_it() {
+        fn hit() {
+            tracing::info!("site-m5");
+        }
+        ferrobase_testlog::keep_call_sites_open();
+        let data = data_dir();
+        let buffer = Buffer::default();
+        let (delivery, parts) = delivery();
         let subscriber =
-            subscriber_of(tracing_subscriber::EnvFilter::new("info"), ferrobase::LogFormat::Text, new.writer(), false, Some(parts));
-        tracing::subscriber::with_default(subscriber, sequence);
-        assert!(old.text().contains("outcome=\"ok\""), "{}", old.text());
-        assert!(!old.text().contains("debug-line"), "{}", old.text());
-        assert_eq!(steady(&new.text()), steady(&old.text()));
+            subscriber_of(tracing_subscriber::EnvFilter::new("info"), ferrobase::LogFormat::Text, buffer.writer(), false, Some(parts));
+        tracing::subscriber::with_default(subscriber, || {
+            hit();
+            delivery.open_database(data.path(), database(tracing::level_filters::LevelFilter::INFO)).expect("the log database opens");
+            hit();
+            delivery.flush();
+        });
+        delivery.stop();
+        assert_eq!(buffer.text().matches("site-m5").count(), 2, "{}", buffer.text());
+        assert_eq!(stored(data.path()).iter().filter(|row| *row == "site-m5").count(), 1);
+    }
+
+    /// The twin of M4 for a record of the `log` bridge, the form in which `rustls` logs: its `debug` record is in no output.
+    #[test]
+    fn rustls_debug_through_the_log_bridge_reaches_no_output() {
+        fn bridged(level: tracing_log::log::Level, target: &str, args: std::fmt::Arguments<'_>) {
+            let record = tracing_log::log::Record::builder().args(args).level(level).target(target).build();
+            tracing_log::format_trace(&record).expect("traced");
+        }
+        let (text, rows) = new_output(ferrobase::LogFormat::Text, "debug", Some(tracing::level_filters::LevelFilter::TRACE), || {
+            bridged(tracing_log::log::Level::Debug, "rustls::client::hs", format_args!("host-bridge"));
+            bridged(tracing_log::log::Level::Info, "rustls::client::hs", format_args!("info-bridge"));
+            bridged(tracing_log::log::Level::Debug, "other", format_args!("other-bridge"));
+        });
+        assert!(!text.contains("host-bridge"), "{text}");
+        assert!(text.contains("info-bridge"), "{text}");
+        assert!(text.contains("other-bridge"), "the twin: another target at debug is written: {text}");
+        assert!(!rows.iter().any(|row| row == "host-bridge"), "{rows:?}");
+        assert!(rows.iter().any(|row| row == "info-bridge"), "{rows:?}");
+        assert!(rows.iter().any(|row| row == "other-bridge"), "{rows:?}");
     }
 
     /// M2: the JSON format keeps the spans of Ferrobase under a `warn` filter.

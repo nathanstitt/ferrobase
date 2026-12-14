@@ -1521,6 +1521,7 @@ dependencies = [
  "tokio-tungstenite",
  "tower",
  "tracing",
+ "tracing-log",
  "tracing-subscriber",
  "ureq 2.12.1",
  "walkdir",

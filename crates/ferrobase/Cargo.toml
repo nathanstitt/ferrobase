@@ -127,6 +127,8 @@ ferrobase-data = { path = "../ferrobase-data", features = ["test-support"] }
 ferrobase-js = { path = "../ferrobase-js", features = ["test-support"] }
 # The capture of the log events of `tests/stack_traces.rs`, with their fields.
 ferrobase-testlog = { path = "../ferrobase-testlog" }
+# The unit tests of the binary send a record of the `log` bridge (the form in which `rustls` logs) through its subscriber.
+tracing-log = "0.2"
 # `compiler_bounds`: React Compiler's bounds at zero, for the test of the restart warning of `serve`.
 ferrobase-build = { path = "../ferrobase-build", features = ["test-support"] }
 # The binary of these tests is built with the test helpers of auth and without its test routes, as the binary
