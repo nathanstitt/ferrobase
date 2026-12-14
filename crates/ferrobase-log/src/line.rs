@@ -28,6 +28,8 @@ const BRIDGE_FIELDS: [&str; 4] = ["log.target", "log.module_path", "log.file", "
 pub struct SpanFields {
     /// The name of the span.
     pub name: String,
+    /// The target of the span (the Sentry part sends the fields of our own spans only).
+    pub target: String,
     /// The fields of the span.
     pub fields: Map<String, Value>,
 }
@@ -240,7 +242,7 @@ impl SpanStore {
         let mut collect = Collect::new(Map::new(), false);
         attrs.record(&mut collect);
         let (_, fields) = collect.finish();
-        span.extensions_mut().insert(SpanFields { name: span.name().to_owned(), fields });
+        span.extensions_mut().insert(SpanFields { name: span.name().to_owned(), target: span.metadata().target().to_owned(), fields });
     }
 
     /// Adds or replaces the fields that a span records after its start.
@@ -275,7 +277,11 @@ pub(crate) fn line_of<S: tracing::Subscriber + for<'a> LookupSpan<'a>>(
     if let Some(scope) = ctx.event_scope(event) {
         for span in scope.from_root() {
             let stored = span.extensions().get::<SpanFields>().cloned();
-            spans.push(stored.unwrap_or_else(|| SpanFields { name: span.name().to_owned(), fields: Map::new() }));
+            spans.push(stored.unwrap_or_else(|| SpanFields {
+                name: span.name().to_owned(),
+                target: span.metadata().target().to_owned(),
+                fields: Map::new(),
+            }));
         }
     }
     let request_id = match fields.get("request_id") {

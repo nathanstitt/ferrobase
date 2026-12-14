@@ -474,6 +474,97 @@ fn s15_an_absolute_path_is_cut_to_the_crate() {
         traced.expect("the record is traced");
     });
     let event = ferrobase_log::sentry::event_of(&made[0]);
-    assert_eq!(event.message.as_deref(), Some("foo foo-1.0/src/lib.rs:9"));
+    assert_eq!(event.message.as_deref(), Some("foo src/lib.rs:9"));
     assert!(!format!("{event:?}").contains("/home/x"));
+
+    let shallow = lines(|| {
+        let traced = tracing_log::format_trace(
+            &tracing_log::log::Record::builder()
+                .args(format_args!("s15"))
+                .level(tracing_log::log::Level::Warn)
+                .target("foo")
+                .file_static(Some("/home/nas/x.rs"))
+                .line(Some(3))
+                .build(),
+        );
+        traced.expect("the record is traced");
+    });
+    let event = ferrobase_log::sentry::event_of(&shallow[0]);
+    assert_eq!(event.message.as_deref(), Some("foo nas/x.rs:3"), "a short absolute path keeps at most two parts");
+}
+
+#[test]
+fn s16_a_server_code_context_goes_only_as_a_name() {
+    let transport = RecordingTransport::new();
+    let (_delivery, parts) = delivery_with(&transport);
+    run(parts, || {
+        tracing::info!(target: "ferrobase::server_code", context = "order a@b.example", message = "m");
+        tracing::warn!(target: "ferrobase::server_code", context = "orders.sync", message = "m");
+        tracing::warn!(target: "ferrobase::server_code", context = "order a@b.example", message = "m");
+    });
+    reach(&transport, 2);
+    assert!(!holds(&transport, "a@b.example"));
+    let got = events(&transport);
+    assert_eq!(text(context(&got[0], "fields"), "context"), "orders.sync");
+    assert_eq!(text(context(&got[1], "fields"), "context"), REMOVED);
+    assert_eq!(text(&got[0].breadcrumbs.values[0].data, "context"), REMOVED);
+    for bad in ["Orders", "1orders", "", "a b", &"a".repeat(65)] {
+        let made = lines(|| tracing::warn!(target: "ferrobase::server_code", context = bad, message = "m"));
+        let event = ferrobase_log::sentry::event_of(&made[0]);
+        assert_eq!(text(context(&event, "fields"), "context"), REMOVED, "{bad:?}");
+    }
+}
+
+#[test]
+fn s17_a_method_goes_only_when_it_is_standard() {
+    let made = lines(|| {
+        for method in ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "get", "X-EVIL@a.example"] {
+            tracing::warn!(target: "ferrobase::s17", method, "s17");
+        }
+    });
+    let sent: Vec<String> =
+        made.iter().map(|line| text(context(&ferrobase_log::sentry::event_of(line), "fields"), "method").to_owned()).collect();
+    assert_eq!(sent, ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "OTHER", "OTHER"]);
+}
+
+#[test]
+fn s18_a_dependency_span_sends_no_field() {
+    let mut made = lines(|| tracing::warn!(target: "ferrobase::s18", "s18"));
+    let fields = serde_json::json!({"code": "dep-span-code", "job": "j"});
+    let Value::Object(fields) = fields else { panic!("an object") };
+    made[0].spans.push(ferrobase_log::line::SpanFields { name: "dep.span".to_owned(), target: "hyper::x".to_owned(), fields });
+    let event = ferrobase_log::sentry::event_of(&made[0]);
+    let spans = context(&event, "spans");
+    assert_eq!(spans.get("dep.span"), Some(&serde_json::json!({})));
+}
+
+#[test]
+fn s19_a_log_record_with_a_odd_target_or_file_is_replaced() {
+    let made = lines(|| {
+        let traced = tracing_log::format_trace(
+            &tracing_log::log::Record::builder()
+                .args(format_args!("s19"))
+                .level(tracing_log::log::Level::Warn)
+                .target("evil target@x.example")
+                .file_static(Some("a b@c.rs"))
+                .line(Some(4))
+                .build(),
+        );
+        traced.expect("the record is traced");
+    });
+    let event = ferrobase_log::sentry::event_of(&made[0]);
+    assert_eq!(event.message.as_deref(), Some("log"));
+    assert_eq!(event.logger.as_deref(), Some("log"));
+    assert!(!format!("{event:?}").contains("evil"));
+}
+
+#[test]
+fn s20_before_send_wants_a_path_and_a_line_number() {
+    for message in ["ferrobase::x u@a.example", "ferrobase::x tok123", "ferrobase::x a@b.rs:5", "ferrobase::x a/b.rs:x"] {
+        let event = Event { logger: Some("ferrobase::x".to_owned()), message: Some(message.to_owned()), ..Event::default() };
+        assert!(scrub_event(event).expect("kept").message.is_none(), "{message}");
+    }
+    let event =
+        Event { logger: Some("ferrobase::x".to_owned()), message: Some("ferrobase::x a/b-c_d.rs:5".to_owned()), ..Event::default() };
+    assert!(scrub_event(event).expect("kept").message.is_some());
 }

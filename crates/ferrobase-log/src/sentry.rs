@@ -204,6 +204,28 @@ pub(crate) fn deliver(hub: &Hub, line: &Line) {
     }
 }
 
+/// The methods that `method` may carry.
+const HTTP_METHODS: &[&str] = &["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"];
+
+/// `^[a-z][a-z0-9_.-]{0,63}$`: the shape of a name that server code gives as `context`.
+fn is_context_name(text: &str) -> bool {
+    let mut chars = text.chars();
+    chars.next().is_some_and(|first| first.is_ascii_lowercase())
+        && text.len() <= 64
+        && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '_' | '.' | '-'))
+}
+
+/// A target or a path that looks like a static name: ASCII letters, digits and `_:-./`, at most 128 bytes. A `log`
+/// record can carry any text at run time there.
+fn is_plain(text: &str) -> bool {
+    !text.is_empty() && text.len() <= 128 && text.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | ':' | '-' | '.' | '/'))
+}
+
+/// The target of a line as Sentry gets it: `log` when the target is not a plain name.
+fn target_of(line: &Line) -> &str {
+    if is_plain(&line.target) { &line.target } else { "log" }
+}
+
 /// True for the targets of this workspace: only their fields are sent.
 fn is_ours(target: &str) -> bool {
     target.starts_with("ferrobase")
@@ -224,6 +246,11 @@ fn cut(text: &str) -> String {
 fn scrub_value(name: &str, value: &Value, nested: bool) -> Value {
     match value {
         Value::Null | Value::Bool(_) | Value::Number(_) => value.clone(),
+        // The `context` of server code is free app text: only a name goes. A client can send any method token.
+        Value::String(text) if name == "context" => Value::String(if is_context_name(text) { text.clone() } else { REMOVED.to_owned() }),
+        Value::String(text) if name == "method" => {
+            Value::String(if HTTP_METHODS.contains(&text.as_str()) { text.clone() } else { "OTHER".to_owned() })
+        }
         Value::String(text) if SENTRY_TEXT_FIELDS.contains(&name) => Value::String(cut(text)),
         Value::Object(fields) if nested => Value::Object(scrub_pairs(fields, false).collect()),
         Value::String(_) | Value::Array(_) | Value::Object(_) => Value::String(REMOVED.to_owned()),
@@ -250,16 +277,15 @@ fn fields_of(line: &Line) -> Map<String, Value> {
 /// The message of the event or the breadcrumb of a line: the call site `<target> <file>:<line>`, which is known at
 /// compile time. Never the text of the line: a format argument can hold a value (a thrown text, an address, a path).
 fn message_of(line: &Line) -> String {
-    let file = line.file.as_deref().map(short_path);
+    let file = line.file.as_deref().map(short_path).filter(|file| is_plain(file));
     match (file, line.source_line) {
-        (Some(file), Some(number)) => format!("{} {file}:{number}", line.target),
-        (Some(file), None) => format!("{} {file}", line.target),
-        _ => line.target.clone(),
+        (Some(file), Some(number)) => format!("{} {file}:{number}", target_of(line)),
+        _ => target_of(line).to_owned(),
     }
 }
 
 /// A relative path (a workspace file) stays. An absolute path (a dependency's source can have one, with the home
-/// directory of the build user) keeps its last three parts: `<crate>/src/<file>`.
+/// directory of the build user) keeps its last two parts: `src/<file>`.
 fn short_path(path: &str) -> &str {
     let absolute = path.starts_with('/') || path.starts_with('\\') || path.as_bytes().get(1) == Some(&b':');
     if !absolute {
@@ -267,15 +293,25 @@ fn short_path(path: &str) -> &str {
     }
     let mut starts: Vec<usize> = path.match_indices(['/', '\\']).map(|(index, _)| index + 1).collect();
     starts.reverse();
-    starts.get(2).or(starts.first()).map_or(path, |start| &path[*start..])
+    starts.get(1).or(starts.first()).map_or(path, |start| &path[*start..])
 }
 
-/// True when `message` is what `message_of` makes for the source `source`: the source, and at most one path and a
-/// line number with no white space.
+/// True when `message` is what `message_of` makes for the source `source`: the source alone, or the source, a plain
+/// path and a line number (`<source> <path>:<digits>`).
 fn is_call_site(message: &str, source: &str) -> bool {
+    if !is_plain(source) {
+        return false;
+    }
     let Some(rest) = message.strip_prefix(source) else { return false };
-    let Some(site) = rest.strip_prefix(' ') else { return rest.is_empty() };
-    !site.is_empty() && !site.contains(char::is_whitespace) && site.rsplit_once(':').is_none_or(|(_, number)| number.parse::<u32>().is_ok())
+    if rest.is_empty() {
+        return true;
+    }
+    let Some((path, number)) = rest.strip_prefix(' ').and_then(|site| site.rsplit_once(':')) else { return false };
+    is_plain(path)
+        && !path.contains(':')
+        && !number.is_empty()
+        && number.bytes().all(|b| b.is_ascii_digit())
+        && number.parse::<u32>().is_ok()
 }
 
 fn level_of(level: tracing::Level) -> Level {
@@ -296,7 +332,13 @@ fn time_of(at_ms: i64) -> SystemTime {
 
 /// The innermost span of each name, with its fields by the list.
 fn spans_of(line: &Line) -> Map<String, Value> {
-    line.spans.iter().map(|span| (span.name.clone(), Value::Object(scrub_pairs(&span.fields, false).collect()))).collect()
+    line.spans
+        .iter()
+        .map(|span| {
+            let fields = if is_ours(&span.target) { scrub_pairs(&span.fields, false).collect() } else { serde_json::Map::new() };
+            (span.name.clone(), Value::Object(fields))
+        })
+        .collect()
 }
 
 /// The Sentry event of a line at `warn` or `error` (ruling 8).
@@ -309,7 +351,7 @@ pub fn event_of(line: &Line) -> Event<'static> {
     ]);
     Event {
         level: level_of(line.level),
-        logger: Some(line.target.clone()),
+        logger: Some(target_of(line).to_owned()),
         message: Some(message_of(line)),
         timestamp: time_of(line.at_ms),
         tags,
@@ -323,7 +365,7 @@ pub fn event_of(line: &Line) -> Event<'static> {
 pub fn breadcrumb_of(line: &Line) -> Breadcrumb {
     Breadcrumb {
         timestamp: time_of(line.at_ms),
-        category: Some(line.target.clone()),
+        category: Some(target_of(line).to_owned()),
         level: level_of(line.level),
         message: Some(message_of(line)),
         data: fields_of(line),
