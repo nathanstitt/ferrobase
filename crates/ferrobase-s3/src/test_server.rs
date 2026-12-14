@@ -469,7 +469,10 @@ fn dispatch(shared: &Shared, call: &Call, body: Bytes) -> Response {
         },
         Method::PUT => match (value("uploadId"), value("partNumber")) {
             (Some(id), Some(number)) => put_part(shared, &call.key, id, number, body),
-            (None, None) => put_object(shared, &call.key, body),
+            (None, None) => {
+                let create_only = call.headers.get(header::IF_NONE_MATCH).is_some_and(|value| value.as_bytes() == b"*");
+                put_object(shared, &call.key, body, create_only)
+            }
             _ => error_xml(StatusCode::BAD_REQUEST, "InvalidRequest", "A part needs partNumber and uploadId"),
         },
         Method::DELETE => match value("uploadId") {
@@ -531,8 +534,16 @@ fn list_objects(shared: &Shared, call: &Call) -> Response {
     xml(StatusCode::OK, body)
 }
 
-fn put_object(shared: &Shared, key: &str, body: Bytes) -> Response {
+fn put_object(shared: &Shared, key: &str, body: Bytes, create_only: bool) -> Response {
     let mut state = shared.state();
+    // `If-None-Match: *` is checked and the object is stored under one lock, as the service does.
+    if create_only && state.objects.contains_key(key) {
+        return error_xml(
+            StatusCode::PRECONDITION_FAILED,
+            "PreconditionFailed",
+            "At least one of the pre-conditions you specified did not hold",
+        );
+    }
     let replaced = state.objects.get(key).map_or(0, Bytes::len);
     if state.stored_bytes() - replaced + body.len() > MAX_STORED_BYTES {
         return error_xml(StatusCode::INSUFFICIENT_STORAGE, "InsufficientStorage", "The test server is full");

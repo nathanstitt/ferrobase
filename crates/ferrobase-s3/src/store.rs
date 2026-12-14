@@ -24,7 +24,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use ferrobase_data::Clock;
 use ferrobase_data::files::{BlobStore, BlobStream, ByteRange, PresignGet, StoreFuture, StoreIdentity, TempBlob};
-use reqwest::header::{CONTENT_LENGTH, ETAG, RANGE};
+use reqwest::header::{CONTENT_LENGTH, ETAG, IF_NONE_MATCH, RANGE};
 use reqwest::{Method, StatusCode};
 use rusty_s3::actions::{CompleteMultipartUpload, CompleteMultipartUploadResponse, CreateMultipartUpload, ListObjectsV2};
 use rusty_s3::{Bucket, Credentials, S3Action, UrlStyle};
@@ -214,6 +214,28 @@ impl S3Blobs {
         result
     }
 
+    /// A create-only PUT of the temp file as the object `name`: the request has `If-None-Match: *` (signed), so the service
+    /// stores it only when no object has that name. One request: a file over `PART_BYTES` is `BadArgument`.
+    ///
+    /// # Errors
+    /// `S3Error::AlreadyExists` when the object exists (a 412), else the `S3Error` of the request.
+    pub async fn put_named_new(&self, name: &ObjectName, temp: TempBlob) -> Result<(), S3Error> {
+        if temp.path().is_none() {
+            return Err(S3Error::BadArgument);
+        }
+        let key = self.inner.config.named_key(name);
+        let sent = async {
+            let (path, size) = Inner::stage(&temp).await.map_err(|_| S3Error::Body)?;
+            if size > PART_BYTES {
+                return Err(S3Error::BadArgument);
+            }
+            self.inner.put_new(&key, path, size).await
+        };
+        let result = sent.await;
+        temp.discard().await;
+        result
+    }
+
     /// GET of the object `name` (the deadlines, the idle limit and the rate floor of `open`).
     ///
     /// # Errors
@@ -329,7 +351,14 @@ fn bad_hash() -> Error {
 
 /// A refused request is `NotFound` for a 404 of an object, else `Status`.
 fn status_error(status: StatusCode, object: bool) -> S3Error {
-    if object && status == StatusCode::NOT_FOUND { S3Error::NotFound } else { S3Error::Status(status.as_u16()) }
+    if object && status == StatusCode::NOT_FOUND {
+        S3Error::NotFound
+    } else if status == StatusCode::PRECONDITION_FAILED {
+        // Only a create-only put sends a precondition.
+        S3Error::AlreadyExists
+    } else {
+        S3Error::Status(status.as_u16())
+    }
 }
 
 /// The fixed `kind` and the `status` (0 for none) of an error for a log line.
@@ -345,6 +374,7 @@ fn kind_of(error: S3Error) -> (&'static str, u16) {
         S3Error::BadAnswer => ("bad_answer", 0),
         S3Error::BadArgument => ("bad_argument", 0),
         S3Error::NotFound => ("not_found", 0),
+        S3Error::AlreadyExists => ("already_exists", 0),
     }
 }
 
@@ -354,11 +384,13 @@ struct Extra {
     length: Option<u64>,
     /// The first and the last byte of a ranged GET.
     range: Option<(u64, u64)>,
+    /// A PUT that the service takes only when the object does not exist (`If-None-Match: *`).
+    create_only: bool,
 }
 
 impl Extra {
     fn none() -> Extra {
-        Extra { body: None, length: None, range: None }
+        Extra { body: None, length: None, range: None, create_only: false }
     }
 }
 
@@ -446,6 +478,9 @@ impl Inner {
             }
             if let Some(length) = extra.length {
                 request = request.header(CONTENT_LENGTH, length);
+            }
+            if extra.create_only {
+                request = request.header(IF_NONE_MATCH, "*");
             }
             if let Some((first, last)) = extra.range {
                 request = request.header(RANGE, format!("bytes={first}-{last}"));
@@ -603,10 +638,24 @@ impl Inner {
     /// One PUT with `Content-Length`, the body streamed from the file inside the `put` deadline.
     async fn put_one(&self, key: &str, path: PathBuf, size: u64) -> Result<(), S3Error> {
         let limit = self.limits.put;
-        let extra = Extra { body: Some(file_body(path, 0, size)), length: Some(size), range: None };
+        let extra = Extra { body: Some(file_body(path, 0, size)), length: Some(size), range: None, create_only: false };
         let (response, _permit) = self
             .exchange(Method::PUT, limit, Some(limit.saturating_mul(2)), extra, |bucket, credentials, life, now| {
                 bucket.put_object(Some(credentials), key).sign_with_time(life, now)
+            })
+            .await?;
+        self.checked(response, true).await.map(|_| ())
+    }
+
+    /// One PUT that the service takes only when no object has the name: `If-None-Match: *`, a signed header.
+    async fn put_new(&self, key: &str, path: PathBuf, size: u64) -> Result<(), S3Error> {
+        let limit = self.limits.put;
+        let extra = Extra { body: Some(file_body(path, 0, size)), length: Some(size), range: None, create_only: true };
+        let (response, _permit) = self
+            .exchange(Method::PUT, limit, Some(limit.saturating_mul(2)), extra, |bucket, credentials, life, now| {
+                let mut action = bucket.put_object(Some(credentials), key);
+                action.headers_mut().insert("if-none-match", "*");
+                action.sign_with_time(life, now)
             })
             .await?;
         self.checked(response, true).await.map(|_| ())
@@ -667,7 +716,7 @@ impl Inner {
 
     async fn upload_part(&self, key: &str, id: &str, number: u16, path: PathBuf, start: u64, len: u64) -> Result<String, S3Error> {
         let limit = self.limits.put;
-        let extra = Extra { body: Some(file_body(path, start, len)), length: Some(len), range: None };
+        let extra = Extra { body: Some(file_body(path, start, len)), length: Some(len), range: None, create_only: false };
         let (response, _permit) = self
             .exchange(Method::PUT, limit, Some(limit.saturating_mul(2)), extra, |bucket, credentials, life, now| {
                 bucket.upload_part(Some(credentials), key, number, id).sign_with_time(life, now)
@@ -681,7 +730,7 @@ impl Inner {
     async fn complete_upload(&self, key: &str, id: &str, etags: &[String]) -> Result<(), S3Error> {
         let body = CompleteMultipartUpload::new(&self.bucket, None, key, id, etags.iter().map(String::as_str)).body();
         let limit = COMPLETE_LIMIT;
-        let extra = Extra { body: Some(reqwest::Body::from(body)), length: None, range: None };
+        let extra = Extra { body: Some(reqwest::Body::from(body)), length: None, range: None, create_only: false };
         // The status line and the body together have the one limit: a service that completes a large upload answers
         // at the end of the work, and pads the body while it works.
         let whole = async {
@@ -770,7 +819,7 @@ impl Inner {
         }
         let permit = Arc::clone(&self.downloads).try_acquire_owned().map_err(|_| S3Error::Busy)?;
         let bounds = range.map(|range| (range.start, range.start.saturating_add(range.len - 1)));
-        let extra = Extra { body: None, length: None, range: bounds };
+        let extra = Extra { body: None, length: None, range: bounds, create_only: false };
         let (response, _request_permit) = self
             .exchange(Method::GET, self.limits.headers, None, extra, |bucket, credentials, life, now| {
                 bucket.get_object(Some(credentials), key).sign_with_time(life, now)

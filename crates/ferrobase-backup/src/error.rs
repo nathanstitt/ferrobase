@@ -81,7 +81,9 @@ pub enum BackupError {
         status: Option<u16>,
     },
     /// The target holds the sets of another database.
-    #[error("this backup target belongs to another database; use another dir or prefix")]
+    #[error(
+        "this backup target belongs to another database; use another dir or prefix (to take it over, remove its `owner` file or object only if it really is yours)"
+    )]
     OtherOwner,
     /// An encrypted target needs a backup key, and the set has none.
     #[error("an encrypted target needs the backup key (FERROBASE_BACKUP_KEY)")]

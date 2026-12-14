@@ -276,6 +276,8 @@ async fn prune_core(
         // With no kept set, "no kept set names it" is true of each pool object: that proves nothing.
         skipped(&mut report, "no_kept_set");
     } else {
+        // Checked again before the pool part: a target that another database took meanwhile loses no pool object.
+        claim_owner(target, database_id).await?;
         match prune_pool(mode, target, &readable, &remaining, &mut report).await {
             Ok(()) => {}
             Err(Stop::Skip(code)) => skipped(&mut report, code),

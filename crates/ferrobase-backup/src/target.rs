@@ -81,7 +81,10 @@ pub trait Target: Send + Sync + std::fmt::Debug {
     /// The database id (16 lower-case hex) that owns this target, or `None` when no set was ever written. It is sealed on an
     /// encrypted target, so another key gives `WrongKey`.
     fn get_owner<'a>(&'a self) -> TargetFuture<'a, Option<String>>;
-    /// Records `database_id` as the owner of this target. It does not replace an owner that exists. Use [`claim_owner`].
+    /// Records `database_id` as the owner of this target, and never replaces an owner that exists: a local target links a
+    /// work file to `owner` (a link fails when the file exists); an S3 target makes a create-only PUT (`If-None-Match: *`),
+    /// so of two databases that claim an empty prefix at once the service stores one. When an owner exists (also one that
+    /// was made a moment ago) the answer is `Ok` for the same id and `OtherOwner` for another. Use [`claim_owner`].
     fn put_owner<'a>(&'a self, database_id: &'a str) -> TargetFuture<'a, ()>;
     /// Each set id of the target, sealed or not, in id order, with whether it has a seal.
     fn sets<'a>(&'a self) -> TargetFuture<'a, Vec<(SetId, bool)>>;
@@ -205,13 +208,6 @@ fn random_name() -> Result<String, BackupError> {
     let mut random = [0_u8; 12];
     getrandom::fill(&mut random).map_err(|_| BackupError::Random)?;
     Ok(HEXLOWER.encode(&random))
-}
-
-fn ignore_exists(result: std::io::Result<()>) -> std::io::Result<()> {
-    match result {
-        Err(error) if error.kind() == ErrorKind::AlreadyExists => Ok(()),
-        other => other,
-    }
 }
 
 /// The most bytes of an owner file.
@@ -358,6 +354,8 @@ impl LocalTarget {
         work.remove(&manifest_path);
 
         let stored = inner.manifest_stored(&set)?;
+        // The owner is checked again just before the seal: a target that another database took meanwhile gets no seal.
+        crate::prune::poll_ready(claim_owner(&BlockingView(inner), &manifest.database_id))?;
         inner.put_bytes(&set, "seal", seal_text(&stored).as_bytes())?;
         tracing::info!(event = "backup_set_done", kind = kind.as_str(), blobs = 0_u64, bytes = copy.bytes, "backup_set_done");
         Ok(SetReport { set, bytes: copy.bytes + manifest_bytes.len() as u64, blobs: 0, blobs_copied: 0, blobs_present: 0 })
@@ -584,7 +582,17 @@ impl Inner {
         let mut output = create_private(&tmp)?;
         output.write_all(database_id.as_bytes())?;
         output.sync_all()?;
-        ignore_exists(std::fs::hard_link(&tmp, self.root.join("owner")))?;
+        match std::fs::hard_link(&tmp, self.root.join("owner")) {
+            Ok(()) => {}
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+                return match self.owner()? {
+                    Some(owner) if owner == database_id => Ok(()),
+                    Some(_) => Err(BackupError::OtherOwner),
+                    None => Err(BackupError::Io(ErrorKind::NotFound)),
+                };
+            }
+            Err(error) => return Err(error.into()),
+        }
         sync_dir(&self.root)?;
         Ok(())
     }

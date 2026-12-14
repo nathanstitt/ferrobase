@@ -410,6 +410,29 @@ async fn the_sweep_waits_for_the_set() {
     assert!(scene.held.inner.exists(&early.hash).await.unwrap());
 }
 
+/// The owner is checked again just before the seal: a target that another database took while the set copied its blobs gets
+/// no seal from this set.
+#[tokio::test]
+async fn the_owner_is_checked_again_before_the_seal() {
+    let scene = Scene::new();
+    scene.upload(b"alpha blob").await;
+    scene.held.hold_next_open();
+    let parts = probe_parts();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let source = scene.source(&parts);
+    let writing = write_set(&scene.target, source, &cancel);
+    tokio::pin!(writing);
+    tokio::select! {
+        () = scene.held.open_reached() => {}
+        ended = &mut writing => panic!("the set ended before the hold: {ended:?}"),
+    }
+    std::fs::write(scene.target_root().join("owner"), "ffeeddccbbaa9988").unwrap();
+    scene.held.release();
+    let error = tokio::time::timeout(HANG_GUARD, &mut writing).await.expect("the set ends").unwrap_err();
+    assert!(matches!(error, BackupError::OtherOwner), "{error:?}");
+    assert!(!only_set(&scene.target).await.1, "the set has no seal");
+}
+
 /// The twin of W3: with no set, the same delete and sweep remove the blob.
 #[tokio::test]
 async fn the_sweep_runs_without_a_set() {

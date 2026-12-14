@@ -289,6 +289,8 @@ async fn make_set(
 
     // The seal is the hash of the STORED bytes: on an encrypted target they are not the plain bytes.
     let stored = target.get_manifest_stored(&set).await?;
+    // The owner is checked again just before the seal: a target that another database took meanwhile gets no seal.
+    claim_owner(target, &manifest.database_id).await?;
     target.put_seal(&set, &seal_text(&stored)).await?;
 
     let bytes = manifest.parts.iter().map(|part| part.bytes).sum::<u64>() + manifest_bytes.len() as u64;

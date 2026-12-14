@@ -34,6 +34,9 @@ pub enum S3Error {
     /// The object does not exist.
     #[error("the S3 object does not exist")]
     NotFound,
+    /// A create-only put found an object with that name (the service answered 412).
+    #[error("the S3 object exists already")]
+    AlreadyExists,
 }
 
 impl S3Error {
@@ -44,6 +47,7 @@ impl S3Error {
     pub fn into_io(self) -> std::io::Error {
         let kind = match self {
             S3Error::NotFound => std::io::ErrorKind::NotFound,
+            S3Error::AlreadyExists => std::io::ErrorKind::AlreadyExists,
             S3Error::Busy => std::io::ErrorKind::WouldBlock,
             S3Error::Timeout => std::io::ErrorKind::TimedOut,
             S3Error::Connect => std::io::ErrorKind::ConnectionRefused,

@@ -154,6 +154,35 @@ async fn named_objects() {
     assert_eq!(scene.server.object("bk/sets/b/big"), Some(Bytes::from(bytes)));
 }
 
+/// A create-only put stores an object that is not there, and leaves an object that is there as it is (a 412). The header
+/// is one of the signed headers. A plain put still replaces.
+#[tokio::test]
+async fn a_create_only_put_does_not_replace() {
+    let scene = scene().await;
+    let store = &scene.store;
+    let object = name("owner");
+    guard(store.put_named_new(&object, scene.temp(b"first").await)).await.expect("a put of a new object");
+    assert_eq!(scene.server.object("bk/owner"), Some(Bytes::from_static(b"first")));
+    let query = scene.server.last_query().expect("a query");
+    assert!(query.to_ascii_lowercase().contains("if-none-match"), "the header is signed: {query}");
+
+    let error = guard(store.put_named_new(&object, scene.temp(b"second").await)).await.expect_err("an object that exists");
+    assert_eq!(error, S3Error::AlreadyExists);
+    assert_eq!(error.into_io().kind(), std::io::ErrorKind::AlreadyExists);
+    assert_eq!(scene.server.object("bk/owner"), Some(Bytes::from_static(b"first")));
+
+    // The twin: the plain put replaces the object.
+    guard(store.put_named(&object, scene.temp(b"third").await)).await.expect("a plain put");
+    assert_eq!(scene.server.object("bk/owner"), Some(Bytes::from_static(b"third")));
+
+    // One request only: a file over a part is refused before any request.
+    let before = scene.server.seen().len();
+    let large = vec![0_u8; usize::try_from(PART_BYTES).expect("a size") + 1];
+    let error = guard(store.put_named_new(&name("big"), scene.temp(&large).await)).await.expect_err("a large file");
+    assert_eq!(error, S3Error::BadArgument);
+    assert_eq!(scene.server.seen().len(), before);
+}
+
 #[test]
 fn names_are_checked() {
     let long = "a".repeat(513);

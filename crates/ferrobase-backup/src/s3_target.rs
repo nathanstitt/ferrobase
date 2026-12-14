@@ -92,6 +92,7 @@ fn s3_error(error: S3Error) -> BackupError {
         S3Error::BadAnswer => ("bad_answer", None),
         S3Error::BadArgument => ("bad_argument", None),
         S3Error::NotFound => ("not_found", None),
+        S3Error::AlreadyExists => ("already_exists", None),
     };
     BackupError::S3 { code, status }
 }
@@ -430,7 +431,16 @@ impl Inner {
         let sealed = self.sealed_temp("owner".to_string(), &path).await;
         plain.discard().await;
         let (temp, _, _) = sealed?;
-        self.objects.put_named(&object_name("owner")?, temp).await.map_err(s3_error)
+        // Create-only (`If-None-Match: *`): of two databases that claim an empty prefix at once, the service stores one.
+        match self.objects.put_named_new(&object_name("owner")?, temp).await {
+            Ok(()) => Ok(()),
+            Err(S3Error::AlreadyExists) => match self.get_owner().await? {
+                Some(owner) if owner == database_id => Ok(()),
+                Some(_) => Err(BackupError::OtherOwner),
+                None => Err(BackupError::Io(ErrorKind::NotFound)),
+            },
+            Err(error) => Err(s3_error(error)),
+        }
     }
 
     async fn sets(&self) -> Result<Vec<(SetId, bool)>, BackupError> {

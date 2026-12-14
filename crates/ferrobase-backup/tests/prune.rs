@@ -619,6 +619,8 @@ struct Interfering<'a> {
     hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// Runs once, after the first pool delete.
     delete_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Runs once, after the first set delete (before the pool part).
+    set_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl std::fmt::Debug for Interfering<'_> {
@@ -667,7 +669,13 @@ impl Target for Interfering<'_> {
     }
 
     fn delete_set<'a>(&'a self, set: &'a SetId) -> TargetFuture<'a, ()> {
-        self.inner.delete_set(set)
+        Box::pin(async move {
+            let done = self.inner.delete_set(set).await;
+            if let Some(hook) = self.set_hook.lock().unwrap().take() {
+                hook();
+            }
+            done
+        })
     }
 
     fn pool_has<'a>(&'a self, hash: &'a str) -> TargetFuture<'a, bool> {
@@ -735,7 +743,7 @@ async fn a_writer_that_starts_stops_the_pool_part() {
         std::fs::create_dir(&dir).unwrap();
         std::fs::write(dir.join("db.sqlite"), b"new").unwrap();
     });
-    let view = Interfering { inner: &*env.target, hook: Mutex::new(Some(hook)), delete_hook: Mutex::new(None) };
+    let view = Interfering { inner: &*env.target, hook: Mutex::new(Some(hook)), delete_hook: Mutex::new(None), set_hook: Mutex::new(None) };
 
     let report = guard(prune(&view, 1, None, None, OWN)).await.unwrap();
     assert_eq!(report, PruneReport { sets_deleted: 1, unsealed_deleted: 0, blobs_deleted: 0, pool_skipped: true });
@@ -761,7 +769,7 @@ async fn a_stop_after_deletes_says_so() {
         std::fs::create_dir(&dir).unwrap();
         std::fs::write(dir.join("db.sqlite"), b"new").unwrap();
     });
-    let view = Interfering { inner: &*env.target, hook: Mutex::new(None), delete_hook: Mutex::new(Some(hook)) };
+    let view = Interfering { inner: &*env.target, hook: Mutex::new(None), delete_hook: Mutex::new(Some(hook)), set_hook: Mutex::new(None) };
 
     let report = guard(prune(&view, 1, None, None, OWN)).await.unwrap();
     assert!(report.pool_skipped);
@@ -793,6 +801,61 @@ async fn a_work_dir_fault_is_an_error() {
     assert_eq!(env.pool().await, env.names(&[a]));
     // The twin: with a work directory that works, the same prune runs.
     assert!(!env.prune(1, None).await.unwrap().pool_skipped);
+}
+
+/// The owner is checked again before the pool part: a target that another database took while the prune read the kept
+/// lists loses no pool object.
+#[tokio::test]
+async fn the_owner_is_checked_again_before_the_pool_part() {
+    let env = Env::local();
+    let Backend::Local { root } = &env.backend else { unreachable!() };
+    let (a, b) = (b"blob-a".as_slice(), b"blob-b".as_slice());
+    env.add(at(1), &[a]).await;
+    env.add(at(2), &[b]).await;
+    guard(claim_owner(&*env.target, OWN)).await.unwrap();
+    let owner = root.join("owner");
+    let hook: Box<dyn FnOnce() + Send> = Box::new(move || std::fs::write(owner, "ffeeddccbbaa9988").unwrap());
+    let view = Interfering { inner: &*env.target, hook: Mutex::new(None), delete_hook: Mutex::new(None), set_hook: Mutex::new(Some(hook)) };
+
+    let error = guard(prune(&view, 1, None, None, OWN)).await.unwrap_err();
+    assert!(matches!(error, BackupError::OtherOwner), "{error:?}");
+    // The blob `a` is named by no kept set, and it is still there.
+    assert_eq!(env.pool().await, env.names(&[a, b]));
+}
+
+/// Two databases claim an empty S3 prefix at the same moment (each has read "no owner", and each PUT is held): exactly
+/// one wins, the other is refused, and the owner is the winner.
+#[tokio::test]
+async fn two_databases_claim_an_empty_prefix_at_once() {
+    let env = Env::s3().await;
+    let Backend::S3 { server, clock, key, .. } = &env.backend else { unreachable!() };
+    let (dir_a, dir_b) = (private_dir(), private_dir());
+    let first = Arc::new(s3_target(server, clock, key, dir_a.path()));
+    let second = Arc::new(s3_target(server, clock, key, dir_b.path()));
+    let (hold_a, hold_b) = (server.hold("PUT"), server.hold("PUT"));
+    let task_a = tokio::spawn({
+        let target = first.clone();
+        async move { claim_owner(&*target, OWN).await }
+    });
+    guard(hold_a.reached()).await;
+    let task_b = tokio::spawn({
+        let target = second.clone();
+        async move { claim_owner(&*target, FOREIGN).await }
+    });
+    guard(hold_b.reached()).await;
+    // The first PUT and its read-back end before the second PUT goes: with a plain PUT the second would replace the owner
+    // and read itself back, and both claims would pass.
+    hold_a.release();
+    let result_a = guard(task_a).await.unwrap();
+    hold_b.release();
+    let result_b = guard(task_b).await.unwrap();
+
+    let winner = match (&result_a, &result_b) {
+        (Ok(()), Err(BackupError::OtherOwner)) => OWN,
+        (Err(BackupError::OtherOwner), Ok(())) => FOREIGN,
+        other => panic!("exactly one claim must win: {other:?}"),
+    };
+    assert_eq!(guard(first.get_owner()).await.unwrap().as_deref(), Some(winner));
 }
 
 /// The blocking form of the local target does what the async form does.
