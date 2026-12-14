@@ -17,6 +17,7 @@ use serde_json::{Value, json};
 
 const RSA: &str = include_str!("fixtures/test-only-rsa-2048.pem");
 const RSA_1024: &str = include_str!("fixtures/test-only-rsa-1024.pem");
+const RSA_2047: &str = include_str!("fixtures/test-only-rsa-2047.pem");
 const P256: &str = include_str!("fixtures/test-only-p256.pem");
 const EMAIL: &str = "push@demo-project.iam.gserviceaccount.com";
 const OTHER_EMAIL: &str = "other@demo-project.iam.gserviceaccount.com";
@@ -181,7 +182,7 @@ async fn f6_a_new_account_makes_a_new_grant() {
 
     // The twin: a new account that the server does not know is refused at the grant, and nothing is sent.
     rig.secret.set(Some(&account(EMAIL, RSA)));
-    assert_eq!(send(&rig).await, Delivery::Failed("bad_answer"));
+    assert_eq!(send(&rig).await, Delivery::Failed("auth"));
     assert_eq!(rig.server.sends().len(), 2);
 }
 
@@ -215,6 +216,7 @@ fn f7_account_rules() {
         ("an email of 255 bytes", with("client_email", json!(format!("a@{}", "b".repeat(253))))),
         ("an EC key", with("private_key", json!(P256))),
         ("an RSA key of 1024 bits", with("private_key", json!(RSA_1024))),
+        ("an RSA key of 2047 bits", with("private_key", json!(RSA_2047))),
         ("a key that is no PEM", with("private_key", json!("not a pem"))),
         ("a key that is not a string", with("private_key", json!(7))),
         ("a document over 64 KiB", with("padding", json!("p".repeat(64 * 1024)))),
@@ -319,4 +321,44 @@ async fn f11_faults_with_no_request() {
         assert_eq!(other.server.grants(), 0);
         assert!(other.server.sends().is_empty());
     }
+}
+
+#[tokio::test]
+async fn f12_a_refused_grant_has_a_fixed_code() {
+    for (status, code) in
+        [(400, "auth"), (401, "auth"), (403, "auth"), (429, "throttled"), (500, "unavailable"), (503, "unavailable"), (418, "bad_answer")]
+    {
+        let rig = rig().await;
+        rig.server.fail_grants(Some(status));
+        assert_eq!(send(&rig).await, Delivery::Failed(code), "grant status {status}");
+        assert!(rig.server.sends().is_empty(), "no send with no access token");
+    }
+}
+
+#[tokio::test]
+async fn f13_a_failed_grant_is_remembered() {
+    let rig = rig().await;
+    rig.server.fail_grants(Some(401));
+    for number in 0..5 {
+        assert_eq!(send_to(&rig, &format!("tok-{number}")).await, Delivery::Failed("auth"));
+    }
+    assert_eq!(rig.server.grant_attempts(), 1, "five devices, one grant POST");
+
+    // 60 s on the clock: the next device tries again, and the fault is the same one.
+    rig.clock.advance(Duration::from_secs(59));
+    assert_eq!(send(&rig).await, Delivery::Failed("auth"));
+    assert_eq!(rig.server.grant_attempts(), 1);
+    rig.clock.advance(Duration::from_secs(1));
+    assert_eq!(send(&rig).await, Delivery::Failed("auth"));
+    assert_eq!(rig.server.grant_attempts(), 2);
+
+    // A new secret generation tries at once, and a good grant clears the memory.
+    rig.server.fail_grants(None);
+    assert_eq!(send(&rig).await, Delivery::Failed("auth"), "still remembered for the same secret");
+    assert_eq!(rig.server.grant_attempts(), 2);
+    rig.secret.set(Some(&account(EMAIL, RSA)));
+    assert_eq!(send(&rig).await, Delivery::Sent);
+    assert_eq!(rig.server.grant_attempts(), 3);
+    assert_eq!(send(&rig).await, Delivery::Sent);
+    assert_eq!(rig.server.grant_attempts(), 3);
 }

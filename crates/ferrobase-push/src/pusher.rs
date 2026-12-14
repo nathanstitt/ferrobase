@@ -1,12 +1,16 @@
 //! The fan-out (ruling 12): at most `in_flight` device requests in the process, a deadline for each device and one for
 //! the call, all on the clock of the database.
 use std::fmt;
+use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::time::Duration;
 
 use ferrobase_data::Clock;
-use futures_util::StreamExt;
+#[cfg(feature = "test-support")]
+use std::sync::PoisonError;
+
 use futures_util::stream::FuturesUnordered;
+use futures_util::{FutureExt, StreamExt};
 use zeroize::Zeroizing;
 
 use crate::apns::{Apns, DeviceAddress};
@@ -92,6 +96,8 @@ pub struct Pusher {
     clock: Arc<dyn Clock>,
     permits: Arc<tokio::sync::Semaphore>,
     limits: PushLimits,
+    #[cfg(feature = "test-support")]
+    panics: std::sync::Mutex<std::collections::HashSet<String>>,
 }
 
 impl Pusher {
@@ -100,7 +106,20 @@ impl Pusher {
     pub fn new(transport: Transport, clock: Arc<dyn Clock>, limits: PushLimits) -> Pusher {
         // No permit would hold every send until its deadline.
         let permits = Arc::new(tokio::sync::Semaphore::new(limits.in_flight.max(1)));
-        Pusher { transport, clock, permits, limits }
+        Pusher {
+            transport,
+            clock,
+            permits,
+            limits,
+            #[cfg(feature = "test-support")]
+            panics: std::sync::Mutex::default(),
+        }
+    }
+
+    /// Each send to the device `id` panics, after it took its permit (a test of the guard of the fan-out).
+    #[cfg(feature = "test-support")]
+    pub fn panic_for_device(&self, id: &str) {
+        self.panics.lock().unwrap_or_else(PoisonError::into_inner).insert(id.to_owned());
     }
 
     /// `capture` or `send`.
@@ -131,8 +150,14 @@ impl Pusher {
             let mut pending = FuturesUnordered::new();
             for (index, target) in targets.iter().enumerate() {
                 pending.push(async move {
-                    let delivery = before(self.clock.as_ref(), rest, self.deliver(message, target)).await;
-                    (index, delivery.unwrap_or(Delivery::Failed("timeout")))
+                    // A panic in one device must not drop the outcomes of the others: they are sent already.
+                    let guarded = AssertUnwindSafe(self.deliver(message, target)).catch_unwind();
+                    let delivery = match before(self.clock.as_ref(), rest, guarded).await {
+                        Some(Ok(delivery)) => delivery,
+                        Some(Err(_)) => Delivery::Failed("internal"),
+                        None => Delivery::Failed("timeout"),
+                    };
+                    (index, delivery)
                 });
             }
             while let Some((index, delivery)) = pending.next().await {
@@ -149,6 +174,8 @@ impl Pusher {
         let Ok(_permit) = Arc::clone(&self.permits).acquire_owned().await else {
             return Delivery::Failed("unavailable");
         };
+        #[cfg(feature = "test-support")]
+        assert!(!self.panics.lock().unwrap_or_else(PoisonError::into_inner).contains(&target.id), "a test panic in one device");
         match &self.transport {
             Transport::Capture(capture) => self.capture(capture, message, target).await,
             Transport::Send { apns, fcm } => match target.platform {

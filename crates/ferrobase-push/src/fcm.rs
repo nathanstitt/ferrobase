@@ -119,7 +119,8 @@ fn pkcs1_of(pem: &str) -> Result<Zeroizing<Vec<u8>>, PushError> {
     let fault = PushError::BadServiceAccount;
     let der = pkcs8_der_of(pem).ok_or(fault)?;
     let key = rsa::PrivateKey::from_pkcs8_der(&der).map_err(|_| fault)?;
-    if key.size().saturating_mul(8) < MIN_KEY_BITS {
+    // The width of the modulus: `size()` rounds up to whole bytes, so it would pass a key of 2041 to 2047 bits.
+    if usize::try_from(key.n().bit_width()).unwrap_or(0) < MIN_KEY_BITS {
         return Err(fault);
     }
     let pkcs1 = key.to_pkcs1_der().map_err(|_| fault)?;
@@ -137,7 +138,12 @@ struct State {
     account: ServiceAccount,
     generation: u64,
     token: Option<Access>,
+    /// The last failed grant and the moment (ms on the clock) until which it is not tried again.
+    failed: Option<(PushError, i64)>,
 }
+
+/// How long a failed grant is remembered, when the secret does not change.
+const GRANT_FAULT_MEMORY: Duration = Duration::from_secs(60);
 
 /// The FCM client: one HTTP/1.1 client, the account and the access token cache. `Debug`: no value.
 pub struct Fcm {
@@ -228,14 +234,28 @@ impl Fcm {
         if guard.as_ref().is_none_or(|state| state.generation != generation) {
             // A failed read leaves the old state where it is; its generation is old, so the next call reads again.
             let account = self.read_account().await?;
-            *guard = Some(State { account, generation, token: None });
+            *guard = Some(State { account, generation, token: None, failed: None });
         }
         let state = guard.as_mut().ok_or(PushError::Secret)?;
         let now = self.clock.now_ms();
         if let Some(access) = state.token.as_ref().filter(|access| now < access.until) {
             return Ok((access.value.clone(), state.account.project_id.clone()));
         }
-        let access = self.grant(&state.account, now).await?;
+        // A grant that failed is not tried again for each device of a call: Google could throttle the account.
+        if let Some((fault, until)) = state.failed
+            && now < until
+            && until.saturating_sub(now) <= millis(GRANT_FAULT_MEMORY)
+        {
+            return Err(fault);
+        }
+        let access = match self.grant(&state.account, now).await {
+            Ok(access) => access,
+            Err(fault) => {
+                state.failed = Some((fault, now.saturating_add(millis(GRANT_FAULT_MEMORY))));
+                return Err(fault);
+            }
+        };
+        state.failed = None;
         let value = access.value.clone();
         state.token = Some(access);
         Ok((value, state.account.project_id.clone()))
@@ -283,8 +303,12 @@ impl Fcm {
             .map_err(|e| transport_fault(&e))?;
         let status = response.status().as_u16();
         let body = read_limited(response).await?;
-        if status != 200 {
-            return Err(PushError::BadAnswer);
+        match status {
+            200 => {}
+            400 | 401 | 403 => return Err(PushError::Auth),
+            429 => return Err(PushError::Throttled),
+            500..=599 => return Err(PushError::Unavailable),
+            _ => return Err(PushError::BadAnswer),
         }
         let Ok(Value::Object(mut answer)) = serde_json::from_slice::<Value>(&body) else {
             return Err(PushError::BadAnswer);
@@ -308,7 +332,7 @@ impl Fcm {
         // The project id passed its check and the token is checked: no character of them changes the path.
         let base = self.send_base.as_str().trim_end_matches('/');
         let url = Url::parse(&format!("{base}/v1/projects/{project_id}/messages:send")).map_err(|_| PushError::Endpoint)?;
-        let mut authorization = HeaderValue::from_str(&format!("Bearer {access}")).map_err(|_| PushError::BadAnswer)?;
+        let mut authorization = HeaderValue::from_str(&format!("Bearer {access}")).map_err(|_| PushError::Client)?;
         authorization.set_sensitive(true);
         let response = self
             .client

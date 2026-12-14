@@ -1,8 +1,10 @@
 //! The capture transport of part 1e-7 (Task 5): the file, its mode, the ring, and no device token.
 //!
-//! Test rules: no sleep, no poll with a deadline, no upper bound on time, no random input. Each data directory is a
-//! 0700 tempdir; the clock is a `TestClock`. The umask is 002 (the Linux build machine): the mode is set on create.
-use std::os::unix::fs::{PermissionsExt, symlink};
+//! Test rules: no sleep, no poll with a deadline, no upper bound on time (the one time bound is `HANG_GUARD`, on a
+//! failure path), no random input. Each data directory is a 0700 tempdir; the clock is a `TestClock`. The umask is 002
+//! (the Linux build machine): the mode is set on create.
+#![cfg(unix)]
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt, symlink};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -11,7 +13,9 @@ use ferrobase_push::capture::{CAPTURE_FILE, Capture, CapturedPush, KEPT};
 use ferrobase_push::message::{MessageParts, PushMessage};
 use ferrobase_push::pusher::{PushLimits, PushTarget, Pusher, Transport};
 use ferrobase_push::{Delivery, Environment, Platform};
+use ferrobase_sync::test_support::HANG_GUARD;
 use nix::sys::stat::{Mode, umask};
+use nix::unistd::mkfifo;
 use serde_json::{Value, json};
 use zeroize::Zeroizing;
 
@@ -182,4 +186,89 @@ fn c4_a_write_goes_to_the_file_and_to_the_ring() {
     capture.write(push.clone()).expect("a write");
     assert_eq!(capture.last(), vec![push]);
     assert_eq!(lines_of(&capture).len(), 1);
+}
+
+fn short(id: &str) -> CapturedPush {
+    CapturedPush {
+        at: T0,
+        device: id.into(),
+        user: "u1".into(),
+        platform: "ios",
+        environment: "production",
+        bundle: "b".into(),
+        payload: json!({}),
+    }
+}
+
+fn line_size() -> u64 {
+    serde_json::to_string(&short("d1")).expect("JSON").len() as u64 + 1
+}
+
+#[test]
+fn c5_a_file_that_is_not_regular_is_refused() {
+    let dir = private_dir();
+    let path = dir.path().join(CAPTURE_FILE);
+    mkfifo(&path, Mode::from_bits_truncate(0o600)).expect("a FIFO");
+    // A reader makes the open of a FIFO succeed: only the check of the file type refuses it. The reader goes first.
+    let reader = std::fs::OpenOptions::new().read(true).custom_flags(nix::fcntl::OFlag::O_NONBLOCK.bits()).open(&path).expect("a reader");
+    assert!(Capture::open(dir.path()).is_err(), "a FIFO with a reader");
+    drop(reader);
+
+    // With no reader a blocking open would wait for ever: the open must return, and refuse.
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let data = dir.path().to_owned();
+    std::thread::spawn(move || {
+        let _ = sender.send(Capture::open(&data).is_err());
+    });
+    let refused = receiver.recv_timeout(HANG_GUARD).expect("the open of a FIFO returned");
+    assert!(refused, "a FIFO with no reader");
+
+    let other = private_dir();
+    std::fs::create_dir(other.path().join(CAPTURE_FILE)).expect("a directory");
+    assert!(Capture::open(other.path()).is_err(), "a directory");
+}
+
+#[test]
+fn c6_the_file_rotates_at_the_cap() {
+    with_umask_002();
+    let dir = private_dir();
+    let capture = Capture::open_with_cap(dir.path(), line_size() * 2).expect("the capture");
+    let old = dir.path().join(format!("{CAPTURE_FILE}.1"));
+    let devices = |path: &Path| -> Vec<String> {
+        std::fs::read_to_string(path)
+            .expect("a file")
+            .lines()
+            .map(|text| serde_json::from_str::<Value>(text).expect("JSON")["device"].as_str().expect("a device").to_owned())
+            .collect()
+    };
+    for id in ["d1", "d2"] {
+        capture.write(short(id)).expect("a write");
+    }
+    assert!(!old.exists(), "two lines fit the cap");
+    capture.write(short("d3")).expect("a write that rotates");
+    assert_eq!(devices(&old), ["d1", "d2"]);
+    assert_eq!(devices(capture.path()), ["d3"]);
+    assert_eq!(mode_of(&old), 0o600);
+    assert_eq!(mode_of(capture.path()), 0o600, "the new file gets 0600 under umask 002");
+    for id in ["d4", "d5"] {
+        capture.write(short(id)).expect("a write");
+    }
+    assert_eq!(devices(&old), ["d3", "d4"], "the old .1 is replaced");
+    assert_eq!(devices(capture.path()), ["d5"]);
+    assert_eq!(capture.last().len(), 5, "the ring does not follow the files");
+}
+
+#[tokio::test]
+async fn c7_a_failed_write_is_a_failed_capture() {
+    let dir = private_dir();
+    let capture = Arc::new(Capture::open_with_cap(dir.path(), line_size()).expect("the capture"));
+    // A directory at the old-file path makes the rotation fail.
+    std::fs::create_dir(dir.path().join(format!("{CAPTURE_FILE}.1"))).expect("a directory");
+    let pusher = pusher(&capture);
+    let message = message();
+    let first = pusher.push(&message, vec![target("d1", Platform::Ios, Environment::Production, IOS_TOKEN)]).await;
+    assert_eq!(first[0].delivery, Delivery::Sent);
+    let second = pusher.push(&message, vec![target("d2", Platform::Ios, Environment::Production, IOS_TOKEN)]).await;
+    assert_eq!(second[0].delivery, Delivery::Failed("capture"));
+    assert_eq!(capture.last().len(), 1, "a push that was not written is not kept");
 }

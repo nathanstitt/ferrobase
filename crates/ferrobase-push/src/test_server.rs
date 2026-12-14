@@ -420,6 +420,8 @@ struct FcmState {
     answers: HashMap<String, FcmAnswer>,
     live: HashSet<String>,
     grants: usize,
+    grant_attempts: usize,
+    grant_status: Option<u16>,
 }
 
 struct FcmShared {
@@ -452,6 +454,8 @@ impl FcmServer {
                 answers: HashMap::new(),
                 live: HashSet::new(),
                 grants: 0,
+                grant_attempts: 0,
+                grant_status: None,
             }),
             sends: Recorded::new(),
             gate: Gate::new(),
@@ -504,6 +508,17 @@ impl FcmServer {
     /// Each access token that was given so far gets `401` from now on.
     pub fn expire_access_tokens(&self) {
         lock(&self.shared.state).live.clear();
+    }
+
+    /// From now on each grant POST gets `status` with an error body (`None`: the normal answers again).
+    pub fn fail_grants(&self, status: Option<u16>) {
+        lock(&self.shared.state).grant_status = status;
+    }
+
+    /// The number of grant POSTs that the server got, whatever its answer.
+    #[must_use]
+    pub fn grant_attempts(&self) -> usize {
+        lock(&self.shared.state).grant_attempts
     }
 
     /// The number of grants that were given.
@@ -565,6 +580,10 @@ fn grant_is_valid(state: &FcmState, assertion: &str) -> bool {
 async fn fcm_token(State(shared): State<Arc<FcmShared>>, body: Bytes) -> Response {
     let form: HashMap<String, String> = url::form_urlencoded::parse(&body).into_owned().collect();
     let mut state = lock(&shared.state);
+    state.grant_attempts += 1;
+    if let Some(status) = state.grant_status {
+        return fcm_json(status, &json!({"error": "refused"}));
+    }
     let grant = form.get("grant_type").is_some_and(|grant| grant == GRANT_TYPE);
     let valid = grant && form.get("assertion").is_some_and(|assertion| grant_is_valid(&state, assertion));
     if !valid {

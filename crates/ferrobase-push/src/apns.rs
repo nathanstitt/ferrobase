@@ -163,7 +163,8 @@ impl Apns {
         // The token is checked hex: no character of it can change the path.
         let url = base.join(&format!("/3/device/{}", device.token)).map_err(|_| PushError::Endpoint)?;
         let headers = message.apns_headers(self.clock.now_ms());
-        let rejected = |_| PushError::BadAnswer;
+        // A header value that cannot be built is a fault of our own request, not of the answer.
+        let bad_header = |_| PushError::Client;
         let mut request = self
             .client
             .post(url)
@@ -175,9 +176,9 @@ impl Apns {
             request = request.header("apns-expiration", expiration);
         }
         if let Some(collapse_id) = &headers.collapse_id {
-            request = request.header(HeaderName::from_static("apns-collapse-id"), HeaderValue::from_str(collapse_id).map_err(rejected)?);
+            request = request.header(HeaderName::from_static("apns-collapse-id"), HeaderValue::from_str(collapse_id).map_err(bad_header)?);
         }
-        let mut authorization = HeaderValue::from_str(&format!("bearer {jwt}")).map_err(rejected)?;
+        let mut authorization = HeaderValue::from_str(&format!("bearer {jwt}")).map_err(bad_header)?;
         authorization.set_sensitive(true);
         let response = request
             .header(AUTHORIZATION, authorization)

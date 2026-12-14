@@ -192,3 +192,26 @@ async fn u5_invalid_devices_keep_their_token_in_the_outcome() {
     assert!(debug_target.contains("d-gone") && debug_outcome.contains("d-gone"));
     assert!(!debug_target.contains(&gone[..16]) && !debug_outcome.contains(&gone[..16]), "a token in Debug");
 }
+
+#[tokio::test]
+async fn u6_a_panic_in_one_device_keeps_the_others() {
+    let rig = rig().await;
+    let gone = hex(7);
+    rig.production.answer(&gone, ApnsAnswer::Status { status: 410, reason: "Unregistered" });
+    let pusher = pusher(&rig, true, true, PushLimits::default());
+    pusher.panic_for_device("d-boom");
+    let targets = vec![
+        ios("d-ok", Environment::Production, &hex(1)),
+        ios("d-boom", Environment::Production, &hex(2)),
+        ios("d-gone", Environment::Production, &gone),
+    ];
+    let outcomes = within_guard(pusher.push(&message(), targets)).await;
+    assert_eq!(deliveries(&outcomes), [Delivery::Sent, Delivery::Failed("internal"), Delivery::Invalid(DisableReason::Unregistered)]);
+    assert_eq!(outcomes[1].token.as_str(), hex(2));
+    // The twin: with no panic the same device is sent, and the permits are all back.
+    let calm = self::pusher(&rig, true, true, PushLimits { in_flight: 1, ..PushLimits::default() });
+    calm.panic_for_device("d-boom");
+    let _ = within_guard(calm.push(&message(), vec![ios("d-boom", Environment::Production, &hex(3))])).await;
+    let again = within_guard(calm.push(&message(), vec![ios("d-fine", Environment::Production, &hex(4))])).await;
+    assert_eq!(deliveries(&again), [Delivery::Sent], "the permit of a panicked device is back");
+}

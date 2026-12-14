@@ -45,24 +45,45 @@ impl fmt::Debug for CapturedPush {
 /// The capture file and the last [`KEPT`] pushes in memory.
 pub struct Capture {
     path: PathBuf,
-    file: Mutex<File>,
+    cap: u64,
+    active: Mutex<Active>,
     kept: Mutex<VecDeque<CapturedPush>>,
 }
 
-/// The file, made with mode 0600 and without a link. The mode of `open` applies only to a new file, so an old file
-/// is set too. The device tokens are not in a line, but the titles and bodies are.
+/// The open file and its size.
+struct Active {
+    file: File,
+    size: u64,
+}
+
+/// The most bytes of the capture file; a line that would pass it moves the file to `<name>.1` first.
+const MAX_FILE_BYTES: u64 = 10 * 1024 * 1024;
+
+/// The file, made with mode 0600, without a link, and only when it is a regular file. The mode of `open` applies only
+/// to a new file, so an old file is set too. `O_NONBLOCK` keeps the open of a FIFO from waiting for a reader. The
+/// device tokens are not in a line, but the titles and bodies are.
 #[cfg(unix)]
-fn open_private(path: &Path) -> std::io::Result<File> {
+fn open_private(path: &Path) -> std::io::Result<Active> {
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
-    let file = OpenOptions::new().create(true).append(true).mode(0o600).custom_flags(nix::fcntl::OFlag::O_NOFOLLOW.bits()).open(path)?;
+    let flags = nix::fcntl::OFlag::O_NOFOLLOW | nix::fcntl::OFlag::O_NONBLOCK;
+    let file = OpenOptions::new().create(true).append(true).mode(0o600).custom_flags(flags.bits()).open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(std::io::Error::other("the capture path is not a regular file"));
+    }
     file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-    Ok(file)
+    Ok(Active { file, size: metadata.len() })
 }
 
 #[cfg(not(unix))]
-fn open_private(path: &Path) -> std::io::Result<File> {
-    OpenOptions::new().create(true).append(true).open(path)
+fn open_private(path: &Path) -> std::io::Result<Active> {
+    let file = OpenOptions::new().create(true).append(true).open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(std::io::Error::other("the capture path is not a regular file"));
+    }
+    Ok(Active { file, size: metadata.len() })
 }
 
 impl fmt::Debug for Capture {
@@ -75,23 +96,47 @@ impl Capture {
     /// Opens `<data>/captured-push.jsonl` (mode 0600, no link) and logs one warning.
     ///
     /// # Errors
-    /// The error of the open: a link at the path, or a file whose mode cannot be set.
+    /// The error of the open: a link or another file that is not regular at the path, or a file whose mode cannot be
+    /// set.
     pub fn open(data: &Path) -> std::io::Result<Capture> {
+        Capture::open_capped(data, MAX_FILE_BYTES)
+    }
+
+    fn open_capped(data: &Path, cap: u64) -> std::io::Result<Capture> {
         let path = data.join(CAPTURE_FILE);
-        let file = open_private(&path)?;
+        let active = open_private(&path)?;
         tracing::warn!(file = %path.display(), "push is captured, not sent: each push goes to this file");
-        Ok(Capture { path, file: Mutex::new(file), kept: Mutex::new(VecDeque::with_capacity(KEPT)) })
+        Ok(Capture { path, cap, active: Mutex::new(active), kept: Mutex::new(VecDeque::with_capacity(KEPT)) })
+    }
+
+    /// Like [`Capture::open`], with a smaller cap on the size of the file.
+    ///
+    /// # Errors
+    /// The same as [`Capture::open`].
+    #[cfg(feature = "test-support")]
+    pub fn open_with_cap(data: &Path, cap: u64) -> std::io::Result<Capture> {
+        Capture::open_capped(data, cap)
     }
 
     /// Appends one JSON line to the file, then puts `push` in the ring (the oldest goes at `KEPT`).
     ///
     /// # Errors
-    /// The error of the write; the ring keeps nothing of a push that was not written.
+    /// The error of the write or of the move of a full file; the ring keeps nothing of a push that was not written.
+    /// A line goes in with one `write_all`. When the file would pass the cap, it moves to `<name>.1` (an old `.1` is
+    /// replaced) and a new file (mode 0600) starts.
     pub fn write(&self, push: CapturedPush) -> std::io::Result<()> {
         let mut line = serde_json::to_vec(&push).map_err(std::io::Error::other)?;
         line.push(b'\n');
-        let mut file = self.file.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        file.write_all(&line)?;
+        let length = u64::try_from(line.len()).unwrap_or(u64::MAX);
+        let mut active = self.active.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if active.size > 0 && active.size.saturating_add(length) > self.cap {
+            let mut old = self.path.clone().into_os_string();
+            old.push(".1");
+            std::fs::rename(&self.path, &old)?;
+            *active = open_private(&self.path)?;
+        }
+        active.file.write_all(&line)?;
+        active.size = active.size.saturating_add(length);
         let mut kept = self.kept.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if kept.len() == KEPT {
             kept.pop_front();

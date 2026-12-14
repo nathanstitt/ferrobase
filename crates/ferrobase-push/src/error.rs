@@ -33,6 +33,15 @@ pub enum PushError {
     /// The answer is not valid.
     #[error("the answer of the push service is not valid")]
     BadAnswer,
+    /// The service refused the credential.
+    #[error("the push service refused the credential")]
+    Auth,
+    /// The service asked for fewer requests.
+    #[error("the push service asked for fewer requests")]
+    Throttled,
+    /// The service is not available.
+    #[error("the push service is not available")]
+    Unavailable,
 }
 
 impl PushError {
@@ -50,6 +59,9 @@ impl PushError {
             PushError::Connect => "connect",
             PushError::Network => "network",
             PushError::BadAnswer => "bad_answer",
+            PushError::Auth => "auth",
+            PushError::Throttled => "throttled",
+            PushError::Unavailable => "unavailable",
         }
     }
 }
