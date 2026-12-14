@@ -159,7 +159,8 @@ pub struct Settings {
     pub mail: mail_settings::MailSettings,
     /// The log database and Sentry (`log.*`); `dev` and `test-server` keep the default.
     pub log: log_settings::LogSettings,
-    /// The delivery of log lines that `serve` starts with; `None` for each other start.
+    /// The delivery of log lines that `serve` starts with; `None` for each other start. Its layer is on the subscriber
+    /// from the first step of `main`, with its filter off until the start opens the log database.
     pub delivery: Option<ferrobase_log::layer::Delivery>,
     /// The native bundles of `serve` and the update store.
     pub native: NativeServe,

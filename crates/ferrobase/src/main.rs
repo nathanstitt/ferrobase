@@ -818,23 +818,53 @@ impl Command {
 /// A write to stderr that fails (a log pipe whose reader ended) loses its line and nothing else: the subscriber's own
 /// report of the failure (`log_internal_errors`) is off, because it is an `eprintln!` into the same broken stderr,
 /// which panics on the thread that logged (the open failure of Task 8: the line of the stop panicked on the main thread).
-fn init_tracing(default: &str, format: ferrobase::LogFormat) {
+///
+/// With `deliver`, the delivery layer joins the subscriber with its filter OFF (the start of `serve` turns it on) and
+/// is given back for the settings.
+fn init_tracing(default: &str, format: ferrobase::LogFormat, deliver: bool) -> Option<ferrobase_log::layer::Delivery> {
     use std::io::IsTerminal;
-    use tracing_subscriber::layer::SubscriberExt;
     use tracing_subscriber::util::SubscriberInitExt;
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(default));
+    let (delivery, parts) = match deliver.then(|| ferrobase_log::layer::Delivery::new(std::sync::Arc::new(ferrobase_data::SystemClock))) {
+        Some((delivery, parts)) => (Some(delivery), Some(parts)),
+        None => (None, None),
+    };
+    subscriber_of(filter, format, std::io::stderr, std::io::stderr().is_terminal(), parts).init();
+    delivery
+}
+
+/// The subscriber of `format` with the stderr filter `filter` and, when given, the delivery layer under it (ruling 9).
+/// `writer` is stderr in `main` and a buffer in the tests.
+///
+/// The stderr filter belongs to the stderr layer alone, so the log database has its own level. The delivery layer is
+/// the first layer, as its parts need the bare registry.
+fn subscriber_of<W>(
+    filter: tracing_subscriber::EnvFilter,
+    format: ferrobase::LogFormat,
+    writer: W,
+    ansi: bool,
+    delivery: Option<ferrobase_log::layer::DeliveryParts>,
+) -> Box<dyn tracing::Subscriber + Send + Sync>
+where
+    W: for<'w> tracing_subscriber::fmt::MakeWriter<'w> + Send + Sync + 'static,
+{
+    use tracing_subscriber::layer::SubscriberExt;
     use tracing_subscriber::{Layer, filter::FilterExt};
-    let filter =
-        capped(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(default)));
+    let capped = capped(filter);
+    let registry = tracing_subscriber::registry().with(delivery);
     match format {
-        ferrobase::LogFormat::Text => tracing_subscriber::fmt()
-            .with_writer(std::io::stderr)
-            .log_internal_errors(false)
-            .with_ansi(std::io::stderr().is_terminal())
-            // The message of server code is a quoted field, never the bare message of a line (`log_format`).
-            .fmt_fields(ferrobase::log_format::LogFields)
-            .with_env_filter(filter)
-            .with_span_events(tracing_subscriber::fmt::format::FmtSpan::CLOSE)
-            .init(),
+        ferrobase::LogFormat::Text => Box::new(
+            registry.with(
+                tracing_subscriber::fmt::layer()
+                    .with_writer(writer)
+                    .log_internal_errors(false)
+                    .with_ansi(ansi)
+                    // The message of server code is a quoted field, never the bare message of a line (`log_format`).
+                    .fmt_fields(ferrobase::log_format::LogFields)
+                    .with_span_events(tracing_subscriber::fmt::format::FmtSpan::CLOSE)
+                    .with_filter(capped),
+            ),
+        ),
         ferrobase::LogFormat::Json => {
             let spans = tracing_subscriber::filter::filter_fn(is_span);
             let layer = tracing_subscriber::fmt::layer()
@@ -844,10 +874,10 @@ fn init_tracing(default: &str, format: ferrobase::LogFormat) {
                 // The same span events as the text format: the end of a span is an object with its fields
                 // (`duration_us`, `outcome`), which the span records at its end (review 6 of 3a, item 1).
                 .with_span_events(tracing_subscriber::fmt::format::FmtSpan::CLOSE)
-                .with_writer(std::io::stderr)
+                .with_writer(writer)
                 .log_internal_errors(false)
-                .with_filter(filter.or(spans));
-            tracing_subscriber::registry().with(layer).init();
+                .with_filter(capped.or(spans));
+            Box::new(registry.with(layer))
         }
     }
 }
@@ -987,7 +1017,7 @@ fn main() -> ExitCode {
         eprintln!("error: {text}");
         return ExitCode::from(2);
     }
-    init_tracing(cli.command.default_log_filter(), cli.command.log_format());
+    let delivery = init_tracing(cli.command.default_log_filter(), cli.command.log_format(), matches!(cli.command, Command::Serve { .. }));
     for warning in lan.iter().flat_map(ferrobase::dev::lan::Lan::warnings) {
         tracing::warn!("{warning}");
     }
@@ -1002,7 +1032,7 @@ fn main() -> ExitCode {
     // A panic of the command (the hook printed it already) must not unwind through the drop of the runtime: that drop
     // waits with no limit for each blocking task, and `serve` has one (the wait on the end of the writer) that only a
     // closed database ends. The runtime then ends as after a command, below.
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| runtime.block_on(run(cli.command, lan))));
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| runtime.block_on(run(cli.command, lan, delivery))));
     // After a limit, a blocking task (a build step) may still run. Dropping the runtime would wait for it; this gives
     // it a short time and then ends the process.
     runtime.shutdown_timeout(std::time::Duration::from_millis(200));
@@ -1028,7 +1058,11 @@ fn main() -> ExitCode {
     }
 }
 
-async fn run(command: Command, lan: Option<ferrobase::dev::lan::Lan>) -> anyhow::Result<Outcome> {
+async fn run(
+    command: Command,
+    lan: Option<ferrobase::dev::lan::Lan>,
+    delivery: Option<ferrobase_log::layer::Delivery>,
+) -> anyhow::Result<Outcome> {
     let done = |()| Outcome { code: 0, stdout: String::new(), stderr: String::new() };
     match command {
         Command::Build { app, out, source_maps, no_minify, max_memory, time_limit, json, no_react_compiler, cache } => {
@@ -1199,7 +1233,7 @@ async fn run(command: Command, lan: Option<ferrobase::dev::lan::Lan>) -> anyhow:
                 files,
                 mail,
                 log,
-                delivery: None,
+                delivery,
                 native,
                 harness: None,
                 auth: start,
@@ -1355,6 +1389,187 @@ mod tests {
         }
         let other = written_with(capped(tracing_subscriber::EnvFilter::new("debug")));
         assert!(other.contains("other-debug-marker"), "{other}");
+    }
+
+    /// A shared buffer that a subscriber writes to.
+    #[derive(Clone, Default)]
+    struct Buffer(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Buffer {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().expect("lock").extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Buffer {
+        fn writer(&self) -> impl Fn() -> Buffer + Send + Sync + 'static {
+            let buffer = self.clone();
+            move || buffer.clone()
+        }
+
+        fn text(&self) -> String {
+            String::from_utf8(self.0.lock().expect("lock").clone()).expect("text")
+        }
+    }
+
+    /// The line without its time stamp (the first word) and with the elapsed times of a span replaced by `X`.
+    fn steady(text: &str) -> String {
+        let mut out = String::new();
+        for line in text.lines() {
+            let rest = line.split_once(' ').map_or("", |(_, rest)| rest);
+            let mut left = rest;
+            while let Some(at) = ["time.busy=", "time.idle="].iter().filter_map(|key| left.find(key).map(|at| (at, key.len()))).min() {
+                let (start, key) = at;
+                out.push_str(&left[..start + key]);
+                out.push('X');
+                let after = &left[start + key..];
+                left = after.find(' ').map_or("", |end| &after[end..]);
+            }
+            out.push_str(left);
+            out.push('\n');
+        }
+        out
+    }
+
+    /// The fixed sequence of events of M1 and M2.
+    fn sequence() {
+        let job = tracing::info_span!("ferrobase.job", job = "j", outcome = tracing::field::Empty);
+        job.in_scope(|| {
+            tracing::info!(n = 1, "inside");
+            job.record("outcome", "ok");
+        });
+        drop(job);
+        tracing::debug!("debug-line");
+        tracing::warn!(target: "ferrobase::server_code", message = "q\"x");
+    }
+
+    fn data_dir() -> tempfile::TempDir {
+        use std::os::unix::fs::PermissionsExt;
+        tempfile::Builder::new().permissions(std::fs::Permissions::from_mode(0o700)).tempdir().expect("a data directory")
+    }
+
+    /// The messages in the log database of `data`.
+    fn stored(data: &std::path::Path) -> Vec<String> {
+        let file = std::fs::canonicalize(data).expect("the data directory").join("db").join("logs.sqlite");
+        let query = ferrobase_log::read::Query { min_level: tracing::Level::TRACE, since: None, grep: None, limit: 1000 };
+        let (lines, _) = ferrobase_log::read::read(&file, &query, 0).expect("the log rows");
+        lines.into_iter().map(|line| line.message).collect()
+    }
+
+    fn delivery() -> (ferrobase_log::layer::Delivery, ferrobase_log::layer::DeliveryParts) {
+        ferrobase_log::layer::Delivery::new(std::sync::Arc::new(ferrobase_data::SystemClock))
+    }
+
+    fn database(level: tracing::level_filters::LevelFilter) -> ferrobase_log::database::DatabaseConfig {
+        ferrobase_log::database::DatabaseConfig { level, keep_days: 14 }
+    }
+
+    /// M1: the bytes on stderr are the bytes that the subscriber wrote before the delivery layer (global filter).
+    #[test]
+    fn the_stderr_text_is_the_same() {
+        ferrobase_testlog::keep_call_sites_open();
+        let old = Buffer::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(old.writer())
+            .log_internal_errors(false)
+            .with_ansi(false)
+            .fmt_fields(ferrobase::log_format::LogFields)
+            .with_env_filter(capped(tracing_subscriber::EnvFilter::new("info")))
+            .with_span_events(tracing_subscriber::fmt::format::FmtSpan::CLOSE)
+            .finish();
+        tracing::subscriber::with_default(subscriber, sequence);
+        let new = Buffer::default();
+        let (_delivery, parts) = delivery();
+        let subscriber =
+            subscriber_of(tracing_subscriber::EnvFilter::new("info"), ferrobase::LogFormat::Text, new.writer(), false, Some(parts));
+        tracing::subscriber::with_default(subscriber, sequence);
+        assert!(old.text().contains("outcome=\"ok\""), "{}", old.text());
+        assert!(!old.text().contains("debug-line"), "{}", old.text());
+        assert_eq!(steady(&new.text()), steady(&old.text()));
+    }
+
+    /// M2: the JSON format keeps the spans of Ferrobase under a `warn` filter.
+    #[test]
+    fn json_keeps_its_spans() {
+        ferrobase_testlog::keep_call_sites_open();
+        let buffer = Buffer::default();
+        let subscriber =
+            subscriber_of(tracing_subscriber::EnvFilter::new("warn"), ferrobase::LogFormat::Json, buffer.writer(), false, None);
+        tracing::subscriber::with_default(subscriber, || {
+            let span = tracing::debug_span!(target: "ferrobase.x", "ferrobase.route", route = "/r");
+            span.in_scope(|| tracing::warn!("in-route"));
+        });
+        let text = buffer.text();
+        let lines: Vec<serde_json::Value> = text.lines().map(|line| serde_json::from_str(line).expect("a JSON object")).collect();
+        // The end of the span is one more object, without a message.
+        let events: Vec<_> = lines.iter().filter(|line| line["fields"]["message"] == "in-route").collect();
+        assert_eq!(events.len(), 1, "{text}");
+        let spans = events[0]["spans"].as_array().expect("a span list");
+        assert!(spans.iter().any(|span| span["name"] == "ferrobase.route"), "{text}");
+    }
+
+    /// M3: the database has its own level, apart from the stderr filter.
+    #[test]
+    fn the_delivery_sees_its_own_level() {
+        use tracing::level_filters::LevelFilter;
+        ferrobase_testlog::keep_call_sites_open();
+        for (stderr, level, in_stderr, in_database) in [
+            ("info", LevelFilter::DEBUG, ["inf-m3"].as_slice(), ["dbg-m3", "inf-m3"].as_slice()),
+            ("debug", LevelFilter::WARN, ["dbg-m3", "inf-m3"].as_slice(), [].as_slice()),
+        ] {
+            let data = data_dir();
+            let buffer = Buffer::default();
+            let (delivery, parts) = delivery();
+            let subscriber =
+                subscriber_of(tracing_subscriber::EnvFilter::new(stderr), ferrobase::LogFormat::Text, buffer.writer(), false, Some(parts));
+            tracing::subscriber::with_default(subscriber, || {
+                delivery.open_database(data.path(), database(level)).expect("the log database opens");
+                tracing::debug!("dbg-m3");
+                tracing::info!("inf-m3");
+                delivery.flush();
+            });
+            delivery.stop();
+            let text = buffer.text();
+            for marker in ["dbg-m3", "inf-m3"] {
+                assert_eq!(text.contains(marker), in_stderr.contains(&marker), "{stderr}: {marker} on stderr: {text}");
+            }
+            let rows = stored(data.path());
+            for marker in ["dbg-m3", "inf-m3"] {
+                assert_eq!(
+                    rows.iter().any(|row| row == marker),
+                    in_database.contains(&marker),
+                    "{stderr}: {marker} in the database: {rows:?}"
+                );
+            }
+        }
+    }
+
+    /// M4: no output shows a `debug` record of `rustls`; the `info` record of the same target is in both.
+    #[test]
+    fn rustls_debug_reaches_no_output() {
+        ferrobase_testlog::keep_call_sites_open();
+        let data = data_dir();
+        let buffer = Buffer::default();
+        let (delivery, parts) = delivery();
+        let subscriber =
+            subscriber_of(tracing_subscriber::EnvFilter::new("debug"), ferrobase::LogFormat::Text, buffer.writer(), false, Some(parts));
+        tracing::subscriber::with_default(subscriber, || {
+            delivery.open_database(data.path(), database(tracing::level_filters::LevelFilter::TRACE)).expect("the log database opens");
+            tracing::debug!(target: "rustls::client::hs", "host-m4");
+            tracing::info!(target: "rustls::client::hs", "info-m4");
+            delivery.flush();
+        });
+        delivery.stop();
+        let text = buffer.text();
+        assert!(!text.contains("host-m4"), "{text}");
+        assert!(text.contains("info-m4"), "{text}");
+        let rows = stored(data.path());
+        assert!(!rows.iter().any(|row| row == "host-m4"), "{rows:?}");
+        assert!(rows.iter().any(|row| row == "info-m4"), "{rows:?}");
     }
 
     fn serve_args(extra: &[&str]) -> Result<Cli, clap::Error> {
