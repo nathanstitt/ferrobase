@@ -12,7 +12,7 @@ pub use blobs::{BlobStream, ByteRange, LocalBlobs, TempBlob};
 pub use refs::{free_field_refs, move_field_refs};
 pub use rows::{BLOB_PAGE_MAX, FilePlace, FileRecord, FilesAnswer, FilesOp, NewFile, check_size};
 pub(crate) use rows::{FILES_DDL, apply_on, forget};
-pub use service::{FileLimits, Files, FilesTrim, PutError, PutFile};
+pub use service::{FileLimits, Files, FilesTrim, PutError, PutFile, SourceCopy, SourceError};
 pub use sniff::{check_claim, check_name, inline_type, sniff};
 pub use store::{BlobStore, PresignGet, StoreFuture, StoreIdentity};
 pub use urls::UrlRefusal;

@@ -60,6 +60,25 @@ pub enum PutError {
     Storage(String),
 }
 
+/// A local copy of the bytes of a blob, for a decode. The temp file goes with the value.
+#[derive(Debug)]
+pub struct SourceCopy {
+    /// The copy, open for reading from its start.
+    pub file: std::fs::File,
+    _temp: crate::files::TempBlob,
+}
+
+/// Why no copy was made.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SourceError {
+    /// The file is larger than the limit (its row says so: no byte was read).
+    TooLarge,
+    /// The blob is not in the store.
+    Missing,
+    /// The store or the disk failed, or the store gave bytes that are not the bytes of the row (the kind of the error only).
+    Store(std::io::ErrorKind),
+}
+
 /// What a trim removed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FilesTrim {
@@ -205,6 +224,33 @@ fn storage_error(error: &DbError) -> PutError {
 
 fn io_error(error: &std::io::Error) -> PutError {
     PutError::Storage(format!("the file store failed ({})", error.kind()))
+}
+
+/// Writes the whole blob to `file` and checks it against its row. A body that ends early, runs long or has other bytes is a
+/// store error: a decoder error must only ever be about the bytes of the file, because a failed decode is recorded for good.
+async fn copy_source(stream: &mut BlobStream, mut file: tokio::fs::File, record: &FileRecord, max_bytes: u64) -> Result<(), SourceError> {
+    let store_error = |error: &std::io::Error| SourceError::Store(error.kind());
+    let mut hasher = Sha256::new();
+    let mut count = 0_u64;
+    while let Some(chunk) = stream.next_chunk().await.map_err(|error| store_error(&error))? {
+        count = count.saturating_add(u64::try_from(chunk.len()).unwrap_or(u64::MAX));
+        if count > max_bytes {
+            return Err(SourceError::TooLarge);
+        }
+        if count > record.size {
+            return Err(SourceError::Store(std::io::ErrorKind::InvalidData));
+        }
+        hasher.update(&chunk);
+        file.write_all(&chunk).await.map_err(|error| store_error(&error))?;
+    }
+    if count != record.size {
+        return Err(SourceError::Store(std::io::ErrorKind::UnexpectedEof));
+    }
+    if data_encoding::HEXLOWER.encode(&hasher.finalize()) != record.hash {
+        return Err(SourceError::Store(std::io::ErrorKind::InvalidData));
+    }
+    file.flush().await.map_err(|error| store_error(&error))?;
+    file.sync_all().await.map_err(|error| store_error(&error))
 }
 
 fn db_failed(what: &str) -> DbError {
@@ -461,6 +507,106 @@ impl Files {
         let FilesAnswer::Trimmed(rows) = self.run(FilesOp::Trim { before }).await? else { return Err(db_failed("trim")) };
         let blobs = self.sweep().await?;
         Ok(FilesTrim { rows, blobs })
+    }
+
+    /// The thumbnail of `hash` at `size` (`FilesOp::ThumbGet`, on a blocking thread): its hash and length.
+    ///
+    /// # Errors
+    /// The database failed.
+    pub async fn thumb(&self, hash: &str, size: &str) -> Result<Option<Option<(String, u64)>>, DbError> {
+        match self.run(FilesOp::ThumbGet { hash: hash.to_string(), size: size.to_string() }).await? {
+            FilesAnswer::Thumb(answer) => Ok(answer),
+            _ => Err(db_failed("thumbnail")),
+        }
+    }
+
+    /// Stores `webp` as a blob and records it as the thumbnail of `hash` at `size`. Gives the hash and the length of the
+    /// recorded thumbnail, or `None` when no file row names `hash` any longer (the blob then goes at the next sweep).
+    ///
+    /// # Errors
+    /// `PutError::Storage` when the disk, the store or the database failed.
+    pub async fn put_thumb(&self, hash: &str, size: &str, webp: Vec<u8>) -> Result<Option<(String, u64)>, PutError> {
+        let (temp, file) = self.temp_area.temp().await.map_err(|error| io_error(&error))?;
+        let mut slot = Some(temp);
+        let result = self.store_thumb(hash, size, &webp, file, &mut slot).await;
+        if let Some(temp) = slot {
+            // An error path: delete the temp file on a blocking thread before the answer. A cancelled future uses the drop.
+            temp.discard().await;
+        }
+        result
+    }
+
+    async fn store_thumb(
+        &self,
+        hash: &str,
+        size: &str,
+        webp: &[u8],
+        mut file: tokio::fs::File,
+        slot: &mut Option<crate::files::TempBlob>,
+    ) -> Result<Option<(String, u64)>, PutError> {
+        file.write_all(webp).await.map_err(|error| io_error(&error))?;
+        file.flush().await.map_err(|error| io_error(&error))?;
+        file.sync_all().await.map_err(|error| io_error(&error))?;
+        drop(file);
+        let thumb_hash = data_encoding::HEXLOWER.encode(&Sha256::digest(webp));
+        let length = u64::try_from(webp.len()).unwrap_or(u64::MAX);
+
+        // The hash is pending from before the put to after the row: `HashInUse` sees written rows only, so without the guard
+        // a sweep could delete the blob in between.
+        let _pending = self.start_hash(thumb_hash.clone()).await.map_err(|error| storage_error(&error))?;
+        let Some(temp) = slot.take() else { return Err(PutError::Storage("the file store lost the temp file".to_string())) };
+        self.store.put(&thumb_hash, temp).await.map_err(|error| io_error(&error))?;
+        let done = FilesOp::ThumbDone { hash: hash.to_string(), size: size.to_string(), thumb: Some((thumb_hash, length)) };
+        match self.run(done).await.map_err(|error| storage_error(&error))? {
+            FilesAnswer::ThumbStored(false) => Ok(None),
+            // A row exists: it can be the row of a request that recorded first, so the row says what is stored.
+            // A recorded failure gives `None`.
+            FilesAnswer::ThumbStored(true) => Ok(self.thumb(hash, size).await.map_err(|error| storage_error(&error))?.flatten()),
+            _ => Err(PutError::Storage("the file store gave a wrong answer".to_string())),
+        }
+    }
+
+    /// Records a failed decode of `hash` at `size`.
+    ///
+    /// # Errors
+    /// The database failed.
+    pub async fn thumb_failed(&self, hash: &str, size: &str) -> Result<(), DbError> {
+        let done = FilesOp::ThumbDone { hash: hash.to_string(), size: size.to_string(), thumb: None };
+        match self.run(done).await? {
+            FilesAnswer::ThumbStored(_) => Ok(()),
+            _ => Err(db_failed("thumbnail")),
+        }
+    }
+
+    /// Copies the bytes of the file to a temp file of the local area, at most `max_bytes` (checked against the row first).
+    ///
+    /// # Errors
+    /// `SourceError`.
+    pub async fn source_copy(&self, record: &FileRecord, max_bytes: u64) -> Result<SourceCopy, SourceError> {
+        if record.size > max_bytes {
+            return Err(SourceError::TooLarge);
+        }
+        let mut stream = self.store.open(&record.hash, None).await.map_err(|error| match error.kind() {
+            std::io::ErrorKind::NotFound => SourceError::Missing,
+            kind => SourceError::Store(kind),
+        })?;
+        let (temp, file) = self.temp_area.temp().await.map_err(|error| SourceError::Store(error.kind()))?;
+        let copied = copy_source(&mut stream, file, record, max_bytes).await;
+        let Some(path) = temp.path().map(Path::to_path_buf) else {
+            return Err(SourceError::Store(std::io::ErrorKind::NotFound));
+        };
+        let reopened = match copied {
+            // The copy is read again from the path: the file that was written is not the file that the decoder reads.
+            Ok(()) => tokio::fs::File::open(&path).await.map_err(|error| SourceError::Store(error.kind())),
+            Err(error) => Err(error),
+        };
+        match reopened {
+            Ok(file) => Ok(SourceCopy { file: file.into_std().await, _temp: temp }),
+            Err(error) => {
+                temp.discard().await;
+                Err(error)
+            }
+        }
     }
 
     /// The limits of the service.
