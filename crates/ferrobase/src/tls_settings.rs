@@ -160,6 +160,28 @@ impl TlsSettings {
     pub fn on(&self) -> bool {
         !matches!(self.mode, TlsModeSetting::Off)
     }
+
+    /// Refuses `tls.port`, and `tls.httpPort` with HTTP-01, when one equals `http.port` (not 0, which is a free port).
+    /// On Linux the second bind fails with no key in its message; on macOS both binds succeed and the loopback clients
+    /// of that port reach the other listener.
+    ///
+    /// # Errors
+    /// The key that clashes and the rule, with no value.
+    pub fn check_http_port(&self, http_port: u16) -> anyhow::Result<()> {
+        if http_port == 0 {
+            return Ok(());
+        }
+        let port80 = match &self.mode {
+            TlsModeSetting::Acme { challenge: ChallengeKind::Http01, http_port, .. } => Some(*http_port),
+            _ => None,
+        };
+        for (key, port) in [("tls.port", self.on().then_some(self.port)), ("tls.httpPort", port80)] {
+            if port == Some(http_port) {
+                bail!("the setting {key}: must differ from http.port, which the loopback listener uses");
+            }
+        }
+        Ok(())
+    }
 }
 
 /// The two files of the files mode, read with the checks of ruling 19: the certificate file must not be writable by the

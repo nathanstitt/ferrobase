@@ -160,6 +160,25 @@ fn each_rule() {
     assert!(!bind.default_bind && bind.keys_unused);
 }
 
+/// `tls.port` and (with HTTP-01) `tls.httpPort` must differ from `http.port`; the refusal names both keys and no value.
+#[test]
+fn the_tls_ports_must_differ_from_the_http_port() {
+    let files = "tls.mode = \"acme\"\ntls.port = 18443\n";
+    let clash = resolve(files).unwrap().check_http_port(18443).expect_err("tls.port equals http.port").to_string();
+    assert!(clash.contains("tls.port") && clash.contains("http.port") && !clash.contains("18443"), "{clash}");
+    assert!(resolve(files).unwrap().check_http_port(8080).is_ok(), "the twin: another port");
+
+    let http01 = resolve("tls.mode = \"acme\"\ntls.acme.challenge = \"http-01\"\ntls.port = 18443\ntls.httpPort = 18080\n").unwrap();
+    let clash = http01.check_http_port(18080).expect_err("tls.httpPort equals http.port").to_string();
+    assert!(clash.contains("tls.httpPort") && clash.contains("http.port") && !clash.contains("18080"), "{clash}");
+
+    let alpn = resolve("tls.mode = \"acme\"\ntls.port = 18443\ntls.httpPort = 18080\n").unwrap();
+    assert!(alpn.check_http_port(18080).is_ok(), "tls-alpn-01 has no port 80 listener");
+    let free = resolve("tls.mode = \"acme\"\ntls.port = 0\n").unwrap();
+    assert!(free.check_http_port(0).is_ok(), "two free ports differ after the bind");
+    assert!(resolve("tls.port = 18443\n").unwrap().check_http_port(18443).is_ok(), "the mode is off");
+}
+
 /// Fix round 1: an upper-case domain is lowered; a last label with a letter and a name of numbers are told apart; a
 /// public URL that does not parse is its own fault with its own source.
 #[test]

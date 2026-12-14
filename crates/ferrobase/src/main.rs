@@ -1462,6 +1462,7 @@ async fn run(
             let log = ferrobase::log_settings::LogSettings::resolve(&layers, &registry)?;
             let backup = ferrobase::backup_settings::BackupSettings::resolve(&layers, &registry, &data)?;
             let tls = ferrobase::tls_settings::TlsSettings::resolve(&layers, &registry)?;
+            tls.check_http_port(values.port)?;
             let mut server_code = *server_code;
             let filled = server_code.fill_from(&layers, &registry)?;
             let defaults = ferrobase::SyncSettings::default();
