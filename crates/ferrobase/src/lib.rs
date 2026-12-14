@@ -18,6 +18,9 @@ pub mod fingerprint_command;
 pub mod hermesc;
 mod http;
 pub mod log_format;
+pub mod log_service;
+pub mod log_settings;
+pub mod logs_command;
 pub mod mail_service;
 pub mod mail_settings;
 pub mod memory;
@@ -155,6 +158,11 @@ pub struct Settings {
     pub files: file_settings::FileSettings,
     /// The mail transport and its limits (`mail.*`); `dev` and `test-server` keep the default (capture).
     pub mail: mail_settings::MailSettings,
+    /// The log database and Sentry (`log.*`); `dev` and `test-server` keep the default.
+    pub log: log_settings::LogSettings,
+    /// The delivery of log lines that `serve` starts with; `None` for each other start. Its layer is on the subscriber
+    /// from the first step of `main`, with its filter off until the start opens the log database.
+    pub delivery: Option<ferrobase_log::layer::Delivery>,
     /// The native bundles of `serve` and the update store.
     pub native: NativeServe,
     /// Set only by `ferrobase test-server`: the shifted clock of the writer, and the control routes (`test_server`).
@@ -898,8 +906,11 @@ where
         None => Hangups::new().context("cannot catch SIGHUP")?,
     };
     let start = start(app_dir, data, port, source_maps, prebuilt, settings, auth_timer);
+    // `_lock` comes first, so that it drops last: the log delivery stops (a drop of its guard does it on an early
+    // exit) before the lock of the data directory is released.
     let Started {
         lock: _lock,
+        log,
         database,
         hub,
         site,
@@ -946,6 +957,10 @@ where
     let auth_http = HttpState::new(auth, hub.clone());
     let url = format!("http://127.0.0.1:{listener_port}");
     tracing::info!(%url, "listening");
+    // Each line of the start is in the log database when the ready line comes.
+    if let Some(log) = &log {
+        log.flush().await?;
+    }
     let mut line = serde_json::json!({"event": "ready", "url": url, "seq": seq, "buildId": build_id});
     if let Some(updates) = updates {
         line["updates"] = serde_json::Value::Object(updates);
@@ -1094,6 +1109,11 @@ where
         .await
         .context("the stop of the database did not end")?
         .context("the database did not close in order")?;
+    // After the last line of the stop is logged, and before the lock is released: the writer of the log ends and the
+    // Sentry client closes (its own deadline).
+    if let Some(log) = log {
+        log.stop().await?;
+    }
     if kept_full {
         bail!("kept_runtimes_full: the engine kept more runtimes than its bound; the server stopped in order");
     }
@@ -1120,6 +1140,8 @@ impl Drop for CloseOnPanic {
 /// What the start of `serve` made: the lock of the data directory (held until the process ends), the open database,
 /// the hub, the web files, the bound listener and the pool of the server code.
 struct Started {
+    /// The log delivery of `serve`. It comes first, so that it drops (and stops) before the lock is released.
+    log: Option<log_service::LogGuard>,
     lock: std::fs::File,
     database: Arc<Database>,
     pool: Arc<Pool>,
@@ -1239,6 +1261,17 @@ async fn start(
         None => serve_settings::layers(data, Some(app_dir), prebuilt, &settings.auth)?,
     };
     let auth_inputs = auth_start(data, layers, &registry, auth_timer, &mut settings.sync.allowed_origins)?;
+    // After `secure_data_dir` (in `check_data_dir`: the file gets its mode from the umask 077 and a private `db/`), and
+    // synchronous, as the migrations: the start holds the lock. Each line from here on is in the log database; the lines
+    // above are on stderr only. Declared after `lock`, so it drops first: the writer ends before the lock is released.
+    let mut log = settings.delivery.take().map(log_service::LogGuard::new);
+    if let Some(log) = &log {
+        if let Some(config) = settings.log.database() {
+            log.delivery().open_database(data, config).map_err(anyhow::Error::new)?;
+            tracing::info!(event = "log_database_open", level = %config.level, "the log database is open");
+        }
+        ferrobase_log::sentry::install_panic_hook(log.delivery());
+    }
     // A mail value that the sender refuses stops the start here, not at the first send.
     let public_host = auth_inputs.settings.public_url.host_str().unwrap_or("localhost").to_owned();
     if settings.mail.transport == mail_settings::MailTransport::Smtp {
@@ -1326,6 +1359,11 @@ async fn start(
         backend::finish_backend(opened, &inputs, &auth_inputs, &settings.files, &settings.mail).map_err(StartFailure::into_error)?;
     // Synchronous, as the steps above: the start holds the lock of the data directory.
     mail_service::warn_at_start(&settings.mail, &public_host, &auth);
+    // The DSN is a secret: it is read when the auth service is open. Synchronous, as the steps above.
+    if let Some(log) = &mut log {
+        let watch = log_service::start_sentry(log.delivery(), &auth, &settings.log);
+        log.keep_watch(watch);
+    }
     // The control socket (1c spec 26.2), under the lock and before the HTTP listener: the CLI changes users and settings
     // through it while the server runs.
     let control = backend::start_control(auth.clone(), data).await?;
@@ -1346,6 +1384,7 @@ async fn start(
     let listener =
         tokio::net::TcpListener::bind(("127.0.0.1", port)).await.with_context(|| format!("cannot listen on 127.0.0.1:{port}"))?;
     Ok(Started {
+        log,
         lock,
         database,
         pool,

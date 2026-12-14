@@ -252,6 +252,34 @@ fn the_shipped_binary_stores_the_password_of_mail() {
     assert!(!text(&set).contains(MARKER) && !text(&listed).contains(MARKER));
 }
 
+/// X8: the shipped binary stores the DSN of Sentry; no output and no file of `db/` holds the value.
+#[test]
+fn the_shipped_binary_stores_the_dsn() {
+    const DSN: &str = "https://mk-x8@o.example/1";
+    let data = tempfile::tempdir().expect("data");
+    let on_data = |args: &[&str], stdin: &str| {
+        let mut command = ferrobase(&["config", "secret"]);
+        command.args(args).args(["--public-url", URL, "--json", "--data", data.path().to_str().expect("path")]);
+        run(command, stdin)
+    };
+    let set = on_data(&["set", "log.sentry.dsn", "--value-stdin"], &format!("{DSN}\n"));
+    assert_eq!(set.status.code(), Some(0), "{}", text(&set));
+    let listed = on_data(&["list"], "");
+    assert_eq!(listed.status.code(), Some(0), "{}", text(&listed));
+    let secrets = answer(&listed)["result"]["secrets"].as_array().expect("a list").clone();
+    let entry = secrets.iter().find(|entry| entry["key"] == "log.sentry.dsn").unwrap_or_else(|| panic!("no key: {secrets:?}"));
+    assert_eq!(entry["source"], "database", "{entry}");
+    assert!(!text(&set).contains("mk-x8") && !text(&listed).contains("mk-x8"));
+    let mut files = 0;
+    for file in std::fs::read_dir(data.path().join("db")).expect("the database directory") {
+        let bytes = std::fs::read(file.expect("entry").path()).expect("a file");
+        files += 1;
+        assert!(!bytes.windows(DSN.len()).any(|window| window == DSN.as_bytes()), "a database file holds the value");
+        assert!(!bytes.windows(5).any(|window| window == b"mk-x8"), "a database file holds the key of the DSN");
+    }
+    assert!(files > 0, "the database files were read");
+}
+
 /// A stored row whose key the server does not read any more is listed as unknown, and removed by its key.
 #[test]
 fn a_stale_row_is_listed_and_removed() {

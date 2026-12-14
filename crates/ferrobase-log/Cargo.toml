@@ -1,0 +1,44 @@
+[package]
+name = "ferrobase-log"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "Log delivery: the line of an event, the log database and the Sentry client."
+
+[features]
+# Each dependency that the library does not use yet is left out or optional (an unused dependency fails the build with
+# warnings denied): Task 2 added `rusqlite` and `thiserror` and made `ferrobase-data` plain; Task 4 made `sentry` plain
+# and added `zeroize`.
+test-support = ["ferrobase-data/test-support", "dep:ferrobase-testlog", "dep:axum", "dep:tokio"]
+
+[dependencies]
+tracing.workspace = true
+tracing-subscriber.workspace = true
+tracing-log = "0.2"
+serde_json.workspace = true
+serde.workspace = true
+rusqlite.workspace = true
+thiserror.workspace = true
+# The flags `O_NOFOLLOW`, `O_NONBLOCK` and `O_DIRECTORY` of the checks of the log file (the version of ferrobase-build).
+libc = "=0.2.191"
+sentry.workspace = true
+reqwest.workspace = true
+zeroize.workspace = true
+ferrobase-data = { path = "../ferrobase-data" }
+ferrobase-testlog = { path = "../ferrobase-testlog", optional = true }
+# The test Sentry server (feature `test-support`).
+axum = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true }
+
+[dev-dependencies]
+rcgen.workspace = true
+rustls.workspace = true
+tempfile.workspace = true
+ferrobase-testlog = { path = "../ferrobase-testlog" }
+ferrobase-data = { path = "../ferrobase-data", features = ["test-support"] }
+ferrobase-log = { path = ".", features = ["test-support"] }
+
+[lints]
+workspace = true

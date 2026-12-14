@@ -65,14 +65,96 @@ fn s3_the_registry_holds_each_flag_of_serve_once() {
     assert_eq!(keys.iter().filter(|key| key.starts_with("serverCode.")).count(), 26);
     assert_eq!(keys.iter().filter(|key| key.starts_with("routes.") || key.starts_with("fetch.")).count(), 8);
     assert_eq!(keys.iter().filter(|key| key.starts_with("files.")).count(), 5);
-    assert_eq!(keys.len(), 44 + 26 + 8 + 9 + 5 + 11);
+    assert_eq!(keys.len(), 44 + 26 + 8 + 9 + 5 + 11 + 5);
     assert_eq!(keys.iter().filter(|key| key.starts_with("mail.")).count(), 11);
+    assert_eq!(keys.iter().filter(|key| key.starts_with("log.")).count(), 5);
     assert!(registry.spec("serverCode.jobRetryBaseMs").is_some());
     assert_eq!(
         registry.secret_keys().collect::<Vec<_>>(),
-        vec!["mail.smtp.password"],
-        "the shipped registry has the one secret key of mail"
+        vec!["log.sentry.dsn", "mail.smtp.password"],
+        "the shipped registry has the secret keys of the log and of mail"
     );
+}
+
+#[test]
+fn s11_the_keys_of_the_log() {
+    let dir = tempfile::tempdir().unwrap();
+    let start =
+        config(dir.path(), "[log]\nsqliteLevel = \"debug\"\nkeepDays = 30\n[log.sentry]\nenvironment = \"staging-2\"\nsampleRate = 0.25\n");
+    let registry = serve_settings::registry().unwrap();
+    let layers = serve_settings::layers(dir.path(), None, None, &start).unwrap();
+    layers.check(&registry).unwrap();
+    let log = ferrobase::log_settings::LogSettings::resolve(&layers, &registry).unwrap();
+    assert_eq!(log.sqlite_level, tracing::level_filters::LevelFilter::DEBUG);
+    assert_eq!((log.keep_days, log.sentry_environment.as_str(), log.sentry_sample_rate), (30, "staging-2", 0.25));
+    let defaults = ferrobase::log_settings::LogSettings::resolve(&ferrobase_config::Layers::default(), &registry).unwrap();
+    assert_eq!(defaults, ferrobase::log_settings::LogSettings::default());
+    assert!(defaults.database().is_some());
+}
+
+/// Each file stops `resolve` with a message that holds the key and the file.
+#[test]
+fn s12_log_refusals() {
+    let dir = tempfile::tempdir().unwrap();
+    let registry = serve_settings::registry().unwrap();
+    let resolve = |text: &str| {
+        let start = config(dir.path(), text);
+        let layers = serve_settings::layers(dir.path(), None, None, &start).unwrap();
+        layers.check(&registry).unwrap();
+        ferrobase::log_settings::LogSettings::resolve(&layers, &registry)
+    };
+    let long = format!("[log.sentry]\nenvironment = \"{}\"\n", "a".repeat(65));
+    let refused = [
+        ("[log]\nsqliteLevel = \"verbose\"\n", "log.sqliteLevel"),
+        ("[log]\nsqliteLevel = \"INFO\"\n", "log.sqliteLevel"),
+        ("[log]\nkeepDays = 0\n", "log.keepDays"),
+        ("[log]\nkeepDays = 3651\n", "log.keepDays"),
+        ("[log.sentry]\nsampleRate = 1.5\n", "log.sentry.sampleRate"),
+        ("[log.sentry]\nsampleRate = \"x\"\n", "log.sentry.sampleRate"),
+        ("[log.sentry]\nsampleRate = -0.1\n", "log.sentry.sampleRate"),
+        ("[log.sentry]\nsampleRate = \"NaN\"\n", "log.sentry.sampleRate"),
+        ("[log.sentry]\nsampleRate = \" 0.5\"\n", "log.sentry.sampleRate"),
+        ("[log]\nsqliteLevel = \" info\"\n", "log.sqliteLevel"),
+        ("[log.sentry]\nenvironment = \"prod \"\n", "log.sentry.environment"),
+        ("[log]\nkeepDays = 3e1\n", "log.keepDays"),
+        ("[log]\nkeepDays = 30.0\n", "log.keepDays"),
+        ("[log.sentry]\nenvironment = \"a b\"\n", "log.sentry.environment"),
+        ("[log.sentry]\nenvironment = \"\"\n", "log.sentry.environment"),
+        (long.as_str(), "log.sentry.environment"),
+    ];
+    for (text, key) in refused {
+        let error = format!("{:#}", resolve(text).expect_err(text));
+        assert!(error.contains(key) && error.contains("ferrobase.toml"), "{text}: {error}");
+    }
+    // The twins: the edges of each range resolve, and `off` has no database.
+    assert!(resolve("[log]\nkeepDays = 3650\n[log.sentry]\nsampleRate = 0\nenvironment = \"a_B.c-9\"\n").is_ok());
+    assert_eq!(resolve("[log.sentry]\nsampleRate = 1\n").unwrap().sentry_sample_rate, 1.0);
+    let off = resolve("[log]\nsqliteLevel = \"off\"\n").unwrap();
+    assert_eq!(off.sqlite_level, tracing::level_filters::LevelFilter::OFF);
+    assert!(off.database().is_none());
+    // Negative zero is stored as zero.
+    let zero = resolve("[log.sentry]\nsampleRate = -0.0\n").unwrap();
+    assert!(zero.sentry_sample_rate == 0.0 && zero.sentry_sample_rate.is_sign_positive());
+    // A float for an integer key of serve is refused by the key.
+    for text in ["[http]\nport = 8080.0\n", "[http]\nport = 1e3\n"] {
+        let start = config(dir.path(), text);
+        let layers = serve_settings::layers(dir.path(), None, None, &start).unwrap();
+        let error = format!("{:#}", serve_settings::resolve(&ServeGiven::default(), &layers, &registry).expect_err(text));
+        assert!(error.contains("http.port") && error.contains("ferrobase.toml"), "{text}: {error}");
+    }
+    // A DSN in the file stops the check with the 1c refusal and not the value.
+    let start = config(dir.path(), "[log.sentry]\ndsn = \"https://mk-dsn-12@o.example/1\"\n");
+    let layers = serve_settings::layers(dir.path(), None, None, &start).unwrap();
+    let error = format!("{:#}", serve_settings::check(&layers, &registry).unwrap_err());
+    assert!(error.contains("log.sentry.dsn") && error.contains("FERROBASE_LOG_SENTRY_DSN"), "{error}");
+    assert!(error.contains("ferrobase config secret set") && !error.contains("mk-dsn-12"), "{error}");
+    // `dev` does not stop for the env name of a key of the log.
+    let dev = serve_settings::dev_registry().unwrap();
+    let start = AuthStart { no_config: true, ..Default::default() };
+    let mut layers = serve_settings::layers(dir.path(), None, None, &start).unwrap();
+    layers.env =
+        ferrobase_config::EnvValues::new([("FERROBASE_LOG_SQLITE_LEVEL".to_string(), "debug".to_string())].into(), Default::default());
+    serve_settings::check(&layers, &dev).unwrap();
 }
 
 #[test]
@@ -219,7 +301,7 @@ fn s8_each_key_of_files_refuses_a_value_out_of_its_range() {
         for value in wrong {
             // `uploadsPerUser` is held to `uploads`, so its largest is the default of `uploads`.
             let start = config(dir.path(), &format!("[files]\n{key} = {value}\n"));
-            // A value of another type (a float) is refused when the file is read, the others when the key is resolved.
+            // A value that the file reader refuses (not a finite float) stops the layers, the others stop the key.
             let error = match serve_settings::layers(dir.path(), None, None, &start) {
                 Err(error) => format!("{error:#}"),
                 Ok(layers) => {

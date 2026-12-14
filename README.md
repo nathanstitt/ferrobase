@@ -2155,6 +2155,85 @@ export async function welcome(address: string, name: string): Promise<void> {
 
 In a job, a call that throws is tried again by the job rules. A send that timed out may be delivered late, so a job that tries again can send the mail two times.
 
+## Logs
+
+`ferrobase serve` writes each log line to stderr, as before. It also keeps the lines in a second SQLite file, `<data>/db/logs.sqlite`, and it can send warnings, errors and panics to Sentry. The spec is `docs/specs/2026-12-12-services-1e-design.md`, section 8.
+
+`ferrobase dev` and `ferrobase test-server` have no log database and no Sentry. A `dev` run logs to its terminal. They ignore the env names of the keys below.
+
+### The keys `log.*`
+
+Each key is a deployment value (see "Configuration"). A key has no flag. A bad value stops the start. The message names the key and its source, never the value of the DSN.
+
+| Key | Default | Range | Meaning |
+|---|---|---|---|
+| `log.sqliteLevel` | `info` | `off`, `error`, `warn`, `info`, `debug` or `trace` | The lowest level that goes to the log database. `off` makes no log database |
+| `log.keepDays` | 14 | 1 to 3 650 | How long a line stays in the log database |
+| `log.sentry.dsn` | none | a secret | The DSN of the Sentry project. With no DSN, there is no Sentry |
+| `log.sentry.environment` | `production` | 1 to 64 characters of `A-Z a-z 0-9 _ . -` | The environment that Sentry shows |
+| `log.sentry.sampleRate` | 1.0 | 0 to 1 | The part of the events that goes to Sentry |
+
+```toml
+[log]
+sqliteLevel = "info"
+keepDays = 30
+
+[log.sentry]
+environment = "staging"
+sampleRate = 0.25
+```
+
+The DSN holds the key of the Sentry project, so it is a secret. Set it with the env `FERROBASE_LOG_SENTRY_DSN`, or store it in the secret store:
+
+```bash
+printf '%s\n' "$DSN" | ferrobase config secret set log.sentry.dsn --value-stdin --data /var/lib/ferrobase --public-url https://app.example
+```
+
+The other keys have the env names `FERROBASE_LOG_SQLITE_LEVEL`, `FERROBASE_LOG_KEEP_DAYS`, `FERROBASE_LOG_SENTRY_ENVIRONMENT` and `FERROBASE_LOG_SENTRY_SAMPLE_RATE`. A new value of the DSN in the secret store makes a new Sentry client at once, with no restart. A removed DSN turns Sentry off. A DSN that cannot be read also turns Sentry off, with one warning, until the secret changes.
+
+### The log database
+
+- The file is `<data>/db/logs.sqlite`. It has the table `logs` with the columns `id`, `at` (milliseconds since the Unix epoch, UTC), `level`, `target`, `message`, `fields` (JSON), `spans` (JSON) and `request_id`. A file of another version is replaced with a new file, and one warning says so.
+- The file and `db/` are private. The server makes `db/` with mode 0700 and the file with mode 0600. When `db/` or the file of this user is open to the group or others, the server sets it to 0700 or 0600 and writes one warning (`log_file_mode_fixed`). The server refuses a link, a file of another user, and a file that has more than one name (a hard link). `ferrobase logs` changes nothing: it refuses a file or `db/` that the group or others can read or write.
+- The file holds what server code logs, with the text of its messages. Keep it private.
+- A line goes to a queue of at most 10 000 lines and 64 MiB. A writer thread writes the lines in batches. The caller never waits. When the queue is full, the line is dropped and counted. One warning each minute gives the count (`log_lines_dropped`).
+- A message and a text value are cut at 8 KiB. A line keeps at most 64 fields and 16 spans. A line that lost text or fields gets the field `log.cut = true`.
+- A trim deletes the lines older than `log.keepDays`, at the start and after each hour. A line can stay up to one hour more.
+- With `log.sqliteLevel = off`, the panic hook and Sentry still start.
+
+### The order of the start
+
+The stderr output starts first. The log database opens after the data directory is locked and before the app loads. So the lines before the lock and the settings are on stderr only. Sentry starts after the secrets are open, because the DSN is a secret.
+
+### What Sentry gets
+
+Sentry gets the level of a line and its place in the code: `<target> <file>:<line>`. It never gets the text of a message. It gets a field of ferrobase code only when its name is on a fixed list and its value is a number, a bool or a short text. Each other text is `[in the log database]`. A line from a dependency sends no field. Server code sends only its `context`, and only when it has the shape of a name (`a-z`, `0-9`, `_`, `.`, `-`, at most 64 characters). When a line, or one of its spans, has a request id, the Sentry event has the tag `request_id`: use it to find the full line in the log database. A line of the start or of a job has none. A panic sends its place in the code and a fixed text, never the message of the panic.
+
+- A warning or an error is a Sentry event. An `info` line is a breadcrumb. `debug` and `trace` never go.
+- No request data, no user data, no `extra` and no record value goes to Sentry.
+- A DSN is accepted only with `https`, or with `http` for `localhost`, an address in `127.0.0.0/8` or `::1`. Other DSNs are refused with a warning (`sentry_dsn_refused`).
+- The Sentry transport reads no proxy variable, follows no redirect and has time limits. On Linux, the env names `SSL_CERT_FILE` and `SSL_CERT_DIR` change the roots that it trusts.
+- At the stop and at a change of DSN, the old client has 5 seconds to send what it holds. The rest is dropped.
+- When the transport cannot be built (`sentry_transport_failed`), Sentry stays off. The server does not try the same DSN again until the secret changes.
+
+### Read the log: `ferrobase logs`
+
+`ferrobase logs --data <dir>` reads the file with a read-only connection, also while the server runs. It makes and changes no file.
+
+| Flag | Meaning |
+|---|---|
+| `--level <level>` | The lowest level to show: `error`, `warn`, `info`, `debug` or `trace` (default `trace`) |
+| `--since <time>` | Lines since `<n>s`, `<n>m`, `<n>h` or `<n>d` ago, or since an RFC 3339 time such as `2026-12-13T10:00:00Z` |
+| `--grep <text>` | Lines whose message or fields hold this plain text. The case counts. The text is found in the escaped JSON of the fields, so a quote in the search text must be written as `\"` |
+| `--limit <n>` | The newest `n` lines that match, 1 to 100 000 (default 1 000). They are shown oldest first |
+| `--json` | Print one JSON object `{"lines": [...], "more": bool}`. A line has `id`, `at`, `level`, `target`, `message`, `fields`, `spans` and `requestId` |
+
+```bash
+ferrobase logs --data /var/lib/ferrobase --level warn --since 1h --grep sentry
+```
+
+The text output is one line for each row: `<at> <LEVEL> <target>: <message> <name>=<JSON value>… [request_id=<id>]`. A control character, a line break and a backslash are shown escaped, so one log line is one output line. When the limit cut the list, the command writes `(more lines match: use --limit or --since)` on stderr. The text of one row is read up to 16 MiB. A missing file is exit 1 with "no log database at <path>".
+
 ## Sync protocol
 
 The client and the server speak JSON frames on one WebSocket at `/ws`. The full protocol is in [spec 2a, section 5](docs/specs/2026-12-02-sync-2a-queries-reconnect-design.md#5-wire-protocol). Spec 2a shows `where` in the old form; [spec 2b revised, section 5](docs/specs/2026-12-04-sync-2b-keys-and-filter-spelling-design.md#5-the-format) gives the form of version 3.

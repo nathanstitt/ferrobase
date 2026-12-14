@@ -14,7 +14,10 @@ use ferrobase_auth::settings::{AuthSettings, PROVIDER_SECRET_PREFIX, PROVIDER_SE
 use ferrobase_config::{ConfigError, ConfigFile, EnvValues, KeySpec, Layers, Place, Raw, Registry, Source};
 use ferrobase_sync::limits::AllowedOrigin;
 
-use crate::{AuthStart, Retention, ServerCodeSettings, StorageSettings, file_settings::FileSettings, mail_settings::MailSettings};
+use crate::{
+    AuthStart, Retention, ServerCodeSettings, StorageSettings, file_settings::FileSettings, log_settings::LogSettings,
+    mail_settings::MailSettings,
+};
 
 const fn key(key: &'static str) -> KeySpec {
     KeySpec { key, place: Place::Deployment, repeat: false }
@@ -64,6 +67,7 @@ pub fn registry_with(extra: impl IntoIterator<Item = KeySpec>) -> Result<Registr
         .chain(ServerCodeSettings::KEYS)
         .chain(FileSettings::KEYS)
         .chain(MailSettings::KEYS)
+        .chain(LogSettings::KEYS)
         .copied()
         .chain(AuthSettings::key_specs())
         .chain(extra);
@@ -81,7 +85,13 @@ pub fn dev_registry() -> Result<Registry, ConfigError> {
     registry.allow_env_family(PROVIDER_SECRET_PREFIX, PROVIDER_SECRET_SUFFIX);
     // A shell that is set up for `serve` has these names: `dev` does not read them, and does not stop for them.
     registry.ignore_env_of(
-        SERVE_KEYS.iter().chain(ServerCodeSettings::KEYS).chain(FileSettings::KEYS).chain(MailSettings::KEYS).map(|spec| spec.key),
+        SERVE_KEYS
+            .iter()
+            .chain(ServerCodeSettings::KEYS)
+            .chain(FileSettings::KEYS)
+            .chain(MailSettings::KEYS)
+            .chain(LogSettings::KEYS)
+            .map(|spec| spec.key),
     );
     Ok(registry)
 }

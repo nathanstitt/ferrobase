@@ -198,7 +198,10 @@ fn walk(path: &Path, prefix: &str, table: &toml::Table, entries: &mut BTreeMap<S
                 walk(path, &key, inner, entries)?;
                 FileValue::Table
             }
-            toml::Value::Float(_) => return Err(wrong_type(path, &key, "a float")),
+            // The reader keeps the text, and the float stays a float (`8080.0`, not `8080`), so that the key that owns
+            // it decides: `log.sentry.sampleRate = 0.25` is read, `http.port = 8080.0` is refused by its key.
+            toml::Value::Float(number) if number.is_finite() => FileValue::Text(format!("{number:?}")),
+            toml::Value::Float(_) => return Err(wrong_type(path, &key, "a float that is not finite")),
             toml::Value::Datetime(_) => return Err(wrong_type(path, &key, "a date or time")),
         };
         // A quoted key with a dot (`"a.b"`) and a table path (`[a] b`) are two keys of TOML and one dotted key here.
@@ -211,7 +214,7 @@ fn walk(path: &Path, prefix: &str, table: &toml::Table, entries: &mut BTreeMap<S
 
 fn wrong_type(path: &Path, key: &str, what: &str) -> ConfigError {
     refuse(format!(
-        "the key {} in the configuration file {} is {what}; a value is a string, an integer, a boolean or an array of strings",
+        "the key {} in the configuration file {} is {what}; a value is a string, a number, a boolean or an array of strings",
         shown_key(key),
         path.display()
     ))

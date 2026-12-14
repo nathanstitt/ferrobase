@@ -21,6 +21,7 @@ use crate::{
     auth_command::{DirectInputs, failure as answer_failure, read_secret_file, read_stdin, scrub_secrets, secure_data, send},
     build_command::{json_line, printable_lines},
     file_settings::FileSettings,
+    log_settings::LogSettings,
     mail_settings::{MailSettings, MailTransport},
     migrate::Outcome,
     serve_settings::{self, ServeGiven, ServeValues},
@@ -360,6 +361,7 @@ struct Defaults {
     auth: AuthSettings,
     files: FileSettings,
     mail: MailSettings,
+    log: LogSettings,
 }
 
 fn entries(common: &ConfigCommon, registry: &Registry) -> anyhow::Result<Vec<Entry>> {
@@ -375,7 +377,8 @@ fn entries(common: &ConfigCommon, registry: &Registry) -> anyhow::Result<Vec<Ent
     let code = flags.settings_with_sources(&filled)?;
     let files = FileSettings::resolve(&layers, registry)?;
     let mail = MailSettings::resolve(&layers, registry)?;
-    let defaults = Defaults { serve, code, auth, files, mail };
+    let log = LogSettings::resolve(&layers, registry)?;
+    let defaults = Defaults { serve, code, auth, files, mail, log };
     let mut entries: Vec<Entry> = registry.keys().map(|spec| entry(spec, &layers, registry, &defaults)).collect();
     entries.extend(provider_secrets(&layers, registry));
     Ok(entries)
@@ -456,9 +459,21 @@ fn days(duration: std::time::Duration) -> Value {
     json!(duration.as_secs() / (24 * 3600))
 }
 
+/// The name of a level in the form of the key `log.sqliteLevel`.
+fn level_name(level: tracing::level_filters::LevelFilter) -> &'static str {
+    match level {
+        tracing::level_filters::LevelFilter::OFF => "off",
+        tracing::level_filters::LevelFilter::ERROR => "error",
+        tracing::level_filters::LevelFilter::WARN => "warn",
+        tracing::level_filters::LevelFilter::INFO => "info",
+        tracing::level_filters::LevelFilter::DEBUG => "debug",
+        _ => "trace",
+    }
+}
+
 /// The value of a key that no layer gives, and whether the server derives it from other settings.
 fn default_of(key: &str, defaults: &Defaults) -> (Value, bool) {
-    let Defaults { serve, code, auth, files, mail } = defaults;
+    let Defaults { serve, code, auth, files, mail, log } = defaults;
     let derived = |value: Value| (value, true);
     let plain = |value: Value| (value, false);
     match key {
@@ -527,6 +542,10 @@ fn default_of(key: &str, defaults: &Defaults) -> (Value, bool) {
         "mail.smtp.timeoutSeconds" => plain(json!(mail.timeout_seconds)),
         "mail.smtp.pool" => plain(json!(mail.pool)),
         "mail.sendsPerMinute" => plain(json!(mail.sends_per_minute)),
+        "log.sqliteLevel" => plain(json!(level_name(log.sqlite_level))),
+        "log.keepDays" => plain(json!(log.keep_days)),
+        "log.sentry.environment" => plain(json!(log.sentry_environment)),
+        "log.sentry.sampleRate" => plain(json!(log.sentry_sample_rate)),
         "auth.firstRole" => derived(json!(auth.first_role)),
         "auth.issuerName" => derived(json!(auth.issuer_name)),
         _ => plain(auth_default(key)),

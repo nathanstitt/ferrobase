@@ -36,7 +36,7 @@ fn c1_leaves_become_dotted_keys() {
 #[test]
 fn c2_other_types_are_refused_with_the_key() {
     let dir = tempfile::tempdir().unwrap();
-    for (text, key) in [("a.b = 1.5\n", "a.b"), ("a.b = 1979-05-27\n", "a.b"), ("a.b = [1, 2]\n", "a.b"), ("[[a.b]]\nc = 1\n", "a.b")] {
+    for (text, key) in [("a.b = inf\n", "a.b"), ("a.b = 1979-05-27\n", "a.b"), ("a.b = [1, 2]\n", "a.b"), ("[[a.b]]\nc = 1\n", "a.b")] {
         let path = dir.path().join("f.toml");
         write(&path, text, 0o600);
         let error = ConfigFile::read(&path).err().unwrap();
@@ -135,7 +135,7 @@ fn c10_a_name_that_is_not_a_key_is_not_printed_by_the_reader() {
     let path = dir.path().join("ferrobase.toml");
     let marker = "sk_live_MARKER_7c55";
     for (text, what) in [
-        (format!("\"{marker}\" = 1.5\n"), "a float"),
+        (format!("\"{marker}\" = 1979-05-27\n"), "a date"),
         (format!("\"{marker}\" = [1, 2]\n"), "an array"),
         (format!("\"{marker}.x\" = 1\n[\"{marker}\"]\nx = 2\n"), "two times"),
     ] {
@@ -145,8 +145,27 @@ fn c10_a_name_that_is_not_a_key_is_not_printed_by_the_reader() {
         assert!(error.message.contains("ferrobase.toml"), "{what}: {}", error.message);
     }
     // The twin: a name of the form of a key is named.
-    write(&path, "a.b = 1.5\n", 0o600);
+    write(&path, "a.b = 1979-05-27\n", 0o600);
     assert!(ConfigFile::read(&path).err().unwrap().message.contains("a.b"));
+}
+
+#[test]
+fn c12_a_float_is_read_as_its_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ferrobase.toml");
+    write(&path, "[probe]\nhost = 0.25\n", 0o600);
+    let file = ConfigFile::read(&path).unwrap();
+    assert_eq!(file.entries()["probe.host"], FileValue::Text("0.25".into()));
+    // A float stays a float in its text, so an integer key refuses it.
+    for (given, text) in [("1.0", "1.0"), ("1e3", "1000.0"), ("3e1", "30.0")] {
+        write(&path, &format!("[probe]\nhost = {given}\n"), 0o600);
+        assert_eq!(ConfigFile::read(&path).unwrap().entries()["probe.host"], FileValue::Text(text.into()), "{given}");
+    }
+    for given in ["nan", "inf", "-inf"] {
+        write(&path, &format!("[probe]\nhost = {given}\n"), 0o600);
+        let error = ConfigFile::read(&path).err().unwrap();
+        assert!(error.message.contains("a float that is not finite") && error.message.contains("probe.host"), "{given}: {}", error.message);
+    }
 }
 
 #[test]
