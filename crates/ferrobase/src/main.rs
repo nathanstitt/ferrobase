@@ -159,7 +159,8 @@ enum Command {
         /// socket from this origin is let in.
         #[arg(long, value_name = "URL")]
         public_url: Option<String>,
-        /// A proxy whose X-Forwarded-For the server reads, as a CIDR range (10.0.0.0/8). Any number of times.
+        /// A proxy whose X-Forwarded-For the server reads, and that may send a session over plain HTTP (it ends TLS in
+        /// front of the server), as a CIDR range (10.0.0.0/8). Any number of times.
         #[arg(long = "trusted-proxy", value_name = "CIDR")]
         trusted_proxy: Vec<String>,
         /// The .env file of the start-time settings; the default is <data>/.env when it exists. Its mode must be

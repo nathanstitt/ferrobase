@@ -507,8 +507,8 @@ pub(crate) fn auth_start(
     for range in auth_settings.open_trusted_proxies() {
         tracing::warn!(
             %range,
-            "the trusted proxy range holds each address: each client can set its own address with X-Forwarded-For; give \
-             the range of the proxy only"
+            "the trusted proxy range holds each address: each client can set its own address with X-Forwarded-For and \
+             send a token over plain HTTP; give the range of the proxy only"
         );
     }
     let public_origin = auth_settings.public_origin();
@@ -1090,8 +1090,8 @@ where
         None => routes,
     };
     // The auth guard and the throttle of routes read the peer address (`ConnectInfo`).
-    let router =
-        http::app_router(hub.clone(), api(auth_http), routes, site, ota).into_make_service_with_connect_info::<std::net::SocketAddr>();
+    let router = http::app_router(hub.clone(), plain_http, api(auth_http), routes, site, ota)
+        .into_make_service_with_connect_info::<std::net::SocketAddr>();
     let served = axum::serve(ferrobase_sync::server::listener(listener), router).into_future();
     tokio::pin!(served);
     tokio::pin!(writer_end);

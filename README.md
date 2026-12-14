@@ -70,6 +70,19 @@ cargo run --release -p ferrobase -- auth end-sessions --data /tmp/ferrobase-data
 cargo run --release -p ferrobase -- auth events --data /tmp/ferrobase-data --limit 5
 ```
 
+### Behind a reverse proxy
+
+`serve` listens on `127.0.0.1` only. Put a reverse proxy on the same host in front of it, and let the proxy end TLS. Set the public URL to the `https` origin of the proxy.
+
+Over plain HTTP, `serve` takes a session only from this host or from a trusted proxy. This rule applies to each request to `/api/auth` (a sign-in gives a token), to each request with an `Authorization` header to `/api/app` and `/api/files`, and to each upgrade of `/ws`. Any other peer gets `403 insecure_transport`. A request that comes in over TLS is not limited. The rule reads the address of the connection, never `X-Forwarded-For` and never `Origin`.
+
+- A proxy on the same host connects from a loopback address. It needs no flag.
+- A proxy on another address needs `--trusted-proxy <CIDR>` (or `http.trustedProxy`; the env name is `FERROBASE_HTTP_TRUSTED_PROXY`). Give the range of the proxy only, such as `10.0.0.5/32`. The server also reads `X-Forwarded-For` from this proxy to find the client address.
+- A range that holds each address (`0.0.0.0/0`, `::/0`) lets each client set its own address and send a token over plain HTTP. The start logs a warning for it.
+- The proxy must redirect plain HTTP to HTTPS on its front side. The server cannot see how a client reached the proxy.
+
+`ferrobase dev` keeps its own rule (see "Develop: `ferrobase dev`").
+
 ## Configuration
 
 Part 1e-1 gives each setting of `serve` that an operator sets for a deployment one key with a camel-case dotted name (`http.publicUrl`, `serverCode.writeRuntimes`, `sync.maxConnections`, `retention.tombstoneDays`, `storage.walCeilingMb`). The spec is `docs/specs/2026-12-12-services-1e-design.md`, section 5.
