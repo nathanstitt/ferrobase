@@ -1388,8 +1388,14 @@ async fn start(
     // The migrations and the sweeps of files block this worker on purpose: a signal is seen only after them, so the lock of
     // the data directory (held by this future) is never let go while a step still writes. `spawn_blocking` would let a
     // signal drop the lock while its thread still migrates.
+    // `serve` makes the set before a pending migration; `test-server` (a harness) makes none.
+    let pre_migration = settings
+        .harness
+        .is_none()
+        .then(|| backend::PreMigration { root: data.join("backups").join("pre-migration"), keep: backend::PRE_MIGRATION_KEEP });
     let backend::Backend { hub, database, pool, jobs, cron, schema_version: version, ledger, seq, auth, files, mail: mailer } =
-        backend::finish_backend(opened, &inputs, &auth_inputs, &settings.files, &settings.mail).map_err(StartFailure::into_error)?;
+        backend::finish_backend(opened, &inputs, &auth_inputs, &settings.files, &settings.mail, pre_migration.as_ref())
+            .map_err(StartFailure::into_error)?;
     if settings.files.s3_keys_unused {
         tracing::warn!(
             event = "files_s3_keys_unused",
