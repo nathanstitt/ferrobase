@@ -58,11 +58,27 @@ fn g1_the_reqwest_transport_reaches_the_server() {
     // `close` waits for the transport, so the body is there without a wait on time.
     delivery.set_sentry(None);
     assert_eq!(server.bodies().len(), 1, "the envelope of the warn line reached the server");
-    let envelopes = server.envelopes();
-    let event = envelopes[0].event().expect("an event envelope");
-    let message = event.message.as_deref().expect("a message");
+    let events = server.events();
+    assert_eq!(events.len(), 1);
+    let message = events[0]["message"].as_str().expect("a message");
     assert!(message.starts_with("ferrobase::g1 "), "the message is the call site: {message}");
     assert!(server.each_had_auth(), "each request had X-Sentry-Auth");
+}
+
+/// A wait for an envelope that never comes fails, and does not hang. The limit is zero: the test waits for nothing.
+#[test]
+#[should_panic(expected = "1 envelopes did not reach")]
+fn g1b_reach_fails_when_nothing_comes() {
+    SentryServer::start().reach_within(1, Duration::ZERO);
+}
+
+/// The twin: the wait returns at once when the bodies are there.
+#[test]
+fn g1c_reach_returns_when_the_body_is_there() {
+    let server = SentryServer::start();
+    let delivery = deliver(server.dsn("key-g1c"), transport(), || tracing::warn!(target: "ferrobase::g1c", "text-g1c"));
+    delivery.set_sentry(None);
+    server.reach_within(1, Duration::ZERO);
 }
 
 #[test]

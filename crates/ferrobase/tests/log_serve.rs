@@ -138,21 +138,8 @@ fn set_dsn(data: &Path, dsn: &str) {
     secret(data, &["set", "log.sentry.dsn", "--value-stdin"], &format!("{dsn}\n"));
 }
 
-/// The payload of each `event` item of each body, as JSON. The envelope is read by hand: one JSON line for the header,
-/// then a line for the header of each item and a line for its payload.
 fn event_json(server: &SentryServer) -> Vec<serde_json::Value> {
-    let mut events = Vec::new();
-    for body in server.bodies() {
-        let text = String::from_utf8_lossy(&body).into_owned();
-        let mut lines = text.lines().skip(1);
-        while let (Some(header), Some(payload)) = (lines.next(), lines.next()) {
-            let header: serde_json::Value = serde_json::from_str(header).unwrap();
-            if header["type"] == "event" {
-                events.push(serde_json::from_str(payload).unwrap_or_else(|error| panic!("{error}: {payload}")));
-            }
-        }
-    }
-    events
+    server.events()
 }
 
 /// V1: the lines before the open of the log database are on stderr only; the lines after it are in the database.
@@ -267,6 +254,10 @@ fn a_panic_reaches_sentry() {
     sentry.reach(1);
     let events = event_json(&sentry);
     assert!(events.iter().any(|event| event["exception"]["values"][0]["type"] == "panic"), "{events:?}");
+    // The text of the panic can hold data: it is in no body (only a fixed text and the location go).
+    for body in sentry.bodies() {
+        assert!(!String::from_utf8_lossy(&body).contains("a test killed the writer thread"), "the payload of the panic is in an envelope");
+    }
 }
 
 /// V6: the DSN is on no disk and in no log, and the setup token is not in the database.
@@ -332,16 +323,28 @@ fn logs_beside_a_running_server() {
     stop(server, &stderr);
 }
 
-/// The log database is made after `secure_data_dir`: a data directory that is open to the group is closed before the
-/// file exists, and the file is private.
+/// The log database opens after `secure_data_dir`. An old log file that the group can read is closed by
+/// `secure_data_dir` first (its warning is on stderr), so the open finds it private and has nothing to fix. With the
+/// open first, the open would fix the file itself and write `log_file_mode_fixed`, and `secure_data_dir` would find
+/// nothing to close under `db/`.
 #[test]
 fn the_database_opens_after_the_data_directory_is_secured() {
+    use ferrobase_log::database::DatabaseConfig;
     let app = example_copy();
-    let data = tempfile::Builder::new().permissions(std::fs::Permissions::from_mode(0o755)).tempdir().unwrap();
+    let data = data_dir();
+    let (delivery, _parts) = ferrobase_log::layer::Delivery::new(std::sync::Arc::new(ferrobase_data::SystemClock));
+    delivery.open_database(data.path(), DatabaseConfig { level: tracing::level_filters::LevelFilter::INFO, keep_days: 14 }).unwrap();
+    delivery.stop();
+    let set = |path: &Path, mode: u32| std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    set(&data.path().join("db/logs.sqlite"), 0o644);
+    set(&data.path().join("db"), 0o755);
+    set(data.path(), 0o755);
     let (server, stderr) = start_logged(&mut serve_command(app.path(), data.path()));
+    let log = stop(server, &stderr);
+    assert!(log.contains("removed the group and other bits"), "secure_data_dir closed the old file: {log}");
+    assert!(!log.contains("log_file_mode_fixed"), "the open found the file private already: {log}");
     let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode(data.path()), 0o700);
     assert_eq!(mode(&data.path().join("db")) & 0o077, 0, "db/ is private");
     assert_eq!(mode(&data.path().join("db/logs.sqlite")) & 0o077, 0, "the log file is private");
-    stop(server, &stderr);
 }

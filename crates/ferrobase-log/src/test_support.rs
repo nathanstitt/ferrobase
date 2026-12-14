@@ -164,22 +164,48 @@ impl SentryServer {
         self.state.lock().bodies.clone()
     }
 
-    /// The envelope of each body.
+    /// The payload of each `event` item of each body, as JSON. The envelope is read by hand (a header line, then a
+    /// line for the header of each item and a line for its payload): the `sentry` crate cannot read back the
+    /// timestamps that it writes.
     ///
     /// # Panics
     ///
-    /// When a body is no envelope.
+    /// When a line of a body is no JSON.
     #[must_use]
-    pub fn envelopes(&self) -> Vec<sentry::Envelope> {
-        self.bodies().iter().map(|body| sentry::Envelope::from_slice(body).expect("an envelope")).collect()
+    pub fn events(&self) -> Vec<serde_json::Value> {
+        let mut events = Vec::new();
+        for body in self.bodies() {
+            let text = String::from_utf8_lossy(&body).into_owned();
+            let mut lines = text.lines().skip(1);
+            while let (Some(header), Some(payload)) = (lines.next(), lines.next()) {
+                let header: serde_json::Value = serde_json::from_str(header).expect("an item header");
+                if header["type"] == "event" {
+                    events.push(serde_json::from_str(payload).expect("an event payload"));
+                }
+            }
+        }
+        events
     }
 
     /// Returns when at least `n` bodies came.
+    ///
+    /// # Panics
+    ///
+    /// When they did not come within 60 s: a failing test fails and does not hang.
     pub fn reach(&self, n: usize) {
-        let mut seen = self.state.lock();
-        while seen.bodies.len() < n {
-            seen = self.state.arrived.wait(seen).unwrap_or_else(PoisonError::into_inner);
-        }
+        self.reach_within(n, std::time::Duration::from_secs(60));
+    }
+
+    /// As [`SentryServer::reach`], with the wait `limit`.
+    ///
+    /// # Panics
+    ///
+    /// When `n` bodies did not come within `limit`.
+    pub fn reach_within(&self, n: usize, limit: std::time::Duration) {
+        let seen = self.state.lock();
+        let (seen, timeout) =
+            self.state.arrived.wait_timeout_while(seen, limit, |seen| seen.bodies.len() < n).unwrap_or_else(PoisonError::into_inner);
+        assert!(!timeout.timed_out(), "{n} envelopes did not reach the test Sentry server; it has {}", seen.bodies.len());
     }
 
     /// True when each request had a header `X-Sentry-Auth`.
