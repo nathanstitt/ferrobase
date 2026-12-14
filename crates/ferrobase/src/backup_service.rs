@@ -6,8 +6,8 @@
 //! try, and answers `backup_running` when it is held. A failed set is one `error` line with the fields `event`, `kind`
 //! and `code`: the text of the error never reaches a log line, and no line holds a key, a secret or a hash.
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Weak};
 
 use anyhow::{Context as _, anyhow, bail};
 use ferrobase_auth::control::{ExtraFuture, ExtraOps};
@@ -25,7 +25,7 @@ use ferrobase_js::CronSpec;
 use ferrobase_s3::{S3Config, S3Secret};
 use serde_json::{Value, json};
 
-use crate::backup_settings::{BACKUP_KEY_ENV, BackupSettings, BackupTargetChoice, S3_SECRET_KEY, backup_key};
+use crate::backup_settings::{BACKUP_KEY_ENV, BackupSettings, BackupTargetChoice, S3_SECRET_KEY, backup_key, checked_dir};
 use crate::store_service::AuthS3Secret;
 
 /// The parts of this binary (ruling 13): empty today. `serve` and `ferrobase backup restore` both call this one function,
@@ -69,12 +69,16 @@ pub struct BackupService {
     key: Option<Arc<BackupKey>>,
     parts: BackupParts,
     schema_version: String,
-    /// One set (and its prune) at a time. It is tried, never waited for.
-    run: tokio::sync::Mutex<()>,
-    /// Set at the stop of the server: the copy of the database ends within one step.
+    /// One set (and its prune) at a time. It is tried by a run, never waited for; only the stop waits for it. The guard
+    /// moves into the task of the set (see `run_now`), so it is held until the set and its blocking copy end.
+    run: Arc<tokio::sync::Mutex<()>>,
+    /// Set by the stop of the server and never reset: the copy of the database ends within one step, the blob loop at its
+    /// next blob, and no later set starts.
     cancel: Arc<AtomicBool>,
     /// The count of the runs that ended, `ok` or failed.
     runs: tokio::sync::watch::Sender<u64>,
+    /// This service, for the task of a set.
+    this: Weak<BackupService>,
 }
 
 /// The error of a backup that is busy.
@@ -123,12 +127,13 @@ impl BackupService {
     ) -> anyhow::Result<Arc<BackupService>> {
         let (held, key) = match &settings.target {
             BackupTargetChoice::Local { dir } => {
-                // `Settings::default` (the test binary) has no data directory to resolve against: an empty `dir` is the
-                // default one. `serve` always gives a resolved `dir`.
-                let dir = if dir.as_os_str().is_empty() { BackupSettings::default_dir(data) } else { dir.clone() };
+                // The rule of `backup.dir` holds here too (a caller may not have resolved it), and the checked path is the
+                // one that is opened.
+                let checked = checked_dir(dir, data).map_err(|why| anyhow!("backup.dir {why}"))?;
                 // One check that the directory opens; the lock is let go at once.
-                LocalTarget::open(&dir).map_err(|error| anyhow!("backup.dir cannot be used: {error}"))?;
-                (Held::Local(dir), settings.start_key(env)?.map(Arc::new))
+                LocalTarget::open(&checked).map_err(|error| anyhow!("backup.dir cannot be used: {error}"))?;
+                // `start` already refused a bad key; a local target uses the key only to read an encrypted set.
+                (Held::Local(dir.clone()), backup_key(env)?.map(Arc::new))
             }
             BackupTargetChoice::S3(config) => {
                 let Some(key) = backup_key(env)?.map(Arc::new) else {
@@ -138,7 +143,7 @@ impl BackupService {
                 (Held::S3(Arc::new(target)), Some(key))
             }
         };
-        Ok(Arc::new(BackupService {
+        Ok(Arc::new_cyclic(|this| BackupService {
             held,
             keep: settings.keep,
             schedule: settings.cron(),
@@ -148,9 +153,10 @@ impl BackupService {
             key,
             parts: backup_parts(),
             schema_version,
-            run: tokio::sync::Mutex::new(()),
+            run: Arc::new(tokio::sync::Mutex::new(())),
             cancel: Arc::new(AtomicBool::new(false)),
             runs: tokio::sync::watch::channel(0).0,
+            this: this.clone(),
         }))
     }
 
@@ -164,32 +170,51 @@ impl BackupService {
     /// One set of `kind` and its prune.
     ///
     /// # Errors
-    /// `backup_running` when a set runs; `backup_failed` (with the fixed text of the error) when the set or the prune fails.
+    /// `backup_running` when a set runs; `stopping` after the stop; `backup_failed` (with the fixed text of the error)
+    /// when the set or the prune fails.
     pub async fn run_now(&self, kind: Kind) -> Result<Value, AuthError> {
-        let Ok(_running) = self.run.try_lock() else { return Err(running()) };
-        self.cancel.store(false, Ordering::SeqCst);
-        let done = self.run_locked(kind).await;
-        self.runs.send_modify(|count| *count += 1);
-        match done {
-            Ok(answer) => Ok(answer),
-            Err(error) => {
-                if matches!(error, BackupError::Cancelled) {
-                    tracing::info!(event = "backup_cancelled", kind = kind.as_str(), "backup_cancelled: the server stops");
-                } else {
-                    // The one site that Sentry sees (fact F29): the static message, and the fields of the allow list.
-                    tracing::error!(event = "backup_failed", kind = kind.as_str(), code = error.code(), "a backup failed");
-                }
-                Err(failed(&error))
-            }
+        let Ok(guard) = self.run.clone().try_lock_owned() else { return Err(running()) };
+        // After the guard: `end` sets the flag and then takes the mutex, so a run that holds the guard before `end`'s lock
+        // is waited for, and a run that comes later sees the flag.
+        if self.cancel.load(Ordering::SeqCst) {
+            return Err(AuthError::new("stopping", 503, "the server stops; no backup starts"));
         }
+        let Some(service) = self.this.upgrade() else { return Err(failed(&BackupError::Internal)) };
+        // The set runs in a task of its own that holds the guard: a caller that is dropped (a closed control connection, an
+        // aborted schedule) does not drop the set in the middle, and the mutex stays held until the set and its blocking
+        // copy have ended. The stop waits for the mutex.
+        let task = tokio::spawn(async move {
+            let _guard = guard;
+            let done = service.run_locked(kind).await;
+            service.runs.send_modify(|count| *count += 1);
+            match done {
+                Ok(answer) => Ok(answer),
+                Err(error) => {
+                    if matches!(error, BackupError::Cancelled) {
+                        tracing::info!(event = "backup_cancelled", kind = kind.as_str(), "backup_cancelled: the server stops");
+                    } else {
+                        // The one site that Sentry sees (fact F29): the static message, and the fields of the allow list.
+                        tracing::error!(event = "backup_failed", kind = kind.as_str(), code = error.code(), "a backup failed");
+                    }
+                    Err(failed(&error))
+                }
+            }
+        });
+        task.await.unwrap_or_else(|_| Err(failed(&BackupError::Internal)))
     }
 
-    /// The sealed sets of the target: `{sets: [{id, kind, at, bytes, blobs}]}`, in id order.
+    /// The sealed sets of the target: `{sets: [{id, kind, at, bytes, blobs}]}`, in id order. It reads sealed sets only, so
+    /// an S3 target answers while a set is written. A local target is locked by the run (its lock covers the work files),
+    /// so it answers `backup_running` while a set runs.
     ///
     /// # Errors
-    /// `backup_running` when a set runs; `backup_failed` when the target cannot be read or belongs to another database.
+    /// `backup_running` when a set runs on a local target; `backup_failed` when the target cannot be read or belongs to
+    /// another database.
     pub async fn list(&self) -> Result<Value, AuthError> {
-        let Ok(_running) = self.run.try_lock() else { return Err(running()) };
+        let _running = match &self.held {
+            Held::Local(_) => Some(self.run.try_lock().map_err(|_| running())?),
+            Held::S3(_) => None,
+        };
         self.list_locked().await.map_err(|error| failed(&error))
     }
 
@@ -197,28 +222,36 @@ impl BackupService {
         match &self.held {
             Held::S3(target) => Ok(Opened::S3(target.clone())),
             Held::Local(dir) => {
-                let dir = dir.clone();
+                // The rule of `backup.dir` at each run (a link may have appeared since the start); the checked path is the
+                // path that is opened.
+                let dir = checked_dir(dir, &self.data).map_err(|_| BackupError::UnsafeTarget)?;
                 let opening = tokio::task::spawn_blocking(move || LocalTarget::open(&dir));
                 Ok(Opened::Local(opening.await.map_err(|_| BackupError::Internal)??))
             }
         }
     }
 
-    /// The database id (the one that the target must belong to) and the connection of the copy.
-    async fn source_connection(&self) -> Result<(rusqlite::Connection, String), BackupError> {
-        let (database, file) = (self.database.clone(), database_file(&self.data.join("db")));
+    /// The id of the database (the one that the target must belong to), 16 hex characters.
+    async fn database_id(&self) -> Result<String, BackupError> {
+        let database = self.database.clone();
         tokio::task::spawn_blocking(move || {
-            let id = database.database_id().map_err(|_| BackupError::Sqlite(rusqlite::ffi::SQLITE_ERROR))?;
-            Ok((open_source(&file)?, format!("{id:016x}")))
+            database.database_id().map(|id| format!("{id:016x}")).map_err(|_| BackupError::Sqlite(rusqlite::ffi::SQLITE_ERROR))
         })
         .await
         .map_err(|_| BackupError::Internal)?
     }
 
+    /// The connection of the copy (its own, read only).
+    async fn source_connection(&self) -> Result<rusqlite::Connection, BackupError> {
+        let file = database_file(&self.data.join("db"));
+        tokio::task::spawn_blocking(move || open_source(&file)).await.map_err(|_| BackupError::Internal)?
+    }
+
     async fn run_locked(&self, kind: Kind) -> Result<Value, BackupError> {
         let opened = self.open_target().await?;
         let target = opened.target();
-        let (connection, database_id) = self.source_connection().await?;
+        let database_id = self.database_id().await?;
+        let connection = self.source_connection().await?;
         let source = SetSource {
             database: connection,
             files: Some(&self.files),
@@ -245,7 +278,7 @@ impl BackupService {
     async fn list_locked(&self) -> Result<Value, BackupError> {
         let opened = self.open_target().await?;
         let target = opened.target();
-        let (_, database_id) = self.source_connection().await?;
+        let database_id = self.database_id().await?;
         // A read of a target that another database owns shows nothing of it.
         if target.get_owner().await?.is_some_and(|owner| owner != database_id) {
             return Err(BackupError::OtherOwner);
@@ -339,29 +372,34 @@ fn probe(target: &S3Target, config: &S3Config) -> anyhow::Result<()> {
     }
 }
 
-/// The task of the schedule. `end` sets the cancel flag, aborts the task and waits for it; a set that was cut has no seal,
-/// so no list shows it and the next prune deletes it.
+/// The stop of the backups, and the task of the schedule. `end` sets the stop flag (never reset), aborts the schedule task,
+/// and then waits for the mutex of the sets: a set that runs (of the schedule or of the socket) ends first, cut at its next
+/// step or blob, so no set writes when the database closes and the lock of the data directory is let go. A set that was
+/// cut has no seal, so no list shows it and the next prune deletes it.
 pub struct BackupGuard {
     handle: Option<tokio::task::JoinHandle<()>>,
-    cancel: Arc<AtomicBool>,
+    service: Arc<BackupService>,
 }
 
 impl BackupGuard {
-    /// Ends the task: the copy of the database stops within one step, and the task is aborted and joined.
+    /// Ends the backups: no set starts after this call, and it returns when the set that runs has ended.
     pub async fn end(mut self) {
-        self.cancel.store(true, Ordering::SeqCst);
+        self.service.cancel.store(true, Ordering::SeqCst);
         if let Some(handle) = self.handle.take() {
             handle.abort();
-            // An aborted task gives a cancelled join; a task that panicked is already logged by its panic hook.
+            // An aborted task gives a cancelled join; the set that it ran is a task of its own (see `run_now`).
             let _ = handle.await;
         }
+        // The guard of a set lives in the task of the set, which also owns its blocking copy.
+        drop(self.service.run.lock().await);
     }
 }
 
 impl Drop for BackupGuard {
     fn drop(&mut self) {
+        // An exit of the start, with no `end`: no set starts, and the schedule stops.
+        self.service.cancel.store(true, Ordering::SeqCst);
         if let Some(handle) = &self.handle {
-            self.cancel.store(true, Ordering::SeqCst);
             handle.abort();
         }
     }
@@ -371,14 +409,17 @@ impl Drop for BackupGuard {
 /// service has no schedule. A time that passed while the server was stopped is not made up. The next time is computed
 /// after each set, so a set that runs longer than the interval skips the times inside it.
 pub fn start_schedule(service: &Arc<BackupService>, clock: Arc<dyn Clock>) -> BackupGuard {
-    let cancel = service.cancel.clone();
     if service.schedule.is_none() {
-        return BackupGuard { handle: None, cancel };
+        return BackupGuard { handle: None, service: service.clone() };
     }
-    let service = service.clone();
+    let task_service = service.clone();
     let handle = tokio::spawn(async move {
+        let service = task_service;
         while let Some(at) = service.schedule.as_ref().and_then(|spec| spec.next_after(clock.now_ms())) {
-            clock.sleep_until(at).await;
+            // A wait can end before its time (the contract of `Clock::sleep_until`: the wall clock can step back).
+            while clock.now_ms() < at {
+                clock.sleep_until(at).await;
+            }
             if let Err(error) = service.run_now(Kind::Scheduled).await
                 && error.code == "backup_running"
             {
@@ -386,7 +427,7 @@ pub fn start_schedule(service: &Arc<BackupService>, clock: Arc<dyn Clock>) -> Ba
             }
         }
     });
-    BackupGuard { handle: Some(handle), cancel }
+    BackupGuard { handle: Some(handle), service: service.clone() }
 }
 
 /// The control ops `backup.now` and `backup.list`.

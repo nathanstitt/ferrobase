@@ -157,21 +157,42 @@ fn resolve_schedule(layers: &Layers, registry: &Registry) -> anyhow::Result<Opti
 fn resolve_dir(layers: &Layers, registry: &Registry, data: &Path) -> anyhow::Result<PathBuf> {
     let Some((text, source)) = scalar(layers, registry, "backup.dir")? else { return Ok(BackupSettings::default_dir(data)) };
     let dir = PathBuf::from(&text);
+    checked_dir(&dir, data).map_err(|why| refusal("backup.dir", &source, why))?;
+    Ok(dir)
+}
+
+/// The places of the data directory that hold live data or the other backup roots: a target below one of them would hold
+/// itself, or would be pruned by another backup.
+const LIVE_PLACES: [&[&str]; 6] = [&["db"], &["files"], &["restore"], &["replaced"], &["backups", "pre-migration"], &["backups", "work"]];
+
+/// The rule of `backup.dir`, for the check of the settings and again at each run (a link can appear later). It gives the
+/// canonical path that was checked: the caller must open that path, not the raw text, so the checked path is the used path.
+///
+/// # Errors
+/// The rule that the path breaks, as a text for a message (it holds no value).
+pub fn checked_dir(dir: &Path, data: &Path) -> Result<PathBuf, &'static str> {
     if !dir.is_absolute() {
-        return Err(refusal("backup.dir", &source, "must be an absolute path"));
+        return Err("must be an absolute path");
+    }
+    // The kernel resolves a `..` after a link, and a fold of the text does not: a path with one is refused.
+    if dir.components().any(|part| matches!(part, Component::ParentDir)) {
+        return Err("must not hold a `..` part");
     }
     let data_dir = resolved(&std::path::absolute(data).unwrap_or_else(|_| data.to_path_buf()));
-    let real_dir = resolved(&dir);
+    let real_dir = resolved(dir);
     if real_dir == data_dir {
-        return Err(refusal("backup.dir", &source, "must not be the data directory"));
+        return Err("must not be the data directory");
     }
     if data_dir.starts_with(&real_dir) {
-        return Err(refusal("backup.dir", &source, "must not be a parent of the data directory: a set would hold itself"));
+        return Err("must not be a parent of the data directory: a set would hold itself");
     }
-    if ["db", "files", "restore", "replaced"].iter().any(|live| real_dir.starts_with(data_dir.join(live))) {
-        return Err(refusal("backup.dir", &source, "must not be below the db, files, restore or replaced directory of the data directory"));
+    let inside = |place: &&[&str]| real_dir.starts_with(place.iter().fold(data_dir.clone(), |path, part| path.join(part)));
+    if LIVE_PLACES.iter().any(inside) {
+        return Err(
+            "must not be below the db, files, restore or replaced directory of the data directory, or backups/pre-migration or backups/work",
+        );
     }
-    Ok(dir)
+    Ok(real_dir)
 }
 
 /// `path` as the disk has it: the `.` and `..` parts folded, and the part that exists made canonical (a link is followed).

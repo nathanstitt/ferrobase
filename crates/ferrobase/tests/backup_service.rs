@@ -41,6 +41,8 @@ const HANG_GUARD: Duration = Duration::from_secs(60);
 const AT_MS: i64 = 1_765_681_200_000;
 const DAY_MS: i64 = 86_400_000;
 const SCHEDULE: &str = "0 3 * * *";
+/// The waits of the timers of an auth service on its clock.
+const AUTH_TIMERS: usize = 3;
 
 async fn guarded<T>(future: impl Future<Output = T>) -> T {
     tokio::time::timeout(HANG_GUARD, future).await.expect("the wait of the test passed HANG_GUARD")
@@ -127,6 +129,11 @@ impl BlobStore for HeldStore {
     }
 }
 
+fn private_subdir(path: &Path) {
+    std::fs::create_dir_all(path).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+}
+
 fn private_dir() -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
     std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -161,6 +168,8 @@ struct Scene {
 impl Scene {
     async fn new(schedule: Option<&str>, keep: usize) -> Scene {
         let auth = TestAuth::start(SettingsPatch::default()).await;
+        // The three timers of `Auth::open` wait on the clock; the count of the other waits is stable from here on.
+        guarded(auth.clock().sleeping(AUTH_TIMERS)).await;
         let root = auth.data_dir().join("files");
         let files = Files::open(&root, auth.database().clone(), Arc::new(Key), limits(), "https://a.example".into()).unwrap();
         let held = HeldStore::at(&root);
@@ -185,6 +194,20 @@ impl Scene {
         drop(sender);
         let put = PutFile { owner: None, name: "a.txt", claimed_type: Some("text/plain") };
         self.files.put(put, receiver).await.unwrap()
+    }
+
+    /// A new service on the same target: the next start of the server.
+    fn reopen(&self) -> Arc<BackupService> {
+        BackupService::open(
+            &settings(None, &self.target.path().join("sets"), 7),
+            self.auth.data_dir(),
+            self.auth.database().clone(),
+            self.files.clone(),
+            self.auth.auth(),
+            &no_env(),
+            "6".to_string(),
+        )
+        .unwrap()
     }
 
     fn target_sets(&self) -> PathBuf {
@@ -306,27 +329,163 @@ async fn keep_n() {
     assert_eq!(scene.list().await.len(), 2);
 }
 
-/// S5: the stop ends a set that runs; it has no seal and the next run deletes it.
+/// Lets each task that is ready run (the runtime of a test has one thread).
+async fn let_tasks_run() {
+    for _ in 0..20 {
+        tokio::task::yield_now().await;
+    }
+}
+
+/// S5: the stop waits for the set that the schedule runs, and the set is cut at its next blob: it has no seal. A set after
+/// the stop is refused. The next service (a next start) deletes the leftover.
 #[tokio::test]
 async fn the_stop_ends_a_set() {
     let scene = Scene::new(Some(SCHEDULE), 7).await;
     scene.upload(b"first file").await;
+    scene.upload(b"second file").await;
     let (guard, _) = scene.schedule().await;
     scene.held.hold_next_open();
     scene.auth.clock().set(AT_MS);
     scene.held.open_reached().await;
-    guarded(guard.end()).await;
+    let end = tokio::spawn(guard.end());
+    let_tasks_run().await;
+    assert!(!end.is_finished(), "the stop waits for the set that runs");
     scene.held.release();
+    guarded(end).await.unwrap();
     let left = scene.sets_on_disk();
     assert_eq!(left.len(), 1, "the set that was cut is on the disk: {left:?}");
     assert!(!left[0].1, "it has no seal: {left:?}");
     assert!(scene.list().await.is_empty(), "no list shows it");
-    let answer = scene.service.run_now(Kind::Manual).await.unwrap();
+    let refused = scene.service.run_now(Kind::Manual).await.unwrap_err();
+    assert_eq!(refused.code, "stopping");
+    let next = scene.reopen();
+    let answer = next.run_now(Kind::Manual).await.unwrap();
     assert_eq!(answer["pruned"], 1, "the next run deletes the leftover: {answer}");
     let after = scene.sets_on_disk();
     assert_eq!(after.len(), 1, "{after:?}");
     assert!(after[0].1);
     assert_ne!(after[0].0, left[0].0);
+}
+
+/// A set that the socket started (`run_now`) is waited for by the stop too, and a `backup.now` after the stop is refused.
+#[tokio::test]
+async fn the_stop_waits_for_a_socket_set() {
+    let scene = Scene::new(None, 7).await;
+    scene.upload(b"first file").await;
+    scene.upload(b"second file").await;
+    let clock: Arc<dyn ferrobase_data::Clock> = Arc::new(scene.auth.clock().clone());
+    let guard = start_schedule(&scene.service, clock);
+    scene.held.hold_next_open();
+    let service = scene.service.clone();
+    let socket = tokio::spawn(async move { BackupOps(service).run(&socket_actor(), "backup.now", json!({})).await });
+    scene.held.open_reached().await;
+    let end = tokio::spawn(guard.end());
+    let_tasks_run().await;
+    assert!(!end.is_finished(), "the stop waits for the set of the socket");
+    scene.held.release();
+    guarded(end).await.unwrap();
+    let cut = guarded(socket).await.unwrap().unwrap_err();
+    assert_eq!(cut.code, "backup_failed");
+    assert!(scene.sets_on_disk().iter().all(|(_, sealed)| !sealed), "no sealed set");
+    let late = BackupOps(scene.service.clone()).run(&socket_actor(), "backup.now", json!({})).await.unwrap_err();
+    assert_eq!(late.code, "stopping", "a backup.now after the stop");
+}
+
+fn socket_actor() -> ferrobase_auth::Actor {
+    ferrobase_auth::Actor::Cli { uid: control::own_uid() }
+}
+
+/// A clock whose first wait ends at once, before its time (the contract of `Clock::sleep_until` lets a wait wake early).
+struct EarlyWake {
+    inner: ferrobase_sync::test_support::TestClock,
+    early: AtomicBool,
+    /// One permit for each wait that really waits.
+    waited: Notify,
+}
+
+impl ferrobase_data::Clock for EarlyWake {
+    fn now_ms(&self) -> i64 {
+        self.inner.now_ms()
+    }
+
+    fn sleep_until(&self, at_ms: i64) -> std::pin::Pin<Box<dyn Future<Output = ()> + Send>> {
+        if self.early.swap(false, Ordering::SeqCst) {
+            return Box::pin(async {});
+        }
+        self.waited.notify_one();
+        self.inner.sleep_until(at_ms)
+    }
+}
+
+/// The schedule reads the clock again after a wait: an early wake makes no set, and the time makes exactly one.
+#[tokio::test]
+async fn an_early_wake_makes_no_set() {
+    let scene = Scene::new(Some(SCHEDULE), 7).await;
+    scene.upload(b"first file").await;
+    let clock = scene.auth.clock().clone();
+    clock.set(AT_MS - 60_000);
+    let mut runs = scene.service.runs();
+    let early = Arc::new(EarlyWake { inner: clock.clone(), early: AtomicBool::new(true), waited: Notify::new() });
+    let guard = start_schedule(&scene.service, early.clone());
+    // The task waits again after the early wake: a set before this point would show in the count.
+    guarded(early.waited.notified()).await;
+    assert_eq!(*runs.borrow(), 0, "an early wake makes no set");
+    clock.set(AT_MS);
+    guarded(runs.wait_for(|count| *count == 1)).await.unwrap();
+    guarded(early.waited.notified()).await;
+    assert_eq!(*runs.borrow(), 1, "one set for the time");
+    guard.end().await;
+}
+
+/// The rule of `backup.dir` holds at each run: a directory that became a link into the live data is refused, and nothing
+/// is written there.
+#[tokio::test]
+async fn a_dir_that_became_a_link_is_refused_at_the_run() {
+    let scene = Scene::new(None, 7).await;
+    // `<link>/sets`: the link is a parent of the directory, so the check of the root of the target does not see it.
+    let link = scene.target.path().join("link");
+    let elsewhere = scene.target.path().join("elsewhere");
+    private_subdir(&elsewhere);
+    std::os::unix::fs::symlink(&elsewhere, &link).unwrap();
+    let service = BackupService::open(
+        &settings(None, &link.join("sets"), 7),
+        scene.auth.data_dir(),
+        scene.auth.database().clone(),
+        scene.files.clone(),
+        scene.auth.auth(),
+        &no_env(),
+        "6".to_string(),
+    )
+    .unwrap();
+    service.run_now(Kind::Manual).await.unwrap();
+    assert!(elsewhere.join("sets").is_dir(), "the twin: the set goes where the link led at the start");
+    let db = scene.auth.data_dir().join("db");
+    std::fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink(&db, &link).unwrap();
+    let refused = service.run_now(Kind::Manual).await.unwrap_err();
+    assert_eq!(refused.code, "backup_failed");
+    assert!(!db.join("sets").exists() && !db.join("lock").exists(), "nothing was written in the live db directory");
+}
+
+/// `backup.list` of an S3 target works while a set runs (it reads sealed sets only).
+#[tokio::test]
+async fn an_s3_list_works_while_a_set_runs() {
+    ferrobase_testlog::keep_call_sites_open();
+    let log = Capturing::start();
+    let scene = Scene::new(None, 7).await;
+    scene.upload(b"first file").await;
+    let server = S3Server::start(Arc::new(scene.auth.clock().clone()), BUCKET, REGION, ACCESS_KEY, S3_SECRET).await;
+    let key_text = data_encoding::BASE64URL_NOPAD.encode(&[9_u8; 32]);
+    let service = open_s3(&scene, &server, env_with_key(&key_text), &log).await.unwrap();
+    let hold = server.hold("PUT");
+    let running = service.clone();
+    let run = tokio::spawn(async move { running.run_now(Kind::Manual).await });
+    guarded(hold.reached()).await;
+    let listed = service.list().await.expect("a list while a set runs");
+    assert_eq!(listed["sets"].as_array().unwrap().len(), 0, "the set that runs is not sealed: {listed}");
+    hold.release();
+    guarded(run).await.unwrap().unwrap();
+    assert_eq!(service.list().await.unwrap()["sets"].as_array().unwrap().len(), 1);
 }
 
 /// S6: a failed set is one `error` line with the event, the kind and the code, and the next time runs again.

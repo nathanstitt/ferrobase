@@ -681,7 +681,11 @@ async fn serve_stops_in_order_with_a_failure_status_when_the_kept_runtimes_are_f
     let (app_dir, data_dir, woken) = (app.path().to_path_buf(), data.path().to_path_buf(), kept.clone());
     let server = tokio::spawn(async move {
         let flags = vec![("http.publicUrl".to_string(), PUBLIC_URL.to_string())];
-        let settings = ferrobase::Settings { auth: ferrobase::AuthStart { flags, ..Default::default() }, ..ferrobase::Settings::default() };
+        let settings = ferrobase::Settings {
+            auth: ferrobase::AuthStart { flags, ..Default::default() },
+            backup: backup_in(&data_dir),
+            ..ferrobase::Settings::default()
+        };
         let serve = ferrobase::Serve {
             app_dir: &app_dir,
             data: &data_dir,
@@ -1432,7 +1436,7 @@ async fn serve_reads_the_layers_one_time_and_auth_takes_them() {
     let auth = ferrobase::AuthStart { flags, ..Default::default() };
     let layers = ferrobase::serve_settings::layers(data.path(), Some(app.path()), None, &auth).unwrap();
     write_env_file(&path, "this is {{ not toml", 0o600);
-    let settings = ferrobase::Settings { auth, layers: Some(layers), ..ferrobase::Settings::default() };
+    let settings = ferrobase::Settings { auth, layers: Some(layers), backup: backup_in(data.path()), ..ferrobase::Settings::default() };
     let (sent, ready) = tokio::sync::oneshot::channel::<()>();
     let (stop_sender, stop_receiver) = tokio::sync::oneshot::channel::<()>();
     let (app_dir, data_dir) = (app.path().to_path_buf(), data.path().to_path_buf());
@@ -1491,6 +1495,16 @@ fn s5_serve_reads_the_configuration_file() {
     assert!(output.stdout.is_empty(), "no ready line: {}", String::from_utf8_lossy(&output.stdout));
     write_env_file(&path, "[http]\nport = 0\n", 0o600);
     let _server = start_command(&mut serve_without_port(data.path()));
+}
+
+/// The backup settings with the default directory of `data` (`Settings::default` has no data directory to resolve).
+fn backup_in(data: &Path) -> ferrobase::backup_settings::BackupSettings {
+    ferrobase::backup_settings::BackupSettings {
+        target: ferrobase::backup_settings::BackupTargetChoice::Local {
+            dir: ferrobase::backup_settings::BackupSettings::default_dir(data),
+        },
+        ..Default::default()
+    }
 }
 
 fn write_env_file(path: &Path, text: &str, mode: u32) {

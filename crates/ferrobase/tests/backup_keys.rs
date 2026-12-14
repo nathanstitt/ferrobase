@@ -59,6 +59,14 @@ fn each_rule() {
         ("[backup]\ntarget = \"mk-g2-ftp\"\n".into(), "backup.target"),
         ("[backup]\ndir = \"mk-g2-rel/x\"\n".into(), "backup.dir"),
         (below("db/x"), "backup.dir"),
+        // A `..` is refused, also when the folded path would be fine: the kernel resolves it after a link.
+        (below("sub/../db/y"), "backup.dir"),
+        (below("sub/../ok"), "backup.dir"),
+        // The roots of the pre-migration sets and of the work files.
+        (below("backups/pre-migration"), "backup.dir"),
+        (below("backups/pre-migration/x"), "backup.dir"),
+        (below("backups/work"), "backup.dir"),
+        (below("backups/work/x"), "backup.dir"),
         (below("db"), "backup.dir"),
         (below("files/x"), "backup.dir"),
         (below(""), "backup.dir"),

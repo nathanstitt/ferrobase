@@ -1444,7 +1444,9 @@ async fn start(
                 auth_inputs.env(),
                 version.clone(),
             )?;
-            auth.set_extra_ops(Arc::new(backup_service::BackupOps(service.clone())));
+            if !auth.set_extra_ops(Arc::new(backup_service::BackupOps(service.clone()))) {
+                bail!("the control ops of the backups could not be set: another part of the server holds the hook of the extra ops");
+            }
             Some(backup_service::start_schedule(&service, database.clock()))
         }
         false => None,

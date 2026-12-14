@@ -265,6 +265,8 @@ fn a_failed_set_stops_the_start_before_the_migration() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(output.status.code(), Some(1), "{stderr}");
     assert!(stderr.contains("backup_failed"), "{stderr}");
+    assert!(stderr.contains("the set before the migrations failed; no migration ran"), "{stderr}");
+    assert!(!stderr.contains("the migrations of the database"), "no clause says that migrations failed: {stderr}");
     assert!(!has_table(&live_db(data.path()), "mk_p"), "no migration statement ran");
     assert!(!ledger_has(&live_db(data.path()), "0006_p.sql"));
     assert!(sealed_sets(data.path()).is_empty());

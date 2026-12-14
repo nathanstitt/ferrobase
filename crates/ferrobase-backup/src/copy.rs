@@ -200,7 +200,9 @@ fn read_database_id(target: &Connection) -> Result<String, BackupError> {
     Ok(format!("{:016x}", value.cast_unsigned()))
 }
 
-/// Makes the file durable, then reads it once for its length and SHA-256.
+/// Makes the file durable, then reads it once for its length and SHA-256. The data of the file is synced, but not its
+/// directory entry: the work copy is not durable by itself. It counts only after `put_set_file` has stored it (that call
+/// syncs its own copy and its directory), and a work file that a crash leaves is removed at the next open of the target.
 fn seal_file(path: &Path) -> Result<(u64, String), BackupError> {
     let mut file = std::fs::File::open(path)?;
     file.sync_all()?;

@@ -736,6 +736,14 @@ fn pre_migration_set(
     })
 }
 
+/// Why the step on the writer before the shape check stopped.
+enum BeforeStart {
+    /// The set before the migrations failed; no migration ran.
+    Set(anyhow::Error),
+    /// A migration or a data step failed.
+    Migrate(anyhow::Error),
+}
+
 /// The steps of [`finish_backend`] on the database: migrate, make the private tables and the triggers of auth and set
 /// its guard (`ferrobase_auth::schema::install`, spec 5.2 and 5.5 of 1c), compare (with the auth triggers skipped), read
 /// the ledger, the schema version and the `seq`.
@@ -761,20 +769,27 @@ fn after_open(
         }
         None => None,
     };
-    database
-        .with_writer(move |conn| {
+    let stopped = database
+        .with_writer(move |conn| -> Result<(), BeforeStart> {
             // A synchronous step on the writer, before the first statement of a migration and under the data-directory
             // lock of this start (never `spawn_blocking`: a signal would drop the lock while a thread still writes).
             if let Some((pre, now_ms, database_id)) = &pre_migration {
-                pre_migration_set(conn, &migrations, pre, *now_ms, database_id)?;
+                pre_migration_set(conn, &migrations, pre, *now_ms, database_id).map_err(BeforeStart::Set)?;
             }
             // The database id changes inside the migration transaction when a data step ran (`ferrobase_migrate`).
-            up_with(conn, &migrations, &mut steps).map_err(anyhow::Error::from)
+            up_with(conn, &migrations, &mut steps).map(drop).map_err(|error| BeforeStart::Migrate(anyhow::Error::from(error)))
         })
         .context("the migrations did not run")
-        .map_err(StartFailure::Unchanged)?
-        .with_context(|| format!("the migrations of the database in {} failed", db_dir.display()))
         .map_err(StartFailure::Unchanged)?;
+    match stopped {
+        Ok(()) => {}
+        // No migration ran: the text of the set error says so, and no clause says that migrations failed.
+        Err(BeforeStart::Set(error)) => return Err(StartFailure::Unchanged(error)),
+        Err(BeforeStart::Migrate(error)) => {
+            let error = error.context(format!("the migrations of the database in {} failed", db_dir.display()));
+            return Err(StartFailure::Unchanged(error));
+        }
+    }
     // The private tables and the triggers of auth, made again when a rebuild of `users` dropped them (spec 5.2 of 1c),
     // and the guard of the writer and the readers (spec 5.5): before the shape check, which skips exactly these triggers.
     ferrobase_auth::schema::install(database).map_err(|error| StartFailure::After(anyhow::anyhow!(error.message)))?;
