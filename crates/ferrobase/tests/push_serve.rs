@@ -141,11 +141,13 @@ fn capture_on_a_public_host_warns() {
     }
 }
 
-/// V3: the transport `send` warns at the start when no service is set up, and when the keys of Apple are set and the secret
-/// is not; it opens no capture file. The twin: a service account in the env is a service, so no warning of that kind.
+/// V3: the transport `send` warns at the start for each platform with no secret: iOS when the keys of Apple are not set, or
+/// are set and the secret is not; Android when the service account is not set. It opens no capture file. The twin: a
+/// platform that has all it needs gets no warning.
 #[test]
 fn the_send_transport_warns_at_the_start_about_a_missing_service() {
-    let nothing = "push.transport is send and no push service is set up";
+    let ios_off = "the keys of APNs are not set: each iOS push fails";
+    let android_off = "the secret push.fcm.serviceAccount is not set: each Android push fails";
     let no_key = "the secret push.apns.key is not";
     let run = |env: &[(&str, &str)]| {
         let data = tempfile::Builder::new().permissions(std::fs::Permissions::from_mode(0o700)).tempdir().unwrap();
@@ -159,21 +161,20 @@ fn the_send_transport_warns_at_the_start_about_a_missing_service() {
         assert!(!data.path().join("captured-push.jsonl").exists(), "the send transport opens no capture file");
         log
     };
+    let apns = [
+        ("FERROBASE_PUSH_APNS_TEAM_ID", "TEAM123456"),
+        ("FERROBASE_PUSH_APNS_KEY_ID", "KEY1234567"),
+        ("FERROBASE_PUSH_APNS_TOPIC", "org.example.app"),
+    ];
+    let with = |more: &[(&'static str, &'static str)]| [&apns[..], more].concat();
     let log = run(&[]);
-    assert!(log.contains(nothing) && !log.contains(no_key), "{log}");
+    assert!(log.contains(ios_off) && log.contains(android_off) && !log.contains(no_key), "{log}");
     let log = run(&[("FERROBASE_PUSH_FCM_SERVICE_ACCOUNT", "an account")]);
-    assert!(!log.contains(nothing) && !log.contains(no_key), "{log}");
-    let log = run(&[
-        ("FERROBASE_PUSH_APNS_TEAM_ID", "TEAM123456"),
-        ("FERROBASE_PUSH_APNS_KEY_ID", "KEY1234567"),
-        ("FERROBASE_PUSH_APNS_TOPIC", "org.example.app"),
-    ]);
-    assert!(log.contains(no_key) && !log.contains(nothing), "{log}");
-    let log = run(&[
-        ("FERROBASE_PUSH_APNS_TEAM_ID", "TEAM123456"),
-        ("FERROBASE_PUSH_APNS_KEY_ID", "KEY1234567"),
-        ("FERROBASE_PUSH_APNS_TOPIC", "org.example.app"),
-        ("FERROBASE_PUSH_APNS_KEY", "a key"),
-    ]);
-    assert!(!log.contains(no_key) && !log.contains(nothing), "{log}");
+    assert!(log.contains(ios_off) && !log.contains(android_off) && !log.contains(no_key), "{log}");
+    let log = run(&with(&[]));
+    assert!(log.contains(no_key) && log.contains(android_off) && !log.contains(ios_off), "{log}");
+    let log = run(&with(&[("FERROBASE_PUSH_APNS_KEY", "a key")]));
+    assert!(!log.contains(no_key) && !log.contains(ios_off) && log.contains(android_off), "{log}");
+    let log = run(&with(&[("FERROBASE_PUSH_APNS_KEY", "a key"), ("FERROBASE_PUSH_FCM_SERVICE_ACCOUNT", "an account")]));
+    assert!(!log.contains(no_key) && !log.contains(ios_off) && !log.contains(android_off), "{log}");
 }

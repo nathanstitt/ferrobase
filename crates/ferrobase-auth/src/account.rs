@@ -404,6 +404,8 @@ impl Auth {
                 }
                 // The user's pending steps end too (spec 19.1, 29a; review 10, item 7).
                 tx.execute("DELETE FROM _pending WHERE user = ?1", [user.as_str()])?;
+                // A phone that a thief registered must not keep the user's pushes after "sign out everywhere".
+                tx.execute("DELETE FROM _push_devices WHERE user = ?1", [user.as_str()])?;
                 // Each open mail token goes too (review 22, item 1): an email change of a thief must not outlive R5.
                 mail_tokens::revoke_all(tx, user.as_str())?;
                 let mut revoked = Vec::new();
@@ -676,6 +678,8 @@ impl Auth {
                         }
                         set_password_in(tx, &user, &phc, now)?;
                         mail_tokens::revoke_all(tx, &user)?;
+                        // As in R5: a phone that a thief registered must not outlive the take-back of the account.
+                        tx.execute("DELETE FROM _push_devices WHERE user = ?1", [&user])?;
                         let ended = service.end_all_in(tx, &UserId::from(user.clone()), "password_reset", now)?;
                         let fields = EventFields {
                             at: now,

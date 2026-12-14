@@ -2290,7 +2290,7 @@ By default the server sends nothing. `push.transport` is `capture`, and each pus
 
 ### The keys `push.*`
 
-Each key is a deployment value (see "Configuration"), and has no flag. The env name of a key is `FERROBASE_PUSH_` and the key in capital letters, with `_` for each dot and each capital letter of a word (`push.fcm.serviceAccount` is `FERROBASE_PUSH_FCM_SERVICE_ACCOUNT`).
+Each key but the two secrets is a deployment value (see "Configuration"), and has no flag. `push.apns.key` and `push.fcm.serviceAccount` are secrets (see below). The env name of a key is `FERROBASE_PUSH_` and the key in capital letters, with `_` for each dot and each capital letter of a word (`push.fcm.serviceAccount` is `FERROBASE_PUSH_FCM_SERVICE_ACCOUNT`).
 
 | Key | Default | Range | Meaning |
 |---|---|---|---|
@@ -2319,7 +2319,7 @@ ferrobase config secret set push.apns.key --value-file AuthKey_FGHIJ67890.p8 --d
 ferrobase config secret set push.fcm.serviceAccount --value-file service-account.json --data /var/lib/ferrobase --public-url https://app.example
 ```
 
-A new secret has effect at the next send, with no restart. A platform with no secret fails each of its devices with `not_configured`; `serve` writes a warning for it at the start. The other keys change at a restart. The FCM private key must be an RSA key of 2048 bits or more.
+A new secret has effect at the next send, with no restart. A platform with no secret fails each of its devices with `not_configured`; with `push.transport` set to `send`, `serve` writes one warning at each start for each platform that lacks what it needs (the three keys of APNs or the secret `push.apns.key` for iOS, the secret `push.fcm.serviceAccount` for Android). A key or an account that is missing or not valid is read once for each change of the secret, not once for each device. A new APNs provider token is made only when `push.apns.key` changes, or after 50 minutes. The other keys change at a restart. The FCM private key must be an RSA key of 2048 bits or more.
 
 ### The routes of devices
 
@@ -2340,6 +2340,7 @@ curl -X DELETE https://app.example/api/push/devices/$ID -H "Authorization: Beare
 - `DELETE` of the row of another user and of an unknown id both give 404 `not_found`.
 - An impersonation session may `GET` only. `POST` and `DELETE` give 403 `not_allowed`: the phone of the actor must never take the pushes of the user.
 - A user who is disabled gets no push. The rows stay, and an enable brings the devices back.
+- A sign-out everywhere (`signOutAll`), the sign-out of a user by a manager and a password reset delete all the devices of the user, so a phone that an intruder registered gets no more pushes. The user registers its own phones again after the next sign-in. A password change by the user does not delete them.
 - Other errors: 400 `invalid_request` (a bad body), 401 `invalid_token`, 403 `insufficient_scope`.
 
 The client has the helper `auth.push` (`@ferrobase/client/auth`):
@@ -2366,7 +2367,7 @@ export async function newMessage(userId: string, preview: string): Promise<void>
 ```
 
 - The options are exactly one of `users` (1 to 100 user ids) or `devices` (1 to 500 device ids), and the message: `title`, `body`, `data`, `badge`, `sound`, `collapseKey` and `ttlSeconds`. Any other option is `invalid_request`.
-- The answer is `{ sent, failed, disabled }`. The three numbers add up to the devices tried. A device that is already disabled, a user that is disabled or does not exist, and an unknown device id add no device and count nothing.
+- The answer is `{ sent, failed, disabled }`. `disabled` counts the devices that this call disabled: a device that a service called invalid but that registered again during the send is kept and is not counted, and nor is a device whose disable could not be written. So the three numbers add up to the devices tried only when each disable was written. A device that is already disabled, a user that is disabled or does not exist, and an unknown device id add no device and count nothing.
 - A device that APNs calls `410` or `BadDeviceToken`, or that FCM calls `UNREGISTERED`, is disabled in the same call, with the reason `unregistered` or `bad_token`. A disabled row stays until the app registers the token again or removes it. A registration that comes during the send is not undone.
 - A message with no title, no body, no data and no badge is refused. A message with no title, body, badge and sound is a background push (APNs `content-available`, priority 5; an FCM data message).
 - The message limits: `title` 0 to 256 bytes with no control character (and no bidi control); `body` 0 to 2 048 bytes; `data` at most 64 pairs of text to text, with a key of `A-Za-z0-9_.-` up to 64 characters that does not start with a digit, is not `aps`, `from`, `notification`, `message_type` or `collapse_key`, and does not start with `google` or `gcm`; `badge` 0 to 99 999; `sound` 1 to 64 characters; `collapseKey` 1 to 64 printable ASCII bytes; `ttlSeconds` 0 to 2 419 200. The APNs body and the FCM message must each be at most 4 096 bytes, for each call, whatever the platforms of its devices. An app that sends more data sends an id and lets the app fetch the rest.

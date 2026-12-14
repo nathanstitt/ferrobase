@@ -316,6 +316,28 @@ async fn a_deleted_user_loses_the_devices() {
     assert_eq!((rows_of(&auth, &a.id), rows_of(&auth, &b.id)), (0, 1));
 }
 
+/// A sign-out everywhere (R5) and the sign-out of a user by a manager (R47) delete the devices of the user in the same
+/// transaction: a phone that an intruder registered gets no more titles. Another user keeps its devices.
+#[tokio::test]
+async fn signing_out_everywhere_deletes_the_devices() {
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    let (a, b, c) = (auth.make_user("member").await, auth.make_user("member").await, auth.make_user("member").await);
+    for (number, user) in [&a, &b, &c].into_iter().enumerate() {
+        auth.auth().push_device_register(&user.id, android(&format!("tok-{number}")), None).expect("a device");
+        auth.auth().push_device_register(&user.id, ios(&format!("{number:064x}"), "production"), None).expect("a device");
+    }
+    assert_eq!((rows_of(&auth, &a.id), rows_of(&auth, &b.id), rows_of(&auth, &c.id)), (2, 2, 2));
+
+    let signed = auth.sign_in(&a).await;
+    let out = auth.http().with_bearer(&signed.access_token).post("/api/auth/sign-out-all", &serde_json::json!({})).await;
+    assert_eq!(out.status, 204, "{out:?}");
+    assert_eq!((rows_of(&auth, &a.id), rows_of(&auth, &b.id), rows_of(&auth, &c.id)), (0, 2, 2));
+
+    let cli = ferrobase_auth::Actor::Cli { uid: ferrobase_auth::control::own_uid() };
+    ferrobase_auth::ops::user_end_sessions(auth.auth(), &cli, &b.id).expect("a manager signs the user out");
+    assert_eq!((rows_of(&auth, &b.id), rows_of(&auth, &c.id)), (0, 2));
+}
+
 /// The hand-written `Debug` of the input and the rows holds no token.
 #[tokio::test]
 async fn debug_texts_hold_no_token() {

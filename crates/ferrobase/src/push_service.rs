@@ -369,13 +369,17 @@ pub fn warn_at_start(settings: &PushSettings, public_host: &str, auth: &Auth) {
         }
         PushTransport::Send => {
             let apns_set = settings.apns.is_some();
-            if apns_set && !secret_is_set(auth, APNS_KEY) {
+            if !apns_set {
+                tracing::warn!("push.transport is send and the keys of APNs are not set: each iOS push fails until they are set");
+            } else if !secret_is_set(auth, APNS_KEY) {
                 tracing::warn!(
                     "push.apns.teamId, push.apns.keyId and push.apns.topic are set and the secret push.apns.key is not: each iOS push fails until the secret is set"
                 );
             }
-            if !apns_set && !secret_is_set(auth, FCM_ACCOUNT) {
-                tracing::warn!("push.transport is send and no push service is set up");
+            if !secret_is_set(auth, FCM_ACCOUNT) {
+                tracing::warn!(
+                    "push.transport is send and the secret push.fcm.serviceAccount is not set: each Android push fails until the secret is set"
+                );
             }
         }
     }

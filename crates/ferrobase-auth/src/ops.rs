@@ -690,6 +690,8 @@ pub(crate) fn user_end_sessions_from(auth: &Auth, actor: &Actor, id: &str, sourc
             let ended = service.end_all_in(tx, &ferrobase_data::UserId::from(id.clone()), "sign_out_all", now)?;
             // Each open mail token goes, as in R5 (review 23, item 1).
             crate::mail_tokens::revoke_all(tx, &id)?;
+            // As in R5: the push devices of the user go with its sessions.
+            tx.execute("DELETE FROM _push_devices WHERE user = ?1", [&id])?;
             note_from(tx, "sign_out.all", Some(&id), &actor, now, json!({"apiTokens": false}), &source)?;
             Ok(ended)
         })
