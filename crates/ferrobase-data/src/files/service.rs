@@ -326,7 +326,7 @@ impl Files {
     }
 
     /// Runs a database op on a blocking thread.
-    async fn run(&self, op: FilesOp) -> Result<FilesAnswer, DbError> {
+    pub(super) async fn run(&self, op: FilesOp) -> Result<FilesAnswer, DbError> {
         let database = self.database.clone();
         tokio::task::spawn_blocking(move || database.files(op)).await.map_err(|_| db_failed("database"))?
     }

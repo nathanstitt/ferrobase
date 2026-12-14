@@ -1,6 +1,7 @@
 //! The files of the data core (part 1e-2, spec 6): the private tables `_files`, `_file_refs`, `_file_trash`,
 //! `_file_thumbs` and `_file_store`, the writer ops on them, the local blob store and the `Files` service.
 mod blobs;
+mod migrate;
 pub(crate) mod refs;
 mod rows;
 mod service;
@@ -9,6 +10,7 @@ mod store;
 mod urls;
 
 pub use blobs::{BlobStream, ByteRange, LocalBlobs, TempBlob};
+pub use migrate::{CopyError, CopyReport, copy_blobs};
 pub use refs::{free_field_refs, move_field_refs};
 pub use rows::{BLOB_PAGE_MAX, FilePlace, FileRecord, FilesAnswer, FilesOp, NewFile, check_size};
 pub(crate) use rows::{FILES_DDL, apply_on, forget};
