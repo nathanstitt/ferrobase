@@ -10,7 +10,8 @@
 //!   headers only, and does not cover a download).
 //! - **Bounds (ruling 8).** At most `requests` requests at one time and at most `downloads` open download streams. A
 //!   part of a multipart upload is streamed from the temp file in chunks of 64 KiB, so no part is in memory. An answer
-//!   body that is read into memory is read to a fixed size.
+//!   body that is read into memory is read to a fixed size. The `requests` permit of a request ends when its status
+//!   line is read; for a download that is when `open` returns, and the body of a GET is bounded by `downloads` only.
 //! - **No secret leaves the store (ruling 10).** No `reqwest::Error`, URL, query, header or answer body becomes text of
 //!   an error or of a log line: the errors are the fixed texts of [`S3Error`]. The `Location` of a redirect is never
 //!   read: a 3xx answer is `Status`.
@@ -41,6 +42,10 @@ pub const PART_BYTES: u64 = 16 * 1024 * 1024;
 /// with `TimedOut` after [`RATE_GRACE_MS`] of waiting. The idle limit alone does not stop a service that sends one byte
 /// in each period of it.
 pub const MIN_DOWNLOAD_BYTES_PER_SEC: u64 = 16 * 1024;
+
+/// The limit of the complete of a multipart upload, status line and body together: a service takes minutes to join the
+/// parts of a large upload.
+const COMPLETE_LIMIT: Duration = Duration::from_secs(300);
 
 /// The time of waiting for the service before the floor of the speed of a download applies.
 const RATE_GRACE_MS: u64 = 60_000;
@@ -391,7 +396,7 @@ impl Inner {
     }
 
     /// An XML answer, read into memory to `XML_BYTES` inside the deadline of a status line.
-    async fn read_text(&self, mut response: reqwest::Response) -> Result<String, S3Error> {
+    async fn read_text(&self, mut response: reqwest::Response, limit: Duration) -> Result<String, S3Error> {
         let reading = async {
             let mut body = Vec::new();
             while let Some(chunk) = response.chunk().await.map_err(|error| S3Error::of_reqwest(&error))? {
@@ -402,7 +407,7 @@ impl Inner {
             }
             String::from_utf8(body).map_err(|_| S3Error::BadAnswer)
         };
-        before(self.clock.as_ref(), self.limits.headers, reading).await.unwrap_or(Err(S3Error::Timeout))
+        before(self.clock.as_ref(), limit, reading).await.unwrap_or(Err(S3Error::Timeout))
     }
 
     /// A request with no body whose answer is a status only.
@@ -415,15 +420,19 @@ impl Inner {
         self.exchange(method, limit, Some(limit.saturating_mul(2)), Extra::none(), sign).await
     }
 
-    async fn head(&self, key: &str) -> Result<bool, S3Error> {
+    /// The size of the object, or `None` when it does not exist. An answer with no valid `Content-Length` gives
+    /// `u64::MAX`, which is no size of a real blob.
+    async fn head(&self, key: &str) -> Result<Option<u64>, S3Error> {
         let (response, _permit) = self
             .simple(Method::HEAD, |bucket, credentials, life, now| bucket.head_object(Some(credentials), key).sign_with_time(life, now))
             .await?;
         if response.status().is_success() {
-            return Ok(true);
+            // `Response::content_length` is the size of the (empty) body of a HEAD, so the header is read.
+            let length = response.headers().get(CONTENT_LENGTH).and_then(|value| value.to_str().ok()).and_then(|text| text.parse().ok());
+            return Ok(Some(length.unwrap_or(u64::MAX)));
         }
         match self.refused(response, true).await {
-            S3Error::NotFound => Ok(false),
+            S3Error::NotFound => Ok(None),
             error => Err(error),
         }
     }
@@ -437,7 +446,7 @@ impl Inner {
 
     async fn exists(&self, hash: &str) -> std::io::Result<bool> {
         let key = self.key_of(hash)?;
-        self.head(&key).await.map_err(S3Error::into_io)
+        self.head(&key).await.map(|found| found.is_some()).map_err(S3Error::into_io)
     }
 
     async fn delete(&self, hash: &str) -> std::io::Result<bool> {
@@ -450,7 +459,12 @@ impl Inner {
                 .await?;
             self.checked(response, true).await.map(|_| true)
         };
-        deleted.await.map_err(S3Error::into_io)
+        match deleted.await {
+            Ok(done) => Ok(done),
+            // A service that answers 404 for a missing key: the blob is gone, as the local store says.
+            Err(S3Error::NotFound) => Ok(false),
+            Err(error) => Err(error.into_io()),
+        }
     }
 
     async fn presign_get(&self, hash: &str, get: PresignGet<'_>) -> std::io::Result<Option<String>> {
@@ -473,12 +487,13 @@ impl Inner {
 
     async fn put_checked(self: &Arc<Self>, hash: &str, temp: &TempBlob) -> std::io::Result<()> {
         let key = self.key_of(hash)?;
-        if self.head(&key).await.map_err(S3Error::into_io)? {
-            // Content-addressed: the same bytes are stored.
-            return Ok(());
-        }
         let path = temp.path().ok_or_else(|| Error::other("the temp file is gone"))?;
         let size = tokio::fs::metadata(path).await?.len();
+        if self.head(&key).await.map_err(S3Error::into_io)? == Some(size) {
+            // Content-addressed: an object of the same size is the same bytes. Another size is a foreign or damaged
+            // object, and is replaced.
+            return Ok(());
+        }
         let stored = if size <= PART_BYTES {
             self.put_one(&key, path.to_path_buf(), size).await
         } else {
@@ -506,15 +521,30 @@ impl Inner {
         }
         let id = self.create_upload(key).await?;
         let mut guard = AbortOnDrop { inner: Arc::clone(self), key: key.to_string(), id: id.clone(), armed: true };
-        let result = self.send_parts(key, &id, &path, size, parts).await;
-        if result.is_err() {
-            self.abort_logged(key, &id).await;
+        let result = match self.send_parts(key, &id, &path, size, parts).await {
+            Ok(etags) => self.complete_upload(key, &id, &etags).await,
+            Err(error) => Err(error),
+        };
+        let error = match result {
+            Ok(()) => {
+                guard.armed = false;
+                return Ok(());
+            }
+            Err(error) => error,
+        };
+        // A complete that timed out may have finished on the service: an abort would race it. An object of the right
+        // size is the finished upload.
+        if error == S3Error::Timeout && self.head(key).await == Ok(Some(size)) {
+            guard.armed = false;
+            return Ok(());
         }
+        // Cleared before the inline abort: a cancel of the abort must not send a second one.
         guard.armed = false;
-        result
+        self.abort_logged(key, &id).await;
+        Err(error)
     }
 
-    async fn send_parts(&self, key: &str, id: &str, path: &std::path::Path, size: u64, parts: u64) -> Result<(), S3Error> {
+    async fn send_parts(&self, key: &str, id: &str, path: &std::path::Path, size: u64, parts: u64) -> Result<Vec<String>, S3Error> {
         let mut etags = Vec::new();
         for number in 1..=parts {
             let start = (number - 1) * PART_BYTES;
@@ -522,7 +552,7 @@ impl Inner {
             let number = u16::try_from(number).map_err(|_| S3Error::BadAnswer)?;
             etags.push(self.upload_part(key, id, number, path.to_path_buf(), start, len).await?);
         }
-        self.complete_upload(key, id, &etags).await
+        Ok(etags)
     }
 
     async fn create_upload(&self, key: &str) -> Result<String, S3Error> {
@@ -532,7 +562,7 @@ impl Inner {
             })
             .await?;
         let response = self.checked(response, true).await?;
-        let text = self.read_text(response).await?;
+        let text = self.read_text(response, self.limits.headers).await?;
         let parsed = CreateMultipartUpload::parse_response(&text).map_err(|_| S3Error::BadAnswer)?;
         Ok(parsed.upload_id().to_string())
     }
@@ -552,17 +582,23 @@ impl Inner {
 
     async fn complete_upload(&self, key: &str, id: &str, etags: &[String]) -> Result<(), S3Error> {
         let body = CompleteMultipartUpload::new(&self.bucket, None, key, id, etags.iter().map(String::as_str)).body();
-        let limit = self.limits.headers;
+        let limit = COMPLETE_LIMIT;
         let extra = Extra { body: Some(reqwest::Body::from(body)), length: None, range: None };
-        let (response, _permit) = self
-            .exchange(Method::POST, limit, Some(limit.saturating_mul(2)), extra, |bucket, credentials, life, now| {
-                CompleteMultipartUpload::new(bucket, Some(credentials), key, id, etags.iter().map(String::as_str)).sign_with_time(life, now)
-            })
-            .await?;
-        let response = self.checked(response, true).await?;
-        // S3 can answer 200 and still fail: the body must be the success document.
-        let text = self.read_text(response).await?;
-        CompleteMultipartUploadResponse::parse(&text).map(|_| ()).map_err(|_| S3Error::BadAnswer)
+        // The status line and the body together have the one limit: a service that completes a large upload answers
+        // at the end of the work, and pads the body while it works.
+        let whole = async {
+            let (response, _permit) = self
+                .exchange(Method::POST, limit, Some(limit.saturating_mul(2)), extra, |bucket, credentials, life, now| {
+                    CompleteMultipartUpload::new(bucket, Some(credentials), key, id, etags.iter().map(String::as_str))
+                        .sign_with_time(life, now)
+                })
+                .await?;
+            let response = self.checked(response, true).await?;
+            // S3 can answer 200 and still fail: the body must be the success document.
+            let text = self.read_text(response, limit).await?;
+            CompleteMultipartUploadResponse::parse(&text).map(|_| ()).map_err(|_| S3Error::BadAnswer)
+        };
+        before(self.clock.as_ref(), limit, whole).await.unwrap_or(Err(S3Error::Timeout))
     }
 
     async fn abort_upload(&self, key: &str, id: &str) -> Result<(), S3Error> {
@@ -687,6 +723,7 @@ fn file_body(path: PathBuf, start: u64, len: u64) -> reqwest::Body {
 /// download below the floor of the speed give an `Err` and end the task; the task also ends when the stream is dropped,
 /// at once, so a stop that drops its streams closes their connections.
 async fn pump(mut response: reqwest::Response, sender: mpsc::Sender<std::io::Result<Bytes>>, clock: Arc<dyn Clock>, idle: Duration) {
+    // The bytes and the waiting of the current window of the floor of the speed.
     let mut bytes = 0_u64;
     let mut waited_ms = 0_u64;
     loop {
@@ -704,7 +741,16 @@ async fn pump(mut response: reqwest::Response, sender: mpsc::Sender<std::io::Res
             Some(Ok(None)) => return,
             Some(Ok(Some(chunk))) => {
                 bytes = bytes.saturating_add(u64::try_from(chunk.len()).unwrap_or(u64::MAX));
-                if download_too_slow(bytes, waited_ms) { Err(S3Error::Timeout.into_io()) } else { Ok(chunk) }
+                if download_too_slow(bytes, waited_ms) {
+                    Err(S3Error::Timeout.into_io())
+                } else {
+                    if waited_ms >= RATE_GRACE_MS {
+                        // A window that passed starts again: a fast start must not hide a later drip.
+                        bytes = 0;
+                        waited_ms = 0;
+                    }
+                    Ok(chunk)
+                }
             }
         };
         let last = item.is_err();

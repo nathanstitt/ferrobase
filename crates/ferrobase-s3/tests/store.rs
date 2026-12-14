@@ -151,17 +151,17 @@ async fn stub(reply: &'static str) -> u16 {
 }
 
 /// A listener that answers one request with a 200 that promises a long body, and then sends one byte for each message.
-async fn drip() -> (u16, mpsc::UnboundedSender<u8>) {
+async fn drip() -> (u16, mpsc::UnboundedSender<Vec<u8>>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("a loopback port");
     let port = listener.local_addr().expect("address").port();
-    let (sender, mut bytes) = mpsc::unbounded_channel::<u8>();
+    let (sender, mut bytes) = mpsc::unbounded_channel::<Vec<u8>>();
     tokio::spawn(async move {
         let Ok((mut stream, _)) = listener.accept().await else { return };
         read_head(&mut stream).await;
-        let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1000000\r\n\r\n").await;
+        let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100000000\r\n\r\n").await;
         let _ = stream.flush().await;
-        while let Some(byte) = bytes.recv().await {
-            if stream.write_all(&[byte]).await.is_err() || stream.flush().await.is_err() {
+        while let Some(piece) = bytes.recv().await {
+            if stream.write_all(&piece).await.is_err() || stream.flush().await.is_err() {
                 return;
             }
         }
@@ -435,13 +435,39 @@ async fn a_download_that_is_too_slow_ends() {
     let store = store_at(port, &clock);
     let mut stream = guard(store.open(HELLO, None)).await.expect("open");
     for byte in *b"abc" {
-        bytes.send(byte).expect("the stub is alive");
+        bytes.send(vec![byte]).expect("the stub is alive");
         let chunk = guard(stream.next_chunk()).await.expect("a chunk").expect("not the end");
         assert_eq!(chunk.as_ref(), [byte]);
         clock.advance(Duration::from_secs(25));
     }
-    bytes.send(b'd').expect("the stub is alive");
+    bytes.send(vec![b'd']).expect("the stub is alive");
     let error = guard(stream.next_chunk()).await.expect_err("the floor of the rate");
+    assert_eq!(error.kind(), ErrorKind::TimedOut);
+}
+
+#[tokio::test]
+async fn a_fast_start_does_not_hide_a_later_drip() {
+    // 8 MiB at once, then one byte for each 25 s. The average of the whole download stays above the floor for a long
+    // time (8 MiB / 150 s is 55 KiB/s); the last 60 s of waiting do not.
+    let clock = TestClock::at(START_MS);
+    let (port, bytes) = drip().await;
+    let store = store_at(port, &clock);
+    let mut stream = guard(store.open(HELLO, None)).await.expect("open");
+    let burst: usize = 8 * 1024 * 1024;
+    bytes.send(vec![7_u8; burst]).expect("the stub is alive");
+    let mut got = 0;
+    while got < burst {
+        got += guard(stream.next_chunk()).await.expect("a chunk").expect("not the end").len();
+    }
+    for _ in 0..5 {
+        clock.advance(Duration::from_secs(25));
+        bytes.send(vec![1]).expect("the stub is alive");
+        let chunk = guard(stream.next_chunk()).await.expect("a chunk while the window is open").expect("not the end");
+        assert_eq!(chunk.len(), 1);
+    }
+    clock.advance(Duration::from_secs(25));
+    bytes.send(vec![1]).expect("the stub is alive");
+    let error = guard(stream.next_chunk()).await.expect_err("the floor of the rate in the last window");
     assert_eq!(error.kind(), ErrorKind::TimedOut);
 }
 
@@ -619,4 +645,89 @@ async fn the_probe() {
     scene.clock.advance(Duration::from_secs(30));
     assert_eq!(guard(task).await.expect("the task"), Err(S3Error::Timeout));
     hold.release();
+}
+
+#[tokio::test]
+async fn a_missing_key_is_deleted() {
+    let scene = scene().await;
+    scene.server.fail_next("DELETE", 404, 1, "no such key");
+    assert!(!guard(scene.store.delete(HELLO)).await.expect("a 404 of a delete is a blob that is gone"));
+    // The twin: another refusal is an error.
+    scene.server.fail_next("DELETE", 403, 1, "x");
+    assert_eq!(guard(scene.store.delete(HELLO)).await.expect_err("a refusal").to_string(), text_of(S3Error::Status(403)));
+}
+
+#[tokio::test]
+async fn an_object_of_another_size_is_sent_again() {
+    let scene = scene().await;
+    let key = scene.object_key(HELLO);
+    scene.server.insert(&key, Bytes::from_static(b"abc"));
+    guard(scene.store.put(HELLO, scene.temp(b"hello world").await)).await.expect("put");
+    assert_eq!(scene.server.count("PUT"), 1, "the short object was not replaced");
+    assert_eq!(scene.server.object(&key), Some(Bytes::from_static(b"hello world")));
+    assert_eq!(scene.tmp_entries(), 0);
+}
+
+#[tokio::test]
+async fn a_complete_that_times_out_is_aborted_when_the_object_is_not_there() {
+    let scene = scene().await;
+    let (create, complete) = (scene.server.hold("POST"), scene.server.hold("POST"));
+    let store = Arc::clone(&scene.store);
+    let temp = scene.temp(&pattern(2 * PART_BYTES + 5)).await;
+    let task = tokio::spawn(async move { store.put(LARGE, temp).await });
+    guard(create.reached()).await;
+    create.release();
+    guard(complete.reached()).await;
+
+    // A complete has more time than a status line: 30 s do not end it.
+    scene.clock.advance(Duration::from_secs(299));
+    scene.clock.advance(Duration::from_secs(1));
+    let error = guard(task).await.expect("the task").expect_err("the deadline of the complete");
+    assert_eq!(error.kind(), ErrorKind::TimedOut);
+    let (created, completed, aborted) = scene.server.multipart();
+    assert_eq!(aborted, created, "no object at the key: the upload is aborted");
+    assert!(completed.is_empty());
+    assert_eq!(scene.tmp_entries(), 0);
+    complete.release();
+}
+
+#[tokio::test]
+async fn a_complete_that_times_out_is_not_aborted_when_the_object_is_there() {
+    let scene = scene().await;
+    let size = 2 * PART_BYTES + 5;
+    let (create, complete) = (scene.server.hold("POST"), scene.server.hold("POST"));
+    let store = Arc::clone(&scene.store);
+    let temp = scene.temp(&pattern(size)).await;
+    let task = tokio::spawn(async move { store.put(LARGE, temp).await });
+    guard(create.reached()).await;
+    create.release();
+    guard(complete.reached()).await;
+
+    // The service finished the complete while the client waited for its answer.
+    scene.server.insert(&scene.object_key(LARGE), Bytes::from(pattern(size)));
+    scene.clock.advance(Duration::from_secs(300));
+    guard(task).await.expect("the task").expect("the object is stored: the put is done");
+    let (_, _, aborted) = scene.server.multipart();
+    assert!(aborted.is_empty(), "a finished upload is not aborted");
+    assert_eq!(scene.server.count("DELETE"), 0);
+    complete.release();
+}
+
+#[tokio::test]
+async fn a_cancel_during_the_abort_sends_no_second_abort() {
+    let scene = scene().await;
+    scene.server.fail_part(2, 500);
+    let (first, second) = (scene.server.hold("DELETE"), scene.server.hold("DELETE"));
+    let store = Arc::clone(&scene.store);
+    let temp = scene.temp(&pattern(2 * PART_BYTES + 5)).await;
+    let task = tokio::spawn(async move { store.put(LARGE, temp).await });
+    guard(first.reached()).await;
+    task.abort();
+    assert!(task.await.expect_err("cancelled").is_cancelled());
+
+    // A marker request that starts after the cancel: a second abort that the drop sent would be at the server first.
+    assert!(!guard(scene.store.exists(HELLO)).await.expect("a marker"));
+    assert_eq!(scene.server.count("DELETE"), 1, "a second abort was sent");
+    first.release();
+    second.release();
 }
