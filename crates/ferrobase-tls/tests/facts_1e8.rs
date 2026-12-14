@@ -26,6 +26,10 @@ impl ResolvesServerCert for Recording {
     }
 }
 
+/// Fixed keys of the tests, made once with `openssl genpkey`; they guard nothing.
+const CA_KEY_PEM: &str = include_str!("fixtures/test-only-ca.pem");
+const LEAF_KEY_PEM: &str = include_str!("fixtures/test-only-leaf.pem");
+
 struct Pki {
     ca_der: rustls_pki_types::CertificateDer<'static>,
     leaf_der: rustls_pki_types::CertificateDer<'static>,
@@ -33,12 +37,12 @@ struct Pki {
 }
 
 fn pki(acme_identifier: bool) -> Pki {
-    let ca_key = KeyPair::generate().expect("ca key");
+    let ca_key = KeyPair::from_pem(CA_KEY_PEM).expect("ca key");
     let mut ca_params = CertificateParams::new(Vec::<String>::new()).expect("ca params");
     ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
     let ca = ca_params.self_signed(&ca_key).expect("ca");
     let issuer = Issuer::new(ca_params, ca_key);
-    let leaf_key = KeyPair::generate().expect("leaf key");
+    let leaf_key = KeyPair::from_pem(LEAF_KEY_PEM).expect("leaf key");
     let mut params = CertificateParams::new(vec!["a.example.com".to_owned()]).expect("params");
     if acme_identifier {
         params.custom_extensions.push(CustomExtension::new_acme_identifier(&[7; 32]));

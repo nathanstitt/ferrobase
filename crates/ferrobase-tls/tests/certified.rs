@@ -15,6 +15,11 @@ Col90xLBFSCiVVHGVQU1DYQt5i6eKhvIJg==
 -----END EC PRIVATE KEY-----
 ";
 
+/// Fixed keys of the tests, made once with `openssl genpkey`; they guard nothing.
+const CA_KEY_PEM: &str = include_str!("fixtures/test-only-ca.pem");
+const LEAF_KEY_PEM: &str = include_str!("fixtures/test-only-leaf.pem");
+const OTHER_KEY_PEM: &str = include_str!("fixtures/test-only-other.pem");
+
 struct Issued {
     chain_pem: String,
     leaf_der: CertificateDer<'static>,
@@ -27,15 +32,15 @@ fn at(seconds: i64) -> OffsetDateTime {
 }
 
 /// A leaf of a CA of the test; the chain text is the leaf then the CA.
-fn issue(names: &[&str], not_before: i64, not_after: i64) -> Issued {
-    let ca_key = KeyPair::generate().expect("ca key");
+fn issue(names: &[&str], leaf_pem: &str, not_before: i64, not_after: i64) -> Issued {
+    let ca_key = KeyPair::from_pem(CA_KEY_PEM).expect("ca key");
     let mut ca_params = CertificateParams::new(Vec::<String>::new()).expect("ca params");
     ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
     ca_params.distinguished_name.push(DnType::CommonName, "test ca");
     let ca = ca_params.self_signed(&ca_key).expect("ca cert");
     let issuer = Issuer::new(ca_params, ca_key);
 
-    let leaf_key = KeyPair::generate().expect("leaf key");
+    let leaf_key = KeyPair::from_pem(leaf_pem).expect("leaf key");
     let mut params = CertificateParams::new(names.iter().map(ToString::to_string).collect::<Vec<_>>()).expect("params");
     params.not_before = at(not_before);
     params.not_after = at(not_after);
@@ -54,7 +59,7 @@ fn pkcs8(der: &[u8]) -> PrivateKeyDer<'static> {
 
 #[test]
 fn a_chain_and_its_key_parse() {
-    let issued = issue(&["a.example.com"], 1_000_000, 1_000_000 + 90 * 86_400);
+    let issued = issue(&["a.example.com"], LEAF_KEY_PEM, 1_000_000, 1_000_000 + 90 * 86_400);
     let certified = parse_chain_and_key(issued.chain_pem.as_bytes(), pkcs8(&issued.key_der)).expect("parses");
     assert_eq!(certified.key.cert.len(), 2, "the leaf and the CA");
     assert_eq!(certified.key.cert[0], issued.leaf_der);
@@ -65,8 +70,8 @@ fn a_chain_and_its_key_parse() {
 
 #[test]
 fn faults_are_refused() {
-    let issued = issue(&["a.example.com"], 1_000_000, 2_000_000);
-    let other = issue(&["b.example.com"], 1_000_000, 2_000_000);
+    let issued = issue(&["a.example.com"], LEAF_KEY_PEM, 1_000_000, 2_000_000);
+    let other = issue(&["b.example.com"], OTHER_KEY_PEM, 1_000_000, 2_000_000);
     let good = parse_chain_and_key(issued.chain_pem.as_bytes(), pkcs8(&issued.key_der)).expect("parses");
     let cut = &issued.chain_pem[..issued.chain_pem.len() / 3];
     // A key that is fixed bytes: the tests use no random input of their own.
@@ -106,7 +111,7 @@ fn the_renewal_time() {
 
 #[test]
 fn covers_names_and_one_label_wildcards() {
-    let issued = issue(&["a.example.com", "*.b.example.com"], 1_000_000, 2_000_000);
+    let issued = issue(&["a.example.com", "*.b.example.com"], LEAF_KEY_PEM, 1_000_000, 2_000_000);
     let leaf = &issued.leaf_der;
     for name in ["a.example.com", "A.Example.com", "x.b.example.com"] {
         assert!(covers(leaf, name).expect("parses"), "{name} is covered");
@@ -118,7 +123,7 @@ fn covers_names_and_one_label_wildcards() {
 
 #[test]
 fn key_from_pem_reads_each_form() {
-    let issued = issue(&["a.example.com"], 1_000_000, 2_000_000);
+    let issued = issue(&["a.example.com"], LEAF_KEY_PEM, 1_000_000, 2_000_000);
     assert!(matches!(key_from_pem(issued.key_pem.as_bytes()), Ok(PrivateKeyDer::Pkcs8(_))));
     assert!(matches!(key_from_pem(SEC1_PEM.as_bytes()), Ok(PrivateKeyDer::Sec1(_))));
     let mixed = format!("{}{}", issued.chain_pem, issued.key_pem);
