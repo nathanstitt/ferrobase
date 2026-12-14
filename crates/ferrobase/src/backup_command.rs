@@ -17,10 +17,9 @@ use std::sync::Arc;
 use anyhow::anyhow;
 use ferrobase_auth::control::{self, Reach};
 use ferrobase_auth::secrets::{KeyFit, key_fits};
-use ferrobase_backup::copy::database_id_of_file;
 use ferrobase_backup::manifest::{Kind, SetId};
 use ferrobase_backup::restore::{KEY_LOSS_WARNING, OLD_TARGET_NOTICE};
-use ferrobase_backup::target::{LocalTarget, Target};
+use ferrobase_backup::target::{LocalTarget, Target, read_owner};
 use ferrobase_backup::{BackupError, BackupKey, RestoreArgs, S3Target, read_sealed_manifest, restore};
 use ferrobase_config::{EnvValues, Layers, Registry};
 use ferrobase_data::files::Files;
@@ -295,17 +294,52 @@ fn settings_for(given: &Given, from: SetPlace) -> Result<(EnvValues, BackupSetti
     }
 }
 
-/// A target for reading, and the key that reads it. The S3 spool is a private directory outside the data directory.
+/// A target for reading, and the key that reads it.
 struct Reading {
     target: Box<dyn Target>,
     key: Option<Arc<BackupKey>>,
     // Dropped after the target, which removes its spool inside it.
-    _work: Option<tempfile::TempDir>,
+    _work: Option<Work>,
+}
+
+/// The private work directory of an S3 target (its lock and an empty spool: a read decrypts straight into its output).
+enum Work {
+    /// A list: a temp directory, so the list makes nothing in the data directory.
+    Temp(tempfile::TempDir),
+    /// A restore: `<data>/restore/work`, on the disk of the staging directory, never the system temp directory (ruling 4
+    /// of the final review). Removed with `<data>/restore` when that is empty.
+    InData(PathBuf),
+}
+
+impl Drop for Work {
+    fn drop(&mut self) {
+        if let Work::InData(path) = self {
+            // Best effort: a work directory that stays holds no data (the target removed its spool), and the next restore
+            // removes the spools of owners that are gone.
+            let _ = std::fs::remove_dir_all(&*path);
+            if let Some(restore_dir) = path.parent() {
+                let _ = std::fs::remove_dir(restore_dir);
+            }
+        }
+    }
+}
+
+/// Where an S3 target of a command keeps its work directory.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WorkPlace {
+    Temp,
+    Data,
 }
 
 /// The target of `place`, opened for reading. An S3 target needs the backup key and the S3 secret from the env; the
 /// messages name the env variable and hold no value.
-fn open_reading(place: SetPlace, settings: &BackupSettings, env: &EnvValues, data: &Path) -> Result<Reading, Failed> {
+fn open_reading(
+    place: SetPlace,
+    settings: &BackupSettings,
+    env: &EnvValues,
+    data: &Path,
+    work_place: WorkPlace,
+) -> Result<Reading, Failed> {
     let local = |root: &Path| {
         LocalTarget::open_read_only(root)
             .map(|target| Reading { target: Box::new(target), key: None, _work: None })
@@ -336,20 +370,29 @@ fn open_reading(place: SetPlace, settings: &BackupSettings, env: &EnvValues, dat
                     ),
                 ));
             }
-            let work = tempfile::Builder::new()
-                .prefix("ferrobase-backup-")
-                .tempdir()
-                .map_err(|error| failure("storage", &format!("cannot make a private work directory: {:?}", error.kind())))?;
-            let target = S3Target::new(config.as_ref().clone(), secret, Arc::new(SystemClock), key.clone(), work.path())
+            let work = match work_place {
+                WorkPlace::Temp => Work::Temp(
+                    tempfile::Builder::new()
+                        .prefix("ferrobase-backup-")
+                        .tempdir()
+                        .map_err(|error| failure("storage", &format!("cannot make a private work directory: {:?}", error.kind())))?,
+                ),
+                WorkPlace::Data => Work::InData(data.join("restore").join("work")),
+            };
+            let work_path = match &work {
+                Work::Temp(dir) => dir.path().to_path_buf(),
+                Work::InData(path) => path.clone(),
+            };
+            let target = S3Target::new(config.as_ref().clone(), secret, Arc::new(SystemClock), key.clone(), &work_path)
                 .map_err(|error| backup_failure(&error))?;
             Ok(Reading { target: Box::new(target), key: Some(key), _work: Some(work) })
         }
     }
 }
 
-/// The id of the database of `data` (16 lower-case hex characters), read with a connection that changes nothing and
-/// makes no file. `None` when the directory has no database.
-fn database_id_of(data: &Path) -> Result<Option<String>, Failed> {
+/// The backup owner id of the database of `data`, read with a connection that changes nothing and makes no file: `None`
+/// when the directory has no database, `Some(None)` for a database that made no set yet.
+fn owner_id_of(data: &Path) -> Result<Option<Option<String>>, Failed> {
     // The operator may reach the data directory through a link (a temp directory is one on macOS), and SQLite's no-follow
     // open refuses a link in any directory of the path. The directory is resolved here; a link at `db` or at the file is
     // still refused.
@@ -358,7 +401,9 @@ fn database_id_of(data: &Path) -> Result<Option<String>, Failed> {
     if std::fs::symlink_metadata(&file).is_err() {
         return Ok(None);
     }
-    database_id_of_file(&file).map(Some).map_err(|error| backup_failure(&error))
+    let unreadable = || backup_failure(&BackupError::Sqlite(rusqlite::ffi::SQLITE_ERROR));
+    let connection = ferrobase_data::connection::open_unchanged(&file, true).map_err(|_| unreadable())?;
+    ferrobase_data::backup_owner_id_of(&connection).map(Some).map_err(|_| unreadable())
 }
 
 /// `list`: the target itself, through the read-only view, whether or not a server runs. The server's own list refuses
@@ -381,19 +426,19 @@ async fn list_direct(given: &Given, from: SetPlace) -> Result<Vec<Value>, Failed
     let data = given.data.clone();
     let reading = tokio::task::spawn_blocking({
         let data = data.clone();
-        move || open_reading(from, &settings, &env, &data)
+        move || open_reading(from, &settings, &env, &data, WorkPlace::Temp)
     })
     .await
     .map_err(|_| failure("internal", "a backup task stopped on an internal fault"))??;
     let target = reading.target.as_ref();
     let key = reading.key.as_deref();
-    let own = tokio::task::spawn_blocking(move || database_id_of(&data))
+    let own = tokio::task::spawn_blocking(move || owner_id_of(&data))
         .await
         .map_err(|_| failure("internal", "a backup task stopped on an internal fault"))??;
-    // A read, never a claim: a target with no owner stays as it is. A target of another database is refused, so a list does
-    // not show the sets of another deployment as ours.
-    if let (Some(own), Some(owner)) = (own, target.get_owner().await.map_err(|error| backup_failure(&error))?)
-        && owner != own
+    // A read, never a claim: a target with no owner stays as it is. A target of another deployment is refused, so a list
+    // does not show its sets as ours; a data directory with no database (before a restore) lists any target.
+    if let (Some(own), Some(owner)) = (own, read_owner(target).await.map_err(|error| backup_failure(&error))?)
+        && own.as_deref() != Some(owner.as_str())
     {
         return Err(backup_failure(&BackupError::OtherOwner));
     }
@@ -462,7 +507,7 @@ async fn restore_locked(given: &Given, set: &str, from: SetPlace, replace: bool)
     let (env, settings) = settings_for(given, from)?;
     let reading = {
         let (env, data) = (env.clone(), data.clone());
-        tokio::task::spawn_blocking(move || open_reading(from, &settings, &env, &data))
+        tokio::task::spawn_blocking(move || open_reading(from, &settings, &env, &data, WorkPlace::Data))
             .await
             .map_err(|_| failure("internal", "a backup task stopped on an internal fault"))??
     };
@@ -474,6 +519,7 @@ async fn restore_locked(given: &Given, set: &str, from: SetPlace, replace: bool)
     if replace {
         notes.push_str(&format!("the old database goes to {}/replaced/\n", data.display()));
     }
+    notes.push_str(&format!("an old {}/backups goes to {}/replaced/ too\n", data.display(), data.display()));
     // Before the work, so that an operator sees what the restore does while it runs (a large set takes long).
     eprint!("{notes}");
     let parts = backup_parts();
@@ -537,7 +583,9 @@ async fn restore_locked(given: &Given, set: &str, from: SetPlace, replace: bool)
         report.new_database_id
     );
     if let Some(path) = &replaced {
-        text.push_str(&format!("the old database is in {path}/db\n"));
+        if replace {
+            text.push_str(&format!("the old database is in {path}/db\n"));
+        }
         if report.backups_moved {
             text.push_str(&format!("the old sets of {}/backups are in {path}/backups\n", data.display()));
         }

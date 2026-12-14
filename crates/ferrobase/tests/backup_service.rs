@@ -329,6 +329,25 @@ async fn keep_n() {
     assert_eq!(scene.list().await.len(), 2);
 }
 
+/// Ruling 1 of the final review: the target belongs to the backup owner id, not to the database id. A new database id
+/// (a data step, an unclean stop, `ferrobase data new-id`) keeps the target, and the prune still deletes the older sets.
+#[tokio::test]
+async fn a_new_database_id_keeps_the_target() {
+    let scene = Scene::new(None, 1).await;
+    scene.upload(b"first file").await;
+    scene.service.run_now(Kind::Manual).await.unwrap();
+    let before = scene.auth.database().database_id().unwrap();
+    scene.auth.database().with_writer(|conn| ferrobase_data::replace_database_id(conn).unwrap()).unwrap();
+    assert_ne!(scene.auth.database().database_id().unwrap(), before);
+    scene.auth.clock().advance(Duration::from_secs(1));
+    let second = scene.service.run_now(Kind::Manual).await;
+    assert!(second.is_ok(), "a new database id keeps the target: {second:?}");
+    assert_eq!(second.unwrap()["pruned"], 1, "the set of the old database id is this deployment's own");
+    let sealed: Vec<_> = scene.sets_on_disk().into_iter().filter(|(_, sealed)| *sealed).collect();
+    assert_eq!(sealed.len(), 1, "{sealed:?}");
+    assert_eq!(scene.list().await.len(), 1);
+}
+
 /// Lets each task that is ready run (the runtime of a test has one thread).
 async fn let_tasks_run() {
     for _ in 0..20 {
@@ -538,12 +557,36 @@ impl S3Secret for FixedSecret {
     }
 }
 
+/// No S3 secret.
+struct NoSecret;
+
+impl S3Secret for NoSecret {
+    fn generation(&self) -> u64 {
+        0
+    }
+
+    fn secret(&self) -> Result<Option<Zeroizing<String>>, S3Error> {
+        Ok(None)
+    }
+}
+
 /// `open_with_secret` on a blocking thread (the probe needs the runtime of the test for the S3 server), with the log of
 /// `log` and the S3 target of `server`.
 async fn open_s3(scene: &Scene, server: &S3Server, env: EnvValues, log: &Capturing) -> anyhow::Result<Arc<BackupService>> {
+    open_s3_with(scene, server, env, log, Some(SCHEDULE), Arc::new(FixedSecret)).await
+}
+
+async fn open_s3_with(
+    scene: &Scene,
+    server: &S3Server,
+    env: EnvValues,
+    log: &Capturing,
+    schedule: Option<&str>,
+    secret: Arc<dyn S3Secret>,
+) -> anyhow::Result<Arc<BackupService>> {
     let config = S3Config::new(&server.endpoint(), REGION, BUCKET, "pfx", true, ACCESS_KEY).unwrap();
     let settings = BackupSettings {
-        schedule: Some(SCHEDULE.to_string()),
+        schedule: schedule.map(str::to_string),
         target: BackupTargetChoice::S3(Box::new(config)),
         keep: 7,
         s3_keys_unused: false,
@@ -552,10 +595,38 @@ async fn open_s3(scene: &Scene, server: &S3Server, env: EnvValues, log: &Capturi
     let dispatch = log.dispatch().clone();
     let opening = tokio::task::spawn_blocking(move || {
         tracing::dispatcher::with_default(&dispatch, || {
-            BackupService::open_with_secret(&settings, &data, database, files, Arc::new(FixedSecret), &env, Some("6".into()))
+            BackupService::open_with_secret(&settings, &data, database, files, secret, &env, Some("6".into()))
         })
     });
     opening.await.unwrap()
+}
+
+/// Ruling 7 of the final review: an S3 target with no schedule does not stop the start when the key or the secret is
+/// missing; only `backup.now` and `backup.list` need them then, and they answer with the name of what is missing.
+#[tokio::test]
+async fn an_s3_target_with_no_schedule_starts_with_no_key() {
+    ferrobase_testlog::keep_call_sites_open();
+    let log = Capturing::start();
+    let scene = Scene::new(None, 7).await;
+    let server = S3Server::start(Arc::new(scene.auth.clock().clone()), BUCKET, REGION, ACCESS_KEY, S3_SECRET).await;
+    let key_text = data_encoding::BASE64URL_NOPAD.encode(&[9_u8; 32]);
+
+    let service = open_s3_with(&scene, &server, no_env(), &log, None, Arc::new(FixedSecret)).await;
+    assert!(service.is_ok(), "no key and no schedule: the start goes on: {:?}", service.err());
+    let refused = service.unwrap().run_now(Kind::Manual).await.unwrap_err();
+    assert_eq!(refused.code, "backup_not_ready");
+    assert!(refused.message.contains("FERROBASE_BACKUP_KEY"), "{}", refused.message);
+
+    let service = open_s3_with(&scene, &server, env_with_key(&key_text), &log, None, Arc::new(NoSecret)).await;
+    assert!(service.is_ok(), "no secret and no schedule: the start goes on: {:?}", service.err());
+    let refused = service.unwrap().list().await.unwrap_err();
+    assert_eq!(refused.code, "backup_not_ready");
+    assert!(refused.message.contains("backup.s3.secretAccessKey"), "{}", refused.message);
+    assert!(server.keys().is_empty(), "nothing was written");
+
+    // The twin: with a schedule, the missing secret stops the start.
+    let error = open_s3_with(&scene, &server, env_with_key(&key_text), &log, Some(SCHEDULE), Arc::new(NoSecret)).await.err();
+    assert!(error.is_some_and(|error| format!("{error:#}").contains("backup.s3.secretAccessKey")));
 }
 
 /// S7: an S3 target needs the key; a 4xx probe stops the start (no value in the message); a 5xx probe warns.

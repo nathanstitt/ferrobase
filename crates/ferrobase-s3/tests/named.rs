@@ -154,6 +154,28 @@ async fn named_objects() {
     assert_eq!(scene.server.object("bk/sets/b/big"), Some(Bytes::from(bytes)));
 }
 
+/// A put with a stop flag that is set stores nothing: the body ends before its first chunk, and a multipart upload is
+/// aborted before its first part. With the flag clear the put stores the object (the twin).
+#[tokio::test]
+async fn a_put_until_a_set_flag_stores_nothing() {
+    let scene = scene().await;
+    let store = &scene.store;
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let small = name("sets/c/small");
+    // The body fails at its first chunk; the client names that fault as it sees it (the caller reads its own flag).
+    guard(store.put_named_until(&small, scene.temp(b"abc").await, stop.clone())).await.expect_err("a stopped put");
+    assert!(scene.server.object("bk/sets/c/small").is_none());
+    let large = name("sets/c/big");
+    let bytes = vec![3_u8; usize::try_from(PART_BYTES).expect("a size") + 1024];
+    guard(store.put_named_until(&large, scene.temp(&bytes).await, stop)).await.expect_err("a stopped multipart put");
+    assert!(scene.server.object("bk/sets/c/big").is_none());
+    let (_, completed, _) = scene.server.multipart();
+    assert!(completed.is_empty());
+    let clear = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    guard(store.put_named_until(&small, scene.temp(b"abc").await, clear)).await.expect("a put");
+    assert_eq!(scene.server.object("bk/sets/c/small"), Some(Bytes::from_static(b"abc")));
+}
+
 /// A create-only put stores an object that is not there, and leaves an object that is there as it is (a 412). The header
 /// is one of the signed headers. A plain put still replaces.
 #[tokio::test]

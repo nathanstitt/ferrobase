@@ -18,6 +18,7 @@
 use std::future::Future;
 use std::io::{Error, ErrorKind, SeekFrom};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -201,13 +202,26 @@ impl S3Blobs {
     /// # Errors
     /// The `S3Error` of the request.
     pub async fn put_named(&self, name: &ObjectName, temp: TempBlob) -> Result<(), S3Error> {
+        self.put_named_with(name, temp, None).await
+    }
+
+    /// [`S3Blobs::put_named`] that reads `stop` between the chunks of the body and between the parts: a set flag ends the
+    /// upload with `S3Error::Body` (a multipart upload is aborted), so a stop waits for one chunk, not for the whole file.
+    ///
+    /// # Errors
+    /// The `S3Error` of the request; `Body` when `stop` was set.
+    pub async fn put_named_until(&self, name: &ObjectName, temp: TempBlob, stop: Arc<AtomicBool>) -> Result<(), S3Error> {
+        self.put_named_with(name, temp, Some(stop)).await
+    }
+
+    async fn put_named_with(&self, name: &ObjectName, temp: TempBlob, stop: Option<Arc<AtomicBool>>) -> Result<(), S3Error> {
         if temp.path().is_none() {
             return Err(S3Error::BadArgument);
         }
         let key = self.inner.config.named_key(name);
         let sent = async {
             let (path, size) = Inner::stage(&temp).await.map_err(|_| S3Error::Body)?;
-            self.inner.send(&key, path, size).await
+            self.inner.send(&key, path, size, stop.as_ref()).await
         };
         let result = sent.await;
         temp.discard().await;
@@ -618,7 +632,7 @@ impl Inner {
     async fn put_checked(self: &Arc<Self>, hash: &str, temp: &TempBlob) -> std::io::Result<()> {
         let key = self.key_of(hash)?;
         let (path, size) = Self::stage(temp).await?;
-        self.send(&key, path, size).await.map_err(S3Error::into_io)
+        self.send(&key, path, size, None).await.map_err(S3Error::into_io)
     }
 
     /// The path and the size of the temp file.
@@ -628,17 +642,17 @@ impl Inner {
         Ok((path.to_path_buf(), size))
     }
 
-    /// The bytes of the file at `path` as the object `key`.
-    async fn send(self: &Arc<Self>, key: &str, path: PathBuf, size: u64) -> Result<(), S3Error> {
+    /// The bytes of the file at `path` as the object `key`. A set `stop` ends the upload between two chunks.
+    async fn send(self: &Arc<Self>, key: &str, path: PathBuf, size: u64, stop: Option<&Arc<AtomicBool>>) -> Result<(), S3Error> {
         // Always a PUT, also when the object exists: a DELETE of the sweep that timed out can still be done by the
         // service later, so an object that exists now proves nothing about the row that this put will name.
-        if size <= PART_BYTES { self.put_one(key, path, size).await } else { self.put_multipart(key, path, size).await }
+        if size <= PART_BYTES { self.put_one(key, path, size, stop).await } else { self.put_multipart(key, path, size, stop).await }
     }
 
     /// One PUT with `Content-Length`, the body streamed from the file inside the `put` deadline.
-    async fn put_one(&self, key: &str, path: PathBuf, size: u64) -> Result<(), S3Error> {
+    async fn put_one(&self, key: &str, path: PathBuf, size: u64, stop: Option<&Arc<AtomicBool>>) -> Result<(), S3Error> {
         let limit = self.limits.put;
-        let extra = Extra { body: Some(file_body(path, 0, size)), length: Some(size), range: None, create_only: false };
+        let extra = Extra { body: Some(file_body(path, 0, size, stop.cloned())), length: Some(size), range: None, create_only: false };
         let (response, _permit) = self
             .exchange(Method::PUT, limit, Some(limit.saturating_mul(2)), extra, |bucket, credentials, life, now| {
                 bucket.put_object(Some(credentials), key).sign_with_time(life, now)
@@ -650,7 +664,7 @@ impl Inner {
     /// One PUT that the service takes only when no object has the name: `If-None-Match: *`, a signed header.
     async fn put_new(&self, key: &str, path: PathBuf, size: u64) -> Result<(), S3Error> {
         let limit = self.limits.put;
-        let extra = Extra { body: Some(file_body(path, 0, size)), length: Some(size), range: None, create_only: true };
+        let extra = Extra { body: Some(file_body(path, 0, size, None)), length: Some(size), range: None, create_only: true };
         let (response, _permit) = self
             .exchange(Method::PUT, limit, Some(limit.saturating_mul(2)), extra, |bucket, credentials, life, now| {
                 let mut action = bucket.put_object(Some(credentials), key);
@@ -661,14 +675,14 @@ impl Inner {
         self.checked(response, true).await.map(|_| ())
     }
 
-    async fn put_multipart(self: &Arc<Self>, key: &str, path: PathBuf, size: u64) -> Result<(), S3Error> {
+    async fn put_multipart(self: &Arc<Self>, key: &str, path: PathBuf, size: u64, stop: Option<&Arc<AtomicBool>>) -> Result<(), S3Error> {
         let parts = size.div_ceil(PART_BYTES);
         if parts > MAX_PARTS {
             return Err(S3Error::BadAnswer);
         }
         let id = self.create_upload(key).await?;
         let mut guard = AbortOnDrop { inner: Arc::clone(self), key: key.to_string(), id: id.clone(), armed: true };
-        let result = match self.send_parts(key, &id, &path, size, parts).await {
+        let result = match self.send_parts(key, &id, &path, size, parts, stop).await {
             Ok(etags) => self.complete_upload(key, &id, &etags).await,
             Err(error) => Err(error),
         };
@@ -691,13 +705,25 @@ impl Inner {
         Err(error)
     }
 
-    async fn send_parts(&self, key: &str, id: &str, path: &std::path::Path, size: u64, parts: u64) -> Result<Vec<String>, S3Error> {
+    async fn send_parts(
+        &self,
+        key: &str,
+        id: &str,
+        path: &std::path::Path,
+        size: u64,
+        parts: u64,
+        stop: Option<&Arc<AtomicBool>>,
+    ) -> Result<Vec<String>, S3Error> {
         let mut etags = Vec::new();
         for number in 1..=parts {
+            if stop.is_some_and(|stop| stop.load(Ordering::SeqCst)) {
+                return Err(S3Error::Body);
+            }
             let start = (number - 1) * PART_BYTES;
             let len = PART_BYTES.min(size - start);
             let number = u16::try_from(number).map_err(|_| S3Error::BadAnswer)?;
-            etags.push(self.upload_part(key, id, number, path.to_path_buf(), start, len).await?);
+            let body = file_body(path.to_path_buf(), start, len, stop.cloned());
+            etags.push(self.upload_part(key, id, number, body, len).await?);
         }
         Ok(etags)
     }
@@ -714,9 +740,9 @@ impl Inner {
         Ok(parsed.upload_id().to_string())
     }
 
-    async fn upload_part(&self, key: &str, id: &str, number: u16, path: PathBuf, start: u64, len: u64) -> Result<String, S3Error> {
+    async fn upload_part(&self, key: &str, id: &str, number: u16, body: reqwest::Body, len: u64) -> Result<String, S3Error> {
         let limit = self.limits.put;
-        let extra = Extra { body: Some(file_body(path, start, len)), length: Some(len), range: None, create_only: false };
+        let extra = Extra { body: Some(body), length: Some(len), range: None, create_only: false };
         let (response, _permit) = self
             .exchange(Method::PUT, limit, Some(limit.saturating_mul(2)), extra, |bucket, credentials, life, now| {
                 bucket.upload_part(Some(credentials), key, number, id).sign_with_time(life, now)
@@ -877,11 +903,17 @@ struct Reading {
     start: u64,
     left: u64,
     file: Option<tokio::fs::File>,
+    /// A flag that ends the body before its next chunk (`put_named_until`).
+    stop: Option<Arc<AtomicBool>>,
 }
 
 async fn next_piece(mut state: Reading) -> Result<Option<(Bytes, Reading)>, Error> {
     if state.left == 0 {
         return Ok(None);
+    }
+    if state.stop.as_ref().is_some_and(|stop| stop.load(Ordering::SeqCst)) {
+        // The request fails: an upload that was stopped never ends short as if it were whole.
+        return Err(Error::from(ErrorKind::Interrupted));
     }
     let mut file = match state.file.take() {
         Some(file) => file,
@@ -905,8 +937,8 @@ async fn next_piece(mut state: Reading) -> Result<Option<(Bytes, Reading)>, Erro
 }
 
 /// The body of an upload: `len` bytes of the file at `path` from `start`, in chunks of 64 KiB. No part is in memory.
-fn file_body(path: PathBuf, start: u64, len: u64) -> reqwest::Body {
-    let state = Reading { path, start, left: len, file: None };
+fn file_body(path: PathBuf, start: u64, len: u64, stop: Option<Arc<AtomicBool>>) -> reqwest::Body {
+    let state = Reading { path, start, left: len, file: None, stop };
     reqwest::Body::wrap_stream(futures_util::stream::try_unfold(state, next_piece))
 }
 

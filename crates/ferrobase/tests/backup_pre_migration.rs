@@ -206,9 +206,13 @@ fn a_pending_migration_makes_a_set_first() {
 /// starts of one test can fall into one second, and a set id sorts by its second: three planted sets of the years 2020
 /// to 2022 give the prune an order that does not depend on the clock.
 fn plant_set(data: &Path, at_ms: i64) {
+    // The backup owner id of the deployment, as its first set makes it (the server is stopped).
+    let owner = ferrobase_data::ensure_backup_owner_id(&ferrobase_data::connection::open(live_db(data)).unwrap()).unwrap();
     let source = open_read_only(&live_db(data));
     let target = LocalTarget::open(&data.join("backups/pre-migration")).unwrap();
-    target.write_db_only_set_blocking(&source, at_ms, Kind::PreMigration, "planted", &AtomicBool::new(false), &SystemPacer).unwrap();
+    target
+        .write_db_only_set_blocking(&source, &owner, at_ms, Kind::PreMigration, "planted", &AtomicBool::new(false), &SystemPacer)
+        .unwrap();
 }
 
 /// P3: the last three sets stay. Three older sets are planted; each of two starts with a pending migration makes one

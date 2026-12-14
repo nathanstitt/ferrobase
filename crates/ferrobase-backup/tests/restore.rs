@@ -37,6 +37,10 @@ const BUCKET: &str = "test-bucket";
 const PREFIX: &str = "bk";
 const AT_MS: i64 = 1_765_681_200_000;
 const RESTORE_MS: i64 = AT_MS + 10_000;
+/// The name of the `replaced/` directory of a restore at `RESTORE_MS`.
+const RESTORE_STAMP: &str = "20251214T030010Z";
+/// The backup owner id of another deployment.
+const FOREIGN: &str = "ffeeddccbbaa99887766554433221100";
 
 async fn guard<T>(future: impl Future<Output = T>) -> T {
     tokio::time::timeout(HANG_GUARD, future).await.expect("the wait of the test passed HANG_GUARD")
@@ -119,6 +123,8 @@ struct Origin {
     /// The hashes of the uploads, sorted: the order of `blobs.txt`.
     hashes: Vec<String>,
     old_id: String,
+    /// The backup owner id of the deployment.
+    owner: String,
 }
 
 impl Origin {
@@ -147,7 +153,9 @@ impl Origin {
             .with_writer(|conn| conn.query_row("SELECT value FROM _meta WHERE key = 'database_id'", [], |row| row.get(0)))
             .unwrap()
             .unwrap();
-        Origin { dir, data, files, hashes, old_id: format!("{:016x}", id.cast_unsigned()) }
+        // The first backup of a deployment makes its backup owner id, as the server does.
+        let owner = db.with_writer(|conn| ferrobase_data::ensure_backup_owner_id(conn).unwrap()).unwrap();
+        Origin { dir, data, files, hashes, old_id: format!("{:016x}", id.cast_unsigned()), owner }
     }
 
     fn source<'a>(&'a self, parts: &'a BackupParts, db_only: bool) -> SetSource<'a> {
@@ -161,6 +169,7 @@ impl Origin {
             binary: "0.1.0-test",
             schema_version: Some("6"),
             key_check: None,
+            owner: &self.owner,
         }
     }
 }
@@ -442,7 +451,13 @@ async fn a_restore_gives_the_data_and_a_new_id() {
         assert_eq!(stores, 0, "_file_store keeps no row");
         let mode: String = conn.query_row("PRAGMA journal_mode", [], |row| row.get(0)).unwrap();
         assert_eq!(mode, "delete");
+        // Ruling 1 of the final review: the restored deployment has a new backup owner id, so the old target refuses it.
+        let restored_owner = ferrobase_data::backup_owner_id_of(&conn).unwrap().expect("the restored database has a backup owner id");
+        assert_ne!(restored_owner, world.origin.owner);
         drop(conn);
+        let refused = guard(claim_owner(world.target(), &restored_owner)).await.unwrap_err();
+        assert!(matches!(refused, BackupError::OtherOwner), "{refused:?}");
+        assert_eq!(world.target_stamp(), stamp, "the refused claim changed the target (s3: {})", world.is_s3());
 
         assert_eq!(world.origin.hashes.len(), 3);
         for (hash, bytes) in world.origin.hashes.iter().zip(sorted_uploads()) {
@@ -802,7 +817,7 @@ fn old_deployment(world: &World, name: &str) -> PathBuf {
     private_subdir(&data.join("probe"));
     std::fs::write(data.join("probe/store.bin"), b"old-part").unwrap();
     private_subdir(&data.join("backups/pre-migration"));
-    std::fs::write(data.join("backups/pre-migration/owner"), b"ffeeddccbbaa9988").unwrap();
+    std::fs::write(data.join("backups/pre-migration/owner"), FOREIGN.as_bytes()).unwrap();
     std::fs::write(data.join("secret.key"), [9_u8; 32]).unwrap();
     data
 }
@@ -874,7 +889,10 @@ async fn a_cut_switch_leaves_a_marker_and_a_rerun_finishes_it() {
     let marker = data.join(SWITCH_MARKER);
     let meta = std::fs::symlink_metadata(&marker).expect("the marker stays");
     assert_eq!(meta.permissions().mode() & 0o777, 0o600);
-    assert_eq!(std::fs::read_to_string(&marker).unwrap(), format!("{}\nreplace=true\nfrom=target\n", world.set.as_str()));
+    assert_eq!(
+        std::fs::read_to_string(&marker).unwrap(),
+        format!("{}\nreplace=true\nfrom=target\naside={RESTORE_STAMP}\n", world.set.as_str())
+    );
     assert!(!data.join("db").exists(), "the crash left no database: the marker is what stops a start");
 
     let report = world.restore_to(&data, true).await.unwrap();
@@ -903,6 +921,39 @@ async fn a_rerun_finishes_a_switch_cut_at_each_step() {
         assert_eq!(rows, 3, "step {step}");
         assert!(!data.join("backups").exists(), "step {step}: the old backups went aside");
     }
+}
+
+/// Ruling 5 of the final review: a rerun of a cut `--replace` restore (at a later time) moves the rest of the old files
+/// into the `replaced/` directory of the first run, and reports that directory, where the old database is.
+#[tokio::test]
+async fn a_rerun_reports_the_replaced_directory_of_the_first_run() {
+    let world = World::local(&UPLOADS, false).await;
+    let data = old_deployment(&world, "data-r5");
+    // Step 1 moved the old `db/` into `replaced/<first>/db`; `backups/` and the old part are still in place.
+    world.restore_hooked(&data, true, fault_at(1, SwitchFault::Crash)).await.unwrap_err();
+    let first = data.join("replaced").join(RESTORE_STAMP);
+    assert!(first.join("db/data.sqlite").is_file());
+
+    let parts = probe_parts();
+    let later = RestoreArgs {
+        target: world.target(),
+        set: world.set.clone(),
+        data: &data,
+        replace: true,
+        pre_migration: false,
+        key: None,
+        parts: &parts,
+        at_ms: RESTORE_MS + 3_600_000,
+    };
+    let report = guard(restore(later)).await.unwrap();
+    assert_eq!(report.replaced.as_deref(), Some(first.as_path()), "the rerun names the directory of the first run");
+    assert!(report.backups_moved);
+    let marker: String = open_restored(&first).query_row("SELECT v FROM marker", [], |row| row.get(0)).unwrap();
+    assert_eq!(marker, "mk-old", "the old database is where the report says");
+    assert!(first.join("backups/pre-migration/owner").is_file(), "the old backups went to the same directory");
+    assert_eq!(std::fs::read(first.join("probe/store.bin")).unwrap(), b"old-part");
+    let asides: Vec<_> = std::fs::read_dir(data.join("replaced")).unwrap().map(|entry| entry.unwrap().file_name()).collect();
+    assert_eq!(asides, vec![std::ffi::OsString::from(RESTORE_STAMP)], "one replaced directory");
 }
 
 /// N3: a rerun of a cut restore must give the same set and the same `--replace` flag; else it refuses, names the set of
@@ -1010,7 +1061,7 @@ async fn the_old_backups_go_aside_and_the_next_pre_migration_set_writes() {
     let pre_migration = data.join("backups/pre-migration");
     {
         let target = LocalTarget::open(&pre_migration).unwrap();
-        claim_owner(&target, "ffeeddccbbaa9988").await.unwrap();
+        claim_owner(&target, FOREIGN).await.unwrap();
     }
     let report = world.restore_to(&data, true).await.unwrap();
     assert!(report.backups_moved);
@@ -1020,14 +1071,39 @@ async fn the_old_backups_go_aside_and_the_next_pre_migration_set_writes() {
 
     let target = LocalTarget::open(&pre_migration).unwrap();
     let source = open_source(&data.join("db/data.sqlite")).unwrap();
+    let owner = ferrobase_data::backup_owner_id_of(&source).unwrap().expect("the restored database has a backup owner id");
     let cancel = AtomicBool::new(false);
-    target.write_db_only_set_blocking(&source, AT_MS, Kind::PreMigration, "0.1.0-test", &cancel, &NoPause).unwrap();
-    // The twin: without `--replace` the backups stay where they are.
+    target.write_db_only_set_blocking(&source, &owner, AT_MS, Kind::PreMigration, "0.1.0-test", &cancel, &NoPause).unwrap();
+}
+
+/// Ruling 3 of the final review: a restore WITHOUT `--replace` (no database in the data directory) also moves an old
+/// `backups/` aside, so its owner records do not refuse the restored deployment.
+#[tokio::test]
+async fn the_old_backups_go_aside_without_replace() {
+    let world = World::local(&UPLOADS, false).await;
+    let data = world.fresh_data("data-i1-no-replace");
+    let pre_migration = data.join("backups/pre-migration");
+    {
+        let target = LocalTarget::open(&pre_migration).unwrap();
+        claim_owner(&target, FOREIGN).await.unwrap();
+    }
+    let report = world.restore_to(&data, false).await.unwrap();
+    assert!(report.backups_moved);
+    let replaced = report.replaced.expect("the old backups went to a replaced directory");
+    assert!(replaced.join("backups/pre-migration/owner").is_file(), "the old owner record is kept");
+    assert!(!data.join("backups").exists());
+    assert!(!replaced.join("db").exists(), "no old database moved");
+
+    let target = LocalTarget::open(&pre_migration).unwrap();
+    let source = open_source(&data.join("db/data.sqlite")).unwrap();
+    let owner = ferrobase_data::backup_owner_id_of(&source).unwrap().expect("the restored database has a backup owner id");
+    let cancel = AtomicBool::new(false);
+    target.write_db_only_set_blocking(&source, &owner, AT_MS, Kind::PreMigration, "0.1.0-test", &cancel, &NoPause).unwrap();
+    // The twin: with no `backups/` nothing goes aside.
     let other = world.fresh_data("data-i1-twin");
-    private_subdir(&other.join("backups"));
     let report = world.restore_to(&other, false).await.unwrap();
     assert!(!report.backups_moved);
-    assert!(other.join("backups").is_dir());
+    assert_eq!(report.replaced, None);
 }
 
 /// M2: a registered part that the set does not hold has its old file moved aside by `--replace`.

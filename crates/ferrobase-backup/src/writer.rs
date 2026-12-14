@@ -39,6 +39,9 @@ pub struct SetSource<'a> {
     /// The check value of the backup key that the caller holds, or `None`. The manifest takes the check value from the
     /// target; a value that is not the check value of the target's key stops the set with `WrongKey`.
     pub key_check: Option<String>,
+    /// The backup owner id of the deployment (`_meta('backup_owner_id')`, 32 lower-case hex characters): the owner that
+    /// the target must have. The caller makes it on the writer before the set.
+    pub owner: &'a str,
 }
 
 /// What a set did.
@@ -182,12 +185,14 @@ async fn make_set(
         return Err(BackupError::WrongKey);
     }
     let set = SetId::new(source.at_ms, source.kind)?;
+    // Before the copy and the first file of the set: a target of another deployment is refused as it is.
+    claim_owner(target, source.owner).await?;
     // The hold comes before the copy, so no blob that the copy names is swept until the last blob is in the pool.
     let hold = match source.files {
         Some(files) => Some(files.hold_sweeps().await),
         None => None,
     };
-    let SetSource { database, files, parts, kind, at_ms, binary, schema_version, key_check: _ } = source;
+    let SetSource { database, files, parts, kind, at_ms, binary, schema_version, key_check: _, owner } = source;
     let work_dir = target.work_dir();
     let work_name = |what: &str| work_dir.join(format!("{}.{what}", set.as_str()));
 
@@ -201,9 +206,6 @@ async fn make_set(
         });
         join_error(copying.await)?
     };
-
-    // Before the first file of the set: a target of another database is refused as it is.
-    claim_owner(target, &copy.database_id).await?;
 
     // The database goes first: from here a set that stops stays on the target with no seal (a crash leftover that the
     // prune deletes), and it is never counted.
@@ -230,7 +232,7 @@ async fn make_set(
                 present += 1;
                 continue;
             }
-            blob_bytes += copy_blob(files, target, &hash, work).await?;
+            blob_bytes += copy_blob(files, target, &hash, work, cancel).await?;
             copied += 1;
         }
     }
@@ -273,6 +275,7 @@ async fn make_set(
         binary: binary.to_string(),
         schema_version: schema_version.map(str::to_string),
         database_id: copy.database_id,
+        owner: owner.to_string(),
         encrypted,
         key_check: target_check,
         parts: entries,
@@ -289,8 +292,8 @@ async fn make_set(
 
     // The seal is the hash of the STORED bytes: on an encrypted target they are not the plain bytes.
     let stored = target.get_manifest_stored(&set).await?;
-    // The owner is checked again just before the seal: a target that another database took meanwhile gets no seal.
-    claim_owner(target, &manifest.database_id).await?;
+    // The owner is checked again just before the seal: a target that another deployment took meanwhile gets no seal.
+    claim_owner(target, &manifest.owner).await?;
     target.put_seal(&set, &seal_text(&stored)).await?;
 
     let bytes = manifest.parts.iter().map(|part| part.bytes).sum::<u64>() + manifest_bytes.len() as u64;
@@ -299,7 +302,14 @@ async fn make_set(
 }
 
 /// Reads the blob `hash` from the files store into a work file, checks its SHA-256, and puts it in the pool. Gives its size.
-async fn copy_blob(files: &Files, target: &dyn Target, hash: &str, work: &mut WorkFiles) -> Result<u64, BackupError> {
+/// The stop flag is read between the chunks of the read and of the store, so a stop waits for one chunk, not one blob.
+async fn copy_blob(
+    files: &Files,
+    target: &dyn Target,
+    hash: &str,
+    work: &mut WorkFiles,
+    cancel: &Arc<AtomicBool>,
+) -> Result<u64, BackupError> {
     let missing = || BackupError::BlobMissing { hash12: hash12(hash) };
     let store_error =
         |error: std::io::Error| if error.kind() == ErrorKind::NotFound { missing() } else { BackupError::Store(error.kind()) };
@@ -309,6 +319,7 @@ async fn copy_blob(files: &Files, target: &dyn Target, hash: &str, work: &mut Wo
     let mut hasher = Sha256::new();
     let mut size = 0_u64;
     while let Some(chunk) = stream.next_chunk().await.map_err(store_error)? {
+        check_stop(cancel)?;
         hasher.update(&chunk);
         size += chunk.len() as u64;
         file.write_all(&chunk).await?;
@@ -319,7 +330,7 @@ async fn copy_blob(files: &Files, target: &dyn Target, hash: &str, work: &mut Wo
     file.flush().await?;
     file.sync_all().await?;
     drop(file);
-    target.pool_put(hash, &path).await?;
+    target.pool_put(hash, &path, cancel).await?;
     work.remove(&path);
     Ok(size)
 }

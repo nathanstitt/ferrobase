@@ -24,14 +24,29 @@ pub struct CutRestore {
     pub replace: bool,
     /// Whether the cut restore was run with `--from pre-migration`.
     pub pre_migration: bool,
+    /// The name of the directory `<data>/replaced/<name>` that the cut restore moved the old files into, when it made one.
+    /// A rerun moves the rest there too and names it, so the old files stay in one place.
+    pub aside: Option<String>,
+}
+
+/// Whether a name of the marker (a set id, an aside directory) has a form that holds no separator and no dot.
+fn plain_name(name: &str) -> bool {
+    !name.is_empty() && name.len() <= 64 && name.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
 }
 
 impl CutRestore {
     /// The content of the marker file for a restore of `set`.
     #[must_use]
     pub fn render(set: &str, replace: bool, pre_migration: bool) -> String {
+        CutRestore::render_with_aside(set, replace, pre_migration, None)
+    }
+
+    /// The content of the marker file for a restore of `set` that moves the old files into `replaced/<aside>`.
+    #[must_use]
+    pub fn render_with_aside(set: &str, replace: bool, pre_migration: bool, aside: Option<&str>) -> String {
         let from = if pre_migration { "pre-migration" } else { "target" };
-        format!("{set}\nreplace={replace}\nfrom={from}\n")
+        let aside = aside.map(|name| format!("aside={name}\n")).unwrap_or_default();
+        format!("{set}\nreplace={replace}\nfrom={from}\n{aside}")
     }
 
     fn parse(text: &str) -> Option<CutRestore> {
@@ -47,8 +62,11 @@ impl CutRestore {
             "from=target" => false,
             _ => return None,
         };
-        let set_ok = !set.is_empty() && set.len() <= 64 && set.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-');
-        (set_ok && lines.next().is_none()).then(|| CutRestore { set: set.to_string(), replace, pre_migration })
+        let aside = match lines.next() {
+            None => None,
+            Some(line) => Some(line.strip_prefix("aside=").filter(|name| plain_name(name))?.to_string()),
+        };
+        (plain_name(set) && lines.next().is_none()).then(|| CutRestore { set: set.to_string(), replace, pre_migration, aside })
     }
 
     /// The command that finishes the cut restore: it has each flag of the first run.
@@ -72,7 +90,7 @@ pub fn rerun_command(set: &str, replace: bool, pre_migration: bool) -> String {
 pub fn cut_restore(data: &Path) -> Option<CutRestore> {
     let path = data.join(RESTORE_MARKER);
     let meta = std::fs::symlink_metadata(&path).ok()?;
-    let unknown = || CutRestore { set: "unknown".to_string(), replace: false, pre_migration: false };
+    let unknown = || CutRestore { set: "unknown".to_string(), replace: false, pre_migration: false, aside: None };
     // A link is not read: it counts as a marker, with no content.
     if !meta.is_file() {
         return Some(unknown());

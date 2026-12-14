@@ -219,6 +219,44 @@ fn a_start_that_ran_a_data_step_has_a_new_database_id_and_a_start_with_none_keep
     assert_eq!(database_id(data.path()), after, "the twin: a start with nothing pending keeps the id");
 }
 
+/// The sealed sets of `<data>/backups/pre-migration`, and the `owner` of each manifest.
+fn pre_migration_owners(data: &Path) -> Vec<String> {
+    let sets = data.join("backups/pre-migration/sets");
+    let mut owners: Vec<(String, String)> = std::fs::read_dir(&sets)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|set| set.join("seal").is_file())
+        .map(|set| {
+            let manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(set.join("manifest.json")).unwrap()).unwrap();
+            (set.file_name().unwrap().to_string_lossy().into_owned(), manifest["owner"].as_str().unwrap().to_string())
+        })
+        .collect();
+    owners.sort();
+    owners.into_iter().map(|(_, owner)| owner).collect()
+}
+
+/// Ruling 1 of the final review of 1e-6: a start that ran a data step gives the database a new id and keeps its backup
+/// owner id, so the next migrating start makes its pre-migration set on the same target (it was `other_owner` when the
+/// owner was the database id).
+#[test]
+fn a_migrating_start_after_a_data_step_still_owns_its_backups() {
+    let (app, held) = app_with_the_first_migration_only();
+    let data = tempfile::tempdir().unwrap();
+    start_and_stop(app.path(), data.path());
+    put_the_second_migration_back(app.path(), held.path(), None);
+    let before = database_id(data.path());
+    start_and_stop(app.path(), data.path());
+    assert_ne!(database_id(data.path()), before, "the data step gave the database a new id");
+    assert_eq!(pre_migration_owners(data.path()).len(), 1, "the start of the data step made a set first");
+
+    let third = "-- ferrobase migration, format 1\n-- up\nINSERT INTO _meta (key, value) VALUES ('mk_third', 1);\n-- down\nDELETE FROM _meta WHERE key = 'mk_third';\n";
+    std::fs::write(app.path().join(MIGRATIONS).join("0003_third.sql"), third).unwrap();
+    start_and_stop(app.path(), data.path());
+    let owners = pre_migration_owners(data.path());
+    assert_eq!(owners.len(), 2, "the next migrating start made its set: {owners:?}");
+    assert_eq!(owners[0], owners[1], "both sets have the one backup owner id");
+}
+
 /// D5: the checksum covers the data step: a change of an applied data step stops the start as a change of an applied
 /// SQL file does.
 #[test]

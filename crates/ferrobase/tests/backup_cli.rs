@@ -451,13 +451,21 @@ async fn an_s3_target() {
     assert_eq!(json_of(&output)["sets"][0]["id"], id.as_str());
     assert_clean(&output, &secrets);
 
+    // Ruling 4 of the final review: the restore decrypts each object straight into its staging directory; it needs no
+    // write below the system temp directory (here one that nobody can write), and leaves no work directory in the data
+    // directory.
     let restored = private_dir();
+    let system_temp = private_dir();
+    std::fs::set_permissions(system_temp.path(), std::fs::Permissions::from_mode(0o500)).unwrap();
     let mut restore = json_command("restore", &[&id], restored.path());
-    s3_env(&mut restore, &s3, Some(&key), Some(S3_SECRET));
+    s3_env(&mut restore, &s3, Some(&key), Some(S3_SECRET)).env("TMPDIR", system_temp.path());
     let output = run(restore).await;
     assert_eq!(output.status.code(), Some(0), "{}", all_output(&output));
     assert_clean(&output, &secrets);
     assert!(restored.path().join("db/data.sqlite").is_file());
+    let in_temp: Vec<_> = std::fs::read_dir(system_temp.path()).unwrap().map(|entry| entry.unwrap().path()).collect();
+    assert!(in_temp.is_empty(), "the restore wrote below the system temp directory: {in_temp:?}");
+    assert!(!restored.path().join("restore").exists(), "the restore left its work directory");
 
     let wrong = private_dir();
     let mut restore = json_command("restore", &[&id], wrong.path());
@@ -604,7 +612,7 @@ fn list_is_read_only_and_checks_the_owner() {
     assert_eq!(output.status.code(), Some(1), "{}", all_output(&output));
     let refused = json_of(&output);
     assert_eq!(refused["error"]["code"], "other_owner");
-    assert!(refused["error"]["message"].as_str().unwrap().contains("another database"), "{refused}");
+    assert!(refused["error"]["message"].as_str().unwrap().contains("another deployment"), "{refused}");
     assert_clean(&output, &[]);
     let output = exit_output(&mut json_command("list", &[], first.data()));
     assert_eq!(json_of(&output)["sets"][0]["id"], id.as_str(), "the twin: the owner lists it");

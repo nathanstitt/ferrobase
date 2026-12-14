@@ -4595,6 +4595,21 @@ pub enum DatabaseIdError {
     Random(#[source] getrandom::Error),
 }
 
+/// Why a read or a write of the backup owner id failed.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum BackupOwnerError {
+    /// `_meta` cannot be read or written.
+    #[error("cannot read or write the backup owner id")]
+    Storage(#[source] rusqlite::Error),
+    /// The OS gave no random bytes.
+    #[error("cannot make a backup owner id")]
+    Random(#[source] getrandom::Error),
+    /// The row of `_meta` is not 16 bytes.
+    #[error("the backup owner id of the database is not valid")]
+    Malformed,
+}
+
 /// Gives the database a new random id and returns the old id and the new one. The id is part of every
 /// session fingerprint (`ready.session`), so after this no client resumes: each gets snapshots.
 ///
@@ -4632,6 +4647,70 @@ fn replace_id_in(tx: &Connection) -> Result<(u64, u64), DatabaseIdError> {
     };
     tx.execute("UPDATE _meta SET value = ?1 WHERE key = 'database_id'", [new]).map_err(DatabaseIdError::Storage)?;
     Ok((u64::from_le_bytes(old.to_le_bytes()), u64::from_le_bytes(new.to_le_bytes())))
+}
+
+/// The length of a backup owner id in bytes: shown as 32 lower-case hex characters.
+const BACKUP_OWNER_BYTES: usize = 16;
+
+/// The backup owner id of the database (32 lower-case hex characters), or `None` when no backup made one yet.
+///
+/// The backup owner id names the deployment that owns a backup target (plan 1e-6, ruling 1 of the final review). It is
+/// NOT the database id: a data step, an unclean stop and `ferrobase data new-id` replace the database id, and never
+/// this id, so the targets of a deployment stay its own. Only a restore gives a database a new one
+/// ([`replace_backup_owner_id`]). It is stored as a 16-byte BLOB in `_meta('backup_owner_id')`: a BLOB keeps its bytes
+/// in the INTEGER column, where a text of hex digits could become a number.
+///
+/// # Errors
+/// `Storage` when `_meta` cannot be read; `Malformed` when the row is not a 16-byte BLOB.
+pub fn backup_owner_id_of(conn: &Connection) -> Result<Option<String>, BackupOwnerError> {
+    let stored: Option<rusqlite::types::Value> = conn
+        .query_row("SELECT value FROM _meta WHERE key = 'backup_owner_id'", [], |r| r.get(0))
+        .optional()
+        .map_err(BackupOwnerError::Storage)?;
+    match stored {
+        None => Ok(None),
+        Some(rusqlite::types::Value::Blob(bytes)) if bytes.len() == BACKUP_OWNER_BYTES => {
+            Ok(Some(bytes.iter().map(|byte| format!("{byte:02x}")).collect()))
+        }
+        Some(_) => Err(BackupOwnerError::Malformed),
+    }
+}
+
+/// Writes 16 new random bytes as the backup owner id: `INSERT OR IGNORE` keeps an id that exists, `INSERT OR REPLACE`
+/// replaces it.
+fn write_backup_owner(conn: &Connection, replace: bool) -> Result<String, BackupOwnerError> {
+    let mut random = [0_u8; BACKUP_OWNER_BYTES];
+    getrandom::fill(&mut random).map_err(BackupOwnerError::Random)?;
+    let written = if replace {
+        conn.execute("INSERT OR REPLACE INTO _meta (key, value) VALUES ('backup_owner_id', ?1)", [&random[..]])
+    } else {
+        conn.execute("INSERT OR IGNORE INTO _meta (key, value) VALUES ('backup_owner_id', ?1)", [&random[..]])
+    };
+    written.map_err(BackupOwnerError::Storage)?;
+    backup_owner_id_of(conn)?.ok_or(BackupOwnerError::Malformed)
+}
+
+/// The backup owner id of the database; made (16 random bytes) when there is none. The first backup calls it on the
+/// writer of the server, or on the connection of the start under the lock of the data directory, so two calls never race.
+/// A data step and `replace_database_id` never change it.
+///
+/// # Errors
+/// As [`backup_owner_id_of`], a failed write, or no random bytes.
+pub fn ensure_backup_owner_id(conn: &Connection) -> Result<String, BackupOwnerError> {
+    match backup_owner_id_of(conn)? {
+        Some(owner) => Ok(owner),
+        None => write_backup_owner(conn, false),
+    }
+}
+
+/// Gives the database a new backup owner id (16 random bytes) and returns it: for a restored database, which is a new
+/// deployment and must not use the backup targets of the deployment that made the set. The caller holds the database
+/// exclusively.
+///
+/// # Errors
+/// A failed write, or no random bytes.
+pub fn replace_backup_owner_id(conn: &Connection) -> Result<String, BackupOwnerError> {
+    write_backup_owner(conn, true)
 }
 
 /// `Database::condition` for a schema, so that the writer can read with it on its open transaction (the reads
@@ -4678,7 +4757,7 @@ fn refuse_cut_restore(dir: &Path) -> Result<(), OpenError> {
         return Ok(());
     };
     match crate::restore_marker::cut_restore(data) {
-        Some(crate::restore_marker::CutRestore { set, replace, pre_migration }) => {
+        Some(crate::restore_marker::CutRestore { set, replace, pre_migration, .. }) => {
             Err(OpenError::RestoreCut { set, replace, pre_migration })
         }
         None => Ok(()),
@@ -6481,6 +6560,15 @@ impl Database {
     /// A SQLite failure.
     pub fn database_id(&self) -> Result<u64, QueryError> {
         self.with_reader(read_database_id)
+    }
+
+    /// The backup owner id of this database ([`backup_owner_id_of`]), or `None` when no backup made one yet.
+    ///
+    /// # Errors
+    ///
+    /// A SQLite failure, or a row that is not a backup owner id.
+    pub fn backup_owner_id(&self) -> Result<Option<String>, QueryError> {
+        self.with_reader(|conn| backup_owner_id_of(conn).map_err(|error| storage(error.to_string())))
     }
 }
 

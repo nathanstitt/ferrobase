@@ -15,7 +15,7 @@ use ferrobase_auth::{Actor, Auth, AuthError};
 use ferrobase_backup::copy::open_source;
 use ferrobase_backup::manifest::Kind;
 use ferrobase_backup::parts::BackupParts;
-use ferrobase_backup::target::{LocalTarget, Target};
+use ferrobase_backup::target::{LocalTarget, Target, read_owner};
 use ferrobase_backup::writer::{SetSource, write_set};
 use ferrobase_backup::{BackupError, BackupKey, S3Target, prune, read_sealed_manifest};
 use ferrobase_config::{EnvValues, Registry};
@@ -41,6 +41,9 @@ enum Held {
     Local(PathBuf),
     /// A bucket. The target lives as long as the service: its spool and its lock go with it.
     S3(Arc<S3Target>),
+    /// An S3 target with no schedule and no backup key or no S3 secret: the start goes on (ruling 16 asks for them only
+    /// with a schedule), and `backup.now` and `backup.list` answer with this text, which names what is missing.
+    NotReady(String),
 }
 
 /// The target of one run.
@@ -98,8 +101,10 @@ impl BackupService {
     /// of the data directory.
     ///
     /// # Errors
-    /// A start that must stop: a local directory that cannot be used, an S3 target with no valid backup key or no secret,
-    /// or a bucket that refuses the probe. Each message names the key or the env name, never a value.
+    /// A start that must stop: a local directory that cannot be used, a backup key that is not valid, an S3 target with a
+    /// schedule and no backup key or no secret, or a bucket that refuses the probe. Each message names the key or the env
+    /// name, never a value. An S3 target with no schedule and no key or no secret is no stop: the service answers
+    /// `backup_not_ready` to a set or a list.
     pub fn open(
         settings: &BackupSettings,
         data: &Path,
@@ -138,11 +143,30 @@ impl BackupService {
                 (Held::Local(dir.clone()), backup_key(env)?.map(Arc::new))
             }
             BackupTargetChoice::S3(config) => {
-                let Some(key) = backup_key(env)?.map(Arc::new) else {
-                    bail!("set {BACKUP_KEY_ENV} (base64url of 32 bytes; `ferrobase backup new-key` makes one) for backup.target = s3");
-                };
-                let target = open_s3(config, secret, &database, &key, data)?;
-                (Held::S3(Arc::new(target)), Some(key))
+                let key = backup_key(env)?.map(Arc::new);
+                match (key, missing_s3_secret(secret.as_ref())) {
+                    (Some(key), None) => {
+                        let target = open_s3(config, secret, &database, &key, data)?;
+                        (Held::S3(Arc::new(target)), Some(key))
+                    }
+                    (key, secret_missing) => {
+                        let missing = match key {
+                            None => format!(
+                                "set {BACKUP_KEY_ENV} (base64url of 32 bytes; `ferrobase backup new-key` makes one) for backup.target = s3"
+                            ),
+                            Some(_) => secret_missing.unwrap_or_default(),
+                        };
+                        // A schedule needs the key and the secret at the start; with no schedule only a set or a list does.
+                        if settings.schedule.is_some() {
+                            bail!("{missing}");
+                        }
+                        tracing::warn!(
+                            event = "backup_not_ready",
+                            "backup_not_ready: the S3 backup target has no backup key or no S3 secret; `backup now` needs them"
+                        );
+                        (Held::NotReady(missing), None)
+                    }
+                }
             }
         };
         Ok(Arc::new_cyclic(|this| BackupService {
@@ -175,6 +199,7 @@ impl BackupService {
     /// `backup_running` when a set runs; `stopping` after the stop; `backup_failed` (with the fixed text of the error)
     /// when the set or the prune fails.
     pub async fn run_now(&self, kind: Kind) -> Result<Value, AuthError> {
+        self.ready()?;
         let Ok(guard) = self.run.clone().try_lock_owned() else { return Err(running()) };
         // After the guard: `end` sets the flag and then takes the mutex, so a run that holds the guard before `end`'s lock
         // is waited for, and a run that comes later sees the flag.
@@ -213,16 +238,27 @@ impl BackupService {
     /// `backup_running` when a set runs on a local target; `backup_failed` when the target cannot be read or belongs to
     /// another database.
     pub async fn list(&self) -> Result<Value, AuthError> {
+        self.ready()?;
         let _running = match &self.held {
             Held::Local(_) => Some(self.run.try_lock().map_err(|_| running())?),
-            Held::S3(_) => None,
+            Held::S3(_) | Held::NotReady(_) => None,
         };
         self.list_locked().await.map_err(|error| failed(&error))
+    }
+
+    /// `backup_not_ready` with the text that names the missing key or secret of an S3 target with no schedule.
+    fn ready(&self) -> Result<(), AuthError> {
+        match &self.held {
+            Held::NotReady(missing) => Err(AuthError::new("backup_not_ready", 409, missing.clone())),
+            Held::Local(_) | Held::S3(_) => Ok(()),
+        }
     }
 
     async fn open_target(&self) -> Result<Opened, BackupError> {
         match &self.held {
             Held::S3(target) => Ok(Opened::S3(target.clone())),
+            // `ready` refused it before.
+            Held::NotReady(_) => Err(BackupError::NoKey),
             Held::Local(dir) => {
                 // The rule of `backup.dir` at each run (a link may have appeared since the start); the checked path is the
                 // path that is opened.
@@ -233,14 +269,26 @@ impl BackupService {
         }
     }
 
-    /// The id of the database (the one that the target must belong to), 16 hex characters.
-    async fn database_id(&self) -> Result<String, BackupError> {
+    /// The backup owner id of the database (the owner that the target must have), made on the writer at the first set. It
+    /// is not the database id: a data step, an unclean stop and `ferrobase data new-id` keep it.
+    async fn owner_id(&self) -> Result<String, BackupError> {
         let database = self.database.clone();
-        tokio::task::spawn_blocking(move || {
-            database.database_id().map(|id| format!("{id:016x}")).map_err(|_| BackupError::Sqlite(rusqlite::ffi::SQLITE_ERROR))
-        })
-        .await
-        .map_err(|_| BackupError::Internal)?
+        let made = tokio::task::spawn_blocking(move || database.with_writer(|conn| ferrobase_data::ensure_backup_owner_id(conn)))
+            .await
+            .map_err(|_| BackupError::Internal)?;
+        match made {
+            Ok(Ok(owner)) => Ok(owner),
+            Ok(Err(ferrobase_data::BackupOwnerError::Random(_))) => Err(BackupError::Random),
+            Ok(Err(_)) | Err(_) => Err(BackupError::Sqlite(rusqlite::ffi::SQLITE_ERROR)),
+        }
+    }
+
+    /// The backup owner id of the database, read and never made (for a list): `None` before the first set.
+    async fn read_owner_id(&self) -> Result<Option<String>, BackupError> {
+        let database = self.database.clone();
+        tokio::task::spawn_blocking(move || database.backup_owner_id().map_err(|_| BackupError::Sqlite(rusqlite::ffi::SQLITE_ERROR)))
+            .await
+            .map_err(|_| BackupError::Internal)?
     }
 
     /// The connection of the copy (its own, read only).
@@ -252,7 +300,8 @@ impl BackupService {
     async fn run_locked(&self, kind: Kind) -> Result<Value, BackupError> {
         let opened = self.open_target().await?;
         let target = opened.target();
-        let database_id = self.database_id().await?;
+        // Before the copy: the copy then holds the id too.
+        let owner = self.owner_id().await?;
         let connection = self.source_connection().await?;
         let source = SetSource {
             database: connection,
@@ -263,9 +312,10 @@ impl BackupService {
             binary: env!("CARGO_PKG_VERSION"),
             schema_version: self.schema_version.as_deref(),
             key_check: target.key_check(),
+            owner: &owner,
         };
         let report = write_set(target, source, &self.cancel).await?;
-        let pruned = prune(target, self.keep, Some(&report.set), self.key.as_deref(), &database_id).await?;
+        let pruned = prune(target, self.keep, Some(&report.set), self.key.as_deref(), &owner).await?;
         Ok(json!({
             "set": report.set.as_str(),
             "kind": kind.as_str(),
@@ -280,9 +330,10 @@ impl BackupService {
     async fn list_locked(&self) -> Result<Value, BackupError> {
         let opened = self.open_target().await?;
         let target = opened.target();
-        let database_id = self.database_id().await?;
-        // A read of a target that another database owns shows nothing of it.
-        if target.get_owner().await?.is_some_and(|owner| owner != database_id) {
+        let own = self.read_owner_id().await?;
+        // A read of a target that another deployment owns shows nothing of it (a deployment that made no set yet owns no
+        // target).
+        if read_owner(target).await?.is_some_and(|owner| own.as_deref() != Some(owner.as_str())) {
             return Err(BackupError::OtherOwner);
         }
         let mut sets = Vec::new();
@@ -308,8 +359,18 @@ impl BackupService {
     }
 }
 
-/// The S3 target, checked (the secret, the probe of 1e-5). The probe runs on a target of its own: the client of a probe
-/// lives on a short runtime, and the service gets a client for the main runtime.
+/// The text of a missing S3 secret, or `None` when the secret is there.
+fn missing_s3_secret(secret: &dyn S3Secret) -> Option<String> {
+    (!matches!(secret.secret(), Ok(Some(_)))).then(|| {
+        format!(
+            "set the secret {S3_SECRET_KEY} (`ferrobase config secret set {S3_SECRET_KEY}`, or the env name {}) for backup.target = s3",
+            Registry::env_name(S3_SECRET_KEY)
+        )
+    })
+}
+
+/// The S3 target, checked (the probe of 1e-5; the caller checked the secret). The probe runs on a target of its own: the
+/// client of a probe lives on a short runtime, and the service gets a client for the main runtime.
 fn open_s3(
     config: &S3Config,
     secret: Arc<dyn S3Secret>,
@@ -317,12 +378,6 @@ fn open_s3(
     key: &Arc<BackupKey>,
     data: &Path,
 ) -> anyhow::Result<S3Target> {
-    if !matches!(secret.secret(), Ok(Some(_))) {
-        bail!(
-            "set the secret {S3_SECRET_KEY} (`ferrobase config secret set {S3_SECRET_KEY}`, or the env name {}) for backup.target = s3",
-            Registry::env_name(S3_SECRET_KEY)
-        );
-    }
     let work = data.join("backups").join("work");
     private_dir(&data.join("backups"))?;
     let make = || {

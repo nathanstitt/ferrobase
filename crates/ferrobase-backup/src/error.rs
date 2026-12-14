@@ -113,11 +113,14 @@ pub enum BackupError {
     /// A task of the backup stopped on a fault of its own (a panic). The cause is in the log of the panic.
     #[error("a backup task stopped on an internal fault")]
     Internal,
-    /// The target holds the sets of another database.
+    /// The target holds the sets of another deployment (another backup owner id).
     #[error(
-        "this backup target belongs to another database; use another dir or prefix (to take it over, remove its `owner` file or object only if it really is yours)"
+        "this backup target belongs to another deployment; use another dir or prefix (to take it over, remove its `owner` file or object only if it really is yours)"
     )]
     OtherOwner,
+    /// The owner record of an encrypted target was sealed with another backup key.
+    #[error("this target was sealed with another backup key; use the old key or a new prefix")]
+    OtherKey,
     /// An encrypted target needs a backup key, and the set has none.
     #[error("an encrypted target needs the backup key (FERROBASE_BACKUP_KEY)")]
     NoKey,
@@ -155,6 +158,7 @@ impl BackupError {
             BackupError::S3 { .. } => "s3",
             BackupError::NoKey => "no_key",
             BackupError::OtherOwner => "other_owner",
+            BackupError::OtherKey => "other_key",
             BackupError::Exists => "exists",
             BackupError::PartMissing { .. } => "part_missing",
             BackupError::UnsafeData { .. } => "unsafe_data",

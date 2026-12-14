@@ -389,7 +389,7 @@ enum BackupCli {
     /// Make one set now. Through the control socket when a server runs on --data; else directly under the lock of the
     /// data directory (it never does both). Stdout holds `set <id> (<kind>): <bytes> bytes, <n> blobs (<copied> copied,
     /// <present> present); pruned <m> sets`; with --json `{set, kind, target, blobsCopied, blobsPresent, bytes, pruned}`.
-    /// A target belongs to one deployment: another database's target is refused.
+    /// A target belongs to one deployment (its backup owner id): the target of another deployment is refused.
     Now {
         /// The data directory.
         #[arg(long)]
@@ -432,10 +432,12 @@ enum BackupCli {
         json: bool,
     },
     /// Put a set in a data directory that no server uses (a server is refused: `server_running`). Every hash of the set
-    /// is checked before anything is replaced. The database gets a NEW database id, so the restored deployment must use
-    /// another backup.dir or backup.s3.prefix than the old one. A database that exists in --data is refused unless
-    /// --replace; with it the old database goes to <data>/replaced/<time>/ (never deleted), and so do the old sets of
-    /// <data>/backups. The blobs are added to <data>/files. secret.key and .env are not in a set: a restore with another
+    /// is checked before anything is replaced. The database gets a NEW database id and a NEW backup owner id, so the
+    /// restored deployment must use another backup.dir or backup.s3.prefix than the old one. A database that exists in
+    /// --data is refused unless --replace; with it the old database goes to <data>/replaced/<time>/ (never deleted). With
+    /// or without --replace, an old <data>/backups goes there too. The blobs are added to <data>/files, and the restored
+    /// database records no S3 files store (use files.store = local, or run `files migrate-store --to s3`). An S3 set is
+    /// decrypted straight into <data>/restore/. secret.key and .env are not in a set: a restore with another
     /// master key loses each TOTP enrolment, recovery code, provider secret and stored configuration secret (the command
     /// prints this; `ferrobase auth reset-secrets --yes` starts again with a new key). An S3 set needs
     /// FERROBASE_BACKUP_KEY and FERROBASE_BACKUP_S3_SECRET_ACCESS_KEY in the environment.

@@ -45,11 +45,11 @@ pub use aggregate::{
 pub use authority::{Authority, CheckOperation};
 pub use cron::CronRow;
 pub use database::{
-    Change, Clock, Commit, CommitMark, DEFAULT_FAILED_JOB_RETENTION, DEFAULT_TOMBSTONE_RETENTION, DEFAULT_WAL_CEILING,
+    BackupOwnerError, Change, Clock, Commit, CommitMark, DEFAULT_FAILED_JOB_RETENTION, DEFAULT_TOMBSTONE_RETENTION, DEFAULT_WAL_CEILING,
     DEFAULT_WRITE_KEY_RETENTION, Database, DatabaseIdError, Delta, Durability, HookTimer, MAX_DELTA_ENTRIES, MAX_SNAPSHOT_ROWS, OldRow, Op,
     OpenError, Options, QueryError, RequestFault, Resume, ResumeRefusal, Snapshot, SystemClock, SystemTimer, TRIM_INTERVAL, TrimReport,
-    UserChange, WriteClaim, WriteError, WriterEnd, WriterError, WriterPanicked, WriterWatch, database_file, replace_database_id,
-    replace_database_id_in, timer_is_held,
+    UserChange, WriteClaim, WriteError, WriterEnd, WriterError, WriterPanicked, WriterWatch, backup_owner_id_of, database_file,
+    ensure_backup_owner_id, replace_backup_owner_id, replace_database_id, replace_database_id_in, timer_is_held,
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use database::{FrozenTimer, TestClock};

@@ -200,16 +200,6 @@ pub(crate) fn read_database_id(target: &Connection) -> Result<String, BackupErro
     Ok(format!("{:016x}", value.cast_unsigned()))
 }
 
-/// The database id (16 lower-case hex characters) of the database file `file`, read with a connection that changes nothing
-/// and makes no file. A link at `file` is not followed.
-///
-/// # Errors
-/// `BackupError::Io` or `Integrity` (the file does not open or holds no id).
-pub fn database_id_of_file(file: &Path) -> Result<String, BackupError> {
-    let connection = ferrobase_data::connection::open_unchanged(file, true).map_err(sqlite_error)?;
-    read_database_id(&connection)
-}
-
 /// Makes the file durable, then reads it once for its length and SHA-256. The data of the file is synced, but not its
 /// directory entry: the work copy is not durable by itself. It counts only after `put_set_file` has stored it (that call
 /// syncs its own copy and its directory), and a work file that a crash leaves is removed at the next open of the target.

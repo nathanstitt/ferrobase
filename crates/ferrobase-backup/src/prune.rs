@@ -1,7 +1,7 @@
 //! The prune (ruling 15 of the plan, and the rulings of the review of this task).
 //!
-//! A target belongs to ONE database ([`claim_owner`]): every write of a set and every prune records or checks the owner
-//! first, and another database id is refused. Within one deployment the caller runs the set writers and the prune one at a
+//! A target belongs to ONE deployment ([`claim_owner`]): every write of a set and every prune records or checks the owner
+//! (the backup owner id of the database, which a new database id does not change) first, and another owner is refused. Within one deployment the caller runs the set writers and the prune one at a
 //! time (the lock of the data directory, the set-writer mutex of the process, the lock of a local target), so while a prune
 //! runs no writer runs, and a set with no seal is a leftover of a set that was cut.
 //!
@@ -11,7 +11,7 @@
 //! - A sealed set whose manifest or `blobs.txt` cannot be read (a wrong key, a changed byte, a list that is not sorted) is
 //!   a set that may name every pool object: the pool part does not run, and one `warn` line says so.
 //! - A set with no seal is never counted as kept. Under the lock it is dead and is deleted, unless its manifest names
-//!   another database (a defense: it cannot happen by design), or it is the set of this run.
+//!   another owner (a defense: it cannot happen by design), or it is the set of this run.
 //! - The sets are listed again before each page of the pool walk, as a defense: a set that appeared or changed stops the
 //!   pool part.
 //! - Order: the sets go first and the kept list is final before the first pool delete, so a crash never leaves a kept set
@@ -19,7 +19,7 @@
 //!
 //! Names, not hashes: on an encrypted target the pool name is a MAC of the hash that nobody can turn back, so each kept
 //! hash is mapped to its pool name and the pool is compared by names. Memory is bounded: a set is held as its id, its
-//! database id and the entry of its `blobs.txt`; a list is read line by line, the names go to sorted runs of at most
+//! owner and the entry of its `blobs.txt`; a list is read line by line, the names go to sorted runs of at most
 //! [`RUN_NAMES`] names, the runs are merged with at most [`MERGE_FAN_IN`] files open (a heap of byte arrays, no text for a
 //! line), and the walk holds one page of the pool (at most 1 000 names) and one line of the merged file. Disk is bounded by
 //! twice the kept lists (65 bytes a blob). Each request has the deadline of its target.
@@ -49,7 +49,7 @@ const LINE_BYTES: u64 = 65;
 /// What a prune did.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PruneReport {
-    /// The sealed sets of this database that were deleted.
+    /// The sealed sets of this deployment that were deleted.
     pub sets_deleted: u64,
     /// The sets with no seal that were deleted.
     pub unsealed_deleted: u64,
@@ -96,14 +96,14 @@ fn work_stop(error: BackupError) -> Stop {
     }
 }
 
-/// The prune of ruling 15. `keep` is the number of sealed sets of this database to keep (0 is 1); `current` is the set of
-/// this run (never deleted, also with no seal); `database_id` is the id of this database.
+/// The prune of ruling 15. `keep` is the number of sealed sets of this deployment to keep (0 is 1); `current` is the set
+/// of this run (never deleted, also with no seal); `owner` is the backup owner id of this deployment.
 ///
 /// The caller MUST hold the writer lock of the target for the whole call (the same lock that a set writer holds for its
 /// whole write): the prune treats a set with no seal as dead. Tasks that write and prune run one after the other under it.
 ///
 /// # Errors
-/// `OtherOwner` or another fault when the target belongs to another database or its owner cannot be read (nothing changes);
+/// `OtherOwner` or another fault when the target belongs to another deployment or its owner cannot be read (nothing changes);
 /// a target failure while it lists or deletes; a local work directory that fails. A failure to read a kept set gives
 /// `pool_skipped: true`, not an error.
 pub async fn prune(
@@ -111,20 +111,15 @@ pub async fn prune(
     keep: usize,
     current: Option<&SetId>,
     key: Option<&BackupKey>,
-    database_id: &str,
+    owner: &str,
 ) -> Result<PruneReport, BackupError> {
-    prune_core(Mode::Spawn, target, keep, current, key, database_id).await
+    prune_core(Mode::Spawn, target, keep, current, key, owner).await
 }
 
 /// The blocking form: the same code, driven in place. The target must give futures that are ready at once (the local
 /// target's own blocking view).
-pub(crate) fn prune_ready(
-    target: &dyn Target,
-    keep: usize,
-    current: Option<&SetId>,
-    database_id: &str,
-) -> Result<PruneReport, BackupError> {
-    poll_ready(prune_core(Mode::Inline, target, keep, current, None, database_id))
+pub(crate) fn prune_ready(target: &dyn Target, keep: usize, current: Option<&SetId>, owner: &str) -> Result<PruneReport, BackupError> {
+    poll_ready(prune_core(Mode::Inline, target, keep, current, None, owner))
 }
 
 /// Drives a future that is ready at once (the work of the blocking view of the local target) without a runtime.
@@ -167,14 +162,14 @@ fn parse_stored(target: &dyn Target, set: &SetId, key: Option<&BackupKey>, store
     Ok(manifest)
 }
 
-/// Whether a set with no seal is a leftover of this database. No manifest yet (a crash before it) is one; a manifest that
-/// names another database, does not open or does not parse is not taken for ours, and the set stays (a defense: the owner
-/// of the target makes this impossible by design).
-async fn unsealed_is_ours(target: &dyn Target, set: &SetId, key: Option<&BackupKey>, database_id: &str) -> bool {
+/// Whether a set with no seal is a leftover of this deployment. No manifest yet (a crash before it) is one; a manifest
+/// that names another owner, does not open or does not parse is not taken for ours, and the set stays (a defense: the
+/// owner of the target makes this impossible by design).
+async fn unsealed_is_ours(target: &dyn Target, set: &SetId, key: Option<&BackupKey>, owner: &str) -> bool {
     match target.get_manifest_stored(set).await {
         Err(BackupError::Io(ErrorKind::NotFound)) => true,
         Err(_) => false,
-        Ok(stored) => parse_stored(target, set, key, &stored).is_ok_and(|manifest| manifest.database_id == database_id),
+        Ok(stored) => parse_stored(target, set, key, &stored).is_ok_and(|manifest| manifest.owner == owner),
     }
 }
 
@@ -192,7 +187,7 @@ fn skipped(report: &mut PruneReport, code: &'static str) {
 /// What the pool part keeps of a kept set: its id and the entry of its `blobs.txt` (not the manifest).
 struct Kept {
     id: SetId,
-    database_id: String,
+    owner: String,
     list_bytes: u64,
     list_sha256: String,
     list_count: u64,
@@ -203,7 +198,7 @@ impl Kept {
         let entry = manifest.part("blobs.txt")?;
         Some(Kept {
             id: id.clone(),
-            database_id: manifest.database_id.clone(),
+            owner: manifest.owner.clone(),
             list_bytes: entry.bytes,
             list_sha256: entry.sha256.clone(),
             list_count: entry.count?,
@@ -217,10 +212,10 @@ async fn prune_core(
     keep: usize,
     current: Option<&SetId>,
     key: Option<&BackupKey>,
-    database_id: &str,
+    owner: &str,
 ) -> Result<PruneReport, BackupError> {
-    // Before anything is read or changed: a target of another database is refused as it is.
-    claim_owner(target, database_id).await?;
+    // Before anything is read or changed: a target of another deployment is refused as it is.
+    claim_owner(target, owner).await?;
     let keep = keep.max(1);
     let mut report = PruneReport::default();
     let mut remaining = target.sets().await?;
@@ -247,7 +242,7 @@ async fn prune_core(
         }
     }
 
-    let own: Vec<SetId> = readable.iter().filter(|kept| kept.database_id == database_id).map(|kept| kept.id.clone()).collect();
+    let own: Vec<SetId> = readable.iter().filter(|kept| kept.owner == owner).map(|kept| kept.id.clone()).collect();
     let old = own.len().saturating_sub(keep);
     for id in own.iter().take(old).filter(|id| current != Some(*id)) {
         target.delete_set(id).await?;
@@ -256,10 +251,10 @@ async fn prune_core(
         readable.retain(|kept| kept.id != *id);
     }
 
-    // A set with no seal that stays (the set of this run, or a set that names another database) may be a writer.
+    // A set with no seal that stays (the set of this run, or a set that names another owner) may be a writer.
     let mut unsealed_stays = false;
     for id in &unsealed {
-        if current != Some(id) && unsealed_is_ours(target, id, key, database_id).await {
+        if current != Some(id) && unsealed_is_ours(target, id, key, owner).await {
             target.delete_set(id).await?;
             report.unsealed_deleted += 1;
             remaining.retain(|(other, _)| other != id);
@@ -276,8 +271,8 @@ async fn prune_core(
         // With no kept set, "no kept set names it" is true of each pool object: that proves nothing.
         skipped(&mut report, "no_kept_set");
     } else {
-        // Checked again before the pool part: a target that another database took meanwhile loses no pool object.
-        claim_owner(target, database_id).await?;
+        // Checked again before the pool part: a target that another deployment took meanwhile loses no pool object.
+        claim_owner(target, owner).await?;
         match prune_pool(mode, target, &readable, &remaining, &mut report).await {
             Ok(()) => {}
             Err(Stop::Skip(code)) => skipped(&mut report, code),

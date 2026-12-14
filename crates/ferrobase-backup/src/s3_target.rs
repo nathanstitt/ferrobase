@@ -16,12 +16,12 @@
 //! Each target has its own spool below `work`: `work/<id>/`, with the lock file `work/<id>.lock` that the target holds for
 //! its life. A target removes only its own spool, and the spools whose lock nobody holds (the owner is gone).
 
-use crate::manifest::{MANIFEST_MAX_BYTES, SetId, is_lower_hex};
-use crate::sealed::{CHUNK, HEADER_LEN, TAG_LEN, open_bytes, open_file, seal_file};
+use crate::manifest::{MANIFEST_MAX_BYTES, SetId, is_lower_hex, is_owner_id};
+use crate::sealed::{CHUNK, HEADER_LEN, TAG_LEN, open_bytes, open_reader, seal_file, seal_file_until};
 use crate::target::{FileSum, PoolNamer, Target, TargetFuture, set_file_name_is_valid};
 use crate::{BackupError, BackupKey};
 use data_encoding::HEXLOWER;
-use ferrobase_data::files::{BlobStream, LocalBlobs, TempBlob};
+use ferrobase_data::files::{LocalBlobs, TempBlob};
 use ferrobase_s3::{ObjectName, S3Blobs, S3Config, S3Error, S3Limits, S3Secret};
 use nix::fcntl::OFlag;
 use std::collections::BTreeMap;
@@ -30,6 +30,7 @@ use std::io::ErrorKind;
 use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::io::AsyncWriteExt as _;
 
 /// The most keys of one list page of S3.
@@ -44,6 +45,40 @@ const OWNER_MAX_PLAIN: usize = 64;
 const OWNER_MAX_BYTES: u64 = OWNER_MAX_PLAIN as u64;
 /// The most bytes of the plain seal text that this target reads.
 const SEAL_READ_MAX: u64 = 128;
+/// The chunks of a download that wait for the opener.
+const FETCH_CHUNKS: usize = 4;
+
+/// The sealed bytes of a download, for the opener on a blocking thread: each `recv` blocks that thread, never the
+/// runtime. An `Err` from the sender is a download that failed.
+struct ChannelReader<T> {
+    receiver: tokio::sync::mpsc::Receiver<Result<T, ()>>,
+    current: Option<T>,
+    offset: usize,
+}
+
+impl<T: AsRef<[u8]>> std::io::Read for ChannelReader<T> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        loop {
+            if let Some(chunk) = &self.current {
+                let rest = chunk.as_ref().get(self.offset..).unwrap_or_default();
+                if !rest.is_empty() {
+                    let count = rest.len().min(buf.len());
+                    buf[..count].copy_from_slice(&rest[..count]);
+                    self.offset += count;
+                    return Ok(count);
+                }
+            }
+            match self.receiver.blocking_recv() {
+                Some(Ok(chunk)) => {
+                    self.current = Some(chunk);
+                    self.offset = 0;
+                }
+                Some(Err(())) => return Err(std::io::Error::from(ErrorKind::Other)),
+                None => return Ok(0),
+            }
+        }
+    }
+}
 
 /// The S3 target (ruling 16): the sets at the prefix, the pool at `<prefix>/blobs`, each file encrypted (ruling 4).
 pub struct S3Target {
@@ -54,7 +89,7 @@ struct Inner {
     objects: S3Blobs,
     pool: S3Blobs,
     key: Arc<BackupKey>,
-    /// Temp files of sealed and downloaded objects, in the spool of this target.
+    /// Temp files of sealed objects, in the spool of this target (a download is opened straight into its output).
     spool: LocalBlobs,
     /// The directory of this target below `work` (its spool and the work files of its sets).
     dir: PathBuf,
@@ -157,9 +192,16 @@ fn set_and_file(object: &str) -> Option<(SetId, &str)> {
     Some((SetId::parse(id)?, file)).filter(|(_, file)| !file.is_empty())
 }
 
-fn warn_stray() {
-    // The name is not logged: it is the text of the bucket, not ours.
-    tracing::warn!(event = "backup_stray_name", "backup_stray_name: an object of the target is not a set file or a pool blob");
+/// One line for each list that met objects of another form: a bucket of many strays does not flood the log.
+fn warn_strays(count: u64) {
+    if count > 0 {
+        // The names are not logged: they are the text of the bucket, not ours.
+        tracing::warn!(
+            event = "backup_stray_name",
+            count,
+            "backup_stray_name: objects of the target are not set files or pool blobs and are skipped"
+        );
+    }
 }
 
 /// The most bytes of the sealed form of `plain` bytes: the header, and a tag for each chunk (the last chunk can be empty).
@@ -292,39 +334,35 @@ impl S3Target {
 
 impl Inner {
     /// Seals the plain file `from` into a new temp file under the associated name `ad`; gives the temp file and the SHA-256
-    /// and length of the PLAIN bytes.
-    async fn sealed_temp(&self, ad: String, from: &Path) -> Result<(TempBlob, [u8; 32], u64), BackupError> {
+    /// and length of the PLAIN bytes. A set `cancel` ends the seal between two chunks.
+    async fn sealed_temp(
+        &self,
+        ad: String,
+        from: &Path,
+        cancel: Option<&Arc<AtomicBool>>,
+    ) -> Result<(TempBlob, [u8; 32], u64), BackupError> {
         let (temp, file) = self.spool.temp().await?;
         drop(file);
         let path = temp.path().ok_or(BackupError::Io(ErrorKind::Other))?.to_path_buf();
-        let (key, from) = (self.key.clone(), from.to_path_buf());
+        let (key, from, cancel) = (self.key.clone(), from.to_path_buf(), cancel.cloned());
         // `seal_file` makes its output itself (`create_new`), so the empty file that the guard made is replaced at the same
         // path. The guard still removes the file on each path, and `seal_file` removes its own output when it fails.
         let sealing = tokio::task::spawn_blocking(move || {
             std::fs::remove_file(&path)?;
-            seal_file(&key, &ad, &from, &path)
+            match cancel {
+                Some(cancel) => seal_file_until(&key, &ad, &from, &path, &cancel),
+                None => seal_file(&key, &ad, &from, &path),
+            }
         });
         let (hash, bytes) = join_error(sealing.await)?;
         Ok((temp, hash, bytes))
     }
 
-    /// Reads a stream into a new temp file of at most `max` bytes.
-    async fn download(&self, mut stream: BlobStream, max: u64) -> Result<TempBlob, BackupError> {
-        let (temp, mut file) = self.spool.temp().await?;
-        let mut total = 0_u64;
-        while let Some(chunk) = stream.next_chunk().await.map_err(|error| stream_error(&error))? {
-            total = total.saturating_add(chunk.len() as u64);
-            if total > max {
-                return Err(BackupError::TooLarge);
-            }
-            file.write_all(&chunk).await?;
-        }
-        file.flush().await?;
-        file.sync_all().await?;
-        Ok(temp)
-    }
-
-    /// Downloads `object` of `store` and opens it into the new file `to` (the associated name `ad`).
+    /// Downloads `object` of `store` and opens it straight into the new file `to` (the associated name `ad`): the sealed
+    /// bytes pass through a bounded channel to the opener on a blocking thread, so no copy of the object is on a disk (a
+    /// restore needs the space of its staging directory only, and never the system temp directory). At most
+    /// [`FETCH_CHUNKS`] chunks wait in memory. A stream error, a stream longer than the sealed limit, and each error of the
+    /// opener end the fetch, and the opener removes `to`.
     async fn fetch(
         &self,
         store: &S3Blobs,
@@ -333,14 +371,41 @@ impl Inner {
         to: &Path,
         max_bytes: u64,
     ) -> Result<(String, u64), BackupError> {
-        let stream = store.open_named(object).await.map_err(s3_error)?;
-        let temp = self.download(stream, sealed_limit(max_bytes)).await?;
-        let path = temp.path().ok_or(BackupError::Io(ErrorKind::Other))?.to_path_buf();
+        let mut stream = store.open_named(object).await.map_err(s3_error)?;
+        let (sender, receiver) = tokio::sync::mpsc::channel(FETCH_CHUNKS);
         let (key, to) = (self.key.clone(), to.to_path_buf());
-        let opening = tokio::task::spawn_blocking(move || open_file(&key, &ad, &path, &to, max_bytes));
-        let (hash, length) = join_error(opening.await.map(|opened| opened.map(|(hash, length)| (HEXLOWER.encode(&hash), length))))?;
-        temp.discard().await;
-        Ok((hash, length))
+        let opening = tokio::task::spawn_blocking(move || {
+            open_reader(&key, &ad, ChannelReader { receiver, current: None, offset: 0 }, &to, max_bytes)
+        });
+        let limit = sealed_limit(max_bytes);
+        let pumped = async {
+            let mut total = 0_u64;
+            loop {
+                let chunk = match stream.next_chunk().await {
+                    Ok(Some(chunk)) => chunk,
+                    Ok(None) => return Ok(()),
+                    Err(error) => {
+                        // The opener must not take a cut stream for its end; it gets an error, and the fetch the code.
+                        let _ = sender.send(Err(())).await;
+                        return Err(stream_error(&error));
+                    }
+                };
+                total = total.saturating_add(chunk.len() as u64);
+                if total > limit {
+                    let _ = sender.send(Err(())).await;
+                    return Err(BackupError::TooLarge);
+                }
+                // A closed channel: the opener ended with its own error, which the join gives.
+                if sender.send(Ok(chunk)).await.is_err() {
+                    return Ok(());
+                }
+            }
+        }
+        .await;
+        drop(sender);
+        let opened = join_error(opening.await.map(|opened| opened.map(|(hash, length)| (HEXLOWER.encode(&hash), length))));
+        pumped?;
+        opened
     }
 
     /// The bytes of a small plain or sealed object, at most `max`; `None` when it does not exist.
@@ -369,7 +434,7 @@ impl Inner {
             return Err(BackupError::BadName);
         }
         let object = Inner::set_object(set, name)?;
-        let (temp, hash, bytes) = self.sealed_temp(format!("{}/{name}", set.as_str()), from).await?;
+        let (temp, hash, bytes) = self.sealed_temp(format!("{}/{name}", set.as_str()), from, None).await?;
         // The facts of the manifest come from an earlier read of the work file: a file that changed since is not stored.
         if HEXLOWER.encode(&hash) != expect.sha256 || bytes != expect.bytes {
             temp.discard().await;
@@ -415,27 +480,27 @@ impl Inner {
         let Some(stored) = self.read_small(&object, sealed_limit(OWNER_MAX_BYTES)).await? else { return Ok(None) };
         let plain = open_bytes(&self.key, "owner", &stored, OWNER_MAX_PLAIN)?;
         let text = String::from_utf8(plain).map_err(|_| BackupError::Tampered)?;
-        if is_lower_hex(&text, 16) { Ok(Some(text)) } else { Err(BackupError::Tampered) }
+        if is_owner_id(&text) { Ok(Some(text)) } else { Err(BackupError::Tampered) }
     }
 
-    async fn put_owner(&self, database_id: &str) -> Result<(), BackupError> {
-        if !is_lower_hex(database_id, 16) {
+    async fn put_owner(&self, owner_id: &str) -> Result<(), BackupError> {
+        if !is_owner_id(owner_id) {
             return Err(BackupError::BadName);
         }
         let (plain, mut file) = self.spool.temp().await?;
-        file.write_all(database_id.as_bytes()).await?;
+        file.write_all(owner_id.as_bytes()).await?;
         file.flush().await?;
         file.sync_all().await?;
         drop(file);
         let path = plain.path().ok_or(BackupError::Io(ErrorKind::Other))?.to_path_buf();
-        let sealed = self.sealed_temp("owner".to_string(), &path).await;
+        let sealed = self.sealed_temp("owner".to_string(), &path, None).await;
         plain.discard().await;
         let (temp, _, _) = sealed?;
-        // Create-only (`If-None-Match: *`): of two databases that claim an empty prefix at once, the service stores one.
+        // Create-only (`If-None-Match: *`): of two deployments that claim an empty prefix at once, the service stores one.
         match self.objects.put_named_new(&object_name("owner")?, temp).await {
             Ok(()) => Ok(()),
             Err(S3Error::AlreadyExists) => match self.get_owner().await? {
-                Some(owner) if owner == database_id => Ok(()),
+                Some(owner) if owner == owner_id => Ok(()),
                 Some(_) => Err(BackupError::OtherOwner),
                 None => Err(BackupError::Io(ErrorKind::NotFound)),
             },
@@ -447,20 +512,28 @@ impl Inner {
         let mut found: BTreeMap<SetId, bool> = BTreeMap::new();
         let mut after: Option<String> = None;
         let mut pages = 0_usize;
+        let mut strays = 0_u64;
         loop {
             // A service that lists for ever (or a bucket that is far too large) is an error, not a loop.
             if pages == SETS_MAX_PAGES {
+                warn_strays(strays);
                 return Err(BackupError::S3 { code: "bad_answer", status: None });
             }
             pages += 1;
-            let (page, more) = self.objects.list("sets/", after.as_deref(), LIST_PAGE).await.map_err(s3_error)?;
+            let (page, more) = match self.objects.list("sets/", after.as_deref(), LIST_PAGE).await {
+                Ok(listed) => listed,
+                Err(error) => {
+                    warn_strays(strays);
+                    return Err(s3_error(error));
+                }
+            };
             for (name, _) in &page {
                 match set_and_file(name.as_str()) {
                     Some((id, file)) => {
                         let sealed = found.entry(id).or_insert(false);
                         *sealed = *sealed || file == "seal";
                     }
-                    None => warn_stray(),
+                    None => strays += 1,
                 }
             }
             match page.last() {
@@ -468,6 +541,7 @@ impl Inner {
                 _ => break,
             }
         }
+        warn_strays(strays);
         Ok(found.into_iter().collect())
     }
 
@@ -502,15 +576,20 @@ impl Inner {
         self.pool.exists_named(&self.pool_object_of(hash)?).await.map_err(s3_error)
     }
 
-    async fn pool_put(&self, hash: &str, from: &Path) -> Result<(), BackupError> {
+    async fn pool_put(&self, hash: &str, from: &Path, cancel: &Arc<AtomicBool>) -> Result<(), BackupError> {
         let object = self.pool_object_of(hash)?;
-        let (temp, sealed_hash, _) = self.sealed_temp(format!("blob/{hash}"), from).await?;
+        let (temp, sealed_hash, _) = self.sealed_temp(format!("blob/{hash}"), from, Some(cancel)).await?;
         // The caller checked the hash; a file that changed since is not stored under a name that is not its own.
         if HEXLOWER.encode(&sealed_hash) != hash {
             temp.discard().await;
             return Err(BackupError::FileChanged);
         }
-        self.pool.put_named(&object, temp).await.map_err(s3_error)
+        // The upload reads the flag between its chunks and its parts: a stop waits for one chunk.
+        let stored = self.pool.put_named_until(&object, temp, cancel.clone()).await;
+        if cancel.load(Ordering::SeqCst) && stored.is_err() {
+            return Err(BackupError::Cancelled);
+        }
+        stored.map_err(s3_error)
     }
 
     async fn pool_get(&self, hash: &str, to: &Path, max_bytes: u64) -> Result<(String, u64), BackupError> {
@@ -523,21 +602,32 @@ impl Inner {
             Some(after) => Some(pool_object(after)?),
             None => None,
         };
+        let mut strays = 0_u64;
         for _ in 0..SETS_MAX_PAGES {
-            let (page, more) = self.pool.list("sha256/", start.as_ref().map(ObjectName::as_str), LIST_PAGE).await.map_err(s3_error)?;
+            let (page, more) = match self.pool.list("sha256/", start.as_ref().map(ObjectName::as_str), LIST_PAGE).await {
+                Ok(listed) => listed,
+                Err(error) => {
+                    warn_strays(strays);
+                    return Err(s3_error(error));
+                }
+            };
             let mut names = Vec::with_capacity(page.len());
             for (object, _) in &page {
                 match pool_name_of_object(object.as_str()) {
                     Some(name) => names.push(name.to_string()),
-                    None => warn_stray(),
+                    None => strays += 1,
                 }
             }
             // An empty answer is the end of the pool only when the list has no more: a page of strays goes on.
             match page.last() {
                 Some((last, _)) if names.is_empty() && more => start = Some(last.clone()),
-                _ => return Ok(names),
+                _ => {
+                    warn_strays(strays);
+                    return Ok(names);
+                }
             }
         }
+        warn_strays(strays);
         Err(BackupError::S3 { code: "bad_answer", status: None })
     }
 
@@ -579,8 +669,8 @@ impl Target for S3Target {
         Box::pin(self.inner.get_owner())
     }
 
-    fn put_owner<'a>(&'a self, database_id: &'a str) -> TargetFuture<'a, ()> {
-        Box::pin(self.inner.put_owner(database_id))
+    fn put_owner<'a>(&'a self, owner: &'a str) -> TargetFuture<'a, ()> {
+        Box::pin(self.inner.put_owner(owner))
     }
 
     fn sets<'a>(&'a self) -> TargetFuture<'a, Vec<(SetId, bool)>> {
@@ -595,8 +685,8 @@ impl Target for S3Target {
         Box::pin(self.inner.pool_has(hash))
     }
 
-    fn pool_put<'a>(&'a self, hash: &'a str, from: &'a Path) -> TargetFuture<'a, ()> {
-        Box::pin(self.inner.pool_put(hash, from))
+    fn pool_put<'a>(&'a self, hash: &'a str, from: &'a Path, cancel: &'a Arc<AtomicBool>) -> TargetFuture<'a, ()> {
+        Box::pin(self.inner.pool_put(hash, from, cancel))
     }
 
     fn pool_get<'a>(&'a self, hash: &'a str, to: &'a Path, max_bytes: u64) -> TargetFuture<'a, (String, u64)> {

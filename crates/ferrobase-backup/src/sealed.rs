@@ -13,6 +13,7 @@ use sha2::{Digest as _, Sha256};
 use std::io::{Read, Write};
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use subtle::ConstantTimeEq as _;
 
 /// The magic of a header.
@@ -274,6 +275,20 @@ fn removing_on_error<T>(output: &Path, work: impl FnOnce() -> Result<T, BackupEr
 /// # Errors
 /// `Io` (also when `sealed` exists), `Random`. No output file is left after an error.
 pub fn seal_file(key: &BackupKey, name: &str, plain: &Path, sealed: &Path) -> Result<([u8; 32], u64), BackupError> {
+    seal_file_until(key, name, plain, sealed, &AtomicBool::new(false))
+}
+
+/// [`seal_file`] that reads `cancel` before each chunk: a set flag ends it with `Cancelled` (and no output file).
+///
+/// # Errors
+/// As [`seal_file`], and `Cancelled`.
+pub fn seal_file_until(
+    key: &BackupKey,
+    name: &str,
+    plain: &Path,
+    sealed: &Path,
+    cancel: &AtomicBool,
+) -> Result<([u8; 32], u64), BackupError> {
     let mut input = std::fs::File::open(plain)?;
     let output = create_private(sealed)?;
     removing_on_error(sealed, || {
@@ -282,6 +297,9 @@ pub fn seal_file(key: &BackupKey, name: &str, plain: &Path, sealed: &Path) -> Re
         let mut length = 0u64;
         let mut buf = vec![0u8; CHUNK];
         loop {
+            if cancel.load(Ordering::SeqCst) {
+                return Err(BackupError::Cancelled);
+            }
             let n = fill(&mut input, &mut buf)?;
             if n == 0 {
                 break;
@@ -302,7 +320,16 @@ pub fn seal_file(key: &BackupKey, name: &str, plain: &Path, sealed: &Path) -> Re
 /// `WrongKey` (before any chunk is read), `NotSealed`, `Tampered`, `TooLarge`, `Io` (also when `plain` exists). No output
 /// file is left after an error.
 pub fn open_file(key: &BackupKey, name: &str, sealed: &Path, plain: &Path, max_bytes: u64) -> Result<([u8; 32], u64), BackupError> {
-    let mut reader = SealReader::new(key, name, std::fs::File::open(sealed)?)?;
+    open_reader(key, name, std::fs::File::open(sealed)?, plain, max_bytes)
+}
+
+/// [`open_file`] from a reader of the sealed bytes (a download): the plain bytes go straight into the new file `plain`,
+/// with no other copy on a disk.
+///
+/// # Errors
+/// As [`open_file`], and the errors of the reader as `Io`.
+pub fn open_reader(key: &BackupKey, name: &str, sealed: impl Read, plain: &Path, max_bytes: u64) -> Result<([u8; 32], u64), BackupError> {
+    let mut reader = SealReader::new(key, name, sealed)?;
     let mut output = create_private(plain)?;
     removing_on_error(plain, || {
         let mut hasher = Sha256::new();

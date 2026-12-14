@@ -14,6 +14,14 @@ pub const MANIFEST_MAX_BYTES: usize = 64 * 1024;
 const MAX_PARTS: usize = 64;
 /// The most bytes of the text members of a manifest.
 const MAX_TEXT: usize = 128;
+/// The length of a backup owner id: 16 bytes as lower-case hex.
+pub const OWNER_HEX: usize = 32;
+
+/// Whether `text` is a backup owner id: 32 lower-case hex characters.
+#[must_use]
+pub fn is_owner_id(text: &str) -> bool {
+    is_lower_hex(text, OWNER_HEX)
+}
 
 /// The kind of a set.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -150,8 +158,12 @@ pub struct Manifest {
     pub binary: String,
     /// The schema version that the server serves, when it loaded an app.
     pub schema_version: Option<String>,
-    /// The `database_id` of the copy, 16 lower-case hex characters.
+    /// The `database_id` of the copy, 16 lower-case hex characters. Information only: a data step, an unclean stop and
+    /// `ferrobase data new-id` replace it, so no rule of a target uses it.
     pub database_id: String,
+    /// The backup owner id of the deployment that made the set, 32 lower-case hex characters: the owner of the target,
+    /// which the prune compares.
+    pub owner: String,
     /// Whether the files of the target are encrypted.
     pub encrypted: bool,
     /// The check value of the key, 32 lower-case hex characters, for an encrypted set.
@@ -174,6 +186,7 @@ struct Wire {
     #[serde(deserialize_with = "member")]
     schema_version: Option<String>,
     database_id: String,
+    owner: String,
     encrypted: bool,
     #[serde(deserialize_with = "member")]
     key_check: Option<String>,
@@ -218,6 +231,7 @@ impl Manifest {
             binary: self.binary.clone(),
             schema_version: self.schema_version.clone(),
             database_id: self.database_id.clone(),
+            owner: self.owner.clone(),
             encrypted: self.encrypted,
             key_check: self.key_check.clone(),
             parts: self
@@ -259,6 +273,7 @@ impl Manifest {
             && is_plain_text(&wire.binary)
             && schema_ok
             && is_lower_hex(&wire.database_id, 16)
+            && is_lower_hex(&wire.owner, OWNER_HEX)
             && key_check_ok;
         valid.then_some(Manifest {
             id,
@@ -267,6 +282,7 @@ impl Manifest {
             binary: wire.binary,
             schema_version: wire.schema_version,
             database_id: wire.database_id,
+            owner: wire.owner,
             encrypted: wire.encrypted,
             key_check: wire.key_check,
             parts,

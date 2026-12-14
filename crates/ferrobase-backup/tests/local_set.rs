@@ -29,6 +29,10 @@ use tokio::sync::{Notify, mpsc};
 const HANG_GUARD: Duration = Duration::from_secs(60);
 const SCHEMA: &str = r#"{"formatVersion": 6, "collections": {}}"#;
 const AT_MS: i64 = 1_765_681_200_000;
+/// The backup owner id of the deployment of the scene.
+const OWNER: &str = "00112233445566778899aabbccddeeff";
+/// The backup owner id of another deployment.
+const FOREIGN: &str = "ffeeddccbbaa99887766554433221100";
 
 struct Key;
 
@@ -211,6 +215,7 @@ impl Scene {
             binary: "0.1.0-test",
             schema_version: Some("6"),
             key_check: None,
+            owner: OWNER,
         }
     }
 
@@ -325,6 +330,7 @@ async fn a_set_holds_the_database_the_blobs_and_the_parts() {
     assert!(!manifest.encrypted);
     assert_eq!(manifest.key_check, None);
     assert_eq!(manifest.database_id.len(), 16);
+    assert_eq!(manifest.owner, OWNER);
     let names: Vec<&str> = manifest.parts.iter().map(|entry| entry.name.as_str()).collect();
     assert_eq!(names, vec!["db.sqlite", "blobs.txt", "parts/probe"]);
     for entry in &manifest.parts {
@@ -426,7 +432,7 @@ async fn the_owner_is_checked_again_before_the_seal() {
         () = scene.held.open_reached() => {}
         ended = &mut writing => panic!("the set ended before the hold: {ended:?}"),
     }
-    std::fs::write(scene.target_root().join("owner"), "ffeeddccbbaa9988").unwrap();
+    std::fs::write(scene.target_root().join("owner"), FOREIGN).unwrap();
     scene.held.release();
     let error = tokio::time::timeout(HANG_GUARD, &mut writing).await.expect("the set ends").unwrap_err();
     assert!(matches!(error, BackupError::OtherOwner), "{error:?}");
@@ -608,11 +614,11 @@ async fn a_second_database_cannot_write() {
     scene.upload(b"alpha blob").await;
     let first = scene.write(&probe_parts()).await.unwrap();
     let owner = scene.target.get_owner().await.unwrap().expect("the first set recorded its owner");
-    assert_eq!(owner.len(), 16);
+    assert_eq!(owner, OWNER);
     let before = walk(&scene.target_root());
 
     // Another database: the id of the owner is taken away from the target, and a target of another owner is used.
-    let other = ferrobase_backup::target::claim_owner(&scene.target, "ffeeddccbbaa9988").await.unwrap_err();
+    let other = ferrobase_backup::target::claim_owner(&scene.target, FOREIGN).await.unwrap_err();
     assert!(matches!(other, BackupError::OtherOwner), "{other:?}");
     assert_eq!(walk(&scene.target_root()), before);
     assert_eq!(only_set(&scene.target).await, (first.set.clone(), true));
@@ -627,7 +633,7 @@ async fn a_second_database_cannot_write() {
 async fn a_target_of_another_database_refuses_a_set() {
     let scene = Scene::new();
     scene.upload(b"alpha blob").await;
-    ferrobase_backup::target::claim_owner(&scene.target, "ffeeddccbbaa9988").await.unwrap();
+    ferrobase_backup::target::claim_owner(&scene.target, FOREIGN).await.unwrap();
     let before = walk(&scene.target_root());
 
     let error = scene.write(&probe_parts()).await.unwrap_err();
@@ -637,9 +643,38 @@ async fn a_target_of_another_database_refuses_a_set() {
 
     let source = open_source(&database_file(&scene.data.join("db"))).unwrap();
     let cancel = AtomicBool::new(false);
-    let error = scene.target.write_db_only_set_blocking(&source, AT_MS, Kind::PreMigration, "0.1.0-test", &cancel, &NoPause).unwrap_err();
+    let error =
+        scene.target.write_db_only_set_blocking(&source, OWNER, AT_MS, Kind::PreMigration, "0.1.0-test", &cancel, &NoPause).unwrap_err();
     assert!(matches!(error, BackupError::OtherOwner), "{error:?}");
     assert_eq!(walk(&scene.target_root()), before);
+}
+
+/// Ruling 1 of the final review (its probe): the owner of a target is the backup owner id, which a new database id (a data
+/// step, an unclean stop, `ferrobase data new-id`) does not change. The second set writes to the same target, and the
+/// prune deletes the set of the old database id as the deployment's own.
+#[tokio::test]
+async fn a_new_database_id_keeps_the_target() {
+    let scene = Scene::new();
+    let file = database_file(&scene.data.join("db"));
+    let mut conn = ferrobase_data::connection::open(&file).unwrap();
+    let owner = ferrobase_data::ensure_backup_owner_id(&conn).unwrap();
+    let target = LocalTarget::open(&scene.dir.path().join("pre")).unwrap();
+    let source = open_source(&file).unwrap();
+    let cancel = AtomicBool::new(false);
+    let first = target.write_db_only_set_blocking(&source, &owner, AT_MS, Kind::PreMigration, "0.1.0-test", &cancel, &NoPause).unwrap();
+    ferrobase_data::replace_database_id(&mut conn).unwrap();
+    assert_eq!(ferrobase_data::ensure_backup_owner_id(&conn).unwrap(), owner, "a new database id keeps the backup owner id");
+    let second =
+        target.write_db_only_set_blocking(&source, &owner, AT_MS + 1_000, Kind::PreMigration, "0.1.0-test", &cancel, &NoPause).unwrap();
+    let manifest_of = |set: &SetId| {
+        Manifest::parse(&std::fs::read(scene.dir.path().join("pre/sets").join(set.as_str()).join("manifest.json")).unwrap()).unwrap()
+    };
+    let (old, new) = (manifest_of(&first.set), manifest_of(&second.set));
+    assert_ne!(old.database_id, new.database_id);
+    assert_eq!((old.owner.as_str(), new.owner.as_str()), (owner.as_str(), owner.as_str()));
+    let pruned = target.prune_blocking(1, Some(&second.set), &owner).unwrap();
+    assert_eq!(pruned.sets_deleted, 1);
+    assert_eq!(only_set(&target).await, (second.set, true));
 }
 
 /// W7: a database-only set, with the blocking form.
@@ -651,7 +686,7 @@ async fn a_db_only_set() {
     let cancel = AtomicBool::new(false);
     // The target of the scene is not used: the pre-migration root is another root.
     let other = LocalTarget::open(&scene.dir.path().join("pre")).unwrap();
-    let report = other.write_db_only_set_blocking(&source, AT_MS, Kind::PreMigration, "0.1.0-test", &cancel, &NoPause).unwrap();
+    let report = other.write_db_only_set_blocking(&source, OWNER, AT_MS, Kind::PreMigration, "0.1.0-test", &cancel, &NoPause).unwrap();
     assert_eq!((report.blobs, report.blobs_copied, report.blobs_present), (0, 0, 0));
     assert_eq!(report.set.kind(), Kind::PreMigration);
 
@@ -741,15 +776,18 @@ async fn the_local_target_primitives() {
     let hash_b = sha_hex(b"other");
     for bad in ["../x", "ABC", "", &hash_a[..63]] {
         assert!(matches!(target.pool_has(bad).await, Err(BackupError::BadName)), "{bad:?}");
-        assert!(matches!(target.pool_put(bad, &from).await, Err(BackupError::BadName)), "{bad:?}");
+        assert!(matches!(target.pool_put(bad, &from, &go()).await, Err(BackupError::BadName)), "{bad:?}");
         assert!(matches!(target.pool_get(bad, &work.join("to"), 100).await, Err(BackupError::BadName)), "{bad:?}");
         assert!(matches!(target.pool_delete(bad).await, Err(BackupError::BadName)), "{bad:?}");
     }
     assert!(matches!(target.pool_page(Some("../x")).await, Err(BackupError::BadName)));
     assert!(!target.pool_has(&hash_a).await.unwrap());
-    target.pool_put(&hash_a, &from).await.unwrap();
+    // A set stop flag stores nothing (ruling 6 of the final review: the flag is read between the chunks).
+    assert!(matches!(target.pool_put(&hash_a, &from, &Arc::new(AtomicBool::new(true))).await, Err(BackupError::Cancelled)));
+    assert!(!target.pool_has(&hash_a).await.unwrap());
+    target.pool_put(&hash_a, &from, &go()).await.unwrap();
     std::fs::write(&from, b"other").unwrap();
-    target.pool_put(&hash_b, &from).await.unwrap();
+    target.pool_put(&hash_b, &from, &go()).await.unwrap();
     assert!(target.pool_has(&hash_a).await.unwrap());
     let mut want = vec![hash_a.clone(), hash_b.clone()];
     want.sort();
@@ -761,6 +799,11 @@ async fn the_local_target_primitives() {
     target.pool_delete(&hash_a).await.unwrap();
     assert!(!target.pool_has(&hash_a).await.unwrap());
     assert_eq!(target.pool_page(None).await.unwrap(), vec![hash_b]);
+}
+
+/// A stop flag that is not set.
+fn go() -> Arc<AtomicBool> {
+    Arc::new(AtomicBool::new(false))
 }
 
 /// A private (0600) file, as the work area of a target has.
@@ -800,8 +843,8 @@ async fn a_read_only_view_works_beside_a_writer() {
     let sum = FileSum { sha256: sha_hex(b"x"), bytes: 1 };
     assert!(view.put_seal(&report.set, "sha256:abc\n").await.is_err());
     assert!(view.put_set_file(&report.set, "parts/other", &from, &sum).await.is_err());
-    assert!(view.put_owner("0123456789abcdef").await.is_err());
-    assert!(view.pool_put(&sha_hex(b"x"), &from).await.is_err());
+    assert!(view.put_owner(OWNER).await.is_err());
+    assert!(view.pool_put(&sha_hex(b"x"), &from, &go()).await.is_err());
     assert!(view.delete_set(&report.set).await.is_err());
     assert!(view.pool_delete(&pool[0]).await.is_err());
     std::fs::remove_file(&from).unwrap();

@@ -695,20 +695,16 @@ fn open_auth(
 
 /// The database-only set before a pending migration (ruling 11), then the prune of the sets of this root. A new
 /// database (no migration applied yet) has nothing to keep, and a start with no pending migration needs no set.
-/// The target belongs to this database (`claim_owner` of the set): a restore that moved `<data>/backups` away gives a
-/// fresh root.
+/// The target belongs to the backup owner id of this deployment (`claim_owner` of the set), which this step makes on the
+/// writer at the first set. A data step of the migrations that follow gives the database a new id and keeps the backup
+/// owner id, so the next start still owns this root; a restore gives a new backup owner id and moves `<data>/backups`
+/// away, so it gets a fresh root.
 ///
 /// # Errors
 ///
 /// The ledger cannot be read, or the set or the prune failed (`backup_failed`, with the code of the error): the start
 /// stops before any migration statement, and a set with no seal counts for nothing.
-fn pre_migration_set(
-    conn: &rusqlite::Connection,
-    migrations: &[PackageMigrations],
-    pre: &PreMigration,
-    now_ms: i64,
-    database_id: &str,
-) -> anyhow::Result<()> {
+fn pre_migration_set(conn: &rusqlite::Connection, migrations: &[PackageMigrations], pre: &PreMigration, now_ms: i64) -> anyhow::Result<()> {
     let status = ferrobase_migrate::status(conn, migrations)?;
     let pending = status.iter().any(|package| !package.pending.is_empty());
     let applied = status.iter().any(|package| !package.applied.is_empty());
@@ -716,16 +712,22 @@ fn pre_migration_set(
         return Ok(());
     }
     let make = || -> Result<(), ferrobase_backup::BackupError> {
+        // Static SQL with a bound value, on the writer under the lock of the data directory.
+        let owner = ferrobase_data::ensure_backup_owner_id(conn).map_err(|error| match error {
+            ferrobase_data::BackupOwnerError::Random(_) => ferrobase_backup::BackupError::Random,
+            _ => ferrobase_backup::BackupError::Sqlite(rusqlite::ffi::SQLITE_ERROR),
+        })?;
         let target = LocalTarget::open(&pre.root)?;
         let report = target.write_db_only_set_blocking(
             conn,
+            &owner,
             now_ms,
             Kind::PreMigration,
             env!("CARGO_PKG_VERSION"),
             &AtomicBool::new(false),
             &SystemPacer,
         )?;
-        target.prune_blocking(pre.keep, Some(&report.set), database_id)?;
+        target.prune_blocking(pre.keep, Some(&report.set), &owner)?;
         Ok(())
     };
     make().map_err(|error| {
@@ -760,21 +762,14 @@ fn after_open(
     // one gives the database a new id in that same transaction: each client takes new snapshots (ruling 2).
     let migrations = inputs.migrations.clone();
     // Read before the closure (the closure runs on the writer, which cannot call back into the database): the clock of
-    // the database and the id that the backup target must belong to.
-    let pre_migration = match pre_migration {
-        Some(pre) => {
-            let id =
-                database.database_id().map_err(|error| StartFailure::Unchanged(anyhow::anyhow!("cannot read the database id: {error}")))?;
-            Some((pre.clone(), database.now_ms(), format!("{id:016x}")))
-        }
-        None => None,
-    };
+    // the database.
+    let pre_migration = pre_migration.map(|pre| (pre.clone(), database.now_ms()));
     let stopped = database
         .with_writer(move |conn| -> Result<(), BeforeStart> {
             // A synchronous step on the writer, before the first statement of a migration and under the data-directory
             // lock of this start (never `spawn_blocking`: a signal would drop the lock while a thread still writes).
-            if let Some((pre, now_ms, database_id)) = &pre_migration {
-                pre_migration_set(conn, &migrations, pre, *now_ms, database_id).map_err(BeforeStart::Set)?;
+            if let Some((pre, now_ms)) = &pre_migration {
+                pre_migration_set(conn, &migrations, pre, *now_ms).map_err(BeforeStart::Set)?;
             }
             // The database id changes inside the migration transaction when a data step ran (`ferrobase_migrate`).
             up_with(conn, &migrations, &mut steps).map(drop).map_err(|error| BeforeStart::Migrate(anyhow::Error::from(error)))

@@ -6,7 +6,7 @@
 
 use crate::BackupError;
 use crate::copy::{Pacer, copy_database};
-use crate::manifest::{Kind, MANIFEST_MAX_BYTES, Manifest, PartEntry, SetId, is_lower_hex, part_name_is_valid, seal_text};
+use crate::manifest::{Kind, MANIFEST_MAX_BYTES, Manifest, PartEntry, SetId, is_lower_hex, is_owner_id, part_name_is_valid, seal_text};
 use crate::writer::{SetReport, WorkFiles, checked_manifest_bytes};
 use data_encoding::HEXLOWER;
 use ferrobase_data::files::LocalBlobs;
@@ -17,7 +17,8 @@ use std::io::{ErrorKind, Read, Write};
 use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 /// The most pool hashes of one page.
 pub const POOL_PAGE_MAX: usize = 1_000;
@@ -28,28 +29,44 @@ const MANIFEST_STORED_MAX: u64 = MANIFEST_MAX_BYTES as u64 + 1024;
 /// The bytes of one read or write of a copy.
 const COPY_CHUNK: usize = 64 * 1024;
 
-/// Makes `database_id` the owner of the target when it has none, and refuses a target that another database owns. A target
-/// belongs to ONE deployment: every write of a set and every prune calls this first, so a second database cannot add to it
-/// or prune it.
+/// Makes `owner` (a backup owner id, 32 lower-case hex characters) the owner of the target when it has none, and refuses a
+/// target that another deployment owns. A target belongs to ONE deployment: every write of a set and every prune calls
+/// this first, so a second deployment cannot add to it or prune it. The owner is the backup owner id of the database
+/// (`_meta('backup_owner_id')`), not its database id: a data step, an unclean stop and `ferrobase data new-id` replace
+/// the database id and keep the backup owner id, so the deployment keeps its targets. A restore gives the restored
+/// database a new backup owner id, so the old targets refuse it.
 ///
 /// # Errors
-/// `OtherOwner` for another database id; `WrongKey` (or another fault) when the owner cannot be read; `BadName` for an id
-/// that is not 16 lower-case hex characters.
-pub async fn claim_owner(target: &dyn Target, database_id: &str) -> Result<(), BackupError> {
-    if !is_lower_hex(database_id, 16) {
+/// `OtherOwner` for another owner; `OtherKey` when the owner record of an encrypted target was sealed with another backup
+/// key; another fault when the owner cannot be read; `BadName` for an owner that is not 32 lower-case hex characters.
+pub async fn claim_owner(target: &dyn Target, owner: &str) -> Result<(), BackupError> {
+    if !is_owner_id(owner) {
         return Err(BackupError::BadName);
     }
-    let mut owner = target.get_owner().await?;
-    if owner.is_none() {
-        // The first use: record the owner, and read it back, so that a second database that raced for the claim sees who
-        // won. (The writers of one deployment run one at a time; this guards the case of two databases on one target.)
-        target.put_owner(database_id).await?;
-        owner = target.get_owner().await?;
+    let mut recorded = read_owner(target).await?;
+    if recorded.is_none() {
+        // The first use: record the owner, and read it back, so that a second deployment that raced for the claim sees
+        // who won. (The writers of one deployment run one at a time; this guards the case of two deployments on one
+        // target.)
+        target.put_owner(owner).await?;
+        recorded = read_owner(target).await?;
     }
-    match owner {
-        Some(owner) if owner == database_id => Ok(()),
+    match recorded {
+        Some(recorded) if recorded == owner => Ok(()),
         Some(_) => Err(BackupError::OtherOwner),
         None => Err(BackupError::Io(ErrorKind::NotFound)),
+    }
+}
+
+/// The owner of the target, read and never claimed (for a list). The owner record of an encrypted target that another
+/// backup key sealed is `OtherKey`: a new key needs a new prefix.
+///
+/// # Errors
+/// `OtherKey`, and the faults of the target.
+pub async fn read_owner(target: &dyn Target) -> Result<Option<String>, BackupError> {
+    match target.get_owner().await {
+        Err(BackupError::WrongKey) => Err(BackupError::OtherKey),
+        other => other,
     }
 }
 
@@ -78,14 +95,14 @@ pub trait Target: Send + Sync + std::fmt::Debug {
     fn get_seal<'a>(&'a self, set: &'a SetId) -> TargetFuture<'a, Option<String>>;
     /// The stored (as stored: encrypted on S3) bytes of the manifest of `set`, at most 64 KiB + overhead.
     fn get_manifest_stored<'a>(&'a self, set: &'a SetId) -> TargetFuture<'a, Vec<u8>>;
-    /// The database id (16 lower-case hex) that owns this target, or `None` when no set was ever written. It is sealed on an
-    /// encrypted target, so another key gives `WrongKey`.
+    /// The backup owner id (32 lower-case hex) that owns this target, or `None` when no set was ever written. It is sealed
+    /// on an encrypted target, so another key gives `WrongKey` (use [`read_owner`], which makes it `OtherKey`).
     fn get_owner<'a>(&'a self) -> TargetFuture<'a, Option<String>>;
-    /// Records `database_id` as the owner of this target, and never replaces an owner that exists: a local target links a
-    /// work file to `owner` (a link fails when the file exists); an S3 target makes a create-only PUT (`If-None-Match: *`),
-    /// so of two databases that claim an empty prefix at once the service stores one. When an owner exists (also one that
+    /// Records `owner` as the owner of this target, and never replaces an owner that exists: a local target links a work
+    /// file to `owner` (a link fails when the file exists); an S3 target makes a create-only PUT (`If-None-Match: *`), so
+    /// of two deployments that claim an empty prefix at once the service stores one. When an owner exists (also one that
     /// was made a moment ago) the answer is `Ok` for the same id and `OtherOwner` for another. Use [`claim_owner`].
-    fn put_owner<'a>(&'a self, database_id: &'a str) -> TargetFuture<'a, ()>;
+    fn put_owner<'a>(&'a self, owner: &'a str) -> TargetFuture<'a, ()>;
     /// Each set id of the target, sealed or not, in id order, with whether it has a seal.
     fn sets<'a>(&'a self) -> TargetFuture<'a, Vec<(SetId, bool)>>;
     /// Deletes the seal of `set`, then each of its other files.
@@ -93,8 +110,10 @@ pub trait Target: Send + Sync + std::fmt::Debug {
     /// Whether the pool has `hash`. It checks the name only: a pool file with the right name and wrong bytes counts as
     /// present, and only a restore, which checks the hash of each blob it reads (ruling 18), finds it.
     fn pool_has<'a>(&'a self, hash: &'a str) -> TargetFuture<'a, bool>;
-    /// Stores the local plain file `from` as the pool blob `hash` (the caller checked its hash).
-    fn pool_put<'a>(&'a self, hash: &'a str, from: &'a Path) -> TargetFuture<'a, ()>;
+    /// Stores the local plain file `from` as the pool blob `hash` (the caller checked its hash). `cancel` is read between
+    /// the chunks of the copy, of the seal and of the upload: a set flag ends the call with `Cancelled` and stores nothing,
+    /// so the stop of a server does not wait for the whole of a large blob.
+    fn pool_put<'a>(&'a self, hash: &'a str, from: &'a Path, cancel: &'a Arc<AtomicBool>) -> TargetFuture<'a, ()>;
     /// Reads the pool blob `hash` into the new local file `to` (plain); gives the SHA-256 (hex) and length.
     fn pool_get<'a>(&'a self, hash: &'a str, to: &'a Path, max_bytes: u64) -> TargetFuture<'a, (String, u64)>;
     /// The pool names after `after` (a name that an earlier page gave), in order, at most 1 000. On a local target a pool
@@ -326,12 +345,15 @@ impl LocalTarget {
     }
 
     /// The blocking form of a database-only set (pre-migration, ruling 11): copy from `source`, then manifest and seal.
+    /// `owner` is the backup owner id of the database (the caller made it on the writer).
     ///
     /// # Errors
     /// Each error of a set; the set stays with no seal.
+    #[allow(clippy::too_many_arguments, reason = "the inputs of one set; a struct for one caller adds nothing")]
     pub fn write_db_only_set_blocking(
         &self,
         source: &rusqlite::Connection,
+        owner: &str,
         at_ms: i64,
         kind: Kind,
         binary: &str,
@@ -342,10 +364,10 @@ impl LocalTarget {
         let set = SetId::new(at_ms, kind)?;
         let mut work = WorkFiles::default();
         let name = |what: &str| inner.work.join(format!("{}.{what}", set.as_str()));
+        // Before the copy and the first file of the set: a target of another deployment is refused as it is.
+        crate::prune::poll_ready(claim_owner(&BlockingView(inner), owner))?;
         let db_path = work.track(name("db.sqlite"));
         let copy = copy_database(source, &db_path, cancel, pacer, None)?;
-        // Before the first file of the set: a target of another database is refused as it is.
-        crate::prune::poll_ready(claim_owner(&BlockingView(inner), &copy.database_id))?;
         inner.put_file(&set, "db.sqlite", &db_path, &FileSum { sha256: copy.sha256.clone(), bytes: copy.bytes })?;
         work.remove(&db_path);
 
@@ -362,6 +384,7 @@ impl LocalTarget {
             binary: binary.to_string(),
             schema_version: None,
             database_id: copy.database_id,
+            owner: owner.to_string(),
             encrypted: false,
             key_check: None,
             parts: vec![
@@ -380,8 +403,8 @@ impl LocalTarget {
         work.remove(&manifest_path);
 
         let stored = inner.manifest_stored(&set)?;
-        // The owner is checked again just before the seal: a target that another database took meanwhile gets no seal.
-        crate::prune::poll_ready(claim_owner(&BlockingView(inner), &manifest.database_id))?;
+        // The owner is checked again just before the seal: a target that another deployment took meanwhile gets no seal.
+        crate::prune::poll_ready(claim_owner(&BlockingView(inner), owner))?;
         inner.put_bytes(&set, "seal", seal_text(&stored).as_bytes())?;
         tracing::info!(event = "backup_set_done", kind = kind.as_str(), blobs = 0_u64, bytes = copy.bytes, "backup_set_done");
         Ok(SetReport { set, bytes: copy.bytes + manifest_bytes.len() as u64, blobs: 0, blobs_copied: 0, blobs_present: 0 })
@@ -394,13 +417,8 @@ impl LocalTarget {
     ///
     /// # Errors
     /// The errors of `prune`.
-    pub fn prune_blocking(
-        &self,
-        keep: usize,
-        current: Option<&SetId>,
-        database_id: &str,
-    ) -> Result<crate::prune::PruneReport, BackupError> {
-        crate::prune::prune_ready(&BlockingView(&self.inner), keep, current, database_id)
+    pub fn prune_blocking(&self, keep: usize, current: Option<&SetId>, owner: &str) -> Result<crate::prune::PruneReport, BackupError> {
+        crate::prune::prune_ready(&BlockingView(&self.inner), keep, current, owner)
     }
 }
 
@@ -451,8 +469,8 @@ impl Target for BlockingView<'_> {
         ready(self.0.owner())
     }
 
-    fn put_owner<'a>(&'a self, database_id: &'a str) -> TargetFuture<'a, ()> {
-        ready(self.0.put_owner(database_id))
+    fn put_owner<'a>(&'a self, owner: &'a str) -> TargetFuture<'a, ()> {
+        ready(self.0.put_owner(owner))
     }
 
     fn sets<'a>(&'a self) -> TargetFuture<'a, Vec<(SetId, bool)>> {
@@ -467,7 +485,7 @@ impl Target for BlockingView<'_> {
         ready(self.0.pool_has(hash))
     }
 
-    fn pool_put<'a>(&'a self, _hash: &'a str, _from: &'a Path) -> TargetFuture<'a, ()> {
+    fn pool_put<'a>(&'a self, _hash: &'a str, _from: &'a Path, _cancel: &'a Arc<AtomicBool>) -> TargetFuture<'a, ()> {
         ready(Err(BackupError::Io(ErrorKind::Unsupported)))
     }
 
@@ -605,27 +623,27 @@ impl Inner {
     fn owner(&self) -> Result<Option<String>, BackupError> {
         let Some(bytes) = self.read_small(&self.root.join("owner"), OWNER_MAX_BYTES)? else { return Ok(None) };
         let text = String::from_utf8(bytes).map_err(|_| BackupError::Tampered)?;
-        if is_lower_hex(&text, 16) { Ok(Some(text)) } else { Err(BackupError::Tampered) }
+        if is_owner_id(&text) { Ok(Some(text)) } else { Err(BackupError::Tampered) }
     }
 
     /// Writes `owner` through a work file and a hard link, so a file that exists is never replaced. The target holds the lock
     /// of its root, so no other process writes it.
-    fn put_owner(&self, database_id: &str) -> Result<(), BackupError> {
+    fn put_owner(&self, owner_id: &str) -> Result<(), BackupError> {
         self.writable()?;
-        if !is_lower_hex(database_id, 16) {
+        if !is_owner_id(owner_id) {
             return Err(BackupError::BadName);
         }
         let tmp = self.work.join(format!("owner-{}", random_name()?));
         let mut work = WorkFiles::default();
         work.track(tmp.clone());
         let mut output = create_private(&tmp)?;
-        output.write_all(database_id.as_bytes())?;
+        output.write_all(owner_id.as_bytes())?;
         output.sync_all()?;
         match std::fs::hard_link(&tmp, self.root.join("owner")) {
             Ok(()) => {}
             Err(error) if error.kind() == ErrorKind::AlreadyExists => {
                 return match self.owner()? {
-                    Some(owner) if owner == database_id => Ok(()),
+                    Some(owner) if owner == owner_id => Ok(()),
                     Some(_) => Err(BackupError::OtherOwner),
                     None => Err(BackupError::Io(ErrorKind::NotFound)),
                 };
@@ -776,8 +794,8 @@ impl Target for LocalTarget {
         blocking(move || inner.owner())
     }
 
-    fn put_owner<'a>(&'a self, database_id: &'a str) -> TargetFuture<'a, ()> {
-        let (inner, id) = (self.inner.clone(), database_id.to_string());
+    fn put_owner<'a>(&'a self, owner: &'a str) -> TargetFuture<'a, ()> {
+        let (inner, id) = (self.inner.clone(), owner.to_string());
         blocking(move || inner.put_owner(&id))
     }
 
@@ -796,18 +814,28 @@ impl Target for LocalTarget {
         blocking(move || inner.pool_has(&hash))
     }
 
-    fn pool_put<'a>(&'a self, hash: &'a str, from: &'a Path) -> TargetFuture<'a, ()> {
+    fn pool_put<'a>(&'a self, hash: &'a str, from: &'a Path, cancel: &'a Arc<AtomicBool>) -> TargetFuture<'a, ()> {
         Box::pin(async move {
             self.inner.pool_path(hash)?;
             let Some(blobs) = &self.inner.blobs else { return Err(BackupError::Io(ErrorKind::PermissionDenied)) };
             if self.pool_has(hash).await? {
                 return Ok(());
             }
-            // The file is copied to the temp area of the pool and synced; `LocalBlobs::put` moves it and syncs the
-            // directories. A temp file that an error leaves is removed by its guard.
+            // The file is copied to the temp area of the pool in chunks, with the stop flag read between them, and synced;
+            // `LocalBlobs::put` moves it and syncs the directories. A temp file that an error leaves is removed by its guard.
             let (temp, mut output) = blobs.temp().await?;
             let mut input = tokio::fs::File::from_std(open_plain(from)?);
-            tokio::io::copy(&mut input, &mut output).await?;
+            let mut buffer = vec![0_u8; COPY_CHUNK];
+            loop {
+                if cancel.load(Ordering::SeqCst) {
+                    return Err(BackupError::Cancelled);
+                }
+                let read = input.read(&mut buffer).await?;
+                if read == 0 {
+                    break;
+                }
+                output.write_all(&buffer[..read]).await?;
+            }
             output.sync_all().await?;
             drop(output);
             blobs.put(hash, temp).await?;

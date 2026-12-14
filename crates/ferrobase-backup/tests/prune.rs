@@ -23,6 +23,7 @@ use std::collections::BTreeSet;
 use std::future::Future;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use zeroize::Zeroizing;
@@ -37,8 +38,11 @@ const PREFIX: &str = "bk";
 const AT_MS: i64 = 1_765_681_200_000;
 /// The time of a set that no test prune is older than.
 const LATER: i64 = AT_MS + 3 * 86_400_000;
-const OWN: &str = "00112233445566ff";
-const FOREIGN: &str = "ffeeddccbbaa9988";
+/// The backup owner ids of this deployment and of another one.
+const OWN: &str = "00112233445566ff00112233445566ff";
+const FOREIGN: &str = "ffeeddccbbaa9988ffeeddccbbaa9988";
+/// The database id that each hand-made set names (information only: the prune never reads it).
+const DATABASE_ID: &str = "0102030405060708";
 
 async fn guard<T>(future: impl Future<Output = T>) -> T {
     tokio::time::timeout(HANG_GUARD, future).await.expect("the wait of the test passed HANG_GUARD")
@@ -82,7 +86,7 @@ fn at(n: i64) -> i64 {
 
 /// Makes a set by hand: the pool blobs are put by the caller; this writes the files of the set, and the seal when
 /// `seal` is true. `list` is the text of `blobs.txt` and `count` the count that the manifest names.
-async fn write_set_files(target: &dyn Target, work: &Path, at_ms: i64, database_id: &str, list: &[u8], count: u64, seal: bool) -> SetId {
+async fn write_set_files(target: &dyn Target, work: &Path, at_ms: i64, owner: &str, list: &[u8], count: u64, seal: bool) -> SetId {
     let set = SetId::new(at_ms, Kind::Manual).unwrap();
     let db = b"database bytes";
     let put = |name: &'static str, bytes: Vec<u8>| {
@@ -100,7 +104,8 @@ async fn write_set_files(target: &dyn Target, work: &Path, at_ms: i64, database_
         at: at_ms,
         binary: "0.1.0-test".into(),
         schema_version: None,
-        database_id: database_id.to_string(),
+        database_id: DATABASE_ID.to_string(),
+        owner: owner.to_string(),
         encrypted: target.encrypted(),
         key_check: target.key_check(),
         parts: vec![
@@ -122,7 +127,7 @@ async fn put_blob_on(target: &dyn Target, work: &Path, bytes: &[u8]) -> String {
     let hash = sha_hex(bytes);
     let path = work.join(format!("blob-{hash}"));
     std::fs::write(&path, bytes).unwrap();
-    guard(target.pool_put(&hash, &path)).await.unwrap();
+    guard(target.pool_put(&hash, &path, &Arc::new(AtomicBool::new(false)))).await.unwrap();
     std::fs::remove_file(path).unwrap();
     hash
 }
@@ -196,17 +201,17 @@ impl Env {
         self.add_for(at_ms, OWN, blobs).await
     }
 
-    async fn add_for(&self, at_ms: i64, database_id: &str, blobs: &[&[u8]]) -> SetId {
+    async fn add_for(&self, at_ms: i64, owner: &str, blobs: &[&[u8]]) -> SetId {
         let mut hashes = Vec::new();
         for bytes in blobs {
             hashes.push(self.blob(bytes).await);
         }
-        self.add_hashes(at_ms, database_id, &hashes, true).await
+        self.add_hashes(at_ms, owner, &hashes, true).await
     }
 
-    async fn add_hashes(&self, at_ms: i64, database_id: &str, hashes: &[String], seal: bool) -> SetId {
+    async fn add_hashes(&self, at_ms: i64, owner: &str, hashes: &[String], seal: bool) -> SetId {
         let (list, count) = list_of(hashes);
-        write_set_files(&*self.target, &self.work, at_ms, database_id, &list, count, seal).await
+        write_set_files(&*self.target, &self.work, at_ms, owner, &list, count, seal).await
     }
 
     async fn prune(&self, keep: usize, current: Option<&SetId>) -> Result<PruneReport, BackupError> {
@@ -387,7 +392,8 @@ async fn a_prune_claims_a_target_with_no_owner(env: &Env) {
 }
 both!(a_prune_claims_a_target_with_no_owner_local, a_prune_claims_a_target_with_no_owner_s3, a_prune_claims_a_target_with_no_owner);
 
-/// An owner that was sealed with another key does not open: the prune refuses and changes nothing.
+/// An owner that was sealed with another key does not open: the prune refuses with `OtherKey` (a new key needs a new
+/// prefix) and changes nothing.
 #[tokio::test]
 async fn an_owner_of_another_key_refuses() {
     let env = Env::s3().await;
@@ -398,7 +404,7 @@ async fn an_owner_of_another_key_refuses() {
     guard(claim_owner(&other, OWN)).await.unwrap();
 
     let error = env.prune(1, None).await.unwrap_err();
-    assert!(matches!(error, BackupError::WrongKey), "{error:?}");
+    assert!(matches!(error, BackupError::OtherKey), "{error:?}");
     assert!(env.ids().await.contains(&first));
     assert_eq!(env.pool().await.len(), 2);
 }
@@ -518,7 +524,7 @@ async fn a_changed_manifest_is_not_a_set(env: &Env) {
     let third = env.add(at(3), &[c]).await;
     // The twin: a set that checks reads back with its id.
     let read = guard(read_sealed_manifest(&*env.target, &first, env.key())).await.unwrap();
-    assert_eq!((read.id.clone(), read.database_id.as_str()), (first.clone(), OWN));
+    assert_eq!((read.id.clone(), read.owner.as_str()), (first.clone(), OWN));
 
     env.tamper(&third, "manifest.json");
     let error = guard(read_sealed_manifest(&*env.target, &third, env.key())).await.unwrap_err();
@@ -695,8 +701,8 @@ impl Target for Interfering<'_> {
         self.inner.pool_has(hash)
     }
 
-    fn pool_put<'a>(&'a self, hash: &'a str, from: &'a Path) -> TargetFuture<'a, ()> {
-        self.inner.pool_put(hash, from)
+    fn pool_put<'a>(&'a self, hash: &'a str, from: &'a Path, cancel: &'a Arc<AtomicBool>) -> TargetFuture<'a, ()> {
+        self.inner.pool_put(hash, from, cancel)
     }
 
     fn pool_get<'a>(&'a self, hash: &'a str, to: &'a Path, max_bytes: u64) -> TargetFuture<'a, (String, u64)> {
@@ -721,8 +727,8 @@ impl Target for Interfering<'_> {
         self.inner.get_owner()
     }
 
-    fn put_owner<'a>(&'a self, database_id: &'a str) -> TargetFuture<'a, ()> {
-        self.inner.put_owner(database_id)
+    fn put_owner<'a>(&'a self, owner: &'a str) -> TargetFuture<'a, ()> {
+        self.inner.put_owner(owner)
     }
 
     fn pool_name_of(&self, hash: &str) -> Result<String, BackupError> {
@@ -827,7 +833,7 @@ async fn the_owner_is_checked_again_before_the_pool_part() {
     env.add(at(2), &[b]).await;
     guard(claim_owner(&*env.target, OWN)).await.unwrap();
     let owner = root.join("owner");
-    let hook: Box<dyn FnOnce() + Send> = Box::new(move || std::fs::write(owner, "ffeeddccbbaa9988").unwrap());
+    let hook: Box<dyn FnOnce() + Send> = Box::new(move || std::fs::write(owner, FOREIGN).unwrap());
     let view = Interfering { inner: &*env.target, hook: Mutex::new(None), delete_hook: Mutex::new(None), set_hook: Mutex::new(Some(hook)) };
 
     let error = guard(prune(&view, 1, None, None, OWN)).await.unwrap_err();

@@ -10,17 +10,19 @@
 //! 4. The staged database passes `integrity_check`.
 //! 5. Each blob of the list that the local files store does not have comes from the pool, and its SHA-256 must be its name,
 //!    before it is added to the store.
-//! 6. Only then the staged database gets a new database id, loses its `_file_store` row, and is synced.
+//! 6. Only then the staged database gets a new database id and a new backup owner id, loses its `_file_store` row, and
+//!    is synced.
 //! 7. The switch: first each destination is checked (no link in any directory of the way, one device, no stray file), and
-//!    nothing is renamed when one fails. Then the marker `<data>/restore/switching` is written, and the old `db/`, the old
-//!    `backups/` (its sets and owner records belong to the old database id) and the old part files (also of a registered
-//!    part that the set does not hold) go to `<data>/replaced/<time>/` (never deleted), then the new parts and last the new
+//!    nothing is renamed when one fails. Then the marker `<data>/restore/switching` is written (it names the `replaced/`
+//!    directory of the run), and the old `db/` (with `--replace`), the old `backups/` (with and without `--replace`: its
+//!    sets and owner records belong to the deployment that made them) and the old part files (also of a registered part
+//!    that the set does not hold) go to `<data>/replaced/<time>/` (never deleted), then the new parts and last the new
 //!    database are renamed into place, and the marker is removed. An error rolls the renames back, and the marker stays
 //!    when a rename cannot be confirmed or put back. A crash leaves the marker; `Database::open` refuses the data directory
 //!    while it exists (so serve, dev, the auth commands and `files migrate-store` all stop), and a rerun of the same
-//!    restore (same set, same `--replace` flag, which the marker records) finishes the switch. Another set or flag is
-//!    refused before any read of the target. The restore itself never opens the database through `Database::open`, so it
-//!    needs no way past that gate.
+//!    restore (same set, same `--replace` flag, which the marker records) finishes the switch into the same `replaced/`
+//!    directory. Another set or flag is refused before any read of the target. The restore itself never opens the database
+//!    through `Database::open`, so it needs no way past that gate.
 //!
 //! A blob that the local files store has already is not read again: a corrupt blob that is in the store stays. (Note for
 //! the README, task 12.)
@@ -39,7 +41,7 @@ use crate::target::{Target, hash_file, open_plain};
 use crate::writer::hash12;
 use ferrobase_data::files::LocalBlobs;
 use ferrobase_data::restore_marker::{CutRestore, cut_restore};
-use ferrobase_data::{DatabaseIdError, replace_database_id};
+use ferrobase_data::{BackupOwnerError, DatabaseIdError, replace_backup_owner_id, replace_database_id};
 use rusqlite::OpenFlags;
 use std::fs::{DirBuilder, File};
 use std::io::{BufRead, BufReader, ErrorKind, Read as _};
@@ -57,9 +59,11 @@ the set (FERROBASE_SECRET_KEY, or the file secret.key). With another master key,
 starts again with a new key. It loses each TOTP enrolment and recovery code, each provider secret, each stored \
 configuration secret (the table _secrets), and it ends each session.";
 
-/// What a restore says about the backup target (ruling 18): the old target belongs to the old database id.
-pub const OLD_TARGET_NOTICE: &str = "The restored database has a new database id. The backup directory or prefix that holds the old sets belongs to the old \
-id, so the restored deployment cannot use it. Give the restored deployment a new backup.dir or backup.s3.prefix.";
+/// What a restore says about the backup target (ruling 18, and ruling 1 of the final review): the old target belongs to
+/// the backup owner id of the deployment that made the set.
+pub const OLD_TARGET_NOTICE: &str = "The restored database has a new database id and a new backup owner id. The backup directory or prefix that holds \
+the old sets belongs to the deployment that made them, so the restored deployment cannot use it. Give the restored deployment a new backup.dir \
+or backup.s3.prefix.";
 
 /// The inputs of a restore (ruling 18).
 pub struct RestoreArgs<'a> {
@@ -99,9 +103,10 @@ pub struct RestoreReport {
     pub blobs_restored: u64,
     /// The blobs that the files store had.
     pub blobs_present: u64,
-    /// The directory where the old `db/` and parts went (`--replace`), if any.
+    /// The directory where the old files went (the old `db/` with `--replace`, the old `backups/`, old parts), if any. A
+    /// rerun of a cut restore names the directory of the first run.
     pub replaced: Option<PathBuf>,
-    /// Whether `<data>/backups` (sets and owner records of the old database id) went to `replaced/` too.
+    /// Whether `<data>/backups` (sets and owner records of the deployment that made them) went to `replaced/`.
     pub backups_moved: bool,
 }
 
@@ -163,7 +168,7 @@ pub async fn restore_with_hooks(
     };
     // A rerun of a cut restore finishes from its staged copy alone. The source may have moved with the switch (the
     // pre-migration directory is inside `<data>/backups`), and the blobs were all checked before the marker was written.
-    if cut {
+    if let Some(cut) = cut {
         let staging = data.join("restore").join(set.as_str());
         let staged = {
             let (staging, set) = (staging.clone(), set.clone());
@@ -171,7 +176,18 @@ pub async fn restore_with_hooks(
         };
         if let Some(manifest) = staged {
             let (plans, extras) = plan_parts(&manifest, parts, &staging)?;
-            let resume = Resume { data: data.clone(), staging, set: set.clone(), manifest, plans, extras, replace, pre_migration, at_ms };
+            let resume = Resume {
+                data: data.clone(),
+                staging,
+                set: set.clone(),
+                manifest,
+                plans,
+                extras,
+                replace,
+                pre_migration,
+                at_ms,
+                aside: cut.aside,
+            };
             let hooks = hooks.clone();
             let report = blocking(move || resume_switch(resume, hooks)).await?;
             return Ok(RestoreReport { replaced: report.replaced.map(|name| shown.join("replaced").join(name)), ..report });
@@ -226,6 +242,7 @@ pub async fn restore_with_hooks(
             pre_migration,
             resume: false,
             at_ms,
+            aside: None,
             hooks,
         };
         blocking(move || switch(args)).await?
@@ -302,9 +319,9 @@ fn private_real_dir(path: &Path) -> Result<(), BackupError> {
 }
 
 /// Step 1: the data directory is a directory, a marker of a cut restore is of this same restore (same set, same flags),
-/// `db/` is a real directory, and a database there needs `replace`. Gives the data directory and whether a marker of this
-/// same restore is there (the database of a cut restore is its own, so it is no reason for `Exists`).
-fn check_data_places(data: &Path, set: &SetId, replace: bool, pre_migration: bool) -> Result<(PathBuf, bool), BackupError> {
+/// `db/` is a real directory, and a database there needs `replace`. Gives the data directory and the marker of this same
+/// restore when it is there (the database of a cut restore is its own, so it is no reason for `Exists`).
+fn check_data_places(data: &Path, set: &SetId, replace: bool, pre_migration: bool) -> Result<(PathBuf, Option<CutRestore>), BackupError> {
     let data = std::fs::canonicalize(data)?;
     if !std::fs::metadata(&data)?.is_dir() {
         return Err(unsafe_place(&data));
@@ -321,7 +338,7 @@ fn check_data_places(data: &Path, set: &SetId, replace: bool, pre_migration: boo
     if cut.is_none() && real_dir_or_absent(&db_dir)? && std::fs::symlink_metadata(db_dir.join("data.sqlite")).is_ok() && !replace {
         return Err(BackupError::Exists);
     }
-    Ok((data, cut.is_some()))
+    Ok((data, cut))
 }
 
 /// The parts of the set that registered parts take, and the places of registered parts that the set does not hold: with
@@ -388,14 +405,17 @@ struct Resume {
     replace: bool,
     pre_migration: bool,
     at_ms: i64,
+    /// The `replaced/<name>` directory of the first run, from its marker.
+    aside: Option<String>,
 }
 
 /// A rerun of a cut restore: the switch finishes from the staged copy alone and never reads the target. Each blob was
 /// checked before the marker was written, so none is read again. A staged part is hashed again; a part that an earlier
 /// run already put in place is hashed there. The new database is checked with `integrity_check`. The report counts the
-/// blobs as present: this run added none.
+/// blobs as present: this run added none. The old files go to the `replaced/` directory of the first run (its marker
+/// names it), and the report names that directory.
 fn resume_switch(resume: Resume, hooks: Option<std::sync::Arc<dyn SwitchHooks>>) -> Result<RestoreReport, BackupError> {
-    let Resume { data, staging, set, manifest, plans, extras, replace, pre_migration, at_ms } = resume;
+    let Resume { data, staging, set, manifest, plans, extras, replace, pre_migration, at_ms, aside } = resume;
     let blobs = manifest.part("blobs.txt").and_then(|entry| entry.count).ok_or(BackupError::BadManifest)?;
     let mut pending = Vec::new();
     for plan in plans {
@@ -418,6 +438,7 @@ fn resume_switch(resume: Resume, hooks: Option<std::sync::Arc<dyn SwitchHooks>>)
             pre_migration,
             resume: true,
             at_ms,
+            aside,
             hooks,
         };
         let outcome = switch(args)?;
@@ -426,7 +447,16 @@ fn resume_switch(resume: Resume, hooks: Option<std::sync::Arc<dyn SwitchHooks>>)
         // Every rename is done: only the marker is left.
         let restore_dir = data.join("restore");
         remove_marker(&restore_dir.join("switching"), &restore_dir)?;
-        (manifest.database_id.clone(), staged_database_id(&data.join("db/data.sqlite"))?, None, false)
+        let backups_moved = match &aside {
+            Some(name) => is_there(&data.join("replaced").join(name).join("backups"))?,
+            None => false,
+        };
+        (
+            manifest.database_id.clone(),
+            staged_database_id(&data.join("db/data.sqlite"))?,
+            aside.map(std::ffi::OsString::from),
+            backups_moved,
+        )
     };
     if clean_staging(&data, &staging).is_err() {
         tracing::warn!(event = "backup_restore_cleanup", "backup_restore_cleanup: the staging directory could not be removed");
@@ -670,8 +700,8 @@ async fn restore_blob(target: &dyn Target, blobs: &LocalBlobs, files: &Path, has
     Ok(true)
 }
 
-/// Step 7: the staged database gets a new id, loses its `_file_store` row, has the journal mode `DELETE`, is checked
-/// again and is synced. Gives the old and the new database id.
+/// Step 7: the staged database gets a new id and a new backup owner id, loses its `_file_store` row, has the journal mode
+/// `DELETE`, is checked again and is synced. Gives the old and the new database id.
 fn finish_database(path: &Path, expected: &PartEntry, database_id: &str) -> Result<(String, String), BackupError> {
     // The bytes have been in the staging directory for the time of the blobs: they must still be the bytes of the set.
     if !staged_matches(path, expected)? {
@@ -687,6 +717,13 @@ fn finish_database(path: &Path, expected: &PartEntry, database_id: &str) -> Resu
     if format!("{old:016x}") != database_id {
         return Err(BackupError::BadManifest);
     }
+    // The restored deployment is a new owner: the targets of the deployment that made the set refuse it, so it needs a
+    // new backup.dir or prefix, and it can never prune or add to the sets of the old one.
+    replace_backup_owner_id(&conn).map_err(|error| match error {
+        BackupOwnerError::Storage(error) => sqlite_error(error),
+        BackupOwnerError::Random(_) => BackupError::Random,
+        _ => BackupError::Internal,
+    })?;
     // Blobs are local now: no row means `local`. A database that never made the table has nothing to clear.
     let has_table: bool = conn
         .query_row("SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = '_file_store')", [], |row| row.get(0))
@@ -816,6 +853,8 @@ struct SwitchArgs {
     /// done.
     resume: bool,
     at_ms: i64,
+    /// The `replaced/<name>` directory of a cut run (from its marker): a rerun moves the rest of the old files there.
+    aside: Option<String>,
     hooks: Option<std::sync::Arc<dyn SwitchHooks>>,
 }
 
@@ -834,8 +873,8 @@ struct Move {
 }
 
 /// Writes the marker of the switch (0600, synced with its directory): a start of the server on this data directory is
-/// refused while it exists.
-fn write_marker(restore_dir: &Path, set: &SetId, replace: bool, pre_migration: bool) -> Result<PathBuf, BackupError> {
+/// refused while it exists. It names the `replaced/<aside>` directory of this run, for a rerun.
+fn write_marker(restore_dir: &Path, set: &SetId, replace: bool, pre_migration: bool, aside: Option<&str>) -> Result<PathBuf, BackupError> {
     use std::io::Write as _;
     use std::os::unix::fs::OpenOptionsExt as _;
     let path = restore_dir.join("switching");
@@ -846,7 +885,7 @@ fn write_marker(restore_dir: &Path, set: &SetId, replace: bool, pre_migration: b
         .mode(0o600)
         .custom_flags(nix::fcntl::OFlag::O_NOFOLLOW.bits())
         .open(&path)?;
-    file.write_all(CutRestore::render(set.as_str(), replace, pre_migration).as_bytes())?;
+    file.write_all(CutRestore::render_with_aside(set.as_str(), replace, pre_migration, aside).as_bytes())?;
     file.sync_all()?;
     sync_dir(restore_dir)?;
     Ok(path)
@@ -866,8 +905,11 @@ fn roll_back(done: &[&Move]) -> bool {
 /// Step 8: the switch. Every destination is checked before the first rename. The order of the renames: the old `db/`, the
 /// old `backups/`, the old files of the parts, the new files of the parts, and last the new `db/`. A marker file is
 /// there from before the first rename to after the last. An error rolls back the renames that are done.
+///
+/// `backups/` goes aside with and without `replace`: its owner records and sets belong to the deployment that made them,
+/// and the restored database has a new backup owner id, so a `backups/` that stays would refuse the restored deployment.
 fn switch(args: SwitchArgs) -> Result<SwitchOutcome, BackupError> {
-    let SwitchArgs { data, staging, set, plans, extras, replace, pre_migration, resume, at_ms, hooks } = args;
+    let SwitchArgs { data, staging, set, plans, extras, replace, pre_migration, resume, at_ms, aside, hooks } = args;
     // The parts have been in the staging directory for the time of the blobs: they must still be the bytes of the set.
     for plan in &plans {
         if !staged_matches(&plan.staged, &plan.entry)? {
@@ -887,7 +929,7 @@ fn switch(args: SwitchArgs) -> Result<SwitchOutcome, BackupError> {
         return Err(BackupError::Exists);
     }
     let backups_dir = data.join("backups");
-    let backups_exist = replace && real_dir_or_absent(&backups_dir)?;
+    let backups_exist = real_dir_or_absent(&backups_dir)?;
     if backups_exist {
         on_device(&backups_dir, dev)?;
     }
@@ -927,7 +969,17 @@ fn switch(args: SwitchArgs) -> Result<SwitchOutcome, BackupError> {
     }
 
     let moves_aside = (db_exists && replace) || backups_exist || !sidecars.is_empty() || !old_parts.is_empty();
-    let mut aside = Aside { data: data.clone(), at_ms, dir: None };
+    // A rerun uses the directory of the first run (the name passed the form check of the marker).
+    let first_dir = aside.map(|name| data.join("replaced").join(name));
+    if let Some(dir) = &first_dir {
+        private_real_dir(&data.join("replaced"))?;
+        private_real_dir(dir)?;
+    }
+    let first_backups = match &first_dir {
+        Some(dir) => is_there(&dir.join("backups"))?,
+        None => false,
+    };
+    let mut aside = Aside { data: data.clone(), at_ms, dir: first_dir };
     let mut moves = Vec::new();
     if moves_aside {
         let aside_dir = aside.dir()?.to_path_buf();
@@ -965,7 +1017,8 @@ fn switch(args: SwitchArgs) -> Result<SwitchOutcome, BackupError> {
 
     // Phase 3: the renames, with the marker around them.
     let restore_dir = data.join("restore");
-    let marker = write_marker(&restore_dir, &set, replace, pre_migration)?;
+    let aside_name = aside.dir.as_ref().and_then(|dir| dir.file_name()).and_then(std::ffi::OsStr::to_str).map(str::to_string);
+    let marker = write_marker(&restore_dir, &set, replace, pre_migration, aside_name.as_deref())?;
     let mut done: Vec<&Move> = Vec::new();
     let mut failure = None;
     for (index, step) in moves.iter().enumerate() {
@@ -1008,7 +1061,10 @@ fn switch(args: SwitchArgs) -> Result<SwitchOutcome, BackupError> {
         return Err(error);
     }
     remove_marker(&marker, &restore_dir)?;
-    Ok(SwitchOutcome { aside: aside.dir.and_then(|dir| dir.file_name().map(std::ffi::OsStr::to_os_string)), backups_moved: backups_exist })
+    Ok(SwitchOutcome {
+        aside: aside.dir.and_then(|dir| dir.file_name().map(std::ffi::OsStr::to_os_string)),
+        backups_moved: backups_exist || first_backups,
+    })
 }
 
 /// Removes the marker of the switch, and syncs its directory.

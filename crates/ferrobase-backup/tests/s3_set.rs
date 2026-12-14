@@ -37,6 +37,10 @@ const REGION: &str = "eu-test-1";
 const BUCKET: &str = "test-bucket";
 const PREFIX: &str = "bk";
 const AT_MS: i64 = 1_765_681_200_000;
+/// The backup owner id of the deployment of the scene.
+const OWNER: &str = "00112233445566778899aabbccddeeff";
+/// The backup owner id of another deployment.
+const FOREIGN: &str = "ffeeddccbbaa99887766554433221100";
 
 async fn guard<T>(future: impl Future<Output = T>) -> T {
     tokio::time::timeout(HANG_GUARD, future).await.expect("the wait of the test passed HANG_GUARD")
@@ -168,6 +172,7 @@ impl Scene {
             binary: "0.1.0-test",
             schema_version: Some("6"),
             key_check,
+            owner: OWNER,
         }
     }
 
@@ -280,16 +285,16 @@ async fn a_second_database_cannot_write() {
     let first = scene.write().await;
     let objects = scene.server.keys();
     let owner = scene.target.get_owner().await.unwrap().expect("the first set recorded its owner");
-    assert_eq!(owner.len(), 16);
+    assert_eq!(owner, OWNER);
 
-    let error = ferrobase_backup::target::claim_owner(&scene.target, "ffeeddccbbaa9988").await.unwrap_err();
+    let error = ferrobase_backup::target::claim_owner(&scene.target, FOREIGN).await.unwrap_err();
     assert!(matches!(error, BackupError::OtherOwner), "{error:?}");
     assert_eq!(scene.server.keys(), objects);
 
     // A target that another database owns refuses a set before the first object of it.
     let other = Scene::new().await;
     other.upload(b"one").await;
-    ferrobase_backup::target::claim_owner(&other.target, "ffeeddccbbaa9988").await.unwrap();
+    ferrobase_backup::target::claim_owner(&other.target, FOREIGN).await.unwrap();
     let error = other.write_at(AT_MS).await.unwrap_err();
     assert!(matches!(error, BackupError::OtherOwner), "{error:?}");
     assert_eq!(other.server.keys(), vec![format!("{PREFIX}/owner")]);
@@ -553,6 +558,45 @@ async fn a_changed_file_is_not_stored() {
     assert_eq!(scene.server.count("PUT"), 1);
 }
 
+/// Ruling 2 of the final review: a new backup key on the prefix of the old one is refused with a clear message (a new key
+/// needs a new prefix), and writes nothing.
+#[tokio::test]
+async fn a_new_key_on_the_old_prefix_is_refused() {
+    let scene = Scene::new().await;
+    scene.upload(b"one").await;
+    scene.write().await;
+    let objects = scene.server.keys();
+    let other_work = private_dir();
+    let other = Scene::target_of(&scene.server, &scene.clock, &key(4), other_work.path());
+    let parts = probe_parts();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let error = write_set(&other, scene.source(&parts, AT_MS + 1_000, Some(key(4).check_hex())), &cancel).await.unwrap_err();
+    assert!(matches!(error, BackupError::OtherKey), "{error:?}");
+    assert_eq!(error.to_string(), "this target was sealed with another backup key; use the old key or a new prefix");
+    assert_eq!(scene.server.keys(), objects);
+    // The twin: the old key writes again.
+    scene.write_at(AT_MS + 2_000).await.unwrap();
+}
+
+/// Ruling 6 of the final review: a blob upload reads the stop flag between its chunks; a set flag stores nothing.
+#[tokio::test]
+async fn a_blob_upload_stops_at_the_flag() {
+    let scene = Scene::new().await;
+    let work = private_dir();
+    let from = work.path().join("blob.bin");
+    let bytes = vec![7_u8; 200 * 1024];
+    std::fs::write(&from, &bytes).unwrap();
+    let hash = sha_hex(&bytes);
+    let stop = Arc::new(AtomicBool::new(true));
+    let error = scene.target.pool_put(&hash, &from, &stop).await.unwrap_err();
+    assert!(matches!(error, BackupError::Cancelled), "{error:?}");
+    assert!(!scene.target.pool_has(&hash).await.unwrap());
+    assert!(scene.work_files().is_empty());
+    // The twin: with no stop the blob is stored.
+    scene.target.pool_put(&hash, &from, &Arc::new(AtomicBool::new(false))).await.unwrap();
+    assert!(scene.target.pool_has(&hash).await.unwrap());
+}
+
 /// The lists: sets with their seals, the pool names (not hashes) in order, a name that is not ours is skipped, and a
 /// delete takes the seal first.
 #[tokio::test]
@@ -571,9 +615,11 @@ async fn lists_and_deletes_by_name() {
     let mut names = vec![scene.key.pool_name(&raw_hash(&first.hash)), scene.key.pool_name(&raw_hash(&second.hash))];
     names.sort();
     assert_eq!(scene.target.pool_page(None).await.unwrap(), names);
-    // One stray set name, and two stray pool names (not a hash, and parts that disagree with the hash).
+    // One stray set name, and two stray pool names (not a hash, and parts that disagree with the hash): one summary line for
+    // each list, with the count.
     let strays = log.named("backup_stray_name");
-    assert_eq!(strays.len(), 3, "{strays:?}");
+    assert_eq!(strays.len(), 2, "{strays:?}");
+    assert_eq!((strays[0].field("count"), strays[1].field("count")), (Some("1"), Some("2")), "{strays:?}");
     for stray in &strays {
         let text = format!("{stray:?}");
         assert!(!text.contains("not-a-set") && !text.contains("not-a-hash") && !text.contains("dddd"), "{text}");
