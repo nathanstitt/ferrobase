@@ -138,6 +138,8 @@ ferrobase-build = { path = "../ferrobase-build", features = ["test-support"] }
 ferrobase-auth = { path = "../ferrobase-auth", features = ["test-support"] }
 # `tests/mail_smtp.rs`: the SMTP sink.
 ferrobase-mail = { path = "../ferrobase-mail", features = ["test-support"] }
+# `tests/files_s3_serve.rs`: the S3 server in the process of the test.
+ferrobase-s3 = { path = "../ferrobase-s3", features = ["test-support"] }
 # `tests/logs_cli.rs`: a log database that a delivery with a test clock fills.
 ferrobase-log = { path = "../ferrobase-log", features = ["test-support"] }
 # The hidden test flags of `serve` for `tests/serve.rs`, and the test hooks of the binary that the tests run.

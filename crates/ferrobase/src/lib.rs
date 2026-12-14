@@ -34,6 +34,7 @@ pub mod schema_version;
 pub mod serve_settings;
 mod server_code_settings;
 mod static_files;
+pub mod store_service;
 #[cfg(feature = "test-support")]
 pub mod test_hooks;
 #[cfg(feature = "test-support")]
@@ -1357,6 +1358,12 @@ async fn start(
     // signal drop the lock while its thread still migrates.
     let backend::Backend { hub, database, pool, jobs, cron, schema_version: version, ledger, seq, auth, files, mail: mailer } =
         backend::finish_backend(opened, &inputs, &auth_inputs, &settings.files, &settings.mail).map_err(StartFailure::into_error)?;
+    if settings.files.s3_keys_unused {
+        tracing::warn!(
+            event = "files_s3_keys_unused",
+            "files_s3_keys_unused: a files.s3.* key is set and files.store is local; the key has no effect"
+        );
+    }
     // Synchronous, as the steps above: the start holds the lock of the data directory.
     mail_service::warn_at_start(&settings.mail, &public_host, &auth);
     // The DSN is a secret: it is read when the auth service is open. Synchronous, as the steps above.
