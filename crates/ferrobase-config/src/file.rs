@@ -198,8 +198,9 @@ fn walk(path: &Path, prefix: &str, table: &toml::Table, entries: &mut BTreeMap<S
                 walk(path, &key, inner, entries)?;
                 FileValue::Table
             }
-            // The reader keeps the text; the owner of the key parses it (`log.sentry.sampleRate = 0.25`).
-            toml::Value::Float(number) if number.is_finite() => FileValue::Text(number.to_string()),
+            // The reader keeps the text, and the float stays a float (`8080.0`, not `8080`), so that the key that owns
+            // it decides: `log.sentry.sampleRate = 0.25` is read, `http.port = 8080.0` is refused by its key.
+            toml::Value::Float(number) if number.is_finite() => FileValue::Text(format!("{number:?}")),
             toml::Value::Float(_) => return Err(wrong_type(path, &key, "a float that is not finite")),
             toml::Value::Datetime(_) => return Err(wrong_type(path, &key, "a date or time")),
         };

@@ -113,6 +113,11 @@ fn s12_log_refusals() {
         ("[log.sentry]\nsampleRate = \"x\"\n", "log.sentry.sampleRate"),
         ("[log.sentry]\nsampleRate = -0.1\n", "log.sentry.sampleRate"),
         ("[log.sentry]\nsampleRate = \"NaN\"\n", "log.sentry.sampleRate"),
+        ("[log.sentry]\nsampleRate = \" 0.5\"\n", "log.sentry.sampleRate"),
+        ("[log]\nsqliteLevel = \" info\"\n", "log.sqliteLevel"),
+        ("[log.sentry]\nenvironment = \"prod \"\n", "log.sentry.environment"),
+        ("[log]\nkeepDays = 3e1\n", "log.keepDays"),
+        ("[log]\nkeepDays = 30.0\n", "log.keepDays"),
         ("[log.sentry]\nenvironment = \"a b\"\n", "log.sentry.environment"),
         ("[log.sentry]\nenvironment = \"\"\n", "log.sentry.environment"),
         (long.as_str(), "log.sentry.environment"),
@@ -127,6 +132,16 @@ fn s12_log_refusals() {
     let off = resolve("[log]\nsqliteLevel = \"off\"\n").unwrap();
     assert_eq!(off.sqlite_level, tracing::level_filters::LevelFilter::OFF);
     assert!(off.database().is_none());
+    // Negative zero is stored as zero.
+    let zero = resolve("[log.sentry]\nsampleRate = -0.0\n").unwrap();
+    assert!(zero.sentry_sample_rate == 0.0 && zero.sentry_sample_rate.is_sign_positive());
+    // A float for an integer key of serve is refused by the key.
+    for text in ["[http]\nport = 8080.0\n", "[http]\nport = 1e3\n"] {
+        let start = config(dir.path(), text);
+        let layers = serve_settings::layers(dir.path(), None, None, &start).unwrap();
+        let error = format!("{:#}", serve_settings::resolve(&ServeGiven::default(), &layers, &registry).expect_err(text));
+        assert!(error.contains("http.port") && error.contains("ferrobase.toml"), "{text}: {error}");
+    }
     // A DSN in the file stops the check with the 1c refusal and not the value.
     let start = config(dir.path(), "[log.sentry]\ndsn = \"https://mk-dsn-12@o.example/1\"\n");
     let layers = serve_settings::layers(dir.path(), None, None, &start).unwrap();
@@ -286,7 +301,7 @@ fn s8_each_key_of_files_refuses_a_value_out_of_its_range() {
         for value in wrong {
             // `uploadsPerUser` is held to `uploads`, so its largest is the default of `uploads`.
             let start = config(dir.path(), &format!("[files]\n{key} = {value}\n"));
-            // A value of another type (a float) is refused when the file is read, the others when the key is resolved.
+            // A value that the file reader refuses (not a finite float) stops the layers, the others stop the key.
             let error = match serve_settings::layers(dir.path(), None, None, &start) {
                 Err(error) => format!("{error:#}"),
                 Ok(layers) => {

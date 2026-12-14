@@ -77,8 +77,10 @@ impl LogSettings {
         };
         let sentry_sample_rate = match scalar(layers, registry, "log.sentry.sampleRate")? {
             None => defaults.sentry_sample_rate,
-            Some((text, source)) => match text.trim().parse::<f32>() {
-                Ok(rate) if rate.is_finite() && (0.0..=1.0).contains(&rate) => rate,
+            // No trim, as for the level and the environment: a value with a space around it is refused.
+            Some((text, source)) => match text.parse::<f32>() {
+                // `-0.0` is in the range; it is stored as `0.0`.
+                Ok(rate) if rate.is_finite() && (0.0..=1.0).contains(&rate) => rate.abs(),
                 _ => return Err(refusal("log.sentry.sampleRate", &source, "must be a decimal from 0 to 1")),
             },
         };

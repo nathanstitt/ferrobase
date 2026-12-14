@@ -156,9 +156,16 @@ fn c12_a_float_is_read_as_its_text() {
     write(&path, "[probe]\nhost = 0.25\n", 0o600);
     let file = ConfigFile::read(&path).unwrap();
     assert_eq!(file.entries()["probe.host"], FileValue::Text("0.25".into()));
-    write(&path, "[probe]\nhost = nan\n", 0o600);
-    let error = ConfigFile::read(&path).err().unwrap();
-    assert!(error.message.contains("a float that is not finite") && error.message.contains("probe.host"), "{}", error.message);
+    // A float stays a float in its text, so an integer key refuses it.
+    for (given, text) in [("1.0", "1.0"), ("1e3", "1000.0"), ("3e1", "30.0")] {
+        write(&path, &format!("[probe]\nhost = {given}\n"), 0o600);
+        assert_eq!(ConfigFile::read(&path).unwrap().entries()["probe.host"], FileValue::Text(text.into()), "{given}");
+    }
+    for given in ["nan", "inf", "-inf"] {
+        write(&path, &format!("[probe]\nhost = {given}\n"), 0o600);
+        let error = ConfigFile::read(&path).err().unwrap();
+        assert!(error.message.contains("a float that is not finite") && error.message.contains("probe.host"), "{given}: {}", error.message);
+    }
 }
 
 #[test]
