@@ -15,7 +15,9 @@ use zeroize::Zeroizing;
 
 use crate::line::Line;
 
-/// The text field names whose values go to Sentry (ruling 8).
+/// The text field names whose values go to Sentry, for the events of our own targets only (the controller's ruling
+/// that replaced ruling 8). A name is on the list only when each live site writes a code, a name or an id there: not
+/// `stack`, `reason` and `header`, which hold text that the app or a failure made.
 pub const SENTRY_TEXT_FIELDS: &[&str] = &[
     "event",
     "code",
@@ -27,19 +29,16 @@ pub const SENTRY_TEXT_FIELDS: &[&str] = &[
     "package",
     "context",
     "outcome",
-    "reason",
     "route",
     "method",
     "limit",
     "build_id",
     "request_id",
     "user.id",
-    "stack",
     "transport",
     "signal",
     "platform",
     "channel",
-    "header",
 ];
 
 /// The value of a text field that is not on the list.
@@ -162,21 +161,52 @@ impl SentryClient {
         self.client.close(Some(CLOSE_WAIT));
     }
 
-    /// An event at `warn` or `error` is captured, an event at `info` is a breadcrumb; each other level goes nowhere.
-    pub(crate) fn deliver(&self, line: &Line) {
-        if line.level <= tracing::Level::WARN {
-            self.hub.capture_event(event_of(line));
-        } else if line.level == tracing::Level::INFO {
-            self.hub.add_breadcrumb(breadcrumb_of(line));
-        }
+    /// The hub of the client. The layer takes a clone under its lock and captures after it let the lock go.
+    pub(crate) fn hub(&self) -> Arc<Hub> {
+        Arc::clone(&self.hub)
     }
 
-    /// The options of the client (a test reads them).
+    /// The options of the client (a test reads them). Its `Debug` prints no DSN.
     #[cfg(feature = "test-support")]
     #[must_use]
-    pub fn options_for_tests(&self) -> &ClientOptions {
-        self.client.options()
+    pub fn options_for_tests(&self) -> OptionsView<'_> {
+        OptionsView(self.client.options())
     }
+}
+
+/// The options of a client for a test: `Deref` to the options, and a `Debug` that leaves out the DSN.
+#[cfg(feature = "test-support")]
+pub struct OptionsView<'a>(&'a ClientOptions);
+
+#[cfg(feature = "test-support")]
+impl std::ops::Deref for OptionsView<'_> {
+    type Target = ClientOptions;
+
+    fn deref(&self) -> &ClientOptions {
+        self.0
+    }
+}
+
+#[cfg(feature = "test-support")]
+impl fmt::Debug for OptionsView<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OptionsView").field("environment", &self.0.environment).finish_non_exhaustive()
+    }
+}
+
+/// Hands `line` to `hub`: a line at `warn` or `error` is an event, a line at `info` a breadcrumb; each other level
+/// goes nowhere.
+pub(crate) fn deliver(hub: &Hub, line: &Line) {
+    if line.level <= tracing::Level::WARN {
+        hub.capture_event(event_of(line));
+    } else if line.level == tracing::Level::INFO {
+        hub.add_breadcrumb(breadcrumb_of(line));
+    }
+}
+
+/// True for the targets of this workspace: only their fields are sent.
+fn is_ours(target: &str) -> bool {
+    target.starts_with("ferrobase")
 }
 
 /// `text`, cut to `MAX_TEXT_BYTES` bytes at most, at a character boundary. No mark: a second cut changes nothing.
@@ -204,9 +234,12 @@ fn scrub_pairs<'a>(pairs: impl IntoIterator<Item = (&'a String, &'a Value)>, nes
     pairs.into_iter().map(move |(name, value)| (name.clone(), scrub_value(name, value, nested)))
 }
 
-/// The fields of a line for Sentry. The message of server code is the app's text and is no field of the line, so it
-/// shows here as a removed text, like `extra`.
+/// The fields of a line for Sentry: none for an event of a dependency. The message of server code is the app's text and
+/// is no field of the line, so it shows here as a removed text, like `extra`.
 fn fields_of(line: &Line) -> Map<String, Value> {
+    if !is_ours(&line.target) {
+        return Map::new();
+    }
     let mut fields: Map<String, Value> = scrub_pairs(&line.fields, false).collect();
     if line.target == SERVER_CODE_TARGET {
         fields.entry("message".to_owned()).or_insert_with(|| Value::String(REMOVED.to_owned()));
@@ -214,15 +247,22 @@ fn fields_of(line: &Line) -> Map<String, Value> {
     fields
 }
 
-/// The message of the event or the breadcrumb of a line (ruling 8): never the app's text of server code.
+/// The message of the event or the breadcrumb of a line: the call site `<target> <file>:<line>`, which is known at
+/// compile time. Never the text of the line: a format argument can hold a value (a thrown text, an address, a path).
 fn message_of(line: &Line) -> String {
-    if line.target != SERVER_CODE_TARGET {
-        return line.message.clone();
+    match (&line.file, line.source_line) {
+        (Some(file), Some(number)) => format!("{} {file}:{number}", line.target),
+        (Some(file), None) => format!("{} {file}", line.target),
+        _ => line.target.clone(),
     }
-    match line.fields.get("context") {
-        Some(Value::String(context)) => format!("server code: {}", cut(context)),
-        _ => "server code".to_owned(),
-    }
+}
+
+/// True when `message` is what `message_of` makes for the source `source`: the source, and at most one path and a
+/// line number with no white space.
+fn is_call_site(message: &str, source: &str) -> bool {
+    let Some(rest) = message.strip_prefix(source) else { return false };
+    let Some(site) = rest.strip_prefix(' ') else { return rest.is_empty() };
+    !site.is_empty() && !site.contains(char::is_whitespace) && site.rsplit_once(':').is_none_or(|(_, number)| number.parse::<u32>().is_ok())
 }
 
 fn level_of(level: tracing::Level) -> Level {
@@ -288,17 +328,29 @@ fn scrub_context(name: &str, context: Context) -> Option<Context> {
     }
 }
 
-/// `before_send`: the rules of ruling 8 again. A panic keeps its exception (ruling 13).
+/// `before_send`: the rules again. The message stays only when it is the call site of the logger; `logentry`,
+/// `culprit` and `transaction` go; the fields of a dependency go. A panic keeps its exception (ruling 13).
 #[must_use]
 pub fn scrub_event(mut event: Event<'static>) -> Option<Event<'static>> {
     event.request = None;
     event.user = None;
     event.extra.clear();
     event.modules.clear();
+    event.logentry = None;
+    event.culprit = None;
+    event.transaction = None;
+    let logger = event.logger.clone();
+    if !event.message.as_deref().is_some_and(|message| logger.as_deref().is_some_and(|source| is_call_site(message, source))) {
+        event.message = None;
+    }
+    let foreign = logger.as_deref().is_some_and(|source| !is_ours(source));
     event.contexts = std::mem::take(&mut event.contexts)
         .into_iter()
         .filter_map(|(name, context)| scrub_context(&name, context).map(|context| (name, context)))
         .collect();
+    if foreign && let Some(Context::Other(fields)) = event.contexts.get_mut(FIELDS_CONTEXT) {
+        fields.clear();
+    }
     event.tags.retain(|name, _| name == "request_id");
     for value in event.tags.values_mut() {
         *value = cut(value);
@@ -307,9 +359,16 @@ pub fn scrub_event(mut event: Event<'static>) -> Option<Event<'static>> {
     Some(event)
 }
 
-/// `before_breadcrumb`.
+/// `before_breadcrumb`: the message stays only as the call site of the category; the fields of a dependency go.
 #[must_use]
 pub fn scrub_breadcrumb(mut crumb: Breadcrumb) -> Option<Breadcrumb> {
+    let category = crumb.category.clone();
+    if !crumb.message.as_deref().is_some_and(|message| category.as_deref().is_some_and(|source| is_call_site(message, source))) {
+        crumb.message = None;
+    }
+    if category.as_deref().is_some_and(|source| !is_ours(source)) {
+        crumb.data.clear();
+    }
     crumb.data = scrub_pairs(&crumb.data, false).collect();
     Some(crumb)
 }

@@ -79,32 +79,40 @@ fn s1_warn_is_an_event_and_info_a_breadcrumb() {
     let transport = RecordingTransport::new();
     let (_delivery, parts) = delivery_with(&transport);
     run(parts, || {
-        tracing::info!(n = 1, "first-s1");
-        tracing::debug!("debug-s1");
-        tracing::warn!(request_id = "01S1", "second-s1");
+        tracing::info!(target: "ferrobase::s1", n = 1, "first-s1");
+        tracing::debug!(target: "ferrobase::s1", "debug-s1");
+        tracing::warn!(target: "ferrobase::s1", request_id = "01S1", "second-s1");
     });
     reach(&transport, 1);
     let got = events(&transport);
     assert_eq!(got.len(), 1, "only the warn is an event");
     let event = &got[0];
     assert_eq!(event.level, Level::Warning);
-    assert_eq!(event.logger.as_deref(), Some(module_path!()));
-    assert_eq!(event.message.as_deref(), Some("second-s1"));
+    assert_eq!(event.logger.as_deref(), Some("ferrobase::s1"));
+    assert_site(event.message.as_deref(), "ferrobase::s1");
     assert_eq!(event.tags.get("request_id").map(String::as_str), Some("01S1"));
     assert_eq!(event.release.as_deref(), Some(release().as_str()));
     assert_eq!(event.environment.as_deref(), Some("test-env"));
     assert_eq!(event.breadcrumbs.values.len(), 1);
     let crumb = &event.breadcrumbs.values[0];
-    assert_eq!(crumb.message.as_deref(), Some("first-s1"));
+    assert_site(crumb.message.as_deref(), "ferrobase::s1");
     assert_eq!(serde_json::to_value(&crumb.data).expect("json"), serde_json::json!({"n": 1}));
     assert!(!holds(&transport, "debug-s1"), "a debug line never goes");
+    assert!(!holds(&transport, "first-s1") && !holds(&transport, "second-s1"), "the text of a line never goes");
+}
+
+/// A Sentry message is `<target> <file>:<line>` of the call site, never the text of a line.
+fn assert_site(message: Option<&str>, target: &str) {
+    let message = message.expect("a message");
+    let rest = message.strip_prefix(&format!("{target} {}:", file!())).unwrap_or_else(|| panic!("not a call site: {message}"));
+    assert!(rest.parse::<u32>().is_ok(), "a line number follows: {message}");
 }
 
 /// The three events of S2: server code, a route that threw, a hook that failed.
 fn emit_s2() {
     tracing::warn!(target: "ferrobase::server_code", context = "notes.check", message = "msg-rec-7f2", extra = "{\"title\":\"rec-7f2\"}");
-    tracing::error!(error = "rec-7f2 was bad", stack = "at server/x.ts:3:9", event = "route_failed", "route_failed: the route threw");
-    tracing::error!(detail = %"rec-7f2", collection = "notes/notes", kind = "before", "a hook failed; its batch fails");
+    tracing::error!(target: "ferrobase::s2", error = "rec-7f2 was bad", stack = "at server/x.ts:3:9", event = "route_failed", "route_failed: the route threw");
+    tracing::error!(target: "ferrobase::s2", detail = %"rec-7f2", collection = "notes/notes", kind = "before", "a hook failed; its batch fails");
 }
 
 #[test]
@@ -117,14 +125,14 @@ fn s2_no_value_of_a_record_field() {
     let got = events(&transport);
     assert_eq!(got.len(), 3);
 
-    assert_eq!(got[0].message.as_deref(), Some("server code: notes.check"));
+    assert_site(got[0].message.as_deref(), "ferrobase::server_code");
     let fields = context(&got[0], "fields");
     assert_eq!(text(fields, "context"), "notes.check");
     assert_eq!(text(fields, "message"), REMOVED);
     assert_eq!(text(fields, "extra"), REMOVED);
 
     let fields = context(&got[1], "fields");
-    assert_eq!(text(fields, "stack"), "at server/x.ts:3:9");
+    assert_eq!(text(fields, "stack"), REMOVED, "the stack is the app's text");
     assert_eq!(text(fields, "event"), "route_failed");
     assert_eq!(text(fields, "error"), REMOVED);
 
@@ -300,4 +308,153 @@ fn s9_the_transport_thread_is_not_captured() {
             .expect("the thread ended");
         assert_eq!(transport.envelopes().len(), expected, "thread {name}");
     }
+}
+
+#[test]
+fn s10_the_text_of_a_line_never_goes() {
+    let transport = RecordingTransport::new();
+    let (_delivery, parts) = delivery_with(&transport);
+    run(parts, || {
+        // An address in an info message: a breadcrumb that rides on each later event.
+        tracing::info!(target: "ferrobase::s10", "crumb {}", "u@crumb-p0.example");
+        // The thrown text of a load error.
+        tracing::warn!(target: "ferrobase::s10", "runtime_start_failed: {}", "the script failed: Error: tok-p1 secret");
+        // A record of the `log` bridge (a dependency) with a recipient address.
+        let traced = tracing_log::format_trace(
+            &tracing_log::log::Record::builder()
+                .args(format_args!("recipient {} rejected by server: {}", "u@p2.example", "550 no"))
+                .level(tracing_log::log::Level::Warn)
+                .target("lettre")
+                .module_path_static(Some("lettre"))
+                .file_static(Some("transport.rs"))
+                .line(Some(7))
+                .build(),
+        );
+        traced.expect("the record is traced");
+    });
+    reach(&transport, 2);
+    for secret in ["u@crumb-p0.example", "tok-p1", "u@p2.example", "550 no"] {
+        assert!(!holds(&transport, secret), "an envelope holds {secret}");
+    }
+    let got = events(&transport);
+    assert_site(got[0].message.as_deref(), "ferrobase::s10");
+    assert_eq!(got[1].message.as_deref(), Some("lettre transport.rs:7"));
+}
+
+#[test]
+fn s11_a_dependency_sends_no_field_and_the_removed_names_stay_removed() {
+    let transport = RecordingTransport::new();
+    let (_delivery, parts) = delivery_with(&transport);
+    run(parts, || {
+        tracing::info!(target: "hyper::proto", code = "dep-code", n = 3, "dep-crumb");
+        tracing::warn!(target: "hyper::proto", code = "dep-code", kind = "dep-kind", n = 3, "dep-warn");
+        tracing::warn!(target: "ferrobase::s11", reason = "free-reason", header = "bad-header", code = "ok-code");
+    });
+    reach(&transport, 2);
+    assert!(!holds(&transport, "dep-code") && !holds(&transport, "dep-kind"));
+    let got = events(&transport);
+    assert!(context(&got[0], "fields").is_empty(), "a dependency sends no field");
+    assert!(got[0].breadcrumbs.values[0].data.is_empty(), "a dependency breadcrumb sends no field");
+    let fields = context(&got[1], "fields");
+    assert_eq!(text(fields, "reason"), REMOVED);
+    assert_eq!(text(fields, "header"), REMOVED);
+    assert_eq!(text(fields, "code"), "ok-code");
+    assert!(!holds(&transport, "free-reason") && !holds(&transport, "bad-header"));
+}
+
+fn lines(work: impl FnOnce()) -> Vec<ferrobase_log::line::Line> {
+    lines_of(Arc::new(TestClock::at(START_MS)), work)
+}
+
+#[test]
+fn s12_spans_the_cut_a_server_code_breadcrumb_and_a_span_request_id() {
+    let made = lines(|| {
+        let span = tracing::info_span!(target: "ferrobase::s12", "ferrobase.job", job = "j", title = "span-secret", request_id = "01SP");
+        span.in_scope(|| {
+            tracing::warn!(target: "ferrobase::s12", code = "a".repeat(300), accent = "é".repeat(200), "s12");
+            tracing::info!(target: "ferrobase::server_code", context = "c12", message = "m-s12");
+        });
+    });
+    let event = ferrobase_log::sentry::event_of(&made[0]);
+    assert_eq!(event.tags.get("request_id").map(String::as_str), Some("01SP"), "the tag comes from the span");
+    let spans = context(&event, "spans");
+    let job = spans.get("ferrobase.job").and_then(Value::as_object).expect("the span");
+    assert_eq!(job.get("job"), Some(&Value::from("j")));
+    assert_eq!(job.get("title"), Some(&Value::from(REMOVED)));
+    assert!(!format!("{event:?}").contains("span-secret"));
+    let fields = context(&event, "fields");
+    assert_eq!(text(fields, "code").len(), 256, "an allowed text is cut at 256 bytes");
+    assert_eq!(text(fields, "accent"), REMOVED);
+
+    let crumb = ferrobase_log::sentry::breadcrumb_of(&made[1]);
+    assert_site(crumb.message.as_deref(), "ferrobase::server_code");
+    assert_eq!(text(&crumb.data, "context"), "c12");
+    assert_eq!(text(&crumb.data, "message"), REMOVED);
+    assert!(!format!("{crumb:?}").contains("m-s12"));
+}
+
+#[test]
+fn s12_a_long_allowed_text_is_cut_at_a_character_boundary() {
+    let made = lines(|| tracing::warn!(target: "ferrobase::s12", code = "é".repeat(200), "s12"));
+    let event = ferrobase_log::sentry::event_of(&made[0]);
+    let code = text(context(&event, "fields"), "code");
+    assert!(code.len() <= 256 && code.len() >= 254 && code.chars().all(|c| c == 'é'));
+}
+
+#[test]
+fn s12_before_send_scrubs_the_span_context() {
+    let event = Event {
+        contexts: Map::from([(
+            "spans".to_owned(),
+            Context::Other(Map::from([
+                ("ferrobase.job".to_owned(), serde_json::json!({"job": "j", "title": "t-s12", "n": 2})),
+                ("loose".to_owned(), Value::from("loose-s12")),
+            ])),
+        )]),
+        ..Event::default()
+    };
+    let scrubbed = scrub_event(event).expect("the event stays");
+    let spans = context(&scrubbed, "spans");
+    assert_eq!(spans.get("ferrobase.job"), Some(&serde_json::json!({"job": "j", "title": REMOVED, "n": 2})));
+    assert_eq!(spans.get("loose"), Some(&Value::from(REMOVED)));
+}
+
+#[test]
+fn s13_before_send_enforces_the_message_rule() {
+    let event = Event {
+        logger: Some("ferrobase::s13".to_owned()),
+        message: Some("thrown text tok-s13".to_owned()),
+        culprit: Some("culprit-s13".to_owned()),
+        transaction: Some("txn-s13".to_owned()),
+        logentry: Some(sentry::protocol::LogEntry { message: "entry-s13".to_owned(), params: Vec::new() }),
+        ..Event::default()
+    };
+    let scrubbed = scrub_event(event).expect("the event stays");
+    assert!(scrubbed.message.is_none() && scrubbed.culprit.is_none() && scrubbed.transaction.is_none() && scrubbed.logentry.is_none());
+
+    let site = Event { logger: Some("ferrobase::s13".to_owned()), message: Some("ferrobase::s13 a/b.rs:5".to_owned()), ..Event::default() };
+    assert_eq!(scrub_event(site).expect("kept").message.as_deref(), Some("ferrobase::s13 a/b.rs:5"));
+
+    let dependency = Event {
+        logger: Some("hyper".to_owned()),
+        contexts: Map::from([("fields".to_owned(), Context::Other(Map::from([("code".to_owned(), Value::from("dep-s13"))])))]),
+        ..Event::default()
+    };
+    assert!(context(&scrub_event(dependency).expect("kept"), "fields").is_empty());
+
+    let crumb = Breadcrumb {
+        category: Some("hyper".to_owned()),
+        message: Some("crumb text s13".to_owned()),
+        data: Map::from([("code".to_owned(), Value::from("dep-s13"))]),
+        ..Breadcrumb::default()
+    };
+    let scrubbed = scrub_breadcrumb(crumb).expect("kept");
+    assert!(scrubbed.message.is_none() && scrubbed.data.is_empty());
+}
+
+#[test]
+fn s14_the_options_view_prints_no_dsn() {
+    let transport = RecordingTransport::new();
+    let made = client(&transport);
+    assert!(!format!("{:?}", made.options_for_tests()).contains("pubkey"));
 }

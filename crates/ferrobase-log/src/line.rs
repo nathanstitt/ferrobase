@@ -55,6 +55,10 @@ pub struct Line {
     pub spans: Vec<SpanFields>,
     /// The field `request_id` of the event, else of its innermost span that has one.
     pub request_id: Option<String>,
+    /// The source file of the call site (known at compile time; for a `log` record, the file of the record).
+    pub file: Option<String>,
+    /// The source line of the call site.
+    pub source_line: Option<u32>,
 }
 
 /// The bytes that a value that is not a text takes in the queue.
@@ -283,5 +287,15 @@ pub(crate) fn line_of<S: tracing::Subscriber + for<'a> LookupSpan<'a>>(
     };
     let first_kept = spans.len().saturating_sub(MAX_SPANS);
     spans.drain(..first_kept);
-    Line { at_ms, level: *meta.level(), target: meta.target().to_owned(), message: message.unwrap_or_default(), fields, spans, request_id }
+    Line {
+        at_ms,
+        level: *meta.level(),
+        target: meta.target().to_owned(),
+        message: message.unwrap_or_default(),
+        fields,
+        spans,
+        request_id,
+        file: meta.file().map(str::to_owned),
+        source_line: meta.line(),
+    }
 }

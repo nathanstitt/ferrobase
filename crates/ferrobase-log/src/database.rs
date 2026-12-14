@@ -460,6 +460,8 @@ impl Writer {
             fields,
             spans: Vec::new(),
             request_id: None,
+            file: None,
+            source_line: None,
         };
         // A failed row is told again by the next report: `reported` moves only when the row is written.
         if let Err(error) = self.insert(&[row]) {

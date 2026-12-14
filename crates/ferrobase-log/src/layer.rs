@@ -19,7 +19,8 @@ use tracing_subscriber::{Registry, filter::Filtered, reload};
 use crate::database::{CHANNEL_LINES, DatabaseConfig, LogError, Message, QUEUE_BYTES, Writer, lock, open_file};
 use crate::filter::DeliveryFilter;
 use crate::line::{Line, SpanStore, line_of};
-use crate::sentry::SentryClient;
+use crate::sentry::{SentryClient, deliver};
+use ::sentry::Hub;
 
 /// The name of the writer thread.
 const WRITER_THREAD: &str = "ferrobase-log-writer";
@@ -116,34 +117,65 @@ impl<S: tracing::Subscriber + for<'a> LookupSpan<'a>> Layer<S> for DeliveryLayer
             return;
         }
         let level = *event.metadata().level();
-        let database_guard = self.shared.queue.read().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let database = database_guard.as_ref().filter(|queue| level <= queue.level);
-        // Not on the thread of the transport (ruling 18): a failed send would log and send again. Not inside a capture
-        // of this thread either.
-        let sentry_guard = self.shared.sentry.read().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let sentry = sentry_guard
+        // Each lock is held for a clone only: no capture and no line is made under a lock, and no two locks are held at
+        // once.
+        let hub = self.sentry_hub(level);
+        let database = self
+            .shared
+            .queue
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .as_ref()
-            .filter(|_| level <= tracing::Level::INFO && !IN_SENTRY.get() && std::thread::current().name() != Some(TRANSPORT_THREAD));
-        if database.is_none() && sentry.is_none() {
+            .filter(|queue| level <= queue.level)
+            .map(|queue| queue.sender.clone());
+        if hub.is_none() && database.is_none() {
             return;
         }
         // One line for both parts.
         let line = line_of(event, &ctx, self.shared.clock.now_ms());
-        if let Some(client) = sentry {
-            IN_SENTRY.set(true);
-            client.deliver(&line);
-            IN_SENTRY.set(false);
+        if let Some(hub) = hub {
+            let _guard = InSentry::enter();
+            deliver(&hub, &line);
         }
-        if let Some(queue) = database {
-            self.shared.enqueue(queue, line);
+        if let Some(sender) = database {
+            self.shared.enqueue(sender.as_ref(), line);
         }
     }
 }
 
+/// Marks this thread as inside a hand-over to Sentry; the drop clears the mark also after a panic.
+struct InSentry;
+
+impl InSentry {
+    fn enter() -> InSentry {
+        IN_SENTRY.set(true);
+        InSentry
+    }
+}
+
+impl Drop for InSentry {
+    fn drop(&mut self) {
+        IN_SENTRY.set(false);
+    }
+}
+
+impl DeliveryLayer {
+    /// The hub of the client for an event at `level`, or none. Not for a thread of the transport (ruling 18: a failed
+    /// send would log and send again), and not inside a hand-over of this thread. The in-capture mark is checked before
+    /// the lock, so a nested event never takes the read lock again.
+    fn sentry_hub(&self, level: tracing::Level) -> Option<Arc<Hub>> {
+        if level > tracing::Level::INFO || IN_SENTRY.get() || std::thread::current().name() == Some(TRANSPORT_THREAD) {
+            return None;
+        }
+        self.shared.sentry.read().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref().map(SentryClient::hub)
+    }
+}
+
 impl Shared {
-    /// Queues `line`; the caller never waits, and a line that cannot be queued counts as dropped.
-    fn enqueue(&self, queue: &Queue, line: Line) {
-        let Some(sender) = queue.sender.as_ref() else {
+    /// Queues `line`; the caller never waits, and a line that cannot be queued counts as dropped. No sender means that
+    /// the queue is stopped.
+    fn enqueue(&self, sender: Option<&SyncSender<Message>>, line: Line) {
+        let Some(sender) = sender else {
             self.dropped.fetch_add(1, Ordering::SeqCst);
             return;
         };
