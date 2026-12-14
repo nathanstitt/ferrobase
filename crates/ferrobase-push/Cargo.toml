@@ -7,8 +7,8 @@ license.workspace = true
 publish = false
 
 [features]
-# The test APNs server (HTTP/2 over TLS) and the test FCM server (part 1e-7, Task 2). Task 3 and Task 4 make the signer
-# crates plain dependencies and take them out of this list.
+# The test APNs server (HTTP/2 over TLS) and the test FCM server (part 1e-7, Task 2). Task 4 makes `rsa` a plain
+# dependency and takes it out of this list.
 test-support = [
     "dep:hyper",
     "dep:hyper-util",
@@ -16,11 +16,9 @@ test-support = [
     "dep:tokio-rustls",
     "dep:rustls",
     "dep:axum",
-    "dep:jsonwebtoken",
     "dep:rsa",
     "dep:p256",
     "dep:bytes",
-    "dep:data-encoding",
 ]
 
 [dependencies]
@@ -31,26 +29,24 @@ tokio.workspace = true
 url.workspace = true
 rustls-pki-types.workspace = true
 zeroize.workspace = true
+jsonwebtoken.workspace = true
+data-encoding.workspace = true
+reqwest.workspace = true
 hyper = { workspace = true, features = ["server", "http2"], optional = true }
 hyper-util = { workspace = true, features = ["server"], optional = true }
 http-body-util = { workspace = true, optional = true }
 tokio-rustls = { workspace = true, optional = true }
 rustls = { workspace = true, optional = true }
 axum = { workspace = true, optional = true }
-jsonwebtoken = { workspace = true, optional = true }
 rsa = { workspace = true, optional = true }
 p256 = { workspace = true, optional = true }
 bytes = { workspace = true, optional = true }
-data-encoding = { workspace = true, optional = true }
 
 [dev-dependencies]
 # The fact test B3 and the tests of the test servers (ES256 and RS256 with the test keys).
-jsonwebtoken.workspace = true
 rsa.workspace = true
 p256.workspace = true
-data-encoding.workspace = true
 rcgen.workspace = true
-reqwest.workspace = true
 rustls.workspace = true
 ferrobase-data = { path = "../ferrobase-data", features = ["test-support"] }
 ferrobase-sync = { path = "../ferrobase-sync", features = ["test-support"] }
