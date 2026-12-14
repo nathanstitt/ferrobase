@@ -39,6 +39,8 @@ pub const PRIVATE_TABLES: &[&str] = &[
     "_push_devices",
     "_session_seq",
     "_secrets",
+    "_tls_certs",
+    "_acme_accounts",
 ];
 
 /// The tables, each `STRICT`, and their indexes (spec 5.2). Times are milliseconds.
@@ -137,6 +139,13 @@ CREATE TABLE IF NOT EXISTS "_push_devices" (
 ) STRICT;
 CREATE UNIQUE INDEX IF NOT EXISTS "_push_devices_platform_token" ON "_push_devices" ("platform", "token");
 CREATE INDEX IF NOT EXISTS "_push_devices_user" ON "_push_devices" ("user");
+CREATE TABLE IF NOT EXISTS "_tls_certs" (
+    "name" TEXT PRIMARY KEY NOT NULL, "chain" TEXT NOT NULL, "key" BLOB NOT NULL, "not_after" INTEGER NOT NULL,
+    "updated_at" INTEGER NOT NULL
+) STRICT;
+CREATE TABLE IF NOT EXISTS "_acme_accounts" (
+    "directory" TEXT PRIMARY KEY NOT NULL, "credentials" BLOB NOT NULL, "updated_at" INTEGER NOT NULL
+) STRICT;
 CREATE TABLE IF NOT EXISTS "_session_seq" ("one" INTEGER PRIMARY KEY NOT NULL CHECK ("one" = 1), "last" INTEGER NOT NULL) STRICT;
 INSERT OR IGNORE INTO "_session_seq" ("one", "last") VALUES (1, 0);
 "#;

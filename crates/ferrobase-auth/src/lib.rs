@@ -46,6 +46,7 @@ pub mod test_provider;
 #[cfg(feature = "test-support")]
 pub mod test_support;
 pub mod throttle;
+pub mod tls_store;
 pub mod token;
 pub mod totp;
 pub mod trim;

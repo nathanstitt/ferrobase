@@ -868,6 +868,9 @@ async fn rotate_master_key_online() {
             Ok::<(), ferrobase_data::WriteError>(())
         })
         .expect("a stored secret");
+    // One stored certificate and one ACME account, sealed by the functions that the server uses.
+    ferrobase_auth::tls_store::save_cert(auth.auth(), "whole.example", "chain", b"fb-marker-whole-tls-key", 1).expect("a certificate");
+    ferrobase_auth::tls_store::save_account(auth.auth(), "https://acme.example/directory", "{}").expect("an account");
     // The sealed values of each row of WRAPPED. Each row but `_pending.secret` (no enrolment step is open) has one.
     let sealed: Vec<(&str, i64)> = WRAPPED
         .iter()
@@ -890,6 +893,8 @@ async fn rotate_master_key_online() {
             ("_oauth_providers", "client_secret"),
             ("_oauth_flows", "verifier"),
             ("_secrets", "value"),
+            ("_tls_certs", "key"),
+            ("_acme_accounts", "credentials"),
         ],
         "the wrapped values of spec 10"
     );

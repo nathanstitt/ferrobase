@@ -14,6 +14,7 @@ use ferrobase_auth::{
     secrets::{WRAPPED, WrapLabel},
     test_provider::{Browser, TEST_OAUTH_RETURN, TestProvider, fragment, pkce},
     test_support::{Reply, SettingsPatch, TestAuth, TestEvent},
+    tls_store::{load_account, load_certs, save_account, save_cert},
     totp,
 };
 use ferrobase_data::{Clock as _, WriteError};
@@ -507,7 +508,7 @@ async fn rotate_master_rewraps_totp() {
 /// Task 12).
 #[tokio::test]
 async fn rotate_master_rewraps_provider_secret() {
-    assert_eq!(WRAPPED.len(), 7);
+    assert_eq!(WRAPPED.len(), 9);
     let provider = WRAPPED.iter().find(|wrapped| wrapped.table == "_oauth_providers").expect("the provider secrets");
     assert_eq!((provider.key_column, provider.value_column, provider.label), ("id", "client_secret", WrapLabel::Oauth));
     let auth = TestAuth::start(SettingsPatch::default()).await;
@@ -522,6 +523,38 @@ async fn rotate_master_rewraps_provider_secret() {
     assert_eq!(auth.auth().provider_secret("gh").expect("the secret").as_str(), marked);
     let auth = auth.restart().await;
     assert_eq!(auth.auth().provider_secret("gh").expect("the secret after a restart").as_str(), marked);
+}
+
+/// S6 `rotate_master_key_keeps_tls`: a stored certificate and an ACME account open with the new key after a rotation, and
+/// are the same; the rows were sealed again.
+#[tokio::test]
+async fn rotate_master_key_keeps_tls() {
+    const CHAIN: &str = "-----BEGIN CERTIFICATE-----\nfb-marker-rotate-chain\n-----END CERTIFICATE-----\n";
+    const KEY: &[u8] = b"fb-marker-rotate-tls-key";
+    const CREDS: &str = r#"{"id":"fb-marker-rotate-account"}"#;
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    save_cert(auth.auth(), "a.example", CHAIN, KEY, 5_000).expect("a certificate");
+    save_account(auth.auth(), "https://acme.example/directory", CREDS).expect("an account");
+    let sealed_key = |auth: &TestAuth| -> Vec<u8> {
+        auth.database().auth_read(|conn| conn.query_row("SELECT key FROM _tls_certs", [], |row| row.get(0))).expect("the key column")
+    };
+    let before = sealed_key(&auth);
+    let old = auth.auth().master();
+    let rotated = auth.control(&json!({"v": 1, "op": "key.rotate_master"})).await;
+    // The signing key, the certificate key and the account credentials.
+    assert_eq!(result(&rotated)["rewrapped"], 3, "{rotated}");
+    assert_ne!(before, sealed_key(&auth), "the key was sealed again");
+    assert!(!Arc::ptr_eq(&old, &auth.auth().master()), "a new master key");
+    let check = |auth: &TestAuth| {
+        let (found, bad) = load_certs(auth.auth()).expect("loaded");
+        assert!(bad.is_empty(), "{bad:?}");
+        assert_eq!(found.len(), 1);
+        assert_eq!((found[0].chain_pem.as_str(), found[0].key_der.as_slice(), found[0].not_after_ms), (CHAIN, KEY, 5_000));
+        let account = load_account(auth.auth(), "https://acme.example/directory").expect("loaded");
+        assert_eq!(account.as_deref().map(String::as_str), Some(CREDS));
+    };
+    check(&auth);
+    check(&auth.restart().await);
 }
 
 /// Plan Task 33 `rotate_master_keeps_open_flows`: the PKCE verifier of a provider flow is sealed (`WRAPPED`). A flow

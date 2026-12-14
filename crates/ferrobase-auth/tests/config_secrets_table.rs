@@ -8,6 +8,7 @@ use ferrobase_auth::{
     schema::PRIVATE_TABLES,
     secrets::{MasterKey, WRAPPED, WrapLabel},
     test_support::{SettingsPatch, TestAuth},
+    tls_store::{save_account, save_cert},
 };
 use ferrobase_config::EnvValues;
 use ferrobase_data::{Database, Origin, WriteError};
@@ -160,6 +161,68 @@ async fn k4_a_database_with_only_secrets_keeps_its_key() {
     bare(false);
     MasterKey::load(stopped.data_dir(), &EnvValues::default()).expect("with no keyed row a new key is made");
     assert!(key_file.exists());
+}
+
+/// S7 `reset_secrets_deletes_tls`: `reset-secrets` deletes the certificates and the accounts, and keeps their text out of
+/// the event.
+#[tokio::test]
+async fn reset_secrets_deletes_tls() {
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    save_cert(auth.auth(), "a.example", "chain", MARKER.as_bytes(), 1).expect("a certificate");
+    save_account(auth.auth(), "https://acme.example/directory", MARKER).expect("an account");
+    let stopped = auth.stop().await;
+    write_key(&stopped.data_dir().join("secret.key"), &[3_u8; 32]);
+    let (db, clock) = stopped.open_database();
+    ops::reset_secrets(stopped.data_dir(), &db, &clock).expect("the reset");
+    for sql in ["SELECT count(*) FROM _tls_certs", "SELECT count(*) FROM _acme_accounts"] {
+        let left: i64 = db.auth_read(move |conn| conn.query_row(sql, [], |row| row.get(0))).expect("a count");
+        assert_eq!(left, 0, "{sql}");
+    }
+    let detail: String = db
+        .auth_read(|conn| conn.query_row("SELECT detail FROM _auth_events WHERE event = 'secrets.reset'", [], |row| row.get(0)))
+        .expect("the event");
+    assert!(!detail.contains(MARKER) && !detail.contains("a.example"), "{detail}");
+}
+
+/// S7 `a_database_with_only_a_certificate_keeps_its_key`: a database whose only keyed row is a certificate, or an
+/// account, is bound to its key: a lost key file is not replaced.
+#[tokio::test]
+async fn a_database_with_only_a_certificate_keeps_its_key() {
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    let stopped = auth.stop().await;
+    let key_file = stopped.data_dir().join("secret.key");
+    for row in [
+        "INSERT INTO _tls_certs (name, chain, key, not_after, updated_at) VALUES ('a.example', 'c', x'01', 1, 1)",
+        "INSERT INTO _acme_accounts (directory, credentials, updated_at) VALUES ('https://acme.example/directory', x'01', 1)",
+    ] {
+        let (db, _) = stopped.open_database();
+        db.system_write(Vec::new(), move |tx| {
+            tx.execute("DELETE FROM _signing_keys", [])?;
+            tx.execute("DELETE FROM _secrets", [])?;
+            tx.execute("DELETE FROM _tls_certs", [])?;
+            tx.execute("DELETE FROM _acme_accounts", [])?;
+            tx.execute(row, [])?;
+            Ok::<(), WriteError>(())
+        })
+        .expect("only the wanted row");
+        drop(db);
+        let _ = std::fs::remove_file(&key_file);
+        let Err(refused) = MasterKey::load(stopped.data_dir(), &EnvValues::default()) else {
+            panic!("a new key was made over a sealed row: {row}");
+        };
+        assert!(refused.message.contains("reset-secrets") && refused.message.contains("missing"), "{}", refused.message);
+        assert!(!key_file.exists(), "no key file was made");
+        // The twin: the same database with no keyed row gets a new key.
+        let (db, _) = stopped.open_database();
+        db.system_write(Vec::new(), |tx| {
+            tx.execute("DELETE FROM _tls_certs", [])?;
+            tx.execute("DELETE FROM _acme_accounts", [])?;
+            Ok::<(), WriteError>(())
+        })
+        .expect("no rows");
+        MasterKey::load(stopped.data_dir(), &EnvValues::default()).expect("with no keyed row a new key is made");
+        assert!(key_file.exists());
+    }
 }
 
 /// K5: a value is bound to its row: sealed for one key, it does not open for another.
