@@ -417,16 +417,18 @@ fn png_of_rgb(width: u32, height: u32) -> Vec<u8> {
 }
 
 #[test]
-fn the_resize_is_counted() {
+fn a_large_box_of_a_large_source_is_staged() {
     let dir = tempdir();
-    // 7071 x 7071 RGB (143 MiB decoded) at a box of 2048: the resize needs 16 bytes for each pixel of
-    // 7071 x 2048 (221 MB), so the set is over 256 MiB: refused from the header, before the decode.
+    // 7071 x 7071 RGB (143 MiB decoded) at a box of 2048: one resize would need 16 bytes for each pixel of
+    // 7071 x 2048 (221 MB). A staged resize reduces the source to 2 times the box first (box average, 8 bit), then
+    // resizes that. A phone photo of 48 MP works at the largest box (peak 192 MiB measured, with a probe).
     let big = png_of_rgb(7071, 7071);
-    let result = make_thumb(file_of(&dir, &big), SourceFormat::Png, size(2048, 2048));
-    assert_eq!(result.unwrap_err(), ThumbError::TooMuchMemory);
-    // The twin: the same file at a box of 200 fits.
-    let thumb = make_thumb(file_of(&dir, &big), SourceFormat::Png, size(200, 200)).unwrap();
-    assert_eq!((thumb.width, thumb.height), (200, 200));
+    for (width, height, want) in [(2048, 2048, (2048, 2048)), (2048, 0, (2048, 2048)), (200, 200, (200, 200))] {
+        let thumb = make_thumb(file_of(&dir, &big), SourceFormat::Png, size(width, height)).unwrap();
+        assert_eq!((thumb.width, thumb.height), want, "{width}x{height}");
+        // The source is one color: the staged resize keeps it.
+        assert_eq!(decoded(&thumb).to_rgb8().get_pixel(want.0 / 2, want.1 / 2).0, [7, 7, 7]);
+    }
 }
 
 #[test]

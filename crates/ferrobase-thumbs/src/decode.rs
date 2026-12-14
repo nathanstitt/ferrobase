@@ -4,7 +4,7 @@ use std::fs::File;
 use std::io::BufReader;
 
 use image::codecs::webp::WebPEncoder;
-use image::imageops::FilterType;
+use image::imageops::{self, FilterType};
 use image::metadata::Orientation;
 use image::{DynamicImage, ExtendedColorType, ImageDecoder, ImageError, ImageFormat, ImageReader, Limits};
 
@@ -140,11 +140,46 @@ fn source_rect(width: u32, height: u32, geometry: (u32, u32, u32, u32)) -> (u32,
     ((width - rect_width) / 2, (height - rect_height) / 2, rect_width, rect_height)
 }
 
+/// The size of the first stage of a staged resize, or `None` when one resize is cheap enough: a part of the source that
+/// is more than 2 times the output on both sides is first reduced (a box average, no buffer of 16 bytes for each pixel)
+/// to 2 times the output on the side with the smaller ratio, with the ratio of the part kept.
+fn stage_size(rect_width: u32, rect_height: u32, output: (u32, u32)) -> Option<(u32, u32)> {
+    let (rect_width, rect_height) = (u64::from(rect_width), u64::from(rect_height));
+    let (double_width, double_height) = (2 * u64::from(output.0), 2 * u64::from(output.1));
+    if rect_width <= double_width || rect_height <= double_height {
+        return None;
+    }
+    // Compares `rect_width / double_width` with `rect_height / double_height` with no division.
+    let (width, height) = if rect_width * double_height <= rect_height * double_width {
+        (double_width, (rect_height * double_width).div_ceil(rect_width))
+    } else {
+        ((rect_width * double_height).div_ceil(rect_height), double_height)
+    };
+    Some((u32::try_from(width).ok()?, u32::try_from(height).ok()?))
+}
+
 /// The most bytes that the work after the decode holds at one time, with the decoded image in memory: the crop (a
 /// copy), the resize (a buffer of 16 bytes for each pixel of `rect width × output height`, then the output), and the
 /// turn and the encode (copies of the output). Each term is the real buffer type and size of `image` 0.25.10.
-fn work_peak(total_bytes: u64, bytes_per_pixel: u64, rect: (u32, u32, u32, u32), source: (u32, u32), output: (u32, u32)) -> u64 {
+fn work_peak(
+    total_bytes: u64,
+    bytes_per_pixel: u64,
+    rect: (u32, u32, u32, u32),
+    source: (u32, u32),
+    output: (u32, u32),
+    stage: Option<(u32, u32)>,
+) -> u64 {
     let area = |width: u32, height: u32| u64::from(width) * u64::from(height);
+    if let Some((stage_width, stage_height)) = stage {
+        // The reduce reads the decoded image through a view of the part and writes an 8-bit RGBA image (4 bytes for
+        // each pixel); then the decoded image is dropped and the exact resize works on the small image.
+        let staged_bytes = area(stage_width, stage_height) * 4;
+        let output_pixels = area(output.0, output.1);
+        let reduce = total_bytes + staged_bytes;
+        let resize = staged_bytes + area(stage_width, output.1) * 16 + output_pixels * 4;
+        let encode = output_pixels * 4 * 2 + output_pixels * 8;
+        return reduce.max(resize).max(encode);
+    }
     let cropped = (rect.2, rect.3) != source;
     let rect_bytes = area(rect.2, rect.3) * bytes_per_pixel;
     let held = if cropped { rect_bytes } else { total_bytes };
@@ -224,7 +259,8 @@ pub fn make_thumb(source: File, format: SourceFormat, size: ThumbSize) -> Result
         Some(_) => jpeg_peak(total_bytes, u64::from(width) * u64::from(height), frame.as_ref()),
         None => total_bytes,
     };
-    let peak = decode_peak.max(work_peak(total_bytes, bytes_per_pixel, rect, (width, height), (shape.2, shape.3)));
+    let stage = stage_size(rect.2, rect.3, (shape.2, shape.3));
+    let peak = decode_peak.max(work_peak(total_bytes, bytes_per_pixel, rect, (width, height), (shape.2, shape.3), stage));
     limits.clone().reserve(peak).map_err(|error| decode_error(&error))?;
     // The decoder keeps what is left after its output, as `ImageReader::decode` does.
     let mut budget = limits;
@@ -234,7 +270,13 @@ pub fn make_thumb(source: File, format: SourceFormat, size: ThumbSize) -> Result
 
     // A cover crops the source first (the part that the thumbnail shows), then resizes that part.
     let (x, y, rect_width, rect_height) = rect;
-    let part = if (rect_width, rect_height) == (width, height) {
+    let part = if let Some((stage_width, stage_height)) = stage {
+        // The reduce reads a view of the part: no copy of the part is made. It works in 8 bit (the output is 8 bit).
+        let view = imageops::crop_imm(&decoded, x, y, rect_width, rect_height);
+        let reduced = imageops::thumbnail(&*view, stage_width, stage_height);
+        drop(decoded);
+        DynamicImage::ImageRgba8(reduced)
+    } else if (rect_width, rect_height) == (width, height) {
         decoded
     } else {
         // The copy of the part, then the source is dropped: the estimate counts one of them at the resize.
