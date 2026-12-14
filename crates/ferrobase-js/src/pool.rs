@@ -18,6 +18,7 @@ use crate::after::{self, Backlog};
 use crate::egress::{Egress, EgressSettings};
 use crate::lease::{Lease, NoRuntime};
 use crate::mail::AppMail;
+use crate::push::AppPush;
 use crate::queue::{Changes, Grant, Kind, Queue};
 use crate::shared::{self, ThreadStart, Threads};
 #[cfg(feature = "test-support")]
@@ -524,6 +525,8 @@ pub struct Pool {
     files: Mutex<Option<Arc<Files>>>,
     /// The mail service of `mail` (`attach_mail`).
     mail: Mutex<Option<Arc<dyn AppMail>>>,
+    /// The push service of `push` (`attach_push`).
+    push: Mutex<Option<Arc<dyn AppPush>>>,
     /// The scripted bytes of the next codes (`script_code_bytes_for_tests`).
     #[cfg(feature = "test-support")]
     code_bytes: Mutex<Option<std::collections::VecDeque<u8>>>,
@@ -605,6 +608,7 @@ impl Pool {
             token_key: Mutex::new(None),
             files: Mutex::new(None),
             mail: Mutex::new(None),
+            push: Mutex::new(None),
             #[cfg(feature = "test-support")]
             code_bytes: Mutex::new(None),
             #[cfg(feature = "test-support")]
@@ -1063,6 +1067,16 @@ impl Pool {
     /// The attached mail service.
     pub(crate) fn mail(&self) -> Option<Arc<dyn AppMail>> {
         self.mail.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    /// Gives the pool the push service of `push` (plan 1e-7). With none attached, `push.send` throws `unavailable_here`.
+    pub fn attach_push(&self, push: Arc<dyn AppPush>) {
+        *self.push.lock().unwrap_or_else(PoisonError::into_inner) = Some(push);
+    }
+
+    /// The attached push service.
+    pub(crate) fn push(&self) -> Option<Arc<dyn AppPush>> {
+        self.push.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }
 
     /// The attached files service.

@@ -211,12 +211,13 @@ impl SharedThread {
     }
 }
 
-/// The services that an attempt takes from the pool: the clock of the database, the files and the mail.
+/// The services that an attempt takes from the pool: the clock of the database, the files, the mail and the push service.
 #[derive(Default)]
 struct AttachedServices {
     clock: Option<Arc<dyn ferrobase_data::Clock>>,
     files: Option<Arc<ferrobase_data::files::Files>>,
     mail: Option<Arc<dyn crate::mail::AppMail>>,
+    push: Option<Arc<dyn crate::push::AppPush>>,
 }
 
 /// One slot of a shared thread.
@@ -1439,6 +1440,7 @@ impl Place {
             clock: services.clock,
             files: services.files,
             mail: services.mail,
+            push: services.push,
             streams: StreamTable::default(),
             egress: self.shared.egress.clone(),
             head: crate::route_call::HeadSlot::default(),
@@ -1451,7 +1453,12 @@ impl Place {
     /// `primitive`).
     fn attached_services(&self) -> AttachedServices {
         let Some(pool) = self.shared.pool.get().and_then(Weak::upgrade) else { return AttachedServices::default() };
-        let services = AttachedServices { clock: pool.database().map(|database| database.clock()), files: pool.files(), mail: pool.mail() };
+        let services = AttachedServices {
+            clock: pool.database().map(|database| database.clock()),
+            files: pool.files(),
+            mail: pool.mail(),
+            push: pool.push(),
+        };
         if Arc::strong_count(&pool) == 1 {
             drop_later(&self.shared, pool);
         }
