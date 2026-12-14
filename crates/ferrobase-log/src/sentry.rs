@@ -141,6 +141,29 @@ fn panic_event(info: &std::panic::PanicHookInfo<'_>) -> Event<'static> {
     }
 }
 
+/// Flushes `client` on a thread and waits for its message (`true`), or for a message `false` from `cut`, or for `limit`;
+/// gives whether the flush ended. `Client::flush` sends into the bounded queue of the transport with a blocking send: with
+/// a stalled server and a full queue it waits for the request in flight, up to the request timeout, before its own 2 s
+/// wait starts. The thread ends on its own after the deadline.
+pub(crate) fn flush_bounded(client: Arc<Client>, cut: impl FnOnce(std::sync::mpsc::Sender<bool>), limit: Option<Duration>) -> bool {
+    let (events, wait) = std::sync::mpsc::channel();
+    cut(events.clone());
+    let flusher = std::thread::Builder::new().name("sentry-flush".to_owned()).spawn(move || {
+        client.flush(Some(PANIC_FLUSH));
+        // The waiter may have gone: then nobody needs the message.
+        let _ = events.send(true);
+    });
+    let done = match (flusher, limit) {
+        (Err(_), _) => false,
+        (Ok(_), Some(limit)) => wait.recv_timeout(limit).unwrap_or(false),
+        (Ok(_), None) => wait.recv().unwrap_or(false),
+    };
+    if !done {
+        tracing::warn!(target: "ferrobase::log", "sentry_flush_deadline");
+    }
+    done
+}
+
 /// Installs the panic hook of ruling 13 once for the process; the hook reads the client of `delivery`.
 ///
 /// The hook sends the event of [`panic_event`] on the hub of the bound client and flushes for at most 2 s, then runs
@@ -154,7 +177,7 @@ pub fn install_panic_hook(delivery: &crate::layer::Delivery) {
         std::panic::set_hook(Box::new(move |info| {
             if let Some((hub, client)) = delivery.live_client() {
                 hub.capture_event(integration.event_from_panic_info(info));
-                client.flush(Some(PANIC_FLUSH));
+                flush_bounded(client, |_| {}, Some(PANIC_FLUSH));
             }
             next(info);
         }));

@@ -113,21 +113,23 @@ impl<S: tracing::Subscriber + for<'a> LookupSpan<'a>> Layer<S> for DeliveryLayer
     }
 
     fn on_event(&self, event: &tracing::Event<'_>, ctx: Context<'_, S>) {
-        if IN_WRITER.get() {
-            return;
-        }
         let level = *event.metadata().level();
         // Each lock is held for a clone only: no capture and no line is made under a lock, and no two locks are held at
         // once.
         let hub = self.sentry_hub(level);
-        let database = self
-            .shared
-            .queue
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .as_ref()
-            .filter(|queue| level <= queue.level)
-            .map(|queue| queue.sender.clone());
+        // A line of the writer thread is never queued (a report that fills the queue would loop), but it goes to Sentry
+        // like each other line: it tells an operator that the log database drops or fails.
+        let database = if IN_WRITER.get() {
+            None
+        } else {
+            self.shared
+                .queue
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_ref()
+                .filter(|queue| level <= queue.level)
+                .map(|queue| queue.sender.clone())
+        };
         if hub.is_none() && database.is_none() {
             return;
         }
@@ -289,6 +291,13 @@ impl Delivery {
         if let Some(old) = self.swap_sentry(None) {
             old.close_until(cut);
         }
+    }
+
+    /// The flush of the panic hook, with a deadline that `cut` fires by sending `false` (a test, no time). Gives whether
+    /// the flush ended; true when no client is bound.
+    #[cfg(feature = "test-support")]
+    pub fn flush_sentry_until(&self, cut: impl FnOnce(std::sync::mpsc::Sender<bool>)) -> bool {
+        self.live_client().is_none_or(|(_, client)| crate::sentry::flush_bounded(client, cut, None))
     }
 
     /// Binds `client` (or none), turns the `sentry` part of the filter on or off, and closes the old client within its

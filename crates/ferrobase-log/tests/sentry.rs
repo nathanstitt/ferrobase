@@ -558,6 +558,48 @@ fn s19_a_log_record_with_a_odd_target_or_file_is_replaced() {
     assert!(!format!("{event:?}").contains("evil"));
 }
 
+/// The warn line of the log writer (`log_lines_dropped`) reaches Sentry like each other warn line (the final review,
+/// item 1), and it is not queued: the database holds one report row and no row of that line.
+#[test]
+fn s21_the_drop_report_of_the_writer_reaches_sentry() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    use ferrobase_log::database::{CHANNEL_LINES, DatabaseConfig};
+    let data = tempfile::Builder::new().permissions(std::fs::Permissions::from_mode(0o700)).tempdir().expect("a data directory");
+    let transport = RecordingTransport::new();
+    let (delivery, parts) = delivery_with(&transport);
+    run(parts, || {
+        delivery
+            .open_database(data.path(), DatabaseConfig { level: tracing::level_filters::LevelFilter::INFO, keep_days: 14 })
+            .expect("the database opens");
+        let hold = delivery.hold_writer();
+        tracing::info!("s21-marker");
+        let (reached, wait) = mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            hold.reached();
+            let _ = reached.send(hold);
+        });
+        let hold = wait.recv_timeout(HANG_GUARD).expect("the writer reached the hold");
+        thread.join().expect("the thread ended");
+        for _ in 0..CHANNEL_LINES + 5 {
+            tracing::info!("s21-marker");
+        }
+        assert_eq!(delivery.dropped(), 5);
+        hold.release();
+        delivery.flush();
+        delivery.stop();
+    });
+    reach(&transport, 1);
+    let events = events(&transport);
+    let report = events.iter().find(|event| event.logger.as_deref() == Some("ferrobase::log")).expect("the report of the writer");
+    assert_eq!(report.level, Level::Warning);
+    assert_eq!(context(report, "fields").get("count"), Some(&Value::from(5)));
+    let query = ferrobase_log::read::Query { min_level: tracing::Level::TRACE, since: None, grep: None, limit: 100_000 };
+    let (rows, _) = ferrobase_log::read::read(&ferrobase_log::database::log_file(&data.path().canonicalize().unwrap()), &query, 0).unwrap();
+    let reports = rows.iter().filter(|row| row.message == "log_lines_dropped").count();
+    assert_eq!(reports, 1, "the report is one row, written by the writer, and its warn line is not queued");
+}
+
 #[test]
 fn s20_before_send_wants_a_path_and_a_line_number() {
     for message in ["ferrobase::x u@a.example", "ferrobase::x tok123", "ferrobase::x a@b.rs:5", "ferrobase::x a/b.rs:x"] {

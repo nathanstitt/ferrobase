@@ -156,6 +156,42 @@ fn g9_close_gives_up_at_its_deadline_and_says_so() {
     assert_eq!(log.events_named("sentry_close_deadline").len(), 1, "one warn line says that the close gave up: {:?}", log.events);
 }
 
+/// The flush of the panic hook gives up at its deadline and says so (the final review, item 2); no time is measured: the
+/// deadline is a message that the test sends.
+#[test]
+fn g10_the_flush_of_the_panic_hook_gives_up_at_its_deadline() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("a listener");
+    let port = listener.local_addr().expect("an address").port();
+    let (accepted, wait_accepted) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut held = Vec::new();
+        while let Ok((stream, _)) = listener.accept() {
+            held.push(stream);
+            let _ = accepted.send(());
+        }
+    });
+    let delivery = deliver(format!("http://key-g10@127.0.0.1:{port}/1"), transport(), warn_other);
+    wait_accepted.recv_timeout(HANG_GUARD).expect("the request is in flight");
+    let (log, done) = ferrobase_testlog::capture(|| {
+        delivery.flush_sentry_until(|cut| {
+            let _ = cut.send(false);
+        })
+    });
+    assert!(!done, "the flush did not end: the server never answers");
+    assert_eq!(log.events_named("sentry_flush_deadline").len(), 1, "one warn line says that the flush gave up: {:?}", log.events);
+}
+
+/// The twin: a server that answers lets the flush end, with no warn line.
+#[test]
+fn g10b_the_flush_ends_when_the_server_answers() {
+    let server = SentryServer::start();
+    let delivery = deliver(server.dsn("key-g10b"), transport(), warn_other);
+    let (log, done) = ferrobase_testlog::capture(|| delivery.flush_sentry_until(|_| {}));
+    assert!(done);
+    assert!(log.events_named("sentry_flush_deadline").is_empty());
+    assert_eq!(server.bodies().len(), 1);
+}
+
 /// Reads a request head from `stream`.
 fn read_head(stream: &mut impl Read) {
     let mut seen = Vec::new();
