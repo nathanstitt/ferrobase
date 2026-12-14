@@ -62,6 +62,8 @@ ferrobase-migrate = { path = "../ferrobase-migrate" }
 ferrobase-auth = { path = "../ferrobase-auth" }
 # The default templates of the mail of auth, in `AuthParts`.
 ferrobase-mail = { path = "../ferrobase-mail" }
+# The checks of the keys `files.s3.*` (`S3Config`).
+ferrobase-s3 = { path = "../ferrobase-s3" }
 # The layers of the settings and the registry of their keys.
 ferrobase-config = { path = "../ferrobase-config" }
 # `ferrobase logs` reads the log database.

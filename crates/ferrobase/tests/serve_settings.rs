@@ -64,16 +64,109 @@ fn s3_the_registry_holds_each_flag_of_serve_once() {
     let keys: Vec<_> = registry.keys().map(|spec| spec.key).collect();
     assert_eq!(keys.iter().filter(|key| key.starts_with("serverCode.")).count(), 26);
     assert_eq!(keys.iter().filter(|key| key.starts_with("routes.") || key.starts_with("fetch.")).count(), 8);
-    assert_eq!(keys.iter().filter(|key| key.starts_with("files.")).count(), 5);
-    assert_eq!(keys.len(), 44 + 26 + 8 + 9 + 5 + 11 + 5);
+    assert_eq!(keys.iter().filter(|key| key.starts_with("files.")).count(), 14);
+    assert_eq!(keys.len(), 44 + 26 + 8 + 9 + 5 + 11 + 5 + 9);
     assert_eq!(keys.iter().filter(|key| key.starts_with("mail.")).count(), 11);
     assert_eq!(keys.iter().filter(|key| key.starts_with("log.")).count(), 5);
     assert!(registry.spec("serverCode.jobRetryBaseMs").is_some());
     assert_eq!(
         registry.secret_keys().collect::<Vec<_>>(),
-        vec!["log.sentry.dsn", "mail.smtp.password"],
-        "the shipped registry has the secret keys of the log and of mail"
+        vec!["files.s3.secretAccessKey", "log.sentry.dsn", "mail.smtp.password"],
+        "the shipped registry has the secret keys of files, of the log and of mail"
     );
+}
+
+/// The keys of the S3 store resolve with their defaults; a `files.s3.*` key with the local store is noted.
+#[test]
+fn s13_the_keys_of_the_store() {
+    use ferrobase::file_settings::{FileSettings, StoreChoice};
+    let dir = tempfile::tempdir().unwrap();
+    let registry = serve_settings::registry().unwrap();
+    let resolve = |text: &str| {
+        let start = config(dir.path(), text);
+        let layers = serve_settings::layers(dir.path(), None, None, &start).unwrap();
+        layers.check(&registry).unwrap();
+        FileSettings::resolve(&layers, &registry).unwrap()
+    };
+    let files = resolve(
+        "[files]\nstore = \"s3\"\n[files.s3]\nendpoint = \"https://s3.example\"\nbucket = \"b-13\"\naccessKeyId = \"AKIA13\"\nprefix = \"app/x\"\npathStyle = true\nredirect = false\n",
+    );
+    let StoreChoice::S3(keys) = &files.store else { panic!("not s3: {:?}", files.store) };
+    assert_eq!(keys.config.endpoint().as_str(), "https://s3.example/");
+    assert_eq!((keys.config.bucket(), keys.config.prefix(), keys.config.region()), ("b-13", "app/x", "us-east-1"));
+    assert_eq!((keys.config.access_key_id(), keys.config.path_style(), keys.redirect), ("AKIA13", true, false));
+    assert!(!files.s3_keys_unused);
+    let defaults = FileSettings::resolve(&ferrobase_config::Layers::default(), &registry).unwrap();
+    assert_eq!((defaults.store, defaults.s3_keys_unused), (StoreChoice::Local, false));
+    let unused = resolve("[files.s3]\nbucket = \"b\"\n");
+    assert_eq!((unused.store, unused.s3_keys_unused), (StoreChoice::Local, true));
+    let redirect =
+        resolve("[files]\nstore = \"s3\"\n[files.s3]\nendpoint = \"https://s3.example\"\nbucket = \"b-13\"\naccessKeyId = \"AKIA13\"\n");
+    let StoreChoice::S3(keys) = &redirect.store else { panic!("not s3") };
+    assert!(keys.redirect && !keys.config.path_style() && keys.config.prefix().is_empty());
+}
+
+/// Each bad value of the S3 keys stops with the key and the file, and never prints the value.
+#[test]
+fn s14_store_refusals() {
+    let dir = tempfile::tempdir().unwrap();
+    let registry = serve_settings::registry().unwrap();
+    let resolve = |text: &str| {
+        let start = config(dir.path(), text);
+        let layers = serve_settings::layers(dir.path(), None, None, &start).unwrap();
+        layers.check(&registry).unwrap();
+        ferrobase::file_settings::FileSettings::resolve(&layers, &registry)
+    };
+    const FULL: &str =
+        "[files]\nstore = \"s3\"\n[files.s3]\nendpoint = \"https://s3.example\"\nbucket = \"b-14\"\naccessKeyId = \"AKIA14\"\n";
+    let refused = [
+        ("[files]\nstore = \"mk-14\"\n", "files.store"),
+        ("[files]\nstore = \"s3\"\n[files.s3]\nbucket = \"b-14\"\naccessKeyId = \"AKIA14\"\n", "files.s3.endpoint"),
+        ("[files]\nstore = \"s3\"\n[files.s3]\nendpoint = \"https://s3.example\"\naccessKeyId = \"AKIA14\"\n", "files.s3.bucket"),
+        ("[files]\nstore = \"s3\"\n[files.s3]\nendpoint = \"https://s3.example\"\nbucket = \"b-14\"\n", "files.s3.accessKeyId"),
+        (
+            "[files]\nstore = \"s3\"\n[files.s3]\nendpoint = \"http://mk-14.example\"\nbucket = \"b-14\"\naccessKeyId = \"AKIA14\"\n",
+            "files.s3.endpoint",
+        ),
+        (
+            "[files]\nstore = \"s3\"\n[files.s3]\nendpoint = \"https://s3.example\"\nbucket = \"MK_14\"\naccessKeyId = \"AKIA14\"\n",
+            "files.s3.bucket",
+        ),
+        (
+            "[files]\nstore = \"s3\"\n[files.s3]\nendpoint = \"https://s3.example\"\nbucket = \"b-14\"\naccessKeyId = \"AKIA14\"\nprefix = \"/mk14\"\n",
+            "files.s3.prefix",
+        ),
+        (
+            "[files]\nstore = \"s3\"\n[files.s3]\nendpoint = \"https://s3.example\"\nbucket = \"b-14\"\naccessKeyId = \"mk 14\"\n",
+            "files.s3.accessKeyId",
+        ),
+        (
+            "[files]\nstore = \"s3\"\n[files.s3]\nendpoint = \"https://s3.example\"\nbucket = \"b-14\"\naccessKeyId = \"AKIA14\"\npathStyle = \"yes\"\n",
+            "files.s3.pathStyle",
+        ),
+    ];
+    for (text, key) in refused {
+        let error = format!("{:#}", resolve(text).expect_err(text));
+        assert!(error.contains(key) && error.contains("ferrobase.toml"), "{text}: {error}");
+        assert!(
+            !error.contains("mk-14") && !error.contains("mk14") && !error.contains("MK_14") && !error.contains("mk 14"),
+            "{text}: {error}"
+        );
+    }
+    // The twin: the full set resolves.
+    assert!(resolve(FULL).is_ok());
+    // A secret in the file stops the check with the 1c refusal and not the value.
+    let start = config(dir.path(), "[files.s3]\nsecretAccessKey = \"mk-secret-14\"\n");
+    let layers = serve_settings::layers(dir.path(), None, None, &start).unwrap();
+    let error = format!("{:#}", serve_settings::check(&layers, &registry).unwrap_err());
+    assert!(error.contains("files.s3.secretAccessKey") && error.contains("FERROBASE_FILES_S3_SECRET_ACCESS_KEY"), "{error}");
+    assert!(error.contains("ferrobase config secret set") && !error.contains("mk-secret-14"), "{error}");
+    // `dev` does not stop for the env name of the store key.
+    let dev = serve_settings::dev_registry().unwrap();
+    let start = AuthStart { no_config: true, ..Default::default() };
+    let mut layers = serve_settings::layers(dir.path(), None, None, &start).unwrap();
+    layers.env = ferrobase_config::EnvValues::new([("FERROBASE_FILES_STORE".to_string(), "s3".to_string())].into(), Default::default());
+    serve_settings::check(&layers, &dev).unwrap();
 }
 
 #[test]
