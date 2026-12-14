@@ -51,6 +51,8 @@ pub mod test_hooks;
 pub mod test_log;
 pub mod test_server;
 pub mod thumbs_http;
+pub mod tls_http;
+pub mod tls_settings;
 pub mod types_command;
 
 use std::{
@@ -176,6 +178,8 @@ pub struct Settings {
     pub log: log_settings::LogSettings,
     /// The backups (`backup.*`). The `Default` takes no data directory, so its `dir` is empty; `serve` always resolves.
     pub backup: backup_settings::BackupSettings,
+    /// TLS (`tls.*`); `dev` and `test-server` keep the default (off).
+    pub tls: tls_settings::TlsSettings,
     /// The delivery of log lines that `serve` starts with; `None` for each other start. Its layer is on the subscriber
     /// from the first step of `main`, with its filter off until the start opens the log database.
     pub delivery: Option<ferrobase_log::layer::Delivery>,

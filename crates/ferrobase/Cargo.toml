@@ -66,6 +66,10 @@ ferrobase-mail = { path = "../ferrobase-mail" }
 ferrobase-backup = { path = "../ferrobase-backup" }
 # The keys `push.*` (`push_settings`): `ApnsConfig`.
 ferrobase-push = { path = "../ferrobase-push" }
+# The keys `tls.*` (`tls_settings`) and the routers of TLS (`tls_http`): `ChallengeKind`, `Challenges`, `FileSource`.
+ferrobase-tls = { path = "../ferrobase-tls" }
+# `tls_settings`: the public URL and the ACME directory URL.
+url.workspace = true
 # The checks of the keys `files.s3.*` (`S3Config`).
 ferrobase-s3 = { path = "../ferrobase-s3" }
 # `thumbs_http`: the size of a thumbnail, the source formats and the decode.

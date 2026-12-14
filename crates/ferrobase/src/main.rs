@@ -1454,6 +1454,7 @@ async fn run(
             let push = ferrobase::push_settings::PushSettings::resolve(&layers, &registry)?;
             let log = ferrobase::log_settings::LogSettings::resolve(&layers, &registry)?;
             let backup = ferrobase::backup_settings::BackupSettings::resolve(&layers, &registry, &data)?;
+            let tls = ferrobase::tls_settings::TlsSettings::resolve(&layers, &registry)?;
             let mut server_code = *server_code;
             let filled = server_code.fill_from(&layers, &registry)?;
             let defaults = ferrobase::SyncSettings::default();
@@ -1486,6 +1487,7 @@ async fn run(
                 push,
                 log,
                 backup,
+                tls,
                 delivery,
                 native,
                 harness: None,

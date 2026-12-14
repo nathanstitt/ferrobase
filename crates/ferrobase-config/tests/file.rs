@@ -2,7 +2,7 @@
 
 use std::{os::unix::fs::PermissionsExt as _, path::Path};
 
-use ferrobase_config::{ConfigFile, FileValue};
+use ferrobase_config::{ConfigFile, FileRule, FileValue, read_checked_file};
 
 fn write(path: &Path, text: &str, mode: u32) {
     std::fs::write(path, text).unwrap();
@@ -165,6 +165,69 @@ fn c12_a_float_is_read_as_its_text() {
         write(&path, &format!("[probe]\nhost = {given}\n"), 0o600);
         let error = ConfigFile::read(&path).err().unwrap();
         assert!(error.message.contains("a float that is not finite") && error.message.contains("probe.host"), "{given}: {}", error.message);
+    }
+}
+
+/// G1: a file of the operator that is read with a rule: a key has no bit for the group or others, and the limit is the
+/// limit of the rule, named in the message.
+#[test]
+fn g1_a_checked_file_with_a_rule() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let key = FileRule { max_bytes: 100, private: true };
+    let path = dir.path().join("key.pem");
+
+    write(&path, "secret", 0o600);
+    let bytes = read_checked_file(&path, "TLS key file", key).unwrap();
+    assert_eq!(bytes.as_slice(), b"secret", "the twin: a file of mode 0600 is read");
+    for mode in [0o640, 0o604, 0o660, 0o606] {
+        write(&path, "secret", mode);
+        let error = read_checked_file(&path, "TLS key file", key).err().unwrap();
+        assert!(
+            error.message.starts_with("the TLS key file ")
+                && error.message.contains("key.pem")
+                && error.message.contains("the group and others must have no access"),
+            "{mode:o}: {}",
+            error.message
+        );
+        assert!(!error.message.contains("secret"), "no file text in a message");
+    }
+
+    write(&path, &"x".repeat(101), 0o600);
+    let error = read_checked_file(&path, "TLS key file", key).err().unwrap();
+    assert!(error.message.contains("larger than 100 bytes") && error.message.contains("key.pem"), "{}", error.message);
+    write(&path, &"x".repeat(100), 0o600);
+    assert_eq!(read_checked_file(&path, "TLS key file", key).unwrap().len(), 100, "the twin: the limit itself passes");
+
+    let real = dir.path().join("real.pem");
+    write(&real, "secret", 0o600);
+    let first = dir.path().join("first.pem");
+    let second = dir.path().join("second.pem");
+    std::os::unix::fs::symlink(&real, &first).unwrap();
+    std::os::unix::fs::symlink(&first, &second).unwrap();
+    let error = read_checked_file(&second, "TLS key file", key).err().unwrap();
+    assert!(error.message.contains("second.pem") && error.message.contains("link to a link"), "{}", error.message);
+    assert_eq!(read_checked_file(&first, "TLS key file", key).unwrap().as_slice(), b"secret", "the twin: one link is followed");
+
+    let fifo = dir.path().join("fifo.pem");
+    nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::from_bits_truncate(0o600)).unwrap();
+    let error = read_checked_file(&fifo, "TLS key file", key).err().unwrap();
+    assert!(error.message.contains("fifo.pem") && error.message.contains("not a file"), "{}", error.message);
+    let error = read_checked_file(dir.path(), "TLS key file", key).err().unwrap();
+    assert!(error.message.contains("not a file"), "a directory: {}", error.message);
+
+    // A certificate: the group and others may read it, and may not write it.
+    let cert = FileRule { max_bytes: 100, private: false };
+    write(&path, "chain", 0o644);
+    assert_eq!(read_checked_file(&path, "TLS certificate file", cert).unwrap().as_slice(), b"chain");
+    for mode in [0o664, 0o646, 0o666] {
+        write(&path, "chain", mode);
+        let error = read_checked_file(&path, "TLS certificate file", cert).err().unwrap();
+        assert!(
+            error.message.starts_with("the TLS certificate file ") && error.message.contains("must not write it"),
+            "{mode:o}: {}",
+            error.message
+        );
     }
 }
 
