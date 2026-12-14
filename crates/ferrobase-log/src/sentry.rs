@@ -250,11 +250,24 @@ fn fields_of(line: &Line) -> Map<String, Value> {
 /// The message of the event or the breadcrumb of a line: the call site `<target> <file>:<line>`, which is known at
 /// compile time. Never the text of the line: a format argument can hold a value (a thrown text, an address, a path).
 fn message_of(line: &Line) -> String {
-    match (&line.file, line.source_line) {
+    let file = line.file.as_deref().map(short_path);
+    match (file, line.source_line) {
         (Some(file), Some(number)) => format!("{} {file}:{number}", line.target),
         (Some(file), None) => format!("{} {file}", line.target),
         _ => line.target.clone(),
     }
+}
+
+/// A relative path (a workspace file) stays. An absolute path (a dependency's source can have one, with the home
+/// directory of the build user) keeps its last three parts: `<crate>/src/<file>`.
+fn short_path(path: &str) -> &str {
+    let absolute = path.starts_with('/') || path.starts_with('\\') || path.as_bytes().get(1) == Some(&b':');
+    if !absolute {
+        return path;
+    }
+    let mut starts: Vec<usize> = path.match_indices(['/', '\\']).map(|(index, _)| index + 1).collect();
+    starts.reverse();
+    starts.get(2).or(starts.first()).map_or(path, |start| &path[*start..])
 }
 
 /// True when `message` is what `message_of` makes for the source `source`: the source, and at most one path and a

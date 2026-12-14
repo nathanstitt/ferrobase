@@ -458,3 +458,22 @@ fn s14_the_options_view_prints_no_dsn() {
     let made = client(&transport);
     assert!(!format!("{:?}", made.options_for_tests()).contains("pubkey"));
 }
+
+#[test]
+fn s15_an_absolute_path_is_cut_to_the_crate() {
+    let made = lines(|| {
+        let traced = tracing_log::format_trace(
+            &tracing_log::log::Record::builder()
+                .args(format_args!("s15"))
+                .level(tracing_log::log::Level::Warn)
+                .target("foo")
+                .file_static(Some("/home/x/.cargo/registry/src/index/foo-1.0/src/lib.rs"))
+                .line(Some(9))
+                .build(),
+        );
+        traced.expect("the record is traced");
+    });
+    let event = ferrobase_log::sentry::event_of(&made[0]);
+    assert_eq!(event.message.as_deref(), Some("foo foo-1.0/src/lib.rs:9"));
+    assert!(!format!("{event:?}").contains("/home/x"));
+}
