@@ -143,7 +143,7 @@ fn backup_ops_still_work() {
 
 /// L4: a user that does not exist is `not_found`.
 #[test]
-fn unknown_user() {
+fn a_user_that_does_not_exist() {
     let data = private_dir();
     let _server = serve(data.path());
     for args in [&["devices", "--user", "nobody@x.example"][..], &["test", "--user", "nobody@x.example"][..]] {

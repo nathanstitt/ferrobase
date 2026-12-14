@@ -2280,6 +2280,123 @@ export async function welcome(address: string, name: string): Promise<void> {
 
 In a job, a call that throws is tried again by the job rules. A send that timed out may be delivered late, so a job that tries again can send the mail two times.
 
+## Push
+
+The server keeps the push devices of its users and sends push notifications to Apple (APNs, over HTTP/2) and to Google (FCM HTTP v1). Server code sends with `push.send`. The spec is `docs/specs/2026-12-12-services-1e-design.md`, section 11.1.
+
+By default the server sends nothing. `push.transport` is `capture`, and each push for each device is added as one JSON line to `<data>/captured-push.jsonl` (mode 0600). A line holds the payload but never the device token. The file is at most 10 MiB: at that size it moves to `captured-push.jsonl.1` (one old file, which the next move replaces), so the default transport cannot fill the disk. `serve` writes a warning at each start while the transport is `capture`, and one more when the public URL is not `localhost` or a loopback address. To send real pushes, set `push.transport` to `send` and give the keys of one or both services.
+
+`ferrobase dev` always captures and reads no `FERROBASE_PUSH_*` name. `test-server` also always captures. The addresses of Apple and Google are fixed in the code: no key and no flag changes them.
+
+### The keys `push.*`
+
+Each key is a deployment value (see "Configuration"), and has no flag. The env name of a key is `FERROBASE_PUSH_` and the key in capital letters, with `_` for each dot and each capital letter of a word (`push.fcm.serviceAccount` is `FERROBASE_PUSH_FCM_SERVICE_ACCOUNT`).
+
+| Key | Default | Range | Meaning |
+|---|---|---|---|
+| `push.transport` | `capture` | `capture` or `send` | Where pushes go |
+| `push.apns.teamId` | none | 10 characters of `A-Z 0-9` | The Apple team |
+| `push.apns.keyId` | none | 10 characters of `A-Z 0-9` | The id of the APNs key |
+| `push.apns.key` | none | a secret | The text of the `.p8` file |
+| `push.apns.topic` | none | the bundle id of the app | The APNs topic. An iOS device must register this bundle |
+| `push.fcm.serviceAccount` | none | a secret | The JSON text of a Firebase service account |
+| `push.sendsPerMinute` | 600 | 1 to 100 000 | The most device notifications of server code in one minute |
+
+`push.apns.teamId`, `push.apns.keyId` and `push.apns.topic` are given all three or none; the start stops and names the missing key. The two secrets (`FERROBASE_PUSH_APNS_KEY` and `FERROBASE_PUSH_FCM_SERVICE_ACCOUNT`) come only from the process environment, from `.env` or from the stored secrets, never from the configuration file or a flag:
+
+```toml
+[push]
+transport = "send"
+
+[push.apns]
+teamId = "ABCDE12345"
+keyId = "FGHIJ67890"
+topic = "com.example.app"
+```
+
+```bash
+ferrobase config secret set push.apns.key --value-file AuthKey_FGHIJ67890.p8 --data /var/lib/ferrobase --public-url https://app.example
+ferrobase config secret set push.fcm.serviceAccount --value-file service-account.json --data /var/lib/ferrobase --public-url https://app.example
+```
+
+A new secret has effect at the next send, with no restart. A platform with no secret fails each of its devices with `not_configured`; `serve` writes a warning for it at the start. The other keys change at a restart. The FCM private key must be an RSA key of 2048 bits or more.
+
+### The routes of devices
+
+The app registers the token of its phone for the signed-in user. Each route needs a bearer (a session or an API token; scope `read` for `GET`, `write` for the others) and the rule of plain HTTP of `serve`: a bearer over plain HTTP from a peer that is not loopback and not in `http.trustedProxy` gets 403 `insecure_transport`.
+
+```bash
+curl -X POST https://app.example/api/push/devices -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"platform":"ios","token":"<64 to 200 hex characters>","bundle":"com.example.app","environment":"production"}'
+curl https://app.example/api/push/devices -H "Authorization: Bearer $TOKEN"
+curl -X DELETE https://app.example/api/push/devices/$ID -H "Authorization: Bearer $TOKEN"
+```
+
+- `POST` answers `200 {device}`, `GET` answers `200 {devices}` (the rows of the caller, disabled ones too) and `DELETE` answers `204`. No answer holds a token.
+- The body is JSON of at most 4 096 bytes with the four members and no other. `platform` is `ios` or `android`. `environment` is `production` or `sandbox`; `android` takes `production` only. `bundle` is 1 to 155 characters of `A-Za-z0-9._-`, and for `ios` it must equal `push.apns.topic` when that is set. An iOS token is 64 to 200 hex characters, and the server stores it in lower case. An Android token is 1 to 1 024 characters of `A-Za-z0-9_:-`. The body must arrive within 30 s (else 408 `request_timeout`).
+- A token that the same user registers again keeps its row; the bundle, the environment and the time are updated, and a disabled device is enabled again.
+- A token that another user has **moves**: the server deletes the row of the other user and makes a new row for the caller with a **new id**. A device id never changes its owner.
+- A user has at most 20 devices. The 21st registration deletes the device with the oldest `lastSeenAt`.
+- `DELETE` of the row of another user and of an unknown id both give 404 `not_found`.
+- An impersonation session may `GET` only. `POST` and `DELETE` give 403 `not_allowed`: the phone of the actor must never take the pushes of the user.
+- A user who is disabled gets no push. The rows stay, and an enable brings the devices back.
+- Other errors: 400 `invalid_request` (a bad body), 401 `invalid_token`, 403 `insufficient_scope`.
+
+The client has the helper `auth.push` (`@ferrobase/client/auth`):
+
+```ts
+const device = await auth.push.registerDevice({ platform: 'ios', token, bundle: 'com.example.app', environment: 'production' })
+const devices = await auth.push.devices()
+await auth.push.removeDevice(device.id) // before signOut
+await auth.signOut()
+```
+
+The app calls `removeDevice` **before** `signOut`. Sign-out removes no device by itself: an app that forgets it sends the next pushes of the user to a phone that is signed out, until another user registers the token (the token then moves).
+
+### Push in server code
+
+The export `push` of `ferrobase:server` sends one message to the devices of users or to devices. Await it, as `fetch` and `mail.send`.
+
+```ts
+import { push } from 'ferrobase:server'
+
+export async function newMessage(userId: string, preview: string): Promise<void> {
+    const { sent, failed, disabled } = await push.send({ users: [userId], title: 'New message', body: preview, data: { kind: 'message' }, badge: 1 })
+}
+```
+
+- The options are exactly one of `users` (1 to 100 user ids) or `devices` (1 to 500 device ids), and the message: `title`, `body`, `data`, `badge`, `sound`, `collapseKey` and `ttlSeconds`. Any other option is `invalid_request`.
+- The answer is `{ sent, failed, disabled }`. The three numbers add up to the devices tried. A device that is already disabled, a user that is disabled or does not exist, and an unknown device id add no device and count nothing.
+- A device that APNs calls `410` or `BadDeviceToken`, or that FCM calls `UNREGISTERED`, is disabled in the same call, with the reason `unregistered` or `bad_token`. A disabled row stays until the app registers the token again or removes it. A registration that comes during the send is not undone.
+- A message with no title, no body, no data and no badge is refused. A message with no title, body, badge and sound is a background push (APNs `content-available`, priority 5; an FCM data message).
+- The message limits: `title` 0 to 256 bytes with no control character (and no bidi control); `body` 0 to 2 048 bytes; `data` at most 64 pairs of text to text, with a key of `A-Za-z0-9_.-` up to 64 characters that does not start with a digit, is not `aps`, `from`, `notification`, `message_type` or `collapse_key`, and does not start with `google` or `gcm`; `badge` 0 to 99 999; `sound` 1 to 64 characters; `collapseKey` 1 to 64 printable ASCII bytes; `ttlSeconds` 0 to 2 419 200. The APNs body and the FCM message must each be at most 4 096 bytes, for each call, whatever the platforms of its devices. An app that sends more data sends an id and lets the app fetch the rest.
+- One call sends to at most 500 devices. At most 16 device requests run at one time in the process. Each device has 10 s, and the whole call 60 s: a device that is not done by then is failed (`timeout`).
+- `push.sendsPerMinute` limits the device notifications of server code in a fixed window of one minute. A call counts all its devices before it sends, all or none: a call that does not fit in the rest of the window sends nothing and throws `rate_limited`. The window is in memory.
+- A call throws `unavailable_here` while the module loads, in a guard, in a hook, in a migration step and in `db.transaction`, because it waits on the network.
+
+| Code | When |
+|---|---|
+| `invalid_request` | A value that the checks refuse, or a payload over 4 096 bytes |
+| `limit_exceeded` | More than 500 devices, or the call has too many side requests in flight |
+| `rate_limited` | Over `push.sendsPerMinute` |
+| `unavailable_here` | Not allowed in this place |
+
+In a job, a call that throws is tried again by the job rules. A send that timed out can reach the phone late, so a job that tries again can send the push two times.
+
+### Commands
+
+The commands go through the control socket of the running server and only there. With no server, each exits 1 with `server_not_running` and the text "this command needs the running server". Each takes `--data` and `--json`.
+
+- `ferrobase push devices --user <id-or-email>`: the devices of a user (no token).
+- `ferrobase push remove <id>`: removes a device.
+- `ferrobase push test --user <id-or-email> [--title <text>] [--body <text>]`: sends a test push to the devices of a user and prints `sent N, failed N, disabled N`. It counts in `push.sendsPerMinute`.
+- `ferrobase push captured`: the last 100 captured pushes, the oldest first. With `push.transport` set to `send` the list is empty.
+
+### Protocol and what is not proved
+
+- The listeners of the server speak HTTP/1.1 only. A connection that starts with the HTTP/2 preface is closed. Only the push client to APNs uses HTTP/2.
+- Tests use in-process servers with a test CA and fixed test keys. A send to the real APNs and FCM services, and the system roots of the push clients on a real host, are not proved by the tests.
+
 ## Logs
 
 `ferrobase serve` writes each log line to stderr, as before. It also keeps the lines in a second SQLite file, `<data>/db/logs.sqlite`, and it can send warnings, errors and panics to Sentry. The spec is `docs/specs/2026-12-12-services-1e-design.md`, section 8.
@@ -2823,6 +2940,12 @@ A long read can keep the WAL file growing. The flag `--wal-ceiling-mb` (256 by d
 | Parts of a set | at most 64 files in a manifest; a blob at most 100 GiB | The set or the restore is refused |
 | Encryption chunk | 64 KiB of plain bytes for each chunk, 2 chunks in memory | A chunk that does not open fails the read |
 | Requests of a backup to S3 | The limits of "The S3 store" (16 requests at one time, the same time limits) | The set fails and is not sealed |
+| Devices of one user | 20 | The 21st registration deletes the device with the oldest `lastSeenAt` (see "Push") |
+| Body of a device registration | 4 096 bytes, read within 30 s | 400 `invalid_request`; 408 `request_timeout` |
+| Devices of one `push.send` call | 500 (`users` 100); 16 requests at one time in the process; 10 s for each device, 60 s for the call | `limit_exceeded`; a late device is failed (`timeout`) |
+| Payload of a push | 4 096 bytes for the APNs body and for the FCM message, each | `invalid_request` |
+| Pushes of server code | `push.sendsPerMinute` (600 by default) in a window of one minute | `rate_limited`, and nothing is sent |
+| Capture file of push | 10 MiB for `captured-push.jsonl`; one old file `captured-push.jsonl.1` | The file moves to `.1`; the older `.1` is lost |
 
 The two connection limits count a socket from its upgrade (and for its user from its `hello`) until the server ends it or sees that the client ended it. When the server ends a connection, it first frees all that the connection holds (its places in the limits, its subscriptions, its queues and the query permits that it waits for), and then sends the close frame. So a client that has read the close frame and connects again at once finds its places free. The frames before the close frame (such as the `error` of a refused `hello`) go out while the places are still held.
 
