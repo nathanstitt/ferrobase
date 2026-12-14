@@ -6,7 +6,6 @@ use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
-use data_encoding::BASE64;
 use ferrobase_data::Clock;
 use jsonwebtoken::{Algorithm, EncodingKey, Header};
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderName, HeaderValue};
@@ -15,8 +14,10 @@ use url::Url;
 use zeroize::Zeroizing;
 
 use crate::deadline::{DEVICE_LIMIT, before, millis};
-use crate::endpoints::{Endpoints, Roots};
+use crate::endpoints::Endpoints;
+use crate::http::{client_builder, read_limited, transport_fault};
 use crate::message::PushMessage;
+use crate::pem::pkcs8_der_of;
 use crate::secret::PushSecret;
 use crate::{Delivery, DisableReason, Environment, PushError};
 
@@ -43,8 +44,6 @@ pub struct DeviceAddress<'a> {
 pub const RENEW_AFTER: Duration = Duration::from_secs(50 * 60);
 /// The youngest provider token that a 403 `ExpiredProviderToken` renews.
 pub const MIN_RENEW: Duration = Duration::from_secs(20 * 60);
-/// The most bytes of an answer that are read (ruling 12).
-const MAX_ANSWER_BYTES: usize = 16 * 1024;
 /// The fewest and the most hex characters of a device token.
 const TOKEN_LENGTH: std::ops::RangeInclusive<usize> = 64..=200;
 
@@ -87,17 +86,6 @@ enum Reason {
     Other,
 }
 
-/// The fixed word of a `reqwest` error (fact B5).
-fn transport_fault(error: &reqwest::Error) -> PushError {
-    if error.is_timeout() {
-        PushError::Timeout
-    } else if error.is_connect() {
-        PushError::Connect
-    } else {
-        PushError::Network
-    }
-}
-
 impl Apns {
     /// A client for `endpoints`.
     ///
@@ -107,21 +95,7 @@ impl Apns {
     pub fn new(config: ApnsConfig, secret: Arc<dyn PushSecret>, endpoints: &Endpoints, clock: Arc<dyn Clock>) -> Result<Apns, PushError> {
         endpoints.check()?;
         let topic = HeaderValue::from_str(&config.topic).map_err(|_| PushError::Client)?;
-        let mut builder = reqwest::Client::builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .http2_prior_knowledge()
-            .connect_timeout(Duration::from_secs(10))
-            .read_timeout(Duration::from_secs(30));
-        if let Roots::Only(roots) = &endpoints.roots {
-            let certificates = roots
-                .iter()
-                .map(|der| reqwest::Certificate::from_der(der.as_ref()))
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|_| PushError::Client)?;
-            builder = builder.tls_certs_only(certificates);
-        }
-        let client = builder.build().map_err(|_| PushError::Client)?;
+        let client = client_builder(&endpoints.roots)?.http2_prior_knowledge().build().map_err(|_| PushError::Client)?;
         Ok(Apns {
             client,
             config,
@@ -205,20 +179,14 @@ impl Apns {
         }
         let mut authorization = HeaderValue::from_str(&format!("bearer {jwt}")).map_err(rejected)?;
         authorization.set_sensitive(true);
-        let mut response = request
+        let response = request
             .header(AUTHORIZATION, authorization)
             .body(message.apns_body().to_vec())
             .send()
             .await
             .map_err(|e| transport_fault(&e))?;
         let status = response.status().as_u16();
-        let mut body = Vec::new();
-        while body.len() < MAX_ANSWER_BYTES {
-            match response.chunk().await.map_err(|e| transport_fault(&e))? {
-                Some(chunk) => body.extend_from_slice(&chunk[..chunk.len().min(MAX_ANSWER_BYTES - body.len())]),
-                None => break,
-            }
-        }
+        let body = read_limited(response).await?;
         Ok(Reply { status, reason: reason_of(&body) })
     }
 
@@ -271,21 +239,9 @@ fn reason_of(body: &[u8]) -> Reason {
     }
 }
 
-/// The lines around the base64 text of a PKCS #8 key.
-const BEGIN: &str = "-----BEGIN PRIVATE KEY-----";
-const END: &str = "-----END PRIVATE KEY-----";
-
-/// The DER bytes of the PEM text `pem`. The text can be on one line with `\n` escapes, as a `.env` file holds it.
-fn der_of(pem: &str) -> Result<Zeroizing<Vec<u8>>, PushError> {
-    let text = Zeroizing::new(pem.replace("\\n", "\n"));
-    let body = text.trim().strip_prefix(BEGIN).and_then(|rest| rest.strip_suffix(END)).ok_or(PushError::BadApnsKey)?;
-    let compact: Zeroizing<String> = Zeroizing::new(body.chars().filter(|c| !c.is_whitespace()).collect());
-    BASE64.decode(compact.as_bytes()).map(Zeroizing::new).map_err(|_| PushError::BadApnsKey)
-}
-
 /// The provider token: header `alg` ES256 and `kid`; claims `iss` and `iat` (the clock in seconds).
 fn sign_es256(config: &ApnsConfig, pem: &str, now_ms: i64) -> Result<Zeroizing<String>, PushError> {
-    let der = der_of(pem)?;
+    let der = pkcs8_der_of(pem).ok_or(PushError::BadApnsKey)?;
     let mut header = Header::new(Algorithm::ES256);
     header.kid = Some(config.key_id.clone());
     let claims = json!({"iss": config.team_id, "iat": now_ms.div_euclid(1000)});

@@ -3,7 +3,10 @@ pub mod apns;
 pub mod deadline;
 pub mod endpoints;
 pub mod error;
+pub mod fcm;
+mod http;
 pub mod message;
+mod pem;
 pub mod secret;
 #[cfg(feature = "test-support")]
 pub mod test_server;

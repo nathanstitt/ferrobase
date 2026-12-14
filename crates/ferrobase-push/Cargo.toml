@@ -7,8 +7,7 @@ license.workspace = true
 publish = false
 
 [features]
-# The test APNs server (HTTP/2 over TLS) and the test FCM server (part 1e-7, Task 2). Task 4 makes `rsa` a plain
-# dependency and takes it out of this list.
+# The test APNs server (HTTP/2 over TLS) and the test FCM server (part 1e-7, Task 2).
 test-support = [
     "dep:hyper",
     "dep:hyper-util",
@@ -16,7 +15,6 @@ test-support = [
     "dep:tokio-rustls",
     "dep:rustls",
     "dep:axum",
-    "dep:rsa",
     "dep:p256",
     "dep:bytes",
 ]
@@ -38,13 +36,12 @@ http-body-util = { workspace = true, optional = true }
 tokio-rustls = { workspace = true, optional = true }
 rustls = { workspace = true, optional = true }
 axum = { workspace = true, optional = true }
-rsa = { workspace = true, optional = true }
+rsa.workspace = true
 p256 = { workspace = true, optional = true }
 bytes = { workspace = true, optional = true }
 
 [dev-dependencies]
 # The fact test B3 and the tests of the test servers (ES256 and RS256 with the test keys).
-rsa.workspace = true
 p256.workspace = true
 rcgen.workspace = true
 rustls.workspace = true
