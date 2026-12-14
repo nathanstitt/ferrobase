@@ -15,9 +15,12 @@
 //!    nothing is renamed when one fails. Then the marker `<data>/restore/switching` is written, and the old `db/`, the old
 //!    `backups/` (its sets and owner records belong to the old database id) and the old part files (also of a registered
 //!    part that the set does not hold) go to `<data>/replaced/<time>/` (never deleted), then the new parts and last the new
-//!    database are renamed into place, and the marker is removed. An error rolls the renames back. A crash leaves the marker;
-//!    the start of the server is refused while it exists (`lock_data_dir`), and a rerun of the restore with `--replace`
-//!    finishes the switch.
+//!    database are renamed into place, and the marker is removed. An error rolls the renames back, and the marker stays
+//!    when a rename cannot be confirmed or put back. A crash leaves the marker; `Database::open` refuses the data directory
+//!    while it exists (so serve, dev, the auth commands and `files migrate-store` all stop), and a rerun of the same
+//!    restore (same set, same `--replace` flag, which the marker records) finishes the switch. Another set or flag is
+//!    refused before any read of the target. The restore itself never opens the database through `Database::open`, so it
+//!    needs no way past that gate.
 //!
 //! A blob that the local files store has already is not read again: a corrupt blob that is in the store stays. (Note for
 //! the README, task 12.)
@@ -35,6 +38,7 @@ use crate::prune::read_sealed_manifest;
 use crate::target::{Target, hash_file, open_plain};
 use crate::writer::hash12;
 use ferrobase_data::files::LocalBlobs;
+use ferrobase_data::restore_marker::{CutRestore, cut_restore};
 use ferrobase_data::{DatabaseIdError, replace_database_id};
 use rusqlite::OpenFlags;
 use std::fs::{DirBuilder, File};
@@ -118,14 +122,16 @@ pub async fn restore(args: RestoreArgs<'_>) -> Result<RestoreReport, BackupError
 }
 
 /// The path of the marker of a switch, relative to the data directory. It exists from before the first rename of the
-/// switch until after the last one.
-pub const SWITCH_MARKER: &str = "restore/switching";
+/// switch until after the last one. The one definition is in `ferrobase-data`, where the database open reads it.
+pub use ferrobase_data::restore_marker::RESTORE_MARKER as SWITCH_MARKER;
 
 /// What a hook of a test makes of the switch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SwitchFault {
     /// The step fails: the switch rolls back.
     Fail,
+    /// The rename of the step is done, and the sync of its directories fails: the switch rolls back, that rename too.
+    SyncFail,
     /// The process dies at this step: no roll back, and the marker stays.
     Crash,
 }
@@ -149,8 +155,8 @@ pub async fn restore_with_hooks(
     // lie behind a link (the operator chose it), and every place below it is checked not to be one.
     let shown = data.to_path_buf();
     let data = {
-        let data = data.to_path_buf();
-        blocking(move || check_data_places(&data, replace)).await?
+        let (data, set) = (data.to_path_buf(), set.clone());
+        blocking(move || check_data_places(&data, &set, replace)).await?
     };
     let manifest = read_sealed_manifest(target, &set, key).await?;
     let entry_of = |name: &str| manifest.part(name).cloned().ok_or(BackupError::BadManifest);
@@ -240,11 +246,17 @@ fn sync_dir(path: &Path) -> std::io::Result<()> {
     File::open(path)?.sync_all()
 }
 
+/// The error for a place that the restore refuses: it names the place, so that an operator whose `backups/` lies on another
+/// disk can see why `--replace` stops.
+fn unsafe_place(path: &Path) -> BackupError {
+    BackupError::UnsafeData { place: path.display().to_string() }
+}
+
 /// A directory of the data directory that is a real directory (no link) or is not there yet.
 fn real_dir_or_absent(path: &Path) -> Result<bool, BackupError> {
     match std::fs::symlink_metadata(path) {
         Ok(meta) if meta.is_dir() => Ok(true),
-        Ok(_) => Err(BackupError::UnsafeData),
+        Ok(_) => Err(unsafe_place(path)),
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
         Err(error) => Err(error.into()),
     }
@@ -256,7 +268,7 @@ fn private_real_dir(path: &Path) -> Result<(), BackupError> {
         let meta = std::fs::symlink_metadata(path)?;
         let ours = meta.uid() == nix::unistd::geteuid().as_raw();
         if !ours || meta.mode() & 0o077 != 0 {
-            return Err(BackupError::UnsafeData);
+            return Err(unsafe_place(path));
         }
         return Ok(());
     }
@@ -267,11 +279,19 @@ fn private_real_dir(path: &Path) -> Result<(), BackupError> {
     Ok(())
 }
 
-/// Step 1: the data directory is a directory, `db/` is a real directory, and a database there needs `replace`.
-fn check_data_places(data: &Path, replace: bool) -> Result<PathBuf, BackupError> {
+/// Step 1: the data directory is a directory, a marker of a cut restore is of this same restore (same set, same
+/// `replace`), `db/` is a real directory, and a database there needs `replace`.
+fn check_data_places(data: &Path, set: &SetId, replace: bool) -> Result<PathBuf, BackupError> {
     let data = std::fs::canonicalize(data)?;
     if !std::fs::metadata(&data)?.is_dir() {
-        return Err(BackupError::UnsafeData);
+        return Err(unsafe_place(&data));
+    }
+    // Another set or flag would not undo the cut switch: `backups/` would not go aside, or another database would meet the
+    // parts of the first.
+    if let Some(cut) = cut_restore(&data)
+        && (cut.set != set.as_str() || cut.replace != replace)
+    {
+        return Err(BackupError::CutRestore { set: cut.set, replace: cut.replace });
     }
     let db_dir = data.join("db");
     if real_dir_or_absent(&db_dir)? && std::fs::symlink_metadata(db_dir.join("data.sqlite")).is_ok() && !replace {
@@ -463,7 +483,7 @@ fn blob_is_present(files: &Path, hash: &str) -> Result<bool, BackupError> {
     real_dir_or_absent(&second)?;
     match std::fs::symlink_metadata(second.join(hash)) {
         Ok(meta) if meta.is_file() => Ok(true),
-        Ok(_) => Err(BackupError::UnsafeData),
+        Ok(_) => Err(unsafe_place(&second.join(hash))),
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
         Err(error) => Err(error.into()),
     }
@@ -561,6 +581,11 @@ impl Aside {
 /// Renames a file or a directory and syncs the directories on both sides.
 fn rename_synced(from: &Path, to: &Path) -> Result<(), BackupError> {
     std::fs::rename(from, to)?;
+    sync_parents(from, to)
+}
+
+/// Syncs the directories on both sides of a rename.
+fn sync_parents(from: &Path, to: &Path) -> Result<(), BackupError> {
     for path in [from, to] {
         if let Some(parent) = path.parent() {
             sync_dir(parent)?;
@@ -598,7 +623,7 @@ fn is_there(path: &Path) -> Result<bool, BackupError> {
 
 /// Whether `path` is on the device `dev`.
 fn on_device(path: &Path, dev: u64) -> Result<(), BackupError> {
-    if std::fs::symlink_metadata(path)?.dev() == dev { Ok(()) } else { Err(BackupError::UnsafeData) }
+    if std::fs::symlink_metadata(path)?.dev() == dev { Ok(()) } else { Err(unsafe_place(path)) }
 }
 
 /// The check of one destination of the switch, before the first rename: no link in any directory of the way, each
@@ -618,7 +643,7 @@ fn check_destination(data: &Path, place: &Path, dev: u64) -> Result<(), BackupEr
     let destination = data.join(place);
     match std::fs::symlink_metadata(&destination) {
         Ok(meta) if meta.is_file() && meta.dev() == dev => Ok(()),
-        Ok(_) => Err(BackupError::UnsafeData),
+        Ok(_) => Err(unsafe_place(&destination)),
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error.into()),
     }
@@ -653,7 +678,7 @@ struct Move {
 
 /// Writes the marker of the switch (0600, synced with its directory): a start of the server on this data directory is
 /// refused while it exists.
-fn write_marker(restore_dir: &Path, set: &SetId) -> Result<PathBuf, BackupError> {
+fn write_marker(restore_dir: &Path, set: &SetId, replace: bool) -> Result<PathBuf, BackupError> {
     use std::io::Write as _;
     use std::os::unix::fs::OpenOptionsExt as _;
     let path = restore_dir.join("switching");
@@ -664,7 +689,7 @@ fn write_marker(restore_dir: &Path, set: &SetId) -> Result<PathBuf, BackupError>
         .mode(0o600)
         .custom_flags(nix::fcntl::OFlag::O_NOFOLLOW.bits())
         .open(&path)?;
-    file.write_all(set.as_str().as_bytes())?;
+    file.write_all(CutRestore::render(set.as_str(), replace).as_bytes())?;
     file.sync_all()?;
     sync_dir(restore_dir)?;
     Ok(path)
@@ -763,12 +788,12 @@ fn switch(args: SwitchArgs) -> Result<SwitchOutcome, BackupError> {
         }
         for place in old_parts {
             let moved_parent = make_parents(&aside_dir, place)?;
-            let file_name = place.file_name().ok_or(BackupError::UnsafeData)?;
+            let file_name = place.file_name().ok_or_else(|| unsafe_place(place))?;
             moves.push(Move { from: data.join(place), to: moved_parent.join(file_name), place: None });
         }
     }
     for plan in &plans {
-        let file_name = plan.place.file_name().ok_or(BackupError::UnsafeData)?;
+        let file_name = plan.place.file_name().ok_or_else(|| unsafe_place(&plan.place))?;
         let parent = plan.place.parent().map_or_else(|| data.clone(), |parent| data.join(parent));
         moves.push(Move { from: plan.staged.clone(), to: parent.join(file_name), place: Some(plan.place.clone()) });
     }
@@ -781,33 +806,47 @@ fn switch(args: SwitchArgs) -> Result<SwitchOutcome, BackupError> {
 
     // Phase 3: the renames, with the marker around them.
     let restore_dir = data.join("restore");
-    let marker = write_marker(&restore_dir, &set)?;
+    let marker = write_marker(&restore_dir, &set, replace)?;
     let mut done: Vec<&Move> = Vec::new();
+    let mut failure = None;
     for (index, step) in moves.iter().enumerate() {
-        let renamed = match &step.place {
-            Some(place) => make_parents(&data, place).and_then(|_| rename_synced(&step.from, &step.to)),
-            None => rename_synced(&step.from, &step.to),
-        };
-        let failure = match renamed {
-            Ok(()) => {
-                done.push(step);
-                let step_number = u32::try_from(index + 1).unwrap_or(u32::MAX);
-                match hooks.as_ref().and_then(|hooks| hooks.after_step(step_number)) {
-                    // A crash leaves everything as it is, marker included.
-                    Some(SwitchFault::Crash) => return Err(BackupError::Io(ErrorKind::Other)),
-                    Some(SwitchFault::Fail) => Some(BackupError::Io(ErrorKind::Other)),
-                    None => None,
-                }
-            }
-            Err(error) => Some(error),
-        };
-        if let Some(error) = failure {
-            // The marker stays when a rename could not be put back: the data directory is then in between.
-            if roll_back(&done) {
-                remove_marker(&marker, &restore_dir)?;
-            }
-            return Err(error);
+        if let Some(place) = &step.place
+            && let Err(error) = make_parents(&data, place)
+        {
+            failure = Some(error);
+            break;
         }
+        if let Err(error) = std::fs::rename(&step.from, &step.to) {
+            failure = Some(error.into());
+            break;
+        }
+        // A rename that is done goes into the list before its sync: when the sync fails, the roll back must still put
+        // this rename back, or the data directory would be left in between with the marker removed.
+        done.push(step);
+        let step_number = u32::try_from(index + 1).unwrap_or(u32::MAX);
+        let fault = hooks.as_ref().and_then(|hooks| hooks.after_step(step_number));
+        if fault == Some(SwitchFault::Crash) {
+            // A crash leaves everything as it is, marker included.
+            return Err(BackupError::Io(ErrorKind::Other));
+        }
+        let synced =
+            if fault == Some(SwitchFault::SyncFail) { Err(BackupError::Io(ErrorKind::Other)) } else { sync_parents(&step.from, &step.to) };
+        if let Err(error) = synced {
+            failure = Some(error);
+            break;
+        }
+        if fault == Some(SwitchFault::Fail) {
+            failure = Some(BackupError::Io(ErrorKind::Other));
+            break;
+        }
+    }
+    if let Some(error) = failure {
+        // The marker stays when a rename could not be put back, or the put back could not be confirmed: the data
+        // directory is then in between.
+        if roll_back(&done) {
+            remove_marker(&marker, &restore_dir)?;
+        }
+        return Err(error);
     }
     remove_marker(&marker, &restore_dir)?;
     Ok(SwitchOutcome { aside: aside.dir.and_then(|dir| dir.file_name().map(std::ffi::OsStr::to_os_string)), backups_moved: backups_exist })

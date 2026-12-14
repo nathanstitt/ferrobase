@@ -900,6 +900,18 @@ pub enum OpenError {
         /// The column that it does not have.
         column: &'static str,
     },
+    /// A restore was cut in the middle of its switch (the marker of [`crate::restore_marker`]): the database may be
+    /// missing or old, and an open would make an empty one.
+    #[error(
+        "a restore of the set {set} was cut in the middle of its switch, so the database may be missing or old: run `ferrobase backup restore {set} --data <dir>{}` again to finish it (the marker is <data>/restore/switching)",
+        if *replace { " --replace" } else { "" }
+    )]
+    RestoreCut {
+        /// The set that the cut restore was putting in place.
+        set: String,
+        /// Whether the cut restore had `--replace`.
+        replace: bool,
+    },
     /// The OS gave no random bytes for the database id.
     #[error("cannot make a database id")]
     Random(#[source] getrandom::Error),
@@ -4656,6 +4668,19 @@ pub(crate) fn condition_in<'a>(
     })
 }
 
+/// The gate of every command that opens the database: a data directory (the parent of the `db` directory) with the marker
+/// of a cut restore is refused before any file is made. The restore never opens the database here, so it needs no way past.
+fn refuse_cut_restore(dir: &Path) -> Result<(), OpenError> {
+    let is_db_dir = dir.file_name().is_some_and(|name| name == "db");
+    let Some(data) = dir.parent().filter(|_| is_db_dir) else {
+        return Ok(());
+    };
+    match crate::restore_marker::cut_restore(data) {
+        Some(crate::restore_marker::CutRestore { set, replace }) => Err(OpenError::RestoreCut { set, replace }),
+        None => Ok(()),
+    }
+}
+
 fn read_database_id(conn: &Connection) -> Result<u64, QueryError> {
     let id: i64 = conn.query_row("SELECT value FROM _meta WHERE key = 'database_id'", [], |r| r.get(0)).map_err(storage)?;
     Ok(u64::from_le_bytes(id.to_le_bytes()))
@@ -4671,6 +4696,7 @@ impl Database {
     /// An invalid schema, a directory or database file that cannot be opened, or a writer thread that cannot start.
     pub fn open(dir: &Path, mut schema: Schema, options: Options) -> Result<Database, OpenError> {
         schema.validate()?;
+        refuse_cut_restore(dir)?;
         let (ready_tx, ready_rx) = mpsc::channel();
         let (writer, commands) = mpsc::channel();
         let data_dir = dir.to_path_buf();

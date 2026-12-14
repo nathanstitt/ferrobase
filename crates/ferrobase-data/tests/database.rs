@@ -2195,3 +2195,23 @@ fn an_update_of_a_row_is_not_checked_again() {
     db.write(&alice(), vec![Op::Delete { collection: notes(), id: "legacy".into() }]).unwrap();
     assert!(db.query(&alice(), &notes(), None).unwrap().rows.is_empty());
 }
+
+#[test]
+fn open_refuses_a_data_directory_with_a_cut_restore_and_makes_no_file() {
+    use ferrobase_data::restore_marker::{CutRestore, RESTORE_MARKER};
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    std::fs::create_dir_all(data.join("restore")).unwrap();
+    std::fs::write(data.join(RESTORE_MARKER), CutRestore::render("20251214T030000Z-manual-00000000", true)).unwrap();
+    let db_dir = data.join("db");
+    let error = Database::open(&db_dir, schema(), Options::default()).err().expect("the open must fail");
+    assert!(
+        matches!(&error, ferrobase_data::OpenError::RestoreCut { set, replace: true } if set == "20251214T030000Z-manual-00000000"),
+        "{error:?}"
+    );
+    assert!(error.to_string().contains("--replace"), "{error}");
+    assert!(!db_dir.exists(), "the refused open made the database directory");
+    // Without the marker it opens.
+    std::fs::remove_file(data.join(RESTORE_MARKER)).unwrap();
+    Database::open(&db_dir, schema(), Options::default()).unwrap();
+}

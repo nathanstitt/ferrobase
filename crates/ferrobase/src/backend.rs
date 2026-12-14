@@ -547,7 +547,7 @@ pub(crate) fn open_backend(
         options.clock = harness.clock.clone();
     }
     let db_dir = data.join("db");
-    std::fs::create_dir_all(&db_dir).with_context(|| format!("cannot create {}", db_dir.display())).map_err(StartFailure::Unchanged)?;
+    // `Database::open` makes the directory itself, after its refusal of a cut restore: no directory is made before it.
     let database = Database::open(&db_dir, inputs.app.schema.clone(), options)
         .with_context(|| format!("cannot open the database in {}", db_dir.display()))
         .map_err(StartFailure::Unchanged)?;

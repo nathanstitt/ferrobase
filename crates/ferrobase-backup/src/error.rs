@@ -89,10 +89,25 @@ pub enum BackupError {
         /// The name of the part (a form that passed its check).
         name: String,
     },
-    /// A place of the data directory that the restore needs is a link, is not a directory or a file as it must be, or
-    /// belongs to another user.
-    #[error("a place of the data directory is a link or has a form that the restore refuses")]
-    UnsafeData,
+    /// A place of the data directory that the restore needs is a link, is not a directory or a file as it must be, is on
+    /// another device than the data directory, or belongs to another user.
+    #[error("`{place}` is a link, is on another device, is not private, or has a form that the restore refuses")]
+    UnsafeData {
+        /// The place (a path of the data directory, as the restore found it).
+        place: String,
+    },
+    /// A restore of another set, or with another `--replace` flag, was cut in the middle of its switch: only the same
+    /// restore may run again, to finish it.
+    #[error(
+        "a restore of the set {set} was cut in the middle of its switch: run the same restore again (`ferrobase backup restore {set} --data <dir>{}`)",
+        if *replace { " --replace" } else { "" }
+    )]
+    CutRestore {
+        /// The set of the marker.
+        set: String,
+        /// Whether the cut restore had `--replace`.
+        replace: bool,
+    },
     /// A task of the backup stopped on a fault of its own (a panic). The cause is in the log of the panic.
     #[error("a backup task stopped on an internal fault")]
     Internal,
@@ -140,7 +155,8 @@ impl BackupError {
             BackupError::OtherOwner => "other_owner",
             BackupError::Exists => "exists",
             BackupError::PartMissing { .. } => "part_missing",
-            BackupError::UnsafeData => "unsafe_data",
+            BackupError::UnsafeData { .. } => "unsafe_data",
+            BackupError::CutRestore { .. } => "cut_restore",
             BackupError::Internal => "internal",
         }
     }

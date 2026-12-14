@@ -953,7 +953,7 @@ fn open_database(
     let mut schema = Schema::from_compiled(&PackageName::core(), &compiled).context("the core schema")?;
     schema.validate().context("the core schema")?;
     let db_dir = data.join("db");
-    std::fs::create_dir_all(&db_dir).with_context(|| format!("cannot create {}", db_dir.display()))?;
+    // `Database::open` makes the directory itself, after its refusal of a cut restore: no directory is made before it.
     let database = Database::open(&db_dir, schema, Options { on_user_changes, ..Options::default() })
         .with_context(|| format!("cannot open the database in {}", db_dir.display()))?;
     let migrations = vec![core_package::migrations()];

@@ -726,7 +726,7 @@ async fn links_are_not_followed() {
         let data = world.fresh_data(&format!("data-links-{case}"));
         std::os::unix::fs::symlink(&elsewhere, data.join(make_link)).unwrap();
         let error = world.restore_to(&data, true).await.unwrap_err();
-        assert!(matches!(error, BackupError::UnsafeData), "{case}: {error:?}");
+        assert!(matches!(error, BackupError::UnsafeData { .. }), "{case}: {error:?}");
         assert!(files_below(&elsewhere).is_empty(), "{case}: a file was made behind the link");
         assert!(!data.join("db").join("data.sqlite").exists());
     }
@@ -736,7 +736,7 @@ async fn links_are_not_followed() {
     private_subdir(&data.join("restore"));
     std::os::unix::fs::symlink(&elsewhere, data.join("restore").join(world.set.as_str())).unwrap();
     let error = world.restore_to(&data, false).await.unwrap_err();
-    assert!(matches!(error, BackupError::UnsafeData), "{error:?}");
+    assert!(matches!(error, BackupError::UnsafeData { .. }), "{error:?}");
     assert!(files_below(&elsewhere).is_empty());
 
     // A linked directory below `files/`.
@@ -746,7 +746,7 @@ async fn links_are_not_followed() {
     private_subdir(&data.join("files/sha256"));
     std::os::unix::fs::symlink(&elsewhere, data.join("files/sha256").join(&hash[0..2])).unwrap();
     let error = world.restore_to(&data, false).await.unwrap_err();
-    assert!(matches!(error, BackupError::UnsafeData), "{error:?}");
+    assert!(matches!(error, BackupError::UnsafeData { .. }), "{error:?}");
     assert!(files_below(&elsewhere).is_empty());
 
     // A staged file that is a link: the link goes, the file behind it stays, and the restore works.
@@ -821,7 +821,7 @@ async fn a_linked_part_directory_stops_the_switch_before_any_rename() {
     let before = state_of(&data);
 
     let error = world.restore_to(&data, true).await.unwrap_err();
-    assert!(matches!(error, BackupError::UnsafeData), "{error:?}");
+    assert!(matches!(error, BackupError::UnsafeData { .. }), "{error:?}");
     assert_eq!(std::fs::read(outside.join("store.bin")).unwrap(), b"outside");
     assert_eq!(files_below(&outside).len(), 1);
     assert!(data.join("db/data.sqlite").is_file(), "the old database is in place");
@@ -835,15 +835,18 @@ async fn a_linked_part_directory_stops_the_switch_before_any_rename() {
 async fn an_error_in_the_switch_rolls_back() {
     let world = World::local(&UPLOADS, false).await;
     // The renames: the old `db/`, `backups/`, the old part file, the new part file, the new `db/`.
-    for step in 1..=5 {
-        let data = old_deployment(&world, &format!("data-rollback-{step}"));
-        let before = state_of(&data);
-        let error = world.restore_hooked(&data, true, fault_at(step, SwitchFault::Fail)).await.unwrap_err();
-        assert!(matches!(error, BackupError::Io(_)), "step {step}: {error:?}");
-        assert_eq!(state_of(&data), before, "step {step}: the old state is not back");
-        assert!(!data.join(SWITCH_MARKER).exists(), "step {step}: the marker stays after a roll back");
-        let marker: String = open_restored(&data).query_row("SELECT v FROM marker", [], |row| row.get(0)).unwrap();
-        assert_eq!(marker, "mk-old");
+    // `SyncFail`: the rename is done and the sync of its directories fails (N1): that rename must go back too.
+    for fault in [SwitchFault::Fail, SwitchFault::SyncFail] {
+        for step in 1..=5 {
+            let data = old_deployment(&world, &format!("data-rollback-{fault:?}-{step}"));
+            let before = state_of(&data);
+            let error = world.restore_hooked(&data, true, fault_at(step, fault)).await.unwrap_err();
+            assert!(matches!(error, BackupError::Io(_)), "{fault:?} step {step}: {error:?}");
+            assert_eq!(state_of(&data), before, "{fault:?} step {step}: the old state is not back");
+            assert!(!data.join(SWITCH_MARKER).exists(), "{fault:?} step {step}: the marker stays after a roll back");
+            let marker: String = open_restored(&data).query_row("SELECT v FROM marker", [], |row| row.get(0)).unwrap();
+            assert_eq!(marker, "mk-old");
+        }
     }
     // The twin: with no fault the same data directory is switched.
     let data = old_deployment(&world, "data-rollback-twin");
@@ -862,7 +865,7 @@ async fn a_cut_switch_leaves_a_marker_and_a_rerun_finishes_it() {
     let marker = data.join(SWITCH_MARKER);
     let meta = std::fs::symlink_metadata(&marker).expect("the marker stays");
     assert_eq!(meta.permissions().mode() & 0o777, 0o600);
-    assert_eq!(std::fs::read_to_string(&marker).unwrap(), world.set.as_str());
+    assert_eq!(std::fs::read_to_string(&marker).unwrap(), format!("{}\nreplace=true\n", world.set.as_str()));
     assert!(!data.join("db").exists(), "the crash left no database: the marker is what stops a start");
 
     let report = world.restore_to(&data, true).await.unwrap();
@@ -872,6 +875,53 @@ async fn a_cut_switch_leaves_a_marker_and_a_rerun_finishes_it() {
     assert_eq!(rows, 3);
     assert_eq!(report.blobs, 3);
     assert_eq!(std::fs::read(data.join("probe/store.bin")).unwrap(), b"probe-bytes");
+}
+
+/// N3: a rerun of a cut restore must give the same set and the same `--replace` flag; else it refuses, names the set of
+/// the marker, and changes nothing (a rerun with no `--replace` would leave the old `backups/` in place).
+#[tokio::test]
+async fn a_rerun_must_match_the_cut_restore() {
+    let world = World::local(&UPLOADS, false).await;
+    let data = old_deployment(&world, "data-n3");
+    world.restore_hooked(&data, true, fault_at(1, SwitchFault::Crash)).await.unwrap_err();
+    let before = state_of(&data);
+
+    let error = world.restore_to(&data, false).await.unwrap_err();
+    match &error {
+        BackupError::CutRestore { set, replace } => assert_eq!((set.as_str(), *replace), (world.set.as_str(), true)),
+        other => panic!("another flag: {other:?}"),
+    }
+    assert!(error.to_string().contains(world.set.as_str()) && error.to_string().contains("--replace"), "{error}");
+
+    // Another set: a second origin makes a second set id.
+    let other = World::local(&UPLOADS, false).await;
+    assert_ne!(other.set.as_str(), world.set.as_str());
+    let error = other.restore_to(&data, true).await.unwrap_err();
+    assert!(matches!(&error, BackupError::CutRestore { set, .. } if set == world.set.as_str()), "{error:?}");
+    assert_eq!(state_of(&data), before, "a refused rerun changed the data directory");
+    assert!(data.join(SWITCH_MARKER).exists());
+
+    // The same set and the same flag finish it.
+    world.restore_to(&data, true).await.unwrap();
+    assert!(!data.join(SWITCH_MARKER).exists());
+    assert!(!data.join("backups").exists(), "the old backups went aside");
+}
+
+/// N4: the error for a place that is a link or on another device names the place.
+#[tokio::test]
+async fn an_unsafe_place_is_named() {
+    let world = World::local(&UPLOADS, false).await;
+    let data = old_deployment(&world, "data-n4");
+    let outside = world.origin.dir.path().join("outside-backups");
+    private_subdir(&outside);
+    std::fs::remove_dir_all(data.join("backups")).unwrap();
+    std::os::unix::fs::symlink(&outside, data.join("backups")).unwrap();
+    let error = world.restore_to(&data, true).await.unwrap_err();
+    match &error {
+        BackupError::UnsafeData { place } => assert!(place.ends_with("backups"), "{place}"),
+        other => panic!("another error: {other:?}"),
+    }
+    assert!(error.to_string().contains("backups"), "{error}");
 }
 
 /// I1: a `--replace` restore moves the old backups aside, so the next pre-migration set claims a fresh owner.

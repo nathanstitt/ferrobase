@@ -22,6 +22,7 @@ mod kv;
 pub mod names;
 pub mod order;
 mod raw_sql;
+pub mod restore_marker;
 mod route_codes;
 pub mod rule;
 mod rule_sql;
