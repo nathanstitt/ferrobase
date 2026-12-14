@@ -1,0 +1,339 @@
+//! The push devices of the users (part 1e-7, rulings 4, 5 and 16): the private table `_push_devices`. A row holds the
+//! token of a phone; the token is never in an answer, a log line or a `Debug` text. A token has one owner: a
+//! registration of a token that another user has moves it to the caller with a new id.
+use ferrobase_data::WriteError;
+use rusqlite::{OptionalExtension as _, Transaction, params};
+use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
+
+use crate::{AuthError, AuthResult, random, service::Auth, sessions::storage};
+
+/// The most characters of a bundle (ruling 5): one first character and 154 more.
+const BUNDLE_MAX: usize = 155;
+
+/// The fewest and the most characters of an iOS token (hex).
+const IOS_TOKEN: std::ops::RangeInclusive<usize> = 64..=200;
+
+/// The most characters of an Android token.
+const ANDROID_TOKEN_MAX: usize = 1024;
+
+fn invalid_request(message: &str) -> AuthError {
+    AuthError::new("invalid_request", 400, message.to_string())
+}
+
+/// The checks of ruling 5, in the order platform, environment, bundle, token. Each message names the field and holds
+/// no value of the request. Returns the token as it is stored (an iOS token in lower case).
+fn checked(device: &NewPushDevice, apns_topic: Option<&str>) -> AuthResult<String> {
+    let ios = match device.platform.as_str() {
+        "ios" => true,
+        "android" => false,
+        _ => return Err(invalid_request("platform is ios or android")),
+    };
+    match (device.environment.as_str(), ios) {
+        ("production", _) | ("sandbox", true) => {}
+        ("sandbox", false) => return Err(invalid_request("environment is production for android")),
+        _ => return Err(invalid_request("environment is production or sandbox")),
+    }
+    let bundle = device.bundle.as_bytes();
+    let first = bundle.first().is_some_and(u8::is_ascii_alphanumeric);
+    let rest = bundle.iter().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'));
+    if !first || !rest || bundle.len() > BUNDLE_MAX {
+        return Err(invalid_request("bundle is 1 to 155 characters of letters, digits, dot, underscore and hyphen"));
+    }
+    if ios && apns_topic.is_some_and(|topic| topic != device.bundle) {
+        return Err(invalid_request("bundle is not the topic of this server"));
+    }
+    if ios {
+        let hex = device.token.bytes().all(|byte| byte.is_ascii_hexdigit());
+        if !hex || !IOS_TOKEN.contains(&device.token.len()) {
+            return Err(invalid_request("token is 64 to 200 hex characters for ios"));
+        }
+        return Ok(device.token.to_ascii_lowercase());
+    }
+    let fits = device.token.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b':' | b'-'));
+    if !fits || device.token.is_empty() || device.token.len() > ANDROID_TOKEN_MAX {
+        return Err(invalid_request("token is 1 to 1024 characters of letters, digits, underscore, colon and hyphen for android"));
+    }
+    Ok(device.token.clone())
+}
+
+fn view_of(row: &rusqlite::Row<'_>) -> rusqlite::Result<PushDeviceView> {
+    Ok(PushDeviceView {
+        id: row.get(0)?,
+        platform: row.get(1)?,
+        bundle: row.get(2)?,
+        environment: row.get(3)?,
+        created_at: row.get(4)?,
+        last_seen_at: row.get(5)?,
+        disabled_at: row.get(6)?,
+        disabled_reason: row.get(7)?,
+    })
+}
+
+/// The one write of a registration. Returns the row, and whether a token moved from another user.
+fn register_in(
+    tx: &Transaction<'_>,
+    user: &str,
+    device: &NewPushDevice,
+    token: &str,
+    new_id: &str,
+    now: i64,
+) -> Result<(PushDeviceView, bool), WriteError> {
+    let found: Option<(String, String)> = tx
+        .query_row("SELECT id, user FROM _push_devices WHERE platform = ?1 AND token = ?2", params![device.platform, token], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })
+        .optional()?;
+    let mut moved = false;
+    let id = match found {
+        Some((id, owner)) if owner == user => {
+            tx.execute(
+                "UPDATE _push_devices SET bundle = ?2, environment = ?3, last_seen_at = ?4, disabled_at = NULL, disabled_reason = NULL \
+                 WHERE id = ?1",
+                params![id, device.bundle, device.environment, now],
+            )?;
+            id
+        }
+        other => {
+            if let Some((old, _)) = other {
+                tx.execute("DELETE FROM _push_devices WHERE id = ?1", [old])?;
+                moved = true;
+            }
+            let count: i64 = tx.query_row("SELECT count(*) FROM _push_devices WHERE user = ?1", [user], |row| row.get(0))?;
+            if count >= MAX_DEVICES_PER_USER {
+                tx.execute(
+                    "DELETE FROM _push_devices WHERE id = (SELECT id FROM _push_devices WHERE user = ?1 ORDER BY last_seen_at, id LIMIT 1)",
+                    [user],
+                )?;
+            }
+            tx.execute(
+                "INSERT INTO _push_devices (id, user, platform, token, bundle, environment, created_at, last_seen_at) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)",
+                params![new_id, user, device.platform, token, device.bundle, device.environment, now],
+            )?;
+            new_id.to_string()
+        }
+    };
+    let view = tx.query_row(
+        "SELECT id, platform, bundle, environment, created_at, last_seen_at, disabled_at, disabled_reason FROM _push_devices WHERE id = ?1",
+        [id],
+        view_of,
+    )?;
+    Ok((view, moved))
+}
+
+/// The most devices of one user (ruling 5).
+pub const MAX_DEVICES_PER_USER: i64 = 20;
+
+/// The body of `POST /api/push/devices`.
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NewPushDevice {
+    /// `ios` or `android`.
+    pub platform: String,
+    /// The token of the device.
+    pub token: String,
+    /// The bundle id (iOS) or the package name (Android).
+    pub bundle: String,
+    /// `production` or `sandbox`.
+    pub environment: String,
+}
+
+impl std::fmt::Debug for NewPushDevice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NewPushDevice").field("platform", &self.platform).field("environment", &self.environment).finish_non_exhaustive()
+    }
+}
+
+/// A device as its owner sees it: never the token.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PushDeviceView {
+    /// The id of the row.
+    pub id: String,
+    /// `ios` or `android`.
+    pub platform: String,
+    /// The bundle.
+    pub bundle: String,
+    /// `production` or `sandbox`.
+    pub environment: String,
+    /// When the row was made, in milliseconds.
+    pub created_at: i64,
+    /// When the app last registered the token, in milliseconds.
+    pub last_seen_at: i64,
+    /// When a service called the token invalid, in milliseconds.
+    pub disabled_at: Option<i64>,
+    /// Why the device is disabled.
+    pub disabled_reason: Option<String>,
+}
+
+/// A device to send to.
+#[derive(Clone)]
+pub struct PushDeviceRow {
+    /// The id of the row.
+    pub id: String,
+    /// The owner.
+    pub user: String,
+    /// `ios` or `android`.
+    pub platform: String,
+    /// `production` or `sandbox`.
+    pub environment: String,
+    /// The bundle.
+    pub bundle: String,
+    /// The token.
+    pub token: Zeroizing<String>,
+}
+
+impl std::fmt::Debug for PushDeviceRow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PushDeviceRow").field("id", &self.id).field("platform", &self.platform).finish_non_exhaustive()
+    }
+}
+
+/// Which devices a send names.
+pub enum PushTargets<'a> {
+    /// The devices of these users.
+    Users(&'a [String]),
+    /// These devices.
+    Devices(&'a [String]),
+}
+
+/// A device to disable (ruling 16).
+pub struct Disable {
+    /// The id of the row.
+    pub id: String,
+    /// The token that the service called invalid.
+    pub token: Zeroizing<String>,
+    /// Why: `unregistered` or `bad_token`.
+    pub reason: &'static str,
+}
+
+impl std::fmt::Debug for Disable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Disable").field("id", &self.id).field("reason", &self.reason).finish_non_exhaustive()
+    }
+}
+
+impl Auth {
+    /// Ruling 5: checks `device` (`apns_topic` is `push.apns.topic` when it is set), and adds, keeps or moves the row.
+    ///
+    /// # Errors
+    ///
+    /// `invalid_request` (400) with the name of the field and no value; `storage`.
+    pub fn push_device_register(&self, user: &str, device: NewPushDevice, apns_topic: Option<&str>) -> AuthResult<PushDeviceView> {
+        let token = Zeroizing::new(checked(&device, apns_topic)?);
+        let now = self.timer.now_ms();
+        let (user, new_id) = (user.to_string(), random::ulid(now)?);
+        let (view, moved) =
+            self.db.system_write(Vec::new(), move |tx| register_in(tx, &user, &device, &token, &new_id, now)).map_err(storage)?.1;
+        if moved {
+            tracing::debug!("push device moved");
+        }
+        Ok(view)
+    }
+
+    /// The rows of `user`, by `created_at` then `id`.
+    ///
+    /// # Errors
+    ///
+    /// `storage`.
+    pub fn push_devices(&self, user: &str) -> AuthResult<Vec<PushDeviceView>> {
+        let user = user.to_string();
+        self.db
+            .auth_read(move |conn| {
+                conn.prepare(
+                    "SELECT id, platform, bundle, environment, created_at, last_seen_at, disabled_at, disabled_reason \
+                     FROM _push_devices WHERE user = ?1 ORDER BY created_at, id",
+                )?
+                .query_map([user], view_of)?
+                .collect::<rusqlite::Result<Vec<_>>>()
+            })
+            .map_err(storage)
+    }
+
+    /// Deletes the row `id` (of `user` when it is `Some`; any row for the operator). True when a row went.
+    ///
+    /// # Errors
+    ///
+    /// `storage`.
+    pub fn push_device_remove(&self, user: Option<&str>, id: &str) -> AuthResult<bool> {
+        let (user, id) = (user.map(str::to_string), id.to_string());
+        let (_, removed) = self
+            .db
+            .system_write(Vec::new(), move |tx| {
+                match &user {
+                    Some(user) => tx.execute("DELETE FROM _push_devices WHERE id = ?1 AND user = ?2", [&id, user]),
+                    None => tx.execute("DELETE FROM _push_devices WHERE id = ?1", [&id]),
+                }
+                .map_err(WriteError::from)
+            })
+            .map_err(storage)?;
+        Ok(removed > 0)
+    }
+
+    /// The live devices that `targets` names, of users that are not disabled, by `id`; at most `limit` rows.
+    ///
+    /// # Errors
+    ///
+    /// `storage`.
+    pub fn push_targets(&self, targets: PushTargets<'_>, limit: usize) -> AuthResult<Vec<PushDeviceRow>> {
+        let (by_user, ids) = match targets {
+            PushTargets::Users(ids) => (true, ids),
+            PushTargets::Devices(ids) => (false, ids),
+        };
+        let ids = serde_json::to_string(ids).map_err(|_| AuthError::storage("the ids of the push targets cannot be written"))?;
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let sql = if by_user {
+            "SELECT d.id, d.user, d.platform, d.environment, d.bundle, d.token FROM _push_devices AS d JOIN users AS u ON u.id = d.user \
+             WHERE d.user IN (SELECT value FROM json_each(?1)) AND d.disabled_at IS NULL AND u.disabled = 0 ORDER BY d.id LIMIT ?2"
+        } else {
+            "SELECT d.id, d.user, d.platform, d.environment, d.bundle, d.token FROM _push_devices AS d JOIN users AS u ON u.id = d.user \
+             WHERE d.id IN (SELECT value FROM json_each(?1)) AND d.disabled_at IS NULL AND u.disabled = 0 ORDER BY d.id LIMIT ?2"
+        };
+        self.db
+            .auth_read(move |conn| {
+                conn.prepare(sql)?
+                    .query_map(params![ids, limit], |row| {
+                        Ok(PushDeviceRow {
+                            id: row.get(0)?,
+                            user: row.get(1)?,
+                            platform: row.get(2)?,
+                            environment: row.get(3)?,
+                            bundle: row.get(4)?,
+                            token: Zeroizing::new(row.get(5)?),
+                        })
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()
+            })
+            .map_err(storage)
+    }
+
+    /// Disables each row of `disables` whose token is the same and whose `last_seen_at <= started_at`; the count.
+    ///
+    /// # Errors
+    ///
+    /// `storage`.
+    pub fn push_disable(&self, started_at: i64, disables: &[Disable]) -> AuthResult<usize> {
+        if disables.is_empty() {
+            return Ok(0);
+        }
+        let now = self.timer.now_ms();
+        let disables: Vec<(String, Zeroizing<String>, &'static str)> =
+            disables.iter().map(|disable| (disable.id.clone(), disable.token.clone(), disable.reason)).collect();
+        let (_, count) = self
+            .db
+            .system_write(Vec::new(), move |tx| {
+                let mut count = 0;
+                for (id, token, reason) in &disables {
+                    count += tx.execute(
+                        "UPDATE _push_devices SET disabled_at = ?1, disabled_reason = ?2 \
+                         WHERE id = ?3 AND token = ?4 AND last_seen_at <= ?5 AND disabled_at IS NULL",
+                        params![now, reason, id, token.as_str(), started_at],
+                    )?;
+                }
+                Ok::<usize, WriteError>(count)
+            })
+            .map_err(storage)?;
+        Ok(count)
+    }
+}

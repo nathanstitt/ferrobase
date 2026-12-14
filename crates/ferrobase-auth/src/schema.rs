@@ -36,6 +36,7 @@ pub const PRIVATE_TABLES: &[&str] = &[
     "_impersonation_commits",
     "_settings",
     "_auth_changes",
+    "_push_devices",
     "_session_seq",
     "_secrets",
 ];
@@ -129,6 +130,13 @@ CREATE TABLE IF NOT EXISTS "_auth_changes" ("n" INTEGER PRIMARY KEY, "user" TEXT
 CREATE TABLE IF NOT EXISTS "_secrets" (
     "key" TEXT PRIMARY KEY NOT NULL, "value" BLOB NOT NULL, "updated_at" INTEGER NOT NULL, "updated_by" TEXT NOT NULL
 ) STRICT;
+CREATE TABLE IF NOT EXISTS "_push_devices" (
+    "id" TEXT PRIMARY KEY NOT NULL, "user" TEXT NOT NULL, "platform" TEXT NOT NULL CHECK ("platform" IN ('ios', 'android')),
+    "token" TEXT NOT NULL, "bundle" TEXT NOT NULL, "environment" TEXT NOT NULL CHECK ("environment" IN ('production', 'sandbox')),
+    "created_at" INTEGER NOT NULL, "last_seen_at" INTEGER NOT NULL, "disabled_at" INTEGER, "disabled_reason" TEXT
+) STRICT;
+CREATE UNIQUE INDEX IF NOT EXISTS "_push_devices_platform_token" ON "_push_devices" ("platform", "token");
+CREATE INDEX IF NOT EXISTS "_push_devices_user" ON "_push_devices" ("user");
 CREATE TABLE IF NOT EXISTS "_session_seq" ("one" INTEGER PRIMARY KEY NOT NULL CHECK ("one" = 1), "last" INTEGER NOT NULL) STRICT;
 INSERT OR IGNORE INTO "_session_seq" ("one", "last") VALUES (1, 0);
 "#;
@@ -194,6 +202,7 @@ BEGIN
  DELETE FROM "_recovery_codes" WHERE "user" = OLD."id";
  DELETE FROM "_api_tokens" WHERE "user" = OLD."id";
  DELETE FROM "_oauth_identities" WHERE "user" = OLD."id";
+ DELETE FROM "_push_devices" WHERE "user" = OLD."id";
  UPDATE "_sessions" SET "refresh_hash" = NULL, "prev_hash" = NULL, "prev_until" = NULL, "grace_pair" = NULL,
  "family_key" = NULL WHERE "user" = OLD."id";
 END"#,
