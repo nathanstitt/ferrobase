@@ -4,7 +4,8 @@
 //! A stop (`TlsGuard::end`) ends only the waits: the wait for the clock, for the order mutex and for the ACME service. A
 //! write of the store runs in `spawn_blocking` and is awaited to its end, so no write of the store happens after `end`
 //! returns (ruling 21).
-use std::sync::{Arc, Mutex, PoisonError, RwLock, TryLockError};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 use ferrobase_data::Clock;
 use rustls::sign::CertifiedKey;
@@ -144,7 +145,7 @@ impl Tls {
         let (tasks, gate) = match mode {
             Mode::Acme { config, client, store } => {
                 // Each write goes through the gate, so `end` can wait for a write in flight and refuse the next ones.
-                let gate = Arc::new(GateStore { inner: store, closed: RwLock::new(false) });
+                let gate = Arc::new(GateStore::new(store));
                 let store: Arc<dyn CertStore> = gate.clone();
                 let acme = Arc::new(AcmeState { config, client, store, order: tokio::sync::Mutex::new(()) });
                 (start_acme(&core, &acme, &challenges, &names).await?, Some(gate))
@@ -256,7 +257,7 @@ impl Drop for TlsGuard {
     fn drop(&mut self) {
         self.tls.core.stop.send_replace(true);
         if let Some(gate) = &self.gate {
-            // The unclean path: a write in flight is not waited for, but no later write starts.
+            // The unclean path: a write in flight is not waited for, and each write that starts after this call is refused.
             gate.try_close();
         }
         for task in &self.tasks {
@@ -315,26 +316,29 @@ async fn forward(core: Arc<Core>, mut source: watch::Receiver<Option<Certified>>
 struct GateStore {
     inner: Arc<dyn CertStore>,
     closed: RwLock<bool>,
+    /// Set by `try_close`, which must not wait for the lock: a write that starts later sees it under its read lock.
+    shut: AtomicBool,
 }
 
 impl GateStore {
+    fn new(inner: Arc<dyn CertStore>) -> GateStore {
+        GateStore { inner, closed: RwLock::new(false), shut: AtomicBool::new(false) }
+    }
+
     /// Closes the gate; waits for each write in flight.
     fn close(&self) {
         *self.closed.write().unwrap_or_else(PoisonError::into_inner) = true;
     }
 
-    /// Closes the gate when no write is in flight; else leaves it open (the next write may start).
+    /// Closes the gate without a wait: a write in flight goes on, and each write that starts after this call is refused.
+    /// The flag is not behind the lock, so a write in flight (it holds the read lock) does not stop this call.
     fn try_close(&self) {
-        match self.closed.try_write() {
-            Ok(mut closed) => *closed = true,
-            Err(TryLockError::Poisoned(poisoned)) => *poisoned.into_inner() = true,
-            Err(TryLockError::WouldBlock) => {}
-        }
+        self.shut.store(true, Ordering::SeqCst);
     }
 
     fn write<T>(&self, write: impl FnOnce(&dyn CertStore) -> Result<T, TlsError>) -> Result<T, TlsError> {
         let closed = self.closed.read().unwrap_or_else(PoisonError::into_inner);
-        if *closed {
+        if *closed || self.shut.load(Ordering::SeqCst) {
             return Err(TlsError::Store);
         }
         write(self.inner.as_ref())
@@ -479,7 +483,13 @@ impl Renewal {
         let store = Arc::clone(&self.acme.store);
         tokio::task::spawn_blocking(move || store.save(&row)).await.map_err(|_| TlsError::Store)??;
         self.core.resolver.set(&self.name, certified);
-        tracing::info!(event = "tls_renewed", name = self.name.as_str(), not_after_ms = validity.1);
+        // The renewal time is in the line so that an operator need not compute it (the staging checklist of the README).
+        tracing::info!(
+            event = "tls_renewed",
+            name = self.name.as_str(),
+            not_after_ms = validity.1,
+            renew_at_ms = renew_at(validity.0, validity.1)
+        );
         Ok(validity)
     }
 }
@@ -659,7 +669,7 @@ mod tests {
     #[test]
     fn a_closed_gate_refuses_each_write_and_an_open_gate_passes_it() {
         let memory = Arc::new(MemoryStore::default());
-        let gate = GateStore { inner: memory.clone(), closed: RwLock::new(false) };
+        let gate = GateStore::new(memory.clone());
         assert_eq!(gate.save_account("directory", "credentials"), Ok(()));
         gate.close();
         assert_eq!(gate.save_account("directory", "other"), Err(TlsError::Store));
@@ -679,8 +689,21 @@ mod tests {
 
     #[test]
     fn try_close_closes_a_gate_with_no_write_in_flight() {
-        let gate = GateStore { inner: Arc::new(MemoryStore::default()), closed: RwLock::new(false) };
+        let gate = GateStore::new(Arc::new(MemoryStore::default()));
         gate.try_close();
         assert_eq!(gate.save_account("directory", "credentials"), Err(TlsError::Store));
+    }
+
+    /// The unclean stop (the drop of the guard) while a write is in flight: the write is not waited for, but no later
+    /// write starts, also not after the write in flight ends.
+    #[test]
+    fn try_close_with_a_write_in_flight_refuses_each_later_write() {
+        let memory = Arc::new(MemoryStore::default());
+        let gate = GateStore::new(memory.clone());
+        let in_flight = gate.closed.read().unwrap();
+        gate.try_close();
+        drop(in_flight);
+        assert_eq!(gate.save_account("directory", "credentials"), Err(TlsError::Store));
+        assert_eq!(memory.accounts(), 0);
     }
 }

@@ -260,6 +260,25 @@ async fn a_failed_renewal_keeps_the_old_certificate() {
     assert_eq!(events(&log, "tls_renewed").len(), 2);
 }
 
+/// An operator reads the renewal time from the log: `tls_renewed` has it, as `renew_at_ms`, next to `not_after_ms`.
+#[tokio::test]
+async fn the_renewed_line_tells_the_renewal_time() {
+    ferrobase_testlog::keep_call_sites_open();
+    let log = Capturing::start();
+    let fixture = Fixture::new().await;
+    let run = fixture.run(&["a.example"]).await;
+    run.certificate("a.example").await;
+
+    let row = fixture.store.load().expect("rows").0.remove(0);
+    let key = rustls_pki_types::PrivateKeyDer::Pkcs8(rustls_pki_types::PrivatePkcs8KeyDer::from(row.key_der.to_vec()));
+    let certified = ferrobase_tls::certified::parse_chain_and_key(row.chain_pem.as_bytes(), key).expect("the stored chain parses");
+    let lines = events(&log, "tls_renewed");
+    assert_eq!(lines.len(), 1);
+    let expected = ferrobase_tls::certified::renew_at(certified.not_before_ms, certified.not_after_ms);
+    assert_eq!(lines[0].field("renew_at_ms"), Some(expected.to_string().as_str()));
+    assert_eq!(lines[0].field("not_after_ms"), Some(certified.not_after_ms.to_string().as_str()));
+}
+
 #[tokio::test]
 async fn the_backoff_doubles() {
     let fixture = Fixture::new().await;
