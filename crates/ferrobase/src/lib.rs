@@ -1028,15 +1028,19 @@ where
         Arc::new(ferrobase_data::SystemClock),
     )));
     // The rule of plain HTTP is that of `/api/auth` in `serve` (`PlainHttpPeers::Any`), the default of the service.
-    let file_routes = files_http::router(Arc::new(files_http::FileService::new(
-        Box::new({
-            let files = files.clone();
-            move || Some(files.clone())
-        }),
-        Arc::new(routes_http::AuthRouteCaller::of(&mail)),
-        &file_settings,
-        files_clock.clone(),
-    )));
+    let redirect = matches!(file_settings.store, file_settings::StoreChoice::S3(ref keys) if keys.redirect);
+    let file_routes = files_http::router(Arc::new(
+        files_http::FileService::new(
+            Box::new({
+                let files = files.clone();
+                move || Some(files.clone())
+            }),
+            Arc::new(routes_http::AuthRouteCaller::of(&mail)),
+            &file_settings,
+            files_clock.clone(),
+        )
+        .with_redirect(redirect),
+    ));
     // Ended at the stop below, before the database closes; dropped (aborted) at each other exit of this function.
     let trim = files_http::TrimGuard::new(files_http::start_trim(&files, files_clock));
     let routes = routes.merge(file_routes);

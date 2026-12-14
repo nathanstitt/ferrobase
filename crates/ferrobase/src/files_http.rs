@@ -19,6 +19,7 @@ use axum::http::header::{
     ACCEPT_RANGES, AUTHORIZATION, CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_SECURITY_POLICY, CONTENT_TYPE,
     ETAG, IF_NONE_MATCH, ORIGIN, RANGE, X_CONTENT_TYPE_OPTIONS,
 };
+use axum::http::header::{LOCATION, REFERRER_POLICY};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::Response;
 use axum::routing::{get, post};
@@ -27,7 +28,7 @@ use ferrobase_auth::http::guard::{INSECURE_TRANSPORT, forwarded_for};
 use ferrobase_auth::http::{PlainHttpPeers, TlsTransport};
 use ferrobase_auth::secrets::MacLabel;
 use ferrobase_auth::service::Auth;
-use ferrobase_data::files::{ByteRange, FileRecord, FileUrlKey, Files, PutError, PutFile, UrlRefusal, check_name, inline_type};
+use ferrobase_data::files::{ByteRange, FileRecord, FileUrlKey, Files, PresignGet, PutError, PutFile, UrlRefusal, check_name, inline_type};
 use ferrobase_data::{Clock, CollectionName, Database, DbError, QueryError, RowId, User, Value, is_ulid};
 use ferrobase_js::CHUNK_BYTES;
 use futures_util::StreamExt;
@@ -127,6 +128,8 @@ pub struct FileService {
     url_ms: i64,
     clock: Arc<dyn Clock>,
     plain_http: PlainHttpPeers,
+    /// Whether a download from a store with presigned URLs is a 302 (ruling 12).
+    redirect: bool,
 }
 
 impl FileService {
@@ -146,7 +149,15 @@ impl FileService {
             url_ms: i64::try_from(settings.limits().url_life.as_millis()).unwrap_or(MAX_URL_MS).min(MAX_URL_MS),
             clock,
             plain_http: PlainHttpPeers::Any,
+            redirect: false,
         }
+    }
+
+    /// The service that answers a download of a store with presigned URLs with a 302 (ruling 12). Default: no.
+    #[must_use]
+    pub fn with_redirect(mut self, redirect: bool) -> FileService {
+        self.redirect = redirect;
+        self
     }
 
     /// The service with the rule of plain HTTP of `dev`: a request that carries a bearer needs a peer that the rule allows.
@@ -553,7 +564,7 @@ impl std::fmt::Display for ReadFault {
 }
 
 /// How the caller got to the file.
-enum Access {
+pub(crate) enum Access {
     Bearer,
     /// A signed URL with its end in milliseconds.
     Signed(i64),
@@ -619,7 +630,16 @@ async fn serve(service: &Arc<FileService>, parts: &axum::http::request::Parts, p
             Err(response) => return *response,
         },
     };
-    send(&files, &record, access, headers, head).await
+    let disposition = disposition(&record);
+    let served = Served {
+        file: &record.id,
+        hash: &record.hash,
+        size: record.size,
+        file_type: &record.file_type,
+        disposition,
+        public: record.is_public_and_held(),
+    };
+    send_served(&files, &served, access, headers, head, service.redirect).await
 }
 
 /// The row of the file for a caller with a bearer or with none. The refusals are the answers.
@@ -664,8 +684,8 @@ async fn row_of(files: &Arc<Files>, id: &str) -> Result<Option<FileRecord>, Box<
 /// The most seconds of a cache life: one year.
 const YEAR_SECONDS: i64 = 31_536_000;
 
-fn cache_control(record: &FileRecord, access: &Access, now_ms: i64) -> String {
-    if record.is_public_and_held() {
+fn cache_control(public: bool, access: &Access, now_ms: i64) -> String {
+    if public {
         return format!("public, max-age={YEAR_SECONDS}, immutable");
     }
     match access {
@@ -752,22 +772,90 @@ fn header_value(text: &str, fallback: &'static str) -> HeaderValue {
 
 /// The answer for a blob that cannot be opened. A blob that is gone while its row is gone too (a delete that raced the
 /// download) is a 404; a blob that is gone under a row is a fault of the store.
-async fn blob_fault(files: &Arc<Files>, record: &FileRecord, error: &std::io::Error) -> Response {
-    if error.kind() == std::io::ErrorKind::NotFound {
-        match row_of(files, &record.id).await {
+async fn blob_fault(files: &Arc<Files>, served: &Served<'_>, error: &std::io::Error) -> Response {
+    match error.kind() {
+        std::io::ErrorKind::NotFound => match row_of(files, served.file).await {
             Ok(None) => return not_found(),
             Ok(Some(_)) => {}
             Err(response) => return *response,
-        }
+        },
+        // A store with all its download streams in use (ruling 8): the client asks again.
+        std::io::ErrorKind::WouldBlock => return busy(),
+        _ => {}
     }
-    server_error(&record.id, &format!("the blob {} of the file row cannot be opened: {:?}", record.hash, error.kind()))
+    server_error(served.file, &format!("the blob {} of the file row cannot be opened: {:?}", served.hash, error.kind()))
 }
 
-/// The answer for a file the caller may read: 304, 416, 206 or 200, with the headers that stop a browser from running
-/// the content.
-async fn send(files: &Arc<Files>, record: &FileRecord, access: Access, headers: &HeaderMap, head: bool) -> Response {
-    let etag = format!("\"{}\"", record.hash);
-    let cache = cache_control(record, &access, files.now_ms());
+/// What a download answers with: a file or a thumbnail (Task 10).
+pub(crate) struct Served<'a> {
+    /// The id of the file row (for a thumbnail, the file it belongs to): the key of a log line and of the row check.
+    pub file: &'a str,
+    /// The hash of the blob.
+    pub hash: &'a str,
+    /// The length of the blob: the `size` of a `_files` row, or the `bytes` of a `_file_thumbs` row.
+    pub size: u64,
+    /// The `Content-Type` of the answer.
+    pub file_type: &'a str,
+    /// The `Content-Disposition` value.
+    pub disposition: String,
+    /// True for a file of a public field that a record holds.
+    pub public: bool,
+}
+
+/// The longest life of a presigned URL (ruling 12).
+const PRESIGN_SECONDS: i64 = 300;
+
+/// The life of the presigned URL for `access`: 300 s, or the rest of a signed URL when that is shorter, in whole seconds
+/// rounded up and at least one.
+fn presign_life(access: &Access, now_ms: i64) -> Duration {
+    let seconds = match access {
+        Access::Signed(end) => end.saturating_sub(now_ms).max(0).saturating_add(999) / 1000,
+        Access::Bearer | Access::Anonymous => PRESIGN_SECONDS,
+    };
+    Duration::from_secs(seconds.clamp(1, PRESIGN_SECONDS).unsigned_abs())
+}
+
+/// The 302 for a blob of a store with presigned URLs, or `None` for a store that has none (the local store). It runs
+/// only after the access check, which is the caller's. The URL holds a signature and the key id: it leaves in the
+/// `Location` and nowhere else (no log line, no error text).
+///
+/// An S3 answer cannot carry `Content-Security-Policy: sandbox`, so the browser would run an HTML file of the bucket on
+/// the bucket's origin. That is why the start refuses a bucket origin that is the origin of the app, and why the URL
+/// forces the stored type and the disposition of the local answer (`attachment` for each type that is not inline).
+async fn redirect_answer(files: &Arc<Files>, served: &Served<'_>, access: &Access) -> Option<Response> {
+    let life = presign_life(access, files.now_ms());
+    let cache = format!("private, max-age={}", life.as_secs());
+    let get = PresignGet { life, content_type: served.file_type, disposition: &served.disposition, cache_control: &cache };
+    let url = match files.store().presign_get(served.hash, get).await {
+        Ok(Some(url)) => url,
+        Ok(None) => return None,
+        Err(error) => return Some(server_error(served.file, &format!("the presigned URL could not be made: {error}"))),
+    };
+    let Ok(location) = HeaderValue::from_str(&url) else {
+        return Some(server_error(served.file, "the presigned URL is not a header value"));
+    };
+    let mut response = Response::new(Body::empty());
+    *response.status_mut() = StatusCode::FOUND;
+    let out = response.headers_mut();
+    out.insert(LOCATION, location);
+    out.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    out.insert(REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
+    out.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    Some(response)
+}
+
+/// The answer for a readable blob: 304, 416, the 302 of ruling 12, or the bytes (206 or 200), with the headers that stop
+/// a browser from running the content.
+pub(crate) async fn send_served(
+    files: &Arc<Files>,
+    served: &Served<'_>,
+    access: Access,
+    headers: &HeaderMap,
+    head: bool,
+    redirect: bool,
+) -> Response {
+    let etag = format!("\"{}\"", served.hash);
+    let cache = cache_control(served.public, &access, files.now_ms());
     let mut response = Response::new(Body::empty());
     let out = response.headers_mut();
     out.insert(ETAG, header_value(&etag, "\"unknown\""));
@@ -777,7 +865,12 @@ async fn send(files: &Arc<Files>, record: &FileRecord, access: Access, headers: 
         *response.status_mut() = StatusCode::NOT_MODIFIED;
         return response;
     }
-    let size = record.size;
+    // The redirect comes after the 304 and before the range: a HEAD and a ranged GET are redirected too, and the client
+    // sends the `Range` again to the bucket. This function runs only after the access check of `serve`.
+    if redirect && let Some(answer) = redirect_answer(files, served, &access).await {
+        return answer;
+    }
+    let size = served.size;
     let range = headers.get(RANGE).and_then(|value| value.to_str().ok());
     let (status, first, length) = match asked(range, size) {
         // The 416 comes before any open of the blob.
@@ -792,17 +885,17 @@ async fn send(files: &Arc<Files>, record: &FileRecord, access: Access, headers: 
         }
         Asked::Whole => (StatusCode::OK, 0, size),
     };
-    out.insert(CONTENT_TYPE, header_value(&record.file_type, "application/octet-stream"));
+    out.insert(CONTENT_TYPE, header_value(served.file_type, "application/octet-stream"));
     out.insert(CONTENT_LENGTH, HeaderValue::from(length));
     out.insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
     out.insert(CONTENT_SECURITY_POLICY, HeaderValue::from_static("sandbox; default-src 'none'"));
-    out.insert(CONTENT_DISPOSITION, header_value(&disposition(record), "attachment"));
+    out.insert(CONTENT_DISPOSITION, header_value(&served.disposition, "attachment"));
     *response.status_mut() = status;
     // A HEAD opens the blob too (no read), so it and a GET agree on a blob that is gone.
     let byte_range = (status == StatusCode::PARTIAL_CONTENT).then_some(ByteRange { start: first, len: length });
-    let mut stream = match files.open_blob(record, byte_range).await {
+    let mut stream = match files.store().open(served.hash, byte_range).await {
         Ok(stream) => stream,
-        Err(error) => return blob_fault(files, record, &error).await,
+        Err(error) => return blob_fault(files, served, &error).await,
     };
     if head {
         return response;

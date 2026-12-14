@@ -7,8 +7,8 @@ use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use axum::Router;
 use axum::body::Body;
@@ -22,9 +22,12 @@ use ferrobase_auth::test_support::{SettingsPatch, TestAuth};
 use ferrobase_data::files::Files;
 use ferrobase_data::scalar::test_user;
 use ferrobase_data::{Clock, CollectionName, Op, Row, RowId, Value as Cell, test_id};
+use ferrobase_s3::test_server::S3Server;
+use ferrobase_s3::{S3Blobs, S3Config, S3Error, S3Limits, S3Secret};
 use ferrobase_sync::test_support::HANG_GUARD;
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, mpsc};
+use zeroize::Zeroizing;
 
 /// The schema of the file tests: format 6, a package `app` with the collections `notes` and `private_notes`.
 pub const SCHEMA: &str = r#"{
@@ -86,6 +89,63 @@ pub struct Scene {
     settings: FileSettings,
     clock: Arc<dyn Clock>,
     notes: AtomicU32,
+    s3_secret: Option<Arc<SceneSecret>>,
+}
+
+/// The access key id of the S3 server of the scene.
+pub const S3_KEY: &str = "AKIASCENEKEYID";
+/// The secret key of the S3 server of the scene.
+pub const S3_SECRET: &str = "scene-secret-of-the-s3-server";
+/// The bucket of the S3 server of the scene.
+pub const S3_BUCKET: &str = "scene-bucket";
+/// The region of the S3 server of the scene.
+pub const S3_REGION: &str = "eu-test-1";
+
+/// The clock of an S3 server that is made before its scene: it tells the time of the scene's clock once `start_s3` binds it.
+struct LateClock(Arc<OnceLock<Arc<dyn Clock>>>);
+
+impl Clock for LateClock {
+    fn now_ms(&self) -> i64 {
+        self.0.get().map_or(0, |clock| clock.now_ms())
+    }
+
+    fn sleep_until(&self, at_ms: i64) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+        match self.0.get() {
+            Some(clock) => clock.sleep_until(at_ms),
+            None => Box::pin(std::future::ready(())),
+        }
+    }
+}
+
+/// The late clocks of the S3 servers, by the port of the server: `start_s3` takes a `&S3Server`, and the server needs the
+/// clock of a scene that does not exist yet.
+fn late_clocks() -> &'static std::sync::Mutex<Vec<LateEntry>> {
+    static LATE: OnceLock<std::sync::Mutex<Vec<LateEntry>>> = OnceLock::new();
+    LATE.get_or_init(Default::default)
+}
+
+/// The endpoint of an S3 server and the cell of its late clock.
+type LateEntry = (String, Arc<OnceLock<Arc<dyn Clock>>>);
+
+/// An S3 server for `Scene::start_s3`: its clock is the clock of that scene.
+pub async fn s3_server() -> S3Server {
+    let late = Arc::new(OnceLock::new());
+    let server = S3Server::start(Arc::new(LateClock(late.clone())), S3_BUCKET, S3_REGION, S3_KEY, S3_SECRET).await;
+    late_clocks().lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((server.endpoint(), late));
+    server
+}
+
+/// The secret of the S3 store of a scene: a test changes it, and the generation changes with it.
+struct SceneSecret(std::sync::Mutex<(u64, Option<String>)>);
+
+impl S3Secret for SceneSecret {
+    fn generation(&self) -> u64 {
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).0
+    }
+
+    fn secret(&self) -> Result<Option<Zeroizing<String>>, S3Error> {
+        Ok(self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).1.clone().map(Zeroizing::new))
+    }
 }
 
 /// Waits for `future`; a future that does not end in `HANG_GUARD` fails the test.
@@ -159,7 +219,66 @@ impl Scene {
         let current = files.clone();
         let service =
             FileService::new(Box::new(move || Some(current.clone())), Arc::new(AuthRouteCaller::of(auth.auth())), &settings, clock.clone());
-        Scene { auth, files, router: router(Arc::new(service)), waits: Mutex::new(waits), settings, clock, notes: AtomicU32::new(1) }
+        Scene {
+            auth,
+            files,
+            router: router(Arc::new(service)),
+            waits: Mutex::new(waits),
+            settings,
+            clock,
+            notes: AtomicU32::new(1),
+            s3_secret: None,
+        }
+    }
+
+    /// The scene with an `S3Blobs` on `server` (the scene's test clock, `limits`, a test secret that `set_s3_secret`
+    /// changes) as the store, and the redirect on or off. `server` comes from [`s3_server`].
+    pub async fn start_s3(settings: FileSettings, server: &S3Server, redirect: bool, limits: S3Limits) -> Scene {
+        let auth = TestAuth::start(SettingsPatch::default().app_schema(SCHEMA)).await;
+        let clock_of_scene: Arc<dyn Clock> = Arc::new(auth.clock().clone());
+        let endpoint = server.endpoint();
+        let late = late_clocks()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .find(|(known, _)| *known == endpoint)
+            .map(|(_, late)| late.clone())
+            .expect("the server comes from s3_server");
+        late.set(clock_of_scene.clone()).unwrap_or_else(|_| panic!("a server serves one scene"));
+        let config = S3Config::new(&endpoint, S3_REGION, S3_BUCKET, "", true, S3_KEY).expect("a config");
+        let secret = Arc::new(SceneSecret(std::sync::Mutex::new((0, Some(S3_SECRET.to_string())))));
+        let store = S3Blobs::new(config, secret.clone(), clock_of_scene).expect("a store").with_limits(limits);
+        let root = auth.data_dir().join("files");
+        let key = Arc::new(MasterFileKey::of(auth.auth()));
+        let files = Arc::new(
+            Files::open(&root, auth.database().clone(), key, settings.limits(), auth.auth().settings().public_origin())
+                .unwrap_or_else(|error| panic!("the files service does not open: {error}"))
+                .with_upload_slots(settings.uploads)
+                .with_store(Arc::new(store)),
+        );
+        let (waits_in, waits) = mpsc::unbounded_channel();
+        let clock: Arc<dyn Clock> = Arc::new(WatchedClock { inner: auth.clock().clone(), waits: waits_in });
+        let current = files.clone();
+        let service =
+            FileService::new(Box::new(move || Some(current.clone())), Arc::new(AuthRouteCaller::of(auth.auth())), &settings, clock.clone())
+                .with_redirect(redirect);
+        Scene {
+            auth,
+            files,
+            router: router(Arc::new(service)),
+            waits: Mutex::new(waits),
+            settings,
+            clock,
+            notes: AtomicU32::new(1),
+            s3_secret: Some(secret),
+        }
+    }
+
+    /// Sets the secret of the scene's S3 store (`None` removes it) with a new generation.
+    pub fn set_s3_secret(&self, secret: Option<&str>) {
+        let held = self.s3_secret.as_ref().expect("a scene with an S3 store");
+        let mut state = held.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        *state = (state.0 + 1, secret.map(str::to_string));
     }
 
     /// A second router over the same files and clock, with another caller source and rule of plain HTTP.
