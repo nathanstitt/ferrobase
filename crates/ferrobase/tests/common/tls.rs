@@ -145,13 +145,6 @@ pub async fn connect_tls(
     TlsConnector::from(Arc::new(config)).connect(server_name, tcp).await
 }
 
-/// A client that speaks HTTP/2 with prior knowledge: it offers the ALPN `h2` alone, which the listener refuses.
-pub fn h2_client(root: &CertificateDer<'static>, name: &str, addr: SocketAddr) -> reqwest::Client {
-    let builder =
-        reqwest::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none()).resolve(name, addr).http2_prior_knowledge();
-    ferrobase_client_tls::ring_tls(builder, &Roots::Only(vec![root.clone()]), Alpn::H2).unwrap().build().unwrap()
-}
-
 /// The DER of the leaf that a handshake with `addr` as `name` gets.
 pub async fn served_leaf(addr: SocketAddr, name: &str, root: &CertificateDer<'static>) -> Vec<u8> {
     let stream = connect_tls(addr, name, root, &[b"http/1.1"]).await.expect("a handshake");

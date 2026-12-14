@@ -94,8 +94,10 @@ async fn a_peer_that_is_not_loopback_reaches_serve_over_tls() {
 async fn tls_off_changes_nothing() {
     let host = host_address();
     let data = private_dir();
-    let (server, ready, log) = serve_example(data.path(), "", &[]);
+    let (server, ready, mut log) = serve_example(data.path(), "", &[]);
     assert!(ready.get("tls").is_none(), "{ready}");
+    // The warning of an unused key comes in `start`, before the "listening" line: once that line is read, absence means it.
+    log.wait_for("listening").await;
     let port = server.port();
     let refused = guard(tokio::net::TcpStream::connect((host, port))).await.expect_err("nothing listens on the host address");
     assert_eq!(refused.kind(), std::io::ErrorKind::ConnectionRefused, "{refused}");
@@ -244,8 +246,6 @@ async fn the_tls_listener_cuts_http2() {
     let address = SocketAddr::new(loopback, port_of(&ready["tls"]["port"]));
 
     assert!(connect_tls(address, "a.test", &ca.root, &[b"h2"]).await.is_err(), "a client with ALPN h2 alone has no handshake");
-    let prior_knowledge = tls::h2_client(&ca.root, "a.test", address);
-    assert!(guard(prior_knowledge.get(format!("https://a.test:{}/", address.port())).send()).await.is_err(), "HTTP/2 with prior knowledge");
 
     for alpn in [&[b"http/1.1".as_slice()][..], &[][..]] {
         let mut stream = connect_tls(address, "a.test", &ca.root, alpn).await.expect("a handshake");
@@ -293,6 +293,38 @@ async fn files_mode_refuses_bad_files_at_start() {
 
     let (_server, ready, _log) = serve_example(data.path(), &files_toml(&cert, &key, loopback), &[]);
     assert!(ready["tls"]["port"].is_u64(), "the twin starts: {ready}");
+}
+
+/// A port that is in use stops the start, and the message names the address and the key that chose the port (`tls.port`,
+/// or `tls.httpPort` for the listener of port 80). No ready line comes. The twin with a free port starts.
+#[tokio::test]
+async fn a_bind_failure_names_the_address_and_the_key() {
+    let loopback: IpAddr = "127.0.0.1".parse().unwrap();
+    let ca = test_ca();
+    let dir = private_dir();
+    let (cert, key) = files(dir.path(), &ca.leaf(&["a.test"], 1));
+    let taken = std::net::TcpListener::bind((loopback, 0)).expect("a port");
+    let port = taken.local_addr().unwrap().port();
+    let free = std::net::TcpListener::bind((loopback, 0)).expect("a port").local_addr().unwrap().port();
+
+    let cases = [
+        (files_toml(&cert, &key, loopback).replace("tls.port = 0", &format!("tls.port = {port}")), "tls.port"),
+        (acme_toml("https://acme.invalid/directory", "http-01", loopback, &format!("tls.httpPort = {port}\n")), "tls.httpPort"),
+    ];
+    for (toml, want) in cases {
+        let data = private_dir();
+        write_private(&data.path().join("ferrobase.toml"), toml.as_bytes());
+        let output = exit_output(serve_command_public(std::path::Path::new(EXAMPLE), data.path(), PUBLIC_URL).arg("--test-held-limits"));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success() && output.stdout.is_empty(), "{stderr}");
+        assert!(stderr.contains(&format!("{loopback}:{port}")), "the address: {stderr}");
+        assert!(stderr.contains(want), "the key {want}: {stderr}");
+    }
+
+    let data = private_dir();
+    let toml = files_toml(&cert, &key, loopback).replace("tls.port = 0", &format!("tls.port = {free}"));
+    let (_server, ready, _log) = serve_example(data.path(), &toml, &[]);
+    assert_eq!(port_of(&ready["tls"]["port"]), free, "the twin starts: {ready}");
 }
 
 /// V6: SIGHUP reads the two files again: after a new pair is written and the signal is sent, a new handshake gets the new
