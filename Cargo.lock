@@ -1976,6 +1976,10 @@ dependencies = [
 name = "ferrobase-tls"
 version = "0.0.1"
 dependencies = [
+ "axum",
+ "ferrobase-sync",
+ "ferrobase-tls",
+ "nix 0.30.1",
  "rcgen",
  "rustls",
  "rustls-pki-types",
@@ -1983,6 +1987,7 @@ dependencies = [
  "time",
  "tokio",
  "tokio-rustls",
+ "tracing",
  "x509-parser",
 ]
 
@@ -3273,6 +3278,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 
 [[package]]
+name = "memoffset"
+version = "0.9.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "488016bfae457b036d996092f6cb448677611ce4449e970ceaf42695203f218a"
+dependencies = [
+ "autocfg",
+]
+
+[[package]]
 name = "mime"
 version = "0.3.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3357,6 +3371,7 @@ dependencies = [
  "cfg-if",
  "cfg_aliases",
  "libc",
+ "memoffset",
 ]
 
 [[package]]

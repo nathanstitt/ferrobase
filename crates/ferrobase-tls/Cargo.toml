@@ -7,7 +7,7 @@ license.workspace = true
 publish = false
 
 [features]
-# The test ACME server (part 1e-8, Task 4) goes behind this feature.
+# The test ACME server (part 1e-8, Task 4) and the start watch of the listener go behind this feature.
 test-support = []
 
 [dependencies]
@@ -15,11 +15,21 @@ rustls.workspace = true
 rustls-pki-types.workspace = true
 x509-parser.workspace = true
 thiserror.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+axum.workspace = true
+tracing.workspace = true
+ferrobase-sync = { path = "../ferrobase-sync" }
+
+# `Ipv6V6Only` (fact B7) and the error numbers of a host with no IPv6; the same pin as the other crates.
+[target.'cfg(unix)'.dependencies]
+nix = { version = "=0.30.1", default-features = false, features = ["net"] }
 
 [dev-dependencies]
+# The test of the listener waits on `started_watch`, which exists with `test-support` only.
+ferrobase-tls = { path = ".", features = ["test-support"] }
+ferrobase-sync = { path = "../ferrobase-sync", features = ["test-support"] }
 rcgen.workspace = true
-tokio-rustls.workspace = true
-tokio.workspace = true
 time.workspace = true
 
 [lints]

@@ -1,6 +1,8 @@
 //! TLS of `serve` (part 1e-8): certificates, the listener, ACME and the renewal.
 pub mod certified;
 pub mod error;
+pub mod listener;
+pub mod resolver;
 pub use error::TlsError;
 
 /// The crypto provider of TLS: `ring`, with its default suites and key exchange groups (as dev TLS, fact F5).

@@ -22,6 +22,12 @@ pub enum TlsError {
     /// The system gave no key.
     #[error("the system gave no key")]
     KeyGen,
+    /// The provider refuses the protocol versions of the listener.
+    #[error("the TLS settings are refused by the provider")]
+    Config,
+    /// A listener cannot bind its address.
+    #[error("cannot listen on {0}")]
+    Bind(std::net::SocketAddr),
 }
 
 impl TlsError {
@@ -36,6 +42,8 @@ impl TlsError {
             Self::NotNamed(_) => "not_named",
             Self::Ended => "ended",
             Self::KeyGen => "key_gen",
+            Self::Config => "config",
+            Self::Bind(_) => "bind",
         }
     }
 }
