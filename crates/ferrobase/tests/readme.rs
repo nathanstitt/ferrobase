@@ -823,6 +823,13 @@ fn the_readme_has_a_files_section() {
     ] {
         assert!(section.contains(needle), "the section \"Files\" does not name {needle}");
     }
+    assert!(!ferrobase::file_settings::FileSettings::KEYS.is_empty());
+    for key in ferrobase::file_settings::FileSettings::KEYS {
+        assert!(section.contains(&format!("`{}`", key.key)), "the section \"Files\" does not name the key {}", key.key);
+    }
+    for needle in ["migrate-store", "/thumb/", "thumb_unsupported", "s3:ListBucket", "config secret set files.s3.secretAccessKey"] {
+        assert!(section.contains(needle), "the section \"Files\" does not name {needle}");
+    }
     // `files.put` of a body over the limit gives `too_large` (ferrobase-js `files.rs`), not the code of the slots.
     let put = section.split("- `files.put(").nth(1).and_then(|rest| rest.split("\n- ").next()).expect("the item of files.put");
     assert!(put.contains("`too_large`") && put.contains("`upload_cut`"), "{put}");
