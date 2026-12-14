@@ -72,11 +72,11 @@ This file belongs to `docs/plans/2026-12-14-services-1e-backups.md`. Part A hold
 ## Part B. The tasks check these and write each answer here
 
 - **B1 (Task 1).** `git merge-base --is-ancestor 8a3c11c3 HEAD` is true.
-  - Answer:
+  - Answer: Yes. The command gave exit code 0 (2026-12-14).
 - **B2 (Task 1).** A scratch manifest outside the worktree (`$TMPDIR/ferrobase-1e6-fetch/Cargo.toml`, a library with `aead-stream = "=0.6.0"` and `chacha20poly1305 = { version = "0.11", features = ["zeroize"] }`) and `CARGO_HOME=$HOME/code/vendor/cargo cargo fetch --manifest-path <it>` put `aead-stream` in the vendored cache. Write the version that the scratch `Cargo.lock` gets for `aead-stream`, `aead`, `chacha20poly1305`, and whether any crate other than `aead-stream` is new to the vendored cache. Delete the scratch directory after.
-  - Answer:
+  - Answer: The scratch `Cargo.lock` has `aead-stream` 0.6.0, `aead` 0.6.1 and `chacha20poly1305` 0.11.0. The vendored cache got one new file, `aead-stream-0.6.0.crate`; no other crate is new. The scratch directory is deleted.
 - **B3 (Task 1).** `EncryptorBE32::<XChaCha20Poly1305>::new(&key, &prefix)` with the key `00 01 … 1f`, the prefix `[0x42; 19]`, the associated data `b"ad"`, `encrypt_next_in_place` of `b"chunk-0"` and `encrypt_last_in_place` of `b"end"` give two ciphertexts of 7 + 16 and 3 + 16 bytes; `DecryptorBE32` opens them in order; it refuses the second as a `next` chunk, the first as the `last` chunk, the two in the other order, and either with the associated data `b"ae"`. Write the first 8 bytes of each ciphertext in hex (a known answer for the tests of Task 1).
-  - Answer:
+  - Answer: The lengths are 23 and 19 bytes. The first 8 bytes are `08fc5185cca118a2` (chunk 0) and `d7ee064ea0b74c4e` (the last chunk). All the refusals hold (test `b3_stream_be32_of_xchacha`). The key and the prefix go in as `<&Key<_>>::from(&[u8; 32])` and `<&Nonce<_, StreamBE32<_>>>::from(&[u8; 19])`.
 - **B4 (Task 2).** A database in WAL mode with one writer connection that commits a row between two `Backup::step(1)` calls of a copy from a second connection: write what `progress().remaining` does at the next step (expected: the copy restarts, so `remaining` goes up to `pagecount − 1` or more) and whether `step` gives `Busy` or `Locked` in that case (expected: no).
   - Answer:
 - **B5 (Task 2).** A copy made by `Backup` from a WAL database into a new file opened with `connection::open`, then `PRAGMA journal_mode = DELETE` on the destination and its close: the file header bytes 18 and 19 are 1 and 1 (not 2: no `-wal` is needed to open it), and no `-wal` or `-shm` file of the destination is left.
