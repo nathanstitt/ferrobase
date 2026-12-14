@@ -19,6 +19,15 @@ use crate::side::{SideContext, Taken, error_message, unavailable_here};
 const MAX_USERS: usize = 100;
 /// The most devices of a send.
 const MAX_DEVICES: usize = 500;
+/// The most bytes of a title (ruling 10). The service checks the finer rules; these bounds keep a huge text from leaving
+/// the call.
+const MAX_TITLE_BYTES: usize = 256;
+/// The most bytes of a body.
+const MAX_BODY_BYTES: usize = 2048;
+/// The most bytes of a sound name.
+const MAX_SOUND_BYTES: usize = 64;
+/// The most bytes of a collapse key.
+const MAX_COLLAPSE_KEY_BYTES: usize = 64;
 /// The most pairs of `data`.
 const MAX_DATA_PAIRS: usize = 64;
 /// The most bytes of text (keys and values) of `data`.
@@ -109,10 +118,12 @@ fn invalid(message: &str) -> String {
     error_message("invalid_request", message)
 }
 
-/// The text field `field`: `None` when it is absent or null, a refusal for any other value. A refusal names the field.
-fn optional_text(json: &Value, field: &str) -> Result<Option<String>, String> {
+/// The text field `field` of at most `max` bytes: `None` when it is absent or null, a refusal for any other value or a
+/// longer text. A refusal names the field. The text is not copied before its length is checked.
+fn optional_text(json: &Value, field: &str, max: usize) -> Result<Option<String>, String> {
     match json.get(field) {
         None | Some(Value::Null) => Ok(None),
+        Some(Value::String(text)) if text.len() > max => Err(invalid(&format!("{field} is at most {max} bytes"))),
         Some(Value::String(text)) => Ok(Some(text.clone())),
         Some(_) => Err(invalid(&format!("{field} is a text"))),
     }
@@ -121,7 +132,7 @@ fn optional_text(json: &Value, field: &str) -> Result<Option<String>, String> {
 /// The JSON value that the text field `field` holds, or `None` when the field is absent or null. The text is at most
 /// `max_text` bytes: no larger text is parsed.
 fn parsed_text(json: &Value, field: &str, max_text: usize) -> Result<Option<Value>, String> {
-    let Some(text) = optional_text(json, field)? else { return Ok(None) };
+    let Some(text) = optional_text(json, field, max_text)? else { return Ok(None) };
     if text.len() > max_text {
         return Err(invalid(&format!("{field} is too long")));
     }
@@ -196,12 +207,12 @@ fn read(text: &str) -> Result<AppPushRequest, String> {
     };
     Ok(AppPushRequest {
         target: target(&json)?,
-        title: optional_text(&json, "title")?,
-        body: optional_text(&json, "body")?,
+        title: optional_text(&json, "title", MAX_TITLE_BYTES)?,
+        body: optional_text(&json, "body", MAX_BODY_BYTES)?,
         data: data(&json)?,
         badge: count(&json, "badge")?,
-        sound: optional_text(&json, "sound")?,
-        collapse_key: optional_text(&json, "collapseKey")?,
+        sound: optional_text(&json, "sound", MAX_SOUND_BYTES)?,
+        collapse_key: optional_text(&json, "collapseKey", MAX_COLLAPSE_KEY_BYTES)?,
         ttl_seconds: count(&json, "ttlSeconds")?,
     })
 }

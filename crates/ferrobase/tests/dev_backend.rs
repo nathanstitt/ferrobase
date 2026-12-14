@@ -830,6 +830,40 @@ async fn dev_serves_the_files_routes() {
     h.stop().await;
 }
 
+/// The rule of plain HTTP of `/api/auth` holds for the push routes in `dev` (as W5 for the file routes): a bearer over
+/// plain HTTP from a peer that the session does not list is 403 `insecure_transport` for each method, before the token is
+/// read. The twin is `dev_serves_the_push_routes`, whose loopback requests pass.
+#[tokio::test]
+async fn push_routes_follow_the_plain_http_rule_of_dev() {
+    use tower::ServiceExt as _;
+    let h = start().await;
+    let ask = |method: &str, path: &str, peer: &str| {
+        let mut request = axum::http::Request::builder()
+            .method(method)
+            .uri(path)
+            .header("authorization", "Bearer not-read")
+            .header("host", format!("127.0.0.1:{}", h.port))
+            .body(axum::body::Body::empty())
+            .unwrap();
+        request.extensions_mut().insert(axum::extract::ConnectInfo(peer.parse::<std::net::SocketAddr>().unwrap()));
+        let router = h.plain_peers.clone();
+        async move {
+            let response = tokio::time::timeout(HANG_GUARD, router.oneshot(request)).await.expect("the request ends").unwrap();
+            let status = response.status().as_u16();
+            let bytes = axum::body::to_bytes(response.into_body(), 1 << 20).await.unwrap();
+            let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+            (status, body["error"]["code"].as_str().unwrap_or_default().to_string())
+        }
+    };
+    let id = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
+    for (method, path) in
+        [("POST", "/api/push/devices".to_string()), ("GET", "/api/push/devices".to_string()), ("DELETE", format!("/api/push/devices/{id}"))]
+    {
+        assert_eq!(ask(method, &path, "10.9.9.8:50000").await, (403, "insecure_transport".to_string()), "{method}");
+    }
+    h.stop().await;
+}
+
 /// The push device routes in a dev session (part 1e-7, Task 8): they read the auth service of the backend that runs, also
 /// after a restart of the backend. The twin of the answers is the `401` with no bearer.
 #[tokio::test]

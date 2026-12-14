@@ -92,6 +92,11 @@ async fn admit(
 
 /// The answer for an error of auth: its status and code (a message that holds no value of the request).
 fn auth_error(error: &AuthError) -> Response {
+    // A fault of the server keeps its cause in the log, with the id of the answer.
+    if error.status == 500 {
+        let cause = format!("{}: {}", error.code, error.cause.as_deref().unwrap_or("no cause"));
+        return fault(&cause);
+    }
     let mut body = json!({ "code": error.code, "message": error.message });
     if let (Some(seconds), Some(object)) = (error.retry_after, body.as_object_mut()) {
         object.insert("retryAfter".to_string(), json!(seconds));
@@ -108,7 +113,12 @@ fn json_answer(value: &impl Serialize) -> Response {
 
 /// The fault of a blocking task that did not give an answer: a panic or a cancel.
 fn task_fault() -> Response {
-    route_fault("push", "the server could not read or write the push devices", "the task panicked or was cancelled")
+    fault("the task panicked or was cancelled")
+}
+
+/// `500 server_error` for the route: the answer has a request id, and the one log line has the id and `cause`.
+fn fault(cause: &str) -> Response {
+    route_fault("push", "a push device request failed", "the server could not read or write the push devices", cause)
 }
 
 async fn register(State(routes): State<Arc<PushRoutes>>, ConnectInfo(peer): ConnectInfo<SocketAddr>, request: Request) -> Response {
@@ -127,7 +137,7 @@ async fn register_answer(routes: &PushRoutes, parts: &axum::http::request::Parts
     let json_type = headers
         .get(CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
-        .is_some_and(|text| text.trim_start().to_ascii_lowercase().starts_with("application/json"));
+        .is_some_and(|text| text.split(';').next().is_some_and(|media| media.trim().eq_ignore_ascii_case("application/json")));
     if !json_type {
         return refuse(400, "invalid_request", "the content type must be application/json");
     }

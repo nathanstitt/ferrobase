@@ -6,14 +6,23 @@
 //! path only. Each data directory is a 0700 tempdir of `TestAuth`.
 use std::future::Future;
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::Arc;
 
+use axum::Router;
+use axum::body::Body;
+use axum::extract::ConnectInfo;
+use axum::http::Request;
+use bytes::Bytes;
 use ferrobase::push_http::{DEVICE_BODY_BYTES, PushRoutes, router};
 use ferrobase::routes_http::AuthRouteCaller;
 use ferrobase_auth::http::PlainHttpPeers;
 use ferrobase_auth::test_support::{SettingsPatch, TestAuth, TestUser};
+use ferrobase_data::Clock;
 use ferrobase_sync::test_support::HANG_GUARD;
 use serde_json::{Value, json};
+use tokio::sync::mpsc;
+use tower::ServiceExt as _;
 
 /// The iOS token of the tests: 64 lower-case hex characters. No answer may hold it.
 fn token() -> String {
@@ -27,10 +36,55 @@ async fn guard<T>(what: &str, future: impl Future<Output = T>) -> T {
     }
 }
 
+/// The clock of the routes: the clock of the auth service that tells the length of each wait it is given, so that a test
+/// moves the clock only after the route waits for its body (an event, never a poll or a sleep).
+struct WatchedClock {
+    inner: ferrobase_sync::test_support::TestClock,
+    waits: mpsc::UnboundedSender<i64>,
+}
+
+impl Clock for WatchedClock {
+    fn now_ms(&self) -> i64 {
+        self.inner.now_ms()
+    }
+
+    fn sleep_until(&self, at_ms: i64) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+        // The receiver is gone only when the scene is dropped.
+        let _ = self.waits.send(at_ms - self.inner.now_ms());
+        self.inner.sleep_until(at_ms)
+    }
+}
+
+/// The wait of the route for the body of a registration: 30 s.
+const BODY_WAIT_MS: i64 = 30_000;
+
 struct Scene {
     auth: TestAuth,
     base: String,
     client: reqwest::Client,
+    /// The same routes, for a request that a test sends with its own peer address or body.
+    router: Router,
+    waits: tokio::sync::Mutex<mpsc::UnboundedReceiver<i64>>,
+}
+
+/// A registration that waits for the rest of its body.
+struct HeldBody {
+    sender: mpsc::Sender<Result<Bytes, std::io::Error>>,
+    answer: tokio::task::JoinHandle<(u16, Value)>,
+}
+
+impl HeldBody {
+    /// Sends `rest`, ends the body, and gives the answer.
+    async fn finish(self, rest: &'static [u8]) -> (u16, Value) {
+        self.sender.send(Ok(Bytes::from_static(rest))).await.unwrap();
+        drop(self.sender);
+        guard("the held registration", self.answer).await.unwrap()
+    }
+
+    /// Gives the answer of a registration that the route ended by itself.
+    async fn answer(self) -> (u16, Value) {
+        guard("the held registration", self.answer).await.unwrap()
+    }
 }
 
 /// What an answer was: the status, the JSON (`Null` for no body), and the raw text.
@@ -48,20 +102,68 @@ impl Answer {
 
 impl Scene {
     async fn start(apns_topic: Option<&str>) -> Scene {
+        Scene::start_with(apns_topic, PlainHttpPeers::Any).await
+    }
+
+    async fn start_with(apns_topic: Option<&str>, plain_http: PlainHttpPeers) -> Scene {
         let auth = TestAuth::start(SettingsPatch::default()).await;
         let current = auth.auth().clone();
+        let (waits_in, waits) = mpsc::unbounded_channel();
         let routes = PushRoutes {
             auth: Box::new(move || Some(current.clone())),
             caller: Arc::new(AuthRouteCaller::of(auth.auth())),
-            clock: Arc::new(auth.clock().clone()),
+            clock: Arc::new(WatchedClock { inner: auth.clock().clone(), waits: waits_in }),
             apns_topic: apns_topic.map(str::to_owned),
-            plain_http: PlainHttpPeers::Any,
+            plain_http,
         };
+        let router = router(Arc::new(routes));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
-        let app = router(Arc::new(routes)).into_make_service_with_connect_info::<SocketAddr>();
+        let app = router.clone().into_make_service_with_connect_info::<SocketAddr>();
         tokio::spawn(axum::serve(listener, app).into_future());
-        Scene { auth, base, client: reqwest::Client::builder().no_proxy().build().unwrap() }
+        Scene { auth, base, client: reqwest::Client::builder().no_proxy().build().unwrap(), router, waits: tokio::sync::Mutex::new(waits) }
+    }
+
+    /// One request through the router with the peer address `peer`: the status and the JSON answer.
+    async fn send_from(&self, peer: &str, request: Request<Body>) -> (u16, Value) {
+        let mut request = request;
+        request.extensions_mut().insert(ConnectInfo(peer.parse::<SocketAddr>().unwrap()));
+        let response = guard("a request", self.router.clone().oneshot(request)).await.unwrap();
+        let status = response.status().as_u16();
+        let bytes = guard("a body", axum::body::to_bytes(response.into_body(), usize::MAX)).await.unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+    }
+
+    /// A registration whose body is a channel that the test fills; returns when the route waits for the body.
+    async fn hold_body(&self, bearer: &str, first: &'static [u8]) -> HeldBody {
+        let (sender, chunks) = mpsc::channel::<Result<Bytes, std::io::Error>>(8);
+        let stream = futures_util::stream::unfold(chunks, |mut chunks| async move { chunks.recv().await.map(|item| (item, chunks)) });
+        let request = Request::builder()
+            .method("POST")
+            .uri("/api/push/devices")
+            .header("authorization", format!("Bearer {bearer}"))
+            .header("content-type", "application/json")
+            .body(Body::from_stream(stream))
+            .unwrap();
+        let mut waits = self.waits.lock().await;
+        while waits.try_recv().is_ok() {}
+        let router = self.router.clone();
+        let answer = tokio::spawn(async move {
+            let mut request = request;
+            request.extensions_mut().insert(ConnectInfo("127.0.0.1:5000".parse::<SocketAddr>().unwrap()));
+            let response = router.oneshot(request).await.unwrap();
+            let status = response.status().as_u16();
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            (status, serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null))
+        });
+        sender.send(Ok(Bytes::from_static(first))).await.unwrap();
+        loop {
+            let wait = guard("the wait of the route for the body", waits.recv()).await.expect("the clock lives");
+            if wait == BODY_WAIT_MS {
+                break;
+            }
+        }
+        HeldBody { sender, answer }
     }
 
     async fn member(&self) -> (TestUser, String) {
@@ -213,6 +315,13 @@ async fn bad_requests() {
     assert_eq!((plain.status, plain.code()), (400, "invalid_request"));
     let no_type = scene.post(Some(&a), None, device(&token())).await;
     assert_eq!((no_type.status, no_type.code()), (400, "invalid_request"));
+    // The media type is exactly `application/json`, not a prefix of the text.
+    for wrong in ["application/jsonx", "application/json-seq", "application/jsonx; charset=utf-8"] {
+        let answer = scene.post(Some(&a), Some(wrong), device(&token())).await;
+        assert_eq!((answer.status, answer.code()), (400, "invalid_request"), "{wrong}");
+    }
+    let upper = scene.post(Some(&a), Some("Application/JSON;charset=utf-8"), device(&token())).await;
+    assert_eq!(upper.status, 200, "the media type has no case: {}", upper.text);
     // The twin: a content type with a parameter is JSON.
     let charset = scene.post(Some(&a), Some("application/json; charset=utf-8"), device(&token())).await;
     assert_eq!(charset.status, 200, "{}", charset.text);
@@ -301,6 +410,89 @@ async fn api_token_scopes() {
     assert_eq!((refused.status, refused.code()), (403, "insufficient_scope"));
     assert_eq!(scene.ids(&read).await, vec![id.clone()]);
     assert_eq!(scene.remove(&write, &id).await.status, 204);
+}
+
+fn request(method: &str, path: &str, bearer: &str, body: Body) -> Request<Body> {
+    Request::builder()
+        .method(method)
+        .uri(path)
+        .header("authorization", format!("Bearer {bearer}"))
+        .header("content-type", "application/json")
+        .body(body)
+        .unwrap()
+}
+
+/// A bearer over plain HTTP from a peer that the rule refuses is `403 insecure_transport` before the token is read, for
+/// each method (the model is U12 of the file routes). The twin: a loopback peer passes.
+#[tokio::test]
+async fn a_bearer_over_plain_http_from_a_refused_peer() {
+    let scene = Scene::start_with(None, PlainHttpPeers::LoopbackAnd(Vec::new())).await;
+    let (_, a) = scene.member().await;
+    let id = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
+    for (method, path) in
+        [("POST", "/api/push/devices".to_string()), ("GET", "/api/push/devices".to_string()), ("DELETE", format!("/api/push/devices/{id}"))]
+    {
+        for bearer in [a.as_str(), "not-a-token"] {
+            let (status, body) = scene.send_from("192.0.2.1:5000", request(method, &path, bearer, Body::from(device(&token())))).await;
+            assert_eq!((status, body["error"]["code"].as_str()), (403, Some("insecure_transport")), "{method}: {body}");
+        }
+    }
+    assert!(scene.ids(&a).await.is_empty(), "a refused request wrote nothing");
+    let (status, body) = scene.send_from("127.0.0.1:5000", request("POST", "/api/push/devices", &a, Body::from(device(&token())))).await;
+    assert_eq!(status, 200, "the twin: {body}");
+}
+
+/// The body of a registration is read within 30 s of the clock: a body that stops is `408 request_timeout` (the model is
+/// `a_body_that_stops_ends_after_the_wait` of the sign route). The twin: the clock at 29 s ends nothing, and the body that
+/// then comes is read.
+#[tokio::test]
+async fn a_body_that_stops_ends_after_the_wait() {
+    let scene = Scene::start(None).await;
+    let (_, a) = scene.member().await;
+    let head: &'static [u8] = br#"{"platform":"android","token":"tok-held","#;
+    let rest: &'static [u8] = br#""bundle":"org.example.app","environment":"production"}"#;
+    let held = scene.hold_body(&a, head).await;
+    scene.auth.clock().advance(std::time::Duration::from_millis(29_000));
+    let (status, body) = held.finish(rest).await;
+    assert_eq!(status, 200, "the body came before the wait ended: {body}");
+
+    let held = scene.hold_body(&a, head).await;
+    scene.auth.clock().advance(std::time::Duration::from_millis(30_000));
+    let (status, body) = held.answer().await;
+    assert_eq!((status, body["error"]["code"].as_str()), (408, Some("request_timeout")), "{body}");
+    assert_eq!(scene.ids(&a).await.len(), 1, "the late body made no row");
+}
+
+/// A fault of the database is `500 server_error` with a request id, and one log line has the same id, the route and the
+/// cause (the database text, no value). The twin: the same request works while the table is there.
+#[tokio::test]
+async fn a_storage_fault_is_500_with_a_request_id_and_one_log_line() {
+    ferrobase_testlog::keep_call_sites_open();
+    let scene = Scene::start(None).await;
+    let (_, a) = scene.member().await;
+    let list = || request("GET", "/api/push/devices", &a, Body::empty());
+    let (status, body) = scene.send_from("127.0.0.1:5000", list()).await;
+    assert_eq!(status, 200, "the twin: {body}");
+
+    scene
+        .auth
+        .database()
+        .system_write(Vec::new(), |tx| {
+            tx.execute("DROP TABLE _push_devices", [])?;
+            Ok::<(), ferrobase_data::WriteError>(())
+        })
+        .expect("the table is dropped");
+    let (captured, (status, body)) = ferrobase_testlog::capture_async(scene.send_from("127.0.0.1:5000", list())).await;
+    assert_eq!((status, body["error"]["code"].as_str()), (500, Some("server_error")), "{body}");
+    let id = body["error"]["requestId"].as_str().unwrap_or_else(|| panic!("no requestId in {body}"));
+    assert!(id.starts_with("push-"), "{id}");
+    assert!(!body.to_string().contains("_push_devices"), "no table name in the answer: {body}");
+    let lines = captured.events_named("a push device request failed");
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert_eq!(lines[0].field("request"), Some(id));
+    assert_eq!(lines[0].field("route"), Some("push"));
+    let cause = lines[0].field("cause").unwrap_or_default();
+    assert!(cause.contains("no such table"), "the cause is kept: {cause}");
 }
 
 /// H7: the topic of an iOS registration.

@@ -233,6 +233,33 @@ async fn the_checks_in_js_and_in_rust() {
     assert_eq!(server.push.recorded().len(), 3);
 }
 
+/// The size limits of the message texts (ruling 10) are checked in Rust before the request leaves the call: a huge text
+/// never reaches the service. The twin: a text at its limit is sent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn huge_texts_are_refused_before_the_service() {
+    let server = server(&format!(
+        r"
+        const attempt = async (options) => {{
+            try {{ await push.send({{ users: ['{U1}'], ...options }}); return 'sent' }} catch (error) {{ return `${{error.name}}:${{error.code}}` }}
+        }}
+        jobs.define('huge', async () => [
+            await attempt({{ title: 'x'.repeat(2 * 1024 * 1024) }}),
+            await attempt({{ title: 'x'.repeat(257) }}),
+            await attempt({{ body: 'x'.repeat(2049) }}),
+            await attempt({{ sound: 'x'.repeat(65) }}),
+            await attempt({{ collapseKey: 'x'.repeat(65) }}),
+        ])
+        jobs.define('limits', async () => [
+            await attempt({{ title: 'x'.repeat(256), body: 'x'.repeat(2048), sound: 'x'.repeat(64), collapseKey: 'x'.repeat(64) }}),
+        ])
+        "
+    ));
+    assert_eq!(server.json("huge", "{}").await, json!(vec!["FerrobaseError:invalid_request"; 5]));
+    assert!(server.push.recorded().is_empty(), "a refused send reached the service");
+    assert_eq!(server.json("limits", "{}").await, json!(["sent"]));
+    assert_eq!(server.push.recorded().len(), 1);
+}
+
 /// J3: no `toJSON` or inherited value of the app rewrites the request.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn no_to_json_rewrites_the_request() {
@@ -328,7 +355,7 @@ async fn it_takes_an_in_flight_permit() {
         r"
         const options = {{ users: ['{U1}'] }}
         const attemptFetch = async () => {{
-            try {{ await fetch('http://127.0.0.1:9/'); return 'fetched' }} catch (error) {{ return `${{error.name}}:${{error.code}}:${{error.message}}` }}
+            try {{ await fetch('http://127.0.0.1:9/'); return 'fetched' }} catch (error) {{ return `${{error.name}}:${{error.code}}` }}
         }}
         const run = async (sends) => {{
             const held = []
@@ -350,7 +377,7 @@ async fn it_takes_an_in_flight_permit() {
     };
     let (answer, ()) = tokio::join!(server.json("eight", "{}"), released);
     let answer = answer.as_str().unwrap().to_string();
-    assert!(answer.starts_with("FerrobaseError:limit_exceeded:"), "{answer}");
+    assert_eq!(answer, "FerrobaseError:limit_exceeded");
     // The twin: 7 sends leave one permit, so the fetch is not refused for the permit (the egress refuses its address).
     server.push.hold();
     let released = async {
@@ -359,7 +386,8 @@ async fn it_takes_an_in_flight_permit() {
     };
     let (answer, ()) = tokio::join!(server.json("seven", "{}"), released);
     let answer = answer.as_str().unwrap().to_string();
-    assert!(answer.contains("fetch refused") && !answer.contains("limit_exceeded"), "{answer}");
+    // The egress refuses the fetch with a TypeError; only the permit gives a `FerrobaseError` with `limit_exceeded`.
+    assert!(answer.starts_with("TypeError:"), "{answer}");
 }
 
 /// J6.

@@ -13,6 +13,9 @@ pub struct AuthError {
     pub message: String,
     /// The seconds to wait before a new try, for `rate_limited` and `busy`.
     pub retry_after: Option<u64>,
+    /// The source of a fault, for the log of the caller: the database text, never a value of the request. It is not in
+    /// `Display` and never goes into an answer.
+    pub cause: Option<String>,
 }
 
 /// The result of an auth operation.
@@ -22,7 +25,14 @@ impl AuthError {
     /// An error with a code and its status.
     #[must_use]
     pub fn new(code: &'static str, status: u16, message: impl Into<String>) -> AuthError {
-        AuthError { code, status, message: message.into(), retry_after: None }
+        AuthError { code, status, message: message.into(), retry_after: None, cause: None }
+    }
+
+    /// The error with the source of the fault, for the log of the caller.
+    #[must_use]
+    pub fn with_cause(mut self, cause: impl Into<String>) -> AuthError {
+        self.cause = Some(cause.into());
+        self
     }
 
     /// `storage` (500): a database or file error. A failure of the start (a key source, the key check) is one too: it

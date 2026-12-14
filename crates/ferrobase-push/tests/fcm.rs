@@ -347,10 +347,10 @@ async fn f14_a_grant_cut_by_the_deadline_is_remembered() {
     rig.clock.advance(Duration::from_secs(10));
     let delivery = tokio::time::timeout(HANG_GUARD, first).await.expect("the send ends").expect("the task");
     assert_eq!(delivery, Delivery::Failed("timeout"));
-    // The later devices of the call do not start a grant each: the grant that hangs is remembered.
+    // The later devices of the call do not start a grant each: the grant that hangs is remembered as `unavailable`.
     for number in 1..4 {
         let delivery = tokio::time::timeout(HANG_GUARD, send_to(&rig, &format!("tok-{number}"))).await.expect("the send ends");
-        assert_eq!(delivery, Delivery::Failed("timeout"));
+        assert_eq!(delivery, Delivery::Failed("unavailable"));
     }
     assert_eq!(rig.server.grant_attempts(), 1, "four devices, one grant POST");
 

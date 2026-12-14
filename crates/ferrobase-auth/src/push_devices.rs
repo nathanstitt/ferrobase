@@ -8,9 +8,10 @@ use zeroize::Zeroizing;
 
 use crate::{AuthError, AuthResult, random, service::Auth};
 
-/// A fault of the table gets one fixed text: the database error is not shown.
-fn storage(_error: impl std::fmt::Display) -> AuthError {
-    AuthError::storage("the push devices cannot be read or written")
+/// A fault of the table gets one fixed text; the database error goes in `cause`, for the log of the caller (it holds no
+/// value of a request: SQLite names the table or the statement, never a bound value).
+fn storage(error: impl std::fmt::Display) -> AuthError {
+    AuthError::storage("the push devices cannot be read or written").with_cause(error.to_string())
 }
 
 /// The most characters of a bundle (ruling 5): one first character and 154 more.

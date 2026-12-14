@@ -931,6 +931,8 @@ where
     let harness = settings.harness.clone();
     let route_settings = settings.server_code.routes();
     let file_settings = settings.files.clone();
+    // `serve` does not reload its settings: SIGHUP builds the app again and nothing else, so the topic of the start is the
+    // current one for the life of the process.
     let apns_topic = settings.push.apns_topic().map(str::to_owned);
     let AuthServe { timer: auth_timer, api, opened } = auth;
     #[cfg(feature = "test-support")]

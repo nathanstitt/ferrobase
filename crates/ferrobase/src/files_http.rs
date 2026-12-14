@@ -434,14 +434,14 @@ async fn sign_answer(service: &Arc<FileService>, parts: &axum::http::request::Pa
 
 /// `500 server_error` for a sign request, with the request id in the answer and in the one log line.
 fn sign_fault(cause: &str) -> Response {
-    route_fault("sign", "the server could not sign the files", cause)
+    route_fault("sign", "a sign request failed", "the server could not sign the files", cause)
 }
 
-/// `500 server_error` for the route `route`: the answer has `message` and a request id, and the one log line has the
-/// same id and `cause` (an id, a code: no value of the request). The push routes use it too.
-pub(crate) fn route_fault(route: &str, message: &str, cause: &str) -> Response {
+/// `500 server_error` for the route `route`: the answer has `message` and a request id, and the one log line has the text
+/// `log`, the same id and `cause` (an id, a code: no value of the request). The push routes use it too.
+pub(crate) fn route_fault(route: &str, log: &str, message: &str, cause: &str) -> Response {
     let request = request_id(route);
-    tracing::error!(%request, %route, %cause, "a request failed");
+    tracing::error!(%request, %route, %cause, "{log}");
     let error = json!({ "code": "server_error", "message": message, "requestId": request });
     error_answer(500, &error, None)
 }
