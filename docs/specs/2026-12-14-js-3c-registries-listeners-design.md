@@ -1,7 +1,7 @@
 # JS runtime, part 3c: registries and listeners: design
 
 Date: 2026-12-14
-Status: design. Not approved. The owner was away when this spec was written and asked for the design to be decided. Each decision is a ruling in section 13, with its reason and its cost if wrong. Section 14 lists the decisions that the owner must confirm, each with a recommendation.
+Status: Approved by the owner 2026-12-14 (all section 14 recommendations accepted). Sub-parts 3c-2 and 3c-3 are deferred by the owner on 2026-12-14 until an app needs a custom protocol; only 3c-1 is built.
 Parent: `docs/specs/2026-11-30-ferrobase-design.md`, section 6 ("Extension points": "Registries" and "Listeners"; the question for part 3c at line 295) and the 3c row of section 12. Builds on part 3a and part 3b (`docs/specs/2026-12-06-js-runtime-3-design.md`: the pool of section 7, the open questions of section 20, the rulings of section 22), on part 1c (`docs/specs/2026-12-10-auth-1c-design.md`: the `Authenticator`, the throttle), on part 1e-1 (the keys) and on part 1e-8 (`docs/specs/2026-12-12-services-1e-design.md`, section 11.2: `Tls::certificate(name)`; plan `docs/plans/2026-12-14-services-1e-tls.md` on the branch `services-1e-tls`, not merged when this spec was written).
 
 ## 1. Goal
@@ -65,8 +65,8 @@ Each sub-part has its own plan, ships alone, and leaves a server that builds and
 | # | Sub-part | Contents | Depends on |
 |---|---|---|---|
 | 3c-1 | Registries | The catalogue, `registries.provide`, the registry call class, a test registry (feature `test-support` only) | 3a, 3b |
-| 3c-2 | Listeners on loopback | `listeners.define`, the binds, the framer, the listener call class, the connection state, output, identity, limits, swap and stop, `dev` and `test-server` | 3a, 3b, 1c |
-| 3c-3 | TLS listeners | A bind on an address that is not loopback, TLS with the certificates of `Tls::certificate(name)`, the handshake limits | 3c-2, 1e-8 merged |
+| 3c-2 | Listeners on loopback (deferred) | `listeners.define`, the binds, the framer, the listener call class, the connection state, output, identity, limits, swap and stop, `dev` and `test-server` | 3a, 3b, 1c |
+| 3c-3 | TLS listeners (deferred) | A bind on an address that is not loopback, TLS with the certificates of `Tls::certificate(name)`, the handshake limits | 3c-2, 1e-8 merged |
 
 3c-1 and 3c-2 do not depend on each other and can run in parallel. 3c-3 starts after 1e-8 merges.
 
