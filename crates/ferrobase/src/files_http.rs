@@ -41,6 +41,7 @@ use crate::routes_http::{
     RouteCaller, bearer, before, busy, caller_with, closing, drain_later_with, drain_with, error_answer, master_mac, refuse, refused,
     streamed,
 };
+use crate::thumbs_http::ThumbWork;
 
 /// The chunks of a download that wait for the connection.
 const DOWNLOAD_CHUNKS: usize = 4;
@@ -119,16 +120,18 @@ impl Drop for SlotGuard {
 
 /// The files routes: the files service of now, the caller source, the limits and the clock.
 pub struct FileService {
-    files: Box<dyn Fn() -> Option<Arc<Files>> + Send + Sync>,
-    caller: Arc<dyn RouteCaller>,
+    pub(crate) files: Box<dyn Fn() -> Option<Arc<Files>> + Send + Sync>,
+    pub(crate) caller: Arc<dyn RouteCaller>,
     slots: Arc<Slots>,
     max_upload_bytes: u64,
     /// The life of a signed URL in milliseconds, never over `MAX_URL_MS`.
     url_ms: i64,
-    clock: Arc<dyn Clock>,
+    pub(crate) clock: Arc<dyn Clock>,
     plain_http: PlainHttpPeers,
     /// Whether a download from a store with presigned URLs is a 302 (ruling 12).
-    redirect: bool,
+    pub(crate) redirect: bool,
+    /// The decode permits and the work in flight of the thumbnail route.
+    thumbs: Arc<ThumbWork>,
 }
 
 impl FileService {
@@ -149,7 +152,14 @@ impl FileService {
             clock,
             plain_http: PlainHttpPeers::Any,
             redirect: false,
+            thumbs: Arc::new(ThumbWork::new()),
         }
+    }
+
+    /// The thumbnail work of the service (a test reads its counters and holds its decodes).
+    #[must_use]
+    pub fn thumb_work(&self) -> &Arc<ThumbWork> {
+        &self.thumbs
     }
 
     /// The service that answers a download of a store with presigned URLs with a 302 (ruling 12). Default: no.
@@ -220,6 +230,7 @@ pub fn router(service: Arc<FileService>) -> Router {
         .route("/api/files", post(upload))
         .route("/api/files/sign", post(sign))
         .route("/api/files/{id}", get(download))
+        .route("/api/files/{id}/thumb/{size}", get(crate::thumbs_http::thumb))
         .with_state(service)
         .layer(axum::middleware::map_response(crate::routes_http::finish))
 }
@@ -501,13 +512,13 @@ fn url_of(files: &Files, id: &str, end: Option<i64>) -> Result<serde_json::Value
 }
 
 /// The one answer for a file that does not exist, a file the caller may not read, and an id that is no id.
-fn not_found() -> Response {
+pub(crate) fn not_found() -> Response {
     refuse(404, "not_found", "no such file")
 }
 
 /// `500 server_error` for a download. The one log line has the request id that the answer gives, the file and the cause
 /// (an id, a hash, a code: no byte of a file).
-fn server_error(file: &str, cause: &str) -> Response {
+pub(crate) fn server_error(file: &str, cause: &str) -> Response {
     let request = request_id("download");
     tracing::error!(%request, %file, %cause, "a download failed");
     let error = json!({ "code": "server_error", "message": "the server could not read the file", "requestId": request });
@@ -564,6 +575,7 @@ impl std::fmt::Display for ReadFault {
 
 /// How the caller got to the file.
 pub(crate) enum Access {
+    /// A bearer that may read the file, or any bearer for a public file.
     Bearer,
     /// A signed URL with its end in milliseconds.
     Signed(i64),
@@ -611,23 +623,9 @@ async fn serve(service: &Arc<FileService>, parts: &axum::http::request::Parts, p
         return not_found();
     }
     let Some(files) = (service.files)() else { return busy() };
-    let (record, access) = match signature_of(parts.uri.query()) {
-        Some((exp, sig)) => {
-            let end = match files.check_signature(id, &exp, &sig) {
-                Ok(end) => end,
-                Err(UrlRefusal::Expired) => return refuse(403, "url_expired", "the signed URL has ended"),
-                Err(UrlRefusal::Invalid) => return refuse(403, "invalid_signature", "the signed URL is not valid"),
-            };
-            match row_of(&files, id).await {
-                Ok(Some(record)) => (record, Access::Signed(end)),
-                Ok(None) => return not_found(),
-                Err(response) => return *response,
-            }
-        }
-        None => match bearer_read(service, parts, peer, &files, id).await {
-            Ok(found) => found,
-            Err(response) => return *response,
-        },
+    let (record, access) = match access_of(service, parts, peer, &files, id).await {
+        Ok(found) => found,
+        Err(response) => return *response,
     };
     let disposition = disposition(&record);
     let served = Served {
@@ -639,6 +637,30 @@ async fn serve(service: &Arc<FileService>, parts: &axum::http::request::Parts, p
         public: record.is_public_and_held(),
     };
     send_served(&files, &served, access, headers, head, service.redirect).await
+}
+
+/// The access of a download: the record and how the caller got to it, or the refusal (a bad or ended signature is a 403;
+/// each other case of no access is the one 404 of a file that cannot be read). The download and the thumbnail route use
+/// it, so a thumbnail has the access of its file.
+pub(crate) async fn access_of(
+    service: &Arc<FileService>,
+    parts: &axum::http::request::Parts,
+    peer: IpAddr,
+    files: &Arc<Files>,
+    id: &str,
+) -> Result<(FileRecord, Access), Box<Response>> {
+    let Some((exp, sig)) = signature_of(parts.uri.query()) else {
+        return bearer_read(service, parts, peer, files, id).await;
+    };
+    let end = match files.check_signature(id, &exp, &sig) {
+        Ok(end) => end,
+        Err(UrlRefusal::Expired) => return Err(Box::new(refuse(403, "url_expired", "the signed URL has ended"))),
+        Err(UrlRefusal::Invalid) => return Err(Box::new(refuse(403, "invalid_signature", "the signed URL is not valid"))),
+    };
+    match row_of(files, id).await? {
+        Some(record) => Ok((record, Access::Signed(end))),
+        None => Err(Box::new(not_found())),
+    }
 }
 
 /// The row of the file for a caller with a bearer or with none. The refusals are the answers.
@@ -771,7 +793,7 @@ fn header_value(text: &str, fallback: &'static str) -> HeaderValue {
 
 /// The answer for a blob that cannot be opened. A blob that is gone while its row is gone too (a delete that raced the
 /// download) is a 404; a blob that is gone under a row is a fault of the store.
-async fn blob_fault(files: &Arc<Files>, served: &Served<'_>, error: &std::io::Error) -> Response {
+pub(crate) async fn blob_fault(files: &Arc<Files>, served: &Served<'_>, error: &std::io::Error) -> Response {
     match error.kind() {
         std::io::ErrorKind::NotFound => match row_of(files, served.file).await {
             Ok(None) => return not_found(),
@@ -785,7 +807,7 @@ async fn blob_fault(files: &Arc<Files>, served: &Served<'_>, error: &std::io::Er
     server_error(served.file, &format!("the blob {} of the file row cannot be opened: {:?}", served.hash, error.kind()))
 }
 
-/// What a download answers with: a file or a thumbnail (Task 10).
+/// What a download answers with: a file or a thumbnail.
 pub(crate) struct Served<'a> {
     /// The id of the file row (for a thumbnail, the file it belongs to): the key of a log line and of the row check.
     pub file: &'a str,

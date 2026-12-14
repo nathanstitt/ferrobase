@@ -37,7 +37,9 @@ pub const SCHEMA: &str = r#"{
             "fields": {
                 "owner": { "type": "text", "required": false },
                 "doc": { "type": "file", "required": false, "public": false, "maxBytes": null, "types": [], "thumbs": [] },
-                "photo": { "type": "file", "required": false, "public": true, "maxBytes": null, "types": [], "thumbs": [] },
+                "pic": { "type": "file", "required": false, "public": false, "maxBytes": null, "types": [], "thumbs": ["200x200", "800x0"],
+                         "read": { "owner": { "_eq": { "_user": "id" } } } },
+                "photo": { "type": "file", "required": false, "public": true, "maxBytes": null, "types": [], "thumbs": ["64x64"] },
                 "secret": {
                     "type": "file", "required": false, "public": false, "maxBytes": null, "types": [], "thumbs": [],
                     "read": { "owner": { "_eq": { "_user": "id" } } }
@@ -84,6 +86,8 @@ impl Clock for WatchedClock {
 pub struct Scene {
     pub auth: TestAuth,
     pub files: Arc<Files>,
+    /// The thumbnail work of the scene's router: its counters and holds.
+    pub work: Arc<ferrobase::thumbs_http::ThumbWork>,
     pub router: Router,
     waits: Mutex<mpsc::UnboundedReceiver<i64>>,
     settings: FileSettings,
@@ -188,12 +192,17 @@ impl Scene {
         let (waits_in, waits) = mpsc::unbounded_channel();
         let clock: Arc<dyn Clock> = Arc::new(WatchedClock { inner: auth.clock().clone(), waits: waits_in });
         let current = files.clone();
-        let service =
-            FileService::new(Box::new(move || Some(current.clone())), Arc::new(AuthRouteCaller::of(auth.auth())), &settings, clock.clone());
+        let service = Arc::new(FileService::new(
+            Box::new(move || Some(current.clone())),
+            Arc::new(AuthRouteCaller::of(auth.auth())),
+            &settings,
+            clock.clone(),
+        ));
         Scene {
             auth,
             files,
-            router: router(Arc::new(service)),
+            work: service.thumb_work().clone(),
+            router: router(service),
             waits: Mutex::new(waits),
             settings,
             clock,
@@ -223,13 +232,15 @@ impl Scene {
         let (waits_in, waits) = mpsc::unbounded_channel();
         let clock: Arc<dyn Clock> = Arc::new(WatchedClock { inner: auth.clock().clone(), waits: waits_in });
         let current = files.clone();
-        let service =
+        let service = Arc::new(
             FileService::new(Box::new(move || Some(current.clone())), Arc::new(AuthRouteCaller::of(auth.auth())), &settings, clock.clone())
-                .with_redirect(redirect);
+                .with_redirect(redirect),
+        );
         Scene {
             auth,
             files,
-            router: router(Arc::new(service)),
+            work: service.thumb_work().clone(),
+            router: router(service),
             waits: Mutex::new(waits),
             settings,
             clock,
@@ -376,7 +387,7 @@ impl Scene {
         row.insert("id".into(), Cell::Text(id.to_string()));
         row.insert("owner".into(), Cell::Text(user.to_string()));
         if collection == "notes" {
-            for name in ["doc", "photo", "secret"] {
+            for name in ["doc", "pic", "photo", "secret"] {
                 row.insert(name.into(), Cell::Null);
             }
         } else {

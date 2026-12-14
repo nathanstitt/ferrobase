@@ -64,6 +64,8 @@ ferrobase-auth = { path = "../ferrobase-auth" }
 ferrobase-mail = { path = "../ferrobase-mail" }
 # The checks of the keys `files.s3.*` (`S3Config`).
 ferrobase-s3 = { path = "../ferrobase-s3" }
+# `thumbs_http`: the size of a thumbnail, the source formats and the decode.
+ferrobase-thumbs = { path = "../ferrobase-thumbs" }
 # The layers of the settings and the registry of their keys.
 ferrobase-config = { path = "../ferrobase-config" }
 # `ferrobase logs` reads the log database.
@@ -140,6 +142,9 @@ ferrobase-auth = { path = "../ferrobase-auth", features = ["test-support"] }
 ferrobase-mail = { path = "../ferrobase-mail", features = ["test-support"] }
 # `tests/files_s3_serve.rs`: the S3 server in the process of the test.
 ferrobase-s3 = { path = "../ferrobase-s3", features = ["test-support"] }
+# `tests/files_thumbs.rs`: the test images (made from fixed pixels) and the read of a thumbnail.
+image.workspace = true
+png = "0.18"
 # `tests/logs_cli.rs`: a log database that a delivery with a test clock fills.
 ferrobase-log = { path = "../ferrobase-log", features = ["test-support"] }
 # The hidden test flags of `serve` for `tests/serve.rs`, and the test hooks of the binary that the tests run.

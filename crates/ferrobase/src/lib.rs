@@ -40,6 +40,7 @@ pub mod test_hooks;
 #[cfg(feature = "test-support")]
 pub mod test_log;
 pub mod test_server;
+pub mod thumbs_http;
 pub mod types_command;
 
 use std::{
