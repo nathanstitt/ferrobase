@@ -72,9 +72,9 @@ cargo run --release -p ferrobase -- auth events --data /tmp/ferrobase-data --lim
 
 ### Behind a reverse proxy
 
-`serve` listens on `127.0.0.1` only. Put a reverse proxy on the same host in front of it, and let the proxy end TLS. Set the public URL to the `https` origin of the proxy.
+With `tls.mode` off, `serve` listens on `127.0.0.1` only. (With TLS on, it also listens on the TLS port, and on `tls.httpPort` with `http-01`: see "TLS".) Put a reverse proxy on the same host in front of it, and let the proxy end TLS. Set the public URL to the `https` origin of the proxy.
 
-Over plain HTTP, `serve` takes a session only from this host or from a trusted proxy. This rule applies to each request to `/api/auth` (a sign-in gives a token), to each request with an `Authorization` header to `/api/app` and `/api/files`, and to each upgrade of `/ws`. Any other peer gets `403 insecure_transport`. A request that comes in on the TLS listener of `serve` (see "TLS") is not limited, and so is no request to `tls.httpPort` that the rule refuses: that listener answers it with `403 insecure_transport` or a redirect and never serves the app. The rule reads the address of the connection, never `X-Forwarded-For` and never `Origin`.
+Over plain HTTP, `serve` takes a session only from this host or from a trusted proxy. This rule applies to each request to `/api/auth` (a sign-in gives a token), to each request with an `Authorization` header to `/api/app` and `/api/files`, and to each upgrade of `/ws`. Any other peer gets `403 insecure_transport`. The rule does not limit a request that comes in on the TLS listener of `serve` (see "TLS"). The listener of `tls.httpPort` never serves the app: it answers a request that the rule refuses with `403 insecure_transport` or a redirect. The rule reads the address of the connection, never `X-Forwarded-For` and never `Origin`.
 
 - A proxy on the same host connects from a loopback address. It needs no flag.
 - A proxy on another address needs `--trusted-proxy <CIDR>` (or `http.trustedProxy`; the env name is `FERROBASE_HTTP_TRUSTED_PROXY`). Give the range of the proxy only, such as `10.0.0.5/32`. The server also reads `X-Forwarded-For` from this proxy to find the client address.
@@ -2789,12 +2789,12 @@ The tests do not use the real Let's Encrypt service. Before you use `letsencrypt
 3. Set `tls.mode = "acme"` and `tls.acme.directory = "staging"`, and start the server.
 4. Wait for the ready line and the log line `tls_certificate_stored`.
 5. Test with `curl --cacert <staging root> https://<name>/`. The staging root is on the Let's Encrypt site. A browser does not trust it.
-6. Staging cannot make a short-lived certificate, so you cannot force a renewal. Look in the log for the renewal time instead.
+6. Staging cannot make a short-lived certificate, so you cannot force a renewal. Look in the log instead: the line `tls_renewed` has `renew_at_ms`, the time of the next renewal, in milliseconds since 1970.
 7. Stop the server, set `tls.acme.directory = "letsencrypt"`, and start it again. The server orders a real certificate and replaces the staging one.
 
 ### Not covered by the tests
 
-The tests do not order from the real Let's Encrypt, validate from the internet (the test validator is on the same host), renew a real certificate (they use a test clock and a test CA), or bind port 443 or 80 with `CAP_NET_BIND_SERVICE`. A flood of slow handshakes larger than the queue of 256 holds the listener. The TLS listener of `ferrobase dev` has no head limit after its handshake.
+The tests do not order from the real Let's Encrypt, validate from the internet (the test validator is on the same host), renew a real certificate (they use a test clock and a test CA), or bind port 443 or 80 with `CAP_NET_BIND_SERVICE`. A flood of slow handshakes larger than the queue of 256 holds the TLS listener until each handshake ends (10 s at most). The TLS listener and the listener of `tls.httpPort` cut a slow request head and an idle keep-alive connection after 30 s, and refuse a connection over a cap with no byte: 4,096 open connections for TLS, 1,024 for port 80, and 256 for one peer address (an IPv4 address, or an IPv6 /64) at each. These values are not settings. The loopback listener has the first-head limit only. The TLS listener of `ferrobase dev` has no head limit after its handshake.
 
 ## Sync protocol
 
