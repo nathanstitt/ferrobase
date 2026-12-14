@@ -24,6 +24,7 @@ thiserror.workspace = true
 # The flags `O_NOFOLLOW`, `O_NONBLOCK` and `O_DIRECTORY` of the checks of the log file (the version of ferrobase-build).
 libc = "=0.2.191"
 sentry.workspace = true
+reqwest.workspace = true
 zeroize.workspace = true
 ferrobase-data = { path = "../ferrobase-data" }
 ferrobase-testlog = { path = "../ferrobase-testlog", optional = true }
@@ -32,6 +33,8 @@ axum = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true }
 
 [dev-dependencies]
+rcgen.workspace = true
+rustls.workspace = true
 tempfile.workspace = true
 ferrobase-testlog = { path = "../ferrobase-testlog" }
 ferrobase-data = { path = "../ferrobase-data", features = ["test-support"] }

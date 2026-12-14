@@ -63,10 +63,17 @@ fn g4_a_panic_is_an_event_and_the_old_hook_runs() {
     }
     assert_eq!(OLD_HOOK_CALLS.load(Ordering::SeqCst), 1, "the old hook ran one time");
 
+    // A panic on the thread of the transport is not sent (ruling 18: its consumer would wait on itself).
+    let outcome =
+        std::thread::Builder::new().name("sentry-transport".to_owned()).spawn(|| panic!("panic-marker-g4")).expect("a thread").join();
+    assert!(outcome.is_err(), "the thread panicked");
+    assert_eq!(transport.envelopes().len(), 1, "no envelope for a panic on the transport thread");
+    assert_eq!(OLD_HOOK_CALLS.load(Ordering::SeqCst), 2, "the old hook still ran");
+
     delivery.set_sentry(None);
     panic_in_thread();
     assert_eq!(transport.envelopes().len(), 1, "no client: no second envelope");
-    assert_eq!(OLD_HOOK_CALLS.load(Ordering::SeqCst), 2, "the old hook ran again");
+    assert_eq!(OLD_HOOK_CALLS.load(Ordering::SeqCst), 3, "the old hook ran again");
     // Leaves the process hook as the default again.
     drop(std::panic::take_hook());
 }

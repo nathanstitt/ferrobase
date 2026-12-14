@@ -62,12 +62,55 @@ pub fn release() -> String {
     format!("ferrobase@{}", env!("CARGO_PKG_VERSION"))
 }
 
-/// The transport of `serve`: `sentry`'s reqwest transport (fact B3). It makes its HTTP client from the options of the
-/// client alone, which this module leaves at their defaults: the certificate check stays on, and no proxy and no
-/// `SSL_VERIFY` is read (fact F4).
-#[must_use]
-pub fn default_transport() -> Arc<dyn TransportFactory> {
-    Arc::new(sentry::transports::DefaultTransportFactory)
+/// How long the transport waits to connect to the Sentry host.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long one request of the transport lasts in all. It bounds `close` and the flush of the panic hook, which wait
+/// for the request in flight.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Our own factory: `sentry`'s reqwest transport around a client that we build. The client takes no proxy from the
+/// environment (it would send the key and the envelope to the host that `HTTP_PROXY` names), follows no redirect (the
+/// key header would go to the new host), has timeouts, and checks certificates against the roots of the system
+/// (`rustls`). `sentry`'s own default client has none of these (fact F8 was wrong on the proxy).
+struct OwnTransport {
+    client: reqwest::Client,
+}
+
+impl TransportFactory for OwnTransport {
+    fn create_transport_with_options(&self, options: sentry::TransportOptions) -> Arc<dyn sentry::Transport> {
+        Arc::new(sentry::transports::ReqwestHttpTransportOptions::from(options).with_client(self.client.clone()).build())
+    }
+}
+
+fn own_transport(connect: Duration, total: Duration) -> Result<Arc<dyn TransportFactory>, SentryError> {
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(connect)
+        .timeout(total)
+        .build()
+        .map_err(|_| SentryError::Transport)?;
+    Ok(Arc::new(OwnTransport { client }))
+}
+
+/// The transport of `serve` (fact B3): see `OwnTransport`. Nothing here reads the environment (fact F4).
+///
+/// # Errors
+///
+/// `Transport` when the HTTP client cannot be built (a host with no CA certificates): the caller logs a warning and
+/// leaves Sentry off (ruling 11).
+pub fn default_transport() -> Result<Arc<dyn TransportFactory>, SentryError> {
+    own_transport(CONNECT_TIMEOUT, REQUEST_TIMEOUT)
+}
+
+/// `default_transport` with other timeouts, so that a test with a server that never answers ends soon.
+///
+/// # Errors
+///
+/// As `default_transport`.
+#[cfg(feature = "test-support")]
+pub fn transport_with_timeouts(connect: Duration, total: Duration) -> Result<Arc<dyn TransportFactory>, SentryError> {
+    own_transport(connect, total)
 }
 
 /// How long the panic hook waits for the transport (ruling 13).
@@ -150,6 +193,9 @@ pub enum SentryError {
     /// A rate that is not in `0.0..=1.0`.
     #[error("sample_rate")]
     SampleRate,
+    /// The HTTP client of the transport cannot be built.
+    #[error("transport")]
+    Transport,
 }
 
 /// True for `localhost`, an IPv4 address in `127.0.0.0/8` and `::1`. No DNS lookup: a name that merely starts with a

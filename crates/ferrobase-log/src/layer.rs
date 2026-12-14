@@ -198,8 +198,13 @@ impl Shared {
 
 impl Delivery {
     /// The hub and the client of the bound Sentry client, for the panic hook. `try_read`: a panic while a thread holds
-    /// the lock for a write finds it taken and sends nothing, instead of waiting on itself (ruling 13).
+    /// the lock for a write finds it taken and sends nothing, instead of waiting on itself (ruling 13). A thread of the
+    /// transport (its consumer would wait on itself) and a thread inside a hand-over (the hub holds its own lock there)
+    /// get none, as in the layer (ruling 18).
     pub(crate) fn live_client(&self) -> Option<(Arc<Hub>, Arc<::sentry::Client>)> {
+        if IN_SENTRY.get() || std::thread::current().name() == Some(TRANSPORT_THREAD) {
+            return None;
+        }
         let guard = match self.shared.sentry.try_read() {
             Ok(guard) => guard,
             Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),

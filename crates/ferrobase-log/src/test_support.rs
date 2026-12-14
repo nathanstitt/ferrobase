@@ -152,6 +152,12 @@ impl SentryServer {
         format!("http://{key}@127.0.0.1:{}/1", self.port)
     }
 
+    /// The port of the server.
+    #[must_use]
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
     /// The body of each request, in order.
     #[must_use]
     pub fn bodies(&self) -> Vec<Vec<u8>> {
