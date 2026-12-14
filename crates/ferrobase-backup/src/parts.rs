@@ -13,7 +13,12 @@ use std::sync::Arc;
 
 /// The first segments that no place may have: the places of the data directory (ruling 12 and 1c section 10), and the
 /// places of the backup and the restore.
-const RESERVED_FIRST_SEGMENTS: [&str; 15] = [
+const RESERVED_FIRST_SEGMENTS: [&str; 20] = [
+    "ota",
+    "reloads",
+    "native",
+    "hermes",
+    "data.sqlite",
     "db",
     "files",
     "build",
