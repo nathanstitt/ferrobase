@@ -31,6 +31,7 @@ pub mod memory;
 pub mod migrate;
 pub mod ota;
 pub mod ota_command;
+pub mod push_command;
 pub mod push_http;
 pub mod push_service;
 pub mod push_settings;
@@ -41,6 +42,7 @@ mod schema;
 pub mod schema_version;
 pub mod serve_settings;
 mod server_code_settings;
+pub mod server_ops;
 mod static_files;
 pub mod store_service;
 #[cfg(feature = "test-support")]
@@ -1474,26 +1476,22 @@ async fn start(
     }
     // The control socket (1c spec 26.2), under the lock and before the HTTP listener: the CLI changes users and settings
     // through it while the server runs.
-    // The ops of the backup service are set before the socket starts: the set of ops is fixed at the start. `dev` and
-    // `test-server` have no backup service.
-    let backup = match settings.harness.is_none() {
-        true => {
-            let service = backup_service::BackupService::open(
-                &settings.backup,
-                data,
-                database.clone(),
-                files.clone(),
-                &auth,
-                auth_inputs.env(),
-                Some(version.clone()),
-            )?;
-            if !auth.set_extra_ops(Arc::new(backup_service::BackupOps(service.clone()))) {
-                bail!("the control ops of the backups could not be set: another part of the server holds the hook of the extra ops");
-            }
-            Some(backup_service::start_schedule(&service, database.clock()))
-        }
+    // The ops of the backup and push services are set before the socket starts: the set of ops is fixed at the start. `dev`
+    // and `test-server` have no backup service.
+    let backup_open = match settings.harness.is_none() {
+        true => Some(backup_service::BackupService::open(
+            &settings.backup,
+            data,
+            database.clone(),
+            files.clone(),
+            &auth,
+            auth_inputs.env(),
+            Some(version.clone()),
+        )?),
         false => None,
     };
+    server_ops::ServerOps { backup: backup_open.clone(), push: Some(push.clone()) }.install(&auth)?;
+    let backup = backup_open.map(|service| backup_service::start_schedule(&service, database.clock()));
     let control = backend::start_control(auth.clone(), data).await?;
 
     let site = Arc::new(static_files::Site::new(site));

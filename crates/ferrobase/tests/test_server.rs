@@ -283,6 +283,29 @@ fn the_push_env_names_are_ignored() {
     server.end_stdin();
 }
 
+/// L5 (plan 1e-7, Task 11): `test-server` has the push ops and no backup ops: `push captured` answers an empty list; the
+/// twin: `backup now` is `unknown_op`.
+#[test]
+fn the_test_server_has_the_push_ops() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let tmp = tempfile::Builder::new().permissions(std::fs::Permissions::from_mode(0o700)).tempdir().unwrap();
+    let harness = harness();
+    let mut server = start_test_server_on(&harness.app, &harness.web, tmp.path());
+    let data = std::fs::read_dir(tmp.path()).unwrap().next().unwrap().unwrap().path();
+    let data = data.to_str().unwrap();
+
+    let captured = ferrobase(&["push", "captured", "--data", data, "--json"]).output().unwrap();
+    assert_eq!(captured.status.code(), Some(0), "{}", String::from_utf8_lossy(&captured.stderr));
+    let document: Value = serde_json::from_slice(&captured.stdout).unwrap();
+    assert_eq!(document, json!({ "transport": "capture", "pushes": [] }));
+
+    let backup = ferrobase(&["backup", "now", "--data", data, "--json"]).output().unwrap();
+    assert_eq!(backup.status.code(), Some(1), "{}", String::from_utf8_lossy(&backup.stdout));
+    let answer: Value = serde_json::from_slice(&backup.stdout).unwrap();
+    assert_eq!(answer["error"]["code"], "unknown_op", "{answer}");
+    server.end_stdin();
+}
+
 /// I1 of the review of Task 18: `test-server` attaches the key of tokens and codes (the master key of its temporary data
 /// directory): a route signs and verifies a token, and issues and redeems a code.
 #[test]

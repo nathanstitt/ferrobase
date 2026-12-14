@@ -99,6 +99,16 @@ impl Control {
     }
 }
 
+/// Sets the push ops on the auth service of `backend` (`dev` has no backup service), then starts its control socket.
+///
+/// # Errors
+///
+/// The hook of the ops is set already, or the socket did not start.
+pub(crate) async fn start_backend_control(backend: &Backend, data: &Path) -> anyhow::Result<Control> {
+    crate::server_ops::ServerOps { backup: None, push: Some(backend.push.clone()) }.install(&backend.auth)?;
+    start_control(backend.auth.clone(), data).await
+}
+
 /// Starts the control socket of `data` for `auth`, and returns when its file is bound with mode 0600.
 ///
 /// # Errors

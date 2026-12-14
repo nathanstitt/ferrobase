@@ -56,8 +56,8 @@ use super::secret::SessionSecret;
 use super::site::DevSite;
 use super::symbolicate::NativeMaps;
 use crate::backend::{
-    AuthInputs, Backend, BackendInputs, Control, STOP_LIMIT, StartFailure, Stop, StopError, schema_pending, start_backend_with,
-    start_control,
+    AuthInputs, Backend, BackendInputs, Control, STOP_LIMIT, StartFailure, Stop, StopError, schema_pending, start_backend_control,
+    start_backend_with,
 };
 #[cfg(feature = "test-support")]
 use crate::test_hooks::NativeHooks;
@@ -1233,7 +1233,7 @@ impl DevSession {
         if let Ok(Some(line)) = backend.auth.setup_token_line() {
             eprintln!("{line}");
         }
-        let control = match start_control(backend.auth.clone(), &data).await {
+        let control = match start_backend_control(&backend, &data).await {
             Ok(control) => control,
             Err(error) => {
                 // No backend may stay with no stop (review 30): it stops in order before the error goes out.
@@ -2253,7 +2253,7 @@ impl DevSession {
         self.trim = Some(begin_trim(&self.threads, &backend.files));
         *self.shared.api.write().await = Some(api_router(&backend, &self.shared.plain_http));
         self.shared.callers.set(Some(&backend.auth));
-        match start_control(backend.auth.clone(), &self.data).await {
+        match start_backend_control(&backend, &self.data).await {
             Ok(control) => self.control = Some(control),
             Err(error) => tracing::warn!(error = %format!("{error:#}"), "the control socket of the new backend did not start"),
         }
