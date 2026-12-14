@@ -230,7 +230,7 @@ pub(crate) fn whole(layers: &Layers, registry: &Registry, key: &str, min: u64, m
     Ok(Some((value, source)))
 }
 
-fn boolean(layers: &Layers, registry: &Registry, key: &str) -> anyhow::Result<Option<(bool, Source)>> {
+pub(crate) fn boolean(layers: &Layers, registry: &Registry, key: &str) -> anyhow::Result<Option<(bool, Source)>> {
     let Some((text, source)) = scalar(layers, registry, key)? else { return Ok(None) };
     match text.as_str() {
         "true" => Ok(Some((true, source))),

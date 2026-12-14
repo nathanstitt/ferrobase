@@ -11,7 +11,9 @@ use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
 
 use crate::database::Database;
-use crate::files::{BlobStream, ByteRange, FileRecord, FileUrlKey, FilesAnswer, FilesOp, LocalBlobs, NewFile, check_name, sniff};
+use crate::files::{
+    BlobStore, BlobStream, ByteRange, FileRecord, FileUrlKey, FilesAnswer, FilesOp, LocalBlobs, NewFile, check_name, sniff,
+};
 use crate::names::{UserId, new_ulid};
 use crate::session::DbError;
 
@@ -58,6 +60,25 @@ pub enum PutError {
     Storage(String),
 }
 
+/// A local copy of the bytes of a blob, for a decode. The temp file goes with the value.
+#[derive(Debug)]
+pub struct SourceCopy {
+    /// The copy, open for reading from its start.
+    pub file: std::fs::File,
+    _temp: crate::files::TempBlob,
+}
+
+/// Why no copy was made.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SourceError {
+    /// The file is larger than the limit (its row says so: no byte was read).
+    TooLarge,
+    /// The blob is not in the store.
+    Missing,
+    /// The store or the disk failed, or the store gave bytes that are not the bytes of the row (the kind of the error only).
+    Store(std::io::ErrorKind),
+}
+
 /// What a trim removed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FilesTrim {
@@ -73,10 +94,23 @@ pub struct FilesTrim {
 /// (the check, the delete and the trash row of a sweep against a new upload of the same hash) comes from `sweeping`:
 /// the sweep marks the hash under the lock, after it saw that no upload holds it, and the guard of a new upload waits
 /// (on a blocking thread) until the mark is gone.
-#[derive(Default)]
 struct PendingSet {
     state: Mutex<PendingState>,
     done: Condvar,
+    /// The count of uploads that had to wait for the mark of a sweep (`Files::mark_waits`).
+    #[cfg(feature = "test-support")]
+    waits: tokio::sync::watch::Sender<u64>,
+}
+
+impl Default for PendingSet {
+    fn default() -> PendingSet {
+        PendingSet {
+            state: Mutex::new(PendingState::default()),
+            done: Condvar::new(),
+            #[cfg(feature = "test-support")]
+            waits: tokio::sync::watch::channel(0).0,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -129,6 +163,11 @@ impl PendingGuard {
     /// Blocks while the sweep works on `hash`: call it on a blocking thread.
     fn new(pending: &Pending, hash: String) -> PendingGuard {
         let mut state = pending.state();
+        #[cfg(feature = "test-support")]
+        if state.sweeping.contains(&hash) {
+            // Counted before the wait, so a test that sees the count knows that the upload is held.
+            pending.waits.send_modify(|count| *count += 1);
+        }
         while state.sweeping.contains(&hash) {
             state = pending.done.wait(state).unwrap_or_else(PoisonError::into_inner);
         }
@@ -153,14 +192,19 @@ impl Drop for PendingGuard {
 /// What the sweep did with one hash.
 enum Step {
     Skipped,
+    /// The delete ended in a time-out or a connect error: the run stops.
+    Unreachable,
     Kept,
     Deleted(bool),
 }
 
-/// The files of one database: the blobs on the disk and the rows in `_files`.
+/// The files of one database: the blobs in a store (the local disk, or another) and the rows in `_files`.
 pub struct Files {
     database: Arc<Database>,
-    blobs: LocalBlobs,
+    /// The local area of the temp files of uploads: under `<root>/tmp`, also when the store is not the local one.
+    temp_area: LocalBlobs,
+    /// The store that holds the blobs.
+    store: Arc<dyn BlobStore>,
     pending: Pending,
     /// Held for a whole sweep: one sweep at a time, so no sweep clears the mark that another needs.
     sweep_lock: tokio::sync::Mutex<()>,
@@ -184,29 +228,33 @@ fn io_error(error: &std::io::Error) -> PutError {
     PutError::Storage(format!("the file store failed ({})", error.kind()))
 }
 
-fn db_failed(what: &str) -> DbError {
-    DbError { code: "storage", message: format!("a {what} task failed"), field: None, reason: None }
+/// Writes the whole blob to `file` and checks it against its row. A body that ends early, runs long or has other bytes is a
+/// store error: a decoder error must only ever be about the bytes of the file, because a failed decode is recorded for good.
+async fn copy_source(stream: &mut BlobStream, mut file: tokio::fs::File, record: &FileRecord) -> Result<(), SourceError> {
+    let store_error = |error: &std::io::Error| SourceError::Store(error.kind());
+    let mut hasher = Sha256::new();
+    let mut count = 0_u64;
+    while let Some(chunk) = stream.next_chunk().await.map_err(|error| store_error(&error))? {
+        count = count.saturating_add(u64::try_from(chunk.len()).unwrap_or(u64::MAX));
+        // The row is within `max_bytes` (the caller checked it), so a body over the row is a store that lies, not a large file.
+        if count > record.size {
+            return Err(SourceError::Store(std::io::ErrorKind::InvalidData));
+        }
+        hasher.update(&chunk);
+        file.write_all(&chunk).await.map_err(|error| store_error(&error))?;
+    }
+    if count != record.size {
+        return Err(SourceError::Store(std::io::ErrorKind::UnexpectedEof));
+    }
+    if data_encoding::HEXLOWER.encode(&hasher.finalize()) != record.hash {
+        return Err(SourceError::Store(std::io::ErrorKind::InvalidData));
+    }
+    file.flush().await.map_err(|error| store_error(&error))?;
+    file.sync_all().await.map_err(|error| store_error(&error))
 }
 
-/// The sweep of one hash that no upload holds and that is marked as swept.
-fn sweep_marked(database: &Database, blobs: &LocalBlobs, hash: String) -> Result<Step, DbError> {
-    let FilesAnswer::InUse(in_use) = database.files(FilesOp::HashInUse { hash: hash.clone() })? else {
-        return Err(db_failed("sweep"));
-    };
-    let step = if in_use {
-        Step::Kept
-    } else {
-        match blobs.delete_blocking(&hash) {
-            Ok(gone) => Step::Deleted(gone),
-            Err(error) => {
-                // The trash row stays, so that the next sweep tries again; one bad blob does not stop the others.
-                tracing::warn!(%hash, kind = ?error.kind(), "a blob cannot be deleted");
-                return Ok(Step::Skipped);
-            }
-        }
-    };
-    database.files(FilesOp::TrashDone { hash })?;
-    Ok(step)
+fn db_failed(what: &str) -> DbError {
+    DbError { code: "storage", message: format!("a {what} task failed"), field: None, reason: None }
 }
 
 impl Files {
@@ -221,12 +269,13 @@ impl Files {
         limits: FileLimits,
         origin: String,
     ) -> std::io::Result<Files> {
-        let blobs = LocalBlobs::at(root)?;
+        let temp_area = LocalBlobs::at(root)?;
         // No upload of this service runs yet, so the files of `tmp` are the leftovers of a crash.
-        blobs.clean_tmp()?;
+        temp_area.clean_tmp()?;
         Ok(Files {
             database,
-            blobs,
+            store: Arc::new(temp_area.clone()),
+            temp_area,
             pending: Pending::default(),
             sweep_lock: tokio::sync::Mutex::new(()),
             key,
@@ -235,6 +284,33 @@ impl Files {
             bound_origin: std::sync::OnceLock::new(),
             upload_slots: Arc::new(tokio::sync::Semaphore::new(DEFAULT_UPLOAD_SLOTS)),
         })
+    }
+
+    /// The service with `store` for the blobs (the default is the `LocalBlobs` of `root`). Call it before the service is shared.
+    #[must_use]
+    pub fn with_store(mut self, store: Arc<dyn BlobStore>) -> Files {
+        self.store = store;
+        self
+    }
+
+    /// The store of the blobs.
+    #[must_use]
+    pub fn store(&self) -> &Arc<dyn BlobStore> {
+        &self.store
+    }
+
+    /// The local area of temp files (`<root>/tmp`), also with an S3 store.
+    #[must_use]
+    pub fn temp_area(&self) -> &LocalBlobs {
+        &self.temp_area
+    }
+
+    /// The count of uploads that had to wait for the mark of a sweep (`PendingGuard::new` found the hash in `sweeping`),
+    /// counted before the wait.
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn mark_waits(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.pending.waits.subscribe()
     }
 
     /// The service with `count` uploads at one time in the process (`files.uploads`). Call it before the service is shared.
@@ -252,7 +328,7 @@ impl Files {
     }
 
     /// Runs a database op on a blocking thread.
-    async fn run(&self, op: FilesOp) -> Result<FilesAnswer, DbError> {
+    pub(super) async fn run(&self, op: FilesOp) -> Result<FilesAnswer, DbError> {
         let database = self.database.clone();
         tokio::task::spawn_blocking(move || database.files(op)).await.map_err(|_| db_failed("database"))?
     }
@@ -267,9 +343,9 @@ impl Files {
         body: tokio::sync::mpsc::Receiver<Result<bytes::Bytes, std::io::Error>>,
     ) -> Result<FileRecord, PutError> {
         check_name(put.name).map_err(PutError::Invalid)?;
-        let (temp, file) = self.blobs.temp().await.map_err(|error| io_error(&error))?;
+        let (temp, file) = self.temp_area.temp().await.map_err(|error| io_error(&error))?;
         let mut slot = Some(temp);
-        let result = self.store(put, body, file, &mut slot).await;
+        let result = self.store_upload(put, body, file, &mut slot).await;
         if let Some(temp) = slot {
             // An error path: delete the temp file on a blocking thread before the answer. A cancelled future uses the drop.
             temp.discard().await;
@@ -291,7 +367,7 @@ impl Files {
         .map_err(|_| db_failed("database"))?
     }
 
-    async fn store(
+    async fn store_upload(
         &self,
         put: PutFile<'_>,
         mut body: tokio::sync::mpsc::Receiver<Result<bytes::Bytes, std::io::Error>>,
@@ -320,7 +396,7 @@ impl Files {
 
         let _pending = self.start_hash(hash.clone()).await.map_err(|error| storage_error(&error))?;
         let Some(temp) = slot.take() else { return Err(PutError::Storage("the file store lost the temp file".to_string())) };
-        self.blobs.put(&hash, temp).await.map_err(|error| io_error(&error))?;
+        self.store.put(&hash, temp).await.map_err(|error| io_error(&error))?;
         let now = u64::try_from(self.now_ms()).unwrap_or(0);
         let mut random = [0_u8; 10];
         getrandom::fill(&mut random).map_err(|_| PutError::Storage("the file store has no random bytes".to_string()))?;
@@ -354,7 +430,7 @@ impl Files {
     /// # Errors
     /// The blob cannot be opened.
     pub async fn open_blob(&self, record: &FileRecord, range: Option<ByteRange>) -> std::io::Result<BlobStream> {
-        self.blobs.open(&record.hash, range).await
+        self.store.open(&record.hash, range).await
     }
 
     /// Deletes the row of an unattached file; its blob goes at the next sweep.
@@ -366,6 +442,8 @@ impl Files {
     }
 
     /// Deletes each blob in the trash that no row names and no upload in flight needs. Gives the count of blobs deleted.
+    /// A delete that ends in a time-out or a connect error stops the run: the store does not answer, so each other delete
+    /// would wait for its own limit. The trash rows stay for the next sweep.
     ///
     /// # Errors
     /// The database failed. A blob that cannot be deleted is logged and skipped; the next sweep tries it again.
@@ -386,6 +464,13 @@ impl Files {
                     Step::Skipped => {
                         skipped.insert(hash);
                     }
+                    Step::Unreachable => {
+                        tracing::warn!(
+                            event = "files_sweep_stopped",
+                            "files_sweep_stopped: the store did not answer; the trash stays for the next sweep"
+                        );
+                        return Ok(deleted);
+                    }
                     Step::Kept | Step::Deleted(false) => {}
                     Step::Deleted(true) => deleted += 1,
                 }
@@ -393,21 +478,34 @@ impl Files {
         }
     }
 
-    /// One hash of the trash. The sweep marks the hash while the check, the delete and the trash row run, and the guard
-    /// of a new upload of the hash waits for the mark (see [`PendingSet`]); no lock is held across the database call.
+    /// One hash of the trash. The sweep marks the hash while the check, the delete of the store and the trash row run (the
+    /// mark spans the await of the delete), and the guard of a new upload of the hash waits for the mark on its blocking
+    /// thread (see [`PendingSet`]); no lock is held across an await. The mark is cleared at the end, also at a cancel.
     async fn sweep_one(&self, hash: String) -> Result<Step, DbError> {
-        let database = self.database.clone();
-        let blobs = self.blobs.clone();
-        let pending = self.pending.clone();
-        tokio::task::spawn_blocking(move || {
-            if !pending.start_sweep(&hash) {
-                return Ok(Step::Skipped);
+        // A short `std` lock that only updates a map: fine on a worker.
+        if !self.pending.start_sweep(&hash) {
+            return Ok(Step::Skipped);
+        }
+        let _mark = SweepMark { pending: self.pending.clone(), hash: hash.clone() };
+        let FilesAnswer::InUse(in_use) = self.run(FilesOp::HashInUse { hash: hash.clone() }).await? else {
+            return Err(db_failed("sweep"));
+        };
+        let step = if in_use {
+            Step::Kept
+        } else {
+            match self.store.delete(&hash).await {
+                Ok(gone) => Step::Deleted(gone),
+                Err(error) => {
+                    // The trash row stays, so that the next sweep tries again; one bad blob does not stop the others,
+                    // but a store that does not answer stops the run.
+                    tracing::warn!(%hash, kind = ?error.kind(), "a blob cannot be deleted");
+                    let unreachable = matches!(error.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::ConnectionRefused);
+                    return Ok(if unreachable { Step::Unreachable } else { Step::Skipped });
+                }
             }
-            let _mark = SweepMark { pending, hash: hash.clone() };
-            sweep_marked(&database, &blobs, hash)
-        })
-        .await
-        .map_err(|_| db_failed("sweep"))?
+        };
+        self.run(FilesOp::TrashDone { hash }).await?;
+        Ok(step)
     }
 
     /// Deletes each unattached file that is older than the limit, then sweeps the trash.
@@ -420,6 +518,107 @@ impl Files {
         let FilesAnswer::Trimmed(rows) = self.run(FilesOp::Trim { before }).await? else { return Err(db_failed("trim")) };
         let blobs = self.sweep().await?;
         Ok(FilesTrim { rows, blobs })
+    }
+
+    /// The thumbnail of `hash` at `size` (`FilesOp::ThumbGet`, on a blocking thread): its hash and length.
+    ///
+    /// # Errors
+    /// The database failed.
+    pub async fn thumb(&self, hash: &str, size: &str) -> Result<Option<Option<(String, u64)>>, DbError> {
+        match self.run(FilesOp::ThumbGet { hash: hash.to_string(), size: size.to_string() }).await? {
+            FilesAnswer::Thumb(answer) => Ok(answer),
+            _ => Err(db_failed("thumbnail")),
+        }
+    }
+
+    /// Stores `webp` as a blob and records it as the thumbnail of `hash` at `size`. Gives the hash and the length of the
+    /// recorded thumbnail, or `None` when no file row names `hash` any longer (the blob then goes at the next sweep).
+    ///
+    /// # Errors
+    /// `PutError::Storage` when the disk, the store or the database failed.
+    pub async fn put_thumb(&self, hash: &str, size: &str, webp: Vec<u8>) -> Result<Option<(String, u64)>, PutError> {
+        let (temp, file) = self.temp_area.temp().await.map_err(|error| io_error(&error))?;
+        let mut slot = Some(temp);
+        let result = self.store_thumb(hash, size, &webp, file, &mut slot).await;
+        if let Some(temp) = slot {
+            // An error path: delete the temp file on a blocking thread before the answer. A cancelled future uses the drop.
+            temp.discard().await;
+        }
+        result
+    }
+
+    async fn store_thumb(
+        &self,
+        hash: &str,
+        size: &str,
+        webp: &[u8],
+        mut file: tokio::fs::File,
+        slot: &mut Option<crate::files::TempBlob>,
+    ) -> Result<Option<(String, u64)>, PutError> {
+        file.write_all(webp).await.map_err(|error| io_error(&error))?;
+        file.flush().await.map_err(|error| io_error(&error))?;
+        file.sync_all().await.map_err(|error| io_error(&error))?;
+        drop(file);
+        let thumb_hash = data_encoding::HEXLOWER.encode(&Sha256::digest(webp));
+        let length = u64::try_from(webp.len()).unwrap_or(u64::MAX);
+
+        // The hash is pending from before the put to after the row: `HashInUse` sees written rows only, so without the guard
+        // a sweep could delete the blob in between.
+        let _pending = self.start_hash(thumb_hash.clone()).await.map_err(|error| storage_error(&error))?;
+        let Some(temp) = slot.take() else { return Err(PutError::Storage("the file store lost the temp file".to_string())) };
+        self.store.put(&thumb_hash, temp).await.map_err(|error| io_error(&error))?;
+        let done = FilesOp::ThumbDone { hash: hash.to_string(), size: size.to_string(), thumb: Some((thumb_hash, length)) };
+        match self.run(done).await.map_err(|error| storage_error(&error))? {
+            FilesAnswer::ThumbStored(false) => Ok(None),
+            // A row exists: it can be the row of a request that recorded first, so the row says what is stored.
+            // A recorded failure gives `None`.
+            FilesAnswer::ThumbStored(true) => Ok(self.thumb(hash, size).await.map_err(|error| storage_error(&error))?.flatten()),
+            _ => Err(PutError::Storage("the file store gave a wrong answer".to_string())),
+        }
+    }
+
+    /// Records a failed decode of `hash` at `size`.
+    ///
+    /// # Errors
+    /// The database failed.
+    pub async fn thumb_failed(&self, hash: &str, size: &str) -> Result<(), DbError> {
+        let done = FilesOp::ThumbDone { hash: hash.to_string(), size: size.to_string(), thumb: None };
+        match self.run(done).await? {
+            FilesAnswer::ThumbStored(_) => Ok(()),
+            _ => Err(db_failed("thumbnail")),
+        }
+    }
+
+    /// Copies the bytes of the file to a temp file of the local area, at most `max_bytes` (checked against the row first).
+    ///
+    /// # Errors
+    /// `SourceError`.
+    pub async fn source_copy(&self, record: &FileRecord, max_bytes: u64) -> Result<SourceCopy, SourceError> {
+        if record.size > max_bytes {
+            return Err(SourceError::TooLarge);
+        }
+        let mut stream = self.store.open(&record.hash, None).await.map_err(|error| match error.kind() {
+            std::io::ErrorKind::NotFound => SourceError::Missing,
+            kind => SourceError::Store(kind),
+        })?;
+        let (temp, file) = self.temp_area.temp().await.map_err(|error| SourceError::Store(error.kind()))?;
+        let copied = copy_source(&mut stream, file, record).await;
+        let Some(path) = temp.path().map(Path::to_path_buf) else {
+            // The temp file always has its path here: an internal fault, not a missing blob.
+            return Err(SourceError::Store(std::io::ErrorKind::Other));
+        };
+        let reopened = match copied {
+            // The copy is read again from the path: the file that was written is not the file that the decoder reads.
+            Ok(()) => tokio::fs::File::open(&path).await.map_err(|error| SourceError::Store(error.kind())),
+            Err(error) => Err(error),
+        };
+        match reopened {
+            Ok(file) => Ok(SourceCopy { file: file.into_std().await, _temp: temp }),
+            Err(error) => {
+                temp.discard().await;
+                Err(error)
+            }
+        }
     }
 
     /// The limits of the service.
@@ -517,12 +716,12 @@ mod tests {
 
         let guard = files.start_hash(record.hash.clone()).await.unwrap();
         assert_eq!(files.sweep().await.unwrap(), 0);
-        assert!(files.blobs.exists(&record.hash).await.unwrap());
+        assert!(files.store().exists(&record.hash).await.unwrap());
         let FilesAnswer::Hashes(trash) = files.run(FilesOp::TrashPage { limit: 10 }).await.unwrap() else { panic!("no hashes") };
         assert_eq!(trash, vec![record.hash.clone()]);
 
         drop(guard);
         assert_eq!(files.sweep().await.unwrap(), 1);
-        assert!(!files.blobs.exists(&record.hash).await.unwrap());
+        assert!(!files.store().exists(&record.hash).await.unwrap());
     }
 }

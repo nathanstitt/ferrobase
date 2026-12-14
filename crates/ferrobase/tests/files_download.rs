@@ -366,8 +366,10 @@ async fn a_record_that_stops_the_read_hides_the_file() {
     assert_eq!(get(&scene, Some(&b), &id).await.0, 200);
 }
 
+/// A HEAD is answered from the row (no open of the blob, on each store): a blob that is gone under its row is a fault
+/// that only a GET sees.
 #[tokio::test]
-async fn head_and_get_agree_on_a_missing_blob() {
+async fn a_head_does_not_open_the_blob() {
     let (scene, (_, a), _) = start().await;
     let id = upload_id(&scene, &a, "m.txt", "text/plain", b"gone").await;
     let hash = scene.files.get(&id).unwrap().unwrap().hash;
@@ -375,8 +377,9 @@ async fn head_and_get_agree_on_a_missing_blob() {
     assert_eq!(fetch(&scene, "HEAD", Some(&a), &path, &[]).await.0, 200);
     let blobs = ferrobase_data::files::LocalBlobs::at(&scene.auth.data_dir().join("files")).unwrap();
     std::fs::remove_file(blobs.path_of(&hash).unwrap()).unwrap();
-    let (head, _, _) = fetch(&scene, "HEAD", Some(&a), &path, &[]).await;
+    let (head, headers, _) = fetch(&scene, "HEAD", Some(&a), &path, &[]).await;
+    assert_eq!((head, header(&headers, "content-length")), (200, Some("4")));
     let (get_status, _, body) = get(&scene, Some(&a), &id).await;
-    assert_eq!((head, get_status), (500, 500));
+    assert_eq!(get_status, 500);
     assert_eq!(code(&json_of(&body)), "server_error");
 }

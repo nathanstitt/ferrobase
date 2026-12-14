@@ -471,7 +471,9 @@ const ENTRIES: &[(&str, Bound)] = &[
     ("database::Database::kv", Bound::Unruled("the `_kv` table of the server only: no row of a collection")),
     (
         "database::Database::files",
-        Bound::Unruled("the `_files`, `_file_refs` and `_file_trash` tables of the server only: no row of a collection"),
+        Bound::Unruled(
+            "the `_files`, `_file_refs`, `_file_trash`, `_file_thumbs` and `_file_store` tables of the server only: no row of a collection",
+        ),
     ),
     ("database::Database::cron_rows", Bound::Unruled("reads the cron table of the server only: no row of a collection")),
     ("database::Database::cron_sync", Bound::Unruled("writes the cron table of the server only: no row of a collection")),

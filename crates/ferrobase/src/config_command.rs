@@ -525,6 +525,12 @@ fn default_of(key: &str, defaults: &Defaults) -> (Value, bool) {
         "files.unattachedHours" => plain(json!(files.unattached_hours)),
         "files.uploads" => plain(json!(files.uploads)),
         "files.uploadsPerUser" => plain(json!(files.uploads_per_user)),
+        "files.store" => plain(json!("local")),
+        "files.s3.region" => plain(json!("us-east-1")),
+        "files.s3.prefix" => plain(json!("")),
+        "files.s3.pathStyle" => plain(json!(false)),
+        "files.s3.redirect" => plain(json!(true)),
+        "files.s3.endpoint" | "files.s3.bucket" | "files.s3.accessKeyId" => plain(Value::Null),
         "mail.transport" => plain(json!(match mail.transport {
             MailTransport::Capture => "capture",
             MailTransport::Smtp => "smtp",

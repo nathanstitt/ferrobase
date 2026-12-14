@@ -13,6 +13,7 @@ pub mod core_package;
 pub mod data_command;
 pub mod dev;
 pub mod file_settings;
+pub mod files_command;
 pub mod files_http;
 pub mod fingerprint_command;
 pub mod hermesc;
@@ -34,11 +35,13 @@ pub mod schema_version;
 pub mod serve_settings;
 mod server_code_settings;
 mod static_files;
+pub mod store_service;
 #[cfg(feature = "test-support")]
 pub mod test_hooks;
 #[cfg(feature = "test-support")]
 pub mod test_log;
 pub mod test_server;
+pub mod thumbs_http;
 pub mod types_command;
 
 use std::{
@@ -1027,15 +1030,19 @@ where
         Arc::new(ferrobase_data::SystemClock),
     )));
     // The rule of plain HTTP is that of `/api/auth` in `serve` (`PlainHttpPeers::Any`), the default of the service.
-    let file_routes = files_http::router(Arc::new(files_http::FileService::new(
-        Box::new({
-            let files = files.clone();
-            move || Some(files.clone())
-        }),
-        Arc::new(routes_http::AuthRouteCaller::of(&mail)),
-        &file_settings,
-        files_clock.clone(),
-    )));
+    let redirect = matches!(file_settings.store, file_settings::StoreChoice::S3(ref keys) if keys.redirect);
+    let file_routes = files_http::router(Arc::new(
+        files_http::FileService::new(
+            Box::new({
+                let files = files.clone();
+                move || Some(files.clone())
+            }),
+            Arc::new(routes_http::AuthRouteCaller::of(&mail)),
+            &file_settings,
+            files_clock.clone(),
+        )
+        .with_redirect(redirect),
+    ));
     // Ended at the stop below, before the database closes; dropped (aborted) at each other exit of this function.
     let trim = files_http::TrimGuard::new(files_http::start_trim(&files, files_clock));
     let routes = routes.merge(file_routes);
@@ -1357,6 +1364,12 @@ async fn start(
     // signal drop the lock while its thread still migrates.
     let backend::Backend { hub, database, pool, jobs, cron, schema_version: version, ledger, seq, auth, files, mail: mailer } =
         backend::finish_backend(opened, &inputs, &auth_inputs, &settings.files, &settings.mail).map_err(StartFailure::into_error)?;
+    if settings.files.s3_keys_unused {
+        tracing::warn!(
+            event = "files_s3_keys_unused",
+            "files_s3_keys_unused: a files.s3.* key is set and files.store is local; the key has no effect"
+        );
+    }
     // Synchronous, as the steps above: the start holds the lock of the data directory.
     mail_service::warn_at_start(&settings.mail, &public_host, &auth);
     // The DSN is a secret: it is read when the auth service is open. Synchronous, as the steps above.

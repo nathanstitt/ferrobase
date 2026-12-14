@@ -1917,7 +1917,7 @@ Limits that an app can see:
 
 ## Files
 
-A field of the type `file` holds the id of an uploaded file, or null. The server keeps the bytes on the local disk, in `<data>/files/`. It gives the bytes back with the read rules of the record that holds the file.
+A field of the type `file` holds the id of an uploaded file, or null. The server keeps the bytes on the local disk, in `<data>/files/`, or in an S3 bucket (see "The S3 store"). It gives the bytes back with the read rules of the record that holds the file.
 
 ```ts
 import { collection, file, text } from '@ferrobase/client/schema'
@@ -1936,7 +1936,7 @@ Options of `file()`: `required`, `unique`, `public`, `maxBytes`, `types` and `th
 - `public: true`: a file of this field has a URL with no signature. Anyone who knows the URL can read the file.
 - `maxBytes`: the largest file that the field takes. With no value, only `files.maxUploadMb` limits it.
 - `types`: the types that the field takes. Each entry is a lower-case `type/subtype` or `type/*`. With no value, each type is accepted.
-- `thumbs`: sizes `<w>x<h>`. The server keeps them and makes no thumbnail yet (part 1e-5).
+- `thumbs`: the sizes of the thumbnails of the field, `<w>x<h>` (see "Thumbnails"). At most 4 sizes, each side at most 2048.
 
 A `file` field has no default. It cannot be a key field, cannot be expanded and cannot be searched. A list of files is a relation to a collection that has a `file` field.
 
@@ -1986,7 +1986,7 @@ Each download has:
 
 ### The keys `files.*`
 
-Each key is a deployment value (see "Configuration"). A key has no flag. Each value is a whole number in its range, or `serve` refuses to start. `ferrobase dev` uses the defaults.
+Each key is a deployment value (see "Configuration"). A key has no flag. Each value is in its range, or `serve` refuses to start. `ferrobase dev` uses the defaults, and always uses the local store. The env names are `FERROBASE_FILES_` and the key in capitals: `FERROBASE_FILES_STORE`, `FERROBASE_FILES_S3_ENDPOINT`, `FERROBASE_FILES_S3_REGION`, `FERROBASE_FILES_S3_BUCKET`, `FERROBASE_FILES_S3_PREFIX`, `FERROBASE_FILES_S3_PATH_STYLE`, `FERROBASE_FILES_S3_ACCESS_KEY_ID`, `FERROBASE_FILES_S3_SECRET_ACCESS_KEY` and `FERROBASE_FILES_S3_REDIRECT`. With `files.store = local`, a set `files.s3.*` key gives one `warn` line, `files_s3_keys_unused`.
 
 | Key | Default | Range | Meaning |
 |---|---|---|---|
@@ -1995,10 +1995,122 @@ Each key is a deployment value (see "Configuration"). A key has no flag. Each va
 | `files.unattachedHours` | 24 | 1 to 8 760 | How long a file that no record holds is kept |
 | `files.uploads` | 64 | 1 to 4 096 | Uploads at one time in the server, the uploads of server code included |
 | `files.uploadsPerUser` | the smaller of 8 and `files.uploads` | 1 to `files.uploads` | Uploads at one time for one user |
+| `files.store` | `local` | `local` or `s3` | The store that holds the blobs (see "The S3 store") |
+| `files.s3.endpoint` | none | a URL | The S3 service. Required for `s3`. It is `https`, or `http` for a loopback host only (`localhost`, `127.0.0.0/8`, `::1`). It has no user name, password, query or fragment |
+| `files.s3.region` | `us-east-1` | 1 to 32 characters of `a-z`, `0-9`, `-` | The signing region |
+| `files.s3.bucket` | none | 3 to 63 characters | The bucket. Required for `s3`. See the bucket rules below |
+| `files.s3.prefix` | empty | at most 256 bytes | The path in the bucket. See the prefix rules below |
+| `files.s3.pathStyle` | `false` | `true` or `false` | Put the bucket in the path of the URL, not in the host name. An IP endpoint needs `true` |
+| `files.s3.accessKeyId` | none | 1 to 128 characters of `A-Z a-z 0-9 _ + = / . -` | The access key. Required for `s3` |
+| `files.s3.secretAccessKey` | none | a secret | The secret key. It comes from the env, `.env` or `config secret` (see "Configuration") |
+| `files.s3.redirect` | `true` | `true` or `false` | A download is a 302 to a presigned URL of the bucket. With `false`, the server sends the bytes |
 
 ### The trim
 
 Once each hour the server deletes each file that no record holds and that is older than `files.unattachedHours`. It then deletes each blob that no row names. At the start, after the migrations, the server also checks each reference: a reference whose record no longer holds the file goes with its file. A reference whose collection or field is no longer a `file` field stays, and the server logs a warning that names the collection and the field: the migration of a rename or a drop carries its files (see Decisions). The `public` mark of a file follows its field, so a migration that makes a field private makes its files private at the next start. The server then sweeps the blobs. One sweep runs at a time.
+
+### The S3 store
+
+With `files.store = s3`, the blobs are objects in an S3 bucket, not files on the disk. Uploads still go to a temp file in `<data>/files/tmp` first. A bucket of any S3 service works (a service that signs with SigV4).
+
+```toml
+# <data>/ferrobase.toml
+[files]
+store = "s3"
+
+[files.s3]
+endpoint = "https://s3.eu-west-1.amazonaws.com"
+region = "eu-west-1"
+bucket = "app-files"
+prefix = "prod"
+accessKeyId = "AKIAEXAMPLE"
+```
+
+The secret key is not in the file. Store it, or set the env `FERROBASE_FILES_S3_SECRET_ACCESS_KEY`:
+
+```bash
+printf '%s\n' "$SECRET" | ferrobase config secret set files.s3.secretAccessKey --value-stdin --data /var/lib/ferrobase --public-url https://app.example
+```
+
+A new value of the secret works at the next request, with no restart. With `files.store = s3` and no secret, `serve` refuses to start and names the key.
+
+**The rules of the keys.** A bad value stops the start with the key, its source and the rule, and never shows the value.
+
+- `files.s3.bucket`: 3 to 63 characters of `a-z`, `0-9`, `.` and `-`, and it starts and ends with a letter or a digit. It has no `..`. It is not shaped like an IP address. A name with a `.` needs `files.s3.pathStyle = true`, because a dotted name does not match the TLS certificate of a host name in front of it.
+- `files.s3.prefix`: empty, or one or more segments of `A-Z a-z 0-9 . _ -` (not `.` or `..`) joined by `/`. It has no `/` at its start or its end.
+- `files.s3.endpoint`: `https`, or `http` for a loopback host only. A key with a user name, password, query or fragment is refused.
+
+**The key of a blob.** The object key is `<prefix>/sha256/<first 2 characters of the hash>/<next 2>/<hash>`, with no `<prefix>/` when the prefix is empty. A thumbnail is a blob with the same layout. The bucket holds only these keys under the prefix. Do not change the layout of a bucket that holds files.
+
+**The policy of the key.** The access key needs these actions on the objects of the bucket (and the prefix): `s3:GetObject`, `s3:PutObject`, `s3:DeleteObject` and `s3:AbortMultipartUpload`. It also needs `s3:ListBucket` on the bucket itself. Without `s3:ListBucket`, S3 answers 403, not 404, for a HEAD of a key that does not exist, and `ferrobase files migrate-store --to s3` fails.
+
+**Uploads.** Each upload sends its bytes, also when the bucket already has an object with the same hash. A delete of the sweep that ended in a time-out can still be done by S3 later, so an object that exists now is no proof that it stays.
+
+**Multipart uploads.** A blob of at most 16 MiB is one PUT. A larger blob goes as a multipart upload with parts of 16 MiB, one after the other. A part that fails aborts the upload. A crash of the server in the middle of an upload leaves its parts in the bucket, and they cost storage. Add a lifecycle rule to the bucket that aborts incomplete multipart uploads (`AbortIncompleteMultipartUpload`, for example after 7 days).
+
+**The store check at the start.** The database records which store holds the blobs (the private table `_file_store`: `local`, or `s3 <endpoint> <bucket> <prefix>`). `serve` compares it with the keys. A new deployment (no blob yet) takes the configured store. In each other case, a different store stops the start with a message that names both stores, because a change of the keys without a copy would lose each file. Use `ferrobase files migrate-store` (see below). The region, the path style and the credentials are not part of the identity.
+
+Then the server sends one HEAD of the bucket:
+
+- 400 to 499 (except 408 and 429), a 3xx, 405 or 409, or an answer that is not S3: the start stops with `files_store_refused`. The message names the status, the bucket and the keys to check, and never a secret. A bucket that is not set up right must not look healthy.
+- A 5xx, a time-out or a connect error: one `warn` line, `files_store_unreachable`. The server starts, and the sweep of blobs at the start is skipped (the hourly trim runs it later). The first upload after an outage fails until S3 answers.
+
+When the probe passes, the server sweeps the trash at the start. This sweep stops at the first delete that ends in a time-out or a connect error, and it also stops after 30 s in all. The hourly sweep stops in the same way at the first time-out or connect error, and the next hour tries again. A stopped sweep keeps its trash rows.
+
+**Time limits.** Each request to S3 has a time limit that the server enforces: 30 s for the status line, 120 s for a PUT of a blob or a part, 5 minutes for the complete of a multipart upload, and 30 s between two chunks of a download. A download that gets fewer than 16 KiB for each second of waiting, after 60 s, ends. The server sends 16 requests at one time and keeps 64 download streams open at one time. A request past the 64 gets `503 server_busy` with `Retry-After: 1`. The client of the server reads for at most 150 s with no answer, and connects for at most 10 s. It uses no proxy variable and follows no redirect.
+
+**The redirect.** With `files.s3.redirect = true` (the default), a `GET` of a file or of a thumbnail is `302 Found` after the access check and after the `If-None-Match` check. `Location` is a presigned GET URL of the bucket. It lives for at most 300 s, or less when the signed URL of the file ends sooner. The answer has no body and has `Cache-Control: no-store`, `Referrer-Policy: no-referrer` and `X-Content-Type-Options: nosniff`. The presigned URL sets the type, the `Content-Disposition` and `Cache-Control: private, max-age=<life>` of the download. A caller that cannot read the file gets the same 404 or 403 as for a local file, with no `Location`.
+
+A `HEAD` is never a 302, because the presigned URL is signed for a `GET` only. The server answers a `HEAD` from the row of the file (or of the thumbnail), with the access check and the headers of a `GET`, and sends no request to S3. This is true on each store and with the redirect on or off.
+
+The answer of S3 cannot carry `Content-Security-Policy: sandbox`. An HTML file would run with the origin of the bucket. So the bucket origin must not be the origin of the app: `serve` refuses to start when they are equal. A bucket on a subdomain of the app (`files.app.example`) passes this check, but it is the same site, and it can set cookies for the parent domain. Use a different registrable domain. Also, `text/plain` is an `attachment` on the redirect path, because S3 cannot add `nosniff` to the answer. Its download does not show inline.
+
+With `files.s3.redirect = false`, the server reads the bytes from S3 and sends them with all the headers of a local download (the sandbox policy, ranges, `ETag`). A range is a GET with a `Range` header, and S3 must answer 206.
+
+**`ferrobase files migrate-store`.** The command copies the blobs to the other store and then records the new store.
+
+```bash
+ferrobase files migrate-store --to s3 --data /var/lib/ferrobase --public-url https://app.example
+# copied 1204, present 0; the blobs are now in s3 https://s3.eu-west-1.amazonaws.com app-files prod
+# set files.store = s3 before the next start
+```
+
+Flags: `--to <local|s3>`, `--data`, `--config`, `--env-file`, `--public-url`, `--app` and `--json`. The command reads the keys as `serve` does, so the `files.s3.*` keys must be set (also to move back to `local`, to name the S3 store).
+
+- It runs only with no server. When a server runs on the data directory, the command stops with `server_running` and copies nothing. It holds the lock of the data directory until it ends.
+- It copies each blob of a file and each thumbnail blob, one at a time, in hash order. A blob that the target has is read back and checked, and skipped. Each other blob is read from the source, hashed, written to the target and read back. This doubles the transfer on S3. A blob whose hash differs stops the command with `blob_corrupt`.
+- After the last blob, one transaction records the target store. A failure stops the command with exit 1 and leaves the record as it was. Run the command again to copy the rest.
+- It never deletes a blob in either store. The old store stays whole. Remove it by hand when you are sure.
+- The blobs that wait in the trash (files that no record holds) are not copied. They stay in the old store. A move back to a store that still holds old blobs keeps the stale blobs of that store.
+- A thumbnail row whose blob is missing in the source is dropped, and the server makes the thumbnail again at the next request. A file blob that is missing stops the command.
+- To move to a different bucket, copy through the local store: `--to local`, then change the keys, then `--to s3`.
+
+### Thumbnails
+
+A `file` field with `thumbs` serves thumbnails of its files:
+
+```ts
+cover: file({ types: ['image/*'], thumbs: ['200x200', '800x0'] })
+```
+
+A size is `<w>x<h>`. At most 4 sizes, each side at most 2048. A side of 0 keeps the ratio.
+
+`GET /api/files/<id>/thumb/<size>` (and `HEAD`) gives the thumbnail. It has the access of the download: a bearer with the read rules, a signed URL, or a public field. The signed URL of a file also opens its thumbnails: put `/thumb/<size>` before the query of the URL (`<origin>/api/files/<id>/thumb/200x200?exp=<ms>&sig=<mac>`). `<size>` must be the same text as an entry of `thumbs`. For each other size, an unattached file or a field with no `thumbs`, the answer is `404 not_found`.
+
+The server makes the thumbnail at the first request, keeps it as a blob (in the same store), and records it in the private table `_file_thumbs`. The next request reads the blob. Two files with the same bytes share their thumbnails. The thumbnail has `Content-Type: image/webp`, `ETag` and `Content-Disposition: inline; filename="thumb.webp"`. With S3 and the redirect, a `GET` is the 302 above. A `HEAD` is answered from the row of the thumbnail; when the thumbnail is not made yet, the `HEAD` makes it first.
+
+**The geometry.** A size with two sides is a box: the server scales the image so that it covers the box and crops the center. A size with one side 0 scales to the other side. A thumbnail is never larger than the source: the server does not scale up. The EXIF orientation applies. An animated GIF or WebP gives its first frame. The output is lossless WebP (the encoder has no lossy mode), so a thumbnail of a photo is larger than a JPEG of the same size. The server reads JPEG, PNG, GIF and WebP. A file of another type (HEIC, for example) gets no thumbnail.
+
+**The limits.** The source is at most 64 MiB. The image is at most 50 megapixels, and the decoder uses at most 256 MiB. A large progressive or CMYK JPEG needs more memory than the other types, so such a JPEG can be refused even when it is under 50 megapixels. At most 2 decodes run at one time, each on its own thread. The server copies the source before a request gets its decode turn, so a slow store does not hold a decode. At most 4 source copies exist at one time (each is a temp file of at most 64 MiB, so at most 256 MiB of temp disk). A copy stays until its decode ends. At most 64 requests make or wait for a thumbnail at one time: a request counts from its first wait until the store of the WebP. A request whose wait and copy of the source take 30 s, and each request past the 64, gets `503 server_busy` with `Retry-After: 1`.
+
+**The errors.**
+
+| Answer | Code | When |
+|---|---|---|
+| 415 | `thumb_unsupported` | The file cannot decode: it is not an image of its type, it is cut, a limit above is passed, or the decoder failed (a panic of the decoder too). The server records this for the blob, and does not decode it again. A later fix of the decoder does not change this: the row stays until an operator clears it. A type that the server cannot decode gets the 415 with no record |
+| 404 | `not_found` | The caller cannot read the file, or the size is not one of the field |
+| 503 | `server_busy` | See "The limits" |
+| 500 | | The store or the disk failed. The server does not record this |
 
 ### Files in server code
 
@@ -2523,6 +2635,11 @@ A long read can keep the WAL file growing. The flag `--wal-ceiling-mb` (256 by d
 | No `hello` | 10 s after the socket opens | Close 4000 (`no_hello`) |
 | Slow client | 1024 commits that it did not read; while one of its `sub` frames waits for the server, 8192 | Close 1013 (`fell_behind`) |
 | Frames while a `sub` waits | 200 frames wait in order; a `ping` gets its `pong` at once | Past 200, the server stops reading the socket until the `sub` is answered |
+| Requests to S3 at one time | 16 | A request waits for a place, and the wait counts in its time limit |
+| Open downloads from S3 | 64 | `503 server_busy` with `Retry-After: 1` (see "The S3 store") |
+| Time of one S3 request | 30 s to the status line; 120 s for a PUT of a blob or a part; 5 minutes for the complete of a multipart upload; 30 s between two chunks of a download; 16 KiB for each second of waiting, after 60 s | The request ends with an error (an upload fails, a download stops) |
+| Decodes of thumbnails | 2 at one time; 64 requests wait; 30 s of wait | `503 server_busy` with `Retry-After: 1` (see "Thumbnails") |
+| Image for a thumbnail | 64 MiB source, 50 megapixels, 256 MiB of memory | `415 thumb_unsupported`, recorded |
 
 The two connection limits count a socket from its upgrade (and for its user from its `hello`) until the server ends it or sees that the client ended it. When the server ends a connection, it first frees all that the connection holds (its places in the limits, its subscriptions, its queues and the query permits that it waits for), and then sends the close frame. So a client that has read the close frame and connects again at once finds its places free. The frames before the close frame (such as the `error` of a refused `hello`) go out while the places are still held.
 

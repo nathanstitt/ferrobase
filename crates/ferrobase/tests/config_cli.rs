@@ -38,7 +38,9 @@ fn x1_show_prints_each_key_with_its_source() {
     assert!(stdout.contains("http.publicUrl = \"https://a.example\"  # the flag --public-url"), "{stdout}");
     assert!(stdout.contains("http.port = 8080  # the default"), "{stdout}");
     assert!(stdout.contains("serverCode.writeRuntimes = <derived: "), "{stdout}");
-    assert_eq!(stdout.lines().filter(|line| line.contains(" = ")).count(), 106);
+    assert_eq!(stdout.lines().filter(|line| line.contains(" = ")).count(), 114);
+    assert!(stdout.lines().any(|line| line == "files.s3.secretAccessKey: not set"), "{stdout}");
+    assert!(stdout.lines().any(|line| line == "files.store = \"local\"  # the default"), "{stdout}");
     assert!(stdout.lines().any(|line| line == "mail.smtp.password: not set"), "{stdout}");
     assert!(stdout.lines().any(|line| line == "log.sentry.dsn: not set"), "{stdout}");
     assert!(stdout.lines().any(|line| line == "log.sqliteLevel = \"info\"  # the default"), "{stdout}");
@@ -54,6 +56,23 @@ fn x6_the_dsn_is_named_never_shown() {
     let stdout = String::from_utf8(output.stdout).unwrap();
     assert!(stdout.lines().any(|line| line == "log.sentry.dsn: secret  # FERROBASE_LOG_SENTRY_DSN of the process environment"), "{stdout}");
     assert!(!stdout.contains("mk-x6") && !String::from_utf8_lossy(&output.stderr).contains("mk-x6"));
+}
+
+#[test]
+fn x7_the_s3_secret_is_named_never_shown() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let output = show(&data, &[("FERROBASE_FILES_S3_SECRET_ACCESS_KEY", "mk-x7")]);
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        stdout
+            .lines()
+            .any(|line| line == "files.s3.secretAccessKey: secret  # FERROBASE_FILES_S3_SECRET_ACCESS_KEY of the process environment"),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("mk-x7") && !String::from_utf8_lossy(&output.stderr).contains("mk-x7"));
 }
 
 #[test]

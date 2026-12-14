@@ -81,8 +81,10 @@ jobs:
               if: matrix.part == 'rest'
               env:
                   CARGO_BUILD_WARNINGS: deny
-            # The feature set that ships: no `--all-targets`, so no dev-dependency turns on `test-support` (the self
-            # dev-dependency of ferrobase-js and ferrobase unifies it into every lint of the lib in the step above).
+            # The feature set that ships: no `--all-targets`, so no dev-dependency turns on `test-support` (in the step
+            # above, the self dev-dependencies of ferrobase, ferrobase-build, ferrobase-config, ferrobase-data,
+            # ferrobase-js, ferrobase-log, ferrobase-mail, ferrobase-react-compiler, ferrobase-s3 and ferrobase-sync
+            # unify it into every lint of their libs).
             - run: cargo clippy --workspace --lib --bins -- -D warnings
               if: matrix.part == 'rest'
               env:

@@ -2951,8 +2951,8 @@ pub(crate) enum WriterCommand {
         span: crate::TraceContext,
         reply: Sender<Result<crate::cron::CronAnswer, DbError>>,
     },
-    /// A write on the tables of files: its own small write transaction on `_files`, `_file_refs` and `_file_trash` only,
-    /// with no sequence number and no `Commit`.
+    /// A write on the tables of files: its own small write transaction on `_files`, `_file_refs`, `_file_trash`, `_file_thumbs`
+    /// and `_file_store` only, with no sequence number and no `Commit`.
     Files {
         op: crate::files::FilesOp,
         span: crate::TraceContext,
@@ -4914,7 +4914,7 @@ impl Database {
         }
     }
 
-    /// One operation on the private tables of files (`_files`, `_file_refs`, `_file_trash`). A write op is its own small
+    /// One operation on the private tables of files (`_files`, `_file_refs`, `_file_trash`, `_file_thumbs`, `_file_store`). A write op is its own small
     /// write transaction with no sequence number and no `Commit`; a read op runs on a reader.
     ///
     /// # Errors

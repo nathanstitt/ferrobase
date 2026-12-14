@@ -627,16 +627,23 @@ pub(crate) async fn send(data: &Path, line: &Value, inputs: &DirectInputs) -> (V
             Ok(answer) => answer,
             Err(error) => failure("storage", &format!("{error:#}")),
         },
-        Ok(Reach::Unreachable { cause: Some(cause) }) => failure(
-            "server_unreachable",
-            &format!("a server holds the data directory, and runs with no control socket: {cause}; nothing was written"),
-        ),
-        Ok(Reach::Unreachable { cause: None }) => {
-            failure("server_unreachable", "a process holds the data directory, and its control socket does not answer; nothing was written")
-        }
+        Ok(Reach::Unreachable { cause }) => unreachable_answer(cause.as_ref()),
         Err(error) => failure(error.code, &error.message),
     };
     (answer, answer_lost)
+}
+
+/// The answer for a data directory that a process holds and whose control socket cannot be used.
+pub(crate) fn unreachable_answer(cause: Option<&impl std::fmt::Display>) -> Value {
+    match cause {
+        Some(cause) => failure(
+            "server_unreachable",
+            &format!("a server holds the data directory, and runs with no control socket: {cause}; nothing was written"),
+        ),
+        None => {
+            failure("server_unreachable", "a process holds the data directory, and its control socket does not answer; nothing was written")
+        }
+    }
 }
 
 /// `secret.list`: the socket of a running server, else the offline read.
@@ -871,10 +878,24 @@ fn direct_settings(data: &Path, inputs: &DirectInputs) -> anyhow::Result<Result<
     }
 }
 
-async fn direct(data: &Path, inputs: &DirectInputs, line: &Value, lock: std::fs::File) -> anyhow::Result<Value> {
+/// The auth service of the direct path (fact F30), for a command that holds the lock: the settings, the master key (a
+/// rotation that a stop cut is settled), the database with its migrations and the service with no sockets. The caller
+/// drops the service (and with it the database) before it drops the lock.
+///
+/// # Errors
+/// A failure of the open; `Ok(Err(answer))` is the answer of a settings error that keeps its code.
+pub(crate) async fn open_direct(data: &Path, inputs: &DirectInputs) -> anyhow::Result<Result<Arc<Auth>, Value>> {
+    Ok(open_direct_parts(data, inputs)?.map(|(auth, _)| auth))
+}
+
+/// The service of the direct path and the cell of its user changes.
+type DirectAuth = (Arc<Auth>, Arc<UserChanges>);
+
+/// [`open_direct`] with the cell of the user changes, which a command that changes users settles before it closes.
+fn open_direct_parts(data: &Path, inputs: &DirectInputs) -> anyhow::Result<Result<DirectAuth, Value>> {
     let (settings, env) = match direct_settings(data, inputs)? {
         Ok(loaded) => loaded,
-        Err(answer) => return Ok(answer),
+        Err(answer) => return Ok(Err(answer)),
     };
     ferrobase_auth::secrets::remove_stale_key_files(data).map_err(|error| anyhow::anyhow!(error.message))?;
     let (master, source) = MasterKey::load(data, &env).map_err(|error| anyhow::anyhow!(error.message))?;
@@ -901,6 +922,14 @@ async fn direct(data: &Path, inputs: &DirectInputs, line: &Value, lock: std::fs:
     })
     .map_err(|error| anyhow::anyhow!(error.message))?;
     user_changes.attach(&auth).map_err(|error| anyhow::anyhow!(error.message))?;
+    Ok(Ok((auth, user_changes)))
+}
+
+async fn direct(data: &Path, inputs: &DirectInputs, line: &Value, lock: std::fs::File) -> anyhow::Result<Value> {
+    let (auth, user_changes) = match open_direct_parts(data, inputs)? {
+        Ok(opened) => opened,
+        Err(answer) => return Ok(answer),
+    };
     let request: ControlRequest = serde_json::from_value(line.clone()).context("the request")?;
     let answer = control::dispatch(&auth, &Actor::Cli { uid: control::own_uid() }, request).await;
     // The changes of this command are handled before the database closes; a row that is still left goes at the next

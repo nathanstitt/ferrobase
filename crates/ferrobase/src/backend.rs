@@ -30,12 +30,14 @@ use crate::{
     Settings,
     app::App,
     core_package,
-    file_settings::FileSettings,
+    file_settings::{FileSettings, StoreChoice},
     files_http::MasterFileKey,
     mail_service::{AuthCredentials, MailService, PASSWORD_KEY},
     mail_settings::MailSettings,
     routes_http::MasterTokenKey,
-    schema_version, types_command,
+    schema_version,
+    store_service::{START_SWEEP_LIMIT, StoreStart, open_store, start_store, sweep_at_start},
+    types_command,
 };
 
 /// What each backend of a process needs to open its auth service (part 1c): the data directory, the start-time
@@ -449,7 +451,9 @@ pub(crate) fn start_backend_with(
     opened(&opened_backend.database);
     // `dev` always captures its mail (plan 1e-3, ruling 10): a mail value in the settings is not used here, so a dev
     // server never sends a mail out of the machine.
-    finish_backend(opened_backend, inputs, auth, &settings.files, &MailSettings::default())
+    // `dev` always uses the local store (plan 1e-5, ruling 18): a dev run never needs a bucket, whatever the env holds.
+    let files = FileSettings { store: StoreChoice::Local, s3_keys_unused: false, ..settings.files.clone() };
+    finish_backend(opened_backend, inputs, auth, &files, &MailSettings::default())
 }
 
 /// A backend whose database is open and has not run its migrations ([`open_backend`]).
@@ -617,24 +621,26 @@ pub(crate) fn finish_backend(
 fn open_files(database: &Arc<Database>, service: &Arc<Auth>, inputs: &AuthInputs, settings: &FileSettings) -> anyhow::Result<Arc<Files>> {
     let root = inputs.data.join("files");
     let key = Arc::new(MasterFileKey::of(service));
+    let origin = service.settings().public_origin();
+    // The check of the store writes `_file_store` for a new deployment: it runs here, under the lock of the data
+    // directory, as the sweep does.
+    let (store, start) = open_store(&settings.store, database, service, &origin, &root)?;
+    // The start sweep has a store (and so an HTTP client) of its own, which runs on the short runtime of the start; the
+    // service gets `store`, whose client first runs on the main runtime. A pool of connections never crosses the two.
+    let sweep_store = start_store(&settings.store, database, service, &root)?;
     // The upload route and `files.put` of server code take their slots from the one count of the service.
-    let files = Files::open(&root, database.clone(), key, settings.limits(), service.settings().public_origin())
+    let files = Files::open(&root, database.clone(), key, settings.limits(), origin)
         .with_context(|| format!("cannot open the files service in {}", root.display()))?
+        .with_store(sweep_store)
         .with_upload_slots(settings.uploads);
     database.files(FilesOp::SweepRefs).map_err(|error| anyhow::anyhow!("the references of files were not swept: {}", error.message))?;
-    let files = Arc::new(files);
-    // The sweep is async (it waits on blocking tasks); the start is not, and can run on a runtime thread or off one. A
-    // runtime of its own on a scoped thread works in both.
-    std::thread::scope(|scope| {
-        scope
-            .spawn(|| {
-                let runtime = tokio::runtime::Builder::new_current_thread().build().context("cannot start the sweep of files")?;
-                runtime.block_on(files.sweep()).map_err(|error| anyhow::anyhow!("the blobs of files were not swept: {}", error.message))
-            })
-            .join()
-            .map_err(|_| anyhow::anyhow!("the sweep of files panicked"))?
-    })?;
-    Ok(files)
+    // An unreachable bucket skips the sweep: the trash rows stay for the hourly trim (ruling 13). A bucket that stalls
+    // after the probe cuts it at its limit.
+    if start == StoreStart::Ready {
+        let limit = matches!(settings.store, StoreChoice::S3(_)).then_some(START_SWEEP_LIMIT);
+        sweep_at_start(&files, database.clock().as_ref(), limit)?;
+    }
+    Ok(Arc::new(files.with_store(store)))
 }
 
 /// Opens the auth service of `database` (part 1c): the master key that fits the check value (a rotation that a stop cut

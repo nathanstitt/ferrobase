@@ -368,6 +368,54 @@ enum Command {
         #[command(subcommand)]
         command: OtaCommand,
     },
+    /// The blobs of files. Each command runs only with no server on --data.
+    Files {
+        #[command(subcommand)]
+        command: FilesCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum FilesCommand {
+    /// Copy each blob that a file row or a thumbnail row names to the other store (--to local or s3), check each copy
+    /// (its size and its SHA-256 are read back from the target), and then record the new store. It runs only with no
+    /// server: a running server is refused (`server_running`). It takes the lock of the data directory for the whole
+    /// run. It never deletes a blob of either store, so the old store stays whole, and the operator removes it by hand.
+    /// A failure stops at once and leaves the recorded store as it was; run the command again to copy the rest (a blob
+    /// that the target has is read back and kept). Each copied blob and each blob that the target has already is read
+    /// back in full: a copy to S3 doubles the transfer (S3 egress), and a run again reads the present blobs again. Only
+    /// the blobs that a file row or a thumbnail row names are copied: the blobs of the trash stay in the old store, and
+    /// a move back into a store that was not cleared keeps its stale blobs, which no trash row names (remove them by
+    /// hand). A thumbnail whose blob the old store lost is dropped with a warning (it is made again at the next
+    /// request); a lost blob of a file stops the copy. `--to s3` needs files.store = s3 and the files.s3 keys, and the
+    /// secret files.s3.secretAccessKey; `--to local` from S3 needs the files.s3 keys of the store that holds the
+    /// blobs. When the blobs are in the target already: exit 0 with `nothing to do`. After the copy, set files.store
+    /// to the new store before the next start. Exit 0: done; stdout holds `copied <n>, present <m>`, with --json
+    /// `{"copied", "present", "store"}`. Exit 1: an error on stderr; with --json stdout holds `{"ok": false, "error":
+    /// {code, message}}`. Exit 2: a usage error.
+    MigrateStore {
+        /// The store that gets the blobs.
+        #[arg(long, value_enum)]
+        to: ferrobase::files_command::StoreTarget,
+        /// The data directory of the server.
+        #[arg(long)]
+        data: PathBuf,
+        /// The configuration file (TOML) of the settings; the default is <data>/ferrobase.toml when it exists.
+        #[arg(long, value_name = "PATH")]
+        config: Option<PathBuf>,
+        /// The .env file of the settings; the default is <data>/.env when it exists.
+        #[arg(long, value_name = "PATH")]
+        env_file: Option<PathBuf>,
+        /// The public URL of the server (as `serve --public-url`). Also FERROBASE_HTTP_PUBLIC_URL.
+        #[arg(long, value_name = "URL")]
+        public_url: Option<String>,
+        /// The app directory, whose package.json gives settings.
+        #[arg(long, value_name = "DIR")]
+        app: Option<PathBuf>,
+        /// Print one JSON document.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -754,6 +802,7 @@ impl Command {
             Command::Dev { command: Some(DevCommand::Device { json, .. } | DevCommand::Trust { json, .. }), .. } => *json,
             Command::Auth { command } => command.json(),
             Command::Logs(args) => args.json,
+            Command::Files { command: FilesCommand::MigrateStore { json, .. } } => *json,
             _ => false,
         }
     }
@@ -793,6 +842,7 @@ impl Command {
             | Command::Ota { .. }
             | Command::Config { .. }
             | Command::Logs(_)
+            | Command::Files { .. }
             | Command::Auth { .. } => "warn",
         }
     }
@@ -1336,6 +1386,18 @@ async fn run(
         Command::Auth { command } => ferrobase::auth_command::run(command).await,
         Command::Config { command } => ferrobase::config_command::run(command, ferrobase::serve_settings::registry()?).await,
         Command::Logs(args) => Ok(ferrobase::logs_command::run(&args)),
+        Command::Files { command: FilesCommand::MigrateStore { to, data, config, env_file, public_url, app, json } } => {
+            ferrobase::files_command::migrate_store(ferrobase::files_command::MigrateArgs {
+                to,
+                data,
+                config,
+                env_file,
+                public_url,
+                app,
+                json,
+            })
+            .await
+        }
         Command::Types { app } => ferrobase::types_command::run(&app).await,
         Command::Schema { command: SchemaCommand::Print { app, package, core, pretty } } => match (app, package) {
             (Some(app), Some(package)) if !core => migrate::print_schema(&app, &package, pretty).await,
