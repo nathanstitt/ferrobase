@@ -267,3 +267,201 @@ fn l8_debug_holds_no_value() {
     assert!(!text.contains("val-marker-l8"), "{text}");
     assert!(!text.contains("msg-marker-l8"), "{text}");
 }
+
+#[derive(Debug)]
+struct Inner;
+impl std::fmt::Display for Inner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("inner cause")
+    }
+}
+impl std::error::Error for Inner {}
+
+#[derive(Debug)]
+struct Outer(Inner);
+impl std::fmt::Display for Outer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("outer failure")
+    }
+}
+impl std::error::Error for Outer {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.0)
+    }
+}
+
+/// A value whose `Debug` text has no end: it writes until the writer refuses, and gives up after 1000 chunks (4 MiB).
+struct Endless<'a>(&'a std::cell::Cell<usize>);
+impl std::fmt::Debug for Endless<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let chunk = "a".repeat(4096);
+        for _ in 0..1000 {
+            f.write_str(&chunk)?;
+            self.0.set(self.0.get() + 1);
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn l9_an_error_text_has_its_sources() {
+    let got = lines(|| {
+        let error = Outer(Inner);
+        tracing::info!(error = &error as &(dyn std::error::Error + 'static), "failed");
+    });
+    assert_eq!(got[0].fields.get("error"), Some(&json!("outer failure: inner cause")));
+}
+
+#[test]
+fn l10_a_value_is_cut_while_it_is_written() {
+    let written = std::cell::Cell::new(0);
+    let got = lines(|| {
+        tracing::info!(big = ?Endless(&written), "short");
+    });
+    assert!(written.get() <= 3, "the writer stopped the text after {} chunks", written.get());
+    let text = got[0].fields.get("big").and_then(serde_json::Value::as_str).expect("the field");
+    assert!(text.ends_with(" [cut]") && text.len() <= MAX_TEXT_BYTES, "{}", text.len());
+    assert_eq!(got[0].fields.get("log.cut"), Some(&json!(true)));
+}
+
+#[test]
+fn l11_a_value_that_is_not_finite_is_a_text() {
+    let got = lines(|| {
+        tracing::info!(nan = f64::NAN, inf = f64::INFINITY, minus = f64::NEG_INFINITY, "odd");
+    });
+    assert_eq!(got[0].fields, object(json!({"nan": "NaN", "inf": "inf", "minus": "-inf"})));
+}
+
+#[test]
+fn l12_a_message_or_request_id_that_is_not_a_text() {
+    let got = lines(|| {
+        tracing::info!(message = 5, request_id = 7u64);
+        let span = tracing::info_span!("s", request_id = 9u64);
+        span.in_scope(|| tracing::info!("in span"));
+    });
+    assert_eq!(got[0].message, "");
+    assert_eq!(got[0].fields, object(json!({"message": 5, "request_id": 7})));
+    assert_eq!(got[0].request_id, None);
+    assert_eq!(got[1].request_id, None);
+}
+
+#[test]
+fn l13_a_span_that_is_cut_says_so() {
+    let over = long_text(MAX_TEXT_BYTES + 1);
+    let got = lines(|| {
+        let span = tracing::info_span!("s", big = over.as_str());
+        span.in_scope(|| tracing::info!("in"));
+    });
+    let fields = &got[0].spans[0].fields;
+    assert_eq!(fields.get("log.cut"), Some(&json!(true)));
+    assert!(fields.get("big").and_then(serde_json::Value::as_str).is_some_and(|text| text.len() <= MAX_TEXT_BYTES));
+}
+
+#[test]
+fn l14_a_field_recorded_after_the_cap_is_dropped() {
+    let got = lines(|| {
+        let span = tracing::info_span!(
+            "s",
+            f01 = 1,
+            f02 = 1,
+            f03 = 1,
+            f04 = 1,
+            f05 = 1,
+            f06 = 1,
+            f07 = 1,
+            f08 = 1,
+            f09 = 1,
+            f10 = 1,
+            f11 = 1,
+            f12 = 1,
+            f13 = 1,
+            f14 = 1,
+            f15 = 1,
+            f16 = 1,
+            f17 = 1,
+            f18 = 1,
+            f19 = 1,
+            f20 = 1,
+            f21 = 1,
+            f22 = 1,
+            f23 = 1,
+            f24 = 1,
+            f25 = 1,
+            f26 = 1,
+            f27 = 1,
+            f28 = 1,
+            f29 = 1,
+            f30 = 1,
+            f31 = 1,
+            f32 = 1,
+            f33 = 1,
+            f34 = 1,
+            f35 = 1,
+            f36 = 1,
+            f37 = 1,
+            f38 = 1,
+            f39 = 1,
+            f40 = 1,
+            f41 = 1,
+            f42 = 1,
+            f43 = 1,
+            f44 = 1,
+            f45 = 1,
+            f46 = 1,
+            f47 = 1,
+            f48 = 1,
+            f49 = 1,
+            f50 = 1,
+            f51 = 1,
+            f52 = 1,
+            f53 = 1,
+            f54 = 1,
+            f55 = 1,
+            f56 = 1,
+            f57 = 1,
+            f58 = 1,
+            f59 = 1,
+            f60 = 1,
+            f61 = 1,
+            f62 = 1,
+            f63 = 1,
+            f64 = 1,
+            late = tracing::field::Empty
+        );
+        span.record("late", 1);
+        span.record("f01", 5);
+        span.in_scope(|| tracing::info!("in"));
+    });
+    let fields = &got[0].spans[0].fields;
+    assert_eq!(fields.len(), MAX_FIELDS + 1, "64 fields and log.cut");
+    assert!(!fields.contains_key("late"));
+    assert_eq!(fields.get("f01"), Some(&json!(5)), "a field that is in already still changes");
+    assert_eq!(fields.get("log.cut"), Some(&json!(true)));
+}
+
+#[test]
+fn l15_only_a_bridged_record_loses_the_bridge_fields() {
+    let got = lines(|| {
+        tracing::info!(log.target = "mine", log.file = "f.rs", "native");
+    });
+    assert_eq!(got[0].fields, object(json!({"log.target": "mine", "log.file": "f.rs"})));
+}
+
+#[test]
+fn l16_the_target_and_file_of_a_record_are_cut() {
+    let over = long_text(MAX_TEXT_BYTES * 2);
+    let got = lines(|| {
+        let record = tracing_log::log::Record::builder()
+            .args(format_args!("hello"))
+            .level(tracing_log::log::Level::Info)
+            .target(&over)
+            .file(Some(&over))
+            .line(Some(7))
+            .build();
+        tracing_log::format_trace(&record).expect("traced");
+    });
+    assert!(got[0].target.len() <= MAX_TEXT_BYTES && got[0].target.ends_with(" [cut]"), "{}", got[0].target.len());
+    let file = got[0].file.as_deref().expect("a file");
+    assert!(file.len() <= MAX_TEXT_BYTES && file.ends_with(" [cut]"), "{}", file.len());
+    assert_eq!(got[0].fields.get("log.cut"), Some(&json!(true)));
+}

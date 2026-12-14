@@ -131,23 +131,77 @@ fn cut_text(text: &str) -> (String, bool) {
     if text.len() <= MAX_TEXT_BYTES {
         return (text.to_owned(), false);
     }
-    let mut end = MAX_TEXT_BYTES - CUT_MARK.len();
+    (with_cut_mark(text), true)
+}
+
+/// The first bytes of `text` (at most `MAX_TEXT_BYTES - CUT_MARK.len()`, at a character boundary) and the mark.
+fn with_cut_mark(text: &str) -> String {
+    let mut end = text.len().min(MAX_TEXT_BYTES - CUT_MARK.len());
     while !text.is_char_boundary(end) {
         end -= 1;
     }
-    (format!("{}{CUT_MARK}", &text[..end]), true)
+    format!("{}{CUT_MARK}", &text[..end])
 }
 
-/// The text of an error and of its sources, joined with `: ` (the form of `log_format.rs`, fact F16).
-fn error_text(error: &(dyn std::error::Error + 'static)) -> String {
-    let mut text = error.to_string();
+/// A writer that keeps at most `MAX_TEXT_BYTES + 1` bytes and then refuses more, so that a huge value is never built in
+/// full: the formatting of the value stops at the first refusal.
+#[derive(Default)]
+struct Limited {
+    text: String,
+    refused: bool,
+}
+
+impl fmt::Write for Limited {
+    fn write_str(&mut self, piece: &str) -> fmt::Result {
+        let room = MAX_TEXT_BYTES + 1 - self.text.len();
+        if piece.len() <= room {
+            self.text.push_str(piece);
+            return Ok(());
+        }
+        let mut end = room;
+        while !piece.is_char_boundary(end) {
+            end -= 1;
+        }
+        self.text.push_str(&piece[..end]);
+        self.refused = true;
+        Err(fmt::Error)
+    }
+}
+
+impl Limited {
+    /// The text, cut as `cut_text` cuts it, and whether it was cut.
+    fn finish(self) -> (String, bool) {
+        if self.refused {
+            // The text holds at least `MAX_TEXT_BYTES - 2` bytes, more than the cut keeps.
+            return (with_cut_mark(&self.text), true);
+        }
+        cut_text(&self.text)
+    }
+}
+
+/// The text of an error and of its sources, joined with `: ` (the form of `log_format.rs`, fact F16), bounded.
+fn error_text(error: &(dyn std::error::Error + 'static)) -> (String, bool) {
+    use fmt::Write;
+    let mut out = Limited::default();
+    // An error of the writer is its refusal, which `finish` reports.
+    let _ = write!(out, "{error}");
     let mut source = error.source();
     while let Some(next) = source {
-        text.push_str(": ");
-        text.push_str(&next.to_string());
+        if out.refused {
+            break;
+        }
+        let _ = write!(out, ": {next}");
         source = next.source();
     }
-    text
+    out.finish()
+}
+
+/// The `Debug` text of `value`, bounded.
+fn debug_text(value: &dyn fmt::Debug) -> (String, bool) {
+    use fmt::Write;
+    let mut out = Limited::default();
+    let _ = write!(out, "{value:?}");
+    out.finish()
 }
 
 /// Collects the fields of an event or a span into JSON values.
@@ -155,17 +209,24 @@ struct Collect {
     /// The message, for an event (a span has none: its `message` field stays a field).
     message: Option<String>,
     takes_message: bool,
+    /// True for the fields of a record of the `log` bridge, which adds the fields of `BRIDGE_FIELDS`.
+    bridged: bool,
     fields: Map<String, Value>,
     cut: bool,
 }
 
 impl Collect {
-    fn new(fields: Map<String, Value>, takes_message: bool) -> Collect {
-        Collect { message: None, takes_message, fields, cut: false }
+    fn new(fields: Map<String, Value>, takes_message: bool, bridged: bool) -> Collect {
+        Collect { message: None, takes_message, bridged, fields, cut: false }
     }
 
     fn text(&mut self, field: &Field, text: &str) {
         let (text, cut) = cut_text(text);
+        self.store_text(field, text, cut);
+    }
+
+    /// Keeps a text that is cut already as the message or as a field.
+    fn store_text(&mut self, field: &Field, text: String, cut: bool) {
         self.cut |= cut;
         if self.takes_message && field.name() == "message" {
             self.message = Some(text);
@@ -175,7 +236,7 @@ impl Collect {
     }
 
     fn put(&mut self, name: &str, value: Value) {
-        if BRIDGE_FIELDS.contains(&name) {
+        if self.bridged && BRIDGE_FIELDS.contains(&name) {
             return;
         }
         let counted = self.fields.len() - usize::from(self.fields.contains_key(CUT_FIELD));
@@ -220,11 +281,13 @@ impl Visit for Collect {
     }
 
     fn record_error(&mut self, field: &Field, value: &(dyn std::error::Error + 'static)) {
-        self.text(field, &error_text(value));
+        let (text, cut) = error_text(value);
+        self.store_text(field, text, cut);
     }
 
     fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
-        self.text(field, &format!("{value:?}"));
+        let (text, cut) = debug_text(value);
+        self.store_text(field, text, cut);
     }
 }
 
@@ -239,7 +302,7 @@ impl SpanStore {
         ctx: &Context<'_, S>,
     ) {
         let Some(span) = ctx.span(id) else { return };
-        let mut collect = Collect::new(Map::new(), false);
+        let mut collect = Collect::new(Map::new(), false, false);
         attrs.record(&mut collect);
         let (_, fields) = collect.finish();
         span.extensions_mut().insert(SpanFields { name: span.name().to_owned(), target: span.metadata().target().to_owned(), fields });
@@ -254,7 +317,7 @@ impl SpanStore {
         let Some(span) = ctx.span(id) else { return };
         let mut extensions = span.extensions_mut();
         let Some(stored) = extensions.get_mut::<SpanFields>() else { return };
-        let mut collect = Collect::new(std::mem::take(&mut stored.fields), false);
+        let mut collect = Collect::new(std::mem::take(&mut stored.fields), false, false);
         values.record(&mut collect);
         let (_, fields) = collect.finish();
         stored.fields = fields;
@@ -269,39 +332,54 @@ pub(crate) fn line_of<S: tracing::Subscriber + for<'a> LookupSpan<'a>>(
 ) -> Line {
     let normalized = event.normalized_metadata();
     let meta = normalized.as_ref().unwrap_or_else(|| event.metadata());
-    let mut collect = Collect::new(Map::new(), true);
+    let mut collect = Collect::new(Map::new(), true, normalized.is_some());
     event.record(&mut collect);
+    // The target and the file of a record of the `log` bridge come from the caller of `log` and have no bound.
+    let (target, target_cut) = cut_text(meta.target());
+    let (file, file_cut) = meta.file().map_or((None, false), |file| {
+        let (file, cut) = cut_text(file);
+        (Some(file), cut)
+    });
+    collect.cut |= target_cut || file_cut;
     let (message, fields) = collect.finish();
 
+    // The innermost spans first: only `MAX_SPANS` of them are cloned, and the search for the request id goes over the
+    // whole scope.
+    let mut request_id = match fields.get("request_id") {
+        Some(Value::String(id)) => Some(id.clone()),
+        _ => None,
+    };
+    let from_event = request_id.is_some();
     let mut spans = Vec::new();
     if let Some(scope) = ctx.event_scope(event) {
-        for span in scope.from_root() {
-            let stored = span.extensions().get::<SpanFields>().cloned();
-            spans.push(stored.unwrap_or_else(|| SpanFields {
-                name: span.name().to_owned(),
-                target: span.metadata().target().to_owned(),
-                fields: Map::new(),
-            }));
+        for (depth, span) in scope.enumerate() {
+            let extensions = span.extensions();
+            let stored = extensions.get::<SpanFields>();
+            if !from_event
+                && request_id.is_none()
+                && let Some(Value::String(id)) = stored.and_then(|stored| stored.fields.get("request_id"))
+            {
+                request_id = Some(id.clone());
+            }
+            if depth < MAX_SPANS {
+                spans.push(stored.cloned().unwrap_or_else(|| SpanFields {
+                    name: span.name().to_owned(),
+                    target: span.metadata().target().to_owned(),
+                    fields: Map::new(),
+                }));
+            }
         }
     }
-    let request_id = match fields.get("request_id") {
-        Some(Value::String(id)) => Some(id.clone()),
-        _ => spans.iter().rev().find_map(|span| match span.fields.get("request_id") {
-            Some(Value::String(id)) => Some(id.clone()),
-            _ => None,
-        }),
-    };
-    let first_kept = spans.len().saturating_sub(MAX_SPANS);
-    spans.drain(..first_kept);
+    spans.reverse();
     Line {
         at_ms,
         level: *meta.level(),
-        target: meta.target().to_owned(),
+        target,
         message: message.unwrap_or_default(),
         fields,
         spans,
         request_id,
-        file: meta.file().map(str::to_owned),
+        file,
         source_line: meta.line(),
     }
 }
