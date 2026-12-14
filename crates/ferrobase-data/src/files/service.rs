@@ -228,15 +228,13 @@ fn io_error(error: &std::io::Error) -> PutError {
 
 /// Writes the whole blob to `file` and checks it against its row. A body that ends early, runs long or has other bytes is a
 /// store error: a decoder error must only ever be about the bytes of the file, because a failed decode is recorded for good.
-async fn copy_source(stream: &mut BlobStream, mut file: tokio::fs::File, record: &FileRecord, max_bytes: u64) -> Result<(), SourceError> {
+async fn copy_source(stream: &mut BlobStream, mut file: tokio::fs::File, record: &FileRecord) -> Result<(), SourceError> {
     let store_error = |error: &std::io::Error| SourceError::Store(error.kind());
     let mut hasher = Sha256::new();
     let mut count = 0_u64;
     while let Some(chunk) = stream.next_chunk().await.map_err(|error| store_error(&error))? {
         count = count.saturating_add(u64::try_from(chunk.len()).unwrap_or(u64::MAX));
-        if count > max_bytes {
-            return Err(SourceError::TooLarge);
-        }
+        // The row is within `max_bytes` (the caller checked it), so a body over the row is a store that lies, not a large file.
         if count > record.size {
             return Err(SourceError::Store(std::io::ErrorKind::InvalidData));
         }
@@ -591,9 +589,10 @@ impl Files {
             kind => SourceError::Store(kind),
         })?;
         let (temp, file) = self.temp_area.temp().await.map_err(|error| SourceError::Store(error.kind()))?;
-        let copied = copy_source(&mut stream, file, record, max_bytes).await;
+        let copied = copy_source(&mut stream, file, record).await;
         let Some(path) = temp.path().map(Path::to_path_buf) else {
-            return Err(SourceError::Store(std::io::ErrorKind::NotFound));
+            // The temp file always has its path here: an internal fault, not a missing blob.
+            return Err(SourceError::Store(std::io::ErrorKind::Other));
         };
         let reopened = match copied {
             // The copy is read again from the path: the file that was written is not the file that the decoder reads.

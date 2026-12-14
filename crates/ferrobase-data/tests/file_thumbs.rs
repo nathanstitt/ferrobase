@@ -49,6 +49,8 @@ struct HeldStore {
     inner: LocalBlobs,
     calls: Mutex<Vec<(&'static str, String)>>,
     hold: AtomicBool,
+    hold_before: AtomicBool,
+    stall: Mutex<Option<mpsc::Receiver<io::Result<Bytes>>>>,
     reached: Notify,
     release: Notify,
     replace: Mutex<Option<Vec<u8>>>,
@@ -60,6 +62,8 @@ impl HeldStore {
             inner: LocalBlobs::at(root).unwrap(),
             calls: Mutex::new(Vec::new()),
             hold: AtomicBool::new(false),
+            hold_before: AtomicBool::new(false),
+            stall: Mutex::new(None),
             reached: Notify::new(),
             release: Notify::new(),
             replace: Mutex::new(None),
@@ -74,8 +78,21 @@ impl HeldStore {
         self.calls.lock().unwrap().iter().filter(|(call, _)| *call == name).count()
     }
 
+    /// The next `put` stores the blob, then waits for `release`.
     fn hold_next_put(&self) {
         self.hold.store(true, Ordering::SeqCst);
+    }
+
+    /// The next `put` waits for `release` before it stores the blob.
+    fn hold_next_put_before(&self) {
+        self.hold_before.store(true, Ordering::SeqCst);
+    }
+
+    /// The next `open` gives a stream that the test feeds; the channel holds one chunk.
+    fn stall_next_open(&self) -> mpsc::Sender<io::Result<Bytes>> {
+        let (sender, receiver) = mpsc::channel(1);
+        *self.stall.lock().unwrap() = Some(receiver);
+        sender
     }
 
     async fn put_reached(&self) {
@@ -96,18 +113,29 @@ impl BlobStore for HeldStore {
     fn put<'a>(&'a self, hash: &'a str, temp: TempBlob) -> StoreFuture<'a, ()> {
         self.record("put", hash);
         Box::pin(async move {
+            // Held with the temp file in hand: a cancel here drops the temp file.
+            if self.hold_before.swap(false, Ordering::SeqCst) {
+                self.reached.notify_one();
+                self.release.notified().await;
+            }
+            BlobStore::put(&self.inner, hash, temp).await?;
+            // Held after the blob is stored and before the caller writes its row.
             if self.hold.swap(false, Ordering::SeqCst) {
                 self.reached.notify_one();
                 self.release.notified().await;
             }
-            BlobStore::put(&self.inner, hash, temp).await
+            Ok(())
         })
     }
 
     fn open<'a>(&'a self, hash: &'a str, range: Option<ByteRange>) -> StoreFuture<'a, BlobStream> {
         self.record("open", hash);
         let replacement = self.replace.lock().unwrap().take();
+        let stalled = self.stall.lock().unwrap().take();
         Box::pin(async move {
+            if let Some(receiver) = stalled {
+                return Ok(BlobStream::from_chunks(receiver, None));
+            }
             let Some(bytes) = replacement else { return BlobStore::open(&self.inner, hash, range).await };
             let (sender, receiver) = mpsc::channel(1);
             sender.send(Ok(Bytes::from(bytes))).await.map_err(io::Error::other)?;
@@ -224,8 +252,11 @@ async fn a_sweep_during_put_thumb_keeps_the_blob() {
         let files = fx.files.clone();
         async move { files.sweep().await }
     });
-    // The pending guard holds the hash: the sweep skips it and ends.
+    // The blob is stored and the row is not written: only the pending guard holds the hash. The sweep skips it and ends.
+    assert!(fx.files.store().exists(&thumb_hash).await.unwrap());
     assert_eq!(tokio::time::timeout(HANG_GUARD, sweeping).await.expect("the sweep ends").unwrap().unwrap(), 0);
+    assert!(fx.files.store().exists(&thumb_hash).await.unwrap());
+    assert_eq!(trash(&fx.files), vec![thumb_hash.clone()]);
 
     fx.held.release();
     let got = tokio::time::timeout(HANG_GUARD, putting).await.expect("the put ends").unwrap().unwrap();
@@ -297,9 +328,45 @@ async fn a_long_source_is_refused() {
     fx.held.replace_next_open(b"srcs");
     let error = fx.files.source_copy(&record, 1024).await.unwrap_err();
     assert_eq!(error, SourceError::Store(ErrorKind::InvalidData));
-    // More than the limit of the caller is `TooLarge`.
+    // A body over the limit of the caller is still a store that lies: the row is within the limit.
     let record = upload(&fx.files, b"abcdef").await;
     fx.held.replace_next_open(&[b'a'; 40]);
-    assert_eq!(fx.files.source_copy(&record, 8).await.unwrap_err(), SourceError::TooLarge);
+    assert_eq!(fx.files.source_copy(&record, 8).await.unwrap_err(), SourceError::Store(ErrorKind::InvalidData));
+    assert!(temp_area_is_empty(&fx.root));
+}
+
+/// U9: a cancelled `source_copy` leaves no temp file.
+#[tokio::test]
+async fn a_cancelled_source_copy_leaves_no_temp_file() {
+    let fx = fixture();
+    let record = upload(&fx.files, b"src").await;
+    let feed = fx.held.stall_next_open();
+    let copying = tokio::spawn({
+        let files = fx.files.clone();
+        async move { files.source_copy(&record, 1024).await }
+    });
+    // The channel holds one chunk: the second send ends only after the copy took the first, so the temp file exists.
+    feed.send(Ok(Bytes::from_static(b"s"))).await.unwrap();
+    feed.send(Ok(Bytes::from_static(b"r"))).await.unwrap();
+    copying.abort();
+    assert!(copying.await.unwrap_err().is_cancelled());
+    assert!(temp_area_is_empty(&fx.root));
+}
+
+/// U10: a cancelled `put_thumb` leaves no temp file.
+#[tokio::test]
+async fn a_cancelled_put_thumb_leaves_no_temp_file() {
+    let fx = fixture();
+    let record = upload(&fx.files, b"src").await;
+    fx.held.hold_next_put_before();
+    let putting = tokio::spawn({
+        let files = fx.files.clone();
+        let hash = record.hash.clone();
+        async move { files.put_thumb(&hash, "200x200", b"webp-bytes".to_vec()).await }
+    });
+    fx.held.put_reached().await;
+    assert!(!temp_area_is_empty(&fx.root));
+    putting.abort();
+    assert!(putting.await.unwrap_err().is_cancelled());
     assert!(temp_area_is_empty(&fx.root));
 }

@@ -28,6 +28,15 @@ fn tempdir() -> tempfile::TempDir {
     dir
 }
 
+/// A read error of the disk is not a property of the bytes: it is `Io`, which the caller does not record. A directory opened
+/// as a file fails each read with `EISDIR`.
+#[test]
+fn a_read_error_is_io_not_undecodable() {
+    let dir = tempdir();
+    let source = File::open(dir.path()).unwrap();
+    assert_eq!(make_thumb(source, SourceFormat::Png, size(64, 64)).unwrap_err(), ThumbError::Io);
+}
+
 /// Writes `bytes` to a file of the directory and opens it.
 fn file_of(dir: &tempfile::TempDir, bytes: &[u8]) -> File {
     let path: PathBuf = dir.path().join("source");

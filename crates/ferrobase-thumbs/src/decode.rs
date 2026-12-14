@@ -109,6 +109,10 @@ impl ThumbError {
 fn decode_error(error: &ImageError) -> ThumbError {
     match error {
         ImageError::Limits(_) => ThumbError::TooMuchMemory,
+        // A cut file and a bad byte are properties of the bytes; any other read error is the disk, which is not recorded.
+        ImageError::IoError(io) if !matches!(io.kind(), std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::InvalidData) => {
+            ThumbError::Io
+        }
         _ => ThumbError::Undecodable,
     }
 }
