@@ -68,7 +68,7 @@ fn read_rows(auth: &Auth) -> AuthResult<Vec<CertRow>> {
                 })?
                 .collect()
         })
-        .map_err(|_| AuthError::storage("the stored certificates cannot be read"))
+        .map_err(|error| AuthError::storage(format!("the stored certificates cannot be read: {error}")))
 }
 
 /// Opens each row with `master`: the certificates that open, and the names of the rows that do not.
@@ -118,11 +118,11 @@ pub fn load_certs(auth: &Auth) -> AuthResult<(Vec<StoredCert>, Vec<String>)> {
 ///
 /// `invalid_request` for an empty name or chain, or a key of more than 16 KiB; `storage`.
 pub fn save_cert(auth: &Auth, name: &str, chain_pem: &str, key_der: &[u8], not_after_ms: i64) -> AuthResult<()> {
-    if name.is_empty() || chain_pem.is_empty() || key_der.len() > MAX_KEY_BYTES {
+    if name.is_empty() || chain_pem.is_empty() || key_der.is_empty() || key_der.len() > MAX_KEY_BYTES {
         return Err(AuthError::new(
             "invalid_request",
             400,
-            format!("a certificate has a name and a chain, and a key of at most {MAX_KEY_BYTES} bytes"),
+            format!("a certificate has a name and a chain, and a key of 1 to {MAX_KEY_BYTES} bytes"),
         ));
     }
     let service = auth.arc()?;
@@ -134,7 +134,7 @@ pub fn save_cert(auth: &Auth, name: &str, chain_pem: &str, key_der: &[u8], not_a
             let sealed = master
                 .wrap_key(WrapLabel::Tls)
                 .seal(CERTS, name_owned.as_bytes(), &key)
-                .map_err(|_| WriteError::Storage("the key of a certificate cannot be sealed".to_string()))?;
+                .map_err(|error| WriteError::Storage(error.message))?;
             master.binding().write(tx).map_err(|error| WriteError::Storage(error.to_string()))?;
             tx.execute(
                 "INSERT INTO _tls_certs (name, chain, key, not_after, updated_at) VALUES (?1, ?2, ?3, ?4, ?5) \
@@ -144,7 +144,7 @@ pub fn save_cert(auth: &Auth, name: &str, chain_pem: &str, key_der: &[u8], not_a
             )?;
             Ok(())
         })
-        .map_err(|_| AuthError::storage("the certificate cannot be stored"))?;
+        .map_err(|error| AuthError::storage(format!("the certificate cannot be stored: {error}")))?;
     tracing::info!(name, "tls_certificate_stored");
     Ok(())
 }
@@ -156,7 +156,7 @@ fn read_account(auth: &Auth, directory: &str) -> AuthResult<Option<Vec<u8>>> {
         .auth_read(move |conn| {
             conn.query_row("SELECT credentials FROM _acme_accounts WHERE directory = ?1", [directory], |row| row.get(0)).optional()
         })
-        .map_err(|_| AuthError::storage("the stored ACME account cannot be read"))
+        .map_err(|error| AuthError::storage(format!("the stored ACME account cannot be read: {error}")))
 }
 
 fn does_not_open() -> AuthError {
@@ -197,11 +197,11 @@ pub fn load_account(auth: &Auth, directory: &str) -> AuthResult<Option<Zeroizing
 ///
 /// `invalid_request` for an empty directory or credentials of more than 64 KiB; `storage`.
 pub fn save_account(auth: &Auth, directory: &str, credentials: &str) -> AuthResult<()> {
-    if directory.is_empty() || credentials.len() > MAX_CREDENTIALS_BYTES {
+    if directory.is_empty() || credentials.is_empty() || credentials.len() > MAX_CREDENTIALS_BYTES {
         return Err(AuthError::new(
             "invalid_request",
             400,
-            format!("an ACME account has a directory and credentials of at most {MAX_CREDENTIALS_BYTES} bytes"),
+            format!("an ACME account has a directory and credentials of 1 to {MAX_CREDENTIALS_BYTES} bytes"),
         ));
     }
     let service = auth.arc()?;
@@ -212,7 +212,7 @@ pub fn save_account(auth: &Auth, directory: &str, credentials: &str) -> AuthResu
             let sealed = master
                 .wrap_key(WrapLabel::Tls)
                 .seal(ACCOUNTS, directory.as_bytes(), credentials.as_bytes())
-                .map_err(|_| WriteError::Storage("the credentials of an account cannot be sealed".to_string()))?;
+                .map_err(|error| WriteError::Storage(error.message))?;
             master.binding().write(tx).map_err(|error| WriteError::Storage(error.to_string()))?;
             tx.execute(
                 "INSERT INTO _acme_accounts (directory, credentials, updated_at) VALUES (?1, ?2, ?3) \
@@ -221,7 +221,7 @@ pub fn save_account(auth: &Auth, directory: &str, credentials: &str) -> AuthResu
             )?;
             Ok(())
         })
-        .map_err(|_| AuthError::storage("the ACME account cannot be stored"))?;
+        .map_err(|error| AuthError::storage(format!("the ACME account cannot be stored: {error}")))?;
     tracing::info!("acme_account_stored");
     Ok(())
 }

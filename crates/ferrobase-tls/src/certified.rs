@@ -34,6 +34,10 @@ pub fn parse_chain_and_key(chain_pem: &[u8], key_der: PrivateKeyDer<'static>) ->
     let chain = CertificateDer::pem_slice_iter(chain_pem).collect::<Result<Vec<_>, _>>().map_err(|_| TlsError::Chain)?;
     let leaf = chain.first().ok_or(TlsError::Chain)?;
     let (not_before_ms, not_after_ms) = validity(leaf)?;
+    // Each certificate is served, so each must parse: a garbage intermediate is a bad chain, not a fault of a client.
+    for certificate in chain.iter().skip(1) {
+        x509_parser::parse_x509_certificate(certificate).map_err(|_| TlsError::Chain)?;
+    }
     // `from_der` checks the pair too; only the kind of the error is kept, never its text.
     let key = CertifiedKey::from_der(chain, key_der, &crate::provider()).map_err(|error| match error {
         rustls::Error::InconsistentKeys(_) => TlsError::KeyMismatch,
@@ -75,6 +79,10 @@ pub fn renew_at(not_before_ms: i64, not_after_ms: i64) -> i64 {
 /// `Chain` when the leaf does not parse.
 pub fn covers(leaf: &CertificateDer<'_>, name: &str) -> Result<bool, TlsError> {
     use x509_parser::extensions::GeneralName;
+    // A wildcard is a form of a name in a certificate, never of a name that is asked for: `*.x` would match the SAN `*.x`.
+    if name.contains('*') {
+        return Ok(false);
+    }
     let (_, cert) = x509_parser::parse_x509_certificate(leaf).map_err(|_| TlsError::Chain)?;
     let Ok(Some(san)) = cert.subject_alternative_name() else {
         return Ok(false);

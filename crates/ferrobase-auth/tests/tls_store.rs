@@ -169,7 +169,35 @@ async fn no_value_in_a_log_or_debug() {
     assert!(!debug.contains(&format!("{:?}", KEY.to_vec())), "Debug holds the key bytes");
 }
 
-/// An empty name, an empty chain, a key over 16 KiB, an empty directory and credentials over 64 KiB are refused.
+/// A storage fault keeps its cause in the message (a table that is gone says so), and the message holds no value.
+#[tokio::test]
+async fn a_storage_fault_keeps_its_cause_and_no_value() {
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    let store = auth.auth();
+    auth.database()
+        .system_write(Vec::new(), |tx| {
+            tx.execute("DROP TABLE _tls_certs", [])?;
+            tx.execute("DROP TABLE _acme_accounts", [])?;
+            Ok::<(), WriteError>(())
+        })
+        .expect("the tables go");
+    let faults = [
+        save_cert(store, "a.example", CHAIN, KEY, 1).expect_err("no table"),
+        save_account(store, DIRECTORY, CREDS).expect_err("no table"),
+        load_certs(store).expect_err("no table"),
+        load_account(store, DIRECTORY).expect_err("no table"),
+    ];
+    for fault in faults {
+        assert_eq!(fault.code, "storage");
+        assert!(fault.message.contains("no such table"), "the cause is lost: {}", fault.message);
+        for secret in ["fb-marker", "a.example", DIRECTORY] {
+            assert!(!fault.message.contains(secret), "the message holds {secret}: {}", fault.message);
+        }
+    }
+}
+
+/// An empty name, an empty chain, an empty key, a key over 16 KiB, an empty directory, empty credentials and credentials
+/// over 64 KiB are refused.
 #[tokio::test]
 async fn bad_input_is_refused() {
     let auth = TestAuth::start(SettingsPatch::default()).await;
@@ -182,6 +210,8 @@ async fn bad_input_is_refused() {
         save_cert(store, "a.example", CHAIN, &big_key, 1),
         save_account(store, "", CREDS),
         save_account(store, DIRECTORY, &big_creds),
+        save_cert(store, "a.example", CHAIN, b"", 1),
+        save_account(store, DIRECTORY, ""),
     ];
     for result in results {
         assert_eq!(result.expect_err("refused").code, "invalid_request");

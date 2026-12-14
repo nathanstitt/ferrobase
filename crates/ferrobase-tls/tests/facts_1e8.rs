@@ -52,7 +52,7 @@ fn pki(acme_identifier: bool) -> Pki {
 }
 
 /// Runs one handshake over a duplex pair; the answer is the ALPN that the client got (`Err` when the handshake failed).
-async fn handshake(server: Arc<ServerConfig>, roots: RootCertStore, client_alpn: &[&[u8]]) -> Result<Option<Vec<u8>>, ()> {
+async fn handshake(server: Arc<ServerConfig>, roots: RootCertStore, client_alpn: &[&[u8]]) -> Result<Option<Vec<u8>>, String> {
     let mut config = ClientConfig::builder_with_provider(ferrobase_tls::provider())
         .with_safe_default_protocol_versions()
         .expect("versions")
@@ -68,7 +68,7 @@ async fn handshake(server: Arc<ServerConfig>, roots: RootCertStore, client_alpn:
     let served = serving.await.expect("the server task ends");
     match (client, served) {
         (Ok(stream), Ok(())) => Ok(stream.get_ref().1.alpn_protocol().map(<[u8]>::to_vec)),
-        _ => Err(()),
+        (client, served) => Err(format!("client: {:?}; server: {:?}", client.err(), served.err())),
     }
 }
 
@@ -98,7 +98,10 @@ async fn b5_alpn_and_acme_identifier() {
     let none = handshake(server.clone(), roots.clone(), &[]).await;
     assert_eq!(only_acme, Ok(Some(b"acme-tls/1".to_vec())));
     assert_eq!(h2_and_http1, Ok(Some(b"http/1.1".to_vec())));
-    assert_eq!(only_h2, Err(()), "only h2 fails the handshake");
+    // The server refuses with the rustls error `NoApplicationProtocol` and the client gets that alert, not another fault.
+    let refused = only_h2.expect_err("only h2 fails the handshake");
+    assert!(refused.contains("NoApplicationProtocol"), "{refused}");
+    assert!(refused.contains("server: Some") && refused.contains("client: Some"), "both sides fail: {refused}");
     assert_eq!(none, Ok(None), "no ALPN offered, none negotiated");
 
     let seen = resolver.seen.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();

@@ -106,7 +106,8 @@ fn the_renewal_time() {
     assert_eq!(renew_at(0, 90 * DAY_MS), 60 * DAY_MS);
     assert_eq!(renew_at(10, 10), 10);
     assert_eq!(renew_at(20, 10), 10, "a bad order never goes past not_after");
-    let _ = renew_at(i64::MIN, i64::MAX);
+    // The life saturates at `i64::MAX`; a third of it is left before `not_after`.
+    assert_eq!(renew_at(i64::MIN, i64::MAX), i64::MAX - i64::MAX / 3);
 }
 
 #[test]
@@ -119,6 +120,22 @@ fn covers_names_and_one_label_wildcards() {
     for name in ["b.example.com", "y.x.b.example.com", "example.com", "c.example.com"] {
         assert!(!covers(leaf, name).expect("parses"), "{name} is not covered");
     }
+    // A name with a `*` is never a name of a client: the wildcard SAN does not cover its own text.
+    for name in ["*.b.example.com", "x*.b.example.com", "*"] {
+        assert!(!covers(leaf, name).expect("parses"), "{name} has a wildcard and is not covered");
+    }
+}
+
+#[test]
+fn a_bad_certificate_after_the_leaf_is_refused() {
+    let issued = issue(&["a.example.com"], LEAF_KEY_PEM, 1_000_000, 2_000_000);
+    let garbage = "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n";
+    let leaf_only = issued.chain_pem.split_inclusive("-----END CERTIFICATE-----\n").next().expect("the leaf").to_string();
+    let chain = format!("{leaf_only}{garbage}");
+    assert_eq!(parse_chain_and_key(chain.as_bytes(), pkcs8(&issued.key_der)).expect_err("a garbage certificate"), TlsError::Chain);
+    // The twin: the leaf alone, and the leaf with its real CA, parse.
+    assert!(parse_chain_and_key(leaf_only.as_bytes(), pkcs8(&issued.key_der)).is_ok());
+    assert!(parse_chain_and_key(issued.chain_pem.as_bytes(), pkcs8(&issued.key_der)).is_ok());
 }
 
 #[test]

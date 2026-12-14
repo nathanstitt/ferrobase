@@ -141,7 +141,7 @@ fn install_makes_each_table() {
             conn.query_row("SELECT count(*) FROM pragma_table_list WHERE name LIKE '\\_%' ESCAPE '\\' AND strict = 1", [], |r| r.get(0))
         })
         .expect("read");
-    assert!(strict >= 16, "each private table is STRICT: {strict}");
+    assert!(usize::try_from(strict).is_ok_and(|strict| strict >= PRIVATE_TABLES.len()), "each private table is STRICT: {strict}");
     let expected: [(&'static str, &[(bool, &str)]); 10] = [
         ("_credentials", &[(true, "email"), (true, "username")]),
         (
