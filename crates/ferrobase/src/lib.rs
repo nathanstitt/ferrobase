@@ -31,6 +31,7 @@ pub mod memory;
 pub mod migrate;
 pub mod ota;
 pub mod ota_command;
+pub mod push_http;
 pub mod push_settings;
 mod reload;
 pub mod routes_http;
@@ -930,6 +931,7 @@ where
     let harness = settings.harness.clone();
     let route_settings = settings.server_code.routes();
     let file_settings = settings.files.clone();
+    let apns_topic = settings.push.apns_topic().map(str::to_owned);
     let AuthServe { timer: auth_timer, api, opened } = auth;
     #[cfg(feature = "test-support")]
     let (kill_writer, hold_job_ends, panic_at_stop) = (settings.test.kill_writer, settings.test.hold_job_ends, settings.test.panic_at_stop);
@@ -1085,9 +1087,20 @@ where
         .with_redirect(redirect)
         .with_plain_http(plain_http.clone()),
     ));
+    // The push device routes: the same caller source and the same rule of plain HTTP as the file routes.
+    let push_routes = push_http::router(Arc::new(push_http::PushRoutes {
+        auth: Box::new({
+            let auth = mail.clone();
+            move || Some(auth.clone())
+        }),
+        caller: Arc::new(routes_http::AuthRouteCaller::of(&mail)),
+        clock: files_clock.clone(),
+        apns_topic,
+        plain_http: ferrobase_auth::http::PlainHttpPeers::Any,
+    }));
     // Ended at the stop below, before the database closes; dropped (aborted) at each other exit of this function.
     let trim = files_http::TrimGuard::new(files_http::start_trim(&files, files_clock));
-    let routes = routes.merge(file_routes);
+    let routes = routes.merge(file_routes).merge(push_routes);
     let routes = match harness_control {
         Some(control) => routes.merge(control),
         None => routes,

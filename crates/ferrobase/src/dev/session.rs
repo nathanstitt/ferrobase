@@ -64,7 +64,7 @@ use crate::test_hooks::NativeHooks;
 use crate::{
     Settings,
     build_command::{printable, printable_lines},
-    files_http, lock_data_dir, routes_http,
+    files_http, lock_data_dir, push_http, routes_http,
 };
 use ferrobase_data::files::Files;
 /// What a dev session is made from.
@@ -785,11 +785,18 @@ impl Shared {
 /// The caller source of the route requests of a dev session: the one of the auth service of the backend that runs. While
 /// no backend runs, no route is found (the pool is `None`), so a bearer is never read then.
 #[derive(Default)]
-struct DevCallers(RwLock<Option<Arc<routes_http::AuthRouteCaller>>>);
+struct DevCallers(RwLock<Option<Arc<routes_http::AuthRouteCaller>>>, RwLock<std::sync::Weak<ferrobase_auth::service::Auth>>);
 
 impl DevCallers {
     fn set(&self, auth: Option<&Arc<ferrobase_auth::service::Auth>>) {
         *self.0.write().unwrap_or_else(PoisonError::into_inner) = auth.map(|auth| Arc::new(routes_http::AuthRouteCaller::of(auth)));
+        *self.1.write().unwrap_or_else(PoisonError::into_inner) = auth.map_or_else(std::sync::Weak::new, Arc::downgrade);
+    }
+
+    /// The auth service of the backend that runs: the push routes read the devices from it. Weak, as the pool is: it keeps
+    /// no stopped service alive.
+    fn auth(&self) -> Option<Arc<ferrobase_auth::service::Auth>> {
+        self.1.read().unwrap_or_else(PoisonError::into_inner).upgrade()
     }
 
     fn current(&self) -> Option<Arc<routes_http::AuthRouteCaller>> {
@@ -1501,10 +1508,22 @@ impl DevSession {
             )
             .with_plain_http(shared.plain_http.clone()),
         ));
+        // The push device routes: the rule of plain HTTP holds for them too. `dev` has no topic (it captures only).
+        let push_routes = push_http::router(Arc::new(push_http::PushRoutes {
+            auth: Box::new({
+                let callers = shared.callers.clone();
+                move || callers.auth()
+            }),
+            caller: shared.callers.clone(),
+            clock: Arc::new(ferrobase_data::SystemClock),
+            apns_topic: None,
+            plain_http: shared.plain_http.clone(),
+        }));
         let lists = Arc::new(lists);
         let router = Router::new()
             .merge(routes)
             .merge(file_routes)
+            .merge(push_routes)
             .route(
                 "/ws",
                 any({
