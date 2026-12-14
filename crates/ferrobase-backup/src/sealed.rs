@@ -245,6 +245,19 @@ fn create_private(path: &Path) -> Result<std::fs::File, BackupError> {
     Ok(std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path)?)
 }
 
+/// The plain bytes of a small sealed object that is held in memory (a manifest, an owner), at most `max` bytes.
+pub(crate) fn open_bytes(key: &BackupKey, name: &str, stored: &[u8], max: usize) -> Result<Vec<u8>, BackupError> {
+    let mut reader = SealReader::new(key, name, std::io::Cursor::new(stored))?;
+    let mut plain = Vec::new();
+    while let Some(chunk) = reader.next_chunk()? {
+        if plain.len() + chunk.len() > max {
+            return Err(BackupError::TooLarge);
+        }
+        plain.extend_from_slice(&chunk);
+    }
+    Ok(plain)
+}
+
 /// Runs `work` and, when it fails, removes the output file that this call made.
 fn removing_on_error<T>(output: &Path, work: impl FnOnce() -> Result<T, BackupError>) -> Result<T, BackupError> {
     let result = work();

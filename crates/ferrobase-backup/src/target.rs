@@ -28,6 +28,31 @@ const MANIFEST_STORED_MAX: u64 = MANIFEST_MAX_BYTES as u64 + 1024;
 /// The bytes of one read or write of a copy.
 const COPY_CHUNK: usize = 64 * 1024;
 
+/// Makes `database_id` the owner of the target when it has none, and refuses a target that another database owns. A target
+/// belongs to ONE deployment: every write of a set and every prune calls this first, so a second database cannot add to it
+/// or prune it.
+///
+/// # Errors
+/// `OtherOwner` for another database id; `WrongKey` (or another fault) when the owner cannot be read; `BadName` for an id
+/// that is not 16 lower-case hex characters.
+pub async fn claim_owner(target: &dyn Target, database_id: &str) -> Result<(), BackupError> {
+    if !is_lower_hex(database_id, 16) {
+        return Err(BackupError::BadName);
+    }
+    let mut owner = target.get_owner().await?;
+    if owner.is_none() {
+        // The first use: record the owner, and read it back, so that a second database that raced for the claim sees who
+        // won. (The writers of one deployment run one at a time; this guards the case of two databases on one target.)
+        target.put_owner(database_id).await?;
+        owner = target.get_owner().await?;
+    }
+    match owner {
+        Some(owner) if owner == database_id => Ok(()),
+        Some(_) => Err(BackupError::OtherOwner),
+        None => Err(BackupError::Io(ErrorKind::NotFound)),
+    }
+}
+
 /// A function from a content hash to a pool name (see [`Target::pool_namer`]).
 pub type PoolNamer = Arc<dyn Fn(&str) -> Result<String, BackupError> + Send + Sync>;
 
@@ -53,6 +78,11 @@ pub trait Target: Send + Sync + std::fmt::Debug {
     fn get_seal<'a>(&'a self, set: &'a SetId) -> TargetFuture<'a, Option<String>>;
     /// The stored (as stored: encrypted on S3) bytes of the manifest of `set`, at most 64 KiB + overhead.
     fn get_manifest_stored<'a>(&'a self, set: &'a SetId) -> TargetFuture<'a, Vec<u8>>;
+    /// The database id (16 lower-case hex) that owns this target, or `None` when no set was ever written. It is sealed on an
+    /// encrypted target, so another key gives `WrongKey`.
+    fn get_owner<'a>(&'a self) -> TargetFuture<'a, Option<String>>;
+    /// Records `database_id` as the owner of this target. It does not replace an owner that exists. Use [`claim_owner`].
+    fn put_owner<'a>(&'a self, database_id: &'a str) -> TargetFuture<'a, ()>;
     /// Each set id of the target, sealed or not, in id order, with whether it has a seal.
     fn sets<'a>(&'a self) -> TargetFuture<'a, Vec<(SetId, bool)>>;
     /// Deletes the seal of `set`, then each of its other files.
@@ -177,6 +207,16 @@ fn random_name() -> Result<String, BackupError> {
     Ok(HEXLOWER.encode(&random))
 }
 
+fn ignore_exists(result: std::io::Result<()>) -> std::io::Result<()> {
+    match result {
+        Err(error) if error.kind() == ErrorKind::AlreadyExists => Ok(()),
+        other => other,
+    }
+}
+
+/// The most bytes of an owner file.
+const OWNER_MAX_BYTES: u64 = 64;
+
 fn ignore_missing(result: std::io::Result<()>) -> std::io::Result<()> {
     match result {
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
@@ -282,6 +322,8 @@ impl LocalTarget {
         let name = |what: &str| inner.work.join(format!("{}.{what}", set.as_str()));
         let db_path = work.track(name("db.sqlite"));
         let copy = copy_database(source, &db_path, cancel, pacer, None)?;
+        // Before the first file of the set: a target of another database is refused as it is.
+        crate::prune::poll_ready(claim_owner(&BlockingView(inner), &copy.database_id))?;
         inner.put_file(&set, "db.sqlite", &db_path, &FileSum { sha256: copy.sha256.clone(), bytes: copy.bytes })?;
         work.remove(&db_path);
 
@@ -333,9 +375,8 @@ impl LocalTarget {
         keep: usize,
         current: Option<&SetId>,
         database_id: &str,
-        now_ms: i64,
     ) -> Result<crate::prune::PruneReport, BackupError> {
-        crate::prune::prune_ready(&BlockingView(&self.inner), keep, current, database_id, now_ms)
+        crate::prune::prune_ready(&BlockingView(&self.inner), keep, current, database_id)
     }
 }
 
@@ -380,6 +421,14 @@ impl Target for BlockingView<'_> {
 
     fn get_manifest_stored<'a>(&'a self, set: &'a SetId) -> TargetFuture<'a, Vec<u8>> {
         ready(self.0.manifest_stored(set))
+    }
+
+    fn get_owner<'a>(&'a self) -> TargetFuture<'a, Option<String>> {
+        ready(self.0.owner())
+    }
+
+    fn put_owner<'a>(&'a self, database_id: &'a str) -> TargetFuture<'a, ()> {
+        ready(self.0.put_owner(database_id))
     }
 
     fn sets<'a>(&'a self) -> TargetFuture<'a, Vec<(SetId, bool)>> {
@@ -517,6 +566,29 @@ impl Inner {
         self.read_small(&path, MANIFEST_STORED_MAX)?.ok_or(BackupError::Io(ErrorKind::NotFound))
     }
 
+    fn owner(&self) -> Result<Option<String>, BackupError> {
+        let Some(bytes) = self.read_small(&self.root.join("owner"), OWNER_MAX_BYTES)? else { return Ok(None) };
+        let text = String::from_utf8(bytes).map_err(|_| BackupError::Tampered)?;
+        if is_lower_hex(&text, 16) { Ok(Some(text)) } else { Err(BackupError::Tampered) }
+    }
+
+    /// Writes `owner` through a work file and a hard link, so a file that exists is never replaced. The target holds the lock
+    /// of its root, so no other process writes it.
+    fn put_owner(&self, database_id: &str) -> Result<(), BackupError> {
+        if !is_lower_hex(database_id, 16) {
+            return Err(BackupError::BadName);
+        }
+        let tmp = self.work.join(format!("owner-{}", random_name()?));
+        let mut work = WorkFiles::default();
+        work.track(tmp.clone());
+        let mut output = create_private(&tmp)?;
+        output.write_all(database_id.as_bytes())?;
+        output.sync_all()?;
+        ignore_exists(std::fs::hard_link(&tmp, self.root.join("owner")))?;
+        sync_dir(&self.root)?;
+        Ok(())
+    }
+
     fn sets(&self) -> Result<Vec<(SetId, bool)>, BackupError> {
         let mut found = Vec::new();
         for entry in std::fs::read_dir(self.root.join("sets"))? {
@@ -642,6 +714,16 @@ impl Target for LocalTarget {
     fn get_manifest_stored<'a>(&'a self, set: &'a SetId) -> TargetFuture<'a, Vec<u8>> {
         let (inner, set) = (self.inner.clone(), set.clone());
         blocking(move || inner.manifest_stored(&set))
+    }
+
+    fn get_owner<'a>(&'a self) -> TargetFuture<'a, Option<String>> {
+        let inner = self.inner.clone();
+        blocking(move || inner.owner())
+    }
+
+    fn put_owner<'a>(&'a self, database_id: &'a str) -> TargetFuture<'a, ()> {
+        let (inner, id) = (self.inner.clone(), database_id.to_string());
+        blocking(move || inner.put_owner(&id))
     }
 
     fn sets<'a>(&'a self) -> TargetFuture<'a, Vec<(SetId, bool)>> {

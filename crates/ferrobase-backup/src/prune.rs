@@ -1,41 +1,42 @@
-//! The prune (ruling 15 of the plan, and the rules of the review of this task).
+//! The prune (ruling 15 of the plan, and the rulings of the review of this task).
 //!
-//! A prune keeps the newest `keep` sealed sets of this deployment (the sets whose manifest names its database id),
-//! deletes the older ones, deletes the leftovers of sets that were cut, and then deletes each pool object that no kept set
-//! of any deployment names. The rules that keep data safe:
+//! A target belongs to ONE database ([`claim_owner`]): every write of a set and every prune records or checks the owner
+//! first, and another database id is refused. Within one deployment the caller runs the set writers and the prune one at a
+//! time (the lock of the data directory, the set-writer mutex of the process, the lock of a local target), so while a prune
+//! runs no writer runs, and a set with no seal is a leftover of a set that was cut.
 //!
-//! - A set of another deployment is never deleted and does not count for `keep`, but its blobs are kept: a pool object is
-//!   deleted only when NO sealed set on the target names it.
+//! A prune keeps the newest `keep` sealed sets, deletes the older ones and the leftovers, and then deletes each pool object
+//! that no kept set names. The rules that keep data safe:
+//!
 //! - A sealed set whose manifest or `blobs.txt` cannot be read (a wrong key, a changed byte, a list that is not sorted) is
 //!   a set that may name every pool object: the pool part does not run, and one `warn` line says so.
-//! - A set with no seal is never counted as kept. It is deleted only when it is older than [`UNSEALED_MIN_AGE_MS`] and is
-//!   not another deployment's. A set with no seal that stays (the set of this run, a young set, a foreign one) may be in
-//!   progress in another process, whose blobs are in the pool and whose seal is not: the pool part does not run.
-//! - The sets are listed again before each page of the pool walk. A set that appeared or changed (a writer started, a
-//!   seal was written) stops the pool part: its list was not read.
+//! - A set with no seal is never counted as kept. Under the lock it is dead and is deleted, unless its manifest names
+//!   another database (a defense: it cannot happen by design), or it is the set of this run.
+//! - The sets are listed again before each page of the pool walk, as a defense: a set that appeared or changed stops the
+//!   pool part.
 //! - Order: the sets go first and the kept list is final before the first pool delete, so a crash never leaves a kept set
 //!   that names a deleted blob.
 //!
 //! Names, not hashes: on an encrypted target the pool name is a MAC of the hash that nobody can turn back, so each kept
-//! hash is mapped to its pool name and the pool is compared by names. Memory is bounded: a list is read line by line,
-//! the names go to sorted runs of at most [`RUN_NAMES`] names, the runs are merged with at most [`MERGE_FAN_IN`] files
-//! open, and the walk holds one page of the pool (at most 1 000 names) and one line of the merged file. Disk is bounded by
+//! hash is mapped to its pool name and the pool is compared by names. Memory is bounded: a set is held as its id, its
+//! database id and the entry of its `blobs.txt`; a list is read line by line, the names go to sorted runs of at most
+//! [`RUN_NAMES`] names, the runs are merged with at most [`MERGE_FAN_IN`] files open (a heap of byte arrays, no text for a
+//! line), and the walk holds one page of the pool (at most 1 000 names) and one line of the merged file. Disk is bounded by
 //! twice the kept lists (65 bytes a blob). Each request has the deadline of its target.
 
 use crate::manifest::{MANIFEST_MAX_BYTES, Manifest, SetId, is_lower_hex, seal_text};
-use crate::sealed::SealReader;
-use crate::target::{PoolNamer, Target, create_private, open_plain};
+use crate::sealed::open_bytes;
+use crate::target::{PoolNamer, Target, claim_owner, create_private, open_plain};
 use crate::{BackupError, BackupKey};
 use data_encoding::HEXLOWER;
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
 use std::fs::{DirBuilder, File};
-use std::io::{BufRead as _, BufReader, BufWriter, ErrorKind, Read as _, Write as _};
+use std::io::{BufRead, BufReader, BufWriter, ErrorKind, Read as _, Write as _};
 use std::os::unix::fs::DirBuilderExt as _;
 use std::path::{Path, PathBuf};
 use std::task::{Context, Poll, Waker};
 
-/// How old a set with no seal must be before a prune deletes it, in ms: a set that is being written must not be taken for
-/// a leftover. A set of another process on a shared S3 target is not seen by any lock, so this age is its protection.
-pub const UNSEALED_MIN_AGE_MS: i64 = 24 * 60 * 60 * 1000;
 /// The most names that one sorted run holds in memory.
 const RUN_NAMES: usize = 65_536;
 /// The most files that one merge holds open.
@@ -48,13 +49,14 @@ const LINE_BYTES: u64 = 65;
 /// What a prune did.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PruneReport {
-    /// The sealed sets of this deployment that were deleted.
+    /// The sealed sets of this database that were deleted.
     pub sets_deleted: u64,
     /// The sets with no seal that were deleted.
     pub unsealed_deleted: u64,
     /// The pool objects that were deleted.
     pub blobs_deleted: u64,
-    /// Whether the pool part was skipped (a kept list could not be read, or a writer may be active).
+    /// Whether the pool part did not run to its end (a kept list could not be read, or a set appeared). Some pool objects
+    /// can be deleted already when a later page stops it.
     pub pool_skipped: bool,
 }
 
@@ -73,34 +75,45 @@ async fn run<T: Send + 'static>(mode: Mode, work: impl FnOnce() -> Result<T, Bac
     }
 }
 
-/// Why the pool part stopped: a list or a set that does not check (a skip, with a code), or a target that failed.
+/// Why the pool part stopped: a list or a set that does not check (a skip, with a code), or a fault that is an error.
 enum Stop {
     Skip(&'static str),
     Fail(BackupError),
 }
 
 impl From<BackupError> for Stop {
-    // A fault of what the prune reads gives a skip; a target that fails on a delete is `Stop::Fail` by name.
+    // What the prune reads from the target and does not check gives a skip.
     fn from(error: BackupError) -> Stop {
         Stop::Skip(error.code())
     }
 }
 
-/// The prune of ruling 15. `keep` is the number of sealed sets of this deployment to keep (0 is 1); `current` is the set of
-/// this run (never deleted, also with no seal); `database_id` is the id of this deployment, and only the sets whose manifest
-/// names it are deleted or counted; `now_ms` is the time of the clock of the database, for the age of a set with no seal.
+/// A fault of the local work directory (a full or broken disk) is an error; a fault of a list is a skip.
+fn work_stop(error: BackupError) -> Stop {
+    match error {
+        BackupError::Io(_) | BackupError::Random => Stop::Fail(error),
+        other => Stop::Skip(other.code()),
+    }
+}
+
+/// The prune of ruling 15. `keep` is the number of sealed sets of this database to keep (0 is 1); `current` is the set of
+/// this run (never deleted, also with no seal); `database_id` is the id of this database.
+///
+/// The caller MUST hold the writer lock of the target for the whole call (the same lock that a set writer holds for its
+/// whole write): the prune treats a set with no seal as dead. Tasks that write and prune run one after the other under it.
 ///
 /// # Errors
-/// A target failure while it lists or deletes; a failure to read a kept set gives `pool_skipped: true`, not an error.
+/// `OtherOwner` or another fault when the target belongs to another database or its owner cannot be read (nothing changes);
+/// a target failure while it lists or deletes; a local work directory that fails. A failure to read a kept set gives
+/// `pool_skipped: true`, not an error.
 pub async fn prune(
     target: &dyn Target,
     keep: usize,
     current: Option<&SetId>,
     key: Option<&BackupKey>,
     database_id: &str,
-    now_ms: i64,
 ) -> Result<PruneReport, BackupError> {
-    prune_core(Mode::Spawn, target, keep, current, key, database_id, now_ms).await
+    prune_core(Mode::Spawn, target, keep, current, key, database_id).await
 }
 
 /// The blocking form: the same code, driven in place. The target must give futures that are ready at once (the local
@@ -110,9 +123,13 @@ pub(crate) fn prune_ready(
     keep: usize,
     current: Option<&SetId>,
     database_id: &str,
-    now_ms: i64,
 ) -> Result<PruneReport, BackupError> {
-    let mut future = std::pin::pin!(prune_core(Mode::Inline, target, keep, current, None, database_id, now_ms));
+    poll_ready(prune_core(Mode::Inline, target, keep, current, None, database_id))
+}
+
+/// Drives a future that is ready at once (the work of the blocking view of the local target) without a runtime.
+pub(crate) fn poll_ready<T>(future: impl std::future::Future<Output = Result<T, BackupError>>) -> Result<T, BackupError> {
+    let mut future = std::pin::pin!(future);
     match future.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
         Poll::Ready(done) => done,
         // Not reachable with a ready view; a future that waits is a fault, not a hang.
@@ -139,7 +156,7 @@ pub async fn read_sealed_manifest(target: &dyn Target, set: &SetId, key: Option<
 fn parse_stored(target: &dyn Target, set: &SetId, key: Option<&BackupKey>, stored: &[u8]) -> Result<Manifest, BackupError> {
     let plain = if target.encrypted() {
         let key = key.ok_or(BackupError::NoKey)?;
-        open_small(key, &format!("{}/manifest.json", set.as_str()), stored)?
+        open_bytes(key, &format!("{}/manifest.json", set.as_str()), stored, MANIFEST_MAX_BYTES)?
     } else {
         stored.to_vec()
     };
@@ -150,22 +167,9 @@ fn parse_stored(target: &dyn Target, set: &SetId, key: Option<&BackupKey>, store
     Ok(manifest)
 }
 
-/// The plain bytes of a small sealed object held in memory (the manifest: at most 64 KiB).
-fn open_small(key: &BackupKey, name: &str, stored: &[u8]) -> Result<Vec<u8>, BackupError> {
-    let mut reader = SealReader::new(key, name, std::io::Cursor::new(stored))?;
-    let mut plain = Vec::new();
-    while let Some(chunk) = reader.next_chunk()? {
-        if plain.len() + chunk.len() > MANIFEST_MAX_BYTES {
-            return Err(BackupError::TooLarge);
-        }
-        plain.extend_from_slice(&chunk);
-    }
-    Ok(plain)
-}
-
-/// Whether a set with no seal is a leftover of this deployment. No manifest yet (a crash before it) is this deployment's
-/// leftover; a manifest that names another deployment, does not open or does not parse is not taken for ours, and the set
-/// stays.
+/// Whether a set with no seal is a leftover of this database. No manifest yet (a crash before it) is one; a manifest that
+/// names another database, does not open or does not parse is not taken for ours, and the set stays (a defense: the owner
+/// of the target makes this impossible by design).
 async fn unsealed_is_ours(target: &dyn Target, set: &SetId, key: Option<&BackupKey>, database_id: &str) -> bool {
     match target.get_manifest_stored(set).await {
         Err(BackupError::Io(ErrorKind::NotFound)) => true,
@@ -175,9 +179,36 @@ async fn unsealed_is_ours(target: &dyn Target, set: &SetId, key: Option<&BackupK
 }
 
 fn skipped(report: &mut PruneReport, code: &'static str) {
+    let started = report.blobs_deleted > 0;
     report.pool_skipped = true;
-    // A fixed text with a fixed code: no set id and no name of a blob.
-    tracing::warn!(event = "backup_prune_skipped", code, "backup_prune_skipped: the pool was not pruned");
+    // Fixed texts with a fixed code: no set id and no name of a blob.
+    if started {
+        tracing::warn!(event = "backup_prune_skipped", code, "backup_prune_skipped: the pool prune stopped before its end");
+    } else {
+        tracing::warn!(event = "backup_prune_skipped", code, "backup_prune_skipped: the pool was not pruned");
+    }
+}
+
+/// What the pool part keeps of a kept set: its id and the entry of its `blobs.txt` (not the manifest).
+struct Kept {
+    id: SetId,
+    database_id: String,
+    list_bytes: u64,
+    list_sha256: String,
+    list_count: u64,
+}
+
+impl Kept {
+    fn of(id: &SetId, manifest: &Manifest) -> Option<Kept> {
+        let entry = manifest.part("blobs.txt")?;
+        Some(Kept {
+            id: id.clone(),
+            database_id: manifest.database_id.clone(),
+            list_bytes: entry.bytes,
+            list_sha256: entry.sha256.clone(),
+            list_count: entry.count?,
+        })
+    }
 }
 
 async fn prune_core(
@@ -187,13 +218,14 @@ async fn prune_core(
     current: Option<&SetId>,
     key: Option<&BackupKey>,
     database_id: &str,
-    now_ms: i64,
 ) -> Result<PruneReport, BackupError> {
+    // Before anything is read or changed: a target of another database is refused as it is.
+    claim_owner(target, database_id).await?;
     let keep = keep.max(1);
     let mut report = PruneReport::default();
     let mut remaining = target.sets().await?;
 
-    let mut readable: Vec<(SetId, Manifest)> = Vec::new();
+    let mut readable: Vec<Kept> = Vec::new();
     let mut unreadable: Option<&'static str> = None;
     let mut unsealed: Vec<SetId> = Vec::new();
     for (id, sealed) in &remaining {
@@ -202,40 +234,43 @@ async fn prune_core(
             continue;
         }
         match read_sealed_manifest(target, id, key).await {
-            Ok(manifest) => readable.push((id.clone(), manifest)),
-            // A set that does not read is not ours to delete and is not counted: its owner is not known.
+            Ok(manifest) => match Kept::of(id, &manifest) {
+                Some(kept) => readable.push(kept),
+                None => {
+                    unreadable.get_or_insert(BackupError::BadManifest.code());
+                }
+            },
+            // A set that does not read is not counted and not deleted: it is not known to be ours.
             Err(error) => {
                 unreadable.get_or_insert(error.code());
             }
         }
     }
 
-    let own: Vec<SetId> = readable.iter().filter(|(_, manifest)| manifest.database_id == database_id).map(|(id, _)| id.clone()).collect();
+    let own: Vec<SetId> = readable.iter().filter(|kept| kept.database_id == database_id).map(|kept| kept.id.clone()).collect();
     let old = own.len().saturating_sub(keep);
     for id in own.iter().take(old).filter(|id| current != Some(*id)) {
         target.delete_set(id).await?;
         report.sets_deleted += 1;
         remaining.retain(|(other, _)| other != id);
-        readable.retain(|(other, _)| other != id);
+        readable.retain(|kept| kept.id != *id);
     }
 
-    // A set with no seal that stays may be a writer in progress.
-    let mut writer_may_be_active = false;
+    // A set with no seal that stays (the set of this run, or a set that names another database) may be a writer.
+    let mut unsealed_stays = false;
     for id in &unsealed {
-        let leftover =
-            current != Some(id) && id.is_older_than(now_ms, UNSEALED_MIN_AGE_MS) && unsealed_is_ours(target, id, key, database_id).await;
-        if leftover {
+        if current != Some(id) && unsealed_is_ours(target, id, key, database_id).await {
             target.delete_set(id).await?;
             report.unsealed_deleted += 1;
             remaining.retain(|(other, _)| other != id);
         } else {
-            writer_may_be_active = true;
+            unsealed_stays = true;
         }
     }
 
     if let Some(code) = unreadable {
         skipped(&mut report, code);
-    } else if writer_may_be_active {
+    } else if unsealed_stays {
         skipped(&mut report, "set_in_progress");
     } else if readable.is_empty() {
         // With no kept set, "no kept set names it" is true of each pool object: that proves nothing.
@@ -273,31 +308,29 @@ impl Drop for PruneDir {
 async fn prune_pool(
     mode: Mode,
     target: &dyn Target,
-    kept: &[(SetId, Manifest)],
+    kept: &[Kept],
     expected_sets: &[(SetId, bool)],
     report: &mut PruneReport,
 ) -> Result<(), Stop> {
-    let dir = PruneDir::new(target.work_dir())?;
+    let dir = PruneDir::new(target.work_dir()).map_err(work_stop)?;
     let namer = target.pool_namer();
     let mut runs: Vec<PathBuf> = Vec::new();
-    for (index, (id, manifest)) in kept.iter().enumerate() {
-        let entry = manifest.part("blobs.txt").ok_or(BackupError::BadManifest)?;
-        let count = entry.count.ok_or(BackupError::BadManifest)?;
-        if entry.bytes > LIST_MAX_BYTES {
+    for (index, set) in kept.iter().enumerate() {
+        if set.list_bytes > LIST_MAX_BYTES {
             return Err(Stop::Skip("too_large"));
         }
         let list = dir.0.join(format!("list-{index}"));
-        let (hash, length) = target.get_set_file(id, "blobs.txt", &list, entry.bytes).await?;
+        let (hash, length) = target.get_set_file(&set.id, "blobs.txt", &list, set.list_bytes).await?;
         // The list is checked against the sealed manifest before one line of it is trusted.
-        if hash != entry.sha256 || length != entry.bytes {
+        if hash != set.list_sha256 || length != set.list_bytes {
             return Err(Stop::Skip("tampered"));
         }
-        let (namer, work) = (namer.clone(), dir.0.clone());
-        runs.extend(run(mode, move || name_runs(&list, count, &namer, &work, index)).await?);
+        let (namer, work, count) = (namer.clone(), dir.0.clone(), set.list_count);
+        runs.extend(run(mode, move || name_runs(&list, count, &namer, &work, index)).await.map_err(work_stop)?);
     }
     let work = dir.0.clone();
-    let union = run(mode, move || merge_runs(runs, &work)).await?;
-    let mut union = Some(run(mode, move || Union::open(&union)).await?);
+    let union = run(mode, move || merge_runs(runs, &work)).await.map_err(work_stop)?;
+    let mut union = Some(run(mode, move || Union::open(&union)).await.map_err(work_stop)?);
 
     let mut after: Option<String> = None;
     loop {
@@ -316,7 +349,8 @@ async fn prune_pool(
             let doomed = walking.unnamed(&page)?;
             Ok((walking, doomed))
         })
-        .await?;
+        .await
+        .map_err(work_stop)?;
         union = Some(back);
         for name in &doomed {
             target.pool_delete(name).await.map_err(Stop::Fail)?;
@@ -326,43 +360,39 @@ async fn prune_pool(
     }
 }
 
-/// Reads the next line of a list: 64 lower-case hex characters and a newline, at most 65 bytes read. `false` at the end.
-fn read_hash_line(reader: &mut impl std::io::BufRead, bytes: &mut Vec<u8>, line: &mut String) -> Result<bool, BackupError> {
+/// Reads the next line of a list: 64 lower-case hex characters and a newline, at most 65 bytes read. `None` at the end.
+fn read_hash_line(reader: &mut impl BufRead, bytes: &mut Vec<u8>) -> Result<Option<[u8; 64]>, BackupError> {
     bytes.clear();
     let read = reader.by_ref().take(LINE_BYTES).read_until(b'\n', bytes)?;
     if read == 0 {
-        return Ok(false);
+        return Ok(None);
     }
-    let text = match bytes.as_slice() {
-        [text @ .., b'\n'] if text.len() == 64 => std::str::from_utf8(text).map_err(|_| BackupError::BadManifest)?,
-        _ => return Err(BackupError::BadManifest),
-    };
-    if !is_lower_hex(text, 64) {
+    let [text @ .., b'\n'] = bytes.as_slice() else { return Err(BackupError::BadManifest) };
+    let line: [u8; 64] = text.try_into().map_err(|_| BackupError::BadManifest)?;
+    if !line.iter().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(byte)) {
         return Err(BackupError::BadManifest);
     }
-    line.clear();
-    line.push_str(text);
-    Ok(true)
+    Ok(Some(line))
 }
 
 /// Reads one kept list (hashes, strictly increasing, `count` lines) and writes its pool names as sorted runs of at most
 /// [`RUN_NAMES`]. Gives the run files. The list file goes.
 fn name_runs(list: &Path, count: u64, namer: &PoolNamer, dir: &Path, index: usize) -> Result<Vec<PathBuf>, BackupError> {
     let mut reader = BufReader::new(open_plain(list)?);
-    let (mut bytes, mut line, mut previous) = (Vec::with_capacity(66), String::new(), String::new());
+    let mut bytes = Vec::with_capacity(66);
     let (mut names, mut runs) = (Vec::new(), Vec::new());
-    let mut seen = 0_u64;
-    while read_hash_line(&mut reader, &mut bytes, &mut line)? {
+    let (mut seen, mut previous) = (0_u64, None::<[u8; 64]>);
+    while let Some(line) = read_hash_line(&mut reader, &mut bytes)? {
         // The writer sorts and never repeats a hash; a list that does not is not the list of a set.
-        if seen > 0 && line.as_str() <= previous.as_str() {
+        if previous.is_some_and(|before| line <= before) {
             return Err(BackupError::BadManifest);
         }
-        previous.clone_from(&line);
+        previous = Some(line);
         seen += 1;
         if seen > count {
             return Err(BackupError::BadManifest);
         }
-        names.push(namer(&line)?);
+        names.push(namer(std::str::from_utf8(&line).map_err(|_| BackupError::BadManifest)?)?);
         if names.len() == RUN_NAMES {
             runs.push(write_run(dir, &format!("run-{index}-{}", runs.len()), &mut names)?);
         }
@@ -396,39 +426,48 @@ fn write_run(dir: &Path, name: &str, names: &mut Vec<String>) -> Result<PathBuf,
 /// One sorted file of names that a merge reads, with its first line.
 struct Head {
     reader: BufReader<File>,
-    text: String,
+    text: [u8; 64],
     live: bool,
     bytes: Vec<u8>,
 }
 
 impl Head {
     fn open(path: &Path) -> Result<Head, BackupError> {
-        let mut head = Head { reader: BufReader::new(open_plain(path)?), text: String::new(), live: false, bytes: Vec::with_capacity(66) };
+        let mut head = Head { reader: BufReader::new(open_plain(path)?), text: [0; 64], live: false, bytes: Vec::with_capacity(66) };
         head.advance()?;
         Ok(head)
     }
 
     fn advance(&mut self) -> Result<(), BackupError> {
-        self.live = read_hash_line(&mut self.reader, &mut self.bytes, &mut self.text)?;
+        match read_hash_line(&mut self.reader, &mut self.bytes)? {
+            Some(line) => {
+                self.text = line;
+                self.live = true;
+            }
+            None => self.live = false,
+        }
         Ok(())
     }
 }
 
-/// Merges sorted files of names into the one file `out` with no repeat. At most [`MERGE_FAN_IN`] files are open.
+/// Merges sorted files of names into the one file `out` with no repeat. At most [`MERGE_FAN_IN`] files are open; a heap
+/// holds one line of each, and no line is made into a text.
 fn merge_group(inputs: &[PathBuf], out: &Path) -> Result<(), BackupError> {
     let mut heads = inputs.iter().map(|path| Head::open(path)).collect::<Result<Vec<_>, _>>()?;
     let mut writer = BufWriter::new(create_private(out)?);
-    let mut last = String::new();
-    let mut wrote = false;
-    while let Some(smallest) = heads.iter().filter(|head| head.live).map(|head| head.text.as_str()).min().map(str::to_string) {
-        if !wrote || smallest != last {
-            writer.write_all(smallest.as_bytes())?;
+    let mut heap: BinaryHeap<Reverse<([u8; 64], usize)>> =
+        heads.iter().enumerate().filter(|(_, head)| head.live).map(|(index, head)| Reverse((head.text, index))).collect();
+    let mut last: Option<[u8; 64]> = None;
+    while let Some(Reverse((text, index))) = heap.pop() {
+        if last != Some(text) {
+            writer.write_all(&text)?;
             writer.write_all(b"\n")?;
-            last.clone_from(&smallest);
-            wrote = true;
+            last = Some(text);
         }
-        for head in heads.iter_mut().filter(|head| head.live && head.text == smallest) {
-            head.advance()?;
+        let head = heads.get_mut(index).ok_or(BackupError::BadManifest)?;
+        head.advance()?;
+        if head.live {
+            heap.push(Reverse((head.text, index)));
         }
     }
     writer.flush()?;
@@ -478,10 +517,10 @@ impl Union {
     fn unnamed(&mut self, page: &[String]) -> Result<Vec<String>, BackupError> {
         let mut doomed = Vec::new();
         for name in page {
-            while self.0.live && self.0.text.as_str() < name.as_str() {
+            while self.0.live && self.0.text.as_slice() < name.as_bytes() {
                 self.0.advance()?;
             }
-            if !(self.0.live && self.0.text == *name) {
+            if !(self.0.live && self.0.text.as_slice() == name.as_bytes()) {
                 doomed.push(name.clone());
             }
         }

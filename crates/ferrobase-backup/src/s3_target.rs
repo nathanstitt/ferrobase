@@ -17,7 +17,7 @@
 //! its life. A target removes only its own spool, and the spools whose lock nobody holds (the owner is gone).
 
 use crate::manifest::{MANIFEST_MAX_BYTES, SetId, is_lower_hex};
-use crate::sealed::{CHUNK, HEADER_LEN, TAG_LEN, open_file, seal_file};
+use crate::sealed::{CHUNK, HEADER_LEN, TAG_LEN, open_bytes, open_file, seal_file};
 use crate::target::{FileSum, PoolNamer, Target, TargetFuture, set_file_name_is_valid};
 use crate::{BackupError, BackupKey};
 use data_encoding::HEXLOWER;
@@ -38,6 +38,10 @@ const LIST_PAGE: usize = 1_000;
 const SPOOL_ID_LEN: usize = 24;
 /// The most list pages that `sets` follows (1 000 keys each): a service that lists for ever ends in an error.
 pub const SETS_MAX_PAGES: usize = 100;
+/// The most plain bytes of the owner object.
+const OWNER_MAX_PLAIN: usize = 64;
+/// The same limit, as the length of the stored form is computed.
+const OWNER_MAX_BYTES: u64 = OWNER_MAX_PLAIN as u64;
 /// The most bytes of the plain seal text that this target reads.
 const SEAL_READ_MAX: u64 = 128;
 
@@ -405,6 +409,30 @@ impl Inner {
         self.read_small(&object, limit).await?.ok_or(BackupError::Io(ErrorKind::NotFound))
     }
 
+    async fn get_owner(&self) -> Result<Option<String>, BackupError> {
+        let object = object_name("owner")?;
+        let Some(stored) = self.read_small(&object, sealed_limit(OWNER_MAX_BYTES)).await? else { return Ok(None) };
+        let plain = open_bytes(&self.key, "owner", &stored, OWNER_MAX_PLAIN)?;
+        let text = String::from_utf8(plain).map_err(|_| BackupError::Tampered)?;
+        if is_lower_hex(&text, 16) { Ok(Some(text)) } else { Err(BackupError::Tampered) }
+    }
+
+    async fn put_owner(&self, database_id: &str) -> Result<(), BackupError> {
+        if !is_lower_hex(database_id, 16) {
+            return Err(BackupError::BadName);
+        }
+        let (plain, mut file) = self.spool.temp().await?;
+        file.write_all(database_id.as_bytes()).await?;
+        file.flush().await?;
+        file.sync_all().await?;
+        drop(file);
+        let path = plain.path().ok_or(BackupError::Io(ErrorKind::Other))?.to_path_buf();
+        let sealed = self.sealed_temp("owner".to_string(), &path).await;
+        plain.discard().await;
+        let (temp, _, _) = sealed?;
+        self.objects.put_named(&object_name("owner")?, temp).await.map_err(s3_error)
+    }
+
     async fn sets(&self) -> Result<Vec<(SetId, bool)>, BackupError> {
         let mut found: BTreeMap<SetId, bool> = BTreeMap::new();
         let mut after: Option<String> = None;
@@ -535,6 +563,14 @@ impl Target for S3Target {
 
     fn get_manifest_stored<'a>(&'a self, set: &'a SetId) -> TargetFuture<'a, Vec<u8>> {
         Box::pin(self.inner.get_manifest_stored(set))
+    }
+
+    fn get_owner<'a>(&'a self) -> TargetFuture<'a, Option<String>> {
+        Box::pin(self.inner.get_owner())
+    }
+
+    fn put_owner<'a>(&'a self, database_id: &'a str) -> TargetFuture<'a, ()> {
+        Box::pin(self.inner.put_owner(database_id))
     }
 
     fn sets<'a>(&'a self) -> TargetFuture<'a, Vec<(SetId, bool)>> {

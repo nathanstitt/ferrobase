@@ -267,6 +267,7 @@ fn expected_set_files(id: &SetId, hashes: &[&str]) -> Vec<String> {
     let id = id.as_str();
     let mut expected = vec![
         "lock".to_string(),
+        "owner".to_string(),
         format!("sets/{id}/db.sqlite"),
         format!("sets/{id}/blobs.txt"),
         format!("sets/{id}/manifest.json"),
@@ -576,6 +577,48 @@ async fn the_root_rules() {
     assert!(!second.encrypted());
 }
 
+/// A target belongs to the database of its first set. A second database id cannot write a set (the async writer and the
+/// blocking writer) and changes nothing; the owner writes again.
+#[tokio::test]
+async fn a_second_database_cannot_write() {
+    let scene = Scene::new();
+    scene.upload(b"alpha blob").await;
+    let first = scene.write(&probe_parts()).await.unwrap();
+    let owner = scene.target.get_owner().await.unwrap().expect("the first set recorded its owner");
+    assert_eq!(owner.len(), 16);
+    let before = walk(&scene.target_root());
+
+    // Another database: the id of the owner is taken away from the target, and a target of another owner is used.
+    let other = ferrobase_backup::target::claim_owner(&scene.target, "ffeeddccbbaa9988").await.unwrap_err();
+    assert!(matches!(other, BackupError::OtherOwner), "{other:?}");
+    assert_eq!(walk(&scene.target_root()), before);
+    assert_eq!(only_set(&scene.target).await, (first.set.clone(), true));
+
+    // The twin: the owner's own database writes a second set.
+    let second = scene.write(&probe_parts()).await.unwrap();
+    assert_ne!(first.set, second.set);
+}
+
+/// A target that another database owns refuses a set before the first file of it.
+#[tokio::test]
+async fn a_target_of_another_database_refuses_a_set() {
+    let scene = Scene::new();
+    scene.upload(b"alpha blob").await;
+    ferrobase_backup::target::claim_owner(&scene.target, "ffeeddccbbaa9988").await.unwrap();
+    let before = walk(&scene.target_root());
+
+    let error = scene.write(&probe_parts()).await.unwrap_err();
+    assert!(matches!(error, BackupError::OtherOwner), "{error:?}");
+    assert!(scene.target.sets().await.unwrap().is_empty());
+    assert_eq!(walk(&scene.target_root()), before);
+
+    let source = open_source(&database_file(&scene.data.join("db"))).unwrap();
+    let cancel = AtomicBool::new(false);
+    let error = scene.target.write_db_only_set_blocking(&source, AT_MS, Kind::PreMigration, "0.1.0-test", &cancel, &NoPause).unwrap_err();
+    assert!(matches!(error, BackupError::OtherOwner), "{error:?}");
+    assert_eq!(walk(&scene.target_root()), before);
+}
+
 /// W7: a database-only set, with the blocking form.
 #[tokio::test]
 async fn a_db_only_set() {
@@ -605,6 +648,7 @@ async fn a_db_only_set() {
     let set = id.as_str();
     let mut expected = vec![
         "lock".to_string(),
+        "owner".to_string(),
         format!("sets/{set}/db.sqlite"),
         format!("sets/{set}/blobs.txt"),
         format!("sets/{set}/manifest.json"),

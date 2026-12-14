@@ -9,7 +9,7 @@ use crate::BackupError;
 use crate::copy::{SystemPacer, copy_database, open_source};
 use crate::manifest::{Kind, Manifest, PartEntry, SetId, is_lower_hex, seal_text};
 use crate::parts::BackupParts;
-use crate::target::{FileSum, Target, create_private, hash_file};
+use crate::target::{FileSum, Target, claim_owner, create_private, hash_file};
 use data_encoding::HEXLOWER;
 use ferrobase_data::files::{BLOB_PAGE_MAX, Files, blob_page_on};
 use sha2::{Digest as _, Sha256};
@@ -201,6 +201,9 @@ async fn make_set(
         });
         join_error(copying.await)?
     };
+
+    // Before the first file of the set: a target of another database is refused as it is.
+    claim_owner(target, &copy.database_id).await?;
 
     // The database goes first: from here a set that stops stays on the target with no seal (a crash leftover that the
     // prune deletes), and it is never counted.

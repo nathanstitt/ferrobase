@@ -2,15 +2,17 @@
 //!
 //! Test rules: no sleep, no poll with a deadline, no bound on elapsed time (`HANG_GUARD` is a wait that only a failure
 //! reaches); no random input (a set id has a random part: the tests check only what does not depend on it); the test S3
-//! server binds `127.0.0.1:0` and its clock is a `TestClock`; each local directory is a 0700 tempdir. The time of the
-//! prune is a number that the test gives.
+//! server binds `127.0.0.1:0` and its clock is a `TestClock`; each local directory is a 0700 tempdir.
+//!
+//! A target belongs to ONE database and the prune runs under the writer lock of the caller, so no test lets a writer and a
+//! prune run at the same time except the ones that check the defenses (a set that appears, a set of another database).
 //!
 //! Each set of these tests is made by hand on the target (the files of a set, a manifest, a seal), so a test names the
 //! exact blobs of each set. Each test of `both!` runs on the local target and on the S3 target.
 
 use ferrobase_backup::manifest::{Kind, Manifest, PartEntry, SetId, seal_text};
-use ferrobase_backup::prune::{PruneReport, UNSEALED_MIN_AGE_MS, prune, read_sealed_manifest};
-use ferrobase_backup::target::{FileSum, LocalTarget, Target, TargetFuture};
+use ferrobase_backup::prune::{PruneReport, prune, read_sealed_manifest};
+use ferrobase_backup::target::{FileSum, LocalTarget, Target, TargetFuture, claim_owner};
 use ferrobase_backup::{BackupError, BackupKey, S3Target};
 use ferrobase_data::TestClock;
 use ferrobase_s3::test_server::S3Server;
@@ -33,9 +35,8 @@ const REGION: &str = "eu-test-1";
 const BUCKET: &str = "test-bucket";
 const PREFIX: &str = "bk";
 const AT_MS: i64 = 1_765_681_200_000;
-const DAY_MS: i64 = 86_400_000;
-/// The time of a prune that finds each set old.
-const LATER: i64 = AT_MS + 3 * DAY_MS;
+/// The time of a set that no test prune is older than.
+const LATER: i64 = AT_MS + 3 * 86_400_000;
 const OWN: &str = "00112233445566ff";
 const FOREIGN: &str = "ffeeddccbbaa9988";
 
@@ -195,8 +196,8 @@ impl Env {
         write_set_files(&*self.target, &self.work, at_ms, database_id, &list, count, seal).await
     }
 
-    async fn prune(&self, keep: usize, current: Option<&SetId>, now_ms: i64) -> Result<PruneReport, BackupError> {
-        guard(prune(&*self.target, keep, current, self.key(), OWN, now_ms)).await
+    async fn prune(&self, keep: usize, current: Option<&SetId>) -> Result<PruneReport, BackupError> {
+        guard(prune(&*self.target, keep, current, self.key(), OWN)).await
     }
 
     async fn sets(&self) -> Vec<(SetId, bool)> {
@@ -273,7 +274,7 @@ async fn keep_the_newest(env: &Env) {
     let fourth = env.add(at(4), &[c, d]).await;
     assert_eq!(env.pool().await, env.names(&[a, b, c, d]));
 
-    let report = env.prune(2, None, LATER).await.unwrap();
+    let report = env.prune(2, None).await.unwrap();
     assert_eq!(report, PruneReport { sets_deleted: 2, unsealed_deleted: 0, blobs_deleted: 1, pool_skipped: false });
     assert_eq!(env.sets().await, vec![(third, true), (fourth, true)]);
     assert!(!env.ids().await.contains(&first) && !env.ids().await.contains(&second));
@@ -289,7 +290,7 @@ async fn a_blob_of_a_kept_set_stays(env: &Env) {
     env.add(at(3), &[b, c]).await;
     env.add(at(4), &[c, d]).await;
 
-    let report = env.prune(3, None, LATER).await.unwrap();
+    let report = env.prune(3, None).await.unwrap();
     assert_eq!(report, PruneReport { sets_deleted: 1, unsealed_deleted: 0, blobs_deleted: 0, pool_skipped: false });
     assert_eq!(env.ids().await.len(), 3);
     assert_eq!(env.pool().await, env.names(&[a, b, c, d]));
@@ -310,7 +311,7 @@ async fn unsealed_sets_go(env: &Env) {
     guard(env.target.put_set_file(&leftover, "db.sqlite", &db, &sum)).await.unwrap();
     assert_eq!(env.sets().await, vec![(sealed.clone(), true), (leftover.clone(), false), (current.clone(), false)]);
 
-    let report = env.prune(5, Some(&current), LATER).await.unwrap();
+    let report = env.prune(5, Some(&current)).await.unwrap();
     assert_eq!(report.unsealed_deleted, 1);
     assert_eq!(report.sets_deleted, 0);
     assert_eq!(env.sets().await, vec![(sealed, true), (current, false)]);
@@ -319,27 +320,75 @@ async fn unsealed_sets_go(env: &Env) {
 }
 both!(unsealed_sets_go_local, unsealed_sets_go_s3, unsealed_sets_go);
 
-/// A set with no seal that is younger than the safety age may be in progress: it stays, and the pool is not pruned.
-async fn a_young_unsealed_set_blocks_the_pool(env: &Env) {
+/// The prune runs under the writer lock of the caller, so a set with no seal of this database is dead whatever its age: it
+/// goes with its blobs, and the pool is pruned.
+async fn an_unsealed_set_of_this_database_is_dead(env: &Env) {
     let (a, b, x, y) = (b"blob-a".as_slice(), b"blob-b".as_slice(), b"blob-x".as_slice(), b"blob-y".as_slice());
     env.add(at(1), &[a, x]).await;
-    env.add(at(2), &[a, b]).await;
-    // A writer of another process: its blob is in the pool, its seal is not yet.
+    let second = env.add(at(2), &[a, b]).await;
+    // A set that was cut: its blob is in the pool, its seal is not.
     let hash_y = env.blob(y).await;
-    let writing = env.add_hashes(at(3), OWN, &[hash_y], false).await;
+    env.add_hashes(at(3), OWN, &[hash_y], false).await;
 
-    let now = at(3) + UNSEALED_MIN_AGE_MS - 1;
-    let report = env.prune(1, None, now).await.unwrap();
-    assert_eq!(report, PruneReport { sets_deleted: 1, unsealed_deleted: 0, blobs_deleted: 0, pool_skipped: true });
-    assert!(env.ids().await.contains(&writing));
-    assert_eq!(env.pool().await, env.names(&[a, b, x, y]));
-
-    // The twin: once it is older than the safety age the same set is a leftover, and the pool is pruned.
-    let report = env.prune(1, None, at(3) + UNSEALED_MIN_AGE_MS + 1_000).await.unwrap();
-    assert_eq!(report, PruneReport { sets_deleted: 0, unsealed_deleted: 1, blobs_deleted: 2, pool_skipped: false });
+    let report = env.prune(1, None).await.unwrap();
+    assert_eq!(report, PruneReport { sets_deleted: 1, unsealed_deleted: 1, blobs_deleted: 2, pool_skipped: false });
+    assert_eq!(env.ids().await, vec![second]);
     assert_eq!(env.pool().await, env.names(&[a, b]));
 }
-both!(a_young_unsealed_set_blocks_the_pool_local, a_young_unsealed_set_blocks_the_pool_s3, a_young_unsealed_set_blocks_the_pool);
+both!(
+    an_unsealed_set_of_this_database_is_dead_local,
+    an_unsealed_set_of_this_database_is_dead_s3,
+    an_unsealed_set_of_this_database_is_dead
+);
+
+/// A target belongs to one database: another id is refused on a claim (what each writer does first) and on a prune, and
+/// nothing changes. The twin: the owner is accepted.
+async fn a_target_belongs_to_one_database(env: &Env) {
+    let a = b"blob-a".as_slice();
+    let first = env.add(at(1), &[a]).await;
+    let second = env.add(at(2), &[a]).await;
+    assert!(guard(env.target.get_owner()).await.unwrap().is_none());
+    guard(claim_owner(&*env.target, OWN)).await.unwrap();
+    guard(claim_owner(&*env.target, OWN)).await.unwrap();
+    assert_eq!(guard(env.target.get_owner()).await.unwrap().as_deref(), Some(OWN));
+
+    let error = guard(claim_owner(&*env.target, FOREIGN)).await.unwrap_err();
+    assert!(matches!(error, BackupError::OtherOwner), "{error:?}");
+    let error = guard(prune(&*env.target, 1, None, env.key(), FOREIGN)).await.unwrap_err();
+    assert!(matches!(error, BackupError::OtherOwner), "{error:?}");
+    assert_eq!(guard(env.target.get_owner()).await.unwrap().as_deref(), Some(OWN));
+    assert_eq!(env.ids().await, vec![first.clone(), second.clone()]);
+    assert_eq!(env.pool().await, env.names(&[a]));
+
+    let report = env.prune(1, None).await.unwrap();
+    assert_eq!(report.sets_deleted, 1);
+    assert_eq!(env.ids().await, vec![second]);
+}
+both!(a_target_belongs_to_one_database_local, a_target_belongs_to_one_database_s3, a_target_belongs_to_one_database);
+
+/// A prune of a target that has no owner claims it for its database.
+async fn a_prune_claims_a_target_with_no_owner(env: &Env) {
+    env.add(at(1), &[b"blob-a"]).await;
+    env.prune(1, None).await.unwrap();
+    assert_eq!(guard(env.target.get_owner()).await.unwrap().as_deref(), Some(OWN));
+}
+both!(a_prune_claims_a_target_with_no_owner_local, a_prune_claims_a_target_with_no_owner_s3, a_prune_claims_a_target_with_no_owner);
+
+/// An owner that was sealed with another key does not open: the prune refuses and changes nothing.
+#[tokio::test]
+async fn an_owner_of_another_key_refuses() {
+    let env = Env::s3().await;
+    let Backend::S3 { server, clock, work, .. } = &env.backend else { unreachable!() };
+    let first = env.add(at(1), &[b"blob-a"]).await;
+    env.add(at(2), &[b"blob-b"]).await;
+    let other = s3_target(server, clock, &key(4), work);
+    guard(claim_owner(&other, OWN)).await.unwrap();
+
+    let error = env.prune(1, None).await.unwrap_err();
+    assert!(matches!(error, BackupError::WrongKey), "{error:?}");
+    assert!(env.ids().await.contains(&first));
+    assert_eq!(env.pool().await.len(), 2);
+}
 
 /// An unsealed set of another deployment is never deleted, also when it is old.
 async fn an_unsealed_foreign_set_stays(env: &Env) {
@@ -347,7 +396,7 @@ async fn an_unsealed_foreign_set_stays(env: &Env) {
     env.add(at(1), &[a]).await;
     let foreign = env.add_hashes(at(2), FOREIGN, &[sha_hex(b"blob-f")], false).await;
 
-    let report = env.prune(5, None, LATER).await.unwrap();
+    let report = env.prune(5, None).await.unwrap();
     assert_eq!(report.unsealed_deleted, 0);
     assert!(env.ids().await.contains(&foreign));
     assert!(report.pool_skipped);
@@ -357,6 +406,11 @@ both!(an_unsealed_foreign_set_stays_local, an_unsealed_foreign_set_stays_s3, an_
 /// N4 (local): a delete that fails after the seal. The seal goes first, so the half-deleted set never counts.
 #[tokio::test]
 async fn a_seal_goes_first() {
+    // A root user can remove a directory that has mode 0500, so the delete would not fail.
+    if nix::unistd::geteuid().is_root() {
+        eprintln!("a_seal_goes_first: skipped, the test runs as root and a mode cannot stop a root user");
+        return;
+    }
     let env = Env::local();
     let Backend::Local { root } = &env.backend else { unreachable!() };
     let (a, b) = (b"blob-a".as_slice(), b"blob-b".as_slice());
@@ -371,7 +425,7 @@ async fn a_seal_goes_first() {
     std::fs::write(stuck.join("inner"), b"x").unwrap();
     std::fs::set_permissions(&stuck, std::fs::Permissions::from_mode(0o500)).unwrap();
 
-    let error = env.prune(1, None, LATER).await.unwrap_err();
+    let error = env.prune(1, None).await.unwrap_err();
     assert!(matches!(error, BackupError::Io(_)), "{error:?}");
     assert_eq!(env.sets().await, vec![(second, false), (third, true)]);
     assert!(!env.ids().await.contains(&first));
@@ -389,7 +443,7 @@ async fn a_bad_kept_list_skips_the_pool(env: &Env) {
     let fourth = env.add(at(4), &[c, d]).await;
     env.tamper(&fourth, "blobs.txt");
 
-    let report = env.prune(2, None, LATER).await.unwrap();
+    let report = env.prune(2, None).await.unwrap();
     assert_eq!(report, PruneReport { sets_deleted: 2, unsealed_deleted: 0, blobs_deleted: 0, pool_skipped: true });
     assert_eq!(env.pool().await, env.names(&[a, b, c, d]));
 }
@@ -409,7 +463,7 @@ async fn an_unsorted_kept_list_skips_the_pool(env: &Env) {
     let list: String = lines.iter().map(|hash| format!("{hash}\n")).collect();
     write_set_files(&*env.target, &env.work, at(2), OWN, list.as_bytes(), 2, true).await;
 
-    let report = env.prune(1, None, LATER).await.unwrap();
+    let report = env.prune(1, None).await.unwrap();
     assert_eq!(report, PruneReport { sets_deleted: 1, unsealed_deleted: 0, blobs_deleted: 0, pool_skipped: true });
     assert_eq!(env.pool().await, env.names(&[a, b, c]));
 
@@ -433,7 +487,7 @@ async fn a_list_with_another_count_skips_the_pool(env: &Env) {
     let (list, _) = list_of(&[hash_a]);
     write_set_files(&*env.target, &env.work, at(1), OWN, &list, 2, true).await;
 
-    let report = env.prune(1, None, LATER).await.unwrap();
+    let report = env.prune(1, None).await.unwrap();
     assert_eq!(report, PruneReport { sets_deleted: 0, unsealed_deleted: 0, blobs_deleted: 0, pool_skipped: true });
     assert_eq!(env.pool().await, env.names(&[a, b]));
 }
@@ -457,7 +511,7 @@ async fn a_changed_manifest_is_not_a_set(env: &Env) {
     let error = guard(read_sealed_manifest(&*env.target, &third, env.key())).await.unwrap_err();
     assert!(matches!(error, BackupError::Tampered), "{error:?}");
 
-    let report = env.prune(1, None, LATER).await.unwrap();
+    let report = env.prune(1, None).await.unwrap();
     assert_eq!(report, PruneReport { sets_deleted: 1, unsealed_deleted: 0, blobs_deleted: 0, pool_skipped: true });
     assert_eq!(env.sets().await, vec![(second, true), (third, true)]);
     assert_eq!(env.pool().await, env.names(&[a, b, c]));
@@ -487,7 +541,7 @@ async fn pages_of_the_pool(env: &Env) {
     env.add_hashes(at(1), OWN, &named, true).await;
     assert_eq!(env.pool().await.len(), 2_500);
 
-    let report = env.prune(1, None, LATER).await.unwrap();
+    let report = env.prune(1, None).await.unwrap();
     assert_eq!(report, PruneReport { sets_deleted: 0, unsealed_deleted: 0, blobs_deleted: 1_250, pool_skipped: false });
     let mut expected: Vec<String> = named.iter().map(|hash| env.target.pool_name_of(hash).unwrap()).collect();
     expected.sort();
@@ -505,7 +559,7 @@ async fn a_foreign_set_and_its_blobs_stay(env: &Env) {
     // The foreign set is the newest: if it counted for `keep`, the newest set of this deployment would go.
     let foreign_new = env.add_for(at(5), FOREIGN, &[f]).await;
 
-    let report = env.prune(1, None, LATER).await.unwrap();
+    let report = env.prune(1, None).await.unwrap();
     assert_eq!(report, PruneReport { sets_deleted: 2, unsealed_deleted: 0, blobs_deleted: 1, pool_skipped: false });
     assert_eq!(env.sets().await, vec![(foreign, true), (own_third, true), (foreign_new, true)]);
     assert!(!env.ids().await.contains(&own_first) && !env.ids().await.contains(&own_second));
@@ -518,7 +572,7 @@ both!(a_foreign_set_and_its_blobs_stay_local, a_foreign_set_and_its_blobs_stay_s
 async fn keep_zero_is_one(env: &Env) {
     env.add(at(1), &[b"blob-a"]).await;
     let second = env.add(at(2), &[b"blob-b"]).await;
-    let report = env.prune(0, None, LATER).await.unwrap();
+    let report = env.prune(0, None).await.unwrap();
     assert_eq!(report.sets_deleted, 1);
     assert_eq!(env.ids().await, vec![second]);
 }
@@ -528,7 +582,7 @@ both!(keep_zero_is_one_local, keep_zero_is_one_s3, keep_zero_is_one);
 async fn no_kept_set_no_pool_delete(env: &Env) {
     let a = b"blob-a".as_slice();
     env.blob(a).await;
-    let report = env.prune(1, None, LATER).await.unwrap();
+    let report = env.prune(1, None).await.unwrap();
     assert_eq!(report, PruneReport { sets_deleted: 0, unsealed_deleted: 0, blobs_deleted: 0, pool_skipped: true });
     assert_eq!(env.pool().await, env.names(&[a]));
 }
@@ -551,7 +605,7 @@ async fn a_set_of_another_key_blocks_the_pool() {
     let error = guard(read_sealed_manifest(&*env.target, &foreign, env.key())).await.unwrap_err();
     assert!(matches!(error, BackupError::WrongKey), "{error:?}");
 
-    let report = env.prune(1, None, LATER).await.unwrap();
+    let report = env.prune(1, None).await.unwrap();
     assert_eq!(report, PruneReport { sets_deleted: 1, unsealed_deleted: 0, blobs_deleted: 0, pool_skipped: true });
     let ids = env.ids().await;
     assert!(ids.contains(&foreign) && ids.contains(&second) && !ids.contains(&first));
@@ -563,6 +617,8 @@ async fn a_set_of_another_key_blocks_the_pool() {
 struct Interfering<'a> {
     inner: &'a dyn Target,
     hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Runs once, after the first pool delete.
+    delete_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl std::fmt::Debug for Interfering<'_> {
@@ -631,7 +687,21 @@ impl Target for Interfering<'_> {
     }
 
     fn pool_delete<'a>(&'a self, name: &'a str) -> TargetFuture<'a, ()> {
-        self.inner.pool_delete(name)
+        Box::pin(async move {
+            let done = self.inner.pool_delete(name).await;
+            if let Some(hook) = self.delete_hook.lock().unwrap().take() {
+                hook();
+            }
+            done
+        })
+    }
+
+    fn get_owner<'a>(&'a self) -> TargetFuture<'a, Option<String>> {
+        self.inner.get_owner()
+    }
+
+    fn put_owner<'a>(&'a self, database_id: &'a str) -> TargetFuture<'a, ()> {
+        self.inner.put_owner(database_id)
     }
 
     fn pool_name_of(&self, hash: &str) -> Result<String, BackupError> {
@@ -665,12 +735,64 @@ async fn a_writer_that_starts_stops_the_pool_part() {
         std::fs::create_dir(&dir).unwrap();
         std::fs::write(dir.join("db.sqlite"), b"new").unwrap();
     });
-    let view = Interfering { inner: &*env.target, hook: Mutex::new(Some(hook)) };
+    let view = Interfering { inner: &*env.target, hook: Mutex::new(Some(hook)), delete_hook: Mutex::new(None) };
 
-    let report = guard(prune(&view, 1, None, None, OWN, LATER)).await.unwrap();
+    let report = guard(prune(&view, 1, None, None, OWN)).await.unwrap();
     assert_eq!(report, PruneReport { sets_deleted: 1, unsealed_deleted: 0, blobs_deleted: 0, pool_skipped: true });
     assert!(env.ids().await.contains(&new_set));
     assert_eq!(env.pool().await, env.names(&[a, b]));
+}
+
+/// A writer that starts during the walk stops it at the next page. The warn text then says that the prune stopped, not
+/// that the pool was not pruned: blobs were deleted already.
+#[tokio::test]
+async fn a_stop_after_deletes_says_so() {
+    ferrobase_testlog::keep_call_sites_open();
+    let log = Capturing::start();
+    let env = Env::local();
+    let Backend::Local { root } = &env.backend else { unreachable!() };
+    let kept = env.add(at(1), &[b"blob-0"]).await;
+    for index in 1..1_001_u32 {
+        env.blob(format!("blob-{index}").as_bytes()).await;
+    }
+    assert_eq!(env.pool().await.len(), 1_001);
+    let dir = root.join("sets").join(SetId::new(LATER, Kind::Manual).unwrap().as_str());
+    let hook: Box<dyn FnOnce() + Send> = Box::new(move || {
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("db.sqlite"), b"new").unwrap();
+    });
+    let view = Interfering { inner: &*env.target, hook: Mutex::new(None), delete_hook: Mutex::new(Some(hook)) };
+
+    let report = guard(prune(&view, 1, None, None, OWN)).await.unwrap();
+    assert!(report.pool_skipped);
+    assert!((1..=1_000).contains(&report.blobs_deleted), "{report:?}");
+    assert!(env.ids().await.contains(&kept));
+    let lines: Vec<String> =
+        log.all().into_iter().filter(|event| event.field("event") == Some("backup_prune_skipped")).map(|event| event.message).collect();
+    assert_eq!(lines.len(), 1);
+    assert!(lines[0].contains("stopped") && !lines[0].contains("was not pruned"), "{lines:?}");
+}
+
+/// A fault of the local work directory is an error, not a skip that hides a full or broken disk.
+#[tokio::test]
+async fn a_work_dir_fault_is_an_error() {
+    if nix::unistd::geteuid().is_root() {
+        eprintln!("a_work_dir_fault_is_an_error: skipped, the test runs as root and a mode cannot stop a root user");
+        return;
+    }
+    let env = Env::local();
+    let Backend::Local { root } = &env.backend else { unreachable!() };
+    let a = b"blob-a".as_slice();
+    env.add(at(1), &[a]).await;
+    guard(claim_owner(&*env.target, OWN)).await.unwrap();
+    std::fs::set_permissions(root.join("work"), std::fs::Permissions::from_mode(0o500)).unwrap();
+
+    let error = env.prune(1, None).await.unwrap_err();
+    std::fs::set_permissions(root.join("work"), std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(matches!(error, BackupError::Io(_)), "{error:?}");
+    assert_eq!(env.pool().await, env.names(&[a]));
+    // The twin: with a work directory that works, the same prune runs.
+    assert!(!env.prune(1, None).await.unwrap().pool_skipped);
 }
 
 /// The blocking form of the local target does what the async form does.
@@ -695,7 +817,7 @@ fn the_blocking_form_prunes() {
     drop(runtime);
 
     // No runtime exists here: the blocking form needs none.
-    let report = target.prune_blocking(1, None, OWN, LATER).unwrap();
+    let report = target.prune_blocking(1, None, OWN).unwrap();
     assert_eq!(report, PruneReport { sets_deleted: 1, unsealed_deleted: 0, blobs_deleted: 1, pool_skipped: false });
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     let sets = runtime.block_on(target.sets()).unwrap();

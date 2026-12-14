@@ -234,6 +234,8 @@ async fn an_s3_set_is_encrypted() {
         ["db.sqlite", "blobs.txt", "parts/probe", "manifest.json", "seal"].iter().map(|file| scene.set_key(&report.set, file)).collect();
     expected.push(scene.pool_key(&first.hash));
     expected.push(scene.pool_key(&second.hash));
+    // The owner of the target (the database id), sealed like the other objects.
+    expected.push(format!("{PREFIX}/owner"));
     expected.sort();
     assert_eq!(scene.server.keys(), expected);
     assert!(!expected.is_empty());
@@ -267,6 +269,34 @@ async fn an_s3_set_is_encrypted() {
     assert!(manifest.encrypted);
     assert_eq!(manifest.key_check, Some(scene.key.check_hex()));
     assert!(scene.work_files().is_empty());
+}
+
+/// A bucket prefix belongs to the database of its first set: a second database id cannot write there, and the refusal
+/// changes no object.
+#[tokio::test]
+async fn a_second_database_cannot_write() {
+    let scene = Scene::new().await;
+    scene.upload(b"one").await;
+    let first = scene.write().await;
+    let objects = scene.server.keys();
+    let owner = scene.target.get_owner().await.unwrap().expect("the first set recorded its owner");
+    assert_eq!(owner.len(), 16);
+
+    let error = ferrobase_backup::target::claim_owner(&scene.target, "ffeeddccbbaa9988").await.unwrap_err();
+    assert!(matches!(error, BackupError::OtherOwner), "{error:?}");
+    assert_eq!(scene.server.keys(), objects);
+
+    // A target that another database owns refuses a set before the first object of it.
+    let other = Scene::new().await;
+    other.upload(b"one").await;
+    ferrobase_backup::target::claim_owner(&other.target, "ffeeddccbbaa9988").await.unwrap();
+    let error = other.write_at(AT_MS).await.unwrap_err();
+    assert!(matches!(error, BackupError::OtherOwner), "{error:?}");
+    assert_eq!(other.server.keys(), vec![format!("{PREFIX}/owner")]);
+    assert!(other.work_files().is_empty());
+    // The twin: the first scene writes again.
+    let second = scene.write_at(AT_MS + 1_000).await.unwrap();
+    assert_ne!(first.set, second.set);
 }
 
 /// E2: a second set puts only the new blob and the set files.
@@ -332,14 +362,20 @@ async fn another_key_does_not_open() {
     assert!(scene.work_files().is_empty());
 }
 
-/// Runs a set whose first pool blob PUT answers 500 (the PUT before it, of `db.sqlite`, passes).
+/// Runs a set whose first pool blob PUT answers 500 (the PUTs before it, of the owner and of `db.sqlite`, pass).
 async fn failed_set(scene: &Scene) -> BackupError {
     scene.upload(b"first blob").await;
     scene.upload(b"second blob, other").await;
+    let owner = scene.server.hold("PUT");
     let database = scene.server.hold("PUT");
     let blob = scene.server.hold("PUT");
     let writing = scene.write_at(AT_MS);
     tokio::pin!(writing);
+    tokio::select! {
+        () = guard(owner.reached()) => {}
+        ended = &mut writing => panic!("the set ended before its owner PUT: {ended:?}"),
+    }
+    owner.release();
     tokio::select! {
         () = guard(database.reached()) => {}
         ended = &mut writing => panic!("the set ended before its first PUT: {ended:?}"),
