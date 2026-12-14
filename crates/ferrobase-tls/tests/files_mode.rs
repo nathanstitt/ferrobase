@@ -7,16 +7,14 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use common::{guard, handshake_leaf, listen, serial_of};
+use common::{LEAF_KEY_PEM, OTHER_KEY_PEM, guard, handshake_leaf, listen, self_signed, serial_of};
 use ferrobase_data::TestClock;
 use ferrobase_testlog::{Capturing, Event};
 use ferrobase_tls::TlsError;
 use ferrobase_tls::listener::TlsListener;
 use ferrobase_tls::service::{FileSource, Mode, Tls, TlsConfig, TlsGuard};
-use rcgen::{CertificateParams, KeyPair};
 use rustls_pki_types::CertificateDer;
 use rustls_pki_types::pem::PemObject;
-use time::OffsetDateTime;
 use zeroize::Zeroizing;
 
 const NOW_MS: i64 = 1_700_000_000_000;
@@ -31,20 +29,22 @@ struct Pair {
 }
 
 impl Pair {
-    /// A self-signed leaf for `names` that is valid from `from_days` to `to_days` after the start of the test clock.
-    fn new(names: &[&str], from_days: i64, to_days: i64) -> Pair {
-        let key = KeyPair::generate().expect("a key");
-        let mut params = CertificateParams::new(names.iter().map(|name| (*name).to_owned()).collect::<Vec<_>>()).expect("params");
-        let at = |days: i64| OffsetDateTime::from_unix_timestamp(NOW_MS / 1000 + days * DAY_SECONDS).expect("a time");
-        params.not_before = at(from_days);
-        params.not_after = at(to_days);
-        let certificate = params.self_signed(&key).expect("a certificate");
-        Pair { chain: certificate.pem().into_bytes(), key: key.serialize_pem().into_bytes() }
+    /// A self-signed leaf of the fixed key for `names` that is valid from `from_days` to `to_days` after the start of the
+    /// test clock. The serial tells two leaves apart.
+    fn new(names: &[&str], from_days: i64, to_days: i64, serial: u64) -> Pair {
+        let at = |days: i64| NOW_MS / 1000 + days * DAY_SECONDS;
+        let chain = self_signed(names, at(from_days), at(to_days), serial, LEAF_KEY_PEM);
+        Pair { chain: chain.into_bytes(), key: LEAF_KEY_PEM.as_bytes().to_vec() }
     }
 
     /// A certificate of a normal life that covers both names of the tests.
-    fn good() -> Pair {
-        Pair::new(&["a.example", "*.b.example"], -1, 89)
+    fn good(serial: u64) -> Pair {
+        Pair::new(&["a.example", "*.b.example"], -1, 89, serial)
+    }
+
+    /// The same chain with the key of another certificate.
+    fn with_other_key(&self) -> Pair {
+        Pair { chain: self.chain.clone(), key: OTHER_KEY_PEM.as_bytes().to_vec() }
     }
 
     fn leaf(&self) -> Vec<u8> {
@@ -117,7 +117,7 @@ fn lines(log: &Capturing, event: &str) -> Vec<Event> {
 
 #[tokio::test]
 async fn files_serve_one_certificate() {
-    let pair = Pair::good();
+    let pair = Pair::good(1);
     let running = run(&Files::new(&pair), &["a.example", "x.b.example"]).await;
 
     assert_eq!(running.leaf().await, pair.leaf());
@@ -133,8 +133,7 @@ async fn files_serve_one_certificate() {
 #[tokio::test]
 async fn files_refuse_at_start() {
     let clock = Arc::new(TestClock::at(NOW_MS));
-    let good = Pair::good();
-    let other = Pair::good();
+    let good = Pair::good(1);
     let domains = ["a.example", "x.b.example"];
 
     // The twin: the good pair starts.
@@ -146,11 +145,10 @@ async fn files_refuse_at_start() {
         async move { try_start(&files, &clock, domains).await.err() }
     };
     assert_eq!(refused(Files::new(&good), &["a.example", "c.example"]).await, Some(TlsError::NotNamed("c.example".to_owned())));
-    let mismatch = Pair { chain: good.chain.clone(), key: other.key.clone() };
-    assert_eq!(refused(Files::new(&mismatch), &["a.example"]).await, Some(TlsError::KeyMismatch));
-    let ended = Pair::new(&["a.example"], -3, -1);
+    assert_eq!(refused(Files::new(&good.with_other_key()), &["a.example"]).await, Some(TlsError::KeyMismatch));
+    let ended = Pair::new(&["a.example"], -3, -1, 2);
     assert_eq!(refused(Files::new(&ended), &["a.example"]).await, Some(TlsError::Ended));
-    let early = Pair::new(&["a.example"], 1, 91);
+    let early = Pair::new(&["a.example"], 1, 91, 3);
     assert_eq!(refused(Files::new(&early), &["a.example"]).await, Some(TlsError::NotYetValid));
     let no_chain = Pair { chain: b"not a PEM".to_vec(), key: good.key.clone() };
     assert_eq!(refused(Files::new(&no_chain), &["a.example"]).await, Some(TlsError::Chain));
@@ -169,13 +167,13 @@ async fn files_refuse_at_start() {
 async fn files_reload() {
     ferrobase_testlog::keep_call_sites_open();
     let log = Capturing::start();
-    let first = Pair::good();
+    let first = Pair::good(1);
     let files = Files::new(&first);
     let running = run(&files, &["a.example", "x.b.example"]).await;
     assert_eq!(running.leaf().await, first.leaf());
 
     // New bytes that pass: the next check on the clock serves them.
-    let second = Pair::good();
+    let second = Pair::good(2);
     files.set(&second);
     running.clock.advance(CHECK);
     running.checks(1).await;
@@ -191,8 +189,8 @@ async fn files_reload() {
     assert!(lines(&log, "tls_files_reload_failed").is_empty());
 
     // Bad bytes and `reload()`: the old certificate stays and one error line goes out.
-    let third = Pair::good();
-    files.set(&Pair { chain: third.chain.clone(), key: first.key.clone() });
+    let third = Pair::good(3);
+    files.set(&third.with_other_key());
     running.tls.reload();
     running.checks(3).await;
     assert_eq!(running.leaf().await, second.leaf());
@@ -214,7 +212,7 @@ async fn files_reload() {
     running.checks(5).await;
     assert_eq!(running.leaf().await, third.leaf());
     assert_eq!(lines(&log, "tls_files_reloaded").len(), 2);
-    files.set(&Pair { chain: third.chain.clone(), key: first.key.clone() });
+    files.set(&third.with_other_key());
     running.tls.reload();
     running.checks(6).await;
     assert_eq!(lines(&log, "tls_files_reload_failed").len(), 2);
@@ -226,7 +224,7 @@ async fn files_warn_near_the_end() {
     ferrobase_testlog::keep_call_sites_open();
     let log = Capturing::start();
     // 90 days of life, 70 days gone: the third of the life before the end began 10 days ago.
-    let soon = Pair::new(&["a.example"], -70, 20);
+    let soon = Pair::new(&["a.example"], -70, 20, 1);
     let files = Files::new(&soon);
     let running = run(&files, &["a.example"]).await;
     let warnings =
@@ -242,13 +240,46 @@ async fn files_warn_near_the_end() {
     assert_eq!(lines(&log, "tls_files_cert_ends_soon").len(), 3);
 
     // A certificate with a long life left: no line. Another one near its end: its own warning.
-    files.set(&Pair::new(&["a.example"], -1, 89));
+    files.set(&Pair::new(&["a.example"], -1, 89, 2));
     running.tls.reload();
     running.checks(3).await;
     assert_eq!(lines(&log, "tls_files_cert_ends_soon").len(), 3);
-    files.set(&Pair::new(&["a.example"], -80, 10));
+    files.set(&Pair::new(&["a.example"], -80, 10, 3));
     running.tls.reload();
     running.checks(4).await;
     assert_eq!(warnings(&log), 2);
+    running.guard.end().await;
+}
+
+#[tokio::test]
+async fn files_tell_the_end_of_the_served_certificate_once() {
+    ferrobase_testlog::keep_call_sites_open();
+    let log = Capturing::start();
+    let files = Files::new(&Pair::new(&["a.example"], -70, 20, 1));
+    let running = run(&files, &["a.example"]).await;
+    let ended = |log: &Capturing| lines(log, "tls_files_cert_ended");
+    assert!(ended(&log).is_empty(), "the certificate is valid at the start");
+
+    // The bytes do not change, and the clock passes `not_after`: the check tells the end.
+    running.clock.advance(Duration::from_secs(21 * 86_400));
+    running.checks(1).await;
+    let told = ended(&log);
+    assert_eq!(told.len(), 1);
+    assert_eq!(told[0].level, tracing::Level::ERROR);
+    assert_eq!(told[0].fields.keys().map(String::as_str).collect::<Vec<_>>(), vec!["event"]);
+
+    // One line for a certificate, not one at each check.
+    running.clock.advance(CHECK);
+    running.checks(2).await;
+    assert_eq!(ended(&log).len(), 1);
+
+    // A new certificate that is valid: no line; its own end is told again.
+    files.set(&Pair::new(&["a.example"], 20, 30, 2));
+    running.tls.reload();
+    running.checks(3).await;
+    assert_eq!(ended(&log).len(), 1);
+    running.clock.advance(Duration::from_secs(11 * 86_400));
+    running.checks(4).await;
+    assert_eq!(ended(&log).len(), 2);
     running.guard.end().await;
 }

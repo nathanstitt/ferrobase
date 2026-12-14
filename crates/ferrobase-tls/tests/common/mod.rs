@@ -15,6 +15,23 @@ use tokio_rustls::TlsConnector;
 
 const HOUR: Duration = Duration::from_secs(3_600);
 
+/// Fixed keys of the tests, made once with `openssl genpkey`; they guard nothing.
+pub const LEAF_KEY_PEM: &str = include_str!("../fixtures/test-only-leaf.pem");
+/// A second fixed key: the key of another certificate.
+pub const OTHER_KEY_PEM: &str = include_str!("../fixtures/test-only-other.pem");
+
+/// A self-signed chain (PEM) of `key_pem` for `names`, valid from `not_before_secs` to `not_after_secs` (Unix seconds).
+/// The serial tells two leaves of the same key apart (a fixed key and a fixed serial: no random input).
+pub fn self_signed(names: &[&str], not_before_secs: i64, not_after_secs: i64, serial: u64, key_pem: &str) -> String {
+    let key = rcgen::KeyPair::from_pem(key_pem).expect("a fixed key");
+    let mut params = rcgen::CertificateParams::new(names.iter().map(|name| (*name).to_owned()).collect::<Vec<_>>()).expect("params");
+    let at = |seconds: i64| time::OffsetDateTime::from_unix_timestamp(seconds).expect("a time");
+    params.not_before = at(not_before_secs);
+    params.not_after = at(not_after_secs);
+    params.serial_number = Some(rcgen::SerialNumber::from(serial));
+    params.self_signed(&key).expect("a certificate").pem()
+}
+
 /// Runs `future` and fails the test when it does not end within `HANG_GUARD` (a failure path only).
 pub async fn guard<T>(future: impl Future<Output = T>) -> T {
     tokio::time::timeout(HANG_GUARD, future).await.expect("the step ended within HANG_GUARD")

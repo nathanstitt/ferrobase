@@ -30,7 +30,7 @@ const FIRST_WAIT_MS: i64 = 1_000;
 /// The longest wait between two tries.
 const LONGEST_WAIT_MS: i64 = 30_000;
 /// How far ahead of our clock the start of a leaf may be (a difference between the clock of the service and ours).
-const NOT_BEFORE_ALLOWANCE_MS: i64 = 60_000;
+pub(crate) const NOT_BEFORE_ALLOWANCE_MS: i64 = 60_000;
 
 /// The challenge kind (`tls.acme.challenge`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

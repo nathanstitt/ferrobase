@@ -4,7 +4,7 @@
 //! A stop (`TlsGuard::end`) ends only the waits: the wait for the clock, for the order mutex and for the ACME service. A
 //! write of the store runs in `spawn_blocking` and is awaited to its end, so no write of the store happens after `end`
 //! returns (ruling 21).
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, RwLock, TryLockError};
 
 use ferrobase_data::Clock;
 use rustls::sign::CertifiedKey;
@@ -14,7 +14,7 @@ use tokio::task::JoinHandle;
 use zeroize::Zeroizing;
 
 use crate::TlsError;
-use crate::acme::{AcmeConfig, Challenges, issue};
+use crate::acme::{AcmeConfig, Challenges, NOT_BEFORE_ALLOWANCE_MS, issue};
 use crate::acme_http::OwnedClient;
 use crate::certified::{Certified, covers, key_from_pem, parse_chain_and_key, renew_at};
 use crate::resolver::{CertResolver, normalise};
@@ -141,15 +141,18 @@ impl Tls {
         });
         let challenges = Challenges::default();
         let reload = Arc::new(Notify::new());
-        let tasks = match mode {
+        let (tasks, gate) = match mode {
             Mode::Acme { config, client, store } => {
+                // Each write goes through the gate, so `end` can wait for a write in flight and refuse the next ones.
+                let gate = Arc::new(GateStore { inner: store, closed: RwLock::new(false) });
+                let store: Arc<dyn CertStore> = gate.clone();
                 let acme = Arc::new(AcmeState { config, client, store, order: tokio::sync::Mutex::new(()) });
-                start_acme(&core, &acme, &challenges, &names).await?
+                (start_acme(&core, &acme, &challenges, &names).await?, Some(gate))
             }
-            Mode::Files { source } => start_files(&core, source, &reload, names).await?,
+            Mode::Files { source } => (start_files(&core, source, &reload, names).await?, None),
         };
         let tls = Arc::new(Tls { core, challenges, reload, forwarders: Mutex::default() });
-        Ok((Arc::clone(&tls), TlsGuard { tls, tasks }))
+        Ok((Arc::clone(&tls), TlsGuard { tls, tasks, gate }))
     }
 
     /// The resolver of the listener.
@@ -224,12 +227,14 @@ impl std::fmt::Debug for Tls {
 pub struct TlsGuard {
     tls: Arc<Tls>,
     tasks: Vec<JoinHandle<()>>,
+    /// The gate of the store (ACME mode).
+    gate: Option<Arc<GateStore>>,
 }
 
 impl TlsGuard {
     /// Stops the tasks and waits for them. A wait for the clock, for the order mutex or for the ACME service ends at
-    /// once (an order in progress is dropped, and its challenge is withdrawn); a write of the store ends before this
-    /// returns, and no write of the store follows.
+    /// once (an order in progress is dropped, and its challenge is withdrawn). Then the store is closed: a write in
+    /// flight (the dropped order may have one) ends before this returns, and each later write is refused.
     pub async fn end(mut self) {
         self.tls.core.stop.send_replace(true);
         for task in std::mem::take(&mut self.tasks) {
@@ -240,12 +245,20 @@ impl TlsGuard {
         for task in forwarders {
             let _ = task.await;
         }
+        if let Some(gate) = self.gate.take() {
+            // The write lock waits for a write that holds the read lock; a panic of the closing thread leaves nothing to do.
+            let _ = tokio::task::spawn_blocking(move || gate.close()).await;
+        }
     }
 }
 
 impl Drop for TlsGuard {
     fn drop(&mut self) {
         self.tls.core.stop.send_replace(true);
+        if let Some(gate) = &self.gate {
+            // The unclean path: a write in flight is not waited for, but no later write starts.
+            gate.try_close();
+        }
         for task in &self.tasks {
             task.abort();
         }
@@ -296,6 +309,56 @@ async fn forward(core: Arc<Core>, mut source: watch::Receiver<Option<Certified>>
 
 // ---- ACME mode ----
 
+/// The store of the tasks: each write takes the read lock of the gate for its whole length and is refused once the gate
+/// is closed. `TlsGuard::end` closes it with the write lock, so it waits for each write in flight (also one of an order
+/// that a stop dropped: its `spawn_blocking` is not cancelled) and no write follows.
+struct GateStore {
+    inner: Arc<dyn CertStore>,
+    closed: RwLock<bool>,
+}
+
+impl GateStore {
+    /// Closes the gate; waits for each write in flight.
+    fn close(&self) {
+        *self.closed.write().unwrap_or_else(PoisonError::into_inner) = true;
+    }
+
+    /// Closes the gate when no write is in flight; else leaves it open (the next write may start).
+    fn try_close(&self) {
+        match self.closed.try_write() {
+            Ok(mut closed) => *closed = true,
+            Err(TryLockError::Poisoned(poisoned)) => *poisoned.into_inner() = true,
+            Err(TryLockError::WouldBlock) => {}
+        }
+    }
+
+    fn write<T>(&self, write: impl FnOnce(&dyn CertStore) -> Result<T, TlsError>) -> Result<T, TlsError> {
+        let closed = self.closed.read().unwrap_or_else(PoisonError::into_inner);
+        if *closed {
+            return Err(TlsError::Store);
+        }
+        write(self.inner.as_ref())
+    }
+}
+
+impl CertStore for GateStore {
+    fn load(&self) -> Result<(Vec<CertRow>, Vec<String>), TlsError> {
+        self.inner.load()
+    }
+
+    fn save(&self, row: &CertRow) -> Result<(), TlsError> {
+        self.write(|store| store.save(row))
+    }
+
+    fn account(&self, directory: &str) -> Result<Option<Zeroizing<String>>, TlsError> {
+        self.inner.account(directory)
+    }
+
+    fn save_account(&self, directory: &str, credentials: &str) -> Result<(), TlsError> {
+        self.write(|store| store.save_account(directory, credentials))
+    }
+}
+
 /// What the order tasks share.
 struct AcmeState {
     config: AcmeConfig,
@@ -330,7 +393,9 @@ fn serve_stored(core: &Core, name: &str, row: &CertRow, now: i64) -> Option<(i64
     let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(row.key_der.to_vec()));
     let certified = parse_chain_and_key(row.chain_pem.as_bytes(), key).ok()?;
     let leaf = certified.key.cert.first()?;
-    let usable = covers(leaf, name).ok()? && certified.not_before_ms <= now && now < certified.not_after_ms;
+    // The same allowance for a start in the future as a fresh order has (`check_chain`), so a restart does not order again.
+    let started = certified.not_before_ms <= now.saturating_add(NOT_BEFORE_ALLOWANCE_MS);
+    let usable = covers(leaf, name).ok()? && started && now < certified.not_after_ms;
     if !usable {
         tracing::info!(event = "tls_stored_certificate_unused");
         return None;
@@ -424,6 +489,8 @@ struct FileState {
     validity: (i64, i64),
     /// True once `tls_files_cert_ends_soon` was a warning for this certificate (one warning each certificate).
     warned: bool,
+    /// True once `tls_files_cert_ended` was told for this certificate.
+    ended_told: bool,
     /// The fault of the last check, to tell a fault once and not at each check.
     fault: Option<Fault>,
 }
@@ -475,7 +542,13 @@ async fn start_files(
     let source = Arc::new(source);
     let pair = read(&source).await?;
     let certified = verify(&pair, &domains, core.clock.now_ms())?;
-    let mut state = FileState { validity: (certified.not_before_ms, certified.not_after_ms), kept: pair, warned: false, fault: None };
+    let mut state = FileState {
+        validity: (certified.not_before_ms, certified.not_after_ms),
+        kept: pair,
+        warned: false,
+        ended_told: false,
+        fault: None,
+    };
     core.resolver.set_all(certified);
     warn_near_the_end(&mut state, core.clock.now_ms());
     // The time of the first check is fixed here, before the task runs, so a clock that moves after `start` still reaches it.
@@ -520,6 +593,7 @@ async fn check_files(core: &Core, source: &Arc<FileSource>, domains: &[String], 
                 state.validity = (certified.not_before_ms, certified.not_after_ms);
                 state.kept = pair;
                 state.warned = false;
+                state.ended_told = false;
                 state.fault = None;
                 core.resolver.set_all(certified);
                 tracing::info!(event = "tls_files_reloaded");
@@ -552,6 +626,15 @@ fn tell_fault(state: &mut FileState, error: &TlsError, pair: Option<FilePair>) {
 /// A certificate with a third of its life left or less: one warning for each certificate in use (a warning is a Sentry
 /// event), an info line at the later checks.
 fn warn_near_the_end(state: &mut FileState, now: i64) {
+    // The bytes may be unchanged while the clock passes the end: each check looks at the validity again. One error for a
+    // certificate (an error is a Sentry event); clients see the end, as for ACME (ruling 16).
+    if now >= state.validity.1 {
+        if !state.ended_told {
+            state.ended_told = true;
+            tracing::error!(event = "tls_files_cert_ended", "the served TLS certificate file has ended");
+        }
+        return;
+    }
     if now < renew_at(state.validity.0, state.validity.1) {
         return;
     }
@@ -560,5 +643,33 @@ fn warn_near_the_end(state: &mut FileState, now: i64) {
     } else {
         state.warned = true;
         tracing::warn!(event = "tls_files_cert_ends_soon", "a TLS certificate file ends soon");
+    }
+}
+
+#[cfg(all(test, feature = "test-support"))]
+mod tests {
+    use super::*;
+    use crate::store::MemoryStore;
+
+    #[test]
+    fn a_closed_gate_refuses_each_write_and_an_open_gate_passes_it() {
+        let memory = Arc::new(MemoryStore::default());
+        let gate = GateStore { inner: memory.clone(), closed: RwLock::new(false) };
+        assert_eq!(gate.save_account("directory", "credentials"), Ok(()));
+        gate.close();
+        assert_eq!(gate.save_account("directory", "other"), Err(TlsError::Store));
+        let row = CertRow { name: "a.example".to_owned(), chain_pem: String::new(), key_der: Zeroizing::new(Vec::new()), not_after_ms: 0 };
+        assert_eq!(gate.save(&row), Err(TlsError::Store));
+        assert_eq!(memory.accounts(), 1);
+        assert_eq!(memory.saves(), 0);
+        // A read still works.
+        assert!(gate.load().is_ok());
+    }
+
+    #[test]
+    fn try_close_closes_a_gate_with_no_write_in_flight() {
+        let gate = GateStore { inner: Arc::new(MemoryStore::default()), closed: RwLock::new(false) };
+        gate.try_close();
+        assert_eq!(gate.save_account("directory", "credentials"), Err(TlsError::Store));
     }
 }

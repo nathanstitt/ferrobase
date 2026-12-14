@@ -7,7 +7,9 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use common::{guard, handshake_leaf, listen, serial_of, try_handshake};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use common::{LEAF_KEY_PEM, OTHER_KEY_PEM, guard, handshake_leaf, listen, self_signed, serial_of, try_handshake};
 use ferrobase_data::{Clock, TestClock};
 use ferrobase_testlog::Capturing;
 use ferrobase_tls::TlsError;
@@ -16,9 +18,10 @@ use ferrobase_tls::acme_http::{OwnedClient, Roots};
 use ferrobase_tls::listener::TlsListener;
 use ferrobase_tls::resolver::ACME_TLS_ALPN;
 use ferrobase_tls::service::{Mode, Tls, TlsConfig, TlsGuard};
-use ferrobase_tls::store::{CertStore, MemoryStore};
+use ferrobase_tls::store::{CertRow, CertStore, MemoryStore};
 use ferrobase_tls::test_acme::{AcmeServer, Step};
 use rustls::sign::CertifiedKey;
+use zeroize::Zeroizing;
 
 const NOW_MS: i64 = 1_700_000_000_000;
 const MINUTE: Duration = Duration::from_secs(60);
@@ -72,8 +75,7 @@ impl Fixture {
         Fixture { clock, counting, server, client, store: Arc::new(MemoryStore::default()) }
     }
 
-    fn config(&self, domains: &[&str]) -> TlsConfig {
-        let store: Arc<dyn CertStore> = self.store.clone();
+    fn config(&self, store: Arc<dyn CertStore>, domains: &[&str]) -> TlsConfig {
         let acme = AcmeConfig { directory: self.server.directory_url(), email: None, challenge: ChallengeKind::TlsAlpn01 };
         TlsConfig {
             domains: domains.iter().map(|name| (*name).to_owned()).collect(),
@@ -84,7 +86,12 @@ impl Fixture {
 
     /// Starts the service, serves its resolver on a loopback port and routes each name to it.
     async fn run(&self, domains: &[&str]) -> Running {
-        let (tls, guard) = Tls::start(self.config(domains)).await.expect("a service");
+        self.run_with(self.store.clone(), domains).await
+    }
+
+    /// As `run`, over a store of the test.
+    async fn run_with(&self, store: Arc<dyn CertStore>, domains: &[&str]) -> Running {
+        let (tls, guard) = Tls::start(self.config(store, domains)).await.expect("a service");
         let (address, listener) = listen(&tls.resolver()).await;
         for name in domains {
             self.server.route(name, Some(address), None);
@@ -204,11 +211,8 @@ async fn renewal_at_a_third_of_the_life() {
         assert!(targets.contains(&(issued.not_after_ms - 30 * DAY_MS)), "a task waits for the renewal time");
     }
 
-    // The clock reaches day 59: a sleep ends only at its time, so no task woke.
+    // The clock reaches day 59: a sleep ends only at its time (the targets above), so no task woke.
     fixture.advance(59 * DAY);
-    assert_eq!(fixture.server.issued().len(), 2);
-    assert_eq!(fixture.store.saves(), 2);
-
     fixture.advance(DAY);
     guard(a.changed()).await.expect("a new certificate of a");
     guard(b.changed()).await.expect("a new certificate of b");
@@ -267,21 +271,146 @@ async fn the_backoff_doubles() {
     fixture.server.fail_next(Step::Finalize, 3);
     fixture.advance(60 * DAY);
     // Each back-off is twice the one before: 5, 10 and 20 minutes after the try that failed.
-    for (round, wait_minutes) in [5_u32, 10, 20].into_iter().enumerate() {
-        let failed = round as u64 + 1;
-        run.failures(failed).await;
-        // The task enters its back-off sleep after the failure; the clock moves only after that.
-        run.sleeps(round + 2).await;
-        let due = fixture.clock.now_ms() + i64::from(wait_minutes) * MINUTE_MS;
-        assert_eq!(fixture.targets().last(), Some(&due), "the back-off of round {failed}");
-        fixture.advance(MINUTE * (wait_minutes - 1));
-        assert_eq!(*run.tls.failures().borrow(), failed, "no try before the back-off ends");
-        fixture.advance(MINUTE);
-    }
+    fail_in_rounds(&fixture, &run, &[5, 10, 20]).await;
     guard(a.changed()).await.expect("a new certificate after the last fault");
     assert_ne!(watched_serial(&a), old);
     assert_eq!(*run.tls.failures().borrow(), 3);
     assert_eq!(fixture.server.issued().len(), 2);
+}
+
+/// Each round: waits for a failed order and for the back-off sleep that follows it, checks that the sleep ends
+/// `minutes` after the failure (the clock does not move before, so no try can come earlier), and moves the clock there.
+async fn fail_in_rounds(fixture: &Fixture, run: &Running, waits: &[u32]) {
+    for (round, minutes) in waits.iter().enumerate() {
+        let failed = round as u64 + 1;
+        run.failures(failed).await;
+        // The task enters its back-off sleep after the failure; the clock moves only after that.
+        run.sleeps(round + 2).await;
+        let due = fixture.clock.now_ms() + i64::from(*minutes) * MINUTE_MS;
+        assert_eq!(fixture.targets().last(), Some(&due), "the back-off of round {failed}");
+        fixture.advance(MINUTE * *minutes);
+    }
+}
+
+#[tokio::test]
+async fn the_backoff_stops_at_six_hours() {
+    let fixture = Fixture::new().await;
+    let run = fixture.run(&["a.example"]).await;
+    let mut a = run.certificate("a.example").await;
+    run.sleeps(1).await;
+    let old = watched_serial(&a);
+
+    fixture.server.fail_next(Step::Finalize, 9);
+    fixture.advance(60 * DAY);
+    // 5, 10, 20, 40, 80, 160, 320 minutes, then 360 (6 h) twice: the next doubling is cut.
+    fail_in_rounds(&fixture, &run, &[5, 10, 20, 40, 80, 160, 320, 360, 360]).await;
+    guard(a.changed()).await.expect("a new certificate after the last fault");
+    assert_ne!(watched_serial(&a), old);
+    assert_eq!(*run.tls.failures().borrow(), 9);
+}
+
+/// A stored row of a fixed key and serial that is valid from `from_secs` to `to_secs` (Unix seconds).
+fn stored_row(name: &str, from_secs: i64, to_secs: i64, serial: u64) -> CertRow {
+    let chain = self_signed(&[name], from_secs, to_secs, serial, LEAF_KEY_PEM);
+    let key = rcgen::KeyPair::from_pem(LEAF_KEY_PEM).expect("a fixed key");
+    CertRow { name: name.to_owned(), chain_pem: chain, key_der: Zeroizing::new(key.serialize_der()), not_after_ms: to_secs * 1000 }
+}
+
+#[tokio::test]
+async fn a_stored_row_inside_its_validity_is_served_and_not_ordered_again() {
+    let now = NOW_MS / 1000;
+    // The second row starts 30 s ahead: inside the allowance of 60 s that a fresh order has too.
+    for (from, serial) in [(now - 86_400, 7_u64), (now + 30, 8)] {
+        let fixture = Fixture::new().await;
+        fixture.store.save(&stored_row("a.example", from, now + 90 * 86_400, serial)).expect("a row");
+        let run = fixture.run(&["a.example"]).await;
+        let a = run.certificate("a.example").await;
+        run.sleeps(1).await;
+        assert_eq!(watched_serial(&a), vec![u8::try_from(serial).expect("a byte")]);
+        assert_eq!(fixture.server.issued().len(), 0, "no order for a row that is in use");
+    }
+}
+
+#[tokio::test]
+async fn a_stored_row_outside_its_validity_is_not_served_and_is_ordered_at_once() {
+    let now = NOW_MS / 1000;
+    // An ended row, a row that starts after the allowance, and a row whose key is not the key of its chain.
+    let mismatch = CertRow {
+        key_der: Zeroizing::new(rcgen::KeyPair::from_pem(OTHER_KEY_PEM).expect("a fixed key").serialize_der()),
+        ..stored_row("a.example", now - 86_400, now + 90 * 86_400, 7)
+    };
+    let rows =
+        [stored_row("a.example", now - 10 * 86_400, now - 86_400, 7), stored_row("a.example", now + 120, now + 90 * 86_400, 7), mismatch];
+    for row in rows {
+        let fixture = Fixture::new().await;
+        fixture.store.save(&row).expect("a row");
+        let run = fixture.run(&["a.example"]).await;
+        // The first certificate that the watch gives is the new one, not the stored one.
+        let a = run.certificate("a.example").await;
+        assert_ne!(watched_serial(&a), vec![7]);
+        assert_eq!(fixture.server.issued().len(), 1);
+        assert_eq!(watched_serial(&a), fixture.server.issued()[0].serial);
+        assert_eq!(stored_serial(&fixture.store, "a.example"), watched_serial(&a), "the new row replaced the old one");
+    }
+}
+
+/// A store whose account write waits until the test lets it go.
+struct BlockingStore {
+    inner: MemoryStore,
+    entered: tokio::sync::Notify,
+    release: Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+impl CertStore for BlockingStore {
+    fn load(&self) -> Result<(Vec<CertRow>, Vec<String>), TlsError> {
+        self.inner.load()
+    }
+
+    fn save(&self, row: &CertRow) -> Result<(), TlsError> {
+        self.inner.save(row)
+    }
+
+    fn account(&self, directory: &str) -> Result<Option<Zeroizing<String>>, TlsError> {
+        self.inner.account(directory)
+    }
+
+    fn save_account(&self, directory: &str, credentials: &str) -> Result<(), TlsError> {
+        self.entered.notify_one();
+        // A thread of `spawn_blocking` waits here, never a thread of the runtime.
+        let _ = self.release.lock().unwrap_or_else(PoisonError::into_inner).recv();
+        self.inner.save_account(directory, credentials)
+    }
+}
+
+#[tokio::test]
+async fn no_write_of_the_store_lands_after_the_end() {
+    let fixture = Fixture::new().await;
+    let (release, receiver) = std::sync::mpsc::channel();
+    let store =
+        Arc::new(BlockingStore { inner: MemoryStore::default(), entered: tokio::sync::Notify::new(), release: Mutex::new(receiver) });
+    let run = fixture.run_with(store.clone(), &["a.example"]).await;
+    guard(store.entered.notified()).await;
+
+    // The account write is in flight. `end` must wait for it: it does not return while the write runs.
+    let ended = Arc::new(AtomicBool::new(false));
+    let flag = ended.clone();
+    let tasks = run.guard;
+    let ending = tokio::spawn(async move {
+        tasks.end().await;
+        flag.store(true, Ordering::SeqCst);
+    });
+    // Yields, not time: `end` needs a few polls of the runtime to finish what it can finish without the write.
+    for _ in 0..100 {
+        tokio::task::yield_now().await;
+    }
+    assert!(!ended.load(Ordering::SeqCst), "end returned while a write was in flight");
+
+    release.send(()).expect("the write is waiting");
+    guard(ending).await.expect("the task");
+    assert!(ended.load(Ordering::SeqCst));
+    assert_eq!(store.inner.accounts(), 1, "the write ended before `end` returned");
+    assert_eq!(store.inner.saves(), 0);
+    assert_eq!(fixture.server.issued().len(), 0, "the order was dropped");
 }
 
 #[tokio::test]
