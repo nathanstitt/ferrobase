@@ -273,7 +273,16 @@ fn now_list_restore_local() {
     assert_clean(&output, &[]);
     let shown = String::from_utf8_lossy(&output.stdout).into_owned();
     assert!(shown.starts_with(&format!("restored {id} (manual): 2 blobs (2 restored, 0 present); new database id ")), "{shown}");
-    for needle in ["ferrobase auth reset-secrets --yes", "TOTP", "recovery code", "provider secret", "_secrets", "session", "backup.dir"] {
+    for needle in [
+        "ferrobase auth reset-secrets --yes",
+        "TOTP",
+        "recovery code",
+        "provider secret",
+        "_secrets",
+        "TLS certificates and the ACME account",
+        "session",
+        "backup.dir",
+    ] {
         assert!(shown.contains(needle), "the text lacks {needle:?}: {shown}");
     }
     let warned = String::from_utf8_lossy(&output.stderr).into_owned();

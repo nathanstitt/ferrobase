@@ -520,7 +520,8 @@ enum BackupCli {
     /// or without --replace, an old <data>/backups goes there too. The blobs are added to <data>/files, and the restored
     /// database records no S3 files store (use files.store = local, or run `files migrate-store --to s3`). An S3 set is
     /// decrypted straight into <data>/restore/. secret.key and .env are not in a set: a restore with another
-    /// master key loses each TOTP enrolment, recovery code, provider secret and stored configuration secret (the command
+    /// master key loses each TOTP enrolment, recovery code, provider secret and stored configuration secret, and the TLS
+    /// certificates and the ACME account (the command
     /// prints this; `ferrobase auth reset-secrets --yes` starts again with a new key). An S3 set needs
     /// FERROBASE_BACKUP_KEY and FERROBASE_BACKUP_S3_SECRET_ACCESS_KEY in the environment.
     Restore {
