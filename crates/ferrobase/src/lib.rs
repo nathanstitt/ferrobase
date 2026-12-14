@@ -18,6 +18,7 @@ pub mod fingerprint_command;
 pub mod hermesc;
 mod http;
 pub mod log_format;
+pub mod log_settings;
 pub mod logs_command;
 pub mod mail_service;
 pub mod mail_settings;
@@ -156,6 +157,10 @@ pub struct Settings {
     pub files: file_settings::FileSettings,
     /// The mail transport and its limits (`mail.*`); `dev` and `test-server` keep the default (capture).
     pub mail: mail_settings::MailSettings,
+    /// The log database and Sentry (`log.*`); `dev` and `test-server` keep the default.
+    pub log: log_settings::LogSettings,
+    /// The delivery of log lines that `serve` starts with; `None` for each other start.
+    pub delivery: Option<ferrobase_log::layer::Delivery>,
     /// The native bundles of `serve` and the update store.
     pub native: NativeServe,
     /// Set only by `ferrobase test-server`: the shifted clock of the writer, and the control routes (`test_server`).
