@@ -154,7 +154,7 @@ fn challenge_key(name: &str, digest: &[u8]) -> Arc<CertifiedKey> {
 async fn listen(config: Arc<rustls::ServerConfig>) -> (SocketAddr, TlsListener) {
     let tcp = TcpListener::bind("127.0.0.1:0").await.expect("a port");
     let address = tcp.local_addr().expect("the address");
-    (address, TlsListener::new(vec![tcp], config, ListenerLimits { handshake: HOUR, head: HOUR, pending: 16 }))
+    (address, TlsListener::new(vec![tcp], config, ListenerLimits { handshake: HOUR, head: HOUR, pending: 16, ..ListenerLimits::serve() }))
 }
 
 /// A listener that answers `acme-tls/1` for `name` with the validation certificate of `digest`.

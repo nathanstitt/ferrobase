@@ -153,17 +153,29 @@ async fn blocking<T: Send + 'static>(
 
 /// The account of the directory: the stored one, or a new one that is stored at once.
 async fn account(config: &AcmeConfig, client: &Arc<OwnedClient>, store: &Arc<dyn CertStore>) -> Result<Account, TlsError> {
-    let builder = Account::builder_with_http(Box::new(ArcClient::new(client, &config.directory)));
     let directory = config.directory.clone();
-    let stored = blocking(store, {
-        let directory = directory.clone();
-        move |store| store.account(&directory)
-    })
-    .await?;
+    let stored = blocking(store, move |store| store.account(&directory)).await?;
     if let Some(json) = stored {
+        let builder = Account::builder_with_http(Box::new(ArcClient::new(client, &config.directory)));
         let credentials: AccountCredentials = serde_json::from_str(&json).map_err(|_| TlsError::Store)?;
         return builder.from_credentials(credentials).await.map_err(acme_fault);
     }
+    new_account(config, client, store).await
+}
+
+/// True when the service says that the account of the request is not usable: it does not exist (a reset of the service)
+/// or the request is not authorized for it (RFC 8555, section 7.3.6: a deactivated account). The order is then tried once
+/// more with a new account.
+fn account_refused(error: &Error) -> bool {
+    let Error::Api(problem) = error else { return false };
+    problem.r#type.as_deref().is_some_and(|kind| kind.ends_with(":accountDoesNotExist") || kind.ends_with(":unauthorized"))
+}
+
+/// A new account for the directory. It is stored at once; the store replaces an account of the directory that it has (the
+/// one that the service does not know any more).
+async fn new_account(config: &AcmeConfig, client: &Arc<OwnedClient>, store: &Arc<dyn CertStore>) -> Result<Account, TlsError> {
+    let builder = Account::builder_with_http(Box::new(ArcClient::new(client, &config.directory)));
+    let directory = config.directory.clone();
     let contact = config.email.as_ref().map(|email| format!("mailto:{email}"));
     let contact: Vec<&str> = contact.iter().map(String::as_str).collect();
     let new = NewAccount { contact: &contact, terms_of_service_agreed: true, only_return_existing: false };
@@ -369,7 +381,18 @@ pub async fn issue(
     // withdraws the challenge.
     let work = async {
         let account = account(config, client, store).await?;
-        let mut order = account.new_order(&NewOrder::new(&[Identifier::Dns(name.to_owned())])).await.map_err(acme_fault)?;
+        let identifiers = [Identifier::Dns(name.to_owned())];
+        let request = NewOrder::new(&identifiers);
+        let mut order = match account.new_order(&request).await {
+            Ok(order) => order,
+            // Once for each order: a new account that the service refuses too ends the order with its problem.
+            Err(error) if account_refused(&error) => {
+                tracing::warn!(event = "acme_account_replaced", "the ACME service does not accept the stored account; a new one is made");
+                let account = new_account(config, client, store).await?;
+                account.new_order(&request).await.map_err(acme_fault)?
+            }
+            Err(error) => return Err(acme_fault(error)),
+        };
         authorize(&mut order, name, config, resolver, challenges, clock.as_ref(), deadline_ms).await?;
 
         let key = KeyPair::generate().map_err(|_| TlsError::KeyGen)?;

@@ -148,7 +148,7 @@ async fn listen(resolver: &CertResolver) -> (SocketAddr, TlsListener) {
     let tcp = TcpListener::bind("127.0.0.1:0").await.expect("a port");
     let address = tcp.local_addr().expect("the address");
     let config = server_config(resolver.clone()).expect("config");
-    (address, TlsListener::new(vec![tcp], config, ListenerLimits { handshake: HOUR, head: HOUR, pending: 16 }))
+    (address, TlsListener::new(vec![tcp], config, ListenerLimits { handshake: HOUR, head: HOUR, pending: 16, ..ListenerLimits::serve() }))
 }
 
 /// Accepts each certificate: a validation certificate is self-signed and has a critical extension.
@@ -267,6 +267,32 @@ async fn o1_issue_with_tls_alpn_01() {
     assert_eq!(fixture.server.validations("tls-alpn-01"), (2, 0));
     assert!(!validation_answered(address, "b.example").await, "the challenge is withdrawn");
     assert_eq!(fixture.server.refused(), 0);
+}
+
+/// A stored account that the service no longer knows (a staging reset, a deactivated account) is replaced once, in the
+/// same order: the order passes, the stored credentials are new, and the server made a second account. With the account
+/// still known, no second account is made (O1).
+#[tokio::test]
+async fn o1_an_account_that_the_service_forgot_is_made_again() {
+    let fixture = Fixture::new(&["a.example", "b.example"]).await;
+    let (address, _listener) = listen(&fixture.resolver).await;
+    fixture.server.route("a.example", Some(address), None);
+    fixture.server.route("b.example", Some(address), None);
+    let directory = fixture.server.directory_url();
+
+    fixture.issue("a.example", ChallengeKind::TlsAlpn01).await.expect("a row");
+    let old = fixture.store.account(&directory).expect("a read").expect("an account");
+    fixture.server.forget_accounts();
+
+    fixture.issue("b.example", ChallengeKind::TlsAlpn01).await.expect("the order passes with a new account");
+    assert_eq!(fixture.server.accounts(), 2, "one new account");
+    assert_eq!(fixture.store.accounts(), 1, "the stored account is replaced, not added");
+    let new = fixture.store.account(&directory).expect("a read").expect("an account");
+    assert_ne!(*old, *new, "the credentials are new");
+    assert_eq!(fixture.server.refused(), 1, "one request named the forgotten account");
+
+    fixture.issue("a.example", ChallengeKind::TlsAlpn01).await.expect("the next order reuses the new account");
+    assert_eq!(fixture.server.accounts(), 2);
 }
 
 // ---- O2 ----

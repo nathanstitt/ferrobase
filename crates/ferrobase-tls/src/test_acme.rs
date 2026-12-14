@@ -128,6 +128,8 @@ impl Route {
 }
 
 struct Account {
+    /// True after `forget_accounts`: the server answers `accountDoesNotExist` for this account.
+    forgotten: bool,
     key: VerifyingKey,
     /// The JWK thumbprint (RFC 7638), base64url.
     thumbprint: String,
@@ -352,7 +354,8 @@ impl AcmeServer {
         let authority = authority().expect("the fixed keys make the CAs");
         let resolver = CertResolver::single(vec!["127.0.0.1".to_owned()], authority.directory.clone());
         let config = server_config(resolver).expect("the TLS settings");
-        let listener = TlsListener::new(vec![tcp], config, ListenerLimits { handshake: NEVER, head: NEVER, pending: 256 });
+        let listener =
+            TlsListener::new(vec![tcp], config, ListenerLimits { handshake: NEVER, head: NEVER, pending: 256, ..ListenerLimits::serve() });
         let shared = Arc::new(Shared {
             base: format!("https://127.0.0.1:{port}"),
             clock,
@@ -445,6 +448,14 @@ impl AcmeServer {
     #[must_use]
     pub fn validations(&self, kind: &str) -> (u32, u32) {
         self.shared.state().validations.get(kind).copied().unwrap_or((0, 0))
+    }
+
+    /// The server forgets each account that it has now (a staging reset, or a deactivated account): a request that names
+    /// one gets `accountDoesNotExist`. An account that is made later is known. `accounts` still counts the forgotten ones.
+    pub fn forget_accounts(&self) {
+        for account in &mut self.shared.state().accounts {
+            account.forgotten = true;
+        }
     }
 
     /// The accounts made.
@@ -684,7 +695,7 @@ fn check_jws(shared: &Shared, path: &str, body: &[u8]) -> Result<Verified, Respo
             .and_then(|kid| kid.strip_prefix(&shared.url("/acct/")))
             .and_then(|id| id.parse::<usize>().ok())
             .and_then(|id| id.checked_sub(1));
-        let known = id.and_then(|id| shared.state().accounts.get(id).map(|account| (id, account.key)));
+        let known = id.and_then(|id| shared.state().accounts.get(id).filter(|account| !account.forgotten).map(|account| (id, account.key)));
         let Some((id, key)) = known else {
             return Err(shared.refuse(StatusCode::BAD_REQUEST, "accountDoesNotExist", "the kid is not an account"));
         };
@@ -741,7 +752,7 @@ fn new_account(shared: &Shared, request: &Verified) -> Response {
     };
     let count = {
         let mut state = shared.state();
-        state.accounts.push(Account { key, thumbprint });
+        state.accounts.push(Account { forgotten: false, key, thumbprint });
         state.accounts.len()
     };
     let contact = request.payload.get("contact").cloned().unwrap_or_else(|| json!([]));
