@@ -124,3 +124,19 @@ impl std::fmt::Debug for CertResolver {
         f.debug_struct("CertResolver").field("names", &self.inner.names).finish_non_exhaustive()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::normalise;
+
+    #[test]
+    fn a_name_is_compared_in_lower_case_with_one_trailing_dot_taken_away() {
+        assert_eq!(normalise("a.example"), "a.example");
+        assert_eq!(normalise("A.Example"), "a.example");
+        assert_eq!(normalise("a.example."), "a.example");
+        assert_eq!(normalise("B.EXAMPLE."), "b.example");
+        // Only one dot goes: a name with two dots is not the name without them.
+        assert_eq!(normalise("a.example.."), "a.example.");
+        assert_eq!(normalise("."), "");
+    }
+}

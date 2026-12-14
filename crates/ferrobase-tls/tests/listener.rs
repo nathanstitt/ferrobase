@@ -162,6 +162,7 @@ struct Served {
     addr: SocketAddr,
     handshakes: Arc<std::sync::atomic::AtomicUsize>,
     started: watch::Receiver<usize>,
+    waiting: watch::Receiver<usize>,
 }
 
 /// A server on `127.0.0.1:0` whose router answers `GET /peer` with the peer address of `ConnectInfo`.
@@ -169,11 +170,11 @@ async fn serve(resolver: CertResolver, limits: ListenerLimits) -> Served {
     let tcp = bind_all(&[IpAddr::V4(Ipv4Addr::LOCALHOST)], 0, false).await.expect("bind");
     let addr = tcp.first().expect("a listener").local_addr().expect("address");
     let listener = TlsListener::new(tcp, server_config(resolver).expect("config"), limits);
-    let (handshakes, started) = (listener.handshakes(), listener.started_watch());
+    let (handshakes, started, waiting) = (listener.handshakes(), listener.started_watch(), listener.waiting_watch());
     let router = Router::new().route("/peer", get(|ConnectInfo(peer): ConnectInfo<SocketAddr>| async move { peer.to_string() }));
     let listener = listener.tap_io(keep_socket as fn(&mut TlsIo));
     tokio::spawn(async move { axum::serve(listener, router.into_make_service_with_connect_info::<SocketAddr>()).await });
-    Served { addr, handshakes, started }
+    Served { addr, handshakes, started, waiting }
 }
 
 fn limits(handshake: Duration, head: Duration, pending: usize) -> ListenerLimits {
@@ -225,6 +226,13 @@ async fn bind_all_takes_one_port_for_port_zero_and_the_given_port_otherwise() {
     // The port is taken now: a bind of it fails with the address in the error, also when the list is the default one.
     let error = bind_all(&loopback, port, true).await.expect_err("the port is taken");
     assert_eq!(error, ferrobase_tls::TlsError::Bind(SocketAddr::new(loopback[0], port)));
+}
+
+#[tokio::test]
+async fn bind_all_with_no_listener_is_an_error() {
+    let error = bind_all(&[], 0, true).await.expect_err("an empty list binds nothing");
+    assert_eq!(error.code(), "bind");
+    assert_eq!(error.to_string(), "cannot listen on 0.0.0.0:0");
 }
 
 #[tokio::test]
@@ -322,6 +330,13 @@ async fn the_alpn_rules() {
     assert_eq!(peer_der(&stream), a.der.as_ref());
     assert_eq!(alpn_of(&stream).as_deref(), Some(b"http/1.1".as_slice()));
 
+    // `acme-tls/1` beside `h2`: the only protocol in common is `acme-tls/1`, with the real certificate (the list is not
+    // `[acme-tls/1]` alone), and the server closes with no byte of HTTP.
+    let mut stream = connect(served.addr, dns("a.example"), &[ACME_TLS_ALPN, b"h2"]).await.expect("acme and h2");
+    assert_eq!(peer_der(&stream), a.der.as_ref());
+    assert_eq!(alpn_of(&stream).as_deref(), Some(ACME_TLS_ALPN));
+    assert!(read_until_closed(&mut stream).await.is_empty(), "the server sends no byte of HTTP");
+
     // Only `h2`: no protocol in common, so the handshake fails.
     connect(served.addr, dns("a.example"), &[b"h2"]).await.expect_err("h2 only");
 
@@ -396,7 +411,11 @@ async fn the_queue_is_bounded() {
     // The third client sends a full `ClientHello`; the server takes it only when a place is free.
     let addr = served.addr;
     let third = tokio::spawn(async move { connect(addr, dns("a.example"), &[b"http/1.1"]).await });
-    assert_eq!(served.handshakes.load(Ordering::Relaxed), 2, "two places are taken");
+    // The accept loop parks on the full queue: an event of the listener, so the next reads need no wait. Without the
+    // bound the loop never parks, and this wait ends only at `HANG_GUARD`.
+    let mut waiting = served.waiting.clone();
+    guard(waiting.wait_for(|waiting| *waiting >= 1)).await.expect("the listener is alive");
+    assert_eq!(served.handshakes.load(Ordering::Relaxed), 2, "two places are taken and the third handshake has not started");
     assert!(!third.is_finished(), "the third handshake waits for a place");
     // A place is free when the first silent client goes away; then the third handshake ends.
     drop(first);

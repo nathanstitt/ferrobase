@@ -8,7 +8,9 @@ use ferrobase_sync::head_timeout::{HEAD_TIMEOUT, HeadTimeoutIo};
 use rustls::ServerConfig;
 use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::mpsc;
+#[cfg(feature = "test-support")]
+use tokio::sync::watch;
 use tokio_rustls::TlsAcceptor;
 use tokio_rustls::server::TlsStream;
 
@@ -26,7 +28,9 @@ pub struct ListenerLimits {
     pub handshake: Duration,
     /// The limit of the first head after the handshake (`serve`: `ferrobase_sync::head_timeout::HEAD_TIMEOUT`).
     pub head: Duration,
-    /// The connections in a handshake or waiting for the server (`serve`: 256).
+    /// The connections in a handshake or waiting for the server (`serve`: 256). An accept loop that waits for a
+    /// connection holds one place, so with N TCP listeners up to N - 1 places can be held by loops that are idle while
+    /// another loop is busy: a busy listener can run `pending - (N - 1)` handshakes.
     pub pending: usize,
 }
 
@@ -84,7 +88,8 @@ fn bind_one(address: SocketAddr) -> std::io::Result<TcpListener> {
 /// address, all start again with a new port.
 ///
 /// # Errors
-/// `TlsError::Bind(address)` for each other failure.
+/// `TlsError::Bind(address)` for each other failure, and when no listener was bound (an empty list, or each address
+/// was left out).
 pub async fn bind_all(addresses: &[IpAddr], port: u16, default_bind: bool) -> Result<Vec<TcpListener>, TlsError> {
     let tries = if port == 0 { PORT_ZERO_TRIES } else { 1 };
     let mut last = None;
@@ -128,6 +133,11 @@ fn bind_each(addresses: &[IpAddr], port: u16, default_bind: bool) -> Result<Vec<
             Err(_) => return Err(Retry::Failed(target)),
         }
     }
+    // A list with no address, or with IPv6 addresses only that the host cannot bind, gives a listener that accepts nothing.
+    if listeners.is_empty() {
+        let address = addresses.last().copied().unwrap_or(IpAddr::from([0, 0, 0, 0]));
+        return Err(Retry::Failed(SocketAddr::new(address, port)));
+    }
     Ok(listeners)
 }
 
@@ -143,7 +153,17 @@ pub struct TlsListener {
     ready: mpsc::Receiver<Ready>,
     handshakes: Arc<AtomicUsize>,
     #[cfg(feature = "test-support")]
+    probes: Probes,
+}
+
+/// What the tests watch (feature `test-support`): no counter of the production build runs for them.
+#[cfg(feature = "test-support")]
+#[derive(Clone)]
+struct Probes {
+    /// The handshakes that started.
     started: Arc<watch::Sender<usize>>,
+    /// The accept loops that wait for a free place of the queue.
+    waiting: Arc<watch::Sender<usize>>,
 }
 
 impl TlsListener {
@@ -154,10 +174,16 @@ impl TlsListener {
         let (sender, ready) = mpsc::channel(limits.pending.max(1));
         let addr = tcp.first().and_then(|listener| listener.local_addr().ok());
         let handshakes = Arc::new(AtomicUsize::new(0));
-        let started = Arc::new(watch::channel(0).0);
+        #[cfg(feature = "test-support")]
+        let probes = Probes { started: Arc::new(watch::channel(0).0), waiting: Arc::new(watch::channel(0).0) };
         for listener in tcp {
-            let accepting =
-                Accepting { acceptor: TlsAcceptor::from(config.clone()), limits, handshakes: handshakes.clone(), started: started.clone() };
+            let accepting = Accepting {
+                acceptor: TlsAcceptor::from(config.clone()),
+                limits,
+                handshakes: handshakes.clone(),
+                #[cfg(feature = "test-support")]
+                probes: probes.clone(),
+            };
             tokio::spawn(accept_loop(listener, accepting, sender.clone()));
         }
         TlsListener {
@@ -165,7 +191,7 @@ impl TlsListener {
             ready,
             handshakes,
             #[cfg(feature = "test-support")]
-            started,
+            probes,
         }
     }
 
@@ -179,7 +205,15 @@ impl TlsListener {
     #[cfg(feature = "test-support")]
     #[must_use]
     pub fn started_watch(&self) -> watch::Receiver<usize> {
-        self.started.subscribe()
+        self.probes.started.subscribe()
+    }
+
+    /// A watch of the count of accept loops that wait for a free place of the queue (feature `test-support`): a count
+    /// above 0 shows that the queue is full and that no handshake of a waiting connection has started.
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn waiting_watch(&self) -> watch::Receiver<usize> {
+        self.probes.waiting.subscribe()
     }
 }
 
@@ -209,7 +243,30 @@ struct Accepting {
     acceptor: TlsAcceptor,
     limits: ListenerLimits,
     handshakes: Arc<AtomicUsize>,
-    started: Arc<watch::Sender<usize>>,
+    #[cfg(feature = "test-support")]
+    probes: Probes,
+}
+
+/// A free place of the queue; waits while the queue is full. `None` when the listener is dropped.
+async fn reserve(sender: &mpsc::Sender<Ready>, accepting: &Accepting) -> Option<mpsc::OwnedPermit<Ready>> {
+    #[cfg(feature = "test-support")]
+    {
+        match sender.clone().try_reserve_owned() {
+            Ok(permit) => Some(permit),
+            Err(mpsc::error::TrySendError::Closed(_)) => None,
+            Err(mpsc::error::TrySendError::Full(full)) => {
+                accepting.probes.waiting.send_modify(|waiting| *waiting += 1);
+                let permit = full.reserve_owned().await.ok();
+                accepting.probes.waiting.send_modify(|waiting| *waiting -= 1);
+                permit
+            }
+        }
+    }
+    #[cfg(not(feature = "test-support"))]
+    {
+        let _ = accepting;
+        sender.clone().reserve_owned().await.ok()
+    }
 }
 
 /// Accepts TCP connections until the listener is dropped, and starts one task for each handshake. A place of the queue
@@ -219,9 +276,9 @@ async fn accept_loop(mut tcp: TcpListener, accepting: Accepting, sender: mpsc::S
     loop {
         let permit = tokio::select! {
             () = sender.closed() => return,
-            permit = sender.clone().reserve_owned() => match permit {
-                Ok(permit) => permit,
-                Err(_) => return,
+            permit = reserve(&sender, &accepting) => match permit {
+                Some(permit) => permit,
+                None => return,
             },
         };
         let (stream, peer) = tokio::select! {
@@ -233,7 +290,10 @@ async fn accept_loop(mut tcp: TcpListener, accepting: Accepting, sender: mpsc::S
             tracing::debug!(%error, "cannot set TCP_NODELAY on a TLS connection");
         }
         let count = accepting.handshakes.fetch_add(1, Ordering::Relaxed) + 1;
-        accepting.started.send_replace(count);
+        #[cfg(feature = "test-support")]
+        accepting.probes.started.send_replace(count);
+        #[cfg(not(feature = "test-support"))]
+        let _ = count;
         let acceptor = accepting.acceptor.clone();
         let limits = accepting.limits;
         let closed = sender.clone();

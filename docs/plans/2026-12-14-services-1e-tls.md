@@ -415,8 +415,11 @@ impl TlsListener {
 }
 impl axum::serve::Listener for TlsListener { type Io = TlsIo; type Addr = std::net::SocketAddr; /* … */ }
 
-// crates/ferrobase-tls/src/error.rs (new variant)
+// crates/ferrobase-tls/src/error.rs (new variants)
 //   #[error("cannot listen on {0}")] Bind(std::net::SocketAddr),
+//   #[error("the TLS settings are refused by the provider")] Config,   // code "config"; recorded change of fix round 1
+//     (the error of `server_config`); `bind_all` also gives `Bind` when no listener was bound; `test-support` adds
+//     `TlsListener::waiting_watch()` (the accept loops that wait for a free place).
 ```
 
 **Rules:**
