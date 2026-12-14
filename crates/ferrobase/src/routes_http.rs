@@ -282,7 +282,7 @@ pub struct RouteService {
     pub settings: RouteSettings,
     /// The origin of `request.url`: the public URL of 1c (`dev` sets it to its own address).
     pub origin: String,
-    /// Which peers may send a bearer over plain HTTP: the rule of `/api/auth`, for the routes too (`serve`: any peer).
+    /// Which peers may send a bearer over plain HTTP: the rule of `/api/auth`, for the routes too (default: loopback only).
     plain_http: PlainHttpPeers,
     /// The clock of the time limits of the body (the clock of the database, so that a test moves it).
     clock: Arc<dyn Clock>,
@@ -300,10 +300,10 @@ impl RouteService {
         origin: String,
         clock: Arc<dyn Clock>,
     ) -> RouteService {
-        RouteService { pool, caller, settings, origin, plain_http: PlainHttpPeers::Any, clock, buffered: AtomicU64::new(0) }
+        RouteService { pool, caller, settings, origin, plain_http: PlainHttpPeers::loopback_only(), clock, buffered: AtomicU64::new(0) }
     }
 
-    /// The service with the rule of plain HTTP of `dev`: a request that carries a bearer needs a peer that the rule allows.
+    /// The service with the rule of plain HTTP of the server (`serve` or `dev`): a request that carries a bearer needs a peer that the rule allows.
     #[must_use]
     pub fn with_plain_http(mut self, plain_http: PlainHttpPeers) -> RouteService {
         self.plain_http = plain_http;
@@ -654,7 +654,7 @@ async fn serve(service: &Arc<RouteService>, parts: &axum::http::request::Parts, 
     if let Err(refusal) = service.caller.admit(peer, forwarded_for(&parts.headers).as_deref()) {
         return refused(&refusal);
     }
-    // A bearer must not cross a plain HTTP link from a peer that the rule of `dev` does not allow (as `/api/auth`).
+    // A bearer must not cross a plain HTTP link from a peer that the rule of the server does not allow (as `/api/auth`).
     let tls = parts.extensions.get::<TlsTransport>().is_some();
     if parts.headers.contains_key(AUTHORIZATION) && !service.plain_http.allows(peer, tls, parts.headers.contains_key(ORIGIN)) {
         return refuse(403, "insecure_transport", INSECURE_TRANSPORT);

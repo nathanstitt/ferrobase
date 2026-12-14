@@ -1,24 +1,36 @@
 //! The HTTP side: the sync router at `/ws`, the API of auth below `/api/` (each other `/api/` path is 404 JSON), the
 //! over-the-air updates below `/ota/v1`, and the static files of the web app for every other path.
+use std::net::SocketAddr;
 use std::sync::Arc;
 
 use axum::{
     Router,
-    http::{HeaderMap, Method, Uri},
+    extract::{ConnectInfo, Request},
+    http::{HeaderMap, Method, Uri, header::ORIGIN},
+    response::Response,
+    routing::get,
 };
-use ferrobase_sync::server::{Hub, router};
+use ferrobase_auth::http::{PlainHttpPeers, TlsTransport, guard::INSECURE_TRANSPORT};
+use ferrobase_sync::server::{Hub, upgrade_on};
 
 use crate::ota::OtaService;
 use crate::static_files::Site;
 
-/// The router: `/ws` for the sync protocol, `api` below `/api/` (the router of [`ferrobase_auth::http::api`], before
+/// The router: `/ws` for the sync protocol (behind `plain_http`), `api` below `/api/` (the router of [`ferrobase_auth::http::api`], before
 /// the static site; it holds the one `/api/{*rest}` route that answers 404 JSON), `routes` for `/api/app`
 /// (`routes_http`), `ota` (when the server serves updates: final review of 5c, S10) for `/ota/v1` and each path below
 /// it (the raw path, with no percent-decoding: the prefix is reserved), and the files of `site` that serve now for every
-/// other request. Serve it with `into_make_service_with_connect_info::<SocketAddr>()`: the auth guard and the throttle
-/// of routes read the peer address.
-pub fn app_router(hub: Arc<Hub>, api: Router, routes: Router, site: Arc<Site>, ota: Option<Arc<OtaService>>) -> Router {
-    router(hub).merge(api).merge(routes).fallback(move |method: Method, uri: Uri, headers: HeaderMap| {
+/// other request. Serve it with `into_make_service_with_connect_info::<SocketAddr>()`: the auth guard, the rule of `/ws`
+/// and the throttle of routes read the peer address.
+pub fn app_router(
+    hub: Arc<Hub>,
+    plain_http: PlainHttpPeers,
+    api: Router,
+    routes: Router,
+    site: Arc<Site>,
+    ota: Option<Arc<OtaService>>,
+) -> Router {
+    sync_router(hub, plain_http).merge(api).merge(routes).fallback(move |method: Method, uri: Uri, headers: HeaderMap| {
         // The files of one build answer the whole request, also when a reload replaces them meanwhile.
         let files = site.current();
         let ota = ota.clone();
@@ -29,4 +41,92 @@ pub fn app_router(hub: Arc<Hub>, api: Router, routes: Router, site: Arc<Site>, o
             }
         }
     })
+}
+
+/// `/ws`: the sync socket of `hub`. Each socket sends a token in its `hello`, so over plain HTTP an upgrade needs a peer
+/// that `plain_http` allows, as a bearer does; the refusal comes before the hub reads anything or counts a place.
+fn sync_router(hub: Arc<Hub>, plain_http: PlainHttpPeers) -> Router {
+    let plain_http = Arc::new(plain_http);
+    Router::new().route(
+        "/ws",
+        get(move |ConnectInfo(peer): ConnectInfo<SocketAddr>, request: Request| {
+            let (hub, plain_http) = (hub.clone(), plain_http.clone());
+            async move { sync_upgrade(hub, &plain_http, peer, request).await }
+        }),
+    )
+}
+
+async fn sync_upgrade(hub: Arc<Hub>, plain_http: &PlainHttpPeers, peer: SocketAddr, request: Request) -> Response {
+    let tls = request.extensions().get::<TlsTransport>().is_some();
+    if !plain_http.allows(peer.ip(), tls, request.headers().contains_key(ORIGIN)) {
+        return crate::routes_http::refuse(403, "insecure_transport", INSECURE_TRANSPORT);
+    }
+    upgrade_on(hub, request).await
+}
+
+#[cfg(test)]
+mod tests {
+    //! Test rules: no sleep, no poll with a deadline, no bound on elapsed time, no random input.
+    use std::net::SocketAddr;
+    use std::sync::Arc;
+
+    use axum::Router;
+    use axum::body::Body;
+    use axum::extract::ConnectInfo;
+    use axum::http::Request;
+    use ferrobase_auth::http::{PlainHttpPeers, TlsTransport};
+    use ferrobase_sync::server::Hub;
+    use tower::ServiceExt as _;
+
+    use crate::static_files::{Site, StaticSite};
+
+    fn router() -> Router {
+        let rule = PlainHttpPeers::LoopbackAndProxies(vec!["10.0.0.0/8".parse().unwrap()]);
+        let site = Arc::new(Site::new(Arc::new(StaticSite::empty())));
+        super::app_router(Hub::new(), rule, Router::new(), Router::new(), site, None)
+    }
+
+    /// The status and the error code ("" for none) of an upgrade of `/ws` from `peer`, over TLS when `tls`.
+    async fn upgrade_from(peer: &str, tls: bool, origin: Option<&str>) -> (u16, String) {
+        let mut request = Request::get("/ws")
+            .header("connection", "upgrade")
+            .header("upgrade", "websocket")
+            .header("sec-websocket-version", "13")
+            .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==");
+        if let Some(origin) = origin {
+            request = request.header("origin", origin);
+        }
+        let mut request = request.body(Body::empty()).unwrap();
+        request.extensions_mut().insert(ConnectInfo(peer.parse::<SocketAddr>().unwrap()));
+        if tls {
+            request.extensions_mut().insert(TlsTransport);
+        }
+        let response = router().oneshot(request).await.unwrap();
+        let status = response.status().as_u16();
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 16).await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or_default();
+        (status, body["error"]["code"].as_str().unwrap_or_default().to_string())
+    }
+
+    /// W1: over plain HTTP, each upgrade of the sync socket from a peer outside the trusted ranges is 403
+    /// `insecure_transport` (a socket sends its token in `hello`), from a browser and from a native client. The twins:
+    /// loopback, a trusted proxy and TLS reach the hub, which answers 426 here (a `oneshot` call has no connection to
+    /// upgrade).
+    #[tokio::test]
+    async fn the_sync_socket_takes_the_plain_http_rule() {
+        for (peer, origin) in
+            [("192.0.2.9:5000", None), ("192.0.2.9:5000", Some("http://localhost:8080")), ("[::ffff:192.0.2.9]:5000", None)]
+        {
+            assert_eq!(upgrade_from(peer, false, origin).await, (403, "insecure_transport".to_string()), "{peer} {origin:?}");
+        }
+        for (peer, tls) in [
+            ("127.0.0.1:5000", false),
+            ("[::1]:5000", false),
+            ("10.1.2.3:5000", false),
+            ("[::ffff:10.1.2.3]:5000", false),
+            ("192.0.2.9:5000", true),
+        ] {
+            assert_eq!(upgrade_from(peer, tls, None).await, (426, String::new()), "{peer} tls={tls}");
+        }
+    }
 }

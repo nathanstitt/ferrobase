@@ -59,7 +59,12 @@ use std::{
 use anyhow::{Context, bail};
 use app::App;
 use backend::{AuthInputs, BackendInputs, StartFailure};
-use ferrobase_auth::{Auth, http::HttpState, secrets::EnvValues, settings::AuthSettings};
+use ferrobase_auth::{
+    Auth,
+    http::{HttpState, PlainHttpPeers},
+    secrets::EnvValues,
+    settings::AuthSettings,
+};
 use ferrobase_build::{BuildOptions, SourceMaps};
 use ferrobase_config::{Layers, Registry};
 use ferrobase_data::{Database, HookTimer, SystemTimer};
@@ -502,8 +507,8 @@ pub(crate) fn auth_start(
     for range in auth_settings.open_trusted_proxies() {
         tracing::warn!(
             %range,
-            "the trusted proxy range holds each address: each client can set its own address with X-Forwarded-For; give \
-             the range of the proxy only"
+            "the trusted proxy range holds each address: each client can set its own address with X-Forwarded-For and \
+             send a token over plain HTTP; give the range of the proxy only"
         );
     }
     let public_origin = auth_settings.public_origin();
@@ -985,8 +990,11 @@ where
     if let Some(line) = auth.setup_token_line().map_err(|error| anyhow::anyhow!(error.message))? {
         eprintln!("{line}");
     }
+    // The rule of plain HTTP of each route that reads or gives a session: loopback, a trusted proxy (which ends TLS in
+    // front of the server) or TLS. One value for `/api/auth`, the routes, the files and the sync socket.
+    let plain_http = PlainHttpPeers::LoopbackAndProxies(auth.settings().trusted_proxies.clone());
     let mail = auth.clone();
-    let auth_http = HttpState::new(auth, hub.clone());
+    let auth_http = HttpState::new(auth, hub.clone()).with_plain_http(plain_http.clone());
     let url = format!("http://127.0.0.1:{listener_port}");
     tracing::info!(%url, "listening");
     // Each line of the start is in the log database when the ready line comes.
@@ -1048,7 +1056,7 @@ where
         test_server::control_router(Arc::new(running), listener_port)
     });
     // The caller of a route is the identity of 1c's authenticator, and `request.url` has the public origin.
-    let routes = routes_http::router(Arc::new(routes_http::RouteService::new(
+    let route_service = routes_http::RouteService::new(
         Box::new({
             let pool = pool.clone();
             move || Some(pool.clone())
@@ -1057,8 +1065,9 @@ where
         route_settings,
         mail.settings().public_origin(),
         Arc::new(ferrobase_data::SystemClock),
-    )));
-    // The rule of plain HTTP is that of `/api/auth` in `serve` (`PlainHttpPeers::Any`), the default of the service.
+    )
+    .with_plain_http(plain_http.clone());
+    let routes = routes_http::router(Arc::new(route_service));
     let redirect = matches!(file_settings.store, file_settings::StoreChoice::S3(ref keys) if keys.redirect);
     let file_routes = files_http::router(Arc::new(
         files_http::FileService::new(
@@ -1070,7 +1079,8 @@ where
             &file_settings,
             files_clock.clone(),
         )
-        .with_redirect(redirect),
+        .with_redirect(redirect)
+        .with_plain_http(plain_http.clone()),
     ));
     // Ended at the stop below, before the database closes; dropped (aborted) at each other exit of this function.
     let trim = files_http::TrimGuard::new(files_http::start_trim(&files, files_clock));
@@ -1080,8 +1090,8 @@ where
         None => routes,
     };
     // The auth guard and the throttle of routes read the peer address (`ConnectInfo`).
-    let router =
-        http::app_router(hub.clone(), api(auth_http), routes, site, ota).into_make_service_with_connect_info::<std::net::SocketAddr>();
+    let router = http::app_router(hub.clone(), plain_http, api(auth_http), routes, site, ota)
+        .into_make_service_with_connect_info::<std::net::SocketAddr>();
     let served = axum::serve(ferrobase_sync::server::listener(listener), router).into_future();
     tokio::pin!(served);
     tokio::pin!(writer_end);

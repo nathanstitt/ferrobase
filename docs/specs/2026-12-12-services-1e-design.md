@@ -426,6 +426,8 @@ Sub-part 1e-2 is built. The build changed or settled these points of the text ab
 - Renewal when a third of the life is left; a failure keeps the old certificate, retries with backoff, and goes to Sentry.
 - Listener certificates: `Tls::certificate(name) -> watch::Receiver<Arc<CertifiedKey>>` for a listener of 3c, for a name below `tls.domains`.
 - With `tls.mode` on, answers get `Strict-Transport-Security: max-age=31536000`.
+- Each request that a TLS listener serves carries the `TlsTransport` marker of `ferrobase-auth`: the plain HTTP rule of `serve` (plan 2026-12-14) passes such a request from each peer.
+- A plain HTTP listener of `serve` on an address that is not loopback (`tls.httpPort`) applies the plain HTTP rule: a request with a bearer, each request to `/api/auth` and each upgrade of `/ws` from a peer that is not loopback and not in `http.trustedProxy` gets 403 `insecure_transport`, never a redirect.
 - Tests: a test ACME server in `test-support` (the subset of RFC 8555 that the flow uses, with a CA of `rcgen`) that checks the TLS-ALPN-01 answer by a real connection; renewal on the test clock; a failed renewal keeps the old certificate. Let's Encrypt staging is a checklist of the owner.
 
 ## 12. Rulings

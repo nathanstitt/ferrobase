@@ -383,6 +383,8 @@ struct TestRequests {
     hold_limits: bool,
     /// The count of `end_limits`: a limit ends when this count is above its value at the start of the limit.
     limits_ended: u64,
+    /// The held limits that started so far (`SharedTestCounts::started_limits`).
+    started_limits: u64,
     /// The names of the gates of hooks on write runtimes (`Pool::gate_hooks_for_tests`).
     hook_gates: HashSet<String>,
     /// True when the attempt of a call stops before it handles the end of its events (its thread ended), until the
@@ -413,6 +415,9 @@ pub struct SharedTestCounts {
     pub held_requeues: usize,
     /// The attempts that the test holds before they handle the end of their thread (`Pool::hold_ends_for_tests`).
     pub held_ends: usize,
+    /// The held limits of calls that started so far. A call reads the start of its limit (its first attempt, on the
+    /// pool's timer) before its limit starts: after this count, a move of the timer is inside the limit.
+    pub started_limits: u64,
 }
 
 /// What a new shared thread needs.
@@ -1122,10 +1127,16 @@ async fn call_limit(shared: Arc<Shared>, limit: Duration, end: Instant) {
         // A held timer (`HookTimer::held`) holds the limits too: no limit ends by real time.
         let held = ferrobase_data::timer_is_held(shared.timer.as_ref());
         let start = {
-            let state = threads.state();
-            (state.tests.hold_limits || held).then_some(state.tests.limits_ended)
+            let mut state = threads.state();
+            let start = (state.tests.hold_limits || held).then_some(state.tests.limits_ended);
+            if start.is_some() {
+                state.tests.started_limits += 1;
+            }
+            start
         };
         if let Some(start) = start {
+            // The event that the test waits for before it moves the timer: the end of this limit is set.
+            shared.changes.bump();
             loop {
                 let notified = threads.limits.notified();
                 let mut notified = std::pin::pin!(notified);
@@ -1623,6 +1634,7 @@ impl Threads {
             paced_restarts: state.tests.parked,
             held_requeues: state.tests.held,
             held_ends: state.tests.held_ends,
+            started_limits: state.tests.started_limits,
         }
     }
 

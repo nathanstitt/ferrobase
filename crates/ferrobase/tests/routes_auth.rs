@@ -450,8 +450,9 @@ async fn from_peer(router: &axum::Router, peer: &str, path: &str, token: Option<
     (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
 }
 
-/// I1 (ruling after Task 17): over plain HTTP from a peer that is not loopback and not a listed device, a request that
-/// carries a bearer is `insecure_transport` before any route runs; no bearer, a listed device, TLS and loopback pass.
+/// I1 (ruling after Task 17, and the plain HTTP plan of 2026-12-14): over plain HTTP, a request that carries a bearer
+/// from a peer that the rule refuses (the dev rule: not loopback and not listed; the serve rule: not loopback and not
+/// in a trusted range) is `insecure_transport` before any route runs; no bearer, an allowed peer, TLS and loopback pass.
 #[tokio::test]
 async fn a_bearer_over_plain_http_from_an_unlisted_peer_is_refused_insecure_transport() {
     let scene = Scene::start().await;
@@ -465,8 +466,12 @@ async fn a_bearer_over_plain_http_from_an_unlisted_peer_is_refused_insecure_tran
     assert_eq!(from_peer(&lan, "192.168.1.7:5000", "/me", Some(&token), false).await.0, 200, "a listed device");
     assert_eq!(from_peer(&lan, "192.168.1.9:5000", "/me", Some(&token), true).await.0, 200, "TLS");
     assert_eq!(from_peer(&lan, "127.0.0.1:5000", "/me", Some(&token), false).await.0, 200, "loopback");
-    let open = scene.router_with(PlainHttpPeers::Any);
-    assert_eq!(from_peer(&open, "192.168.1.9:5000", "/me", Some(&token), false).await.0, 200, "serve takes each peer");
+    let proxied = scene.router_with(PlainHttpPeers::LoopbackAndProxies(vec!["192.168.1.0/24".parse().unwrap()]));
+    assert_eq!(from_peer(&proxied, "192.168.1.9:5000", "/me", Some(&token), false).await.0, 200, "a trusted proxy");
+    let (status, body) = from_peer(&proxied, "192.168.2.9:5000", "/me", Some(&token), false).await;
+    assert_eq!((status, body["error"]["code"].as_str()), (403, Some("insecure_transport")), "outside the ranges: {body}");
+    assert_eq!(from_peer(&proxied, "192.168.2.9:5000", "/pub", None, false).await.0, 200, "no bearer: the route is public");
+    assert_eq!(from_peer(&proxied, "192.168.2.9:5000", "/me", Some(&token), true).await.0, 200, "TLS");
 }
 
 /// I2: `can` and `authorize` of `ctx.user` read the session of the caller, as `ctx.db` does: a rule on `session.kind` and

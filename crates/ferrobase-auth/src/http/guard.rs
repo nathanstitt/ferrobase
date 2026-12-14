@@ -109,11 +109,10 @@ async fn check(state: &HttpState, mut request: Request) -> AuthResult<Request> {
     Ok(Request::from_parts(parts, Body::from(bytes)))
 }
 
-/// [`super::PlainHttpPeers`], for each request to `/api/auth`: over plain HTTP (the request has no
-/// [`super::TlsTransport`] marker) from a peer that is not loopback, a request with an `Origin` is refused, and one with
-/// no `Origin` passes only from a listed peer. The check reads the transport of the request and the peer of the
-/// connection: not the `Origin` as a proof of anything, not the public URL, and not the client address of
-/// [`client_address`], which a proxy header can change.
+/// [`super::PlainHttpPeers`], for each request to `/api/auth` (with a bearer or with none: a sign-in gives a token):
+/// over plain HTTP (the request has no [`super::TlsTransport`] marker), a peer that the rule does not allow is refused.
+/// The check reads the transport of the request and the peer of the connection: not the `Origin` as a proof of
+/// anything, not the public URL, and not the client address of [`client_address`], which a proxy header can change.
 ///
 /// # Errors
 ///
@@ -128,7 +127,7 @@ fn plain_http_peer_allowed(state: &HttpState, peer: IpAddr, request: &Request) -
 
 /// The message of `insecure_transport`.
 pub const INSECURE_TRANSPORT: &str =
-    "over plain http this server signs in only a browser on this host and a native client of this host or a listed device";
+    "over plain http this server takes a session only from this host, a trusted proxy, or a native client of a listed device; use https";
 
 /// The check of an API token on its route (spec 12.7, 22), before the body is read: on a route of [`ROUTES`] that
 /// reads a bearer, an API token is `not_allowed` where the route's `api_token` column is `No`; else the token is checked

@@ -413,6 +413,12 @@ async fn a_bearer_over_plain_http_from_a_refused_peer() {
 
     let (status, _, bytes) = send_from(&router, "127.0.0.1:5000", request()).await;
     assert_eq!(status, 200, "the twin: {}", json_of(&bytes));
+
+    let proxied = scene.router_with(scene.caller(), PlainHttpPeers::LoopbackAndProxies(vec!["192.0.2.0/24".parse().unwrap()]));
+    let (status, _, bytes) = send_from(&proxied, "198.51.100.1:5000", request()).await;
+    assert_eq!((status, code(&json_of(&bytes))), (403, "insecure_transport"), "outside the trusted ranges");
+    let (status, _, bytes) = send_from(&proxied, "192.0.2.1:5000", request()).await;
+    assert_eq!(status, 200, "a trusted proxy: {}", json_of(&bytes));
 }
 
 /// U13: the throttle of the caller source refuses before the token is read, with its wait. The twin: the real source passes.
@@ -420,7 +426,7 @@ async fn a_bearer_over_plain_http_from_a_refused_peer() {
 async fn the_throttle_refuses() {
     let scene = Scene::start(settings()).await;
     let (_, token) = scene.member().await;
-    let router = scene.router_with(Arc::new(Throttled(scene.caller())), PlainHttpPeers::Any);
+    let router = scene.router_with(Arc::new(Throttled(scene.caller())), PlainHttpPeers::loopback_only());
     let (status, headers, bytes) = send_from(&router, "127.0.0.1:5000", post(Some(&token), &[], Body::from("hello"))).await;
     assert_eq!(status, 429, "{}", json_of(&bytes));
     assert_eq!(code(&json_of(&bytes)), "rate_limited");

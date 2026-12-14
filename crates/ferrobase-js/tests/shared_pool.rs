@@ -636,6 +636,9 @@ fn a_call_put_back_late_and_waiting_with_no_js_ends_at_its_first_limit() {
     seen(&pool, "block:g");
     let a = spawn_job(&runtime, &pool, "wait-a", Duration::from_secs(10));
     wait_for(&pool, |counts| counts.shared_calls == 2);
+    // A's place is counted before A reads the start of its limit: the timer moves only after the limits of X and A
+    // started, else A's 10 s would run from a later time.
+    wait_for_shared(&pool, |counts| counts.started_limits == 2);
     // 9 s of A's 10 s pass before its thread ends; A is put back and waits at its request on the new thread.
     timer.advance(Duration::from_secs(9));
     gate.send(()).unwrap();

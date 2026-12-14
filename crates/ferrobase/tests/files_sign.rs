@@ -13,8 +13,9 @@ mod files_scene;
 use axum::body::Body;
 use axum::http::Request;
 use ferrobase::file_settings::FileSettings;
+use ferrobase_auth::http::PlainHttpPeers;
 use ferrobase_data::test_id;
-use files_scene::{Scene, code};
+use files_scene::{Scene, code, send_from};
 use serde_json::{Value, json};
 
 const MINUTE_MS: i64 = 60_000;
@@ -246,4 +247,34 @@ async fn the_end_follows_the_setting() {
     assert_eq!(answer["expiresAt"], json!(scene.files.now_ms() + 5 * MINUTE_MS));
     let url = answer["urls"][&file].as_str().unwrap();
     assert!(url.contains(&format!("exp={}", scene.files.now_ms() + 5 * MINUTE_MS)), "{url}");
+}
+
+/// G1 (the plain HTTP plan of 2026-12-14, ruling 3): a bearer next to a signed URL, over plain HTTP from a peer that the
+/// rule refuses, is 403 `insecure_transport`: the rule reads the header, not the branch. The twins: the signed URL alone
+/// passes from that peer, and the bearer passes from loopback and from a trusted proxy.
+#[tokio::test]
+async fn a_bearer_beside_a_signed_url_takes_the_plain_http_rule() {
+    let scene = Scene::start(FileSettings::default()).await;
+    let (a_id, a) = scene.member().await;
+    let one = upload_id(&scene, &a, "one.txt", b"one").await;
+    scene.attach(&a_id, "doc", &one);
+    let (status, answer) = sign(&scene, &a, &[&one]).await;
+    assert_eq!(status, 200, "{answer}");
+    let signed = answer["urls"][&one].as_str().unwrap().to_string();
+    let router = scene.router_with(scene.caller(), PlainHttpPeers::LoopbackAndProxies(vec!["10.0.0.0/8".parse().unwrap()]));
+    let get = |bearer: Option<&str>| {
+        let mut request = Request::builder().method("GET").uri(path_of(&signed));
+        if let Some(token) = bearer {
+            request = request.header("authorization", format!("Bearer {token}"));
+        }
+        request.body(Body::empty()).unwrap()
+    };
+
+    let (status, _, bytes) = send_from(&router, "192.0.2.1:5000", get(Some(&a))).await;
+    let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    assert_eq!((status, code(&body)), (403, "insecure_transport"), "{body}");
+
+    assert_eq!(send_from(&router, "192.0.2.1:5000", get(None)).await.0, 200, "the signature alone");
+    assert_eq!(send_from(&router, "127.0.0.1:5000", get(Some(&a))).await.0, 200, "loopback");
+    assert_eq!(send_from(&router, "10.1.2.3:5000", get(Some(&a))).await.0, 200, "a trusted proxy");
 }

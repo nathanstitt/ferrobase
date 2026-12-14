@@ -666,6 +666,15 @@ fn one_text(key: &str, raw: &Raw, source: &Source) -> AuthResult<String> {
     }
 }
 
+/// A range in IPv4-mapped IPv6 form (`::ffff:a.b.c.d/96+n`) as the IPv4 range (`a.b.c.d/n`): the rule reads the canonical
+/// form of a peer, so only the IPv4 range matches an IPv4 peer. A range wider than the mapped block stays as written.
+fn canonical_range(range: IpNet) -> IpNet {
+    let IpNet::V6(v6) = range else { return range };
+    let Some(prefix) = v6.prefix_len().checked_sub(96) else { return range };
+    let Some(address) = v6.network().to_ipv4_mapped() else { return range };
+    ipnet::Ipv4Net::new(address, prefix).map_or(range, IpNet::V4)
+}
+
 /// The items of a list: the texts with `,` between, or a JSON array of texts.
 fn list_items(key: &str, raw: &Raw, source: &Source) -> AuthResult<Vec<String>> {
     match raw {
@@ -693,7 +702,9 @@ fn parse(setting: &SettingKey, raw: &Raw, source: &Source, context: &Context<'_>
             list_items(key, raw, source)?
                 .iter()
                 .map(|item| {
-                    item.parse::<IpNet>().map_err(|_| problem(key, source, format!("{item:?} is not a CIDR range such as 10.0.0.0/8")))
+                    item.parse::<IpNet>()
+                        .map(canonical_range)
+                        .map_err(|_| problem(key, source, format!("{item:?} is not a CIDR range such as 10.0.0.0/8")))
                 })
                 .collect::<AuthResult<_>>()?,
         ),
