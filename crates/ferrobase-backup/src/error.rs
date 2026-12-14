@@ -38,6 +38,9 @@ pub enum BackupError {
     /// The root of a local target is a link, is owned by another user, or can be written by the group or others.
     #[error("the target directory is not private to this user")]
     UnsafeTarget,
+    /// A work file did not have the hash or the length that its manifest entry names.
+    #[error("a work file changed before it was stored")]
+    FileChanged,
     /// Another process holds the lock of the target.
     #[error("another backup holds the target")]
     Running,
@@ -87,6 +90,7 @@ impl BackupError {
             BackupError::Integrity => "integrity",
             BackupError::Sqlite(_) => "sqlite",
             BackupError::UnsafeTarget => "unsafe_target",
+            BackupError::FileChanged => "file_changed",
             BackupError::Running => "running",
             BackupError::BadManifest => "bad_manifest",
             BackupError::BadName => "bad_name",

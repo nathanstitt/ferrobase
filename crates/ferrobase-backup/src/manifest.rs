@@ -16,7 +16,7 @@ const MAX_PARTS: usize = 64;
 const MAX_TEXT: usize = 128;
 
 /// The kind of a set.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Kind {
     /// Made before a start that runs a pending migration.
     PreMigration,
@@ -47,7 +47,26 @@ impl Kind {
 /// The id of a set: `<UTC time>-<kind>-<8 hex>` (ruling 7). The only way to make one is a form check, so no id holds a
 /// separator or a dot.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub struct SetId(String);
+pub struct SetId {
+    text: String,
+    // Kept from the form check, so `kind` needs no second parse and has no fallback.
+    kind: Kind,
+}
+
+/// `YYYYMMDDTHHMMSSZ` of `at_ms`; `BadName` before 1970 or after the year 9999.
+fn stamp_of(at_ms: i64) -> Result<String, BackupError> {
+    if at_ms < 0 {
+        return Err(BackupError::BadName);
+    }
+    let days = at_ms.div_euclid(86_400_000);
+    let seconds = at_ms.rem_euclid(86_400_000) / 1000;
+    let (year, month, day) = civil_from_days(days);
+    if !(0..=9999).contains(&year) {
+        return Err(BackupError::BadName);
+    }
+    let (hour, minute, second) = (seconds / 3600, seconds / 60 % 60, seconds % 60);
+    Ok(format!("{year:04}{month:02}{day:02}T{hour:02}{minute:02}{second:02}Z"))
+}
 
 impl SetId {
     /// A new id at `at_ms` (ruling 7).
@@ -55,20 +74,10 @@ impl SetId {
     /// # Errors
     /// The time is before 1970 or after the year 9999 (`BadName`), or the OS gave no random bytes (`Random`).
     pub fn new(at_ms: i64, kind: Kind) -> Result<SetId, BackupError> {
-        if at_ms < 0 {
-            return Err(BackupError::BadName);
-        }
+        let stamp = stamp_of(at_ms)?;
         let mut random = [0_u8; 4];
         getrandom::fill(&mut random).map_err(|_| BackupError::Random)?;
-        let days = at_ms.div_euclid(86_400_000);
-        let seconds = at_ms.rem_euclid(86_400_000) / 1000;
-        let (year, month, day) = civil_from_days(days);
-        if !(0..=9999).contains(&year) {
-            return Err(BackupError::BadName);
-        }
-        let (hour, minute, second) = (seconds / 3600, seconds / 60 % 60, seconds % 60);
-        let text = format!("{year:04}{month:02}{day:02}T{hour:02}{minute:02}{second:02}Z-{}-{}", kind.as_str(), HEXLOWER.encode(&random));
-        Ok(SetId(text))
+        Ok(SetId { text: format!("{stamp}-{}-{}", kind.as_str(), HEXLOWER.encode(&random)), kind })
     }
 
     /// The id of a text that has the form of ruling 7; `None` else.
@@ -83,21 +92,20 @@ impl SetId {
         });
         let rest = text.get(16..)?.strip_prefix('-')?;
         let (kind, random) = rest.rsplit_once('-')?;
-        let random_ok = random.len() == 8 && random.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte));
-        (stamp_ok && random_ok && Kind::parse(kind).is_some()).then(|| SetId(text.to_string()))
+        let kind = Kind::parse(kind)?;
+        (stamp_ok && is_lower_hex(random, 8)).then(|| SetId { text: text.to_string(), kind })
     }
 
     /// The text of the id.
     #[must_use]
     pub fn as_str(&self) -> &str {
-        &self.0
+        &self.text
     }
 
     /// The kind in the id.
     #[must_use]
     pub fn kind(&self) -> Kind {
-        // The form check of `parse` and `new` leaves exactly one kind between the two last dashes.
-        self.0.get(17..).and_then(|rest| rest.rsplit_once('-')).and_then(|(kind, _)| Kind::parse(kind)).unwrap_or(Kind::Manual)
+        self.kind
     }
 }
 
@@ -150,7 +158,7 @@ pub struct Manifest {
     pub key_check: Option<String>,
     /// The parts.
     pub parts: Vec<PartEntry>,
-    /// The sum of the blob sizes of the set.
+    /// The bytes of the blobs that this set copied to the pool (a blob that the pool had already is not counted).
     pub blob_bytes: u64,
 }
 
@@ -189,7 +197,8 @@ fn member<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<String>, 
     Option::<String>::deserialize(deserializer)
 }
 
-fn is_lower_hex(text: &str, length: usize) -> bool {
+/// Whether `text` is exactly `length` lower-case hex characters. The one check of hashes, ids and pool directories.
+pub(crate) fn is_lower_hex(text: &str, length: usize) -> bool {
     text.len() == length && text.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
@@ -246,6 +255,7 @@ impl Manifest {
         let parts = Manifest::check_parts(wire.parts)?;
         let valid = wire.format == 1
             && id.kind() == kind
+            && stamp_of(wire.at).is_ok_and(|stamp| id.as_str().starts_with(&stamp))
             && is_plain_text(&wire.binary)
             && schema_ok
             && is_lower_hex(&wire.database_id, 16)
@@ -272,7 +282,7 @@ impl Manifest {
         for part in wire {
             let valid = part_name_is_valid(&part.name)
                 && is_lower_hex(&part.sha256, 64)
-                && (part.count.is_none() || part.name == "blobs.txt")
+                && (part.count.is_some() == (part.name == "blobs.txt"))
                 && !parts.iter().any(|seen| seen.name == part.name);
             if !valid {
                 return None;

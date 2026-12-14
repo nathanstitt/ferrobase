@@ -7,9 +7,9 @@
 
 use crate::BackupError;
 use crate::copy::{SystemPacer, copy_database, open_source};
-use crate::manifest::{Kind, Manifest, PartEntry, SetId, seal_text};
+use crate::manifest::{Kind, Manifest, PartEntry, SetId, is_lower_hex, seal_text};
 use crate::parts::BackupParts;
-use crate::target::{Target, create_private, hash_file};
+use crate::target::{FileSum, Target, create_private, hash_file};
 use data_encoding::HEXLOWER;
 use ferrobase_data::files::{BLOB_PAGE_MAX, Files, blob_page_on};
 use sha2::{Digest as _, Sha256};
@@ -103,7 +103,7 @@ fn hash12(hash: &str) -> String {
 }
 
 fn is_hash(text: &str) -> bool {
-    text.len() == 64 && text.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    is_lower_hex(text, 64)
 }
 
 fn sqlite_error(error: &rusqlite::Error) -> BackupError {
@@ -194,7 +194,7 @@ async fn make_set(
 
     // The database goes first: from here a set that stops stays on the target with no seal (a crash leftover that the
     // prune deletes), and it is never counted.
-    target.put_set_file(&set, "db.sqlite", &db_path).await?;
+    target.put_set_file(&set, "db.sqlite", &db_path, &FileSum { sha256: copy.sha256.clone(), bytes: copy.bytes }).await?;
 
     let blobs_path = work.track(work_name("blobs.txt"));
     let list = if files.is_some() {
@@ -245,10 +245,10 @@ async fn make_set(
     }
 
     work.remove(&db_path);
-    target.put_set_file(&set, "blobs.txt", &blobs_path).await?;
-    work.remove(&blobs_path);
+    staged.insert(0, ("blobs.txt".to_string(), blobs_path));
     for (name, path) in &staged {
-        target.put_set_file(&set, name, path).await?;
+        let entry = entries.iter().find(|entry| entry.name == *name).ok_or(BackupError::BadManifest)?;
+        target.put_set_file(&set, name, path, &FileSum { sha256: entry.sha256.clone(), bytes: entry.bytes }).await?;
         work.remove(path);
     }
 
@@ -270,7 +270,8 @@ async fn make_set(
     let mut file = create_private(&manifest_path)?;
     file.write_all(&manifest_bytes)?;
     file.sync_all()?;
-    target.put_set_file(&set, "manifest.json", &manifest_path).await?;
+    let manifest_sum = FileSum { sha256: HEXLOWER.encode(&Sha256::digest(&manifest_bytes)), bytes: manifest_bytes.len() as u64 };
+    target.put_set_file(&set, "manifest.json", &manifest_path, &manifest_sum).await?;
     work.remove(&manifest_path);
 
     // The seal is the hash of the STORED bytes: on an encrypted target they are not the plain bytes.

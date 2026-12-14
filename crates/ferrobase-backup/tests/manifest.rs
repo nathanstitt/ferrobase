@@ -72,8 +72,19 @@ fn a_manifest_round_trips() {
 #[test]
 fn each_fault_is_refused() {
     assert!(Manifest::parse(&manifest().to_bytes()).is_ok());
+    // The twin of the time rows: another millisecond of the same second is accepted.
+    assert!(Manifest::parse(&Manifest { at: 1_765_681_200_999, ..manifest() }.to_bytes()).is_ok());
     let parts_with = |names: Vec<String>| -> Value {
-        let entries: Vec<Value> = names.iter().map(|name| json!({"name": name, "bytes": 1, "sha256": HASH_A})).collect();
+        let entries: Vec<Value> = names
+            .iter()
+            .map(|name| {
+                let mut entry = json!({"name": name, "bytes": 1, "sha256": HASH_A});
+                if name == "blobs.txt" {
+                    entry["count"] = json!(0);
+                }
+                entry
+            })
+            .collect();
         Value::Array(entries)
     };
     let base_names = || vec!["db.sqlite".to_string(), "blobs.txt".to_string()];
@@ -117,6 +128,17 @@ fn each_fault_is_refused() {
                 {"name": "blobs.txt", "bytes": 1, "sha256": HASH_A, "count": 0},
             ])),
         ),
+        (
+            "blobs.txt with no count",
+            "parts",
+            Some(json!([
+                {"name": "db.sqlite", "bytes": 1, "sha256": HASH_A},
+                {"name": "blobs.txt", "bytes": 1, "sha256": HASH_A},
+            ])),
+        ),
+        ("a negative time", "at", Some(json!(-5))),
+        ("a time of another second than the id", "at", Some(json!(1_765_681_201_000_i64))),
+        ("a time of an earlier second than the id", "at", Some(json!(1_765_681_199_999_i64))),
         ("a kind that is not one", "kind", Some(json!("other"))),
         ("missing schema version", "schemaVersion", None),
         ("an id of the wrong type", "id", Some(json!(5))),
@@ -235,35 +257,55 @@ fn part_registration() {
         assert!(matches!(parts.register(name, probe("ok/place")), Err(BackupError::BadName)), "{name:?}");
     }
     let long_ok = "x".repeat(32);
-    parts.register(&long_ok, probe("ok/long")).unwrap();
+    let long_place: &'static str = Box::leak(format!("{long_ok}/long").into_boxed_str());
+    parts.register(&long_ok, probe(long_place)).unwrap();
 
-    for place in [
-        "../x",
-        "a/../x",
-        "/abs",
-        "db/x",
-        "db",
-        "files/x",
-        "files",
-        "secret.key",
-        "secret.key.new",
-        "secret.key.to-env",
-        "ferrobase.toml",
-        "captured-mail.jsonl",
-        ".env",
-        "lock",
-        "",
-        ".",
-        "a/./b",
-        "a//b",
-        "a b",
-        "a/\u{e9}",
+    // Allow list: the first segment of the place is the part name, or the name and a dot and an extension, in
+    // lower case. Each other place is refused, so these probes (and the reserved places) cannot be named.
+    for (name, place) in [
+        ("other", "../x"),
+        ("other", "other/../x"),
+        ("other", "/abs"),
+        ("other", "elsewhere/x"),
+        ("other", "other2/x"),
+        ("other", "OTHER/x"),
+        ("other", "other/X"),
+        ("db", "db/x"),
+        ("db", "DB/x"),
+        ("db", "db"),
+        ("files", "files/x"),
+        ("files", "Files/x"),
+        ("lock", "lock"),
+        ("lock", "Lock"),
+        ("secret", "secret.key"),
+        ("secret", "SECRET.KEY"),
+        ("secret", "secret.key.new"),
+        ("secret", "secret.key.to-env"),
+        ("ferrobase", "ferrobase.toml"),
+        ("captured-mail", "captured-mail.jsonl"),
+        ("env", ".env"),
+        ("env", ".ENV"),
+        ("other", ".env"),
+        ("build", "build/x"),
+        ("cache", "cache/x"),
+        ("backups", "backups/x"),
+        ("restore", "restore/x"),
+        ("replaced", "replaced/x"),
+        ("update", "update/x"),
+        ("other", ""),
+        ("other", "."),
+        ("other", "other/./b"),
+        ("other", "other//b"),
+        ("other", "other/a b"),
+        ("other", "other/\u{e9}"),
     ] {
-        assert!(matches!(parts.register("other", probe(place)), Err(BackupError::BadName)), "{place:?}");
+        assert!(matches!(parts.register(name, probe(place)), Err(BackupError::BadName)), "{name} {place:?}");
     }
+    parts.register("other", probe("other.bin")).unwrap();
+    parts.register("third", probe("third/a/b.bin")).unwrap();
     assert!(matches!(parts.register("yjs", probe("yjs/second.bin")), Err(BackupError::BadName)));
     // The names stay in order, and the refused ones were not kept.
     parts.register("abc", probe("abc.bin")).unwrap();
     let names: Vec<&str> = parts.iter().map(|(name, _)| name).collect();
-    assert_eq!(names, vec!["abc", "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx", "yjs"]);
+    assert_eq!(names, vec!["abc", "other", "third", "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx", "yjs"]);
 }

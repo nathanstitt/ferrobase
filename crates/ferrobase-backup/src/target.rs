@@ -6,7 +6,7 @@
 
 use crate::BackupError;
 use crate::copy::{Pacer, copy_database};
-use crate::manifest::{Kind, MANIFEST_MAX_BYTES, Manifest, PartEntry, SetId, part_name_is_valid, seal_text};
+use crate::manifest::{Kind, MANIFEST_MAX_BYTES, Manifest, PartEntry, SetId, is_lower_hex, part_name_is_valid, seal_text};
 use crate::writer::{SetReport, WorkFiles, checked_manifest_bytes};
 use data_encoding::HEXLOWER;
 use ferrobase_data::files::LocalBlobs;
@@ -37,8 +37,10 @@ pub trait Target: Send + Sync + std::fmt::Debug {
     fn describe(&self) -> String;
     /// Whether the files of the target are encrypted.
     fn encrypted(&self) -> bool;
-    /// Stores the local file `from` (plain) as the set file `name` of `set`; it is encrypted on an encrypted target.
-    fn put_set_file<'a>(&'a self, set: &'a SetId, name: &'a str, from: &'a Path) -> TargetFuture<'a, ()>;
+    /// Stores the local file `from` (plain) as the set file `name` of `set`; it is encrypted on an encrypted target. The
+    /// bytes that the target reads from `from` must have the hash and length of `expect` (the facts that the manifest
+    /// will name): else nothing is stored and the error is `FileChanged`.
+    fn put_set_file<'a>(&'a self, set: &'a SetId, name: &'a str, from: &'a Path, expect: &'a FileSum) -> TargetFuture<'a, ()>;
     /// Stores the text of a seal (never encrypted).
     fn put_seal<'a>(&'a self, set: &'a SetId, text: &'a str) -> TargetFuture<'a, ()>;
     /// Reads the set file `name` of `set` into the new local file `to` (plain), at most `max_bytes`; gives the SHA-256
@@ -52,7 +54,8 @@ pub trait Target: Send + Sync + std::fmt::Debug {
     fn sets<'a>(&'a self) -> TargetFuture<'a, Vec<(SetId, bool)>>;
     /// Deletes the seal of `set`, then each of its other files.
     fn delete_set<'a>(&'a self, set: &'a SetId) -> TargetFuture<'a, ()>;
-    /// Whether the pool has `hash`.
+    /// Whether the pool has `hash`. It checks the name only: a pool file with the right name and wrong bytes counts as
+    /// present, and only a restore, which checks the hash of each blob it reads (ruling 18), finds it.
     fn pool_has<'a>(&'a self, hash: &'a str) -> TargetFuture<'a, bool>;
     /// Stores the local plain file `from` as the pool blob `hash` (the caller checked its hash).
     fn pool_put<'a>(&'a self, hash: &'a str, from: &'a Path) -> TargetFuture<'a, ()>;
@@ -72,13 +75,21 @@ pub fn set_file_name_is_valid(name: &str) -> bool {
     name == "manifest.json" || part_name_is_valid(name)
 }
 
-/// Whether a text is 64 lower-case hex characters.
+/// The SHA-256 (64 lower-case hex characters) and the length that a file must have.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileSum {
+    /// The SHA-256 of the plain bytes.
+    pub sha256: String,
+    /// The length of the plain bytes.
+    pub bytes: u64,
+}
+
 fn is_hash(text: &str) -> bool {
-    text.len() == 64 && text.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    is_lower_hex(text, 64)
 }
 
 fn is_two_hex(text: &str) -> bool {
-    text.len() == 2 && text.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    is_lower_hex(text, 2)
 }
 
 /// Copies `reader` to `writer` in chunks of 64 KiB, with the SHA-256 and the length of the bytes. More than `max` bytes
@@ -123,6 +134,16 @@ pub(crate) fn open_plain(path: &Path) -> std::io::Result<File> {
 
 fn private_dirs(path: &Path) -> std::io::Result<()> {
     DirBuilder::new().recursive(true).mode(0o700).create(path)
+}
+
+/// A directory of this target must be a real directory, or must not exist yet: a link is `UnsafeTarget`.
+fn plain_dir_or_absent(path: &Path) -> Result<(), BackupError> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_dir() => Ok(()),
+        Ok(_) => Err(BackupError::UnsafeTarget),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
 }
 
 fn sync_dir(path: &Path) -> std::io::Result<()> {
@@ -205,12 +226,17 @@ impl LocalTarget {
             Err(TryLockError::WouldBlock) => return Err(BackupError::Running),
             Err(TryLockError::Error(error)) => return Err(error.into()),
         }
+        // A directory of the root that is a link (to a place outside the root) is refused before anything is made in it.
+        let blobs_root = root.join("blobs");
+        for dir in [root.join("sets"), blobs_root.clone(), blobs_root.join("sha256"), blobs_root.join("tmp")] {
+            plain_dir_or_absent(&dir)?;
+        }
         // The lock is ours: nothing else uses the work area or the temp area of the pool.
         let work = root.join("work");
         ignore_missing(std::fs::remove_dir_all(&work))?;
         private_dirs(&work)?;
         private_dirs(&root.join("sets"))?;
-        let blobs = LocalBlobs::at(&root.join("blobs"))?;
+        let blobs = LocalBlobs::at(&blobs_root)?;
         blobs.clean_tmp()?;
         sync_dir(root)?;
         Ok(LocalTarget { inner: Arc::new(Inner { root: root.to_path_buf(), blobs, work, _lock: lock }) })
@@ -235,15 +261,15 @@ impl LocalTarget {
         let name = |what: &str| inner.work.join(format!("{}.{what}", set.as_str()));
         let db_path = work.track(name("db.sqlite"));
         let copy = copy_database(source, &db_path, cancel, pacer, None)?;
-        inner.put_file(&set, "db.sqlite", &db_path)?;
+        inner.put_file(&set, "db.sqlite", &db_path, &FileSum { sha256: copy.sha256.clone(), bytes: copy.bytes })?;
         work.remove(&db_path);
 
         let blobs_path = work.track(name("blobs.txt"));
         create_private(&blobs_path)?.sync_all()?;
-        inner.put_file(&set, "blobs.txt", &blobs_path)?;
+        let empty_hash = HEXLOWER.encode(&Sha256::digest([]));
+        inner.put_file(&set, "blobs.txt", &blobs_path, &FileSum { sha256: empty_hash.clone(), bytes: 0 })?;
         work.remove(&blobs_path);
 
-        let empty_hash = HEXLOWER.encode(&Sha256::digest([]));
         let manifest = Manifest {
             id: set.clone(),
             kind,
@@ -264,7 +290,8 @@ impl LocalTarget {
         let mut file = create_private(&manifest_path)?;
         file.write_all(&manifest_bytes)?;
         file.sync_all()?;
-        inner.put_file(&set, "manifest.json", &manifest_path)?;
+        let manifest_sum = FileSum { sha256: HEXLOWER.encode(&Sha256::digest(&manifest_bytes)), bytes: manifest_bytes.len() as u64 };
+        inner.put_file(&set, "manifest.json", &manifest_path, &manifest_sum)?;
         work.remove(&manifest_path);
 
         let stored = inner.manifest_stored(&set)?;
@@ -283,7 +310,13 @@ impl Inner {
         if !set_file_name_is_valid(name) {
             return Err(BackupError::BadName);
         }
-        Ok(self.set_dir(set).join(name))
+        // The set directory and `parts/` are made by this target: a link in their place is refused, not followed.
+        let dir = self.set_dir(set);
+        plain_dir_or_absent(&dir)?;
+        if name.starts_with("parts/") {
+            plain_dir_or_absent(&dir.join("parts"))?;
+        }
+        Ok(dir.join(name))
     }
 
     fn pool_path(&self, hash: &str) -> Result<PathBuf, BackupError> {
@@ -306,20 +339,30 @@ impl Inner {
         Ok(())
     }
 
-    fn put_file(&self, set: &SetId, name: &str, from: &Path) -> Result<(), BackupError> {
+    fn put_file(&self, set: &SetId, name: &str, from: &Path, expect: &FileSum) -> Result<(), BackupError> {
         let dest = self.set_file_path(set, name)?;
         let tmp = self.work.join(format!("put-{}", random_name()?));
         let mut work = WorkFiles::default();
         work.track(tmp.clone());
         let mut input = open_plain(from)?;
         let mut output = create_private(&tmp)?;
-        copy_hashed(&mut input, &mut output, u64::MAX)?;
+        let (sha256, bytes) = copy_hashed(&mut input, &mut output, u64::MAX)?;
+        // The facts of the manifest come from an earlier read of the work file: a file that changed since is not stored.
+        if sha256 != expect.sha256 || bytes != expect.bytes {
+            return Err(BackupError::FileChanged);
+        }
         output.sync_all()?;
         self.place(&tmp, &dest)
     }
 
     fn put_bytes(&self, set: &SetId, name: &str, bytes: &[u8]) -> Result<(), BackupError> {
-        let dest = if name == "seal" { self.set_dir(set).join("seal") } else { self.set_file_path(set, name)? };
+        let dest = if name == "seal" {
+            let dir = self.set_dir(set);
+            plain_dir_or_absent(&dir)?;
+            dir.join("seal")
+        } else {
+            self.set_file_path(set, name)?
+        };
         let tmp = self.work.join(format!("put-{}", random_name()?));
         let mut work = WorkFiles::default();
         work.track(tmp.clone());
@@ -349,7 +392,9 @@ impl Inner {
     }
 
     fn seal(&self, set: &SetId) -> Result<Option<String>, BackupError> {
-        let Some(bytes) = self.read_small(&self.set_dir(set).join("seal"), SEAL_MAX_BYTES)? else { return Ok(None) };
+        let dir = self.set_dir(set);
+        plain_dir_or_absent(&dir)?;
+        let Some(bytes) = self.read_small(&dir.join("seal"), SEAL_MAX_BYTES)? else { return Ok(None) };
         String::from_utf8(bytes).map(Some).map_err(|_| BackupError::Tampered)
     }
 
@@ -454,9 +499,10 @@ impl Target for LocalTarget {
         false
     }
 
-    fn put_set_file<'a>(&'a self, set: &'a SetId, name: &'a str, from: &'a Path) -> TargetFuture<'a, ()> {
+    fn put_set_file<'a>(&'a self, set: &'a SetId, name: &'a str, from: &'a Path, expect: &'a FileSum) -> TargetFuture<'a, ()> {
         let (inner, set, name, from) = (self.inner.clone(), set.clone(), name.to_string(), from.to_path_buf());
-        blocking(move || inner.put_file(&set, &name, &from))
+        let expect = expect.clone();
+        blocking(move || inner.put_file(&set, &name, &from, &expect))
     }
 
     fn put_seal<'a>(&'a self, set: &'a SetId, text: &'a str) -> TargetFuture<'a, ()> {

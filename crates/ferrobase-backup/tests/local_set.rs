@@ -9,7 +9,7 @@ use ferrobase_backup::BackupError;
 use ferrobase_backup::copy::{Pacer, open_source};
 use ferrobase_backup::manifest::{Kind, Manifest, SetId, seal_text};
 use ferrobase_backup::parts::{BackupParts, BackupSource};
-use ferrobase_backup::target::{LocalTarget, Target};
+use ferrobase_backup::target::{FileSum, LocalTarget, Target};
 use ferrobase_backup::writer::{SetReport, SetSource, write_set};
 use ferrobase_data::files::{
     BlobStore, BlobStream, ByteRange, FileLimits, FileRecord, FileUrlKey, Files, LocalBlobs, PresignGet, PutFile, StoreFuture,
@@ -386,10 +386,14 @@ async fn the_sweep_waits_for_the_set() {
             ended = &mut writing => panic!("the set ended before the hold: {ended:?}"),
         }
         scene.files.delete_unattached(&late.id).unwrap();
+        let mut waits = scene.files.sweep_waits();
         let sweeper = tokio::spawn({
             let files = scene.files.clone();
             async move { files.sweep().await }
         });
+        // The sweep reports that it waits for the hold; the blob is still in the store at that point.
+        tokio::time::timeout(HANG_GUARD, waits.wait_for(|count| *count == 1)).await.expect("the sweep waits").unwrap();
+        assert!(scene.held.inner.exists(&late.hash).await.unwrap());
         scene.held.release();
         let report = tokio::time::timeout(HANG_GUARD, &mut writing).await.expect("the set ends").unwrap();
         let swept = tokio::time::timeout(HANG_GUARD, sweeper).await.expect("the sweep ends").unwrap().unwrap();
@@ -411,8 +415,49 @@ async fn the_sweep_runs_without_a_set() {
     let scene = Scene::new();
     let record = scene.upload(b"alone").await;
     scene.files.delete_unattached(&record.id).unwrap();
+    let waits = scene.files.sweep_waits();
     assert_eq!(tokio::time::timeout(HANG_GUARD, scene.files.sweep()).await.expect("the sweep ends").unwrap(), 1);
     assert!(!scene.held.inner.exists(&record.hash).await.unwrap());
+    // The twin of the wait of W3: with no hold the sweep did not wait.
+    assert_eq!(*waits.borrow(), 0);
+}
+
+/// A directory of the root that is a link is refused at the open, and a set directory or `parts/` that became a link is
+/// refused at each use, so no file is written or read outside the root.
+#[tokio::test]
+async fn a_linked_directory_is_refused() {
+    let dir = private_dir();
+    let outside = dir.path().join("outside");
+    private_subdir(&outside);
+    for name in ["sets", "blobs"] {
+        let root = dir.path().join(format!("root-{name}"));
+        private_subdir(&root);
+        std::os::unix::fs::symlink(&outside, root.join(name)).unwrap();
+        assert!(matches!(LocalTarget::open(&root), Err(BackupError::UnsafeTarget)), "{name}");
+    }
+    assert!(std::fs::read_dir(&outside).unwrap().next().is_none());
+
+    let root = dir.path().join("target");
+    let target = LocalTarget::open(&root).unwrap();
+    let id = SetId::new(AT_MS, Kind::Manual).unwrap();
+    let from = target.work_dir().join("from");
+    std::fs::write(&from, b"content").unwrap();
+    let sum = FileSum { sha256: sha_hex(b"content"), bytes: 7 };
+    target.put_set_file(&id, "db.sqlite", &from, &sum).await.unwrap();
+
+    std::os::unix::fs::symlink(&outside, root.join("sets").join(id.as_str()).join("parts")).unwrap();
+    assert!(matches!(target.put_set_file(&id, "parts/x", &from, &sum).await, Err(BackupError::UnsafeTarget)));
+    let to = target.work_dir().join("to");
+    assert!(matches!(target.get_set_file(&id, "parts/x", &to, 100).await, Err(BackupError::UnsafeTarget)));
+    // The twin: a real file of the set is still read.
+    target.get_set_file(&id, "db.sqlite", &to, 100).await.unwrap();
+
+    std::fs::remove_dir_all(root.join("sets").join(id.as_str())).unwrap();
+    std::os::unix::fs::symlink(&outside, root.join("sets").join(id.as_str())).unwrap();
+    assert!(matches!(target.put_set_file(&id, "db.sqlite", &from, &sum).await, Err(BackupError::UnsafeTarget)));
+    assert!(matches!(target.put_seal(&id, "sha256:abc\n").await, Err(BackupError::UnsafeTarget)));
+    assert!(matches!(target.get_seal(&id).await, Err(BackupError::UnsafeTarget)));
+    assert!(std::fs::read_dir(&outside).unwrap().next().is_none());
 }
 
 /// W4: a failed set has no seal and leaves no work file.
@@ -580,14 +625,25 @@ async fn the_local_target_primitives() {
     let from = work.join("from");
     std::fs::write(&from, b"content").unwrap();
 
+    let sum = FileSum { sha256: sha_hex(b"content"), bytes: 7 };
     for bad in ["../x", "parts/../x", "/etc/passwd", "parts/a/b", "Seal", "", "parts/", "db.sqlite/../x", "parts/Up"] {
-        assert!(matches!(target.put_set_file(&id, bad, &from).await, Err(BackupError::BadName)), "{bad:?}");
+        assert!(matches!(target.put_set_file(&id, bad, &from, &sum).await, Err(BackupError::BadName)), "{bad:?}");
         assert!(matches!(target.get_set_file(&id, bad, &work.join("to"), 100).await, Err(BackupError::BadName)), "{bad:?}");
     }
     assert!(!work.join("to").exists());
 
-    target.put_set_file(&id, "parts/probe", &from).await.unwrap();
-    target.put_set_file(&id, "manifest.json", &from).await.unwrap();
+    // A file that is not the one that the facts name is not stored, and leaves no work file (the twin: the same file
+    // with its own facts is stored below).
+    let wrong_hash = FileSum { sha256: sha_hex(b"other"), bytes: 7 };
+    let wrong_length = FileSum { sha256: sha_hex(b"content"), bytes: 8 };
+    for wrong in [&wrong_hash, &wrong_length] {
+        assert!(matches!(target.put_set_file(&id, "parts/probe", &from, wrong).await, Err(BackupError::FileChanged)));
+    }
+    assert!(target.sets().await.unwrap().is_empty());
+    assert_eq!(std::fs::read_dir(&work).unwrap().count(), 1, "only `from` is left");
+
+    target.put_set_file(&id, "parts/probe", &from, &sum).await.unwrap();
+    target.put_set_file(&id, "manifest.json", &from, &sum).await.unwrap();
     assert_eq!(target.sets().await.unwrap(), vec![(id.clone(), false)]);
     assert_eq!(target.get_seal(&id).await.unwrap(), None);
     target.put_seal(&id, "sha256:abc\n").await.unwrap();

@@ -1,7 +1,9 @@
 //! The registry of backup parts (ruling 13 of the plan).
 //!
-//! A part keeps data out of the main database. The registry refuses a name and a place that could name a file outside the
-//! part: the place of a part is where a restore writes its file, so it is checked here, once.
+//! A part keeps data out of the main database. The place of a part is where a restore writes its file, so the registry
+//! checks it once, with an allow list: the place is lower-case plain segments, and its first segment is the name of the
+//! part (a directory `<name>/...`) or the name with an extension (`<name>.<ext>`). A part can name nothing else, and the
+//! reserved places of the data directory are refused even then (a part named `db`, `lock` or `secret`).
 
 use crate::BackupError;
 use crate::manifest::short_part_name_is_valid;
@@ -9,11 +11,25 @@ use std::collections::BTreeMap;
 use std::path::{Component, Path};
 use std::sync::Arc;
 
-/// The files of the data directory that no part may take as its place (1c section 10, ruling 12).
-const FORBIDDEN_PLACES: [&str; 7] =
-    ["lock", "secret.key", "secret.key.new", "secret.key.to-env", "ferrobase.toml", "captured-mail.jsonl", ".env"];
-/// The first segments that no place may have: the database and the files of the data directory.
-const FORBIDDEN_FIRST_SEGMENTS: [&str; 2] = ["db", "files"];
+/// The first segments that no place may have: the places of the data directory (ruling 12 and 1c section 10), and the
+/// places of the backup and the restore.
+const RESERVED_FIRST_SEGMENTS: [&str; 15] = [
+    "db",
+    "files",
+    "build",
+    "cache",
+    "update",
+    "updates",
+    "backups",
+    "restore",
+    "replaced",
+    "lock",
+    "secret.key",
+    "secret.key.new",
+    "secret.key.to-env",
+    "ferrobase.toml",
+    "captured-mail.jsonl",
+];
 
 /// A part that keeps data out of the main database (ruling 13).
 pub trait BackupSource: Send + Sync {
@@ -38,7 +54,7 @@ impl BackupParts {
     /// # Errors
     /// `BackupError::BadName`.
     pub fn register(&mut self, name: &str, source: Arc<dyn BackupSource>) -> Result<(), BackupError> {
-        if !short_part_name_is_valid(name) || !place_is_valid(source.place()) || self.parts.contains_key(name) {
+        if !short_part_name_is_valid(name) || !place_is_valid(name, source.place()) || self.parts.contains_key(name) {
             return Err(BackupError::BadName);
         }
         self.parts.insert(name.to_string(), source);
@@ -57,14 +73,16 @@ impl BackupParts {
     }
 }
 
-/// A relative path of plain segments `[A-Za-z0-9._-]+` that is not `.` or `..`, is not below `db` or `files`, and is none
-/// of the forbidden files.
-fn place_is_valid(place: &Path) -> bool {
+/// A relative path of segments `[a-z0-9._-]+` (not `.` or `..`, no non-ASCII byte, so a case-insensitive or a
+/// normalizing file system cannot map it to another name), whose first segment is `name` or `name.<ext>`, and is not a
+/// reserved place.
+fn place_is_valid(name: &str, place: &Path) -> bool {
     let mut segments = Vec::new();
     for component in place.components() {
         let Component::Normal(segment) = component else { return false };
         let Some(segment) = segment.to_str() else { return false };
-        let plain = !segment.is_empty() && segment.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'));
+        let plain = !segment.is_empty()
+            && segment.bytes().all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'.' | b'_' | b'-'));
         if !plain || segment == "." || segment == ".." {
             return false;
         }
@@ -73,7 +91,6 @@ fn place_is_valid(place: &Path) -> bool {
     // `Path::components` drops a `//` or a `/./`: the text must be what the components give.
     let rebuilt = segments.join("/");
     let Some(first) = segments.first() else { return false };
-    place.to_str() == Some(rebuilt.as_str())
-        && !FORBIDDEN_FIRST_SEGMENTS.contains(first)
-        && !(segments.len() == 1 && FORBIDDEN_PLACES.contains(first))
+    let own = *first == name || first.strip_prefix(name).is_some_and(|rest| rest.starts_with('.') && rest.len() > 1);
+    place.to_str() == Some(rebuilt.as_str()) && own && !RESERVED_FIRST_SEGMENTS.contains(first)
 }
