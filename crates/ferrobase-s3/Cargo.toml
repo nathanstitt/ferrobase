@@ -8,14 +8,10 @@ publish = false
 description = "The S3 store of the blobs of files: its configuration, its HTTP client and a test S3 server."
 
 [features]
-# The test S3 server and its SigV4 verifier (never in a release build). Each dependency that the library does not use
-# yet is left out or optional (an unused dependency fails the build with warnings denied): Task 4 makes `tokio`,
-# `bytes` and `jiff` plain and adds `zeroize`, `tracing` and `futures-util`.
+# The test S3 server and its SigV4 verifier (never in a release build).
 test-support = [
     "ferrobase-data/test-support",
     "dep:axum",
-    "dep:tokio",
-    "dep:bytes",
     "dep:hmac",
     "dep:sha2",
     "dep:data-encoding",
@@ -30,11 +26,15 @@ rusty-s3.workspace = true
 reqwest.workspace = true
 url.workspace = true
 thiserror.workspace = true
+tokio.workspace = true
+bytes.workspace = true
+jiff.workspace = true
+zeroize.workspace = true
+tracing.workspace = true
+futures-util.workspace = true
 ferrobase-data = { path = "../ferrobase-data" }
 # The test S3 server (feature `test-support`). `http-body` names the frame of the body that stalls (`stall_next_body`).
 axum = { workspace = true, optional = true }
-tokio = { workspace = true, optional = true }
-bytes = { workspace = true, optional = true }
 hmac = { workspace = true, optional = true }
 sha2 = { workspace = true, optional = true }
 data-encoding = { workspace = true, optional = true }
@@ -44,8 +44,8 @@ http = { version = "1", optional = true }
 http-body = { version = "1", optional = true }
 
 [dev-dependencies]
-# The time of a known signature (fact B3) and of the signatures of the tests.
-jiff.workspace = true
+tempfile.workspace = true
+ferrobase-testlog = { path = "../ferrobase-testlog" }
 ferrobase-data = { path = "../ferrobase-data", features = ["test-support"] }
 ferrobase-sync = { path = "../ferrobase-sync", features = ["test-support"] }
 ferrobase-s3 = { path = ".", features = ["test-support"] }

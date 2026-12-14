@@ -1,0 +1,723 @@
+//! The S3 store: [`S3Blobs`], the [`BlobStore`] of the blobs of files on an S3 bucket (part 1e-5, task 4).
+//!
+//! Each request is a presigned URL of `rusty-s3`, sent by our own client ([`crate::http_client`]). The limits of the
+//! plan hold here:
+//!
+//! - **Deadlines (ruling 7).** The send and the status line of each request run inside [`before`], on the clock of the
+//!   database, so a stalled service cannot hold an upload, a sweep or a stop. The clock of a test moves by hand. The
+//!   client of reqwest has real-time limits too: each request that is not a download gets a limit of twice its clock
+//!   deadline, which also bounds the answer body (the client's own read time-out runs from the send to the response
+//!   headers only, and does not cover a download).
+//! - **Bounds (ruling 8).** At most `requests` requests at one time and at most `downloads` open download streams. A
+//!   part of a multipart upload is streamed from the temp file in chunks of 64 KiB, so no part is in memory. An answer
+//!   body that is read into memory is read to a fixed size.
+//! - **No secret leaves the store (ruling 10).** No `reqwest::Error`, URL, query, header or answer body becomes text of
+//!   an error or of a log line: the errors are the fixed texts of [`S3Error`]. The `Location` of a redirect is never
+//!   read: a 3xx answer is `Status`.
+use std::future::Future;
+use std::io::{Error, ErrorKind, SeekFrom};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use bytes::Bytes;
+use ferrobase_data::Clock;
+use ferrobase_data::files::{BlobStore, BlobStream, ByteRange, PresignGet, StoreFuture, StoreIdentity, TempBlob};
+use reqwest::header::{CONTENT_LENGTH, ETAG, RANGE};
+use reqwest::{Method, StatusCode};
+use rusty_s3::actions::{CompleteMultipartUpload, CompleteMultipartUploadResponse, CreateMultipartUpload};
+use rusty_s3::{Bucket, Credentials, S3Action, UrlStyle};
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
+use zeroize::Zeroizing;
+
+use crate::config::S3Config;
+use crate::error::S3Error;
+
+/// The largest blob that is one PUT, and the size of a part (ruling 9).
+pub const PART_BYTES: u64 = 16 * 1024 * 1024;
+
+/// The floor of the speed of a download: a download that gets fewer bytes for each second of waiting than this ends
+/// with `TimedOut` after [`RATE_GRACE_MS`] of waiting. The idle limit alone does not stop a service that sends one byte
+/// in each period of it.
+pub const MIN_DOWNLOAD_BYTES_PER_SEC: u64 = 16 * 1024;
+
+/// The time of waiting for the service before the floor of the speed of a download applies.
+const RATE_GRACE_MS: u64 = 60_000;
+
+/// The chunks of a download that wait in the channel of a stream (ruling 8).
+const DOWNLOAD_CHUNKS: usize = 4;
+
+/// The size of a chunk of an upload body.
+const UPLOAD_CHUNK: u64 = 64 * 1024;
+
+/// The most bytes of a refusal that the store reads; the rest of the body is dropped with the connection.
+const REFUSAL_BYTES: usize = 8 * 1024;
+
+/// The most bytes of an XML answer (create and complete of a multipart upload) that the store reads into memory.
+const XML_BYTES: usize = 64 * 1024;
+
+/// The most parts of a multipart upload (S3 allows 10 000).
+const MAX_PARTS: u64 = 10_000;
+
+/// Whether a download is too slow: `waited_ms` of waiting for the service (not for the reader of the stream) passed the
+/// grace time and fewer than [`MIN_DOWNLOAD_BYTES_PER_SEC`] bytes came for each second of it.
+#[must_use]
+pub fn download_too_slow(bytes: u64, waited_ms: u64) -> bool {
+    waited_ms >= RATE_GRACE_MS && bytes.saturating_mul(1000) < MIN_DOWNLOAD_BYTES_PER_SEC.saturating_mul(waited_ms)
+}
+
+/// The secret key of the store (ruling 11).
+pub trait S3Secret: Send + Sync {
+    /// A number that changes when the secret may have changed.
+    fn generation(&self) -> u64;
+    /// The secret, or none.
+    ///
+    /// # Errors
+    /// The secret cannot be read: `S3Error::NoCredentials`.
+    fn secret(&self) -> Result<Option<Zeroizing<String>>, S3Error>;
+}
+
+/// The bounds and deadlines of the store (rulings 7 and 8). `Default`: 16, 64, 30 s, 120 s, 30 s.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct S3Limits {
+    /// The requests at one time.
+    pub requests: usize,
+    /// The open download streams.
+    pub downloads: usize,
+    /// From the send of a request to its status line.
+    pub headers: Duration,
+    /// A PUT of a whole blob or of one part.
+    pub put: Duration,
+    /// Between two chunks of the body of a download.
+    pub idle: Duration,
+}
+
+impl Default for S3Limits {
+    fn default() -> S3Limits {
+        S3Limits {
+            requests: 16,
+            downloads: 64,
+            headers: Duration::from_secs(30),
+            put: Duration::from_secs(120),
+            idle: Duration::from_secs(30),
+        }
+    }
+}
+
+struct Inner {
+    config: S3Config,
+    bucket: Bucket,
+    client: reqwest::Client,
+    secret: Arc<dyn S3Secret>,
+    credentials: Mutex<Option<(u64, Arc<Credentials>)>>,
+    clock: Arc<dyn Clock>,
+    requests: Arc<Semaphore>,
+    downloads: Arc<Semaphore>,
+    limits: S3Limits,
+    #[cfg(feature = "test-support")]
+    waits: tokio::sync::watch::Sender<u64>,
+}
+
+/// The S3 store. `Debug` prints the [`S3Config`] only.
+pub struct S3Blobs {
+    inner: Arc<Inner>,
+}
+
+impl std::fmt::Debug for S3Blobs {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_struct("S3Blobs").field("config", &self.inner.config).finish()
+    }
+}
+
+#[cfg(feature = "test-support")]
+impl S3Blobs {
+    /// The count of requests that had to wait for a permit of `requests`, counted before the wait.
+    #[must_use]
+    pub fn permit_waits(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.inner.waits.subscribe()
+    }
+}
+
+impl S3Blobs {
+    /// The store, with the default limits.
+    ///
+    /// # Errors
+    /// `S3Error::Client` (the client), `S3Error::BadAnswer` (rusty-s3 refuses the bucket).
+    pub fn new(config: S3Config, secret: Arc<dyn S3Secret>, clock: Arc<dyn Clock>) -> Result<S3Blobs, S3Error> {
+        let style = if config.path_style() { UrlStyle::Path } else { UrlStyle::VirtualHost };
+        let bucket = Bucket::new(config.endpoint().clone(), style, config.bucket().to_string(), config.region().to_string())
+            .map_err(|_| S3Error::BadAnswer)?;
+        let client = crate::client::http_client()?;
+        Ok(S3Blobs { inner: Arc::new(Inner::make(config, bucket, client, secret, clock, S3Limits::default())) })
+    }
+
+    /// The store with other limits.
+    #[must_use]
+    pub fn with_limits(self, limits: S3Limits) -> S3Blobs {
+        let old = &*self.inner;
+        let inner = Inner::make(
+            old.config.clone(),
+            old.bucket.clone(),
+            old.client.clone(),
+            Arc::clone(&old.secret),
+            Arc::clone(&old.clock),
+            limits,
+        );
+        S3Blobs { inner: Arc::new(inner) }
+    }
+
+    /// One HEAD of the bucket (ruling 13).
+    ///
+    /// # Errors
+    /// The `S3Error` of the request.
+    pub async fn probe(&self) -> Result<(), S3Error> {
+        self.inner.probe().await
+    }
+
+    /// The configuration of the store.
+    #[must_use]
+    pub fn config(&self) -> &S3Config {
+        &self.inner.config
+    }
+}
+
+impl BlobStore for S3Blobs {
+    fn put<'a>(&'a self, hash: &'a str, temp: TempBlob) -> StoreFuture<'a, ()> {
+        Box::pin(Inner::put(&self.inner, hash, temp))
+    }
+
+    fn open<'a>(&'a self, hash: &'a str, range: Option<ByteRange>) -> StoreFuture<'a, BlobStream> {
+        Box::pin(Inner::open(&self.inner, hash, range))
+    }
+
+    fn delete<'a>(&'a self, hash: &'a str) -> StoreFuture<'a, bool> {
+        Box::pin(self.inner.delete(hash))
+    }
+
+    fn exists<'a>(&'a self, hash: &'a str) -> StoreFuture<'a, bool> {
+        Box::pin(self.inner.exists(hash))
+    }
+
+    fn presign_get<'a>(&'a self, hash: &'a str, get: PresignGet<'a>) -> StoreFuture<'a, Option<String>> {
+        Box::pin(self.inner.presign_get(hash, get))
+    }
+
+    fn identity(&self) -> StoreIdentity {
+        self.inner.config.identity()
+    }
+}
+
+/// Runs `future`, or gives `None` when `limit` passes first on `clock` (the shape of `routes_http::before` in the
+/// binary).
+async fn before<T>(clock: &dyn Clock, limit: Duration, future: impl Future<Output = T>) -> Option<T> {
+    let at = clock.now_ms().saturating_add(i64::try_from(limit.as_millis()).unwrap_or(i64::MAX));
+    let limit = clock.sleep_until(at);
+    tokio::select! {
+        biased;
+        value = future => Some(value),
+        () = limit => None,
+    }
+}
+
+/// The deadline of a request as the whole seconds of its signed life (at least one).
+fn whole_seconds(limit: Duration) -> Duration {
+    Duration::from_secs((limit.as_secs() + u64::from(limit.subsec_nanos() > 0)).max(1))
+}
+
+/// A secret that is 1 to 256 bytes of printable ASCII.
+fn secret_is_valid(secret: &str) -> bool {
+    (1..=256).contains(&secret.len()) && secret.bytes().all(|byte| (0x21..=0x7e).contains(&byte))
+}
+
+fn bad_hash() -> Error {
+    Error::new(ErrorKind::InvalidInput, "a blob hash is 64 lower-case hex characters")
+}
+
+/// A refused request is `NotFound` for a 404 of an object, else `Status`.
+fn status_error(status: StatusCode, object: bool) -> S3Error {
+    if object && status == StatusCode::NOT_FOUND { S3Error::NotFound } else { S3Error::Status(status.as_u16()) }
+}
+
+/// The fixed `kind` and the `status` (0 for none) of an error for a log line.
+fn kind_of(error: S3Error) -> (&'static str, u16) {
+    match error {
+        S3Error::Client => ("client", 0),
+        S3Error::NoCredentials => ("no_credentials", 0),
+        S3Error::Timeout => ("timeout", 0),
+        S3Error::Connect => ("connect", 0),
+        S3Error::Status(status) => ("status", status),
+        S3Error::Body => ("body", 0),
+        S3Error::Busy => ("busy", 0),
+        S3Error::BadAnswer => ("bad_answer", 0),
+        S3Error::NotFound => ("not_found", 0),
+    }
+}
+
+/// What a request has besides its method and its signed URL.
+struct Extra {
+    body: Option<reqwest::Body>,
+    length: Option<u64>,
+    /// The first and the last byte of a ranged GET.
+    range: Option<(u64, u64)>,
+}
+
+impl Extra {
+    fn none() -> Extra {
+        Extra { body: None, length: None, range: None }
+    }
+}
+
+impl Inner {
+    fn make(
+        config: S3Config,
+        bucket: Bucket,
+        client: reqwest::Client,
+        secret: Arc<dyn S3Secret>,
+        clock: Arc<dyn Clock>,
+        limits: S3Limits,
+    ) -> Inner {
+        Inner {
+            config,
+            bucket,
+            client,
+            secret,
+            credentials: Mutex::new(None),
+            clock,
+            requests: Arc::new(Semaphore::new(limits.requests.max(1))),
+            downloads: Arc::new(Semaphore::new(limits.downloads.max(1))),
+            limits,
+            #[cfg(feature = "test-support")]
+            waits: tokio::sync::watch::Sender::new(0),
+        }
+    }
+
+    fn key_of(&self, hash: &str) -> std::io::Result<String> {
+        self.config.object_key(hash).ok_or_else(bad_hash)
+    }
+
+    /// The credentials of the current generation of the secret. A change of the generation reads the secret again, on a
+    /// blocking thread (the secret of the binary is a read of the database); a missing or invalid secret drops what was kept.
+    async fn credentials(&self) -> Result<Arc<Credentials>, S3Error> {
+        // The generation is read first: a secret that changes during the read is read again at the next request.
+        let generation = self.secret.generation();
+        if let Some((kept, credentials)) = &*self.credentials.lock().unwrap_or_else(PoisonError::into_inner)
+            && *kept == generation
+        {
+            return Ok(Arc::clone(credentials));
+        }
+        let secret = Arc::clone(&self.secret);
+        let read = tokio::task::spawn_blocking(move || secret.secret()).await;
+        let valid = match read {
+            Ok(Ok(Some(secret))) if secret_is_valid(&secret) => Some(secret),
+            _ => None,
+        };
+        let mut kept = self.credentials.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(secret) = valid else {
+            *kept = None;
+            return Err(S3Error::NoCredentials);
+        };
+        let credentials = Arc::new(Credentials::new(self.config.access_key_id(), secret.as_str()));
+        *kept = Some((generation, Arc::clone(&credentials)));
+        Ok(credentials)
+    }
+
+    async fn request_permit(&self) -> Result<OwnedSemaphorePermit, S3Error> {
+        if let Ok(permit) = Arc::clone(&self.requests).try_acquire_owned() {
+            return Ok(permit);
+        }
+        #[cfg(feature = "test-support")]
+        self.waits.send_modify(|count| *count += 1);
+        Arc::clone(&self.requests).acquire_owned().await.map_err(|_| S3Error::Client)
+    }
+
+    /// One request: a permit, the signature at the time of the clock, the send and the status line, all inside `limit`.
+    /// `backstop` is a limit of the client of reqwest for the whole request with its answer body (none for a download).
+    async fn exchange(
+        &self,
+        method: Method,
+        limit: Duration,
+        backstop: Option<Duration>,
+        extra: Extra,
+        sign: impl FnOnce(&Bucket, &Credentials, Duration, &jiff::Timestamp) -> url::Url,
+    ) -> Result<(reqwest::Response, OwnedSemaphorePermit), S3Error> {
+        let started = async {
+            let permit = self.request_permit().await?;
+            let credentials = self.credentials().await?;
+            let now = jiff::Timestamp::from_millisecond(self.clock.now_ms()).map_err(|_| S3Error::BadAnswer)?;
+            let url = sign(&self.bucket, &credentials, whole_seconds(limit), &now);
+            let mut request = self.client.request(method, url);
+            if let Some(backstop) = backstop {
+                request = request.timeout(backstop);
+            }
+            if let Some(length) = extra.length {
+                request = request.header(CONTENT_LENGTH, length);
+            }
+            if let Some((first, last)) = extra.range {
+                request = request.header(RANGE, format!("bytes={first}-{last}"));
+            }
+            if let Some(body) = extra.body {
+                request = request.body(body);
+            }
+            let response = request.send().await.map_err(|error| S3Error::of_reqwest(&error))?;
+            Ok((response, permit))
+        };
+        before(self.clock.as_ref(), limit, started).await.unwrap_or(Err(S3Error::Timeout))
+    }
+
+    /// Reads at most `REFUSAL_BYTES` of a body and drops it, so that a short body leaves a connection that can be reused.
+    /// The body is never kept.
+    async fn drain(&self, mut response: reqwest::Response) {
+        let reading = async {
+            let mut left = REFUSAL_BYTES;
+            while left > 0 {
+                match response.chunk().await {
+                    Ok(Some(chunk)) => left = left.saturating_sub(chunk.len()),
+                    Ok(None) | Err(_) => break,
+                }
+            }
+        };
+        let _ = before(self.clock.as_ref(), self.limits.idle, reading).await;
+    }
+
+    async fn refused(&self, response: reqwest::Response, object: bool) -> S3Error {
+        let status = response.status();
+        self.drain(response).await;
+        status_error(status, object)
+    }
+
+    async fn checked(&self, response: reqwest::Response, object: bool) -> Result<reqwest::Response, S3Error> {
+        if response.status().is_success() { Ok(response) } else { Err(self.refused(response, object).await) }
+    }
+
+    /// An XML answer, read into memory to `XML_BYTES` inside the deadline of a status line.
+    async fn read_text(&self, mut response: reqwest::Response) -> Result<String, S3Error> {
+        let reading = async {
+            let mut body = Vec::new();
+            while let Some(chunk) = response.chunk().await.map_err(|error| S3Error::of_reqwest(&error))? {
+                if body.len() + chunk.len() > XML_BYTES {
+                    return Err(S3Error::BadAnswer);
+                }
+                body.extend_from_slice(&chunk);
+            }
+            String::from_utf8(body).map_err(|_| S3Error::BadAnswer)
+        };
+        before(self.clock.as_ref(), self.limits.headers, reading).await.unwrap_or(Err(S3Error::Timeout))
+    }
+
+    /// A request with no body whose answer is a status only.
+    async fn simple(
+        &self,
+        method: Method,
+        sign: impl FnOnce(&Bucket, &Credentials, Duration, &jiff::Timestamp) -> url::Url,
+    ) -> Result<(reqwest::Response, OwnedSemaphorePermit), S3Error> {
+        let limit = self.limits.headers;
+        self.exchange(method, limit, Some(limit.saturating_mul(2)), Extra::none(), sign).await
+    }
+
+    async fn head(&self, key: &str) -> Result<bool, S3Error> {
+        let (response, _permit) = self
+            .simple(Method::HEAD, |bucket, credentials, life, now| bucket.head_object(Some(credentials), key).sign_with_time(life, now))
+            .await?;
+        if response.status().is_success() {
+            return Ok(true);
+        }
+        match self.refused(response, true).await {
+            S3Error::NotFound => Ok(false),
+            error => Err(error),
+        }
+    }
+
+    async fn probe(&self) -> Result<(), S3Error> {
+        let (response, _permit) = self
+            .simple(Method::HEAD, |bucket, credentials, life, now| bucket.head_bucket(Some(credentials)).sign_with_time(life, now))
+            .await?;
+        self.checked(response, false).await.map(|_| ())
+    }
+
+    async fn exists(&self, hash: &str) -> std::io::Result<bool> {
+        let key = self.key_of(hash)?;
+        self.head(&key).await.map_err(S3Error::into_io)
+    }
+
+    async fn delete(&self, hash: &str) -> std::io::Result<bool> {
+        let key = self.key_of(hash)?;
+        let deleted = async {
+            let (response, _permit) = self
+                .simple(Method::DELETE, |bucket, credentials, life, now| {
+                    bucket.delete_object(Some(credentials), &key).sign_with_time(life, now)
+                })
+                .await?;
+            self.checked(response, true).await.map(|_| true)
+        };
+        deleted.await.map_err(S3Error::into_io)
+    }
+
+    async fn presign_get(&self, hash: &str, get: PresignGet<'_>) -> std::io::Result<Option<String>> {
+        let key = self.key_of(hash)?;
+        let credentials = self.credentials().await.map_err(S3Error::into_io)?;
+        let now = jiff::Timestamp::from_millisecond(self.clock.now_ms()).map_err(|_| S3Error::BadAnswer.into_io())?;
+        let mut action = self.bucket.get_object(Some(&credentials), &key);
+        let query = action.query_mut();
+        query.insert("response-content-type", get.content_type);
+        query.insert("response-content-disposition", get.disposition);
+        query.insert("response-cache-control", get.cache_control);
+        Ok(Some(action.sign_with_time(get.life, &now).to_string()))
+    }
+
+    async fn put(self: &Arc<Self>, hash: &str, temp: TempBlob) -> std::io::Result<()> {
+        let result = self.put_checked(hash, &temp).await;
+        temp.discard().await;
+        result
+    }
+
+    async fn put_checked(self: &Arc<Self>, hash: &str, temp: &TempBlob) -> std::io::Result<()> {
+        let key = self.key_of(hash)?;
+        if self.head(&key).await.map_err(S3Error::into_io)? {
+            // Content-addressed: the same bytes are stored.
+            return Ok(());
+        }
+        let path = temp.path().ok_or_else(|| Error::other("the temp file is gone"))?;
+        let size = tokio::fs::metadata(path).await?.len();
+        let stored = if size <= PART_BYTES {
+            self.put_one(&key, path.to_path_buf(), size).await
+        } else {
+            self.put_multipart(&key, path.to_path_buf(), size).await
+        };
+        stored.map_err(S3Error::into_io)
+    }
+
+    /// One PUT with `Content-Length`, the body streamed from the file inside the `put` deadline.
+    async fn put_one(&self, key: &str, path: PathBuf, size: u64) -> Result<(), S3Error> {
+        let limit = self.limits.put;
+        let extra = Extra { body: Some(file_body(path, 0, size)), length: Some(size), range: None };
+        let (response, _permit) = self
+            .exchange(Method::PUT, limit, Some(limit.saturating_mul(2)), extra, |bucket, credentials, life, now| {
+                bucket.put_object(Some(credentials), key).sign_with_time(life, now)
+            })
+            .await?;
+        self.checked(response, true).await.map(|_| ())
+    }
+
+    async fn put_multipart(self: &Arc<Self>, key: &str, path: PathBuf, size: u64) -> Result<(), S3Error> {
+        let parts = size.div_ceil(PART_BYTES);
+        if parts > MAX_PARTS {
+            return Err(S3Error::BadAnswer);
+        }
+        let id = self.create_upload(key).await?;
+        let mut guard = AbortOnDrop { inner: Arc::clone(self), key: key.to_string(), id: id.clone(), armed: true };
+        let result = self.send_parts(key, &id, &path, size, parts).await;
+        if result.is_err() {
+            self.abort_logged(key, &id).await;
+        }
+        guard.armed = false;
+        result
+    }
+
+    async fn send_parts(&self, key: &str, id: &str, path: &std::path::Path, size: u64, parts: u64) -> Result<(), S3Error> {
+        let mut etags = Vec::new();
+        for number in 1..=parts {
+            let start = (number - 1) * PART_BYTES;
+            let len = PART_BYTES.min(size - start);
+            let number = u16::try_from(number).map_err(|_| S3Error::BadAnswer)?;
+            etags.push(self.upload_part(key, id, number, path.to_path_buf(), start, len).await?);
+        }
+        self.complete_upload(key, id, &etags).await
+    }
+
+    async fn create_upload(&self, key: &str) -> Result<String, S3Error> {
+        let (response, _permit) = self
+            .simple(Method::POST, |bucket, credentials, life, now| {
+                bucket.create_multipart_upload(Some(credentials), key).sign_with_time(life, now)
+            })
+            .await?;
+        let response = self.checked(response, true).await?;
+        let text = self.read_text(response).await?;
+        let parsed = CreateMultipartUpload::parse_response(&text).map_err(|_| S3Error::BadAnswer)?;
+        Ok(parsed.upload_id().to_string())
+    }
+
+    async fn upload_part(&self, key: &str, id: &str, number: u16, path: PathBuf, start: u64, len: u64) -> Result<String, S3Error> {
+        let limit = self.limits.put;
+        let extra = Extra { body: Some(file_body(path, start, len)), length: Some(len), range: None };
+        let (response, _permit) = self
+            .exchange(Method::PUT, limit, Some(limit.saturating_mul(2)), extra, |bucket, credentials, life, now| {
+                bucket.upload_part(Some(credentials), key, number, id).sign_with_time(life, now)
+            })
+            .await?;
+        let response = self.checked(response, true).await?;
+        let etag = response.headers().get(ETAG).and_then(|value| value.to_str().ok()).ok_or(S3Error::BadAnswer)?;
+        Ok(etag.to_string())
+    }
+
+    async fn complete_upload(&self, key: &str, id: &str, etags: &[String]) -> Result<(), S3Error> {
+        let body = CompleteMultipartUpload::new(&self.bucket, None, key, id, etags.iter().map(String::as_str)).body();
+        let limit = self.limits.headers;
+        let extra = Extra { body: Some(reqwest::Body::from(body)), length: None, range: None };
+        let (response, _permit) = self
+            .exchange(Method::POST, limit, Some(limit.saturating_mul(2)), extra, |bucket, credentials, life, now| {
+                CompleteMultipartUpload::new(bucket, Some(credentials), key, id, etags.iter().map(String::as_str)).sign_with_time(life, now)
+            })
+            .await?;
+        let response = self.checked(response, true).await?;
+        // S3 can answer 200 and still fail: the body must be the success document.
+        let text = self.read_text(response).await?;
+        CompleteMultipartUploadResponse::parse(&text).map(|_| ()).map_err(|_| S3Error::BadAnswer)
+    }
+
+    async fn abort_upload(&self, key: &str, id: &str) -> Result<(), S3Error> {
+        let (response, _permit) = self
+            .simple(Method::DELETE, |bucket, credentials, life, now| {
+                bucket.abort_multipart_upload(Some(credentials), key, id).sign_with_time(life, now)
+            })
+            .await?;
+        self.checked(response, true).await.map(|_| ())
+    }
+
+    /// One abort; its error is logged and dropped (the caller returns the first error).
+    async fn abort_logged(&self, key: &str, id: &str) {
+        if let Err(error) = self.abort_upload(key, id).await {
+            let (kind, status) = kind_of(error);
+            tracing::warn!(target: "ferrobase_s3", kind, status, "s3_abort_failed");
+        }
+    }
+
+    async fn open(self: &Arc<Self>, hash: &str, range: Option<ByteRange>) -> std::io::Result<BlobStream> {
+        let key = self.key_of(hash)?;
+        if range.is_some_and(|range| range.len == 0) {
+            // The sender is dropped, so the stream is empty at once.
+            let (_sender, receiver) = mpsc::channel(1);
+            return Ok(BlobStream::from_chunks(receiver, None));
+        }
+        let permit = Arc::clone(&self.downloads).try_acquire_owned().map_err(|_| S3Error::Busy.into_io())?;
+        let bounds = range.map(|range| (range.start, range.start.saturating_add(range.len - 1)));
+        let extra = Extra { body: None, length: None, range: bounds };
+        let (response, _request_permit) = self
+            .exchange(Method::GET, self.limits.headers, None, extra, |bucket, credentials, life, now| {
+                bucket.get_object(Some(credentials), &key).sign_with_time(life, now)
+            })
+            .await
+            .map_err(S3Error::into_io)?;
+
+        let status = response.status();
+        let expected = if range.is_some() { StatusCode::PARTIAL_CONTENT } else { StatusCode::OK };
+        if status == expected {
+            let (sender, receiver) = mpsc::channel(DOWNLOAD_CHUNKS);
+            tokio::spawn(pump(response, sender, Arc::clone(&self.clock), self.limits.idle));
+            return Ok(BlobStream::from_chunks(receiver, Some(permit)));
+        }
+        if range.is_some() && status == StatusCode::RANGE_NOT_SATISFIABLE {
+            // A start at or past the end is an empty range, as in the local store.
+            self.drain(response).await;
+            let (_sender, receiver) = mpsc::channel(1);
+            return Ok(BlobStream::from_chunks(receiver, None));
+        }
+        if status.is_success() {
+            // A range that S3 did not honor (a 200 for a range, or a 206 for a whole blob).
+            return Err(S3Error::BadAnswer.into_io());
+        }
+        Err(self.refused(response, true).await.into_io())
+    }
+}
+
+/// An abort that a cancelled upload sends: the drop of the future of a `put` that is past the create sends the abort of
+/// its upload in a task (no part is left in the bucket after a stop). An upload that ends by itself clears `armed`.
+struct AbortOnDrop {
+    inner: Arc<Inner>,
+    key: String,
+    id: String,
+    armed: bool,
+}
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        // Outside a runtime the abort cannot be sent; the bucket's lifecycle rule removes the parts.
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            let inner = Arc::clone(&self.inner);
+            let key = std::mem::take(&mut self.key);
+            let id = std::mem::take(&mut self.id);
+            runtime.spawn(async move { inner.abort_logged(&key, &id).await });
+        }
+    }
+}
+
+/// The state of the body of an upload: a file, read in chunks of 64 KiB from `start` for `left` bytes.
+struct Reading {
+    path: PathBuf,
+    start: u64,
+    left: u64,
+    file: Option<tokio::fs::File>,
+}
+
+async fn next_piece(mut state: Reading) -> Result<Option<(Bytes, Reading)>, Error> {
+    if state.left == 0 {
+        return Ok(None);
+    }
+    let mut file = match state.file.take() {
+        Some(file) => file,
+        None => {
+            let mut file = tokio::fs::File::open(&state.path).await?;
+            file.seek(SeekFrom::Start(state.start)).await?;
+            file
+        }
+    };
+    let size = usize::try_from(state.left.min(UPLOAD_CHUNK)).unwrap_or(usize::MAX);
+    let mut buffer = vec![0_u8; size];
+    let read = file.read(&mut buffer).await?;
+    if read == 0 {
+        // The file is shorter than the length that was promised: the request must fail, not end short.
+        return Err(Error::from(ErrorKind::UnexpectedEof));
+    }
+    buffer.truncate(read);
+    state.left = state.left.saturating_sub(u64::try_from(read).unwrap_or(u64::MAX));
+    state.file = Some(file);
+    Ok(Some((Bytes::from(buffer), state)))
+}
+
+/// The body of an upload: `len` bytes of the file at `path` from `start`, in chunks of 64 KiB. No part is in memory.
+fn file_body(path: PathBuf, start: u64, len: u64) -> reqwest::Body {
+    let state = Reading { path, start, left: len, file: None };
+    reqwest::Body::wrap_stream(futures_util::stream::try_unfold(state, next_piece))
+}
+
+/// Gives the chunks of a download to the stream. A chunk that does not come inside `idle`, a body that is cut and a
+/// download below the floor of the speed give an `Err` and end the task; the task also ends when the stream is dropped,
+/// at once, so a stop that drops its streams closes their connections.
+async fn pump(mut response: reqwest::Response, sender: mpsc::Sender<std::io::Result<Bytes>>, clock: Arc<dyn Clock>, idle: Duration) {
+    let mut bytes = 0_u64;
+    let mut waited_ms = 0_u64;
+    loop {
+        let began = clock.now_ms();
+        let read = tokio::select! {
+            biased;
+            () = sender.closed() => return,
+            read = before(clock.as_ref(), idle, response.chunk()) => read,
+        };
+        // Only the wait for the service counts: a slow reader of the stream does not make a download slow.
+        waited_ms = waited_ms.saturating_add(u64::try_from(clock.now_ms().saturating_sub(began)).unwrap_or(0));
+        let item = match read {
+            None => Err(S3Error::Timeout.into_io()),
+            Some(Err(_)) => Err(Error::new(ErrorKind::UnexpectedEof, S3Error::Body.to_string())),
+            Some(Ok(None)) => return,
+            Some(Ok(Some(chunk))) => {
+                bytes = bytes.saturating_add(u64::try_from(chunk.len()).unwrap_or(u64::MAX));
+                if download_too_slow(bytes, waited_ms) { Err(S3Error::Timeout.into_io()) } else { Ok(chunk) }
+            }
+        };
+        let last = item.is_err();
+        if !deliver(&sender, item).await || last {
+            return;
+        }
+    }
+}
+
+async fn deliver(sender: &mpsc::Sender<std::io::Result<Bytes>>, item: std::io::Result<Bytes>) -> bool {
+    tokio::select! {
+        biased;
+        () = sender.closed() => false,
+        sent = sender.send(item) => sent.is_ok(),
+    }
+}

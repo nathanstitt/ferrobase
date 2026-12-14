@@ -125,6 +125,7 @@ struct Shared {
     secret: Mutex<String>,
     state: Mutex<Book>,
     shutdown: watch::Receiver<()>,
+    stall_dropped: Arc<watch::Sender<u64>>,
 }
 
 impl Shared {
@@ -166,6 +167,7 @@ impl S3Server {
             secret: Mutex::new(secret.to_string()),
             state: Mutex::new(Book::default()),
             shutdown: receiver,
+            stall_dropped: Arc::new(watch::Sender::new(0)),
         });
         let router = Router::new().fallback(handle).with_state(Arc::clone(&shared));
         let task = tokio::spawn(async move {
@@ -252,6 +254,13 @@ impl S3Server {
         self.shared.state().stall_bytes = Some(bytes);
     }
 
+    /// The count of stalled bodies that the server has dropped: a body is dropped when its client closes the connection,
+    /// so a test sees that a client gave up a download.
+    #[must_use]
+    pub fn stalled_bodies_dropped(&self) -> watch::Receiver<u64> {
+        self.shared.stall_dropped.subscribe()
+    }
+
     /// The next ranged GET answers 200 with the whole object (a service that ignores a range).
     pub fn ignore_next_range(&self) {
         self.shared.state().ignore_range = true;
@@ -268,6 +277,13 @@ impl S3Server {
 struct Stalled {
     first: Option<Bytes>,
     end: Pin<Box<dyn Future<Output = ()> + Send>>,
+    dropped: Arc<watch::Sender<u64>>,
+}
+
+impl Drop for Stalled {
+    fn drop(&mut self) {
+        self.dropped.send_modify(|count| *count += 1);
+    }
 }
 
 impl http_body::Body for Stalled {
@@ -495,7 +511,7 @@ fn get_object(shared: &Shared, call: &Call) -> Response {
         let first = slice.slice(..first.min(slice.len()));
         let mut shutdown = shared.shutdown.clone();
         let end = Box::pin(async move { while shutdown.changed().await.is_ok() {} });
-        Body::new(Stalled { first: Some(first), end })
+        Body::new(Stalled { first: Some(first), end, dropped: Arc::clone(&shared.stall_dropped) })
     } else {
         Body::from(slice)
     };
