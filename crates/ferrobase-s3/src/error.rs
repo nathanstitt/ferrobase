@@ -53,7 +53,8 @@ impl S3Error {
     pub fn of_reqwest(error: &reqwest::Error) -> S3Error {
         if error.is_timeout() {
             S3Error::Timeout
-        } else if error.is_connect() {
+        } else if error.is_connect() || error.is_request() {
+            // A connection that is reset or closed while the request is sent is not a bad answer.
             S3Error::Connect
         } else if error.is_body() || error.is_decode() {
             S3Error::Body

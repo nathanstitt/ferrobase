@@ -3,6 +3,9 @@
 //! It is written from the AWS documentation of query-string authentication ("Authenticating Requests: Using Query
 //! Parameters (AWS Signature Version 4)"), not from `rusty-s3`, so that a fault of the signer is not a fault of the
 //! checker too. The fact B3 holds it to the known answer of the AWS documentation. It holds no secret in its errors.
+//!
+//! The body of a request is not signed, by design: a presigned URL signs the payload as `UNSIGNED-PAYLOAD`, as S3 does,
+//! so a changed body is not a fault of the signature and no test of this verifier expects one.
 
 use data_encoding::HEXLOWER;
 use hmac::{Hmac, Mac as _};
@@ -51,7 +54,7 @@ pub fn verify_presigned(
     region: &str,
     now_ms: i64,
 ) -> Result<(), &'static str> {
-    let pairs = split_query(query);
+    let pairs = split_query(query)?;
     let parts = read_parts(&pairs)?;
     if find(&pairs, "X-Amz-Algorithm") != Some(ALGORITHM) {
         return Err("the algorithm is not AWS4-HMAC-SHA256");
@@ -93,20 +96,21 @@ pub fn verify_presigned(
     Ok(())
 }
 
-/// The query as `(name, value)` pairs, decoded. A `+` is a plus: SigV4 encodes a space as `%20`.
-fn split_query(query: &str) -> Vec<(String, String)> {
+/// The query as `(name, value)` pairs, decoded. A `+` is a plus: SigV4 encodes a space as `%20`. A name or a value that
+/// is not UTF-8 after the decode is refused: a lossy decode would make two different byte strings one canonical text.
+fn split_query(query: &str) -> Result<Vec<(String, String)>, &'static str> {
     query
         .split('&')
         .filter(|pair| !pair.is_empty())
         .map(|pair| {
             let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
-            (decode(name), decode(value))
+            Ok((decode(name)?, decode(value)?))
         })
         .collect()
 }
 
-fn decode(text: &str) -> String {
-    percent_decode_str(text).decode_utf8_lossy().into_owned()
+fn decode(text: &str) -> Result<String, &'static str> {
+    percent_decode_str(text).decode_utf8().map(std::borrow::Cow::into_owned).map_err(|_| "the query is not UTF-8")
 }
 
 fn find<'a>(pairs: &'a [(String, String)], name: &str) -> Option<&'a str> {

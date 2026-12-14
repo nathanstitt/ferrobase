@@ -16,5 +16,5 @@ pub mod sigv4;
 pub mod test_server;
 
 pub use client::http_client;
-pub use config::{S3Config, S3ConfigError, object_key};
+pub use config::{S3Config, S3ConfigError};
 pub use error::S3Error;

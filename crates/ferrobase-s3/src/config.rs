@@ -41,7 +41,9 @@ pub enum S3ConfigError {
     #[error("files.s3.region: 1 to 32 characters of a-z, 0-9 and -")]
     Region,
     /// The bucket breaks its rule.
-    #[error("files.s3.bucket: 3 to 63 characters of a-z, 0-9, . and -, with a letter or a digit at each end")]
+    #[error(
+        "files.s3.bucket: 3 to 63 characters of a-z, 0-9, . and -, with a letter or a digit at each end, no .. and no IP address shape; a . needs files.s3.pathStyle"
+    )]
     Bucket,
     /// The prefix breaks its rule.
     #[error(
@@ -73,7 +75,7 @@ impl S3Config {
         if !region_is_valid(region) {
             return Err(S3ConfigError::Region);
         }
-        if !bucket_is_valid(bucket) {
+        if !bucket_is_valid(bucket, path_style) {
             return Err(S3ConfigError::Bucket);
         }
         if !prefix_is_valid(prefix) {
@@ -176,13 +178,22 @@ fn region_is_valid(region: &str) -> bool {
     (1..=32).contains(&region.len()) && region.bytes().all(|byte| matches!(byte, b'a'..=b'z' | b'0'..=b'9' | b'-'))
 }
 
-fn bucket_is_valid(bucket: &str) -> bool {
+/// Ruling 20, and three more refusals: no `..`, no name shaped like an IP address, and no `.` unless the path style is
+/// on (a dotted name makes a host that the wildcard certificate of the virtual-host style does not match).
+fn bucket_is_valid(bucket: &str, path_style: bool) -> bool {
     let alphanumeric = |byte: &u8| matches!(byte, b'a'..=b'z' | b'0'..=b'9');
     let bytes = bucket.as_bytes();
+    let like_ip = {
+        let labels: Vec<&str> = bucket.split('.').collect();
+        labels.len() == 4 && labels.iter().all(|label| !label.is_empty() && label.bytes().all(|byte| byte.is_ascii_digit()))
+    };
     (3..=63).contains(&bytes.len())
         && bytes.iter().all(|byte| alphanumeric(byte) || matches!(byte, b'.' | b'-'))
         && bytes.first().is_some_and(alphanumeric)
         && bytes.last().is_some_and(alphanumeric)
+        && !bucket.contains("..")
+        && !like_ip
+        && (path_style || !bucket.contains('.'))
 }
 
 fn prefix_is_valid(prefix: &str) -> bool {
@@ -203,14 +214,15 @@ fn access_key_id_is_valid(key: &str) -> bool {
         && key.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'+' | b'=' | b'/' | b'.' | b'-'))
 }
 
-/// The object key of `hash` under `prefix` (ruling 3); `None` for a text that is not a hash. The prefix is the checked
-/// prefix of a config.
-#[must_use]
-pub fn object_key(prefix: &str, hash: &str) -> Option<String> {
-    let is_hash = hash.len() == 64 && hash.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'));
-    if !is_hash {
-        return None;
+impl S3Config {
+    /// The object key of `hash` under the checked prefix (ruling 3); `None` for a text that is not a hash.
+    #[must_use]
+    pub fn object_key(&self, hash: &str) -> Option<String> {
+        let is_hash = hash.len() == 64 && hash.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'));
+        if !is_hash {
+            return None;
+        }
+        let separator = if self.prefix.is_empty() { "" } else { "/" };
+        Some(format!("{}{separator}sha256/{}/{}/{hash}", self.prefix, &hash[0..2], &hash[2..4]))
     }
-    let separator = if prefix.is_empty() { "" } else { "/" };
-    Some(format!("{prefix}{separator}sha256/{}/{}/{hash}", &hash[0..2], &hash[2..4]))
 }

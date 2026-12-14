@@ -1,6 +1,6 @@
 //! The configuration of the S3 store (part 1e-5, task 3): rulings 3, 6 and 20.
 
-use ferrobase_s3::{S3Config, S3ConfigError, http_client, object_key};
+use ferrobase_s3::{S3Config, S3ConfigError, http_client};
 
 const KEY: &str = "AKIAEXAMPLE";
 
@@ -14,6 +14,10 @@ fn with_region(region: &str) -> Result<S3Config, S3ConfigError> {
 
 fn with_bucket(bucket: &str) -> Result<S3Config, S3ConfigError> {
     S3Config::new("https://s3.example", "us-east-1", bucket, "", false, KEY)
+}
+
+fn with_bucket_style(bucket: &str, path_style: bool) -> Result<S3Config, S3ConfigError> {
+    S3Config::new("https://s3.example", "us-east-1", bucket, "", path_style, KEY)
 }
 
 fn with_prefix(prefix: &str) -> Result<S3Config, S3ConfigError> {
@@ -84,12 +88,22 @@ fn bucket_region_prefix_and_key_rules() {
         assert_eq!(with_region(refused), Err(S3ConfigError::Region), "region {refused:?}");
     }
 
-    for passed in ["abc", "a.b-c", "my-bucket", "a1b", &format!("a{}b", "x".repeat(61))] {
+    for passed in ["abc", "my-bucket", "a1b", &format!("a{}b", "x".repeat(61))] {
         assert!(with_bucket(passed).is_ok(), "bucket {passed:?}");
     }
     for refused in ["", "ab", "-abc", "abc-", ".abc", "abc.", "Abc", "a_c", "a c", "a/c", &"a".repeat(64)] {
         assert_eq!(with_bucket(refused), Err(S3ConfigError::Bucket), "bucket {refused:?}");
     }
+    // A dotted name breaks the certificate of the virtual-host style (`a.b.s3.example` is not `*.s3.example`), so it
+    // needs the path style. A `..` and a name that is shaped like an IP address are never valid.
+    assert!(with_bucket_style("a.b-c", true).is_ok());
+    assert_eq!(with_bucket_style("a.b-c", false), Err(S3ConfigError::Bucket));
+    for refused in ["a..b", "192.168.1.1", "1.2.3.4", "999.1.1.1"] {
+        for path_style in [true, false] {
+            assert_eq!(with_bucket_style(refused, path_style), Err(S3ConfigError::Bucket), "bucket {refused:?} {path_style}");
+        }
+    }
+    assert!(with_bucket_style("1.2.3.4a", true).is_ok());
 
     let long_ok = format!("{}/{}", "a".repeat(128), "b".repeat(127));
     assert_eq!(long_ok.len(), 256);
@@ -111,16 +125,18 @@ fn bucket_region_prefix_and_key_rules() {
 
 #[test]
 fn the_object_key() {
+    let plain = with_prefix("").expect("no prefix");
+    let tenant = with_prefix("tenant/x").expect("a prefix");
     let hash = format!("abcd{}", "0".repeat(60));
-    assert_eq!(object_key("", &hash), Some(format!("sha256/ab/cd/{hash}")));
-    assert_eq!(object_key("tenant/x", &hash), Some(format!("tenant/x/sha256/ab/cd/{hash}")));
+    assert_eq!(plain.object_key(&hash), Some(format!("sha256/ab/cd/{hash}")));
+    assert_eq!(tenant.object_key(&hash), Some(format!("tenant/x/sha256/ab/cd/{hash}")));
     let upper = format!("ABCD{}", "0".repeat(60));
-    assert_eq!(object_key("", &upper), None);
-    assert_eq!(object_key("", "../x"), None);
-    assert_eq!(object_key("", &"a".repeat(63)), None);
-    assert_eq!(object_key("", &"a".repeat(65)), None);
-    assert_eq!(object_key("", &format!("{}g", "a".repeat(63))), None);
-    assert_eq!(object_key("", ""), None);
+    assert_eq!(plain.object_key(&upper), None);
+    assert_eq!(plain.object_key("../x"), None);
+    assert_eq!(plain.object_key(&"a".repeat(63)), None);
+    assert_eq!(plain.object_key(&"a".repeat(65)), None);
+    assert_eq!(plain.object_key(&format!("{}g", "a".repeat(63))), None);
+    assert_eq!(plain.object_key(""), None);
 }
 
 #[test]

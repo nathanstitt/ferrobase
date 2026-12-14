@@ -10,9 +10,11 @@ use crate::error::S3Error;
 /// of the client are a backstop.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// The time that a read of the connection can wait for bytes. A backstop for the deadlines of ruling 7: it is not a
-/// limit on the whole request, because a download of a large blob is longer than any one limit.
-pub const READ_TIMEOUT: Duration = Duration::from_secs(60);
+/// The read time-out of the client. In reqwest 0.13 it runs from the send of a request to its response headers, and an
+/// upload that makes progress does not reset it; on the body of an answer it runs between two reads. So it must be
+/// above the longest deadline of ruling 7 (`PUT_LIMIT`, 120 s) or it would cut the upload of a part that ruling 7 allows.
+/// It is a backstop for those clock deadlines, not a limit on a whole download.
+pub const READ_TIMEOUT: Duration = Duration::from_secs(150);
 
 /// The HTTP client of the S3 store (ruling 6): no proxy and no redirect (a proxy or a redirect would send the signed URL
 /// to another host), a connect time-out and a read time-out, TLS by `rustls` with the certificates checked against the
