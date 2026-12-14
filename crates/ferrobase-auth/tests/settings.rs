@@ -679,3 +679,22 @@ fn a_list_of_the_file_for_a_key_of_one_value_is_refused() {
     layers.file = Some(config_file(dir.path(), "[auth]\nroles = [\"owner\", \"member\"]\n"));
     assert_eq!(load(&layers).roles, ["owner", "member"], "the twin: a list key takes an array");
 }
+
+/// A range in IPv4-mapped IPv6 form is the IPv4 range, so that it matches the canonical peer (`to_canonical`). A range
+/// that is wider than the mapped block, and a range that is not mapped, stay as written.
+#[test]
+fn a_mapped_ipv6_proxy_range_is_the_ipv4_range() {
+    let s = load(&layers(
+        &[
+            ("http.trustedProxy", "::ffff:10.0.0.0/104"),
+            ("http.trustedProxy", "::ffff:192.0.2.9/128"),
+            ("http.trustedProxy", "2001:db8::/32"),
+            ("http.trustedProxy", "::ffff:0:0/80"),
+        ],
+        &[],
+        &[],
+        Value::Null,
+    ));
+    let ranges: Vec<String> = s.trusted_proxies.iter().map(ToString::to_string).collect();
+    assert_eq!(ranges, ["10.0.0.0/8", "192.0.2.9/32", "2001:db8::/32", "::ffff:0.0.0.0/80"]);
+}

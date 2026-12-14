@@ -654,7 +654,7 @@ async fn serve(service: &Arc<RouteService>, parts: &axum::http::request::Parts, 
     if let Err(refusal) = service.caller.admit(peer, forwarded_for(&parts.headers).as_deref()) {
         return refused(&refusal);
     }
-    // A bearer must not cross a plain HTTP link from a peer that the rule of `dev` does not allow (as `/api/auth`).
+    // A bearer must not cross a plain HTTP link from a peer that the rule of the server does not allow (as `/api/auth`).
     let tls = parts.extensions.get::<TlsTransport>().is_some();
     if parts.headers.contains_key(AUTHORIZATION) && !service.plain_http.allows(peer, tls, parts.headers.contains_key(ORIGIN)) {
         return refuse(403, "insecure_transport", INSECURE_TRANSPORT);

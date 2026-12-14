@@ -641,7 +641,8 @@ async fn serve(service: &Arc<FileService>, parts: &axum::http::request::Parts, p
 
 /// The access of a download: the record and how the caller got to it, or the refusal (a bad or ended signature is a 403;
 /// each other case of no access is the one 404 of a file that cannot be read). The download and the thumbnail route use
-/// it, so a thumbnail has the access of its file.
+/// it, so a thumbnail has the access of its file. The rule of plain HTTP comes first and reads the header, not the
+/// branch: a bearer next to a signature crossed the same link.
 pub(crate) async fn access_of(
     service: &Arc<FileService>,
     parts: &axum::http::request::Parts,
@@ -649,8 +650,11 @@ pub(crate) async fn access_of(
     files: &Arc<Files>,
     id: &str,
 ) -> Result<(FileRecord, Access), Box<Response>> {
+    if insecure_bearer(service, parts, peer) {
+        return Err(Box::new(refuse(403, "insecure_transport", INSECURE_TRANSPORT)));
+    }
     let Some((exp, sig)) = signature_of(parts.uri.query()) else {
-        return bearer_read(service, parts, peer, files, id).await;
+        return bearer_read(service, files, parts, id).await;
     };
     let end = match files.check_signature(id, &exp, &sig) {
         Ok(end) => end,
@@ -663,18 +667,15 @@ pub(crate) async fn access_of(
     }
 }
 
-/// The row of the file for a caller with a bearer or with none. The refusals are the answers.
+/// The row of the file for a caller with a bearer or with none, after the rule of plain HTTP. The refusals are the
+/// answers.
 async fn bearer_read(
     service: &Arc<FileService>,
-    parts: &axum::http::request::Parts,
-    peer: IpAddr,
     files: &Arc<Files>,
+    parts: &axum::http::request::Parts,
     id: &str,
 ) -> Result<(FileRecord, Access), Box<Response>> {
     let headers = &parts.headers;
-    if insecure_bearer(service, parts, peer) {
-        return Err(Box::new(refuse(403, "insecure_transport", INSECURE_TRANSPORT)));
-    }
     let Some(token) = bearer(headers)? else {
         let record = row_of(files, id).await?.ok_or_else(|| Box::new(not_found()))?;
         // No bearer and no signature: only a file that a public field holds.
