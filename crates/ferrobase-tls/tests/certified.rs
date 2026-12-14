@@ -126,6 +126,29 @@ fn covers_names_and_one_label_wildcards() {
     }
 }
 
+/// An IP name is matched against the IP SANs of the leaf; a DNS name never matches an IP SAN, and an IP never matches a
+/// DNS SAN of the same text.
+#[test]
+fn covers_an_ip_name_by_its_ip_san() {
+    let ca_key = KeyPair::from_pem(CA_KEY_PEM).expect("ca key");
+    let mut ca_params = CertificateParams::new(Vec::<String>::new()).expect("ca params");
+    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    let issuer = Issuer::new(ca_params, ca_key);
+    let leaf_key = KeyPair::from_pem(LEAF_KEY_PEM).expect("leaf key");
+    let mut params = CertificateParams::new(vec!["a.example.com".to_owned()]).expect("params");
+    params.subject_alt_names.push(rcgen::SanType::IpAddress("192.0.2.7".parse().unwrap()));
+    params.subject_alt_names.push(rcgen::SanType::IpAddress("2001:db8::7".parse().unwrap()));
+    let leaf = params.signed_by(&leaf_key, &issuer).expect("leaf").der().clone();
+    for name in ["192.0.2.7", "2001:db8::7", "2001:0db8:0:0:0:0:0:7"] {
+        assert!(covers(&leaf, name).expect("parses"), "{name} is covered");
+    }
+    for name in ["192.0.2.8", "2001:db8::8", "192.0.2"] {
+        assert!(!covers(&leaf, name).expect("parses"), "{name} is not covered");
+    }
+    let dns_only = issue(&["192.0.2.7.example.com"], LEAF_KEY_PEM, 1_000_000, 2_000_000);
+    assert!(!covers(&dns_only.leaf_der, "192.0.2.7").expect("parses"), "no IP SAN, no match");
+}
+
 #[test]
 fn a_bad_certificate_after_the_leaf_is_refused() {
     let issued = issue(&["a.example.com"], LEAF_KEY_PEM, 1_000_000, 2_000_000);

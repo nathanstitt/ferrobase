@@ -88,6 +88,18 @@ pub fn covers(leaf: &CertificateDer<'_>, name: &str) -> Result<bool, TlsError> {
         return Ok(false);
     };
     let name = name.to_ascii_lowercase();
+    // An IP name has the IP rule only: its text is never compared with a DNS SAN.
+    if let Ok(address) = name.parse::<std::net::IpAddr>() {
+        let octets = match address {
+            std::net::IpAddr::V4(address) => address.octets().to_vec(),
+            std::net::IpAddr::V6(address) => address.octets().to_vec(),
+        };
+        return Ok(san
+            .value
+            .general_names
+            .iter()
+            .any(|general| matches!(general, GeneralName::IPAddress(bytes) if *bytes == octets.as_slice())));
+    }
     Ok(san.value.general_names.iter().any(|general| match general {
         GeneralName::DNSName(san) => san_matches(&san.to_ascii_lowercase(), &name),
         _ => false,
