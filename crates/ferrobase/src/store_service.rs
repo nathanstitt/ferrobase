@@ -169,8 +169,9 @@ fn decide(recorded: &StoreIdentity, configured: &StoreIdentity, database: &Arc<D
 pub const START_SWEEP_LIMIT: Duration = Duration::from_secs(30);
 
 /// Sweeps the blobs of the trash at the start, under the lock of the data directory, on a runtime of a scoped thread.
-/// With a `limit` the sweep is cut at the limit of `clock`: a cut is safe (the mark clears on drop and the trash rows stay
-/// for the hourly trim).
+/// The sweep stops at the first delete that ends in a time-out or a connect error (`Files::sweep`). With a `limit` the
+/// sweep is also cut at the limit of `clock`: a cut is safe (the mark clears on drop and the trash rows stay for the
+/// hourly trim).
 ///
 /// # Errors
 /// The sweep failed.

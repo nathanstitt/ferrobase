@@ -192,6 +192,8 @@ impl Drop for PendingGuard {
 /// What the sweep did with one hash.
 enum Step {
     Skipped,
+    /// The delete ended in a time-out or a connect error: the run stops.
+    Unreachable,
     Kept,
     Deleted(bool),
 }
@@ -440,6 +442,8 @@ impl Files {
     }
 
     /// Deletes each blob in the trash that no row names and no upload in flight needs. Gives the count of blobs deleted.
+    /// A delete that ends in a time-out or a connect error stops the run: the store does not answer, so each other delete
+    /// would wait for its own limit. The trash rows stay for the next sweep.
     ///
     /// # Errors
     /// The database failed. A blob that cannot be deleted is logged and skipped; the next sweep tries it again.
@@ -459,6 +463,13 @@ impl Files {
                 match self.sweep_one(hash.clone()).await? {
                     Step::Skipped => {
                         skipped.insert(hash);
+                    }
+                    Step::Unreachable => {
+                        tracing::warn!(
+                            event = "files_sweep_stopped",
+                            "files_sweep_stopped: the store did not answer; the trash stays for the next sweep"
+                        );
+                        return Ok(deleted);
                     }
                     Step::Kept | Step::Deleted(false) => {}
                     Step::Deleted(true) => deleted += 1,
@@ -485,9 +496,11 @@ impl Files {
             match self.store.delete(&hash).await {
                 Ok(gone) => Step::Deleted(gone),
                 Err(error) => {
-                    // The trash row stays, so that the next sweep tries again; one bad blob does not stop the others.
+                    // The trash row stays, so that the next sweep tries again; one bad blob does not stop the others,
+                    // but a store that does not answer stops the run.
                     tracing::warn!(%hash, kind = ?error.kind(), "a blob cannot be deleted");
-                    return Ok(Step::Skipped);
+                    let unreachable = matches!(error.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::ConnectionRefused);
+                    return Ok(if unreachable { Step::Unreachable } else { Step::Skipped });
                 }
             }
         };

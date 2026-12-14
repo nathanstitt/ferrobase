@@ -35,13 +35,15 @@ pub enum S3Error {
 
 impl S3Error {
     /// The `std::io::Error` of the `BlobStore` methods: `NotFound` is `ErrorKind::NotFound`, `Busy` is `WouldBlock`,
-    /// `Timeout` is `TimedOut`, each other is `Other`; the text is the fixed text.
+    /// `Timeout` is `TimedOut`, `Connect` is `ConnectionRefused` (the sweep stops at the last two), each other is `Other`;
+    /// the text is the fixed text.
     #[must_use]
     pub fn into_io(self) -> std::io::Error {
         let kind = match self {
             S3Error::NotFound => std::io::ErrorKind::NotFound,
             S3Error::Busy => std::io::ErrorKind::WouldBlock,
             S3Error::Timeout => std::io::ErrorKind::TimedOut,
+            S3Error::Connect => std::io::ErrorKind::ConnectionRefused,
             _ => std::io::ErrorKind::Other,
         };
         std::io::Error::new(kind, self.to_string())

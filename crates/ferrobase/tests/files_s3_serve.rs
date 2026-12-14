@@ -527,6 +527,99 @@ async fn a_stalled_bucket_does_not_hold_the_start_sweep() {
     assert_eq!(left.len(), 2, "the trash rows stay for the hourly trim");
 }
 
+/// An S3 store with the count of its deletes.
+#[derive(Debug)]
+struct CountedDeletes {
+    inner: ferrobase_s3::S3Blobs,
+    deletes: std::sync::atomic::AtomicUsize,
+}
+
+impl ferrobase_data::files::BlobStore for CountedDeletes {
+    fn put<'a>(&'a self, hash: &'a str, temp: ferrobase_data::files::TempBlob) -> ferrobase_data::files::StoreFuture<'a, ()> {
+        self.inner.put(hash, temp)
+    }
+
+    fn open<'a>(
+        &'a self,
+        hash: &'a str,
+        range: Option<ferrobase_data::files::ByteRange>,
+    ) -> ferrobase_data::files::StoreFuture<'a, ferrobase_data::files::BlobStream> {
+        self.inner.open(hash, range)
+    }
+
+    fn delete<'a>(&'a self, hash: &'a str) -> ferrobase_data::files::StoreFuture<'a, bool> {
+        self.deletes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.inner.delete(hash)
+    }
+
+    fn exists<'a>(&'a self, hash: &'a str) -> ferrobase_data::files::StoreFuture<'a, bool> {
+        self.inner.exists(hash)
+    }
+
+    fn presign_get<'a>(
+        &'a self,
+        hash: &'a str,
+        get: ferrobase_data::files::PresignGet<'a>,
+    ) -> ferrobase_data::files::StoreFuture<'a, Option<String>> {
+        self.inner.presign_get(hash, get)
+    }
+
+    fn identity(&self) -> ferrobase_data::files::StoreIdentity {
+        self.inner.identity()
+    }
+}
+
+/// A fast connect error stops the start sweep at its first delete (the total limit alone would let each delete fail in
+/// turn); the trash rows stay for the hourly trim.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_connect_error_stops_the_start_sweep() {
+    struct Fixed;
+    impl ferrobase_s3::S3Secret for Fixed {
+        fn generation(&self) -> u64 {
+            0
+        }
+
+        fn secret(&self) -> Result<Option<zeroize::Zeroizing<String>>, ferrobase_s3::S3Error> {
+            Ok(Some(zeroize::Zeroizing::new("secret-sweep".to_string())))
+        }
+    }
+    let clock = ferrobase_data::TestClock::at(1_797_206_400_000);
+    let auth = ferrobase_auth::test_support::TestAuth::start(ferrobase_auth::test_support::SettingsPatch::default()).await;
+    // A port that was bound and dropped: nothing listens there, so a connect is refused at once.
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let config = ferrobase_s3::S3Config::new(&format!("http://127.0.0.1:{closed}"), "us-east-1", BUCKET, "", true, KEY_ID).unwrap();
+    let inner = ferrobase_s3::S3Blobs::new(config, Arc::new(Fixed), Arc::new(clock.clone())).unwrap();
+    let store = Arc::new(CountedDeletes { inner, deletes: std::sync::atomic::AtomicUsize::new(0) });
+    let files = Arc::new(
+        ferrobase_data::files::Files::open(
+            &auth.data_dir().join("files"),
+            auth.database().clone(),
+            Arc::new(ferrobase::files_http::MasterFileKey::of(auth.auth())),
+            ferrobase::file_settings::FileSettings::default().limits(),
+            "http://localhost".into(),
+        )
+        .unwrap()
+        .with_store(store.clone()),
+    );
+    for digit in ['a', 'b', 'c'] {
+        auth.database().files(ferrobase_data::files::FilesOp::Intent { hash: digit.to_string().repeat(64) }).unwrap();
+    }
+    let sweep = {
+        let (files, clock) = (files.clone(), clock.clone());
+        tokio::task::spawn_blocking(move || {
+            ferrobase::store_service::sweep_at_start(&files, &clock, Some(ferrobase::store_service::START_SWEEP_LIMIT))
+        })
+    };
+    tokio::time::timeout(HANG_GUARD, sweep).await.expect("the start sweep ended").unwrap().unwrap();
+    assert_eq!(store.deletes.load(std::sync::atomic::Ordering::SeqCst), 1, "the start sweep went on after a connect error");
+    let ferrobase_data::files::FilesAnswer::Hashes(left) =
+        auth.database().files(ferrobase_data::files::FilesOp::TrashPage { limit: 10 }).unwrap()
+    else {
+        panic!("not a page")
+    };
+    assert_eq!(left.len(), 3, "the trash rows stay for the hourly trim");
+}
+
 /// E10: S3 keys with the local store are named.
 #[test]
 fn unused_s3_keys_are_named() {
