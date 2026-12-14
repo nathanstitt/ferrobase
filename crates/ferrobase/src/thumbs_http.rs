@@ -30,6 +30,10 @@ use serde_json::json;
 /// The decodes at one time (ruling 15).
 pub const THUMB_DECODES: usize = 2;
 
+/// The source copies at one time: each copy is a temp file of at most 64 MiB, so the temp disk of thumbnails is bounded
+/// by 4 × 64 MiB.
+pub const THUMB_COPIES: usize = 4;
+
 /// The longest time, on the clock, of the wait for the key of a thumbnail, the copy of its source and the wait for a
 /// decode permit together.
 pub const THUMB_WAIT: Duration = Duration::from_secs(30);
@@ -44,6 +48,8 @@ const DISPOSITION: &str = "inline; filename=\"thumb.webp\"";
 /// The thumbnail work of a file service: the decode permits and the work in flight by (hash, size).
 pub struct ThumbWork {
     permits: Arc<Semaphore>,
+    /// The copy permits (`THUMB_COPIES`): one lives with its temp copy until the decode ends.
+    copies: Arc<Semaphore>,
     keys: Mutex<HashMap<(String, String), InFlight>>,
     /// The requests that make or wait for a thumbnail now (at most `THUMB_WAITING`).
     waiting: AtomicUsize,
@@ -100,6 +106,7 @@ impl ThumbWork {
     pub fn new() -> ThumbWork {
         ThumbWork {
             permits: Arc::new(Semaphore::new(THUMB_DECODES)),
+            copies: Arc::new(Semaphore::new(THUMB_COPIES)),
             keys: Mutex::new(HashMap::new()),
             waiting: AtomicUsize::new(0),
             hooks: hooks::Hooks::default(),
@@ -149,6 +156,18 @@ impl ThumbWork {
         }
     }
 
+    /// A copy permit, or `None` when the semaphore is closed (it never is).
+    async fn copy_permit(&self) -> Option<OwnedSemaphorePermit> {
+        match self.copies.clone().try_acquire_owned() {
+            Ok(permit) => Some(permit),
+            Err(TryAcquireError::NoPermits) => {
+                self.hooks.copy_waits.send_modify(|count| *count += 1);
+                self.copies.clone().acquire_owned().await.ok()
+            }
+            Err(TryAcquireError::Closed) => None,
+        }
+    }
+
     fn note_key_wait(&self) {
         self.hooks.key_waits.send_modify(|count| *count += 1);
     }
@@ -187,6 +206,13 @@ impl ThumbWork {
     #[must_use]
     pub fn permit_waits(&self) -> tokio::sync::watch::Receiver<u64> {
         self.hooks.permit_waits.subscribe()
+    }
+
+    /// (feature `test-support`) The count of requests that waited for a copy permit, counted before the wait.
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn copy_waits(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.hooks.copy_waits.subscribe()
     }
 
     /// (feature `test-support`) The count of requests that count in `THUMB_WAITING` now.
@@ -248,6 +274,7 @@ mod hooks {
         pub(super) decodes: AtomicUsize,
         pub(super) permit_waits: watch::Sender<u64>,
         pub(super) key_waits: watch::Sender<u64>,
+        pub(super) copy_waits: watch::Sender<u64>,
         holds: Mutex<VecDeque<Slot>>,
         #[cfg(feature = "test-support")]
         pub(super) panic_next: AtomicBool,
@@ -259,6 +286,7 @@ mod hooks {
                 decodes: AtomicUsize::new(0),
                 permit_waits: watch::channel(0).0,
                 key_waits: watch::channel(0).0,
+                copy_waits: watch::channel(0).0,
                 holds: Mutex::new(VecDeque::new()),
                 #[cfg(feature = "test-support")]
                 panic_next: AtomicBool::new(false),
@@ -412,18 +440,26 @@ enum Turn {
     /// A request that came before made the thumbnail (or its failure is recorded: that is the `Err` of the wait).
     Made((String, u64)),
     /// This request makes the thumbnail: it holds the key, the copy of the source and a decode permit.
-    Decode { lease: KeyLease, copy: SourceCopy, permit: OwnedSemaphorePermit },
+    Decode { lease: KeyLease, copy: HeldCopy, permit: OwnedSemaphorePermit },
 }
 
-/// The wait of a request: for the key of the thumbnail, then (when no request made it meanwhile) the copy of the source,
-/// then a decode permit. The copy comes before the permit, so a slow store holds no permit: the permit covers only the
-/// decode and the encode.
+/// The copy of a source with its copy permit: the permit goes only with the temp file, so at most `THUMB_COPIES` temp
+/// copies exist at one time.
+struct HeldCopy {
+    copy: SourceCopy,
+    permit: OwnedSemaphorePermit,
+}
+
+/// The wait of a request: for the key of the thumbnail, then (when no request made it meanwhile) a copy permit and the
+/// copy of the source, then a decode permit. The copy comes before the decode permit, so a slow store holds no decode
+/// permit: that permit covers only the decode and the encode.
 async fn wait_for_turn(work: &Arc<ThumbWork>, files: &Arc<Files>, record: &FileRecord, size: &str) -> Result<Turn, Box<Response>> {
     let lease = work.lock_key(&record.hash, size).await;
     // The request that held the key has made the thumbnail or recorded its failure: read its result.
     if let Some(found) = recorded(files, record, size).await? {
         return Ok(Turn::Made(found));
     }
+    let Some(copy_permit) = work.copy_permit().await else { return Err(Box::new(busy())) };
     let copy = match files.source_copy(record, SOURCE_MAX_BYTES).await {
         Ok(copy) => copy,
         // The row says the file is too large: a property of the file, so it is recorded.
@@ -433,7 +469,7 @@ async fn wait_for_turn(work: &Arc<ThumbWork>, files: &Arc<Files>, record: &FileR
         Err(SourceError::Store(kind)) => return Err(source_fault(files, record, kind).await),
     };
     match work.permit().await {
-        Some(permit) => Ok(Turn::Decode { lease, copy, permit }),
+        Some(permit) => Ok(Turn::Decode { lease, copy: HeldCopy { copy, permit: copy_permit }, permit }),
         None => Err(Box::new(busy())),
     }
 }
@@ -445,19 +481,20 @@ fn thumb_fault(file: &str, cause: &str) -> Response {
     error_answer(500, &json!({ "code": "server_error", "message": "the server could not make the thumbnail", "requestId": request }), None)
 }
 
-/// The decode on a blocking thread. The permit and the copy live in the closure until the decode ends, also when the
-/// request is dropped: the bound of the decodes at one time and the temp file of the copy do not depend on the request.
+/// The decode on a blocking thread. The permits and the copy live in the closure until the decode ends, also when the
+/// request is dropped: the bounds of the decodes and of the copies at one time and the temp file of the copy do not
+/// depend on the request.
 async fn decode(
     permit: OwnedSemaphorePermit,
-    copy: SourceCopy,
+    held: HeldCopy,
     format: SourceFormat,
     size: ThumbSize,
     before_decode: impl FnOnce() + Send + 'static,
 ) -> Result<Result<ferrobase_thumbs::Thumb, ThumbError>, tokio::task::JoinError> {
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        // The whole copy moves in, so its temp file goes with the closure and not with the request.
-        let copy = copy;
+        // The whole copy and its permit move in, so the temp file and the permit go with the closure, not the request.
+        let HeldCopy { copy, permit: _copy_permit } = held;
         before_decode();
         make_thumb(copy.file, format, size)
     })

@@ -15,7 +15,7 @@ use axum::body::Body;
 use axum::http::{HeaderMap, Request};
 use bytes::Bytes;
 use ferrobase::file_settings::FileSettings;
-use ferrobase::thumbs_http::{THUMB_WAIT, THUMB_WAITING};
+use ferrobase::thumbs_http::{THUMB_COPIES, THUMB_WAIT, THUMB_WAITING};
 use ferrobase_data::test_id;
 use ferrobase_s3::S3Limits;
 use ferrobase_testlog::Capturing;
@@ -493,6 +493,38 @@ async fn a_stalled_source_copy_holds_no_decode_permit() {
         assert_eq!(status, 200, "{tag}: {}", json_of(&body));
     }
     assert_eq!(scene.work.decodes(), 3);
+}
+
+/// At most `THUMB_COPIES` source copies run at one time (the temp disk is bounded): with four copies held at the S3
+/// server, a fifth request waits for a copy permit and sends no GET.
+#[tokio::test]
+async fn at_most_four_source_copies() {
+    let server = s3_server().await;
+    let scene = Scene::start_s3(FileSettings::default(), &server, false, S3Limits::default()).await;
+    let (a_id, a) = scene.member().await;
+    let mut ids = Vec::new();
+    for width in [1000, 1001, 1002, 1003, 1004] {
+        let (id, _) = upload_attached(&scene, &a_id, &a, "pic", "wide.png", "image/png", &png_bytes(width, 500)).await;
+        ids.push(id);
+    }
+    assert_eq!(THUMB_COPIES, 4);
+    let holds: Vec<_> = (0..THUMB_COPIES).map(|_| server.hold("GET")).collect();
+    let mut copy_waits = scene.work.copy_waits();
+    let mut flight = Flight::new();
+    for (id, hold) in ids.iter().zip(&holds) {
+        flight.start(&scene, "copy", &a, id, "200x200");
+        flight.until("a held copy of a source", hold.reached()).await;
+    }
+    flight.start(&scene, "fifth", &a, &ids[4], "200x200");
+    flight.until("the wait of the fifth request for a copy permit", copy_waits.wait_for(|count| *count >= 1)).await.unwrap();
+    assert_eq!(server.count("GET"), THUMB_COPIES, "the fifth request sent a GET");
+
+    drop(holds);
+    for _ in 0..=THUMB_COPIES {
+        let (tag, (status, _, body)) = flight.answer().await;
+        assert_eq!(status, 200, "{tag}: {}", json_of(&body));
+    }
+    assert_eq!(scene.work.decodes(), THUMB_COPIES + 1);
 }
 
 /// The store of the WebP runs while the request still counts in `THUMB_WAITING`: no encoded thumbnail is held outside
