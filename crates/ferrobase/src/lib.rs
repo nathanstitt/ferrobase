@@ -6,6 +6,9 @@
 mod app;
 pub mod auth_command;
 mod backend;
+pub mod backup_command;
+pub mod backup_service;
+pub mod backup_settings;
 pub mod build_command;
 pub mod build_native_command;
 pub mod config_command;
@@ -163,6 +166,8 @@ pub struct Settings {
     pub mail: mail_settings::MailSettings,
     /// The log database and Sentry (`log.*`); `dev` and `test-server` keep the default.
     pub log: log_settings::LogSettings,
+    /// The backups (`backup.*`). The `Default` takes no data directory, so its `dir` is empty; `serve` always resolves.
+    pub backup: backup_settings::BackupSettings,
     /// The delivery of log lines that `serve` starts with; `None` for each other start. Its layer is on the subscriber
     /// from the first step of `main`, with its filter off until the start opens the log database.
     pub delivery: Option<ferrobase_log::layer::Delivery>,
@@ -628,7 +633,17 @@ fn needs_fields_module(error: &anyhow::Error) -> bool {
 /// Takes an exclusive lock on `<data>/lock`, so that a second server cannot run on the same data
 /// directory: two writers would make two change feeds of one database, and the second start would
 /// clear the web files of the first. The OS drops the lock when the process ends, also on a crash.
+///
+/// It also refuses a data directory whose restore was cut in the middle of its switch (the marker of
+/// [`ferrobase_data::restore_marker`]), so that the message comes before any other work of the command. This is a second
+/// check: the gate that no command can skip is `Database::open`, which refuses the same marker. Only the restore command
+/// itself goes past this one (`lock_data_dir_checked(data, false)`).
 pub(crate) fn lock_data_dir(data: &Path) -> anyhow::Result<std::fs::File> {
+    lock_data_dir_checked(data, true)
+}
+
+/// [`lock_data_dir`], with the check of the marker of a cut restore as a choice.
+pub(crate) fn lock_data_dir_checked(data: &Path, refuse_cut_restore: bool) -> anyhow::Result<std::fs::File> {
     std::fs::create_dir_all(data).with_context(|| format!("cannot create the data directory {}", data.display()))?;
     let path = data.join("lock");
     let file = std::fs::OpenOptions::new()
@@ -638,12 +653,25 @@ pub(crate) fn lock_data_dir(data: &Path) -> anyhow::Result<std::fs::File> {
         .open(&path)
         .with_context(|| format!("cannot open {}", path.display()))?;
     match file.try_lock() {
-        Ok(()) => Ok(file),
+        Ok(()) => {}
         Err(std::fs::TryLockError::WouldBlock) => {
             bail!("the data directory {} is in use by another ferrobase server (it holds {})", data.display(), path.display())
         }
-        Err(std::fs::TryLockError::Error(error)) => Err(anyhow::Error::new(error).context(format!("cannot lock {}", path.display()))),
+        Err(std::fs::TryLockError::Error(error)) => {
+            return Err(anyhow::Error::new(error).context(format!("cannot lock {}", path.display())));
+        }
     }
+    // After the lock: a restore that runs holds it, and its marker is then not a fault.
+    if let Some(cut) = ferrobase_data::restore_marker::cut_restore(data).filter(|_| refuse_cut_restore) {
+        bail!(
+            "a restore of the data directory {} was cut in the middle of its switch, so its database may be missing or old: run \
+             `{}` again to finish it (the marker is {})",
+            data.display(),
+            cut.rerun_command(),
+            data.join(ferrobase_data::restore_marker::RESTORE_MARKER).display()
+        );
+    }
+    Ok(file)
 }
 
 /// A build output, verified and loaded: the web files to serve, the build id, and the server bundle.
@@ -929,6 +957,7 @@ where
         auth,
         files,
         mailer,
+        backup,
         control,
     } = tokio::select! {
         started = start => started?,
@@ -1091,7 +1120,11 @@ where
     // runs and removes the mark of an open database. The runner stops first, so that it claims no job; a run that it
     // cuts stays `running` and the next start recovers it (spec 11.5). The control socket goes first: a clean exit
     // removes its file, and no CLI command reaches a server that stops. The trim ends before it, as in `dev`: no sweep
-    // runs when the database closes.
+    // runs when the database closes. The backup schedule ends before both: its cancel flag stops a copy within one step,
+    // and a set that was cut has no seal.
+    if let Some(backup) = backup {
+        backup.end().await;
+    }
     trim.end().await;
     control.stop().await;
     if tokio::time::timeout(backend::STOP_LIMIT, hub.close_all(ferrobase_sync::server::CLOSE_GOING_AWAY, "the server stops")).await.is_err()
@@ -1174,6 +1207,9 @@ struct Started {
     files: Arc<ferrobase_data::files::Files>,
     /// The mail service (capture file or SMTP sender): kept for the stop in order, after the mail queue of auth.
     mailer: Arc<mail_service::MailService>,
+    /// The task of the backup schedule; it ends first at the stop. The service itself is held by the ops of the control
+    /// socket (the auth service), so a `backup.now` of the CLI reaches it.
+    backup: Option<backup_service::BackupGuard>,
     /// The control socket (1c spec 26.2): the CLI changes users and settings through it while the server runs.
     control: backend::Control,
 }
@@ -1268,6 +1304,11 @@ async fn start(
         None => serve_settings::layers(data, Some(app_dir), prebuilt, &settings.auth)?,
     };
     let auth_inputs = auth_start(data, layers, &registry, auth_timer, &mut settings.sync.allowed_origins)?;
+    // A bad backup key, or an S3 target with a schedule and no key, stops the start before the long steps. `test-server`
+    // has no backup service.
+    if settings.harness.is_none() {
+        settings.backup.start_key(auth_inputs.env())?;
+    }
     // After `secure_data_dir` (in `check_data_dir`: the file gets its mode from the umask 077 and a private `db/`), and
     // synchronous, as the migrations: the start holds the lock. Each line from here on is in the log database; the lines
     // above are on stderr only. Declared after `lock`, so it drops first: the writer ends before the lock is released.
@@ -1362,12 +1403,24 @@ async fn start(
     // The migrations and the sweeps of files block this worker on purpose: a signal is seen only after them, so the lock of
     // the data directory (held by this future) is never let go while a step still writes. `spawn_blocking` would let a
     // signal drop the lock while its thread still migrates.
+    // `serve` makes the set before a pending migration; `test-server` (a harness) makes none.
+    let pre_migration = settings
+        .harness
+        .is_none()
+        .then(|| backend::PreMigration { root: data.join("backups").join("pre-migration"), keep: backend::PRE_MIGRATION_KEEP });
     let backend::Backend { hub, database, pool, jobs, cron, schema_version: version, ledger, seq, auth, files, mail: mailer } =
-        backend::finish_backend(opened, &inputs, &auth_inputs, &settings.files, &settings.mail).map_err(StartFailure::into_error)?;
+        backend::finish_backend(opened, &inputs, &auth_inputs, &settings.files, &settings.mail, pre_migration.as_ref())
+            .map_err(StartFailure::into_error)?;
     if settings.files.s3_keys_unused {
         tracing::warn!(
             event = "files_s3_keys_unused",
             "files_s3_keys_unused: a files.s3.* key is set and files.store is local; the key has no effect"
+        );
+    }
+    if settings.backup.s3_keys_unused {
+        tracing::warn!(
+            event = "backup_s3_keys_unused",
+            "backup_s3_keys_unused: a backup.s3.* key is set and backup.target is local; the key has no effect"
         );
     }
     // Synchronous, as the steps above: the start holds the lock of the data directory.
@@ -1379,6 +1432,26 @@ async fn start(
     }
     // The control socket (1c spec 26.2), under the lock and before the HTTP listener: the CLI changes users and settings
     // through it while the server runs.
+    // The ops of the backup service are set before the socket starts: the set of ops is fixed at the start. `dev` and
+    // `test-server` have no backup service.
+    let backup = match settings.harness.is_none() {
+        true => {
+            let service = backup_service::BackupService::open(
+                &settings.backup,
+                data,
+                database.clone(),
+                files.clone(),
+                &auth,
+                auth_inputs.env(),
+                Some(version.clone()),
+            )?;
+            if !auth.set_extra_ops(Arc::new(backup_service::BackupOps(service.clone()))) {
+                bail!("the control ops of the backups could not be set: another part of the server holds the hook of the extra ops");
+            }
+            Some(backup_service::start_schedule(&service, database.clock()))
+        }
+        false => None,
+    };
     let control = backend::start_control(auth.clone(), data).await?;
 
     let site = Arc::new(static_files::Site::new(site));
@@ -1414,6 +1487,7 @@ async fn start(
         auth,
         files,
         mailer,
+        backup,
         control,
     })
 }
@@ -1508,6 +1582,27 @@ fn ota_reserved(native: &NativeServe, service: &ota::OtaService) -> bool {
 
 #[cfg(test)]
 mod tests {
+    /// A restore that was cut in its switch leaves its marker, and the lock refuses until a restore finishes it.
+    #[test]
+    fn a_cut_restore_stops_every_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        super::lock_data_dir(&data).expect("a data directory with no marker is locked");
+        std::fs::create_dir_all(data.join("restore")).unwrap();
+        let marker = data.join(ferrobase_data::restore_marker::RESTORE_MARKER);
+        std::fs::write(&marker, ferrobase_data::restore_marker::CutRestore::render("20251214T030000Z-manual-00000000", true, true))
+            .unwrap();
+        let error = super::lock_data_dir(&data).unwrap_err().to_string();
+        assert!(
+            error.contains("20251214T030000Z-manual-00000000") && error.contains("--replace") && error.contains("--from pre-migration"),
+            "{error}"
+        );
+        // The restore itself goes past it.
+        super::lock_data_dir_checked(&data, false).expect("the restore command takes the lock");
+        std::fs::remove_file(&marker).unwrap();
+        super::lock_data_dir(&data).expect("a finished restore lets the start go");
+    }
+
     /// The native parts (SQLite with the preupdate hook, QuickJS, Rolldown) must build and run on each target.
     #[test]
     fn native_dependencies_work() {

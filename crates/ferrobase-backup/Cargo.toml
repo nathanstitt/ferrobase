@@ -1,0 +1,41 @@
+[package]
+name = "ferrobase-backup"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "Backups of a deployment: the backup key and the encrypted file format."
+
+[features]
+# Later tasks of part 1e-6 fill it (test hooks and helpers). It exists now so that the feature lists name it.
+test-support = ["ferrobase-s3/test-support"]
+
+[dependencies]
+aead-stream.workspace = true
+chacha20poly1305.workspace = true
+hmac.workspace = true
+sha2.workspace = true
+subtle.workspace = true
+zeroize.workspace = true
+getrandom.workspace = true
+data-encoding.workspace = true
+thiserror.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+nix = { version = "=0.30.1", default-features = false, features = ["fs", "user"] }
+ferrobase-data = { path = "../ferrobase-data" }
+ferrobase-s3 = { path = "../ferrobase-s3" }
+
+[dev-dependencies]
+tempfile.workspace = true
+bytes.workspace = true
+ferrobase-s3 = { path = "../ferrobase-s3", features = ["test-support"] }
+ferrobase-testlog = { path = "../ferrobase-testlog" }
+ferrobase-data = { path = "../ferrobase-data", features = ["test-support"] }
+
+[lints]
+workspace = true

@@ -129,6 +129,7 @@ impl Driver {
             // The context of the test thread: the events of the turns of the call go to its capture.
             trace: ferrobase_js::TraceContext::capture(),
             clock: None,
+            permits: None,
         }
     }
 
@@ -136,6 +137,14 @@ impl Driver {
     pub fn begin(&mut self, thread: &RuntimeThread, id: u64, target: CallTarget) {
         let deadline = self.far();
         self.begin_with(thread, id, None, target, NO_INPUT, deadline);
+    }
+
+    /// Begins the top-level call `id` of `target` with the in-flight permits `permits` (`CallStart::permits`).
+    pub fn begin_with_permits(&mut self, thread: &RuntimeThread, id: u64, target: CallTarget, permits: Arc<tokio::sync::Semaphore>) {
+        let deadline = self.far();
+        let mut call = self.call(id, None, target, NO_INPUT, deadline);
+        call.permits = Some(permits);
+        assert!(thread.begin(call).is_ok(), "the thread ended before the begin of call {id}");
     }
 
     /// Begins a call.

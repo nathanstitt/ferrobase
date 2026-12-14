@@ -856,6 +856,22 @@ fn the_readme_has_a_logs_section() {
     }
 }
 
+/// The part "Backups" of README.md has a row for each key and names the key, the commands and the kinds of a set.
+#[test]
+fn the_readme_has_a_backups_section() {
+    let readme = std::fs::read_to_string(Path::new(ROOT).join("README.md")).unwrap();
+    let (_, after) = readme.split_once("\n## Backups\n").expect("README.md has a section \"Backups\"");
+    let section = after.split("\n## ").next().unwrap_or(after);
+    for needle in ["FERROBASE_BACKUP_KEY", "FERROBASE_BACKUP_S3_SECRET_ACCESS_KEY", "backup restore", "backup new-key", "pre-migration"] {
+        assert!(section.contains(needle), "the section \"Backups\" does not name {needle}");
+    }
+    assert!(!ferrobase::backup_settings::BackupSettings::KEYS.is_empty());
+    for key in ferrobase::backup_settings::BackupSettings::KEYS {
+        let row = section.lines().find(|line| line.starts_with('|') && line.contains(&format!("`{}`", key.key)));
+        assert!(row.is_some(), "the section \"Backups\" has no table row for {}", key.key);
+    }
+}
+
 /// The part "Email" of README.md names the keys, the secret, the templates, the calls of server code and its limits.
 #[test]
 fn the_readme_has_an_email_section() {

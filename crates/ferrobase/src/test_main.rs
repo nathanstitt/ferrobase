@@ -102,6 +102,13 @@ async fn run(command: Command) -> anyhow::Result<u8> {
         sync,
         auth: ferrobase::AuthStart { flags, set, ..Default::default() },
         allow_acl: false,
+        // The test binary does not resolve the keys `backup.*`: it names the default directory itself.
+        backup: ferrobase::backup_settings::BackupSettings {
+            target: ferrobase::backup_settings::BackupTargetChoice::Local {
+                dir: ferrobase::backup_settings::BackupSettings::default_dir(&data),
+            },
+            ..Default::default()
+        },
         registry: Some(registry()?),
         ..ferrobase::Settings::default()
     };

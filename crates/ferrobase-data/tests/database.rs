@@ -2195,3 +2195,46 @@ fn an_update_of_a_row_is_not_checked_again() {
     db.write(&alice(), vec![Op::Delete { collection: notes(), id: "legacy".into() }]).unwrap();
     assert!(db.query(&alice(), &notes(), None).unwrap().rows.is_empty());
 }
+
+/// The backup owner id (ruling 1 of the final review of 1e-6): made once, kept by a new database id, replaced only by
+/// its own call (a restore).
+#[test]
+fn the_backup_owner_id_outlives_a_new_database_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_dir = dir.path().join("db");
+    let db = Database::open(&db_dir, schema(), Options::default()).unwrap();
+    assert_eq!(db.backup_owner_id().unwrap(), None, "a new database has no backup owner id");
+    let made = db.with_writer(|conn| ferrobase_data::ensure_backup_owner_id(conn).unwrap()).unwrap();
+    assert_eq!(made.len(), 32);
+    assert!(made.bytes().all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase()), "{made}");
+    assert_eq!(db.backup_owner_id().unwrap().as_deref(), Some(made.as_str()));
+    let again = db.with_writer(|conn| ferrobase_data::ensure_backup_owner_id(conn).unwrap()).unwrap();
+    assert_eq!(again, made, "a second call keeps the id");
+    let database_id = db.database_id().unwrap();
+    db.with_writer(|conn| ferrobase_data::replace_database_id(conn).unwrap()).unwrap();
+    assert_ne!(db.database_id().unwrap(), database_id);
+    assert_eq!(db.backup_owner_id().unwrap().as_deref(), Some(made.as_str()), "a new database id keeps the backup owner id");
+    let replaced = db.with_writer(|conn| ferrobase_data::replace_backup_owner_id(conn).unwrap()).unwrap();
+    assert_ne!(replaced, made);
+    assert_eq!(db.backup_owner_id().unwrap(), Some(replaced));
+}
+
+#[test]
+fn open_refuses_a_data_directory_with_a_cut_restore_and_makes_no_file() {
+    use ferrobase_data::restore_marker::{CutRestore, RESTORE_MARKER};
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    std::fs::create_dir_all(data.join("restore")).unwrap();
+    std::fs::write(data.join(RESTORE_MARKER), CutRestore::render("20251214T030000Z-manual-00000000", true, true)).unwrap();
+    let db_dir = data.join("db");
+    let error = Database::open(&db_dir, schema(), Options::default()).err().expect("the open must fail");
+    assert!(
+        matches!(&error, ferrobase_data::OpenError::RestoreCut { set, replace: true, pre_migration: true } if set == "20251214T030000Z-manual-00000000"),
+        "{error:?}"
+    );
+    assert!(error.to_string().contains("--replace"), "{error}");
+    assert!(!db_dir.exists(), "the refused open made the database directory");
+    // Without the marker it opens.
+    std::fs::remove_file(data.join(RESTORE_MARKER)).unwrap();
+    Database::open(&db_dir, schema(), Options::default()).unwrap();
+}

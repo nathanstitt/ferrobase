@@ -10,7 +10,7 @@ use std::pin::Pin;
 
 use serde_json::{Value, json};
 
-use crate::side::{SideContext, error_message, unavailable_here};
+use crate::side::{SideContext, Taken, error_message, unavailable_here};
 
 /// The longest address (`to`, `replyTo`) in bytes.
 const MAX_ADDRESS_BYTES: usize = 254;
@@ -186,12 +186,12 @@ fn sent_answer(sent: &AppMailSent) -> String {
 }
 
 /// Checks the request `text` of `mail.send` and gives the work that answers it, or the answer of a refusal.
-pub(crate) fn prepare(text: &str, context: &SideContext) -> Result<Work, String> {
+pub(crate) fn prepare(text: &str, context: &SideContext, taken: Taken) -> Result<Work, String> {
     let Some(mail) = context.mail.clone() else { return Err(unavailable()) };
     let request = read(text)?;
-    // A call has as many sends in flight as it has fetches (the same permits); a send waits on the network, so one past
+    // A call has as many sends in flight as it has fetches (the same permits, taken when the JS made the request); a send waits on the network, so one past
     // the cap is refused at once, and the parsed request is not parked in Rust outside the memory limit of the call.
-    let permit = context.fetches.clone().try_acquire_owned().map_err(|_| {
+    let permit = taken.ok_or_else(|| {
         error_message("limit_exceeded", "a call has too many mails or fetches in flight: wait for one to end before the next mail")
     })?;
     Ok(Box::pin(async move {

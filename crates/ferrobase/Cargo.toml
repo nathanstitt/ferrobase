@@ -62,6 +62,8 @@ ferrobase-migrate = { path = "../ferrobase-migrate" }
 ferrobase-auth = { path = "../ferrobase-auth" }
 # The default templates of the mail of auth, in `AuthParts`.
 ferrobase-mail = { path = "../ferrobase-mail" }
+# The backup key and its env name (`backup_settings`).
+ferrobase-backup = { path = "../ferrobase-backup" }
 # The checks of the keys `files.s3.*` (`S3Config`).
 ferrobase-s3 = { path = "../ferrobase-s3" }
 # `thumbs_http`: the size of a thumbnail, the source formats and the decode.

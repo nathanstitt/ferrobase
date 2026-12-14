@@ -313,3 +313,20 @@ fn l16_ignored_env_names_pass_and_other_names_of_the_section_stop() {
     let other = Layers { env: env(&[("FERROBASE_PROBE_NUMBX", "1")], &[]), ..Layers::default() };
     assert!(other.check(&registry).is_err());
 }
+
+/// One exact env name of a section is allowed (1e-6 ruling 3); a name that only starts with it still stops.
+#[test]
+fn an_allowed_env_name_is_not_refused() {
+    let mut registry = Registry::new(test_keys()).unwrap();
+    let layers = Layers { env: env(&[("FERROBASE_PROBE_KEY", "mk-allowed")], &[]), ..Layers::default() };
+    assert!(layers.check(&registry).is_err(), "the twin: without the allowance the name stops");
+    registry.allow_env_name("FERROBASE_PROBE_KEY");
+    assert!(registry.is_allowed_env_name("FERROBASE_PROBE_KEY"));
+    layers.check(&registry).unwrap();
+    let file_layers = Layers { env: env(&[], &[("FERROBASE_PROBE_KEY", "mk-allowed")]), ..Layers::default() };
+    file_layers.check(&registry).unwrap();
+    assert!(!registry.is_allowed_env_name("FERROBASE_PROBE_KEYS"));
+    let longer = Layers { env: env(&[("FERROBASE_PROBE_KEYS", "mk-allowed")], &[]), ..Layers::default() };
+    let error = longer.check(&registry).expect_err("the longer name still stops").to_string();
+    assert!(error.contains("FERROBASE_PROBE_KEYS") && !error.contains("mk-allowed"), "{error}");
+}

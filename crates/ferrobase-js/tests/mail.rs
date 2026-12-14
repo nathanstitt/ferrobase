@@ -12,7 +12,6 @@ mod support;
 mod data_support;
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use ferrobase_data::{Database, Durability, Options, PackageName, Schema};
@@ -20,6 +19,7 @@ use ferrobase_js::mail::{AppMail, AppMailContent, AppMailFuture, AppMailRefusal,
 use ferrobase_js::{Pool, PoolError, PoolSettings};
 use serde_json::{Value, json};
 use support::{HANG_GUARD, TestTimer, bundle};
+use tokio::sync::watch;
 
 const SCHEMA: &str = r#"{
     "formatVersion": 6,
@@ -39,19 +39,34 @@ fn schema() -> Schema {
 }
 
 /// A mail service that keeps each request and answers from a queue of results.
-#[derive(Default)]
 struct RecordingMail {
     requests: Mutex<Vec<AppMailRequest>>,
     answers: Mutex<VecDeque<Result<AppMailSent, AppMailRefusal>>>,
-    /// While true, a send never ends (its call ends first and drops it).
-    hold: AtomicBool,
+    /// The number of sends that reached the service. A send reaches it when the call polls the work of `mail.send`, which
+    /// can be after the call has had the answer of a later send, so a test waits on this count and never reads `requests`
+    /// at the moment an answer comes.
+    arrivals: watch::Sender<usize>,
+    /// While false, a send does not end until the test opens the gate.
+    gate: watch::Sender<bool>,
+}
+
+impl Default for RecordingMail {
+    fn default() -> Self {
+        Self { requests: Mutex::default(), answers: Mutex::default(), arrivals: watch::channel(0).0, gate: watch::channel(true).0 }
+    }
 }
 
 impl AppMail for RecordingMail {
     fn send(&self, request: AppMailRequest) -> AppMailFuture {
         self.requests.lock().unwrap_or_else(PoisonError::into_inner).push(request);
-        if self.hold.load(Ordering::SeqCst) {
-            return Box::pin(std::future::pending());
+        self.arrivals.send_modify(|count| *count += 1);
+        let mut gate = self.gate.subscribe();
+        if !*gate.borrow() {
+            return Box::pin(async move {
+                // The sender lives as long as the service, which outlives each call.
+                let _ = gate.wait_for(|open| *open).await;
+                Ok(AppMailSent { transport: "smtp", code: Some(250) })
+            });
         }
         let answer = self
             .answers
@@ -66,6 +81,23 @@ impl AppMail for RecordingMail {
 impl RecordingMail {
     fn recorded(&self) -> Vec<AppMailRequest> {
         self.requests.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    fn hold(&self) {
+        self.gate.send_replace(false);
+    }
+
+    fn release(&self) {
+        self.gate.send_replace(true);
+    }
+
+    /// Waits until `count` sends have reached the service (an event, not a time).
+    async fn arrived(&self, count: usize) {
+        let mut arrivals = self.arrivals.subscribe();
+        match tokio::time::timeout(HANG_GUARD, arrivals.wait_for(|arrived| *arrived >= count)).await {
+            Ok(_) => {}
+            Err(_) => panic!("{count} sends did not reach the service in {HANG_GUARD:?}"),
+        }
     }
 }
 
@@ -370,15 +402,24 @@ async fn sends_in_flight_are_capped_in_one_call() {
         jobs.define('j', async () => {
             const held = []
             for (let i = 0; i < 8; i++) held.push(mail.send(options))
-            try { await mail.send(options); return 'sent' } catch (error) { return `${error.code}` }
+            let code
+            try { await mail.send(options); code = 'sent' } catch (error) { code = `${error.code}` }
+            // The call stays open until the held sends end: the end of a call drops the sends that did not start.
+            await Promise.all(held)
+            return code
         })
         jobs.define('twin', async () => { await mail.send(options); return 'sent' })
         ",
     );
-    server.mail.hold.store(true, Ordering::SeqCst);
-    assert_eq!(server.json("j", "{}").await, json!("limit_exceeded"));
+    server.mail.hold();
+    let released = async {
+        server.mail.arrived(8).await;
+        assert_eq!(server.mail.recorded().len(), 8, "the eight held sends reached the service");
+        server.mail.release();
+    };
+    let (answer, ()) = tokio::join!(server.json("j", "{}"), released);
+    assert_eq!(answer, json!("limit_exceeded"));
     assert_eq!(server.mail.recorded().len(), 8, "the ninth never reached the service");
     // The twin: with nothing held, the permits of the ended call are free and a send works.
-    server.mail.hold.store(false, Ordering::SeqCst);
     assert_eq!(server.json("twin", "{}").await, json!("sent"));
 }

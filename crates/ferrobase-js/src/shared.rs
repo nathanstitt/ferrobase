@@ -16,9 +16,7 @@ use ferrobase_data::{Origin, WriteClaim};
 use crate::RouteChannels;
 use crate::pool::{Generation, Shared, same_table};
 use crate::primitives::{CallScope, JobRun, Outside, is_primitive, serve_outside};
-#[cfg(feature = "test-support")]
-use crate::side::SideKind;
-use crate::side::{Side, SideContext, StreamTable, refused_in_transaction, side_kind};
+use crate::side::{Side, SideContext, SideKind, StreamTable, Taken, refused_in_transaction, side_kind};
 use crate::{
     CallEnd, CallEvent, CallStart, CallTarget, EventSink, LoadError, RawRegistration, Registrations, RuntimeKind, RuntimeSettings,
     RuntimeThread, TimeoutOf, TraceContext,
@@ -1238,6 +1236,8 @@ impl Place {
             // The caller polls `run` in the span of the call (`ferrobase.after`, `ferrobase.job`).
             trace: TraceContext::capture(),
             clock: services.clock.clone(),
+            // The permits of the fetches, the sends and the files of the call: the thread takes them as the JS asks.
+            permits: Some(Arc::new(tokio::sync::Semaphore::new(self.shared.egress.per_call()))),
         };
         let begun = match self.thread.runtime().as_ref() {
             Some(runtime) => runtime.begin(start).is_ok(),
@@ -1397,6 +1397,15 @@ impl Place {
         if side_kind(&text) == Some(SideKind::BodyWrite) {
             self.shared.threads.track_write(call, request);
         }
+        // Taken here for each path below, so that a request that is refused or dropped gives its permit back. A request
+        // that took none belongs to a call that ended (its permits went with it): it is not served.
+        let mut taken: Taken = None;
+        if side_kind(&text).is_some_and(SideKind::takes_permit) {
+            match self.thread.runtime().as_ref().and_then(|runtime| runtime.take_permit(call, request)) {
+                Some(permit) => taken = permit,
+                None => return,
+            }
+        }
         match side_kind(&text) {
             #[cfg(feature = "test-support")]
             Some(SideKind::TestEcho) => self.serve(call, request, &text, bytes),
@@ -1408,7 +1417,7 @@ impl Place {
             // The call is over its memory limit and ends `OutOfMemory`: no side request of it starts.
             Some(_) if self.thread.runtime().as_ref().is_some_and(|runtime| runtime.call_over(call)) => {}
             Some(kind) if in_transaction && kind.waits_on_a_peer() => side.answer_now(request, refused_in_transaction(kind)),
-            Some(_) => side.start(request, &text, bytes, context),
+            Some(_) => side.start_taken(request, &text, bytes, context, taken),
             None => self.serve(call, request, &text, bytes),
         }
     }
@@ -1420,7 +1429,6 @@ impl Place {
             files: services.files,
             mail: services.mail,
             streams: StreamTable::default(),
-            fetches: Arc::new(tokio::sync::Semaphore::new(self.shared.egress.per_call())),
             egress: self.shared.egress.clone(),
             head: crate::route_call::HeadSlot::default(),
         }

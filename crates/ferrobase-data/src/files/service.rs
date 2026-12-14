@@ -208,6 +208,9 @@ pub struct Files {
     pending: Pending,
     /// Held for a whole sweep: one sweep at a time, so no sweep clears the mark that another needs.
     sweep_lock: tokio::sync::Mutex<()>,
+    /// The count of sweeps that had to wait for `sweep_lock` (`Files::sweep_waits`).
+    #[cfg(feature = "test-support")]
+    sweep_waits: tokio::sync::watch::Sender<u64>,
     key: Arc<dyn FileUrlKey>,
     limits: FileLimits,
     origin: String,
@@ -278,6 +281,8 @@ impl Files {
             temp_area,
             pending: Pending::default(),
             sweep_lock: tokio::sync::Mutex::new(()),
+            #[cfg(feature = "test-support")]
+            sweep_waits: tokio::sync::watch::Sender::new(0),
             key,
             limits,
             origin,
@@ -299,6 +304,12 @@ impl Files {
         &self.store
     }
 
+    /// Holds the sweep: no blob of the trash is deleted while the guard lives (1e-6 ruling 14). A sweep that starts
+    /// during the hold waits for it.
+    pub async fn hold_sweeps(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.sweep_lock.lock().await
+    }
+
     /// The local area of temp files (`<root>/tmp`), also with an S3 store.
     #[must_use]
     pub fn temp_area(&self) -> &LocalBlobs {
@@ -311,6 +322,14 @@ impl Files {
     #[must_use]
     pub fn mark_waits(&self) -> tokio::sync::watch::Receiver<u64> {
         self.pending.waits.subscribe()
+    }
+
+    /// The count of sweeps that had to wait for another sweep or for a hold of the sweeps ([`Files::hold_sweeps`]),
+    /// counted before the wait.
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn sweep_waits(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.sweep_waits.subscribe()
     }
 
     /// The service with `count` uploads at one time in the process (`files.uploads`). Call it before the service is shared.
@@ -448,7 +467,14 @@ impl Files {
     /// # Errors
     /// The database failed. A blob that cannot be deleted is logged and skipped; the next sweep tries it again.
     pub async fn sweep(&self) -> Result<usize, DbError> {
-        let _one_at_a_time = self.sweep_lock.lock().await;
+        let _one_at_a_time = match self.sweep_lock.try_lock() {
+            Ok(guard) => guard,
+            Err(_) => {
+                #[cfg(feature = "test-support")]
+                self.sweep_waits.send_modify(|count| *count += 1);
+                self.sweep_lock.lock().await
+            }
+        };
         let mut deleted = 0;
         // A skipped hash stays in the trash: the page grows by the skipped hashes, so the loop ends.
         let mut skipped: HashSet<String> = HashSet::new();

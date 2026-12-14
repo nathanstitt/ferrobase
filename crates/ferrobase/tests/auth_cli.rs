@@ -211,6 +211,26 @@ fn cli_lock_held_no_socket() {
     ok(&auth(data.path(), &["disable", "--user", "alice@example.test", "--json"], ""));
 }
 
+/// A data directory whose restore was cut in its switch has no database to trust: an auth command with no server must
+/// stop at the database open, name the set of the marker, and make no `db/`.
+#[test]
+fn cli_refuses_a_data_directory_with_a_cut_restore() {
+    use ferrobase_data::restore_marker::{CutRestore, RESTORE_MARKER};
+    let data = tempfile::tempdir().expect("data");
+    let set = "20251214T030000Z-manual-00000000";
+    std::fs::create_dir_all(data.path().join("restore")).expect("the restore directory");
+    std::fs::write(data.path().join(RESTORE_MARKER), CutRestore::render(set, true, false)).expect("the marker");
+    let output = auth(
+        data.path(),
+        &["create-user", "--email", "alice@example.test", "--role", "member", "--password-stdin", "--json"],
+        &format!("{PASSWORD}\n"),
+    );
+    assert_ne!(output.status.code(), Some(0), "the command must fail");
+    let text = format!("{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+    assert!(text.contains(set) && text.contains("--replace"), "{text}");
+    assert!(!data.path().join("db").exists(), "the refused command made the database directory");
+}
+
 /// Spec 26.3 (N7): `create-user` with the same values is success; other values are an error with no change.
 #[test]
 fn cli_create_user_is_idempotent() {

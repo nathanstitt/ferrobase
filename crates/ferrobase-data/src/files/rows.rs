@@ -372,15 +372,29 @@ fn store_set(conn: &Connection, identity: &str, now_ms: i64) -> Result<FilesAnsw
 }
 
 fn blob_page(conn: &Connection, after: Option<&str>, limit: usize) -> Result<FilesAnswer, DbError> {
-    let limit = i64::try_from(limit.min(BLOB_PAGE_MAX)).unwrap_or(i64::MAX);
-    let hashes = conn
-        .prepare_cached(
-            "SELECT hash FROM (SELECT hash FROM _files UNION SELECT thumb_hash FROM _file_thumbs WHERE thumb_hash IS NOT NULL) \
-             WHERE hash > ?1 ORDER BY hash LIMIT ?2",
-        )
-        .and_then(|mut statement| statement.query_map(rusqlite::params![after.unwrap_or(""), limit], |row| row.get(0))?.collect())
-        .map_err(|error| storage(&error))?;
+    let hashes = blob_page_on(conn, after, limit).map_err(|error| storage(&error))?;
     Ok(FilesAnswer::Hashes(hashes))
+}
+
+/// The query of `FilesOp::BlobPage` on a connection of the caller (a copy of the database, ruling 12 of 1e-6): the
+/// distinct hashes of `_files.hash` and `_file_thumbs.thumb_hash` above `after`, in order, at most `limit` (and
+/// [`BLOB_PAGE_MAX`]). It only reads.
+///
+/// # Errors
+/// `after` is not a hash, or SQLite failed.
+pub fn blob_page_on(conn: &Connection, after: Option<&str>, limit: usize) -> rusqlite::Result<Vec<String>> {
+    if let Some(after) = after
+        && check_hash(after).is_err()
+    {
+        let reason = std::io::Error::new(std::io::ErrorKind::InvalidInput, "a file hash is 64 lower-case hex characters");
+        return Err(rusqlite::Error::ToSqlConversionFailure(Box::new(reason)));
+    }
+    let limit = i64::try_from(limit.min(BLOB_PAGE_MAX)).unwrap_or(i64::MAX);
+    conn.prepare_cached(
+        "SELECT hash FROM (SELECT hash FROM _files UNION SELECT thumb_hash FROM _file_thumbs WHERE thumb_hash IS NOT NULL) \
+         WHERE hash > ?1 ORDER BY hash LIMIT ?2",
+    )
+    .and_then(|mut statement| statement.query_map(rusqlite::params![after.unwrap_or(""), limit], |row| row.get(0))?.collect())
 }
 
 fn has_blobs(conn: &Connection) -> Result<FilesAnswer, DbError> {

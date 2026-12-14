@@ -1178,6 +1178,7 @@ impl Engine {
         for id in ids {
             self.control.send(id, CallEvent::Ended(CallEnd::Recreated("panic")));
         }
+        self.control.drop_all_permits();
     }
 }
 

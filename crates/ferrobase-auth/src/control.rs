@@ -338,6 +338,36 @@ pub const OPS: &[&str] = &[
     "secret.list",
 ];
 
+/// The most bytes of the answer of an op of [`ExtraOps`] (as JSON text): a longer answer is an error, so a part of the
+/// server cannot make the socket write without a bound.
+pub const EXTRA_ANSWER_MAX: usize = 1 << 20;
+
+/// The future of an op of [`ExtraOps`].
+pub type ExtraFuture<'a> = std::pin::Pin<Box<dyn Future<Output = AuthResult<Value>> + Send + 'a>>;
+
+/// Ops of another part of the server (1e-6 ruling 21). The set of names is fixed when the hook is set. A request of
+/// such an op passes the same checks as each other op (the peer uid, the version, the size of the line) and has the actor
+/// of the socket. An op name of `names` must not be in [`OPS`] (the hook is refused then). The answer must hold no secret
+/// and is at most [`EXTRA_ANSWER_MAX`] bytes.
+pub trait ExtraOps: Send + Sync {
+    /// The op names of this hook.
+    fn names(&self) -> &'static [&'static str];
+    /// Runs the op `op` (one of `names`) with its arguments.
+    fn run<'a>(&'a self, actor: &'a Actor, op: &'a str, args: Value) -> ExtraFuture<'a>;
+}
+
+/// Runs an op of the hook of `auth`, when it names `op`.
+async fn run_extra(auth: &Auth, actor: &Actor, op: &str, args: Value) -> AuthResult<Value> {
+    let Some(extra) = auth.extra_ops().filter(|extra| extra.names().contains(&op)) else {
+        return Err(AuthError::new("unknown_op", 400, "this server has no such op"));
+    };
+    let answer = extra.run(actor, op, args).await?;
+    if answer.to_string().len() > EXTRA_ANSWER_MAX {
+        return Err(AuthError::new("too_large", 500, "the answer of the op is too large"));
+    }
+    Ok(answer)
+}
+
 /// How long the accept loop waits, after an accept error with no free descriptor and no reserve, before it tries the
 /// accept again (review 12, item 3), when no control connection closes first.
 pub const ACCEPT_RETRY: std::time::Duration = std::time::Duration::from_secs(1);
@@ -627,7 +657,7 @@ async fn run(auth: &Auth, actor: &Actor, request: ControlRequest) -> AuthResult<
             let secrets = auth.blocking(|auth| auth.secrets().list(auth)).await?;
             Ok(json!({"secrets": secrets}))
         }
-        _ => Err(AuthError::new("unknown_op", 400, "this server has no such op")),
+        _ => run_extra(auth, &actor, &op, given).await,
     }
 }
 

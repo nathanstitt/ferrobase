@@ -28,6 +28,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "aead-stream"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a901e5bcd15b4a9555a8f17a608d28ef92cf77bc4aa3b4a0c1a3fce1a9cc0bac"
+dependencies = [
+ "aead",
+]
+
+[[package]]
 name = "aes"
 version = "0.9.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1517,6 +1526,7 @@ dependencies = [
  "data-encoding",
  "ferrobase",
  "ferrobase-auth",
+ "ferrobase-backup",
  "ferrobase-build",
  "ferrobase-config",
  "ferrobase-data",
@@ -1607,6 +1617,32 @@ dependencies = [
  "tracing-subscriber",
  "unicode-normalization",
  "url",
+ "zeroize",
+]
+
+[[package]]
+name = "ferrobase-backup"
+version = "0.0.1"
+dependencies = [
+ "aead-stream",
+ "bytes",
+ "chacha20poly1305",
+ "data-encoding",
+ "ferrobase-data",
+ "ferrobase-s3",
+ "ferrobase-testlog",
+ "getrandom 0.4.3",
+ "hmac",
+ "nix 0.30.1",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2",
+ "subtle",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tracing",
  "zeroize",
 ]
 

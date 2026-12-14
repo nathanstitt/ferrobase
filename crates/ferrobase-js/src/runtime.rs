@@ -21,6 +21,7 @@ use crate::call::{Begun, CallEnd, CallEvent, CallStart, EventSink, RuntimeKind, 
 use crate::engine::{Engine, Fired};
 use crate::error::{Thrown, cut, escape_control};
 use crate::routes::MAX_ROUTE_PATH_BYTES;
+use crate::side::Taken;
 use crate::table::{
     MAX_ADDRESS_BYTES, MAX_CRON_SPEC_BYTES, MAX_JOB_NAME_BYTES, MAX_OPERATION_BYTES, MAX_POSITION_BYTES, MAX_REGISTRATIONS,
 };
@@ -238,12 +239,26 @@ struct ControlState {
     /// The calls whose bytes in Rust went over `answer_limit`: each ends `OutOfMemory`, and gets no more answers and
     /// sends no more requests.
     over: HashSet<u64>,
+    /// The in-flight permits of each call that has them (`CallStart::permits`).
+    call_permits: HashMap<u64, Arc<tokio::sync::Semaphore>>,
+    /// The permit that each request of a kind that takes one (`SideKind::takes_permit`) took when the JS made it; `None`
+    /// when the call had none left. The caller takes it when it serves the request (`take_permit`); each end of the call
+    /// drops what is left (`drop_permits`).
+    taken: HashMap<(u64, u64), Taken>,
     /// The gates of `__test.block`.
     #[cfg(feature = "test-support")]
     gates: HashMap<String, Receiver<()>>,
     /// The flags of `__test.flag`.
     #[cfg(feature = "test-support")]
     flags: HashSet<String>,
+}
+
+impl ControlState {
+    /// Drops the permits of the call `call`: its semaphore and the permits of the requests that the caller did not take.
+    fn drop_permits(&mut self, call: u64) {
+        self.call_permits.remove(&call);
+        self.taken.retain(|(of, _), _| *of != call);
+    }
 }
 
 impl Control {
@@ -320,6 +335,30 @@ impl Control {
         state.queued.remove(&call);
         state.requests.retain(|(of, _), _| *of != call);
         state.over.remove(&call);
+        state.drop_permits(call);
+    }
+
+    /// Takes the in-flight permit of the request `request` of the call `call` now, in the order of the JS. A call with no
+    /// permits (`CallStart::permits`) takes none.
+    fn hold_permit(&self, call: u64, request: u64) {
+        let mut state = self.state();
+        if let Some(permits) = state.call_permits.get(&call).cloned() {
+            state.taken.insert((call, request), permits.try_acquire_owned().ok());
+        }
+    }
+
+    /// What the request `request` of the call `call` took when the JS made it (`Some(None)`: the call had no permit
+    /// left). `None` when it took nothing: the call has no permits, or it ended and its permits went with it, so the
+    /// caller does not serve the request.
+    pub(crate) fn take_permit(&self, call: u64, request: u64) -> Option<Taken> {
+        self.state().taken.remove(&(call, request))
+    }
+
+    /// The permits that the calls hold: (calls with permits, requests that took one and are not served yet).
+    #[cfg(feature = "test-support")]
+    pub(crate) fn permit_entries(&self) -> (usize, usize) {
+        let state = self.state();
+        (state.call_permits.len(), state.taken.len())
     }
 
     /// The state. A panic of a thread that held the lock leaves it whole: each change is one statement.
@@ -353,21 +392,40 @@ impl Control {
     }
 
     /// Sends the end of the call `call`, and drops its channel. A caller that is gone gets nothing.
+    /// The permits of the call go with its end: a request of the call that the caller did not read yet is not served.
     pub(crate) fn end(&self, call: u64, end: CallEnd) {
-        if let Some(sender) = self.state().senders.remove(&call) {
+        let mut state = self.state();
+        state.drop_permits(call);
+        if let Some(sender) = state.senders.remove(&call) {
             sender.send(CallEvent::Ended(end));
         }
     }
 
-    /// Drops the channel of the call `call` with no end.
+    /// Drops the channel and the permits of the call `call` with no end.
     pub(crate) fn forget(&self, call: u64) {
-        self.state().senders.remove(&call);
+        let mut state = self.state();
+        state.senders.remove(&call);
+        state.drop_permits(call);
     }
 
     /// Drops the channel of each call.
     pub(crate) fn disconnect_all(&self) {
-        let senders = std::mem::take(&mut self.state().senders);
+        let mut state = self.state();
+        let senders = std::mem::take(&mut state.senders);
+        state.call_permits.clear();
+        let taken = std::mem::take(&mut state.taken);
+        drop(state);
         drop(senders);
+        drop(taken);
+    }
+
+    /// Drops the permits of each call (after a panic, when the channels stay).
+    pub(crate) fn drop_all_permits(&self) {
+        let mut state = self.state();
+        state.call_permits.clear();
+        let taken = std::mem::take(&mut state.taken);
+        drop(state);
+        drop(taken);
     }
 
     /// Sets the call whose JS runs now, and wakes each waker of `on_turn` when a turn starts.
@@ -605,9 +663,14 @@ impl RuntimeThread {
     ///
     /// The thread ended.
     pub fn begin(&self, call: CallStart) -> Result<(), ThreadGone> {
-        let CallStart { id, parent, target, input, origin: _, deadline, events, trace, clock } = call;
+        let CallStart { id, parent, target, input, origin: _, deadline, events, trace, clock, permits } = call;
         // The owner holds the channel, so that it disconnects when the thread is abandoned.
-        self.control.state().senders.insert(id, events);
+        let mut state = self.control.state();
+        state.senders.insert(id, events);
+        if let Some(permits) = permits {
+            state.call_permits.insert(id, permits);
+        }
+        drop(state);
         let sent = self.message(Message::Begin(Begun { id, parent, target, input, deadline, trace, clock }));
         if sent.is_err() {
             self.control.forget(id);
@@ -651,6 +714,26 @@ impl RuntimeThread {
     #[must_use]
     pub fn call_over(&self, call: u64) -> bool {
         self.control.is_over(call)
+    }
+
+    /// What the request `request` of the call `call` took when the JS made it (see `Control::take_permit`).
+    pub(crate) fn take_permit(&self, call: u64, request: u64) -> Option<Taken> {
+        self.control.take_permit(call, request)
+    }
+
+    /// What the request `request` of the call `call` took when the JS made it: `None` when it took nothing, `Some(None)`
+    /// when the call had no permit left, else the permit. The test drops the permit to model a send that ended.
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn take_permit_for_tests(&self, call: u64, request: u64) -> Option<Option<tokio::sync::OwnedSemaphorePermit>> {
+        self.control.take_permit(call, request)
+    }
+
+    /// The permits that the calls of this thread hold: (calls with permits, requests that took one and are not served).
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn permit_entries_for_tests(&self) -> (usize, usize) {
+        self.control.permit_entries()
     }
 
     /// Ends a call. When it waits: no JS of it runs after this. When it runs: the interrupt handler stops its JS.
@@ -1246,7 +1329,9 @@ impl State {
             return Err(native_error(function, "a primitive does not work while the entry module loads"));
         }
         let (call, request) = self.new_request(function)?;
-        let quiet = matches!(crate::side::side_kind(&text), Some(crate::side::SideKind::Timer | crate::side::SideKind::Cancel));
+        let kind = crate::side::side_kind(&text);
+        let quiet = matches!(kind, Some(crate::side::SideKind::Timer | crate::side::SideKind::Cancel));
+        let counted = kind.is_some_and(crate::side::SideKind::takes_permit);
         // The text counts against the memory limit of the call while Rust holds it (final review of 3a, item 3). Over
         // the limit it is dropped here, and the call ends `OutOfMemory`.
         if !self.control.queue_request(call, request, text, bytes) {
@@ -1255,6 +1340,11 @@ impl State {
         let (promise, resolve, reject) = ctx.promise()?;
         let open = Open { resolve: Persistent::save(ctx, resolve), reject: Persistent::save(ctx, reject), pair, quiet };
         self.requests.borrow_mut().insert((call, request), open);
+        // The cap of in-flight requests is the order of the JS calls, not the order in which the caller serves them. The
+        // request is open, so the turn sends it and its permit is used or dropped with it.
+        if counted {
+            self.control.hold_permit(call, request);
+        }
         Ok(promise)
     }
 

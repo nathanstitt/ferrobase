@@ -21,13 +21,14 @@ pub const SECRET_KEY: &str = "files.s3.secretAccessKey";
 /// store, which the files service holds, never keeps it alive.
 pub struct AuthS3Secret {
     auth: Weak<Auth>,
+    key: &'static str,
 }
 
 impl AuthS3Secret {
-    /// The secret of `auth`.
+    /// The secret `key` of `auth`: `SECRET_KEY` for the files store, `backup.s3.secretAccessKey` for the backups.
     #[must_use]
-    pub fn of(auth: &Arc<Auth>) -> Arc<AuthS3Secret> {
-        Arc::new(AuthS3Secret { auth: Arc::downgrade(auth) })
+    pub fn of(auth: &Arc<Auth>, key: &'static str) -> Arc<AuthS3Secret> {
+        Arc::new(AuthS3Secret { auth: Arc::downgrade(auth), key })
     }
 }
 
@@ -45,7 +46,7 @@ impl S3Secret for AuthS3Secret {
     fn secret(&self) -> Result<Option<Zeroizing<String>>, S3Error> {
         let Some(auth) = self.auth.upgrade() else { return Ok(None) };
         // The text of the error is not kept: it is no part of a message.
-        match auth.secrets().get(&auth, SECRET_KEY) {
+        match auth.secrets().get(&auth, self.key) {
             Ok(found) => Ok(found.map(|(secret, _)| secret)),
             Err(_) => Err(S3Error::NoCredentials),
         }
@@ -216,7 +217,7 @@ pub fn start_store(choice: &StoreChoice, database: &Arc<Database>, auth: &Arc<Au
 }
 
 fn new_s3(keys: &S3Keys, database: &Arc<Database>, auth: &Arc<Auth>) -> anyhow::Result<S3Blobs> {
-    S3Blobs::new(keys.config.clone(), AuthS3Secret::of(auth), database.clock())
+    S3Blobs::new(keys.config.clone(), AuthS3Secret::of(auth, SECRET_KEY), database.clock())
         .map_err(|error| anyhow!("the S3 store cannot be made: {error}"))
 }
 

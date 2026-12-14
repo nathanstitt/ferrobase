@@ -271,6 +271,9 @@ async fn handle(State(site): State<Arc<Site>>, request: Request<Body>) -> Respon
         }
         ["redirect", status] => {
             let to = query.iter().find(|(key, _)| key == "to").map(|(_, value)| value.clone()).unwrap_or_default();
+            // The upload ends before the redirect goes out: an answer that comes while the client still sends the body can
+            // end the connection under the request, which then fails with a network error instead of the redirect.
+            let _ = axum::body::to_bytes(body, usize::MAX).await;
             reply(status.parse().unwrap_or(302)).header("location", to).body(Body::empty()).unwrap()
         }
         ["chain", left] => match left.parse::<u32>().unwrap_or(0) {

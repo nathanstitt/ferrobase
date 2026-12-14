@@ -112,6 +112,12 @@ impl SideKind {
         }
     }
 
+    /// True for a kind that holds one of the in-flight permits of its call (8): the JS takes it when it makes the request,
+    /// so that the cap follows the order of the JS and not the order in which the caller serves the requests.
+    pub(crate) fn takes_permit(self) -> bool {
+        matches!(self, SideKind::Fetch | SideKind::MailSend | SideKind::FilesPut | SideKind::FilesGet)
+    }
+
     /// True for a kind that waits on the network or on a peer: the writer scope refuses it (ruling 34).
     pub(crate) fn waits_on_a_peer(self) -> bool {
         match self {
@@ -392,14 +398,17 @@ impl StreamTable {
     }
 }
 
+/// The in-flight permit that a request took when the JS made it (`Control::hold_permit`): `None` when the call had no
+/// permit left, and the request is refused. A request of a kind that takes none (`SideKind::takes_permit`) gets `None`
+/// and never reads it.
+pub(crate) type Taken = Option<tokio::sync::OwnedSemaphorePermit>;
+
 /// What a side request may use: the clock of the database (the clock itself, not the database or the pool: an attempt
 /// does not keep an `Arc` of the pool, whose drop joins the threads), the files service, the streams and the fetch count
 /// of the call.
 pub(crate) struct SideContext {
     pub(crate) clock: Option<Arc<dyn Clock>>,
     pub(crate) streams: StreamTable,
-    /// The permits of the fetches of this call (`EgressSettings::per_call`).
-    pub(crate) fetches: Arc<tokio::sync::Semaphore>,
     /// The HTTP client of the pool, and its limits.
     pub(crate) egress: Arc<Egress>,
     /// Where the `respond` of a route call puts the head of its answer.
@@ -459,17 +468,23 @@ fn id_field(text: &str, field: &str) -> Option<u64> {
 }
 
 impl Side {
+    /// Starts the request `request` with a kind that takes no in-flight permit (see `start_taken`); for the unit tests.
+    #[cfg(test)]
+    pub(crate) fn start(&mut self, request: u64, text: &str, bytes: Option<Bytes>, context: &SideContext) {
+        self.start_taken(request, text, bytes, context, None);
+    }
+
     /// Starts the side request `request` with the text `text` and the buffer `bytes`. Its answer comes from `next`.
     /// `timer` waits for the clock of the call; `cancel` ends the request with its handle, and is answered at once:
-    /// `{ "done": true }`; `body.read` and `body.write` serve the body streams of the call. Each other kind is refused
-    /// with `unavailable_here` until its task builds it.
-    pub(crate) fn start(&mut self, request: u64, text: &str, bytes: Option<Bytes>, context: &SideContext) {
+    /// `{ "done": true }`; `body.read` and `body.write` serve the body streams of the call. `taken` is the permit that
+    /// a request of a kind that takes one (`SideKind::takes_permit`) took when the JS made it; `None` refuses it.
+    pub(crate) fn start_taken(&mut self, request: u64, text: &str, bytes: Option<Bytes>, context: &SideContext, taken: Taken) {
         match side_kind(text) {
             Some(SideKind::Cancel) => self.cancel(request, text, context),
             Some(SideKind::Timer) => self.timer(request, text, context),
             Some(SideKind::BodyRead) => self.body_read(request, text, context),
             Some(SideKind::BodyWrite) => self.body_write(request, text, bytes, context),
-            Some(SideKind::Fetch) => self.fetch(request, text, bytes, context),
+            Some(SideKind::Fetch) => self.fetch(request, text, bytes, context, taken),
             Some(SideKind::BodyOutgoing) => {
                 let answer = match context.streams.new_outgoing() {
                     Some(stream) => format!(r#"{{"stream":{stream}}}"#),
@@ -484,9 +499,9 @@ impl Side {
                 self.answer_now(request, crate::route_call::respond(text, bytes, &context.streams, &context.head));
             }
             Some(kind @ (SideKind::FilesPut | SideKind::FilesGet | SideKind::FilesUrl | SideKind::FilesDelete)) => {
-                self.files(request, kind, text, bytes, context);
+                self.files(request, kind, text, bytes, context, taken);
             }
-            Some(SideKind::MailSend) => match crate::mail::prepare(text, context) {
+            Some(SideKind::MailSend) => match crate::mail::prepare(text, context, taken) {
                 Ok(work) => self.running.push(Box::pin(async move { (request, work.await, None) })),
                 Err(answer) => self.answer_now(request, answer),
             },
@@ -528,7 +543,7 @@ impl Side {
 
     /// `{ op: 'fetch', h, method, url, headers, body, redirect }` (see `fetch.rs`): the answer comes when the headers of
     /// the final response do. A `cancel` of `h` ends it as it ends a body read, and the end of the call drops it.
-    fn fetch(&mut self, request: u64, text: &str, bytes: Option<Bytes>, context: &SideContext) {
+    fn fetch(&mut self, request: u64, text: &str, bytes: Option<Bytes>, context: &SideContext, taken: Taken) {
         let (Some(h), Some(json)) = (id_field(text, "h"), request_json(text)) else {
             self.answer_now(request, unavailable_here("a fetch request has an integer h".to_string()));
             return;
@@ -536,7 +551,7 @@ impl Side {
         // A call has at most `per_call` fetches open (in flight, or with a body that is not at its end). The one past the
         // cap is refused at once: it must not wait for a permit that its own call holds.
         let prepared = fetch::Prepared::new(&json, bytes, &context.streams);
-        let permit = match prepared.and_then(|prepared| fetch::call_permit(&context.fetches).map(|permit| (prepared, permit))) {
+        let permit = match prepared.and_then(|prepared| fetch::call_permit(taken).map(|permit| (prepared, permit))) {
             Ok(both) => both,
             Err(failure) => {
                 self.answer_now(request, failure.answer());
@@ -560,8 +575,8 @@ impl Side {
 
     /// `{ op: 'files.<name>', h, ... }` (see `files.rs`): answered when the files service has done the work. With no files
     /// service attached it is `unavailable_here`.
-    fn files(&mut self, request: u64, kind: SideKind, text: &str, bytes: Option<Bytes>, context: &SideContext) {
-        match crate::files::prepare(kind, text, bytes, context) {
+    fn files(&mut self, request: u64, kind: SideKind, text: &str, bytes: Option<Bytes>, context: &SideContext, taken: Taken) {
+        match crate::files::prepare(kind, text, bytes, context, taken) {
             Ok(work) => self.running.push(Box::pin(async move { (request, work.await, None) })),
             Err(answer) => self.answer_now(request, answer),
         }
@@ -713,7 +728,6 @@ mod tests {
         SideContext {
             clock: None,
             streams: StreamTable::default(),
-            fetches: Arc::new(tokio::sync::Semaphore::new(8)),
             egress: Arc::new(Egress::new(&crate::EgressSettings::default()).unwrap()),
             head: crate::route_call::HeadSlot::default(),
             files: None,

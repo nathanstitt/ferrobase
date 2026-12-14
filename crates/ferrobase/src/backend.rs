@@ -4,7 +4,7 @@
 use std::{
     collections::BTreeSet,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, atomic::AtomicBool},
     time::Duration,
 };
 
@@ -14,6 +14,7 @@ use ferrobase_auth::{
     secrets::{EnvValues, KeySource, MasterKey},
     settings::AuthSettings,
 };
+use ferrobase_backup::{copy::SystemPacer, manifest::Kind, target::LocalTarget};
 use ferrobase_data::files::{Files, FilesOp};
 use ferrobase_data::{Commit, Database, Durability, HookTimer, Options, Schema, SystemTimer, WriterPanicked};
 use ferrobase_js::{Bundle, Cron, Jobs, Pool, PoolDataSteps, PoolSettings};
@@ -65,6 +66,11 @@ impl AuthInputs {
         timer: Arc<dyn Timer>,
     ) -> AuthInputs {
         AuthInputs { data: data.to_path_buf(), settings, env, secret_keys, first: std::sync::Mutex::new(Some(master)), timer }
+    }
+
+    /// The `FERROBASE_` values of the env and the `.env` file.
+    pub(crate) fn env(&self) -> &EnvValues {
+        &self.env
     }
 
     /// The master key and its source for a backend: the key of the start for the first, else the key as the data
@@ -390,6 +396,18 @@ fn shutdown_within(
     }
 }
 
+/// The set before a migration (ruling 11): `serve` gives it; `dev` and `test-server` give `None`.
+#[derive(Debug, Clone)]
+pub(crate) struct PreMigration {
+    /// `<data>/backups/pre-migration`.
+    pub(crate) root: PathBuf,
+    /// The sets that the prune keeps: 3.
+    pub(crate) keep: usize,
+}
+
+/// The sets that the prune keeps in `<data>/backups/pre-migration`.
+pub(crate) const PRE_MIGRATION_KEEP: usize = 3;
+
 /// Why a backend did not start, by what the database is now.
 pub(crate) enum StartFailure {
     /// Before the migrations were committed: the database is as it was.
@@ -453,7 +471,7 @@ pub(crate) fn start_backend_with(
     // server never sends a mail out of the machine.
     // `dev` always uses the local store (plan 1e-5, ruling 18): a dev run never needs a bucket, whatever the env holds.
     let files = FileSettings { store: StoreChoice::Local, s3_keys_unused: false, ..settings.files.clone() };
-    finish_backend(opened_backend, inputs, auth, &files, &MailSettings::default())
+    finish_backend(opened_backend, inputs, auth, &files, &MailSettings::default(), None)
 }
 
 /// A backend whose database is open and has not run its migrations ([`open_backend`]).
@@ -547,7 +565,7 @@ pub(crate) fn open_backend(
         options.clock = harness.clock.clone();
     }
     let db_dir = data.join("db");
-    std::fs::create_dir_all(&db_dir).with_context(|| format!("cannot create {}", db_dir.display())).map_err(StartFailure::Unchanged)?;
+    // `Database::open` makes the directory itself, after its refusal of a cut restore: no directory is made before it.
     let database = Database::open(&db_dir, inputs.app.schema.clone(), options)
         .with_context(|| format!("cannot open the database in {}", db_dir.display()))
         .map_err(StartFailure::Unchanged)?;
@@ -569,10 +587,11 @@ pub(crate) fn finish_backend(
     auth: &AuthInputs,
     file_settings: &FileSettings,
     mail_settings: &MailSettings,
+    pre_migration: Option<&PreMigration>,
 ) -> Result<Backend, StartFailure> {
     let OpenedBackend { hub, database, pool, db_dir, jobs, step_limit, user_changes } = opened;
     let steps = PoolDataSteps { pool: pool.clone(), limit: step_limit };
-    let started = after_open(inputs, &database, &db_dir, steps).and_then(|(schema_version, ledger, seq)| {
+    let started = after_open(inputs, &database, &db_dir, steps, pre_migration).and_then(|(schema_version, ledger, seq)| {
         hub.attach(database.clone(), schema_version.clone());
         pool.attach(database.clone());
         hub.attach_server_code(pool.clone());
@@ -674,6 +693,59 @@ fn open_auth(
     Ok(auth)
 }
 
+/// The database-only set before a pending migration (ruling 11), then the prune of the sets of this root. A new
+/// database (no migration applied yet) has nothing to keep, and a start with no pending migration needs no set.
+/// The target belongs to the backup owner id of this deployment (`claim_owner` of the set), which this step makes on the
+/// writer at the first set. A data step of the migrations that follow gives the database a new id and keeps the backup
+/// owner id, so the next start still owns this root; a restore gives a new backup owner id and moves `<data>/backups`
+/// away, so it gets a fresh root.
+///
+/// # Errors
+///
+/// The ledger cannot be read, or the set or the prune failed (`backup_failed`, with the code of the error): the start
+/// stops before any migration statement, and a set with no seal counts for nothing.
+fn pre_migration_set(conn: &rusqlite::Connection, migrations: &[PackageMigrations], pre: &PreMigration, now_ms: i64) -> anyhow::Result<()> {
+    let status = ferrobase_migrate::status(conn, migrations)?;
+    let pending = status.iter().any(|package| !package.pending.is_empty());
+    let applied = status.iter().any(|package| !package.applied.is_empty());
+    if !(pending && applied) {
+        return Ok(());
+    }
+    let make = || -> Result<(), ferrobase_backup::BackupError> {
+        // Static SQL with a bound value, on the writer under the lock of the data directory.
+        let owner = ferrobase_data::ensure_backup_owner_id(conn).map_err(|error| match error {
+            ferrobase_data::BackupOwnerError::Random(_) => ferrobase_backup::BackupError::Random,
+            _ => ferrobase_backup::BackupError::Sqlite(rusqlite::ffi::SQLITE_ERROR),
+        })?;
+        let target = LocalTarget::open(&pre.root)?;
+        let report = target.write_db_only_set_blocking(
+            conn,
+            &owner,
+            now_ms,
+            Kind::PreMigration,
+            env!("CARGO_PKG_VERSION"),
+            &AtomicBool::new(false),
+            &SystemPacer,
+        )?;
+        target.prune_blocking(pre.keep, Some(&report.set), &owner)?;
+        Ok(())
+    };
+    make().map_err(|error| {
+        anyhow::anyhow!(
+            "backup_failed: the set before the migrations failed; no migration ran (code {}); free disk space if the disk is full",
+            error.code()
+        )
+    })
+}
+
+/// Why the step on the writer before the shape check stopped.
+enum BeforeStart {
+    /// The set before the migrations failed; no migration ran.
+    Set(anyhow::Error),
+    /// A migration or a data step failed.
+    Migrate(anyhow::Error),
+}
+
 /// The steps of [`finish_backend`] on the database: migrate, make the private tables and the triggers of auth and set
 /// its guard (`ferrobase_auth::schema::install`, spec 5.2 and 5.5 of 1c), compare (with the auth triggers skipped), read
 /// the ledger, the schema version and the `seq`.
@@ -682,21 +754,37 @@ fn after_open(
     database: &Database,
     db_dir: &Path,
     mut steps: PoolDataSteps,
+    pre_migration: Option<&PreMigration>,
 ) -> Result<(String, Ledger, u64), StartFailure> {
     let app = &inputs.app;
     // No client is connected yet: `with_writer` runs these with change capture off. The migrations run in one
     // transaction: a failure leaves the database as it was. A data step writes with no `_seq` stamp, so a start that ran
     // one gives the database a new id in that same transaction: each client takes new snapshots (ruling 2).
     let migrations = inputs.migrations.clone();
-    database
-        .with_writer(move |conn| {
+    // Read before the closure (the closure runs on the writer, which cannot call back into the database): the clock of
+    // the database.
+    let pre_migration = pre_migration.map(|pre| (pre.clone(), database.now_ms()));
+    let stopped = database
+        .with_writer(move |conn| -> Result<(), BeforeStart> {
+            // A synchronous step on the writer, before the first statement of a migration and under the data-directory
+            // lock of this start (never `spawn_blocking`: a signal would drop the lock while a thread still writes).
+            if let Some((pre, now_ms)) = &pre_migration {
+                pre_migration_set(conn, &migrations, pre, *now_ms).map_err(BeforeStart::Set)?;
+            }
             // The database id changes inside the migration transaction when a data step ran (`ferrobase_migrate`).
-            up_with(conn, &migrations, &mut steps).map_err(anyhow::Error::from)
+            up_with(conn, &migrations, &mut steps).map(drop).map_err(|error| BeforeStart::Migrate(anyhow::Error::from(error)))
         })
         .context("the migrations did not run")
-        .map_err(StartFailure::Unchanged)?
-        .with_context(|| format!("the migrations of the database in {} failed", db_dir.display()))
         .map_err(StartFailure::Unchanged)?;
+    match stopped {
+        Ok(()) => {}
+        // No migration ran: the text of the set error says so, and no clause says that migrations failed.
+        Err(BeforeStart::Set(error)) => return Err(StartFailure::Unchanged(error)),
+        Err(BeforeStart::Migrate(error)) => {
+            let error = error.context(format!("the migrations of the database in {} failed", db_dir.display()));
+            return Err(StartFailure::Unchanged(error));
+        }
+    }
     // The private tables and the triggers of auth, made again when a rebuild of `users` dropped them (spec 5.2 of 1c),
     // and the guard of the writer and the readers (spec 5.5): before the shape check, which skips exactly these triggers.
     ferrobase_auth::schema::install(database).map_err(|error| StartFailure::After(anyhow::anyhow!(error.message)))?;

@@ -805,7 +805,9 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for HookRuns {
 fn the_writer_ends_a_hook_at_the_hook_limit_of_the_flag_on_a_held_timer() {
     use tracing_subscriber::layer::SubscriberExt;
     let app = example_with_looping_hook();
-    let data = tempfile::tempdir().unwrap();
+    // The server runs in this process, so it keeps the umask of the test, and its control socket refuses a data
+    // directory with a group bit (a tempdir under umask 002 has 775).
+    let data = tempfile::Builder::new().permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700)).tempdir().unwrap();
     let timer = std::sync::Arc::new(MovedTimer { base: std::time::Instant::now(), offset: std::sync::Mutex::new(Duration::ZERO) });
     let (runs, hook_ran) = std::sync::mpsc::channel();
     let dispatch = tracing::Dispatch::new(tracing_subscriber::registry().with(HookRuns(std::sync::Mutex::new(runs))));
@@ -823,6 +825,14 @@ fn the_writer_ends_a_hook_at_the_hook_limit_of_the_flag_on_a_held_timer() {
         server_code: settings_of(&["--hook-limit-ms", "20"]),
         auth: ferrobase::AuthStart { flags: vec![("http.publicUrl".to_string(), PUBLIC_URL.to_string())], ..Default::default() },
         test: ferrobase::TestSeams { timer: Some(timer.clone()), ..ferrobase::TestSeams::default() },
+        // `Settings::default` has no data directory to resolve, so its `backup.dir` is empty and `serve` refuses it (the
+        // start then ends before the ready line, and `url` is dropped).
+        backup: ferrobase::backup_settings::BackupSettings {
+            target: ferrobase::backup_settings::BackupTargetChoice::Local {
+                dir: ferrobase::backup_settings::BackupSettings::default_dir(data.path()),
+            },
+            ..Default::default()
+        },
         ..ferrobase::Settings::default()
     };
     let (app_dir, data_dir) = (app.path().to_path_buf(), data.path().to_path_buf());

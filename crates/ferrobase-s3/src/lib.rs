@@ -17,6 +17,6 @@ pub mod store;
 pub mod test_server;
 
 pub use client::http_client;
-pub use config::{S3Config, S3ConfigError};
+pub use config::{ObjectName, S3Config, S3ConfigError};
 pub use error::S3Error;
 pub use store::{PART_BYTES, S3Blobs, S3Limits, S3Secret};

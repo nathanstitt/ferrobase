@@ -146,7 +146,7 @@ const S3_PLAIN_KEYS: [&str; 7] = [
 ];
 
 /// A refusal with the key, the source and the rule, and no value.
-fn refusal(key: &str, source: &Source, rule: &str) -> anyhow::Error {
+pub(crate) fn refusal(key: &str, source: &Source, rule: &str) -> anyhow::Error {
     anyhow!("the setting {key} ({}): {rule}", source.describe(key))
 }
 
@@ -160,7 +160,7 @@ fn resolve_store(layers: &Layers, registry: &Registry) -> anyhow::Result<(StoreC
         Some((_, source)) => return Err(refusal("files.store", &source, "must be local or s3")),
     };
     let why = format!("when files.store is s3 ({})", source.describe("files.store"));
-    let keys = resolve_s3(layers, registry, &why, &source)?;
+    let keys = resolve_s3(layers, registry, &why)?;
     Ok((StoreChoice::S3(Box::new(keys)), false))
 }
 
@@ -170,23 +170,36 @@ fn resolve_store(layers: &Layers, registry: &Registry) -> anyhow::Result<(StoreC
 /// # Errors
 /// A key that is missing or that its rule refuses; the message names the key, its source and the rule, never a value.
 pub fn s3_keys(layers: &Layers, registry: &Registry, purpose: &str) -> anyhow::Result<S3Keys> {
-    resolve_s3(layers, registry, purpose, &Source::Default)
+    resolve_s3(layers, registry, purpose)
 }
 
-/// The keys `files.s3.*` that are not secret. `fallback` is the source named when a rule has no key of its own.
-fn resolve_s3(layers: &Layers, registry: &Registry, why: &str, fallback: &Source) -> anyhow::Result<S3Keys> {
-    let source = fallback;
+/// The keys `files.s3.*` that are not secret.
+fn resolve_s3(layers: &Layers, registry: &Registry, why: &str) -> anyhow::Result<S3Keys> {
+    let config = s3_keys_of(layers, registry, "files.s3", why)?;
+    let redirect = boolean(layers, registry, "files.s3.redirect")?.is_none_or(|(value, _)| value);
+    Ok(S3Keys { config, redirect })
+}
+
+/// The S3 keys of a section (`files.s3` or `backup.s3`): the rules of 1e-5 with the key names of that section. `why` says
+/// why the keys are needed, in the words of a message ("when backup.target is s3 (…)").
+///
+/// # Errors
+/// A key that is missing or that the rules of `S3Config` refuse; the message names the key of the section, its source and
+/// the rule, never a value.
+pub fn s3_keys_of(layers: &Layers, registry: &Registry, section: &str, why: &str) -> anyhow::Result<S3Config> {
+    // The source named when a rule has no key of its own.
+    let source = &Source::Default;
+    let name = |part: &str| format!("{section}.{part}");
     let text = |key: &str| scalar(layers, registry, key);
     let required =
         |key: &str| -> anyhow::Result<(String, Source)> { text(key)?.ok_or_else(|| anyhow!("the setting {key} is required {why}")) };
-    let (endpoint, endpoint_source) = required("files.s3.endpoint")?;
-    let (bucket, bucket_source) = required("files.s3.bucket")?;
-    let (access_key_id, access_key_source) = required("files.s3.accessKeyId")?;
-    let region = text("files.s3.region")?;
-    let prefix = text("files.s3.prefix")?;
-    let path_style = boolean(layers, registry, "files.s3.pathStyle")?.is_some_and(|(value, _)| value);
-    let redirect = boolean(layers, registry, "files.s3.redirect")?.is_none_or(|(value, _)| value);
-    let config = S3Config::new(
+    let (endpoint, endpoint_source) = required(&name("endpoint"))?;
+    let (bucket, bucket_source) = required(&name("bucket"))?;
+    let (access_key_id, access_key_source) = required(&name("accessKeyId"))?;
+    let region = text(&name("region"))?;
+    let prefix = text(&name("prefix"))?;
+    let path_style = boolean(layers, registry, &name("pathStyle"))?.is_some_and(|(value, _)| value);
+    S3Config::new(
         &endpoint,
         region.as_ref().map_or("us-east-1", |(value, _)| value.as_str()),
         &bucket,
@@ -196,19 +209,19 @@ fn resolve_s3(layers: &Layers, registry: &Registry, why: &str, fallback: &Source
     )
     .map_err(|error| {
         let (key, from) = match error {
-            S3ConfigError::Endpoint(_) => ("files.s3.endpoint", Some(&endpoint_source)),
-            S3ConfigError::Region => ("files.s3.region", region.as_ref().map(|(_, source)| source)),
-            S3ConfigError::Bucket => ("files.s3.bucket", Some(&bucket_source)),
-            S3ConfigError::Prefix => ("files.s3.prefix", prefix.as_ref().map(|(_, source)| source)),
-            S3ConfigError::AccessKeyId => ("files.s3.accessKeyId", Some(&access_key_source)),
+            S3ConfigError::Endpoint(_) => ("endpoint", Some(&endpoint_source)),
+            S3ConfigError::Region => ("region", region.as_ref().map(|(_, source)| source)),
+            S3ConfigError::Bucket => ("bucket", Some(&bucket_source)),
+            S3ConfigError::Prefix => ("prefix", prefix.as_ref().map(|(_, source)| source)),
+            S3ConfigError::AccessKeyId => ("accessKeyId", Some(&access_key_source)),
             // The IP endpoint needs the path style: the endpoint is what the rule is about.
-            S3ConfigError::NeedsPathStyle => ("files.s3.pathStyle", Some(&endpoint_source)),
+            S3ConfigError::NeedsPathStyle => ("pathStyle", Some(&endpoint_source)),
         };
+        // `S3ConfigError` names its keys as `files.s3.*`; the rule is told with the keys of this section.
         let message = error.to_string();
-        let rule = message.strip_prefix(key).and_then(|rest| rest.strip_prefix(": ")).unwrap_or(&message);
-        refusal(key, from.unwrap_or(source), rule)
-    })?;
-    Ok(S3Keys { config, redirect })
+        let rule = message.strip_prefix(&format!("files.s3.{key}: ")).unwrap_or(&message).replace("files.s3.", &format!("{section}."));
+        refusal(&name(key), from.unwrap_or(source), &rule)
+    })
 }
 
 fn any_s3_key(layers: &Layers, registry: &Registry) -> bool {

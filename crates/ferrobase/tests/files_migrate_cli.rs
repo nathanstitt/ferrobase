@@ -367,6 +367,26 @@ async fn a_missing_secret_stops_the_command() {
     assert_eq!(store_row(data.path()), None);
 }
 
+/// A data directory whose restore was cut in its switch is refused at the database open: the command names the set of the
+/// marker, sends nothing, and makes no `db/`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cut_restore_stops_the_command() {
+    use ferrobase_data::restore_marker::{CutRestore, RESTORE_MARKER};
+    let data = data_dir();
+    let s3 = s3_server(SECRET).await;
+    let set = "20251214T030000Z-manual-00000000";
+    std::fs::create_dir_all(data.path().join("restore")).unwrap();
+    std::fs::write(data.path().join(RESTORE_MARKER), CutRestore::render(set, false, false)).unwrap();
+
+    let output = exit_output(s3_keys_env(&mut migrate_command(data.path(), "s3", false), &s3, true));
+
+    let text = all_output(&output);
+    assert_eq!(output.status.code(), Some(1), "{text}");
+    assert!(text.contains(set), "{text}");
+    assert!(s3.seen().is_empty(), "no request was sent");
+    assert!(!data.path().join("db").exists(), "the refused command made the database directory");
+}
+
 /// C11: the lock is held for the whole run: while a copy waits at the bucket, a second command is refused, and sends
 /// nothing; the first run ends when the bucket goes on.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

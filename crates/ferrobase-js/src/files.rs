@@ -15,7 +15,9 @@ use ferrobase_data::files::{BlobStream, FileRecord, Files, PutError, PutFile, ch
 use ferrobase_data::{DbError, is_ulid};
 use serde_json::{Value, json};
 
-use crate::side::{Incoming, OUTGOING_CHUNKS, OutgoingBody, Permits, SideContext, SideKind, StreamError, error_message, unavailable_here};
+use crate::side::{
+    Incoming, OUTGOING_CHUNKS, OutgoingBody, Permits, SideContext, SideKind, StreamError, Taken, error_message, unavailable_here,
+};
 
 /// The most minutes of a signed URL: 7 days.
 const MAX_URL_MINUTES: i64 = 7 * 24 * 60;
@@ -43,14 +45,14 @@ fn refusal(error: &DbError) -> String {
 }
 
 /// Checks the request `text` of `kind` and gives the work that answers it, or the answer of a refusal.
-pub(crate) fn prepare(kind: SideKind, text: &str, bytes: Option<Bytes>, context: &SideContext) -> Result<Work, String> {
+pub(crate) fn prepare(kind: SideKind, text: &str, bytes: Option<Bytes>, context: &SideContext, taken: Taken) -> Result<Work, String> {
     let Some(files) = context.files.clone() else { return Err(unavailable()) };
     let Some(json) = serde_json::from_str::<Value>(text).ok().filter(Value::is_object) else {
         return Err(invalid("a files request is a JSON object"));
     };
     match kind {
-        SideKind::FilesPut => put(files, &json, bytes, context),
-        SideKind::FilesGet => get(files, &json, context),
+        SideKind::FilesPut => put(files, &json, bytes, context, taken),
+        SideKind::FilesGet => get(files, &json, context, taken),
         SideKind::FilesUrl => url(files, &json),
         SideKind::FilesDelete => delete(files, &json),
         _ => Err(invalid("the request is not a files request")),
@@ -101,7 +103,7 @@ enum Source {
 
 /// `{ op: 'files.put', h, name, type, body }`: `body` is `"none"`, `"bytes"` (the bytes go with the request) or the id of
 /// a stream of the call that the JS writes. The answer is `{ file }`.
-fn put(files: Arc<Files>, json: &Value, bytes: Option<Bytes>, context: &SideContext) -> Result<Work, String> {
+fn put(files: Arc<Files>, json: &Value, bytes: Option<Bytes>, context: &SideContext, taken: Taken) -> Result<Work, String> {
     // The body stream is taken first: a request that a later check refuses drops it, and does not leave it in the table.
     let source = match json.get("body") {
         Some(Value::String(kind)) if kind == "none" => Source::Empty,
@@ -119,7 +121,7 @@ fn put(files: Arc<Files>, json: &Value, bytes: Option<Bytes>, context: &SideCont
     }
     // Server code is not a user, so the count of one user does not apply; the count of the process does, as for the
     // upload route, and so does the count of the call. Both are held until the put ends or its call does.
-    let call = call_permit(&context.fetches)?;
+    let call = call_permit(taken)?;
     let slot = files.upload_slot().ok_or_else(|| {
         error_message("limit_exceeded", "too many uploads are running in this server: try the upload again when one ends")
     })?;
@@ -185,8 +187,8 @@ fn put_answer(result: Result<FileRecord, PutError>) -> String {
 
 /// The permit of one open file of a call. A call keeps at most as many bodies open as it may keep fetches: the permit is
 /// one of the same set, and it is freed when the body ends or the call does.
-fn call_permit(calls: &Arc<tokio::sync::Semaphore>) -> Result<tokio::sync::OwnedSemaphorePermit, String> {
-    calls.clone().try_acquire_owned().map_err(|_| {
+fn call_permit(taken: Taken) -> Result<tokio::sync::OwnedSemaphorePermit, String> {
+    taken.ok_or_else(|| {
         error_message(
             "limit_exceeded",
             "a call has too many files and fetches open: read each body to its end or cancel it before the next one",
@@ -195,9 +197,9 @@ fn call_permit(calls: &Arc<tokio::sync::Semaphore>) -> Result<tokio::sync::Owned
 }
 
 /// `{ op: 'files.get', h, id }`: the answer is `{ file, stream }` with `stream` the id of a stream that the JS reads.
-fn get(files: Arc<Files>, json: &Value, context: &SideContext) -> Result<Work, String> {
+fn get(files: Arc<Files>, json: &Value, context: &SideContext, taken: Taken) -> Result<Work, String> {
     let id = id_field(json)?;
-    let permit = call_permit(&context.fetches)?;
+    let permit = call_permit(taken)?;
     let streams = context.streams.clone();
     Ok(Box::pin(async move {
         let record = match blocking(&files, move |files| files.get(&id)).await {

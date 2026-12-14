@@ -13,7 +13,7 @@ use std::time::Instant;
 use ::bytes::Bytes;
 use reqwest::header::{AUTHORIZATION, COOKIE, HeaderMap, HeaderName, HeaderValue, LOCATION, USER_AGENT};
 use reqwest::{Method, StatusCode};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::OwnedSemaphorePermit;
 use url::{Host, Url};
 
 use crate::egress::{EGRESS_REFUSED, Egress, EgressRefused};
@@ -292,8 +292,8 @@ fn answer_body(response: reqwest::Response, permits: Arc<Permits>) -> Incoming {
 
 /// The permit of one fetch of a call. A call has `per_call` of them; the one past the cap is refused at once with
 /// `limit_exceeded`, because only the call itself can free a permit (by reading a body to its end or cancelling it).
-pub(crate) fn call_permit(calls: &Arc<Semaphore>) -> Result<OwnedSemaphorePermit, Failure> {
-    calls.clone().try_acquire_owned().map_err(|_| {
+pub(crate) fn call_permit(taken: crate::side::Taken) -> Result<OwnedSemaphorePermit, Failure> {
+    taken.ok_or_else(|| {
         Failure::new("limit_exceeded", "a call has too many fetches open: read each body to its end or cancel it before the next fetch")
     })
 }

@@ -467,6 +467,10 @@ const ENTRIES: &[(&str, Bound)] = &[
     ("database::Database::trim_now", Bound::Unruled("deletes old tombstones and write keys, tables of the server only")),
     ("database::replace_database_id", Bound::Unruled("writes `_meta` only, for a copy of a data directory")),
     ("database::replace_database_id_in", Bound::Unruled("writes `_meta` only, in the transaction of a migration with a data step")),
+    ("database::Database::backup_owner_id", Bound::NoRows),
+    ("database::backup_owner_id_of", Bound::Unruled("reads `_meta` only: the backup owner id of a database or of a copy")),
+    ("database::ensure_backup_owner_id", Bound::Unruled("writes `_meta` only: the backup owner id, at the first backup")),
+    ("database::replace_backup_owner_id", Bound::Unruled("writes `_meta` only: a new backup owner id, for a restored database")),
     ("raw_sql::run_unstamped", Bound::Unruled("raw SQL of a data step: no rule, under the raw layer of the authorizer, in a migration")),
     ("database::Database::kv", Bound::Unruled("the `_kv` table of the server only: no row of a collection")),
     (

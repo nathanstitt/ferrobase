@@ -301,6 +301,8 @@ pub struct Auth {
     outbox: Arc<crate::mail_queue::MailQueue>,
     /// The stored configuration secrets and the env values of their keys.
     secrets: Secrets,
+    /// The ops of another part of the server, set once at its start (1e-6 ruling 21).
+    extra_ops: std::sync::OnceLock<Arc<dyn crate::control::ExtraOps>>,
     data: PathBuf,
     /// The client of the provider requests (spec 20.3), made at its first use: a command of the CLI that reaches no
     /// provider makes no TLS client. A test sets one that also reaches the test provider.
@@ -439,6 +441,7 @@ impl Auth {
             setup,
             outbox: Arc::default(),
             secrets,
+            extra_ops: std::sync::OnceLock::new(),
             data,
             provider_http: Mutex::default(),
             #[cfg(feature = "test-support")]
@@ -614,6 +617,20 @@ impl Auth {
     #[must_use]
     pub fn data_dir(&self) -> &std::path::Path {
         &self.data
+    }
+
+    /// Sets the extra ops once (a second call is ignored and gives false). A hook with a name that is in
+    /// [`crate::control::OPS`] is refused and gives false too.
+    pub fn set_extra_ops(&self, ops: Arc<dyn crate::control::ExtraOps>) -> bool {
+        if ops.names().iter().any(|name| crate::control::OPS.contains(name)) {
+            return false;
+        }
+        self.extra_ops.set(ops).is_ok()
+    }
+
+    /// The extra ops, if a hook was set.
+    pub(crate) fn extra_ops(&self) -> Option<&Arc<dyn crate::control::ExtraOps>> {
+        self.extra_ops.get()
     }
 
     /// The gate of the tests inside `control::dispatch`, if one is set.
