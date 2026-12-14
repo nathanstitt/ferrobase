@@ -219,6 +219,7 @@ async fn targets_skip_disabled_devices_and_users() {
     assert_eq!(auth.auth().push_targets(PushTargets::Users(&users), 1).expect("limit").len(), 1);
     let by_id = auth.auth().push_targets(PushTargets::Users(&users), 10).expect("targets");
     assert!(by_id.windows(2).all(|pair| pair[0].id < pair[1].id), "by id");
+    auth.clock().advance(SECOND);
     let now = auth.clock().now_ms();
     let one = Disable { id: first.id.clone(), token: Zeroizing::new(t1()), reason: "bad_token" };
     assert_eq!(auth.auth().push_disable(now, &[one]).expect("disable"), 1);
@@ -255,6 +256,7 @@ async fn a_disable_does_not_undo_a_new_registration() {
     assert_eq!(auth.auth().push_disable(started, &[disable(&t1())]).expect("disable"), 0);
     assert_eq!(view(&auth, &a.id, &device.id).disabled_at, None, "the row is live");
     // The twin: with no registration after the start, it is disabled; another token disables nothing.
+    auth.clock().advance(SECOND);
     let later = auth.clock().now_ms();
     assert_eq!(auth.auth().push_disable(later, &[disable(&"cd".repeat(32))]).expect("another token"), 0);
     assert_eq!(auth.auth().push_disable(later, &[disable(&t1())]).expect("disable"), 1);
@@ -263,12 +265,28 @@ async fn a_disable_does_not_undo_a_new_registration() {
     assert_eq!(auth.auth().push_disable(later, &[disable(&t1())]).expect("twice"), 0, "a disabled row is not disabled again");
 }
 
+/// D7b: a registration in the same millisecond as the start of the send is not undone; the twin: one millisecond before
+/// the start it is disabled.
+#[tokio::test]
+async fn a_disable_does_not_undo_a_registration_of_the_same_millisecond() {
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    let a = auth.make_user("member").await;
+    let device = auth.auth().push_device_register(&a.id, ios(&t1(), "production"), None).expect("register");
+    let started = auth.clock().now_ms();
+    auth.auth().push_device_register(&a.id, ios(&t1(), "production"), None).expect("again");
+    let disable = Disable { id: device.id.clone(), token: Zeroizing::new(t1()), reason: "unregistered" };
+    assert_eq!(auth.auth().push_disable(started, std::slice::from_ref(&disable)).expect("disable"), 0);
+    assert_eq!(view(&auth, &a.id, &device.id).disabled_at, None, "the row is live");
+    assert_eq!(auth.auth().push_disable(started + 1, &[disable]).expect("twin"), 1);
+}
+
 /// D8: a registration clears a disable.
 #[tokio::test]
 async fn a_registration_clears_a_disable() {
     let auth = TestAuth::start(SettingsPatch::default()).await;
     let a = auth.make_user("member").await;
     let device = auth.auth().push_device_register(&a.id, ios(&t1(), "production"), None).expect("register");
+    auth.clock().advance(SECOND);
     let now = auth.clock().now_ms();
     let disable = Disable { id: device.id.clone(), token: Zeroizing::new(t1()), reason: "bad_token" };
     assert_eq!(auth.auth().push_disable(now, &[disable]).expect("disable"), 1);

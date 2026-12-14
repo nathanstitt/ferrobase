@@ -21,11 +21,13 @@ impl RateWindow {
             self.start = Some(now);
             self.used = 0;
         }
-        if self.used.saturating_add(count) > limit {
-            return false;
+        match self.used.checked_add(count) {
+            Some(used) if used <= limit => {
+                self.used = used;
+                true
+            }
+            _ => false,
         }
-        self.used += count;
-        true
     }
 }
 
@@ -56,5 +58,14 @@ mod tests {
         assert!(!window.take(1_001, 3, 4), "2 and 3 are 5 of 4");
         assert!(window.take(1_002, 2, 4), "the refused count was not kept");
         assert!(!window.take(1_003, 1, 4), "the window is full");
+    }
+
+    /// A limit of `u32::MAX` that is full refuses one more count and does not overflow.
+    #[test]
+    fn a_full_window_at_the_largest_limit_does_not_overflow() {
+        let mut window = RateWindow::default();
+        assert!(window.take(1_000, u32::MAX, u32::MAX));
+        assert!(!window.take(1_001, 1, u32::MAX), "the window is full");
+        assert!(!window.take(1_002, u32::MAX, u32::MAX), "a count that overflows is refused");
     }
 }

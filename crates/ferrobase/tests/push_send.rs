@@ -87,7 +87,10 @@ fn register(auth: &TestAuth, user: &str, platform: &str, token: &str) -> String 
         bundle: TOPIC.to_owned(),
         environment: "production".to_owned(),
     };
-    auth.auth().push_device_register(user, device, None).expect("a device").id
+    let id = auth.auth().push_device_register(user, device, None).expect("a device").id;
+    // A send starts after the registration: a disable keeps a row that was seen in the millisecond of the start.
+    auth.clock().advance(Duration::from_millis(1));
+    id
 }
 
 async fn member(auth: &TestAuth) -> String {
@@ -220,7 +223,7 @@ async fn a_re_registration_during_the_send_is_kept() {
         async move { service.send(request(target)).await }
     });
     guarded("the request", rig.apns.held_reach(1)).await;
-    rig.auth.clock().advance(Duration::from_secs(1));
+    // The clock does not move: the registration is in the millisecond of the start of the send.
     register(&rig.auth, &a, "ios", &hex(1));
     rig.apns.release();
     let answer = guarded("the send", task).await.expect("the send task");
@@ -356,6 +359,66 @@ async fn disabled_users_get_nothing() {
     .expect("the user is disabled");
     assert_eq!(rig.send(request(users(&[&a]))).await, Ok(counts(0, 0, 0)));
     assert_eq!(rig.apns.requests().len(), 1, "no second request");
+}
+
+fn devices(ids: &[&str]) -> AppPushTarget {
+    AppPushTarget::Devices(ids.iter().map(|id| (*id).to_owned()).collect())
+}
+
+/// P7b: a send to device ids reaches a live device only: not the device of a disabled user, not a disabled device, not an
+/// unknown id.
+#[tokio::test]
+async fn device_targets_skip_disabled_users_disabled_devices_and_unknown_ids() {
+    let rig = Rig::start(600).await;
+    let (live_user, off_user, gone_user) = (rig.member().await, rig.member().await, rig.member().await);
+    let live = register(&rig.auth, &live_user, "ios", &hex(1));
+    let of_disabled_user = register(&rig.auth, &off_user, "ios", &hex(2));
+    let disabled_device = register(&rig.auth, &gone_user, "ios", &hex(3));
+    assert_eq!(rig.send(request(devices(&[&live]))).await, Ok(counts(1, 0, 0)), "the twin: a live device is reached");
+
+    rig.apns.answer(&hex(3), ApnsAnswer::Status { status: 410, reason: "Unregistered" });
+    assert_eq!(rig.send(request(devices(&[&disabled_device]))).await, Ok(counts(0, 0, 1)));
+    let database = rig.auth.database().clone();
+    let id = off_user.clone();
+    tokio::task::spawn_blocking(move || {
+        database.system_write(Vec::new(), move |tx| {
+            tx.execute("UPDATE users SET disabled = 1 WHERE id = ?1", [&id])?;
+            Ok::<(), ferrobase_data::WriteError>(())
+        })
+    })
+    .await
+    .unwrap()
+    .expect("the user is disabled");
+    let before = rig.apns.requests().len();
+
+    assert_eq!(rig.send(request(devices(&[&disabled_device]))).await, Ok(counts(0, 0, 0)), "a disabled device");
+    assert_eq!(rig.send(request(devices(&[&of_disabled_user]))).await, Ok(counts(0, 0, 0)), "the device of a disabled user");
+    assert_eq!(rig.send(request(devices(&["01ARZ3NDEKTSV4RRFFQ69G5FAV"]))).await, Ok(counts(0, 0, 0)), "an unknown id");
+    assert_eq!(rig.apns.requests().len(), before, "no request for any of them");
+}
+
+/// P10: a fault of the device read is one `error` line with its cause (no value), and the send is refused.
+#[tokio::test]
+async fn a_device_read_fault_logs_its_cause() {
+    ferrobase_testlog::keep_call_sites_open();
+    let rig = Rig::start(600).await;
+    let a = rig.member().await;
+    register(&rig.auth, &a, "ios", &hex(1));
+    assert_eq!(rig.send(request(users(&[&a]))).await, Ok(counts(1, 0, 0)), "the twin");
+    rig.auth
+        .database()
+        .system_write(Vec::new(), |tx| {
+            tx.execute("DROP TABLE _push_devices", [])?;
+            Ok::<(), ferrobase_data::WriteError>(())
+        })
+        .expect("the table is dropped");
+    let log = Capturing::start();
+    let refused = rig.send(request(users(&[&a]))).await;
+    assert_eq!(refused.map_err(|refusal| refusal.code), Err("unavailable_here"));
+    let lines: Vec<_> = log.all().into_iter().filter(|line| line.field("event") == Some("push_devices_failed")).collect();
+    assert_eq!(lines.len(), 1, "{:?}", log.all());
+    let cause = lines[0].field("cause").unwrap_or_default();
+    assert!(cause.contains("no such table"), "the cause is kept: {cause}");
 }
 
 /// P8: no secret, token or value is in a log line, and a failed call is one `warn` line with fixed fields.

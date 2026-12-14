@@ -314,7 +314,7 @@ impl Auth {
             .map_err(storage)
     }
 
-    /// Disables each row of `disables` whose token is the same and whose `last_seen_at <= started_at`; the count.
+    /// Disables each row of `disables` whose token is the same and whose `last_seen_at < started_at` (a registration in the millisecond of the start is kept); the count.
     ///
     /// # Errors
     ///
@@ -333,7 +333,7 @@ impl Auth {
                 for (id, token, reason) in &disables {
                     count += tx.execute(
                         "UPDATE _push_devices SET disabled_at = ?1, disabled_reason = ?2 \
-                         WHERE id = ?3 AND token = ?4 AND last_seen_at <= ?5 AND disabled_at IS NULL",
+                         WHERE id = ?3 AND token = ?4 AND last_seen_at < ?5 AND disabled_at IS NULL",
                         params![now, reason, id, token.as_str(), started_at],
                     )?;
                 }

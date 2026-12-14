@@ -137,6 +137,9 @@ impl PushService {
         // window, nor the database, nor the service.
         let message = PushMessage::new(MessageParts { title, body, data, badge, sound, collapse_key, ttl_seconds })
             .map_err(|error| refusal("invalid_request", error.to_string()))?;
+        // Before the read of the devices: a registration after this time is newer than the rows that the send uses, and a
+        // disable keeps it.
+        let started = self.clock.now_ms();
         let rows = self.devices(target).await?;
         if rows.len() > MAX_DEVICES_PER_CALL {
             return Err(refusal("limit_exceeded", format!("a send reaches at most {MAX_DEVICES_PER_CALL} devices")));
@@ -145,7 +148,6 @@ impl PushService {
             return Ok(AppPushCounts { sent: 0, failed: 0, disabled: 0 });
         }
         self.take_rate(rows.len())?;
-        let started = self.clock.now_ms();
         let (targets, rejected) = targets_of(rows);
         let platforms: Vec<Platform> = targets.iter().map(|target| target.platform).collect();
         let outcomes = self.pusher.push(&message, targets).await;
@@ -174,13 +176,13 @@ impl PushService {
             AppPushTarget::Devices(ids) => auth.push_targets(PushTargets::Devices(ids), MAX_DEVICES_PER_CALL + 1),
         })
         .await;
-        match found {
-            Ok(Ok(rows)) => Ok(rows),
-            _ => {
-                tracing::error!(event = "push_devices_failed", "the devices of a push could not be read");
-                Err(refusal("unavailable_here", "the push devices cannot be read now".to_owned()))
-            }
-        }
+        let cause = match found {
+            Ok(Ok(rows)) => return Ok(rows),
+            Ok(Err(error)) => error.cause.unwrap_or_else(|| error.code.to_owned()),
+            Err(_) => "panicked".to_owned(),
+        };
+        tracing::error!(event = "push_devices_failed", cause = cause.as_str(), "the devices of a push could not be read");
+        Err(refusal("unavailable_here", "the push devices cannot be read now".to_owned()))
     }
 
     /// Counts `devices` in the window of `push.sendsPerMinute`: all of them or none.

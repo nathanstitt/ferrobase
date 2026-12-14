@@ -133,9 +133,6 @@ fn optional_text(json: &Value, field: &str, max: usize) -> Result<Option<String>
 /// `max_text` bytes: no larger text is parsed.
 fn parsed_text(json: &Value, field: &str, max_text: usize) -> Result<Option<Value>, String> {
     let Some(text) = optional_text(json, field, max_text)? else { return Ok(None) };
-    if text.len() > max_text {
-        return Err(invalid(&format!("{field} is too long")));
-    }
     serde_json::from_str::<Value>(&text).map(Some).map_err(|_| invalid(&format!("{field} is JSON text")))
 }
 

@@ -270,7 +270,8 @@ fn the_temporary_data_directory_and_its_files_are_private() {
 /// opens the capture file. (The twin is in `tests/push_serve.rs`: `serve` with the same transport opens none.)
 #[test]
 fn the_push_env_names_are_ignored() {
-    let tmp = tempfile::tempdir().unwrap();
+    use std::os::unix::fs::PermissionsExt as _;
+    let tmp = tempfile::Builder::new().permissions(std::fs::Permissions::from_mode(0o700)).tempdir().unwrap();
     let harness = harness();
     let mut server = start_test_server_with_env(&harness.app, &harness.web, tmp.path(), &[("FERROBASE_PUSH_TRANSPORT", "send")]);
     let data = std::fs::read_dir(tmp.path()).unwrap().next().unwrap().unwrap().path();

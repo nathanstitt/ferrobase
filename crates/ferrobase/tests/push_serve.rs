@@ -133,7 +133,7 @@ async fn a_route_of_the_app_sends_a_push_to_the_capture_file() {
 fn capture_on_a_public_host_warns() {
     let warning = "push.transport is capture: this public server sends no push";
     for (url, warns) in [("https://push.example", true), (common::PUBLIC_URL, false)] {
-        let data = tempfile::tempdir().unwrap();
+        let data = tempfile::Builder::new().permissions(std::fs::Permissions::from_mode(0o700)).tempdir().unwrap();
         let (server, stderr) = start_with_stderr(&mut serve_command_public(Path::new(EXAMPLE), data.path(), url));
         let log = stopped_stderr(server, stderr);
         assert!(log.contains("push is captured, not sent"), "{url}: the warning of the capture file: {log}");
@@ -148,7 +148,7 @@ fn the_send_transport_warns_at_the_start_about_a_missing_service() {
     let nothing = "push.transport is send and no push service is set up";
     let no_key = "the secret push.apns.key is not";
     let run = |env: &[(&str, &str)]| {
-        let data = tempfile::tempdir().unwrap();
+        let data = tempfile::Builder::new().permissions(std::fs::Permissions::from_mode(0o700)).tempdir().unwrap();
         let mut command = serve_command(Path::new(EXAMPLE), data.path());
         command.env("FERROBASE_PUSH_TRANSPORT", "send");
         for (name, value) in env {
