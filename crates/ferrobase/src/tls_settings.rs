@@ -113,7 +113,7 @@ impl TlsSettings {
         let http_port = port_of(layers, registry, "tls.httpPort", DEFAULT_HTTP_PORT)?;
         let (bind, default_bind) = resolve_bind(layers, registry)?;
         let public = public_url(layers, registry)?;
-        let domains = resolve_domains(layers, registry, public.as_ref().map(|(url, _)| url))?;
+        let domains = resolve_domains(layers, registry, public.as_ref().and_then(|(url, _)| url.as_ref()))?;
         let acme = (resolve_directory(layers, registry)?, resolve_email(layers, registry)?, resolve_challenge(layers, registry)?);
         let files = (path_of(layers, registry, "tls.certFile")?, path_of(layers, registry, "tls.keyFile")?);
         let why = format!("when tls.mode is {} ({})", kind.name(), mode_source.describe("tls.mode"));
@@ -146,10 +146,11 @@ impl TlsSettings {
             domains,
             keys_unused: kind == Kind::Off && any_key_set(layers, registry),
         };
-        if let Some((url, source)) = &public {
-            check_public_url(&settings, kind, url, source, &why)?;
-        } else if settings.on() {
-            bail!("the setting http.publicUrl: is required {why}");
+        match &public {
+            Some((Some(url), source)) => check_public_url(&settings, kind, url, source, &why)?,
+            Some((None, source)) if settings.on() => return Err(refusal("http.publicUrl", source, &format!("must be a URL {why}"))),
+            None if settings.on() => bail!("the setting http.publicUrl: is required {why}"),
+            _ => {}
         }
         Ok(settings)
     }
@@ -177,7 +178,8 @@ pub fn file_source(cert: PathBuf, key: PathBuf) -> FileSource {
 }
 
 const DEFAULT_PORT: u16 = 443;
-const DEFAULT_HTTP_PORT: u16 = 80;
+/// The default of `tls.httpPort`.
+pub const DEFAULT_HTTP_PORT: u16 = 80;
 /// The directory of the production service of Let's Encrypt (`tls.acme.directory = letsencrypt`).
 const LETSENCRYPT: &str = "https://acme-v02.api.letsencrypt.org/directory";
 /// The directory of its staging service (`tls.acme.directory = staging`).
@@ -242,14 +244,17 @@ fn resolve_bind(layers: &Layers, registry: &Registry) -> anyhow::Result<(Vec<IpA
         .iter()
         .map(|item| item.parse::<IpAddr>().map_err(|_| refusal("tls.bind", &source, "must be a list of IP addresses")))
         .collect::<anyhow::Result<Vec<_>>>()?;
+    if bind.iter().enumerate().any(|(at, address)| bind[..at].contains(address)) {
+        return Err(refusal("tls.bind", &source, "must list each address one time"));
+    }
     Ok((bind, false))
 }
 
-/// `http.publicUrl` from the layers, when it is set and is a URL. Auth checks the key itself; this reads the scheme and
-/// the host only.
-fn public_url(layers: &Layers, registry: &Registry) -> anyhow::Result<Option<(Url, Source)>> {
+/// `http.publicUrl` from the layers, when it is set: the URL (`None` when the text is not one) and its source. Auth checks
+/// the key itself; this reads the scheme and the host only.
+fn public_url(layers: &Layers, registry: &Registry) -> anyhow::Result<Option<(Option<Url>, Source)>> {
     let Some((Raw::Texts(texts), source)) = layers.raw(registry, "http.publicUrl") else { return Ok(None) };
-    Ok(texts.first().and_then(|text| Url::parse(text).ok()).map(|url| (url, source)))
+    Ok(Some((texts.first().and_then(|text| Url::parse(text).ok()), source)))
 }
 
 /// The host of a URL as a name that `tls.domains` can list: a DNS name, or the text of an IP address.
@@ -265,6 +270,8 @@ fn resolve_domains(layers: &Layers, registry: &Registry, public: Option<&Url>) -
     let Some((items, source)) = list_of(layers, registry, "tls.domains")? else {
         return Ok(public.and_then(host_of).into_iter().collect());
     };
+    // DNS names are case-insensitive: an upper-case entry is its lower-case form.
+    let items: Vec<String> = items.iter().map(|name| name.to_ascii_lowercase()).collect();
     for (at, name) in items.iter().enumerate() {
         if !is_domain(name) {
             return Err(refusal(
@@ -291,7 +298,12 @@ fn is_domain(name: &str) -> bool {
             && !part.ends_with('-')
             && part.bytes().all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
     };
-    name.split('.').count() >= 2 && name.split('.').all(label)
+    // A URL parser reads a last label of numbers as an IPv4 form (`1.2.3.256`, `0x7f.1`, `a.0x7f`, `a.0123`): the last
+    // label must hold a letter, and a `0x` number is no letter form.
+    let last = name.rsplit('.').next().unwrap_or_default();
+    let hex_number = last.strip_prefix("0x").is_some_and(|rest| rest.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    let has_letter = last.bytes().any(|byte| byte.is_ascii_lowercase());
+    name.split('.').count() >= 2 && name.split('.').all(label) && has_letter && !hex_number
 }
 
 fn resolve_directory(layers: &Layers, registry: &Registry) -> anyhow::Result<String> {
@@ -300,7 +312,15 @@ fn resolve_directory(layers: &Layers, registry: &Registry) -> anyhow::Result<Str
         "letsencrypt" => Ok(LETSENCRYPT.to_owned()),
         "staging" => Ok(STAGING.to_owned()),
         _ => match Url::parse(&text) {
-            Ok(url) if url.scheme() == "https" && url.host().is_some() => Ok(text),
+            Ok(url)
+                if url.scheme() == "https"
+                    && url.host().is_some()
+                    && url.username().is_empty()
+                    && url.password().is_none()
+                    && url.fragment().is_none() =>
+            {
+                Ok(text)
+            }
             _ => Err(refusal("tls.acme.directory", &source, "must be letsencrypt, staging or an https URL")),
         },
     }
@@ -356,6 +376,11 @@ fn check_public_url(settings: &TlsSettings, kind: Kind, url: &Url, source: &Sour
     let host = host_of(url).unwrap_or_default();
     if kind == Kind::Acme && host.parse::<IpAddr>().is_ok() {
         return Err(refusal("http.publicUrl", source, &format!("must name a DNS host, not an IP address {why}")));
+    }
+    // The host of the URL is a managed name when `tls.domains` is not set: it passes the rule of a listed name (an IP
+    // address passes with `files` only).
+    if host.parse::<IpAddr>().is_err() && !is_domain(&host) {
+        return Err(refusal("http.publicUrl", source, &format!("must have a host that is a valid DNS name for tls.domains {why}")));
     }
     if !settings.domains.contains(&host) {
         return Err(refusal("http.publicUrl", source, &format!("must have a host that tls.domains lists {why}")));

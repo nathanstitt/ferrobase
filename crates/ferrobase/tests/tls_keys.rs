@@ -74,7 +74,25 @@ fn each_rule() {
         ("https://a.example", "tls.mode = \"acme\"\ntls.domains = [\"localhost\"]\n".into(), "tls.domains"),
         ("https://a.example", format!("tls.mode = \"acme\"\ntls.domains = [{long:?}]\n"), "tls.domains"),
         ("https://a.example", "tls.mode = \"acme\"\ntls.domains = [\"a.example\", \"192.0.2.7\"]\n".into(), "tls.domains"),
-        ("https://a.example", "tls.mode = \"acme\"\ntls.domains = [\"A.example\"]\n".into(), "tls.domains"),
+        ("https://a.example", "tls.mode = \"acme\"\ntls.domains = [\"A.example\", \"a.EXAMPLE\"]\n".into(), "tls.domains"),
+        ("https://localhost", "tls.mode = \"acme\"\n".into(), "http.publicUrl"),
+        ("https://a_b.example", "tls.mode = \"acme\"\n".into(), "http.publicUrl"),
+        (
+            "https://localhost",
+            "tls.mode = \"files\"\ntls.certFile = \"/etc/mk-g3/c.pem\"\ntls.keyFile = \"/etc/mk-g3/k.pem\"\n".into(),
+            "http.publicUrl",
+        ),
+        ("https://a.example", "tls.mode = \"acme\"\ntls.domains = [\"a.example\", \"1.2.3.256\"]\n".into(), "tls.domains"),
+        ("https://a.example", "tls.mode = \"acme\"\ntls.domains = [\"a.example\", \"0x7f.1\"]\n".into(), "tls.domains"),
+        ("https://a.example", "tls.mode = \"acme\"\ntls.domains = [\"a.example\", \"a.0123\"]\n".into(), "tls.domains"),
+        ("https://a.example", "tls.mode = \"acme\"\ntls.domains = [\"a.example\", \"a.0x7f\"]\n".into(), "tls.domains"),
+        ("https://a.example", "tls.bind = [\"0.0.0.0\", \"0.0.0.0\"]\n".into(), "tls.bind"),
+        (
+            "https://a.example",
+            "tls.mode = \"acme\"\ntls.acme.directory = \"https://mk-u:mk-p@ca.example/dir\"\n".into(),
+            "tls.acme.directory",
+        ),
+        ("https://a.example", "tls.mode = \"acme\"\ntls.acme.directory = \"https://ca.example/dir#mk-f\"\n".into(), "tls.acme.directory"),
         ("https://a.example", "tls.mode = \"acme\"\ntls.domains = [\"-a.example\"]\n".into(), "tls.domains"),
         ("https://a.example", "tls.mode = \"acme\"\ntls.acme.directory = \"http://mk-g3.example/dir\"\n".into(), "tls.acme.directory"),
         ("https://a.example", "tls.mode = \"acme\"\ntls.acme.directory = \"mk-g3-name\"\n".into(), "tls.acme.directory"),
@@ -140,6 +158,20 @@ fn each_rule() {
     let bind = resolve("tls.bind = [\"127.0.0.1\", \"::1\"]\n").unwrap();
     assert_eq!(bind.bind, vec!["127.0.0.1".parse::<std::net::IpAddr>().unwrap(), "::1".parse().unwrap()]);
     assert!(!bind.default_bind && bind.keys_unused);
+}
+
+/// Fix round 1: an upper-case domain is lowered; a last label with a letter and a name of numbers are told apart; a
+/// public URL that does not parse is its own fault with its own source.
+#[test]
+fn lowered_domains_and_a_bad_public_url() {
+    let lowered = resolve("tls.mode = \"acme\"\ntls.domains = [\"A.Example\", \"B.example\"]\n").unwrap();
+    assert_eq!(lowered.domains, vec!["a.example".to_owned(), "b.example".to_owned()]);
+    let ok = resolve("tls.mode = \"acme\"\ntls.domains = [\"a.example\", \"a.x1\", \"b.0x7fz\"]\n").unwrap();
+    assert_eq!(ok.domains.len(), 3, "the twin: a last label with a letter passes");
+    let error = format!("{:#}", resolve_at("not a url", "tls.mode = \"acme\"\n").unwrap_err());
+    assert!(error.contains("http.publicUrl") && error.contains("--public-url") && error.contains("must be a URL"), "{error}");
+    assert!(!error.contains("is required") && !error.contains("not a url"), "{error}");
+    assert!(resolve_at("not a url", "").is_ok(), "the twin: with the mode off, auth reports the URL");
 }
 
 /// The email: used, never printed by a message or by `Debug`.

@@ -584,7 +584,7 @@ fn default_of(key: &str, defaults: &Defaults) -> (Value, bool) {
         "tls.domains" => derived(json!(tls.domains)),
         "tls.acme.directory" => plain(json!("letsencrypt")),
         "tls.acme.challenge" => plain(json!("tls-alpn-01")),
-        "tls.httpPort" => plain(json!(80)),
+        "tls.httpPort" => plain(json!(crate::tls_settings::DEFAULT_HTTP_PORT)),
         "tls.acme.email" | "tls.certFile" | "tls.keyFile" => plain(Value::Null),
         "auth.firstRole" => derived(json!(auth.first_role)),
         "auth.issuerName" => derived(json!(auth.issuer_name)),
