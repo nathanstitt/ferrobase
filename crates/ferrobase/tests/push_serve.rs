@@ -33,7 +33,7 @@ async fn the_routes_are_in_serve() {
         let data = data.path().to_owned();
         tokio::task::spawn_blocking(move || token_for(&data, "push-a")).await.unwrap()
     };
-    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let client = ferrobase_client_tls::builder().unwrap().no_proxy().build().unwrap();
     let url = |path: &str| format!("{}{path}", server.url);
 
     let body = json!({ "platform": "android", "token": "tok-serve-1", "bundle": "org.example.app", "environment": "production" });
@@ -108,7 +108,7 @@ async fn a_route_of_the_app_sends_a_push_to_the_capture_file() {
         let data = data.path().to_owned();
         tokio::task::spawn_blocking(move || token_for(&data, "push-v1")).await.unwrap()
     };
-    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let client = ferrobase_client_tls::builder().unwrap().no_proxy().build().unwrap();
     let url = |path: &str| format!("{}{path}", server.url);
 
     let device_token = "ab".repeat(32);

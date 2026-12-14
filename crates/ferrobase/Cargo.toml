@@ -127,6 +127,7 @@ ureq = { version = "2", default-features = false }
 # `tests/facts_3b.rs` and `tests/routes_http.rs`: a streamed body in and out of an axum handler, read by a client that
 # gives the frames.
 reqwest.workspace = true
+ferrobase-client-tls = { path = "../ferrobase-client-tls" }
 ferrobase-sync = { path = "../ferrobase-sync", features = ["test-support"] }
 # `test_id`: the fixed ULIDs of the test rows and users.
 ferrobase-data = { path = "../ferrobase-data", features = ["test-support"] }

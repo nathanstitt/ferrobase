@@ -25,6 +25,7 @@ thiserror.workspace = true
 libc = "=0.2.191"
 sentry.workspace = true
 reqwest.workspace = true
+ferrobase-client-tls = { path = "../ferrobase-client-tls" }
 zeroize.workspace = true
 ferrobase-data = { path = "../ferrobase-data" }
 ferrobase-testlog = { path = "../ferrobase-testlog", optional = true }

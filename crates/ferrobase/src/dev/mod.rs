@@ -439,11 +439,11 @@ mod tests {
     async fn the_dev_server_gives_no_http2_answer() {
         let (port, _stop) = dev_server().await;
         let url = format!("http://127.0.0.1:{port}/");
-        let h2 = reqwest::Client::builder().no_proxy().http2_prior_knowledge().build().unwrap();
+        let h2 = ferrobase_client_tls::builder().unwrap().no_proxy().http2_prior_knowledge().build().unwrap();
         let answer = h2.get(&url).send().await;
         assert!(answer.is_err(), "an HTTP/2 request with prior knowledge is not answered: {:?}", answer.map(|r| r.version()));
         // The twin: an HTTP/1.1 request to the same server is answered.
-        let h1 = reqwest::Client::builder().no_proxy().http1_only().build().unwrap();
+        let h1 = ferrobase_client_tls::builder().unwrap().no_proxy().http1_only().build().unwrap();
         let answer = h1.get(&url).send().await.unwrap();
         assert_eq!(answer.status(), 200);
         assert_eq!(answer.version(), reqwest::Version::HTTP_11);

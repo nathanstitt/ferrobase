@@ -402,8 +402,13 @@ const CONTROL_ROUTES: [(&str, &str); 4] =
     [("/_test/settled", "{}"), ("/_test/jobs-idle", "{}"), ("/_test/clock", "{\"advanceMs\":5}"), ("/_test/user", "{\"role\":\"member\"}")];
 
 async fn post(port: u16, path: &str, body: &str, host: Option<&str>, content_type: &str) -> (u16, String) {
-    let mut request =
-        reqwest::Client::new().post(format!("http://127.0.0.1:{port}{path}")).header("Content-Type", content_type).body(body.to_string());
+    let mut request = ferrobase_client_tls::builder()
+        .unwrap()
+        .build()
+        .unwrap()
+        .post(format!("http://127.0.0.1:{port}{path}"))
+        .header("Content-Type", content_type)
+        .body(body.to_string());
     if let Some(host) = host {
         request = request.header("Host", host);
     }

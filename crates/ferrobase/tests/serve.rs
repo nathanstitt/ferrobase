@@ -41,10 +41,10 @@ fn serve_gives_the_spa_for_a_route_and_404_for_a_missing_file() {
 async fn serve_gives_no_http2_answer() {
     let (server, _data) = start();
     let url = format!("{}/", server.url);
-    let h2 = reqwest::Client::builder().no_proxy().http2_prior_knowledge().build().unwrap();
+    let h2 = ferrobase_client_tls::builder().unwrap().no_proxy().http2_prior_knowledge().build().unwrap();
     let answer = h2.get(&url).send().await;
     assert!(answer.is_err(), "an HTTP/2 request with prior knowledge is not answered: {:?}", answer.map(|r| r.version()));
-    let h1 = reqwest::Client::builder().no_proxy().http1_only().build().unwrap();
+    let h1 = ferrobase_client_tls::builder().unwrap().no_proxy().http1_only().build().unwrap();
     let answer = h1.get(&url).send().await.unwrap();
     assert_eq!(answer.status(), 200);
     assert_eq!(answer.version(), reqwest::Version::HTTP_11);

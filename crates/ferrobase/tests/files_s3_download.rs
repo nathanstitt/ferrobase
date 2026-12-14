@@ -59,7 +59,7 @@ fn location(headers: &HeaderMap) -> String {
 
 /// A GET of a `Location`, as the browser sends it (no redirect followed): the status, the headers and the body.
 async fn follow(location: &str, extra: &[(&str, &str)]) -> (u16, HeaderMap, Bytes) {
-    let client = reqwest::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none()).build().unwrap();
+    let client = ferrobase_client_tls::builder().unwrap().no_proxy().redirect(reqwest::redirect::Policy::none()).build().unwrap();
     let mut request = client.get(location);
     for (name, value) in extra {
         request = request.header(*name, *value);

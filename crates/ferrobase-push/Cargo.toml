@@ -30,6 +30,7 @@ zeroize.workspace = true
 jsonwebtoken.workspace = true
 data-encoding.workspace = true
 reqwest.workspace = true
+ferrobase-client-tls = { path = "../ferrobase-client-tls" }
 hyper = { workspace = true, features = ["server", "http2"], optional = true }
 hyper-util = { workspace = true, features = ["server"], optional = true }
 http-body-util = { workspace = true, optional = true }

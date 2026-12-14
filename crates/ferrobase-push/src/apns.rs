@@ -15,6 +15,8 @@ use zeroize::Zeroizing;
 
 use crate::deadline::{DEVICE_LIMIT, before, millis};
 use crate::endpoints::Endpoints;
+use ferrobase_client_tls::Alpn;
+
 use crate::http::{client_builder, read_limited, transport_fault};
 use crate::message::PushMessage;
 use crate::pem::pkcs8_der_of;
@@ -132,7 +134,7 @@ impl Apns {
     pub fn new(config: ApnsConfig, secret: Arc<dyn PushSecret>, endpoints: &Endpoints, clock: Arc<dyn Clock>) -> Result<Apns, PushError> {
         endpoints.check()?;
         let topic = HeaderValue::from_str(&config.topic).map_err(|_| PushError::Client)?;
-        let client = client_builder(&endpoints.roots)?.http2_prior_knowledge().build().map_err(|_| PushError::Client)?;
+        let client = client_builder(&endpoints.roots, Alpn::H2)?.http2_prior_knowledge().build().map_err(|_| PushError::Client)?;
         Ok(Apns {
             client,
             config,

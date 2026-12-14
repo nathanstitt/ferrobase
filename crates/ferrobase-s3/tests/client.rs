@@ -52,7 +52,7 @@ async fn a_redirect_is_not_followed() {
     assert_eq!(target_hits.load(Ordering::SeqCst), 0, "the second host got a request");
 
     // The twin: a client with the default policy follows it.
-    let following = reqwest::Client::builder().no_proxy().build().expect("client");
+    let following = ferrobase_client_tls::builder().expect("the TLS").no_proxy().build().expect("client");
     let followed = following.get(format!("http://{redirecting}/y")).send().await.expect("an answer");
     assert_eq!(followed.status().as_u16(), 200);
     assert_eq!(target_hits.load(Ordering::SeqCst), 1);
@@ -70,7 +70,7 @@ async fn proxy_child() {
         assert_eq!(answer.status().as_u16(), 200);
     } else {
         // The default client uses the proxy: its answer is the one of the fake proxy or an error.
-        let _ = reqwest::Client::new().get(url).send().await;
+        let _ = ferrobase_client_tls::builder().expect("the TLS").build().expect("a client").get(url).send().await;
     }
 }
 

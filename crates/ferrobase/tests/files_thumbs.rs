@@ -395,7 +395,7 @@ async fn a_thumbnail_on_s3() {
     let location = header(&headers, "location").expect("a Location").to_string();
     assert!(location.starts_with(&server.endpoint()));
     assert_eq!(header(&headers, "cache-control"), Some("no-store"));
-    let client = reqwest::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none()).build().unwrap();
+    let client = ferrobase_client_tls::builder().unwrap().no_proxy().redirect(reqwest::redirect::Policy::none()).build().unwrap();
     let response = guard("the S3 answer", client.get(&location).send()).await.unwrap();
     assert_eq!(response.status().as_u16(), 200);
     assert_eq!(header(response.headers(), "content-type"), Some("image/webp"));

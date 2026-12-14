@@ -23,13 +23,15 @@ pub const READ_TIMEOUT: Duration = Duration::from_secs(150);
 /// # Errors
 /// `S3Error::Client` when the client cannot be built. The text of the build error is dropped.
 pub fn http_client() -> Result<reqwest::Client, S3Error> {
-    reqwest::Client::builder()
+    let builder = reqwest::Client::builder()
         .no_proxy()
         // HTTP/1.1 only: the workspace turns on `http2` for push (1e-7 ruling 2).
         .http1_only()
         .redirect(Policy::none())
         .connect_timeout(CONNECT_TIMEOUT)
-        .read_timeout(READ_TIMEOUT)
+        .read_timeout(READ_TIMEOUT);
+    ferrobase_client_tls::ring_tls(builder, &ferrobase_client_tls::Roots::System, ferrobase_client_tls::Alpn::Http1)
+        .map_err(|_| S3Error::Client)?
         .build()
         .map_err(|_| S3Error::Client)
 }

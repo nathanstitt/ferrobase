@@ -1,6 +1,7 @@
 //! What the APNs and the FCM client share: the owned HTTP client, the fault of a transport, the bounded read.
 use std::time::Duration;
 
+use ferrobase_client_tls::Alpn;
 use zeroize::Zeroizing;
 
 use crate::PushError;
@@ -11,23 +12,17 @@ pub(crate) const MAX_ANSWER_BYTES: usize = 16 * 1024;
 
 /// A client builder with the rules of every owned client: no proxy, no redirect, time-outs as a backstop (the deadlines
 /// are on the clock), and the roots of `roots`.
-pub(crate) fn client_builder(roots: &Roots) -> Result<reqwest::ClientBuilder, PushError> {
+pub(crate) fn client_builder(roots: &Roots, alpn: Alpn) -> Result<reqwest::ClientBuilder, PushError> {
     let builder = reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(10))
         .read_timeout(Duration::from_secs(30));
-    match roots {
-        Roots::System => Ok(builder),
-        Roots::Only(roots) => {
-            let certificates = roots
-                .iter()
-                .map(|der| reqwest::Certificate::from_der(der.as_ref()))
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|_| PushError::Client)?;
-            Ok(builder.tls_certs_only(certificates))
-        }
-    }
+    let roots = match roots {
+        Roots::System => ferrobase_client_tls::Roots::System,
+        Roots::Only(roots) => ferrobase_client_tls::Roots::Only(roots.clone()),
+    };
+    ferrobase_client_tls::ring_tls(builder, &roots, alpn).map_err(|_| PushError::Client)
 }
 
 /// The fixed word of a `reqwest` error (fact B5). The error is never formatted.
