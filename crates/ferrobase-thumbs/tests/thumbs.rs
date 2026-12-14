@@ -355,6 +355,147 @@ fn the_type_list() {
     }
 }
 
+// ---- Fix round 1: the budget covers the decoder and the resize ----
+
+/// A JPEG with a true frame header (a count of components with a sampling each) and a scan of zero bytes. The decoders
+/// allocate by the header.
+fn crafted_jpeg(width: u16, height: u16, progressive: bool, samplings: &[u8]) -> Vec<u8> {
+    let count = u8::try_from(samplings.len()).unwrap();
+    let mut out = vec![0xFF, 0xD8, 0xFF, 0xDB, 0x00, 0x43, 0x00];
+    out.extend_from_slice(&[1u8; 64]);
+    out.extend_from_slice(&[0xFF, if progressive { 0xC2 } else { 0xC0 }, 0x00, 8 + 3 * count, 8]);
+    out.extend_from_slice(&height.to_be_bytes());
+    out.extend_from_slice(&width.to_be_bytes());
+    out.push(count);
+    for (index, sampling) in samplings.iter().enumerate() {
+        out.extend_from_slice(&[u8::try_from(index).unwrap() + 1, *sampling, 0]);
+    }
+    for class_and_id in [0x00u8, 0x10] {
+        out.extend_from_slice(&[0xFF, 0xC4, 0x00, 0x14, class_and_id, 1]);
+        out.extend_from_slice(&[0u8; 15]);
+        out.push(0);
+    }
+    out.extend_from_slice(&[0xFF, 0xDA, 0x00, 6 + 2 * count, count]);
+    for index in 0..count {
+        out.extend_from_slice(&[index + 1, 0x00]);
+    }
+    out.extend_from_slice(&[0, if progressive { 0 } else { 63 }, 0]);
+    out.extend_from_slice(&[0u8; 16]);
+    out.extend_from_slice(&[0xFF, 0xD9]);
+    out
+}
+
+#[test]
+fn a_progressive_jpeg_is_counted_with_its_coefficients() {
+    // Measured with a counting allocator (a probe outside the repository: the workspace forbids unsafe, and a global
+    // allocator needs it): the decoder holds 2 bytes for each sample of each component of a progressive frame, besides
+    // the RGB output. 4:2:0 RGB 7071 x 7071 holds 287 MiB, 4:4:4 holds 429 MiB, CMYK 4:4:4 holds 525 MiB. Each is
+    // over 256 MiB and is refused from its header.
+    let dir = tempdir();
+    let cases = [
+        crafted_jpeg(7071, 7071, true, &[0x22, 0x11, 0x11]),
+        crafted_jpeg(7071, 7071, true, &[0x11, 0x11, 0x11]),
+        crafted_jpeg(7000, 7000, true, &[0x11, 0x11, 0x11, 0x11]),
+    ];
+    for bytes in cases {
+        let result = make_thumb(file_of(&dir, &bytes), SourceFormat::Jpeg, size(200, 200));
+        assert_eq!(result.unwrap_err(), ThumbError::TooMuchMemory);
+    }
+    // The twins: the same size as a baseline frame holds the output only (143 MiB measured), and a small progressive
+    // frame fits. Neither is refused by the budget.
+    for bytes in [crafted_jpeg(7071, 7071, false, &[0x22, 0x11, 0x11]), crafted_jpeg(1000, 1000, true, &[0x11, 0x11, 0x11])] {
+        let result = make_thumb(file_of(&dir, &bytes), SourceFormat::Jpeg, size(200, 200));
+        assert_ne!(result.err(), Some(ThumbError::TooMuchMemory));
+    }
+}
+
+fn png_of_rgb(width: u32, height: u32) -> Vec<u8> {
+    let data = vec![7u8; width as usize * height as usize * 3];
+    let mut out = Cursor::new(Vec::new());
+    image::write_buffer_with_format(&mut out, &data, width, height, ExtendedColorType::Rgb8, ImageFormat::Png).unwrap();
+    out.into_inner()
+}
+
+#[test]
+fn the_resize_is_counted() {
+    let dir = tempdir();
+    // 7071 x 7071 RGB (143 MiB decoded) at a box of 2048: the resize needs 16 bytes for each pixel of
+    // 7071 x 2048 (221 MB), so the set is over 256 MiB: refused from the header, before the decode.
+    let big = png_of_rgb(7071, 7071);
+    let result = make_thumb(file_of(&dir, &big), SourceFormat::Png, size(2048, 2048));
+    assert_eq!(result.unwrap_err(), ThumbError::TooMuchMemory);
+    // The twin: the same file at a box of 200 fits.
+    let thumb = make_thumb(file_of(&dir, &big), SourceFormat::Png, size(200, 200)).unwrap();
+    assert_eq!((thumb.width, thumb.height), (200, 200));
+}
+
+#[test]
+fn a_cover_crops_the_source_before_the_resize() {
+    let dir = tempdir();
+    // 2049 x 24400 at 2048 x 2048: the cover needs only the middle 2049 x 2049 of the source (measured 1048 MiB when the
+    // whole image was resized first, 92 MiB by the estimate now). The middle rows are light, the rest is dark: the
+    // thumbnail is light, so the middle is the part that is used.
+    let (width, height) = (2049u32, 24_400u32);
+    let mut rows = Vec::new();
+    for y in 0..height {
+        let value = if (height / 2 - 1100..height / 2 + 1100).contains(&y) { 200u8 } else { 20u8 };
+        rows.extend(std::iter::repeat_n(value, width as usize * 3));
+    }
+    let mut out = Cursor::new(Vec::new());
+    image::write_buffer_with_format(&mut out, &rows, width, height, ExtendedColorType::Rgb8, ImageFormat::Png).unwrap();
+    let thumb = make_thumb(file_of(&dir, &out.into_inner()), SourceFormat::Png, size(2048, 2048)).unwrap();
+    assert_eq!((thumb.width, thumb.height), (2048, 2048));
+    let image = decoded(&thumb).to_rgb8();
+    assert_eq!(image.get_pixel(1000, 1000).0, [200, 200, 200]);
+    assert_eq!(image.get_pixel(0, 0).0, [200, 200, 200]);
+    assert_eq!(image.get_pixel(2047, 2047).0, [200, 200, 200]);
+}
+
+#[test]
+fn a_jpeg_trailer_is_ignored() {
+    let dir = tempdir();
+    let whole = jpeg_of(64, 64, None, |x, y| [byte(x * 4), byte(y * 4), 99]);
+    // The trailer of a motion photo: bytes after the end marker, with a start-of-scan marker and an end marker in them.
+    let mut with_trailer = whole.clone();
+    with_trailer.extend_from_slice(&[0, 1, 2, 0xFF, 0xDA, 0x00, 0x04, 0xFF, 0xD9, 0xFF, 0xDA, 9, 9]);
+    let thumb = make_thumb(file_of(&dir, &with_trailer), SourceFormat::Jpeg, size(10, 10)).unwrap();
+    assert_eq!((thumb.width, thumb.height), (10, 10));
+}
+
+#[test]
+fn a_cut_jpeg_with_an_end_marker_added_is_refused() {
+    let dir = tempdir();
+    // A progressive file that is cut inside its scan header, and then gets `FF D9` at its end: the walk by the lengths
+    // of the segments takes the added bytes as a part of the segment, so the file is cut.
+    let whole = crafted_jpeg(16, 16, true, &[0x11, 0x11, 0x11]);
+    let sos = whole.windows(2).position(|pair| pair == [0xFF, 0xDA]).unwrap();
+    let mut cut = whole[..sos + 6].to_vec();
+    cut.extend_from_slice(&[0xFF, 0xD9]);
+    let result = make_thumb(file_of(&dir, &cut), SourceFormat::Jpeg, size(10, 10));
+    assert_eq!(result.unwrap_err(), ThumbError::Undecodable);
+    // The twin: the same file of a size that the decoder takes, whole, is not refused as cut.
+    let whole = crafted_jpeg(1000, 1000, true, &[0x11, 0x11, 0x11]);
+    let result = make_thumb(file_of(&dir, &whole), SourceFormat::Jpeg, size(10, 10));
+    assert!(result.is_ok(), "{result:?}");
+}
+
+#[test]
+fn an_output_side_over_the_webp_limit_is_refused_from_the_header() {
+    let dir = tempdir();
+    // 1 x 20000 at `2048x0` keeps the ratio, never up: the output is 1 x 20000, and a WebP side is at most 16383. The
+    // data of the file is cut, so only a check of the header gives `Encode`.
+    let header = header_only_png(1, 20_000, png::ColorType::Grayscale, png::BitDepth::Eight);
+    let result = make_thumb(file_of(&dir, &header), SourceFormat::Png, size(2048, 0));
+    assert_eq!(result.unwrap_err(), ThumbError::Encode);
+    let wide = header_only_png(20_000, 1, png::ColorType::Grayscale, png::BitDepth::Eight);
+    let result = make_thumb(file_of(&dir, &wide), SourceFormat::Png, size(0, 2048));
+    assert_eq!(result.unwrap_err(), ThumbError::Encode);
+    // The twin: a side of 16383 passes the check (and the cut data is undecodable).
+    let ok = header_only_png(1, 16_383, png::ColorType::Grayscale, png::BitDepth::Eight);
+    let result = make_thumb(file_of(&dir, &ok), SourceFormat::Png, size(2048, 0));
+    assert_eq!(result.unwrap_err(), ThumbError::Undecodable);
+}
+
 // ---- Extra ----
 
 #[test]
