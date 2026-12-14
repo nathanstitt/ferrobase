@@ -34,13 +34,12 @@ pub struct S3Keys {
 
 /// The store of the blobs.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
-#[expect(clippy::large_enum_variant, reason = "one value per start; the plan's interface holds `S3Keys` by value")]
 pub enum StoreChoice {
     /// The local disk.
     #[default]
     Local,
     /// An S3 bucket.
-    S3(S3Keys),
+    S3(Box<S3Keys>),
 }
 
 /// The settings of files (spec 6.1, ruling 23).
@@ -193,7 +192,7 @@ fn resolve_store(layers: &Layers, registry: &Registry) -> anyhow::Result<(StoreC
         let rule = message.strip_prefix(key).and_then(|rest| rest.strip_prefix(": ")).unwrap_or(&message);
         refusal(key, from.unwrap_or(&source), rule)
     })?;
-    Ok((StoreChoice::S3(S3Keys { config, redirect }), false))
+    Ok((StoreChoice::S3(Box::new(S3Keys { config, redirect })), false))
 }
 
 fn any_s3_key(layers: &Layers, registry: &Registry) -> bool {

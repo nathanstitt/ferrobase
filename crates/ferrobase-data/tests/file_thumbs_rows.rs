@@ -282,6 +282,17 @@ async fn has_blobs() {
     assert_eq!(op(&fx.files, FilesOp::HasBlobs).unwrap(), FilesAnswer::InUse(true));
 }
 
+/// R8b: a blob in the trash is still a blob: the local blobs of deleted files must be swept before S3 is adopted.
+#[test]
+fn has_blobs_counts_the_trash() {
+    let fx = fixture();
+    assert_eq!(op(&fx.files, FilesOp::HasBlobs).unwrap(), FilesAnswer::InUse(false));
+    op(&fx.files, FilesOp::Intent { hash: h('4') }).unwrap();
+    assert_eq!(op(&fx.files, FilesOp::HasBlobs).unwrap(), FilesAnswer::InUse(true));
+    op(&fx.files, FilesOp::TrashDone { hash: h('4') }).unwrap();
+    assert_eq!(op(&fx.files, FilesOp::HasBlobs).unwrap(), FilesAnswer::InUse(false));
+}
+
 /// R9: a size text is checked.
 #[test]
 fn a_size_text_is_checked() {

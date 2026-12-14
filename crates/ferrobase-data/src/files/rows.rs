@@ -195,7 +195,7 @@ pub enum FilesOp {
         /// The most hashes.
         limit: usize,
     },
-    /// A reader op: whether any `_files` row or any thumbnail blob exists.
+    /// A reader op: whether any `_files` row, thumbnail blob or trash row exists.
     HasBlobs,
 }
 
@@ -378,7 +378,10 @@ fn blob_page(conn: &Connection, after: Option<&str>, limit: usize) -> Result<Fil
 
 fn has_blobs(conn: &Connection) -> Result<FilesAnswer, DbError> {
     let any = conn
-        .prepare_cached("SELECT EXISTS (SELECT 1 FROM _files) OR EXISTS (SELECT 1 FROM _file_thumbs WHERE thumb_hash IS NOT NULL)")
+        .prepare_cached(
+            "SELECT EXISTS (SELECT 1 FROM _files) OR EXISTS (SELECT 1 FROM _file_thumbs WHERE thumb_hash IS NOT NULL) \
+             OR EXISTS (SELECT 1 FROM _file_trash)",
+        )
         .and_then(|mut statement| statement.query_row([], |row| row.get(0)))
         .map_err(|error| storage(&error))?;
     Ok(FilesAnswer::InUse(any))

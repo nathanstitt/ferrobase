@@ -383,14 +383,14 @@ async fn no_secret_on_disk_or_in_the_logs() {
         }
     }
     assert!(files > 0, "the files of db were read");
-    assert!(!log.contains(secret) && !log.contains("X-Amz-Signature"), "{log}");
+    assert!(!log.contains(secret) && !log.contains("X-Amz-Signature") && !log.contains(KEY_ID), "{log}");
     let query = Query { min_level: tracing::Level::TRACE, since: None, grep: None, limit: 100_000 };
     let canonical = std::fs::canonicalize(data.path()).unwrap();
     let (rows, _) = read(&ferrobase_log::database::log_file(&canonical), &query, 0).unwrap();
     assert!(!rows.is_empty(), "the log database holds rows");
     for row in rows {
         let text = format!("{} {} {}", row.message, row.fields, row.spans);
-        assert!(!text.contains(secret) && !text.contains("X-Amz-Signature"), "{text}");
+        assert!(!text.contains(secret) && !text.contains("X-Amz-Signature") && !text.contains(KEY_ID), "{text}");
     }
 }
 
@@ -421,6 +421,110 @@ async fn the_bucket_origin_is_not_the_app_origin() {
     let mut command = serve_command_public(Path::new(EXAMPLE), data.path(), &s3.endpoint());
     s3_env(&mut command, &s3, Some("secret-e9"));
     drop(start_logged(&mut command));
+}
+
+/// The redirect twin of E9: a bucket origin that is not the origin of the app starts with the redirect on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_redirect_to_another_origin_starts() {
+    let data = data_dir();
+    let s3 = s3_server("secret-r").await;
+    // The public URL of `serve_command` is `http://localhost`; the bucket is on 127.0.0.1.
+    let mut command = s3_serve(data.path(), &s3, Some("secret-r"));
+    command.env("FERROBASE_FILES_S3_REDIRECT", "true");
+    drop(start_logged(&mut command));
+}
+
+/// A recorded S3 store of another bucket, prefix or endpoint is refused; the same store starts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_recorded_s3_store_that_differs_is_refused() {
+    let data = data_dir();
+    let s3 = s3_server("secret-d").await;
+    drop(start_logged(&mut s3_serve(data.path(), &s3, Some("secret-d"))));
+    let other = s3_server("secret-d").await;
+    for (name, value, what) in [("FERROBASE_FILES_S3_PREFIX", "p", "a prefix"), ("FERROBASE_FILES_S3_BUCKET", "other-bkt", "a bucket")] {
+        let refused = exit_output(s3_serve(data.path(), &s3, Some("secret-d")).env(name, value));
+        let text = stderr_text(&refused);
+        assert_eq!(refused.status.code(), Some(1), "{what}: {text}");
+        assert!(text.contains("ferrobase files migrate-store"), "{what}: {text}");
+    }
+    let refused = exit_output(&mut s3_serve(data.path(), &other, Some("secret-d")));
+    let text = stderr_text(&refused);
+    assert_eq!(refused.status.code(), Some(1), "an endpoint: {text}");
+    assert!(text.contains("ferrobase files migrate-store"), "{text}");
+    assert_eq!(s3.count("PUT") + other.count("PUT"), 0);
+    drop(start_logged(&mut s3_serve(data.path(), &s3, Some("secret-d"))));
+}
+
+/// A probe answer that no outage explains (a 3xx, a 405, a 409) is a wrong configuration: the start stops. A 503 only
+/// warns (E4).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_misconfigured_bucket_stops_the_start() {
+    let s3 = s3_server("secret-m").await;
+    for status in [301_u16, 405, 409] {
+        let data = data_dir();
+        s3.fail_next("HEAD", status, 1, "mk-marker");
+        let refused = exit_output(&mut s3_serve(data.path(), &s3, Some("secret-m")));
+        let text = stderr_text(&refused);
+        assert_eq!(refused.status.code(), Some(1), "{status}: {text}");
+        assert!(text.contains("files_store_refused") && text.contains(&status.to_string()), "{status}: {text}");
+        assert!(!text.contains("mk-marker") && !text.contains(KEY_ID), "{status}: {text}");
+        assert_eq!(store_row(data.path()), None);
+    }
+}
+
+/// A stalled bucket after the probe does not hold the start sweep: it is cut at its limit, and the trash rows stay.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stalled_bucket_does_not_hold_the_start_sweep() {
+    struct Fixed;
+    impl ferrobase_s3::S3Secret for Fixed {
+        fn generation(&self) -> u64 {
+            0
+        }
+
+        fn secret(&self) -> Result<Option<zeroize::Zeroizing<String>>, ferrobase_s3::S3Error> {
+            Ok(Some(zeroize::Zeroizing::new("secret-sweep".to_string())))
+        }
+    }
+    let clock = ferrobase_data::TestClock::at(1_797_206_400_000);
+    let s3 = S3Server::start(Arc::new(clock.clone()), BUCKET, "us-east-1", KEY_ID, "secret-sweep").await;
+    let auth = ferrobase_auth::test_support::TestAuth::start(ferrobase_auth::test_support::SettingsPatch::default()).await;
+    let config = ferrobase_s3::S3Config::new(&s3.endpoint(), "us-east-1", BUCKET, "", true, KEY_ID).unwrap();
+    let store = ferrobase_s3::S3Blobs::new(config, Arc::new(Fixed), Arc::new(clock.clone())).unwrap();
+    let files = Arc::new(
+        ferrobase_data::files::Files::open(
+            &auth.data_dir().join("files"),
+            auth.database().clone(),
+            Arc::new(ferrobase::files_http::MasterFileKey::of(auth.auth())),
+            ferrobase::file_settings::FileSettings::default().limits(),
+            "http://localhost".into(),
+        )
+        .unwrap()
+        .with_store(Arc::new(store)),
+    );
+    for digit in ['a', 'b'] {
+        auth.database().files(ferrobase_data::files::FilesOp::Intent { hash: digit.to_string().repeat(64) }).unwrap();
+    }
+    let first = s3.hold("DELETE");
+    let _second = s3.hold("DELETE");
+    let mut sweep = {
+        let (files, clock) = (files.clone(), clock.clone());
+        tokio::task::spawn_blocking(move || {
+            ferrobase::store_service::sweep_at_start(&files, &clock, Some(ferrobase::store_service::START_SWEEP_LIMIT))
+        })
+    };
+    tokio::select! {
+        () = first.reached() => {}
+        ended = &mut sweep => panic!("the sweep ended before it reached the bucket: {ended:?}"),
+    }
+    // One stalled delete and one more behind it: the total limit ends the sweep, not one limit for each delete.
+    clock.advance(ferrobase::store_service::START_SWEEP_LIMIT);
+    tokio::time::timeout(HANG_GUARD, sweep).await.expect("the start sweep ended at its limit").unwrap().unwrap();
+    let ferrobase_data::files::FilesAnswer::Hashes(left) =
+        auth.database().files(ferrobase_data::files::FilesOp::TrashPage { limit: 10 }).unwrap()
+    else {
+        panic!("not a page")
+    };
+    assert_eq!(left.len(), 2, "the trash rows stay for the hourly trim");
 }
 
 /// E10: S3 keys with the local store are named.

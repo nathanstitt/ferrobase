@@ -36,7 +36,7 @@ use crate::{
     mail_settings::MailSettings,
     routes_http::MasterTokenKey,
     schema_version,
-    store_service::{StoreStart, open_store},
+    store_service::{START_SWEEP_LIMIT, StoreStart, open_store, start_store, sweep_at_start},
     types_command,
 };
 
@@ -625,30 +625,22 @@ fn open_files(database: &Arc<Database>, service: &Arc<Auth>, inputs: &AuthInputs
     // The check of the store writes `_file_store` for a new deployment: it runs here, under the lock of the data
     // directory, as the sweep does.
     let (store, start) = open_store(&settings.store, database, service, &origin, &root)?;
+    // The start sweep has a store (and so an HTTP client) of its own, which runs on the short runtime of the start; the
+    // service gets `store`, whose client first runs on the main runtime. A pool of connections never crosses the two.
+    let sweep_store = start_store(&settings.store, database, service, &root)?;
     // The upload route and `files.put` of server code take their slots from the one count of the service.
     let files = Files::open(&root, database.clone(), key, settings.limits(), origin)
         .with_context(|| format!("cannot open the files service in {}", root.display()))?
-        .with_store(store)
+        .with_store(sweep_store)
         .with_upload_slots(settings.uploads);
     database.files(FilesOp::SweepRefs).map_err(|error| anyhow::anyhow!("the references of files were not swept: {}", error.message))?;
-    let files = Arc::new(files);
-    if start == StoreStart::Unreachable {
-        // The trash rows stay for the hourly trim (ruling 13).
-        return Ok(files);
+    // An unreachable bucket skips the sweep: the trash rows stay for the hourly trim (ruling 13). A bucket that stalls
+    // after the probe cuts it at its limit.
+    if start == StoreStart::Ready {
+        let limit = matches!(settings.store, StoreChoice::S3(_)).then_some(START_SWEEP_LIMIT);
+        sweep_at_start(&files, database.clock().as_ref(), limit)?;
     }
-    // The sweep is async (it waits on blocking tasks); the start is not, and can run on a runtime thread or off one. A
-    // runtime of its own on a scoped thread works in both.
-    std::thread::scope(|scope| {
-        scope
-            .spawn(|| {
-                let runtime =
-                    tokio::runtime::Builder::new_current_thread().enable_all().build().context("cannot start the sweep of files")?;
-                runtime.block_on(files.sweep()).map_err(|error| anyhow::anyhow!("the blobs of files were not swept: {}", error.message))
-            })
-            .join()
-            .map_err(|_| anyhow::anyhow!("the sweep of files panicked"))?
-    })?;
-    Ok(files)
+    Ok(Arc::new(files.with_store(store)))
 }
 
 /// Opens the auth service of `database` (part 1c): the master key that fits the check value (a rotation that a stop cut

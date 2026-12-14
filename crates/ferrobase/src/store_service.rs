@@ -3,11 +3,12 @@
 //! module holds the access key id, the secret key, a URL or the text of a `reqwest` error.
 use std::path::Path;
 use std::sync::{Arc, Weak};
+use std::time::Duration;
 
 use anyhow::{Context as _, anyhow, bail};
 use ferrobase_auth::Auth;
-use ferrobase_data::Database;
-use ferrobase_data::files::{BlobStore, FilesAnswer, FilesOp, LocalBlobs, StoreIdentity};
+use ferrobase_data::files::{BlobStore, Files, FilesAnswer, FilesOp, LocalBlobs, StoreIdentity};
+use ferrobase_data::{Clock, Database};
 use ferrobase_s3::{S3Blobs, S3Error, S3Secret};
 use zeroize::Zeroizing;
 
@@ -71,7 +72,7 @@ pub fn open_store(
     database: &Arc<Database>,
     auth: &Arc<Auth>,
     public_origin: &str,
-    temp_root: &Path,
+    root: &Path,
 ) -> anyhow::Result<(Arc<dyn BlobStore>, StoreStart)> {
     let recorded = recorded_identity(database)?;
     match choice {
@@ -82,7 +83,7 @@ pub fn open_store(
                     recorded.as_str()
                 );
             }
-            let local = LocalBlobs::at(temp_root).context("cannot open the local store of files")?;
+            let local = LocalBlobs::at(root).context("cannot open the local store of files")?;
             Ok((Arc::new(local), StoreStart::Ready))
         }
         StoreChoice::S3(keys) => open_s3(keys, &recorded, database, auth, public_origin),
@@ -123,9 +124,9 @@ fn open_s3(
     }
     let configured = config.identity();
     let adopt = decide(recorded, &configured, database)?;
-    let store = S3Blobs::new(config.clone(), AuthS3Secret::of(auth), database.clock())
-        .map_err(|error| anyhow!("the S3 store cannot be made: {error}"))?;
-    let start = probe(&store, config.bucket(), config.endpoint().as_str().trim_end_matches('/'))?;
+    // The probe has a client of its own: its connections die with its short runtime, and the service never sees them.
+    let start = probe(&new_s3(keys, database, auth)?, config.bucket(), config.endpoint().as_str().trim_end_matches('/'))?;
+    let store = new_s3(keys, database, auth)?;
     // After the probe: a refused store must leave no record, or a start with files.store local would then stop.
     if adopt {
         database
@@ -164,6 +165,60 @@ fn decide(recorded: &StoreIdentity, configured: &StoreIdentity, database: &Arc<D
     );
 }
 
+/// The most time that the start sweep of an S3 store runs (a stalled bucket after the probe must not hold the start).
+pub const START_SWEEP_LIMIT: Duration = Duration::from_secs(30);
+
+/// Sweeps the blobs of the trash at the start, under the lock of the data directory, on a runtime of a scoped thread.
+/// With a `limit` the sweep is cut at the limit of `clock`: a cut is safe (the mark clears on drop and the trash rows stay
+/// for the hourly trim).
+///
+/// # Errors
+/// The sweep failed.
+pub fn sweep_at_start(files: &Files, clock: &dyn Clock, limit: Option<Duration>) -> anyhow::Result<()> {
+    // The sweep is async (it waits on blocking tasks); the start is not, and can run on a runtime thread or off one. A
+    // runtime of its own on a scoped thread works in both.
+    std::thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                let runtime =
+                    tokio::runtime::Builder::new_current_thread().enable_all().build().context("cannot start the sweep of files")?;
+                let swept = match limit {
+                    Some(limit) => runtime.block_on(crate::routes_http::before(clock, limit, files.sweep())),
+                    None => Some(runtime.block_on(files.sweep())),
+                };
+                match swept {
+                    Some(result) => result.map(|_| ()).map_err(|error| anyhow!("the blobs of files were not swept: {}", error.message)),
+                    None => {
+                        tracing::warn!(
+                            event = "files_start_sweep_cut",
+                            "files_start_sweep_cut: the store did not answer in time; the trash stays for the hourly trim"
+                        );
+                        Ok(())
+                    }
+                }
+            })
+            .join()
+            .map_err(|_| anyhow!("the sweep of files panicked"))?
+    })
+}
+
+/// A store of the same choice with a client of its own, for the start (the probe and the start sweep). The client of the
+/// start lives on the short runtimes of the start; the service gets another client for the main runtime.
+///
+/// # Errors
+/// The store cannot be made.
+pub fn start_store(choice: &StoreChoice, database: &Arc<Database>, auth: &Arc<Auth>, root: &Path) -> anyhow::Result<Arc<dyn BlobStore>> {
+    match choice {
+        StoreChoice::Local => Ok(Arc::new(LocalBlobs::at(root).context("cannot open the local store of files")?)),
+        StoreChoice::S3(keys) => Ok(Arc::new(new_s3(keys, database, auth)?)),
+    }
+}
+
+fn new_s3(keys: &S3Keys, database: &Arc<Database>, auth: &Arc<Auth>) -> anyhow::Result<S3Blobs> {
+    S3Blobs::new(keys.config.clone(), AuthS3Secret::of(auth), database.clock())
+        .map_err(|error| anyhow!("the S3 store cannot be made: {error}"))
+}
+
 /// One HEAD of the bucket on a runtime of its own (ruling 13): a refusal stops the start, an outage does not.
 fn probe(store: &S3Blobs, bucket: &str, endpoint: &str) -> anyhow::Result<StoreStart> {
     let probed = std::thread::scope(|scope| {
@@ -180,8 +235,12 @@ fn probe(store: &S3Blobs, bucket: &str, endpoint: &str) -> anyhow::Result<StoreS
     })?;
     let Err(error) = probed else { return Ok(StoreStart::Ready) };
     match error {
-        S3Error::Status(status @ (400 | 401 | 403 | 404)) => bail!(
+        // A 3xx (the client follows none), a 4xx but a time-out or a rate limit, is a wrong configuration, not an outage.
+        S3Error::Status(status @ (300..=399 | 400..=407 | 409..=428 | 430..=499)) => bail!(
             "files_store_refused: the S3 service answered {status} for the bucket {bucket} at {endpoint}; check files.s3.accessKeyId, files.s3.secretAccessKey, files.s3.bucket and files.s3.endpoint"
+        ),
+        S3Error::BadAnswer => bail!(
+            "files_store_refused: the S3 service at {endpoint} gave an answer that the store cannot use for the bucket {bucket}; check files.s3.endpoint"
         ),
         S3Error::NoCredentials => bail!(
             "files_store_refused: the bucket {bucket} at {endpoint} was not asked; check files.s3.secretAccessKey, which is not a valid secret key"
