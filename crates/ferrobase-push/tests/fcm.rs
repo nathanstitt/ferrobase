@@ -390,3 +390,18 @@ async fn f13_a_failed_grant_is_remembered() {
     assert_eq!(send(&rig).await, Delivery::Sent);
     assert_eq!(rig.server.grant_attempts(), 3);
 }
+
+/// A service account that is missing or bad is read and parsed once for each generation of the secret.
+#[tokio::test]
+async fn f15_a_missing_or_bad_account_is_read_once_for_each_generation() {
+    for (value, code) in [(None, "not_configured"), (Some("this is not an account"), "bad_account")] {
+        let rig = rig_with(StaticSecret::new(value)).await;
+        for number in 0..3 {
+            assert_eq!(send_to(&rig, &format!("tok-{number}")).await, Delivery::Failed(code));
+        }
+        assert_eq!(rig.secret.reads(), 1, "{code}");
+        rig.secret.set(Some(&account(EMAIL, RSA)));
+        assert_eq!(send(&rig).await, Delivery::Sent, "the new account is read");
+        assert_eq!(rig.secret.reads(), 2);
+    }
+}

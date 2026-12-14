@@ -135,7 +135,8 @@ struct Access {
 
 /// The account of one generation of the secret, and the access token that was granted for it.
 struct State {
-    account: ServiceAccount,
+    /// The fault of an account that is missing or bad stays until the generation changes: one read for each generation.
+    account: Result<ServiceAccount, PushError>,
     generation: u64,
     token: Option<Access>,
     /// The last failed grant and the moment (ms on the clock) until which it is not tried again.
@@ -232,35 +233,40 @@ impl Fcm {
         let mut guard = self.state.lock().await;
         let generation = self.secret.generation();
         if guard.as_ref().is_none_or(|state| state.generation != generation) {
-            // A failed read leaves the old state where it is; its generation is old, so the next call reads again.
-            let account = self.read_account().await?;
+            // A secret that cannot be read leaves the old state where it is; its generation is old, so the next call reads
+            // again. A missing or bad account is kept as the state of this generation.
+            let account = match self.read_account().await {
+                Err(PushError::Secret) => return Err(PushError::Secret),
+                other => other,
+            };
             *guard = Some(State { account, generation, token: None, failed: None });
         }
-        let state = guard.as_mut().ok_or(PushError::Secret)?;
+        let State { account, token, failed, .. } = guard.as_mut().ok_or(PushError::Secret)?;
+        let account = account.as_ref().map_err(|fault| *fault)?;
         let now = self.clock.now_ms();
-        if let Some(access) = state.token.as_ref().filter(|access| now < access.until) {
-            return Ok((access.value.clone(), state.account.project_id.clone()));
+        if let Some(access) = token.as_ref().filter(|access| now < access.until) {
+            return Ok((access.value.clone(), account.project_id.clone()));
         }
         // A grant that failed is not tried again for each device of a call: Google could throttle the account.
-        if let Some((fault, until)) = state.failed
+        if let Some((fault, until)) = *failed
             && now < until
             && until.saturating_sub(now) <= millis(GRANT_FAULT_MEMORY)
         {
             return Err(fault);
         }
         // Recorded before the grant runs: a device deadline can cancel the grant here, and then no later line runs.
-        state.failed = Some((PushError::Unavailable, now.saturating_add(millis(GRANT_FAULT_MEMORY))));
-        let access = match self.grant(&state.account, now).await {
+        *failed = Some((PushError::Unavailable, now.saturating_add(millis(GRANT_FAULT_MEMORY))));
+        let access = match self.grant(account, now).await {
             Ok(access) => access,
             Err(fault) => {
-                state.failed = Some((fault, now.saturating_add(millis(GRANT_FAULT_MEMORY))));
+                *failed = Some((fault, now.saturating_add(millis(GRANT_FAULT_MEMORY))));
                 return Err(fault);
             }
         };
-        state.failed = None;
+        *failed = None;
         let value = access.value.clone();
-        state.token = Some(access);
-        Ok((value, state.account.project_id.clone()))
+        *token = Some(access);
+        Ok((value, account.project_id.clone()))
     }
 
     /// Drops the cached token when it is still `used`: another send can have renewed it already.

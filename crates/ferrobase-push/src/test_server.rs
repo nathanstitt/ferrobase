@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::convert::Infallible;
 use std::io;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use axum::Router;
@@ -181,6 +181,7 @@ struct ApnsState {
 struct ApnsShared {
     state: Mutex<ApnsState>,
     expire_once: AtomicBool,
+    expire_before: AtomicI64,
     requests: Recorded<ApnsRequest>,
     gate: Gate,
     in_flight: AtomicUsize,
@@ -210,6 +211,7 @@ impl ApnsServer {
         let shared = Arc::new(ApnsShared {
             state: Mutex::new(ApnsState { team_id: team_id.to_owned(), key_id: key_id.to_owned(), public_sec1, answers: HashMap::new() }),
             expire_once: AtomicBool::new(false),
+            expire_before: AtomicI64::new(0),
             requests: Recorded::new(),
             gate: Gate::new(),
             in_flight: AtomicUsize::new(0),
@@ -240,6 +242,12 @@ impl ApnsServer {
     /// The next request that has a good provider token gets `403 ExpiredProviderToken`.
     pub fn expire_provider_token_once(&self) {
         self.shared.expire_once.store(true, Ordering::SeqCst);
+    }
+
+    /// Each request whose provider token has an `iat` (seconds) below `iat` gets `403 ExpiredProviderToken`, for as long as
+    /// the server runs: a token that was made later is good.
+    pub fn expire_provider_tokens_before(&self, iat: i64) {
+        self.shared.expire_before.store(iat, Ordering::SeqCst);
     }
 
     /// Each request that the server got, oldest first.
@@ -376,7 +384,8 @@ async fn apns_handle(shared: Arc<ApnsShared>, request: Request<Incoming>) -> Res
     if verdict.is_none() {
         return Ok(apns_response(403, Some(json!({"reason": "InvalidProviderToken"}))));
     }
-    if shared.expire_once.swap(false, Ordering::SeqCst) {
+    let old = verdict.as_ref().is_some_and(|provider| provider.iat < shared.expire_before.load(Ordering::SeqCst));
+    if old || shared.expire_once.swap(false, Ordering::SeqCst) {
         return Ok(apns_response(403, Some(json!({"reason": "ExpiredProviderToken"}))));
     }
     shared.gate.pass().await;

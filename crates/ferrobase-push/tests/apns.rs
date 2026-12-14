@@ -205,6 +205,47 @@ async fn a6_an_expired_provider_token_is_renewed_once() {
     assert_eq!(young.production.requests().len(), 2, "no second try");
 }
 
+/// Each device that got the 403 gets one more try with a token newer than its own, also when another device signed it.
+#[tokio::test]
+async fn a11_each_device_of_an_expired_token_is_tried_again() {
+    let rig = rig().await;
+    assert_eq!(send(&rig).await, Delivery::Sent);
+    rig.clock.advance(Duration::from_secs(25 * 60));
+    // Every request with the token of the first send is expired, whoever asks and whenever.
+    rig.production.expire_provider_tokens_before(1_700_000_000 + 25 * 60);
+    let tasks: Vec<_> = (0..6)
+        .map(|n: u8| {
+            let apns = Arc::clone(&rig.apns);
+            let token = hex(char::from(b'0' + n));
+            tokio::spawn(async move { apns.send(DeviceAddress { token: &token, environment: Environment::Production }, &message()).await })
+        })
+        .collect();
+    for task in tasks {
+        assert_eq!(tokio::time::timeout(HANG_GUARD, task).await.expect("the send ends").expect("the task"), Delivery::Sent);
+    }
+    let requests = rig.production.requests();
+    assert_eq!(requests.len(), 1 + 6 * 2, "the first send, then a refused try and a new try for each device");
+    let mut tokens = jwts(&requests);
+    tokens.sort_unstable();
+    tokens.dedup();
+    assert_eq!(tokens.len(), 2, "one new token was signed, not one for each device");
+}
+
+/// A key that is missing or bad is read and parsed once for each generation of the secret, and again after a change.
+#[tokio::test]
+async fn a12_a_missing_or_bad_key_is_read_once_for_each_generation() {
+    for (value, code) in [(None, "not_configured"), (Some("this is not a key"), "bad_key")] {
+        let rig = rig_with(StaticSecret::new(value), None).await;
+        for _ in 0..3 {
+            assert_eq!(send(&rig).await, Delivery::Failed(code));
+        }
+        assert_eq!(rig.secret.reads(), 1, "{code}");
+        rig.secret.set(Some(P256));
+        assert_eq!(send(&rig).await, Delivery::Sent, "the new key is read");
+        assert_eq!(rig.secret.reads(), 2);
+    }
+}
+
 #[tokio::test]
 async fn a7_a_stalled_answer_is_a_timeout() {
     let rig = rig().await;

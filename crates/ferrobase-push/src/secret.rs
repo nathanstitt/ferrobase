@@ -1,5 +1,6 @@
 //! The secrets of push (ruling 17).
 use std::fmt;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use zeroize::Zeroizing;
@@ -21,13 +22,20 @@ pub trait PushSecret: Send + Sync {
 /// A secret in memory (tests and the commands): `set` adds one to the generation. `Debug` shows no value.
 pub struct StaticSecret {
     state: Mutex<(u64, Option<Zeroizing<String>>)>,
+    reads: AtomicUsize,
 }
 
 impl StaticSecret {
     /// A secret with the generation 0.
     #[must_use]
     pub fn new(value: Option<&str>) -> Arc<StaticSecret> {
-        Arc::new(StaticSecret { state: Mutex::new((0, value.map(|text| Zeroizing::new(text.to_owned())))) })
+        Arc::new(StaticSecret { state: Mutex::new((0, value.map(|text| Zeroizing::new(text.to_owned())))), reads: AtomicUsize::new(0) })
+    }
+
+    /// How many times `read` was called (a test proves that a fault is read once for each generation).
+    #[must_use]
+    pub fn reads(&self) -> usize {
+        self.reads.load(Ordering::SeqCst)
     }
 
     /// Sets the value (or clears it).
@@ -51,6 +59,7 @@ impl PushSecret for StaticSecret {
     }
 
     fn read(&self) -> Result<Option<Zeroizing<String>>, PushError> {
+        self.reads.fetch_add(1, Ordering::SeqCst);
         Ok(self.state.lock().unwrap_or_else(PoisonError::into_inner).1.clone())
     }
 }
