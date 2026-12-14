@@ -15,7 +15,7 @@ use axum::body::Body;
 use axum::http::{HeaderMap, Request};
 use bytes::Bytes;
 use ferrobase::file_settings::FileSettings;
-use ferrobase::thumbs_http::THUMB_WAIT;
+use ferrobase::thumbs_http::{THUMB_WAIT, THUMB_WAITING};
 use ferrobase_data::test_id;
 use ferrobase_s3::S3Limits;
 use ferrobase_testlog::Capturing;
@@ -509,4 +509,135 @@ async fn a_failed_decode_is_logged_without_the_image() {
     assert_eq!(event.field("hash"), Some(&hash[..12]));
     assert_eq!(event.field("size"), Some("200x200"));
     assert_eq!(event.field("error"), Some("the image has more than 50 000 000 pixels"));
+}
+
+/// Three requests for one thumbnail while both permits are busy: one deadline from the start of each covers the wait for
+/// the key and the wait for the permit, so one move of the clock answers all three.
+#[tokio::test]
+async fn one_deadline_for_all_waiters() {
+    let (scene, (a_id, a), _) = start().await;
+    let mut ids = Vec::new();
+    for width in [1000, 1001, 1002] {
+        let (id, _) = upload_attached(&scene, &a_id, &a, "pic", "wide.png", "image/png", &png_bytes(width, 500)).await;
+        ids.push(id);
+    }
+    let (first_hold, second_hold) = (scene.work.hold_decode(), scene.work.hold_decode());
+    let (mut permit_waits, mut key_waits) = (scene.work.permit_waits(), scene.work.key_waits());
+    let mut flight = Flight::new();
+    flight.start(&scene, "first", &a, &ids[0], "200x200");
+    flight.start(&scene, "second", &a, &ids[1], "200x200");
+    flight.until("the first decode", first_hold.reached()).await;
+    flight.until("the second decode", second_hold.reached()).await;
+    for tag in ["r1", "r2", "r3"] {
+        flight.start(&scene, tag, &a, &ids[2], "200x200");
+    }
+    flight.until("the wait for a permit", permit_waits.wait_for(|count| *count >= 1)).await.unwrap();
+    flight.until("the waits for the key", key_waits.wait_for(|count| *count >= 2)).await.unwrap();
+
+    scene.auth.clock().advance(THUMB_WAIT);
+    for _ in 0..3 {
+        let (tag, (status, headers, body)) = flight.answer().await;
+        assert_eq!((status, code(&json_of(&body))), (503, "server_busy"), "{tag}");
+        assert_eq!(header(&headers, "retry-after"), Some("1"));
+    }
+    first_hold.release();
+    second_hold.release();
+}
+
+/// More than `THUMB_WAITING` requests that wait: the one over the limit answers 503 at once.
+#[tokio::test]
+async fn the_wait_is_bounded_in_count() {
+    let (scene, (a_id, a), _) = start().await;
+    let mut ids = Vec::new();
+    for width in [1000, 1001, 1002] {
+        let (id, _) = upload_attached(&scene, &a_id, &a, "pic", "wide.png", "image/png", &png_bytes(width, 500)).await;
+        ids.push(id);
+    }
+    let (first_hold, second_hold) = (scene.work.hold_decode(), scene.work.hold_decode());
+    let (mut permit_waits, mut key_waits) = (scene.work.permit_waits(), scene.work.key_waits());
+    let mut flight = Flight::new();
+    flight.start(&scene, "first", &a, &ids[0], "200x200");
+    flight.start(&scene, "second", &a, &ids[1], "200x200");
+    flight.until("the first decode", first_hold.reached()).await;
+    flight.until("the second decode", second_hold.reached()).await;
+    for _ in 0..THUMB_WAITING {
+        flight.start(&scene, "waiter", &a, &ids[2], "200x200");
+    }
+    let others = u64::try_from(THUMB_WAITING).unwrap() - 1;
+    flight.until("the wait for a permit", permit_waits.wait_for(|count| *count >= 1)).await.unwrap();
+    flight.until("the waits for the key", key_waits.wait_for(|count| *count >= others)).await.unwrap();
+
+    flight.start(&scene, "over", &a, &ids[2], "200x200");
+    let (tag, (status, headers, body)) = flight.answer().await;
+    assert_eq!((tag, status, code(&json_of(&body))), ("over", 503, "server_busy"));
+    assert_eq!(header(&headers, "retry-after"), Some("1"));
+
+    scene.auth.clock().advance(THUMB_WAIT);
+    for _ in 0..THUMB_WAITING {
+        let (tag, (status, _, _)) = flight.answer().await;
+        assert_eq!((tag, status), ("waiter", 503));
+    }
+    first_hold.release();
+    second_hold.release();
+}
+
+/// A panic of the decoder is a property of the bytes: it is recorded, and the image is not decoded again.
+#[tokio::test]
+async fn a_decoder_panic_is_recorded() {
+    ferrobase_testlog::keep_call_sites_open();
+    let (scene, (a_id, a), _) = start().await;
+    let (id, _) = upload_attached(&scene, &a_id, &a, "pic", "wide.png", "image/png", &png_bytes(1000, 500)).await;
+    let hash = scene.files.get(&id).unwrap().unwrap().hash;
+    let capture = Capturing::start();
+    scene.work.panic_next_decode();
+    let (status, _, body) = get_thumb(&scene, Some(&a), &id, "200x200").await;
+    assert_eq!((status, code(&json_of(&body))), (415, "thumb_unsupported"));
+    assert_eq!(scene.work.decodes(), 1);
+    assert_eq!(scene.files.thumb(&hash, "200x200").await.unwrap(), Some(None));
+    assert_eq!(capture.named("thumb_failed").len(), 1);
+
+    let (status, _, _) = get_thumb(&scene, Some(&a), &id, "200x200").await;
+    assert_eq!(status, 415);
+    assert_eq!(scene.work.decodes(), 1, "the image is not decoded again");
+}
+
+#[tokio::test]
+async fn a_field_with_no_sizes_has_no_thumbnail() {
+    let (scene, (a_id, a), _) = start().await;
+    let (id, _) = upload_attached(&scene, &a_id, &a, "doc", "wide.png", "image/png", &png_bytes(300, 300)).await;
+    let (status, _, body) = get_thumb(&scene, Some(&a), &id, "200x200").await;
+    assert_eq!((status, code(&json_of(&body))), (404, "not_found"));
+    assert_eq!(scene.work.decodes(), 0);
+}
+
+#[tokio::test]
+async fn a_head_with_no_access_starts_no_decode() {
+    let (scene, (a_id, a), (_, b)) = start().await;
+    let (id, _) = upload_attached(&scene, &a_id, &a, "pic", "wide.png", "image/png", &png_bytes(300, 300)).await;
+    let path = format!("/api/files/{id}/thumb/200x200");
+    for token in [Some(b.as_str()), None] {
+        let (status, _, body) = scene.send(request(token, &path, "HEAD", &[])).await;
+        assert_eq!((status, body.is_empty()), (404, true));
+    }
+    assert_eq!(scene.work.decodes(), 0);
+    // The twin: the owner's HEAD makes the thumbnail.
+    let (status, _, _) = scene.send(request(Some(&a), &path, "HEAD", &[])).await;
+    assert_eq!(status, 200);
+    assert_eq!(scene.work.decodes(), 1);
+}
+
+/// A source over the limit of the decode is recorded by its row, with no read of its bytes.
+#[tokio::test]
+async fn a_source_over_the_limit_is_recorded() {
+    let (scene, (a_id, a), _) = start().await;
+    let mut big = png_bytes(10, 10);
+    big.resize(64 * 1024 * 1024 + 1, 0);
+    let (id, _) = upload_attached(&scene, &a_id, &a, "pic", "big.png", "image/png", &big).await;
+    let hash = scene.files.get(&id).unwrap().unwrap().hash;
+    for _ in 0..2 {
+        let (status, _, body) = get_thumb(&scene, Some(&a), &id, "200x200").await;
+        assert_eq!((status, code(&json_of(&body))), (415, "thumb_unsupported"));
+    }
+    assert_eq!(scene.files.thumb(&hash, "200x200").await.unwrap(), Some(None));
+    assert_eq!(scene.work.decodes(), 0, "no decode of a source over the limit");
 }

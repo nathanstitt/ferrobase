@@ -65,7 +65,7 @@ const DEFAULT_NAME: &str = "file";
 /// The count of the request ids that a 500 of a file route gives and logs.
 static NEXT_REQUEST: AtomicU64 = AtomicU64::new(1);
 
-fn request_id(route: &str) -> String {
+pub(crate) fn request_id(route: &str) -> String {
     format!("{route}-{}", NEXT_REQUEST.fetch_add(1, Ordering::Relaxed))
 }
 

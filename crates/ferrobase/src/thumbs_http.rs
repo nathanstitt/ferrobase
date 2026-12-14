@@ -8,6 +8,7 @@
 use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -22,14 +23,18 @@ use ferrobase_data::{FieldType, is_ulid};
 use ferrobase_thumbs::{SOURCE_MAX_BYTES, SourceFormat, ThumbError, ThumbSize, make_thumb};
 use tokio::sync::{OwnedMutexGuard, OwnedSemaphorePermit, Semaphore, TryAcquireError};
 
-use crate::files_http::{FileService, Served, access_of, blob_fault, not_found, send_served, server_error};
-use crate::routes_http::{before, busy, refuse, refused};
+use crate::files_http::{FileService, Served, access_of, not_found, request_id, send_served};
+use crate::routes_http::{before, busy, error_answer, refuse, refused};
+use serde_json::json;
 
 /// The decodes at one time (ruling 15).
 pub const THUMB_DECODES: usize = 2;
 
 /// The longest wait for a decode permit, on the clock.
 pub const THUMB_WAIT: Duration = Duration::from_secs(30);
+
+/// The most requests that wait for a thumbnail (for the work of another request or for a permit) at one time.
+pub const THUMB_WAITING: usize = 64;
 
 /// The `Content-Disposition` of a thumbnail.
 const DISPOSITION: &str = "inline; filename=\"thumb.webp\"";
@@ -38,6 +43,8 @@ const DISPOSITION: &str = "inline; filename=\"thumb.webp\"";
 pub struct ThumbWork {
     permits: Arc<Semaphore>,
     keys: Mutex<HashMap<(String, String), InFlight>>,
+    /// The requests that wait for a thumbnail now (at most `THUMB_WAITING`).
+    waiting: AtomicUsize,
     /// The counts of the decodes and of the waits, and (in the tests) the holds of decodes.
     hooks: hooks::Hooks,
 }
@@ -54,6 +61,15 @@ struct KeyLease {
     work: Arc<ThumbWork>,
     key: (String, String),
     guard: Option<OwnedMutexGuard<()>>,
+}
+
+/// A place among the requests that wait; the drop gives it back.
+struct Waiting(Arc<ThumbWork>);
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        self.0.waiting.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 impl Drop for KeyLease {
@@ -80,7 +96,12 @@ impl ThumbWork {
     /// The work of a service: `THUMB_DECODES` permits and no work in flight.
     #[must_use]
     pub fn new() -> ThumbWork {
-        ThumbWork { permits: Arc::new(Semaphore::new(THUMB_DECODES)), keys: Mutex::new(HashMap::new()), hooks: hooks::Hooks::default() }
+        ThumbWork {
+            permits: Arc::new(Semaphore::new(THUMB_DECODES)),
+            keys: Mutex::new(HashMap::new()),
+            waiting: AtomicUsize::new(0),
+            hooks: hooks::Hooks::default(),
+        }
     }
 
     /// The lease of the thumbnail (`hash`, `size`): it waits while another request holds the thumbnail.
@@ -103,6 +124,15 @@ impl ThumbWork {
         };
         lease.guard = Some(guard);
         lease
+    }
+
+    /// A place among the requests that wait, or `None` when `THUMB_WAITING` wait already.
+    fn waiting(self: &Arc<ThumbWork>) -> Option<Waiting> {
+        if self.waiting.fetch_add(1, Ordering::SeqCst) >= THUMB_WAITING {
+            self.waiting.fetch_sub(1, Ordering::SeqCst);
+            return None;
+        }
+        Some(Waiting(self.clone()))
     }
 
     /// A decode permit, or `None` when the semaphore is closed (it never is).
@@ -130,11 +160,17 @@ impl ThumbWork {
         self.hooks.starts().await;
     }
 
+    /// (feature `test-support`) The next decode panics inside its blocking thread.
+    #[cfg(feature = "test-support")]
+    pub fn panic_next_decode(&self) {
+        self.hooks.panic_next.store(true, Ordering::SeqCst);
+    }
+
     /// (feature `test-support`) The count of decodes that started.
     #[cfg(feature = "test-support")]
     #[must_use]
     pub fn decodes(&self) -> usize {
-        self.hooks.decodes.load(std::sync::atomic::Ordering::SeqCst)
+        self.hooks.decodes.load(Ordering::SeqCst)
     }
 
     /// (feature `test-support`) The next decode waits before it starts until the hold is released.
@@ -182,6 +218,8 @@ impl DecodeHold {
 
 mod hooks {
     use std::collections::VecDeque;
+    #[cfg(feature = "test-support")]
+    use std::sync::atomic::AtomicBool;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex, PoisonError};
 
@@ -202,6 +240,8 @@ mod hooks {
         pub(super) permit_waits: watch::Sender<u64>,
         pub(super) key_waits: watch::Sender<u64>,
         holds: Mutex<VecDeque<Slot>>,
+        #[cfg(feature = "test-support")]
+        pub(super) panic_next: AtomicBool,
     }
 
     impl Default for Hooks {
@@ -211,8 +251,25 @@ mod hooks {
                 permit_waits: watch::channel(0).0,
                 key_waits: watch::channel(0).0,
                 holds: Mutex::new(VecDeque::new()),
+                #[cfg(feature = "test-support")]
+                panic_next: AtomicBool::new(false),
             }
         }
+    }
+
+    /// The step that runs on the blocking thread before the decode: a test makes it panic, as a decoder fault does.
+    #[cfg(feature = "test-support")]
+    pub(super) fn before_decode(hooks: &Hooks) -> impl FnOnce() + Send + 'static {
+        let boom = hooks.panic_next.swap(false, Ordering::SeqCst);
+        move || {
+            assert!(!boom, "a test decoder panic");
+        }
+    }
+
+    /// The step that runs on the blocking thread before the decode: none outside the tests.
+    #[cfg(not(feature = "test-support"))]
+    pub(super) fn before_decode(_hooks: &Hooks) -> impl FnOnce() + Send + 'static {
+        || {}
     }
 
     impl Hooks {
@@ -311,13 +368,15 @@ async fn thumb_of(
         return Ok(found);
     }
     let work = service.thumb_work();
-    // The second request for one thumbnail waits here, and then reads the row again: the first made it.
-    let _lease = work.lock_key(&record.hash, size_text).await;
-    if let Some(found) = recorded(files, record, size_text).await? {
-        return Ok(found);
-    }
-    let Some(Some(permit)) = before(service.clock.as_ref(), THUMB_WAIT, work.permit()).await else {
-        return Err(Box::new(busy()));
+    let Some(waiting) = work.waiting() else { return Err(Box::new(busy())) };
+    // One deadline from here covers the wait for the thumbnail of another request and the wait for a permit.
+    let turn = before(service.clock.as_ref(), THUMB_WAIT, wait_for_turn(work, files, record, size_text)).await;
+    drop(waiting);
+    let (_lease, permit) = match turn {
+        None => return Err(Box::new(busy())),
+        Some(Err(response)) => return Err(response),
+        Some(Ok(Turn::Made(thumb))) => return Ok(thumb),
+        Some(Ok(Turn::Decode(lease, permit))) => (lease, permit),
     };
     let copy = match files.source_copy(record, SOURCE_MAX_BYTES).await {
         Ok(copy) => copy,
@@ -328,18 +387,49 @@ async fn thumb_of(
         Err(SourceError::Store(kind)) => return Err(source_fault(files, record, kind).await),
     };
     work.decode_starts().await;
-    let made = decode(permit, copy, format, size).await;
+    let before_decode = hooks::before_decode(&work.hooks);
+    let made = decode(permit, copy, format, size, before_decode).await;
     match made {
-        Err(_) => Err(Box::new(server_error(&record.id, "the task that makes the thumbnail panicked or was cancelled"))),
+        // A decoder that panics does so on these bytes each time: a property of the bytes, so it is recorded.
+        Err(error) if error.is_panic() => Err(failed(files, record, size_text, ThumbError::Undecodable).await),
+        Err(_) => Err(Box::new(thumb_fault(&record.id, "the task that makes the thumbnail was cancelled"))),
         Ok(Ok(thumb)) => match files.put_thumb(&record.hash, size_text, thumb.webp).await {
             Ok(Some(stored)) => Ok(stored),
             // No file row names the blob any more: the file went while the thumbnail was made.
             Ok(None) => Err(Box::new(not_found())),
-            Err(error) => Err(Box::new(server_error(&record.id, &format!("the thumbnail could not be stored: {error:?}")))),
+            Err(error) => Err(Box::new(thumb_fault(&record.id, &format!("the thumbnail could not be stored: {error:?}")))),
         },
         Ok(Err(error)) if error.is_permanent() => Err(failed(files, record, size_text, error).await),
-        Ok(Err(error)) => Err(Box::new(server_error(&record.id, &format!("the source of the thumbnail could not be read: {error}")))),
+        Ok(Err(error)) => Err(Box::new(thumb_fault(&record.id, &format!("the source of the thumbnail could not be read: {error}")))),
     }
+}
+
+/// What a request has after its wait.
+enum Turn {
+    /// A request that came before made the thumbnail (or its failure is recorded: that is the `Err` of the wait).
+    Made((String, u64)),
+    /// This request makes the thumbnail: it holds the key and a decode permit.
+    Decode(KeyLease, OwnedSemaphorePermit),
+}
+
+/// The wait of a request: for the key of the thumbnail, then (when no request made it meanwhile) for a decode permit.
+async fn wait_for_turn(work: &Arc<ThumbWork>, files: &Arc<Files>, record: &FileRecord, size: &str) -> Result<Turn, Box<Response>> {
+    let lease = work.lock_key(&record.hash, size).await;
+    // The request that held the key has made the thumbnail or recorded its failure: read its result.
+    if let Some(found) = recorded(files, record, size).await? {
+        return Ok(Turn::Made(found));
+    }
+    match work.permit().await {
+        Some(permit) => Ok(Turn::Decode(lease, permit)),
+        None => Err(Box::new(busy())),
+    }
+}
+
+/// `500 server_error` for a thumbnail, with the request id in the answer and in the one log line.
+fn thumb_fault(file: &str, cause: &str) -> Response {
+    let request = request_id("thumb");
+    tracing::error!(%request, %file, %cause, "a thumbnail request failed");
+    error_answer(500, &json!({ "code": "server_error", "message": "the server could not make the thumbnail", "requestId": request }), None)
 }
 
 /// The decode on a blocking thread. The permit and the copy live in the closure until the decode ends, also when the
@@ -349,11 +439,13 @@ async fn decode(
     copy: SourceCopy,
     format: SourceFormat,
     size: ThumbSize,
+    before_decode: impl FnOnce() + Send + 'static,
 ) -> Result<Result<ferrobase_thumbs::Thumb, ThumbError>, tokio::task::JoinError> {
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
         // The whole copy moves in, so its temp file goes with the closure and not with the request.
         let copy = copy;
+        before_decode();
         make_thumb(copy.file, format, size)
     })
     .await
@@ -366,7 +458,7 @@ async fn recorded(files: &Arc<Files>, record: &FileRecord, size: &str) -> Result
         Ok(None) => Ok(None),
         Ok(Some(Some(thumb))) => Ok(Some(thumb)),
         Ok(Some(None)) => Err(Box::new(unsupported("the image cannot be made into a thumbnail"))),
-        Err(error) => Err(Box::new(server_error(&record.id, &format!("the row of the thumbnail could not be read: {}", error.code)))),
+        Err(error) => Err(Box::new(thumb_fault(&record.id, &format!("the row of the thumbnail could not be read: {}", error.code)))),
     }
 }
 
@@ -382,14 +474,17 @@ async fn failed(files: &Arc<Files>, record: &FileRecord, size: &str, error: Thum
 }
 
 /// The answer for a source that cannot be copied: the path of a blob that cannot be opened.
+/// A store with all its streams in use asks the client to come again; a blob that is gone with its row (a delete that
+/// raced the request) is a 404; each other fault is a 500.
 async fn source_fault(files: &Arc<Files>, record: &FileRecord, kind: io::ErrorKind) -> Box<Response> {
-    let served = Served {
-        file: &record.id,
-        hash: &record.hash,
-        size: record.size,
-        file_type: &record.file_type,
-        disposition: String::new(),
-        public: false,
-    };
-    Box::new(blob_fault(files, &served, &io::Error::from(kind)).await)
+    if kind == io::ErrorKind::WouldBlock {
+        return Box::new(busy());
+    }
+    if kind == io::ErrorKind::NotFound {
+        let (files, id) = (files.clone(), record.id.clone());
+        if matches!(tokio::task::spawn_blocking(move || files.get(&id)).await, Ok(Ok(None))) {
+            return Box::new(not_found());
+        }
+    }
+    Box::new(thumb_fault(&record.id, &format!("the blob {} of the file row cannot be read: {kind:?}", record.hash)))
 }
