@@ -280,6 +280,8 @@ export interface RouteRequest {
     bearer?: string
     /** `omit`: the request does not send the refresh cookie (the stop of an impersonation). The default sends it. */
     credentials?: 'omit'
+    /** `push`: the request goes to `/api/push<path>` in place of `/api/auth<path>`. */
+    api?: 'push'
 }
 
 function isObject(value: unknown): value is Record<string, unknown> {
@@ -301,7 +303,7 @@ export async function callRoute(fetcher: typeof fetch, base: string, request: Ro
     const controller = new AbortController()
     const timer = setTimeout(() => controller.abort(), timeoutMs)
     try {
-        const response = await fetcher(`${base.replace(/\/+$/, '')}/api/auth${request.path}`, {
+        const response = await fetcher(`${base.replace(/\/+$/, '')}/api/${request.api ?? 'auth'}${request.path}`, {
             method: request.method,
             headers,
             // A browser sends and keeps the refresh cookie (1c spec section 7.2); other clients have none.
