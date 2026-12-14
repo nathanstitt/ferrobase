@@ -1954,6 +1954,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "ferrobase-tls"
+version = "0.0.1"
+dependencies = [
+ "rcgen",
+ "rustls",
+ "rustls-pki-types",
+ "thiserror",
+ "time",
+ "tokio",
+ "tokio-rustls",
+ "x509-parser",
+]
+
+[[package]]
 name = "ff"
 version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
