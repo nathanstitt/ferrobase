@@ -2417,7 +2417,9 @@ ferrobase backup new-key
 # FERROBASE_BACKUP_KEY=<43 characters>
 ```
 
-The command prints the line once and writes it nowhere. Put the line in the env of the server, and keep a copy apart from the backups (a password manager). A lost key loses each S3 set: no command can open them. A start with `backup.target = s3` and a `backup.schedule` stops when the key is missing or not valid. A new key starts a new pool of blobs, so the next set copies each blob again; the sets of the old key stay, and they need the old key.
+The command prints the line once and writes it nowhere. Put the line in the env of the server, and keep a copy apart from the backups (a password manager). A lost key loses each S3 set: no command can open them. A start with `backup.target = s3` and a `backup.schedule` stops when the key or the S3 secret is missing, or the key is not valid. With no `backup.schedule`, the start goes on with one warning (`backup_not_ready`), and `backup now` and the control op `backup.list` answer `backup_not_ready` with the name of what is missing.
+
+A new key needs a new `backup.s3.prefix` (or bucket). A prefix that a set of another key sealed is refused: "this target was sealed with another backup key; use the old key or a new prefix" (code `other_key`). The sets of the old prefix stay; they need the old key, and you remove them by hand when you no longer need them.
 
 ### The S3 secret
 
@@ -2436,8 +2438,8 @@ The access key needs `s3:ListBucket` (the prune and the list read the objects of
 Below the directory (or the S3 prefix):
 
 ```
-owner                          the database id that owns this target
-sets/<id>/manifest.json        format 1, the binary version, the schema version, the database id, the time, the kind, the SHA-256 of each part
+owner                          the backup owner id of the deployment that owns this target
+sets/<id>/manifest.json        format 1, the binary version, the schema version, the database id, the backup owner id, the time, the kind, the SHA-256 of each part
 sets/<id>/db.sqlite            the copy of the database
 sets/<id>/blobs.txt            the sorted hashes of the blobs of the set
 sets/<id>/parts/<name>         the file of a registered part
@@ -2453,12 +2455,12 @@ On S3 each object except `seal` is encrypted, and the name of a pool object is a
 
 ### One target for one deployment
 
-A target belongs to one deployment. The first set writes the record `owner` with the database id. A target with another database id is refused: no set is written and nothing is pruned. So:
+A target belongs to one deployment. The first set makes the backup owner id of the database (16 random bytes, in `_meta`) and writes it in the record `owner`. The backup owner id is not the database id: a migration with a data step, a start after an unclean stop and `ferrobase data new-id` give the database a new id and keep the backup owner id, so the deployment keeps its targets and the prune still deletes its older sets. A target with another owner is refused: no set is written and nothing is pruned. So:
 
 - Two deployments need two different `backup.dir` values, or two different `backup.s3.prefix` values (or buckets). A shared prefix is refused.
-- A restored database has a new id (see "Restore"), so it must use a new directory or prefix. The old sets stay with the old id.
-- A file-level copy of a data directory keeps its database id. Use another directory or prefix for the copy, or both deployments claim the same target.
-- When the owner record is wrong and you know that the target is yours (for example, you reset the database on purpose), remove `<prefix>/owner` by hand, and only then. The next set writes a new record. Do not remove it when the target belongs to another database: its sets would then be pruned by this one.
+- A restored database has a new backup owner id (see "Restore"), so it must use a new directory or prefix. The old sets stay with the old owner.
+- A file-level copy of a data directory keeps its backup owner id (`data new-id` does not change it). Use another directory or prefix for the copy, and never run the copy and the original on one target.
+- When the owner record is wrong and you know that the target is yours, remove `<prefix>/owner` by hand, and only then. The next set writes a new record. Do not remove it when the target belongs to another deployment: its sets would then be pruned by this one.
 
 ### Make, list and restore
 
@@ -2469,7 +2471,7 @@ ferrobase backup now --data /var/lib/ferrobase
 # set 20261214T101500Z-manual-9f8e7d6c (manual): 52428800 bytes, 120 blobs (3 copied, 117 present); pruned 1 sets
 ```
 
-`ferrobase backup list --data <dir> [--from target|pre-migration] [--json]` shows the sealed sets, one line each: id, kind, time, bytes and blobs. It reads the target by itself and changes nothing: it makes no directory, no lock and no owner record, so it also works while a server runs or a set is made (it never answers `backup_running`). A set that does not check is shown as `damaged`. When the data directory has no database, the command shows the target of the settings with no check of the owner (a foreign target is shown, and nothing is written). When the data directory has a database, a target of another database is refused. An S3 target needs the backup key and the secret in the env.
+`ferrobase backup list --data <dir> [--from target|pre-migration] [--json]` shows the sealed sets, one line each: id, kind, time, bytes and blobs. It reads the target by itself and changes nothing: it makes no directory, no lock and no owner record, so it also works while a server runs or a set is made (it never answers `backup_running`). A set that does not check is shown as `damaged`. When the data directory has no database, the command shows the target of the settings with no check of the owner (a foreign target is shown, and nothing is written). When the data directory has a database, a target of another deployment is refused. An S3 target needs the backup key and the secret in the env. A list or a prune that meets objects of another form in the bucket skips them and logs one `backup_stray_name` line with their count.
 
 ```bash
 ferrobase backup list --data /var/lib/ferrobase
@@ -2488,23 +2490,25 @@ ferrobase backup restore 20261214T101500Z-pre-migration-0a1b2c3d --data /var/lib
 The restore does these steps in order:
 
 1. It checks the seal, the manifest, and the SHA-256 and the size of the database, `blobs.txt` and each part. On S3 it checks the backup key first. It changes nothing in `<dir>` before every hash is good.
-2. It puts the files in a staging directory, `<dir>/restore/<id>/`, and runs `integrity_check` on the database.
+2. It puts the files in a staging directory, `<dir>/restore/<id>/`, and runs `integrity_check` on the database. An S3 object is decrypted straight into that directory: no copy goes to the system temp directory, so the restore needs disk space on the data disk for the staged files only.
 3. It adds each blob of `blobs.txt` that `<dir>/files` does not have, checked by its hash. A blob that the local store has is not read again and not hashed again.
-4. The staged database gets a new database id, and its `_file_store` row is removed (the blobs are now local). Every client then takes full snapshots.
-5. It switches. With `--replace`, the old `db/`, the old part files and the old `<dir>/backups/` go to `<dir>/replaced/<UTC time>/`. They are never deleted. The restore never deletes a file of the data directory.
+4. The staged database gets a new database id and a new backup owner id, and its `_file_store` row is removed (the blobs are now local). Every client then takes full snapshots.
+5. It switches. With `--replace`, the old `db/` and the old part files go to `<dir>/replaced/<UTC time>/`. With and without `--replace`, an old `<dir>/backups/` goes there too: its owner records belong to the deployment that made them. These files are never deleted. The restore never deletes a file of the data directory.
 
-The restore writes nothing to the backup target. Before the first rename, it writes the marker `<dir>/restore/switching`. When the process stops after that point, each start of `serve` and each command that opens the database refuses, and the message gives the exact command to run again. Run the same restore again, with the same flags: it finishes from its staged copy and does not read the target. Then the marker goes away.
+The restored database records no S3 files store. Start it with `files.store = local`, or, to keep the blobs on S3, start it with `files.store = local` and then run `ferrobase files migrate-store --to s3`. A start with `files.store = s3` is refused until then.
+
+The restore writes nothing to the backup target. Before the first rename, it writes the marker `<dir>/restore/switching`, with the name of its `replaced/` directory. When the process stops after that point, each start of `serve` and each command that opens the database refuses, and the message gives the exact command to run again. Run the same restore again, with the same flags: it finishes from its staged copy and does not read the target. It moves the rest of the old files into the `replaced/` directory of the first run and names that directory. Then the marker goes away.
 
 When the restore ends, it prints the id of the new database and:
 
-- The old directory or prefix belongs to the old database id: give the restored deployment a new `backup.dir` or `backup.s3.prefix`. The old local sets of `<dir>/backups/` are in `replaced/`.
+- The old directory or prefix belongs to the deployment that made the sets: give the restored deployment a new `backup.dir` or `backup.s3.prefix`. The old local sets of `<dir>/backups/` are in `replaced/`.
 - The master key. A set holds no master key. The start of the restored directory needs the master key of the deployment that made the set (`FERROBASE_SECRET_KEY`, or the file `secret.key`). The restore compares the key of the directory with the database and says if it fits. With another master key, `ferrobase auth reset-secrets --yes` starts again with a new key and loses each TOTP enrolment and recovery code, each provider secret, each stored configuration secret (`_secrets`), and each session.
 
 A restore from `--from pre-migration` is the way back from a migration that went wrong: it holds the database only, so the blobs of the files stay as they are in `<dir>/files`.
 
 ### Stop and cancel
 
-`serve` waits for a running set when it stops. The copy of the database checks the stop after each step of 1 000 pages. The last step after four restarts, `step(-1)`, does not stop for a cancel, so a stop can wait for one whole copy of the database. A set that is cut leaves files with no seal, and the next prune deletes them.
+`serve` waits for a running set when it stops. The copy of the database checks the stop after each step of 1 000 pages. The last step after four restarts, `step(-1)`, does not stop for a cancel, so a stop can wait for one whole copy of the database. The copy of a blob checks the stop between its chunks of 64 KiB: the read from the files store, the encryption and the upload to S3 (also between the parts of a multipart upload, which is then aborted). So a stop waits for one chunk of a blob, not for the whole blob. The upload of the database file and of the other files of a set does not check the stop, so a stop can wait for one of them. A set that is cut leaves files with no seal, and the next prune deletes them.
 
 ## Sync protocol
 
@@ -2853,7 +2857,7 @@ The memory limit of a JS runtime (`--runtime-memory-mb`, `--shared-call-memory-m
 ferrobase data new-id --data <dir>
 ```
 
-To restore from a set of `ferrobase backup`, use `ferrobase backup restore`: it checks each hash and gives the new id itself (see "Backups"). Run `data new-id` after you restore a data directory by hand (a copy of the files), before the server starts again. The command writes a new random database id. A copy of a data directory keeps its database id until then, so give a copy that runs as a second deployment another `backup.dir` or `backup.s3.prefix`. Every session then changes, and every client takes full snapshots at its next connect.
+To restore from a set of `ferrobase backup`, use `ferrobase backup restore`: it checks each hash and gives the new id itself (see "Backups"). Run `data new-id` after you restore a data directory by hand (a copy of the files), before the server starts again. The command writes a new random database id. It keeps the backup owner id, so the deployment keeps its backup targets. A copy of a data directory keeps the backup owner id too, so give a copy that runs as a second deployment another `backup.dir` or `backup.s3.prefix`, and never run the copy and the original on one target. Every session then changes, and every client takes full snapshots at its next connect.
 
 Without it, the commit numbers of the restored database go back, and a client that reconnects can get a delta that misses changes: it keeps stale rows, and it does not learn that they are stale. The command refuses a data directory that a server holds. `--json` prints the old and the new id as one JSON document.
 
