@@ -304,7 +304,7 @@ A rule can read other tables (for example, "the user is a member of this project
 
 ### Logging, debugging, and tests
 
-- A `log` API that writes structured logs and sends warnings and errors to Sentry. Part 3a writes `tracing` events to stderr; Sentry and the log table in SQLite come with part 1e.
+- A `log` API that writes structured logs and sends warnings and errors to Sentry. Part 3a writes `tracing` events to stderr; Sentry and the log table in SQLite are built in part 1e-4 (spec `docs/specs/2026-12-12-services-1e-design.md`, section 8).
 - Logs show source-mapped stack traces. There is no debugger in v1.
 - A test harness that starts the server as a child process of the test (`ferrobase test-server`), with a temporary database, so a package can test its hooks and routes. The server is a Rust binary, and no Node add-on is allowed, so it cannot run in the process of Node (part 3b, ruling 25).
 
@@ -528,8 +528,8 @@ Agents in scope for v1: (a) a coding agent that builds an app or a package, and 
 ### Operations
 
 - One binary and one data directory.
-- Structured logs to stderr and to SQLite (SQLite: part 1e).
-- Sentry for warnings and errors (part 1e).
+- Structured logs to stderr and to SQLite (built in part 1e-4; spec `docs/specs/2026-12-12-services-1e-design.md`, section 8).
+- Sentry for warnings and errors (built in part 1e-4; same section).
 - A health endpoint and Prometheus metrics.
 
 ## 11. Testing
@@ -621,7 +621,7 @@ Sub-project 1 is built in five parts. Each part has its own spec, plan and build
 | 1b | Full rules and validation: `inList`, `user.role`, `exists` on other tables, field read and write rules (`@request` moved to 1c, which dropped it for `session.mfa` and `session.kind`) | 1a | built |
 | 1c | Auth: password, tokens, refresh, flows, MFA, OAuth, API tokens, first-run setup | 1a, 1b | built (`docs/specs/2026-12-10-auth-1c-design.md`; not proved: real Safari, `Linking` and a deep link on a simulator or a phone, a real provider) |
 | 1d | FTS5 behind the engine interface | 1a | built |
-| 1e | Other services: files, email, push, backups, ACME, configuration, secrets, and the delivery of logs to SQLite and to Sentry (jobs are in part 3a, cron is in part 3b). Spec `docs/specs/2026-12-12-services-1e-design.md`: eight sub-parts, 1e-1 configuration and secrets, 1e-2 files, 1e-3 email, 1e-4 log delivery, 1e-5 S3 and thumbnails, 1e-6 backups, 1e-7 push, 1e-8 TLS (1e-1, 1e-2 and 1e-3 built) | 1a, 1c; 3a and 3b for the primitives of server code and for cron | design; plan of 1e-1: `docs/plans/2026-12-12-services-1e-config.md`; plan of 1e-2: `docs/plans/2026-12-13-services-1e-files.md`; plan of 1e-3: `docs/plans/2026-12-13-services-1e-email.md` |
+| 1e | Other services: files, email, push, backups, ACME, configuration, secrets, and the delivery of logs to SQLite and to Sentry (jobs are in part 3a, cron is in part 3b). Spec `docs/specs/2026-12-12-services-1e-design.md`: eight sub-parts, 1e-1 configuration and secrets, 1e-2 files, 1e-3 email, 1e-4 log delivery, 1e-5 S3 and thumbnails, 1e-6 backups, 1e-7 push, 1e-8 TLS (1e-1, 1e-2, 1e-3 and 1e-4 built) | 1a, 1c; 3a and 3b for the primitives of server code and for cron | design; plan of 1e-1: `docs/plans/2026-12-12-services-1e-config.md`; plan of 1e-2: `docs/plans/2026-12-13-services-1e-files.md`; plan of 1e-3: `docs/plans/2026-12-13-services-1e-email.md`; plan of 1e-4: `docs/plans/2026-12-14-services-1e-logs.md` |
 
 Sub-project 3 is built in three parts. Each part has its own spec, plan and build. The spec of the shape of all three and of part 3a is `docs/specs/2026-12-06-js-runtime-3-design.md`.
 

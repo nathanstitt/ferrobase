@@ -833,6 +833,22 @@ fn the_readme_has_a_files_section() {
     assert!(block.contains("{ cover: stored.id }") && block.contains("type: 'image/"), "{block}");
 }
 
+/// The part "Logs" of README.md has a row for each key, and names the command, its search flag and the Sentry text.
+#[test]
+fn the_readme_has_a_logs_section() {
+    let readme = std::fs::read_to_string(Path::new(ROOT).join("README.md")).unwrap();
+    let (_, after) = readme.split_once("\n## Logs\n").expect("README.md has a section \"Logs\"");
+    let section = after.split("\n## ").next().unwrap_or(after);
+    for needle in ["ferrobase logs", "--grep", "[in the log database]", "config secret set log.sentry.dsn", "FERROBASE_LOG_SENTRY_DSN"] {
+        assert!(section.contains(needle), "the section \"Logs\" does not name {needle}");
+    }
+    assert!(!ferrobase::log_settings::LogSettings::KEYS.is_empty());
+    for key in ferrobase::log_settings::LogSettings::KEYS {
+        let row = section.lines().find(|line| line.starts_with('|') && line.contains(&format!("`{}`", key.key)));
+        assert!(row.is_some(), "the section \"Logs\" has no table row for {}", key.key);
+    }
+}
+
 /// The part "Email" of README.md names the keys, the secret, the templates, the calls of server code and its limits.
 #[test]
 fn the_readme_has_an_email_section() {
