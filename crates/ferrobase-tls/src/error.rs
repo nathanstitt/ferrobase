@@ -28,6 +28,39 @@ pub enum TlsError {
     /// A listener cannot bind its address.
     #[error("cannot listen on {0}")]
     Bind(std::net::SocketAddr),
+    /// The HTTP client of ACME cannot be built.
+    #[error("the ACME client cannot be built")]
+    AcmeClient,
+    /// An ACME URL is not an `https` URL.
+    #[error("an ACME URL is not https")]
+    AcmeUrl,
+    /// An ACME exchange did not end in time.
+    #[error("the ACME service did not answer in time")]
+    AcmeTimeout,
+    /// The connection to the ACME service failed.
+    #[error("cannot connect to the ACME service")]
+    AcmeConnect,
+    /// The transport to the ACME service failed.
+    #[error("the transport to the ACME service failed")]
+    AcmeNetwork,
+    /// The answer of the ACME service is too long.
+    #[error("the answer of the ACME service is too long")]
+    AcmeAnswer,
+    /// The ACME service answered a redirect, which ACME does not use.
+    #[error("the ACME service answered with the status {0}")]
+    AcmeStatus(u16),
+    /// A fixed word for the kind of an error of the ACME library.
+    #[error("the ACME exchange failed ({0})")]
+    Acme(&'static str),
+    /// The order or a challenge became invalid.
+    #[error("the ACME order is invalid")]
+    AcmeInvalid,
+    /// The chain that the ACME service gave is not usable.
+    #[error("the ACME service gave a bad certificate chain")]
+    BadChain,
+    /// The store of certificates failed.
+    #[error("the certificate store failed")]
+    Store,
 }
 
 impl TlsError {
@@ -44,6 +77,17 @@ impl TlsError {
             Self::KeyGen => "key_gen",
             Self::Config => "config",
             Self::Bind(_) => "bind",
+            Self::AcmeClient => "acme_client",
+            Self::AcmeUrl => "acme_url",
+            Self::AcmeTimeout => "acme_timeout",
+            Self::AcmeConnect => "acme_connect",
+            Self::AcmeNetwork => "acme_network",
+            Self::AcmeAnswer => "acme_answer",
+            Self::AcmeStatus(_) => "acme_status",
+            Self::Acme(code) => code,
+            Self::AcmeInvalid => "acme_invalid",
+            Self::BadChain => "bad_chain",
+            Self::Store => "store",
         }
     }
 }

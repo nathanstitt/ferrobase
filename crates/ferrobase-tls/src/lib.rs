@@ -1,8 +1,11 @@
 //! TLS of `serve` (part 1e-8): certificates, the listener, ACME and the renewal.
+pub mod acme;
+pub mod acme_http;
 pub mod certified;
 pub mod error;
 pub mod listener;
 pub mod resolver;
+pub mod store;
 #[cfg(feature = "test-support")]
 pub mod test_acme;
 pub use error::TlsError;

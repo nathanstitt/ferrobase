@@ -7,12 +7,9 @@ license.workspace = true
 publish = false
 
 [features]
-# The test ACME server (part 1e-8, Task 4) and the start watch of the listener go behind this feature. Task 5 makes
-# `rcgen` and `serde_json` normal dependencies and drops their `dep:` entries.
+# The test ACME server (part 1e-8, Task 4) and the start watch of the listener go behind this feature.
 test-support = [
-    "dep:rcgen",
     "dep:p256",
-    "dep:serde_json",
     "dep:data-encoding",
     "dep:sha2",
     "dep:getrandom",
@@ -31,9 +28,16 @@ axum.workspace = true
 tracing.workspace = true
 ferrobase-sync = { path = "../ferrobase-sync" }
 ferrobase-data = { path = "../ferrobase-data" }
-rcgen = { workspace = true, optional = true }
+ferrobase-client-tls = { path = "../ferrobase-client-tls" }
+# The ACME client (ruling 2): `ring` only, over our own `HttpClient` (`acme_http`).
+instant-acme.workspace = true
+reqwest.workspace = true
+http-body-util.workspace = true
+bytes.workspace = true
+zeroize.workspace = true
+rcgen.workspace = true
+serde_json.workspace = true
 p256 = { workspace = true, optional = true }
-serde_json = { workspace = true, optional = true }
 data-encoding = { workspace = true, optional = true }
 sha2 = { workspace = true, optional = true }
 getrandom = { workspace = true, optional = true }
@@ -47,16 +51,9 @@ nix = { version = "=0.30.1", default-features = false, features = ["net"] }
 # The test of the listener waits on `started_watch`, which exists with `test-support` only.
 ferrobase-tls = { path = ".", features = ["test-support"] }
 ferrobase-sync = { path = "../ferrobase-sync", features = ["test-support"] }
-rcgen.workspace = true
 time.workspace = true
 ferrobase-data = { path = "../ferrobase-data", features = ["test-support"] }
-ferrobase-client-tls = { path = "../ferrobase-client-tls" }
-# The client of the tests of the test ACME server. Task 5 makes `instant-acme` a normal dependency.
-instant-acme.workspace = true
-reqwest.workspace = true
 rustls-webpki.workspace = true
-http-body-util.workspace = true
-bytes.workspace = true
 
 [lints]
 workspace = true
