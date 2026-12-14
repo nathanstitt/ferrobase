@@ -192,7 +192,7 @@ impl PushService {
                 disables.push(Disable { id: outcome.id.clone(), token: outcome.token.clone(), reason: reason.as_str() });
             }
         }
-        self.disable(started, disables).await;
+        tally.disabled = self.disable(started, disables).await;
         tally.log();
         Ok(tally.counts())
     }
@@ -225,18 +225,20 @@ impl PushService {
         Err(refusal("rate_limited", format!("server code sends at most {limit} pushes a minute (push.sendsPerMinute)")))
     }
 
-    /// Disables the devices that a service called invalid, in the same call (ruling 16). A fault is one `error` line; the
-    /// counts still answer.
-    async fn disable(&self, started: i64, disables: Vec<Disable>) {
+    /// Disables the devices that a service called invalid, in the same call (ruling 16), and counts the rows that this call
+    /// really disabled (a row that a registration kept is not one, and nor is a row of a failed write). A fault is one
+    /// `warn` line, because the rows stay and the next send disables them; a stop is no fault and writes none.
+    async fn disable(&self, started: i64, disables: Vec<Disable>) -> u32 {
         if disables.is_empty() {
-            return;
+            return 0;
         }
-        let done = match self.auth.upgrade() {
-            Some(auth) => tokio::task::spawn_blocking(move || auth.push_disable(started, &disables)).await.ok().and_then(Result::ok),
-            None => None,
-        };
-        if done.is_none() {
-            tracing::error!(event = "push_disable_failed", "the devices that a push service called invalid could not be disabled");
+        let Some(auth) = self.auth.upgrade() else { return 0 };
+        match tokio::task::spawn_blocking(move || auth.push_disable(started, &disables)).await {
+            Ok(Ok(count)) => u32::try_from(count).unwrap_or(u32::MAX),
+            _ => {
+                tracing::warn!(event = "push_disable_failed", "the devices that a push service called invalid could not be disabled");
+                0
+            }
         }
     }
 
@@ -318,10 +320,8 @@ impl Tally {
                 self.failed += 1;
                 code
             }
-            Delivery::Invalid(reason) => {
-                self.disabled += 1;
-                reason.as_str()
-            }
+            // The count of disabled rows comes from the write, not from the answer of the service.
+            Delivery::Invalid(reason) => reason.as_str(),
         };
         self.code.get_or_insert(code);
         match platform {

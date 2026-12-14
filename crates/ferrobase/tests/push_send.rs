@@ -227,7 +227,7 @@ async fn a_re_registration_during_the_send_is_kept() {
     register(&rig.auth, &a, "ios", &hex(1));
     rig.apns.release();
     let answer = guarded("the send", task).await.expect("the send task");
-    assert_eq!(answer, Ok(counts(0, 0, 1)));
+    assert_eq!(answer, Ok(counts(0, 0, 0)), "the row that the registration kept is not counted as disabled");
     let rows = rig.devices(&a);
     assert_eq!(rows.len(), 1);
     assert_eq!((rows[0].disabled_at, rows[0].disabled_reason.as_deref()), (None, None), "the new registration is kept");
@@ -437,6 +437,57 @@ async fn a_device_read_fault_logs_its_cause() {
     assert_eq!(lines.len(), 1, "{:?}", log.all());
     let cause = lines[0].field("cause").unwrap_or_default();
     assert!(cause.contains("no such table"), "the cause is kept: {cause}");
+}
+
+/// A send that a stop cuts writes no error line (an orderly stop is no Sentry event); a disable that fails with the service
+/// running is a `warn` line (the rows stay, and the next send disables them).
+#[tokio::test]
+async fn a_disable_that_a_stop_cuts_is_no_error() {
+    ferrobase_testlog::keep_call_sites_open();
+    let rig = Rig::start(600).await;
+    let a = rig.member().await;
+    register(&rig.auth, &a, "ios", &hex(1));
+    rig.apns.answer(&hex(1), ApnsAnswer::Status { status: 410, reason: "Unregistered" });
+    rig.apns.hold();
+    let log = Capturing::start();
+    let task = tokio::spawn({
+        let service = rig.service.clone();
+        let target = users(&[&a]);
+        async move { service.send(request(target)).await }
+    });
+    guarded("the request", rig.apns.held_reach(1)).await;
+    let Rig { auth, apns, .. } = rig;
+    drop(auth);
+    apns.release();
+    assert_eq!(guarded("the send", task).await.expect("the send task"), Ok(counts(0, 0, 0)));
+    let lines: Vec<_> = log.all().into_iter().filter(|line| line.field("event") == Some("push_disable_failed")).collect();
+    assert!(lines.is_empty(), "a stop is no fault: {lines:?}");
+
+    // The twin: the service runs and the write fails: one `warn` line.
+    let rig = Rig::start(600).await;
+    let b = rig.member().await;
+    register(&rig.auth, &b, "ios", &hex(2));
+    rig.apns.answer(&hex(2), ApnsAnswer::Status { status: 410, reason: "Unregistered" });
+    rig.apns.hold();
+    let log = Capturing::start();
+    let task = tokio::spawn({
+        let service = rig.service.clone();
+        let target = users(&[&b]);
+        async move { service.send(request(target)).await }
+    });
+    guarded("the request", rig.apns.held_reach(1)).await;
+    rig.auth
+        .database()
+        .system_write(Vec::new(), |tx| {
+            tx.execute("DROP TABLE _push_devices", [])?;
+            Ok::<(), ferrobase_data::WriteError>(())
+        })
+        .expect("the table is dropped");
+    rig.apns.release();
+    assert_eq!(guarded("the send", task).await.expect("the send task"), Ok(counts(0, 0, 0)));
+    let lines: Vec<_> = log.all().into_iter().filter(|line| line.field("event") == Some("push_disable_failed")).collect();
+    assert_eq!(lines.len(), 1, "{:?}", log.all());
+    assert_eq!(lines[0].level, tracing::Level::WARN);
 }
 
 /// P8: no secret, token or value is in a log line, and a failed call is one `warn` line with fixed fields.
