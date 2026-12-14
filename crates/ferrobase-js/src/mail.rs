@@ -189,9 +189,9 @@ fn sent_answer(sent: &AppMailSent) -> String {
 pub(crate) fn prepare(text: &str, context: &SideContext, taken: Taken) -> Result<Work, String> {
     let Some(mail) = context.mail.clone() else { return Err(unavailable()) };
     let request = read(text)?;
-    // A call has as many sends in flight as it has fetches (the same permits); a send waits on the network, so one past
+    // A call has as many sends in flight as it has fetches (the same permits, taken when the JS made the request); a send waits on the network, so one past
     // the cap is refused at once, and the parsed request is not parked in Rust outside the memory limit of the call.
-    let permit = taken.permit(&context.fetches).ok_or_else(|| {
+    let permit = taken.ok_or_else(|| {
         error_message("limit_exceeded", "a call has too many mails or fetches in flight: wait for one to end before the next mail")
     })?;
     Ok(Box::pin(async move {

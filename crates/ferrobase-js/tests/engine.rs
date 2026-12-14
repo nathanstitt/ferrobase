@@ -16,7 +16,9 @@ use std::time::Duration;
 
 use ferrobase_data::HookKind;
 use ferrobase_js::{CallEnd, CallEvent, CallTarget, EventSink, RuntimeKind, ThreadGone, TimeoutOf, abandoned_threads};
-use support::{Driver, Gate, HANG_GUARD, NO_INPUT, Seen, TestTimer, collect_events, done, in_child, job, run_child, shared, start};
+use support::{
+    Driver, Gate, HANG_GUARD, NO_INPUT, Seen, TestFlags, TestTimer, collect_events, done, in_child, job, run_child, shared, start,
+};
 
 /// The import of the bundles of these tests.
 const IMPORT: &str = "import { jobs, hooks, log } from 'ferrobase:server'\n";
@@ -854,4 +856,87 @@ fn an_idle_runtime_with_a_large_heap_is_not_used_again() {
     assert_eq!(driver.run(3), done("2"), "call 3 takes the idle runtime too");
     driver.begin(&thread, 4, job(1));
     assert_eq!(driver.run(4), done("3"), "call 4 got the runtime of call 3, which holds 10 MiB of a limit of 16 MiB");
+}
+
+/// The bundle of a call that makes eight requests that take a permit (four sends and four file reads) and then a ninth.
+fn nine_requests(ninth: &str) -> String {
+    format!(
+        "import {{ jobs, mail, files }} from 'ferrobase:server'
+jobs.define('j', async () => {{
+    const options = {{ to: 'a@b.example', subject: 's', text: 't' }}
+    const all = []
+    for (let i = 0; i < 4; i++) all.push(mail.send(options).catch(() => 0))
+    for (let i = 0; i < 4; i++) all.push(files.get('01ARZ3NDEKTSV4RRFFQ69G5FAV').catch(() => 0))
+    all.push({ninth}.catch(() => 0))
+    await Promise.all(all)
+    return 'done'
+}})
+"
+    )
+}
+
+/// A call has 8 permits for the requests that wait on the network, a peer or the disk, and the JS takes one when it makes
+/// the request: the ninth request of one turn is refused whatever the first eight did in the meantime (here: they all
+/// ended, and their permits are back). Mutation: the permit is taken when the caller serves the request → request 9 has
+/// no refusal on its thread and the caller takes a free permit for it.
+#[test]
+fn the_ninth_request_of_a_call_is_refused_by_the_order_of_the_js() {
+    for ninth in [
+        "fetch('http://127.0.0.1:9/')",
+        "mail.send({ to: 'a@b.example', subject: 's', text: 't' })",
+        "files.get('01ARZ3NDEKTSV4RRFFQ69G5FAV')",
+    ] {
+        let timer = TestTimer::new();
+        let thread = start(&nine_requests(ninth), shared(), timer.clone());
+        let permits = Arc::new(tokio::sync::Semaphore::new(8));
+        let mut driver = Driver::new(timer);
+        driver.begin_with_permits(&thread, 1, job(0), permits.clone());
+        driver.started(1);
+        let requests: Vec<u64> = (0..9).map(|_| driver.request(1).0).collect();
+        let held: Vec<_> = requests[..8].iter().map(|request| thread.take_permit_for_tests(1, *request)).collect();
+        assert!(held.iter().all(|taken| matches!(taken, Some(Some(_)))), "{ninth}: each of the first eight took a permit");
+        assert_eq!(permits.available_permits(), 0, "{ninth}");
+        // The first eight end before the caller serves the ninth.
+        drop(held);
+        assert_eq!(permits.available_permits(), 8, "{ninth}");
+        assert!(matches!(thread.take_permit_for_tests(1, requests[8]), Some(None)), "{ninth}: the ninth is refused");
+        for request in requests {
+            thread.answer(1, request, "{}".to_string()).unwrap();
+        }
+        assert_eq!(driver.ended(1), done("\"done\""), "{ninth}");
+        assert_eq!(thread.permit_entries_for_tests(), (0, 0), "{ninth}: the end of the call drops its permits");
+    }
+}
+
+/// Each end of a call drops its permits: a call that waits for its start and is cut, and a call whose load fails.
+#[test]
+fn each_end_of_a_call_drops_its_permits() {
+    let body = "import { jobs } from 'ferrobase:server'
+if (__test.flag('fail-load')) throw new Error('the load fails while the flag is set')
+jobs.define('w', async () => { await __test.wait('w'); return 'w' })
+";
+    let RuntimeKind::Shared { call_memory_bytes, turn_limit, idle_runtimes, .. } = shared() else { unreachable!() };
+    let kind = RuntimeKind::Shared { calls: 1, call_memory_bytes, turn_limit, idle_runtimes };
+    let timer = TestTimer::new();
+    let thread = start(body, kind, timer.clone());
+    let mut driver = Driver::new(timer);
+    let permits = || Arc::new(tokio::sync::Semaphore::new(8));
+    driver.begin_with_permits(&thread, 1, job(0), permits());
+    driver.started(1);
+    let (request, _) = driver.request(1);
+    // Call 2 waits for the one place of the thread, and its cut ends it before its start.
+    driver.begin_with_permits(&thread, 2, job(0), permits());
+    thread.cut(2).unwrap();
+    assert_eq!(driver.ended(2), timeout(TimeoutOf::Call));
+    assert_eq!(thread.permit_entries_for_tests(), (1, 0), "only call 1 holds permits");
+    thread.answer(1, request, "null".to_string()).unwrap();
+    assert_eq!(driver.ended(1), done("\"w\""));
+    assert_eq!(thread.permit_entries_for_tests(), (0, 0));
+    // A call whose load fails.
+    TestFlags(&thread).set("fail-load");
+    driver.begin_with_permits(&thread, 3, job(0), permits());
+    driver.started(3);
+    let end = driver.ended(3);
+    assert!(!matches!(end, CallEnd::Done { .. }), "the load failed: {end:?}");
+    assert_eq!(thread.permit_entries_for_tests(), (0, 0), "a load that fails drops the permits of its call");
 }

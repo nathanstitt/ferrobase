@@ -1227,7 +1227,6 @@ impl Place {
         let services = self.attached_services();
         // The engine sends the events of the call to this future's tokio channel: no thread waits for them.
         let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
-        let fetches = Arc::new(tokio::sync::Semaphore::new(self.shared.egress.per_call()));
         let start = CallStart {
             id,
             parent: None,
@@ -1239,7 +1238,8 @@ impl Place {
             // The caller polls `run` in the span of the call (`ferrobase.after`, `ferrobase.job`).
             trace: TraceContext::capture(),
             clock: services.clock.clone(),
-            permits: Some(fetches.clone()),
+            // The permits of the fetches, the sends and the files of the call: the thread takes them as the JS asks.
+            permits: Some(Arc::new(tokio::sync::Semaphore::new(self.shared.egress.per_call()))),
         };
         let begun = match self.thread.runtime().as_ref() {
             Some(runtime) => runtime.begin(start).is_ok(),
@@ -1260,7 +1260,7 @@ impl Place {
         // The side requests of the call that are in flight (ruling 11). Declared after `guard`, so that its drop (the
         // futures in flight) comes before the cut of the call, and no side answer reaches a call after its end.
         let mut side = Side::default();
-        let context = self.side_context(services, fetches);
+        let context = self.side_context(services);
         // The events that came while a request of the database primitive waited, and that the call serves after it:
         // the database requests of one call keep their order (fact F2).
         let mut later: VecDeque<CallEvent> = VecDeque::new();
@@ -1399,8 +1399,15 @@ impl Place {
         if side_kind(&text) == Some(SideKind::BodyWrite) {
             self.shared.threads.track_write(call, request);
         }
-        // Taken here for each path below, so that a request that is refused or dropped gives its permit back.
-        let taken = self.thread.runtime().as_ref().map_or(Taken::Unclaimed, |runtime| runtime.take_permit(call, request));
+        // Taken here for each path below, so that a request that is refused or dropped gives its permit back. A request
+        // that took none belongs to a call that ended (its permits went with it): it is not served.
+        let mut taken: Taken = None;
+        if side_kind(&text).is_some_and(SideKind::takes_permit) {
+            match self.thread.runtime().as_ref().and_then(|runtime| runtime.take_permit(call, request)) {
+                Some(permit) => taken = permit,
+                None => return,
+            }
+        }
         match side_kind(&text) {
             #[cfg(feature = "test-support")]
             Some(SideKind::TestEcho) => self.serve(call, request, &text, bytes),
@@ -1418,13 +1425,12 @@ impl Place {
     }
 
     /// What the side requests of an attempt of this place use.
-    fn side_context(&self, services: AttachedServices, fetches: Arc<tokio::sync::Semaphore>) -> SideContext {
+    fn side_context(&self, services: AttachedServices) -> SideContext {
         SideContext {
             clock: services.clock,
             files: services.files,
             mail: services.mail,
             streams: StreamTable::default(),
-            fetches,
             egress: self.shared.egress.clone(),
             head: crate::route_call::HeadSlot::default(),
         }
