@@ -28,6 +28,9 @@ const MANIFEST_STORED_MAX: u64 = MANIFEST_MAX_BYTES as u64 + 1024;
 /// The bytes of one read or write of a copy.
 const COPY_CHUNK: usize = 64 * 1024;
 
+/// A function from a content hash to a pool name (see [`Target::pool_namer`]).
+pub type PoolNamer = Arc<dyn Fn(&str) -> Result<String, BackupError> + Send + Sync>;
+
 /// The future of a target method.
 pub type TargetFuture<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = Result<T, BackupError>> + Send + 'a>>;
 
@@ -73,6 +76,10 @@ pub trait Target: Send + Sync + std::fmt::Debug {
     /// `BadName` for a text that is not a hash.
     fn pool_name_of(&self, hash: &str) -> Result<String, BackupError> {
         if is_hash(hash) { Ok(hash.to_string()) } else { Err(BackupError::BadName) }
+    }
+    /// [`Target::pool_name_of`] as a value that owns what it needs, for blocking work on another thread.
+    fn pool_namer(&self) -> PoolNamer {
+        Arc::new(|hash| if is_hash(hash) { Ok(hash.to_string()) } else { Err(BackupError::BadName) })
     }
     /// A local directory of this target for work files (private; no other target removes what is in it).
     fn work_dir(&self) -> &Path;
@@ -315,6 +322,99 @@ impl LocalTarget {
     }
 }
 
+impl LocalTarget {
+    /// The blocking form of [`crate::prune::prune`] for the pre-migration step: the same code over the blocking methods of
+    /// this target. It needs no async runtime.
+    ///
+    /// # Errors
+    /// The errors of `prune`.
+    pub fn prune_blocking(
+        &self,
+        keep: usize,
+        current: Option<&SetId>,
+        database_id: &str,
+        now_ms: i64,
+    ) -> Result<crate::prune::PruneReport, BackupError> {
+        crate::prune::prune_ready(&BlockingView(&self.inner), keep, current, database_id, now_ms)
+    }
+}
+
+/// The methods of a local target that a prune uses, as futures that are ready at once: the blocking form of the prune
+/// drives the same code without a runtime. It has no `pool_put` (a prune never writes the pool).
+struct BlockingView<'a>(&'a Inner);
+
+impl std::fmt::Debug for BlockingView<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "BlockingView({})", self.0.root.display())
+    }
+}
+
+fn ready<'a, T: Send + 'a>(value: Result<T, BackupError>) -> TargetFuture<'a, T> {
+    Box::pin(std::future::ready(value))
+}
+
+impl Target for BlockingView<'_> {
+    fn describe(&self) -> String {
+        format!("local {}", self.0.root.display())
+    }
+
+    fn encrypted(&self) -> bool {
+        false
+    }
+
+    fn put_set_file<'a>(&'a self, set: &'a SetId, name: &'a str, from: &'a Path, expect: &'a FileSum) -> TargetFuture<'a, ()> {
+        ready(self.0.put_file(set, name, from, expect))
+    }
+
+    fn put_seal<'a>(&'a self, set: &'a SetId, text: &'a str) -> TargetFuture<'a, ()> {
+        ready(self.0.put_bytes(set, "seal", text.as_bytes()))
+    }
+
+    fn get_set_file<'a>(&'a self, set: &'a SetId, name: &'a str, to: &'a Path, max_bytes: u64) -> TargetFuture<'a, (String, u64)> {
+        ready(self.0.get_file(set, name, to, max_bytes))
+    }
+
+    fn get_seal<'a>(&'a self, set: &'a SetId) -> TargetFuture<'a, Option<String>> {
+        ready(self.0.seal(set))
+    }
+
+    fn get_manifest_stored<'a>(&'a self, set: &'a SetId) -> TargetFuture<'a, Vec<u8>> {
+        ready(self.0.manifest_stored(set))
+    }
+
+    fn sets<'a>(&'a self) -> TargetFuture<'a, Vec<(SetId, bool)>> {
+        ready(self.0.sets())
+    }
+
+    fn delete_set<'a>(&'a self, set: &'a SetId) -> TargetFuture<'a, ()> {
+        ready(self.0.delete_set(set))
+    }
+
+    fn pool_has<'a>(&'a self, hash: &'a str) -> TargetFuture<'a, bool> {
+        ready(self.0.pool_has(hash))
+    }
+
+    fn pool_put<'a>(&'a self, _hash: &'a str, _from: &'a Path) -> TargetFuture<'a, ()> {
+        ready(Err(BackupError::Io(ErrorKind::Unsupported)))
+    }
+
+    fn pool_get<'a>(&'a self, hash: &'a str, to: &'a Path, max_bytes: u64) -> TargetFuture<'a, (String, u64)> {
+        ready(self.0.pool_get(hash, to, max_bytes))
+    }
+
+    fn pool_page<'a>(&'a self, after: Option<&'a str>) -> TargetFuture<'a, Vec<String>> {
+        ready(self.0.pool_page(after))
+    }
+
+    fn pool_delete<'a>(&'a self, hash: &'a str) -> TargetFuture<'a, ()> {
+        ready(self.0.pool_delete(hash))
+    }
+
+    fn work_dir(&self) -> &Path {
+        &self.0.work
+    }
+}
+
 impl Inner {
     fn set_dir(&self, set: &SetId) -> PathBuf {
         self.root.join("sets").join(set.as_str())
@@ -458,6 +558,11 @@ impl Inner {
         copy_out(&from, to, max)
     }
 
+    fn pool_delete(&self, hash: &str) -> Result<(), BackupError> {
+        ignore_missing(std::fs::remove_file(self.pool_path(hash)?))?;
+        Ok(())
+    }
+
     fn pool_page(&self, after: Option<&str>) -> Result<Vec<String>, BackupError> {
         if let Some(after) = after {
             self.pool_path(after)?;
@@ -583,11 +688,8 @@ impl Target for LocalTarget {
     }
 
     fn pool_delete<'a>(&'a self, hash: &'a str) -> TargetFuture<'a, ()> {
-        Box::pin(async move {
-            self.inner.pool_path(hash)?;
-            self.inner.blobs.delete(hash).await?;
-            Ok(())
-        })
+        let (inner, hash) = (self.inner.clone(), hash.to_string());
+        blocking(move || inner.pool_delete(&hash))
     }
 
     fn work_dir(&self) -> &Path {

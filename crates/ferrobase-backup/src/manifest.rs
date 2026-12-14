@@ -107,6 +107,15 @@ impl SetId {
     pub fn kind(&self) -> Kind {
         self.kind
     }
+
+    /// Whether the time in the id is more than `age_ms` before `now_ms` (the time has a resolution of one second, and a
+    /// time too near the limit is never old).
+    #[must_use]
+    pub fn is_older_than(&self, now_ms: i64, age_ms: i64) -> bool {
+        let Ok(cutoff) = stamp_of(now_ms.saturating_sub(age_ms)) else { return false };
+        // The stamps have one length and sort as the times do.
+        self.text.get(..16).is_some_and(|stamp| stamp < cutoff.as_str())
+    }
 }
 
 /// The year, month (1-12) and day of the month of a day count since 1970-01-01 (the algorithm of Howard Hinnant). It is

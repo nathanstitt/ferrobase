@@ -18,7 +18,7 @@
 
 use crate::manifest::{MANIFEST_MAX_BYTES, SetId, is_lower_hex};
 use crate::sealed::{CHUNK, HEADER_LEN, TAG_LEN, open_file, seal_file};
-use crate::target::{FileSum, Target, TargetFuture, set_file_name_is_valid};
+use crate::target::{FileSum, PoolNamer, Target, TargetFuture, set_file_name_is_valid};
 use crate::{BackupError, BackupKey};
 use data_encoding::HEXLOWER;
 use ferrobase_data::files::{BlobStream, LocalBlobs, TempBlob};
@@ -123,6 +123,16 @@ fn pool_object(name: &str) -> Result<ObjectName, BackupError> {
         return Err(BackupError::BadName);
     }
     object_name(&format!("sha256/{}/{}/{name}", &name[0..2], &name[2..4]))
+}
+
+/// The pool name of the blob `hash` under `key`: a MAC of the hash, never the hash.
+fn pool_name_with(key: &BackupKey, hash: &str) -> Result<String, BackupError> {
+    if !is_hash(hash) {
+        return Err(BackupError::BadName);
+    }
+    let decoded = HEXLOWER.decode(hash.as_bytes()).map_err(|_| BackupError::BadName)?;
+    let raw: [u8; 32] = decoded.try_into().map_err(|_| BackupError::BadName)?;
+    Ok(key.pool_name(&raw))
 }
 
 /// The pool name inside a listed object name, when its parts agree: `sha256/<2>/<2>/<64 hex>`.
@@ -447,12 +457,7 @@ impl Inner {
     }
 
     fn pool_name(&self, hash: &str) -> Result<String, BackupError> {
-        if !is_hash(hash) {
-            return Err(BackupError::BadName);
-        }
-        let decoded = HEXLOWER.decode(hash.as_bytes()).map_err(|_| BackupError::BadName)?;
-        let raw: [u8; 32] = decoded.try_into().map_err(|_| BackupError::BadName)?;
-        Ok(self.key.pool_name(&raw))
+        pool_name_with(&self.key, hash)
     }
 
     async fn pool_has(&self, hash: &str) -> Result<bool, BackupError> {
@@ -562,6 +567,11 @@ impl Target for S3Target {
 
     fn pool_name_of(&self, hash: &str) -> Result<String, BackupError> {
         self.inner.pool_name(hash)
+    }
+
+    fn pool_namer(&self) -> PoolNamer {
+        let key = self.inner.key.clone();
+        Arc::new(move |hash| pool_name_with(&key, hash))
     }
 
     fn work_dir(&self) -> &Path {
