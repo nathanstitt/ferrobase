@@ -29,6 +29,13 @@ fn private_dir() -> tempfile::TempDir {
     tempfile::Builder::new().permissions(std::fs::Permissions::from_mode(0o700)).tempdir().unwrap()
 }
 
+/// A settings file with mode 0600: the commands refuse one that the group or others can write, and a plain write has the
+/// mode of the umask.
+fn write_config(path: &Path, body: &str) {
+    std::fs::write(path, body).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+}
+
 fn text(path: &Path) -> &str {
     path.to_str().unwrap()
 }
@@ -124,7 +131,7 @@ fn deployment_in(owner: &str, sets: Option<&Path>) -> Deployment {
     let data = private_dir();
     let own = sets.is_none().then(private_dir);
     let sets_path = sets.map_or_else(|| own.as_ref().unwrap().path().to_path_buf(), Path::to_path_buf);
-    std::fs::write(data.path().join("ferrobase.toml"), format!("[backup]\ndir = {:?}\n", sets_path.display().to_string())).unwrap();
+    write_config(&data.path().join("ferrobase.toml"), &format!("[backup]\ndir = {:?}\n", sets_path.display().to_string()));
     set_secret(data.path(), "a-stored-secret");
     let uploaded = {
         let server = start_command(&mut serve_command(Path::new(EXAMPLE), data.path()));
@@ -334,7 +341,7 @@ fn list_reads_the_target_beside_a_server() {
 
     let empty = private_dir();
     let config = empty.path().join("elsewhere.toml");
-    std::fs::write(&config, format!("[backup]\ndir = {:?}\n", empty.path().join("none").display().to_string())).unwrap();
+    write_config(&config, &format!("[backup]\ndir = {:?}\n", empty.path().join("none").display().to_string()));
     let output = exit_output(&mut json_command("list", &["--config", text(&config)], deployment.data()));
     assert_eq!(output.status.code(), Some(0), "{}", all_output(&output));
     assert_eq!(json_of(&output)["sets"].as_array().unwrap().len(), 0, "the target of --config is read, not the server's");
@@ -589,7 +596,7 @@ fn a_pre_migration_set() {
     assert_eq!(json_of(&none)["sets"].as_array().unwrap().len(), 0, "the target holds no pre-migration set");
 
     // A bad backup setting must not block the way back from a failed migration: the set is a plain directory.
-    std::fs::write(data.path().join("ferrobase.toml"), "[backup]\nkeep = 0\n").unwrap();
+    write_config(&data.path().join("ferrobase.toml"), "[backup]\nkeep = 0\n");
     let output = exit_output(&mut json_command("restore", &[&id, "--from", "pre-migration", "--replace"], data.path()));
     assert_eq!(output.status.code(), Some(0), "{}", all_output(&output));
     assert_clean(&output, &[]);
@@ -619,7 +626,7 @@ fn list_is_read_only_and_checks_the_owner() {
 
     let empty = private_dir();
     let config = empty.path().join("elsewhere.toml");
-    std::fs::write(&config, format!("[backup]\ndir = {:?}\n", empty.path().join("none").display().to_string())).unwrap();
+    write_config(&config, &format!("[backup]\ndir = {:?}\n", empty.path().join("none").display().to_string()));
     let output = exit_output(&mut json_command("list", &["--config", text(&config)], second.data()));
     assert_eq!(output.status.code(), Some(0), "{}", all_output(&output));
     assert_eq!(json_of(&output)["sets"].as_array().unwrap().len(), 0);
@@ -653,7 +660,7 @@ fn a_cut_restore_blocks_now_and_the_same_restore_finishes() {
     // restore said so); a new target takes its sets.
     let fresh = private_dir();
     let config = fresh.path().join("fresh.toml");
-    std::fs::write(&config, format!("[backup]\ndir = {:?}\n", fresh.path().join("sets").display().to_string())).unwrap();
+    write_config(&config, &format!("[backup]\ndir = {:?}\n", fresh.path().join("sets").display().to_string()));
     let output = exit_output(&mut json_command("now", &["--public-url", PUBLIC_URL, "--config", text(&config)], data));
     assert_eq!(output.status.code(), Some(0), "{}", all_output(&output));
 }

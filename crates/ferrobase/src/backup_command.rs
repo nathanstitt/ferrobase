@@ -374,6 +374,8 @@ fn open_reading(
                 WorkPlace::Temp => Work::Temp(
                     tempfile::Builder::new()
                         .prefix("ferrobase-backup-")
+                        // A tempdir has the mode of the umask (0775 under 002), and the work rule refuses that.
+                        .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700))
                         .tempdir()
                         .map_err(|error| failure("storage", &format!("cannot make a private work directory: {:?}", error.kind())))?,
                 ),
