@@ -284,6 +284,9 @@ pub(crate) fn forget(conn: &Connection, id: &str, now_ms: i64) -> rusqlite::Resu
     Ok(true)
 }
 
+/// The most hashes that one `BlobPage` gives: a larger `limit` gives this many.
+pub const BLOB_PAGE_MAX: usize = 1000;
+
 /// A thumbnail size text: `<w>x<h>` of 1 to 4 digits each side (the schema checks the rest).
 ///
 /// # Errors
@@ -362,7 +365,7 @@ fn store_set(conn: &Connection, identity: &str, now_ms: i64) -> Result<FilesAnsw
 }
 
 fn blob_page(conn: &Connection, after: Option<&str>, limit: usize) -> Result<FilesAnswer, DbError> {
-    let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+    let limit = i64::try_from(limit.min(BLOB_PAGE_MAX)).unwrap_or(i64::MAX);
     let hashes = conn
         .prepare_cached(
             "SELECT hash FROM (SELECT hash FROM _files UNION SELECT thumb_hash FROM _file_thumbs WHERE thumb_hash IS NOT NULL) \

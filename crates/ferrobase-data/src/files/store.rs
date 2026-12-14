@@ -38,18 +38,21 @@ impl StoreIdentity {
         StoreIdentity(format!("s3 {endpoint} {bucket} {prefix}"))
     }
 
-    /// The identity of a stored text: `local`, or `s3 ` and three parts with no space (the prefix may be empty); `None` else.
+    /// The identity of a stored text: exactly `local`, or `s3 <endpoint> <bucket> <prefix>` with single spaces, where the
+    /// endpoint is the text of a URL (https, or http for a loopback host; no user, query or fragment; no `/` at its end),
+    /// the bucket is DNS safe (3 to 63 of `[a-z0-9.-]`, a letter or digit at each end) and the prefix is empty or segments
+    /// of `[A-Za-z0-9._-]` (not `.` or `..`) joined by `/`, at most 256 bytes, with no `/` at either end. `None` else.
     #[must_use]
     pub fn parse(text: &str) -> Option<StoreIdentity> {
         if text == "local" {
             return Some(StoreIdentity::local());
         }
         let parts: Vec<&str> = text.strip_prefix("s3 ")?.split(' ').collect();
-        let [endpoint, bucket, _prefix] = parts[..] else { return None };
-        if endpoint.is_empty() || bucket.is_empty() {
-            return None;
+        let [endpoint, bucket, prefix] = parts[..] else { return None };
+        if endpoint_is_valid(endpoint) && bucket_is_valid(bucket) && prefix_is_valid(prefix) {
+            return Some(StoreIdentity(text.to_string()));
         }
-        Some(StoreIdentity(text.to_string()))
+        None
     }
 
     /// The text of the identity.
@@ -63,6 +66,45 @@ impl StoreIdentity {
     pub fn is_local(&self) -> bool {
         self.0 == "local"
     }
+}
+
+fn endpoint_is_valid(text: &str) -> bool {
+    let Ok(url) = url::Url::parse(text) else { return false };
+    let secure = url.scheme() == "https";
+    let host_ok = match url.host() {
+        Some(url::Host::Domain(name)) => secure || name == "localhost",
+        Some(url::Host::Ipv4(address)) => secure || address.is_loopback(),
+        Some(url::Host::Ipv6(address)) => secure || address.is_loopback(),
+        None => false,
+    };
+    // The text is the text that the URL parser prints, with no `/` at its end.
+    let printed = url.as_str().strip_suffix('/').unwrap_or(url.as_str());
+    matches!(url.scheme(), "https" | "http")
+        && host_ok
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.query().is_none()
+        && url.fragment().is_none()
+        && printed == text
+}
+
+fn bucket_is_valid(text: &str) -> bool {
+    let edge = |byte: &u8| byte.is_ascii_lowercase() || byte.is_ascii_digit();
+    let bytes = text.as_bytes();
+    (3..=63).contains(&bytes.len())
+        && bytes.first().is_some_and(edge)
+        && bytes.last().is_some_and(edge)
+        && bytes.iter().all(|byte| edge(byte) || *byte == b'.' || *byte == b'-')
+}
+
+fn prefix_is_valid(text: &str) -> bool {
+    let segment = |part: &str| {
+        !part.is_empty()
+            && part != "."
+            && part != ".."
+            && part.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+    };
+    text.is_empty() || (text.len() <= 256 && text.split('/').all(segment))
 }
 
 /// The place of blobs (spec section 9, ruling 2). Each hash is 64 lower-case hex characters; another text is

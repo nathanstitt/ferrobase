@@ -29,6 +29,8 @@ infer.workspace = true
 # The chunks of an upload, and the hex text of a hash (part 1e-2).
 bytes.workspace = true
 data-encoding.workspace = true
+# The check of the endpoint in a stored store identity (part 1e-5).
+url.workspace = true
 
 [dev-dependencies]
 ferrobase-data = { path = ".", features = ["test-support"] }

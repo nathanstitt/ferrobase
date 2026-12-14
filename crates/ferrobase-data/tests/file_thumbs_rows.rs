@@ -10,8 +10,8 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use ferrobase_data::files::{
-    BlobStore, BlobStream, ByteRange, FileLimits, FileRecord, FileUrlKey, Files, FilesAnswer, FilesOp, LocalBlobs, NewFile, PresignGet,
-    PutFile, StoreFuture, StoreIdentity, TempBlob,
+    BLOB_PAGE_MAX, BlobStore, BlobStream, ByteRange, FileLimits, FileRecord, FileUrlKey, Files, FilesAnswer, FilesOp, LocalBlobs, NewFile,
+    PresignGet, PutFile, StoreFuture, StoreIdentity, TempBlob,
 };
 use ferrobase_data::{Database, DbError, Durability, Options, PackageName, Schema};
 use tokio::io::AsyncWriteExt;
@@ -248,8 +248,8 @@ fn the_store_row() {
         other => panic!("not a Store: {other:?}"),
     };
     assert_eq!(get(), None);
-    op(&fx.files, FilesOp::StoreSet { identity: "s3 https://s3.example b p".into() }).unwrap();
-    assert_eq!(get().as_deref(), Some("s3 https://s3.example b p"));
+    op(&fx.files, FilesOp::StoreSet { identity: "s3 https://s3.example bkt p".into() }).unwrap();
+    assert_eq!(get().as_deref(), Some("s3 https://s3.example bkt p"));
     op(&fx.files, FilesOp::StoreSet { identity: "local".into() }).unwrap();
     assert_eq!(get().as_deref(), Some("local"));
     let error = op(&fx.files, FilesOp::StoreSet { identity: "s3 x".into() }).unwrap_err();
@@ -292,4 +292,187 @@ fn a_size_text_is_checked() {
         assert_eq!(error.code, "invalid_row", "{bad:?}");
     }
     assert_eq!(thumb_done(&fx.files, &h('1'), "0x200", None), FilesAnswer::ThumbStored(true));
+}
+
+fn store_set(files: &Files, identity: &str) -> Result<FilesAnswer, DbError> {
+    op(files, FilesOp::StoreSet { identity: identity.into() })
+}
+
+/// The identity text is exact: `local`, or `s3 <endpoint> <bucket> <prefix>` with each part checked.
+#[test]
+fn a_store_identity_is_strict() {
+    for good in [
+        "local",
+        "s3 https://s3.example b-1 ",
+        "s3 https://s3.example:9000 b-1 a/b",
+        "s3 https://s3.example/minio my.bucket x",
+        "s3 http://127.0.0.1:9000 abc ",
+        "s3 http://localhost abc ",
+        "s3 http://[::1]:9000 abc ",
+    ] {
+        assert!(StoreIdentity::parse(good).is_some(), "{good:?}");
+    }
+    for bad in [
+        "s3 not-a-url b ",
+        "s3 not-a-url bbb ",
+        "local ",
+        " local",
+        "Local",
+        "s3 https://s3.example bbb",
+        "s3 https://s3.example bbb  ",
+        "s3  https://s3.example bbb ",
+        "s3 http://s3.example bbb ",
+        "s3 ftp://s3.example bbb ",
+        "s3 https://s3.example/ bbb ",
+        "s3 https://u@s3.example bbb ",
+        "s3 https://u:p@s3.example bbb ",
+        "s3 https://s3.example?x=1 bbb ",
+        "s3 https://s3.example#x bbb ",
+        "s3 https://s3.example bb ",
+        "s3 https://s3.example BUCKET ",
+        "s3 https://s3.example -bucket ",
+        "s3 https://s3.example bucket- ",
+        "s3 https://s3.example buck_et ",
+        "s3 https://s3.example bucket /a",
+        "s3 https://s3.example bucket a/",
+        "s3 https://s3.example bucket a//b",
+        "s3 https://s3.example bucket ../x",
+        "s3 https://s3.example bucket a b",
+        "s3 https://s3.example bucket a%2fb",
+    ] {
+        assert!(StoreIdentity::parse(bad).is_none(), "{bad:?}");
+    }
+    let fx = fixture();
+    for bad in ["s3 not-a-url b ", "s3 not-a-url bbb ", "local ", "s3 http://s3.example bbb "] {
+        assert_eq!(store_set(&fx.files, bad).unwrap_err().code, "invalid_row", "{bad:?}");
+    }
+    assert_eq!(op(&fx.files, FilesOp::StoreGet).unwrap(), FilesAnswer::Store(None));
+}
+
+/// A page has a cap: a larger limit gives the cap, and `after` goes on from there.
+#[test]
+fn the_blob_page_is_capped() {
+    let fx = fixture();
+    let cap = BLOB_PAGE_MAX;
+    for index in 0..=cap {
+        row(&fx.files, &format!("f{index}"), &format!("{index:064x}"));
+    }
+    for asked in [usize::MAX, cap + 1] {
+        let page = blob_page(&fx.files, None, asked);
+        assert_eq!(page.len(), cap);
+    }
+    let first = blob_page(&fx.files, None, usize::MAX);
+    let rest = blob_page(&fx.files, first.last().cloned(), usize::MAX);
+    assert_eq!(rest, vec![format!("{cap:064x}")]);
+}
+
+fn trash_has(files: &Files, hash: &str) -> bool {
+    trash(files).iter().any(|trashed| trashed == hash)
+}
+
+/// P1: a thumbnail blob has the bytes of another file. The sweep keeps it while either row names it.
+#[tokio::test]
+async fn a_thumb_blob_that_is_also_a_file_blob() {
+    let fx = fixture();
+    let store = CountingStore::at(&fx.root);
+    let files = fx.files.with_store(store.clone());
+    let source = upload(&files, b"imgA").await;
+    let other = upload(&files, b"imgB").await;
+    thumb_done(&files, &source.hash, "200x200", Some((other.hash.clone(), 5)));
+
+    files.delete_unattached(&other.id).unwrap();
+    assert_eq!(files.sweep().await.unwrap(), 0);
+    assert!(store.inner.exists(&other.hash).await.unwrap());
+    assert!(store.inner.exists(&source.hash).await.unwrap());
+
+    files.delete_unattached(&source.id).unwrap();
+    assert_eq!(files.sweep().await.unwrap(), 2);
+}
+
+/// P2: the same setup; the source goes first, and the blob of the other file stays.
+#[tokio::test]
+async fn a_file_blob_that_is_also_a_thumb_stays_with_its_file() {
+    let fx = fixture();
+    let store = CountingStore::at(&fx.root);
+    let files = fx.files.with_store(store.clone());
+    let source = upload(&files, b"imgA").await;
+    let other = upload(&files, b"imgB").await;
+    thumb_done(&files, &source.hash, "200x200", Some((other.hash.clone(), 5)));
+
+    files.delete_unattached(&source.id).unwrap();
+    assert!(trash_has(&files, &other.hash));
+    assert_eq!(files.sweep().await.unwrap(), 1);
+    assert!(store.inner.exists(&other.hash).await.unwrap());
+    assert!(!store.inner.exists(&source.hash).await.unwrap());
+}
+
+/// P3: one thumbnail blob that two sources share stays while one source is left.
+#[tokio::test]
+async fn a_shared_thumb_stays_with_one_source_left() {
+    let fx = fixture();
+    let store = CountingStore::at(&fx.root);
+    let files = fx.files.with_store(store.clone());
+    let first = upload(&files, b"imgA").await;
+    let second = upload(&files, b"imgC").await;
+    let t = h('c');
+    put_blob(&store, &t, b"thumb").await;
+    thumb_done(&files, &first.hash, "200x200", Some((t.clone(), 5)));
+    thumb_done(&files, &second.hash, "200x200", Some((t.clone(), 5)));
+
+    files.delete_unattached(&first.id).unwrap();
+    assert!(in_use(&files, &t));
+    assert_eq!(files.sweep().await.unwrap(), 1);
+    assert!(store.inner.exists(&t).await.unwrap());
+    assert_eq!(thumb_get(&files, &second.hash, "200x200"), FilesAnswer::Thumb(Some(Some((t.clone(), 5)))));
+
+    files.delete_unattached(&second.id).unwrap();
+    assert_eq!(files.sweep().await.unwrap(), 2);
+    assert!(!store.inner.exists(&t).await.unwrap());
+}
+
+/// P4: a batch `Trim` frees the thumbnails of each hash that it deletes, and trashes no NULL.
+#[test]
+fn a_batch_trim_frees_thumbs() {
+    let fx = fixture();
+    let (h1, h2, t) = (h('1'), h('2'), h('c'));
+    row(&fx.files, "f1", &h1);
+    row(&fx.files, "f1b", &h1);
+    row(&fx.files, "f2", &h2);
+    thumb_done(&fx.files, &h1, "200x200", Some((t.clone(), 4)));
+    thumb_done(&fx.files, &h1, "64x64", None);
+    thumb_done(&fx.files, &h2, "64x64", None);
+
+    assert_eq!(op(&fx.files, FilesOp::Trim { before: i64::MAX }).unwrap(), FilesAnswer::Trimmed(3));
+    for (hash, size) in [(&h1, "200x200"), (&h1, "64x64"), (&h2, "64x64")] {
+        assert_eq!(thumb_get(&fx.files, hash, size), FilesAnswer::Thumb(None));
+    }
+    let mut want = vec![h1, h2, t];
+    want.sort();
+    assert_eq!(trash(&fx.files), want);
+}
+
+/// P5: a thumbnail whose hash is its source's hash is trashed once and is not in use after the file goes.
+#[test]
+fn a_thumb_of_its_own_hash() {
+    let fx = fixture();
+    let hash = h('1');
+    row(&fx.files, "f1", &hash);
+    thumb_done(&fx.files, &hash, "200x200", Some((hash.clone(), 4)));
+    assert!(in_use(&fx.files, &hash));
+    op(&fx.files, FilesOp::DeleteUnattached { id: "f1".into() }).unwrap();
+    assert_eq!(trash(&fx.files), vec![hash.clone()]);
+    assert!(!in_use(&fx.files, &hash));
+}
+
+/// P8: a lost race. `ThumbStored(true)` says that a row exists, and the row is the first one: the second blob is not named.
+#[test]
+fn a_lost_thumb_race_keeps_the_first_row() {
+    let fx = fixture();
+    let hash = h('1');
+    row(&fx.files, "f1", &hash);
+    thumb_done(&fx.files, &hash, "64x64", None);
+    let late = h('d');
+    assert_eq!(thumb_done(&fx.files, &hash, "64x64", Some((late.clone(), 9))), FilesAnswer::ThumbStored(true));
+    assert_eq!(thumb_get(&fx.files, &hash, "64x64"), FilesAnswer::Thumb(Some(None)));
+    assert!(!in_use(&fx.files, &late));
 }
