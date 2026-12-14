@@ -11,8 +11,16 @@
 //! 5. Each blob of the list that the local files store does not have comes from the pool, and its SHA-256 must be its name,
 //!    before it is added to the store.
 //! 6. Only then the staged database gets a new database id, loses its `_file_store` row, and is synced.
-//! 7. The switch: the old `db/` and the old part files go to `<data>/replaced/<time>/` (never deleted), then the parts
-//!    and last the database are renamed into place. Everything is on one file system, so each step is a rename.
+//! 7. The switch: first each destination is checked (no link in any directory of the way, one device, no stray file), and
+//!    nothing is renamed when one fails. Then the marker `<data>/restore/switching` is written, and the old `db/`, the old
+//!    `backups/` (its sets and owner records belong to the old database id) and the old part files (also of a registered
+//!    part that the set does not hold) go to `<data>/replaced/<time>/` (never deleted), then the new parts and last the new
+//!    database are renamed into place, and the marker is removed. An error rolls the renames back. A crash leaves the marker;
+//!    the start of the server is refused while it exists (`lock_data_dir`), and a rerun of the restore with `--replace`
+//!    finishes the switch.
+//!
+//! A blob that the local files store has already is not read again: a corrupt blob that is in the store stays. (Note for
+//! the README, task 12.)
 //!
 //! The restore only reads the target. It removes files only inside `<data>/restore/` (its staging directory, and that
 //! directory when it is empty) and `<data>/files/tmp/` (its own temp files). A link in the data directory or in the staging
@@ -86,6 +94,8 @@ pub struct RestoreReport {
     pub blobs_present: u64,
     /// The directory where the old `db/` and parts went (`--replace`), if any.
     pub replaced: Option<PathBuf>,
+    /// Whether `<data>/backups` (sets and owner records of the old database id) went to `replaced/` too.
+    pub backups_moved: bool,
 }
 
 /// A part of the set that a registered part takes.
@@ -104,6 +114,36 @@ struct PartPlan {
 /// PartMissing, UnsafeData, Io, S3, …}`. Each error before the switch leaves the data directory as it was, except blobs
 /// added to `<data>/files` (each checked) and the staging directory.
 pub async fn restore(args: RestoreArgs<'_>) -> Result<RestoreReport, BackupError> {
+    restore_with_hooks(args, None).await
+}
+
+/// The path of the marker of a switch, relative to the data directory. It exists from before the first rename of the
+/// switch until after the last one.
+pub const SWITCH_MARKER: &str = "restore/switching";
+
+/// What a hook of a test makes of the switch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SwitchFault {
+    /// The step fails: the switch rolls back.
+    Fail,
+    /// The process dies at this step: no roll back, and the marker stays.
+    Crash,
+}
+
+/// A hook of the tests, called after each rename of the switch with the number of renames so far (the first is 1).
+pub trait SwitchHooks: Send + Sync {
+    /// The fault that this step has, if any.
+    fn after_step(&self, step: u32) -> Option<SwitchFault>;
+}
+
+/// [`restore`] with a hook of a test in the switch.
+///
+/// # Errors
+/// As [`restore`].
+pub async fn restore_with_hooks(
+    args: RestoreArgs<'_>,
+    hooks: Option<std::sync::Arc<dyn SwitchHooks>>,
+) -> Result<RestoreReport, BackupError> {
     let RestoreArgs { target, set, data, replace, key, parts, at_ms } = args;
     // The path as the caller gave it is for the report. The work uses the resolved path: the data directory itself may
     // lie behind a link (the operator chose it), and every place below it is checked not to be one.
@@ -128,6 +168,12 @@ pub async fn restore(args: RestoreArgs<'_>) -> Result<RestoreReport, BackupError
             parts.iter().find(|(name, _)| *name == short).ok_or_else(|| BackupError::PartMissing { name: short.to_string() })?;
         plans.push(PartPlan { staged: staging.join(format!("part-{short}")), place: source.place().to_path_buf(), entry: entry.clone() });
     }
+    // A registered part that the set does not hold: with `replace`, its file must not stay beside an older database.
+    let extras: Vec<PathBuf> = parts
+        .iter()
+        .filter(|(name, _)| manifest.part(&format!("parts/{name}")).is_none())
+        .map(|(_, source)| source.place().to_path_buf())
+        .collect();
 
     let (db_staged, list_staged) = (staging.join("db.sqlite"), staging.join("blobs.txt"));
     {
@@ -140,25 +186,23 @@ pub async fn restore(args: RestoreArgs<'_>) -> Result<RestoreReport, BackupError
         stage_file(target, &set, &plan.entry, &plan.staged).await?;
     }
     {
-        let db_staged = db_staged.clone();
-        blocking(move || check_staged_database(&db_staged)).await?;
+        // Read-only, before any blob: the database must be the database that the manifest names.
+        let (db_staged, database_id) = (db_staged.clone(), manifest.database_id.clone());
+        blocking(move || check_staged_database(&db_staged, &database_id)).await?;
     }
 
     let counts = restore_blobs(target, &data, &list_staged, list_count).await?;
 
     let (old_id, new_id) = {
-        let (db_staged, expected) = (db_staged.clone(), db_entry.clone());
-        blocking(move || finish_database(&db_staged, &expected)).await?
+        let (db_staged, expected, database_id) = (db_staged.clone(), db_entry.clone(), manifest.database_id.clone());
+        blocking(move || finish_database(&db_staged, &expected, &database_id)).await?
     };
-    if old_id != manifest.database_id {
-        return Err(BackupError::BadManifest);
-    }
 
-    let replaced = {
-        let (data, staging, plans_for_switch) = (data.clone(), staging.clone(), plans);
-        blocking(move || switch(&data, &staging, &plans_for_switch, replace, at_ms)).await?
+    let outcome = {
+        let args = SwitchArgs { data: data.clone(), staging: staging.clone(), set: set.clone(), plans, extras, replace, at_ms, hooks };
+        blocking(move || switch(args)).await?
     };
-    let replaced = replaced.map(|name| shown.join("replaced").join(name));
+    let replaced = outcome.aside.map(|name| shown.join("replaced").join(name));
     {
         let (data, staging) = (data.clone(), staging.clone());
         // The restore is done. A staging directory that stays is removed by the next restore of this set.
@@ -183,12 +227,13 @@ pub async fn restore(args: RestoreArgs<'_>) -> Result<RestoreReport, BackupError
         blobs_restored: counts.restored,
         blobs_present: counts.present,
         replaced,
+        backups_moved: outcome.backups_moved,
     })
 }
 
-/// Runs blocking work on a blocking thread.
+/// Runs blocking work on a blocking thread. A panic of the work is `Internal`, with the text of the panic in the log.
 async fn blocking<T: Send + 'static>(work: impl FnOnce() -> Result<T, BackupError> + Send + 'static) -> Result<T, BackupError> {
-    tokio::task::spawn_blocking(work).await.map_err(|_| BackupError::Io(ErrorKind::Other))?
+    tokio::task::spawn_blocking(work).await.map_err(|_| BackupError::Internal)?
 }
 
 fn sync_dir(path: &Path) -> std::io::Result<()> {
@@ -302,11 +347,15 @@ async fn stage_file(target: &dyn Target, set: &SetId, entry: &PartEntry, path: &
     Err(outcome)
 }
 
-/// Step 5: the staged database passes `integrity_check`.
-fn check_staged_database(path: &Path) -> Result<(), BackupError> {
+/// Step 5: the staged database passes `integrity_check`, and its `_meta('database_id')` is the id of the manifest. A
+/// database with no id is not a database of Ferrobase, so the set is refused (`BadManifest`).
+fn check_staged_database(path: &Path, database_id: &str) -> Result<(), BackupError> {
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_NOFOLLOW;
     let conn = ferrobase_data::connection::open_with_flags(path, flags).map_err(sqlite_error)?;
-    check_integrity(&conn)
+    check_integrity(&conn)?;
+    let stored: i64 =
+        conn.query_row("SELECT value FROM _meta WHERE key = 'database_id'", [], |row| row.get(0)).map_err(|_| BackupError::BadManifest)?;
+    if format!("{:016x}", stored.cast_unsigned()) == database_id { Ok(()) } else { Err(BackupError::BadManifest) }
 }
 
 struct BlobCounts {
@@ -450,7 +499,7 @@ async fn restore_blob(target: &dyn Target, blobs: &LocalBlobs, files: &Path, has
 
 /// Step 7: the staged database gets a new id, loses its `_file_store` row, has the journal mode `DELETE`, is checked
 /// again and is synced. Gives the old and the new database id.
-fn finish_database(path: &Path, expected: &PartEntry) -> Result<(String, String), BackupError> {
+fn finish_database(path: &Path, expected: &PartEntry, database_id: &str) -> Result<(String, String), BackupError> {
     // The bytes have been in the staging directory for the time of the blobs: they must still be the bytes of the set.
     if !staged_matches(path, expected)? {
         return Err(BackupError::Tampered);
@@ -462,6 +511,9 @@ fn finish_database(path: &Path, expected: &PartEntry) -> Result<(String, String)
         DatabaseIdError::Storage(error) => sqlite_error(error),
         _ => BackupError::Random,
     })?;
+    if format!("{old:016x}") != database_id {
+        return Err(BackupError::BadManifest);
+    }
     // Blobs are local now: no row means `local`. A database that never made the table has nothing to clear.
     let has_table: bool = conn
         .query_row("SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = '_file_store')", [], |row| row.get(0))
@@ -544,15 +596,145 @@ fn is_there(path: &Path) -> Result<bool, BackupError> {
     }
 }
 
-/// Step 8: the switch. Gives the name of the `replaced/<name>` directory when something moved into it.
-fn switch(data: &Path, staging: &Path, plans: &[PartPlan], replace: bool, at_ms: i64) -> Result<Option<std::ffi::OsString>, BackupError> {
+/// Whether `path` is on the device `dev`.
+fn on_device(path: &Path, dev: u64) -> Result<(), BackupError> {
+    if std::fs::symlink_metadata(path)?.dev() == dev { Ok(()) } else { Err(BackupError::UnsafeData) }
+}
+
+/// The check of one destination of the switch, before the first rename: no link in any directory of the way, each
+/// directory that exists is a real directory on the device of the data directory, and the destination itself is absent
+/// or a plain file on that device. A directory that does not exist yet is made by the switch below one that passed.
+fn check_destination(data: &Path, place: &Path, dev: u64) -> Result<(), BackupError> {
+    let mut current = data.to_path_buf();
+    if let Some(parent) = place.parent() {
+        for segment in parent.components() {
+            current.push(segment);
+            if !real_dir_or_absent(&current)? {
+                return Ok(());
+            }
+            on_device(&current, dev)?;
+        }
+    }
+    let destination = data.join(place);
+    match std::fs::symlink_metadata(&destination) {
+        Ok(meta) if meta.is_file() && meta.dev() == dev => Ok(()),
+        Ok(_) => Err(BackupError::UnsafeData),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// What the switch needs from the restore.
+struct SwitchArgs {
+    data: PathBuf,
+    staging: PathBuf,
+    set: SetId,
+    plans: Vec<PartPlan>,
+    /// The places of registered parts that the set does not hold.
+    extras: Vec<PathBuf>,
+    replace: bool,
+    at_ms: i64,
+    hooks: Option<std::sync::Arc<dyn SwitchHooks>>,
+}
+
+/// What the switch moved.
+struct SwitchOutcome {
+    /// The name of the `replaced/<name>` directory, when something moved into it.
+    aside: Option<std::ffi::OsString>,
+    backups_moved: bool,
+}
+
+/// One rename of the switch. `place` is the part place whose directories the rename needs below the data directory.
+struct Move {
+    from: PathBuf,
+    to: PathBuf,
+    place: Option<PathBuf>,
+}
+
+/// Writes the marker of the switch (0600, synced with its directory): a start of the server on this data directory is
+/// refused while it exists.
+fn write_marker(restore_dir: &Path, set: &SetId) -> Result<PathBuf, BackupError> {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let path = restore_dir.join("switching");
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .custom_flags(nix::fcntl::OFlag::O_NOFOLLOW.bits())
+        .open(&path)?;
+    file.write_all(set.as_str().as_bytes())?;
+    file.sync_all()?;
+    sync_dir(restore_dir)?;
+    Ok(path)
+}
+
+/// Puts back each rename that is done, last first. Gives whether each one went back.
+fn roll_back(done: &[&Move]) -> bool {
+    let mut all_back = true;
+    for step in done.iter().rev() {
+        if rename_synced(&step.to, &step.from).is_err() {
+            all_back = false;
+        }
+    }
+    all_back
+}
+
+/// Step 8: the switch. Every destination is checked before the first rename. The order of the renames: the old `db/`, the
+/// old `backups/`, the old files of the parts, the new files of the parts, and last the new `db/`. A marker file is
+/// there from before the first rename to after the last. An error rolls back the renames that are done.
+fn switch(args: SwitchArgs) -> Result<SwitchOutcome, BackupError> {
+    let SwitchArgs { data, staging, set, plans, extras, replace, at_ms, hooks } = args;
     // The parts have been in the staging directory for the time of the blobs: they must still be the bytes of the set.
-    for plan in plans {
+    for plan in &plans {
         if !staged_matches(&plan.staged, &plan.entry)? {
             return Err(BackupError::Tampered);
         }
     }
-    // The new `db/` is made whole in the staging directory first.
+
+    // Phase 1: look at every place. Nothing is changed.
+    let dev = std::fs::metadata(&data)?.dev();
+    on_device(&staging, dev)?;
+    let db_dir = data.join("db");
+    let db_exists = real_dir_or_absent(&db_dir)?;
+    if db_exists {
+        on_device(&db_dir, dev)?;
+    }
+    if db_exists && is_there(&db_dir.join("data.sqlite"))? && !replace {
+        return Err(BackupError::Exists);
+    }
+    let backups_dir = data.join("backups");
+    let backups_exist = replace && real_dir_or_absent(&backups_dir)?;
+    if backups_exist {
+        on_device(&backups_dir, dev)?;
+    }
+    if real_dir_or_absent(&data.join("replaced"))? {
+        on_device(&data.join("replaced"), dev)?;
+    }
+    let mut old_places: Vec<&PathBuf> = plans.iter().map(|plan| &plan.place).collect();
+    if replace {
+        old_places.extend(extras.iter());
+    }
+    let mut old_parts = Vec::new();
+    for place in old_places {
+        check_destination(&data, place, dev)?;
+        if is_there(&data.join(place))? {
+            old_parts.push(place);
+        }
+    }
+    let mut sidecars = Vec::new();
+    if db_exists && !replace {
+        for suffix in ["-journal", "-wal", "-shm"] {
+            let name = format!("data.sqlite{suffix}");
+            if is_there(&db_dir.join(&name))? {
+                sidecars.push(name);
+            }
+        }
+    }
+
+    // Phase 2: the new `db/` is made whole in the staging directory, and the `replaced` directory is made. Neither is a
+    // change of the data that the server uses.
     let new_db = staging.join("newdb");
     if is_there(&new_db)? {
         std::fs::remove_dir_all(&new_db)?;
@@ -560,47 +742,82 @@ fn switch(data: &Path, staging: &Path, plans: &[PartPlan], replace: bool, at_ms:
     DirBuilder::new().mode(0o700).create(&new_db)?;
     rename_synced(&staging.join("db.sqlite"), &new_db.join("data.sqlite"))?;
 
-    let mut aside = Aside { data: data.to_path_buf(), at_ms, dir: None };
-    let db_dir = data.join("db");
-    let db_exists = real_dir_or_absent(&db_dir)?;
-    if db_exists && is_there(&db_dir.join("data.sqlite"))? && !replace {
-        return Err(BackupError::Exists);
-    }
-    if db_exists && replace {
-        let moved = aside.dir()?.join("db");
-        rename_synced(&db_dir, &moved)?;
-    } else if db_exists {
-        // No database, but a journal or a log of one: SQLite would apply it to the new file, so it goes aside.
-        for suffix in ["-journal", "-wal", "-shm"] {
-            let old = db_dir.join(format!("data.sqlite{suffix}"));
-            if is_there(&old)? {
-                let moved_dir = aside.dir()?.join("db");
-                private_real_dir(&moved_dir)?;
-                rename_synced(&old, &moved_dir.join(format!("data.sqlite{suffix}")))?;
+    let moves_aside = (db_exists && replace) || backups_exist || !sidecars.is_empty() || !old_parts.is_empty();
+    let mut aside = Aside { data: data.clone(), at_ms, dir: None };
+    let mut moves = Vec::new();
+    if moves_aside {
+        let aside_dir = aside.dir()?.to_path_buf();
+        on_device(&aside_dir, dev)?;
+        if db_exists && replace {
+            moves.push(Move { from: db_dir.clone(), to: aside_dir.join("db"), place: None });
+        }
+        if !sidecars.is_empty() {
+            let moved_dir = aside_dir.join("db");
+            private_real_dir(&moved_dir)?;
+            for name in &sidecars {
+                moves.push(Move { from: db_dir.join(name), to: moved_dir.join(name), place: None });
             }
         }
-    }
-    for plan in plans {
-        let destination = data.join(&plan.place);
-        if is_there(&destination)? {
-            let moved = aside.dir()?.to_path_buf();
-            let moved_parent = make_parents(&moved, &plan.place)?;
-            let file_name = plan.place.file_name().ok_or(BackupError::UnsafeData)?;
-            rename_synced(&destination, &moved_parent.join(file_name))?;
+        if backups_exist {
+            moves.push(Move { from: backups_dir.clone(), to: aside_dir.join("backups"), place: None });
+        }
+        for place in old_parts {
+            let moved_parent = make_parents(&aside_dir, place)?;
+            let file_name = place.file_name().ok_or(BackupError::UnsafeData)?;
+            moves.push(Move { from: data.join(place), to: moved_parent.join(file_name), place: None });
         }
     }
-    for plan in plans {
-        let parent = make_parents(data, &plan.place)?;
+    for plan in &plans {
         let file_name = plan.place.file_name().ok_or(BackupError::UnsafeData)?;
-        rename_synced(&plan.staged, &parent.join(file_name))?;
+        let parent = plan.place.parent().map_or_else(|| data.clone(), |parent| data.join(parent));
+        moves.push(Move { from: plan.staged.clone(), to: parent.join(file_name), place: Some(plan.place.clone()) });
     }
     // The database goes last: until here the data directory has no new database.
-    if is_there(&db_dir)? {
-        rename_synced(&new_db.join("data.sqlite"), &db_dir.join("data.sqlite"))?;
+    if db_exists && !replace {
+        moves.push(Move { from: new_db.join("data.sqlite"), to: db_dir.join("data.sqlite"), place: None });
     } else {
-        rename_synced(&new_db, &db_dir)?;
+        moves.push(Move { from: new_db.clone(), to: db_dir.clone(), place: None });
     }
-    Ok(aside.dir.and_then(|dir| dir.file_name().map(std::ffi::OsStr::to_os_string)))
+
+    // Phase 3: the renames, with the marker around them.
+    let restore_dir = data.join("restore");
+    let marker = write_marker(&restore_dir, &set)?;
+    let mut done: Vec<&Move> = Vec::new();
+    for (index, step) in moves.iter().enumerate() {
+        let renamed = match &step.place {
+            Some(place) => make_parents(&data, place).and_then(|_| rename_synced(&step.from, &step.to)),
+            None => rename_synced(&step.from, &step.to),
+        };
+        let failure = match renamed {
+            Ok(()) => {
+                done.push(step);
+                let step_number = u32::try_from(index + 1).unwrap_or(u32::MAX);
+                match hooks.as_ref().and_then(|hooks| hooks.after_step(step_number)) {
+                    // A crash leaves everything as it is, marker included.
+                    Some(SwitchFault::Crash) => return Err(BackupError::Io(ErrorKind::Other)),
+                    Some(SwitchFault::Fail) => Some(BackupError::Io(ErrorKind::Other)),
+                    None => None,
+                }
+            }
+            Err(error) => Some(error),
+        };
+        if let Some(error) = failure {
+            // The marker stays when a rename could not be put back: the data directory is then in between.
+            if roll_back(&done) {
+                remove_marker(&marker, &restore_dir)?;
+            }
+            return Err(error);
+        }
+    }
+    remove_marker(&marker, &restore_dir)?;
+    Ok(SwitchOutcome { aside: aside.dir.and_then(|dir| dir.file_name().map(std::ffi::OsStr::to_os_string)), backups_moved: backups_exist })
+}
+
+/// Removes the marker of the switch, and syncs its directory.
+fn remove_marker(marker: &Path, restore_dir: &Path) -> Result<(), BackupError> {
+    std::fs::remove_file(marker)?;
+    sync_dir(restore_dir)?;
+    Ok(())
 }
 
 /// Step 9: the staging directory goes, and `<data>/restore` goes when nothing else is in it.

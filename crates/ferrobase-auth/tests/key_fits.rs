@@ -38,7 +38,7 @@ fn write_key_file(dir: &Path, byte: u8) {
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).expect("chmod");
 }
 
-/// A data directory with a database that key `bound_to` made (a signing key row), or a database with no keyed row.
+/// A data directory with a database that key `bound_to` made (a TOTP row), or a database with no keyed row.
 fn data_dir(bound_to: Option<u8>) -> (tempfile::TempDir, PathBuf) {
     let dir = private_dir();
     let db_dir = dir.path().join("db");
@@ -48,6 +48,9 @@ fn data_dir(bound_to: Option<u8>) -> (tempfile::TempDir, PathBuf) {
         let (key, _) = MasterKey::load(dir.path(), &env_of(Some(&key_text(byte)))).expect("a key");
         let clock = Arc::new(TestClock::at(1_000_000_000_000));
         SigningKeys::load(&database, &key, clock).expect("the first signing key binds the key");
+        // The wrapped secret of the database is a TOTP row; the signing key only made the check value.
+        let totp = "DELETE FROM _signing_keys; CREATE TABLE _totp (user TEXT, secret BLOB); INSERT INTO _totp VALUES ('u', x'00')";
+        database.with_writer(|conn| conn.execute_batch(totp)).expect("the writer").expect("a TOTP row");
     }
     drop(database);
     let file = database_file(&db_dir);

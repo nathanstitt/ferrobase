@@ -93,6 +93,9 @@ pub enum BackupError {
     /// belongs to another user.
     #[error("a place of the data directory is a link or has a form that the restore refuses")]
     UnsafeData,
+    /// A task of the backup stopped on a fault of its own (a panic). The cause is in the log of the panic.
+    #[error("a backup task stopped on an internal fault")]
+    Internal,
     /// The target holds the sets of another database.
     #[error(
         "this backup target belongs to another database; use another dir or prefix (to take it over, remove its `owner` file or object only if it really is yours)"
@@ -138,6 +141,7 @@ impl BackupError {
             BackupError::Exists => "exists",
             BackupError::PartMissing { .. } => "part_missing",
             BackupError::UnsafeData => "unsafe_data",
+            BackupError::Internal => "internal",
         }
     }
 }

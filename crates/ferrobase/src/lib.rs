@@ -628,7 +628,19 @@ fn needs_fields_module(error: &anyhow::Error) -> bool {
 /// Takes an exclusive lock on `<data>/lock`, so that a second server cannot run on the same data
 /// directory: two writers would make two change feeds of one database, and the second start would
 /// clear the web files of the first. The OS drops the lock when the process ends, also on a crash.
+///
+/// It refuses a data directory whose restore was cut in the middle of its switch (the file [`RESTORE_SWITCH_MARKER`]):
+/// the database may be missing, and a start would make an empty one. This is the one gate of the server and of each
+/// command that opens the database. Only the restore command itself goes past it (`lock_data_dir_checked(data, false)`).
 pub(crate) fn lock_data_dir(data: &Path) -> anyhow::Result<std::fs::File> {
+    lock_data_dir_checked(data, true)
+}
+
+/// The marker that `ferrobase_backup::restore` writes around the renames of its switch (`SWITCH_MARKER` there).
+pub(crate) const RESTORE_SWITCH_MARKER: &str = "restore/switching";
+
+/// [`lock_data_dir`], with the check of the marker of a cut restore as a choice.
+pub(crate) fn lock_data_dir_checked(data: &Path, refuse_cut_restore: bool) -> anyhow::Result<std::fs::File> {
     std::fs::create_dir_all(data).with_context(|| format!("cannot create the data directory {}", data.display()))?;
     let path = data.join("lock");
     let file = std::fs::OpenOptions::new()
@@ -638,12 +650,25 @@ pub(crate) fn lock_data_dir(data: &Path) -> anyhow::Result<std::fs::File> {
         .open(&path)
         .with_context(|| format!("cannot open {}", path.display()))?;
     match file.try_lock() {
-        Ok(()) => Ok(file),
+        Ok(()) => {}
         Err(std::fs::TryLockError::WouldBlock) => {
             bail!("the data directory {} is in use by another ferrobase server (it holds {})", data.display(), path.display())
         }
-        Err(std::fs::TryLockError::Error(error)) => Err(anyhow::Error::new(error).context(format!("cannot lock {}", path.display()))),
+        Err(std::fs::TryLockError::Error(error)) => {
+            return Err(anyhow::Error::new(error).context(format!("cannot lock {}", path.display())));
+        }
     }
+    // After the lock: a restore that runs holds it, and its marker is then not a fault.
+    let marker = data.join(RESTORE_SWITCH_MARKER);
+    if refuse_cut_restore && std::fs::symlink_metadata(&marker).is_ok() {
+        bail!(
+            "a restore of the data directory {} was cut in the middle of its switch, so its database may be missing or old: run \
+             `ferrobase backup restore <set> --data <dir> --replace` again to finish it (the marker is {})",
+            data.display(),
+            marker.display()
+        );
+    }
+    Ok(file)
 }
 
 /// A build output, verified and loaded: the web files to serve, the build id, and the server bundle.
@@ -1508,6 +1533,22 @@ fn ota_reserved(native: &NativeServe, service: &ota::OtaService) -> bool {
 
 #[cfg(test)]
 mod tests {
+    /// A restore that was cut in its switch leaves its marker, and the one gate refuses until a restore finishes it.
+    #[test]
+    fn a_cut_restore_stops_every_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        super::lock_data_dir(&data).expect("a data directory with no marker is locked");
+        std::fs::create_dir_all(data.join("restore")).unwrap();
+        std::fs::write(data.join(super::RESTORE_SWITCH_MARKER), b"20251214T030000Z-manual-00000000").unwrap();
+        let error = super::lock_data_dir(&data).unwrap_err().to_string();
+        assert!(error.contains("backup restore") && error.contains("--replace"), "{error}");
+        // The restore itself goes past it.
+        super::lock_data_dir_checked(&data, false).expect("the restore command takes the lock");
+        std::fs::remove_file(data.join(super::RESTORE_SWITCH_MARKER)).unwrap();
+        super::lock_data_dir(&data).expect("a finished restore lets the start go");
+    }
+
     /// The native parts (SQLite with the preupdate hook, QuickJS, Rolldown) must build and run on each target.
     #[test]
     fn native_dependencies_work() {

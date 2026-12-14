@@ -5,12 +5,12 @@
 //! clock is a `TestClock`; each local directory is a 0700 tempdir.
 
 use bytes::Bytes;
-use ferrobase_backup::copy::open_source;
+use ferrobase_backup::copy::{Pacer, open_source};
 use ferrobase_backup::manifest::{Kind, Manifest, SetId, seal_text};
 use ferrobase_backup::parts::{BackupParts, BackupSource};
-use ferrobase_backup::restore::{RestoreArgs, RestoreReport, restore};
+use ferrobase_backup::restore::{RestoreArgs, RestoreReport, SWITCH_MARKER, SwitchFault, SwitchHooks, restore, restore_with_hooks};
 use ferrobase_backup::sealed::{open_file, seal_file};
-use ferrobase_backup::target::{LocalTarget, Target};
+use ferrobase_backup::target::{LocalTarget, Target, claim_owner};
 use ferrobase_backup::writer::{SetSource, write_set};
 use ferrobase_backup::{BackupError, BackupKey, S3Target};
 use ferrobase_data::files::{FileLimits, FileRecord, FileUrlKey, Files, PutFile};
@@ -249,6 +249,13 @@ impl World {
 
     async fn restore_to(&self, data: &Path, replace: bool) -> Result<RestoreReport, BackupError> {
         self.restore_with(self.target(), self.key(), data, replace).await
+    }
+
+    async fn restore_hooked(&self, data: &Path, replace: bool, hooks: Option<Arc<dyn SwitchHooks>>) -> Result<RestoreReport, BackupError> {
+        let parts = probe_parts();
+        let args =
+            RestoreArgs { target: self.target(), set: self.set.clone(), data, replace, key: self.key(), parts: &parts, at_ms: RESTORE_MS };
+        guard(restore_with_hooks(args, hooks)).await
     }
 
     fn set_path(&self, name: &str) -> PathBuf {
@@ -753,4 +760,190 @@ async fn links_are_not_followed() {
     world.restore_to(&data, false).await.unwrap();
     assert_eq!(std::fs::read(&victim).unwrap(), b"victim");
     assert!(data.join("db/data.sqlite").is_file());
+}
+
+struct NoPause;
+
+impl Pacer for NoPause {
+    fn busy_wait(&self) {}
+}
+
+/// A hook that gives one fault at one step.
+struct FaultAt(u32, SwitchFault);
+
+impl SwitchHooks for FaultAt {
+    fn after_step(&self, step: u32) -> Option<SwitchFault> {
+        (step == self.0).then_some(self.1)
+    }
+}
+
+fn fault_at(step: u32, fault: SwitchFault) -> Option<Arc<dyn SwitchHooks>> {
+    Some(Arc::new(FaultAt(step, fault)))
+}
+
+/// A data directory with an old deployment: a database with a marker row, a log, an old part file, and an old backup
+/// target with an owner record.
+fn old_deployment(world: &World, name: &str) -> PathBuf {
+    let data = world.fresh_data(name);
+    private_subdir(&data.join("db"));
+    let old = ferrobase_data::connection::open(data.join("db/data.sqlite")).unwrap();
+    old.execute_batch("CREATE TABLE marker (v TEXT); INSERT INTO marker VALUES ('mk-old')").unwrap();
+    drop(old);
+    std::fs::write(data.join("db/logs.sqlite"), b"logs").unwrap();
+    private_subdir(&data.join("probe"));
+    std::fs::write(data.join("probe/store.bin"), b"old-part").unwrap();
+    private_subdir(&data.join("backups/pre-migration"));
+    std::fs::write(data.join("backups/pre-migration/owner"), b"ffeeddccbbaa9988").unwrap();
+    std::fs::write(data.join("secret.key"), [9_u8; 32]).unwrap();
+    data
+}
+
+/// Each file of `data` that is not below `restore/` or `files/`, with its bytes.
+fn state_of(data: &Path) -> Vec<(String, Vec<u8>)> {
+    let bytes_of = |path: &Path| match std::fs::read_link(path) {
+        Ok(target) => target.to_string_lossy().into_owned().into_bytes(),
+        Err(_) => std::fs::read(path).unwrap(),
+    };
+    files_outside(data).into_iter().map(|relative| (bytes_of(&data.join(&relative)), relative)).map(|(bytes, name)| (name, bytes)).collect()
+}
+
+/// C1: a link in a part's directory stops the restore before the first rename, and nothing outside the data directory
+/// moves.
+#[tokio::test]
+async fn a_linked_part_directory_stops_the_switch_before_any_rename() {
+    let world = World::local(&UPLOADS, false).await;
+    let data = old_deployment(&world, "data-c1");
+    let outside = world.origin.dir.path().join("outside");
+    private_subdir(&outside);
+    std::fs::write(outside.join("store.bin"), b"outside").unwrap();
+    std::fs::remove_dir_all(data.join("probe")).unwrap();
+    std::os::unix::fs::symlink(&outside, data.join("probe")).unwrap();
+    let before = state_of(&data);
+
+    let error = world.restore_to(&data, true).await.unwrap_err();
+    assert!(matches!(error, BackupError::UnsafeData), "{error:?}");
+    assert_eq!(std::fs::read(outside.join("store.bin")).unwrap(), b"outside");
+    assert_eq!(files_below(&outside).len(), 1);
+    assert!(data.join("db/data.sqlite").is_file(), "the old database is in place");
+    assert!(!data.join("replaced").exists(), "nothing moved");
+    assert!(!data.join(SWITCH_MARKER).exists());
+    assert_eq!(state_of(&data), before);
+}
+
+/// C1: an error after any rename of the switch puts the old state back.
+#[tokio::test]
+async fn an_error_in_the_switch_rolls_back() {
+    let world = World::local(&UPLOADS, false).await;
+    // The renames: the old `db/`, `backups/`, the old part file, the new part file, the new `db/`.
+    for step in 1..=5 {
+        let data = old_deployment(&world, &format!("data-rollback-{step}"));
+        let before = state_of(&data);
+        let error = world.restore_hooked(&data, true, fault_at(step, SwitchFault::Fail)).await.unwrap_err();
+        assert!(matches!(error, BackupError::Io(_)), "step {step}: {error:?}");
+        assert_eq!(state_of(&data), before, "step {step}: the old state is not back");
+        assert!(!data.join(SWITCH_MARKER).exists(), "step {step}: the marker stays after a roll back");
+        let marker: String = open_restored(&data).query_row("SELECT v FROM marker", [], |row| row.get(0)).unwrap();
+        assert_eq!(marker, "mk-old");
+    }
+    // The twin: with no fault the same data directory is switched.
+    let data = old_deployment(&world, "data-rollback-twin");
+    let report = world.restore_hooked(&data, true, None).await.unwrap();
+    assert!(report.backups_moved);
+    assert_eq!(std::fs::read(data.join("probe/store.bin")).unwrap(), b"probe-bytes");
+}
+
+/// C2: a cut switch leaves a marker, and a rerun finishes the switch and removes it.
+#[tokio::test]
+async fn a_cut_switch_leaves_a_marker_and_a_rerun_finishes_it() {
+    let world = World::local(&UPLOADS, false).await;
+    let data = old_deployment(&world, "data-c2");
+    let error = world.restore_hooked(&data, true, fault_at(1, SwitchFault::Crash)).await.unwrap_err();
+    assert!(matches!(error, BackupError::Io(_)), "{error:?}");
+    let marker = data.join(SWITCH_MARKER);
+    let meta = std::fs::symlink_metadata(&marker).expect("the marker stays");
+    assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+    assert_eq!(std::fs::read_to_string(&marker).unwrap(), world.set.as_str());
+    assert!(!data.join("db").exists(), "the crash left no database: the marker is what stops a start");
+
+    let report = world.restore_to(&data, true).await.unwrap();
+    assert!(!marker.exists(), "the rerun removes the marker");
+    assert!(!data.join("restore").exists());
+    let rows: i64 = open_restored(&data).query_row("SELECT count(*) FROM _files", [], |row| row.get(0)).unwrap();
+    assert_eq!(rows, 3);
+    assert_eq!(report.blobs, 3);
+    assert_eq!(std::fs::read(data.join("probe/store.bin")).unwrap(), b"probe-bytes");
+}
+
+/// I1: a `--replace` restore moves the old backups aside, so the next pre-migration set claims a fresh owner.
+#[tokio::test]
+async fn the_old_backups_go_aside_and_the_next_pre_migration_set_writes() {
+    let world = World::local(&UPLOADS, false).await;
+    let data = world.fresh_data("data-i1");
+    private_subdir(&data.join("db"));
+    let old = ferrobase_data::connection::open(data.join("db/data.sqlite")).unwrap();
+    old.execute_batch("CREATE TABLE marker (v TEXT)").unwrap();
+    drop(old);
+    let pre_migration = data.join("backups/pre-migration");
+    {
+        let target = LocalTarget::open(&pre_migration).unwrap();
+        claim_owner(&target, "ffeeddccbbaa9988").await.unwrap();
+    }
+    let report = world.restore_to(&data, true).await.unwrap();
+    assert!(report.backups_moved);
+    let replaced = report.replaced.unwrap();
+    assert!(replaced.join("backups/pre-migration/owner").is_file(), "the old owner record is kept");
+    assert!(!data.join("backups").exists());
+
+    let target = LocalTarget::open(&pre_migration).unwrap();
+    let source = open_source(&data.join("db/data.sqlite")).unwrap();
+    let cancel = AtomicBool::new(false);
+    target.write_db_only_set_blocking(&source, AT_MS, Kind::PreMigration, "0.1.0-test", &cancel, &NoPause).unwrap();
+    // The twin: without `--replace` the backups stay where they are.
+    let other = world.fresh_data("data-i1-twin");
+    private_subdir(&other.join("backups"));
+    let report = world.restore_to(&other, false).await.unwrap();
+    assert!(!report.backups_moved);
+    assert!(other.join("backups").is_dir());
+}
+
+/// M2: a registered part that the set does not hold has its old file moved aside by `--replace`.
+#[tokio::test]
+async fn a_part_that_the_set_lacks_goes_aside_with_replace() {
+    let world = World::local(&UPLOADS, true).await;
+    let data = old_deployment(&world, "data-m2");
+    let report = world.restore_to(&data, true).await.unwrap();
+    let replaced = report.replaced.unwrap();
+    assert!(!data.join("probe/store.bin").exists(), "no stale part beside the restored database");
+    assert_eq!(std::fs::read(replaced.join("probe/store.bin")).unwrap(), b"old-part");
+}
+
+/// M1: the database id is read before any blob is fetched, and a database with no id row is `BadManifest`.
+#[tokio::test]
+async fn a_database_with_no_id_is_refused_before_any_blob() {
+    let world = World::local(&UPLOADS, false).await;
+    let work = private_dir();
+    let original = world.read_plain("manifest.json");
+    for (case, sql) in [
+        ("no _meta table", "CREATE TABLE t (v TEXT)"),
+        ("no database_id row", "CREATE TABLE _meta (key TEXT PRIMARY KEY, value)"),
+        ("another id", "CREATE TABLE _meta (key TEXT PRIMARY KEY, value); INSERT INTO _meta VALUES ('database_id', 5)"),
+    ] {
+        let file = work.path().join(format!("{}.sqlite", case.replace(' ', "-")));
+        let conn = ferrobase_data::connection::open(&file).unwrap();
+        conn.execute_batch(sql).unwrap();
+        drop(conn);
+        let bytes = std::fs::read(&file).unwrap();
+        let mut manifest = manifest_of(&world);
+        let entry = manifest.parts.iter_mut().find(|part| part.name == "db.sqlite").unwrap();
+        (entry.bytes, entry.sha256) = (bytes.len() as u64, sha_hex(&bytes));
+        world.replace_plain("db.sqlite", &bytes);
+        world.replace_plain("manifest.json", &manifest.to_bytes());
+        world.reseal();
+        let data = world.fresh_data(&format!("data-m1-{}", case.replace(' ', "-")));
+        let error = world.restore_to(&data, false).await.unwrap_err();
+        assert!(matches!(error, BackupError::BadManifest), "{case}: {error:?}");
+        assert!(!data.join("files").exists(), "{case}: the blob phase started");
+        assert!(!data.join("db").exists());
+    }
+    world.replace_plain("manifest.json", &original);
 }
