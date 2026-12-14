@@ -32,7 +32,9 @@ pub mod migrate;
 pub mod ota;
 pub mod ota_command;
 pub mod push_http;
+pub mod push_service;
 pub mod push_settings;
+pub mod rate_window;
 mod reload;
 pub mod routes_http;
 mod schema;
@@ -969,6 +971,7 @@ where
         auth,
         files,
         mailer,
+        push,
         backup,
         control,
     } = tokio::select! {
@@ -1167,6 +1170,8 @@ where
     // mail that waits for a worker; a mail that a worker already sends ends with it or at that drop. The sender ends its
     // runtime without a wait, so a send in progress is not waited for.
     drop(mailer);
+    // As the mail service: the pool holds the push service too, and a send in progress ends with its call.
+    drop(push);
     // This is one holder of the files service, as in the stop of a backend of `dev`: the pool and the file router
     // hold it too, and none of them stops the close of the database.
     drop(files);
@@ -1235,6 +1240,8 @@ struct Started {
     files: Arc<ferrobase_data::files::Files>,
     /// The mail service (capture file or SMTP sender): kept for the stop in order, after the mail queue of auth.
     mailer: Arc<mail_service::MailService>,
+    /// The push service: kept for the stop in order, with the mail service. It has no task to end.
+    push: Arc<push_service::PushService>,
     /// The task of the backup schedule; it ends first at the stop. The service itself is held by the ops of the control
     /// socket (the auth service), so a `backup.now` of the CLI reaches it.
     backup: Option<backup_service::BackupGuard>,
@@ -1436,8 +1443,12 @@ async fn start(
         .harness
         .is_none()
         .then(|| backend::PreMigration { root: data.join("backups").join("pre-migration"), keep: backend::PRE_MIGRATION_KEEP });
-    let backend::Backend { hub, database, pool, jobs, cron, schema_version: version, ledger, seq, auth, files, mail: mailer } =
-        backend::finish_backend(opened, &inputs, &auth_inputs, &settings.files, &settings.mail, pre_migration.as_ref())
+    // `test-server` always captures its push (plan 1e-7, ruling 7): a `push.*` value of its settings, from the env or a file,
+    // is not used here, so a test server never sends a push out of the machine.
+    let capture_only = push_settings::PushSettings::default();
+    let push_settings = if settings.harness.is_some() { &capture_only } else { &settings.push };
+    let backend::Backend { hub, database, pool, jobs, cron, schema_version: version, ledger, seq, auth, files, mail: mailer, push } =
+        backend::finish_backend(opened, &inputs, &auth_inputs, &settings.files, &settings.mail, push_settings, pre_migration.as_ref())
             .map_err(StartFailure::into_error)?;
     if settings.files.s3_keys_unused {
         tracing::warn!(
@@ -1453,6 +1464,9 @@ async fn start(
     }
     // Synchronous, as the steps above: the start holds the lock of the data directory.
     mail_service::warn_at_start(&settings.mail, &public_host, &auth);
+    if settings.harness.is_none() {
+        push_service::warn_at_start(&settings.push, &public_host, &auth);
+    }
     // The DSN is a secret: it is read when the auth service is open. Synchronous, as the steps above.
     if let Some(log) = &mut log {
         let watch = log_service::start_sentry(log.delivery(), &auth, &settings.log);
@@ -1515,6 +1529,7 @@ async fn start(
         auth,
         files,
         mailer,
+        push,
         backup,
         control,
     })

@@ -1299,12 +1299,14 @@ fn make_private(dir: &Path) {
     }
 }
 
-/// The `WARN` lines of a log, except the warning of each start that mail is captured (auth spec 15.1), which the
-/// function checks is there one time.
+/// The `WARN` lines of a log, except the warnings of each start that mail and push are captured (auth spec 15.1; plan
+/// 1e-7, ruling 11), which the function checks are there one time each.
 fn warnings_of(log: &str) -> Vec<&str> {
     let (mail, others): (Vec<&str>, Vec<&str>) =
         log.lines().filter(|l| l.contains(" WARN ")).partition(|l| l.contains("mail is captured, not sent"));
     assert_eq!(mail.len(), 1, "one warning that mail is captured: {log}");
+    let (push, others): (Vec<&str>, Vec<&str>) = others.into_iter().partition(|l| l.contains("push is captured, not sent"));
+    assert_eq!(push.len(), 1, "one warning that push is captured: {log}");
     others
 }
 

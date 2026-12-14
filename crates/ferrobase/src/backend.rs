@@ -35,6 +35,8 @@ use crate::{
     files_http::MasterFileKey,
     mail_service::{AuthCredentials, MailService, PASSWORD_KEY},
     mail_settings::MailSettings,
+    push_service::PushService,
+    push_settings::PushSettings,
     routes_http::MasterTokenKey,
     schema_version,
     store_service::{START_SWEEP_LIMIT, StoreStart, open_store, start_store, sweep_at_start},
@@ -282,6 +284,8 @@ pub(crate) struct Backend {
     pub files: Arc<Files>,
     /// The mail of the backend: the capture file or the SMTP sender, and the templates.
     pub mail: Arc<MailService>,
+    /// The push of the backend: the one `Pusher` of the process, the devices of auth and the rate.
+    pub push: Arc<PushService>,
 }
 
 /// The longest time that the stop of a backend ([`Backend::stop_until`]) waits for the sync sockets and the database.
@@ -332,7 +336,7 @@ impl Backend {
     pub(crate) async fn stop_until(self, stop: Stop, limit: impl Future<Output = ()>) -> Result<(), StopError> {
         tokio::pin!(limit);
         let (code, reason) = stop.close();
-        let Backend { hub, database, pool, jobs, cron, auth, files, mail, .. } = self;
+        let Backend { hub, database, pool, jobs, cron, auth, files, mail, push, .. } = self;
         tokio::select! {
             biased;
             () = hub.close_all(code, reason) => {}
@@ -345,6 +349,8 @@ impl Backend {
         drop(auth);
         // The sender ends its runtime without a wait (`shutdown_background`), so this drop blocks no worker.
         drop(mail);
+        // A send in progress ends with its call: the service has no task to end.
+        drop(push);
         // This is one holder of the files service. The pool (`files` of server code) keeps one until its drop below, and the
         // file router of `serve` and `dev` holds it too; the trim task has ended before this stop (its `TrimGuard` aborts
         // it). None of them stops the database: `database.shutdown()` below does not wait for the count of its holders.
@@ -471,7 +477,8 @@ pub(crate) fn start_backend_with(
     // server never sends a mail out of the machine.
     // `dev` always uses the local store (plan 1e-5, ruling 18): a dev run never needs a bucket, whatever the env holds.
     let files = FileSettings { store: StoreChoice::Local, s3_keys_unused: false, ..settings.files.clone() };
-    finish_backend(opened_backend, inputs, auth, &files, &MailSettings::default(), None)
+    // `dev` always captures its push (plan 1e-7, ruling 7), as its mail.
+    finish_backend(opened_backend, inputs, auth, &files, &MailSettings::default(), &PushSettings::default(), None)
 }
 
 /// A backend whose database is open and has not run its migrations ([`open_backend`]).
@@ -587,6 +594,7 @@ pub(crate) fn finish_backend(
     auth: &AuthInputs,
     file_settings: &FileSettings,
     mail_settings: &MailSettings,
+    push_settings: &PushSettings,
     pre_migration: Option<&PreMigration>,
 ) -> Result<Backend, StartFailure> {
     let OpenedBackend { hub, database, pool, db_dir, jobs, step_limit, user_changes } = opened;
@@ -603,6 +611,10 @@ pub(crate) fn finish_backend(
         let service = open_auth(&database, &hub, auth, &user_changes, &mail).map_err(StartFailure::After)?;
         // The sender reads the password from the service at its next send, and again when a secret changed (ruling 12).
         credentials.bind(&service);
+        // Synchronous, under the lock of the data directory: it needs the service for the devices and the secrets. The
+        // one `Pusher` of the backend is made here, and the routes and the pool share it.
+        let push = PushService::open(push_settings, &auth.data, &service, database.clock()).map_err(StartFailure::After)?;
+        pool.attach_push(push.clone());
         // The keys of `tokens` and `codes` are sub-keys of the master key of the service (plan 3b, ruling 23): there is no
         // key file of their own. A route that runs before this point cannot, because the hub takes no connection yet.
         pool.attach_token_key(Arc::new(MasterTokenKey::of(&service)));
@@ -615,11 +627,11 @@ pub(crate) fn finish_backend(
         // After the job runner (ruling 22): a run that the stop missed is enqueued one time, and the runner wakes for it.
         let cron = Cron::start(pool.clone(), database.clone())
             .map_err(|error| StartFailure::After(anyhow::anyhow!("the scheduler did not start: {}", error.message)))?;
-        Ok((schema_version, ledger, seq, jobs, cron, service, files, mail))
+        Ok((schema_version, ledger, seq, jobs, cron, service, files, mail, push))
     });
     match started {
-        Ok((schema_version, ledger, seq, jobs, cron, auth, files, mail)) => {
-            Ok(Backend { hub, database, pool, jobs, cron, schema_version, ledger, seq, auth, files, mail })
+        Ok((schema_version, ledger, seq, jobs, cron, auth, files, mail, push)) => {
+            Ok(Backend { hub, database, pool, jobs, cron, schema_version, ledger, seq, auth, files, mail, push })
         }
         Err(failure) => {
             // The hub can hold the pool, and the pool the database: neither is used again.

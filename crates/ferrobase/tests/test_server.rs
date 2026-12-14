@@ -91,8 +91,14 @@ fn start_test_server(tmp: &Path) -> TestServer {
 
 /// As `start_test_server`, on the app `app` and its build `web` (the server code is the one of the build).
 fn start_test_server_on(app: &Path, web: &Path, tmp: &Path) -> TestServer {
+    start_test_server_with_env(app, web, tmp, &[])
+}
+
+/// As `start_test_server_on`, with more variables in the environment of the child.
+fn start_test_server_with_env(app: &Path, web: &Path, tmp: &Path, env: &[(&str, &str)]) -> TestServer {
     let mut child = ferrobase(&["test-server", "--app", app.to_str().unwrap(), "--prebuilt", web.to_str().unwrap()])
         .env("TMPDIR", tmp)
+        .envs(env.iter().copied())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
@@ -257,6 +263,22 @@ fn the_temporary_data_directory_and_its_files_are_private() {
     for file in files {
         assert_eq!(mode_of(&file), 0o600, "{}", file.display());
     }
+    server.end_stdin();
+}
+
+/// `test-server` always captures its push (plan 1e-7, ruling 7): the env names `FERROBASE_PUSH_*` have no effect, so it
+/// opens the capture file. (The twin is in `tests/push_serve.rs`: `serve` with the same transport opens none.)
+#[test]
+fn the_push_env_names_are_ignored() {
+    let tmp = tempfile::tempdir().unwrap();
+    let harness = harness();
+    let mut server = start_test_server_with_env(&harness.app, &harness.web, tmp.path(), &[("FERROBASE_PUSH_TRANSPORT", "send")]);
+    let data = std::fs::read_dir(tmp.path()).unwrap().next().unwrap().unwrap().path();
+    assert!(
+        data.join("captured-push.jsonl").exists(),
+        "the capture transport: {:?}",
+        std::fs::read_dir(&data).unwrap().collect::<Vec<_>>()
+    );
     server.end_stdin();
 }
 
