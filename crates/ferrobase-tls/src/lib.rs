@@ -3,6 +3,8 @@ pub mod certified;
 pub mod error;
 pub mod listener;
 pub mod resolver;
+#[cfg(feature = "test-support")]
+pub mod test_acme;
 pub use error::TlsError;
 
 /// The crypto provider of TLS: `ring`, with its default suites and key exchange groups (as dev TLS, fact F5).

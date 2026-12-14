@@ -140,7 +140,10 @@ jsonwebtoken = { version = "=12.0.0", default-features = false, features = ["rus
 rsa = { version = "0.10", default-features = false, features = ["std", "encoding"] }
 # The public key of the test EC key (part 1e-7 ruling 3; already in the lock through `jsonwebtoken`): the SEC1 point that
 # verifies an ES256 token. `arithmetic` is for `SecretKey::public_key`, `pkcs8` for `from_pkcs8_der`.
-p256 = { version = "0.14", default-features = false, features = ["pkcs8", "arithmetic"] }
+p256 = { version = "0.14", default-features = false, features = ["pkcs8", "arithmetic", "ecdsa"] }
+# The ACME client (part 1e-8) with our own `HttpClient` over `reqwest`: no `hyper-rustls`, no `aws-lc-rs`. The tests of the
+# test ACME server use it as the client (Task 4); the product code (Task 5) makes it a normal dependency.
+instant-acme = { version = "=0.8.6", default-features = false, features = ["ring"] }
 # NFC of update paths (already in the lock through `url`).
 icu_normalizer = "2.4"
 # A YAML 1.2 parser for `pnpm-workspace.yaml` (the fingerprint and `ota patch`). No `encoding` feature: the file is read as UTF-8 text.

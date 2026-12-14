@@ -7,8 +7,18 @@ license.workspace = true
 publish = false
 
 [features]
-# The test ACME server (part 1e-8, Task 4) and the start watch of the listener go behind this feature.
-test-support = []
+# The test ACME server (part 1e-8, Task 4) and the start watch of the listener go behind this feature. Task 5 makes
+# `rcgen` and `serde_json` normal dependencies and drops their `dep:` entries.
+test-support = [
+    "dep:rcgen",
+    "dep:p256",
+    "dep:serde_json",
+    "dep:data-encoding",
+    "dep:sha2",
+    "dep:getrandom",
+    "dep:time",
+    "ferrobase-data/test-support",
+]
 
 [dependencies]
 rustls.workspace = true
@@ -20,6 +30,14 @@ tokio-rustls.workspace = true
 axum.workspace = true
 tracing.workspace = true
 ferrobase-sync = { path = "../ferrobase-sync" }
+ferrobase-data = { path = "../ferrobase-data" }
+rcgen = { workspace = true, optional = true }
+p256 = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
+data-encoding = { workspace = true, optional = true }
+sha2 = { workspace = true, optional = true }
+getrandom = { workspace = true, optional = true }
+time = { workspace = true, optional = true }
 
 # `Ipv6V6Only` (fact B7) and the error numbers of a host with no IPv6; the same pin as the other crates.
 [target.'cfg(unix)'.dependencies]
@@ -31,6 +49,14 @@ ferrobase-tls = { path = ".", features = ["test-support"] }
 ferrobase-sync = { path = "../ferrobase-sync", features = ["test-support"] }
 rcgen.workspace = true
 time.workspace = true
+ferrobase-data = { path = "../ferrobase-data", features = ["test-support"] }
+ferrobase-client-tls = { path = "../ferrobase-client-tls" }
+# The client of the tests of the test ACME server. Task 5 makes `instant-acme` a normal dependency.
+instant-acme.workspace = true
+reqwest.workspace = true
+rustls-webpki.workspace = true
+http-body-util.workspace = true
+bytes.workspace = true
 
 [lints]
 workspace = true
