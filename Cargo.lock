@@ -1982,6 +1982,7 @@ dependencies = [
  "ferrobase-client-tls",
  "ferrobase-data",
  "ferrobase-sync",
+ "ferrobase-testlog",
  "ferrobase-tls",
  "getrandom 0.4.3",
  "http-body-util",

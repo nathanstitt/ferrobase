@@ -12,7 +12,7 @@ use crate::certified::Certified;
 pub const ACME_TLS_ALPN: &[u8] = b"acme-tls/1";
 
 /// The name as it is compared: ASCII lower case, one trailing `.` (the root label of a DNS name) removed.
-fn normalise(name: &str) -> String {
+pub(crate) fn normalise(name: &str) -> String {
     name.strip_suffix('.').unwrap_or(name).to_ascii_lowercase()
 }
 

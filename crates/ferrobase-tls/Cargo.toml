@@ -54,6 +54,7 @@ ferrobase-sync = { path = "../ferrobase-sync", features = ["test-support"] }
 time.workspace = true
 ferrobase-data = { path = "../ferrobase-data", features = ["test-support"] }
 rustls-webpki.workspace = true
+ferrobase-testlog = { path = "../ferrobase-testlog" }
 
 [lints]
 workspace = true

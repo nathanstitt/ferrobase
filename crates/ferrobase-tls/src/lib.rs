@@ -5,6 +5,7 @@ pub mod certified;
 pub mod error;
 pub mod listener;
 pub mod resolver;
+pub mod service;
 pub mod store;
 #[cfg(feature = "test-support")]
 pub mod test_acme;

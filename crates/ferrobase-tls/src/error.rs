@@ -61,6 +61,19 @@ pub enum TlsError {
     /// The store of certificates failed.
     #[error("the certificate store failed")]
     Store,
+    /// The certificate starts later than now.
+    #[error("the certificate is not valid yet")]
+    NotYetValid,
+    /// A file of the files mode cannot be read or does not pass its checks. The text names a path and a rule of the
+    /// configuration; it never holds file content.
+    #[error("{0}")]
+    File(String),
+    /// A name that `tls.domains` does not list.
+    #[error("the name is not managed")]
+    NotManaged,
+    /// The service ended.
+    #[error("the TLS service has stopped")]
+    Stopped,
 }
 
 impl TlsError {
@@ -88,6 +101,10 @@ impl TlsError {
             Self::AcmeInvalid => "acme_invalid",
             Self::BadChain => "bad_chain",
             Self::Store => "store",
+            Self::NotYetValid => "not_yet_valid",
+            Self::File(_) => "file",
+            Self::NotManaged => "not_managed",
+            Self::Stopped => "stopped",
         }
     }
 }
