@@ -118,7 +118,7 @@ impl Book {
 }
 
 struct Shared {
-    clock: Arc<dyn ferrobase_data::Clock>,
+    clock: Mutex<Arc<dyn ferrobase_data::Clock>>,
     bucket: String,
     region: String,
     key: String,
@@ -160,7 +160,7 @@ impl S3Server {
         let port = listener.local_addr().expect("the address of the listener").port();
         let (shutdown, receiver) = watch::channel(());
         let shared = Arc::new(Shared {
-            clock,
+            clock: Mutex::new(clock),
             bucket: bucket.to_string(),
             region: region.to_string(),
             key: key.to_string(),
@@ -181,6 +181,11 @@ impl S3Server {
     #[must_use]
     pub fn endpoint(&self) -> String {
         format!("http://127.0.0.1:{}", self.port)
+    }
+
+    /// From now on `clock` checks the life of each URL (a server that is made before the clock of its test exists).
+    pub fn set_clock(&self, clock: Arc<dyn ferrobase_data::Clock>) {
+        *self.shared.clock.lock().unwrap_or_else(PoisonError::into_inner) = clock;
     }
 
     /// From now on the server takes only `secret`.
@@ -350,7 +355,8 @@ async fn handle(State(shared): State<Arc<Shared>>, request: Request) -> Response
 /// The check of the signature, the hold, the failure, and then the S3 call.
 async fn answer(shared: &Shared, call: &Call, body: Body) -> Response {
     let secret = shared.secret.lock().unwrap_or_else(PoisonError::into_inner).clone();
-    let now_ms = shared.clock.now_ms();
+    let clock = shared.clock.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    let now_ms = clock.now_ms();
     let checked = verify_presigned(
         call.method.as_str(),
         &call.host,

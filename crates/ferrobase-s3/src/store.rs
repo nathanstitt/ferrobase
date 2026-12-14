@@ -43,6 +43,9 @@ pub const PART_BYTES: u64 = 16 * 1024 * 1024;
 /// in each period of it.
 pub const MIN_DOWNLOAD_BYTES_PER_SEC: u64 = 16 * 1024;
 
+/// The longest life of a presigned GET (ruling 12).
+const PRESIGN_MAX: Duration = Duration::from_secs(300);
+
 /// The limit of the complete of a multipart upload, status line and body together: a service takes minutes to join the
 /// parts of a large upload.
 const COMPLETE_LIMIT: Duration = Duration::from_secs(300);
@@ -476,7 +479,8 @@ impl Inner {
         query.insert("response-content-type", get.content_type);
         query.insert("response-content-disposition", get.disposition);
         query.insert("response-cache-control", get.cache_control);
-        Ok(Some(action.sign_with_time(get.life, &now).to_string()))
+        // The bound of ruling 12 holds for each caller, not only for the download route.
+        Ok(Some(action.sign_with_time(get.life.min(PRESIGN_MAX), &now).to_string()))
     }
 
     async fn put(self: &Arc<Self>, hash: &str, temp: TempBlob) -> std::io::Result<()> {

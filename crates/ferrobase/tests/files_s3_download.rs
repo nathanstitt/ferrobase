@@ -112,7 +112,44 @@ async fn a_reader_gets_a_redirect() {
     let (status, headers, body) = follow(&target, &[]).await;
     assert_eq!((status, &body[..]), (200, &b"hello"[..]));
     assert_eq!(header(&headers, "content-type"), Some("text/plain"));
-    assert_eq!(header(&headers, "content-disposition"), Some("inline; filename=\"hello.txt\"; filename*=UTF-8''hello.txt"));
+    // The S3 answer has no `nosniff`, so plain text is an attachment there (a browser could sniff it as HTML).
+    assert_eq!(header(&headers, "content-disposition"), Some("attachment; filename=\"hello.txt\"; filename*=UTF-8''hello.txt"));
+}
+
+#[tokio::test]
+async fn the_other_inline_types_stay_inline_on_the_redirect() {
+    let (scene, _server, (_, a), _) = start(true).await;
+    let png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x01\0\0\0\x01\x08\x06\0\0\0\x1f\x15\xc4\x89";
+    let image = upload_id(&scene, &a, "dot.png", "image/png", png).await;
+    let pdf = upload_id(&scene, &a, "doc.pdf", "application/pdf", b"%PDF-1.4\n%%EOF\n").await;
+    for (id, kind) in [(image, "image/png"), (pdf, "application/pdf")] {
+        let (status, headers, _) = get(&scene, Some(&a), &id).await;
+        assert_eq!(status, 302);
+        let target = location(&headers);
+        assert_eq!(query_of(&target, "response-content-type").as_deref(), Some(kind));
+        let disposition = query_of(&target, "response-content-disposition").expect("a forced disposition");
+        assert!(disposition.starts_with("inline"), "{kind}: {disposition}");
+    }
+}
+
+#[tokio::test]
+async fn the_presign_life_follows_the_rest_of_a_signed_url() {
+    let settings = FileSettings::default();
+    let url_ms = settings.url_minutes * 60_000;
+    let (scene, _server, (a_id, a), _) = start(true).await;
+    let id = upload_id(&scene, &a, "s.txt", "text/plain", b"signed").await;
+    scene.attach(&a_id, "secret", &id);
+    let path = signed_path(&scene, &a, &id).await;
+
+    // 99.5 s are left. The plan rounds the life up to whole seconds (ruling 12), so the presigned URL can outlive the
+    // signed URL by less than one second, and never by more.
+    let left_ms = 99_500;
+    scene.auth.clock().advance(Duration::from_millis(url_ms - left_ms));
+    let (status, headers, _) = fetch(&scene, "GET", None, &path, &[]).await;
+    assert_eq!(status, 302);
+    let life: u64 = query_of(&location(&headers), "X-Amz-Expires").unwrap().parse().unwrap();
+    assert_eq!(life, 100);
+    assert!(life * 1000 >= left_ms && life * 1000 < left_ms + 1000, "the life {life} s is the rest, rounded up");
 }
 
 #[tokio::test]
@@ -139,7 +176,7 @@ async fn no_access_no_redirect() {
         assert_eq!(code(&json_of(body)), "not_found");
     }
     // A hidden file and a missing file give one answer.
-    assert_eq!(denied[3].2, denied[2].2);
+    assert_eq!((denied[3].0, &denied[3].1, &denied[3].2), (denied[2].0, &denied[2].1, &denied[2].2));
     assert_eq!(server.seen(), seen, "a denied request reaches no S3 request");
 
     // The twins: the owner gets a redirect for the same files.
@@ -182,9 +219,12 @@ async fn a_signed_url_and_its_life() {
     assert_eq!(query_of(&location(&headers), "X-Amz-Expires").as_deref(), Some("100"));
 
     // A changed `sig` is refused, with no `Location`.
-    let sig = path.rsplit("sig=").next().unwrap().to_string();
-    let swapped = if sig.ends_with('A') { 'B' } else { 'A' };
-    let forged = format!("{}{swapped}", path.strip_suffix(&sig[sig.len() - 1..]).expect("the sig is the end of the query"));
+    // A middle character: the last one can hold unused bits, and a change there fails the decoding, not the MAC.
+    let sig_at = path.rfind("sig=").expect("a sig") + "sig=".len();
+    let sig = &path[sig_at..];
+    let middle = sig_at + sig.len() / 2;
+    let swapped = if path.as_bytes()[middle] == b'A' { "B" } else { "A" };
+    let forged = format!("{}{swapped}{}", &path[..middle], &path[middle + 1..]);
     assert_ne!(forged, path);
     let (status, headers, body) = fetch(&scene, "GET", None, &forged, &[]).await;
     assert_eq!(status, 403);

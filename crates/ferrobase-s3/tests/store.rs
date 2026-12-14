@@ -321,6 +321,17 @@ async fn a_presigned_get() {
 }
 
 #[tokio::test]
+async fn a_presigned_get_lives_at_most_300_seconds() {
+    let scene = scene().await;
+    let get = |life| PresignGet { life, content_type: "text/plain", disposition: "inline", cache_control: "no-store" };
+    let long = guard(scene.store.presign_get(HELLO, get(Duration::from_secs(3600)))).await.expect("presign").expect("a URL");
+    assert!(long.contains("X-Amz-Expires=300"), "a caller cannot ask for more than 300 s");
+    // The twin: a shorter life is kept.
+    let short = guard(scene.store.presign_get(HELLO, get(Duration::from_secs(60)))).await.expect("presign").expect("a URL");
+    assert!(short.contains("X-Amz-Expires=60"));
+}
+
+#[tokio::test]
 async fn a_new_secret_is_used_at_the_next_request() {
     let scene = scene().await;
     guard(scene.store.put(HELLO, scene.temp(b"hello world").await)).await.expect("a put with s1");

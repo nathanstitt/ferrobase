@@ -7,8 +7,8 @@ use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, OnceLock};
 
 use axum::Router;
 use axum::body::Body;
@@ -101,38 +101,9 @@ pub const S3_BUCKET: &str = "scene-bucket";
 /// The region of the S3 server of the scene.
 pub const S3_REGION: &str = "eu-test-1";
 
-/// The clock of an S3 server that is made before its scene: it tells the time of the scene's clock once `start_s3` binds it.
-struct LateClock(Arc<OnceLock<Arc<dyn Clock>>>);
-
-impl Clock for LateClock {
-    fn now_ms(&self) -> i64 {
-        self.0.get().map_or(0, |clock| clock.now_ms())
-    }
-
-    fn sleep_until(&self, at_ms: i64) -> Pin<Box<dyn Future<Output = ()> + Send>> {
-        match self.0.get() {
-            Some(clock) => clock.sleep_until(at_ms),
-            None => Box::pin(std::future::ready(())),
-        }
-    }
-}
-
-/// The late clocks of the S3 servers, by the port of the server: `start_s3` takes a `&S3Server`, and the server needs the
-/// clock of a scene that does not exist yet.
-fn late_clocks() -> &'static std::sync::Mutex<Vec<LateEntry>> {
-    static LATE: OnceLock<std::sync::Mutex<Vec<LateEntry>>> = OnceLock::new();
-    LATE.get_or_init(Default::default)
-}
-
-/// The endpoint of an S3 server and the cell of its late clock.
-type LateEntry = (String, Arc<OnceLock<Arc<dyn Clock>>>);
-
-/// An S3 server for `Scene::start_s3`: its clock is the clock of that scene.
+/// An S3 server for `Scene::start_s3`, which gives it the clock of the scene (`S3Server::set_clock`).
 pub async fn s3_server() -> S3Server {
-    let late = Arc::new(OnceLock::new());
-    let server = S3Server::start(Arc::new(LateClock(late.clone())), S3_BUCKET, S3_REGION, S3_KEY, S3_SECRET).await;
-    late_clocks().lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((server.endpoint(), late));
-    server
+    S3Server::start(Arc::new(ferrobase_data::TestClock::at(0)), S3_BUCKET, S3_REGION, S3_KEY, S3_SECRET).await
 }
 
 /// The secret of the S3 store of a scene: a test changes it, and the generation changes with it.
@@ -237,14 +208,7 @@ impl Scene {
         let auth = TestAuth::start(SettingsPatch::default().app_schema(SCHEMA)).await;
         let clock_of_scene: Arc<dyn Clock> = Arc::new(auth.clock().clone());
         let endpoint = server.endpoint();
-        let late = late_clocks()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .iter()
-            .find(|(known, _)| *known == endpoint)
-            .map(|(_, late)| late.clone())
-            .expect("the server comes from s3_server");
-        late.set(clock_of_scene.clone()).unwrap_or_else(|_| panic!("a server serves one scene"));
+        server.set_clock(clock_of_scene.clone());
         let config = S3Config::new(&endpoint, S3_REGION, S3_BUCKET, "", true, S3_KEY).expect("a config");
         let secret = Arc::new(SceneSecret(std::sync::Mutex::new((0, Some(S3_SECRET.to_string())))));
         let store = S3Blobs::new(config, secret.clone(), clock_of_scene).expect("a store").with_limits(limits);

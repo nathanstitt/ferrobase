@@ -17,9 +17,8 @@ use axum::body::Body;
 use axum::extract::{ConnectInfo, Path, Request, State};
 use axum::http::header::{
     ACCEPT_RANGES, AUTHORIZATION, CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_SECURITY_POLICY, CONTENT_TYPE,
-    ETAG, IF_NONE_MATCH, ORIGIN, RANGE, X_CONTENT_TYPE_OPTIONS,
+    ETAG, IF_NONE_MATCH, LOCATION, ORIGIN, RANGE, REFERRER_POLICY, X_CONTENT_TYPE_OPTIONS,
 };
-use axum::http::header::{LOCATION, REFERRER_POLICY};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::Response;
 use axum::routing::{get, post};
@@ -825,7 +824,15 @@ fn presign_life(access: &Access, now_ms: i64) -> Duration {
 async fn redirect_answer(files: &Arc<Files>, served: &Served<'_>, access: &Access) -> Option<Response> {
     let life = presign_life(access, files.now_ms());
     let cache = format!("private, max-age={}", life.as_secs());
-    let get = PresignGet { life, content_type: served.file_type, disposition: &served.disposition, cache_control: &cache };
+    // The S3 answer cannot carry `nosniff`, and the stored type of a text that `infer` did not detect is the client's
+    // claim: a browser could sniff `text/plain` as HTML. So plain text is an attachment on this path. The other inline
+    // types (image, pdf, audio, video) are not sniffed to HTML.
+    let sniffable = served.file_type == "text/plain";
+    let forced = match served.disposition.strip_prefix("inline") {
+        Some(rest) if sniffable => format!("attachment{rest}"),
+        _ => served.disposition.clone(),
+    };
+    let get = PresignGet { life, content_type: served.file_type, disposition: &forced, cache_control: &cache };
     let url = match files.store().presign_get(served.hash, get).await {
         Ok(Some(url)) => url,
         Ok(None) => return None,
