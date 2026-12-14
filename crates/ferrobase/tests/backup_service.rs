@@ -182,7 +182,7 @@ impl Scene {
             files.clone(),
             auth.auth(),
             &no_env(),
-            "6".to_string(),
+            Some("6".to_string()),
         )
         .unwrap();
         Scene { auth, files, held, target, service }
@@ -205,7 +205,7 @@ impl Scene {
             self.files.clone(),
             self.auth.auth(),
             &no_env(),
-            "6".to_string(),
+            Some("6".to_string()),
         )
         .unwrap()
     }
@@ -454,7 +454,7 @@ async fn a_dir_that_became_a_link_is_refused_at_the_run() {
         scene.files.clone(),
         scene.auth.auth(),
         &no_env(),
-        "6".to_string(),
+        Some("6".to_string()),
     )
     .unwrap();
     service.run_now(Kind::Manual).await.unwrap();
@@ -552,7 +552,7 @@ async fn open_s3(scene: &Scene, server: &S3Server, env: EnvValues, log: &Capturi
     let dispatch = log.dispatch().clone();
     let opening = tokio::task::spawn_blocking(move || {
         tracing::dispatcher::with_default(&dispatch, || {
-            BackupService::open_with_secret(&settings, &data, database, files, Arc::new(FixedSecret), &env, "6".into())
+            BackupService::open_with_secret(&settings, &data, database, files, Arc::new(FixedSecret), &env, Some("6".into()))
         })
     });
     opening.await.unwrap()

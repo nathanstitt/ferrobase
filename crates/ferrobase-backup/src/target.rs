@@ -245,10 +245,11 @@ fn sorted_names(dir: &Path, want_dir: bool, accept: fn(&str) -> bool) -> Result<
 #[derive(Debug)]
 struct Inner {
     root: PathBuf,
-    blobs: LocalBlobs,
+    /// The writer of the pool; `None` for a read-only view.
+    blobs: Option<LocalBlobs>,
     work: PathBuf,
-    // Held while the target lives: the lock goes with the file.
-    _lock: File,
+    // Held while the target lives: the lock goes with the file. A read-only view holds none.
+    _lock: Option<File>,
 }
 
 /// The local target (rulings 5, 8). Its methods also have blocking forms for the pre-migration set (ruling 11).
@@ -296,7 +297,32 @@ impl LocalTarget {
         let blobs = LocalBlobs::at(&blobs_root)?;
         blobs.clean_tmp()?;
         sync_dir(root)?;
-        Ok(LocalTarget { inner: Arc::new(Inner { root: root.to_path_buf(), blobs, work, _lock: lock }) })
+        Ok(LocalTarget { inner: Arc::new(Inner { root: root.to_path_buf(), blobs: Some(blobs), work, _lock: Some(lock) }) })
+    }
+
+    /// A read-only view of the root, for `backup list` and `backup restore`. It takes no lock, makes no directory, empties
+    /// no work directory and writes nothing, so it works beside a run that holds the lock of the root. The root rules are
+    /// those of [`LocalTarget::open`]; a root that does not exist is a target with no set.
+    ///
+    /// # Errors
+    /// `UnsafeTarget` or `Io`.
+    pub fn open_read_only(root: &Path) -> Result<LocalTarget, BackupError> {
+        match std::fs::symlink_metadata(root) {
+            Ok(meta) => {
+                let owner_ok = meta.uid() == nix::unistd::geteuid().as_raw();
+                if !meta.is_dir() || !owner_ok || meta.mode() & 0o022 != 0 {
+                    return Err(BackupError::UnsafeTarget);
+                }
+            }
+            // A root that is not there has no sets; nothing is made for it.
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        let blobs_root = root.join("blobs");
+        for dir in [root.join("sets"), blobs_root.clone(), blobs_root.join("sha256")] {
+            plain_dir_or_absent(&dir)?;
+        }
+        Ok(LocalTarget { inner: Arc::new(Inner { root: root.to_path_buf(), blobs: None, work: root.join("work"), _lock: None }) })
     }
 
     /// The blocking form of a database-only set (pre-migration, ruling 11): copy from `source`, then manifest and seal.
@@ -480,8 +506,18 @@ impl Inner {
         Ok(dir.join(name))
     }
 
+    /// The layout of the pool, `blobs/sha256/<2>/<2>/<hash>` (the layout of `LocalBlobs`), which a read-only view reads
+    /// with no `LocalBlobs`.
     fn pool_path(&self, hash: &str) -> Result<PathBuf, BackupError> {
-        self.blobs.path_of(hash).ok_or(BackupError::BadName)
+        if !is_hash(hash) {
+            return Err(BackupError::BadName);
+        }
+        Ok(self.root.join("blobs").join("sha256").join(&hash[0..2]).join(&hash[2..4]).join(hash))
+    }
+
+    /// A read-only view writes nothing.
+    fn writable(&self) -> Result<(), BackupError> {
+        if self.blobs.is_some() { Ok(()) } else { Err(BackupError::Io(ErrorKind::PermissionDenied)) }
     }
 
     /// Moves the synced work file `tmp` to `dest` and makes the move durable.
@@ -501,6 +537,7 @@ impl Inner {
     }
 
     fn put_file(&self, set: &SetId, name: &str, from: &Path, expect: &FileSum) -> Result<(), BackupError> {
+        self.writable()?;
         let dest = self.set_file_path(set, name)?;
         let tmp = self.work.join(format!("put-{}", random_name()?));
         let mut work = WorkFiles::default();
@@ -517,6 +554,7 @@ impl Inner {
     }
 
     fn put_bytes(&self, set: &SetId, name: &str, bytes: &[u8]) -> Result<(), BackupError> {
+        self.writable()?;
         let dest = if name == "seal" {
             let dir = self.set_dir(set);
             plain_dir_or_absent(&dir)?;
@@ -573,6 +611,7 @@ impl Inner {
     /// Writes `owner` through a work file and a hard link, so a file that exists is never replaced. The target holds the lock
     /// of its root, so no other process writes it.
     fn put_owner(&self, database_id: &str) -> Result<(), BackupError> {
+        self.writable()?;
         if !is_lower_hex(database_id, 16) {
             return Err(BackupError::BadName);
         }
@@ -599,7 +638,13 @@ impl Inner {
 
     fn sets(&self) -> Result<Vec<(SetId, bool)>, BackupError> {
         let mut found = Vec::new();
-        for entry in std::fs::read_dir(self.root.join("sets"))? {
+        let entries = match std::fs::read_dir(self.root.join("sets")) {
+            Ok(entries) => entries,
+            // A root that was never written (a read-only view of it) has no sets.
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(found),
+            Err(error) => return Err(error.into()),
+        };
+        for entry in entries {
             let entry = entry?;
             let is_dir = entry.file_type()?.is_dir();
             let Some(id) = entry.file_name().to_str().and_then(SetId::parse).filter(|_| is_dir) else {
@@ -615,6 +660,7 @@ impl Inner {
     }
 
     fn delete_set(&self, set: &SetId) -> Result<(), BackupError> {
+        self.writable()?;
         let dir = self.set_dir(set);
         // The seal goes first, so a set that is half deleted never counts.
         ignore_missing(std::fs::remove_file(dir.join("seal")))?;
@@ -639,6 +685,7 @@ impl Inner {
     }
 
     fn pool_delete(&self, hash: &str) -> Result<(), BackupError> {
+        self.writable()?;
         ignore_missing(std::fs::remove_file(self.pool_path(hash)?))?;
         Ok(())
     }
@@ -752,17 +799,18 @@ impl Target for LocalTarget {
     fn pool_put<'a>(&'a self, hash: &'a str, from: &'a Path) -> TargetFuture<'a, ()> {
         Box::pin(async move {
             self.inner.pool_path(hash)?;
+            let Some(blobs) = &self.inner.blobs else { return Err(BackupError::Io(ErrorKind::PermissionDenied)) };
             if self.pool_has(hash).await? {
                 return Ok(());
             }
             // The file is copied to the temp area of the pool and synced; `LocalBlobs::put` moves it and syncs the
             // directories. A temp file that an error leaves is removed by its guard.
-            let (temp, mut output) = self.inner.blobs.temp().await?;
+            let (temp, mut output) = blobs.temp().await?;
             let mut input = tokio::fs::File::from_std(open_plain(from)?);
             tokio::io::copy(&mut input, &mut output).await?;
             output.sync_all().await?;
             drop(output);
-            self.inner.blobs.put(hash, temp).await?;
+            blobs.put(hash, temp).await?;
             Ok(())
         })
     }

@@ -68,7 +68,9 @@ pub struct BackupService {
     files: Arc<Files>,
     key: Option<Arc<BackupKey>>,
     parts: BackupParts,
-    schema_version: String,
+    /// The schema version of the app that the server serves; `None` on the direct path of the CLI, which loads no app (the
+    /// manifest then holds `null`).
+    schema_version: Option<String>,
     /// One set (and its prune) at a time. It is tried by a run, never waited for; only the stop waits for it. The guard
     /// moves into the task of the set (see `run_now`), so it is held until the set and its blocking copy end.
     run: Arc<tokio::sync::Mutex<()>>,
@@ -105,7 +107,7 @@ impl BackupService {
         files: Arc<Files>,
         auth: &Arc<Auth>,
         env: &EnvValues,
-        schema_version: String,
+        schema_version: Option<String>,
     ) -> anyhow::Result<Arc<BackupService>> {
         let secret: Arc<dyn S3Secret> = AuthS3Secret::of(auth, S3_SECRET_KEY);
         BackupService::open_with_secret(settings, data, database, files, secret, env, schema_version)
@@ -123,7 +125,7 @@ impl BackupService {
         files: Arc<Files>,
         secret: Arc<dyn S3Secret>,
         env: &EnvValues,
-        schema_version: String,
+        schema_version: Option<String>,
     ) -> anyhow::Result<Arc<BackupService>> {
         let (held, key) = match &settings.target {
             BackupTargetChoice::Local { dir } => {
@@ -259,7 +261,7 @@ impl BackupService {
             kind,
             at_ms: self.database.now_ms(),
             binary: env!("CARGO_PKG_VERSION"),
-            schema_version: Some(&self.schema_version),
+            schema_version: self.schema_version.as_deref(),
             key_check: target.key_check(),
         };
         let report = write_set(target, source, &self.cancel).await?;

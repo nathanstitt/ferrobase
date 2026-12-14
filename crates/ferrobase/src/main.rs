@@ -373,6 +373,113 @@ enum Command {
         #[command(subcommand)]
         command: FilesCommand,
     },
+    /// Backup sets of a deployment: its database (a consistent copy while the server goes on), its blobs (a pool that
+    /// sets share) and the files of the registered backup parts. The target is `backup.target`: a directory (`backup.dir`,
+    /// not encrypted) or an S3 bucket (each object encrypted with FERROBASE_BACKUP_KEY). A set counts only after its
+    /// seal. A backup key and an S3 secret are read from the environment (or the .env file) and are never printed. Exit
+    /// 0: done. Exit 1: an error; with --json stdout holds {"ok": false, "error": {code, message}}. Exit 2: a usage error.
+    Backup {
+        #[command(subcommand)]
+        command: BackupCli,
+    },
+}
+
+#[derive(Subcommand)]
+enum BackupCli {
+    /// Make one set now. Through the control socket when a server runs on --data; else directly under the lock of the
+    /// data directory (it never does both). Stdout holds `set <id> (<kind>): <bytes> bytes, <n> blobs (<copied> copied,
+    /// <present> present); pruned <m> sets`; with --json `{set, kind, target, blobsCopied, blobsPresent, bytes, pruned}`.
+    /// A target belongs to one deployment: another database's target is refused.
+    Now {
+        /// The data directory.
+        #[arg(long)]
+        data: PathBuf,
+        /// The configuration file (TOML) of the settings; the default is <data>/ferrobase.toml when it exists.
+        #[arg(long, value_name = "PATH")]
+        config: Option<PathBuf>,
+        /// The .env file of the settings; the default is <data>/.env when it exists.
+        #[arg(long, value_name = "PATH")]
+        env_file: Option<PathBuf>,
+        /// The public URL of the server (as `serve --public-url`). Also FERROBASE_HTTP_PUBLIC_URL.
+        #[arg(long, value_name = "URL")]
+        public_url: Option<String>,
+        /// The app directory, whose package.json gives settings.
+        #[arg(long, value_name = "DIR")]
+        app: Option<PathBuf>,
+        /// Print one JSON document.
+        #[arg(long)]
+        json: bool,
+    },
+    /// List the sealed sets of the target (--from target, the default) or of the sets before migrations (--from
+    /// pre-migration). It reads the target only, writes nothing, and works beside a running server. A set that does not
+    /// check is listed as damaged. Stdout holds one line for each set: `<id>  <kind>  <UTC time>  <bytes> bytes  <blobs>
+    /// blobs`; with --json `{sets: [...]}`.
+    List {
+        /// The data directory.
+        #[arg(long)]
+        data: PathBuf,
+        /// The place of the sets.
+        #[arg(long, value_enum, default_value = "target")]
+        from: ferrobase::backup_command::SetPlace,
+        /// The configuration file (TOML) of the settings; the default is <data>/ferrobase.toml when it exists.
+        #[arg(long, value_name = "PATH")]
+        config: Option<PathBuf>,
+        /// The .env file of the settings; the default is <data>/.env when it exists.
+        #[arg(long, value_name = "PATH")]
+        env_file: Option<PathBuf>,
+        /// Print one JSON document.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Put a set in a data directory that no server uses (a server is refused: `server_running`). Every hash of the set
+    /// is checked before anything is replaced. The database gets a NEW database id, so the restored deployment must use
+    /// another backup.dir or backup.s3.prefix than the old one. A database that exists in --data is refused unless
+    /// --replace; with it the old database goes to <data>/replaced/<time>/ (never deleted), and so do the old sets of
+    /// <data>/backups. The blobs are added to <data>/files. secret.key and .env are not in a set: a restore with another
+    /// master key loses each TOTP enrolment, recovery code, provider secret and stored configuration secret (the command
+    /// prints this; `ferrobase auth reset-secrets --yes` starts again with a new key). An S3 set needs
+    /// FERROBASE_BACKUP_KEY and FERROBASE_BACKUP_S3_SECRET_ACCESS_KEY in the environment.
+    Restore {
+        /// The id of the set (see `backup list`).
+        set: String,
+        /// The data directory.
+        #[arg(long)]
+        data: PathBuf,
+        /// The place of the set.
+        #[arg(long, value_enum, default_value = "target")]
+        from: ferrobase::backup_command::SetPlace,
+        /// Move an existing database aside to <data>/replaced/<time>/.
+        #[arg(long)]
+        replace: bool,
+        /// The configuration file (TOML) of the settings; the default is <data>/ferrobase.toml when it exists.
+        #[arg(long, value_name = "PATH")]
+        config: Option<PathBuf>,
+        /// The .env file of the settings; the default is <data>/.env when it exists.
+        #[arg(long, value_name = "PATH")]
+        env_file: Option<PathBuf>,
+        /// Print one JSON document.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Print a new backup key, `FERROBASE_BACKUP_KEY=<base64url of 32 random bytes>`, once on stdout. It is written
+    /// nowhere else. Keep it apart from the backups: a lost key loses each S3 set.
+    NewKey,
+}
+
+impl BackupCli {
+    fn into_command(self) -> ferrobase::backup_command::BackupCommand {
+        use ferrobase::backup_command::BackupCommand;
+        match self {
+            BackupCli::Now { data, config, env_file, public_url, app, json } => {
+                BackupCommand::Now { data, config, env_file, public_url, app, json }
+            }
+            BackupCli::List { data, from, config, env_file, json } => BackupCommand::List { data, from, config, env_file, json },
+            BackupCli::Restore { set, data, from, replace, config, env_file, json } => {
+                BackupCommand::Restore { set, data, from, replace, config, env_file, json }
+            }
+            BackupCli::NewKey => BackupCommand::NewKey,
+        }
+    }
 }
 
 #[derive(Subcommand)]
@@ -803,6 +910,10 @@ impl Command {
             Command::Auth { command } => command.json(),
             Command::Logs(args) => args.json,
             Command::Files { command: FilesCommand::MigrateStore { json, .. } } => *json,
+            Command::Backup { command } => match command {
+                BackupCli::Now { json, .. } | BackupCli::List { json, .. } | BackupCli::Restore { json, .. } => *json,
+                BackupCli::NewKey => false,
+            },
             _ => false,
         }
     }
@@ -843,6 +954,7 @@ impl Command {
             | Command::Config { .. }
             | Command::Logs(_)
             | Command::Files { .. }
+            | Command::Backup { .. }
             | Command::Auth { .. } => "warn",
         }
     }
@@ -1388,6 +1500,7 @@ async fn run(
         Command::Auth { command } => ferrobase::auth_command::run(command).await,
         Command::Config { command } => ferrobase::config_command::run(command, ferrobase::serve_settings::registry()?).await,
         Command::Logs(args) => Ok(ferrobase::logs_command::run(&args)),
+        Command::Backup { command } => ferrobase::backup_command::run(command.into_command()).await,
         Command::Files { command: FilesCommand::MigrateStore { to, data, config, env_file, public_url, app, json } } => {
             ferrobase::files_command::migrate_store(ferrobase::files_command::MigrateArgs {
                 to,

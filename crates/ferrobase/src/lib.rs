@@ -6,6 +6,7 @@
 mod app;
 pub mod auth_command;
 mod backend;
+pub mod backup_command;
 pub mod backup_service;
 pub mod backup_settings;
 pub mod build_command;
@@ -1442,7 +1443,7 @@ async fn start(
                 files.clone(),
                 &auth,
                 auth_inputs.env(),
-                version.clone(),
+                Some(version.clone()),
             )?;
             if !auth.set_extra_ops(Arc::new(backup_service::BackupOps(service.clone()))) {
                 bail!("the control ops of the backups could not be set: another part of the server holds the hook of the extra ops");

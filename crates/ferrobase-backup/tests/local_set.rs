@@ -762,3 +762,81 @@ async fn the_local_target_primitives() {
     assert!(!target.pool_has(&hash_a).await.unwrap());
     assert_eq!(target.pool_page(None).await.unwrap(), vec![hash_b]);
 }
+
+/// A private (0600) file, as the work area of a target has.
+fn write_private(path: &Path, bytes: &[u8]) {
+    std::fs::write(path, bytes).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+}
+
+/// R1: a read-only view reads the sets while a writer holds the lock of the root; it empties no work directory and
+/// writes nothing. The twin: the writer's own open of the same root is `Running`.
+#[tokio::test]
+async fn a_read_only_view_works_beside_a_writer() {
+    let scene = Scene::new();
+    scene.upload(b"read only blob").await;
+    let report = scene.write(&probe_parts()).await.unwrap();
+    let in_flight = scene.target.work_dir().join("in-flight");
+    write_private(&in_flight, b"x");
+    assert!(matches!(LocalTarget::open(&scene.target_root()), Err(BackupError::Running)));
+    let before = walk(&scene.target_root());
+
+    let opened = LocalTarget::open_read_only(&scene.target_root());
+    assert!(opened.is_ok(), "{:?}", opened.as_ref().err());
+    let view = opened.unwrap();
+    let sets = view.sets().await.unwrap();
+    assert_eq!(sets, vec![(report.set.clone(), true)]);
+    let stored = view.get_manifest_stored(&report.set).await.unwrap();
+    assert_eq!(view.get_seal(&report.set).await.unwrap(), Some(seal_text(&stored)));
+    assert!(view.get_owner().await.unwrap().is_some());
+    assert!(in_flight.exists(), "the work directory of the writer is not emptied");
+    let pool = view.pool_page(None).await.unwrap();
+    assert_eq!(pool.len(), 1);
+    assert!(view.pool_has(&pool[0]).await.unwrap());
+
+    // Each write is refused and changes nothing.
+    let from = scene.target.work_dir().join("from");
+    write_private(&from, b"x");
+    let sum = FileSum { sha256: sha_hex(b"x"), bytes: 1 };
+    assert!(view.put_seal(&report.set, "sha256:abc\n").await.is_err());
+    assert!(view.put_set_file(&report.set, "parts/other", &from, &sum).await.is_err());
+    assert!(view.put_owner("0123456789abcdef").await.is_err());
+    assert!(view.pool_put(&sha_hex(b"x"), &from).await.is_err());
+    assert!(view.delete_set(&report.set).await.is_err());
+    assert!(view.pool_delete(&pool[0]).await.is_err());
+    std::fs::remove_file(&from).unwrap();
+    assert_eq!(walk(&scene.target_root()), before);
+    assert_eq!(scene.target.sets().await.unwrap(), vec![(report.set, true)]);
+}
+
+/// R2: a root that does not exist is a target with no set, and the view makes nothing.
+#[tokio::test]
+async fn a_read_only_view_of_a_missing_root_makes_nothing() {
+    let dir = private_dir();
+    let root = dir.path().join("none");
+    let opened = LocalTarget::open_read_only(&root);
+    assert!(opened.is_ok(), "{:?}", opened.as_ref().err());
+    let view = opened.unwrap();
+    let id = SetId::new(AT_MS, Kind::Manual).unwrap();
+    assert!(view.sets().await.unwrap().is_empty());
+    assert_eq!(view.get_owner().await.unwrap(), None);
+    assert_eq!(view.get_seal(&id).await.unwrap(), None);
+    assert!(!root.exists());
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+}
+
+/// R3: the root rules hold for the view: a loose root and a link are refused.
+#[tokio::test]
+async fn a_read_only_view_keeps_the_root_rules() {
+    let dir = private_dir();
+    let loose = dir.path().join("loose");
+    std::fs::create_dir(&loose).unwrap();
+    std::fs::set_permissions(&loose, std::fs::Permissions::from_mode(0o770)).unwrap();
+    assert!(matches!(LocalTarget::open_read_only(&loose), Err(BackupError::UnsafeTarget)));
+    let real = dir.path().join("real");
+    private_subdir(&real);
+    let link = dir.path().join("link");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    assert!(matches!(LocalTarget::open_read_only(&link), Err(BackupError::UnsafeTarget)));
+    assert!(LocalTarget::open_read_only(&real).is_ok(), "the twin: a private real directory opens");
+}
