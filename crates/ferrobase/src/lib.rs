@@ -31,6 +31,7 @@ pub mod memory;
 pub mod migrate;
 pub mod ota;
 pub mod ota_command;
+pub mod push_settings;
 mod reload;
 pub mod routes_http;
 mod schema;
@@ -169,6 +170,8 @@ pub struct Settings {
     pub files: file_settings::FileSettings,
     /// The mail transport and its limits (`mail.*`); `dev` and `test-server` keep the default (capture).
     pub mail: mail_settings::MailSettings,
+    /// The push transport and its keys (`push.*`); `dev` and `test-server` keep the default (capture).
+    pub push: push_settings::PushSettings,
     /// The log database and Sentry (`log.*`); `dev` and `test-server` keep the default.
     pub log: log_settings::LogSettings,
     /// The backups (`backup.*`). The `Default` takes no data directory, so its `dir` is empty; `serve` always resolves.

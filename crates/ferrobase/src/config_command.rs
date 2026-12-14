@@ -25,6 +25,7 @@ use crate::{
     log_settings::LogSettings,
     mail_settings::{MailSettings, MailTransport},
     migrate::Outcome,
+    push_settings::{PushSettings, PushTransport},
     serve_settings::{self, ServeGiven, ServeValues},
 };
 
@@ -362,6 +363,7 @@ struct Defaults {
     auth: AuthSettings,
     files: FileSettings,
     mail: MailSettings,
+    push: PushSettings,
     log: LogSettings,
     backup: BackupSettings,
     /// The default of `backup.dir`, whatever the target is.
@@ -381,10 +383,11 @@ fn entries(common: &ConfigCommon, registry: &Registry) -> anyhow::Result<Vec<Ent
     let code = flags.settings_with_sources(&filled)?;
     let files = FileSettings::resolve(&layers, registry)?;
     let mail = MailSettings::resolve(&layers, registry)?;
+    let push = PushSettings::resolve(&layers, registry)?;
     let log = LogSettings::resolve(&layers, registry)?;
     let backup = BackupSettings::resolve(&layers, registry, &common.data)?;
     let backup_dir = BackupSettings::default_dir(&common.data);
-    let defaults = Defaults { serve, code, auth, files, mail, log, backup, backup_dir };
+    let defaults = Defaults { serve, code, auth, files, mail, push, log, backup, backup_dir };
     let mut entries: Vec<Entry> = registry.keys().map(|spec| entry(spec, &layers, registry, &defaults)).collect();
     entries.extend(provider_secrets(&layers, registry));
     Ok(entries)
@@ -479,7 +482,7 @@ fn level_name(level: tracing::level_filters::LevelFilter) -> &'static str {
 
 /// The value of a key that no layer gives, and whether the server derives it from other settings.
 fn default_of(key: &str, defaults: &Defaults) -> (Value, bool) {
-    let Defaults { serve, code, auth, files, mail, log, backup, backup_dir } = defaults;
+    let Defaults { serve, code, auth, files, mail, push, log, backup, backup_dir } = defaults;
     let derived = |value: Value| (value, true);
     let plain = |value: Value| (value, false);
     match key {
@@ -554,6 +557,12 @@ fn default_of(key: &str, defaults: &Defaults) -> (Value, bool) {
         "mail.smtp.timeoutSeconds" => plain(json!(mail.timeout_seconds)),
         "mail.smtp.pool" => plain(json!(mail.pool)),
         "mail.sendsPerMinute" => plain(json!(mail.sends_per_minute)),
+        "push.transport" => plain(json!(match push.transport {
+            PushTransport::Capture => "capture",
+            PushTransport::Send => "send",
+        })),
+        "push.sendsPerMinute" => plain(json!(push.sends_per_minute)),
+        "push.apns.teamId" | "push.apns.keyId" | "push.apns.topic" => plain(Value::Null),
         "log.sqliteLevel" => plain(json!(level_name(log.sqlite_level))),
         "log.keepDays" => plain(json!(log.keep_days)),
         "log.sentry.environment" => plain(json!(log.sentry_environment)),

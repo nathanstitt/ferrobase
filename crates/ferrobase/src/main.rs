@@ -1367,6 +1367,7 @@ async fn run(
             let values = ferrobase::serve_settings::resolve(&given, &layers, &registry)?;
             let files = ferrobase::file_settings::FileSettings::resolve(&layers, &registry)?;
             let mail = ferrobase::mail_settings::MailSettings::resolve(&layers, &registry)?;
+            let push = ferrobase::push_settings::PushSettings::resolve(&layers, &registry)?;
             let log = ferrobase::log_settings::LogSettings::resolve(&layers, &registry)?;
             let backup = ferrobase::backup_settings::BackupSettings::resolve(&layers, &registry, &data)?;
             let mut server_code = *server_code;
@@ -1398,6 +1399,7 @@ async fn run(
                 server_code: server_code.settings_with_sources(&filled)?,
                 files,
                 mail,
+                push,
                 log,
                 backup,
                 delivery,

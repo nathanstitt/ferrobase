@@ -20,6 +20,7 @@ use crate::{
     file_settings::FileSettings,
     log_settings::LogSettings,
     mail_settings::MailSettings,
+    push_settings::PushSettings,
 };
 
 const fn key(key: &'static str) -> KeySpec {
@@ -72,6 +73,7 @@ pub fn registry_with(extra: impl IntoIterator<Item = KeySpec>) -> Result<Registr
         .chain(MailSettings::KEYS)
         .chain(LogSettings::KEYS)
         .chain(BackupSettings::KEYS)
+        .chain(PushSettings::KEYS)
         .copied()
         .chain(AuthSettings::key_specs())
         .chain(extra);
@@ -99,6 +101,7 @@ pub fn dev_registry() -> Result<Registry, ConfigError> {
             .chain(MailSettings::KEYS)
             .chain(LogSettings::KEYS)
             .chain(BackupSettings::KEYS)
+            .chain(PushSettings::KEYS)
             .map(|spec| spec.key),
     );
     Ok(registry)

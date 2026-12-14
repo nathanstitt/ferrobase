@@ -1534,6 +1534,7 @@ dependencies = [
  "ferrobase-log",
  "ferrobase-mail",
  "ferrobase-migrate",
+ "ferrobase-push",
  "ferrobase-s3",
  "ferrobase-sync",
  "ferrobase-testlog",
