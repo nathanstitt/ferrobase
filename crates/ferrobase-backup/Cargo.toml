@@ -21,9 +21,12 @@ zeroize.workspace = true
 getrandom.workspace = true
 data-encoding.workspace = true
 thiserror.workspace = true
+rusqlite.workspace = true
+ferrobase-data = { path = "../ferrobase-data" }
 
 [dev-dependencies]
 tempfile.workspace = true
+ferrobase-data = { path = "../ferrobase-data", features = ["test-support"] }
 
 [lints]
 workspace = true
