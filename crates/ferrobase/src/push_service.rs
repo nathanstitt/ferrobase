@@ -1,6 +1,7 @@
 //! The push of one backend (plan 1e-7, Task 10): the devices of the auth service, the rate window, and the fan-out of the
 //! one `Pusher` of the process. No line of this module holds a key, a token, a title, a body or a data value: a failed
 //! send is one `warn` line with fixed fields.
+use std::hash::{DefaultHasher, Hash as _, Hasher as _};
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 
@@ -26,13 +27,22 @@ use crate::rate_window::RateWindow;
 pub struct AuthPushSecret {
     key: &'static str,
     auth: Weak<Auth>,
+    seen: Mutex<Seen>,
+}
+
+/// The generation of the secrets that was read last, the hash of the value then, and the generation of this secret.
+#[derive(Default)]
+struct Seen {
+    all: Option<u64>,
+    value: Option<u64>,
+    own: u64,
 }
 
 impl AuthPushSecret {
     /// The secret `key`. The service is held weakly: the secret, which a client of the pusher holds, never keeps it alive.
     #[must_use]
     pub fn of(auth: &Arc<Auth>, key: &'static str) -> Arc<AuthPushSecret> {
-        Arc::new(AuthPushSecret { key, auth: Arc::downgrade(auth) })
+        Arc::new(AuthPushSecret { key, auth: Arc::downgrade(auth), seen: Mutex::new(Seen::default()) })
     }
 }
 
@@ -43,8 +53,27 @@ impl std::fmt::Debug for AuthPushSecret {
 }
 
 impl PushSecret for AuthPushSecret {
+    /// Grows only when the value of this secret changes. A write of another secret moves the generation of all secrets;
+    /// the value is read and compared then, because a new APNs provider token within 20 minutes of the last one is refused.
     fn generation(&self) -> u64 {
-        self.auth.upgrade().map_or(0, |auth| *auth.secrets().changes().borrow())
+        let Some(auth) = self.auth.upgrade() else { return 0 };
+        let all = *auth.secrets().changes().borrow();
+        let mut seen = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
+        if seen.all == Some(all) {
+            return seen.own;
+        }
+        // A secret that cannot be read changes nothing: the next call reads it again.
+        if let Ok(value) = self.read() {
+            let mut hasher = DefaultHasher::new();
+            value.as_ref().map(|text| text.as_str()).hash(&mut hasher);
+            let hash = hasher.finish();
+            if seen.value != Some(hash) {
+                seen.value = Some(hash);
+                seen.own = seen.own.saturating_add(1);
+            }
+            seen.all = Some(all);
+        }
+        seen.own
     }
 
     fn read(&self) -> Result<Option<Zeroizing<String>>, PushError> {

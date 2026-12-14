@@ -339,6 +339,24 @@ async fn a_secret_set_while_running() {
     assert_eq!(answer, Ok(counts(0, 1, 0)), "{answer:?}");
 }
 
+/// A write that leaves the push secret as it is (the registry of the test has one key; a write of another secret takes
+/// the same path, the generation of all secrets) does not make a new provider token: Apple refuses a renewal within 20
+/// minutes.
+#[tokio::test]
+async fn a_write_that_does_not_change_the_push_secret_keeps_the_provider_token() {
+    let rig = Rig::start(600).await;
+    let a = rig.member().await;
+    register(&rig.auth, &a, "ios", &hex(1));
+    assert_eq!(rig.send(request(users(&[&a]))).await, Ok(counts(1, 0, 0)));
+    set_secret(&rig.auth, P256);
+    // A new token would carry another `iat`: the same text proves the token was kept.
+    rig.auth.clock().advance(Duration::from_secs(1));
+    assert_eq!(rig.send(request(users(&[&a]))).await, Ok(counts(1, 0, 0)));
+    let seen = rig.apns.requests();
+    assert_eq!(seen.len(), 2);
+    assert_eq!(seen[0].provider_token, seen[1].provider_token, "the same token");
+}
+
 /// P7: a disabled user gets nothing; the twin: before the disable the same send reaches the device.
 #[tokio::test]
 async fn disabled_users_get_nothing() {
