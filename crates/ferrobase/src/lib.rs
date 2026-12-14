@@ -6,6 +6,7 @@
 mod app;
 pub mod auth_command;
 mod backend;
+pub mod backup_service;
 pub mod backup_settings;
 pub mod build_command;
 pub mod build_native_command;
@@ -955,6 +956,7 @@ where
         auth,
         files,
         mailer,
+        backup,
         control,
     } = tokio::select! {
         started = start => started?,
@@ -1117,7 +1119,11 @@ where
     // runs and removes the mark of an open database. The runner stops first, so that it claims no job; a run that it
     // cuts stays `running` and the next start recovers it (spec 11.5). The control socket goes first: a clean exit
     // removes its file, and no CLI command reaches a server that stops. The trim ends before it, as in `dev`: no sweep
-    // runs when the database closes.
+    // runs when the database closes. The backup schedule ends before both: its cancel flag stops a copy within one step,
+    // and a set that was cut has no seal.
+    if let Some(backup) = backup {
+        backup.end().await;
+    }
     trim.end().await;
     control.stop().await;
     if tokio::time::timeout(backend::STOP_LIMIT, hub.close_all(ferrobase_sync::server::CLOSE_GOING_AWAY, "the server stops")).await.is_err()
@@ -1200,6 +1206,9 @@ struct Started {
     files: Arc<ferrobase_data::files::Files>,
     /// The mail service (capture file or SMTP sender): kept for the stop in order, after the mail queue of auth.
     mailer: Arc<mail_service::MailService>,
+    /// The task of the backup schedule; it ends first at the stop. The service itself is held by the ops of the control
+    /// socket (the auth service), so a `backup.now` of the CLI reaches it.
+    backup: Option<backup_service::BackupGuard>,
     /// The control socket (1c spec 26.2): the CLI changes users and settings through it while the server runs.
     control: backend::Control,
 }
@@ -1294,6 +1303,11 @@ async fn start(
         None => serve_settings::layers(data, Some(app_dir), prebuilt, &settings.auth)?,
     };
     let auth_inputs = auth_start(data, layers, &registry, auth_timer, &mut settings.sync.allowed_origins)?;
+    // A bad backup key, or an S3 target with a schedule and no key, stops the start before the long steps. `test-server`
+    // has no backup service.
+    if settings.harness.is_none() {
+        settings.backup.start_key(auth_inputs.env())?;
+    }
     // After `secure_data_dir` (in `check_data_dir`: the file gets its mode from the umask 077 and a private `db/`), and
     // synchronous, as the migrations: the start holds the lock. Each line from here on is in the log database; the lines
     // above are on stderr only. Declared after `lock`, so it drops first: the writer ends before the lock is released.
@@ -1417,6 +1431,24 @@ async fn start(
     }
     // The control socket (1c spec 26.2), under the lock and before the HTTP listener: the CLI changes users and settings
     // through it while the server runs.
+    // The ops of the backup service are set before the socket starts: the set of ops is fixed at the start. `dev` and
+    // `test-server` have no backup service.
+    let backup = match settings.harness.is_none() {
+        true => {
+            let service = backup_service::BackupService::open(
+                &settings.backup,
+                data,
+                database.clone(),
+                files.clone(),
+                &auth,
+                auth_inputs.env(),
+                version.clone(),
+            )?;
+            auth.set_extra_ops(Arc::new(backup_service::BackupOps(service.clone())));
+            Some(backup_service::start_schedule(&service, database.clock()))
+        }
+        false => None,
+    };
     let control = backend::start_control(auth.clone(), data).await?;
 
     let site = Arc::new(static_files::Site::new(site));
@@ -1452,6 +1484,7 @@ async fn start(
         auth,
         files,
         mailer,
+        backup,
         control,
     })
 }

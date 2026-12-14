@@ -68,6 +68,11 @@ impl AuthInputs {
         AuthInputs { data: data.to_path_buf(), settings, env, secret_keys, first: std::sync::Mutex::new(Some(master)), timer }
     }
 
+    /// The `FERROBASE_` values of the env and the `.env` file.
+    pub(crate) fn env(&self) -> &EnvValues {
+        &self.env
+    }
+
     /// The master key and its source for a backend: the key of the start for the first, else the key as the data
     /// directory and the environment give it now (a rotation since the start is in it).
     fn master(&self) -> anyhow::Result<(MasterKey, KeySource)> {

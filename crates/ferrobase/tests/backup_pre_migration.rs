@@ -255,7 +255,8 @@ fn a_failed_set_stops_the_start_before_the_migration() {
     start_and_stop(app.path(), data.path());
     add_migration(app.path(), "0006_p.sql", "mk_p");
     let backups = data.path().join("backups");
-    std::fs::create_dir(&backups).unwrap();
+    // The first start made `backups/` for the scheduled target (`backups/local`).
+    std::fs::create_dir_all(&backups).unwrap();
     std::fs::set_permissions(&backups, std::fs::Permissions::from_mode(0o700)).unwrap();
     let blocker = backups.join("pre-migration");
     std::fs::write(&blocker, b"not a directory").unwrap();
