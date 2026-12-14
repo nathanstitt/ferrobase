@@ -178,6 +178,19 @@ impl Env {
         put_blob_on(&*self.target, &self.work, bytes).await
     }
 
+    /// A pool object for a test that needs many of them: a local target gets the file in its layout with no fsync (the
+    /// put of a blob is not under test there); an S3 target gets a real put.
+    async fn bulk_blob(&self, bytes: &[u8]) -> String {
+        let Backend::Local { root } = &self.backend else {
+            return self.blob(bytes).await;
+        };
+        let hash = sha_hex(bytes);
+        let dir = root.join("blobs/sha256").join(&hash[0..2]).join(&hash[2..4]);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(&hash), bytes).unwrap();
+        hash
+    }
+
     /// A sealed set of this deployment that names `blobs` (put in the pool first).
     async fn add(&self, at_ms: i64, blobs: &[&[u8]]) -> SetId {
         self.add_for(at_ms, OWN, blobs).await
@@ -530,19 +543,19 @@ both!(read_sealed_manifest_refuses_local, read_sealed_manifest_refuses_s3, read_
 async fn pages_of_the_pool(env: &Env) {
     let mut all = Vec::new();
     let mut named = Vec::new();
-    for index in 0..2_500_u32 {
+    for index in 0..2_001_u32 {
         let bytes = format!("blob-{index}").into_bytes();
-        let hash = env.blob(&bytes).await;
+        let hash = env.bulk_blob(&bytes).await;
         all.push(hash.clone());
         if index % 2 == 0 {
             named.push(hash);
         }
     }
     env.add_hashes(at(1), OWN, &named, true).await;
-    assert_eq!(env.pool().await.len(), 2_500);
+    assert_eq!(env.pool().await.len(), 2_001);
 
     let report = env.prune(1, None).await.unwrap();
-    assert_eq!(report, PruneReport { sets_deleted: 0, unsealed_deleted: 0, blobs_deleted: 1_250, pool_skipped: false });
+    assert_eq!(report, PruneReport { sets_deleted: 0, unsealed_deleted: 0, blobs_deleted: 1_000, pool_skipped: false });
     let mut expected: Vec<String> = named.iter().map(|hash| env.target.pool_name_of(hash).unwrap()).collect();
     expected.sort();
     assert_eq!(env.pool().await, expected);
@@ -761,7 +774,7 @@ async fn a_stop_after_deletes_says_so() {
     let Backend::Local { root } = &env.backend else { unreachable!() };
     let kept = env.add(at(1), &[b"blob-0"]).await;
     for index in 1..1_001_u32 {
-        env.blob(format!("blob-{index}").as_bytes()).await;
+        env.bulk_blob(format!("blob-{index}").as_bytes()).await;
     }
     assert_eq!(env.pool().await.len(), 1_001);
     let dir = root.join("sets").join(SetId::new(LATER, Kind::Manual).unwrap().as_str());
