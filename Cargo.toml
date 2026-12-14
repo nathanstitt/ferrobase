@@ -172,6 +172,9 @@ sentry = { version = "=0.49.6", default-features = false, features = ["backtrace
 rusty-s3 = "=0.12.0"
 # The time of a signature (`sign_with_time`, part 1e-5): the signer gets the time of the database clock.
 jiff = { version = "1", default-features = false, features = ["std"] }
+# The decode and the thumbnails (part 1e-5, rulings 14 and 15): only the four codecs of the stored types (no `rayon`, no
+# other format). The SIMD code of `zune-jpeg` and `moxcms` is in the build (fact F10).
+image = { version = "=0.25.10", default-features = false, features = ["jpeg", "png", "gif", "webp"] }
 
 [workspace.lints.rust]
 # The workspace has no unsafe code; a dependency that needs it keeps it there.
