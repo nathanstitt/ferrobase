@@ -2194,7 +2194,7 @@ The other keys have the env names `FERROBASE_LOG_SQLITE_LEVEL`, `FERROBASE_LOG_K
 ### The log database
 
 - The file is `<data>/db/logs.sqlite`. It has the table `logs` with the columns `id`, `at` (milliseconds since the Unix epoch, UTC), `level`, `target`, `message`, `fields` (JSON), `spans` (JSON) and `request_id`. A file of another version is replaced with a new file, and one warning says so.
-- The file and `db/` are private. The server makes `db/` with mode 0700 and the file with mode 0600. It refuses a link, a file of another user and a file that the group or others can read or write.
+- The file and `db/` are private. The server makes `db/` with mode 0700 and the file with mode 0600. When `db/` or the file of this user is open to the group or others, the server sets it to 0700 or 0600 and writes one warning (`log_file_mode_fixed`). The server refuses a link, a file of another user, and a file that has more than one name (a hard link). `ferrobase logs` changes nothing: it refuses a file or `db/` that the group or others can read or write.
 - The file holds what server code logs, with the text of its messages. Keep it private.
 - A line goes to a queue of at most 10 000 lines and 64 MiB. A writer thread writes the lines in batches. The caller never waits. When the queue is full, the line is dropped and counted. One warning each minute gives the count (`log_lines_dropped`).
 - A message and a text value are cut at 8 KiB. A line keeps at most 64 fields and 16 spans. A line that lost text or fields gets the field `log.cut = true`.
@@ -2207,7 +2207,7 @@ The stderr output starts first. The log database opens after the data directory 
 
 ### What Sentry gets
 
-Sentry gets the level of a line and its place in the code: `<target> <file>:<line>`. It never gets the text of a message. It gets a field of ferrobase code only when its name is on a fixed list and its value is a number, a bool or a short text. Each other text is `[in the log database]`. A line from a dependency sends no field. Server code sends only its `context`, and only when it has the shape of a name (`a-z`, `0-9`, `_`, `.`, `-`, at most 64 characters). A line has the field `request_id`: use it to find the full line in the log database. A panic sends its place in the code and a fixed text, never the message of the panic.
+Sentry gets the level of a line and its place in the code: `<target> <file>:<line>`. It never gets the text of a message. It gets a field of ferrobase code only when its name is on a fixed list and its value is a number, a bool or a short text. Each other text is `[in the log database]`. A line from a dependency sends no field. Server code sends only its `context`, and only when it has the shape of a name (`a-z`, `0-9`, `_`, `.`, `-`, at most 64 characters). When a line, or one of its spans, has a request id, the Sentry event has the tag `request_id`: use it to find the full line in the log database. A line of the start or of a job has none. A panic sends its place in the code and a fixed text, never the message of the panic.
 
 - A warning or an error is a Sentry event. An `info` line is a breadcrumb. `debug` and `trace` never go.
 - No request data, no user data, no `extra` and no record value goes to Sentry.
