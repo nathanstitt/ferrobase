@@ -248,6 +248,8 @@ impl Fcm {
         {
             return Err(fault);
         }
+        // Recorded before the grant runs: a device deadline can cancel the grant here, and then no later line runs.
+        state.failed = Some((PushError::Timeout, now.saturating_add(millis(GRANT_FAULT_MEMORY))));
         let access = match self.grant(&state.account, now).await {
             Ok(access) => access,
             Err(fault) => {

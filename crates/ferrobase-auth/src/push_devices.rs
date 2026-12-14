@@ -6,7 +6,12 @@ use rusqlite::{OptionalExtension as _, Transaction, params};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
-use crate::{AuthError, AuthResult, random, service::Auth, sessions::storage};
+use crate::{AuthError, AuthResult, random, service::Auth};
+
+/// A fault of the table gets one fixed text: the database error is not shown.
+fn storage(_error: impl std::fmt::Display) -> AuthError {
+    AuthError::storage("the push devices cannot be read or written")
+}
 
 /// The most characters of a bundle (ruling 5): one first character and 154 more.
 const BUNDLE_MAX: usize = 155;

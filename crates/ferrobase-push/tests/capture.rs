@@ -229,6 +229,24 @@ fn c5_a_file_that_is_not_regular_is_refused() {
 }
 
 #[test]
+fn c5_a_hard_link_is_refused() {
+    let dir = private_dir();
+    let outside = private_dir();
+    let target = outside.path().join("elsewhere.txt");
+    std::fs::write(&target, "kept\n").expect("a file");
+    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).expect("mode");
+    std::fs::hard_link(&target, dir.path().join(CAPTURE_FILE)).expect("a hard link");
+    assert!(Capture::open(dir.path()).is_err(), "a file with two links");
+    assert_eq!(std::fs::read_to_string(&target).expect("the text"), "kept\n");
+    assert_eq!(mode_of(&target), 0o644, "the mode of the linked file did not change");
+
+    // The twin: a file with one link is opened.
+    let other = private_dir();
+    std::fs::write(other.path().join(CAPTURE_FILE), "").expect("a file");
+    assert!(Capture::open(other.path()).is_ok(), "a file with one link");
+}
+
+#[test]
 fn c6_the_file_rotates_at_the_cap() {
     with_umask_002();
     let dir = private_dir();

@@ -140,7 +140,8 @@ impl PushSettings {
             }
         };
         let sends_per_minute = whole(layers, registry, SENDS_PER_MINUTE, 1, MAX_SENDS_PER_MINUTE)?
-            .map_or(Ok(defaults.sends_per_minute), |(value, _)| u32::try_from(value))?;
+            .map_or(Ok(defaults.sends_per_minute), |(value, _)| u32::try_from(value))
+            .map_err(|_| anyhow!("the setting {SENDS_PER_MINUTE} does not fit a 32-bit count"))?;
         Ok(PushSettings { transport, apns, sends_per_minute })
     }
 

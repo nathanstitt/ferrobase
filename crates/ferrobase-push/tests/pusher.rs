@@ -208,7 +208,7 @@ async fn u6_a_panic_in_one_device_keeps_the_others() {
     let outcomes = within_guard(pusher.push(&message(), targets)).await;
     assert_eq!(deliveries(&outcomes), [Delivery::Sent, Delivery::Failed("internal"), Delivery::Invalid(DisableReason::Unregistered)]);
     assert_eq!(outcomes[1].token.as_str(), hex(2));
-    // The twin: with no panic the same device is sent, and the permits are all back.
+    // The twin: with one permit, a panic in one device gives the permit back, so the next device is sent.
     let calm = self::pusher(&rig, true, true, PushLimits { in_flight: 1, ..PushLimits::default() });
     calm.panic_for_device("d-boom");
     let _ = within_guard(calm.push(&message(), vec![ios("d-boom", Environment::Production, &hex(3))])).await;

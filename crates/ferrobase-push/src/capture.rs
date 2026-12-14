@@ -72,6 +72,10 @@ fn open_private(path: &Path) -> std::io::Result<Active> {
     if !metadata.is_file() {
         return Err(std::io::Error::other("the capture path is not a regular file"));
     }
+    // A hard link would give a file outside the data directory the new mode and the lines.
+    if std::os::unix::fs::MetadataExt::nlink(&metadata) != 1 {
+        return Err(std::io::Error::other("the capture file has more than one link"));
+    }
     file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
     Ok(Active { file, size: metadata.len() })
 }

@@ -336,6 +336,34 @@ async fn f12_a_refused_grant_has_a_fixed_code() {
 }
 
 #[tokio::test]
+async fn f14_a_grant_cut_by_the_deadline_is_remembered() {
+    let rig = rig().await;
+    rig.server.hold_grants();
+    let first = {
+        let fcm = Arc::clone(&rig.fcm);
+        tokio::spawn(async move { fcm.send("tok-0", &message()).await })
+    };
+    tokio::time::timeout(HANG_GUARD, rig.server.held_grants_reach(1)).await.expect("the grant is held");
+    rig.clock.advance(Duration::from_secs(10));
+    let delivery = tokio::time::timeout(HANG_GUARD, first).await.expect("the send ends").expect("the task");
+    assert_eq!(delivery, Delivery::Failed("timeout"));
+    // The later devices of the call do not start a grant each: the grant that hangs is remembered.
+    for number in 1..4 {
+        let delivery = tokio::time::timeout(HANG_GUARD, send_to(&rig, &format!("tok-{number}"))).await.expect("the send ends");
+        assert_eq!(delivery, Delivery::Failed("timeout"));
+    }
+    assert_eq!(rig.server.grant_attempts(), 1, "four devices, one grant POST");
+
+    // The twin: after the 60 s of memory the next device tries again and a good grant clears it.
+    rig.server.release_grants();
+    rig.clock.advance(Duration::from_secs(60));
+    assert_eq!(send(&rig).await, Delivery::Sent);
+    assert_eq!(rig.server.grant_attempts(), 2);
+    assert_eq!(send(&rig).await, Delivery::Sent);
+    assert_eq!(rig.server.grant_attempts(), 2);
+}
+
+#[tokio::test]
 async fn f13_a_failed_grant_is_remembered() {
     let rig = rig().await;
     rig.server.fail_grants(Some(401));

@@ -428,6 +428,7 @@ struct FcmShared {
     state: Mutex<FcmState>,
     sends: Recorded<FcmRequest>,
     gate: Gate,
+    grant_gate: Gate,
 }
 
 /// An FCM server over HTTP/1.1 on a loopback address: `POST /token` (the grant; it checks the RS256 JWT with the public
@@ -459,6 +460,7 @@ impl FcmServer {
             }),
             sends: Recorded::new(),
             gate: Gate::new(),
+            grant_gate: Gate::new(),
         });
         let router = Router::new()
             .route("/token", post(fcm_token))
@@ -552,6 +554,21 @@ impl FcmServer {
     pub async fn held_reach(&self, count: usize) {
         self.shared.gate.reach(count).await;
     }
+
+    /// From now on each grant POST waits (after it is counted) before its answer, until `release_grants`.
+    pub fn hold_grants(&self) {
+        self.shared.grant_gate.hold();
+    }
+
+    /// Lets the held grant POSTs (and each later one) answer.
+    pub fn release_grants(&self) {
+        self.shared.grant_gate.release();
+    }
+
+    /// Resolves when `count` grant POSTs have waited at the hold.
+    pub async fn held_grants_reach(&self, count: usize) {
+        self.shared.grant_gate.reach(count).await;
+    }
 }
 
 impl Drop for FcmServer {
@@ -579,8 +596,9 @@ fn grant_is_valid(state: &FcmState, assertion: &str) -> bool {
 
 async fn fcm_token(State(shared): State<Arc<FcmShared>>, body: Bytes) -> Response {
     let form: HashMap<String, String> = url::form_urlencoded::parse(&body).into_owned().collect();
+    lock(&shared.state).grant_attempts += 1;
+    shared.grant_gate.pass().await;
     let mut state = lock(&shared.state);
-    state.grant_attempts += 1;
     if let Some(status) = state.grant_status {
         return fcm_json(status, &json!({"error": "refused"}));
     }

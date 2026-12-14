@@ -116,7 +116,11 @@ async fn a_token_moves_with_a_new_id() {
 #[tokio::test]
 async fn the_21st_device_pushes_out_the_oldest() {
     let auth = TestAuth::start(SettingsPatch::default()).await;
-    let a = auth.make_user("member").await;
+    let (a, b) = (auth.make_user("member").await, auth.make_user("member").await);
+    // The rows of B are older than each row of A: a global "oldest" would take one of them.
+    auth.auth().push_device_register(&b.id, android("other-0"), None).expect("B one");
+    auth.auth().push_device_register(&b.id, android("other-1"), None).expect("B two");
+    auth.clock().advance(SECOND);
     for n in 0..20 {
         auth.auth().push_device_register(&a.id, android(&format!("tok-{n}")), None).expect("register");
         auth.clock().advance(SECOND);
@@ -124,6 +128,7 @@ async fn the_21st_device_pushes_out_the_oldest() {
     assert_eq!(rows_of(&auth, &a.id), 20);
     auth.auth().push_device_register(&a.id, android("tok-20"), None).expect("the 21st");
     assert_eq!(rows_of(&auth, &a.id), 20);
+    assert_eq!(tokens(&auth, &b.id), BTreeSet::from(["other-0".to_string(), "other-1".to_string()]), "the rows of another user stay");
     let kept = tokens(&auth, &a.id);
     assert!(!kept.contains("tok-0"), "the oldest is gone");
     assert!(kept.contains("tok-1") && kept.contains("tok-20"));
@@ -291,6 +296,24 @@ async fn a_deleted_user_loses_the_devices() {
         })
         .expect("delete the user");
     assert_eq!((rows_of(&auth, &a.id), rows_of(&auth, &b.id)), (0, 1));
+}
+
+/// The hand-written `Debug` of the input and the rows holds no token.
+#[tokio::test]
+async fn debug_texts_hold_no_token() {
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    let a = auth.make_user("member").await;
+    let device = ios(&t1(), "production");
+    let shown = format!("{device:?}");
+    assert!(shown.contains("NewPushDevice") && !shown.contains("abab"), "{shown}");
+    let registered = auth.auth().push_device_register(&a.id, device, None).expect("register");
+    let rows = auth.auth().push_targets(PushTargets::Users(std::slice::from_ref(&a.id)), 10).expect("targets");
+    assert_eq!(rows.len(), 1);
+    let shown = format!("{:?}", rows[0]);
+    assert!(shown.contains(&registered.id) && !shown.contains("abab"), "{shown}");
+    let disable = Disable { id: registered.id, token: Zeroizing::new(t1()), reason: "bad_token" };
+    let shown = format!("{disable:?}");
+    assert!(shown.contains("Disable") && !shown.contains("abab"), "{shown}");
 }
 
 /// The operator removes a row of any user; a user removes its own only.
