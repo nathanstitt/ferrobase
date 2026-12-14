@@ -246,6 +246,17 @@ mod tests {
         Egress::new(&EgressSettings { allow, ..EgressSettings::default() }).unwrap()
     }
 
+    /// Part 1e-7, ruling 2: the workspace turns on `reqwest/http2` for push, and the client of fetch offers HTTP/1.1 only
+    /// (no `h2` in the ALPN of its ClientHello).
+    #[tokio::test]
+    async fn the_client_of_fetch_offers_http1_only() {
+        let hello = ferrobase_testlog::hello::HelloListener::start();
+        let client = egress(&[]);
+        // The host is an address, so the resolver is not asked. The listener closes the connection after the hello.
+        assert!(client.client().get(format!("https://127.0.0.1:{}/", hello.port())).send().await.is_err());
+        assert_eq!(hello.alpn(), ["http/1.1"]);
+    }
+
     /// W1: each refused range with one address inside it and one just outside (a public address, or the next range).
     #[test]
     fn egress_allows_public_addresses_and_refuses_each_listed_range() {

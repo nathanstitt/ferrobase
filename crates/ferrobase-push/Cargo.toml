@@ -18,6 +18,7 @@ thiserror.workspace = true
 # The fact test B3 (ES256 and RS256 with the test keys).
 jsonwebtoken.workspace = true
 rsa.workspace = true
+p256.workspace = true
 data-encoding.workspace = true
 ferrobase-push = { path = ".", features = ["test-support"] }
 

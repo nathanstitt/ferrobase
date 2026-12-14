@@ -27,7 +27,7 @@ fn validation(algorithm: Algorithm) -> Validation {
 
 #[test]
 fn b3_es256_and_rs256_with_the_test_keys() {
-    // ES256: the PKCS #8 DER signs; the SEC1 point is the last 65 bytes of the DER (`04 || X || Y`).
+    // ES256: the PKCS #8 DER signs; the SEC1 point (`04 || X || Y`) is the public key of `p256`.
     let ec_der = der_of(P256);
     let mut header = Header::new(Algorithm::ES256);
     header.kid = Some("KEYID12345".to_string());
@@ -35,9 +35,10 @@ fn b3_es256_and_rs256_with_the_test_keys() {
     let second = jsonwebtoken::encode(&header, &claims(), &EncodingKey::from_ec_der(&ec_der)).expect("ES256 signs");
     println!("B3 es256 deterministic (RFC 6979): {}", first == second);
     assert_eq!(first, second, "ES256 with the same input gives the same text");
-    let point = &ec_der[ec_der.len() - 65..];
-    assert_eq!(point[0], 0x04, "the tail of the DER is an uncompressed SEC1 point");
-    let decoded = jsonwebtoken::decode::<Value>(&first, &DecodingKey::from_ec_der(point), &validation(Algorithm::ES256))
+    let secret = p256::SecretKey::from_pkcs8_der(&ec_der).expect("the fixture is PKCS #8 EC P-256");
+    let point = secret.public_key().to_sec1_bytes();
+    assert_eq!(point[0], 0x04, "an uncompressed SEC1 point");
+    let decoded = jsonwebtoken::decode::<Value>(&first, &DecodingKey::from_ec_der(&point), &validation(Algorithm::ES256))
         .expect("ES256 verifies with the SEC1 point");
     assert_eq!(decoded.claims, claims());
     assert_eq!(decoded.header.kid.as_deref(), Some("KEYID12345"));

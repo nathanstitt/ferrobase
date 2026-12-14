@@ -284,3 +284,13 @@ fn g8_a_self_signed_server_is_refused() {
     let got_request = answer.recv_timeout(HANG_GUARD).expect("the server saw the connection");
     assert!(!got_request, "a request came over a connection with a certificate that no root signs");
 }
+
+/// Part 1e-7, ruling 2: the workspace turns on `reqwest/http2` for push, and the transport of Sentry offers HTTP/1.1 only
+/// (no `h2` in the ALPN of its ClientHello).
+#[test]
+fn g11_the_transport_offers_http1_only() {
+    let hello = ferrobase_testlog::hello::HelloListener::start();
+    let delivery = deliver(format!("https://key-g11@127.0.0.1:{}/1", hello.port()), transport(), warn_other);
+    close_guarded(delivery);
+    assert_eq!(hello.alpn(), ["http/1.1"]);
+}

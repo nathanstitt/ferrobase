@@ -70,7 +70,7 @@ fn m3_the_fcm_message_of_an_alert() {
 
 /// The length of the FCM message of a data-only message with `value`.
 fn fcm_len(value: &str) -> usize {
-    PushMessage::new(data_only("k", value)).map_or(0, |message| message.fcm_body("").to_string().len())
+    PushMessage::new(data_only("k", value)).expect("a small message passes").fcm_body("").to_string().len()
 }
 
 #[test]
@@ -179,6 +179,51 @@ fn m5_each_field_rule() {
     for parts in passes {
         PushMessage::new(parts).expect("the limit value passes");
     }
+}
+
+/// Characters that can reorder or hide text on a screen: the embedding, override and isolate controls of the Unicode
+/// bidirectional algorithm, and the line and paragraph separators.
+const SPOOFING: [char; 11] =
+    ['\u{202A}', '\u{202B}', '\u{202C}', '\u{202D}', '\u{202E}', '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}', '\u{2028}', '\u{2029}'];
+
+#[test]
+fn m7_title_and_body_refuse_display_spoofing_characters() {
+    for character in SPOOFING {
+        let text = format!("a{character}b");
+        assert_eq!(PushMessage::new(title(&text)).expect_err("a title"), MessageError::Title, "U+{:04X}", u32::from(character));
+        let body = MessageParts { body: Some(text), ..MessageParts::default() };
+        assert_eq!(PushMessage::new(body).expect_err("a body"), MessageError::Body, "U+{:04X}", u32::from(character));
+    }
+    // The twins: text in other scripts, an emoji, a mark next to the refused range and a new line in a body pass.
+    for text in ["caf\u{e9}", "\u{645}\u{631}\u{62d}\u{628}\u{627}", "\u{1f600}", "a\u{202F}b", "a\u{2065}b", "a\u{200E}b"] {
+        PushMessage::new(title(text)).expect("a title with this text passes");
+        PushMessage::new(MessageParts { body: Some(text.into()), ..MessageParts::default() }).expect("a body with this text passes");
+    }
+    PushMessage::new(MessageParts { body: Some("line 1\nline 2".into()), ..MessageParts::default() }).expect("a body can have a new line");
+}
+
+#[test]
+fn m8_the_debug_of_the_parts_shows_counts_and_presence_only() {
+    let parts = MessageParts {
+        title: Some("mk-m8-title".into()),
+        body: Some("mk-m8-body".into()),
+        data: data(&[("k1", "mk-m8-a"), ("k2", "mk-m8-b")]),
+        badge: Some(7),
+        ..MessageParts::default()
+    };
+    let shown = format!("{parts:?}");
+    for expected in
+        ["title: true", "body: true", "data_pairs: 2", "badge: true", "sound: false", "collapse_key: false", "ttl_seconds: false"]
+    {
+        assert!(shown.contains(expected), "{expected} in {shown}");
+    }
+    assert!(!shown.contains("mk-m8") && !shown.contains("k1") && !shown.contains('7'), "{shown}");
+}
+
+#[test]
+fn m9_a_serialization_fault_is_not_an_empty_message() {
+    assert_ne!(MessageError::Json, MessageError::Empty);
+    assert!(MessageError::Json.to_string().contains("JSON"));
 }
 
 #[test]

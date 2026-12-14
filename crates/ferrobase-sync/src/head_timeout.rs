@@ -12,6 +12,8 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::Sleep;
 
+use crate::http1_only::PrefaceCheck;
+
 /// The limit of the first head on a connection of the server.
 pub const HEAD_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -29,12 +31,18 @@ enum State {
 pub struct HeadTimeoutIo<T> {
     inner: T,
     state: State,
+    /// The server speaks HTTP/1.1 only (part 1e-7, ruling 2): the preface of HTTP/2 cuts the socket.
+    preface: PrefaceCheck,
 }
 
 impl<T> HeadTimeoutIo<T> {
     /// A socket with the limit `limit` from now. It must be made in the tokio runtime.
     pub fn new(inner: T, limit: Duration) -> HeadTimeoutIo<T> {
-        HeadTimeoutIo { inner, state: State::Waiting { limit: Box::pin(tokio::time::sleep(limit)), tail: Vec::new(), started: false } }
+        HeadTimeoutIo {
+            inner,
+            state: State::Waiting { limit: Box::pin(tokio::time::sleep(limit)), tail: Vec::new(), started: false },
+            preface: PrefaceCheck::default(),
+        }
     }
 }
 
@@ -48,6 +56,9 @@ impl<T: AsyncRead + Unpin> AsyncRead for HeadTimeoutIo<T> {
         let this = &mut *self;
         let before = buf.filled().len();
         let read = Pin::new(&mut this.inner).poll_read(context, buf);
+        if let Poll::Ready(Ok(())) = read {
+            this.preface.feed(&buf.filled()[before..])?;
+        }
         let State::Waiting { limit, tail, started } = &mut this.state else { return read };
         match read {
             Poll::Ready(Ok(())) => {

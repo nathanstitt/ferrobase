@@ -76,6 +76,8 @@ tempfile.workspace = true
 tower.workspace = true
 # The log lines of a test (the warning of the capture mailer).
 tracing-subscriber.workspace = true
+# The ALPN protocols that the provider client offers (`tests/http1_only.rs`).
+ferrobase-testlog = { path = "../ferrobase-testlog" }
 
 [lints]
 workspace = true

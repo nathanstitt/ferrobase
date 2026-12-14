@@ -9,6 +9,10 @@
 //! A span keeps its fields in the registry's extensions of the span, behind an `Arc`, and each event holds the `Arc` of
 //! each of its spans. So a field that a span records after the event (`duration_us`, `outcome`) is in the event's span
 //! list, which a capture reads at its end.
+//!
+//! [`hello`] reads the ALPN protocols that a TLS client offers (the tests of the clients that speak HTTP/1.1 only).
+
+pub mod hello;
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;

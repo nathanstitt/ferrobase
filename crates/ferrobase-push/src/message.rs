@@ -38,7 +38,15 @@ pub struct MessageParts {
 
 impl fmt::Debug for MessageParts {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("MessageParts").finish_non_exhaustive()
+        f.debug_struct("MessageParts")
+            .field("title", &self.title.is_some())
+            .field("body", &self.body.is_some())
+            .field("data_pairs", &self.data.len())
+            .field("badge", &self.badge.is_some())
+            .field("sound", &self.sound.is_some())
+            .field("collapse_key", &self.collapse_key.is_some())
+            .field("ttl_seconds", &self.ttl_seconds.is_some())
+            .finish()
     }
 }
 
@@ -49,10 +57,10 @@ pub enum MessageError {
     #[error("the message has no title, body, data or badge")]
     Empty,
     /// The title is refused.
-    #[error("title is at most 256 bytes with no control character")]
+    #[error("title is at most 256 bytes with no control or bidirectional control character")]
     Title,
     /// The body is refused.
-    #[error("body is at most 2048 bytes")]
+    #[error("body is at most 2048 bytes with no bidirectional control character")]
     Body,
     /// There are too many data pairs.
     #[error("data has at most 64 pairs of texts")]
@@ -72,6 +80,9 @@ pub enum MessageError {
     /// The time to live is refused.
     #[error("ttlSeconds is 0 to 2419200")]
     Ttl,
+    /// A payload cannot be written as JSON (it cannot happen for a `serde_json::Value`).
+    #[error("the payload cannot be written as JSON")]
+    Json,
     /// The APNs payload is too large.
     #[error("the APNs payload is {0} bytes; the limit is 4096")]
     ApnsTooLarge(usize),
@@ -98,7 +109,6 @@ pub struct ApnsHeaders {
 pub struct PushMessage {
     parts: MessageParts,
     apns_body: Vec<u8>,
-    fcm_size: usize,
 }
 
 impl fmt::Debug for PushMessage {
@@ -119,15 +129,15 @@ impl PushMessage {
         }
         // Both limits are checked for each call, whatever the platforms of its devices (ruling 10). The size counts
         // the JSON text, so an escaped quote or new line counts for two bytes.
-        let apns_body = serde_json::to_vec(&apns_json(&parts)).map_err(|_| MessageError::Empty)?;
+        let apns_body = serde_json::to_vec(&apns_json(&parts)).map_err(|_| MessageError::Json)?;
         if apns_body.len() > APNS_MAX_BYTES {
             return Err(MessageError::ApnsTooLarge(apns_body.len()));
         }
-        let fcm_size = serde_json::to_vec(&fcm_message(&parts, Some(""))).map_err(|_| MessageError::Empty)?.len();
+        let fcm_size = serde_json::to_vec(&fcm_message(&parts, Some(""))).map_err(|_| MessageError::Json)?.len();
         if fcm_size > FCM_MAX_BYTES {
             return Err(MessageError::FcmTooLarge(fcm_size));
         }
-        Ok(PushMessage { parts, apns_body, fcm_size })
+        Ok(PushMessage { parts, apns_body })
     }
 
     /// No title, body, badge or sound.
@@ -140,12 +150,6 @@ impl PushMessage {
     #[must_use]
     pub fn apns_body(&self) -> &[u8] {
         &self.apns_body
-    }
-
-    /// The bytes of the FCM message with an empty token, as checked by `new`.
-    #[must_use]
-    pub fn fcm_size(&self) -> usize {
-        self.fcm_size
     }
 
     /// The APNs headers at `now_ms` (the clock of the database).
@@ -186,11 +190,11 @@ fn is_background(parts: &MessageParts) -> bool {
 
 fn check_fields(parts: &MessageParts) -> Result<(), MessageError> {
     if let Some(title) = &parts.title
-        && (title.len() > MAX_TITLE_BYTES || title.chars().any(char::is_control))
+        && (title.len() > MAX_TITLE_BYTES || title.chars().any(|c| c.is_control() || reorders_text(c)))
     {
         return Err(MessageError::Title);
     }
-    if parts.body.as_ref().is_some_and(|body| body.len() > MAX_BODY_BYTES) {
+    if parts.body.as_ref().is_some_and(|body| body.len() > MAX_BODY_BYTES || body.chars().any(reorders_text)) {
         return Err(MessageError::Body);
     }
     if parts.data.len() > MAX_DATA_PAIRS {
@@ -212,6 +216,13 @@ fn check_fields(parts: &MessageParts) -> Result<(), MessageError> {
         return Err(MessageError::Ttl);
     }
     Ok(())
+}
+
+/// The embedding, override and isolate controls of the bidirectional algorithm, and the line and paragraph separators:
+/// a text with one can show other text than it holds (a spoofed title on a lock screen). Other text, also of right to
+/// left scripts, is allowed.
+fn reorders_text(c: char) -> bool {
+    matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{2028}' | '\u{2029}')
 }
 
 /// Names that the services or the payload own.
