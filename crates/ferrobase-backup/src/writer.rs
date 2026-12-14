@@ -171,6 +171,10 @@ async fn make_set(
     work: &mut WorkFiles,
 ) -> Result<SetReport, BackupError> {
     check_stop(cancel)?;
+    // Before the hold, the copy and any request: a set of an encrypted target with no key check would name no key.
+    if target.encrypted() && source.key_check.is_none() {
+        return Err(BackupError::NoKey);
+    }
     let set = SetId::new(source.at_ms, source.kind)?;
     // The hold comes before the copy, so no blob that the copy names is swept until the last blob is in the pool.
     let hold = match source.files {

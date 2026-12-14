@@ -71,6 +71,22 @@ pub enum BackupError {
     /// The files store failed. Only the kind is kept.
     #[error("the files store failed: {0:?}")]
     Store(std::io::ErrorKind),
+    /// An S3 request failed. The code is the fixed code of the `S3Error` (`timeout`, `connect`, `status`, `no_credentials`,
+    /// `not_found`, `bad_answer`, `busy`, `client`, `body`); no text of S3 is kept.
+    #[error("the S3 service failed: {code}{}", status_text(*status))]
+    S3 {
+        /// The fixed code.
+        code: &'static str,
+        /// The HTTP status, for the code `status`.
+        status: Option<u16>,
+    },
+    /// An encrypted target needs a backup key, and the set has none.
+    #[error("an encrypted target needs the backup key (FERROBASE_BACKUP_KEY)")]
+    NoKey,
+}
+
+fn status_text(status: Option<u16>) -> String {
+    status.map(|status| format!(" (status {status})")).unwrap_or_default()
 }
 
 impl BackupError {
@@ -98,6 +114,8 @@ impl BackupError {
             BackupError::BlobCorrupt { .. } => "blob_corrupt",
             BackupError::PartFailed { .. } => "part_failed",
             BackupError::Store(_) => "store",
+            BackupError::S3 { .. } => "s3",
+            BackupError::NoKey => "no_key",
         }
     }
 }

@@ -9,9 +9,11 @@ pub mod error;
 pub mod key;
 pub mod manifest;
 pub mod parts;
+pub mod s3_target;
 pub mod sealed;
 pub mod target;
 pub mod writer;
 
 pub use error::BackupError;
 pub use key::{BACKUP_KEY_ENV, BackupKey, KeyError};
+pub use s3_target::S3Target;

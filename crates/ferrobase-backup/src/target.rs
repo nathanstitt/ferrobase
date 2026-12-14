@@ -61,10 +61,19 @@ pub trait Target: Send + Sync + std::fmt::Debug {
     fn pool_put<'a>(&'a self, hash: &'a str, from: &'a Path) -> TargetFuture<'a, ()>;
     /// Reads the pool blob `hash` into the new local file `to` (plain); gives the SHA-256 (hex) and length.
     fn pool_get<'a>(&'a self, hash: &'a str, to: &'a Path, max_bytes: u64) -> TargetFuture<'a, (String, u64)>;
-    /// The pool hashes after `after`, in order, at most 1 000.
+    /// The pool names after `after` (a name that an earlier page gave), in order, at most 1 000. On a local target a pool
+    /// name is the hash; on an encrypted target it is [`Target::pool_name_of`] of the hash, which nobody can turn back
+    /// into the hash, so a caller compares names, never hashes.
     fn pool_page<'a>(&'a self, after: Option<&'a str>) -> TargetFuture<'a, Vec<String>>;
-    /// Deletes the pool blob `hash`.
-    fn pool_delete<'a>(&'a self, hash: &'a str) -> TargetFuture<'a, ()>;
+    /// Deletes the pool object `name`: a name that `pool_page` gave or `pool_name_of` computed (a hash, on a local target).
+    fn pool_delete<'a>(&'a self, name: &'a str) -> TargetFuture<'a, ()>;
+    /// The pool name of the blob `hash` (64 lower-case hex characters): the hash itself, unless the target hides it.
+    ///
+    /// # Errors
+    /// `BadName` for a text that is not a hash.
+    fn pool_name_of(&self, hash: &str) -> Result<String, BackupError> {
+        if is_hash(hash) { Ok(hash.to_string()) } else { Err(BackupError::BadName) }
+    }
     /// A local directory of this target for work files (private; emptied at each open).
     fn work_dir(&self) -> &Path;
 }
