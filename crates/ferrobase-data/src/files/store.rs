@@ -110,7 +110,8 @@ fn prefix_is_valid(text: &str) -> bool {
 /// The place of blobs (spec section 9, ruling 2). Each hash is 64 lower-case hex characters; another text is
 /// `ErrorKind::InvalidInput`.
 pub trait BlobStore: Send + Sync + std::fmt::Debug {
-    /// Stores the temp file as the blob of `hash`; when the blob exists, the temp file goes. The temp file goes in each case.
+    /// Stores the temp file as the blob of `hash`. The local store keeps a blob that exists; the S3 store always sends the
+    /// bytes (a DELETE that timed out can still be done later). The temp file goes in each case.
     fn put<'a>(&'a self, hash: &'a str, temp: TempBlob) -> StoreFuture<'a, ()>;
     /// The bytes of the blob, or one range of them. A missing blob is `ErrorKind::NotFound`.
     fn open<'a>(&'a self, hash: &'a str, range: Option<ByteRange>) -> StoreFuture<'a, BlobStream>;

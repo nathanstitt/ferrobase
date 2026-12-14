@@ -217,14 +217,17 @@ async fn a_hash_that_is_not_a_hash_sends_nothing() {
     assert_eq!(scene.tmp_entries(), 0, "the temp file goes on this path too");
 }
 
+/// A put always sends the bytes: an object that exists now can still go by a DELETE of the sweep that timed out and
+/// that the service does later, so "it exists" is no reason to skip the PUT.
 #[tokio::test]
-async fn an_existing_blob_is_not_sent_again() {
+async fn an_existing_blob_is_sent_again() {
     let scene = scene().await;
     guard(scene.store.put(HELLO, scene.temp(b"hello world").await)).await.expect("first put");
     let (heads, puts) = (scene.server.count("HEAD"), scene.server.count("PUT"));
     guard(scene.store.put(HELLO, scene.temp(b"hello world").await)).await.expect("second put");
-    assert_eq!(scene.server.count("HEAD"), heads + 1);
-    assert_eq!(scene.server.count("PUT"), puts, "the bytes were sent again");
+    assert_eq!(scene.server.count("PUT"), puts + 1, "the bytes were not sent again");
+    assert_eq!(scene.server.count("HEAD"), heads, "a put sends no HEAD");
+    assert_eq!(scene.server.object(&scene.object_key(HELLO)), Some(Bytes::from_static(b"hello world")));
     assert_eq!(scene.tmp_entries(), 0);
 }
 

@@ -493,11 +493,8 @@ impl Inner {
         let key = self.key_of(hash)?;
         let path = temp.path().ok_or_else(|| Error::other("the temp file is gone"))?;
         let size = tokio::fs::metadata(path).await?.len();
-        if self.head(&key).await.map_err(S3Error::into_io)? == Some(size) {
-            // Content-addressed: an object of the same size is the same bytes. Another size is a foreign or damaged
-            // object, and is replaced.
-            return Ok(());
-        }
+        // Always a PUT, also when the object exists: a DELETE of the sweep that timed out can still be done by the
+        // service later, so an object that exists now proves nothing about the row that this put will name.
         let stored = if size <= PART_BYTES {
             self.put_one(&key, path.to_path_buf(), size).await
         } else {
