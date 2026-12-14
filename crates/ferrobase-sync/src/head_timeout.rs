@@ -140,6 +140,67 @@ pub(crate) fn nodelay(tcp: TcpListener) -> TapIo<TcpListener, fn(&mut TcpStream)
     tcp.tap_io(no_delay as fn(&mut TcpStream))
 }
 
+/// A listener over in-memory connections, each with the limit of the first head (feature `test-support`). A test that
+/// runs on tokio's paused clock must use it, not a socket: the paused clock moves when every task waits, and a task that
+/// waits for the kernel to deliver a socket's bytes looks the same, so the clock can pass the limit before the server has
+/// read the bytes. An in-memory connection has no kernel step: its wake-ups are tasks of the test.
+#[cfg(feature = "test-support")]
+pub mod memory {
+    use std::io;
+    use std::net::SocketAddr;
+
+    use axum::serve::Listener;
+    use tokio::io::DuplexStream;
+    use tokio::sync::mpsc;
+
+    use super::{HEAD_TIMEOUT, HeadTimeoutIo};
+
+    /// Makes the client ends of the connections of a [`MemoryListener`].
+    #[derive(Clone)]
+    pub struct MemoryConnector {
+        sender: mpsc::UnboundedSender<HeadTimeoutIo<DuplexStream>>,
+    }
+
+    impl MemoryConnector {
+        /// A new connection: the client end is returned, the server end goes to the listener.
+        #[must_use]
+        pub fn connect(&self) -> DuplexStream {
+            let (client, server) = tokio::io::duplex(64 * 1024);
+            // A listener that was dropped has nothing to serve: the client end then reads the end of the stream.
+            let _ = self.sender.send(HeadTimeoutIo::new(server, HEAD_TIMEOUT));
+            client
+        }
+    }
+
+    /// The listener of the in-memory connections.
+    pub struct MemoryListener {
+        connections: mpsc::UnboundedReceiver<HeadTimeoutIo<DuplexStream>>,
+    }
+
+    /// A listener with the connector that feeds it.
+    #[must_use]
+    pub fn listener() -> (MemoryConnector, MemoryListener) {
+        let (sender, connections) = mpsc::unbounded_channel();
+        (MemoryConnector { sender }, MemoryListener { connections })
+    }
+
+    impl Listener for MemoryListener {
+        type Io = HeadTimeoutIo<DuplexStream>;
+        type Addr = SocketAddr;
+
+        async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+            match self.connections.recv().await {
+                Some(io) => (io, SocketAddr::from(([127, 0, 0, 1], 0))),
+                None => std::future::pending().await,
+            }
+        }
+
+        fn local_addr(&self) -> io::Result<Self::Addr> {
+            Ok(SocketAddr::from(([127, 0, 0, 1], 0)))
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::io::ErrorKind;
