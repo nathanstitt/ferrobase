@@ -6,6 +6,9 @@ use rusty_s3::{Bucket, UrlStyle};
 /// The longest prefix, in bytes (ruling 3).
 const PREFIX_MAX_BYTES: usize = 256;
 
+/// The longest object name, in bytes.
+const NAME_MAX_BYTES: usize = 512;
+
 /// The S3 keys of a deployment, checked (rulings 3, 6, 20). `Debug`: endpoint, region, bucket, prefix only.
 #[derive(Clone, PartialEq, Eq)]
 pub struct S3Config {
@@ -214,7 +217,58 @@ fn access_key_id_is_valid(key: &str) -> bool {
         && key.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'+' | b'=' | b'/' | b'.' | b'-'))
 }
 
+/// A checked object name below the prefix: 1 to 512 bytes, segments of `[A-Za-z0-9._-]` (not `.` or `..`) joined by `/`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ObjectName(String);
+
+impl ObjectName {
+    /// The name, or `None` when it breaks the rule.
+    #[must_use]
+    pub fn new(name: &str) -> Option<ObjectName> {
+        let segment_is_valid = |segment: &str| {
+            !segment.is_empty()
+                && segment != "."
+                && segment != ".."
+                && segment.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+        };
+        let valid = (1..=NAME_MAX_BYTES).contains(&name.len()) && name.split('/').all(segment_is_valid);
+        valid.then(|| ObjectName(name.to_string()))
+    }
+
+    /// The text of the name.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
 impl S3Config {
+    /// The object key of a name: `<prefix>/<name>` (or `<name>` with no prefix).
+    #[must_use]
+    pub fn named_key(&self, name: &ObjectName) -> String {
+        let separator = if self.prefix.is_empty() { "" } else { "/" };
+        format!("{}{separator}{}", self.prefix, name.as_str())
+    }
+
+    /// The key prefix of a list below `under`: `under` is empty or a checked name with a `/` at its end. The prefix of
+    /// the deployment ends with a `/` here, so `bk` does not match `bk2/x`. `None` for an `under` that breaks the rule.
+    #[must_use]
+    pub(crate) fn list_prefix(&self, under: &str) -> Option<String> {
+        if !under.is_empty() && !under.strip_suffix('/').is_some_and(|inner| ObjectName::new(inner).is_some()) {
+            return None;
+        }
+        let separator = if self.prefix.is_empty() { "" } else { "/" };
+        Some(format!("{}{separator}{under}", self.prefix))
+    }
+
+    /// The name of a listed key relative to the prefix of the deployment, or `None` for a key that is not below the
+    /// prefix or whose rest is not a checked name.
+    #[must_use]
+    pub(crate) fn name_of_key(&self, key: &str) -> Option<ObjectName> {
+        let rest = if self.prefix.is_empty() { key } else { key.strip_prefix(self.prefix.as_str())?.strip_prefix('/')? };
+        ObjectName::new(rest)
+    }
+
     /// The object key of `hash` under the checked prefix (ruling 3); `None` for a text that is not a hash.
     #[must_use]
     pub fn object_key(&self, hash: &str) -> Option<String> {

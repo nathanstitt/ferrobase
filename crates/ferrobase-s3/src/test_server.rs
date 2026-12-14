@@ -107,6 +107,7 @@ struct Book {
     failing_part: Option<(u16, u16)>,
     stall_bytes: Option<usize>,
     ignore_range: bool,
+    list_extra: Option<String>,
 }
 
 impl Book {
@@ -271,6 +272,11 @@ impl S3Server {
         self.shared.state().ignore_range = true;
     }
 
+    /// The next list answers with one more `Contents` for `key` (a service that gives a key it should not).
+    pub fn answer_list_with_key(&self, key: &str) {
+        self.shared.state().list_extra = Some(key.to_string());
+    }
+
     /// The query text of the last request (the test reads the credential and the signature on the wire).
     #[must_use]
     pub fn last_query(&self) -> Option<String> {
@@ -309,6 +315,8 @@ impl http_body::Body for Stalled {
 /// What the request is, after the split of its URL.
 struct Call {
     method: Method,
+    /// The name of the request for `Seen`, the holds and the failures: the method, or `LIST` for a ListObjectsV2.
+    label: String,
     host: String,
     path: String,
     raw_query: String,
@@ -324,7 +332,7 @@ async fn handle(State(shared): State<Arc<Shared>>, request: Request) -> Response
     let raw_query = parts.uri.query().unwrap_or("").to_string();
     let host = parts.headers.get(header::HOST).and_then(|value| value.to_str().ok()).unwrap_or("").to_string();
     let (right_bucket, key) = split_path(&shared.bucket, &path);
-    let query = raw_query
+    let query: Vec<(String, String)> = raw_query
         .split('&')
         .filter(|pair| !pair.is_empty())
         .map(|pair| {
@@ -332,12 +340,17 @@ async fn handle(State(shared): State<Arc<Shared>>, request: Request) -> Response
             (decode(name), decode(value))
         })
         .collect();
-    let call = Call { method: parts.method, host, path, raw_query, key, right_bucket, query, headers: parts.headers };
+    let is_list = parts.method == Method::GET
+        && right_bucket
+        && key.is_empty()
+        && query.iter().any(|(name, value)| name == "list-type" && value == "2");
+    let label = if is_list { "LIST".to_string() } else { parts.method.as_str().to_string() };
+    let call = Call { method: parts.method, label, host, path, raw_query, key, right_bucket, query, headers: parts.headers };
 
     let index = {
         let mut state = shared.state();
         state.seen.push(Seen {
-            method: call.method.as_str().to_string(),
+            method: call.label.clone(),
             key: if call.right_bucket { call.key.clone() } else { String::new() },
             query: call.query.iter().map(|(name, _)| name.clone()).collect(),
             status: 0,
@@ -382,7 +395,7 @@ async fn answer(shared: &Shared, call: &Call, body: Body) -> Response {
         state
             .holds
             .iter()
-            .find(|hold| hold.method == call.method.as_str() && !hold.released.load(Ordering::SeqCst) && !hold.taken.load(Ordering::SeqCst))
+            .find(|hold| hold.method == call.label && !hold.released.load(Ordering::SeqCst) && !hold.taken.load(Ordering::SeqCst))
             .map(|hold| {
                 hold.taken.store(true, Ordering::SeqCst);
                 Arc::clone(hold)
@@ -393,7 +406,7 @@ async fn answer(shared: &Shared, call: &Call, body: Body) -> Response {
         hold.release.notified().await;
     }
 
-    if let Some(failed) = take_failure(shared, call.method.as_str()) {
+    if let Some(failed) = take_failure(shared, &call.label) {
         return failed;
     }
 
@@ -433,6 +446,7 @@ fn dispatch(shared: &Shared, call: &Call, body: Bytes) -> Response {
     if call.key.is_empty() {
         return match call.method {
             Method::HEAD => empty(StatusCode::OK),
+            Method::GET if call.label == "LIST" => list_objects(shared, call),
             _ => error_xml(StatusCode::METHOD_NOT_ALLOWED, "MethodNotAllowed", "The method is not allowed on the bucket"),
         };
     }
@@ -457,6 +471,46 @@ fn dispatch(shared: &Shared, call: &Call, body: Bytes) -> Response {
         Method::GET | Method::HEAD => get_object(shared, call),
         _ => error_xml(StatusCode::METHOD_NOT_ALLOWED, "MethodNotAllowed", "The method is not allowed"),
     }
+}
+
+/// ListObjectsV2 (path style): the keys in byte order that start with `prefix`, after `start-after` and after the
+/// `continuation-token` (the last key of the page before), at most `max-keys` (1 000 by default). No `EncodingType`, so
+/// a key comes back as it was put. A test can add one `Contents` with `answer_list_with_key`.
+fn list_objects(shared: &Shared, call: &Call) -> Response {
+    let value = |name: &str| call.query.iter().find(|(found, _)| found == name).map(|(_, value)| value.as_str());
+    let prefix = value("prefix").unwrap_or("");
+    let max: usize = value("max-keys").and_then(|text| text.parse().ok()).unwrap_or(1000).min(1000);
+    let after = [value("start-after"), value("continuation-token")].into_iter().flatten().max().unwrap_or("").to_string();
+    let (mut listed, more, extra) = {
+        let mut state = shared.state();
+        let mut matching = state.objects.iter().filter(|(key, _)| key.starts_with(prefix) && key.as_str() > after.as_str());
+        let listed: Vec<(String, usize, String)> =
+            matching.by_ref().take(max).map(|(key, bytes)| (key.clone(), bytes.len(), etag_of(bytes))).collect();
+        let more = matching.next().is_some();
+        (listed, more, state.list_extra.take())
+    };
+    let token = listed.last().map(|(key, _, _)| key.clone());
+    if let Some(extra) = extra {
+        listed.push((extra, 1, etag_of(b"x")));
+    }
+    let mut body = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><ListBucketResult xmlns=\"{XML_NAMESPACE}\"><Name>{}</Name><Prefix>{}</Prefix><KeyCount>{}</KeyCount><MaxKeys>{max}</MaxKeys><IsTruncated>{more}</IsTruncated>",
+        xml_escape(&shared.bucket),
+        xml_escape(prefix),
+        listed.len(),
+    );
+    for (key, size, etag) in &listed {
+        body.push_str(&format!(
+            "<Contents><Key>{}</Key><LastModified>2026-12-14T00:00:00.000Z</LastModified><ETag>{}</ETag><Size>{size}</Size><StorageClass>STANDARD</StorageClass></Contents>",
+            xml_escape(key),
+            xml_escape(etag),
+        ));
+    }
+    if let (true, Some(token)) = (more, token) {
+        body.push_str(&format!("<NextContinuationToken>{}</NextContinuationToken>", xml_escape(&token)));
+    }
+    body.push_str("</ListBucketResult>");
+    xml(StatusCode::OK, body)
 }
 
 fn put_object(shared: &Shared, key: &str, body: Bytes) -> Response {
