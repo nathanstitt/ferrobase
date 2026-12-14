@@ -99,14 +99,16 @@ pub enum BackupError {
     /// A restore of another set, or with another `--replace` flag, was cut in the middle of its switch: only the same
     /// restore may run again, to finish it.
     #[error(
-        "a restore of the set {set} was cut in the middle of its switch: run the same restore again (`ferrobase backup restore {set} --data <dir>{}`)",
-        if *replace { " --replace" } else { "" }
+        "a restore of the set {set} was cut in the middle of its switch: run the same restore again (`{}`)",
+        ferrobase_data::restore_marker::rerun_command(set, *replace, *pre_migration)
     )]
     CutRestore {
         /// The set of the marker.
         set: String,
         /// Whether the cut restore had `--replace`.
         replace: bool,
+        /// Whether the cut restore had `--from pre-migration`.
+        pre_migration: bool,
     },
     /// A task of the backup stopped on a fault of its own (a panic). The cause is in the log of the panic.
     #[error("a backup task stopped on an internal fault")]

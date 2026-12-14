@@ -219,7 +219,7 @@ fn cli_refuses_a_data_directory_with_a_cut_restore() {
     let data = tempfile::tempdir().expect("data");
     let set = "20251214T030000Z-manual-00000000";
     std::fs::create_dir_all(data.path().join("restore")).expect("the restore directory");
-    std::fs::write(data.path().join(RESTORE_MARKER), CutRestore::render(set, true)).expect("the marker");
+    std::fs::write(data.path().join(RESTORE_MARKER), CutRestore::render(set, true, false)).expect("the marker");
     let output = auth(
         data.path(),
         &["create-user", "--email", "alice@example.test", "--role", "member", "--password-stdin", "--json"],

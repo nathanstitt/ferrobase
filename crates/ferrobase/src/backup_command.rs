@@ -3,8 +3,9 @@
 //! - `now` goes through the control socket when a server runs on `--data`; else it takes the lock of the data directory
 //!   and makes the set itself. The direct path opens the database with the writer path (`open_direct`, the same open as
 //!   every auth command), so the WAL and its shared-memory file exist while the copy reads the source. Never both paths.
-//! - `list` reads a target and changes nothing: it makes no directory, no lock and no owner record (`claim_owner` is never
-//!   called). With a server it asks the server; without one it reads the target with the read-only forms.
+//! - `list` reads the target itself and changes nothing: it makes no directory, no lock and no owner record (`claim_owner`
+//!   is never called). It never asks a server, so it works while a set runs, shows a damaged set, and reads the target of
+//!   `--config`.
 //! - `restore` runs only with no server. The backup key and the S3 secret come from the env or `.env` only.
 //! - `new-key` prints a key once and writes it nowhere.
 //!
@@ -16,6 +17,7 @@ use std::sync::Arc;
 use anyhow::anyhow;
 use ferrobase_auth::control::{self, Reach};
 use ferrobase_auth::secrets::{KeyFit, key_fits};
+use ferrobase_backup::copy::database_id_of_file;
 use ferrobase_backup::manifest::{Kind, SetId};
 use ferrobase_backup::restore::{KEY_LOSS_WARNING, OLD_TARGET_NOTICE};
 use ferrobase_backup::target::{LocalTarget, Target};
@@ -162,6 +164,15 @@ fn storage(error: &anyhow::Error) -> Failed {
     failure("storage", &format!("{error:#}"))
 }
 
+/// The failure of `BackupService::open` (a directory that cannot be used, a bucket that refuses the probe): a storage fault,
+/// with the code of a backup error when the cause is one.
+fn open_failure(error: &anyhow::Error) -> Failed {
+    match error.downcast_ref::<BackupError>() {
+        Some(cause) => backup_failure(cause),
+        None => storage(error),
+    }
+}
+
 /// `now`: the socket, or the direct path under the lock. The lock goes last.
 async fn now(given: &Given, public_url: Option<String>, app: Option<PathBuf>) -> Result<Done, Failed> {
     secure_data(&given.data)?;
@@ -234,7 +245,7 @@ async fn now_direct(given: &Given, public_url: Option<String>, app: Option<PathB
         })
         .await
         .map_err(|_| failure("storage", "the backup could not be started"))?
-        .map_err(|error| refused(&error))?
+        .map_err(|error| open_failure(&error))?
     };
     let made = service.run_now(Kind::Manual).await;
     // The service, its files and the database close before the caller lets go of the lock.
@@ -260,13 +271,28 @@ fn open_files(
 
 /// The layers of `given`, checked, and the backup settings. Reads the files and the env only: no lock, no database.
 fn load_settings(given: &Given) -> Result<(Layers, BackupSettings), Failed> {
+    let (registry, layers) = load_layers(given)?;
+    serve_settings::check(&layers, &registry).map_err(|error| refused(&error))?;
+    let settings = BackupSettings::resolve(&layers, &registry, &given.data).map_err(|error| refused(&error))?;
+    Ok((layers, settings))
+}
+
+/// The layers of `given` (the files and the env), with no check of any setting.
+fn load_layers(given: &Given) -> Result<(Registry, Layers), Failed> {
     let registry = serve_settings::registry().map_err(|error| failure("storage", &error.message))?;
     let start =
         AuthStart { flags: Vec::new(), set: Vec::new(), env_file: given.env_file.clone(), config: given.config.clone(), no_config: false };
     let layers = serve_settings::layers(&given.data, None, None, &start).map_err(|error| refused(&error))?;
-    serve_settings::check(&layers, &registry).map_err(|error| refused(&error))?;
-    let settings = BackupSettings::resolve(&layers, &registry, &given.data).map_err(|error| refused(&error))?;
-    Ok((layers, settings))
+    Ok((registry, layers))
+}
+
+/// The env and the backup settings that a command needs for the place `from`. The sets before a migration are plain files
+/// in the data directory: no backup setting is read, so a bad one cannot block the way back from a failed migration.
+fn settings_for(given: &Given, from: SetPlace) -> Result<(EnvValues, BackupSettings), Failed> {
+    match from {
+        SetPlace::Target => load_settings(given).map(|(layers, settings)| (layers.env, settings)),
+        SetPlace::PreMigration => load_layers(given).map(|(_, layers)| (layers.env, BackupSettings::default())),
+    }
 }
 
 /// A target for reading, and the key that reads it. The S3 spool is a private directory outside the data directory.
@@ -324,47 +350,23 @@ fn open_reading(place: SetPlace, settings: &BackupSettings, env: &EnvValues, dat
 /// The id of the database of `data` (16 lower-case hex characters), read with a connection that changes nothing and
 /// makes no file. `None` when the directory has no database.
 fn database_id_of(data: &Path) -> Result<Option<String>, Failed> {
-    let file = database_file(&data.join("db"));
+    // The operator may reach the data directory through a link (a temp directory is one on macOS), and SQLite's no-follow
+    // open refuses a link in any directory of the path. The directory is resolved here; a link at `db` or at the file is
+    // still refused.
+    let Ok(real) = std::fs::canonicalize(data) else { return Ok(None) };
+    let file = database_file(&real.join("db"));
     if std::fs::symlink_metadata(&file).is_err() {
         return Ok(None);
     }
-    let unread = || failure("storage", "the id of the database of the data directory cannot be read");
-    let connection = ferrobase_data::connection::open_unchanged(&file, false).map_err(|_| unread())?;
-    let id: i64 = connection.query_row("SELECT value FROM _meta WHERE key = 'database_id'", [], |row| row.get(0)).map_err(|_| unread())?;
-    Ok(Some(format!("{:016x}", u64::from_le_bytes(id.to_le_bytes()))))
+    database_id_of_file(&file).map(Some).map_err(|error| backup_failure(&error))
 }
 
-/// `list`: the server when one runs (the sets of its own target), else the target itself, read-only.
+/// `list`: the target itself, through the read-only view, whether or not a server runs. The server's own list refuses
+/// while a set runs, holds back a damaged set, and knows no `--config`.
 async fn list(given: &Given, from: SetPlace) -> Result<Done, Failed> {
-    let sets = match from {
-        SetPlace::Target => match control::reach_socket(&given.data) {
-            Ok(Some(stream)) => sets_from_server(stream).await?,
-            Ok(None) => list_direct(given, from).await?,
-            Err(error) => return Err(failure(error.code, &error.message)),
-        },
-        SetPlace::PreMigration => list_direct(given, from).await?,
-    };
+    let sets = list_direct(given, from).await?;
     let text: String = sets.iter().map(list_line).collect();
     Ok(Done { document: json!({"sets": sets}), text, notes: String::new(), json_notes: String::new() })
-}
-
-async fn sets_from_server(stream: std::os::unix::net::UnixStream) -> Result<Vec<Value>, Failed> {
-    let request = json!({"v": control::VERSION, "op": "backup.list", "args": {}});
-    let answer = control::call(stream, &request).await.map_err(|error| failure(error.code, &error.message))?;
-    let result = result_of(answer)?;
-    // The server lists the sets that check, and each of them is sound.
-    Ok(result["sets"]
-        .as_array()
-        .map(|sets| {
-            sets.iter()
-                .map(|set| {
-                    let mut set = set.clone();
-                    set["status"] = json!("ok");
-                    set
-                })
-                .collect()
-        })
-        .unwrap_or_default())
 }
 
 async fn list_direct(given: &Given, from: SetPlace) -> Result<Vec<Value>, Failed> {
@@ -457,9 +459,9 @@ async fn restore_locked(given: &Given, set: &str, from: SetPlace, replace: bool)
         return Err(failure("invalid_request", "the set argument is a name that is not a set id; `ferrobase backup list` shows the ids"));
     };
     let data = given.data.clone();
-    let (layers, settings) = load_settings(given)?;
+    let (env, settings) = settings_for(given, from)?;
     let reading = {
-        let (env, data) = (layers.env.clone(), data.clone());
+        let (env, data) = (env.clone(), data.clone());
         tokio::task::spawn_blocking(move || open_reading(from, &settings, &env, &data))
             .await
             .map_err(|_| failure("internal", "a backup task stopped on an internal fault"))??
@@ -472,12 +474,15 @@ async fn restore_locked(given: &Given, set: &str, from: SetPlace, replace: bool)
     if replace {
         notes.push_str(&format!("the old database goes to {}/replaced/\n", data.display()));
     }
+    // Before the work, so that an operator sees what the restore does while it runs (a large set takes long).
+    eprint!("{notes}");
     let parts = backup_parts();
     let report = restore(RestoreArgs {
         target: reading.target.as_ref(),
         set,
         data: &data,
         replace,
+        pre_migration: from == SetPlace::PreMigration,
         key: reading.key.as_deref(),
         parts: &parts,
         at_ms: SystemClock.now_ms(),
@@ -487,13 +492,28 @@ async fn restore_locked(given: &Given, set: &str, from: SetPlace, replace: bool)
     drop(reading);
 
     let fit = {
-        let (data, env) = (data.clone(), layers.env.clone());
-        tokio::task::spawn_blocking(move || key_fits(&data, &env, &database_file(&data.join("db"))))
-            .await
-            .ok()
-            .and_then(Result::ok)
-            // The restore is done; a key that cannot be checked gets the warning, which is the safe word.
-            .unwrap_or(KeyFit::OtherKey)
+        let data = data.clone();
+        match tokio::task::spawn_blocking(move || key_fits(&data, &env, &database_file(&data.join("db")))).await {
+            Ok(Ok(fit)) => fit,
+            // The restore is done; a key that cannot be checked gets the warning, which is the safe word. The kind of the
+            // fault is logged (it holds no key byte).
+            Ok(Err(error)) => {
+                tracing::warn!(
+                    event = "backup_restore_key_check",
+                    code = error.code,
+                    "backup_restore_key_check: the master key could not be checked"
+                );
+                KeyFit::OtherKey
+            }
+            Err(_) => {
+                tracing::warn!(
+                    event = "backup_restore_key_check",
+                    code = "internal",
+                    "backup_restore_key_check: the master key check stopped"
+                );
+                KeyFit::OtherKey
+            }
+        }
     };
     let (word, key_text) = key_words(fit);
     let replaced = report.replaced.as_ref().map(|path| path.display().to_string());
@@ -523,7 +543,8 @@ async fn restore_locked(given: &Given, set: &str, from: SetPlace, replace: bool)
         }
     }
     let json_notes = text_after_first_line(&text);
-    Ok(Done { document, text, notes, json_notes })
+    // The notice went to stderr before the work, so `notes` is empty here.
+    Ok(Done { document, text, notes: String::new(), json_notes })
 }
 
 /// The text without its first line (the first line is the result, which `--json` gives as a document).

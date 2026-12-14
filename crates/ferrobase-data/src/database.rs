@@ -903,14 +903,16 @@ pub enum OpenError {
     /// A restore was cut in the middle of its switch (the marker of [`crate::restore_marker`]): the database may be
     /// missing or old, and an open would make an empty one.
     #[error(
-        "a restore of the set {set} was cut in the middle of its switch, so the database may be missing or old: run `ferrobase backup restore {set} --data <dir>{}` again to finish it (the marker is <data>/restore/switching)",
-        if *replace { " --replace" } else { "" }
+        "a restore of the set {set} was cut in the middle of its switch, so the database may be missing or old: run `{}` again to finish it (the marker is <data>/restore/switching)",
+        crate::restore_marker::rerun_command(set, *replace, *pre_migration)
     )]
     RestoreCut {
         /// The set that the cut restore was putting in place.
         set: String,
         /// Whether the cut restore had `--replace`.
         replace: bool,
+        /// Whether the cut restore had `--from pre-migration`.
+        pre_migration: bool,
     },
     /// The OS gave no random bytes for the database id.
     #[error("cannot make a database id")]
@@ -4676,7 +4678,9 @@ fn refuse_cut_restore(dir: &Path) -> Result<(), OpenError> {
         return Ok(());
     };
     match crate::restore_marker::cut_restore(data) {
-        Some(crate::restore_marker::CutRestore { set, replace }) => Err(OpenError::RestoreCut { set, replace }),
+        Some(crate::restore_marker::CutRestore { set, replace, pre_migration }) => {
+            Err(OpenError::RestoreCut { set, replace, pre_migration })
+        }
         None => Ok(()),
     }
 }

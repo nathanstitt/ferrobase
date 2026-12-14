@@ -243,7 +243,8 @@ impl World {
         replace: bool,
     ) -> Result<RestoreReport, BackupError> {
         let parts = probe_parts();
-        let args = RestoreArgs { target, set: self.set.clone(), data, replace, key, parts: &parts, at_ms: RESTORE_MS };
+        let args =
+            RestoreArgs { target, set: self.set.clone(), data, replace, pre_migration: false, key, parts: &parts, at_ms: RESTORE_MS };
         guard(restore(args)).await
     }
 
@@ -253,8 +254,16 @@ impl World {
 
     async fn restore_hooked(&self, data: &Path, replace: bool, hooks: Option<Arc<dyn SwitchHooks>>) -> Result<RestoreReport, BackupError> {
         let parts = probe_parts();
-        let args =
-            RestoreArgs { target: self.target(), set: self.set.clone(), data, replace, key: self.key(), parts: &parts, at_ms: RESTORE_MS };
+        let args = RestoreArgs {
+            target: self.target(),
+            set: self.set.clone(),
+            data,
+            replace,
+            pre_migration: false,
+            key: self.key(),
+            parts: &parts,
+            at_ms: RESTORE_MS,
+        };
         guard(restore_with_hooks(args, hooks)).await
     }
 
@@ -865,7 +874,7 @@ async fn a_cut_switch_leaves_a_marker_and_a_rerun_finishes_it() {
     let marker = data.join(SWITCH_MARKER);
     let meta = std::fs::symlink_metadata(&marker).expect("the marker stays");
     assert_eq!(meta.permissions().mode() & 0o777, 0o600);
-    assert_eq!(std::fs::read_to_string(&marker).unwrap(), format!("{}\nreplace=true\n", world.set.as_str()));
+    assert_eq!(std::fs::read_to_string(&marker).unwrap(), format!("{}\nreplace=true\nfrom=target\n", world.set.as_str()));
     assert!(!data.join("db").exists(), "the crash left no database: the marker is what stops a start");
 
     let report = world.restore_to(&data, true).await.unwrap();
@@ -875,6 +884,25 @@ async fn a_cut_switch_leaves_a_marker_and_a_rerun_finishes_it() {
     assert_eq!(rows, 3);
     assert_eq!(report.blobs, 3);
     assert_eq!(std::fs::read(data.join("probe/store.bin")).unwrap(), b"probe-bytes");
+}
+
+/// C2, at each step: a rerun of a cut switch finishes it, also when every rename is done and only the marker is left.
+#[tokio::test]
+async fn a_rerun_finishes_a_switch_cut_at_each_step() {
+    let world = World::local(&UPLOADS, false).await;
+    for step in 1..=5 {
+        let data = old_deployment(&world, &format!("data-c2-step-{step}"));
+        world.restore_hooked(&data, true, fault_at(step, SwitchFault::Crash)).await.unwrap_err();
+        assert!(data.join(SWITCH_MARKER).exists(), "step {step}");
+        let report = world.restore_to(&data, true).await.unwrap();
+        assert!(!data.join(SWITCH_MARKER).exists(), "step {step}: the rerun removes the marker");
+        assert!(!data.join("restore").exists(), "step {step}");
+        assert_eq!(std::fs::read(data.join("probe/store.bin")).unwrap(), b"probe-bytes", "step {step}");
+        assert_eq!(report.old_database_id, world.origin.old_id, "step {step}");
+        let rows: i64 = open_restored(&data).query_row("SELECT count(*) FROM _files", [], |row| row.get(0)).unwrap();
+        assert_eq!(rows, 3, "step {step}");
+        assert!(!data.join("backups").exists(), "step {step}: the old backups went aside");
+    }
 }
 
 /// N3: a rerun of a cut restore must give the same set and the same `--replace` flag; else it refuses, names the set of
@@ -888,7 +916,9 @@ async fn a_rerun_must_match_the_cut_restore() {
 
     let error = world.restore_to(&data, false).await.unwrap_err();
     match &error {
-        BackupError::CutRestore { set, replace } => assert_eq!((set.as_str(), *replace), (world.set.as_str(), true)),
+        BackupError::CutRestore { set, replace, pre_migration } => {
+            assert_eq!((set.as_str(), *replace, *pre_migration), (world.set.as_str(), true, false));
+        }
         other => panic!("another flag: {other:?}"),
     }
     assert!(error.to_string().contains(world.set.as_str()) && error.to_string().contains("--replace"), "{error}");
@@ -905,6 +935,50 @@ async fn a_rerun_must_match_the_cut_restore() {
     world.restore_to(&data, true).await.unwrap();
     assert!(!data.join(SWITCH_MARKER).exists());
     assert!(!data.join("backups").exists(), "the old backups went aside");
+}
+
+fn restore_args<'a>(target: &'a dyn Target, set: &SetId, data: &'a Path, parts: &'a BackupParts, pre_migration: bool) -> RestoreArgs<'a> {
+    RestoreArgs { target, set: set.clone(), data, replace: true, pre_migration, key: None, parts, at_ms: RESTORE_MS }
+}
+
+/// A cut restore of a source that lies inside `<data>/backups` (`--from pre-migration`): step 2 of the switch moves the
+/// source aside. The rerun finishes from the staged copy, with no read of the target (here an empty read-only view of the
+/// place where the source was), and removes the marker.
+#[tokio::test]
+async fn a_cut_restore_from_inside_backups_finishes_from_its_stage() {
+    let origin = Origin::new(&UPLOADS).await;
+    let data = origin.dir.path().join("data-pre");
+    private_subdir(&data.join("db"));
+    let old = ferrobase_data::connection::open(data.join("db/data.sqlite")).unwrap();
+    old.execute_batch("CREATE TABLE marker (v TEXT); INSERT INTO marker VALUES ('mk-old')").unwrap();
+    drop(old);
+    private_subdir(&data.join("probe"));
+    std::fs::write(data.join("probe/store.bin"), b"old-part").unwrap();
+    let root = data.join("backups/pre-migration");
+    private_subdir(&data.join("backups"));
+    private_subdir(&root);
+    let target = LocalTarget::open(&root).unwrap();
+    let parts = probe_parts();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let report = write_set(&target, origin.source(&parts, false), &cancel).await.unwrap();
+    let world = World { origin, place: Place::Local { root: root.clone(), target }, set: report.set };
+
+    let args = |target, pre_migration| restore_args(target, &world.set, &data, &parts, pre_migration);
+    guard(restore_with_hooks(args(world.target(), true), fault_at(2, SwitchFault::Crash))).await.unwrap_err();
+    assert!(data.join(SWITCH_MARKER).exists());
+    assert!(!root.exists(), "step 2 moved the source aside");
+
+    let view = LocalTarget::open_read_only(&root).unwrap();
+    // The twin: the marker has the flag of the first run, and a rerun without it is refused with the text that has it.
+    let error = guard(restore(args(&view, false))).await.unwrap_err();
+    assert!(matches!(&error, BackupError::CutRestore { pre_migration: true, .. }), "{error:?}");
+    assert!(error.to_string().contains("--from pre-migration"), "{error}");
+    guard(restore(args(&view, true))).await.unwrap();
+    assert!(!data.join(SWITCH_MARKER).exists(), "the rerun removes the marker");
+    assert!(!data.join("restore").exists());
+    let rows: i64 = open_restored(&data).query_row("SELECT count(*) FROM _files", [], |row| row.get(0)).unwrap();
+    assert_eq!(rows, 3);
+    assert_eq!(std::fs::read(data.join("probe/store.bin")).unwrap(), b"probe-bytes");
 }
 
 /// N4: the error for a place that is a link or on another device names the place.

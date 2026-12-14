@@ -376,7 +376,7 @@ async fn a_cut_restore_stops_the_command() {
     let s3 = s3_server(SECRET).await;
     let set = "20251214T030000Z-manual-00000000";
     std::fs::create_dir_all(data.path().join("restore")).unwrap();
-    std::fs::write(data.path().join(RESTORE_MARKER), CutRestore::render(set, false)).unwrap();
+    std::fs::write(data.path().join(RESTORE_MARKER), CutRestore::render(set, false, false)).unwrap();
 
     let output = exit_output(s3_keys_env(&mut migrate_command(data.path(), "s3", false), &s3, true));
 

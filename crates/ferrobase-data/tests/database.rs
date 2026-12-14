@@ -2202,11 +2202,11 @@ fn open_refuses_a_data_directory_with_a_cut_restore_and_makes_no_file() {
     let dir = tempfile::tempdir().unwrap();
     let data = dir.path().join("data");
     std::fs::create_dir_all(data.join("restore")).unwrap();
-    std::fs::write(data.join(RESTORE_MARKER), CutRestore::render("20251214T030000Z-manual-00000000", true)).unwrap();
+    std::fs::write(data.join(RESTORE_MARKER), CutRestore::render("20251214T030000Z-manual-00000000", true, true)).unwrap();
     let db_dir = data.join("db");
     let error = Database::open(&db_dir, schema(), Options::default()).err().expect("the open must fail");
     assert!(
-        matches!(&error, ferrobase_data::OpenError::RestoreCut { set, replace: true } if set == "20251214T030000Z-manual-00000000"),
+        matches!(&error, ferrobase_data::OpenError::RestoreCut { set, replace: true, pre_migration: true } if set == "20251214T030000Z-manual-00000000"),
         "{error:?}"
     );
     assert!(error.to_string().contains("--replace"), "{error}");

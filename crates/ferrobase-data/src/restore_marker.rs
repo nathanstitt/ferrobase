@@ -22,13 +22,16 @@ pub struct CutRestore {
     pub set: String,
     /// Whether the cut restore was run with `--replace`.
     pub replace: bool,
+    /// Whether the cut restore was run with `--from pre-migration`.
+    pub pre_migration: bool,
 }
 
 impl CutRestore {
     /// The content of the marker file for a restore of `set`.
     #[must_use]
-    pub fn render(set: &str, replace: bool) -> String {
-        format!("{set}\nreplace={replace}\n")
+    pub fn render(set: &str, replace: bool, pre_migration: bool) -> String {
+        let from = if pre_migration { "pre-migration" } else { "target" };
+        format!("{set}\nreplace={replace}\nfrom={from}\n")
     }
 
     fn parse(text: &str) -> Option<CutRestore> {
@@ -39,16 +42,28 @@ impl CutRestore {
             "replace=false" => false,
             _ => return None,
         };
+        let pre_migration = match lines.next()? {
+            "from=pre-migration" => true,
+            "from=target" => false,
+            _ => return None,
+        };
         let set_ok = !set.is_empty() && set.len() <= 64 && set.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-');
-        (set_ok && lines.next().is_none()).then(|| CutRestore { set: set.to_string(), replace })
+        (set_ok && lines.next().is_none()).then(|| CutRestore { set: set.to_string(), replace, pre_migration })
     }
 
-    /// The command that finishes the cut restore.
+    /// The command that finishes the cut restore: it has each flag of the first run.
     #[must_use]
     pub fn rerun_command(&self) -> String {
-        let flag = if self.replace { " --replace" } else { "" };
-        format!("ferrobase backup restore {} --data <dir>{flag}", self.set)
+        rerun_command(&self.set, self.replace, self.pre_migration)
     }
+}
+
+/// The command of a restore of `set` with the flags `replace` and `pre_migration`.
+#[must_use]
+pub fn rerun_command(set: &str, replace: bool, pre_migration: bool) -> String {
+    let replace = if replace { " --replace" } else { "" };
+    let from = if pre_migration { " --from pre-migration" } else { "" };
+    format!("ferrobase backup restore {set} --data <dir>{replace}{from}")
 }
 
 /// The cut restore of the data directory `data`, or `None` when there is no marker. A marker that cannot be read, or has
@@ -57,7 +72,7 @@ impl CutRestore {
 pub fn cut_restore(data: &Path) -> Option<CutRestore> {
     let path = data.join(RESTORE_MARKER);
     let meta = std::fs::symlink_metadata(&path).ok()?;
-    let unknown = || CutRestore { set: "unknown".to_string(), replace: false };
+    let unknown = || CutRestore { set: "unknown".to_string(), replace: false, pre_migration: false };
     // A link is not read: it counts as a marker, with no content.
     if !meta.is_file() {
         return Some(unknown());

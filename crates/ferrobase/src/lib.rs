@@ -1590,9 +1590,13 @@ mod tests {
         super::lock_data_dir(&data).expect("a data directory with no marker is locked");
         std::fs::create_dir_all(data.join("restore")).unwrap();
         let marker = data.join(ferrobase_data::restore_marker::RESTORE_MARKER);
-        std::fs::write(&marker, ferrobase_data::restore_marker::CutRestore::render("20251214T030000Z-manual-00000000", true)).unwrap();
+        std::fs::write(&marker, ferrobase_data::restore_marker::CutRestore::render("20251214T030000Z-manual-00000000", true, true))
+            .unwrap();
         let error = super::lock_data_dir(&data).unwrap_err().to_string();
-        assert!(error.contains("20251214T030000Z-manual-00000000") && error.contains("--replace"), "{error}");
+        assert!(
+            error.contains("20251214T030000Z-manual-00000000") && error.contains("--replace") && error.contains("--from pre-migration"),
+            "{error}"
+        );
         // The restore itself goes past it.
         super::lock_data_dir_checked(&data, false).expect("the restore command takes the lock");
         std::fs::remove_file(&marker).unwrap();

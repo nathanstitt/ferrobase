@@ -30,9 +30,9 @@
 //! directory is never followed.
 
 use crate::BackupError;
-use crate::copy::{check_integrity, sqlite_error};
+use crate::copy::{check_integrity, read_database_id, sqlite_error};
 use crate::key::BackupKey;
-use crate::manifest::{Kind, PartEntry, SetId, is_lower_hex, stamp_of};
+use crate::manifest::{Kind, MANIFEST_MAX_BYTES, Manifest, PartEntry, SetId, is_lower_hex, stamp_of};
 use crate::parts::BackupParts;
 use crate::prune::read_sealed_manifest;
 use crate::target::{Target, hash_file, open_plain};
@@ -71,6 +71,9 @@ pub struct RestoreArgs<'a> {
     pub data: &'a Path,
     /// Whether an existing database may be moved aside.
     pub replace: bool,
+    /// Whether the target is the pre-migration directory (`--from pre-migration`). The marker records it, so that the
+    /// rerun text has the flag.
+    pub pre_migration: bool,
     /// The backup key, for an encrypted target.
     pub key: Option<&'a BackupKey>,
     /// The registered parts: they say where the files of the parts go.
@@ -150,14 +153,30 @@ pub async fn restore_with_hooks(
     args: RestoreArgs<'_>,
     hooks: Option<std::sync::Arc<dyn SwitchHooks>>,
 ) -> Result<RestoreReport, BackupError> {
-    let RestoreArgs { target, set, data, replace, key, parts, at_ms } = args;
+    let RestoreArgs { target, set, data, replace, pre_migration, key, parts, at_ms } = args;
     // The path as the caller gave it is for the report. The work uses the resolved path: the data directory itself may
     // lie behind a link (the operator chose it), and every place below it is checked not to be one.
     let shown = data.to_path_buf();
-    let data = {
+    let (data, cut) = {
         let (data, set) = (data.to_path_buf(), set.clone());
-        blocking(move || check_data_places(&data, &set, replace)).await?
+        blocking(move || check_data_places(&data, &set, replace, pre_migration)).await?
     };
+    // A rerun of a cut restore finishes from its staged copy alone. The source may have moved with the switch (the
+    // pre-migration directory is inside `<data>/backups`), and the blobs were all checked before the marker was written.
+    if cut {
+        let staging = data.join("restore").join(set.as_str());
+        let staged = {
+            let (staging, set) = (staging.clone(), set.clone());
+            blocking(move || read_staged_manifest(&staging, &set)).await?
+        };
+        if let Some(manifest) = staged {
+            let (plans, extras) = plan_parts(&manifest, parts, &staging)?;
+            let resume = Resume { data: data.clone(), staging, set: set.clone(), manifest, plans, extras, replace, pre_migration, at_ms };
+            let hooks = hooks.clone();
+            let report = blocking(move || resume_switch(resume, hooks)).await?;
+            return Ok(RestoreReport { replaced: report.replaced.map(|name| shown.join("replaced").join(name)), ..report });
+        }
+    }
     let manifest = read_sealed_manifest(target, &set, key).await?;
     let entry_of = |name: &str| manifest.part(name).cloned().ok_or(BackupError::BadManifest);
     let (db_entry, list_entry) = (entry_of("db.sqlite")?, entry_of("blobs.txt")?);
@@ -167,19 +186,11 @@ pub async fn restore_with_hooks(
         let (data, set) = (data.clone(), set.clone());
         blocking(move || make_staging(&data, &set)).await?
     };
-    let mut plans = Vec::new();
-    for entry in manifest.parts.iter().filter(|entry| entry.name.starts_with("parts/")) {
-        let short = entry.name.trim_start_matches("parts/");
-        let (_, source) =
-            parts.iter().find(|(name, _)| *name == short).ok_or_else(|| BackupError::PartMissing { name: short.to_string() })?;
-        plans.push(PartPlan { staged: staging.join(format!("part-{short}")), place: source.place().to_path_buf(), entry: entry.clone() });
+    let (plans, extras) = plan_parts(&manifest, parts, &staging)?;
+    {
+        let (staging, bytes) = (staging.clone(), manifest.to_bytes());
+        blocking(move || write_staged_manifest(&staging, &bytes)).await?;
     }
-    // A registered part that the set does not hold: with `replace`, its file must not stay beside an older database.
-    let extras: Vec<PathBuf> = parts
-        .iter()
-        .filter(|(name, _)| manifest.part(&format!("parts/{name}")).is_none())
-        .map(|(_, source)| source.place().to_path_buf())
-        .collect();
 
     let (db_staged, list_staged) = (staging.join("db.sqlite"), staging.join("blobs.txt"));
     {
@@ -205,7 +216,18 @@ pub async fn restore_with_hooks(
     };
 
     let outcome = {
-        let args = SwitchArgs { data: data.clone(), staging: staging.clone(), set: set.clone(), plans, extras, replace, at_ms, hooks };
+        let args = SwitchArgs {
+            data: data.clone(),
+            staging: staging.clone(),
+            set: set.clone(),
+            plans,
+            extras,
+            replace,
+            pre_migration,
+            resume: false,
+            at_ms,
+            hooks,
+        };
         blocking(move || switch(args)).await?
     };
     let replaced = outcome.aside.map(|name| shown.join("replaced").join(name));
@@ -279,25 +301,156 @@ fn private_real_dir(path: &Path) -> Result<(), BackupError> {
     Ok(())
 }
 
-/// Step 1: the data directory is a directory, a marker of a cut restore is of this same restore (same set, same
-/// `replace`), `db/` is a real directory, and a database there needs `replace`.
-fn check_data_places(data: &Path, set: &SetId, replace: bool) -> Result<PathBuf, BackupError> {
+/// Step 1: the data directory is a directory, a marker of a cut restore is of this same restore (same set, same flags),
+/// `db/` is a real directory, and a database there needs `replace`. Gives the data directory and whether a marker of this
+/// same restore is there (the database of a cut restore is its own, so it is no reason for `Exists`).
+fn check_data_places(data: &Path, set: &SetId, replace: bool, pre_migration: bool) -> Result<(PathBuf, bool), BackupError> {
     let data = std::fs::canonicalize(data)?;
     if !std::fs::metadata(&data)?.is_dir() {
         return Err(unsafe_place(&data));
     }
     // Another set or flag would not undo the cut switch: `backups/` would not go aside, or another database would meet the
     // parts of the first.
-    if let Some(cut) = cut_restore(&data)
-        && (cut.set != set.as_str() || cut.replace != replace)
+    let cut = cut_restore(&data);
+    if let Some(cut) = &cut
+        && (cut.set != set.as_str() || cut.replace != replace || cut.pre_migration != pre_migration)
     {
-        return Err(BackupError::CutRestore { set: cut.set, replace: cut.replace });
+        return Err(BackupError::CutRestore { set: cut.set.clone(), replace: cut.replace, pre_migration: cut.pre_migration });
     }
     let db_dir = data.join("db");
-    if real_dir_or_absent(&db_dir)? && std::fs::symlink_metadata(db_dir.join("data.sqlite")).is_ok() && !replace {
+    if cut.is_none() && real_dir_or_absent(&db_dir)? && std::fs::symlink_metadata(db_dir.join("data.sqlite")).is_ok() && !replace {
         return Err(BackupError::Exists);
     }
-    Ok(data)
+    Ok((data, cut.is_some()))
+}
+
+/// The parts of the set that registered parts take, and the places of registered parts that the set does not hold: with
+/// `replace`, such a file must not stay beside an older database.
+fn plan_parts(manifest: &Manifest, parts: &BackupParts, staging: &Path) -> Result<(Vec<PartPlan>, Vec<PathBuf>), BackupError> {
+    let mut plans = Vec::new();
+    for entry in manifest.parts.iter().filter(|entry| entry.name.starts_with("parts/")) {
+        let short = entry.name.trim_start_matches("parts/");
+        let (_, source) =
+            parts.iter().find(|(name, _)| *name == short).ok_or_else(|| BackupError::PartMissing { name: short.to_string() })?;
+        plans.push(PartPlan { staged: staging.join(format!("part-{short}")), place: source.place().to_path_buf(), entry: entry.clone() });
+    }
+    let extras = parts
+        .iter()
+        .filter(|(name, _)| manifest.part(&format!("parts/{name}")).is_none())
+        .map(|(_, source)| source.place().to_path_buf())
+        .collect();
+    Ok((plans, extras))
+}
+
+/// The name of the copy of the sealed manifest in the staging directory.
+const STAGED_MANIFEST: &str = "manifest.json";
+
+/// Keeps the manifest that was checked against the seal in the staging directory: a rerun of a cut restore needs it when
+/// the target is not there any more. The staging directory is private to this user, as the staged files are.
+fn write_staged_manifest(staging: &Path, bytes: &[u8]) -> Result<(), BackupError> {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .custom_flags(nix::fcntl::OFlag::O_NOFOLLOW.bits())
+        .open(staging.join(STAGED_MANIFEST))?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    sync_dir(staging)?;
+    Ok(())
+}
+
+/// The manifest that an earlier run kept, or `None` when that run did not get as far. It must be the manifest of `set`.
+fn read_staged_manifest(staging: &Path, set: &SetId) -> Result<Option<Manifest>, BackupError> {
+    let path = staging.join(STAGED_MANIFEST);
+    match std::fs::symlink_metadata(&path) {
+        Ok(_) => {}
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    }
+    let mut bytes = Vec::new();
+    open_plain(&path)?.take(MANIFEST_MAX_BYTES as u64 + 1).read_to_end(&mut bytes)?;
+    let manifest = Manifest::parse(&bytes)?;
+    if manifest.id == *set { Ok(Some(manifest)) } else { Err(BackupError::BadManifest) }
+}
+
+/// What a rerun of a cut restore has.
+struct Resume {
+    data: PathBuf,
+    staging: PathBuf,
+    set: SetId,
+    manifest: Manifest,
+    plans: Vec<PartPlan>,
+    extras: Vec<PathBuf>,
+    replace: bool,
+    pre_migration: bool,
+    at_ms: i64,
+}
+
+/// A rerun of a cut restore: the switch finishes from the staged copy alone and never reads the target. Each blob was
+/// checked before the marker was written, so none is read again. A staged part is hashed again; a part that an earlier
+/// run already put in place is hashed there. The new database is checked with `integrity_check`. The report counts the
+/// blobs as present: this run added none.
+fn resume_switch(resume: Resume, hooks: Option<std::sync::Arc<dyn SwitchHooks>>) -> Result<RestoreReport, BackupError> {
+    let Resume { data, staging, set, manifest, plans, extras, replace, pre_migration, at_ms } = resume;
+    let blobs = manifest.part("blobs.txt").and_then(|entry| entry.count).ok_or(BackupError::BadManifest)?;
+    let mut pending = Vec::new();
+    for plan in plans {
+        if is_there(&plan.staged)? {
+            pending.push(plan);
+        } else if !staged_matches(&data.join(&plan.place), &plan.entry)? {
+            return Err(BackupError::Tampered);
+        }
+    }
+    let new_database = staging.join("newdb/data.sqlite");
+    let (old_database_id, new_database_id, replaced, backups_moved) = if is_there(&new_database)? {
+        let new_id = staged_database_id(&new_database)?;
+        let args = SwitchArgs {
+            data: data.clone(),
+            staging: staging.clone(),
+            set: set.clone(),
+            plans: pending,
+            extras,
+            replace,
+            pre_migration,
+            resume: true,
+            at_ms,
+            hooks,
+        };
+        let outcome = switch(args)?;
+        (manifest.database_id.clone(), new_id, outcome.aside, outcome.backups_moved)
+    } else {
+        // Every rename is done: only the marker is left.
+        let restore_dir = data.join("restore");
+        remove_marker(&restore_dir.join("switching"), &restore_dir)?;
+        (manifest.database_id.clone(), staged_database_id(&data.join("db/data.sqlite"))?, None, false)
+    };
+    if clean_staging(&data, &staging).is_err() {
+        tracing::warn!(event = "backup_restore_cleanup", "backup_restore_cleanup: the staging directory could not be removed");
+    }
+    tracing::info!(event = "backup_restored", kind = manifest.kind.as_str(), blobs, resumed = true, "backup_restored");
+    Ok(RestoreReport {
+        set,
+        kind: manifest.kind,
+        old_database_id,
+        new_database_id,
+        blobs,
+        blobs_restored: 0,
+        blobs_present: blobs,
+        replaced: replaced.map(PathBuf::from),
+        backups_moved,
+    })
+}
+
+/// The database id of a database file that passes `integrity_check`, read through a read-only open.
+fn staged_database_id(path: &Path) -> Result<String, BackupError> {
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+    let conn = ferrobase_data::connection::open_with_flags(path, flags).map_err(sqlite_error)?;
+    check_integrity(&conn)?;
+    read_database_id(&conn)
 }
 
 /// Step 3: `<data>/restore/<set>/`, private, kept between runs.
@@ -658,6 +811,10 @@ struct SwitchArgs {
     /// The places of registered parts that the set does not hold.
     extras: Vec<PathBuf>,
     replace: bool,
+    pre_migration: bool,
+    /// A rerun of a cut switch: the new database is already made in the staging directory, and a step that is done stays
+    /// done.
+    resume: bool,
     at_ms: i64,
     hooks: Option<std::sync::Arc<dyn SwitchHooks>>,
 }
@@ -678,7 +835,7 @@ struct Move {
 
 /// Writes the marker of the switch (0600, synced with its directory): a start of the server on this data directory is
 /// refused while it exists.
-fn write_marker(restore_dir: &Path, set: &SetId, replace: bool) -> Result<PathBuf, BackupError> {
+fn write_marker(restore_dir: &Path, set: &SetId, replace: bool, pre_migration: bool) -> Result<PathBuf, BackupError> {
     use std::io::Write as _;
     use std::os::unix::fs::OpenOptionsExt as _;
     let path = restore_dir.join("switching");
@@ -689,7 +846,7 @@ fn write_marker(restore_dir: &Path, set: &SetId, replace: bool) -> Result<PathBu
         .mode(0o600)
         .custom_flags(nix::fcntl::OFlag::O_NOFOLLOW.bits())
         .open(&path)?;
-    file.write_all(CutRestore::render(set.as_str(), replace).as_bytes())?;
+    file.write_all(CutRestore::render(set.as_str(), replace, pre_migration).as_bytes())?;
     file.sync_all()?;
     sync_dir(restore_dir)?;
     Ok(path)
@@ -710,7 +867,7 @@ fn roll_back(done: &[&Move]) -> bool {
 /// old `backups/`, the old files of the parts, the new files of the parts, and last the new `db/`. A marker file is
 /// there from before the first rename to after the last. An error rolls back the renames that are done.
 fn switch(args: SwitchArgs) -> Result<SwitchOutcome, BackupError> {
-    let SwitchArgs { data, staging, set, plans, extras, replace, at_ms, hooks } = args;
+    let SwitchArgs { data, staging, set, plans, extras, replace, pre_migration, resume, at_ms, hooks } = args;
     // The parts have been in the staging directory for the time of the blobs: they must still be the bytes of the set.
     for plan in &plans {
         if !staged_matches(&plan.staged, &plan.entry)? {
@@ -761,11 +918,13 @@ fn switch(args: SwitchArgs) -> Result<SwitchOutcome, BackupError> {
     // Phase 2: the new `db/` is made whole in the staging directory, and the `replaced` directory is made. Neither is a
     // change of the data that the server uses.
     let new_db = staging.join("newdb");
-    if is_there(&new_db)? {
-        std::fs::remove_dir_all(&new_db)?;
+    if !resume {
+        if is_there(&new_db)? {
+            std::fs::remove_dir_all(&new_db)?;
+        }
+        DirBuilder::new().mode(0o700).create(&new_db)?;
+        rename_synced(&staging.join("db.sqlite"), &new_db.join("data.sqlite"))?;
     }
-    DirBuilder::new().mode(0o700).create(&new_db)?;
-    rename_synced(&staging.join("db.sqlite"), &new_db.join("data.sqlite"))?;
 
     let moves_aside = (db_exists && replace) || backups_exist || !sidecars.is_empty() || !old_parts.is_empty();
     let mut aside = Aside { data: data.clone(), at_ms, dir: None };
@@ -806,7 +965,7 @@ fn switch(args: SwitchArgs) -> Result<SwitchOutcome, BackupError> {
 
     // Phase 3: the renames, with the marker around them.
     let restore_dir = data.join("restore");
-    let marker = write_marker(&restore_dir, &set, replace)?;
+    let marker = write_marker(&restore_dir, &set, replace, pre_migration)?;
     let mut done: Vec<&Move> = Vec::new();
     let mut failure = None;
     for (index, step) in moves.iter().enumerate() {

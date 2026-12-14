@@ -241,6 +241,7 @@ fn now_list_restore_local() {
     assert_eq!(sets[0]["status"], "ok");
     let output = exit_output(&mut backup(&["list", "--data", text(data)]));
     assert_eq!(output.status.code(), Some(0), "{}", all_output(&output));
+    assert_clean(&output, &[]);
     let line = String::from_utf8_lossy(&output.stdout).into_owned();
     assert!(line.starts_with(&format!("{id}  manual  ")) && line.contains(" bytes  2 blobs"), "{line}");
 
@@ -262,6 +263,7 @@ fn now_list_restore_local() {
     let again = private_dir();
     let output = exit_output(&mut backup(&["restore", &id, "--data", text(again.path()), "--config", text(&config)]));
     assert_eq!(output.status.code(), Some(0), "{}", all_output(&output));
+    assert_clean(&output, &[]);
     let shown = String::from_utf8_lossy(&output.stdout).into_owned();
     assert!(shown.starts_with(&format!("restored {id} (manual): 2 blobs (2 restored, 0 present); new database id ")), "{shown}");
     for needle in ["ferrobase auth reset-secrets --yes", "TOTP", "recovery code", "provider secret", "_secrets", "session", "backup.dir"] {
@@ -299,6 +301,43 @@ fn now_through_the_server() {
     assert_eq!(manifest_of(&deployment.sets, &id)["kind"], "manual");
     // The server made the set with its schema version.
     assert_ne!(manifest_of(&deployment.sets, &id)["schemaVersion"], Value::Null);
+}
+
+/// `list` reads the target itself, also beside a server: it shows a damaged set (the server's own list holds back each
+/// set that does not check, and refuses while a set runs), and it reads the target of `--config`.
+#[test]
+fn list_reads_the_target_beside_a_server() {
+    let deployment = deployment("l2b");
+    let id = make_set(&deployment);
+    let damaged = "20261214T030000Z-manual-0000000a";
+    let (from, to) = (deployment.sets.join("sets").join(&id), deployment.sets.join("sets").join(damaged));
+    std::fs::create_dir(&to).unwrap();
+    std::fs::set_permissions(&to, std::fs::Permissions::from_mode(0o700)).unwrap();
+    for entry in std::fs::read_dir(&from).unwrap() {
+        let name = entry.unwrap().file_name();
+        std::fs::copy(from.join(&name), to.join(&name)).unwrap();
+    }
+    let manifest = to.join("manifest.json");
+    let mut bytes = std::fs::read(&manifest).unwrap();
+    bytes.push(b' ');
+    std::fs::write(&manifest, bytes).unwrap();
+    let _server = start_logged(deployment.data());
+
+    let output = exit_output(&mut json_command("list", &[], deployment.data()));
+    assert_eq!(output.status.code(), Some(0), "{}", all_output(&output));
+    assert_clean(&output, &[]);
+    let listed = json_of(&output);
+    let status_of =
+        |wanted: &str| listed["sets"].as_array().unwrap().iter().find(|set| set["id"] == wanted).map(|set| set["status"].clone());
+    assert_eq!(status_of(&id), Some(Value::from("ok")), "{listed}");
+    assert_eq!(status_of(damaged), Some(Value::from("damaged")), "{listed}");
+
+    let empty = private_dir();
+    let config = empty.path().join("elsewhere.toml");
+    std::fs::write(&config, format!("[backup]\ndir = {:?}\n", empty.path().join("none").display().to_string())).unwrap();
+    let output = exit_output(&mut json_command("list", &["--config", text(&config)], deployment.data()));
+    assert_eq!(output.status.code(), Some(0), "{}", all_output(&output));
+    assert_eq!(json_of(&output)["sets"].as_array().unwrap().len(), 0, "the target of --config is read, not the server's");
 }
 
 /// L3: a restore beside a running server is refused, and the database is as it was. The twin: after the stop the same
@@ -341,6 +380,7 @@ fn replace_moves_the_old_database() {
     let output = exit_output(&mut backup(&["restore", &id, "--data", text(data)]));
     assert_eq!(output.status.code(), Some(1), "{}", all_output(&output));
     assert!(all_output(&output).contains("--replace"), "{}", all_output(&output));
+    assert_clean(&output, &[]);
 
     let output = exit_output(&mut json_command("restore", &[&id, "--replace"], data));
     assert_eq!(output.status.code(), Some(0), "{}", all_output(&output));
@@ -503,6 +543,12 @@ fn a_bad_set_argument() {
     assert_eq!(output.status.code(), Some(1), "{}", all_output(&output));
     assert_eq!(json_of(&output)["error"]["code"], "not_sealed");
     assert!(!new.path().join("db").exists(), "nothing was restored");
+    // The notice comes before the work: a restore that fails in its work has printed it.
+    let output = exit_output(&mut backup(&["restore", FIXED_SET, "--data", text(new.path())]));
+    assert_eq!(output.status.code(), Some(1), "{}", all_output(&output));
+    let shown = all_output(&output);
+    let (notice, error) = (shown.find("the restore replaces the database of"), shown.find("error: not_sealed"));
+    assert!(notice.is_some() && notice < error, "{shown}");
 }
 
 /// A migration file of the copy of the app that writes the marker row `marker`.
@@ -534,8 +580,11 @@ fn a_pre_migration_set() {
     let none = exit_output(&mut json_command("list", &[], data.path()));
     assert_eq!(json_of(&none)["sets"].as_array().unwrap().len(), 0, "the target holds no pre-migration set");
 
+    // A bad backup setting must not block the way back from a failed migration: the set is a plain directory.
+    std::fs::write(data.path().join("ferrobase.toml"), "[backup]\nkeep = 0\n").unwrap();
     let output = exit_output(&mut json_command("restore", &[&id, "--from", "pre-migration", "--replace"], data.path()));
     assert_eq!(output.status.code(), Some(0), "{}", all_output(&output));
+    assert_clean(&output, &[]);
     let report = json_of(&output);
     assert_eq!(report["kind"], "pre-migration");
     assert!(!has_marker(&live_db(data.path()), "mk_p"), "the database before the migration is back");
@@ -578,7 +627,7 @@ fn a_cut_restore_blocks_now_and_the_same_restore_finishes() {
     let id = make_set(&deployment);
     std::fs::rename(data.join("db"), data.join("db-cut")).unwrap();
     std::fs::create_dir(data.join("restore")).unwrap();
-    std::fs::write(data.join("restore/switching"), ferrobase_data::restore_marker::CutRestore::render(&id, false)).unwrap();
+    std::fs::write(data.join("restore/switching"), ferrobase_data::restore_marker::CutRestore::render(&id, false, false)).unwrap();
 
     let output = exit_output(&mut now_command(data));
     assert_eq!(output.status.code(), Some(1), "{}", all_output(&output));

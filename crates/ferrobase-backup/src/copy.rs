@@ -195,9 +195,19 @@ fn integrity_rows(target: &Connection) -> rusqlite::Result<Vec<String>> {
     statement.query_map([], |row| row.get::<_, String>(0))?.collect()
 }
 
-fn read_database_id(target: &Connection) -> Result<String, BackupError> {
+pub(crate) fn read_database_id(target: &Connection) -> Result<String, BackupError> {
     let value: i64 = target.query_row("SELECT value FROM _meta WHERE key = 'database_id'", [], |row| row.get(0)).map_err(sqlite_error)?;
     Ok(format!("{:016x}", value.cast_unsigned()))
+}
+
+/// The database id (16 lower-case hex characters) of the database file `file`, read with a connection that changes nothing
+/// and makes no file. A link at `file` is not followed.
+///
+/// # Errors
+/// `BackupError::Io` or `Integrity` (the file does not open or holds no id).
+pub fn database_id_of_file(file: &Path) -> Result<String, BackupError> {
+    let connection = ferrobase_data::connection::open_unchanged(file, true).map_err(sqlite_error)?;
+    read_database_id(&connection)
 }
 
 /// Makes the file durable, then reads it once for its length and SHA-256. The data of the file is synced, but not its
