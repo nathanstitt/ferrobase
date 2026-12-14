@@ -9,7 +9,7 @@ use ferrobase_data::TestClock;
 use ferrobase_push::apns::{Apns, ApnsConfig, DeviceAddress};
 use ferrobase_push::endpoints::{Endpoints, Roots};
 use ferrobase_push::message::{MessageParts, PushMessage};
-use ferrobase_push::secret::StaticSecret;
+use ferrobase_push::secret::{PushSecret, StaticSecret};
 use ferrobase_push::test_server::{ApnsAnswer, ApnsRequest, ApnsServer, sec1_of_pkcs8_pem};
 use ferrobase_push::{Delivery, DisableReason, Environment, PushError};
 use ferrobase_sync::test_support::HANG_GUARD;
@@ -40,6 +40,11 @@ fn config() -> ApnsConfig {
 
 /// A client whose endpoints are two test servers; `trusted` is the CA that the client trusts.
 async fn rig_with(secret: Arc<StaticSecret>, trusted: Option<CertificateDer<'static>>) -> Rig {
+    rig_over(secret.clone(), secret, trusted).await
+}
+
+/// A client over `secret`; `shown` is the `StaticSecret` that the test reads or sets (the same, or a stand-in).
+async fn rig_over(secret: Arc<dyn PushSecret>, shown: Arc<StaticSecret>, trusted: Option<CertificateDer<'static>>) -> Rig {
     let chain = chain();
     let production = ApnsServer::start(Arc::clone(&chain.server), TEAM, KEY, sec1_of_pkcs8_pem(P256)).await.expect("a production server");
     let sandbox = ApnsServer::start(Arc::clone(&chain.server), TEAM, KEY, sec1_of_pkcs8_pem(P256)).await.expect("a sandbox server");
@@ -48,8 +53,44 @@ async fn rig_with(secret: Arc<StaticSecret>, trusted: Option<CertificateDer<'sta
     endpoints.apns_sandbox = sandbox.url();
     endpoints.roots = Roots::Only(vec![trusted.unwrap_or_else(|| chain.ca.clone())]);
     let clock = TestClock::at(T0);
-    let apns = Apns::new(config(), secret.clone(), &endpoints, Arc::new(clock.clone())).expect("a client");
-    Rig { production, sandbox, clock, secret, apns: Arc::new(apns) }
+    let apns = Apns::new(config(), secret, &endpoints, Arc::new(clock.clone())).expect("a client");
+    Rig { production, sandbox, clock, secret: shown, apns: Arc::new(apns) }
+}
+
+/// A secret whose first read finds that the key changed at that moment (the write comes after the client took the
+/// generation): the value that it gives is the new key, the generation that the client holds is the old one.
+struct ChangesAtTheFirstRead {
+    inner: Arc<StaticSecret>,
+    first: std::sync::atomic::AtomicBool,
+}
+
+impl PushSecret for ChangesAtTheFirstRead {
+    fn generation(&self) -> u64 {
+        self.inner.generation()
+    }
+
+    fn read(&self) -> Result<Option<zeroize::Zeroizing<String>>, PushError> {
+        if self.first.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            self.inner.set(Some(P256_B));
+        }
+        self.inner.read()
+    }
+}
+
+/// A secret that cannot be read; it counts the reads.
+struct Unreadable {
+    reads: std::sync::atomic::AtomicUsize,
+}
+
+impl PushSecret for Unreadable {
+    fn generation(&self) -> u64 {
+        0
+    }
+
+    fn read(&self) -> Result<Option<zeroize::Zeroizing<String>>, PushError> {
+        self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Err(PushError::Secret)
+    }
 }
 
 async fn rig() -> Rig {
@@ -244,6 +285,37 @@ async fn a12_a_missing_or_bad_key_is_read_once_for_each_generation() {
         assert_eq!(send(&rig).await, Delivery::Sent, "the new key is read");
         assert_eq!(rig.secret.reads(), 2);
     }
+}
+
+/// The generation and the key come from one read: a key that changes between the generation and the read is signed once,
+/// and the next call (new generation, same key) keeps that token.
+#[tokio::test]
+async fn a13_a_change_between_the_generation_and_the_read_signs_once() {
+    let inner = StaticSecret::new(Some(P256));
+    let racy = Arc::new(ChangesAtTheFirstRead { inner: inner.clone(), first: true.into() });
+    let rig = rig_over(racy, inner, None).await;
+    rig.production.set_key(KEY, sec1_of_pkcs8_pem(P256_B));
+    assert_eq!(send(&rig).await, Delivery::Sent, "a token of the new key");
+    // A new token would carry another `iat`: the same text proves the token was kept.
+    rig.clock.advance(Duration::from_secs(1));
+    assert_eq!(send(&rig).await, Delivery::Sent);
+    let requests = rig.production.requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].provider_token, requests[1].provider_token, "one signing");
+}
+
+/// A secret that cannot be read is read once for the devices of a call, and again after the memory of the fault ends.
+#[tokio::test]
+async fn a14_an_unreadable_secret_is_read_once_for_the_devices_of_a_call() {
+    let secret = Arc::new(Unreadable { reads: 0.into() });
+    let rig = rig_over(secret.clone(), StaticSecret::new(None), None).await;
+    for number in 0..5 {
+        assert_eq!(send_to(&rig, &hex(char::from(b'a' + number)), Environment::Production).await, Delivery::Failed("secret"));
+    }
+    assert_eq!(secret.reads.load(std::sync::atomic::Ordering::SeqCst), 1, "five devices, one read");
+    rig.clock.advance(Duration::from_secs(60));
+    assert_eq!(send(&rig).await, Delivery::Failed("secret"));
+    assert_eq!(secret.reads.load(std::sync::atomic::Ordering::SeqCst), 2, "a later call reads again");
 }
 
 #[tokio::test]

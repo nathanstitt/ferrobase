@@ -9,7 +9,8 @@ use crate::PushError;
 
 /// A secret of push: the `.p8` text or the JSON of the service account (ruling 17).
 pub trait PushSecret: Send + Sync {
-    /// The generation of the secret: a change drops each cached token.
+    /// The generation of the secrets: a cheap read that never blocks. When it moves, a client reads the value once and
+    /// keeps its cache when the value (`digest_of`) is the one that the cache was made from.
     fn generation(&self) -> u64;
 
     /// The value, or `None` when it is not set. It can block: the clients call it on a blocking thread.
@@ -17,6 +18,16 @@ pub trait PushSecret: Send + Sync {
     /// # Errors
     /// `PushError::Secret` when the secret cannot be read.
     fn read(&self) -> Result<Option<Zeroizing<String>>, PushError>;
+}
+
+/// A hash of a value that is only kept in memory, to tell whether a secret still has the value that a cache was made from.
+/// It is no part of a line or an answer.
+#[must_use]
+pub fn digest_of(value: Option<&str>) -> u64 {
+    use std::hash::{DefaultHasher, Hash as _, Hasher as _};
+    let mut hasher = DefaultHasher::new();
+    value.hash(&mut hasher);
+    hasher.finish()
 }
 
 /// A secret in memory (tests and the commands): `set` adds one to the generation. `Debug` shows no value.

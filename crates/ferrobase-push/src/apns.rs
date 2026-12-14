@@ -18,7 +18,7 @@ use crate::endpoints::Endpoints;
 use crate::http::{client_builder, read_limited, transport_fault};
 use crate::message::PushMessage;
 use crate::pem::pkcs8_der_of;
-use crate::secret::PushSecret;
+use crate::secret::{PushSecret, digest_of};
 use crate::{Delivery, DisableReason, Environment, PushError};
 
 /// The keys of APNs but the secret (ruling 7). `Debug`: the ids and the topic (not secrets).
@@ -52,6 +52,34 @@ struct Cached {
     jwt: Zeroizing<String>,
     made_at: i64,
     generation: u64,
+    /// The hash of the key that signed it: a change of the generation with the same key keeps the token.
+    digest: u64,
+}
+
+/// How long a secret that cannot be read is not read again: the devices of one call (a call ends within a minute) cost
+/// one read. A key that is missing or bad is remembered until the generation changes.
+const READ_FAULT_MEMORY: Duration = Duration::from_secs(10);
+
+/// What a cached token does for a request.
+enum Reuse {
+    Use(Zeroizing<String>),
+    /// The refused token is the cached one and is too young to renew: Apple refuses a renewal.
+    Refused,
+    Sign,
+}
+
+/// `expired` is the token that APNs refused as expired: a token that differs from it is newer (another device signed it).
+fn reuse(cached: &Cached, expired: Option<&str>, now: i64) -> Reuse {
+    let age = now.saturating_sub(cached.made_at);
+    if now < cached.made_at || age >= millis(RENEW_AFTER) {
+        return Reuse::Sign;
+    }
+    match expired {
+        None => Reuse::Use(cached.jwt.clone()),
+        Some(used) if *cached.jwt != used => Reuse::Use(cached.jwt.clone()),
+        Some(_) if age < millis(MIN_RENEW) => Reuse::Refused,
+        Some(_) => Reuse::Sign,
+    }
 }
 
 /// The provider token, and the last fault of the key with the secret generation it was found at: a key that is missing or
@@ -59,7 +87,8 @@ struct Cached {
 #[derive(Default)]
 struct Cache {
     token: Option<Cached>,
-    fault: Option<(u64, PushError)>,
+    /// The generation, the fault, and the moment (ms on the clock) until which it holds.
+    fault: Option<(u64, PushError, i64)>,
 }
 
 /// The APNs client: one HTTP/2 client, the provider token cache. `Debug`: the topic only.
@@ -204,41 +233,56 @@ impl Apns {
     async fn token(&self, expired: Option<&str>) -> Result<Zeroizing<String>, PushError> {
         let mut cache = self.cache.lock().await;
         let (now, generation) = (self.clock.now_ms(), self.secret.generation());
-        if let Some(cached) = cache.token.as_ref() {
-            let age = now.saturating_sub(cached.made_at);
-            let fresh = cached.generation == generation && now >= cached.made_at && age < millis(RENEW_AFTER);
-            match expired {
-                None if fresh => return Ok(cached.jwt.clone()),
-                Some(used) if fresh && *cached.jwt != used => return Ok(cached.jwt.clone()),
-                Some(_) if fresh && age < millis(MIN_RENEW) => return Err(PushError::Auth),
-                _ => {}
+        if let Some(cached) = cache.token.as_ref().filter(|cached| cached.generation == generation) {
+            match reuse(cached, expired, now) {
+                Reuse::Use(jwt) => return Ok(jwt),
+                Reuse::Refused => return Err(PushError::Auth),
+                Reuse::Sign => {}
             }
         }
-        if let Some((at, fault)) = cache.fault
+        if let Some((at, fault, until)) = cache.fault
             && at == generation
+            && now < until
         {
             return Err(fault);
         }
-        match self.sign(now).await {
+        // One read gives the key for the digest and for the signing: a change after it is a new generation, whose read finds
+        // the same digest and signs nothing.
+        let pem = match self.read().await {
+            Ok(pem) => pem,
+            Err(fault) => {
+                cache.fault = Some((generation, fault, now.saturating_add(millis(READ_FAULT_MEMORY))));
+                return Err(fault);
+            }
+        };
+        let digest = digest_of(pem.as_ref().map(|text| text.as_str()));
+        if let Some(cached) = cache.token.as_mut().filter(|cached| cached.digest == digest) {
+            cached.generation = generation;
+            match reuse(cached, expired, now) {
+                Reuse::Use(jwt) => return Ok(jwt),
+                Reuse::Refused => return Err(PushError::Auth),
+                Reuse::Sign => {}
+            }
+        }
+        let signed = pem.as_ref().ok_or(PushError::NotConfigured).and_then(|pem| sign_es256(&self.config, pem, now));
+        match signed {
             Ok(jwt) => {
                 cache.fault = None;
-                cache.token = Some(Cached { jwt: jwt.clone(), made_at: now, generation });
+                cache.token = Some(Cached { jwt: jwt.clone(), made_at: now, generation, digest });
                 Ok(jwt)
             }
-            // A secret that cannot be read may be read next time; a key that is missing or bad stays so until it changes.
-            Err(fault @ (PushError::NotConfigured | PushError::BadApnsKey)) => {
-                cache.fault = Some((generation, fault));
+            // A key that is missing or bad stays so until the secret changes.
+            Err(fault) => {
+                cache.fault = Some((generation, fault, i64::MAX));
                 Err(fault)
             }
-            Err(fault) => Err(fault),
         }
     }
 
-    async fn sign(&self, now: i64) -> Result<Zeroizing<String>, PushError> {
+    /// The value of the secret, read on a blocking thread.
+    async fn read(&self) -> Result<Option<Zeroizing<String>>, PushError> {
         let secret = Arc::clone(&self.secret);
-        let pem =
-            tokio::task::spawn_blocking(move || secret.read()).await.map_err(|_| PushError::Secret)??.ok_or(PushError::NotConfigured)?;
-        sign_es256(&self.config, &pem, now)
+        tokio::task::spawn_blocking(move || secret.read()).await.map_err(|_| PushError::Secret)?
     }
 }
 

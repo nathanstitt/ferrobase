@@ -2340,7 +2340,7 @@ curl -X DELETE https://app.example/api/push/devices/$ID -H "Authorization: Beare
 - `DELETE` of the row of another user and of an unknown id both give 404 `not_found`.
 - An impersonation session may `GET` only. `POST` and `DELETE` give 403 `not_allowed`: the phone of the actor must never take the pushes of the user.
 - A user who is disabled gets no push. The rows stay, and an enable brings the devices back.
-- A sign-out everywhere (`signOutAll`), the sign-out of a user by a manager and a password reset delete all the devices of the user, so a phone that an intruder registered gets no more pushes. The user registers its own phones again after the next sign-in. A password change by the user does not delete them.
+- A sign-out everywhere (`signOutAll`), the sign-out of a user by a manager, a password reset, an operator password set, an MFA reset and a forced provider change that ends a user's only sign-in method delete all the devices of the user, so a phone that an intruder registered gets no more pushes. The user registers its own phones again after the next sign-in. A password change by the user does not delete them.
 - Other errors: 400 `invalid_request` (a bad body), 401 `invalid_token`, 403 `insufficient_scope`.
 
 The client has the helper `auth.push` (`@ferrobase/client/auth`):

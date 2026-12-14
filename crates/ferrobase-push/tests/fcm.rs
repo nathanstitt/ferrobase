@@ -391,6 +391,36 @@ async fn f13_a_failed_grant_is_remembered() {
     assert_eq!(rig.server.grant_attempts(), 3);
 }
 
+/// A secret that cannot be read is read once for the devices of a call, and again after the memory of the fault ends.
+#[tokio::test]
+async fn f16_an_unreadable_secret_is_read_once_for_the_devices_of_a_call() {
+    struct Unreadable(std::sync::atomic::AtomicUsize);
+    impl ferrobase_push::secret::PushSecret for Unreadable {
+        fn generation(&self) -> u64 {
+            0
+        }
+
+        fn read(&self) -> Result<Option<zeroize::Zeroizing<String>>, PushError> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Err(PushError::Secret)
+        }
+    }
+    let secret = Arc::new(Unreadable(0.into()));
+    let server = FcmServer::start(EMAIL, pkcs1_public_of_pkcs8_pem(RSA)).await.expect("an FCM server");
+    let mut endpoints = Endpoints::apple_and_google().expect("the endpoints of Apple and Google");
+    endpoints.fcm_token = server.token_url();
+    endpoints.fcm_send = server.send_url();
+    let clock = TestClock::at(T0);
+    let fcm = Fcm::new(secret.clone(), &endpoints, Arc::new(clock.clone())).expect("a client");
+    for number in 0..5 {
+        assert_eq!(fcm.send(&format!("tok-{number}"), &message()).await, Delivery::Failed("secret"));
+    }
+    assert_eq!(secret.0.load(std::sync::atomic::Ordering::SeqCst), 1, "five devices, one read");
+    clock.advance(Duration::from_secs(60));
+    assert_eq!(fcm.send("tok-9", &message()).await, Delivery::Failed("secret"));
+    assert_eq!(secret.0.load(std::sync::atomic::Ordering::SeqCst), 2, "a later call reads again");
+}
+
 /// A service account that is missing or bad is read and parsed once for each generation of the secret.
 #[tokio::test]
 async fn f15_a_missing_or_bad_account_is_read_once_for_each_generation() {

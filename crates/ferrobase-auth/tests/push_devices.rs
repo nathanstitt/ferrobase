@@ -338,6 +338,22 @@ async fn signing_out_everywhere_deletes_the_devices() {
     assert_eq!((rows_of(&auth, &b.id), rows_of(&auth, &c.id)), (0, 2));
 }
 
+/// The operator password set and the MFA reset take an account back, as a reset does: they delete the user's devices and no
+/// other user's.
+#[tokio::test]
+async fn account_recovery_by_an_operator_deletes_the_devices() {
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    let (a, b, c) = (auth.make_user("member").await, auth.make_user("member").await, auth.make_user("member").await);
+    for (number, user) in [&a, &b, &c].into_iter().enumerate() {
+        auth.auth().push_device_register(&user.id, android(&format!("tok-{number}")), None).expect("a device");
+    }
+    let cli = ferrobase_auth::Actor::Cli { uid: ferrobase_auth::control::own_uid() };
+    ferrobase_auth::ops::user_set_password(auth.auth(), &cli, &a.id, "a new long password of the user").await.expect("a password");
+    assert_eq!((rows_of(&auth, &a.id), rows_of(&auth, &b.id), rows_of(&auth, &c.id)), (0, 1, 1));
+    ferrobase_auth::ops::user_reset_mfa(auth.auth(), &cli, &b.id).expect("an MFA reset");
+    assert_eq!((rows_of(&auth, &b.id), rows_of(&auth, &c.id)), (0, 1));
+}
+
 /// The hand-written `Debug` of the input and the rows holds no token.
 #[tokio::test]
 async fn debug_texts_hold_no_token() {

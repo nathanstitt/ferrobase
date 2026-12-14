@@ -362,6 +362,8 @@ fn lose_only_method(auth: &Auth, tx: &Transaction<'_>, id: &str, force: bool, no
     let mut ended = Vec::new();
     for user in &users {
         tx.execute("UPDATE _credentials SET lost_method_at = ?2 WHERE user = ?1", params![user, now])?;
+        // As in R14: the sign-in method is gone, so the push devices go with the sessions.
+        tx.execute("DELETE FROM _push_devices WHERE user = ?1", [user])?;
         ended.extend(auth.end_all_in(tx, &UserId::from(user.clone()), "lost_method", now)?);
         mail_tokens::revoke_all(tx, user)?;
     }

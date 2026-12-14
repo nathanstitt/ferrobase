@@ -22,7 +22,7 @@ use crate::endpoints::Endpoints;
 use crate::http::{client_builder, read_limited, transport_fault};
 use crate::message::PushMessage;
 use crate::pem::pkcs8_der_of;
-use crate::secret::PushSecret;
+use crate::secret::{PushSecret, digest_of};
 use crate::{Delivery, DisableReason, PushError};
 
 /// The scope that the grant asks.
@@ -137,6 +137,10 @@ struct Access {
 struct State {
     /// The fault of an account that is missing or bad stays until the generation changes: one read for each generation.
     account: Result<ServiceAccount, PushError>,
+    /// The hash of the secret text that `account` came from.
+    digest: u64,
+    /// For an account that failed with `Secret`: the moment (ms on the clock) after which the secret is read again.
+    read_until: i64,
     generation: u64,
     token: Option<Access>,
     /// The last failed grant and the moment (ms on the clock) until which it is not tried again.
@@ -145,6 +149,9 @@ struct State {
 
 /// How long a failed grant is remembered, when the secret does not change.
 const GRANT_FAULT_MEMORY: Duration = Duration::from_secs(60);
+
+/// How long a secret that cannot be read is not read again: the devices of one call cost one read.
+const READ_FAULT_MEMORY: Duration = Duration::from_secs(10);
 
 /// The FCM client: one HTTP/1.1 client, the account and the access token cache. `Debug`: no value.
 pub struct Fcm {
@@ -232,18 +239,30 @@ impl Fcm {
     async fn credentials(&self) -> Result<(Zeroizing<String>, String), PushError> {
         let mut guard = self.state.lock().await;
         let generation = self.secret.generation();
-        if guard.as_ref().is_none_or(|state| state.generation != generation) {
-            // A secret that cannot be read leaves the old state where it is; its generation is old, so the next call reads
-            // again. A missing or bad account is kept as the state of this generation.
-            let account = match self.read_account().await {
-                Err(PushError::Secret) => return Err(PushError::Secret),
-                other => other,
-            };
-            *guard = Some(State { account, generation, token: None, failed: None });
+        let now = self.clock.now_ms();
+        let stale = guard.as_ref().is_none_or(|state| {
+            state.generation != generation || (matches!(state.account, Err(PushError::Secret)) && now >= state.read_until)
+        });
+        if stale {
+            // One read for the devices of a call: the account, its digest and its fault come from it. A secret that cannot
+            // be read is not read again for `READ_FAULT_MEMORY`; a missing or bad account holds until the generation moves.
+            let (digest, account) = self.read_account().await;
+            match guard.as_mut() {
+                // The same account under a new generation (a write of another secret): the grant stays, and a write is a
+                // request to try again, so the memory of a failed grant goes.
+                Some(state) if account.is_ok() && state.account.is_ok() && state.digest == digest => {
+                    state.generation = generation;
+                    state.failed = None;
+                }
+                _ => {
+                    let read_until =
+                        if matches!(account, Err(PushError::Secret)) { now.saturating_add(millis(READ_FAULT_MEMORY)) } else { i64::MAX };
+                    *guard = Some(State { account, digest, read_until, generation, token: None, failed: None });
+                }
+            }
         }
         let State { account, token, failed, .. } = guard.as_mut().ok_or(PushError::Secret)?;
         let account = account.as_ref().map_err(|fault| *fault)?;
-        let now = self.clock.now_ms();
         if let Some(access) = token.as_ref().filter(|access| now < access.until) {
             return Ok((access.value.clone(), account.project_id.clone()));
         }
@@ -279,15 +298,19 @@ impl Fcm {
         }
     }
 
-    async fn read_account(&self) -> Result<ServiceAccount, PushError> {
+    /// The digest of the secret and the account that it holds, from one read.
+    async fn read_account(&self) -> (u64, Result<ServiceAccount, PushError>) {
         let secret = Arc::clone(&self.secret);
         // The read can block, and the key check is work for the CPU: both leave the async thread.
-        tokio::task::spawn_blocking(move || {
-            let json = secret.read()?.ok_or(PushError::NotConfigured)?;
-            ServiceAccount::parse(&json)
+        let read = tokio::task::spawn_blocking(move || match secret.read() {
+            Ok(json) => {
+                let digest = digest_of(json.as_ref().map(|text| text.as_str()));
+                (digest, json.ok_or(PushError::NotConfigured).and_then(|json| ServiceAccount::parse(&json)))
+            }
+            Err(fault) => (0, Err(fault)),
         })
-        .await
-        .map_err(|_| PushError::Secret)?
+        .await;
+        read.unwrap_or((0, Err(PushError::Secret)))
     }
 
     async fn grant(&self, account: &ServiceAccount, now: i64) -> Result<Access, PushError> {
