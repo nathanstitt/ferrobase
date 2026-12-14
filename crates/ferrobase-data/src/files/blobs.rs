@@ -10,6 +10,8 @@ use std::path::{Path, PathBuf};
 
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
+use super::store::{BlobStore, PresignGet, StoreFuture, StoreIdentity};
+
 /// The most bytes that one chunk of a [`BlobStream`] holds.
 const CHUNK: u64 = 64 * 1024;
 
@@ -21,6 +23,12 @@ pub struct TempBlob {
 }
 
 impl TempBlob {
+    /// The path of the temp file while it exists.
+    #[must_use]
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+
     /// Gives up the delete: the file has moved.
     fn disarm(&mut self) {
         self.path = None;
@@ -54,33 +62,67 @@ pub struct ByteRange {
     pub len: u64,
 }
 
-/// The bytes of one blob, read in chunks of at most 64 KiB.
+/// Where the bytes of a [`BlobStream`] come from.
+#[derive(Debug)]
+enum Source {
+    File { file: tokio::fs::File, left: u64 },
+    Chunks(tokio::sync::mpsc::Receiver<std::io::Result<bytes::Bytes>>),
+}
+
+/// The bytes of one blob (or of one range), read in chunks: a file of the local disk, or a channel of chunks.
 #[derive(Debug)]
 pub struct BlobStream {
-    file: tokio::fs::File,
-    left: u64,
+    source: Source,
+    /// The permit of a download stream of a store (ruling 8); the drop gives it back.
+    _permit: Option<tokio::sync::OwnedSemaphorePermit>,
 }
 
 impl BlobStream {
+    /// A stream of the chunks of `chunks`: an `Err` item ends it with that error; a closed channel is the end. `permit`
+    /// (a download stream of a store, ruling 8) is held by the stream and given back at its drop.
+    #[must_use]
+    pub fn from_chunks(
+        chunks: tokio::sync::mpsc::Receiver<std::io::Result<bytes::Bytes>>,
+        permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    ) -> BlobStream {
+        BlobStream { source: Source::Chunks(chunks), _permit: permit }
+    }
+
     /// The next chunk, or `None` at the end of the range (or of the blob, when it is shorter than the range).
     ///
     /// # Errors
-    /// The read failed.
+    /// The read failed, or the chunk source gave an error (the stream ends after it).
     pub async fn next_chunk(&mut self) -> std::io::Result<Option<bytes::Bytes>> {
-        if self.left == 0 {
-            return Ok(None);
+        match &mut self.source {
+            Source::File { file, left } => read_file_chunk(file, left).await,
+            Source::Chunks(chunks) => match chunks.recv().await {
+                Some(Ok(chunk)) => Ok(Some(chunk)),
+                Some(Err(error)) => {
+                    chunks.close();
+                    // The chunks that are still in the channel do not follow an error.
+                    while chunks.try_recv().is_ok() {}
+                    Err(error)
+                }
+                None => Ok(None),
+            },
         }
-        let size = usize::try_from(self.left.min(CHUNK)).unwrap_or(usize::MAX);
-        let mut buffer = vec![0_u8; size];
-        let read = self.file.read(&mut buffer).await?;
-        if read == 0 {
-            self.left = 0;
-            return Ok(None);
-        }
-        buffer.truncate(read);
-        self.left = self.left.saturating_sub(u64::try_from(read).unwrap_or(u64::MAX));
-        Ok(Some(bytes::Bytes::from(buffer)))
     }
+}
+
+async fn read_file_chunk(file: &mut tokio::fs::File, left: &mut u64) -> std::io::Result<Option<bytes::Bytes>> {
+    if *left == 0 {
+        return Ok(None);
+    }
+    let size = usize::try_from((*left).min(CHUNK)).unwrap_or(usize::MAX);
+    let mut buffer = vec![0_u8; size];
+    let read = file.read(&mut buffer).await?;
+    if read == 0 {
+        *left = 0;
+        return Ok(None);
+    }
+    buffer.truncate(read);
+    *left = left.saturating_sub(u64::try_from(read).unwrap_or(u64::MAX));
+    Ok(Some(bytes::Bytes::from(buffer)))
 }
 
 /// The blobs on the local disk.
@@ -204,7 +246,7 @@ impl LocalBlobs {
                 range.len.min(size - range.start)
             }
         };
-        Ok(BlobStream { file, left })
+        Ok(BlobStream { source: Source::File { file, left }, _permit: None })
     }
 
     /// Deletes the blob of `hash`. Gives whether there was a blob.
@@ -215,10 +257,31 @@ impl LocalBlobs {
         let path = self.require_path(hash)?;
         tokio::task::spawn_blocking(move || delete_at(&path)).await.map_err(Error::other)?
     }
+}
 
-    /// [`LocalBlobs::delete`] for a blocking thread.
-    pub(crate) fn delete_blocking(&self, hash: &str) -> std::io::Result<bool> {
-        delete_at(&self.require_path(hash)?)
+impl BlobStore for LocalBlobs {
+    fn put<'a>(&'a self, hash: &'a str, temp: TempBlob) -> StoreFuture<'a, ()> {
+        Box::pin(LocalBlobs::put(self, hash, temp))
+    }
+
+    fn open<'a>(&'a self, hash: &'a str, range: Option<ByteRange>) -> StoreFuture<'a, BlobStream> {
+        Box::pin(LocalBlobs::open(self, hash, range))
+    }
+
+    fn delete<'a>(&'a self, hash: &'a str) -> StoreFuture<'a, bool> {
+        Box::pin(LocalBlobs::delete(self, hash))
+    }
+
+    fn exists<'a>(&'a self, hash: &'a str) -> StoreFuture<'a, bool> {
+        Box::pin(LocalBlobs::exists(self, hash))
+    }
+
+    fn presign_get<'a>(&'a self, hash: &'a str, _get: PresignGet<'a>) -> StoreFuture<'a, Option<String>> {
+        Box::pin(std::future::ready(self.require_path(hash).map(|_| None)))
+    }
+
+    fn identity(&self) -> StoreIdentity {
+        StoreIdentity::local()
     }
 }
 
