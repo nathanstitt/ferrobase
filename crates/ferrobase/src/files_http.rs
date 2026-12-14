@@ -150,7 +150,7 @@ impl FileService {
             max_upload_bytes: settings.limits().max_upload_bytes,
             url_ms: i64::try_from(settings.limits().url_life.as_millis()).unwrap_or(MAX_URL_MS).min(MAX_URL_MS),
             clock,
-            plain_http: PlainHttpPeers::Any,
+            plain_http: PlainHttpPeers::loopback_only(),
             redirect: false,
             thumbs: Arc::new(ThumbWork::new()),
         }
@@ -169,7 +169,7 @@ impl FileService {
         self
     }
 
-    /// The service with the rule of plain HTTP of `dev`: a request that carries a bearer needs a peer that the rule allows.
+    /// The service with the rule of plain HTTP of the server (`serve` or `dev`): a request that carries a bearer needs a peer that the rule allows.
     #[must_use]
     pub fn with_plain_http(mut self, plain_http: PlainHttpPeers) -> FileService {
         self.plain_http = plain_http;
@@ -254,7 +254,7 @@ fn finish_unread(service: &FileService, body: Option<Body>, response: Response) 
     }
 }
 
-/// Whether the request carries a bearer across a plain HTTP link from a peer that the rule of `dev` does not allow (as
+/// Whether the request carries a bearer across a plain HTTP link from a peer that the rule of the server does not allow (as
 /// `/api/auth`). The rule comes before the check of the token, so that the server does not read a token that crossed such
 /// a link.
 fn insecure_bearer(service: &FileService, parts: &axum::http::request::Parts, peer: IpAddr) -> bool {

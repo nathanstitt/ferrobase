@@ -4,6 +4,14 @@ use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 
 use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 
+/// True when `address` is in one of the `trusted` ranges. An IPv4 address in IPv6 form (`::ffff:a.b.c.d`) counts as the
+/// IPv4 address. The one test of a trusted proxy: the client address and the rule of plain HTTP use it.
+#[must_use]
+pub fn is_trusted(address: IpAddr, trusted: &[IpNet]) -> bool {
+    let address = address.to_canonical();
+    trusted.iter().any(|range| range.contains(&address))
+}
+
 /// The address of the client. With no trusted proxy, or a peer that is not in a trusted range, it is the peer, and
 /// `X-Forwarded-For` is not read. Else the header is read from right to left, and the first address that is not in a
 /// trusted range is the client. An entry that is not an address stops the walk: the client is then the last trusted
@@ -15,15 +23,15 @@ use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 #[must_use]
 pub fn client_address(peer: IpAddr, forwarded_for: Option<&str>, trusted: &[IpNet]) -> IpAddr {
     let peer = peer.to_canonical();
-    let is_trusted = |address: IpAddr| trusted.iter().any(|range| range.contains(&address));
-    if !is_trusted(peer) {
+    let trusted_hop = |address: IpAddr| is_trusted(address, trusted);
+    if !trusted_hop(peer) {
         return peer;
     }
     let Some(header) = forwarded_for else { return peer };
     let mut last_trusted = peer;
     for entry in header.rsplit(',') {
         let Some(address) = parse_entry(entry.trim()) else { return last_trusted };
-        if !is_trusted(address) {
+        if !trusted_hop(address) {
             return address;
         }
         last_trusted = address;

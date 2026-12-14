@@ -690,28 +690,35 @@ pub struct HttpState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TlsTransport;
 
-/// Which peers may use each route of `/api/auth` over plain HTTP. The rule reads the transport of the request (the
-/// [`TlsTransport`] marker) and its socket peer, never the `Origin` header and never the public URL.
-/// `serve` takes [`PlainHttpPeers::Any`]: the rule of 1c has no check of the peer. `ferrobase dev` takes
-/// [`PlainHttpPeers::LoopbackAnd`] with the devices of `--lan`, so that its LAN listener serves a phone and no other host.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+/// Which peers may use a route that reads or gives a session, over plain HTTP. The rule reads the transport of the
+/// request (the [`TlsTransport`] marker) and its socket peer: never `X-Forwarded-For`, never the `Origin` as a proof
+/// and never the public URL. A request that came in over TLS is not limited, and a loopback peer always passes.
+/// `serve` takes [`PlainHttpPeers::LoopbackAndProxies`] with the ranges of `http.trustedProxy`. `ferrobase dev` takes
+/// [`PlainHttpPeers::LoopbackAnd`] with the devices of `--lan`, so that its LAN listener serves a phone and no other
+/// host. No value lets each peer in, except a trusted range that holds each address (the start of `serve` warns).
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PlainHttpPeers {
-    /// Each peer.
-    #[default]
-    Any,
-    /// Over plain HTTP, a loopback peer passes (with the browser rule of 1c, through the public URL). From another peer
-    /// a request with an `Origin` (a browser) is `insecure_transport`, and a request with no `Origin` (a native client)
-    /// passes only when the peer is in the list. A request that came in over TLS is not limited.
+    /// The rule of `dev`: from a peer that is not loopback, a request with an `Origin` (a browser) is refused, and a
+    /// request with no `Origin` (a native client) passes only when the peer is in the list.
     LoopbackAnd(Vec<std::net::IpAddr>),
+    /// The rule of `serve`: a peer in one of the ranges (a trusted proxy, which ends TLS in front of the server) passes,
+    /// with or without an `Origin`. Each other peer that is not loopback is refused.
+    LoopbackAndProxies(Vec<ipnet::IpNet>),
 }
 
 impl PlainHttpPeers {
+    /// Loopback peers only: the default of each router, so that a server that does not give its rule refuses each
+    /// other peer.
+    #[must_use]
+    pub fn loopback_only() -> PlainHttpPeers {
+        PlainHttpPeers::LoopbackAnd(Vec::new())
+    }
+
     /// True when a request from the socket peer `peer` may go on: `tls` is true when the listener put the
-    /// [`TlsTransport`] marker on it, `has_origin` when it has an `Origin` header. The one rule of `/api/auth` and of the
-    /// routes of an app.
+    /// [`TlsTransport`] marker on it, `has_origin` when it has an `Origin` header. The one rule of `/api/auth`, of the
+    /// routes of an app, of the files routes and of the sync socket of `serve`.
     #[must_use]
     pub fn allows(&self, peer: std::net::IpAddr, tls: bool, has_origin: bool) -> bool {
-        let PlainHttpPeers::LoopbackAnd(listed) = self else { return true };
         if tls {
             return true;
         }
@@ -719,7 +726,10 @@ impl PlainHttpPeers {
         if peer.is_loopback() {
             return true;
         }
-        !has_origin && listed.iter().any(|device| device.to_canonical() == peer)
+        match self {
+            PlainHttpPeers::LoopbackAnd(listed) => !has_origin && listed.iter().any(|device| device.to_canonical() == peer),
+            PlainHttpPeers::LoopbackAndProxies(ranges) => address::is_trusted(peer, ranges),
+        }
     }
 }
 
@@ -733,11 +743,11 @@ impl HttpState {
             timer: auth.timer().clone(),
             hub,
             auth,
-            plain_http: PlainHttpPeers::Any,
+            plain_http: PlainHttpPeers::loopback_only(),
         }
     }
 
-    /// This state with `policy` for the requests that come in over plain HTTP.
+    /// This state with `policy` for the requests that come in over plain HTTP. With no call, loopback only.
     #[must_use]
     pub fn with_plain_http(mut self, policy: PlainHttpPeers) -> HttpState {
         self.plain_http = policy;
