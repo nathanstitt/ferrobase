@@ -204,6 +204,8 @@ impl Egress {
         };
         let client = reqwest::Client::builder()
             .no_proxy()
+            // HTTP/1.1 only: the workspace turns on `http2` for push (1e-7 ruling 2).
+            .http1_only()
             .redirect(reqwest::redirect::Policy::none())
             .dns_resolver(Arc::new(guard))
             .build()

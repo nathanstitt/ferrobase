@@ -64,6 +64,8 @@ impl ProviderHttp {
     /// `storage` when the TLS client cannot be made, or `http_origin` is not a URL.
     pub fn new(timer: Arc<dyn Timer>, http_origin: Option<&str>) -> AuthResult<ProviderHttp> {
         let client = reqwest::Client::builder()
+            // HTTP/1.1 only: the workspace turns on `http2` for push (1e-7 ruling 2).
+            .http1_only()
             .redirect(reqwest::redirect::Policy::none())
             // GitHub's API refuses a request with no User-Agent.
             .user_agent(USER_AGENT)

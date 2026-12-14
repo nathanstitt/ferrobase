@@ -1,0 +1,25 @@
+[package]
+name = "ferrobase-push"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[features]
+# The test APNs and FCM servers (Task 2 of part 1e-7 fills it).
+test-support = []
+
+[dependencies]
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+# The fact test B3 (ES256 and RS256 with the test keys).
+jsonwebtoken.workspace = true
+rsa.workspace = true
+data-encoding.workspace = true
+ferrobase-push = { path = ".", features = ["test-support"] }
+
+[lints]
+workspace = true
