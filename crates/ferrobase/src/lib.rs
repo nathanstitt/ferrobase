@@ -1103,7 +1103,7 @@ where
         caller: Arc::new(routes_http::AuthRouteCaller::of(&mail)),
         clock: files_clock.clone(),
         apns_topic,
-        plain_http: ferrobase_auth::http::PlainHttpPeers::Any,
+        plain_http: plain_http.clone(),
     }));
     // Ended at the stop below, before the database closes; dropped (aborted) at each other exit of this function.
     let trim = files_http::TrimGuard::new(files_http::start_trim(&files, files_clock));

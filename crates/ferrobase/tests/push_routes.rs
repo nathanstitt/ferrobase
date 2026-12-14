@@ -102,7 +102,7 @@ impl Answer {
 
 impl Scene {
     async fn start(apns_topic: Option<&str>) -> Scene {
-        Scene::start_with(apns_topic, PlainHttpPeers::Any).await
+        Scene::start_with(apns_topic, PlainHttpPeers::loopback_only()).await
     }
 
     async fn start_with(apns_topic: Option<&str>, plain_http: PlainHttpPeers) -> Scene {
@@ -426,7 +426,7 @@ fn request(method: &str, path: &str, bearer: &str, body: Body) -> Request<Body> 
 /// each method (the model is U12 of the file routes). The twin: a loopback peer passes.
 #[tokio::test]
 async fn a_bearer_over_plain_http_from_a_refused_peer() {
-    let scene = Scene::start_with(None, PlainHttpPeers::LoopbackAnd(Vec::new())).await;
+    let scene = Scene::start_with(None, PlainHttpPeers::LoopbackAndProxies(vec!["198.51.100.0/24".parse().unwrap()])).await;
     let (_, a) = scene.member().await;
     let id = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
     for (method, path) in
@@ -440,6 +440,8 @@ async fn a_bearer_over_plain_http_from_a_refused_peer() {
     assert!(scene.ids(&a).await.is_empty(), "a refused request wrote nothing");
     let (status, body) = scene.send_from("127.0.0.1:5000", request("POST", "/api/push/devices", &a, Body::from(device(&token())))).await;
     assert_eq!(status, 200, "the twin: {body}");
+    let (status, body) = scene.send_from("198.51.100.7:5000", request("GET", "/api/push/devices", &a, Body::empty())).await;
+    assert_eq!(status, 200, "a trusted proxy peer: {body}");
 }
 
 /// The body of a registration is read within 30 s of the clock: a body that stops is `408 request_timeout` (the model is
