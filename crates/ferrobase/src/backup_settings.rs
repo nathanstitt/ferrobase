@@ -151,23 +151,47 @@ fn resolve_schedule(layers: &Layers, registry: &Registry) -> anyhow::Result<Opti
     Ok(Some(text))
 }
 
-/// `backup.dir`: absolute, not the data directory, not below `<data>/db` or `<data>/files`. The check is on the text of
-/// the paths (no file system read), after the `.` and `..` parts are folded, so `<data>/x/../db` is refused as `<data>/db`.
+/// `backup.dir`: absolute, and it must not overlap the live data: not the data directory, not a parent of it, not below
+/// `<data>/db`, `files`, `restore` or `replaced` (a set must never hold itself or live data). The part of each path that
+/// exists is made canonical (a link is followed); `<data>/backups/...` stays allowed.
 fn resolve_dir(layers: &Layers, registry: &Registry, data: &Path) -> anyhow::Result<PathBuf> {
     let Some((text, source)) = scalar(layers, registry, "backup.dir")? else { return Ok(BackupSettings::default_dir(data)) };
     let dir = PathBuf::from(&text);
     if !dir.is_absolute() {
         return Err(refusal("backup.dir", &source, "must be an absolute path"));
     }
-    let data_dir = folded(&std::path::absolute(data).unwrap_or_else(|_| data.to_path_buf()));
-    let folded_dir = folded(&dir);
-    if folded_dir == data_dir {
+    let data_dir = resolved(&std::path::absolute(data).unwrap_or_else(|_| data.to_path_buf()));
+    let real_dir = resolved(&dir);
+    if real_dir == data_dir {
         return Err(refusal("backup.dir", &source, "must not be the data directory"));
     }
-    if folded_dir.starts_with(data_dir.join("db")) || folded_dir.starts_with(data_dir.join("files")) {
-        return Err(refusal("backup.dir", &source, "must not be below the db or files directory of the data directory"));
+    if data_dir.starts_with(&real_dir) {
+        return Err(refusal("backup.dir", &source, "must not be a parent of the data directory: a set would hold itself"));
+    }
+    if ["db", "files", "restore", "replaced"].iter().any(|live| real_dir.starts_with(data_dir.join(live))) {
+        return Err(refusal("backup.dir", &source, "must not be below the db, files, restore or replaced directory of the data directory"));
     }
     Ok(dir)
+}
+
+/// `path` as the disk has it: the `.` and `..` parts folded, and the part that exists made canonical (a link is followed).
+/// The part that does not exist yet is kept as it is.
+fn resolved(path: &Path) -> PathBuf {
+    let path = folded(path);
+    let mut rest = Vec::new();
+    let mut base = path.as_path();
+    loop {
+        if let Ok(real) = std::fs::canonicalize(base) {
+            return rest.iter().rev().fold(real, |out, part| out.join(part));
+        }
+        match (base.parent(), base.file_name()) {
+            (Some(parent), Some(name)) => {
+                rest.push(name.to_owned());
+                base = parent;
+            }
+            _ => return path,
+        }
+    }
 }
 
 /// `path` with each `.` part dropped and each `..` part folded into the part before it.

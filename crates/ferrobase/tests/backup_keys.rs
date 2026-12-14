@@ -93,6 +93,35 @@ fn each_rule() {
     assert!(unused.s3_keys_unused, "a backup.s3 key with the local target is noted");
 }
 
+/// G7: `backup.dir` never overlaps the live data: not a parent of the data directory, not inside `restore` or `replaced`,
+/// and a link to a live place is followed; `<data>/backups/...` stays allowed.
+#[test]
+fn the_dir_does_not_overlap_the_live_data() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    std::fs::create_dir_all(data.join("db")).unwrap();
+    std::os::unix::fs::symlink(data.join("db"), dir.path().join("link-to-db")).unwrap();
+    std::os::unix::fs::symlink(&data, dir.path().join("link-to-data")).unwrap();
+    let dir_of = |path: &Path| format!("[backup]\ndir = {:?}\n", path.display().to_string());
+    let refused = [
+        dir.path().to_path_buf(),
+        dir.path().join("data/../data/x/.."),
+        data.join("restore"),
+        data.join("restore/x/y"),
+        data.join("replaced/2026"),
+        dir.path().join("link-to-db/inside"),
+        dir.path().join("link-to-data"),
+        dir.path().join("link-to-data/files/x"),
+    ];
+    for path in &refused {
+        let error = format!("{:#}", resolve(&data, &dir_of(path)).expect_err(&path.display().to_string()));
+        assert!(error.contains("backup.dir"), "{}: {error}", path.display());
+    }
+    for allowed in [data.join("backups/x"), data.join("backups/local"), dir.path().join("elsewhere"), dir.path().join("data-other")] {
+        resolve(&data, &dir_of(&allowed)).unwrap_or_else(|error| panic!("{}: {error:#}", allowed.display()));
+    }
+}
+
 /// G3: only the exact env name of the key passes the section check, and the value is not in the output.
 #[test]
 fn the_env_name_of_the_key() {
