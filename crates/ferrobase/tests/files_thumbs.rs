@@ -454,6 +454,67 @@ async fn a_thumbnail_head_on_s3() {
     }
 }
 
+/// The copy of the source runs before the decode permit: a stalled S3 GET of one source holds no permit, so two other
+/// thumbnails get the two permits with no wait.
+#[tokio::test]
+async fn a_stalled_source_copy_holds_no_decode_permit() {
+    let server = s3_server().await;
+    let scene = Scene::start_s3(FileSettings::default(), &server, false, S3Limits::default()).await;
+    let (a_id, a) = scene.member().await;
+    let mut ids = Vec::new();
+    for width in [1000, 1001, 1002] {
+        let (id, _) = upload_attached(&scene, &a_id, &a, "pic", "wide.png", "image/png", &png_bytes(width, 500)).await;
+        ids.push(id);
+    }
+    let stalled = server.hold("GET");
+    let decode = scene.work.hold_decode();
+    let mut waits = scene.work.permit_waits();
+    let mut flight = Flight::new();
+    flight.start(&scene, "stalled", &a, &ids[0], "200x200");
+    flight.until("the stalled copy of the source", stalled.reached()).await;
+    flight.start(&scene, "held", &a, &ids[1], "200x200");
+    flight.until("the held decode", decode.reached()).await;
+
+    flight.start(&scene, "third", &a, &ids[2], "200x200");
+    let (tag, (status, _, body)) = guard("the third request", async {
+        tokio::select! {
+            answer = flight.answer() => answer,
+            _ = waits.wait_for(|count| *count >= 1) => panic!("the third request waited for a permit: the stalled copy holds one"),
+        }
+    })
+    .await;
+    assert_eq!((tag, status), ("third", 200), "{}", json_of(&body));
+    assert_eq!(*waits.borrow(), 0);
+
+    decode.release();
+    stalled.release();
+    for _ in 0..2 {
+        let (tag, (status, _, body)) = flight.answer().await;
+        assert_eq!(status, 200, "{tag}: {}", json_of(&body));
+    }
+    assert_eq!(scene.work.decodes(), 3);
+}
+
+/// The store of the WebP runs while the request still counts in `THUMB_WAITING`: no encoded thumbnail is held outside
+/// that bound.
+#[tokio::test]
+async fn the_put_of_a_thumbnail_counts_in_the_bound() {
+    let server = s3_server().await;
+    let scene = Scene::start_s3(FileSettings::default(), &server, false, S3Limits::default()).await;
+    let (a_id, a) = scene.member().await;
+    let (id, _) = upload_attached(&scene, &a_id, &a, "pic", "wide.png", "image/png", &png_bytes(1000, 500)).await;
+    let put = server.hold("PUT");
+    let mut flight = Flight::new();
+    flight.start(&scene, "put", &a, &id, "200x200");
+    flight.until("the PUT of the thumbnail", put.reached()).await;
+    assert_eq!(scene.work.waiting_now(), 1, "the request with the encoded thumbnail does not count");
+
+    put.release();
+    let (_, (status, _, body)) = flight.answer().await;
+    assert_eq!(status, 200, "{}", json_of(&body));
+    assert_eq!(scene.work.waiting_now(), 0);
+}
+
 #[tokio::test]
 async fn the_orientation() {
     let (scene, (a_id, a), _) = start().await;
@@ -578,7 +639,8 @@ async fn one_deadline_for_all_waiters() {
     second_hold.release();
 }
 
-/// More than `THUMB_WAITING` requests that wait: the one over the limit answers 503 at once.
+/// More than `THUMB_WAITING` requests that make or wait for a thumbnail: the one over the limit answers 503 at once. The
+/// two requests in their decode count too.
 #[tokio::test]
 async fn the_wait_is_bounded_in_count() {
     let (scene, (a_id, a), _) = start().await;
@@ -594,12 +656,14 @@ async fn the_wait_is_bounded_in_count() {
     flight.start(&scene, "second", &a, &ids[1], "200x200");
     flight.until("the first decode", first_hold.reached()).await;
     flight.until("the second decode", second_hold.reached()).await;
-    for _ in 0..THUMB_WAITING {
+    let waiters = THUMB_WAITING - 2;
+    for _ in 0..waiters {
         flight.start(&scene, "waiter", &a, &ids[2], "200x200");
     }
-    let others = u64::try_from(THUMB_WAITING).unwrap() - 1;
+    let others = u64::try_from(waiters).unwrap() - 1;
     flight.until("the wait for a permit", permit_waits.wait_for(|count| *count >= 1)).await.unwrap();
     flight.until("the waits for the key", key_waits.wait_for(|count| *count >= others)).await.unwrap();
+    assert_eq!(scene.work.waiting_now(), THUMB_WAITING);
 
     flight.start(&scene, "over", &a, &ids[2], "200x200");
     let (tag, (status, headers, body)) = flight.answer().await;
@@ -607,7 +671,7 @@ async fn the_wait_is_bounded_in_count() {
     assert_eq!(header(&headers, "retry-after"), Some("1"));
 
     scene.auth.clock().advance(THUMB_WAIT);
-    for _ in 0..THUMB_WAITING {
+    for _ in 0..waiters {
         let (tag, (status, _, _)) = flight.answer().await;
         assert_eq!((tag, status), ("waiter", 503));
     }

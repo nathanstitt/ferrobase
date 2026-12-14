@@ -30,10 +30,12 @@ use serde_json::json;
 /// The decodes at one time (ruling 15).
 pub const THUMB_DECODES: usize = 2;
 
-/// The longest wait for a decode permit, on the clock.
+/// The longest time, on the clock, of the wait for the key of a thumbnail, the copy of its source and the wait for a
+/// decode permit together.
 pub const THUMB_WAIT: Duration = Duration::from_secs(30);
 
-/// The most requests that wait for a thumbnail (for the work of another request or for a permit) at one time.
+/// The most requests that make or wait for a thumbnail at one time: a request counts from its first wait to the store of
+/// its WebP (the work of another request, the copy of the source, a permit, the decode and the store).
 pub const THUMB_WAITING: usize = 64;
 
 /// The `Content-Disposition` of a thumbnail.
@@ -43,7 +45,7 @@ const DISPOSITION: &str = "inline; filename=\"thumb.webp\"";
 pub struct ThumbWork {
     permits: Arc<Semaphore>,
     keys: Mutex<HashMap<(String, String), InFlight>>,
-    /// The requests that wait for a thumbnail now (at most `THUMB_WAITING`).
+    /// The requests that make or wait for a thumbnail now (at most `THUMB_WAITING`).
     waiting: AtomicUsize,
     /// The counts of the decodes and of the waits, and (in the tests) the holds of decodes.
     hooks: hooks::Hooks,
@@ -185,6 +187,13 @@ impl ThumbWork {
     #[must_use]
     pub fn permit_waits(&self) -> tokio::sync::watch::Receiver<u64> {
         self.hooks.permit_waits.subscribe()
+    }
+
+    /// (feature `test-support`) The count of requests that count in `THUMB_WAITING` now.
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn waiting_now(&self) -> usize {
+        self.waiting.load(Ordering::SeqCst)
     }
 
     /// (feature `test-support`) The count of requests that waited for the work of another request on the same thumbnail.
@@ -368,23 +377,17 @@ async fn thumb_of(
         return Ok(found);
     }
     let work = service.thumb_work();
-    let Some(waiting) = work.waiting() else { return Err(Box::new(busy())) };
-    // One deadline from here covers the wait for the thumbnail of another request and the wait for a permit.
+    // The place lives to the end of the request: the copy of the source, the decode and the store of the WebP all count
+    // in `THUMB_WAITING`, so the temp copies and the encoded thumbnails in memory are bounded too.
+    let Some(_place) = work.waiting() else { return Err(Box::new(busy())) };
+    // One deadline from here covers the wait for the thumbnail of another request, the copy of the source and the wait
+    // for a permit.
     let turn = before(service.clock.as_ref(), THUMB_WAIT, wait_for_turn(work, files, record, size_text)).await;
-    drop(waiting);
-    let (_lease, permit) = match turn {
+    let (_lease, copy, permit) = match turn {
         None => return Err(Box::new(busy())),
         Some(Err(response)) => return Err(response),
         Some(Ok(Turn::Made(thumb))) => return Ok(thumb),
-        Some(Ok(Turn::Decode(lease, permit))) => (lease, permit),
-    };
-    let copy = match files.source_copy(record, SOURCE_MAX_BYTES).await {
-        Ok(copy) => copy,
-        // The row says the file is too large: a property of the file, so it is recorded.
-        Err(SourceError::TooLarge) => return Err(failed(files, record, size_text, ThumbError::SourceTooLarge).await),
-        // A blob that is gone and a fault of the store are not a property of the bytes: no record, and the next request tries again.
-        Err(SourceError::Missing) => return Err(source_fault(files, record, io::ErrorKind::NotFound).await),
-        Err(SourceError::Store(kind)) => return Err(source_fault(files, record, kind).await),
+        Some(Ok(Turn::Decode { lease, copy, permit })) => (lease, copy, permit),
     };
     work.decode_starts().await;
     let before_decode = hooks::before_decode(&work.hooks);
@@ -408,19 +411,29 @@ async fn thumb_of(
 enum Turn {
     /// A request that came before made the thumbnail (or its failure is recorded: that is the `Err` of the wait).
     Made((String, u64)),
-    /// This request makes the thumbnail: it holds the key and a decode permit.
-    Decode(KeyLease, OwnedSemaphorePermit),
+    /// This request makes the thumbnail: it holds the key, the copy of the source and a decode permit.
+    Decode { lease: KeyLease, copy: SourceCopy, permit: OwnedSemaphorePermit },
 }
 
-/// The wait of a request: for the key of the thumbnail, then (when no request made it meanwhile) for a decode permit.
+/// The wait of a request: for the key of the thumbnail, then (when no request made it meanwhile) the copy of the source,
+/// then a decode permit. The copy comes before the permit, so a slow store holds no permit: the permit covers only the
+/// decode and the encode.
 async fn wait_for_turn(work: &Arc<ThumbWork>, files: &Arc<Files>, record: &FileRecord, size: &str) -> Result<Turn, Box<Response>> {
     let lease = work.lock_key(&record.hash, size).await;
     // The request that held the key has made the thumbnail or recorded its failure: read its result.
     if let Some(found) = recorded(files, record, size).await? {
         return Ok(Turn::Made(found));
     }
+    let copy = match files.source_copy(record, SOURCE_MAX_BYTES).await {
+        Ok(copy) => copy,
+        // The row says the file is too large: a property of the file, so it is recorded.
+        Err(SourceError::TooLarge) => return Err(failed(files, record, size, ThumbError::SourceTooLarge).await),
+        // A blob that is gone and a fault of the store are not a property of the bytes: no record, and the next request tries again.
+        Err(SourceError::Missing) => return Err(source_fault(files, record, io::ErrorKind::NotFound).await),
+        Err(SourceError::Store(kind)) => return Err(source_fault(files, record, kind).await),
+    };
     match work.permit().await {
-        Some(permit) => Ok(Turn::Decode(lease, permit)),
+        Some(permit) => Ok(Turn::Decode { lease, copy, permit }),
         None => Err(Box::new(busy())),
     }
 }
