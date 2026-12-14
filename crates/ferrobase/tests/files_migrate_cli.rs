@@ -243,6 +243,7 @@ async fn a_failed_copy_keeps_local() {
     assert_eq!(output.status.code(), Some(1), "{text}");
     assert!(text.contains("the store is still local"), "{text}");
     assert!(!text.contains("mk-c3"), "{text}");
+    assert!(text.contains("status 500"), "the message names the HTTP status: {text}");
     assert_clean(&output, &[SECRET]);
     assert_eq!(store_row(data.path()), None, "the store is not recorded");
     assert_local_serves(data.path(), &uploaded, "c3");
@@ -511,6 +512,8 @@ async fn a_stalled_put_ends_the_copy() {
     assert_eq!(recorded(&scene.files), None);
     assert!(!error.to_string().contains(SECRET));
     assert!(scene.server.object(&scene.s3.config().object_key(&scene.hash).unwrap()).is_none());
+    let left = std::fs::read_dir(scene._dir.path().join("files/tmp")).unwrap().count();
+    assert_eq!(left, 0, "the failed put left no temp file");
 }
 
 /// S2: a source GET that the bucket holds ends at its deadline too.

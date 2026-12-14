@@ -6,7 +6,10 @@
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
 
-use super::{BLOB_PAGE_MAX, BlobStore, BlobStream, Files, FilesAnswer, FilesOp};
+use super::{BlobStore, BlobStream, Files, FilesAnswer, FilesOp};
+
+/// The hashes of one page of the copy.
+pub const COPY_PAGE: usize = 100;
 
 /// What a copy did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -39,16 +42,23 @@ pub enum CopyError {
         hash: String,
     },
     /// A store failed.
-    #[error("the store failed at the blob {hash}: {kind:?}")]
+    #[error("the store failed at the blob {hash}: {kind:?} ({detail})")]
     Store {
         /// The hash of the blob.
         hash: String,
-        /// The kind of the error (no text of it is kept).
+        /// The kind of the error.
         kind: std::io::ErrorKind,
+        /// The text of the error. The S3 store gives a fixed text with at most an HTTP status (no URL, query or answer
+        /// body), the local store the text of the OS error.
+        detail: String,
     },
     /// The database failed.
     #[error("the database failed: {0}")]
     Database(String),
+}
+
+fn store_error(hash: &str, error: &std::io::Error) -> CopyError {
+    CopyError::Store { hash: hash.to_string(), kind: error.kind(), detail: error.to_string() }
 }
 
 /// The SHA-256 (hex) and the length of the bytes of `stream`, which are also written to `sink` when there is one. A chunk
@@ -70,9 +80,11 @@ async fn digest(stream: &mut BlobStream, mut sink: Option<&mut tokio::fs::File>)
     Ok((data_encoding::HEXLOWER.encode(&hasher.finalize()), count))
 }
 
-/// Reads the blob back from `to` and compares its hash (the read-back of S3 is a GET, which the store bounds).
+/// Reads the blob back from `to` and compares its hash (the read-back of S3 is a GET, which the store bounds). The cost:
+/// each copied blob and each blob that the target has already is read once more, so a copy to S3 doubles the transfer
+/// (S3 egress), and a run again reads the present blobs again.
 async fn verify_target(to: &dyn BlobStore, hash: &str, written: Option<u64>) -> Result<(), CopyError> {
-    let store = |error: &std::io::Error| CopyError::Store { hash: hash.to_string(), kind: error.kind() };
+    let store = |error: &std::io::Error| store_error(hash, error);
     let mut stream = to.open(hash, None).await.map_err(|error| store(&error))?;
     let (found, count) = digest(&mut stream, None).await.map_err(|error| store(&error))?;
     if found != hash || written.is_some_and(|written| written != count) {
@@ -83,7 +95,7 @@ async fn verify_target(to: &dyn BlobStore, hash: &str, written: Option<u64>) -> 
 
 /// Copies one blob. Gives true when the target got the bytes, false when it had them.
 async fn copy_one(files: &Files, from: &dyn BlobStore, to: &dyn BlobStore, hash: &str) -> Result<bool, CopyError> {
-    let store = |error: &std::io::Error| CopyError::Store { hash: hash.to_string(), kind: error.kind() };
+    let store = |error: &std::io::Error| store_error(hash, error);
     if to.exists(hash).await.map_err(|error| store(&error))? {
         // A blob of the target is checked as well: a copy that left a wrong blob must not switch the store.
         verify_target(to, hash, None).await?;
@@ -113,6 +125,19 @@ async fn copy_one(files: &Files, from: &dyn BlobStore, to: &dyn BlobStore, hash:
     Ok(true)
 }
 
+/// A blob that the source lacks and that only thumbnail rows name is a lost thumbnail: its rows go, and the thumbnail is made
+/// again at the next request. The blob of a file is never dropped: it stays `Missing`.
+async fn drop_lost_thumbnail(files: &Files, hash: String) -> Result<(), CopyError> {
+    let answer = files.run(FilesOp::ThumbDrop { thumb_hash: hash.clone() }).await.map_err(|error| CopyError::Database(error.message))?;
+    match answer {
+        FilesAnswer::Swept(rows) if rows > 0 => {
+            tracing::warn!(thumb = %&hash[..12], rows, "a thumbnail blob is not in the source store: its rows are dropped");
+            Ok(())
+        }
+        _ => Err(CopyError::Missing { hash }),
+    }
+}
+
 /// Copies each blob that a row names from `from` to `to` (ruling 17), then records `to` in `_file_store`. Hashes in
 /// order, one at a time, through the local temp area of `files`; each copy is read back from `to` and compared with its
 /// hash. Nothing is deleted.
@@ -124,16 +149,17 @@ pub async fn copy_blobs(files: &Files, from: &dyn BlobStore, to: &dyn BlobStore)
     let mut report = CopyReport::default();
     let mut after: Option<String> = None;
     loop {
-        let answer = files.run(FilesOp::BlobPage { after: after.clone(), limit: BLOB_PAGE_MAX }).await.map_err(database)?;
+        let answer = files.run(FilesOp::BlobPage { after: after.clone(), limit: COPY_PAGE }).await.map_err(database)?;
         let FilesAnswer::Hashes(page) = answer else {
             return Err(CopyError::Database("the page of blobs is not a list of hashes".to_string()));
         };
         let Some(last) = page.last().cloned() else { break };
         for hash in &page {
-            if copy_one(files, from, to, hash).await? {
-                report.copied += 1;
-            } else {
-                report.present += 1;
+            match copy_one(files, from, to, hash).await {
+                Ok(true) => report.copied += 1,
+                Ok(false) => report.present += 1,
+                Err(CopyError::Missing { hash }) => drop_lost_thumbnail(files, hash).await?,
+                Err(error) => return Err(error),
             }
         }
         after = Some(last);

@@ -297,7 +297,7 @@ async fn a_changed_blob_of_the_target_stops_the_copy() {
 #[tokio::test]
 async fn blobs_past_one_page_are_copied() {
     let fx = fixture();
-    let count = ferrobase_data::files::BLOB_PAGE_MAX + 5;
+    let count = ferrobase_data::files::COPY_PAGE + 5;
     for number in 0..count {
         let bytes: &'static [u8] = Box::leak(format!("blob number {number}").into_bytes().into_boxed_slice());
         // The limit of the service allows these small bodies.
@@ -308,4 +308,31 @@ async fn blobs_past_one_page_are_copied() {
 
     assert_eq!(report.copied, u64::try_from(count).unwrap());
     assert_eq!(recorded(&fx.files).as_deref(), Some(target_identity().as_str()));
+}
+
+/// M8: a thumbnail row whose blob is not in the source is dropped (it is made again at the next request); the copy goes
+/// on and switches. The twin is M5: a missing blob of a file still stops the copy.
+#[tokio::test]
+async fn a_thumbnail_that_cannot_be_copied_is_dropped() {
+    let fx = fixture();
+    let two = upload(&fx.files, b"two").await;
+    let thumb = fx.files.put_thumb(&two.hash, "200x200", b"webp-bytes".to_vec()).await.unwrap().unwrap();
+    fx.from.delete(&thumb.0).await.unwrap();
+
+    let report = copy_blobs(&fx.files, fx.from.as_ref(), fx.to.as_ref()).await.unwrap();
+
+    assert_eq!(report, CopyReport { copied: 1, present: 0 });
+    assert_eq!(fx.files.thumb(&two.hash, "200x200").await.unwrap(), None, "the row is gone");
+    assert!(fx.to.exists(&two.hash).await.unwrap());
+    assert_eq!(recorded(&fx.files).as_deref(), Some(target_identity().as_str()));
+}
+
+/// M9: the text of a store failure holds the text of the store error.
+#[tokio::test]
+async fn a_store_failure_has_its_cause() {
+    let fx = fixture();
+    let _hashes = three_blobs(&fx).await;
+    fx.to.fail_put(1);
+    let error = copy_blobs(&fx.files, fx.from.as_ref(), fx.to.as_ref()).await.unwrap_err();
+    assert!(error.to_string().contains("the target failed"), "{error}");
 }

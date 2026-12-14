@@ -197,6 +197,13 @@ pub enum FilesOp {
     },
     /// A reader op: whether any `_files` row, thumbnail blob or trash row exists.
     HasBlobs,
+    /// A writer op: deletes each thumbnail row whose blob is `thumb_hash`, unless a `_files` row names that hash as a file
+    /// blob. Gives `Swept(n)`, the rows deleted. `migrate-store` uses it for a thumbnail blob that the old store lost: the
+    /// thumbnail is made again at the next request. The blob is not put in the trash (it is not in the store).
+    ThumbDrop {
+        /// The hash of the thumbnail blob.
+        thumb_hash: String,
+    },
 }
 
 impl FilesOp {
@@ -524,6 +531,13 @@ pub(crate) fn apply_on(conn: &Connection, op: &FilesOp, now_ms: i64) -> Result<F
             blob_page(conn, after.as_deref(), *limit)
         }
         FilesOp::HasBlobs => has_blobs(conn),
+        FilesOp::ThumbDrop { thumb_hash } => {
+            check_hash(thumb_hash)?;
+            conn.prepare_cached("DELETE FROM _file_thumbs WHERE thumb_hash = ?1 AND NOT EXISTS (SELECT 1 FROM _files WHERE hash = ?1)")
+                .and_then(|mut statement| statement.execute([thumb_hash]))
+                .map(FilesAnswer::Swept)
+                .map_err(|error| storage(&error))
+        }
         FilesOp::Trim { before } => trim(conn, *before, now_ms).map(FilesAnswer::Trimmed),
         // The sweep needs the schema: the writer runs it (`files_alone`).
         FilesOp::SweepRefs => Err(fail("storage", "the sweep of references runs on the writer, with the schema".into())),

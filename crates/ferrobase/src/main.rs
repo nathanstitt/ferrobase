@@ -382,7 +382,12 @@ enum FilesCommand {
     /// server: a running server is refused (`server_running`). It takes the lock of the data directory for the whole
     /// run. It never deletes a blob of either store, so the old store stays whole, and the operator removes it by hand.
     /// A failure stops at once and leaves the recorded store as it was; run the command again to copy the rest (a blob
-    /// that the target has is read back and kept). `--to s3` needs files.store = s3 and the files.s3 keys, and the
+    /// that the target has is read back and kept). Each copied blob and each blob that the target has already is read
+    /// back in full: a copy to S3 doubles the transfer (S3 egress), and a run again reads the present blobs again. Only
+    /// the blobs that a file row or a thumbnail row names are copied: the blobs of the trash stay in the old store, and
+    /// a move back into a store that was not cleared keeps its stale blobs, which no trash row names (remove them by
+    /// hand). A thumbnail whose blob the old store lost is dropped with a warning (it is made again at the next
+    /// request); a lost blob of a file stops the copy. `--to s3` needs files.store = s3 and the files.s3 keys, and the
     /// secret files.s3.secretAccessKey; `--to local` from S3 needs the files.s3 keys of the store that holds the
     /// blobs. When the blobs are in the target already: exit 0 with `nothing to do`. After the copy, set files.store
     /// to the new store before the next start. Exit 0: done; stdout holds `copied <n>, present <m>`, with --json
