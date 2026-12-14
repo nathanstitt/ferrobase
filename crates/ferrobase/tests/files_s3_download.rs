@@ -255,6 +255,41 @@ async fn a_matching_etag_is_a_304_not_a_redirect() {
     assert!(headers.get("location").is_some());
 }
 
+/// A HEAD is answered from the row with the headers of the download: no 302 (a presigned URL is signed for a GET, so a
+/// client that follows it with HEAD gets 403) and no S3 request, with the redirect on and off.
+#[tokio::test]
+async fn a_head_is_answered_from_the_row() {
+    for redirect in [true, false] {
+        let (scene, server, (_, a), _) = start(redirect).await;
+        let id = upload_id(&scene, &a, "digits.txt", "text/plain", b"0123456789").await;
+        let hash = scene.files.get(&id).unwrap().unwrap().hash;
+        let path = format!("/api/files/{id}");
+        let seen = server.seen();
+
+        let (status, headers, body) = fetch(&scene, "HEAD", Some(&a), &path, &[]).await;
+        assert_eq!((status, body.is_empty()), (200, true), "redirect {redirect}");
+        assert!(headers.get("location").is_none(), "redirect {redirect}: no Location");
+        assert_eq!(header(&headers, "content-length"), Some("10"));
+        assert_eq!(header(&headers, "content-type"), Some("text/plain"));
+        assert_eq!(header(&headers, "etag"), Some(format!("\"{hash}\"").as_str()));
+        assert_eq!(header(&headers, "cache-control"), Some("private, no-cache"));
+        assert_eq!(header(&headers, "x-content-type-options"), Some("nosniff"));
+        assert_eq!(header(&headers, "content-security-policy"), Some(CSP));
+        assert_eq!(header(&headers, "content-disposition"), Some("inline; filename=\"digits.txt\"; filename*=UTF-8''digits.txt"));
+
+        let (status, headers, _) = fetch(&scene, "HEAD", Some(&a), &path, &[("range", "bytes=2-4")]).await;
+        assert_eq!(status, 206);
+        assert_eq!(header(&headers, "content-range"), Some("bytes 2-4/10"));
+        assert_eq!(header(&headers, "content-length"), Some("3"));
+        assert_eq!(server.seen(), seen, "redirect {redirect}: a HEAD sends no S3 request");
+
+        // The access check is the one of the GET.
+        let (status, headers, _) = fetch(&scene, "HEAD", None, &path, &[]).await;
+        assert_eq!(status, 404);
+        assert!(headers.get("location").is_none());
+    }
+}
+
 #[tokio::test]
 async fn head_and_range() {
     let (scene, _server, (_, a), _) = start(true).await;
@@ -262,9 +297,9 @@ async fn head_and_range() {
     let path = format!("/api/files/{id}");
 
     let (status, headers, body) = fetch(&scene, "HEAD", Some(&a), &path, &[]).await;
-    assert_eq!(status, 302);
+    assert_eq!(status, 200);
     assert!(body.is_empty());
-    assert!(headers.get("location").is_some());
+    assert!(headers.get("location").is_none());
 
     let (status, headers, body) = fetch(&scene, "GET", Some(&a), &path, &[("range", "bytes=0-1")]).await;
     assert_eq!(status, 302);

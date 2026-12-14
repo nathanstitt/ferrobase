@@ -894,9 +894,13 @@ pub(crate) async fn send_served(
         *response.status_mut() = StatusCode::NOT_MODIFIED;
         return response;
     }
-    // The redirect comes after the 304 and before the range: a HEAD and a ranged GET are redirected too, and the client
-    // sends the `Range` again to the bucket. This function runs only after the access check of `serve`.
-    if redirect && let Some(answer) = redirect_answer(files, served, &access).await {
+    // The redirect comes after the 304 and before the range: a ranged GET is redirected too, and the client sends the
+    // `Range` again to the bucket. A HEAD is not: the presigned URL is signed for a GET, so a HEAD that follows it gets
+    // 403. This function runs only after the access check of `serve`.
+    if redirect
+        && !head
+        && let Some(answer) = redirect_answer(files, served, &access).await
+    {
         return answer;
     }
     let size = served.size;
@@ -920,15 +924,16 @@ pub(crate) async fn send_served(
     out.insert(CONTENT_SECURITY_POLICY, HeaderValue::from_static("sandbox; default-src 'none'"));
     out.insert(CONTENT_DISPOSITION, header_value(&served.disposition, "attachment"));
     *response.status_mut() = status;
-    // A HEAD opens the blob too (no read), so it and a GET agree on a blob that is gone.
+    // A HEAD is answered from the row (the `size` of a file, the `bytes` of a thumbnail): no open of the blob, so no S3
+    // request on the S3 store.
+    if head {
+        return response;
+    }
     let byte_range = (status == StatusCode::PARTIAL_CONTENT).then_some(ByteRange { start: first, len: length });
     let mut stream = match files.store().open(served.hash, byte_range).await {
         Ok(stream) => stream,
         Err(error) => return blob_fault(files, served, &error).await,
     };
-    if head {
-        return response;
-    }
     let (sender, chunks) = mpsc::channel(DOWNLOAD_CHUNKS);
     tokio::spawn(async move {
         loop {

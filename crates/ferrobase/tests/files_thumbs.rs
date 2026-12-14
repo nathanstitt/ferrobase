@@ -420,6 +420,40 @@ async fn a_thumbnail_on_s3() {
     assert!(headers.get("location").is_none());
 }
 
+/// A HEAD of a thumbnail on S3 is answered from the rows, with the redirect on and off: never a 302 (a presigned URL is
+/// signed for a GET). A thumbnail that is not made yet is made by the HEAD (Task 10); a made one sends no S3 request.
+#[tokio::test]
+async fn a_thumbnail_head_on_s3() {
+    for redirect in [true, false] {
+        let server = s3_server().await;
+        let scene = Scene::start_s3(FileSettings::default(), &server, redirect, S3Limits::default()).await;
+        let (a_id, a) = scene.member().await;
+        let (id, _) = upload_attached(&scene, &a_id, &a, "pic", "wide.png", "image/png", &png_bytes(1000, 500)).await;
+        let hash = scene.files.get(&id).unwrap().unwrap().hash;
+        let path = format!("/api/files/{id}/thumb/200x200");
+
+        let (status, headers, body) = scene.send(request(Some(&a), &path, "HEAD", &[])).await;
+        assert_eq!((status, body.is_empty()), (200, true), "redirect {redirect}: the HEAD that makes the thumbnail");
+        assert!(headers.get("location").is_none());
+        assert_eq!(scene.work.decodes(), 1);
+        let (thumb, length) = scene.files.thumb(&hash, "200x200").await.unwrap().flatten().expect("a recorded thumbnail");
+
+        let seen = server.seen();
+        let (status, headers, body) = scene.send(request(Some(&a), &path, "HEAD", &[])).await;
+        assert_eq!((status, body.is_empty()), (200, true), "redirect {redirect}");
+        assert!(headers.get("location").is_none(), "redirect {redirect}: no Location");
+        assert_eq!(header(&headers, "content-type"), Some("image/webp"));
+        assert_eq!(header(&headers, "content-length"), Some(length.to_string().as_str()));
+        assert_eq!(etag_of(&headers), thumb);
+        assert_eq!(header(&headers, "cache-control"), Some("private, no-cache"));
+        assert_eq!(header(&headers, "x-content-type-options"), Some("nosniff"));
+        assert_eq!(header(&headers, "content-security-policy"), Some(CSP));
+        assert_eq!(header(&headers, "content-disposition"), Some("inline; filename=\"thumb.webp\""));
+        assert_eq!(server.seen(), seen, "redirect {redirect}: a HEAD of a made thumbnail sends no S3 request");
+        assert_eq!(scene.work.decodes(), 1);
+    }
+}
+
 #[tokio::test]
 async fn the_orientation() {
     let (scene, (a_id, a), _) = start().await;
