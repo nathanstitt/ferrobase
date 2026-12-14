@@ -11,6 +11,8 @@ use crate::TlsError;
 pub struct CertRow {
     /// The domain (the row name).
     pub name: String,
+    /// The ACME directory URL that issued the certificate: a change of `tls.acme.directory` orders a new one.
+    pub directory: String,
     /// The chain in PEM, leaf first (public).
     pub chain_pem: String,
     /// The private key, DER of PKCS #8. Erased on drop.

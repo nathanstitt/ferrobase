@@ -533,7 +533,7 @@ async fn rotate_master_key_keeps_tls() {
     const KEY: &[u8] = b"fb-marker-rotate-tls-key";
     const CREDS: &str = r#"{"id":"fb-marker-rotate-account"}"#;
     let auth = TestAuth::start(SettingsPatch::default()).await;
-    save_cert(auth.auth(), "a.example", CHAIN, KEY, 5_000).expect("a certificate");
+    save_cert(auth.auth(), "a.example", "https://acme.example/directory", CHAIN, KEY, 5_000).expect("a certificate");
     save_account(auth.auth(), "https://acme.example/directory", CREDS).expect("an account");
     let sealed_key = |auth: &TestAuth| -> Vec<u8> {
         auth.database().auth_read(|conn| conn.query_row("SELECT key FROM _tls_certs", [], |row| row.get(0))).expect("the key column")

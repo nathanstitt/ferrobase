@@ -24,6 +24,8 @@ const MAX_CREDENTIALS_BYTES: usize = 64 * 1024;
 pub struct StoredCert {
     /// The domain name: the key of the row.
     pub name: String,
+    /// The ACME directory URL that issued the certificate.
+    pub directory: String,
     /// The chain, PEM text, leaf first.
     pub chain_pem: String,
     /// The PKCS #8 DER of the private key, opened.
@@ -47,6 +49,7 @@ impl fmt::Debug for StoredCert {
 /// A row of `_tls_certs` as it is stored.
 struct CertRow {
     name: String,
+    directory: String,
     chain: String,
     sealed: Vec<u8>,
     not_after: i64,
@@ -56,14 +59,15 @@ struct CertRow {
 fn read_rows(auth: &Auth) -> AuthResult<Vec<CertRow>> {
     auth.db
         .auth_read(|conn| {
-            conn.prepare("SELECT name, chain, key, not_after, updated_at FROM _tls_certs ORDER BY name")?
+            conn.prepare("SELECT name, directory, chain, key, not_after, updated_at FROM _tls_certs ORDER BY name")?
                 .query_map([], |row| {
                     Ok(CertRow {
                         name: row.get(0)?,
-                        chain: row.get(1)?,
-                        sealed: row.get(2)?,
-                        not_after: row.get(3)?,
-                        updated_at: row.get(4)?,
+                        directory: row.get(1)?,
+                        chain: row.get(2)?,
+                        sealed: row.get(3)?,
+                        not_after: row.get(4)?,
+                        updated_at: row.get(5)?,
                     })
                 })?
                 .collect()
@@ -78,6 +82,7 @@ fn open_rows(auth: &Auth, master: &crate::secrets::MasterKey) -> AuthResult<(Vec
         match master.wrap_key(WrapLabel::Tls).open(CERTS, row.name.as_bytes(), &row.sealed) {
             Ok(key_der) => found.push(StoredCert {
                 name: row.name,
+                directory: row.directory,
                 chain_pem: row.chain,
                 key_der,
                 not_after_ms: row.not_after,
@@ -116,9 +121,9 @@ pub fn load_certs(auth: &Auth) -> AuthResult<(Vec<StoredCert>, Vec<String>)> {
 ///
 /// # Errors
 ///
-/// `invalid_request` for an empty name or chain, or a key of more than 16 KiB; `storage`.
-pub fn save_cert(auth: &Auth, name: &str, chain_pem: &str, key_der: &[u8], not_after_ms: i64) -> AuthResult<()> {
-    if name.is_empty() || chain_pem.is_empty() || key_der.is_empty() || key_der.len() > MAX_KEY_BYTES {
+/// `invalid_request` for an empty name, directory or chain, or a key of more than 16 KiB; `storage`.
+pub fn save_cert(auth: &Auth, name: &str, directory: &str, chain_pem: &str, key_der: &[u8], not_after_ms: i64) -> AuthResult<()> {
+    if name.is_empty() || directory.is_empty() || chain_pem.is_empty() || key_der.is_empty() || key_der.len() > MAX_KEY_BYTES {
         return Err(AuthError::new(
             "invalid_request",
             400,
@@ -126,7 +131,8 @@ pub fn save_cert(auth: &Auth, name: &str, chain_pem: &str, key_der: &[u8], not_a
         ));
     }
     let service = auth.arc()?;
-    let (name_owned, chain, key, now) = (name.to_string(), chain_pem.to_string(), Zeroizing::new(key_der.to_vec()), auth.timer.now_ms());
+    let (name_owned, directory, chain, key, now) =
+        (name.to_string(), directory.to_string(), chain_pem.to_string(), Zeroizing::new(key_der.to_vec()), auth.timer.now_ms());
     auth.db
         .system_write(Vec::new(), move |tx| {
             // Sealed on the writer with the key of this moment: a rotation cannot commit between the seal and the write.
@@ -137,10 +143,10 @@ pub fn save_cert(auth: &Auth, name: &str, chain_pem: &str, key_der: &[u8], not_a
                 .map_err(|error| WriteError::Storage(error.message))?;
             master.binding().write(tx).map_err(|error| WriteError::Storage(error.to_string()))?;
             tx.execute(
-                "INSERT INTO _tls_certs (name, chain, key, not_after, updated_at) VALUES (?1, ?2, ?3, ?4, ?5) \
-                 ON CONFLICT (name) DO UPDATE SET chain = excluded.chain, key = excluded.key, not_after = excluded.not_after, \
-                 updated_at = excluded.updated_at",
-                params![name_owned, chain, sealed, not_after_ms, now],
+                "INSERT INTO _tls_certs (name, directory, chain, key, not_after, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
+                 ON CONFLICT (name) DO UPDATE SET directory = excluded.directory, chain = excluded.chain, key = excluded.key, \
+                 not_after = excluded.not_after, updated_at = excluded.updated_at",
+                params![name_owned, directory, chain, sealed, not_after_ms, now],
             )?;
             Ok(())
         })

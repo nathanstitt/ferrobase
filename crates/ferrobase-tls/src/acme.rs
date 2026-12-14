@@ -327,7 +327,7 @@ async fn wait_for_chain(order: &mut Order, clock: &dyn Clock, deadline_ms: i64) 
 }
 
 /// The chain parses, its key matches, its leaf names `name`, and it has not ended (ruling 14).
-fn check_chain(chain_pem: &str, key: &KeyPair, name: &str, now_ms: i64) -> Result<CertRow, TlsError> {
+fn check_chain(chain_pem: &str, key: &KeyPair, name: &str, directory: &str, now_ms: i64) -> Result<CertRow, TlsError> {
     let key_der = Zeroizing::new(key.serialize_der());
     let certified = parse_chain_and_key(chain_pem.as_bytes(), PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_der.to_vec())))
         .map_err(|_| TlsError::BadChain)?;
@@ -337,7 +337,13 @@ fn check_chain(chain_pem: &str, key: &KeyPair, name: &str, now_ms: i64) -> Resul
     if !covers(leaf, name).map_err(|_| TlsError::BadChain)? || !started || certified.not_after_ms <= now_ms {
         return Err(TlsError::BadChain);
     }
-    Ok(CertRow { name: name.to_owned(), chain_pem: chain_pem.to_owned(), key_der, not_after_ms: certified.not_after_ms })
+    Ok(CertRow {
+        name: name.to_owned(),
+        directory: directory.to_owned(),
+        chain_pem: chain_pem.to_owned(),
+        key_der,
+        not_after_ms: certified.not_after_ms,
+    })
 }
 
 /// One order for `name` (ruling 14): the account (loaded or made and stored), the order, the challenge (a validation
@@ -374,7 +380,7 @@ pub async fn issue(
         order.finalize_csr(request.der().as_ref()).await.map_err(acme_fault)?;
 
         let chain = wait_for_chain(&mut order, clock.as_ref(), deadline_ms).await?;
-        check_chain(&chain, &key, name, clock.now_ms())
+        check_chain(&chain, &key, name, &config.directory, clock.now_ms())
     };
     let row = tokio::select! {
         result = work => result?,

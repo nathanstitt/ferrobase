@@ -140,8 +140,8 @@ CREATE TABLE IF NOT EXISTS "_push_devices" (
 CREATE UNIQUE INDEX IF NOT EXISTS "_push_devices_platform_token" ON "_push_devices" ("platform", "token");
 CREATE INDEX IF NOT EXISTS "_push_devices_user" ON "_push_devices" ("user");
 CREATE TABLE IF NOT EXISTS "_tls_certs" (
-    "name" TEXT PRIMARY KEY NOT NULL, "chain" TEXT NOT NULL, "key" BLOB NOT NULL, "not_after" INTEGER NOT NULL,
-    "updated_at" INTEGER NOT NULL
+    "name" TEXT PRIMARY KEY NOT NULL, "directory" TEXT NOT NULL, "chain" TEXT NOT NULL, "key" BLOB NOT NULL,
+    "not_after" INTEGER NOT NULL, "updated_at" INTEGER NOT NULL
 ) STRICT;
 CREATE TABLE IF NOT EXISTS "_acme_accounts" (
     "directory" TEXT PRIMARY KEY NOT NULL, "credentials" BLOB NOT NULL, "updated_at" INTEGER NOT NULL

@@ -63,14 +63,20 @@ impl CertStore for AuthCertStore {
         let (rows, unopened) = stored(ferrobase_auth::tls_store::load_certs(&auth))?;
         let rows = rows
             .into_iter()
-            .map(|row| CertRow { name: row.name, chain_pem: row.chain_pem, key_der: row.key_der, not_after_ms: row.not_after_ms })
+            .map(|row| CertRow {
+                name: row.name,
+                directory: row.directory,
+                chain_pem: row.chain_pem,
+                key_der: row.key_der,
+                not_after_ms: row.not_after_ms,
+            })
             .collect();
         Ok((rows, unopened))
     }
 
     fn save(&self, row: &CertRow) -> Result<(), TlsError> {
         let auth = self.auth()?;
-        stored(ferrobase_auth::tls_store::save_cert(&auth, &row.name, &row.chain_pem, &row.key_der, row.not_after_ms))
+        stored(ferrobase_auth::tls_store::save_cert(&auth, &row.name, &row.directory, &row.chain_pem, &row.key_der, row.not_after_ms))
     }
 
     fn account(&self, directory: &str) -> Result<Option<Zeroizing<String>>, TlsError> {
@@ -172,11 +178,15 @@ pub async fn start_tls(
         }
         TlsModeSetting::Files { cert, key } => (Mode::Files { source: file_source(cert.clone(), key.clone()) }, None),
     };
-    let tcp = bind_all(&settings.bind, settings.port, settings.default_bind).await?;
+    let tcp = bind_all(&settings.bind, settings.port, settings.default_bind)
+        .await
+        .map_err(|error| anyhow::anyhow!("{error}: the settings tls.bind and tls.port choose this address"))?;
     let tls_port = port_of(&tcp)?;
     let http01 = match http_port {
         Some(port) => {
-            let sockets = bind_all(&settings.bind, port, settings.default_bind).await?;
+            let sockets = bind_all(&settings.bind, port, settings.default_bind)
+                .await
+                .map_err(|error| anyhow::anyhow!("{error}: the settings tls.bind and tls.httpPort choose this address"))?;
             let bound = port_of(&sockets)?;
             Some((sockets, bound))
         }
@@ -354,10 +364,11 @@ mod tests {
         served.abort();
     }
 
-    /// V4, in process: a head sent one byte at a time is cut at the head limit (zero here), and the twin with a limit of an
-    /// hour, which sends the same bytes at once, gets its answer.
+    /// V4, in process: the head guard cuts a head that is not complete when the head limit is reached. The limit is zero
+    /// here, so this proves the cut and not the length of the limit (the limit of `serve` is `HEAD_TIMEOUT`, which the
+    /// test of `ferrobase_tls` covers). The twin with a limit of an hour sends the same request at once and gets its answer.
     #[tokio::test]
-    async fn a_head_that_is_sent_one_byte_at_a_time_is_cut() {
+    async fn a_head_that_is_not_complete_at_the_limit_is_cut() {
         let pki = pki();
         let request = b"GET /nothing HTTP/1.1\r\nHost: a.test\r\nConnection: close\r\n\r\n";
         let root = pki.root.clone();

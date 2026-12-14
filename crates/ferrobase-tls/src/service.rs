@@ -380,7 +380,12 @@ async fn start_acme(
     let now = core.clock.now_ms();
     let mut tasks = Vec::with_capacity(names.len());
     for name in names {
-        let current = rows.iter().find(|row| normalise(&row.name) == *name).and_then(|row| serve_stored(core, name, row, now));
+        // A row that another directory issued (a change of `tls.acme.directory`) is never served: its issuer is not the
+        // one the operator trusts now, so the name is ordered again.
+        let current = rows
+            .iter()
+            .find(|row| normalise(&row.name) == *name && row.directory == acme.config.directory)
+            .and_then(|row| serve_stored(core, name, row, now));
         let renewal = Renewal { core: Arc::clone(core), acme: Arc::clone(acme), challenges: challenges.clone(), name: name.clone() };
         tasks.push(tokio::spawn(renewal.run(current)));
     }
@@ -658,7 +663,13 @@ mod tests {
         assert_eq!(gate.save_account("directory", "credentials"), Ok(()));
         gate.close();
         assert_eq!(gate.save_account("directory", "other"), Err(TlsError::Store));
-        let row = CertRow { name: "a.example".to_owned(), chain_pem: String::new(), key_der: Zeroizing::new(Vec::new()), not_after_ms: 0 };
+        let row = CertRow {
+            name: "a.example".to_owned(),
+            directory: String::new(),
+            chain_pem: String::new(),
+            key_der: Zeroizing::new(Vec::new()),
+            not_after_ms: 0,
+        };
         assert_eq!(gate.save(&row), Err(TlsError::Store));
         assert_eq!(memory.accounts(), 1);
         assert_eq!(memory.saves(), 0);

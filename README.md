@@ -2782,15 +2782,15 @@ The certificates and the ACME account are in two private tables of the database,
 
 ### A checklist: Let's Encrypt staging
 
-The tests do not use the real Let's Encrypt service. Before you use `letsencrypt`, try the staging service once, with a data directory that you throw away. A stored certificate does not depend on the directory that gave it, so the server would keep a staging certificate that is still valid.
+The tests do not use the real Let's Encrypt service. Before you use `letsencrypt`, try the staging service once. The server stores the directory that gave each certificate. When you change `tls.acme.directory`, the server does not use the old certificate: it orders a new one at start.
 
 1. Use a host with a public DNS name that points to it, and set `http.publicUrl` to that name with `https`.
 2. Open ports 443 (and 80 for `http-01`) to the internet. Give the server `CAP_NET_BIND_SERVICE`.
-3. Set `tls.mode = "acme"` and `tls.acme.directory = "staging"`, and start the server with an empty data directory.
+3. Set `tls.mode = "acme"` and `tls.acme.directory = "staging"`, and start the server.
 4. Wait for the ready line and the log line `tls_certificate_stored`.
 5. Test with `curl --cacert <staging root> https://<name>/`. The staging root is on the Let's Encrypt site. A browser does not trust it.
 6. Staging cannot make a short-lived certificate, so you cannot force a renewal. Look in the log for the renewal time instead.
-7. Stop the server, delete that data directory, and start the real deployment with `tls.acme.directory = "letsencrypt"`.
+7. Stop the server, set `tls.acme.directory = "letsencrypt"`, and start it again. The server orders a real certificate and replaces the staging one.
 
 ### Not covered by the tests
 

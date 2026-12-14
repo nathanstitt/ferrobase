@@ -5,9 +5,32 @@ use ferrobase_auth::{
     schema::PRIVATE_TABLES,
     secrets::WRAPPED,
     test_support::{SettingsPatch, TestAuth},
-    tls_store::{load_account, load_certs, save_account, save_cert},
+    tls_store::{load_account, load_certs, save_account, save_cert as save_cert_of},
 };
 use ferrobase_data::{Origin, WriteError};
+
+/// Stores a certificate that `DIRECTORY` issued.
+fn save_cert(
+    auth: &ferrobase_auth::service::Auth,
+    name: &str,
+    chain: &str,
+    key: &[u8],
+    not_after_ms: i64,
+) -> ferrobase_auth::error::AuthResult<()> {
+    save_cert_of(auth, name, DIRECTORY, chain, key, not_after_ms)
+}
+
+/// The directory that issued a certificate is stored with it, and a save replaces it; an empty directory is refused.
+#[tokio::test]
+async fn a_certificate_keeps_the_directory_that_issued_it() {
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    let store = auth.auth();
+    save_cert_of(store, "a.example", DIRECTORY, CHAIN, KEY, 1_000).expect("saved");
+    assert_eq!(load_certs(store).expect("loaded").0[0].directory, DIRECTORY);
+    save_cert_of(store, "a.example", OTHER_DIRECTORY, CHAIN, KEY, 1_000).expect("replaced");
+    assert_eq!(load_certs(store).expect("loaded").0[0].directory, OTHER_DIRECTORY);
+    assert!(save_cert_of(store, "a.example", "", CHAIN, KEY, 1_000).is_err(), "an empty directory is refused");
+}
 
 const CHAIN: &str = "-----BEGIN CERTIFICATE-----\nfb-marker-tls-chain-5d11\n-----END CERTIFICATE-----\n";
 /// A fixed key of the tests: 48 bytes that no other value holds.

@@ -168,7 +168,7 @@ async fn k4_a_database_with_only_secrets_keeps_its_key() {
 #[tokio::test]
 async fn reset_secrets_deletes_tls() {
     let auth = TestAuth::start(SettingsPatch::default()).await;
-    save_cert(auth.auth(), "a.example", "chain", MARKER.as_bytes(), 1).expect("a certificate");
+    save_cert(auth.auth(), "a.example", "https://acme.example/directory", "chain", MARKER.as_bytes(), 1).expect("a certificate");
     save_account(auth.auth(), "https://acme.example/directory", MARKER).expect("an account");
     let stopped = auth.stop().await;
     write_key(&stopped.data_dir().join("secret.key"), &[3_u8; 32]);
@@ -192,7 +192,7 @@ async fn a_database_with_only_a_certificate_keeps_its_key() {
     let stopped = auth.stop().await;
     let key_file = stopped.data_dir().join("secret.key");
     for row in [
-        "INSERT INTO _tls_certs (name, chain, key, not_after, updated_at) VALUES ('a.example', 'c', x'01', 1, 1)",
+        "INSERT INTO _tls_certs (name, directory, chain, key, not_after, updated_at) VALUES ('a.example', 'd', 'c', x'01', 1, 1)",
         "INSERT INTO _acme_accounts (directory, credentials, updated_at) VALUES ('https://acme.example/directory', x'01', 1)",
     ] {
         let (db, _) = stopped.open_database();

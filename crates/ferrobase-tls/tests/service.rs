@@ -313,7 +313,46 @@ async fn the_backoff_stops_at_six_hours() {
 fn stored_row(name: &str, from_secs: i64, to_secs: i64, serial: u64) -> CertRow {
     let chain = self_signed(&[name], from_secs, to_secs, serial, LEAF_KEY_PEM);
     let key = rcgen::KeyPair::from_pem(LEAF_KEY_PEM).expect("a fixed key");
-    CertRow { name: name.to_owned(), chain_pem: chain, key_der: Zeroizing::new(key.serialize_der()), not_after_ms: to_secs * 1000 }
+    // The directory is the one of the fixture's server: `Fixture::keep` sets it.
+    CertRow {
+        name: name.to_owned(),
+        directory: String::new(),
+        chain_pem: chain,
+        key_der: Zeroizing::new(key.serialize_der()),
+        not_after_ms: to_secs * 1000,
+    }
+}
+
+impl Fixture {
+    /// Stores `row` as a row that the ACME service of this fixture issued.
+    fn keep(&self, row: &CertRow) {
+        self.store.save(&CertRow { directory: self.server.directory_url(), ..row.clone() }).expect("a row");
+    }
+}
+
+/// A stored row that another directory issued is not served: the service orders a new certificate at once and stores it
+/// under its own directory. The twin (the same row under the directory of the service) is served and not ordered again.
+#[tokio::test]
+async fn a_stored_row_of_another_directory_is_not_served() {
+    let now = NOW_MS / 1000;
+    let row = stored_row("a.example", now - 86_400, now + 90 * 86_400, 7);
+
+    let fixture = Fixture::new().await;
+    fixture.store.save(&CertRow { directory: "https://acme-staging.example/directory".to_owned(), ..row.clone() }).expect("a row");
+    let run = fixture.run(&["a.example"]).await;
+    let a = run.certificate("a.example").await;
+    assert_ne!(watched_serial(&a), vec![7], "the staging certificate is not served");
+    assert_eq!(fixture.server.issued().len(), 1, "an order starts");
+    let stored = fixture.store.load().expect("rows").0;
+    assert_eq!(stored[0].directory, fixture.server.directory_url(), "the new row records its directory");
+
+    let twin = Fixture::new().await;
+    twin.keep(&row);
+    let run = twin.run(&["a.example"]).await;
+    let a = run.certificate("a.example").await;
+    run.sleeps(1).await;
+    assert_eq!(watched_serial(&a), vec![7]);
+    assert_eq!(twin.server.issued().len(), 0);
 }
 
 #[tokio::test]
@@ -322,7 +361,7 @@ async fn a_stored_row_inside_its_validity_is_served_and_not_ordered_again() {
     // The second row starts 30 s ahead: inside the allowance of 60 s that a fresh order has too.
     for (from, serial) in [(now - 86_400, 7_u64), (now + 30, 8)] {
         let fixture = Fixture::new().await;
-        fixture.store.save(&stored_row("a.example", from, now + 90 * 86_400, serial)).expect("a row");
+        fixture.keep(&stored_row("a.example", from, now + 90 * 86_400, serial));
         let run = fixture.run(&["a.example"]).await;
         let a = run.certificate("a.example").await;
         run.sleeps(1).await;
@@ -343,7 +382,7 @@ async fn a_stored_row_outside_its_validity_is_not_served_and_is_ordered_at_once(
         [stored_row("a.example", now - 10 * 86_400, now - 86_400, 7), stored_row("a.example", now + 120, now + 90 * 86_400, 7), mismatch];
     for row in rows {
         let fixture = Fixture::new().await;
-        fixture.store.save(&row).expect("a row");
+        fixture.keep(&row);
         let run = fixture.run(&["a.example"]).await;
         // The first certificate that the watch gives is the new one, not the stored one.
         let a = run.certificate("a.example").await;
