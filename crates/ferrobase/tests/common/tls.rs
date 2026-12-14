@@ -68,9 +68,14 @@ pub struct TestCa {
     pub root: CertificateDer<'static>,
 }
 
-/// A new CA (a random key: the test checks the serial of a leaf, not the key).
+/// Fixed keys of the tests, made once with `openssl genpkey`; they guard nothing. Every leaf has the same key: the serial
+/// tells two leaves apart.
+const CA_KEY_PEM: &str = include_str!("../fixtures/tls/test-only-ca.pem");
+const LEAF_KEY_PEM: &str = include_str!("../fixtures/tls/test-only-leaf.pem");
+
+/// A new CA on a fixed key (the test checks the serial of a leaf, not the key).
 pub fn test_ca() -> TestCa {
-    let key = KeyPair::generate().unwrap();
+    let key = KeyPair::from_pem(CA_KEY_PEM).unwrap();
     let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
     params.distinguished_name.push(DnType::CommonName, "ferrobase test CA");
     params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
@@ -82,7 +87,7 @@ pub fn test_ca() -> TestCa {
 impl TestCa {
     /// A leaf for `names` with the serial `serial` (the serial tells two leaves of one name apart).
     pub fn leaf(&self, names: &[&str], serial: u64) -> Leaf {
-        let key = KeyPair::generate().unwrap();
+        let key = KeyPair::from_pem(LEAF_KEY_PEM).unwrap();
         let mut params = CertificateParams::new(names.iter().map(|name| (*name).to_owned()).collect::<Vec<_>>()).unwrap();
         params.is_ca = IsCa::ExplicitNoCa;
         params.key_usages = vec![KeyUsagePurpose::DigitalSignature];

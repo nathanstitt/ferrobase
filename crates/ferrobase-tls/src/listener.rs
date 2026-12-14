@@ -15,6 +15,7 @@ use tokio_rustls::TlsAcceptor;
 use tokio_rustls::server::TlsStream;
 
 use crate::TlsError;
+use crate::conn_cap::{ConnCap, ConnPermit, Held, MAX_PER_PEER, TLS_MAX_OPEN};
 use crate::resolver::{ACME_TLS_ALPN, CertResolver};
 
 /// How often `bind_all` starts again when it was given port 0 and a later address finds the chosen port taken (the port
@@ -32,13 +33,24 @@ pub struct ListenerLimits {
     /// connection holds one place, so with N TCP listeners up to N - 1 places can be held by loops that are idle while
     /// another loop is busy: a busy listener can run `pending - (N - 1)` handshakes.
     pub pending: usize,
+    /// The open connections of the listener, from the accept to the close (`serve`: [`TLS_MAX_OPEN`]). A connection over
+    /// the cap is closed with no byte, and counted.
+    pub max_open: usize,
+    /// The open connections of one peer address, an IPv4 address or the /64 of an IPv6 address (`serve`: [`MAX_PER_PEER`]).
+    pub max_per_peer: usize,
 }
 
 impl ListenerLimits {
     /// The limits of `serve` (ruling 9).
     #[must_use]
     pub fn serve() -> ListenerLimits {
-        ListenerLimits { handshake: Duration::from_secs(10), head: HEAD_TIMEOUT, pending: 256 }
+        ListenerLimits {
+            handshake: Duration::from_secs(10),
+            head: HEAD_TIMEOUT,
+            pending: 256,
+            max_open: TLS_MAX_OPEN,
+            max_per_peer: MAX_PER_PEER,
+        }
     }
 }
 
@@ -142,7 +154,7 @@ fn bind_each(addresses: &[IpAddr], port: u16, default_bind: bool) -> Result<Vec<
 }
 
 /// The type of the socket that the listener gives to axum.
-pub type TlsIo = HeadTimeoutIo<TlsStream<TcpStream>>;
+pub type TlsIo = Held<HeadTimeoutIo<TlsStream<TcpStream>>>;
 
 /// The streams that are ready and the peers they came from.
 type Ready = (TlsIo, SocketAddr);
@@ -152,6 +164,8 @@ pub struct TlsListener {
     addr: Option<SocketAddr>,
     ready: mpsc::Receiver<Ready>,
     handshakes: Arc<AtomicUsize>,
+    cap: ConnCap,
+    head: Duration,
     #[cfg(feature = "test-support")]
     probes: Probes,
 }
@@ -174,6 +188,7 @@ impl TlsListener {
         let (sender, ready) = mpsc::channel(limits.pending.max(1));
         let addr = tcp.first().and_then(|listener| listener.local_addr().ok());
         let handshakes = Arc::new(AtomicUsize::new(0));
+        let cap = ConnCap::new(limits.max_open, limits.max_per_peer);
         #[cfg(feature = "test-support")]
         let probes = Probes { started: Arc::new(watch::channel(0).0), waiting: Arc::new(watch::channel(0).0) };
         for listener in tcp {
@@ -181,6 +196,7 @@ impl TlsListener {
                 acceptor: TlsAcceptor::from(config.clone()),
                 limits,
                 handshakes: handshakes.clone(),
+                cap: cap.clone(),
                 #[cfg(feature = "test-support")]
                 probes: probes.clone(),
             };
@@ -190,9 +206,23 @@ impl TlsListener {
             addr,
             ready,
             handshakes,
+            cap,
+            head: limits.head,
             #[cfg(feature = "test-support")]
             probes,
         }
+    }
+
+    /// The cap of open connections: it counts the connections that it refused.
+    #[must_use]
+    pub fn cap(&self) -> ConnCap {
+        self.cap.clone()
+    }
+
+    /// The limit of each request head, and of an idle keep-alive connection (`public_serve::serve_connection`).
+    #[must_use]
+    pub fn head_limit(&self) -> Duration {
+        self.head
     }
 
     /// The handshakes that started (for tests).
@@ -243,6 +273,7 @@ struct Accepting {
     acceptor: TlsAcceptor,
     limits: ListenerLimits,
     handshakes: Arc<AtomicUsize>,
+    cap: ConnCap,
     #[cfg(feature = "test-support")]
     probes: Probes,
 }
@@ -286,6 +317,8 @@ async fn accept_loop(mut tcp: TcpListener, accepting: Accepting, sender: mpsc::S
             // axum's accept of a TCP listener logs and retries the errors of `accept`.
             accepted = axum::serve::Listener::accept(&mut tcp) => accepted,
         };
+        // Over the cap, the connection closes here with no byte; its place of the queue comes back with `permit`.
+        let Some(held) = accepting.cap.admit(peer) else { continue };
         if let Err(error) = stream.set_nodelay(true) {
             tracing::debug!(%error, "cannot set TCP_NODELAY on a TLS connection");
         }
@@ -300,14 +333,21 @@ async fn accept_loop(mut tcp: TcpListener, accepting: Accepting, sender: mpsc::S
         tokio::spawn(async move {
             tokio::select! {
                 () = closed.closed() => {}
-                () = handshake(acceptor, stream, peer, limits, permit) => {}
+                () = handshake(acceptor, stream, peer, limits, permit, held) => {}
             }
         });
     }
 }
 
 /// One handshake with its limit, then the ALPN rule and the head guard.
-async fn handshake(acceptor: TlsAcceptor, stream: TcpStream, peer: SocketAddr, limits: ListenerLimits, permit: mpsc::OwnedPermit<Ready>) {
+async fn handshake(
+    acceptor: TlsAcceptor,
+    stream: TcpStream,
+    peer: SocketAddr,
+    limits: ListenerLimits,
+    permit: mpsc::OwnedPermit<Ready>,
+    held: ConnPermit,
+) {
     match tokio::time::timeout(limits.handshake, acceptor.accept(stream)).await {
         Ok(Ok(mut tls)) => {
             // A validation of TLS-ALPN-01 (RFC 8737, section 3) ends with the handshake: no byte of HTTP follows.
@@ -318,7 +358,7 @@ async fn handshake(acceptor: TlsAcceptor, stream: TcpStream, peer: SocketAddr, l
                 }
                 return;
             }
-            permit.send((HeadTimeoutIo::new(tls, limits.head), peer));
+            permit.send((Held::new(HeadTimeoutIo::new(tls, limits.head), held), peer));
         }
         Ok(Err(_)) => tracing::debug!(%peer, "a TLS handshake failed"),
         Err(_) => tracing::debug!(%peer, "a TLS handshake did not end within the limit"),

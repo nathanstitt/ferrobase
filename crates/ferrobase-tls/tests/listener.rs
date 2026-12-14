@@ -178,7 +178,7 @@ async fn serve(resolver: CertResolver, limits: ListenerLimits) -> Served {
 }
 
 fn limits(handshake: Duration, head: Duration, pending: usize) -> ListenerLimits {
-    ListenerLimits { handshake, head, pending }
+    ListenerLimits { handshake, head, pending, ..ListenerLimits::serve() }
 }
 
 /// A resolver of `a.example` and `b.example` with a certificate each, and the two leaves.
@@ -392,6 +392,48 @@ async fn the_handshake_limit() {
     let served = serve(resolver, limits(HOUR, HOUR, 4)).await;
     let mut stream = connect(served.addr, dns("a.example"), &[b"http/1.1"]).await.expect("handshake");
     assert_eq!(get_path(&mut stream, "/peer").await.0, 200);
+}
+
+/// A server like `serve`, with the cap counter of its listener.
+async fn serve_capped(resolver: CertResolver, max_open: usize, max_per_peer: usize) -> (Served, ferrobase_tls::conn_cap::ConnCap) {
+    let tcp = bind_all(&[IpAddr::V4(Ipv4Addr::LOCALHOST)], 0, false).await.expect("bind");
+    let addr = tcp.first().expect("a listener").local_addr().expect("address");
+    let limits = ListenerLimits { max_open, max_per_peer, ..limits(HOUR, HOUR, 16) };
+    let listener = TlsListener::new(tcp, server_config(resolver).expect("config"), limits);
+    let (handshakes, started, waiting, cap) = (listener.handshakes(), listener.started_watch(), listener.waiting_watch(), listener.cap());
+    let router = Router::new().route("/peer", get(|| async { "ok" }));
+    let listener = listener.tap_io(keep_socket as fn(&mut TlsIo));
+    tokio::spawn(async move { axum::serve(listener, router.into_make_service_with_connect_info::<SocketAddr>()).await });
+    (Served { addr, handshakes, started, waiting }, cap)
+}
+
+/// A connection over the cap of the listener is closed with no byte, and counted; one under the cap is served. A place
+/// comes back when its connection ends.
+#[tokio::test]
+async fn a_connection_over_the_cap_of_the_listener_is_refused() {
+    let (resolver, _, _) = two_names();
+    let (served, cap) = serve_capped(resolver, 2, 256).await;
+    let _first = connect(served.addr, dns("a.example"), &[b"http/1.1"]).await.expect("the first is under the cap");
+    let _second = connect(served.addr, dns("a.example"), &[b"http/1.1"]).await.expect("the second is under the cap");
+    assert_eq!(cap.refused(), 0);
+
+    let mut third = TcpStream::connect(served.addr).await.expect("tcp");
+    assert!(read_until_closed(&mut third).await.is_empty(), "the third gets no byte");
+    assert_eq!(cap.refused(), 1, "the refusal is counted");
+    assert_eq!(cap.open(), 2);
+}
+
+/// The cap of one peer address: the connections of loopback are one peer.
+#[tokio::test]
+async fn a_connection_over_the_cap_of_the_peer_is_refused() {
+    let (resolver, _, _) = two_names();
+    let (served, cap) = serve_capped(resolver, 4096, 1).await;
+    let _first = connect(served.addr, dns("a.example"), &[b"http/1.1"]).await.expect("the first is under the cap");
+
+    let mut second = TcpStream::connect(served.addr).await.expect("tcp");
+    assert!(read_until_closed(&mut second).await.is_empty(), "the second gets no byte");
+    assert_eq!(cap.refused(), 1);
+    assert_eq!(cap.open(), 1);
 }
 
 /// Waits until `count` handshakes started.

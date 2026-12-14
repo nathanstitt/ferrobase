@@ -81,7 +81,7 @@ pub async fn listen(resolver: &CertResolver) -> (SocketAddr, TlsListener) {
     let tcp = TcpListener::bind("127.0.0.1:0").await.expect("a port");
     let address = tcp.local_addr().expect("the address");
     let config = server_config(resolver.clone()).expect("config");
-    (address, TlsListener::new(vec![tcp], config, ListenerLimits { handshake: HOUR, head: HOUR, pending: 16 }))
+    (address, TlsListener::new(vec![tcp], config, ListenerLimits { handshake: HOUR, head: HOUR, pending: 16, ..ListenerLimits::serve() }))
 }
 
 /// The DER of the leaf that a handshake gets with the server name `sni` (no server name for `None`) and the ALPN list

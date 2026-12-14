@@ -25,6 +25,9 @@ thiserror.workspace = true
 tokio.workspace = true
 tokio-rustls.workspace = true
 axum.workspace = true
+hyper = { workspace = true, features = ["server", "http1"] }
+hyper-util.workspace = true
+tower.workspace = true
 tracing.workspace = true
 ferrobase-sync = { path = "../ferrobase-sync" }
 ferrobase-data = { path = "../ferrobase-data" }
@@ -48,6 +51,7 @@ time = { workspace = true, optional = true }
 nix = { version = "=0.30.1", default-features = false, features = ["net"] }
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 # The test of the listener waits on `started_watch`, which exists with `test-support` only.
 ferrobase-tls = { path = ".", features = ["test-support"] }
 ferrobase-sync = { path = "../ferrobase-sync", features = ["test-support"] }

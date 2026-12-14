@@ -7,7 +7,7 @@ use std::sync::{Arc, Weak};
 
 use axum::{
     Router,
-    serve::{Listener, ListenerExt, TapIo},
+    serve::{Listener, TapIo},
 };
 use ferrobase_auth::{http::PlainHttpPeers, service::Auth};
 use ferrobase_data::Clock;
@@ -15,7 +15,8 @@ use ferrobase_tls::{
     TlsError,
     acme::AcmeConfig,
     acme_http::{OwnedClient, Roots},
-    listener::{ListenerLimits, TlsIo, TlsListener, bind_all, keep_socket, server_config},
+    conn_cap::{CappedListener, ConnCap, MAX_PER_PEER, PORT_80_MAX_OPEN},
+    listener::{ListenerLimits, TlsListener, bind_all, server_config},
     service::{Mode, Tls, TlsConfig, TlsGuard},
     store::{CertRow, CertStore},
 };
@@ -124,6 +125,17 @@ where
     Box::pin(axum::serve(listener, router.into_make_service_with_connect_info::<SocketAddr>()).into_future())
 }
 
+/// Serves `router` on a public listener (TLS or port 80): as [`serving`], with a limit for each request head and for an
+/// idle keep-alive connection (`head`), which `axum::serve` cannot give. The loopback listener keeps [`serving`]: its
+/// peers are a reverse proxy that holds idle connections open and speaks for many clients from one address.
+pub fn serving_public<L>(listener: L, router: Router, head: std::time::Duration) -> Serving
+where
+    L: Listener<Addr = SocketAddr>,
+    L::Io: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    Box::pin(ferrobase_tls::public_serve::serve_public(listener, router, head))
+}
+
 /// The listeners of TLS, and the service that `serve_until` ends at the stop.
 pub struct TlsServing {
     /// The service (SIGHUP reloads the files through it).
@@ -140,10 +152,14 @@ impl TlsStarted {
     #[must_use]
     pub fn serve(self, settings: &TlsSettings, plain_http: &PlainHttpPeers, app: Router) -> TlsServing {
         let TlsStarted { tls, guard, listener, tls_port, http01 } = self;
-        let mut servers = vec![serving(ListenerExt::tap_io(listener, keep_socket as fn(&mut TlsIo)), tls_router(app))];
+        let head = listener.head_limit();
+        let mut servers = vec![serving_public(listener, tls_router(app), head)];
+        // One cap for the listeners of port 80 together, as the TLS listener has one for its addresses.
+        let cap = ConnCap::new(PORT_80_MAX_OPEN, MAX_PER_PEER);
         for socket in http01.into_iter().flat_map(|(sockets, _)| sockets) {
             let router = http01_router(tls.challenges(), plain_http.clone(), settings.domains.clone(), tls_port);
-            servers.push(serving(ferrobase_sync::server::listener(socket), router));
+            let capped = CappedListener::new(ferrobase_sync::server::listener(socket), cap.clone());
+            servers.push(serving_public(capped, router, ferrobase_sync::head_timeout::HEAD_TIMEOUT));
         }
         TlsServing { tls, guard, servers }
     }
@@ -244,9 +260,11 @@ mod tests {
         }
     }
 
-    fn outside<L: Listener<Addr = SocketAddr>>(inner: L) -> TapIo<FixedPeer<L>, impl FnMut(&mut L::Io) + Send + 'static> {
-        FixedPeer { inner, peer: OUTSIDE.parse().unwrap() }.tap_io(|_: &mut L::Io| {})
+    fn outside<L: Listener<Addr = SocketAddr>>(inner: L) -> FixedPeer<L> {
+        FixedPeer { inner, peer: OUTSIDE.parse().unwrap() }
     }
+
+    const HOUR: Duration = Duration::from_secs(3600);
 
     async fn guard<T>(future: impl Future<Output = T>) -> T {
         tokio::time::timeout(HANG_GUARD, future).await.expect("the step ended within HANG_GUARD")
@@ -268,15 +286,19 @@ mod tests {
         key: String,
     }
 
+    /// Fixed keys of the tests, made once with `openssl genpkey`; they guard nothing.
+    const CA_KEY_PEM: &str = include_str!("../tests/fixtures/tls/test-only-ca.pem");
+    const LEAF_KEY_PEM: &str = include_str!("../tests/fixtures/tls/test-only-leaf.pem");
+
     /// A CA and a leaf of `a.test`.
     fn pki() -> Pki {
-        let ca_key = KeyPair::generate().unwrap();
+        let ca_key = KeyPair::from_pem(CA_KEY_PEM).unwrap();
         let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
         params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
         params.key_usages = vec![KeyUsagePurpose::KeyCertSign];
         let root = params.self_signed(&ca_key).unwrap().der().clone();
         let issuer = Issuer::from_ca_cert_der(&root, ca_key).unwrap();
-        let key = KeyPair::generate().unwrap();
+        let key = KeyPair::from_pem(LEAF_KEY_PEM).unwrap();
         let mut leaf = CertificateParams::new(vec!["a.test".to_owned()]).unwrap();
         leaf.is_ca = IsCa::ExplicitNoCa;
         leaf.key_usages = vec![KeyUsagePurpose::DigitalSignature];
@@ -294,7 +316,7 @@ mod tests {
         let (tls, guard) = Tls::start(config).await.unwrap();
         let tcp = bind_all(&["127.0.0.1".parse().unwrap()], 0, false).await.unwrap();
         let address = tcp[0].local_addr().unwrap();
-        let limits = ListenerLimits { handshake: Duration::from_secs(3600), head, pending: 16 };
+        let limits = ListenerLimits { handshake: Duration::from_secs(3600), head, pending: 16, ..ListenerLimits::serve() };
         (TlsListener::new(tcp, server_config(tls.resolver()).unwrap(), limits), address, guard)
     }
 
@@ -323,7 +345,7 @@ mod tests {
     async fn the_marker_passes_a_peer_that_is_not_loopback() {
         let pki = pki();
         let (listener, address, guard_of_tls) = tls_on_loopback(&pki, Duration::from_secs(3600)).await;
-        let secure = tokio::spawn(serving(outside(listener), tls_router(app())));
+        let secure = tokio::spawn(serving_public(outside(listener), tls_router(app()), HOUR));
         let answer = guard(upgrade(client(&pki, address).get(format!("https://a.test:{}/ws", address.port()))).send()).await.unwrap();
         // The rule passed, so the hub took the upgrade.
         assert_eq!(answer.status(), 101);
@@ -335,7 +357,7 @@ mod tests {
 
         let plain = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = plain.local_addr().unwrap().port();
-        let open = tokio::spawn(serving(outside(plain), app()));
+        let open = tokio::spawn(serving_public(outside(plain), app(), HOUR));
         let refused = guard(upgrade(plain_client().get(format!("http://127.0.0.1:{port}/ws"))).send()).await.unwrap();
         assert_eq!(refused.status(), 403);
         let body: serde_json::Value = refused.json().await.unwrap();
@@ -350,7 +372,7 @@ mod tests {
         let plain = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = plain.local_addr().unwrap().port();
         let router = http01_router(Challenges::default(), rule(), vec!["a.test".to_owned()], 8443);
-        let served = tokio::spawn(serving(outside(plain), router));
+        let served = tokio::spawn(serving_public(outside(plain), router, HOUR));
         let client = plain_client();
         let base = format!("http://127.0.0.1:{port}");
         let refused = guard(client.get(format!("{base}/api/auth/config")).send()).await.unwrap();
@@ -361,6 +383,30 @@ mod tests {
         assert_eq!(redirect.headers().get("location").and_then(|value| value.to_str().ok()), Some("https://a.test:8443/x?y=1"));
         let unknown = guard(client.get(format!("{base}/.well-known/acme-challenge/not-live")).send()).await.unwrap();
         assert_eq!(unknown.status(), 404);
+        served.abort();
+    }
+
+    /// The cap of port 80: a connection over it is closed with no byte, and counted; the one under it is served.
+    #[tokio::test]
+    async fn port_80_refuses_a_connection_over_the_cap() {
+        let plain = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = plain.local_addr().unwrap();
+        let cap = ConnCap::new(1, MAX_PER_PEER);
+        let router = http01_router(Challenges::default(), rule(), vec!["a.test".to_owned()], 8443);
+        let capped = CappedListener::new(ferrobase_sync::server::listener(plain), cap.clone());
+        let served = tokio::spawn(serving_public(capped, router, HOUR));
+
+        let mut first = TcpStream::connect(address).await.unwrap();
+        let mut second = TcpStream::connect(address).await.unwrap();
+        let mut bytes = Vec::new();
+        guard(second.read_to_end(&mut bytes)).await.unwrap();
+        assert!(bytes.is_empty(), "the second gets no byte");
+        assert_eq!(cap.refused(), 1);
+
+        first.write_all(b"GET /.well-known/acme-challenge/not-live HTTP/1.1\r\nHost: a.test\r\nConnection: close\r\n\r\n").await.unwrap();
+        let mut answer = Vec::new();
+        guard(first.read_to_end(&mut answer)).await.unwrap();
+        assert!(answer.starts_with(b"HTTP/1.1 404"), "the first is served: {}", String::from_utf8_lossy(&answer));
         served.abort();
     }
 
@@ -392,7 +438,7 @@ mod tests {
         };
 
         let (listener, address, cut_guard) = tls_on_loopback(&pki, Duration::ZERO).await;
-        let cut = tokio::spawn(serving(outside(listener), tls_router(app())));
+        let cut = tokio::spawn(serving_public(outside(listener), tls_router(app()), Duration::ZERO));
         let mut stream = connect(address).await;
         for byte in &request[..8] {
             // A write after the cut fails: that is the cut, not a fault of the test.
@@ -406,7 +452,7 @@ mod tests {
         cut_guard.end().await;
 
         let (listener, address, open_guard) = tls_on_loopback(&pki, Duration::from_secs(3600)).await;
-        let open = tokio::spawn(serving(outside(listener), tls_router(app())));
+        let open = tokio::spawn(serving_public(outside(listener), tls_router(app()), HOUR));
         let mut stream = connect(address).await;
         stream.write_all(request).await.unwrap();
         let answer = String::from_utf8_lossy(&read_all(stream).await).into_owned();
