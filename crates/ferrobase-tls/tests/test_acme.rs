@@ -241,8 +241,15 @@ impl Signer256 {
 
     /// The text of a JWS. `identity` is `("jwk", …)` or `("kid", …)`.
     fn jws(&self, nonce: &str, url: &str, identity: (&str, Value), payload: &Value) -> String {
+        self.jws_with(nonce, url, &[identity], payload)
+    }
+
+    /// The text of a JWS with each member of `identities` in the protected header.
+    fn jws_with(&self, nonce: &str, url: &str, identities: &[(&str, Value)], payload: &Value) -> String {
         let mut header = json!({ "alg": "ES256", "nonce": nonce, "url": url });
-        header[identity.0] = identity.1;
+        for (name, value) in identities {
+            header[name] = value.clone();
+        }
         let protected = BASE64URL_NOPAD.encode(header.to_string().as_bytes());
         let payload = if payload.is_null() { String::new() } else { BASE64URL_NOPAD.encode(payload.to_string().as_bytes()) };
         let signature: Signature = self.key.sign(format!("{protected}.{payload}").as_bytes());
@@ -494,6 +501,97 @@ async fn a_bad_signature_is_refused() {
         assert_eq!(refused.status, 400);
         assert_eq!(refused.body["type"], "urn:ietf:params:acme:error:malformed");
         assert_eq!((server.refused(), server.accounts()), (1, 0));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_header_with_jwk_and_kid_is_refused() {
+    guard(async {
+        let (_, server) = start().await;
+        let signer = Signer256::new();
+        let mut raw = Raw::new(&server).await;
+        let created = raw.post("/new-acct", signer.jws(&raw.nonce, &raw.url("/new-acct"), ("jwk", signer.jwk()), &json!({}))).await;
+        assert_eq!(created.status, 201);
+        let kid = created.location.expect("the account url");
+        let payload = json!({ "identifiers": [{ "type": "dns", "value": "a.example" }] });
+
+        // RFC 8555, section 6.2: the two members are exclusive.
+        let both = signer.jws_with(&raw.nonce, &raw.url("/new-order"), &[("kid", json!(kid)), ("jwk", signer.jwk())], &payload);
+        let refused = raw.post("/new-order", both).await;
+        assert_eq!(refused.status, 400);
+        assert_eq!(refused.body["type"], "urn:ietf:params:acme:error:malformed");
+        assert_eq!(server.refused(), 1);
+
+        // The twin: the same request with the `kid` only passes.
+        let one = signer.jws(&raw.nonce, &raw.url("/new-order"), ("kid", json!(kid)), &payload);
+        assert_eq!(raw.post("/new-order", one).await.status, 201);
+        assert_eq!(server.refused(), 1);
+    })
+    .await;
+}
+
+/// Runs one TLS-ALPN-01 validation of `name` against a listener that serves `key`. True when the server accepted it.
+async fn validates_with(server: &AcmeServer, account: &Account, name: &str, key: impl FnOnce(&[u8]) -> Arc<CertifiedKey>) -> bool {
+    let mut order = new_order(account, name).await;
+    let answer = key_authorization(&mut order, ChallengeType::TlsAlpn01).await;
+    let resolver = CertResolver::new(vec![name.to_owned()]);
+    resolver.put_challenge(name, key(answer.digest().as_ref()));
+    let (address, _listener) = listen(server_config(resolver).expect("config")).await;
+    server.route(name, Some(address), None);
+    set_ready(&mut order, ChallengeType::TlsAlpn01).await.is_ok()
+}
+
+#[tokio::test]
+async fn a_validation_certificate_with_another_key_fails() {
+    guard(async {
+        let (_, server) = start().await;
+        let (account, _) = new_account(&server).await;
+
+        // The certificate is of one key, and the handshake is signed with another: the server does not hold the key.
+        let wrong_key = |digest: &[u8]| {
+            let own = KeyPair::from_pem(OTHER_KEY_PEM).expect("key");
+            let mut params = CertificateParams::new(vec!["a.example".to_owned()]).expect("params");
+            params.custom_extensions.push(CustomExtension::new_acme_identifier(digest));
+            let cert = params.self_signed(&own).expect("cert");
+            let other = KeyPair::from_pem(LEAF_KEY_PEM).expect("key");
+            let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(other.serialize_der()));
+            let signing = rustls::crypto::ring::sign::any_supported_type(&key_der).expect("a signing key");
+            Arc::new(CertifiedKey::new(vec![cert.der().clone()], signing))
+        };
+        assert!(!validates_with(&server, &account, "a.example", wrong_key).await);
+        assert_eq!(server.validations("tls-alpn-01"), (0, 1));
+
+        // The twin: the same certificate with its own key passes.
+        assert!(validates_with(&server, &account, "b.example", |digest| challenge_key("b.example", digest)).await);
+        assert_eq!(server.validations("tls-alpn-01"), (1, 1));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_validation_certificate_that_another_key_signed_fails() {
+    guard(async {
+        let (_, server) = start().await;
+        let (account, _) = new_account(&server).await;
+
+        // The issuer and the subject have the same name, but the signature is of another key: not self-signed.
+        let forged = |digest: &[u8]| {
+            let mut ca = CertificateParams::default();
+            ca.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+            ca.distinguished_name.push(rcgen::DnType::CommonName, "same name");
+            let issuer = rcgen::CertifiedIssuer::self_signed(ca, KeyPair::from_pem(OTHER_KEY_PEM).expect("key")).expect("a CA");
+            let leaf_key = KeyPair::from_pem(LEAF_KEY_PEM).expect("key");
+            let mut params = CertificateParams::new(vec!["a.example".to_owned()]).expect("params");
+            params.distinguished_name.push(rcgen::DnType::CommonName, "same name");
+            params.custom_extensions.push(CustomExtension::new_acme_identifier(digest));
+            let cert = params.signed_by(&leaf_key, &issuer).expect("cert");
+            let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf_key.serialize_der()));
+            let signing = rustls::crypto::ring::sign::any_supported_type(&key_der).expect("a signing key");
+            Arc::new(CertifiedKey::new(vec![cert.der().clone()], signing))
+        };
+        assert!(!validates_with(&server, &account, "a.example", forged).await);
+        assert_eq!(server.validations("tls-alpn-01"), (0, 1));
     })
     .await;
 }

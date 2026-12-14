@@ -61,6 +61,8 @@ pub enum Step {
     NewAccount,
     /// The POST of `newOrder`.
     NewOrder,
+    /// The POST-as-GET of an authorization.
+    Authorization,
     /// The POST of a challenge (the validation).
     Validation,
     /// The POST of `finalize`.
@@ -145,6 +147,8 @@ struct Order {
     error: Option<Value>,
     challenges: [ChallengeState; 2],
     chain_pem: Option<String>,
+    /// The order names its authorization twice (a service that gives more than the one that was asked).
+    two_authorizations: bool,
 }
 
 struct HoldShared {
@@ -189,6 +193,7 @@ struct State {
     holds: Vec<Arc<HoldShared>>,
     stay_processing: u32,
     misissue: bool,
+    two_authorizations: bool,
     issued: Vec<Issued>,
     validations: HashMap<&'static str, (u32, u32)>,
     refused: u32,
@@ -208,6 +213,8 @@ struct Shared {
     clock: Arc<dyn Clock>,
     authority: Authority,
     state: Mutex<State>,
+    /// The base of the URLs that an order names (the authorization and the finalize), when a test sets another one.
+    foreign: Mutex<Option<String>>,
     routes: watch::Sender<HashMap<String, Route>>,
     issued_count: watch::Sender<usize>,
     requests: watch::Sender<u64>,
@@ -220,6 +227,14 @@ impl Shared {
 
     fn url(&self, path: &str) -> String {
         format!("{}{path}", self.base)
+    }
+
+    /// A URL that an order names: on the base of this server, or on the foreign base of a test.
+    fn order_url(&self, path: &str) -> String {
+        match self.foreign.lock().unwrap_or_else(PoisonError::into_inner).as_deref() {
+            Some(base) => format!("{base}{path}"),
+            None => self.url(path),
+        }
     }
 
     /// A nonce that was never given before and is now valid once.
@@ -352,10 +367,12 @@ impl AcmeServer {
                 holds: Vec::new(),
                 stay_processing: 0,
                 misissue: false,
+                two_authorizations: false,
                 issued: Vec::new(),
                 validations: HashMap::new(),
                 refused: 0,
             }),
+            foreign: Mutex::new(None),
             routes: watch::channel(HashMap::new()).0,
             issued_count: watch::channel(0).0,
             requests: watch::channel(0).0,
@@ -465,6 +482,17 @@ impl AcmeServer {
         self.shared.state().misissue = true;
     }
 
+    /// The next order names its authorization twice.
+    pub fn two_authorizations_next(&self) {
+        self.shared.state().two_authorizations = true;
+    }
+
+    /// Each order that is read or made from now on names its authorization and its finalize URL on `base` (for example
+    /// another origin) in place of the base of this server. `None` puts it back.
+    pub fn name_urls_on(&self, base: Option<&str>) {
+        *self.shared.foreign.lock().unwrap_or_else(PoisonError::into_inner) = base.map(str::to_owned);
+    }
+
     /// A watch of the count of requests that reached the server (each request, when its body has arrived; a test waits
     /// on it).
     #[must_use]
@@ -544,7 +572,8 @@ impl Endpoint {
             Endpoint::Challenge(..) => Some(Step::Validation),
             Endpoint::Finalize(_) => Some(Step::Finalize),
             Endpoint::Certificate(_) => Some(Step::Certificate),
-            Endpoint::Order(_) | Endpoint::Authorization(_) => None,
+            Endpoint::Authorization(_) => Some(Step::Authorization),
+            Endpoint::Order(_) => None,
         }
     }
 }
@@ -639,6 +668,10 @@ fn check_jws(shared: &Shared, path: &str, body: &[u8]) -> Result<Verified, Respo
     }
     if header.get("url").and_then(Value::as_str) != Some(&shared.url(path)) {
         return Err(shared.refuse(StatusCode::BAD_REQUEST, "unauthorized", "the url is not the url of the request"));
+    }
+    // RFC 8555, section 6.2: `jwk` and `kid` are mutually exclusive.
+    if header.get("jwk").is_some() && header.get("kid").is_some() {
+        return Err(shared.refuse(StatusCode::BAD_REQUEST, "malformed", "the header has both jwk and kid"));
     }
     let new_account = matches!(Endpoint::parse(path), Some(Endpoint::NewAccount));
     let (account, jwk, key) = if new_account {
@@ -741,7 +774,9 @@ fn new_order(shared: &Shared, request: &Verified) -> Response {
     let pending = |token| ChallengeState { token, status: "pending", error: None };
     let id = {
         let mut state = shared.state();
+        let two_authorizations = std::mem::take(&mut state.two_authorizations);
         state.orders.push(Order {
+            two_authorizations,
             account,
             name: name.to_owned(),
             status: "pending",
@@ -760,9 +795,12 @@ fn order_body(shared: &Shared, id: usize, order: &Order, hide_certificate: bool)
     let mut body = json!({
         "status": if hide_certificate { "processing" } else { order.status },
         "identifiers": [{ "type": "dns", "value": order.name }],
-        "authorizations": [shared.url(&format!("/authz/{id}"))],
-        "finalize": shared.url(&format!("/finalize/{id}")),
+        "authorizations": [shared.order_url(&format!("/authz/{id}"))],
+        "finalize": shared.order_url(&format!("/finalize/{id}")),
     });
+    if let (true, Some(list)) = (order.two_authorizations, body["authorizations"].as_array_mut()) {
+        list.push(Value::String(shared.order_url(&format!("/authz/{id}"))));
+    }
     if let (Some(_), false, Some(object)) = (&order.chain_pem, hide_certificate, body.as_object_mut()) {
         object.insert("certificate".to_owned(), Value::String(shared.url(&format!("/cert/{id}"))));
     }
@@ -901,24 +939,50 @@ impl ServerCertVerifier for AcceptAny {
 
     fn verify_tls12_signature(
         &self,
-        _: &[u8],
-        _: &CertificateDer<'_>,
-        _: &DigitallySignedStruct,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        Ok(HandshakeSignatureValid::assertion())
+        verify_handshake(message, cert, dss)
     }
 
     fn verify_tls13_signature(
         &self,
-        _: &[u8],
-        _: &CertificateDer<'_>,
-        _: &DigitallySignedStruct,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        Ok(HandshakeSignatureValid::assertion())
+        verify_handshake(message, cert, dss)
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
         crate::provider().signature_verification_algorithms.supported_schemes()
+    }
+}
+
+/// The handshake signature proves that the server holds the key of the validation certificate (RFC 8737). The `rustls`
+/// helper cannot be used: it refuses a certificate with a critical extension that it does not know, which the validation
+/// certificate has, so the signature is checked with the key of the certificate and the algorithms of the provider.
+fn verify_handshake(
+    message: &[u8],
+    cert: &CertificateDer<'_>,
+    dss: &DigitallySignedStruct,
+) -> Result<HandshakeSignatureValid, rustls::Error> {
+    use x509_parser::prelude::{FromDer, X509Certificate};
+    let (_, certificate) =
+        X509Certificate::from_der(cert).map_err(|_| rustls::Error::General("the certificate cannot be read".to_owned()))?;
+    let key = &certificate.tbs_certificate.subject_pki.subject_public_key.data;
+    let algorithms = crate::provider().signature_verification_algorithms;
+    let verified = algorithms
+        .mapping
+        .iter()
+        .filter(|(scheme, _)| *scheme == dss.scheme)
+        .flat_map(|(_, algorithms)| algorithms.iter())
+        .any(|algorithm| algorithm.verify_signature(key, message, dss.signature()).is_ok());
+    if verified {
+        Ok(HandshakeSignatureValid::assertion())
+    } else {
+        Err(rustls::Error::General("the handshake signature is not of the key of the certificate".to_owned()))
     }
 }
 
@@ -957,6 +1021,19 @@ fn check_validation_certificate(leaf: &CertificateDer<'_>, name: &str, key_autho
     let (_, certificate) = X509Certificate::from_der(leaf).map_err(|_| "the certificate cannot be read")?;
     if certificate.issuer().as_raw() != certificate.subject().as_raw() {
         return Err("the certificate is not self-signed");
+    }
+    // The signature of the certificate is by its own key, not only the same name as issuer.
+    let signed_by_itself = crate::provider().signature_verification_algorithms.all.iter().any(|algorithm| {
+        algorithm
+            .verify_signature(
+                &certificate.tbs_certificate.subject_pki.subject_public_key.data,
+                certificate.tbs_certificate.as_ref(),
+                &certificate.signature_value.data,
+            )
+            .is_ok()
+    });
+    if !signed_by_itself {
+        return Err("the certificate is not signed by its own key");
     }
     let names = certificate
         .subject_alternative_name()

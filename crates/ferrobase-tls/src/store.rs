@@ -1,9 +1,7 @@
 //! Where the TLS service keeps its state: the trait that the binary implements over the sealed tables, and a store in
 //! memory for tests.
-use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Mutex, PoisonError};
-
+#[cfg(feature = "test-support")]
+pub use memory::MemoryStore;
 use zeroize::Zeroizing;
 
 use crate::TlsError;
@@ -55,54 +53,67 @@ pub trait CertStore: Send + Sync + 'static {
     fn save_account(&self, directory: &str, credentials: &str) -> Result<(), TlsError>;
 }
 
-#[derive(Default)]
-struct Rows {
-    certificates: BTreeMap<String, CertRow>,
-    accounts: BTreeMap<String, Zeroizing<String>>,
-}
+/// The store in memory: it ships with the feature `test-support` only.
+#[cfg(feature = "test-support")]
+mod memory {
+    use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Mutex, PoisonError};
 
-/// A store in memory (tests and `test-support`).
-#[derive(Default)]
-pub struct MemoryStore {
-    rows: Mutex<Rows>,
-    saves: AtomicUsize,
-}
+    use zeroize::Zeroizing;
 
-impl MemoryStore {
-    fn rows(&self) -> std::sync::MutexGuard<'_, Rows> {
-        self.rows.lock().unwrap_or_else(PoisonError::into_inner)
+    use super::{CertRow, CertStore};
+    use crate::TlsError;
+
+    #[derive(Default)]
+    struct Rows {
+        certificates: BTreeMap<String, CertRow>,
+        accounts: BTreeMap<String, Zeroizing<String>>,
     }
 
-    /// The number of `save` calls (a test waits on the store through the service's watch, never by a poll of this).
-    #[must_use]
-    pub fn saves(&self) -> usize {
-        self.saves.load(Ordering::SeqCst)
+    /// A store in memory (tests and `test-support`).
+    #[derive(Default)]
+    pub struct MemoryStore {
+        rows: Mutex<Rows>,
+        saves: AtomicUsize,
     }
 
-    /// The number of stored accounts.
-    #[must_use]
-    pub fn accounts(&self) -> usize {
-        self.rows().accounts.len()
-    }
-}
+    impl MemoryStore {
+        fn rows(&self) -> std::sync::MutexGuard<'_, Rows> {
+            self.rows.lock().unwrap_or_else(PoisonError::into_inner)
+        }
 
-impl CertStore for MemoryStore {
-    fn load(&self) -> Result<(Vec<CertRow>, Vec<String>), TlsError> {
-        Ok((self.rows().certificates.values().cloned().collect(), Vec::new()))
-    }
+        /// The number of `save` calls (a test waits on the store through the service's watch, never by a poll of this).
+        #[must_use]
+        pub fn saves(&self) -> usize {
+            self.saves.load(Ordering::SeqCst)
+        }
 
-    fn save(&self, row: &CertRow) -> Result<(), TlsError> {
-        self.rows().certificates.insert(row.name.clone(), row.clone());
-        self.saves.fetch_add(1, Ordering::SeqCst);
-        Ok(())
-    }
-
-    fn account(&self, directory: &str) -> Result<Option<Zeroizing<String>>, TlsError> {
-        Ok(self.rows().accounts.get(directory).cloned())
+        /// The number of stored accounts.
+        #[must_use]
+        pub fn accounts(&self) -> usize {
+            self.rows().accounts.len()
+        }
     }
 
-    fn save_account(&self, directory: &str, credentials: &str) -> Result<(), TlsError> {
-        self.rows().accounts.insert(directory.to_owned(), Zeroizing::new(credentials.to_owned()));
-        Ok(())
+    impl CertStore for MemoryStore {
+        fn load(&self) -> Result<(Vec<CertRow>, Vec<String>), TlsError> {
+            Ok((self.rows().certificates.values().cloned().collect(), Vec::new()))
+        }
+
+        fn save(&self, row: &CertRow) -> Result<(), TlsError> {
+            self.rows().certificates.insert(row.name.clone(), row.clone());
+            self.saves.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+
+        fn account(&self, directory: &str) -> Result<Option<Zeroizing<String>>, TlsError> {
+            Ok(self.rows().accounts.get(directory).cloned())
+        }
+
+        fn save_account(&self, directory: &str, credentials: &str) -> Result<(), TlsError> {
+            self.rows().accounts.insert(directory.to_owned(), Zeroizing::new(credentials.to_owned()));
+            Ok(())
+        }
     }
 }

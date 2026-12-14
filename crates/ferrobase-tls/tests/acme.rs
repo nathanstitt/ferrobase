@@ -38,6 +38,8 @@ const OTHER_KEY_PEM: &str = include_str!("fixtures/test-only-other.pem");
 
 const HOUR: Duration = Duration::from_secs(3_600);
 const NOW_MS: i64 = 1_700_000_000_000;
+/// The deadline of one order: 10 minutes.
+const ORDER_MS: i64 = 600_000;
 
 /// Runs `future` and fails the test when it does not end within `HANG_GUARD` (a failure path only).
 async fn guard<T>(future: impl Future<Output = T>) -> T {
@@ -80,9 +82,17 @@ struct Fixture {
 
 impl Fixture {
     async fn new(names: &[&str]) -> Fixture {
+        Fixture::skewed(names, 0).await
+    }
+
+    /// A fixture whose test ACME server has a clock `skew_ms` ahead of the clock of the order.
+    async fn skewed(names: &[&str], skew_ms: i64) -> Fixture {
         let clock = Arc::new(TestClock::at(NOW_MS));
-        let server = AcmeServer::start(clock.clone()).await;
-        let client = Arc::new(OwnedClient::new(&Roots::Only(vec![server.directory_root()]), clock.clone()).expect("a client"));
+        let server = AcmeServer::start(Arc::new(TestClock::at(NOW_MS + skew_ms))).await;
+        // The client has a clock of its own that no test moves, so only the deadline of the order can end an order that a
+        // test moves the clock of.
+        let client_clock = Arc::new(TestClock::at(NOW_MS));
+        let client = Arc::new(OwnedClient::new(&Roots::Only(vec![server.directory_root()]), client_clock).expect("a client"));
         let (sender, sleeps) = watch::channel(0);
         let counted = Arc::new(Counting { inner: clock.clone(), sleeps: sender, targets: Mutex::default() });
         let counting: Arc<dyn Clock> = counted.clone();
@@ -99,9 +109,11 @@ impl Fixture {
         }
     }
 
-    /// The times that the poll waited for, in order.
+    /// The times that the poll waited for, in order. The first sleep of an order is its deadline of 10 minutes.
     fn targets(&self) -> Vec<i64> {
-        self.counted.targets.lock().unwrap_or_else(PoisonError::into_inner).clone()
+        let targets = self.counted.targets.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        assert_eq!(targets.first(), Some(&(NOW_MS + ORDER_MS)), "the first sleep is the deadline of the order");
+        targets.into_iter().skip(1).collect()
     }
 
     fn config(&self, challenge: ChallengeKind) -> AcmeConfig {
@@ -124,10 +136,10 @@ impl Fixture {
         guard(self.spawn(name, challenge)).await.expect("the task")
     }
 
-    /// Waits until the poll has entered `count` sleeps.
+    /// Waits until the poll has entered `count` waits (not counting the deadline of the order).
     async fn sleeping(&self, count: usize) {
         let mut sleeps = self.sleeps.clone();
-        guard(sleeps.wait_for(|entered| *entered >= count)).await.expect("the count");
+        guard(sleeps.wait_for(|entered| *entered > count)).await.expect("the count");
     }
 }
 
@@ -328,7 +340,7 @@ async fn o4_the_poll_waits_on_the_clock() {
     fixture.clock.advance(Duration::from_secs(1));
     let row = guard(order).await.expect("the task").expect("a row");
     the_chain_names(&row, "a.example");
-    assert_eq!(*fixture.sleeps.borrow(), 1, "one wait");
+    assert_eq!(fixture.targets(), [NOW_MS + 1_000], "one wait");
 }
 
 #[tokio::test]
@@ -505,4 +517,131 @@ async fn o6_a_chain_that_has_ended_is_refused() {
     // A life of one second is past at the clock of the order only when the clock moves; the leaf starts at the clock.
     fixture.server.set_life(Duration::ZERO);
     assert_eq!(fixture.issue("a.example", ChallengeKind::TlsAlpn01).await.unwrap_err(), TlsError::BadChain);
+}
+
+// ---- the deadline of the whole order ----
+
+#[tokio::test]
+async fn o7_a_held_finalize_ends_at_the_deadline_of_the_order() {
+    let fixture = Fixture::new(&["a.example"]).await;
+    let (address, _listener) = listen(&fixture.resolver).await;
+    fixture.server.route("a.example", Some(address), None);
+
+    let hold = fixture.server.hold(Step::Finalize);
+    let order = fixture.spawn("a.example", ChallengeKind::TlsAlpn01);
+    guard(hold.reached()).await;
+    assert!(!order.is_finished(), "the order waits for the service");
+    fixture.clock.advance(Duration::from_millis(ORDER_MS.unsigned_abs()));
+    assert_eq!(guard(order).await.expect("the task").unwrap_err(), TlsError::AcmeTimeout);
+    hold.release();
+}
+
+#[tokio::test]
+async fn o7_a_held_authorization_ends_at_the_deadline_of_the_order() {
+    let fixture = Fixture::new(&["a.example"]).await;
+    let hold = fixture.server.hold(Step::Authorization);
+    let order = fixture.spawn("a.example", ChallengeKind::TlsAlpn01);
+    guard(hold.reached()).await;
+    assert!(!order.is_finished(), "the order waits for the service");
+    fixture.clock.advance(Duration::from_millis(ORDER_MS.unsigned_abs()));
+    assert_eq!(guard(order).await.expect("the task").unwrap_err(), TlsError::AcmeTimeout);
+    hold.release();
+}
+
+#[tokio::test]
+async fn o7_a_held_validation_ends_at_the_deadline_and_withdraws_the_challenge() {
+    let fixture = Fixture::new(&["a.example"]).await;
+    let (address, _listener) = listen(&fixture.resolver).await;
+    fixture.server.route("a.example", Some(address), None);
+
+    let hold = fixture.server.hold(Step::Validation);
+    let order = fixture.spawn("a.example", ChallengeKind::TlsAlpn01);
+    guard(hold.reached()).await;
+    assert!(validation_answered(address, "a.example").await, "the challenge is live while the service waits");
+    fixture.clock.advance(Duration::from_millis(ORDER_MS.unsigned_abs()));
+    assert_eq!(guard(order).await.expect("the task").unwrap_err(), TlsError::AcmeTimeout);
+    assert!(!validation_answered(address, "a.example").await, "the challenge is withdrawn at the timeout");
+    hold.release();
+}
+
+#[tokio::test]
+async fn o7_an_order_with_two_authorizations_is_refused() {
+    let fixture = Fixture::new(&["a.example"]).await;
+    let (address, _listener) = listen(&fixture.resolver).await;
+    fixture.server.route("a.example", Some(address), None);
+
+    fixture.server.two_authorizations_next();
+    assert_eq!(fixture.issue("a.example", ChallengeKind::TlsAlpn01).await.unwrap_err(), TlsError::Acme("acme_authorizations"));
+    assert!(!validation_answered(address, "a.example").await, "no challenge was put");
+    assert_eq!(fixture.server.validations("tls-alpn-01"), (0, 0));
+
+    // The twin: an order with one authorization passes.
+    fixture.issue("a.example", ChallengeKind::TlsAlpn01).await.expect("a row");
+}
+
+// ---- the origin of each URL ----
+
+/// The base (`https://127.0.0.1:<port>`) of a test server.
+fn base_of(server: &AcmeServer) -> String {
+    server.directory_url().trim_end_matches("/directory").to_owned()
+}
+
+#[tokio::test]
+async fn o8_a_url_of_another_origin_is_refused_with_no_request() {
+    let fixture = Fixture::new(&["a.example"]).await;
+    let (address, _listener) = listen(&fixture.resolver).await;
+    fixture.server.route("a.example", Some(address), None);
+    let other = AcmeServer::start(fixture.clock.clone()).await;
+
+    // Another port of the same host, another host name of the same port, and a URL that is not https.
+    let own = base_of(&fixture.server);
+    let port = own.rsplit(':').next().expect("a port").to_owned();
+    let foreign = [base_of(&other), format!("https://localhost:{port}"), own.replacen("https://", "http://", 1)];
+    for base in &foreign {
+        fixture.server.name_urls_on(Some(base));
+        let error = fixture.issue("a.example", ChallengeKind::TlsAlpn01).await.unwrap_err();
+        assert_eq!(error, TlsError::AcmeUrl);
+        assert_plain(&error, &["127.0.0.1", "localhost", &port]);
+    }
+    assert_eq!(*other.requests().borrow(), 0, "the other server got no request");
+    assert!(!validation_answered(address, "a.example").await, "no challenge was put");
+
+    // The twin: the URLs of the origin of the directory pass.
+    fixture.server.name_urls_on(None);
+    fixture.issue("a.example", ChallengeKind::TlsAlpn01).await.expect("a row");
+}
+
+// ---- the start of the validity ----
+
+#[tokio::test]
+async fn o9_a_leaf_that_is_not_yet_valid_is_refused() {
+    // The service is an hour ahead of the clock of the order.
+    let fixture = Fixture::skewed(&["a.example"], 3_600_000).await;
+    let (address, _listener) = listen(&fixture.resolver).await;
+    fixture.server.route("a.example", Some(address), None);
+    assert_eq!(fixture.issue("a.example", ChallengeKind::TlsAlpn01).await.unwrap_err(), TlsError::BadChain);
+
+    // The twin: a small difference of the clocks passes.
+    let fixture = Fixture::skewed(&["a.example"], 30_000).await;
+    let (address, _listener) = listen(&fixture.resolver).await;
+    fixture.server.route("a.example", Some(address), None);
+    fixture.issue("a.example", ChallengeKind::TlsAlpn01).await.expect("a row");
+}
+
+// ---- a drop of the future ----
+
+#[tokio::test]
+async fn o10_a_dropped_order_withdraws_its_challenge() {
+    let fixture = Fixture::new(&["a.example"]).await;
+    let (address, _listener) = listen(&fixture.resolver).await;
+    fixture.server.route("a.example", Some(address), None);
+
+    let hold = fixture.server.hold(Step::Validation);
+    let order = fixture.spawn("a.example", ChallengeKind::TlsAlpn01);
+    guard(hold.reached()).await;
+    assert!(validation_answered(address, "a.example").await, "the challenge is live while the service waits");
+    order.abort();
+    assert!(order.await.expect_err("the task was aborted").is_cancelled());
+    assert!(!validation_answered(address, "a.example").await, "the challenge is withdrawn at the drop");
+    hold.release();
 }

@@ -29,6 +29,8 @@ const ORDER_LIMIT_MS: i64 = 10 * 60 * 1000;
 const FIRST_WAIT_MS: i64 = 1_000;
 /// The longest wait between two tries.
 const LONGEST_WAIT_MS: i64 = 30_000;
+/// How far ahead of our clock the start of a leaf may be (a difference between the clock of the service and ours).
+const NOT_BEFORE_ALLOWANCE_MS: i64 = 60_000;
 
 /// The challenge kind (`tls.acme.challenge`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -89,12 +91,40 @@ impl std::fmt::Debug for AcmeConfig {
     }
 }
 
-/// `OwnedClient` shared by the accounts of many orders.
-struct ArcClient(Arc<OwnedClient>);
+/// The scheme, the host and the port of a URL (the default port of the scheme when it names none).
+type Origin = (String, String, u16);
+
+fn origin_of(uri: &axum::http::Uri) -> Option<Origin> {
+    let scheme = uri.scheme_str()?.to_ascii_lowercase();
+    let port = uri.port_u16().or(match scheme.as_str() {
+        "https" => Some(443),
+        "http" => Some(80),
+        _ => None,
+    })?;
+    Some((scheme, uri.host()?.to_ascii_lowercase(), port))
+}
+
+/// `OwnedClient` shared by the accounts of many orders, pinned to the origin of the directory: each URL that the service
+/// gives later is followed only inside that origin (no request to another host or port, which would let a service aim the
+/// client at an address that it cannot reach itself).
+struct ArcClient {
+    client: Arc<OwnedClient>,
+    origin: Option<Origin>,
+}
+
+impl ArcClient {
+    fn new(client: &Arc<OwnedClient>, directory: &str) -> ArcClient {
+        let origin = directory.parse::<axum::http::Uri>().ok().as_ref().and_then(origin_of);
+        ArcClient { client: Arc::clone(client), origin }
+    }
+}
 
 impl HttpClient for ArcClient {
     fn request(&self, req: axum::http::Request<BodyWrapper<Bytes>>) -> Pin<Box<dyn Future<Output = Result<BytesResponse, Error>> + Send>> {
-        self.0.request(req)
+        if self.origin.is_none() || origin_of(req.uri()) != self.origin {
+            return Box::pin(async { Err(Error::Other(Box::new(TlsError::AcmeUrl))) });
+        }
+        self.client.request(req)
     }
 }
 
@@ -123,7 +153,7 @@ async fn blocking<T: Send + 'static>(
 
 /// The account of the directory: the stored one, or a new one that is stored at once.
 async fn account(config: &AcmeConfig, client: &Arc<OwnedClient>, store: &Arc<dyn CertStore>) -> Result<Account, TlsError> {
-    let builder = Account::builder_with_http(Box::new(ArcClient(Arc::clone(client))));
+    let builder = Account::builder_with_http(Box::new(ArcClient::new(client, &config.directory)));
     let directory = config.directory.clone();
     let stored = blocking(store, {
         let directory = directory.clone();
@@ -187,9 +217,18 @@ async fn answer(
         ChallengeKind::TlsAlpn01 => ChallengeType::TlsAlpn01,
         ChallengeKind::Http01 => ChallengeType::Http01,
     };
+    // One identifier was asked for, so one authorization is expected: a service that names more would make the order
+    // answer (and wait for) challenges that nobody asked for.
+    if order.state().authorizations.len() != 1 {
+        return Err(TlsError::Acme("acme_authorizations"));
+    }
     let mut authorizations = order.authorizations();
     while let Some(authorization) = authorizations.next().await {
         let mut authorization = authorization.map_err(acme_fault)?;
+        let named = authorization.identifier();
+        if named.wildcard || !matches!(named.identifier, Identifier::Dns(dns) if dns.eq_ignore_ascii_case(name)) {
+            return Err(TlsError::Acme("acme_authorizations"));
+        }
         match authorization.status {
             AuthorizationStatus::Pending => {}
             AuthorizationStatus::Valid => continue,
@@ -293,7 +332,9 @@ fn check_chain(chain_pem: &str, key: &KeyPair, name: &str, now_ms: i64) -> Resul
     let certified = parse_chain_and_key(chain_pem.as_bytes(), PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_der.to_vec())))
         .map_err(|_| TlsError::BadChain)?;
     let leaf = certified.key.cert.first().ok_or(TlsError::BadChain)?;
-    if !covers(leaf, name).map_err(|_| TlsError::BadChain)? || certified.not_after_ms <= now_ms {
+    // The clock of the service may differ a little from ours; a leaf that starts later than that is not valid yet.
+    let started = certified.not_before_ms <= now_ms.saturating_add(NOT_BEFORE_ALLOWANCE_MS);
+    if !covers(leaf, name).map_err(|_| TlsError::BadChain)? || !started || certified.not_after_ms <= now_ms {
         return Err(TlsError::BadChain);
     }
     Ok(CertRow { name: name.to_owned(), chain_pem: chain_pem.to_owned(), key_der, not_after_ms: certified.not_after_ms })
@@ -318,19 +359,27 @@ pub async fn issue(
 ) -> Result<CertRow, TlsError> {
     tracing::info!(event = "acme_order_started", name);
     let deadline_ms = clock.now_ms().saturating_add(ORDER_LIMIT_MS);
-    let account = account(config, client, store).await?;
-    let mut order = account.new_order(&NewOrder::new(&[Identifier::Dns(name.to_owned())])).await.map_err(acme_fault)?;
-    authorize(&mut order, name, config, resolver, challenges, clock.as_ref(), deadline_ms).await?;
+    // One deadline on the clock for the whole order, each exchange and each wait. A timeout drops the work, and its guard
+    // withdraws the challenge.
+    let work = async {
+        let account = account(config, client, store).await?;
+        let mut order = account.new_order(&NewOrder::new(&[Identifier::Dns(name.to_owned())])).await.map_err(acme_fault)?;
+        authorize(&mut order, name, config, resolver, challenges, clock.as_ref(), deadline_ms).await?;
 
-    let key = KeyPair::generate().map_err(|_| TlsError::KeyGen)?;
-    let mut params = CertificateParams::new(vec![name.to_owned()]).map_err(|_| TlsError::Acme("acme_crypto"))?;
-    // A service refuses a common name that is not one of the names.
-    params.distinguished_name = DistinguishedName::new();
-    let request = params.serialize_request(&key).map_err(|_| TlsError::Acme("acme_crypto"))?;
-    order.finalize_csr(request.der().as_ref()).await.map_err(acme_fault)?;
+        let key = KeyPair::generate().map_err(|_| TlsError::KeyGen)?;
+        let mut params = CertificateParams::new(vec![name.to_owned()]).map_err(|_| TlsError::Acme("acme_crypto"))?;
+        // A service refuses a common name that is not one of the names.
+        params.distinguished_name = DistinguishedName::new();
+        let request = params.serialize_request(&key).map_err(|_| TlsError::Acme("acme_crypto"))?;
+        order.finalize_csr(request.der().as_ref()).await.map_err(acme_fault)?;
 
-    let chain = wait_for_chain(&mut order, clock.as_ref(), deadline_ms).await?;
-    let row = check_chain(&chain, &key, name, clock.now_ms())?;
+        let chain = wait_for_chain(&mut order, clock.as_ref(), deadline_ms).await?;
+        check_chain(&chain, &key, name, clock.now_ms())
+    };
+    let row = tokio::select! {
+        result = work => result?,
+        () = clock.sleep_until(deadline_ms) => return Err(TlsError::AcmeTimeout),
+    };
     tracing::info!(event = "acme_order_done", name);
     Ok(row)
 }
