@@ -260,6 +260,10 @@ enum Command {
         #[cfg(feature = "test-support")]
         #[arg(long, hide = true)]
         test_panic_at_stop: bool,
+        /// A test setting (feature `test-support`): the PEM roots of the ACME client, in place of the system roots.
+        #[cfg(feature = "test-support")]
+        #[arg(long, value_name = "PATH", hide = true)]
+        test_acme_root: Option<PathBuf>,
         /// Build the native bundle of the app for this platform (ios or android) at start, with the Hermes compiler of
         /// this binary, and release it to the update store. Any number of times. An iOS bundle is imported only when
         /// the store has the link-set record of its fingerprint (`ferrobase ota register`).
@@ -1422,6 +1426,8 @@ async fn run(
             test_hold_job_ends,
             #[cfg(feature = "test-support")]
             test_panic_at_stop,
+            #[cfg(feature = "test-support")]
+            test_acme_root,
             native,
             native_channel,
             prebuilt_native,
@@ -1503,6 +1509,7 @@ async fn run(
                     timer: None,
                     hold_job_ends: test_hold_job_ends,
                     panic_at_stop: test_panic_at_stop,
+                    acme_root: test_acme_root,
                 },
             };
             ferrobase::serve(&app, &data, values.port, values.source_maps, prebuilt.as_deref(), settings).await.map(done)

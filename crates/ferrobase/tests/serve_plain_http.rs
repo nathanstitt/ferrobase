@@ -1,7 +1,8 @@
 //! The plain HTTP rule of `serve` at its start (the plan of 2026-12-14, Task 3): `serve` listens on a loopback address
 //! only, and an open trusted proxy range gets a warning that names plain HTTP. The rule itself is tested on the routers
 //! (`crates/ferrobase-auth/tests/plain_http_native.rs`, `routes_auth.rs`, `files_upload.rs`, `files_sign.rs`, and the
-//! unit tests of `http.rs`): no test can reach `serve` from a peer that is not loopback.
+//! unit tests of `http.rs`). With `tls.mode` off `serve` has no listener that a peer outside the host can reach; the tests
+//! of such a peer through the TLS listeners are in `tls_serve.rs`.
 //!
 //! Test rules: no sleep, no poll with a deadline, no bound on elapsed time, no random input. Each data directory is
 //! private (0700). A test waits on the ready line and on the exit of the server.

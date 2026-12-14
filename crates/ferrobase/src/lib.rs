@@ -52,6 +52,7 @@ pub mod test_log;
 pub mod test_server;
 pub mod thumbs_http;
 pub mod tls_http;
+pub mod tls_service;
 pub mod tls_settings;
 pub mod types_command;
 
@@ -562,6 +563,8 @@ pub struct TestSeams {
     pub hold_job_ends: bool,
     /// `--test-panic-at-stop`: at the stop signal, the main thread panics, as a defect of the stop would.
     pub panic_at_stop: bool,
+    /// `--test-acme-root <path>`: the PEM roots of the ACME client, in place of the system roots (plan 1e-8, ruling 27).
+    pub acme_root: Option<PathBuf>,
 }
 
 #[cfg(feature = "test-support")]
@@ -574,6 +577,7 @@ impl std::fmt::Debug for TestSeams {
             .field("timer", &self.timer.is_some())
             .field("hold_job_ends", &self.hold_job_ends)
             .field("panic_at_stop", &self.panic_at_stop)
+            .field("acme_root", &self.acme_root)
             .finish()
     }
 }
@@ -937,6 +941,7 @@ where
     // `serve` does not reload its settings: SIGHUP builds the app again and nothing else, so the topic of the start is the
     // current one for the life of the process.
     let apns_topic = settings.push.apns_topic().map(str::to_owned);
+    let tls_settings = settings.tls.clone();
     let AuthServe { timer: auth_timer, api, opened } = auth;
     #[cfg(feature = "test-support")]
     let (kill_writer, hold_job_ends, panic_at_stop) = (settings.test.kill_writer, settings.test.hold_job_ends, settings.test.panic_at_stop);
@@ -975,6 +980,7 @@ where
         push,
         backup,
         control,
+        tls,
     } = tokio::select! {
         started = start => started?,
         signal = &mut stop => {
@@ -1015,6 +1021,10 @@ where
     let mut line = serde_json::json!({"event": "ready", "url": url, "seq": seq, "buildId": build_id});
     if let Some(updates) = updates {
         line["updates"] = serde_json::Value::Object(updates);
+    }
+    if let Some(tls) = &tls {
+        let http_port = tls.http01.as_ref().map(|(_, port)| *port);
+        line["tls"] = serde_json::json!({"port": tls.tls_port, "httpPort": http_port});
     }
     ready(&line)?;
     let _close_on_panic = CloseOnPanic(database.clone());
@@ -1103,14 +1113,24 @@ where
         None => routes,
     };
     // The auth guard and the throttle of routes read the peer address (`ConnectInfo`).
-    let router = http::app_router(hub.clone(), plain_http, api(auth_http), routes, site, ota)
-        .into_make_service_with_connect_info::<std::net::SocketAddr>();
-    let served = axum::serve(ferrobase_sync::server::listener(listener), router).into_future();
-    tokio::pin!(served);
+    let port80_rule = plain_http.clone();
+    let app = http::app_router(hub.clone(), plain_http, api(auth_http), routes, site, ota);
+    // With TLS on, each answer carries HSTS (ruling 10), also the loopback one. An answer that hyper makes before the
+    // router sees the request (a head that does not parse, a head over the limit) cannot carry it: no layer is below hyper.
+    let (loopback_app, tls_handle, tls_guard, mut servers) = match tls {
+        Some(started) => {
+            let tls_serving = started.serve(&tls_settings, &port80_rule, app.clone());
+            (tls_http::hsts_layer(app), Some(tls_serving.tls), Some(tls_serving.guard), tls_serving.servers)
+        }
+        None => (app, None, None, Vec::new()),
+    };
+    servers.insert(0, tls_service::serving(ferrobase_sync::server::listener(listener), loopback_app));
+    // The end of any listener ends the server, as the loopback listener alone did.
+    let mut served = futures_util::future::select_all(servers);
     tokio::pin!(writer_end);
     let kept_full = loop {
         tokio::select! {
-            served = &mut served => {
+            (served, _, _) = &mut served => {
                 served?;
                 return Ok(());
             }
@@ -1132,7 +1152,13 @@ where
                 tracing::error!(event = "stopping", writer = %end, "writer_died: the writer of the database ended; the server stops");
                 bail!("writer_died: the writer of the database ended ({end}); the server stopped");
             }
-            () = hangups.next() => reloader.request(),
+            () = hangups.next() => {
+                reloader.request();
+                // Files mode reads its two files again; ACME mode has nothing to read.
+                if let Some(tls) = &tls_handle {
+                    tls.reload();
+                }
+            }
         }
     };
     // The listener stops with the dropped server; first each sync socket closes with 1001 (the hub takes no new upgrade
@@ -1147,6 +1173,11 @@ where
     // and a set that was cut has no seal.
     if let Some(backup) = backup {
         backup.end().await;
+    }
+    // The TLS service ends before the control socket and the database: its renewal tasks and the files check end, an order
+    // in progress is dropped, and no write of the store follows the end (plan 1e-8, ruling 21).
+    if let Some(guard) = tls_guard {
+        guard.end().await;
     }
     trim.end().await;
     control.stop().await;
@@ -1167,6 +1198,7 @@ where
     // This is one holder of the files service, as in the stop of a backend of `dev`: the pool and the file router
     // hold it too, and none of them stops the close of the database.
     drop(files);
+    drop(tls_handle);
     drop(hub);
     drop(cron);
     drop(jobs);
@@ -1239,6 +1271,8 @@ struct Started {
     backup: Option<backup_service::BackupGuard>,
     /// The control socket (1c spec 26.2): the CLI changes users and settings through it while the server runs.
     control: backend::Control,
+    /// The TLS service and its listeners, when `tls.mode` is on (plan 1e-8).
+    tls: Option<tls_service::TlsStarted>,
 }
 
 /// The `SIGHUP` signals that the first step of `main` catches (`catch_hangups`), for `serve_until` or for
@@ -1454,6 +1488,9 @@ async fn start(
             "backup_s3_keys_unused: a backup.s3.* key is set and backup.target is local; the key has no effect"
         );
     }
+    if settings.tls.keys_unused {
+        tracing::warn!(event = "tls_keys_unused", "tls_keys_unused: a tls.* key is set and tls.mode is off; the key has no effect");
+    }
     // Synchronous, as the steps above: the start holds the lock of the data directory.
     mail_service::warn_at_start(&settings.mail, &public_host, &auth);
     if settings.harness.is_none() {
@@ -1499,6 +1536,13 @@ async fn start(
 
     let listener =
         tokio::net::TcpListener::bind(("127.0.0.1", port)).await.with_context(|| format!("cannot listen on 127.0.0.1:{port}"))?;
+    // The clock of the files and of the TLS service: the system clock, or the shifted clock of `ferrobase test-server`.
+    let clock: Arc<dyn ferrobase_data::Clock> = match &settings.harness {
+        Some(harness) => harness.clock.clone(),
+        None => Arc::new(ferrobase_data::SystemClock),
+    };
+    // A failure stops the start before the ready line, with the message of the error.
+    let tls = tls_service::start_tls(&settings.tls, &auth, clock, acme_roots(&settings)?).await?;
     Ok(Started {
         log,
         lock,
@@ -1520,7 +1564,27 @@ async fn start(
         push,
         backup,
         control,
+        tls,
     })
+}
+
+/// The roots of the ACME client: the system roots; with `test-support` and `--test-acme-root <path>`, the PEM roots of
+/// that file (plan 1e-8, ruling 27).
+#[cfg(feature = "test-support")]
+fn acme_roots(settings: &Settings) -> anyhow::Result<ferrobase_tls::acme_http::Roots> {
+    use rustls_pki_types::{CertificateDer, pem::PemObject as _};
+    let Some(path) = &settings.test.acme_root else { return Ok(ferrobase_tls::acme_http::Roots::System) };
+    let roots = CertificateDer::pem_file_iter(path)
+        .and_then(Iterator::collect::<Result<Vec<_>, _>>)
+        .with_context(|| format!("cannot read the ACME roots {}", path.display()))?;
+    Ok(ferrobase_tls::acme_http::Roots::Only(roots))
+}
+
+/// The roots of the ACME client: the system roots.
+#[cfg(not(feature = "test-support"))]
+#[expect(clippy::unnecessary_wraps, reason = "the same signature as the build with test-support")]
+fn acme_roots(_: &Settings) -> anyhow::Result<ferrobase_tls::acme_http::Roots> {
+    Ok(ferrobase_tls::acme_http::Roots::System)
 }
 
 /// One `info` event with the settings of server code that the start gives to the pool, the writer and the job runner.
