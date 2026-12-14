@@ -1,0 +1,185 @@
+//! The capture transport of part 1e-7 (Task 5): the file, its mode, the ring, and no device token.
+//!
+//! Test rules: no sleep, no poll with a deadline, no upper bound on time, no random input. Each data directory is a
+//! 0700 tempdir; the clock is a `TestClock`. The umask is 002 (the Linux build machine): the mode is set on create.
+use std::os::unix::fs::{PermissionsExt, symlink};
+use std::path::Path;
+use std::sync::Arc;
+
+use ferrobase_data::TestClock;
+use ferrobase_push::capture::{CAPTURE_FILE, Capture, CapturedPush, KEPT};
+use ferrobase_push::message::{MessageParts, PushMessage};
+use ferrobase_push::pusher::{PushLimits, PushTarget, Pusher, Transport};
+use ferrobase_push::{Delivery, Environment, Platform};
+use nix::sys::stat::{Mode, umask};
+use serde_json::{Value, json};
+use zeroize::Zeroizing;
+
+const T0: i64 = 1_700_000_000_000;
+const IOS_TOKEN: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const ANDROID_TOKEN: &str = "tok-c1";
+const M3_BODY: &str = r#"{"message":{"token":"tok-c1","notification":{"title":"Hi","body":"There"},"data":{"room":"r1"},"android":{"priority":"HIGH","ttl":"60s","collapse_key":"c1","notification":{"sound":"ping.caf","notification_count":3}}}}"#;
+
+fn private_dir() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().expect("a tempdir");
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).expect("mode 0700");
+    dir
+}
+
+fn with_umask_002() {
+    umask(Mode::from_bits_truncate(0o002));
+}
+
+fn mode_of(path: &Path) -> u32 {
+    std::fs::metadata(path).expect("the metadata").permissions().mode() & 0o777
+}
+
+fn message() -> PushMessage {
+    PushMessage::new(MessageParts {
+        title: Some("Hi".into()),
+        body: Some("There".into()),
+        data: [("room".to_owned(), "r1".to_owned())].into_iter().collect(),
+        badge: Some(3),
+        sound: Some("ping.caf".into()),
+        collapse_key: Some("c1".into()),
+        ttl_seconds: Some(60),
+    })
+    .expect("the message of M1 and M3")
+}
+
+fn target(id: &str, platform: Platform, environment: Environment, token: &str) -> PushTarget {
+    PushTarget {
+        id: id.into(),
+        user: "u1".into(),
+        platform,
+        environment,
+        bundle: "org.example.app".into(),
+        token: Zeroizing::new(token.into()),
+    }
+}
+
+fn pusher(capture: &Arc<Capture>) -> Pusher {
+    Pusher::new(Transport::Capture(Arc::clone(capture)), Arc::new(TestClock::at(T0)), PushLimits::default())
+}
+
+fn lines_of(capture: &Capture) -> Vec<String> {
+    let text = std::fs::read_to_string(capture.path()).expect("the capture file");
+    text.lines().map(str::to_owned).collect()
+}
+
+#[tokio::test]
+async fn c1_a_capture_line_for_each_device_and_no_token() {
+    with_umask_002();
+    let dir = private_dir();
+    let capture = Arc::new(Capture::open(dir.path()).expect("the capture"));
+    let outcomes = pusher(&capture)
+        .push(
+            &message(),
+            vec![
+                target("d-ios", Platform::Ios, Environment::Sandbox, IOS_TOKEN),
+                target("d-android", Platform::Android, Environment::Production, ANDROID_TOKEN),
+            ],
+        )
+        .await;
+    assert_eq!(outcomes.iter().map(|outcome| outcome.delivery).collect::<Vec<_>>(), [Delivery::Sent, Delivery::Sent]);
+    assert_eq!(capture.path(), dir.path().join(CAPTURE_FILE));
+    assert_eq!(mode_of(capture.path()), 0o600);
+
+    let lines = lines_of(&capture);
+    assert_eq!(lines.len(), 2);
+    let ios: Value = serde_json::from_str(&lines[0]).expect("a JSON line");
+    let android: Value = serde_json::from_str(&lines[1]).expect("a JSON line");
+    let apns_body: Value =
+        serde_json::from_str(r#"{"aps":{"alert":{"title":"Hi","body":"There"},"badge":3,"sound":"ping.caf"},"room":"r1"}"#).expect("M1");
+    assert_eq!(
+        ios,
+        json!({
+            "at": T0, "device": "d-ios", "user": "u1", "platform": "ios", "environment": "sandbox", "bundle": "org.example.app",
+            "payload": {
+                "headers": {
+                    "apns-push-type": "alert", "apns-priority": "10", "apns-expiration": "1700000060", "apns-collapse-id": "c1"
+                },
+                "body": apns_body,
+            },
+        })
+    );
+    let mut fcm: Value = serde_json::from_str(M3_BODY).expect("M3");
+    let fcm_message = fcm["message"].take();
+    let mut expected_message = fcm_message.clone();
+    expected_message.as_object_mut().expect("an object").remove("token");
+    assert_eq!(android["payload"], expected_message);
+    assert_eq!(android["platform"], "android");
+    assert_eq!(android["environment"], "production");
+
+    let kept = capture.last();
+    assert_eq!(kept.len(), 2);
+    for text in lines.iter().cloned().chain(kept.iter().map(|push| serde_json::to_string(push).expect("JSON"))) {
+        assert!(!text.contains("aaaa"), "an iOS token in a capture");
+        assert!(!text.contains(ANDROID_TOKEN), "an Android token in a capture");
+    }
+    // `Debug` of a captured push shows no payload value.
+    let debug = format!("{:?}", kept[0]);
+    assert!(debug.contains("d-ios"));
+    assert!(!debug.contains("There") && !debug.contains("Hi\"") && !debug.contains("r1"), "a payload value in Debug: {debug}");
+}
+
+#[tokio::test]
+async fn c2_the_ring_keeps_100() {
+    with_umask_002();
+    let dir = private_dir();
+    let capture = Arc::new(Capture::open(dir.path()).expect("the capture"));
+    let pusher = pusher(&capture);
+    let message = message();
+    for number in 0..=KEPT {
+        let outcomes = pusher.push(&message, vec![target(&format!("d{number}"), Platform::Ios, Environment::Production, IOS_TOKEN)]).await;
+        assert_eq!(outcomes[0].delivery, Delivery::Sent);
+    }
+    let kept = capture.last();
+    assert_eq!(kept.len(), KEPT);
+    assert_eq!(kept[0].device, "d1");
+    assert_eq!(kept[KEPT - 1].device, format!("d{KEPT}"));
+    assert_eq!(lines_of(&capture).len(), KEPT + 1);
+    assert_eq!(pusher.captured(), kept);
+    assert_eq!(pusher.transport_name(), "capture");
+}
+
+#[test]
+fn c3_a_link_is_refused_and_a_mode_is_set() {
+    with_umask_002();
+    let dir = private_dir();
+    let real = dir.path().join("elsewhere");
+    std::fs::write(&real, "").expect("a real file");
+    symlink(&real, dir.path().join(CAPTURE_FILE)).expect("a link");
+    assert!(Capture::open(dir.path()).is_err(), "a link must be refused");
+    assert_eq!(std::fs::read_to_string(&real).expect("the target"), "", "the target of the link stays as it was");
+
+    let other = private_dir();
+    let path = other.path().join(CAPTURE_FILE);
+    std::fs::write(&path, "").expect("an existing file");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).expect("mode 0644");
+    assert_eq!(mode_of(&path), 0o644);
+    let capture = Capture::open(other.path()).expect("an existing file opens");
+    assert_eq!(mode_of(capture.path()), 0o600);
+
+    let fresh = private_dir();
+    let capture = Capture::open(fresh.path()).expect("a new file");
+    assert_eq!(mode_of(capture.path()), 0o600, "a new file gets 0600 under umask 002");
+}
+
+#[test]
+fn c4_a_write_goes_to_the_file_and_to_the_ring() {
+    let dir = private_dir();
+    let capture = Capture::open(dir.path()).expect("the capture");
+    let push = CapturedPush {
+        at: T0,
+        device: "d1".into(),
+        user: "u1".into(),
+        platform: "ios",
+        environment: "production",
+        bundle: "b".into(),
+        payload: json!({}),
+    };
+    capture.write(push.clone()).expect("a write");
+    assert_eq!(capture.last(), vec![push]);
+    assert_eq!(lines_of(&capture).len(), 1);
+}

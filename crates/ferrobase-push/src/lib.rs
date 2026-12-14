@@ -1,5 +1,6 @@
 //! Push notifications (part 1e-7): the message, its checks and the payloads of APNs and FCM.
 pub mod apns;
+pub mod capture;
 pub mod deadline;
 pub mod endpoints;
 pub mod error;
@@ -7,6 +8,7 @@ pub mod fcm;
 mod http;
 pub mod message;
 mod pem;
+pub mod pusher;
 pub mod secret;
 #[cfg(feature = "test-support")]
 pub mod test_server;

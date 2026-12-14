@@ -39,8 +39,16 @@ axum = { workspace = true, optional = true }
 rsa.workspace = true
 p256 = { workspace = true, optional = true }
 bytes = { workspace = true, optional = true }
+serde.workspace = true
+futures-util.workspace = true
+tracing.workspace = true
+
+# `O_NOFOLLOW` and the file mode are Unix only; the same line as `ferrobase-auth`.
+[target.'cfg(unix)'.dependencies]
+nix = { version = "=0.30.1", default-features = false, features = ["fs"] }
 
 [dev-dependencies]
+tempfile.workspace = true
 # The fact test B3 and the tests of the test servers (ES256 and RS256 with the test keys).
 p256.workspace = true
 rcgen.workspace = true
