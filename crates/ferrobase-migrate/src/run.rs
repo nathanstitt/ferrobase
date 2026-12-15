@@ -694,15 +694,28 @@ impl Work {
     }
 
     /// Runs the data step in `direction`, and maps its failure to the error that names the package and the file.
-    fn run_step(&self, conn: &Connection, steps: &mut dyn DataStep, direction: Direction) -> Result<(), RunError> {
+    ///
+    /// A step that replaced the authorizer of the connection (the chain, with `guard` in it) fails the run: the
+    /// chain is made again with no layer, as the open of a connection makes it.
+    fn run_step(
+        &self,
+        conn: &Connection,
+        steps: &mut dyn DataStep,
+        direction: Direction,
+        guard: Option<&WriteGuard>,
+    ) -> Result<(), RunError> {
         let Some(file) = &self.data_step else {
             return Ok(());
         };
-        steps.run(conn, &self.package, self.stem(), direction).map_err(|message| RunError::DataStep {
-            package: self.package.clone(),
-            file: file.clone(),
-            message,
-        })
+        let failed = |message: String| RunError::DataStep { package: self.package.clone(), file: file.clone(), message };
+        let result = steps.run(conn, &self.package, self.stem(), direction);
+        if guard.is_some_and(|guard| !guard.alive(conn)) {
+            ferrobase_data::authorizer::install(conn, Vec::new());
+            return Err(failed(
+                "a data step must not set the authorizer of the connection: it would remove the guard of the migration".into(),
+            ));
+        }
+        result.map_err(failed)
     }
 }
 
@@ -842,30 +855,42 @@ fn writes_rows(statement: &str) -> bool {
 
 /// Refuses a statement that writes the rows of a table of another package of the run, while the statements of a
 /// migration file run. A table of core, of no package of the run, and of the package itself is fine.
-struct WriteGuard<'a> {
-    conn: &'a Connection,
+///
+/// It is a layer of the authorizer chain of the connection ([`ferrobase_data::authorizer`]), so it composes with the
+/// layers of the connection and leaves them as they were when it drops. A data step that sets an authorizer of its own
+/// replaces the whole chain, and the guard with it: [`WriteGuard::alive`] sees that, and the step is refused.
+struct WriteGuard {
+    /// The number of actions that the layer has seen.
+    seen: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    _layer: ferrobase_data::authorizer::Pushed,
 }
 
-impl<'a> WriteGuard<'a> {
-    fn install(conn: &'a Connection, package: &PackageName, run: &BTreeSet<PackageName>) -> WriteGuard<'a> {
-        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+impl WriteGuard {
+    fn install(package: &PackageName, run: &BTreeSet<PackageName>) -> WriteGuard {
+        use rusqlite::hooks::AuthAction;
         let package = package.clone();
         let run = run.clone();
-        conn.authorizer(Some(move |context: AuthContext<'_>| match context.action {
-            AuthAction::Insert { table_name } | AuthAction::Delete { table_name } | AuthAction::Update { table_name, .. }
-                if ferrobase_data::table_owner(table_name, &run).is_some_and(|owner| *owner != package) =>
-            {
-                Authorization::Deny
+        let seen = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = seen.clone();
+        let layer = ferrobase_data::authorizer::push(Box::new(move |context: &rusqlite::hooks::AuthContext<'_>| {
+            counted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            match context.action {
+                AuthAction::Insert { table_name } | AuthAction::Delete { table_name } | AuthAction::Update { table_name, .. }
+                    if ferrobase_data::table_owner(table_name, &run).is_some_and(|owner| *owner != package) =>
+                {
+                    Err(format!("the migration of {package} may not write the table {table_name} of another package"))
+                }
+                _ => Ok(()),
             }
-            _ => Authorization::Allow,
         }));
-        WriteGuard { conn }
+        WriteGuard { seen, _layer: layer }
     }
-}
 
-impl Drop for WriteGuard<'_> {
-    fn drop(&mut self) {
-        self.conn.authorizer(None::<fn(rusqlite::hooks::AuthContext<'_>) -> rusqlite::hooks::Authorization>);
+    /// True when the chain of `conn` still asks the layer: a prepare of a constant `SELECT` reaches it.
+    fn alive(&self, conn: &Connection) -> bool {
+        let before = self.seen.load(std::sync::atomic::Ordering::Relaxed);
+        let _ = conn.prepare("SELECT 1");
+        self.seen.load(std::sync::atomic::Ordering::Relaxed) > before
     }
 }
 
@@ -896,14 +921,14 @@ fn run_files(
             }
             // The `down` of a data step runs before the SQL down section: it reads the columns that the section drops.
             if !record {
-                let _guard = held.then(|| WriteGuard::install(conn, &item.package, run));
-                item.run_step(conn, steps, Direction::Down)?;
+                let guard = held.then(|| WriteGuard::install(&item.package, run));
+                item.run_step(conn, steps, Direction::Down, guard.as_ref())?;
             }
             let failed = |source| RunError::Sql { package: item.package.clone(), file: item.name.clone(), source };
             for statement in &item.statements {
                 // A DDL statement also reports a delete or an update of its table to the authorizer: the shape check
                 // below judges it, so only a statement that writes rows has the guard.
-                let _guard = (held && writes_rows(statement)).then(|| WriteGuard::install(conn, &item.package, run));
+                let _guard = (held && writes_rows(statement)).then(|| WriteGuard::install(&item.package, run));
                 conn.execute_batch(statement).map_err(failed)?;
             }
             // The references of files follow a rename or a drop of their field in this same transaction. Each step is
@@ -931,8 +956,8 @@ fn run_files(
                 before = Some(after);
             }
             if record {
-                let guard = held.then(|| WriteGuard::install(conn, &item.package, run));
-                item.run_step(conn, steps, Direction::Up)?;
+                let guard = held.then(|| WriteGuard::install(&item.package, run));
+                item.run_step(conn, steps, Direction::Up, guard.as_ref())?;
                 drop(guard);
                 conn.execute(
                     "INSERT INTO _migrations (package, name, checksum, applied_at) VALUES (?1, ?2, ?3, ?4)",
@@ -1053,7 +1078,7 @@ fn up_inner(conn: &mut Connection, packages: &[PackageMigrations], steps: Option
 /// a foreign-key violation, and a failure to turn foreign keys on again. On every error but the last,
 /// nothing is changed.
 pub fn down(conn: &mut Connection, package: &PackageMigrations, to: Option<&str>) -> Result<Vec<Applied>, RunError> {
-    down_inner(conn, package, to, None)
+    down_inner(conn, package, to, None, None)
 }
 
 /// As [`down`], with a runner of data steps: the `down` of the data step of a migration runs right before its SQL down
@@ -1068,7 +1093,23 @@ pub fn down_with(
     to: Option<&str>,
     steps: &mut dyn DataStep,
 ) -> Result<Vec<Applied>, RunError> {
-    down_inner(conn, package, to, Some(steps))
+    down_inner(conn, package, to, Some(steps), None)
+}
+
+/// As [`down_with`] (`steps` is optional), and a down section is also held to core's tables: `core` is the core
+/// package, whose files make the tables that no package may change. A package file of `up` is held to the same rule.
+///
+/// # Errors
+///
+/// Those of [`down_with`], and [`RunError::CoreTableChanged`].
+pub fn down_in(
+    conn: &mut Connection,
+    package: &PackageMigrations,
+    to: Option<&str>,
+    steps: Option<&mut dyn DataStep>,
+    core: &PackageMigrations,
+) -> Result<Vec<Applied>, RunError> {
+    down_inner(conn, package, to, steps, Some(core))
 }
 
 fn down_inner(
@@ -1076,6 +1117,7 @@ fn down_inner(
     package: &PackageMigrations,
     to: Option<&str>,
     steps: Option<&mut dyn DataStep>,
+    core: Option<&PackageMigrations>,
 ) -> Result<Vec<Applied>, RunError> {
     let span = tracing::info_span!("migrate_down", package = %package.package);
     let _entered = span.enter();
@@ -1127,7 +1169,11 @@ fn down_inner(
         // The packages that can own a table are those with an applied migration, and the package itself.
         let run: BTreeSet<PackageName> =
             ledger.keys().filter_map(|name| PackageName::parse(name).ok()).chain(std::iter::once(package.package.clone())).collect();
-        run_files(conn, &work, false, &BTreeSet::new(), &run, steps)?;
+        let core_tables = match core {
+            Some(core) => core_tables(std::slice::from_ref(core))?,
+            None => BTreeSet::new(),
+        };
+        run_files(conn, &work, false, &core_tables, &run, steps)?;
     }
     tracing::info!(reversed = work.len(), "migrations reversed");
     Ok(work.iter().map(Work::applied).collect())

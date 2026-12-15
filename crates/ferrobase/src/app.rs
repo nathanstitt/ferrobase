@@ -70,9 +70,9 @@ struct Scan {
 enum Entry {
     /// A file, a link to a file or anything else that is not a directory: ignored.
     Ignored,
-    /// A directory, or a link to a directory inside the app.
+    /// A directory, or a link to a directory.
     Directory,
-    /// A link that leads nowhere or out of the app: the text for the operator.
+    /// A link that leads nowhere or to a directory that holds the app: the text for the operator.
     BadLink(&'static str),
 }
 
@@ -85,10 +85,11 @@ fn entry_of(path: &Path, app: &Path) -> anyhow::Result<Entry> {
     let Ok(target) = path.canonicalize() else {
         return Ok(Entry::BadLink("the link does not lead to a file or a directory"));
     };
-    Ok(match (target.is_dir(), target.starts_with(app)) {
+    // A package may live anywhere (a sibling repository); only a directory that holds the app is a cycle.
+    Ok(match (target.is_dir(), app.starts_with(&target)) {
         (false, _) => Entry::Ignored,
-        (true, true) => Entry::Directory,
-        (true, false) => Entry::BadLink("the link leads to a directory outside the app"),
+        (true, false) => Entry::Directory,
+        (true, true) => Entry::BadLink("the link leads to a directory that holds the app"),
     })
 }
 

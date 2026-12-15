@@ -29,7 +29,7 @@ use anyhow::{Context, bail};
 use ferrobase_data::{PackageName, Schema, connection, table_owner};
 use ferrobase_js::PoolDataSteps;
 use ferrobase_migrate::{
-    Decisions, Down, GenerateError, Migration, MigrationFile, Needed, PackageMigrations, Shape, SkipDataSteps, compare, down_with,
+    Decisions, Down, GenerateError, Migration, MigrationFile, Needed, PackageMigrations, Shape, SkipDataSteps, compare, down_in,
     generate_part, read_shape, render, up_with, wanted_shape,
 };
 use rusqlite::{Connection, OpenFlags};
@@ -647,14 +647,14 @@ pub async fn down(app: &Path, data: &Path, package: &str, to: &str, json: bool) 
         // The runner waits for the lease of a runtime: it runs on a blocking thread, and so does the drop of the pool.
         tokio::task::spawn_blocking(move || {
             let mut steps = PoolDataSteps { pool, limit };
-            let reversed = down_with(&mut conn, &migrations, target.as_deref(), &mut steps);
+            let reversed = down_in(&mut conn, &migrations, target.as_deref(), Some(&mut steps), &core_package::migrations());
             drop(steps);
             reversed
         })
         .await
         .context("the data steps of the migrations did not end")??
     } else {
-        ferrobase_migrate::down(&mut conn, &migrations, target.as_deref())?
+        down_in(&mut conn, &migrations, target.as_deref(), None, &core_package::migrations())?
     };
     if json {
         let names: Vec<&str> = reversed.iter().map(|item| item.name.as_str()).collect();

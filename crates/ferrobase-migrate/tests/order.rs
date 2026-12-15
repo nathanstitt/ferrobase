@@ -2,8 +2,11 @@
 use std::collections::BTreeSet;
 
 use ferrobase_data::{PackageName, table_owner};
-use ferrobase_migrate::{MigrationFile, PackageMigrations, RunError, down, read_shape, status, up};
-use rusqlite::Connection;
+use ferrobase_migrate::{DataStep, Direction, MigrationFile, PackageMigrations, RunError, down, down_in, read_shape, status, up, up_with};
+use rusqlite::{
+    Connection,
+    hooks::{AuthContext, Authorization},
+};
 
 const HEADER: &str = "-- ferrobase migration, format 1\n";
 
@@ -269,6 +272,98 @@ fn a_down_section_changes_only_its_own_tables() {
     up(&mut conn, &[core(), notes(), good.clone()]).expect("up");
     down(&mut conn, &good, None).expect("own table");
     assert_eq!(ledger(&conn).len(), 2);
+}
+
+/// A down section is also held to the tables of core, when the caller gives core's files.
+#[test]
+fn a_down_section_does_not_change_a_core_table() {
+    let crm = |down_sql: &str| PackageMigrations {
+        package: name("crm"),
+        files: vec![MigrationFile::new(
+            "0001_init.sql",
+            format!("{HEADER}-- up\nCREATE TABLE crm_deals (id TEXT PRIMARY KEY) STRICT;\n-- down\n{down_sql}\n"),
+        )],
+    };
+    let bad = crm("ALTER TABLE users ADD COLUMN x TEXT;\nDROP TABLE crm_deals;");
+    let mut conn = open();
+    up(&mut conn, &[core(), bad.clone()]).expect("up");
+    let error = down_in(&mut conn, &bad, None, None, &core()).expect_err("refused");
+    assert!(
+        matches!(&error, RunError::CoreTableChanged { package, table, .. } if package.as_str() == "crm" && table == "users"),
+        "{error:?}"
+    );
+    assert_eq!(ledger(&conn).len(), 2, "nothing was reversed");
+
+    // The twin: a down section of the package's own table passes with core given.
+    let good = crm("DROP TABLE crm_deals;");
+    let mut conn = open();
+    up(&mut conn, &[core(), good.clone()]).expect("up");
+    down_in(&mut conn, &good, None, None, &core()).expect("own table");
+    assert_eq!(ledger(&conn).len(), 1);
+}
+
+/// A step that swaps the authorizer of the connection would drop the guard of the migration: the step is refused.
+struct Swap {
+    sql: Option<&'static str>,
+    swap: bool,
+}
+
+impl DataStep for Swap {
+    fn run(&mut self, conn: &Connection, _package: &PackageName, _migration: &str, _direction: Direction) -> Result<(), String> {
+        if self.swap {
+            conn.authorizer(Some(|_: AuthContext<'_>| Authorization::Allow));
+        }
+        match self.sql {
+            Some(sql) => conn.execute_batch(sql).map_err(|error| error.to_string()),
+            None => Ok(()),
+        }
+    }
+}
+
+fn crm_with_step() -> PackageMigrations {
+    let mut crm = package("crm", vec![("0001_init.sql", "CREATE TABLE crm_deals (id TEXT PRIMARY KEY) STRICT;")]);
+    crm.files[0] = crm.files[0].clone().with_data("export default {}");
+    crm
+}
+
+#[test]
+fn a_data_step_cannot_drop_the_write_guard() {
+    let seeded = || {
+        let mut conn = open();
+        up(&mut conn, &[core(), notes()]).expect("notes");
+        conn.execute("INSERT INTO notes_notes (id, title) VALUES ('a', 'x')", []).expect("row");
+        conn
+    };
+    let titles = |conn: &Connection| -> Vec<String> {
+        conn.prepare("SELECT title FROM notes_notes")
+            .expect("prepare")
+            .query_map([], |r| r.get(0))
+            .expect("query")
+            .map(|r| r.expect("row"))
+            .collect()
+    };
+    // The step swaps the authorizer and then writes the table of `notes`: the run fails, and nothing changes.
+    let mut conn = seeded();
+    let mut step = Swap { sql: Some("UPDATE notes_notes SET title = 'changed'"), swap: true };
+    let error = up_with(&mut conn, &[core(), notes(), crm_with_step()], &mut step).expect_err("refused");
+    assert!(matches!(&error, RunError::DataStep { message, .. } if message.contains("authorizer")), "{error:?}");
+    assert_eq!(titles(&conn), ["x"]);
+    assert_eq!(ledger(&conn).len(), 2, "crm was not applied");
+    // A step that swaps and writes nothing is refused too.
+    let mut conn = seeded();
+    let mut step = Swap { sql: None, swap: true };
+    let error = up_with(&mut conn, &[core(), notes(), crm_with_step()], &mut step).expect_err("refused");
+    assert!(matches!(&error, RunError::DataStep { message, .. } if message.contains("authorizer")), "{error:?}");
+    // The twins: no swap, the guard refuses the foreign write; and a step that writes its own table passes.
+    let mut conn = seeded();
+    let mut step = Swap { sql: Some("UPDATE notes_notes SET title = 'changed'"), swap: false };
+    let error = up_with(&mut conn, &[core(), notes(), crm_with_step()], &mut step).expect_err("guarded");
+    assert!(matches!(&error, RunError::DataStep { message, .. } if message.contains("not authorized")), "{error:?}");
+    let mut conn = seeded();
+    let mut step = Swap { sql: Some("INSERT INTO crm_deals (id) VALUES ('d')"), swap: false };
+    up_with(&mut conn, &[core(), notes(), crm_with_step()], &mut step).expect("own table");
+    assert_eq!(ledger(&conn).len(), 3);
+    assert_eq!(titles(&conn), ["x"]);
 }
 
 /// A package migration may not write the rows of a table that it does not own (core tables and its own are fine).

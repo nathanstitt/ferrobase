@@ -97,17 +97,50 @@ async fn a_dangling_link_and_a_link_out_of_the_app_are_manifest_path() {
     assert!(message.contains("manifest_path") && message.contains("packages/crm"), "{message}");
     std::fs::remove_file(&link).unwrap();
 
-    let outside = app_dir();
-    write_manifest(outside.path(), "crm", &[]);
-    std::os::unix::fs::symlink(outside.path().join("packages/crm"), &link).unwrap();
+    // A link to a directory that holds the app (or is the app) is a cycle.
+    std::os::unix::fs::symlink(app.path().parent().unwrap(), &link).unwrap();
     let message = error_of(app.path()).await;
-    assert!(message.contains("manifest_path") && message.contains("packages/crm"), "{message}");
+    assert!(message.contains("manifest_path") && message.contains("holds the app"), "{message}");
+    std::fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink(app.path(), &link).unwrap();
+    let message = error_of(app.path()).await;
+    assert!(message.contains("manifest_path") && message.contains("holds the app"), "{message}");
     std::fs::remove_file(&link).unwrap();
 
     // The twin: a link to a directory inside the app is a package.
     let inside = app.path().join("lib");
     write_manifest(&inside, "crm", &[]);
     std::os::unix::fs::symlink(inside.join("packages/crm"), &link).unwrap();
+    assert_eq!(names_of(app.path()).await, ["crm", "notes"]);
+}
+
+/// A package directory may be a link to a directory anywhere (a sibling repository). Its files stay inside the
+/// directory that the link leads to.
+#[tokio::test]
+async fn a_linked_package_directory_loads_and_its_files_stay_inside_it() {
+    let app = app_dir();
+    write_manifest(app.path(), "notes", &[]);
+    let outside = app_dir();
+    write_manifest(outside.path(), "crm", &[]);
+    let link = app.path().join("packages/crm");
+    std::os::unix::fs::symlink(outside.path().join("packages/crm"), &link).unwrap();
+    assert_eq!(names_of(app.path()).await, ["crm", "notes"]);
+
+    // A file of the package that links further out is refused, also when the package is linked.
+    let elsewhere = app_dir();
+    std::fs::write(elsewhere.path().join("helper.ts"), "export const description = 'x'\n").unwrap();
+    std::os::unix::fs::symlink(elsewhere.path().join("helper.ts"), outside.path().join("packages/crm/helper.ts")).unwrap();
+    std::fs::write(
+        outside.path().join("packages/crm/manifest.ts"),
+        "import { description } from './helper'\nexport default { name: 'crm', version: '1.0.0', description, peerVersions: { ferrobase: '*' } }\n",
+    )
+    .unwrap();
+    let message = error_of(app.path()).await;
+    assert!(message.contains("manifest_path") && message.contains("outside the package"), "{message}");
+
+    // The twin: the same import of a real file loads.
+    std::fs::remove_file(outside.path().join("packages/crm/helper.ts")).unwrap();
+    std::fs::write(outside.path().join("packages/crm/helper.ts"), "export const description = 'x'\n").unwrap();
     assert_eq!(names_of(app.path()).await, ["crm", "notes"]);
 }
 

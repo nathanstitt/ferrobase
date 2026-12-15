@@ -35,6 +35,7 @@ pub use generate::{Down, GenerateError, Migration, generate, generate_part};
 pub use read::{ShapeError, read_shape};
 pub use run::{
     Applied, AppliedStatus, DataStep, Direction, MigrationFile, Mismatch, PackageMigrations, PackageStatus, RunError, ShapeCheckError,
-    ShapeMismatch, SkipDataSteps, Violation, check_shape, checksum, down, down_with, file_checksum, run_statements, status, up, up_with,
+    ShapeMismatch, SkipDataSteps, Violation, check_shape, checksum, down, down_in, down_with, file_checksum, run_statements, status, up,
+    up_with,
 };
 pub use shape::{Check, Clause, Column, ConstraintKind, IndexShape, ObjectKind, Reference, SchemaObject, SearchObject, Shape, Table};
