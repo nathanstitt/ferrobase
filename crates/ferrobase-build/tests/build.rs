@@ -71,7 +71,8 @@ async fn refused_web_build(app: &Path) -> (String, String) {
 /// As `refused_web_build`, with the `server` of each compiled manifest.
 async fn refused_web_build_with(app: &Path, server_entries: ferrobase_build::ServerEntries) -> (String, String) {
     let out = tempfile::tempdir().unwrap();
-    let options = ferrobase_build::BuildOptions { minify: false, server_entries, ..Default::default() };
+    let watch = ferrobase_build::CompileWatch::default().with_server_entries(server_entries);
+    let options = ferrobase_build::BuildOptions { minify: false, watch, ..Default::default() };
     let result = ferrobase_build::build_web(app, out.path(), &options).await;
     let Err(error) = result else { panic!("the web build must refuse the import of server code") };
     assert_eq!(error.code(), "server_code_imported", "{error}");
@@ -151,12 +152,9 @@ async fn a_web_module_that_imports_a_file_of_the_server_graph_outside_the_server
     write_file(app.path(), "packages/notes/src/lib/secret.ts", SERVER_SECRET);
     write_file(app.path(), "packages/notes/src/client.ts", "export const known = 1\n");
     let out = tempfile::tempdir().unwrap();
-    let server_entries = ferrobase_build::ServerEntries::from([("notes".to_string(), "src/main.ts".to_string())]);
-    ferrobase_build::build_web(
-        app.path(),
-        out.path(),
-        &ferrobase_build::BuildOptions { minify: false, server_entries, ..Default::default() },
-    )
-    .await
-    .unwrap();
+    let entries = ferrobase_build::ServerEntries::from([("notes".to_string(), "src/main.ts".to_string())]);
+    let watch = ferrobase_build::CompileWatch::default().with_server_entries(entries);
+    ferrobase_build::build_web(app.path(), out.path(), &ferrobase_build::BuildOptions { minify: false, watch, ..Default::default() })
+        .await
+        .unwrap();
 }

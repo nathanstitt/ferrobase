@@ -97,6 +97,13 @@ async fn run_with(args: &BuildNativeArgs, compiler: Option<HermesCompiler>, inte
     };
     let cancel = Cancel::new();
     let watch = CompileWatch::default();
+    match crate::backend::server_entries_at(&args.app).await {
+        Ok(entries) => watch.set_server_entries(entries),
+        Err(error) => {
+            let failure = BuildFailure::one(Diagnostic::new("app_invalid", format!("{error:#}")));
+            return render_failure(args.json, &failure);
+        }
+    }
     let options = NativeOptions {
         platform: args.platform,
         minify: args.minify,

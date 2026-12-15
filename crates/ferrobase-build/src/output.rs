@@ -212,9 +212,6 @@ pub struct BuildOptions {
     /// files when it stops the build. A compile that runs longer than the watch's threshold gives one log line at
     /// `warn`. The default watch has the threshold [`crate::SLOW_COMPILE`].
     pub watch: CompileWatch,
-    /// The `server` of the compiled manifest of each package (see [`crate::ServerEntries`]); the guard of server code
-    /// starts from it. A package with no entry has `server/index.ts`.
-    pub server_entries: crate::ServerEntries,
 }
 
 /// Whether the build runs React Compiler.

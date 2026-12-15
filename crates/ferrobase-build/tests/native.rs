@@ -468,6 +468,25 @@ async fn native_bundle_refuses_server_code() {
     }
 }
 
+/// The guard follows the `server` of the compiled manifest, which the options carry in the watch: a file that only the
+/// custom entry imports is server code in a native bundle too.
+#[tokio::test]
+async fn native_bundle_refuses_a_file_of_the_manifest_server_graph() {
+    let (_work, app) = app();
+    std::fs::create_dir_all(app.join("packages/notes/src/lib")).unwrap();
+    std::fs::write(app.join("packages/notes/src/main.ts"), "import './lib/secret'\n").unwrap();
+    std::fs::write(app.join("packages/notes/src/lib/secret.ts"), "export const secret = 'MARKER_SERVER_ONLY'\n").unwrap();
+    std::fs::write(
+        app.join("app/srv.tsx"),
+        "import { secret } from '../packages/notes/src/lib/secret'\n\nexport default function Srv() { return secret }\n",
+    )
+    .unwrap();
+    let entries = ferrobase_build::ServerEntries::from([("notes".to_string(), "src/main.ts".to_string())]);
+    let options = NativeOptions { watch: ferrobase_build::CompileWatch::default().with_server_entries(entries), ..options(Platform::Ios) };
+    let Err(error) = bundle(&app, &options).await else { panic!("the native bundle built") };
+    assert_eq!(error.code(), "server_code_imported", "{error}");
+}
+
 #[tokio::test]
 async fn web_only_condition_is_not_used() {
     let (_work, app) = app();

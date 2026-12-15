@@ -577,6 +577,8 @@ pub(super) struct NativeWorker {
     modules: Arc<Mutex<BTreeMap<ClientPlatform, BTreeSet<PathBuf>>>>,
     /// The Fast Refresh option of the session, for each new native engine.
     fast_refresh: bool,
+    /// The watch of the session: it carries the server entries of the manifests for the guard of each native engine.
+    watch: CompileWatch,
     #[cfg(feature = "test-support")]
     hooks: NativeHooks,
 }
@@ -620,7 +622,7 @@ impl NativeWorker {
             react_compiler: ReactCompiler::FromApp,
             cache: Some(self.data.join("cache")),
             maps: true,
-            watch: CompileWatch::default(),
+            watch: self.watch.clone(),
             engine: number,
         }
     }
@@ -979,6 +981,7 @@ impl DevSession {
             events: self.events.clone(),
             modules: self.natives.modules.clone(),
             fast_refresh: self.fast_refresh,
+            watch: self.watch.clone(),
             #[cfg(feature = "test-support")]
             hooks: self.native_hooks.clone(),
         };

@@ -472,6 +472,7 @@ async fn steps(args: BuildArgs, step: Step, cancel: Cancel, watch: CompileWatch)
     set_step(&step, "building the web app");
     tracing::info!("building the web app");
     let stale_types = crate::types_command::stale_declaration_warnings(&app, &generated.env, &args.app);
+    watch.set_server_entries(crate::backend::server_entries_of(&app));
     let options = BuildOptions {
         minify: args.minify,
         source_maps: args.source_maps.clone().map_or(SourceMaps::None, SourceMaps::Directory),
@@ -484,7 +485,6 @@ async fn steps(args: BuildArgs, step: Step, cancel: Cancel, watch: CompileWatch)
         react_compiler: react_compiler_option(args.react_compiler),
         cache: args.cache.clone(),
         watch,
-        server_entries: crate::backend::server_entries_of(&app),
     };
     let mut output = ferrobase_build::build_web_with_report(&app.dir, &args.out, &options).await.map_err(BuildFailure::of)?;
     output.warnings.extend(stale_types);

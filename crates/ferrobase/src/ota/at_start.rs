@@ -122,6 +122,7 @@ pub async fn release_at_start(app: &Path, data: &Path, native: &NativeServe, now
         }
     }
     if !to_build.is_empty() {
+        let server_entries = crate::backend::server_entries_at(app).await?;
         let compiler = hermesc::install(data)
             .context("cannot install the embedded Hermes compiler")?
             .ok_or_else(|| anyhow::anyhow!("{NO_COMPILER}"))?;
@@ -136,7 +137,7 @@ pub async fn release_at_start(app: &Path, data: &Path, native: &NativeServe, now
                 cancel: Cancel::new(),
                 react_compiler: ReactCompiler::FromApp,
                 cache: Some(data.join("cache")),
-                watch: CompileWatch::default(),
+                watch: CompileWatch::default().with_server_entries(server_entries.clone()),
                 known_bytecode,
             };
             let out = data.join("native").join(platform.as_str());

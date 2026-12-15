@@ -1094,6 +1094,25 @@ async fn a_held_route_that_fails_for_a_page_stays(asker: &str) {
     dev.close().await.unwrap();
 }
 
+/// The guard of the web dev build follows the `server` of the compiled manifest that the options carry in the watch.
+#[tokio::test]
+async fn u3_a_file_of_the_manifest_server_graph_is_refused() {
+    let app = App::new();
+    app.write("packages/notes/src/main.ts", "import './lib/secret'\n");
+    app.write("packages/notes/src/lib/secret.ts", "export const secret = 'MARKER_SERVER_ONLY'\n");
+    app.write(
+        "app/srv.tsx",
+        "import { secret } from '../packages/notes/src/lib/secret'\nexport default function Page() { return secret }\n",
+    );
+    let entries = ferrobase_build::ServerEntries::from([("notes".to_string(), "src/main.ts".to_string())]);
+    let options = DevOptions { watch: ferrobase_build::CompileWatch::default().with_server_entries(entries), ..DevOptions::default() };
+    let (dev, first) = DevWeb::start(&app.root, options).await.unwrap();
+    output(&first);
+    let errors = failed(dev.lazy(&id_of(&app, "app/srv.tsx"), "c1").await);
+    assert!(errors.iter().any(|e| e.code == "server_code_imported"), "{errors:#?}");
+    dev.close().await.unwrap();
+}
+
 #[tokio::test]
 async fn u3_a_route_that_a_page_holds_stays_when_another_page_fails_on_it() {
     a_held_route_that_fails_for_a_page_stays("c2").await;

@@ -609,7 +609,7 @@ async fn build_web(
     let app = &app.dir;
     let server = server.with_context(|| format!("the web build of {} failed", app.display()))?;
     let mut options = BuildOptions {
-        server_entries,
+        watch: ferrobase_build::CompileWatch::default().with_server_entries(server_entries),
         minify,
         source_maps,
         env: ferrobase_build::process_environment(),

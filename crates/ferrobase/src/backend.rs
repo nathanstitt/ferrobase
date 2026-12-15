@@ -968,6 +968,15 @@ pub(crate) fn server_entries_of(app: &App) -> ferrobase_build::ServerEntries {
     app.packages.iter().filter_map(|package| Some((package.name.as_str().to_string(), package.manifest.server.clone()?))).collect()
 }
 
+/// As [`server_entries_of`], for the app in `dir`: loads the manifests of its packages.
+///
+/// # Errors
+/// The app's manifests do not load (the errors of `app::base_set`).
+pub(crate) async fn server_entries_at(dir: &std::path::Path) -> anyhow::Result<ferrobase_build::ServerEntries> {
+    let packages = crate::app::base_set(dir, &mut std::collections::BTreeSet::new()).await?;
+    Ok(packages.iter().filter_map(|package| Some((package.name.as_str().to_string(), package.manifest.server.clone()?))).collect())
+}
+
 /// The packages that the code of a package may address: every package of the base set, with its peers.
 pub(crate) fn access_of(app: &App) -> anyhow::Result<ferrobase_data::PackageAccess> {
     let mut packages = std::collections::BTreeMap::new();
