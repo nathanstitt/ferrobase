@@ -63,7 +63,9 @@ tailwind-scanner = "=0.6.0"
 tailwind = { version = "=0.6.1", default-features = false }
 serde-content = "=0.1.2"
 thiserror = "2"
-serde = { version = "1", features = ["derive"] }
+# Versions and ranges of npm's syntax, for the packages (part 4a-1).
+nodejs-semver = "=8.0.1"
+serde ={ version = "1", features = ["derive"] }
 # Both features change the wire output, so every build of the product has them, not only the builds
 # where another crate turns them on: `preserve_order` keeps the key order of a json value, and
 # `arbitrary_precision` keeps the text of a number inside a json value.
