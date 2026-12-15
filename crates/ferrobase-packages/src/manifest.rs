@@ -1,0 +1,563 @@
+//! The compiled manifest (spec 5.1) and its validator (spec 5.3).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+
+use ferrobase_data::PackageName;
+
+use crate::version::{PackageVersion, VersionRange};
+
+/// The `formatVersion` of the compiled manifest (spec 5.1). **[hard]**
+pub const MANIFEST_FORMAT: u32 = 1;
+
+/// A JS package or a Rust package (spec 3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PackageKind {
+    /// TypeScript in the app (`manifest.ts`).
+    Js,
+    /// A crate of the binary (sub-part 4b).
+    Rust,
+}
+
+/// The type of a setting of a package (spec 5.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ConfigType {
+    /// A text.
+    String,
+    /// An integer that fits `i64`.
+    Int,
+    /// A boolean.
+    Bool,
+    /// A duration, written as a text (4b parses it).
+    Duration,
+}
+
+/// A setting of a package: it becomes `pkg.<name>.<key>` in 4b.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ConfigKey {
+    /// The type.
+    #[serde(rename = "type")]
+    pub key_type: ConfigType,
+    /// The default, of the JSON type of `key_type` (`duration`: a text, which 4b parses).
+    #[serde(default)]
+    pub default: Option<serde_json::Value>,
+    /// One line, 1 to 200 characters.
+    pub description: String,
+}
+
+/// A secret setting of a package.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SecretKey {
+    /// One line, 1 to 200 characters.
+    pub description: String,
+}
+
+/// What a package asks for (spec 16.3; checked in 4f).
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Capabilities {
+    /// Host patterns: `api.example.com`, `*.example.com` or `*`.
+    #[serde(default)]
+    pub fetch: Vec<String>,
+    /// Raw SQL with full authority. A manifest can give only `true`.
+    #[serde(default)]
+    pub sql: bool,
+    /// Listener names (`^[a-z][a-z0-9]{0,31}$`).
+    #[serde(default)]
+    pub listen: Vec<String>,
+}
+
+/// One entry of the app's navigation.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Nav {
+    /// The text of the entry, 1 to 64 characters.
+    pub label: String,
+    /// The icon name, 1 to 64 bytes of `[a-z0-9-]`.
+    pub icon: String,
+    /// The place in the navigation.
+    pub order: i64,
+}
+
+/// One settings screen.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SettingsScreen {
+    /// The id, `^[a-z][a-z0-9-]{0,31}$`, unique in the package.
+    pub id: String,
+    /// The text of the screen, 1 to 64 characters.
+    pub label: String,
+    /// The component path, relative to the client source.
+    pub component: String,
+}
+
+/// The client parts of a package (spec 5.2; used in 4e).
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ClientParts {
+    /// The directory of the routes.
+    pub routes: Option<String>,
+    /// The navigation entry.
+    pub nav: Option<Nav>,
+    /// The settings screens.
+    #[serde(default)]
+    pub settings: Vec<SettingsScreen>,
+    /// The directory of the help topics.
+    pub help: Option<String>,
+}
+
+/// The compiled manifest (spec 5.1, ruling 6 of plan 4a-1). **[hard]** The keys are written in this order, each always.
+///
+/// `migrations` is `None` (`null`) when the manifest gives no path and the directory `migrations` is absent
+/// (ruling 6: a path that the manifest omits gets its default only when the file or directory exists).
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CompiledManifest {
+    /// Always [`MANIFEST_FORMAT`].
+    pub format_version: u32,
+    /// The kind.
+    pub kind: PackageKind,
+    /// The package name; it equals its directory.
+    pub name: String,
+    /// The version text.
+    pub version: String,
+    /// One line, 1 to 200 characters.
+    pub description: String,
+    /// The ranges by package name; `ferrobase` is the range of the binary.
+    pub peer_versions: BTreeMap<String, String>,
+    /// The peers that may be absent.
+    pub optional_peers: Vec<String>,
+    /// The schema file.
+    pub schema: Option<String>,
+    /// The migrations directory.
+    pub migrations: Option<String>,
+    /// The server entry file.
+    pub server: Option<String>,
+    /// The seed file.
+    pub seed: Option<String>,
+    /// The settings.
+    pub config: BTreeMap<String, ConfigKey>,
+    /// The secret settings.
+    pub secrets: BTreeMap<String, SecretKey>,
+    /// What the package asks for.
+    pub capabilities: Capabilities,
+    /// The client parts.
+    pub client: ClientParts,
+    /// The native modules of the client.
+    pub native_modules: Vec<String>,
+}
+
+impl CompiledManifest {
+    /// The JSON text that `_packages.manifest` stores.
+    ///
+    /// # Errors
+    /// `serde_json`'s error (it cannot happen for this type; the caller maps it to `storage`).
+    pub fn to_json(&self) -> Result<String, serde_json::Error> {
+        serde_json::to_string(self)
+    }
+
+    /// The required peers: each key of `peer_versions` but `ferrobase` and the optional peers.
+    #[must_use]
+    pub fn required_peers(&self) -> Vec<&str> {
+        self.peer_versions
+            .keys()
+            .map(String::as_str)
+            .filter(|key| *key != "ferrobase" && !self.optional_peers.iter().any(|optional| optional == key))
+            .collect()
+    }
+}
+
+/// Why a manifest is refused. `file` is `packages/<directory>/manifest.ts`; `field` is the JSON path (`peerVersions.mail`),
+/// or `""` for the whole manifest.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{code}: {file}, field \"{field}\": {message}")]
+pub struct ManifestError {
+    /// The code of spec 5.3 and ruling 8.
+    pub code: &'static str,
+    /// The directory name of the package.
+    pub package: String,
+    /// `packages/<directory>/manifest.ts`.
+    pub file: String,
+    /// The JSON path of the field, or `""`.
+    pub field: String,
+    /// What is wrong.
+    pub message: String,
+}
+
+/// Validates the JSON text `json` (the default export of `packages/<directory>/manifest.ts`, as the pure evaluation
+/// gives it) for the package directory `dir` whose name is `directory`, and gives the compiled manifest.
+///
+/// # Errors
+/// The first [`ManifestError`] (ruling 7).
+pub fn compile_js(dir: &Path, directory: &str, json: &str) -> Result<CompiledManifest, ManifestError> {
+    let ctx = Ctx { directory, file: format!("packages/{directory}/manifest.ts") };
+    let raw: RawManifest = serde_json::from_str(json).map_err(|error| ctx.serde_error(&error))?;
+
+    check_name(&ctx, &raw.name)?;
+    let version = PackageVersion::parse(&raw.version).map_err(|error| ctx.err(error.code(), "version", error.to_string()))?;
+    check_description(&ctx, "description", &raw.description)?;
+    let peer_versions = check_peers(&ctx, &raw.name, raw.peer_versions)?;
+    let optional_peers = check_optional_peers(&ctx, &peer_versions, raw.optional_peers.unwrap_or_default())?;
+
+    let root = dir.canonicalize().map_err(|_| ctx.err("manifest_path", "", "the package directory cannot be read"))?;
+    let schema = ctx.path(&root, "schema", raw.schema, "schema.ts", false)?;
+    let migrations = ctx.path(&root, "migrations", raw.migrations, "migrations", true)?;
+    let server = ctx.path(&root, "server", raw.server, "server/index.ts", false)?;
+    let seed = ctx.path(&root, "seed", raw.seed, "seed.ts", false)?;
+    let mut client = raw.client.unwrap_or_default();
+    client.routes = ctx.path(&root, "client.routes", client.routes, "", true)?;
+    client.help = ctx.path(&root, "client.help", client.help, "", true)?;
+
+    let config = raw.config.unwrap_or_default();
+    let secrets = raw.secrets.unwrap_or_default();
+    check_settings(&ctx, &config, &secrets)?;
+    let capabilities = check_capabilities(&ctx, raw.capabilities.unwrap_or_default())?;
+    check_client(&ctx, &client)?;
+    let native_modules = check_native_modules(&ctx, raw.native_modules.unwrap_or_default())?;
+
+    Ok(CompiledManifest {
+        format_version: MANIFEST_FORMAT,
+        kind: PackageKind::Js,
+        name: raw.name,
+        version: version.as_str().to_string(),
+        description: raw.description,
+        peer_versions,
+        optional_peers,
+        schema,
+        migrations,
+        server,
+        seed,
+        config,
+        secrets,
+        capabilities,
+        client,
+        native_modules,
+    })
+}
+
+const MAX_DESCRIPTION_CHARS: usize = 200;
+const MAX_LABEL_CHARS: usize = 64;
+const MAX_PATH_BYTES: usize = 255;
+const MAX_NATIVE_MODULE_BYTES: usize = 214;
+/// Longest text that a message repeats; an input is never echoed whole.
+const MAX_ECHO_CHARS: usize = 120;
+
+/// The input of `compile_js`: the fields of spec 5.2, each as the manifest gives it. An absent field is `None`.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RawManifest {
+    name: String,
+    version: String,
+    description: String,
+    peer_versions: Option<BTreeMap<String, String>>,
+    optional_peers: Option<Vec<String>>,
+    schema: Option<String>,
+    migrations: Option<String>,
+    server: Option<String>,
+    seed: Option<String>,
+    config: Option<BTreeMap<String, ConfigKey>>,
+    secrets: Option<BTreeMap<String, SecretKey>>,
+    capabilities: Option<RawCapabilities>,
+    client: Option<ClientParts>,
+    native_modules: Option<Vec<String>>,
+}
+
+/// `capabilities` as given: `sql` keeps `false` apart from absent, so that a given `false` can be refused.
+#[derive(Default, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RawCapabilities {
+    #[serde(default)]
+    fetch: Vec<String>,
+    sql: Option<bool>,
+    #[serde(default)]
+    listen: Vec<String>,
+}
+
+type Checked<T> = Result<T, ManifestError>;
+
+/// The package whose manifest is checked.
+struct Ctx<'a> {
+    directory: &'a str,
+    file: String,
+}
+
+impl Ctx<'_> {
+    fn err(&self, code: &'static str, field: &str, message: impl Into<String>) -> ManifestError {
+        ManifestError {
+            code,
+            package: self.directory.to_string(),
+            file: self.file.clone(),
+            field: clip(field),
+            message: clip(&message.into()),
+        }
+    }
+
+    /// A serde error names the field only for an unknown or a missing field; for another error the position
+    /// in the text is all that serde knows, so `field` is `""`.
+    fn serde_error(&self, error: &serde_json::Error) -> ManifestError {
+        let message = error.to_string();
+        let field = ["unknown field `", "missing field `"]
+            .iter()
+            .find_map(|prefix| message.strip_prefix(prefix))
+            .and_then(|rest| rest.split_once('`'))
+            .map_or_else(String::new, |(name, _)| name.to_string());
+        self.err("manifest_field", &field, message)
+    }
+
+    /// The path of one field: the given one, else the default when it exists with the right kind, else `None`.
+    /// An empty `default` means no default.
+    fn path(&self, root: &Path, field: &str, given: Option<String>, default: &str, want_dir: bool) -> Checked<Option<String>> {
+        if let Some(text) = given {
+            return self.check_path(root, field, &text, want_dir).map(Some);
+        }
+        if default.is_empty() {
+            return Ok(None);
+        }
+        let kind_matches = std::fs::metadata(root.join(default)).is_ok_and(|meta| if want_dir { meta.is_dir() } else { meta.is_file() });
+        if kind_matches { self.check_path(root, field, default, want_dir).map(Some) } else { Ok(None) }
+    }
+
+    fn check_path(&self, root: &Path, field: &str, text: &str, want_dir: bool) -> Checked<String> {
+        let fail = |message: &str| self.err("manifest_path", field, format!("{message}: \"{}\"", clip(text)));
+        if !is_plain_relative(text) {
+            return Err(fail("the path is not a relative path of normal parts with / (at most 255 bytes)"));
+        }
+        let real = root.join(text).canonicalize().map_err(|_| fail("the path does not exist"))?;
+        if !real.starts_with(root) {
+            return Err(fail("the path leaves the package"));
+        }
+        let is_expected = std::fs::metadata(&real).is_ok_and(|meta| if want_dir { meta.is_dir() } else { meta.is_file() });
+        if !is_expected {
+            return Err(fail(if want_dir { "the path is not a directory" } else { "the path is not a regular file" }));
+        }
+        Ok(text.to_string())
+    }
+}
+
+/// The first `MAX_ECHO_CHARS` characters of `text`, with `...` when it is longer.
+fn clip(text: &str) -> String {
+    match text.char_indices().nth(MAX_ECHO_CHARS) {
+        Some((end, _)) => format!("{}...", &text[..end]),
+        None => text.to_string(),
+    }
+}
+
+fn is_plain_relative(text: &str) -> bool {
+    !text.is_empty()
+        && text.len() <= MAX_PATH_BYTES
+        && !text.chars().any(|c| c == '\\' || c.is_control())
+        && text.split('/').all(|part| !matches!(part, "" | "." | ".."))
+}
+
+fn check_name(ctx: &Ctx, name: &str) -> Checked<()> {
+    PackageName::parse(name).map_err(|error| ctx.err("manifest_name", "name", error.to_string()))?;
+    if name == ctx.directory {
+        return Ok(());
+    }
+    Err(ctx.err("manifest_name", "name", format!("the name \"{name}\" differs from the directory packages/{}", ctx.directory)))
+}
+
+fn check_description(ctx: &Ctx, field: &str, text: &str) -> Checked<()> {
+    let length = text.chars().count();
+    if (1..=MAX_DESCRIPTION_CHARS).contains(&length) && !text.chars().any(char::is_control) {
+        return Ok(());
+    }
+    Err(ctx.err("manifest_description", field, "a description is one line of 1 to 200 characters"))
+}
+
+fn check_peers(ctx: &Ctx, name: &str, peers: Option<BTreeMap<String, String>>) -> Checked<BTreeMap<String, String>> {
+    let peers = peers.ok_or_else(|| ctx.err("manifest_peers", "peerVersions", "a package gives peerVersions with the key ferrobase"))?;
+    if !peers.contains_key("ferrobase") {
+        return Err(ctx.err("manifest_peers", "peerVersions", "peerVersions has no key ferrobase (the range of the binary)"));
+    }
+    for (key, range) in &peers {
+        if key != "ferrobase" {
+            PackageName::parse(key)
+                .map_err(|error| ctx.err("manifest_peers", "peerVersions", format!("a peer name is not valid: {error}")))?;
+            if key == name {
+                return Err(ctx.err("manifest_peers", "peerVersions", "a package cannot be its own peer"));
+            }
+        }
+        VersionRange::parse(range).map_err(|error| ctx.err(error.code(), &format!("peerVersions.{key}"), error.to_string()))?;
+    }
+    Ok(peers)
+}
+
+fn check_optional_peers(ctx: &Ctx, peers: &BTreeMap<String, String>, optional: Vec<String>) -> Checked<Vec<String>> {
+    let mut seen = BTreeSet::new();
+    for peer in &optional {
+        let message = if peer == "ferrobase" {
+            "ferrobase is not a package; it cannot be optional"
+        } else if !peers.contains_key(peer) {
+            "an optional peer must be a key of peerVersions"
+        } else if !seen.insert(peer.as_str()) {
+            "an optional peer is given one time"
+        } else {
+            continue;
+        };
+        return Err(ctx.err("manifest_peers", "optionalPeers", format!("{message}: \"{}\"", clip(peer))));
+    }
+    Ok(optional)
+}
+
+/// `^[a-z][a-zA-Z0-9]{0,47}$`
+fn is_setting_key(key: &str) -> bool {
+    let mut bytes = key.bytes();
+    key.len() <= 48 && matches!(bytes.next(), Some(b'a'..=b'z')) && bytes.all(|b| b.is_ascii_alphanumeric())
+}
+
+fn check_settings(ctx: &Ctx, config: &BTreeMap<String, ConfigKey>, secrets: &BTreeMap<String, SecretKey>) -> Checked<()> {
+    let check_key = |section: &str, key: &str| {
+        if is_setting_key(key) {
+            return Ok(());
+        }
+        Err(ctx.err("manifest_key", section, format!("the key \"{}\" must match ^[a-z][a-zA-Z0-9]{{0,47}}$", clip(key))))
+    };
+    for (key, setting) in config {
+        check_key("config", key)?;
+        let field = format!("config.{key}");
+        if let Some(default) = &setting.default {
+            let fits = match setting.key_type {
+                ConfigType::String | ConfigType::Duration => default.is_string(),
+                ConfigType::Int => default.as_i64().is_some(),
+                ConfigType::Bool => default.is_boolean(),
+            };
+            if !fits {
+                return Err(ctx.err("manifest_key", &format!("{field}.default"), "the default does not have the JSON type of the key"));
+            }
+        }
+        check_description(ctx, &format!("{field}.description"), &setting.description)?;
+    }
+    for (key, secret) in secrets {
+        check_key("secrets", key)?;
+        check_description(ctx, &format!("secrets.{key}.description"), &secret.description)?;
+    }
+    if let Some(key) = config.keys().find(|key| secrets.contains_key(*key)) {
+        return Err(ctx.err("manifest_key", &format!("secrets.{key}"), "a key is in config and in secrets"));
+    }
+    Ok(())
+}
+
+fn is_host(host: &str) -> bool {
+    !host.is_empty()
+        && host.len() <= 253
+        && host.split('.').all(|label| {
+            (1..=63).contains(&label.len())
+                && label.bytes().all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'-'))
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+        })
+}
+
+/// `^[a-z][a-z0-9]{0,max-1}$`, and with `dash` also `-` after the first character.
+fn is_lower_name(text: &str, max: usize, dash: bool) -> bool {
+    let mut bytes = text.bytes();
+    text.len() <= max
+        && matches!(bytes.next(), Some(b'a'..=b'z'))
+        && bytes.all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9') || (dash && b == b'-'))
+}
+
+fn check_capabilities(ctx: &Ctx, raw: RawCapabilities) -> Checked<Capabilities> {
+    let fail = |field: &str, message: &str| ctx.err("manifest_capability", field, message);
+    let mut seen = BTreeSet::new();
+    for entry in &raw.fetch {
+        if entry != "*" && !is_host(entry.strip_prefix("*.").unwrap_or(entry)) {
+            return Err(fail("capabilities.fetch", &format!("\"{}\" is not *, a host or *.host", clip(entry))));
+        }
+        if !seen.insert(entry.as_str()) {
+            return Err(fail("capabilities.fetch", &format!("\"{}\" is given two times", clip(entry))));
+        }
+    }
+    if raw.sql == Some(false) {
+        return Err(fail("capabilities.sql", "give sql: true or omit it"));
+    }
+    let mut seen = BTreeSet::new();
+    for name in &raw.listen {
+        if !is_lower_name(name, 32, false) {
+            return Err(fail("capabilities.listen", &format!("\"{}\" must match ^[a-z][a-z0-9]{{0,31}}$", clip(name))));
+        }
+        if !seen.insert(name.as_str()) {
+            return Err(fail("capabilities.listen", &format!("\"{name}\" is given two times")));
+        }
+    }
+    Ok(Capabilities { fetch: raw.fetch, sql: raw.sql.unwrap_or(false), listen: raw.listen })
+}
+
+fn is_label(text: &str) -> bool {
+    (1..=MAX_LABEL_CHARS).contains(&text.chars().count())
+}
+
+fn is_component(text: &str) -> bool {
+    (1..=MAX_PATH_BYTES).contains(&text.len())
+        && text.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'/' | b'-'))
+        && !text.starts_with('/')
+        && text.split('/').all(|part| !matches!(part, "." | ".."))
+}
+
+fn check_client(ctx: &Ctx, client: &ClientParts) -> Checked<()> {
+    let fail = |field: &str, message: &str| ctx.err("manifest_client", field, message);
+    if let Some(nav) = &client.nav {
+        if !is_label(&nav.label) {
+            return Err(fail("client.nav.label", "a label is 1 to 64 characters"));
+        }
+        let icon_ok = (1..=64).contains(&nav.icon.len()) && nav.icon.bytes().all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'-'));
+        if !icon_ok {
+            return Err(fail("client.nav.icon", "an icon is 1 to 64 bytes of a-z, 0-9 and -"));
+        }
+    }
+    let mut ids = BTreeSet::new();
+    for (index, screen) in client.settings.iter().enumerate() {
+        let field = format!("client.settings[{index}]");
+        if !is_label(&screen.label) {
+            return Err(fail(&format!("{field}.label"), "a label is 1 to 64 characters"));
+        }
+        if !is_lower_name(&screen.id, 32, true) {
+            return Err(fail(&format!("{field}.id"), "an id must match ^[a-z][a-z0-9-]{0,31}$"));
+        }
+        if !ids.insert(screen.id.as_str()) {
+            return Err(fail(&format!("{field}.id"), "an id is given two times"));
+        }
+        if !is_component(&screen.component) {
+            return Err(fail(
+                &format!("{field}.component"),
+                "a component is 1 to 255 bytes of A-Z, a-z, 0-9, _, ., / and -, with no leading / and no . or .. part",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// `^[a-z0-9][a-z0-9._-]*$`
+fn is_module_part(text: &str) -> bool {
+    let mut bytes = text.bytes();
+    matches!(bytes.next(), Some(b'a'..=b'z' | b'0'..=b'9')) && bytes.all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'.' | b'_' | b'-'))
+}
+
+fn is_native_module(text: &str) -> bool {
+    if text.len() > MAX_NATIVE_MODULE_BYTES {
+        return false;
+    }
+    match text.strip_prefix('@') {
+        Some(rest) => rest.split_once('/').is_some_and(|(scope, name)| is_module_part(scope) && is_module_part(name)),
+        None => is_module_part(text),
+    }
+}
+
+fn check_native_modules(ctx: &Ctx, modules: Vec<String>) -> Checked<Vec<String>> {
+    let mut seen = BTreeSet::new();
+    for module in &modules {
+        let message = if !is_native_module(module) {
+            "is not the name of an npm package (at most 214 bytes)"
+        } else if !seen.insert(module.as_str()) {
+            "is given two times"
+        } else {
+            continue;
+        };
+        return Err(ctx.err("manifest_native_module", "nativeModules", format!("\"{}\" {message}", clip(module))));
+    }
+    Ok(modules)
+}

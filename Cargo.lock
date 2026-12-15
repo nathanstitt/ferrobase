@@ -1851,7 +1851,11 @@ dependencies = [
 name = "ferrobase-packages"
 version = "0.0.1"
 dependencies = [
+ "ferrobase-data",
  "nodejs-semver",
+ "serde",
+ "serde_json",
+ "tempfile",
  "thiserror",
 ]
 
