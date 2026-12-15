@@ -78,7 +78,7 @@ pub struct SettingsPatch {
     pub flags: Vec<(String, String)>,
     /// The `FERROBASE_` variables of the process environment of the settings (such as a provider's client secret).
     pub env: Vec<(String, String)>,
-    /// The compiled schema of the package `app` in place of [`APP_SCHEMA`]: a test of the routes of an app gives the
+    /// The compiled schema of the package `demo` in place of [`APP_SCHEMA`]: a test of the routes of an app gives the
     /// collections that its server code uses.
     pub app_schema: Option<String>,
     /// The directory of the mail templates of the app (`<app>/mail/`), over the defaults.
@@ -93,7 +93,7 @@ impl SettingsPatch {
         self
     }
 
-    /// The patch with `schema` (compiled JSON) as the package `app`.
+    /// The patch with `schema` (compiled JSON) as the package `demo`.
     #[must_use]
     pub fn app_schema(mut self, schema: &str) -> SettingsPatch {
         self.app_schema = Some(schema.to_string());
@@ -999,7 +999,7 @@ fn open_database(dir: &Path, clock: &TestClock, user_changes: Arc<Mutex<Vec<User
 type ServerCallbacks = (Box<dyn Fn(Vec<UserChange>) + Send>, Box<dyn Fn(Arc<ferrobase_data::Commit>) + Send>);
 
 /// As [`open_database`]; with `server`, the changes also go to the cell and the commits to the hub.
-/// The compiled schema of the package `app` of the test server: one collection, `notes`.
+/// The compiled schema of the package `demo` of the test server: one collection, `notes`.
 pub const APP_SCHEMA: &str = r#"{"formatVersion":6,"collections":{"notes":{"fields":{"title":{"type":"text","required":true}},"indexes":[],"rules":{"read":{},"create":{},"update":{},"delete":{}}}}}"#;
 
 fn open_database_with(
@@ -1011,8 +1011,8 @@ fn open_database_with(
 ) -> Database {
     let mut schema = Schema::from_compiled(&PackageName::core(), CORE_SCHEMA).expect("the core schema");
     // One app collection that each signed-in user writes, for the tests of the writes of a socket (the commit marks of
-    // impersonation, spec 21): `app/notes` with a text `title` and rules that allow each user. A patch can give the
-    // schema of the package `app` instead.
+    // impersonation, spec 21): `demo/notes` with a text `title` and rules that allow each user. A patch can give the
+    // schema of the package `demo` instead.
     let app_schema = patch.app_schema.as_deref().unwrap_or(APP_SCHEMA);
     let app = Schema::from_compiled(&PackageName::parse("demo").expect("a package name"), app_schema).expect("the app schema");
     schema.merge(app).expect("the schemas merge");

@@ -76,6 +76,40 @@ fn pre_releases_follow_npm() {
 }
 
 #[test]
+fn a_range_of_white_space_or_separators_only_is_refused() {
+    for text in [" ", "\t", "||", " || ", "|| ||"] {
+        let error = VersionRange::parse(text).expect_err(text);
+        assert_eq!(error, VersionError::Range(text.to_owned()), "{text:?}");
+    }
+}
+
+#[test]
+fn a_range_has_no_outer_white_space_and_no_control_character() {
+    for text in [" ^1", "^1 ", "\t^1", "^1.2.3 \n", "^1\u{0}", "^1 ||\u{7f}^2", "\u{1b}*"] {
+        let error = VersionRange::parse(text).expect_err(text);
+        assert_eq!(error, VersionError::Range(text.to_owned()), "{text:?}");
+    }
+    // The twin: white space inside a range is part of its syntax.
+    assert_eq!(range(">=1.2 <2").as_str(), ">=1.2 <2");
+    assert_eq!(range("^1 || ^2").as_str(), "^1 || ^2");
+}
+
+#[test]
+fn any_version_is_written_with_a_star_only() {
+    assert!(range("*").satisfies(&version("9.9.9")));
+    for text in ["x", "X", ">=x", "x.x.x", "*.*", "^x", "1.x || x", ">=*"] {
+        let error = VersionRange::parse(text).expect_err(text);
+        assert_eq!(error, VersionError::AnyVersion(text.to_owned()), "{text:?}");
+        assert_eq!(error.code(), "manifest_range");
+        assert_eq!(error.to_string(), format!("\"{text}\" means any version; write * for that"));
+    }
+    // The twins: a range with a number is not "any version".
+    for text in ["1.x", "^1", ">=0.0.0", "1.2.x || 2.x"] {
+        range(text);
+    }
+}
+
+#[test]
 fn bad_ranges_are_refused() {
     let too_long = "1".repeat(MAX_RANGE_BYTES + 1);
     for text in ["", "^^1", "not a range", too_long.as_str()] {

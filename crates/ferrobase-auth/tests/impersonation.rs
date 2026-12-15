@@ -289,7 +289,7 @@ fn marks(auth: &TestAuth) -> Vec<(i64, String, String, String)> {
         .expect("the marks")
 }
 
-/// A write of a new row `note` of `app/notes` on `client`: the `writeResult`.
+/// A write of a new row `note` of `demo/notes` on `client`: the `writeResult`.
 async fn rename(client: &mut Client, id: &str, key: &str, note: &str) -> Value {
     let row = json!({"id": ferrobase_data::test_id(note), "title": format!("a note {key}")});
     let op = json!({"op": "insert", "collection": "demo/notes", "row": row});

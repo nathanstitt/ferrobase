@@ -54,10 +54,75 @@ fn each_core_table_word_is_reserved() {
     }
 }
 
-/// R2: the first segment of each core path below `/api/` is reserved.
+/// Every `_` table that the core names in code (the `CREATE TABLE` of each crate and the migration temporary
+/// `_new_<table>`), also those that a fresh data directory does not have (`_changes`, `_marks`). A table added to the
+/// core goes in here; R4 fails when `serve` makes a table that is not here.
+const NAMED_CORE_TABLES: &[&str] = &[
+    "_acme_accounts",
+    "_api_tokens",
+    "_auth_changes",
+    "_auth_events",
+    "_auth_tokens",
+    "_changes",
+    "_credentials",
+    "_cron",
+    "_file_refs",
+    "_file_store",
+    "_file_thumbs",
+    "_file_trash",
+    "_files",
+    "_impersonation_commits",
+    "_jobs",
+    "_kv",
+    "_marks",
+    "_meta",
+    "_migrations",
+    "_new_notes_notes",
+    "_oauth_flows",
+    "_oauth_identities",
+    "_oauth_providers",
+    "_otp",
+    "_pending",
+    "_push_devices",
+    "_recovery_codes",
+    "_route_codes",
+    "_secrets",
+    "_session_seq",
+    "_sessions",
+    "_settings",
+    "_signing_keys",
+    "_tls_certs",
+    "_tombstones",
+    "_totp",
+    "_writes",
+];
+
+/// R3: the first word of each table that the core names in code is reserved.
+#[test]
+fn each_named_core_table_word_is_reserved() {
+    assert!(!NAMED_CORE_TABLES.is_empty());
+    for table in NAMED_CORE_TABLES {
+        let word = first_table_word(table).unwrap_or_else(|| panic!("{table} has no first word"));
+        assert_eq!(PackageName::parse(word), Err(NameError::ReservedPackage(word.to_string())), "{table}");
+    }
+}
+
+/// R4: each core table that `serve` makes is in [`NAMED_CORE_TABLES`], so that R3 covers it.
+#[test]
+fn each_served_core_table_is_named() {
+    let served = core_tables();
+    assert!(!served.is_empty());
+    for table in &served {
+        assert!(NAMED_CORE_TABLES.contains(&table.as_str()), "{table} is not in NAMED_CORE_TABLES");
+    }
+}
+
+/// R2: the first segment of each core path below `/api/` is reserved. `app` is one: `/api/app/` is served until the
+/// routes of a package move to `/api/<package>/`.
 #[test]
 fn each_core_api_segment_is_reserved() {
     assert!(!CORE_API_SEGMENTS.is_empty());
+    assert!(CORE_API_SEGMENTS.contains(&"app"));
     for segment in CORE_API_SEGMENTS {
         assert_eq!(PackageName::parse(segment), Err(NameError::ReservedPackage((*segment).to_string())), "{segment}");
     }

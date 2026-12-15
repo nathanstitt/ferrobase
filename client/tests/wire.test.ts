@@ -408,9 +408,9 @@ describe('the type Condition', () => {
         const written: Condition = { a: { _eq: 1 } }
         expect(written).toEqual({ a: { _eq: 1 } })
         // @ts-expect-error the where of a sub frame takes only the JSON form
-        const wrong: ClientMessage = { t: 'sub', id: 's1', collection: 'app/notes', where: tree }
+        const wrong: ClientMessage = { t: 'sub', id: 's1', collection: 'demo/notes', where: tree }
         expect(wrong.t).toBe('sub')
-        const frame: ClientMessage = { t: 'sub', id: 's1', collection: 'app/notes', where: toWire(tree) }
+        const frame: ClientMessage = { t: 'sub', id: 's1', collection: 'demo/notes', where: toWire(tree) }
         expect(frame).toMatchObject({ where: { a: { _eq: 1 } } })
     })
 })

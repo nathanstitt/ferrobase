@@ -21,6 +21,9 @@ pub enum VersionError {
     /// Not a range of npm's syntax, or longer than [`MAX_RANGE_BYTES`].
     #[error("\"{0}\" is not a version range of npm's syntax (^1.2, ~1.2.3, >=1.2 <2, 1.x, a || b)")]
     Range(String),
+    /// A range that means "any version" and is not written `*` (`x`, `>=x`, `1.x || x`).
+    #[error("\"{0}\" means any version; write * for that")]
+    AnyVersion(String),
 }
 
 impl VersionError {
@@ -29,7 +32,7 @@ impl VersionError {
     pub fn code(&self) -> &'static str {
         match self {
             VersionError::Version(_) | VersionError::BuildMetadata(_) => "manifest_version",
-            VersionError::Range(_) => "manifest_range",
+            VersionError::Range(_) | VersionError::AnyVersion(_) => "manifest_range",
         }
     }
 }
@@ -64,9 +67,6 @@ impl PackageVersion {
             return Err(VersionError::BuildMetadata(text.to_owned()));
         }
         let parsed = nodejs_semver::Version::parse(text).map_err(|_| refused())?;
-        if !parsed.build().is_empty() {
-            return Err(VersionError::BuildMetadata(text.to_owned()));
-        }
         Ok(PackageVersion { text: text.to_owned(), parsed })
     }
 
@@ -137,13 +137,20 @@ impl VersionRange {
     /// Parses `text`.
     ///
     /// # Errors
-    /// `VersionError::Range`.
+    /// `VersionError::Range` for a text that is not a range, is empty or only white space or `||`, has white space at an end
+    /// or a control character; `VersionError::AnyVersion` for "any version" written other than `*`.
     pub fn parse(text: &str) -> Result<VersionRange, VersionError> {
         let refused = || VersionError::Range(text.to_owned());
-        if text.is_empty() || text.len() > MAX_RANGE_BYTES {
+        let outer_space = text.starts_with(char::is_whitespace) || text.ends_with(char::is_whitespace);
+        let no_alternative = text.split("||").all(|part| part.trim().is_empty());
+        if text.len() > MAX_RANGE_BYTES || outer_space || no_alternative || text.chars().any(char::is_control) {
             return Err(refused());
         }
         let parsed = nodejs_semver::Range::parse(text).map_err(|_| refused())?;
+        // A manifest writes `*` when it means any version, as it does for the empty text.
+        if text != "*" && text.split("||").any(is_wildcard_only) {
+            return Err(VersionError::AnyVersion(text.to_owned()));
+        }
         Ok(VersionRange { text: text.to_owned(), parsed })
     }
 
@@ -159,6 +166,16 @@ impl VersionRange {
     pub fn as_str(&self) -> &str {
         &self.text
     }
+}
+
+/// True when each comparator of one `||` alternative is a wildcard (`*`, `x`, `X`, `x.x`), with or without an operator.
+fn is_wildcard_only(alternative: &str) -> bool {
+    let mut comparators = alternative.split_whitespace().peekable();
+    comparators.peek().is_some()
+        && comparators.all(|comparator| {
+            let version = comparator.trim_start_matches(['<', '>', '=', '^', '~']);
+            !version.is_empty() && version.split('.').all(|part| matches!(part, "*" | "x" | "X"))
+        })
 }
 
 impl fmt::Display for VersionRange {

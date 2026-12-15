@@ -1,5 +1,5 @@
 //! The search index follows the rows (spec sections 6.2 and 16): after every kind of write, the index of
-//! `app/notes` passes its integrity check, and a search finds the rows that hold a word and no other.
+//! `demo/notes` passes its integrity check, and a search finds the rows that hold a word and no other.
 #[path = "support/search_fixture.rs"]
 mod search_fixture;
 mod support;
@@ -58,7 +58,7 @@ fn note(id: &str, title: &str, body: &str, owner: Option<&str>, project: Option<
     ])
 }
 
-/// The ids of the notes that a search for `word` in the index of `app/notes` gives.
+/// The ids of the notes that a search for `word` in the index of `demo/notes` gives.
 fn search(db: &Database, word: &str) -> Vec<String> {
     let query = read_text(word, false).expect("text");
     let index = notes_schema(Analyzer::Words).collections[&notes()].search.clone().expect("index");

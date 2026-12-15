@@ -18,9 +18,9 @@ use serde_json::json;
 
 const ALLOW_WRITES: &str = r#""create": {}, "update": {}, "delete": {}"#;
 
-/// `app/notes` as in the fixture of Task 11 (title, body, state, owner), with `private`, the read rule
+/// `demo/notes` as in the fixture of Task 11 (title, body, state, owner), with `private`, the read rule
 /// `private = false OR owner = user.id`, a field read rule on `state` (only the owner reads it), and a search
-/// index of `words` on `title` and `body`. `app/projects` has no search.
+/// index of `words` on `title` and `body`. `demo/projects` has no search.
 fn ruled_schema() -> Schema {
     let core = format!(
         r#"{{"formatVersion": 6, "collections": {{ "users": {{ "fields": {{}}, "indexes": [], "rules": {{ "read": {{}}, {ALLOW_WRITES} }} }} }} }}"#
@@ -143,7 +143,7 @@ fn id_desc() -> Vec<OrderTerm> {
     order("id", Direction::Desc)
 }
 
-/// `search` of `text` on `app/notes` for `user`, in id order descending, under `MAX_SEARCH_OPS`.
+/// `search` of `text` on `demo/notes` for `user`, in id order descending, under `MAX_SEARCH_OPS`.
 fn search(db: &Database, user: &User, text: &str, limit: usize) -> Result<OrderedSnapshot, QueryError> {
     let search = checked(db, json!({ "text": text }));
     db.search(user, &notes(), None, &search, &id_desc(), limit, MAX_SEARCH_OPS)

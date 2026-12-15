@@ -86,7 +86,7 @@ describe('ferrobaseSearch on a fake socket', () => {
     /** A search collection for `text` on a ready socket; `preloaded` settles at the first ready. */
     async function searching(text: string, options: Options = {}) {
         const { connection, socket } = openFake()
-        const collection = createCollection(ferrobaseSearch({ connection, package: 'app', collection: app.notes, text, ...options }))
+        const collection = createCollection(ferrobaseSearch({ connection, package: 'demo', collection: app.notes, text, ...options }))
         const batches: { changes: { type: string; key: string }[]; size: number }[] = []
         collection.subscribeChanges((changes) => batches.push({ changes: changes.map((change) => ({ type: change.type, key: String(change.key) })), size: collection.size }))
         const preloaded = collection.preload()
@@ -112,7 +112,7 @@ describe('ferrobaseSearch on a fake socket', () => {
             {
                 t: 'sub',
                 id: subs(socket(0))[0]?.id,
-                collection: 'app/notes',
+                collection: 'demo/notes',
                 where: { archived: { _eq: false } },
                 search: { text: 'quick fo', prefix: true, fields: ['title'], snippets: [{ field: 'body', tokens: 16 }] },
                 orderBy: [{ field: 'id', direction: 'desc', nulls: 'last' }],
@@ -252,7 +252,7 @@ describe('ferrobaseSearch on a fake socket', () => {
 
     it('a_refused_first_sub_is_the_status_error', async () => {
         const { socket, collection, preloaded } = await searching('fox')
-        socket(0).receive({ t: 'error', code: 'invalid_search', message: 'invalid search: the collection "app/notes" has no search index', id: subs(socket(0))[0]?.id })
+        socket(0).receive({ t: 'error', code: 'invalid_search', message: 'invalid search: the collection "demo/notes" has no search index', id: subs(socket(0))[0]?.id })
         await expect(preloaded).rejects.toSatisfy((error: unknown) => error instanceof FerrobaseError && error.code === 'invalid_search')
         expect(collection.status).toBe('error')
     })
@@ -334,7 +334,7 @@ describe('ferrobaseSearch on a fake socket', () => {
         answer(socket(0), 0, [hit('n1')])
         await preloaded
         const make = (options: Options) => () =>
-            ferrobaseSearch({ connection, package: 'app', collection: app.notes, text: secret, ...options })
+            ferrobaseSearch({ connection, package: 'demo', collection: app.notes, text: secret, ...options })
         const cases: [string, () => unknown][] = [
             ['257 bytes', make({ text: `${secret}${'é'.repeat(124)}` })],
             ['a NUL', make({ text: `${secret}\u0000` })],

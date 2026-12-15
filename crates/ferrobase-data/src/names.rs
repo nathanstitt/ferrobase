@@ -139,6 +139,7 @@ pub const RESERVED_PACKAGE_NAMES: &[&str] = &[
     "meta",
     "metrics",
     "migrations",
+    "new",
     "oauth",
     "ota",
     "otp",
@@ -461,6 +462,9 @@ mod tests {
     fn reserved_names_are_refused() {
         assert!(!RESERVED_PACKAGE_NAMES.is_empty());
         assert!(RESERVED_PACKAGE_NAMES.contains(&"core") && RESERVED_PACKAGE_NAMES.contains(&"app"));
+        // `new`: the migration temporary tables are `_new_<table>`.
+        assert_eq!(PackageName::parse("new"), Err(NameError::ReservedPackage("new".to_string())));
+        assert!(PackageName::parse("news").is_ok());
         for name in RESERVED_PACKAGE_NAMES {
             assert_eq!(PackageName::parse(name), Err(NameError::ReservedPackage((*name).to_string())), "{name}");
         }
