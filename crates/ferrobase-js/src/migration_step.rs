@@ -7,7 +7,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use ferrobase_data::{DbError, HookError, HookSession, HookTimer, TxReply, TxRequest, TxServer, run_unstamped};
+use ferrobase_data::{DbError, HookError, HookSession, HookTimer, TriggerMap, TxReply, TxRequest, TxServer, run_unstamped};
 use ferrobase_migrate::{DataStep, Direction};
 use rusqlite::Connection;
 
@@ -47,7 +47,7 @@ impl DataStep for PoolDataSteps {
         let mut lease = self.pool.lease().map_err(|busy| format!("no runtime of server code is free for the data step: {busy:?}"))?;
         let input = serde_json::json!({ "package": package.as_str(), "migration": migration }).to_string();
         let deadline = lease.deadline_after(self.limit);
-        let mut server = StepServer { conn, deadline, timer: lease.timer(), timed_out: false };
+        let mut server = StepServer { conn, deadline, timer: lease.timer(), timed_out: false, triggers: TriggerMap::default() };
         let result = lease.call_target(CallTarget::MigrationStep { index }, input, &mut server, deadline);
         // A statement that the limit stopped fails the step even when the step caught the error and went on.
         if server.timed_out {
@@ -86,13 +86,16 @@ struct StepServer<'c> {
     timer: Arc<dyn HookTimer>,
     /// A statement was stopped by the limit.
     timed_out: bool,
+    /// The triggers of the database as the statements of the step last read them on `conn`.
+    triggers: TriggerMap,
 }
 
 impl TxServer for StepServer<'_> {
     fn serve(&mut self, request: TxRequest, _session: &mut dyn HookSession) -> TxReply {
         match request {
             TxRequest::Sql { text, params, scope } => {
-                match run_unstamped(self.conn, &text, &params, self.deadline, &self.timer, scope.as_ref()) {
+                let scope = scope.as_ref().map(|scope| (scope, &self.triggers));
+                match run_unstamped(self.conn, &text, &params, self.deadline, &self.timer, scope) {
                     Ok(rows) => TxReply::SqlRows(rows),
                     Err(error) => {
                         self.timed_out |= error.code == "hook_timeout";

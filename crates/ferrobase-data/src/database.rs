@@ -31,7 +31,7 @@ use crate::{
     names::{CollectionName, RowId, UserId},
     order::{CheckedOrder, Extent, OrderError, OrderTerm, OrderedSnapshot, Window, WindowEnd, effective_filter},
     packages::PackageAccess,
-    raw_sql::{RawFailure, SqlCommand, SqlRow, SqlScope, SqlValue, prepare_raw, run_sql_command},
+    raw_sql::{RawFailure, SqlCommand, SqlRow, SqlScope, SqlValue, TriggerMap, prepare_raw, run_sql_command},
     rule::{ROW_ALIAS, RowRule},
     scalar::{Row, Scalar, User, Value, value_problem},
     schema::{Collection, FieldType, Schema, SchemaError, index_name},
@@ -1433,22 +1433,29 @@ struct RecordLayer {
 }
 
 impl RecordLayer {
-    fn push(conn: &Connection, feed: &Feed<'_>, collection: &CollectionName) -> RecordLayer {
+    /// # Errors
+    ///
+    /// A `storage` error when the triggers of the database cannot be read: the write must not run unchecked.
+    fn push(conn: &Connection, feed: &Feed<'_>, collection: &CollectionName) -> Result<RecordLayer, WriteError> {
         let refused = Arc::new(Mutex::new(None));
         let scope =
             feed.access.zip(collection.package()).map(|(access, package)| SqlScope { package: package.clone(), access: access.clone() });
-        let pushed = scope.map(|scope| {
-            let sink = refused.clone();
-            let mut peers = crate::raw_sql::PeerCheck::new(scope, "a record write", conn);
-            authorizer::push(Box::new(move |context| match peers.refusal(context) {
-                Some(message) => {
-                    sink.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get_or_insert_with(|| message.clone());
-                    Err(message)
-                }
-                None => Ok(()),
-            }))
-        });
-        RecordLayer { refused, _pushed: pushed }
+        let pushed = match scope {
+            None => None,
+            Some(scope) => {
+                let sink = refused.clone();
+                let mut peers = crate::raw_sql::PeerCheck::new(scope, "a record write", conn, feed.triggers)
+                    .map_err(|error| write_storage(format!("the triggers of the database cannot be read: {error}")))?;
+                Some(authorizer::push(Box::new(move |context| match peers.refusal(context) {
+                    Some(message) => {
+                        sink.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get_or_insert_with(|| message.clone());
+                        Err(message)
+                    }
+                    None => Ok(()),
+                })))
+            }
+        };
+        Ok(RecordLayer { refused, _pushed: pushed })
     }
 
     /// The result of the statement, or the refusal of the layer when it made the statement fail.
@@ -1521,6 +1528,8 @@ pub(crate) struct Feed<'a> {
     /// The installed packages and their peers (`Options::packages`); `None`: the triggers of a record write are not
     /// checked by package.
     pub(crate) access: Option<&'a Arc<PackageAccess>>,
+    /// The triggers of the database as the writer connection last read them, for the checks of `access`.
+    pub(crate) triggers: &'a TriggerMap,
 }
 
 /// The triggers of `guard`, for [`Feed::auth_triggers`].
@@ -1850,7 +1859,7 @@ pub(crate) fn apply(
             check_relations(w.conn, &collection, spec, &row, None)?;
             crate::files::refs::attach_new(w.conn, authority, &collection, spec, &row, None)?;
             let version = w.batch.deleted.version_after(w.conn, w.feed, &collection, &id)?;
-            let layer = RecordLayer::push(w.conn, w.feed, &collection);
+            let layer = RecordLayer::push(w.conn, w.feed, &collection)?;
             layer.finish(insert_row(w.conn, &collection, spec, &row, w.batch.seq, version))?;
             stored_record(w.conn, &collection, spec, &id, place.records)
         }
@@ -1878,7 +1887,7 @@ pub(crate) fn apply(
             }
             check_relations(w.conn, &collection, spec, &new, Some(&old))?;
             crate::files::refs::attach_new(w.conn, authority, &collection, spec, &new, Some(&old))?;
-            let layer = RecordLayer::push(w.conn, w.feed, &collection);
+            let layer = RecordLayer::push(w.conn, w.feed, &collection)?;
             layer.finish(update_row(w.conn, &collection, spec, &id, &new, w.batch.seq))?;
             stored_record(w.conn, &collection, spec, &id, place.records)
         }
@@ -1896,7 +1905,7 @@ pub(crate) fn apply(
             }
             let start = w.feed.capture.recorded();
             // A `restrict` failure ends the batch here; its rollback undoes the statement's actions.
-            let layer = RecordLayer::push(w.conn, w.feed, &collection);
+            let layer = RecordLayer::push(w.conn, w.feed, &collection)?;
             layer.finish(delete_row(w.conn, &collection, &id))?;
             version_set_null_rows(w.conn, w.feed, start, w.batch.seq)?;
             Ok(None)
@@ -3399,11 +3408,12 @@ fn mark_closed(conn: &Connection) -> Result<(), WriterError> {
     conn.execute_batch("PRAGMA synchronous = FULL; DELETE FROM _meta WHERE key = 'open';").map_err(WriterError::Storage)
 }
 
-/// A reader connection, its auth scope, and whether it has the guard yet.
+/// A reader connection, its auth scope, whether it has the guard yet, and the triggers that it last read.
 struct Reader {
     conn: Connection,
     scope: ScopeFlag,
     guarded: bool,
+    triggers: TriggerMap,
 }
 
 fn open_reader(dir: &Path) -> Result<Reader, OpenError> {
@@ -3414,7 +3424,7 @@ fn open_reader(dir: &Path) -> Result<Reader, OpenError> {
     let scope = ScopeFlag::default();
     crate::guard::register_scope_function(&conn, scope.clone()).map_err(|source| OpenError::Reader { path: path.clone(), source })?;
     conn.execute_batch("PRAGMA query_only = ON; PRAGMA foreign_keys = ON;").map_err(|source| OpenError::Reader { path, source })?;
-    Ok(Reader { conn, scope, guarded: false })
+    Ok(Reader { conn, scope, guarded: false, triggers: TriggerMap::default() })
 }
 
 /// Puts the writer connection back in the state that the write path needs, after a `with_writer`
@@ -3565,6 +3575,7 @@ fn writer_loop(
     let mut last_trim: Option<i64> = None;
     let capture = Capture::default();
     capture.install(&conn);
+    let triggers = TriggerMap::default();
     let tables = table_names(&schema);
     let file_fields = crate::files::refs::file_fields(&schema);
     while let Ok(command) = commands.recv() {
@@ -3602,6 +3613,7 @@ fn writer_loop(
                     file_fields: &file_fields,
                     auth_triggers: auth_triggers(guard),
                     access: packages.as_ref(),
+                    triggers: &triggers,
                 };
                 let auth = Auth { guard: guard.as_ref(), scope: &scope, again: &again };
                 let changes_from = changes_before(&conn, auth);
@@ -3743,6 +3755,7 @@ fn writer_loop(
                     file_fields: &file_fields,
                     auth_triggers: auth_triggers(guard),
                     access: packages.as_ref(),
+                    triggers: &triggers,
                 };
                 let auth = Auth { guard: guard.as_ref(), scope: &scope, again: &again };
                 let changes_from = changes_before(&conn, auth);
@@ -3793,6 +3806,7 @@ fn writer_loop(
                     file_fields: &file_fields,
                     auth_triggers: auth_triggers(guard),
                     access: packages.as_ref(),
+                    triggers: &triggers,
                 };
                 let auth = Auth { guard: guard.as_ref(), scope: &scope, again: &again };
                 let changes_from = changes_before(&conn, auth);
@@ -3910,6 +3924,7 @@ fn writer_loop(
                     file_fields: &file_fields,
                     auth_triggers: auth_triggers(guard),
                     access: packages.as_ref(),
+                    triggers: &triggers,
                 };
                 let auth = Auth { guard: guard.as_ref(), scope: &scope, again: &again };
                 let changes_from = changes_before(&conn, auth);
@@ -5323,8 +5338,9 @@ impl Database {
         let end = Deadline::after(self.timer.as_ref(), self.limits.db_transaction, Limit::DbTransaction);
         let auth_triggers = self.guard.get().map_or(&[][..], |guard| guard.triggers);
         let read = self
-            .with_watched_reader(|conn, stopped| {
-                Ok(prepare_raw(conn, text, params, end, &self.timer, Some(stopped), auth_triggers, scope.as_ref())
+            .with_reader_parts(false, |conn, stopped, triggers| {
+                let scope = scope.as_ref().map(|scope| (scope, triggers));
+                Ok(prepare_raw(conn, text, params, end, &self.timer, Some(stopped), auth_triggers, scope)
                     .and_then(|prepared| if prepared.readonly() { prepared.run(None).map(Some) } else { Ok(None) }))
             })
             .map_err(|error| DbError::from(&error))?;
@@ -5529,12 +5545,22 @@ impl Database {
         self.with_watched_reader_in(in_scope, |conn, _| work(conn))
     }
 
-    /// As [`Database::with_watched_reader`], in the auth scope when `in_scope` is set. A reader gets the guard (in the
-    /// authorizer chain of its connection) before its first use after [`Database::guard_auth`].
+    /// As [`Database::with_watched_reader`], in the auth scope when `in_scope` is set.
     fn with_watched_reader_in<T>(
         &self,
         in_scope: bool,
         work: impl FnOnce(&Connection, &Arc<AtomicBool>) -> Result<T, QueryError>,
+    ) -> Result<T, QueryError> {
+        self.with_reader_parts(in_scope, |conn, stopped, _| work(conn, stopped))
+    }
+
+    /// As [`Database::with_watched_reader`], in the auth scope when `in_scope` is set; `work` also gets the map of
+    /// triggers that the reader keeps (raw SQL by package). A reader gets the guard (in the authorizer chain of its
+    /// connection) before its first use after [`Database::guard_auth`].
+    fn with_reader_parts<T>(
+        &self,
+        in_scope: bool,
+        work: impl FnOnce(&Connection, &Arc<AtomicBool>, &TriggerMap) -> Result<T, QueryError>,
     ) -> Result<T, QueryError> {
         #[cfg(any(test, feature = "test-support"))]
         if self.reads.lock().map_err(storage)?.script.pop_front() == Some(true) {
@@ -5562,7 +5588,7 @@ impl Database {
         let result = (|| {
             let _scope = in_scope.then(|| reader.scope.enter());
             conn.execute_batch("BEGIN DEFERRED").map_err(storage)?;
-            let out = work(conn, &stopped);
+            let out = work(conn, &stopped, &reader.triggers);
             // Out of the registry before the end of the transaction: no later round interrupts the `ROLLBACK`.
             self.reads.lock().map_err(storage)?.running.remove(&entry);
             let ended = conn.execute_batch("ROLLBACK").map_err(storage);

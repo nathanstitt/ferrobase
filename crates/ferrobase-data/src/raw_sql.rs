@@ -437,30 +437,67 @@ fn index_base(table: &str) -> &str {
 /// - an action inside a trigger: the package that owns the table of the trigger (the triggers of the search index of a
 ///   table belong to that table's package): its own tables, and its peers.
 ///
-/// A read that has no trigger name is the caller's too, and also passes when it is a step of a foreign-key action: the
-/// table has a foreign key to a table that the statement wrote already.
+/// A read is judged for the same package, and also passes when it is a step of a foreign-key action: the table has a
+/// foreign key to a table that the statement wrote already. This holds inside a trigger too: SQLite compiles the
+/// foreign-key check of a write inside a trigger (the scan of the child tables) into the trigger's program, so those
+/// reads carry the trigger's name.
 pub(crate) struct PeerCheck {
     scope: SqlScope,
     /// Who is checked, for the message: `raw SQL` or `a record write`.
     what: &'static str,
-    /// The table (lower case) of each trigger of the database (lower case).
-    triggers: BTreeMap<String, String>,
+    triggers: Triggers,
     /// The first table that the statement wrote: the target of the statement.
     target: Option<String>,
     /// The tables (lower case) that the statement wrote so far. A check lives for one statement.
     written: BTreeSet<String>,
 }
 
+/// The table of each trigger of the database, as one connection last read it, with the `schema_version` of that read.
+/// The owner of a connection keeps one beside it: a statement reads the map again only when the schema changed (a
+/// migration, a package apply), so a batch of many ops does not scan `sqlite_master` for each op.
+#[derive(Default)]
+pub struct TriggerMap {
+    cached: Mutex<Option<(i64, Triggers)>>,
+}
+
+/// The table (lower case) of each trigger of the database (lower case).
+type Triggers = Arc<BTreeMap<String, String>>;
+
+impl TriggerMap {
+    /// The map for the schema that `conn` sees now.
+    ///
+    /// # Errors
+    ///
+    /// The error of SQLite when it cannot read `PRAGMA schema_version` or `sqlite_master`.
+    fn of(&self, conn: &Connection) -> rusqlite::Result<Triggers> {
+        let version: i64 = conn.query_row("PRAGMA schema_version", [], |row| row.get(0))?;
+        let mut cached = self.cached.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((read_at, map)) = cached.as_ref()
+            && *read_at == version
+        {
+            return Ok(map.clone());
+        }
+        let map: BTreeMap<String, String> = conn
+            .prepare("SELECT lower(name), lower(tbl_name) FROM sqlite_master WHERE type = 'trigger'")?
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        let map = Arc::new(map);
+        *cached = Some((version, map.clone()));
+        Ok(map)
+    }
+}
+
 impl PeerCheck {
-    /// A check of one statement on `conn`: it reads the triggers of the database now, before the layer of the statement
-    /// is pushed, because the authorizer gives the name of a trigger and not its table.
-    pub(crate) fn new(scope: SqlScope, what: &'static str, conn: &Connection) -> PeerCheck {
-        let triggers = conn
-            .prepare("SELECT lower(name), lower(tbl_name) FROM sqlite_master WHERE type = 'trigger'")
-            .and_then(|mut statement| statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?.collect())
-            // A database that cannot list its triggers gives each trigger the package of the caller: the stricter reading.
-            .unwrap_or_default();
-        PeerCheck { scope, what, triggers, target: None, written: BTreeSet::new() }
+    /// A check of one statement on `conn`: it takes the triggers of the database from `triggers` now, before the layer
+    /// of the statement is pushed, because the authorizer gives the name of a trigger and not its table.
+    ///
+    /// # Errors
+    ///
+    /// The error of SQLite when the triggers cannot be read: the statement must not run with an unknown owner for each
+    /// trigger.
+    pub(crate) fn new(scope: SqlScope, what: &'static str, conn: &Connection, triggers: &TriggerMap) -> rusqlite::Result<PeerCheck> {
+        let triggers = triggers.of(conn)?;
+        Ok(PeerCheck { scope, what, triggers, target: None, written: BTreeSet::new() })
     }
 
     pub(crate) fn refusal(&mut self, context: &AuthContext<'_>) -> Option<String> {
@@ -481,7 +518,7 @@ impl PeerCheck {
         let allowed = match access.owner_of(table_name) {
             None => true,
             Some(owner) if access.can_address(acting, Some(owner)) => true,
-            Some(_) if context.accessor.is_some() => false,
+            Some(_) if writes && context.accessor.is_some() => false,
             Some(_) if writes => self.target.as_ref().is_some_and(|target| *target != table),
             // The index tables of a search index are read by the index triggers of the table that was written.
             Some(_) => access.relates_to_any(&table, &self.written) || self.written.contains(index_base(&table)),
@@ -638,11 +675,14 @@ impl<'c> Fence<'c> {
         end: Instant,
         timer: Arc<dyn HookTimer>,
         auth_triggers: &'static [&'static str],
-        scope: Option<SqlScope>,
+        scope: Option<(&SqlScope, &TriggerMap)>,
     ) -> Result<Fence<'c>, RawFailure> {
         let seen = Arc::new(Mutex::new(Seen::default()));
         let sink = seen.clone();
-        let mut peers = scope.map(|scope| PeerCheck::new(scope, "raw SQL", conn));
+        let mut peers = scope
+            .map(|(scope, triggers)| PeerCheck::new(scope.clone(), "raw SQL", conn, triggers))
+            .transpose()
+            .map_err(|error| RawFailure::Fatal(write_storage(format!("the triggers of the database cannot be read: {error}"))))?;
         let layer = authorizer::push(Box::new(move |context: &AuthContext<'_>| {
             let mut seen = sink.lock().unwrap_or_else(PoisonError::into_inner);
             seen.actions += 1;
@@ -764,7 +804,7 @@ pub(crate) fn prepare_raw<'c>(
     timer: &Arc<dyn HookTimer>,
     stopped: Option<&Arc<AtomicBool>>,
     auth_triggers: &'static [&'static str],
-    scope: Option<&SqlScope>,
+    scope: Option<(&SqlScope, &TriggerMap)>,
 ) -> Result<Prepared<'c>, RawFailure> {
     if text.len() > MAX_SQL_TEXT_BYTES {
         return Err(forbidden(format!("the text is longer than {MAX_SQL_TEXT_BYTES} bytes")));
@@ -777,7 +817,7 @@ pub(crate) fn prepare_raw<'c>(
     if first_keyword(text).is_some_and(|keyword| keyword.eq_ignore_ascii_case("vacuum")) {
         return Err(forbidden("raw SQL cannot run VACUUM"));
     }
-    let fence = Fence::install(conn, end.at, timer.clone(), auth_triggers, scope.cloned())?;
+    let fence = Fence::install(conn, end.at, timer.clone(), auth_triggers, scope)?;
     let mut batch = Batch::new(conn, text);
     let first = batch.next();
     let (actions, denied) = fence.seen();
@@ -957,6 +997,8 @@ pub(crate) fn run_raw(
 /// The progress handler stops the statement at `at` on the clock of `timer`: the end of the whole call of the step. The
 /// stop is the fatal `hook_timeout` (`Limit::DbTransaction`), and the migration rolls back.
 ///
+/// `scope`: the package of the statement, with the [`TriggerMap`] that the caller keeps beside `conn`.
+///
 /// # Errors
 ///
 /// The refusals of `prepare_raw` (`forbidden_sql`, and the others of the raw layer) and the failures of `Prepared::run`.
@@ -966,7 +1008,7 @@ pub fn run_unstamped(
     values: &[SqlValue],
     at: Instant,
     timer: &Arc<dyn HookTimer>,
-    scope: Option<&SqlScope>,
+    scope: Option<(&SqlScope, &TriggerMap)>,
 ) -> Result<Vec<SqlRow>, DbError> {
     let end = Deadline { at, real: at, limit: Limit::DbTransaction };
     prepare_raw(conn, text, values, end, timer, None, &[], scope).and_then(|prepared| prepared.run(None)).map_err(RawFailure::into_db_error)
@@ -991,7 +1033,7 @@ pub(crate) fn raw_on_writer(
 ) -> Result<Vec<SqlRow>, RawFailure> {
     let start = feed.capture.recorded();
     conn.execute_batch(&format!("SAVEPOINT {SAVEPOINT}")).map_err(|error| RawFailure::Fatal(write_storage(error)))?;
-    let result = prepare_raw(conn, text, params, end, timer, None, feed.auth_triggers, scope)
+    let result = prepare_raw(conn, text, params, end, timer, None, feed.auth_triggers, scope.map(|scope| (scope, feed.triggers)))
         .and_then(|prepared| prepared.run(Some(feed.capture)))
         .and_then(|rows| check_new_rows(feed, schema, start).map(|()| rows).map_err(|error| RawFailure::Refused(DbError::from(&error))));
     // A fatal error first: SQLite rolls the whole transaction back when it stops a write, and the cause is the limit.

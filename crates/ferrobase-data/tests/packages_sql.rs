@@ -459,6 +459,85 @@ fn an_app_trigger_of_a_dependant_fires_by_a_cascade() {
     }
 }
 
+/// The insert of the `notes/items` row `short` with the title `title`, by `path`.
+fn insert_note(fx: &Fx, path: Path, short: &str, title: &str) -> Option<String> {
+    let insert = Op::Insert { collection: CollectionName::parse("notes/items").unwrap(), row: item_row(short, title) };
+    let sql = "INSERT INTO notes_items (id, title) VALUES (?, ?)";
+    let params = vec![id(short), SqlValue::Text(title.into())];
+    match path {
+        Path::Record => fx.db.write_as(&Authority::Full, vec![insert]).err().map(|error| format!("{}: {error}", error.code())),
+        Path::Client => fx.db.write(&alice(), vec![insert]).err().map(|error| format!("{}: {error}", error.code())),
+        Path::Raw => fx.outside("notes", sql, &params).err().map(|error| format!("{}: {}", error.code, error.message)),
+        Path::RawInTransaction => fx.in_transaction("notes", sql, params).err().map(|error| format!("{}: {}", error.code, error.message)),
+    }
+}
+
+/// Q1 (fix round 4). A trigger of `notes` that inserts a row of its own table `notes_items`, which `crm/lines` relates
+/// to: SQLite reads `crm_lines` for the foreign-key check inside the trigger, and that read is a step of the foreign-key
+/// rule, not code of `notes`. The insert works by each path.
+#[test]
+fn a_trigger_that_writes_a_table_that_a_dependant_relates_to_inserts() {
+    let copy = "CREATE TRIGGER notes_items_copy AFTER INSERT ON notes_items WHEN NEW.title <> 'copy' BEGIN
+        INSERT INTO notes_items (id, title) VALUES ('7' || substr(NEW.id, 2), 'copy');
+    END;";
+    for path in PATHS {
+        let fx = open_with(fk_schema("cascade"), copy);
+        assert_eq!(insert_note(&fx, path, "n1", "n"), None, "{path:?}");
+        if !matches!(path, Path::RawInTransaction) {
+            assert_eq!(fx.count("notes_items"), 2, "{path:?}");
+        }
+    }
+}
+
+/// Q2 and Q2b (fix round 4). A trigger of `notes` that deletes another `notes_items` row, which a `crm/lines` row
+/// relates to (Q2) or which no row relates to (Q2b): the delete works by each path, and the cascade runs.
+#[test]
+fn a_trigger_that_deletes_a_row_that_a_dependant_relates_to_deletes() {
+    let pair = "CREATE TRIGGER notes_items_pair AFTER DELETE ON notes_items WHEN OLD.title <> 'pair' BEGIN
+        DELETE FROM notes_items WHERE title = 'pair';
+    END;";
+    for with_child in [false, true] {
+        for path in PATHS {
+            let fx = open_with(fk_schema("cascade"), pair);
+            let note = |short: &str, title: &str| Op::Insert {
+                collection: CollectionName::parse("notes/items").unwrap(),
+                row: item_row(short, title),
+            };
+            let mut ops = vec![note("n1", "n"), note("n2", "pair")];
+            if with_child {
+                let row = [("id".to_string(), Value::Text(test_id("l1"))), ("note".to_string(), Value::Text(test_id("n2")))].into();
+                ops.push(Op::Insert { collection: CollectionName::parse("crm/lines").unwrap(), row });
+            }
+            fx.db.write_as(&Authority::Full, ops).unwrap();
+            let context = format!("child {with_child}, {path:?}");
+            assert_eq!(delete_n1(&fx, path), None, "{context}");
+            if !matches!(path, Path::RawInTransaction) {
+                assert_eq!((fx.count("notes_items"), fx.count("crm_lines")), (0, 0), "{context}");
+            }
+        }
+    }
+}
+
+/// C1 (fix round 4). The map of triggers is kept for each connection while the schema stays the same: a trigger made
+/// after statements ran on each path (and filled the map) is seen by the next statement of each path. The trigger is
+/// the app trigger of F5: with an old map its owner is unknown, it is judged as `notes`, and the cascade is refused.
+#[test]
+fn a_trigger_made_after_statements_ran_is_seen() {
+    let trigger = "CREATE TRIGGER crm_lines_gone AFTER DELETE ON crm_lines BEGIN
+        INSERT INTO crm_items (id, title) VALUES ('7' || substr(OLD.id, 2), 'gone');
+    END;";
+    for path in PATHS {
+        let fx = chain_fixture(false, "");
+        fill_chain(&fx);
+        assert_eq!(insert_note(&fx, path, "a", "a"), None, "{path:?}");
+        fx.db.with_writer(move |conn| conn.execute_batch(trigger)).unwrap().unwrap();
+        assert_eq!(delete_n1(&fx, path), None, "the new trigger must be seen: {path:?}");
+        if !matches!(path, Path::RawInTransaction) {
+            assert_eq!((fx.count("crm_lines"), fx.count("crm_items")), (0, 1), "{path:?}");
+        }
+    }
+}
+
 /// S1. Item 8 of the fix round: the SQLite table words are not package names.
 #[test]
 fn sqlite_is_not_a_package_name() {

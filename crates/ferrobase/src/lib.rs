@@ -1490,7 +1490,7 @@ async fn start(
     // damaged does not (`release_at_start`).
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |since| since.as_secs());
     let native = &settings.native;
-    let released = ota::release_at_start(&inputs.app.dir, data, native, now).await?;
+    let released = ota::release_at_start(&inputs.app.dir, &backend::server_entries_of(&inputs.app), data, native, now).await?;
     // The update store. One bad OTA file must not stop the web app and sync (review of Task 14, item 2): a store that
     // does not load, or a line that does not verify, offers no update, with an `ERROR` line.
     let plain_js = if native.allow_plain_js { ota::PlainJs::Allow } else { ota::PlainJs::Refuse };

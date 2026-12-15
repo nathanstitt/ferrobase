@@ -75,7 +75,8 @@ pub use order::{
 };
 pub use packages::{PackageAccess, PackageRow};
 pub use raw_sql::{
-    ALLOWED_SQL_FUNCTIONS, DENIED_SQL_FUNCTIONS, MAX_SQL_RESULT_BYTES, MAX_SQL_TEXT_BYTES, SqlRow, SqlScope, SqlValue, run_unstamped,
+    ALLOWED_SQL_FUNCTIONS, DENIED_SQL_FUNCTIONS, MAX_SQL_RESULT_BYTES, MAX_SQL_TEXT_BYTES, SqlRow, SqlScope, SqlValue, TriggerMap,
+    run_unstamped,
 };
 pub use route_codes::{MAX_CODE_TRIES, Redeemed, mac_eq};
 pub use rule::{Exists, Operand, ROW_ALIAS, RowRule, RuleTree, UserValue};

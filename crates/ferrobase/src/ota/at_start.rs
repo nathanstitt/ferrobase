@@ -92,7 +92,16 @@ fn link_set_file_differs(app: &Path, dir: &Path, bundle_fingerprint: &str) -> Op
 /// A prebuilt directory that does not verify (`ota_bundle_invalid`, with the directory and the reason), two prebuilt
 /// directories of one platform, a binary with no compiler, a failed build (its code and message), or another error of
 /// the import or the release (`ios_link_set_missing`, `ios_group_not_linked`, `plain_js_refused`, …).
-pub async fn release_at_start(app: &Path, data: &Path, native: &NativeServe, now: u64) -> anyhow::Result<Vec<StartUpdate>> {
+///
+/// `server_entries`: the manifest `server` entries of the app's packages, which the caller loaded already; the guard of
+/// each build uses them.
+pub async fn release_at_start(
+    app: &Path,
+    server_entries: &ferrobase_build::ServerEntries,
+    data: &Path,
+    native: &NativeServe,
+    now: u64,
+) -> anyhow::Result<Vec<StartUpdate>> {
     let channel = native.channel.clone().unwrap_or_else(Channel::production);
     let plain_js = if native.allow_plain_js { PlainJs::Allow } else { PlainJs::Refuse };
     let store = Store::open(data);
@@ -122,7 +131,6 @@ pub async fn release_at_start(app: &Path, data: &Path, native: &NativeServe, now
         }
     }
     if !to_build.is_empty() {
-        let server_entries = crate::backend::server_entries_at(app).await?;
         let compiler = hermesc::install(data)
             .context("cannot install the embedded Hermes compiler")?
             .ok_or_else(|| anyhow::anyhow!("{NO_COMPILER}"))?;
