@@ -482,6 +482,12 @@ const ENTRIES: &[(&str, Bound)] = &[
     ("database::Database::cron_rows", Bound::Unruled("reads the cron table of the server only: no row of a collection")),
     ("database::Database::cron_sync", Bound::Unruled("writes the cron table of the server only: no row of a collection")),
     ("database::Database::cron_fire", Bound::Unruled("writes the cron table and one job row of the server: no row of a collection")),
+    (
+        "packages::rows_on",
+        Bound::Unruled("reads the table of the installed packages only on the connection that it is given: no row of a collection"),
+    ),
+    ("database::Database::package_rows", Bound::Unruled("reads the table of the installed packages only: no row of a collection")),
+    ("database::Database::record_packages", Bound::Unruled("writes the table of the installed packages only: no row of a collection")),
     ("database::Database::code_issue", Bound::Unruled("writes the one-time code table of the server only: no row of a collection")),
     ("database::Database::code_redeem", Bound::Unruled("writes the one-time code table of the server only: no row of a collection")),
     // Part 1d (the merge of 2026-12-11): the search reads take the user, as the other reads of a client do.

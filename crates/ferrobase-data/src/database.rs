@@ -3264,6 +3264,7 @@ fn open_writer_connection(dir: &Path, scope: &ScopeFlag) -> Result<Connection, O
     conn.execute_batch(crate::kv::KV_DDL).map_err(|source| OpenError::Setup { path: path.clone(), source })?;
     conn.execute_batch(crate::route_codes::ROUTE_CODES_DDL).map_err(|source| OpenError::Setup { path: path.clone(), source })?;
     conn.execute_batch(crate::cron::CRON_DDL).map_err(|source| OpenError::Setup { path: path.clone(), source })?;
+    conn.execute_batch(crate::packages::PACKAGES_DDL).map_err(|source| OpenError::Setup { path: path.clone(), source })?;
     conn.execute_batch(crate::files::FILES_DDL).map_err(|source| OpenError::Setup { path: path.clone(), source })?;
     conn.execute_batch(crate::search::WRITER_PRAGMAS).map_err(|source| OpenError::Setup { path: path.clone(), source })?;
     conn.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true).map_err(|source| OpenError::Setup { path: path.clone(), source })?;
@@ -5046,6 +5047,27 @@ impl Database {
         let command = WriterCommand::Files { op, span: crate::TraceContext::capture(), reply };
         self.writer.send(command).map_err(|_| DbError::from(&writer_gone()))?;
         answer.recv().map_err(|_| DbError::from(&writer_gone()))?
+    }
+
+    /// The rows of `_packages`, by name.
+    ///
+    /// # Errors
+    /// `QueryError` of SQLite.
+    pub fn package_rows(&self) -> Result<Vec<crate::PackageRow>, QueryError> {
+        self.with_reader(|conn| crate::packages::rows_on(conn).map_err(storage))
+    }
+
+    /// Writes the base set `rows` (each with `installed_at` and `updated_at` ignored: the writer's time is used) in one
+    /// small write transaction: a new name is inserted; a row whose `version`, `manifest`, `schema` or `source` differs is
+    /// updated with `updated_at`; an equal row is not written. A stored row whose name is not in `rows` is left (the
+    /// caller refused the start before, ruling 19). Gives the names that it inserted or updated.
+    ///
+    /// # Errors
+    /// `WriteError` of the writer.
+    pub fn record_packages(&self, rows: Vec<crate::PackageRow>) -> Result<Vec<String>, WriteError> {
+        let now_ms = self.clock.now_ms();
+        let (_, changed) = self.system_write(Vec::new(), move |tx| crate::packages::record_on(tx, &rows, now_ms).map_err(write_storage))?;
+        Ok(changed)
     }
 
     fn cron_command(&self, op: crate::cron::CronOp) -> Result<crate::cron::CronAnswer, DbError> {

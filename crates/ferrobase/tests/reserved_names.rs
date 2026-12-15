@@ -82,6 +82,7 @@ const NAMED_CORE_TABLES: &[&str] = &[
     "_oauth_identities",
     "_oauth_providers",
     "_otp",
+    "_packages",
     "_pending",
     "_push_devices",
     "_recovery_codes",

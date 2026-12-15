@@ -166,6 +166,36 @@ fn a_raw_write_fires_no_hook() {
     });
 }
 
+/// P4: server code cannot read or change `_packages`, which holds the manifests and the grants of the installed set.
+#[test]
+fn raw_sql_cannot_read_packages() {
+    RUNTIME.block_on(async {
+        let (server, pool) = seeded().await;
+        let rows = vec![ferrobase_data::PackageRow {
+            name: "notes".to_string(),
+            kind: "js".to_string(),
+            origin: "app".to_string(),
+            version: "1.0.0".to_string(),
+            source: r#"{"local":"packages/notes"}"#.to_string(),
+            manifest: "{}".to_string(),
+            schema: None,
+            grants: "{}".to_string(),
+            installed_at: 0,
+            updated_at: 0,
+        }];
+        assert_eq!(server.database.record_packages(rows).unwrap(), ["notes"]);
+        let before = dump(&server);
+        assert!(before.iter().any(|line| line.starts_with("_packages: ")), "the dump holds the row of _packages: {before:#?}");
+        let result = run(&pool, "packages_probe", &json!({})).await;
+        for statement in ["read", "count", "insert", "update", "delete"] {
+            assert_eq!(result[statement], "forbidden_sql", "{statement}: {result}");
+        }
+        // The twin: a statement with no private table runs.
+        assert_eq!(result["twin"], "ok", "{result}");
+        assert_eq!(dump(&server), before);
+    });
+}
+
 #[test]
 fn db_sql_with_a_string_throws_and_db_as_user_has_no_sql() {
     RUNTIME.block_on(async {

@@ -323,6 +323,11 @@ enum Command {
         #[command(subcommand)]
         command: MigrateCommand,
     },
+    /// List the installed packages of a data directory, and check the packages of an app.
+    Package {
+        #[command(subcommand)]
+        command: PackageCommand,
+    },
     /// Write the generated type files of the server code: server/ferrobase-env.d.ts (the schemas for the
     /// declarations of `ferrobase:server`) and server/ferrobase-fields.ts (the field references of each
     /// collection). Run it after a change of a schema.ts.
@@ -964,6 +969,28 @@ enum MigrateCommand {
 }
 
 #[derive(Subcommand)]
+enum PackageCommand {
+    /// Print the installed packages that the database holds: name, kind, origin, version and source. Reads the database
+    /// beside a running server. Exit 1 when the data directory has no database.
+    List {
+        #[arg(long)]
+        data: PathBuf,
+        /// Print one JSON document: `{"packages": [{name, kind, origin, version, source, grants}]}`.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Load the packages of an app with no database: each manifest, the check of the set and the order of the
+    /// dependencies. Exit 0: the order. Exit 1: each failure, with its code.
+    Check {
+        #[arg(long)]
+        app: PathBuf,
+        /// Print one JSON document: `{"status": "ok", "order": [...]}` or `{"status": "error", "failures": [{code, package, message}]}`.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
 enum SchemaCommand {
     /// Print the compiled schema of a package, or of core with --core.
     Print {
@@ -989,6 +1016,9 @@ impl Command {
                 | MigrateCommand::Check { json, .. }
                 | MigrateCommand::Status { json, .. }
                 | MigrateCommand::Down { json, .. } => *json,
+            },
+            Command::Package { command } => match command {
+                PackageCommand::List { json, .. } | PackageCommand::Check { json, .. } => *json,
             },
             Command::Data { command: DataCommand::NewId { json, .. } | DataCommand::Reindex { json, .. } } => *json,
             Command::Dev { command: Some(DevCommand::Device { json, .. } | DevCommand::Trust { json, .. }), .. } => *json,
@@ -1036,6 +1066,7 @@ impl Command {
             Command::Dev { command: Some(_), .. } => "warn",
             Command::Build { .. } | Command::BuildNative { .. } | Command::Serve { .. } | Command::Dev { .. } => "info,rolldown=warn",
             Command::Migrate { .. }
+            | Command::Package { .. }
             | Command::Schema { .. }
             | Command::Data { .. }
             | Command::Fingerprint { .. }
@@ -1592,6 +1623,10 @@ async fn run(
             MigrateCommand::Check { app, package, json } => migrate::check(&app, package.as_deref(), json).await,
             MigrateCommand::Status { app, data, json } => migrate::status(&app, &data, json).await,
             MigrateCommand::Down { app, data, package, to, json } => migrate::down(&app, &data, &package, &to, json).await,
+        },
+        Command::Package { command } => match command {
+            PackageCommand::List { data, json } => ferrobase::package_command::list(&data, json),
+            PackageCommand::Check { app, json } => ferrobase::package_command::check(&app, json).await,
         },
         Command::Data { command: DataCommand::NewId { data, json } } => ferrobase::data_command::new_id(&data, json),
         Command::Data { command: DataCommand::Reindex { app, data, collection, check, json } } => {

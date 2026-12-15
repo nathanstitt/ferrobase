@@ -32,6 +32,7 @@ pub mod memory;
 pub mod migrate;
 pub mod ota;
 pub mod ota_command;
+pub mod package_command;
 pub mod push_command;
 pub mod push_http;
 pub mod push_service;
