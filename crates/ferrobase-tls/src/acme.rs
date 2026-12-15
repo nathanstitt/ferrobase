@@ -163,12 +163,12 @@ async fn account(config: &AcmeConfig, client: &Arc<OwnedClient>, store: &Arc<dyn
     new_account(config, client, store).await
 }
 
-/// True when the service says that the account of the request is not usable: it does not exist (a reset of the service)
-/// or the request is not authorized for it (RFC 8555, section 7.3.6: a deactivated account). The order is then tried once
-/// more with a new account.
+/// True when the service says that the account does not exist (a reset of the service). The order is then tried once more
+/// with a new account. A generic `unauthorized` is not read this way: it has other causes, and a new account for each one
+/// would use the account rate limit of the service.
 fn account_refused(error: &Error) -> bool {
     let Error::Api(problem) = error else { return false };
-    problem.r#type.as_deref().is_some_and(|kind| kind.ends_with(":accountDoesNotExist") || kind.ends_with(":unauthorized"))
+    problem.r#type.as_deref().is_some_and(|kind| kind.ends_with(":accountDoesNotExist"))
 }
 
 /// A new account for the directory. It is stored at once; the store replaces an account of the directory that it has (the

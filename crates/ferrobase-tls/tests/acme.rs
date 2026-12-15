@@ -295,6 +295,24 @@ async fn o1_an_account_that_the_service_forgot_is_made_again() {
     assert_eq!(fixture.server.accounts(), 2);
 }
 
+/// A generic `unauthorized` on a new order is not a lost account: the order fails as before, with no new account and the
+/// stored account unchanged. The twin (`accountDoesNotExist`, above) makes a new one.
+#[tokio::test]
+async fn o1_an_unauthorized_order_does_not_make_a_new_account() {
+    let fixture = Fixture::new(&["a.example"]).await;
+    let (address, _listener) = listen(&fixture.resolver).await;
+    fixture.server.route("a.example", Some(address), None);
+    let directory = fixture.server.directory_url();
+    fixture.issue("a.example", ChallengeKind::TlsAlpn01).await.expect("a row");
+    let old = fixture.store.account(&directory).expect("a read").expect("an account");
+
+    fixture.server.unauthorize_next_orders(1);
+    let error = fixture.issue("a.example", ChallengeKind::TlsAlpn01).await.expect_err("the order fails");
+    assert_eq!(error, TlsError::Acme("acme_problem"));
+    assert_eq!(fixture.server.accounts(), 1, "no new account");
+    assert_eq!(*fixture.store.account(&directory).expect("a read").expect("an account"), *old, "the stored account stays");
+}
+
 // ---- O2 ----
 
 #[tokio::test]

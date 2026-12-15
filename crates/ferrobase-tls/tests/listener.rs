@@ -394,6 +394,15 @@ async fn the_handshake_limit() {
     assert_eq!(get_path(&mut stream, "/peer").await.0, 200);
 }
 
+/// One peer address cannot fill the places of the handshake queue: its cap is below them, for TLS and for port 80.
+#[test]
+fn the_cap_of_a_peer_is_below_the_handshake_places() {
+    let serve = ListenerLimits::serve();
+    assert_eq!(serve.max_per_peer, 32);
+    assert!(serve.max_per_peer < serve.pending);
+    assert_eq!(ferrobase_tls::conn_cap::MAX_PER_PEER, serve.max_per_peer, "port 80 has the same cap");
+}
+
 /// A server like `serve`, with the cap counter of its listener.
 async fn serve_capped(resolver: CertResolver, max_open: usize, max_per_peer: usize) -> (Served, ferrobase_tls::conn_cap::ConnCap) {
     let tcp = bind_all(&[IpAddr::V4(Ipv4Addr::LOCALHOST)], 0, false).await.expect("bind");

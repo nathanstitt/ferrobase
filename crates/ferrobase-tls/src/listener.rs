@@ -188,7 +188,7 @@ impl TlsListener {
         let (sender, ready) = mpsc::channel(limits.pending.max(1));
         let addr = tcp.first().and_then(|listener| listener.local_addr().ok());
         let handshakes = Arc::new(AtomicUsize::new(0));
-        let cap = ConnCap::new(limits.max_open, limits.max_per_peer);
+        let cap = ConnCap::logged("tls", Arc::new(ferrobase_data::SystemClock), limits.max_open, limits.max_per_peer);
         #[cfg(feature = "test-support")]
         let probes = Probes { started: Arc::new(watch::channel(0).0), waiting: Arc::new(watch::channel(0).0) };
         for listener in tcp {

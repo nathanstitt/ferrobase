@@ -125,15 +125,21 @@ where
     Box::pin(axum::serve(listener, router.into_make_service_with_connect_info::<SocketAddr>()).into_future())
 }
 
+/// The time with no progress on a public connection: no byte of an answer that the peer takes, no byte of a request body
+/// that comes.
+pub const PROGRESS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// Serves `router` on a public listener (TLS or port 80): as [`serving`], with a limit for each request head and for an
-/// idle keep-alive connection (`head`), which `axum::serve` cannot give. The loopback listener keeps [`serving`]: its
-/// peers are a reverse proxy that holds idle connections open and speaks for many clients from one address.
+/// idle keep-alive connection (`head`), and the progress limit of an answer and of a request body, which `axum::serve`
+/// cannot give. The loopback listener keeps [`serving`]: its peers are a reverse proxy that holds idle connections open
+/// and speaks for many clients from one address.
 pub fn serving_public<L>(listener: L, router: Router, head: std::time::Duration) -> Serving
 where
     L: Listener<Addr = SocketAddr>,
     L::Io: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
-    Box::pin(ferrobase_tls::public_serve::serve_public(listener, router, head))
+    let limits = ferrobase_tls::public_serve::Limits { head, progress: PROGRESS_TIMEOUT };
+    Box::pin(ferrobase_tls::public_serve::serve_public(listener, router, limits))
 }
 
 /// The listeners of TLS, and the service that `serve_until` ends at the stop.
@@ -155,7 +161,7 @@ impl TlsStarted {
         let head = listener.head_limit();
         let mut servers = vec![serving_public(listener, tls_router(app), head)];
         // One cap for the listeners of port 80 together, as the TLS listener has one for its addresses.
-        let cap = ConnCap::new(PORT_80_MAX_OPEN, MAX_PER_PEER);
+        let cap = ConnCap::logged("port80", Arc::new(ferrobase_data::SystemClock), PORT_80_MAX_OPEN, MAX_PER_PEER);
         for socket in http01.into_iter().flat_map(|(sockets, _)| sockets) {
             let router = http01_router(tls.challenges(), plain_http.clone(), settings.domains.clone(), tls_port);
             let capped = CappedListener::new(ferrobase_sync::server::listener(socket), cap.clone());

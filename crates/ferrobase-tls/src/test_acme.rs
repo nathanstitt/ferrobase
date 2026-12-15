@@ -192,6 +192,8 @@ struct State {
     orders: Vec<Order>,
     life: Duration,
     failures: HashMap<Step, u32>,
+    /// The next `newOrder` requests that get `403 unauthorized` (a problem of the account, not of the service).
+    unauthorized_orders: u32,
     holds: Vec<Arc<HoldShared>>,
     stay_processing: u32,
     misissue: bool,
@@ -367,6 +369,7 @@ impl AcmeServer {
                 orders: Vec::new(),
                 life: DEFAULT_LIFE,
                 failures: HashMap::new(),
+                unauthorized_orders: 0,
                 holds: Vec::new(),
                 stay_processing: 0,
                 misissue: false,
@@ -430,6 +433,11 @@ impl AcmeServer {
     /// and the order `invalid`).
     pub fn fail_next(&self, step: Step, times: u32) {
         *self.shared.state().failures.entry(step).or_default() += times;
+    }
+
+    /// The next `times` requests of `newOrder` get `403` with the problem `unauthorized`.
+    pub fn unauthorize_next_orders(&self, times: u32) {
+        self.shared.state().unauthorized_orders += times;
     }
 
     /// Each issued leaf, in order.
@@ -733,6 +741,13 @@ async fn post(shared: &Shared, path: &str, body: &[u8]) -> Response {
                 settle(shared, order, kind, Err("a test fault"));
             }
             return fault();
+        }
+    }
+    if matches!(endpoint, Endpoint::NewOrder) {
+        let mut state = shared.state();
+        if state.unauthorized_orders > 0 {
+            state.unauthorized_orders -= 1;
+            return problem(StatusCode::FORBIDDEN, "unauthorized", "a test fault");
         }
     }
     match endpoint {

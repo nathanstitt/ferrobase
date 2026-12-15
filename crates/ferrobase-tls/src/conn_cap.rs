@@ -9,14 +9,16 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll};
 
 use axum::serve::Listener;
+use ferrobase_data::{Clock, SystemClock};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 /// The most open connections of the TLS listener.
 pub const TLS_MAX_OPEN: usize = 4096;
 /// The most open connections of the listener of port 80.
 pub const PORT_80_MAX_OPEN: usize = 1024;
-/// The most open connections of one peer address, for each public listener.
-pub const MAX_PER_PEER: usize = 256;
+/// The most open connections of one peer address, for each public listener. It is below the 256 places of the handshake
+/// queue, so one address cannot fill them.
+pub const MAX_PER_PEER: usize = 32;
 
 /// The group of a peer: an IPv4 address, or the first 64 bits of an IPv6 address (a host with an IPv6 prefix has the /64
 /// to itself, so one address of it is no way round the cap).
@@ -36,13 +38,40 @@ fn group_of(peer: SocketAddr) -> Group {
     }
 }
 
+/// The time between two `warn` lines of one listener.
+const LINE_SPACING_MS: i64 = 60_000;
+
+/// Which cap refused a connection.
+#[derive(Debug, Clone, Copy)]
+enum Kind {
+    /// The cap of open connections of the listener.
+    Open = 0,
+    /// The cap of one peer address.
+    Peer = 1,
+}
+
+impl Kind {
+    fn name(self) -> &'static str {
+        match self {
+            Kind::Open => "open",
+            Kind::Peer => "peer",
+        }
+    }
+}
+
 #[derive(Default)]
 struct Counts {
     open: usize,
     groups: HashMap<Group, usize>,
+    /// The refusals since the last `warn` line, for each kind.
+    pending: [usize; 2],
+    last_line_ms: Option<i64>,
 }
 
 struct Inner {
+    listener: &'static str,
+    /// Spaces the `warn` lines.
+    clock: Arc<dyn Clock>,
     max_open: usize,
     max_per_peer: usize,
     counts: Mutex<Counts>,
@@ -56,10 +85,19 @@ pub struct ConnCap {
 }
 
 impl ConnCap {
-    /// A cap of `max_open` connections, and `max_per_peer` for each peer group.
+    /// A cap of `max_open` connections, and `max_per_peer` for each peer group. Its log lines name the listener `public`
+    /// and read the system clock.
     #[must_use]
     pub fn new(max_open: usize, max_per_peer: usize) -> ConnCap {
-        ConnCap { inner: Arc::new(Inner { max_open, max_per_peer, counts: Mutex::default(), refused: AtomicUsize::new(0) }) }
+        ConnCap::logged("public", Arc::new(SystemClock), max_open, max_per_peer)
+    }
+
+    /// As [`ConnCap::new`], with the listener name of the log lines and the clock that spaces them.
+    #[must_use]
+    pub fn logged(listener: &'static str, clock: Arc<dyn Clock>, max_open: usize, max_per_peer: usize) -> ConnCap {
+        ConnCap {
+            inner: Arc::new(Inner { listener, clock, max_open, max_per_peer, counts: Mutex::default(), refused: AtomicUsize::new(0) }),
+        }
     }
 
     /// A place for a connection from `peer`, held until the permit drops. `None` (counted) when the listener or the peer
@@ -69,14 +107,48 @@ impl ConnCap {
         let group = group_of(peer);
         let mut counts = self.inner.counts.lock().unwrap_or_else(PoisonError::into_inner);
         let in_group = counts.groups.get(&group).copied().unwrap_or(0);
-        if counts.open >= self.inner.max_open || in_group >= self.inner.max_per_peer {
+        let kind = if counts.open >= self.inner.max_open {
+            Some(Kind::Open)
+        } else if in_group >= self.inner.max_per_peer {
+            Some(Kind::Peer)
+        } else {
+            None
+        };
+        if let Some(kind) = kind {
+            let due = self.note_refusal(&mut counts, kind);
             drop(counts);
             self.inner.refused.fetch_add(1, Ordering::Relaxed);
+            // The address is at `debug` only: at `warn` it would reach Sentry and the log database for each flood.
+            tracing::debug!(event = "public_conn_refused", listener = self.inner.listener, kind = kind.name(), %peer, "a connection is over a cap");
+            if let Some(counted) = due {
+                for (kind, count) in counted.into_iter().filter(|(_, count)| *count > 0) {
+                    tracing::warn!(
+                        event = "public_conn_refused",
+                        listener = self.inner.listener,
+                        kind = kind.name(),
+                        count,
+                        "connections were refused over a cap since the last line"
+                    );
+                }
+            }
             return None;
         }
         counts.open += 1;
         counts.groups.insert(group, in_group + 1);
         Some(ConnPermit { inner: self.inner.clone(), group })
+    }
+
+    /// Adds one refusal of `kind` to the count since the last line. When the last line is a minute old (or there is none),
+    /// gives the counts of that line and starts a new count.
+    fn note_refusal(&self, counts: &mut Counts, kind: Kind) -> Option<[(Kind, usize); 2]> {
+        counts.pending[kind as usize] += 1;
+        let now = self.inner.clock.now_ms();
+        if counts.last_line_ms.is_some_and(|last| now.saturating_sub(last) < LINE_SPACING_MS) {
+            return None;
+        }
+        counts.last_line_ms = Some(now);
+        let taken = std::mem::take(&mut counts.pending);
+        Some([(Kind::Open, taken[Kind::Open as usize]), (Kind::Peer, taken[Kind::Peer as usize])])
     }
 
     /// The connections that were refused so far.
