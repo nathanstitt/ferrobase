@@ -295,7 +295,12 @@ async fn check_phc_cases() {
         ("argon2d", argon2_text(Algorithm::Argon2d, 19456, 2, 1)),
         ("m=1024", argon2_text(Algorithm::Argon2id, 1024, 2, 1)),
         ("t=1", argon2_text(Algorithm::Argon2id, 19456, 1, 1)),
-        ("m above the largest setting", argon2_text(Algorithm::Argon2id, 4_194_305, 2, 1)),
+        // A fixed text, not a hash made here: a hash with m = 4 GiB took minutes and swapped on the macOS runner.
+        // `check_phc` reads only the parameters of the text.
+        (
+            "m above the largest setting",
+            "$argon2id$v=19$m=4194305,t=2,p=1$c2l4dGVlbi1ieXRlLXNsdA$K0uXBvHTW5nuT1hQnzB09bJxfDIP1skTuPQ1g/VxCkM".to_string(),
+        ),
         ("no hash", "$argon2id$v=19$m=19456,t=2,p=1$c2l4dGVlbi1ieXRlLXNsdA".to_string()),
         ("short salt", "$argon2id$v=19$m=19456,t=2,p=1$c2FsdHNhbHQ$K0uXBvHTW5nuT1hQnzB09bJxfDIP1skTuPQ1g/VxCkM".to_string()),
         ("version 16", "$argon2id$v=16$m=19456,t=2,p=1$c2l4dGVlbi1ieXRlLXNsdA$K0uXBvHTW5nuT1hQnzB09bJxfDIP1skTuPQ1g/VxCkM".to_string()),
