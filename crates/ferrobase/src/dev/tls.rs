@@ -75,6 +75,8 @@ pub struct TlsListener {
     lists: Lists,
     /// The handshakes that started (TLS review, item 2: a test proves that an unlisted peer starts none).
     handshakes: Arc<AtomicUsize>,
+    /// [`HANDSHAKE_LIMIT`]; a test sets another, so it reads no wall time.
+    handshake_limit: Duration,
     ready: mpsc::Receiver<(TlsStream<TcpStream>, SocketAddr)>,
     sender: mpsc::Sender<(TlsStream<TcpStream>, SocketAddr)>,
 }
@@ -99,6 +101,7 @@ impl TlsListener {
             tcp: Some(tcp),
             lists,
             handshakes: Arc::default(),
+            handshake_limit: HANDSHAKE_LIMIT,
             ready,
             sender,
         }
@@ -111,7 +114,12 @@ impl axum::serve::Listener for TlsListener {
 
     async fn accept(&mut self) -> (Self::Io, Self::Addr) {
         if let Some(tcp) = self.tcp.take() {
-            let accepting = Accepting { acceptor: self.acceptor.clone(), lists: self.lists.clone(), handshakes: self.handshakes.clone() };
+            let accepting = Accepting {
+                acceptor: self.acceptor.clone(),
+                lists: self.lists.clone(),
+                handshakes: self.handshakes.clone(),
+                handshake_limit: self.handshake_limit,
+            };
             tokio::spawn(accept_loop(tcp, accepting, self.sender.clone()));
         }
         match self.ready.recv().await {
@@ -131,13 +139,14 @@ struct Accepting {
     acceptor: TlsAcceptor,
     lists: Lists,
     handshakes: Arc<AtomicUsize>,
+    handshake_limit: Duration,
 }
 
 /// Accepts TCP connections until the listener is dropped, and starts one task for each handshake. A place in the
 /// queue is taken before the accept, so the accept waits while the queue is full. A peer that `lists` does not admit
 /// is closed at once: it gets no handshake and keeps no place.
 async fn accept_loop(mut tcp: TcpListener, accepting: Accepting, sender: mpsc::Sender<(TlsStream<TcpStream>, SocketAddr)>) {
-    let Accepting { acceptor, lists, handshakes } = accepting;
+    let Accepting { acceptor, lists, handshakes, handshake_limit } = accepting;
     loop {
         let permit = tokio::select! {
             () = sender.closed() => return,
@@ -164,7 +173,7 @@ async fn accept_loop(mut tcp: TcpListener, accepting: Accepting, sender: mpsc::S
         let acceptor = acceptor.clone();
         handshakes.fetch_add(1, Ordering::Relaxed);
         tokio::spawn(async move {
-            match tokio::time::timeout(HANDSHAKE_LIMIT, acceptor.accept(stream)).await {
+            match tokio::time::timeout(handshake_limit, acceptor.accept(stream)).await {
                 Ok(Ok(tls)) => {
                     permit.send((tls, peer));
                 }
@@ -255,18 +264,15 @@ mod tests {
         drop(silent);
     }
 
-    /// TLS review, item 6: a connection that sends nothing is closed at [`HANDSHAKE_LIMIT`], on the clock of tokio
-    /// (paused: it moves only when every task waits). With no limit, the read waits until `HANG_GUARD` and fails. The
-    /// clock is paused only after the handshake task has started: a clock that is paused at the start jumps to
-    /// `HANG_GUARD` while the accept loop is still not running (a flake that depends on the load of the machine).
-    #[tokio::test]
-    async fn a_handshake_that_does_not_end_is_closed_at_the_limit() {
+    /// A silent connection to a listener with `limit` as its handshake limit, after the handshake task has started.
+    async fn silent_connection(limit: Duration) -> (TcpStream, tokio::task::JoinHandle<()>) {
         let (mut listener, port, _) = listener("127.0.0.1:0", None).await;
+        listener.handshake_limit = limit;
         let handshakes = listener.handshakes.clone();
         let server = tokio::spawn(async move {
             let _ = listener.accept().await;
         });
-        let mut silent = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let silent = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
         tokio::time::timeout(HANG_GUARD, async {
             while handshakes.load(Ordering::Relaxed) == 0 {
                 tokio::task::yield_now().await;
@@ -274,11 +280,28 @@ mod tests {
         })
         .await
         .expect("the handshake did not start");
-        tokio::time::pause();
-        let start = tokio::time::Instant::now();
-        let closed = tokio::time::timeout(HANG_GUARD, until_closed(&mut silent)).await;
+        (silent, server)
+    }
+
+    /// TLS review, item 6: a connection that sends nothing is closed when the handshake limit ends. A zero limit cuts
+    /// it; with a one-hour limit it stays open (on a paused clock that the test moves) until the clock passes the
+    /// hour. With no limit, the first read waits until `HANG_GUARD` and fails. No assertion reads wall time.
+    #[tokio::test]
+    async fn a_handshake_that_does_not_end_is_closed_at_the_limit() {
+        let (mut cut, server) = silent_connection(Duration::ZERO).await;
+        let closed = tokio::time::timeout(HANG_GUARD, until_closed(&mut cut)).await;
         assert!(closed.is_ok(), "the connection was not closed: the handshake has no limit");
-        assert!(start.elapsed() >= HANDSHAKE_LIMIT, "closed before the limit: {:?}", start.elapsed());
+        server.abort();
+
+        let hour = Duration::from_secs(3_600);
+        let (mut open, server) = silent_connection(hour).await;
+        tokio::time::pause();
+        tokio::time::advance(hour / 2).await;
+        let still_open = tokio::time::timeout(Duration::ZERO, until_closed(&mut open)).await;
+        assert!(still_open.is_err(), "the connection was closed before the limit");
+        tokio::time::advance(hour).await;
+        let closed = tokio::time::timeout(HANG_GUARD, until_closed(&mut open)).await;
+        assert!(closed.is_ok(), "the connection was not closed after the limit");
         server.abort();
     }
 }
