@@ -4,6 +4,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use ferrobase_data::PackageName;
+/// The peers of a package, as `ferrobase_data` defines them (4a-2 imports them from here or from there).
+pub use ferrobase_data::Peers;
 
 use crate::manifest::CompiledManifest;
 use crate::version::{PackageVersion, VersionRange};

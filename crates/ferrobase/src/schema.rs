@@ -6,12 +6,12 @@ use std::{
 };
 
 use anyhow::Context;
-use ferrobase_data::{PackageName, Schema};
+use ferrobase_data::{PackageName, Peers, Schema};
 
 use crate::app::{Package, base_set};
 
-/// The merged and validated schema of the app in `app`: the core schema (`users`) first, then each package's `packages/<package>/schema.ts` in package-name order. A package with no
-/// `schema.ts` has no collections.
+/// The merged and validated schema of the app in `app`: the core schema (`users`) first, then each package's `packages/<package>/schema.ts` in dependency order. A package with no
+/// `schema.ts` has no collections. A relation or an `exists` can name a collection of a required peer.
 ///
 /// The core rules have no manager roles here. This is the schema of the migration tools: the manager roles
 /// change only rules, and a rule does not change a table. `serve` loads the app with the roles of its settings.
@@ -54,12 +54,26 @@ pub(crate) async fn compiled_schemas_with_files(
             continue;
         }
         let compiled = evaluate(app, package, &file, read).await?;
-        let part = Schema::from_compiled(&package.name, &compiled).with_context(|| format!("the schema {file} is not valid"))?;
+        let part = Schema::from_compiled_with_peers(&package.name, &compiled, &peers_of(package)?)
+            .with_context(|| format!("the schema {file} is not valid"))?;
         schema.merge(part).with_context(|| format!("the schema {file} cannot be merged with the schemas before it"))?;
         texts.push((package.name.clone(), compiled));
     }
     schema.validate().context("the schema of the app is not valid")?;
     Ok((schema, texts))
+}
+
+/// The peers that the manifest of `package` names.
+///
+/// # Errors
+/// A peer name that is not a package name: the manifest check refuses it before, so this is a guard.
+fn peers_of(package: &Package) -> anyhow::Result<Peers> {
+    let parse =
+        |name: &str| PackageName::parse(name).with_context(|| format!("the peer \"{name}\" of {} is not a package name", package.name));
+    Ok(Peers {
+        required: package.manifest.required_peers().into_iter().map(parse).collect::<anyhow::Result<_>>()?,
+        optional: package.manifest.optional_peers.iter().map(|name| parse(name)).collect::<anyhow::Result<_>>()?,
+    })
 }
 
 /// Builds and evaluates one package's `schema.ts`; the result is the compiled schema's JSON text. `read` gets the

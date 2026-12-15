@@ -16,7 +16,8 @@ use std::{
 pub use ferrobase_data::test_id;
 use ferrobase_data::{
     Clock, CollectionName, Commit, Database, ExpandLimits, Expr, Extent, Group, HookTimer, MAX_SEARCH_OPS, Op, Options, OrderTerm,
-    PackageName, QueryError, Scalar, Schema, SearchSpec, ServerCode, SystemClock, User, Window, WindowEnd, WriteError, condition_from_str,
+    PackageName, Peers, QueryError, Scalar, Schema, SearchSpec, ServerCode, SystemClock, User, Window, WindowEnd, WriteError,
+    condition_from_str,
 };
 use ferrobase_js::{Bundle, Pool, PoolSettings};
 use ferrobase_migrate::{create_statements, run_statements};
@@ -220,7 +221,7 @@ pub struct TestServer {
 
 /// The settings of a test server's database, kept for `TestServer::restart`.
 struct Reopen {
-    schema_json: String,
+    parts: Vec<Part>,
     /// The hub's limits at the start: a restart keeps them (an aggregate interval of 0, for example).
     limits: Limits,
     clock: Arc<dyn Clock>,
@@ -1138,14 +1139,15 @@ pub async fn start_with_server_code(schema_json: &str, code: Arc<dyn ServerCode>
 /// When the pool does not start.
 pub async fn start_with_pool(schema_json: &str, bundle: &str, settings: PoolSettings) -> (TestServer, Arc<Pool>) {
     let bundle = Bundle { code: bundle.to_string(), map: None, build_id: "test-server".to_string() };
-    let schema = Arc::new(test_schema(schema_json));
+    let parts = single(schema_json);
+    let schema = Arc::new(test_schema(&parts));
     let pool = match tokio::task::spawn_blocking(move || Pool::start(bundle, schema, settings)).await.unwrap() {
         Ok(pool) => pool,
         Err(error) => panic!("the pool did not start: {error}"),
     };
     let retention = ferrobase_data::DEFAULT_WRITE_KEY_RETENTION;
     let server =
-        start_with_options(schema_json, Hub::new(), TEST_SCHEMA_VERSION, retention, Arc::new(SystemClock), None, Some((&pool, None))).await;
+        start_with_options(&parts, Hub::new(), TEST_SCHEMA_VERSION, retention, Arc::new(SystemClock), None, Some((&pool, None))).await;
     pool.attach(server.database.clone());
     server.hub.attach_server_code(pool.clone());
     (server.with_code(pool.clone()), pool)
@@ -1164,14 +1166,15 @@ pub async fn start_with_bundle(
     clock: Arc<dyn Clock>,
     timer: Arc<dyn HookTimer>,
 ) -> (TestServer, Arc<Pool>) {
-    let schema = Arc::new(test_schema(schema_json));
+    let parts = single(schema_json);
+    let schema = Arc::new(test_schema(&parts));
     let pool_timer = timer.clone();
     let pool = match tokio::task::spawn_blocking(move || Pool::start_with_timer(bundle, schema, settings, pool_timer)).await.unwrap() {
         Ok(pool) => pool,
         Err(error) => panic!("the pool did not start: {error}"),
     };
     let retention = ferrobase_data::DEFAULT_WRITE_KEY_RETENTION;
-    let server = start_with_options(schema_json, Hub::new(), TEST_SCHEMA_VERSION, retention, clock, None, Some((&pool, Some(timer)))).await;
+    let server = start_with_options(&parts, Hub::new(), TEST_SCHEMA_VERSION, retention, clock, None, Some((&pool, Some(timer)))).await;
     pool.attach(server.database.clone());
     server.hub.attach_server_code(pool.clone());
     (server.with_code(pool.clone()), pool)
@@ -1203,7 +1206,8 @@ pub async fn start_with_sub_queries(schema_json: &str, sub_queries: usize) -> Te
 /// Like `start`, with a hub of this configuration. The database keeps write keys for `config.write_key_retention`.
 pub async fn start_with_config(schema_json: &str, config: HubConfig) -> TestServer {
     let retention = config.write_key_retention;
-    start_with_options(schema_json, Hub::with_config(config), TEST_SCHEMA_VERSION, retention, Arc::new(SystemClock), None, None).await
+    start_with_options(&single(schema_json), Hub::with_config(config), TEST_SCHEMA_VERSION, retention, Arc::new(SystemClock), None, None)
+        .await
 }
 
 /// Like `start`, with a hub whose dirty aggregates run again `interval` after their last query
@@ -1224,18 +1228,43 @@ pub async fn start_with_back_relation_rows(schema_json: &str, cap: usize) -> Tes
 /// test of the trim. [`TestServer::restart`] opens the database again with the same settings.
 pub async fn start_with_clock(schema_json: &str, clock: TestClock, tombstone_retention: Duration) -> TestServer {
     let retention = ferrobase_data::DEFAULT_WRITE_KEY_RETENTION;
-    start_with_options(schema_json, Hub::new(), TEST_SCHEMA_VERSION, retention, Arc::new(clock), Some(tombstone_retention), None).await
+    start_with_options(&single(schema_json), Hub::new(), TEST_SCHEMA_VERSION, retention, Arc::new(clock), Some(tombstone_retention), None)
+        .await
 }
 
 async fn start_with_hub(schema_json: &str, hub: Arc<Hub>, schema_version: &str) -> TestServer {
     let retention = ferrobase_data::DEFAULT_WRITE_KEY_RETENTION;
-    start_with_options(schema_json, hub, schema_version, retention, Arc::new(SystemClock), None, None).await
+    start_with_options(&single(schema_json), hub, schema_version, retention, Arc::new(SystemClock), None, None).await
 }
 
-/// The server's schema: `schema_json` as the package `notes`, merged with the core schema.
-fn test_schema(schema_json: &str) -> Schema {
+/// Serves a new database of several packages: each of `schemas` is (package, compiled schema, peers), in the order
+/// of the dependencies. The collections of a package have the addresses `<package>/<collection>`; the tables are
+/// made for all of them, and the schema is validated.
+///
+/// # Panics
+///
+/// When a schema is not valid.
+pub async fn start_with_schemas(schemas: &[(&str, &str, Peers)]) -> TestServer {
+    let parts: Vec<Part> = schemas.iter().map(|(package, json, peers)| (package.to_string(), json.to_string(), peers.clone())).collect();
+    test_schema(&parts).validate().unwrap();
+    let retention = ferrobase_data::DEFAULT_WRITE_KEY_RETENTION;
+    start_with_options(&parts, Hub::new(), TEST_SCHEMA_VERSION, retention, Arc::new(SystemClock), None, None).await
+}
+
+/// A package of a test server: its name, its compiled schema and its peers.
+type Part = (String, String, Peers);
+
+/// The one package `notes` with `schema_json` and no peers.
+fn single(schema_json: &str) -> Vec<Part> {
+    vec![(PACKAGE.to_string(), schema_json.to_string(), Peers::default())]
+}
+
+/// The server's schema: the packages of `parts`, merged with the core schema.
+fn test_schema(parts: &[Part]) -> Schema {
     let mut schema = Schema::from_compiled(&PackageName::core(), CORE_SCHEMA).unwrap();
-    schema.merge(Schema::from_compiled(&PackageName::parse(PACKAGE).unwrap(), schema_json).unwrap()).unwrap();
+    for (package, json, peers) in parts {
+        schema.merge(Schema::from_compiled_with_peers(&PackageName::parse(package).unwrap(), json, peers).unwrap()).unwrap();
+    }
     schema
 }
 
@@ -1289,7 +1318,7 @@ fn on_commit(hub: &Hub, pool: Option<&Arc<Pool>>) -> Box<dyn Fn(Arc<Commit>) + S
 type Code<'a> = (&'a Arc<Pool>, Option<Arc<dyn HookTimer>>);
 
 async fn start_with_options(
-    schema_json: &str,
+    parts: &[Part],
     hub: Arc<Hub>,
     schema_version: &str,
     write_key_retention: Duration,
@@ -1314,7 +1343,7 @@ async fn start_with_options(
         Some(hook_timer) => Options { hook_timer, ..options },
         None => options,
     };
-    let schema = test_schema(schema_json);
+    let schema = test_schema(parts);
     let mut statements = Vec::new();
     for name in schema.collections.keys() {
         statements.extend(create_statements(&schema, &name.table()).unwrap());
@@ -1332,7 +1361,7 @@ async fn start_with_options(
     hub.attach(database.clone(), schema_version.to_string());
     let authenticator = authenticate(&hub, &database);
     let (port, serve, current) = listen(&hub).await;
-    let reopen = Some(Reopen { schema_json: schema_json.to_string(), limits: hub.limits.clone(), clock, tombstone_retention, code: None });
+    let reopen = Some(Reopen { parts: parts.to_vec(), limits: hub.limits.clone(), clock, tombstone_retention, code: None });
     TestServer { port, hub, database, authenticator, serve, current, reopen, _dir: dir }
 }
 
@@ -1387,7 +1416,7 @@ impl TestServer {
             durability: ferrobase_data::Durability::Off,
             ..Options::default()
         };
-        let database = Arc::new(Database::open(&self._dir.path().join("data"), test_schema(&reopen.schema_json), options).unwrap());
+        let database = Arc::new(Database::open(&self._dir.path().join("data"), test_schema(&reopen.parts), options).unwrap());
         hub.attach(database.clone(), schema_version);
         if let Some(code) = &reopen.code {
             hub.attach_server_code(code.clone());
@@ -1468,7 +1497,7 @@ impl TestServer {
         // The old pool: the hub and the kept code held it.
         reopen.code = None;
         stop_database(hub, database, serve, current, true).await;
-        let schema = Arc::new(test_schema(&reopen.schema_json));
+        let schema = Arc::new(test_schema(&reopen.parts));
         let pool_timer = timer.clone();
         let pool = match tokio::task::spawn_blocking(move || Pool::start_with_timer(bundle, schema, settings, pool_timer)).await.unwrap() {
             Ok(pool) => pool,
@@ -1483,7 +1512,7 @@ impl TestServer {
             durability: ferrobase_data::Durability::Off,
             ..Options::default()
         };
-        let database = Arc::new(Database::open(&dir.path().join("data"), test_schema(&reopen.schema_json), options).unwrap());
+        let database = Arc::new(Database::open(&dir.path().join("data"), test_schema(&reopen.parts), options).unwrap());
         hub.attach(database.clone(), schema_version.to_string());
         pool.attach(database.clone());
         hub.attach_server_code(pool.clone());
@@ -1512,7 +1541,7 @@ impl TestServer {
             durability: ferrobase_data::Durability::Off,
             ..Options::default()
         };
-        let database = Arc::new(Database::open(&data, test_schema(&reopen.schema_json), options).unwrap());
+        let database = Arc::new(Database::open(&data, test_schema(&reopen.parts), options).unwrap());
         hub.attach(database.clone(), schema_version.to_string());
         if let Some(code) = &reopen.code {
             hub.attach_server_code(code.clone());
