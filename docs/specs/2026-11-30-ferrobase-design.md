@@ -589,7 +589,7 @@ Each sub-project gets its own spec, plan, and build.
 | 6 | Heavy primitives (MIME, images, omnidoc port), and the Tantivy engine if necessary | 3 |
 | 7 | Admin API, CLI, MCP, and built-in docs | 1; grows with each sub-project |
 | 8 | Test server, Playwright fixture, dev TLS, native e2e | 4, 5 |
-| 9 | Shards: many orgs in one process. An org object holds all state of one org (data directory, database pool, settings, JS packages, runtime pools, caches, sync state, job queues, backup locks); the server chooses the org of each request by its host name. Org isolation is a security boundary, and tests prove it: no JS runtime serves two orgs, and no cache, static or lock is shared between orgs. No Rust code for each org | 1, 3, 4 |
+| 9 | Shards: many orgs in one process. An org object holds all state of one org (data directory, database pool, settings, JS packages, runtime pools, caches, sync state, job queues, backup locks); the server chooses the org of each request by its host name. Org isolation is a security boundary, and tests prove it: no JS runtime serves two orgs, and no cache, static or lock is shared between orgs. No Rust code for each org. Server JS of each org's own (its own server code, not only its own package set) is a goal if the design makes it feasible; it can come in a later part | 1, 3, 4 |
 
 Until sub-project 9 is built, new code adds no process-wide state (a `static`, a global cache, a process-wide lock): state belongs to the app object, so that it can move to the org object. Decided by the owner on 2026-12-15.
 
