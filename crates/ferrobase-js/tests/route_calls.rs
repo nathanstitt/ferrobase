@@ -519,7 +519,7 @@ fn a_plain_throw_is_500_with_a_fixed_message_and_the_full_error_in_the_log() {
     assert_eq!(failed.len(), 1, "{:?}", server.events.all());
     assert_eq!(failed[0].level, tracing::Level::ERROR);
     assert!(failed[0].field("error").unwrap().contains("secret detail boom"), "{:?}", failed[0]);
-    assert!(failed[0].field("stack").unwrap().contains("server/index.js"), "{:?}", failed[0]);
+    assert!(failed[0].field("stack").unwrap().contains("server/notes.js"), "{:?}", failed[0]);
     assert!(failed[0].span("ferrobase.route").is_some(), "the event is in the span of the call");
 }
 
@@ -852,7 +852,12 @@ fn a_swap_between_the_match_and_the_place_never_runs_another_route() {
     let request = server.request("GET", "/pub", None, None);
     server
         .pool
-        .swap(ferrobase_js::Bundle { code: format!("{PRELUDE}{private}\n{public}"), map: None, build_id: "b2".to_string() })
+        .swap(ferrobase_js::Bundle::single(
+            ferrobase_data::PackageName::parse("notes").unwrap(),
+            format!("{PRELUDE}{private}\n{public}"),
+            None,
+            "b2",
+        ))
         .unwrap();
     match server.route_request(request) {
         RouteResponse::Head { body, .. } => {
@@ -873,7 +878,12 @@ fn a_swap_after_the_match_does_not_end_the_idle_threads_of_a_matched_request() {
     let request = server.request("GET", "/pub", None, None);
     server
         .pool
-        .swap(ferrobase_js::Bundle { code: format!("{PRELUDE}{private}\n{public}"), map: None, build_id: "b2".to_string() })
+        .swap(ferrobase_js::Bundle::single(
+            ferrobase_data::PackageName::parse("notes").unwrap(),
+            format!("{PRELUDE}{private}\n{public}"),
+            None,
+            "b2",
+        ))
         .unwrap();
     let (status, _, body) = head(&server, server.route_request(request));
     assert_eq!((status, String::from_utf8_lossy(&body).as_ref()), (200, "public route"));
@@ -889,7 +899,12 @@ fn a_match_that_disagrees_with_its_generation_never_runs_the_route() {
     let mut request = server.request("GET", "/pub", None, None);
     server
         .pool
-        .swap(ferrobase_js::Bundle { code: format!("{PRELUDE}{private}\n{public}"), map: None, build_id: "b2".to_string() })
+        .swap(ferrobase_js::Bundle::single(
+            ferrobase_data::PackageName::parse("notes").unwrap(),
+            format!("{PRELUDE}{private}\n{public}"),
+            None,
+            "b2",
+        ))
         .unwrap();
     // The forged pairing: the entry of generation 0, run on the threads of generation 1.
     request.matched.generation = 1;

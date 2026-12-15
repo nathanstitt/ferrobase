@@ -169,6 +169,10 @@ pub enum CallEvent {
         text: String,
         /// The one buffer that `native.requestBytes` attached; `None` for `native.request`.
         bytes: Option<::bytes::Bytes>,
+        /// The package whose natives made the request: Rust sets it (the closure of the native holds it), the JS never says
+        /// it. `None` for a request of a global (the shared natives), which Rust serves for the package of the call. It is
+        /// carried and not yet read (plan 4a-2, Task 4 reads it).
+        package: Option<ferrobase_data::PackageName>,
     },
     /// The last event of the call.
     Ended(CallEnd),

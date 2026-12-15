@@ -359,13 +359,14 @@ fn a_load_of_a_call_runtime_that_throws_fails_only_its_call() {
     assert_eq!(thread.kept(), 0);
 }
 
-/// A map of `server/index.js` that maps the start of each of its first 3 lines to the same line of `server/load.ts` (a
+/// A map of `server/notes.js` that maps the start of each of its first 3 lines to the same line of `server/load.ts` (a
 /// map may not name a line that its bundle does not have: the bundles of these tests have 3 lines and a line feed).
 const LINE_MAP: &str = r#"{"version":3,"sources":["server/load.ts"],"names":[],"mappings":"AAAA;AACA;AACA"}"#;
 
 /// Starts a runtime thread of `kind` for `code` with the source map `LINE_MAP`.
 fn start_mapped(code: &str, kind: RuntimeKind, timer: Arc<TestTimer>) -> ferrobase_js::RuntimeThread {
-    let bundle = ferrobase_js::Bundle { code: code.to_string(), map: Some(LINE_MAP.to_string()), build_id: "engine-test".to_string() };
+    let bundle =
+        ferrobase_js::Bundle::single(ferrobase_data::PackageName::parse("notes").unwrap(), code, Some(LINE_MAP.to_string()), "engine-test");
     match ferrobase_js::RuntimeThread::start_kind(&bundle, &ferrobase_js::RuntimeSettings::default(), kind, timer) {
         Ok((thread, _)) => thread,
         Err(error) => panic!("the runtime thread did not start: {error}"),
@@ -378,7 +379,7 @@ fn mapped_stack_of(events: &support::Events, name: &str, line: usize) {
     assert_eq!(named.len(), 1, "{named:?}");
     let stack = named[0].field("stack").unwrap_or_else(|| panic!("{name} has no field stack: {:?}", named[0]));
     assert!(stack.contains(&format!("server/load.ts:{line}:")), "{stack}");
-    assert!(!stack.contains("server/index.js"), "{stack}");
+    assert!(!stack.contains("server/notes.js"), "{stack}");
 }
 
 /// Task 5 follow-up (a ruling): the engine's `call_load_failed` event carries the stack of the throw, mapped through

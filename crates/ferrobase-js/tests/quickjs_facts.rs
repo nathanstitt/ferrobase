@@ -313,14 +313,19 @@ fn an_es_module_loads_in_a_second_context_with_its_own_module_state() {
     });
 }
 
-/// The JS half of the product's module `ferrobase:server`.
+/// The JS half of the product: the module `ferrobase:runtime`.
 const SERVER_MODULE: &str = include_str!("../src/server_module.js");
 
-/// Sets the global `__ferrobaseNative` that `ferrobase:server` takes at its load: `register` pushes the collection
-/// of each registration to `table` and returns its index; `log`, `randomBytes` and `setEntry` (the entry function of
-/// the calls, which the module gives at its load) do nothing.
+/// The fixed text of each instance of `ferrobase:server`.
+const INSTANCE_MODULE: &str = include_str!("../src/instance.js");
+
+/// Sets the globals that the product's modules take at their load: `__ferrobasePackage` (the natives of one package, which
+/// the instance of `ferrobase:server` takes), where `register` pushes the collection of each registration to `table` and
+/// returns its index, and `request`, `requestBytes` and `log` do nothing; and `__ferrobaseNative` (the shared natives, which
+/// `ferrobase:runtime` takes), where `log`, `randomBytes` and `setEntry` (the entry function of the calls, which the module
+/// gives at its load) do nothing.
 fn set_server_natives(ctx: &Ctx<'_>, table: &Rc<RefCell<Vec<String>>>) {
-    let natives = Object::new(ctx.clone()).unwrap();
+    let package = Object::new(ctx.clone()).unwrap();
     let table = table.clone();
     let register = Function::new(ctx.clone(), move |record: Object<'_>| {
         let mut table = table.borrow_mut();
@@ -328,7 +333,12 @@ fn set_server_natives(ctx: &Ctx<'_>, table: &Rc<RefCell<Vec<String>>>) {
         rquickjs::Result::Ok(i32::try_from(table.len() - 1).unwrap())
     })
     .unwrap();
-    natives.set("register", register).unwrap();
+    package.set("register", register).unwrap();
+    package.set("log", Function::new(ctx.clone(), || {}).unwrap()).unwrap();
+    package.set("request", Function::new(ctx.clone(), || {}).unwrap()).unwrap();
+    package.set("requestBytes", Function::new(ctx.clone(), || {}).unwrap()).unwrap();
+    ctx.globals().set("__ferrobasePackage", package).unwrap();
+    let natives = Object::new(ctx.clone()).unwrap();
     natives.set("log", Function::new(ctx.clone(), || {}).unwrap()).unwrap();
     natives.set("randomBytes", Function::new(ctx.clone(), |length: usize| vec![0_u8; length]).unwrap()).unwrap();
     natives.set("setEntry", Function::new(ctx.clone(), |_entry: Function<'_>| {}).unwrap()).unwrap();
@@ -355,11 +365,13 @@ async fn load_server_module(context: &AsyncContext, table: &Rc<RefCell<Vec<Strin
     context
         .with(|ctx| {
             set_server_natives(&ctx, table);
-            let (_, module) = Module::declare(ctx.clone(), "ferrobase:server", SERVER_MODULE).and_then(Module::eval).unwrap();
+            let (_, module) = Module::declare(ctx.clone(), "ferrobase:runtime", SERVER_MODULE).and_then(Module::eval).unwrap();
             if module.finish::<()>().is_err() {
                 let (name, message, _) = caught(&ctx);
                 return Err((name, message));
             }
+            let (_, instance) = Module::declare(ctx.clone(), "ferrobase:server", INSTANCE_MODULE).and_then(Module::eval).unwrap();
+            instance.finish::<()>().unwrap();
             let (_, loaded) = Module::declare(ctx.clone(), "server/index.js", ENTRY).and_then(Module::eval).unwrap();
             loaded.finish::<()>().unwrap();
             Ok(())
@@ -1365,5 +1377,94 @@ fn a_stack_frame_of_a_module_has_its_name_line_and_column() {
         // (column 5).
         let columns: Vec<u32> = positions.iter().map(|(_, _, column)| *column).collect();
         assert_eq!(columns[..3], [15, 5, 5], "{stack}");
+    });
+}
+
+/// A resolver of the facts: it records each `(base, name)` that it sees and refuses `forbidden`.
+struct Recording(Arc<Mutex<Vec<(String, String)>>>);
+
+impl rquickjs::loader::Resolver for Recording {
+    fn resolve<'js>(
+        &mut self,
+        _ctx: &Ctx<'js>,
+        base: &str,
+        name: &str,
+        _attributes: Option<rquickjs::loader::ImportAttributes<'js>>,
+    ) -> rquickjs::Result<String> {
+        self.0.lock().unwrap().push((base.to_string(), name.to_string()));
+        if name == "forbidden" {
+            return Err(rquickjs::Error::new_resolving_message(base, name, "import_refused: forbidden"));
+        }
+        Ok(name.to_string())
+    }
+}
+
+/// A loader that refuses each name: the modules of the facts are declared before the first evaluation.
+struct Refusing;
+
+impl rquickjs::loader::Loader for Refusing {
+    fn load<'js>(
+        &mut self,
+        _ctx: &Ctx<'js>,
+        name: &str,
+        _attributes: Option<rquickjs::loader::ImportAttributes<'js>>,
+    ) -> rquickjs::Result<Module<'js, rquickjs::module::Declared>> {
+        Err(rquickjs::Error::new_loading_message(name, "nothing loads by name"))
+    }
+}
+
+/// B8, Q1 (plan 4a-2): `AsyncRuntime::set_loader(resolver, loader)` with `rquickjs::loader::{Resolver, Loader}` (feature
+/// `loader`). The resolver sees `(base, name)` of each static import at the `Module::declare` of the importer (not at its
+/// evaluation), and of each `import()` when it runs; the loader is asked only for a name that no declared module has, so a
+/// module is declared after the modules that it imports; an `Err` of the resolver fails the declare or the `import()`,
+/// and the message of the error is the message of the failure.
+#[test]
+fn a_resolver_sees_each_import() {
+    on_one_thread(async {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let runtime = AsyncRuntime::new().unwrap();
+        runtime.set_loader(Recording(seen.clone()), Refusing).await;
+        let context = AsyncContext::full(&runtime).await.unwrap();
+        let pair = |seen: &Arc<Mutex<Vec<(String, String)>>>| seen.lock().unwrap().clone();
+        let (value, after_declare, loaded, after_dynamic, refused, (forbidden_static, unloaded)) = context
+            .async_with(async |ctx| {
+                Module::declare(ctx.clone(), "b", "export const value = 'b'").unwrap();
+                let a = Module::declare(ctx.clone(), "a", "import { value } from 'b'; export const seen = value").unwrap();
+                // The static imports are resolved at the declare, so the record has the import before the evaluation.
+                let after_declare = pair(&seen);
+                let (a, promise) = a.eval().unwrap();
+                promise.finish::<()>().unwrap();
+                let value: String = a.get("seen").unwrap();
+                let dynamic = Module::declare(
+                    ctx.clone(),
+                    "dynamic",
+                    "export const loaded = import('b').then((namespace) => namespace.value)
+                     export const refused = import('forbidden').then(() => 'passed', (error) => error.message)",
+                )
+                .unwrap();
+                let (dynamic, promise) = dynamic.eval().unwrap();
+                promise.finish::<()>().unwrap();
+                let loaded = dynamic.get::<_, Promise>("loaded").unwrap().into_future::<String>().await.unwrap();
+                let refused = dynamic.get::<_, Promise>("refused").unwrap().into_future::<String>().await.unwrap();
+                let after_dynamic = pair(&seen);
+                // A static import of the refused name fails at the declare of the importer, with the message of the resolver.
+                let declared = Module::declare(ctx.clone(), "c", "import 'forbidden'");
+                let forbidden_static =
+                    declared.is_err() && caught(&ctx).1.is_some_and(|message| message.contains("import_refused: forbidden"));
+                // A name that no declared module has goes to the loader, which refuses it, at the declare.
+                let declared = Module::declare(ctx.clone(), "d", "import 'missing'");
+                let unloaded = declared.is_err() && caught(&ctx).1.is_some_and(|message| message.contains("nothing loads by name"));
+                (value, after_declare, loaded, after_dynamic, refused, (forbidden_static, unloaded))
+            })
+            .await
+            .unwrap();
+        assert_eq!(value, "b");
+        assert_eq!(after_declare, [("a".to_string(), "b".to_string())]);
+        assert!(unloaded);
+        assert_eq!(loaded, "b");
+        assert!(after_dynamic.contains(&("dynamic".to_string(), "b".to_string())), "{after_dynamic:?}");
+        assert!(after_dynamic.contains(&("dynamic".to_string(), "forbidden".to_string())), "{after_dynamic:?}");
+        assert!(refused.contains("import_refused: forbidden"), "{refused}");
+        assert!(forbidden_static);
     });
 }

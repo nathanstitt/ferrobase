@@ -126,7 +126,7 @@ pub fn copy_dir(from: &Path, to: &Path) {
 /// The server module of `app` as the pool loads it: the code and its source map.
 pub async fn built_bundle(app: &Path) -> Bundle {
     let module = ferrobase_build::build_server_module(app).await.unwrap_or_else(|error| panic!("{error}"));
-    Bundle { code: module.code, map: Some(module.map), build_id: "built".to_string() }
+    Bundle::single(ferrobase_data::PackageName::parse("notes").unwrap(), module.code, Some(module.map), "built")
 }
 
 /// The compiled schema of the package `notes` of `app`, as JSON text.

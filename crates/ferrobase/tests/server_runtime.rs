@@ -42,12 +42,12 @@ fn copy_tree(from: &Path, to: &Path) {
 
 async fn built(app: &Path) -> Bundle {
     let module = ferrobase_build::build_server_module(app).await.unwrap();
-    Bundle { code: module.code, map: Some(module.map), build_id: "built".to_string() }
+    Bundle::single(ferrobase_data::PackageName::parse("notes").unwrap(), module.code, Some(module.map), "built")
 }
 
-/// The line of `code` that a position `server/index.js:<line>:<column>` names.
+/// The line of `code` that a position `server/notes.js:<line>:<column>` names.
 fn line_at<'a>(code: &'a str, position: &str) -> &'a str {
-    let place = position.strip_prefix("server/index.js:").unwrap_or_else(|| panic!("{position}"));
+    let place = position.strip_prefix("server/notes.js:").unwrap_or_else(|| panic!("{position}"));
     let line: usize = place.split(':').next().unwrap().parse().unwrap();
     code.lines().nth(line - 1).unwrap()
 }
@@ -92,7 +92,8 @@ async fn a_built_typescript_bundle_loads_and_gives_its_table() {
     // Each position is a line of the bundle (plan 2 maps it to the TypeScript file), and that line holds the call.
     let calls = ["hooks.before", "hooks.after", "jobs.define"];
     for (registration, call) in table.all.iter().zip(calls) {
-        assert!(line_at(&bundle.code, &registration.position).contains(call), "{}: {}\n{}", registration.position, call, bundle.code);
+        let code = &bundle.modules[0].code;
+        assert!(line_at(code, &registration.position).contains(call), "{}: {}\n{}", registration.position, call, code);
     }
 }
 
@@ -116,7 +117,8 @@ async fn a_registration_in_a_helper_module_has_the_position_of_its_call_whatever
     let bundle = built(app.path()).await;
     let (_runtime, raw) = RuntimeThread::start(&bundle, &RuntimeSettings::default()).unwrap();
     assert_eq!(raw.len(), 1);
-    assert!(line_at(&bundle.code, &raw[0].position).contains("hooks.before"), "{}\n{}", raw[0].position, bundle.code);
+    let code = &bundle.modules[0].code;
+    assert!(line_at(code, &raw[0].position).contains("hooks.before"), "{}\n{}", raw[0].position, code);
 }
 
 #[tokio::test]
@@ -128,7 +130,8 @@ async fn a_built_bundle_with_npm_modules_loads() {
     let (_runtime, raw) = RuntimeThread::start(&bundle, &RuntimeSettings::default()).unwrap();
     let table = Registrations::check(raw, &schema()).unwrap();
     assert_eq!(table.all.len(), 1);
-    assert!(line_at(&bundle.code, &table.all[0].position).contains("hooks.before"), "{}", bundle.code);
+    let code = &bundle.modules[0].code;
+    assert!(line_at(code, &table.all[0].position).contains("hooks.before"), "{}", code);
 }
 
 #[tokio::test]
@@ -142,9 +145,11 @@ async fn a_built_bundle_that_throws_at_load_names_its_line_in_the_bundle() {
     );
     let bundle = built(app.path()).await;
     let Err(error) = RuntimeThread::start(&bundle, &RuntimeSettings::default()) else { panic!("the load must fail") };
-    let LoadError::Bundle(message) = &error else { panic!("{error:?}") };
-    let frame = message.lines().find(|line| line.contains("server/index.js:")).unwrap_or_else(|| panic!("{message}"));
-    let position = &frame[frame.find("server/index.js:").unwrap()..].trim_end_matches(')');
-    assert!(line_at(&bundle.code, position).contains("the config is missing"), "{message}\n{}", bundle.code);
+    let LoadError::Package { error: inner, .. } = &error else { panic!("{error:?}") };
+    let LoadError::Bundle(message) = inner.as_ref() else { panic!("{error:?}") };
+    let frame = message.lines().find(|line| line.contains("server/notes.js:")).unwrap_or_else(|| panic!("{message}"));
+    let position = &frame[frame.find("server/notes.js:").unwrap()..].trim_end_matches(')');
+    let code = &bundle.modules[0].code;
+    assert!(line_at(code, position).contains("the config is missing"), "{message}\n{}", code);
     assert!(!message.contains(app.path().to_str().unwrap()), "{message}");
 }

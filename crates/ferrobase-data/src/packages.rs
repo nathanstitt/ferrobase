@@ -3,7 +3,61 @@
 //! The rows are in the table `_packages` of the main database. The name starts with `_`, so the change capture ignores the
 //! table, raw SQL of server code cannot read or write it, and no client collection names it. The binary writes one row
 //! for each package of its base set at each start. The statements are constants with bound values.
+use std::collections::BTreeMap;
+
 use rusqlite::{Connection, OptionalExtension, params};
+
+use crate::names::PackageName;
+use crate::schema::Peers;
+
+/// The installed packages and what each can address (spec 7.2, ruling 6 of plan 4a-2).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PackageAccess {
+    packages: BTreeMap<PackageName, Peers>,
+}
+
+impl PackageAccess {
+    /// The set `packages`.
+    #[must_use]
+    pub fn new(packages: BTreeMap<PackageName, Peers>) -> PackageAccess {
+        PackageAccess { packages }
+    }
+
+    /// One package with no peers.
+    #[must_use]
+    pub fn single(package: PackageName) -> PackageAccess {
+        PackageAccess { packages: BTreeMap::from([(package, Peers::default())]) }
+    }
+
+    /// True when code of `from` may name a collection of `owner` (`None`: a core collection): core, `from` itself, a
+    /// required peer of `from`, or an optional peer of `from` that is installed.
+    #[must_use]
+    pub fn can_address(&self, from: &PackageName, owner: Option<&PackageName>) -> bool {
+        let Some(owner) = owner else { return true };
+        if owner == from {
+            return true;
+        }
+        let Some(peers) = self.packages.get(from) else { return false };
+        peers.required.contains(owner) || (peers.optional.contains(owner) && self.packages.contains_key(owner))
+    }
+
+    /// True when `name` is an installed package.
+    #[must_use]
+    pub fn is_installed(&self, name: &str) -> bool {
+        self.packages.keys().any(|installed| installed.as_str() == name)
+    }
+
+    /// The peers of `package`.
+    #[must_use]
+    pub fn peers(&self, package: &PackageName) -> Option<&Peers> {
+        self.packages.get(package)
+    }
+
+    /// The installed packages, by name.
+    pub fn installed(&self) -> impl Iterator<Item = &PackageName> {
+        self.packages.keys()
+    }
+}
 
 /// The table of the installed set. **[hard]**
 pub(crate) const PACKAGES_DDL: &str = "CREATE TABLE IF NOT EXISTS _packages (
@@ -114,4 +168,55 @@ pub(crate) fn record_on(conn: &Connection, rows: &[PackageRow], now_ms: i64) -> 
         }
     }
     Ok(changed)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use super::PackageAccess;
+    use crate::names::PackageName;
+    use crate::schema::Peers;
+
+    fn name(text: &str) -> PackageName {
+        PackageName::parse(text).unwrap()
+    }
+
+    /// `crm` requires `base`, and optionally uses `extra`; `notes` has no peers; `extra` is installed or not.
+    fn access(extra_installed: bool) -> PackageAccess {
+        let crm = Peers { required: BTreeSet::from([name("base")]), optional: BTreeSet::from([name("extra")]) };
+        let mut packages = BTreeMap::from([(name("crm"), crm), (name("base"), Peers::default()), (name("notes"), Peers::default())]);
+        if extra_installed {
+            packages.insert(name("extra"), Peers::default());
+        }
+        PackageAccess::new(packages)
+    }
+
+    /// P1: a core collection, the package itself, a required peer and an installed optional peer can be addressed; an
+    /// absent optional peer and a package that is no peer cannot.
+    #[test]
+    fn can_address_is_core_self_required_and_installed_optional() {
+        let (with, without) = (access(true), access(false));
+        let crm = name("crm");
+        assert!(with.can_address(&crm, None), "core");
+        assert!(with.can_address(&crm, Some(&crm)), "self");
+        assert!(with.can_address(&crm, Some(&name("base"))), "required peer");
+        assert!(with.can_address(&crm, Some(&name("extra"))), "installed optional peer");
+        assert!(!without.can_address(&crm, Some(&name("extra"))), "absent optional peer");
+        assert!(!with.can_address(&crm, Some(&name("notes"))), "installed but no peer");
+        assert!(!with.can_address(&name("notes"), Some(&crm)), "the relation is not symmetric");
+        assert!(without.can_address(&name("notes"), None), "core, from a package with no peers");
+        assert!(!PackageAccess::default().can_address(&crm, Some(&name("base"))), "a package that is not installed has no peers");
+    }
+
+    #[test]
+    fn the_set_is_listed_and_looked_up() {
+        let access = access(true);
+        assert_eq!(access.installed().map(PackageName::as_str).collect::<Vec<_>>(), ["base", "crm", "extra", "notes"]);
+        assert!(access.is_installed("notes"));
+        assert!(!access.is_installed("nope"));
+        assert_eq!(access.peers(&name("notes")), Some(&Peers::default()));
+        assert_eq!(access.peers(&name("nope")), None);
+        assert!(PackageAccess::single(name("one")).is_installed("one"));
+    }
 }

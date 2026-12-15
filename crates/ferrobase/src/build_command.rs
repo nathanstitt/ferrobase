@@ -506,7 +506,8 @@ async fn check_server_code(app: &App, fields: &str, app_argument: &std::path::Pa
     let module = ferrobase_build::build_server_module_with(&app.dir, inputs)
         .await
         .map_err(|error| BuildFailure { errors: error.diagnostics(), ..BuildFailure::default() })?;
-    let bundle = ferrobase_js::Bundle { code: module.code.clone(), map: Some(module.map.clone()), build_id: "build-check".to_string() };
+    let bundle =
+        ferrobase_js::Bundle::single(ferrobase_data::PackageName::core(), module.code.clone(), Some(module.map.clone()), "build-check");
     crate::backend::check_load(app, bundle).await.map_err(|e| failure_of(&e, "server_code_invalid"))?;
     Ok(module)
 }

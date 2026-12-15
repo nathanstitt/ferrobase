@@ -1138,7 +1138,7 @@ pub async fn start_with_server_code(schema_json: &str, code: Arc<dyn ServerCode>
 ///
 /// When the pool does not start.
 pub async fn start_with_pool(schema_json: &str, bundle: &str, settings: PoolSettings) -> (TestServer, Arc<Pool>) {
-    let bundle = Bundle { code: bundle.to_string(), map: None, build_id: "test-server".to_string() };
+    let bundle = Bundle::single(ferrobase_data::PackageName::parse("notes").unwrap(), bundle, None, "test-server");
     let parts = single(schema_json);
     let schema = Arc::new(test_schema(&parts));
     let pool = match tokio::task::spawn_blocking(move || Pool::start(bundle, schema, settings)).await.unwrap() {

@@ -85,6 +85,20 @@ pub enum LoadError {
     /// The source map of the server bundle does not parse (`StackMap::parse`).
     #[error("the source map of the server bundle does not parse: {}", escaped(.0))]
     SourceMap(String),
+    /// An import that the resolver refuses (plan 4a-2, ruling 3): a package module that names the instance of another
+    /// package, the runtime module, or a name outside the graph of the bundle. The message names the importer and the
+    /// import.
+    #[error("{}", escaped(.0))]
+    ImportRefused(String),
+    /// The load of the module of one package failed (the entry module or a chunk that it brought): the inner error, with
+    /// the package that it came from. The code is the code of the inner error.
+    #[error("the package {package} failed to load: {error}")]
+    Package {
+        /// The package whose entry module failed.
+        package: ferrobase_data::PackageName,
+        /// What failed.
+        error: Box<LoadError>,
+    },
 }
 
 impl LoadError {
@@ -105,6 +119,8 @@ impl LoadError {
             LoadError::RegistrationDiffers => "registration_differs",
             LoadError::Thread(_) => "thread",
             LoadError::SourceMap(_) => "source_map",
+            LoadError::ImportRefused(_) => "import_refused",
+            LoadError::Package { error, .. } => error.code(),
         }
     }
 }

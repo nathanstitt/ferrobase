@@ -259,7 +259,7 @@ fn untimed() -> RuntimeSettings {
 }
 
 fn bundle(code: &str) -> Bundle {
-    Bundle { code: format!("{PRELUDE}{code}"), map: None, build_id: "test-build".to_string() }
+    Bundle::single(ferrobase_data::PackageName::parse("notes").unwrap(), format!("{PRELUDE}{code}"), None, "test-build")
 }
 
 fn load(code: &str) -> (RuntimeThread, Vec<RawRegistration>) {
@@ -285,7 +285,7 @@ fn checked(code: &str) -> Registrations {
 fn two_routes_of_one_shape_refuse_the_bundle_with_both_patterns() {
     let (message, position) = refused("routes.get('/notes/:id', () => {})\nroutes.get('/notes/:key', () => {})\n");
     assert_eq!(message, "route_conflict: GET /notes/:id and GET /notes/:key");
-    assert!(position.starts_with("server/index.js:3:"), "{position}");
+    assert!(position.starts_with("server/notes.js:3:"), "{position}");
     let (message, _) = refused("routes.post('/a/*x', () => {})\nroutes.post('/a/*y', () => {})\n");
     assert_eq!(message, "route_conflict: POST /a/*x and POST /a/*y");
     let (message, _) = refused("routes.delete('/', () => {})\nroutes.delete('/', () => {})\n");
@@ -326,7 +326,7 @@ fn a_bad_route_registration_is_refused_with_its_position() {
         let (message, position) = refused(&format!("\n{code}\n"));
         assert!(message.starts_with("routes."), "{code}: {message}");
         assert!(message.contains(expected), "{code}: {message}");
-        assert!(position.starts_with("server/index.js:3:"), "{code}: {position}");
+        assert!(position.starts_with("server/notes.js:3:"), "{code}: {position}");
     }
     let (message, _) = refused(&format!("routes.get('/{}', () => {{}})\n", "a".repeat(300)));
     assert!(message.contains("256"), "{message}");

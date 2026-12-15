@@ -133,7 +133,7 @@ fn place_timings(code: &str, idle_runtimes: usize, index: usize, count: usize) -
         idle_runtimes,
         ..PoolSettings::default()
     };
-    let bundle = Bundle { code: code.to_string(), map: None, build_id: "call-load".to_string() };
+    let bundle = Bundle::single(ferrobase_data::PackageName::core(), code, None, "call-load");
     let pool = match Pool::start(bundle, Arc::new(schema), settings) {
         Ok(pool) => pool,
         Err(error) => {
@@ -197,7 +197,7 @@ fn kind(calls: usize, idle_runtimes: usize) -> RuntimeKind {
 }
 
 fn start(code: &str, kind: RuntimeKind) -> (RuntimeThread, Vec<ferrobase_js::RawRegistration>) {
-    let bundle = Bundle { code: code.to_string(), map: None, build_id: "call-load".to_string() };
+    let bundle = Bundle::single(ferrobase_data::PackageName::core(), code, None, "call-load");
     let settings = RuntimeSettings { memory_bytes: CALL_MEMORY, ..RuntimeSettings::default() };
     match RuntimeThread::start_kind(&bundle, &settings, kind, Arc::new(SystemTimer)) {
         Ok(started) => started,

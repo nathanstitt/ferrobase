@@ -230,7 +230,7 @@ impl BackendInputs {
     /// bytes: a changed, new or removed template is a change).
     pub(crate) fn same_as(&self, other: &BackendInputs) -> bool {
         self.app.compiled == other.app.compiled
-            && (&self.bundle.code, &self.bundle.map) == (&other.bundle.code, &other.bundle.map)
+            && (&self.bundle.modules, &self.bundle.packages) == (&other.bundle.modules, &other.bundle.packages)
             && migration_files(&self.migrations) == migration_files(&other.migrations)
             && self.mail_files == other.mail_files
     }
@@ -921,7 +921,7 @@ pub(crate) async fn build_server(app: &App, read: &mut BTreeSet<PathBuf>) -> any
     for warning in &module.warnings {
         tracing::warn!(code = %ferrobase_build::printable(&warning.code), "warning: {}", ferrobase_build::printable(&warning.to_string()));
     }
-    let bundle = Bundle { code: module.code, map: Some(module.map), build_id: DEV_BUILD_ID.to_string() };
+    let bundle = Bundle::single(ferrobase_data::PackageName::core(), module.code, Some(module.map), DEV_BUILD_ID);
     check_load(app, bundle.clone()).await.with_context(|| format!("the server code of {} failed to load", app.dir.display()))?;
     Ok(bundle)
 }

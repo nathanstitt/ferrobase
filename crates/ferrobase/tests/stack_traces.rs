@@ -69,8 +69,9 @@ fn a_throw_three_calls_deep_is_logged_with_the_typescript_files_and_lines() {
         let built = start_built("stack", settings(), JobSettings::for_pool(&settings())).await;
         // The fixture proves nothing when the throw has the same line in the bundle as in `lib/b.ts`.
         let bundle = built_bundle(built.app.path()).await;
-        let throw_line = bundle.code.lines().position(|line| line.contains("throw new Error")).unwrap() + 1;
-        assert_ne!(throw_line, 4, "the unmapped line of the throw in server/index.js:\n{}", bundle.code);
+        let code = &bundle.modules[0].code;
+        let throw_line = code.lines().position(|line| line.contains("throw new Error")).unwrap() + 1;
+        assert_ne!(throw_line, 4, "the unmapped line of the throw in server/notes.js:\n{}", code);
         let mut client = Client::connect(built.server.port, &test_id("alice")).await;
         let row = json!({ "id": test_id("n1"), "title": "deep" });
         let answer =
@@ -178,7 +179,7 @@ fn the_bundle_keeps_the_non_ascii_text_on_the_line_of_the_throw() {
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let code = runtime.block_on(async {
         let app = server_code::fixture_copy("stack");
-        built_bundle(app.path()).await.code
+        built_bundle(app.path()).await.modules.remove(0).code
     });
     let line = code.lines().find(|line| line.contains("made()") && line.contains('😀')).unwrap_or_else(|| panic!("{code}"));
     assert!(line.find('😀') < line.find("made()"), "{line}");

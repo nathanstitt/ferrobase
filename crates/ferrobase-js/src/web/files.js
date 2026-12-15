@@ -37,17 +37,17 @@ function filesAnswer(answer) {
 }
 
 /** One side request of `files` with primitive fields; the answer object. */
-async function filesCall(op, fields) {
-    return filesAnswer(await ask(sideRequest(op, newSideHandle(), fields)))
+async function filesCall(P, op, fields) {
+    return filesAnswer(await askIn(P, sideRequest(op, newSideHandle(), fields)))
 }
 
-function filesPut(body, options) {
+function filesPut(P, body, options) {
     // Not an async function: at the load, in a hook and in a transaction `files.put` throws at once, as `fetch` does.
     checkTimers('files.put')
-    return putFile(body, options)
+    return putFile(P, body, options)
 }
 
-async function putFile(body, options) {
+async function putFile(P, body, options) {
     const name = fileTextOption('files.put', fileOptions('files.put', options), 'name')
     const type = fileTextOption('files.put', options, 'type')
     const { record } = extractBody(body)
@@ -62,41 +62,41 @@ async function putFile(body, options) {
         bytes = record.bytes
     }
     const message = sideRequest('files.put', newSideHandle(), { name, type, body: sent })
-    const pair = await native.requestBytes(JSONStringify(message), bytes)
+    const pair = await P.requestBytes(JSONStringify(message), bytes)
     return filesAnswer(JSONParse(pair[0])).file
 }
 
-function filesGet(id) {
+function filesGet(P, id) {
     checkTimers('files.get')
-    return getFile(id)
+    return getFile(P, id)
 }
 
-async function getFile(id) {
-    const answer = await filesCall('files.get', { id: fileId('files.get', id) })
+async function getFile(P, id) {
+    const answer = await filesCall(P, 'files.get', { id: fileId('files.get', id) })
     return { file: answer.file, body: incomingStream(answer.stream) }
 }
 
-function filesUrl(id, options) {
+function filesUrl(P, id, options) {
     checkTimers('files.url')
-    return fileUrl(id, options)
+    return fileUrl(P, id, options)
 }
 
-async function fileUrl(id, options) {
+async function fileUrl(P, id, options) {
     fileId('files.url', id)
     fileOptions('files.url', options)
     const minutes = options === undefined ? undefined : ownOption('files.url', options, 'minutes')
     if (minutes !== undefined && (!NumberIsInteger(minutes) || minutes < 1 || minutes > MAX_FILE_URL_MINUTES)) {
         throw typeError('files.url', `minutes must be an integer from 1 to ${MAX_FILE_URL_MINUTES} (7 days)`)
     }
-    return (await filesCall('files.url', { id, minutes: minutes === undefined ? null : minutes })).url
+    return (await filesCall(P, 'files.url', { id, minutes: minutes === undefined ? null : minutes })).url
 }
 
-function filesDelete(id) {
+function filesDelete(P, id) {
     checkTimers('files.delete')
-    return deleteFile(id)
+    return deleteFile(P, id)
 }
 
-async function deleteFile(id) {
-    await filesCall('files.delete', { id: fileId('files.delete', id) })
+async function deleteFile(P, id) {
+    await filesCall(P, 'files.delete', { id: fileId('files.delete', id) })
     return true
 }

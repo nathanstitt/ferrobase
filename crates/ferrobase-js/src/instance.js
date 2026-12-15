@@ -1,0 +1,22 @@
+// One instance of `ferrobase:server` for one package (plan 4a-2, ruling 4). Rust sets `__ferrobasePackage` to the natives of
+// the package before it evaluates this module; `bind` takes and deletes it.
+import { bind } from 'ferrobase:runtime'
+const api = bind()
+export const hooks = api.hooks
+export const jobs = api.jobs
+export const cron = api.cron
+export const registries = api.registries
+export const routes = api.routes
+export const kv = api.kv
+export const files = api.files
+export const mail = api.mail
+export const push = api.push
+export const tokens = api.tokens
+export const codes = api.codes
+export const db = api.db
+export const can = api.can
+export const authorize = api.authorize
+export const reject = api.reject
+export const newId = api.newId
+export const log = api.log
+export const __registerMigrationStep = api.__registerMigrationStep

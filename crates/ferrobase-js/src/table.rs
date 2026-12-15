@@ -1,7 +1,7 @@
-//! The server bundle, and the registration table of its load (spec 6.1 and 7.2).
+//! The registration table of the load of a server bundle (spec 6.1 and 7.2).
 use std::collections::BTreeMap;
 
-use ferrobase_data::{CollectionName, HookTable, Operation, Schema};
+use ferrobase_data::{CollectionName, HookTable, Operation, PackageName, Schema};
 use serde_json::Value;
 
 use crate::error::RegistryRefusal;
@@ -31,25 +31,6 @@ pub const MAX_JOB_NAME_BYTES: usize = 64;
 
 /// The longest position of a registration, in bytes. A longer position is cut.
 pub const MAX_POSITION_BYTES: usize = 512;
-
-/// The server bundle that a pool loads.
-#[derive(Debug, Clone)]
-pub struct Bundle {
-    /// The ES module `server/index.js` of the build.
-    pub code: String,
-    /// Its source map, `server/index.js.map`; `None` when there is none.
-    pub map: Option<String>,
-    /// The build id of the build that holds the bundle.
-    pub build_id: String,
-}
-
-impl Bundle {
-    /// The bundle of an app with no server code.
-    #[must_use]
-    pub fn empty() -> Bundle {
-        Bundle { code: String::new(), map: None, build_id: String::new() }
-    }
-}
 
 /// The kind of a registration call of `ferrobase:server`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -121,6 +102,8 @@ impl RegistrationKind {
 /// one bundle; two lists that differ are `LoadError::RegistrationDiffers`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RawRegistration {
+    /// The package whose instance made the call. Rust sets it from the instance, never from a field of server code.
+    pub package: PackageName,
     /// The registration function.
     pub kind: RegistrationKind,
     /// The collection argument of a hook; `None` for a job, or when the argument is not a text.
@@ -160,6 +143,8 @@ pub struct RawRegistration {
 /// One registration call of the entry module.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Registration {
+    /// The package of the registration.
+    pub package: PackageName,
     /// The registration function.
     pub kind: RegistrationKind,
     /// The collection of a hook.
@@ -441,6 +426,7 @@ fn check_registry(raw: RawRegistration, index: usize, catalogue: &Catalogue) -> 
         RegistryForm::Data => Some(data_value(&raw, decl).map_err(refused)?),
     };
     let checked = Registration {
+        package: raw.package.clone(),
         kind: RegistrationKind::Registry,
         collection: None,
         operation: None,
@@ -491,6 +477,7 @@ fn check_one(raw: RawRegistration, index: usize, schema: &Schema) -> Result<Regi
     let function = function.as_str();
     let position = raw.position.clone();
     let mut checked = Registration {
+        package: raw.package.clone(),
         kind: raw.kind,
         collection: None,
         operation: None,

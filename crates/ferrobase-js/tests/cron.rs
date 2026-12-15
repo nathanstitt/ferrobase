@@ -410,20 +410,20 @@ fn refused(code: &str) -> (String, String) {
 fn a_bundle_with_a_bad_spec_an_unknown_job_or_a_name_twice_is_refused_with_the_position() {
     let (message, position) = refused("jobs.define('tick', () => {})\ncron.schedule('a', '61 * * * *', 'tick')\n");
     assert!(message.contains("minute") && message.contains("61") && message.contains("`a`"), "{message}");
-    assert!(position.starts_with("server/index.js:3:"), "{position}");
+    assert!(position.starts_with("server/notes.js:3:"), "{position}");
 
     let (message, position) = refused("jobs.define('tick', () => {})\ncron.schedule('a', '* * * *', 'tick')\n");
     assert!(message.contains("5 fields"), "{message}");
-    assert!(position.starts_with("server/index.js:3:"), "{position}");
+    assert!(position.starts_with("server/notes.js:3:"), "{position}");
 
     let (message, position) = refused("jobs.define('tick', () => {})\ncron.schedule('a', '* * * * *', 'nope')\n");
     assert!(message.contains("`nope`") && message.contains("jobs.define"), "{message}");
-    assert!(position.starts_with("server/index.js:3:"), "{position}");
+    assert!(position.starts_with("server/notes.js:3:"), "{position}");
 
     let (message, position) =
         refused("jobs.define('tick', () => {})\ncron.schedule('a', '* * * * *', 'tick')\ncron.schedule('a', '0 * * * *', 'tick')\n");
     assert!(message.contains("`a`") && message.contains("twice"), "{message}");
-    assert!(position.starts_with("server/index.js:4:"), "{position}");
+    assert!(position.starts_with("server/notes.js:4:"), "{position}");
 
     let (message, _) = refused("jobs.define('tick', () => {})\ncron.schedule('Bad Name', '* * * * *', 'tick')\n");
     assert!(message.contains("not valid") && message.contains("Bad Name"), "{message}");
@@ -433,7 +433,7 @@ fn a_bundle_with_a_bad_spec_an_unknown_job_or_a_name_twice_is_refused_with_the_p
         "x".repeat(300_000)
     ));
     assert!(message.contains("payload") && message.contains("262144"), "{message}");
-    assert!(position.starts_with("server/index.js:3:"), "{position}");
+    assert!(position.starts_with("server/notes.js:3:"), "{position}");
 
     // A payload that is not JSON stops the load where the call is.
     match pool_of("jobs.define('tick', () => {})\ncron.schedule('a', '* * * * *', 'tick', { payload: 1n })\n") {

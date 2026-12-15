@@ -47,7 +47,7 @@ fn a_name_that_the_catalogue_does_not_have_refuses_the_bundle() {
     let (code, message, position) = refusal("registries.provide('search.sources', ['notes'])\n");
     assert_eq!(code, "unknown_registry");
     assert_eq!(message, "registries.provide: the core declares no registry `search.sources`");
-    assert!(position.starts_with("server/index.js:2:"), "{position}");
+    assert!(position.starts_with("server/notes.js:2:"), "{position}");
     // The catalogue is the one of the settings: with the empty one, a test registry is unknown too.
     let empty = PoolSettings { registries: Catalogue::empty(), ..settings() };
     assert_eq!(refusal_with("registries.provide('test.labels', ['a'])\n", empty).0, "unknown_registry");
@@ -157,7 +157,7 @@ fn more_entries_than_max_entries_refuse_the_bundle() {
     let (code, message, position) = refusal(&labels(5));
     assert_eq!(code, "registry_conflict");
     assert_eq!(message, "registries.provide: the registry `test.labels` takes at most 4 entries, and the bundle gives more");
-    assert!(position.starts_with("server/index.js:6:"), "{position}");
+    assert!(position.starts_with("server/notes.js:6:"), "{position}");
     assert!(start_with(&labels(4), settings()).is_ok());
     let greeters = |count: usize| "registries.provide('test.greeters', () => ({ greeting: 'x' }))\n".repeat(count);
     assert_eq!(refusal(&greeters(9)).0, "registry_conflict");

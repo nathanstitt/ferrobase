@@ -371,6 +371,7 @@ pub(crate) struct Shared {
 fn mapped_load_error(error: LoadError, map: Option<&StackMap>) -> LoadError {
     match error {
         LoadError::Bundle(text) => LoadError::Bundle(crate::stack::map_stack(map, &text)),
+        LoadError::Package { package, error } => LoadError::Package { package, error: Box::new(mapped_load_error(*error, map)) },
         other => other,
     }
 }
@@ -474,6 +475,8 @@ fn load(
     dispatch: &tracing::Dispatch,
     number: u64,
 ) -> Result<Loaded, PoolError> {
+    // A bundle that names a module twice or holds an entry that is no module is refused before a thread starts.
+    bundle.check()?;
     // The map is read one time for the generation; a bundle with no map (a test) or a map that is too large maps
     // nothing.
     let stacks = tracing::dispatcher::with_default(dispatch, || StackMap::of_bundle(&bundle))?.map(Arc::new);
@@ -1657,6 +1660,7 @@ pub(crate) fn same_table(left: &[RawRegistration], right: &[RawRegistration]) ->
     left.len() == right.len()
         && left.iter().zip(right).all(|(left, right)| {
             left.kind == right.kind
+                && left.package == right.package
                 && left.collection == right.collection
                 && left.operation == right.operation
                 && left.job == right.job
@@ -1676,11 +1680,14 @@ pub(crate) fn same_table(left: &[RawRegistration], right: &[RawRegistration]) ->
 
 #[cfg(test)]
 mod tests {
+    use ferrobase_data::PackageName;
+
     use super::same_table;
     use crate::table::{RawRegistration, RegistrationKind};
 
     fn route() -> RawRegistration {
         RawRegistration {
+            package: PackageName::parse("notes").unwrap(),
             kind: RegistrationKind::Route,
             collection: None,
             operation: None,
@@ -1714,6 +1721,7 @@ mod tests {
             ("path", RawRegistration { path: Some("/b".to_string()), ..route() }),
             ("function", RawRegistration { function: false, ..route() }),
             ("position", RawRegistration { position: "server/index.js:2:1".to_string(), ..route() }),
+            ("package", RawRegistration { package: PackageName::parse("crm").unwrap(), ..route() }),
         ];
         for (field, other) in variants {
             assert!(!same_table(std::slice::from_ref(&base), std::slice::from_ref(&other)), "{field}");

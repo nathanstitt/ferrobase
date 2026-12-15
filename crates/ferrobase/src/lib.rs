@@ -732,11 +732,12 @@ async fn load_build(dir: &Path, settings: &AuthSettings) -> anyhow::Result<Loade
         let mut site = StaticSite::load(&dir, &manifest).with_context(refused)?;
         let headers = static_files::html_headers(&settings, site.script_hashes()).map_err(|error| anyhow::anyhow!(error.message))?;
         site.set_html_headers(headers);
-        let server = Bundle {
-            code: read_server_file(&dir, &manifest.server.entry, &manifest.server.files).with_context(refused)?,
-            map: Some(read_server_file(&dir, &manifest.server.map, &manifest.server.files).with_context(refused)?),
-            build_id: manifest.build_id.clone(),
-        };
+        let server = Bundle::single(
+            ferrobase_data::PackageName::core(),
+            read_server_file(&dir, &manifest.server.entry, &manifest.server.files).with_context(refused)?,
+            Some(read_server_file(&dir, &manifest.server.map, &manifest.server.files).with_context(refused)?),
+            manifest.build_id.clone(),
+        );
         Ok(LoadedBuild { site: Arc::new(site), build_id: manifest.build_id, server })
     })
     .await
@@ -1432,7 +1433,7 @@ async fn start(
     // The build id of a prebuilt directory is text of its `build.json`, and the source names the directory. The text log
     // format quotes and escapes each text field (`log_format.rs`): an escape here again would double each backslash.
     tracing::info!(%build_id, files = site.len(), %source, "web files ready");
-    let code_bytes = server.code.len();
+    let code_bytes: usize = server.modules.iter().map(|module| module.code.len()).sum();
     let inputs = BackendInputs::of_build(app, server, templates)?;
     // The native bundles of `--native` and `--prebuilt-native`: built (or read), imported and released, after the web
     // build and before the database opens. A failed build stops the start, as a failed web build does; a store that is

@@ -116,6 +116,16 @@ impl SideKind {
         }
     }
 
+    /// True for a kind that a global of server code makes (`fetch`, the timers, the body streams, the answer of a route,
+    /// and the test kinds): the shared natives carry it. The others (`files`, `mail`, `push`) are primitives of a package
+    /// and go through its own natives.
+    pub(crate) fn is_global(self) -> bool {
+        !matches!(
+            self,
+            SideKind::FilesPut | SideKind::FilesGet | SideKind::FilesUrl | SideKind::FilesDelete | SideKind::MailSend | SideKind::PushSend
+        )
+    }
+
     /// True for a kind that holds one of the in-flight permits of its call (8): the JS takes it when it makes the request,
     /// so that the cap follows the order of the JS and not the order in which the caller serves the requests.
     pub(crate) fn takes_permit(self) -> bool {

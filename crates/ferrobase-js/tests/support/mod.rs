@@ -56,7 +56,7 @@ impl HookTimer for TestTimer {
 
 /// A bundle of the text `code`.
 pub fn bundle(code: &str) -> Bundle {
-    Bundle { code: code.to_string(), map: None, build_id: "engine-test".to_string() }
+    Bundle::single(ferrobase_data::PackageName::parse("notes").unwrap(), code, None, "engine-test")
 }
 
 /// The shared kind of the tests: 8 calls, 16 MiB for each call, a turn limit of 1 h, no idle runtime. A test names

@@ -26,7 +26,7 @@ use support::{
 
 /// A bundle of `POOL_PRELUDE` + `body` with the build id `build_id`.
 fn generation(body: &str, build_id: &str) -> Bundle {
-    Bundle { code: format!("{POOL_PRELUDE}{body}"), map: None, build_id: build_id.to_string() }
+    Bundle::single(ferrobase_data::PackageName::parse("notes").unwrap(), format!("{POOL_PRELUDE}{body}"), None, build_id)
 }
 
 /// A pool of `body` with the build id `b1`, on a held timer.
@@ -344,7 +344,7 @@ impl Server {
             shared_thread_memory_bytes: places * CALL_MEMORY,
             ..PoolSettings::default()
         };
-        let bundle = Bundle { code: format!("{PRELUDE}{code}"), map: None, build_id: "b1".to_string() };
+        let bundle = Bundle::single(ferrobase_data::PackageName::parse("notes").unwrap(), format!("{PRELUDE}{code}"), None, "b1");
         let pool = Pool::start_with_timer(bundle, Arc::new(schema()), settings.clone(), timer.clone()).unwrap();
         let dir = tempfile::tempdir().unwrap();
         let clock = TestClock::at(START_MS);
@@ -366,7 +366,7 @@ impl Server {
     }
 
     fn swap(&self, code: &str, build_id: &str) {
-        let bundle = Bundle { code: format!("{PRELUDE}{code}"), map: None, build_id: build_id.to_string() };
+        let bundle = Bundle::single(ferrobase_data::PackageName::parse("notes").unwrap(), format!("{PRELUDE}{code}"), None, build_id);
         self.pool.swap(bundle).unwrap();
     }
 

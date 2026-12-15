@@ -1382,7 +1382,7 @@ impl Place {
                             // A side request (and a note of a test, which is no request) is served now: a database request
                             // that waits holds none of them. The other events wait their turn, in order.
                             event = events.recv(), if !closed => match event {
-                                Some(CallEvent::Request { request, text, bytes }) if is_at_once(&text) => {
+                                Some(CallEvent::Request { request, text, bytes, .. }) if is_at_once(&text) => {
                                     self.serve_at_once(id, &mut side, &context, in_transaction, (request, text, bytes));
                                 }
                                 Some(event) => later.push_back(event),
@@ -1409,7 +1409,7 @@ impl Place {
                         let _ = runtime.answer(id, request, answer);
                     }
                 }
-                Some(CallEvent::Request { request, text, bytes }) => {
+                Some(CallEvent::Request { request, text, bytes, .. }) => {
                     let in_transaction = matches!(scope, CallScope::InTransaction { .. });
                     self.serve_at_once(id, &mut side, &context, in_transaction, (request, text, bytes));
                 }

@@ -1,10 +1,10 @@
-//! Stack traces of server code through the source map of the bundle (spec 12.3). A QuickJS frame is
-//! `    at name (server/index.js:8:15)` or `    at server/index.js:8:15`, with lines and columns from 1; the map gives
-//! the TypeScript file (relative to the app), its line and its column.
+//! Stack traces of server code through the source maps of the bundle (spec 12.3). A QuickJS frame is
+//! `    at name (server/notes.js:8:15)` or `    at server/notes.js:8:15`, with lines and columns from 1; the map of that
+//! module gives the TypeScript file (relative to the app), its line and its column. Each module of the bundle has its
+//! own map.
 use std::collections::BTreeMap;
 
 use crate::LoadError;
-use crate::engine::ENTRY;
 use crate::error::escape_control;
 
 /// The largest source map that a pool reads: 16 MiB (the spec names no size; review 5 of 3a, item 5).
@@ -25,103 +25,81 @@ struct Token {
     source: Option<(u32, u32, u32)>,
 }
 
-/// The source map of one generation.
-#[derive(Debug)]
+/// The source maps of one generation: one for each module of the bundle that has one.
+#[derive(Debug, Default)]
 pub struct StackMap {
+    modules: BTreeMap<String, ModuleMap>,
+}
+
+/// The source map of one module.
+#[derive(Debug)]
+struct ModuleMap {
     /// The name of each source as a stack shows it: escaped, and the file name alone for an absolute path.
     sources: Vec<String>,
     /// The tokens, in the order of their line and column: a line with no token costs nothing.
     tokens: Vec<Token>,
-    /// The lines of the bundle (from 0) with characters that are wider in UTF-8 than in UTF-16, and for each such
+    /// The lines of the module (from 0) with characters that are wider in UTF-8 than in UTF-16, and for each such
     /// character: (the byte offset after it, the excess of bytes over UTF-16 units up to that offset), in order. Empty
-    /// with no bundle text.
+    /// with no module text.
     wide: BTreeMap<usize, Vec<(u32, u32)>>,
 }
 
 impl StackMap {
-    /// The map of `bundle` for its runtimes: `None` for a bundle with no map, and for a map larger than
-    /// [`MAX_MAP_BYTES`]. A map that large does not stop the start: the stacks stay unmapped, and one `warn` event
-    /// `source_map_too_large` names its size (the ruling after review 5 of 3a).
+    /// The maps of the modules of `bundle` for its runtimes: `None` for a bundle with no map. A module with a map larger
+    /// than [`MAX_MAP_BYTES`] has no map here: its stacks stay unmapped, and one `warn` event `source_map_too_large`
+    /// names its size (the ruling after review 5 of 3a).
     ///
     /// # Errors
     ///
     /// As [`StackMap::for_bundle`], for a map that is not too large.
     pub fn of_bundle(bundle: &crate::Bundle) -> Result<Option<StackMap>, LoadError> {
-        let Some(map) = bundle.map.as_deref() else { return Ok(None) };
-        if map.len() > MAX_MAP_BYTES {
-            tracing::warn!(
-                bytes = map.len(),
-                limit = MAX_MAP_BYTES,
-                "source_map_too_large: the source map of the server bundle is larger than the limit; stack traces are not mapped"
-            );
-            return Ok(None);
+        let mut modules = BTreeMap::new();
+        for module in &bundle.modules {
+            let Some(map) = module.map.as_deref() else { continue };
+            if map.len() > MAX_MAP_BYTES {
+                tracing::warn!(
+                    bytes = map.len(),
+                    limit = MAX_MAP_BYTES,
+                    "source_map_too_large: the source map of the server bundle is larger than the limit; stack traces are not mapped"
+                );
+                continue;
+            }
+            let parsed = oxc_sourcemap::SourceMap::from_json_string(map).map_err(|error| LoadError::SourceMap(format!("{error:?}")))?;
+            let (tokens, limit) = (parsed.get_tokens().count(), module.code.len().saturating_mul(MAX_TOKENS_PER_BYTE));
+            drop(parsed);
+            if tokens > limit {
+                tracing::warn!(
+                    tokens,
+                    limit,
+                    "source_map_too_large: the source map of the server bundle has more tokens than the limit for its bundle; stack traces are not mapped"
+                );
+                continue;
+            }
+            modules.insert(module.name.clone(), ModuleMap::for_module(&module.code, map)?);
         }
-        let parsed = oxc_sourcemap::SourceMap::from_json_string(map).map_err(|error| LoadError::SourceMap(format!("{error:?}")))?;
-        let (tokens, limit) = (parsed.get_tokens().count(), bundle.code.len().saturating_mul(MAX_TOKENS_PER_BYTE));
-        drop(parsed);
-        if tokens > limit {
-            tracing::warn!(
-                tokens,
-                limit,
-                "source_map_too_large: the source map of the server bundle has more tokens than the limit for its bundle; stack traces are not mapped"
-            );
-            return Ok(None);
-        }
-        StackMap::for_bundle(&bundle.code, map).map(Some)
+        Ok((!modules.is_empty()).then_some(StackMap { modules }))
     }
 
-    /// Reads the source map `map` of the bundle text `code`. QuickJS gives a column in bytes of UTF-8 and the map
-    /// counts UTF-16 units: the text of each line converts one to the other.
+    /// Reads the source map `map` of the module `module`, whose text is `code`. QuickJS gives a column in bytes of UTF-8
+    /// and the map counts UTF-16 units: the text of each line converts one to the other.
     ///
     /// # Errors
     ///
     /// `LoadError::SourceMap` when the map does not parse, is larger than [`MAX_MAP_BYTES`], or has a token on a line
-    /// that the bundle does not have.
-    pub fn for_bundle(code: &str, map: &str) -> Result<StackMap, LoadError> {
-        let mut parsed = StackMap::parse(map)?;
-        let lines = code.split('\n').count();
-        if let Some(last) = parsed.tokens.last()
-            && usize::try_from(last.line).map_or(true, |line| line >= lines)
-        {
-            return Err(LoadError::SourceMap(format!(
-                "the map has a token on line {} of the bundle, which has {lines} lines",
-                u64::from(last.line) + 1
-            )));
-        }
-        parsed.wide = code
-            .split('\n')
-            .enumerate()
-            .filter_map(|(line, text)| {
-                let wide = wide_characters(text);
-                (!wide.is_empty()).then_some((line, wide))
-            })
-            .collect();
-        Ok(parsed)
+    /// that the module does not have.
+    pub fn for_bundle(module: &str, code: &str, map: &str) -> Result<StackMap, LoadError> {
+        Ok(StackMap { modules: BTreeMap::from([(module.to_string(), ModuleMap::for_module(code, map)?)]) })
     }
 
-    /// Reads the source map `map` (JSON text, version 3) with no bundle text: a column of a frame is used as a UTF-16
-    /// column, which is correct only for a bundle of ASCII text ([`StackMap::for_bundle`] converts it). The
-    /// `sourceRoot` of the map is not used.
+    /// Reads the source map `map` (JSON text, version 3) of the module `module`, with no module text: a column of a frame
+    /// is used as a UTF-16 column, which is correct only for a module of ASCII text ([`StackMap::for_bundle`] converts
+    /// it). The `sourceRoot` of the map is not used.
     ///
     /// # Errors
     ///
     /// `LoadError::SourceMap` when the map does not parse or is larger than [`MAX_MAP_BYTES`].
-    pub fn parse(map: &str) -> Result<StackMap, LoadError> {
-        if map.len() > MAX_MAP_BYTES {
-            return Err(LoadError::SourceMap(format!("the map is {} bytes, more than the limit of {MAX_MAP_BYTES} bytes", map.len())));
-        }
-        let parsed = oxc_sourcemap::SourceMap::from_json_string(map).map_err(|error| LoadError::SourceMap(format!("{error:?}")))?;
-        let sources = parsed.get_sources().map(shown_source).collect();
-        let mut tokens: Vec<Token> = parsed
-            .get_tokens()
-            .map(|token| Token {
-                line: token.get_dst_line(),
-                column: token.get_dst_col(),
-                source: token.get_source_id().map(|source| (source, token.get_src_line(), token.get_src_col())),
-            })
-            .collect();
-        tokens.sort_by_key(|token| (token.line, token.column));
-        Ok(StackMap { sources, tokens, wide: BTreeMap::new() })
+    pub fn parse(module: &str, map: &str) -> Result<StackMap, LoadError> {
+        Ok(StackMap { modules: BTreeMap::from([(module.to_string(), ModuleMap::parse(map)?)]) })
     }
 
     /// Maps each frame of a QuickJS stack. A frame with no mapping stays as it is.
@@ -156,15 +134,74 @@ impl StackMap {
         }
     }
 
-    /// The source position of a bundle position `server/index.js:<line>:<column>`, when the lookup gives a token with
-    /// a source: the greatest token of the line at or before the column.
+    /// The source position of a bundle position `<module>:<line>:<column>`, when the map of that module gives a token
+    /// with a source.
     fn mapped(&self, position: &str) -> Option<String> {
         let mut parts = position.rsplitn(3, ':');
         let column: u32 = parts.next()?.parse().ok()?;
         let line: usize = parts.next()?.parse().ok()?;
-        if parts.next()? != ENTRY {
-            return None;
+        self.modules.get(parts.next()?)?.mapped(line, column)
+    }
+
+    /// The entries that the maps keep for their lines.
+    #[cfg(test)]
+    fn stored_entries(&self) -> usize {
+        self.modules.values().map(|map| map.tokens.len() + map.wide.len()).sum()
+    }
+
+    /// The number of tokens of the maps.
+    #[cfg(test)]
+    fn token_count(&self) -> usize {
+        self.modules.values().map(|map| map.tokens.len()).sum()
+    }
+}
+
+impl ModuleMap {
+    /// Reads the source map `map` of the module text `code`.
+    fn for_module(code: &str, map: &str) -> Result<ModuleMap, LoadError> {
+        let mut parsed = ModuleMap::parse(map)?;
+        let lines = code.split('\n').count();
+        if let Some(last) = parsed.tokens.last()
+            && usize::try_from(last.line).map_or(true, |line| line >= lines)
+        {
+            return Err(LoadError::SourceMap(format!(
+                "the map has a token on line {} of the bundle, which has {lines} lines",
+                u64::from(last.line) + 1
+            )));
         }
+        parsed.wide = code
+            .split('\n')
+            .enumerate()
+            .filter_map(|(line, text)| {
+                let wide = wide_characters(text);
+                (!wide.is_empty()).then_some((line, wide))
+            })
+            .collect();
+        Ok(parsed)
+    }
+
+    /// Reads the source map `map` (JSON text, version 3) with no module text. The `sourceRoot` of the map is not used.
+    fn parse(map: &str) -> Result<ModuleMap, LoadError> {
+        if map.len() > MAX_MAP_BYTES {
+            return Err(LoadError::SourceMap(format!("the map is {} bytes, more than the limit of {MAX_MAP_BYTES} bytes", map.len())));
+        }
+        let parsed = oxc_sourcemap::SourceMap::from_json_string(map).map_err(|error| LoadError::SourceMap(format!("{error:?}")))?;
+        let sources = parsed.get_sources().map(shown_source).collect();
+        let mut tokens: Vec<Token> = parsed
+            .get_tokens()
+            .map(|token| Token {
+                line: token.get_dst_line(),
+                column: token.get_dst_col(),
+                source: token.get_source_id().map(|source| (source, token.get_src_line(), token.get_src_col())),
+            })
+            .collect();
+        tokens.sort_by_key(|token| (token.line, token.column));
+        Ok(ModuleMap { sources, tokens, wide: BTreeMap::new() })
+    }
+
+    /// The source position of the module position `line:column` (from 1), when the lookup gives a token with a source:
+    /// the greatest token of the line at or before the column.
+    fn mapped(&self, line: usize, column: u32) -> Option<String> {
         let index = line.checked_sub(1)?;
         let line = u32::try_from(index).ok()?;
         let column = self.utf16_column(index, column.checked_sub(1)?);
@@ -173,12 +210,6 @@ impl StackMap {
         let (source, source_line, source_column) = token.source?;
         let file = self.sources.get(usize::try_from(source).ok()?)?;
         Some(format!("{file}:{}:{}", u64::from(source_line) + 1, u64::from(source_column) + 1))
-    }
-
-    /// The entries that the map keeps for its lines.
-    #[cfg(test)]
-    fn stored_entries(&self) -> usize {
-        self.tokens.len() + self.wide.len()
     }
 
     /// The UTF-16 column (from 0) of the byte column `bytes` (from 0) of the line `line` (from 0) of the bundle.
@@ -220,6 +251,7 @@ fn wide_characters(line: &str) -> Vec<(u32, u32)> {
 pub(crate) fn load_stack(map: Option<&StackMap>, error: &LoadError) -> Option<String> {
     match error {
         LoadError::Bundle(text) => Some(map_stack(map, text)),
+        LoadError::Package { error, .. } => load_stack(map, error),
         _ => None,
     }
 }
@@ -239,7 +271,7 @@ mod tests {
 
     #[test]
     fn a_mapped_frame_keeps_its_name_and_gets_the_source_position() {
-        let map = StackMap::parse(MAP).unwrap();
+        let map = StackMap::parse("server/index.js", MAP).unwrap();
         assert_eq!(map.map_stack("    at first (server/index.js:1:5)"), "    at first (server/lib/a.ts:3:1)");
         assert_eq!(map.map_stack("    at server/index.js:2:9"), "    at server/lib/a.ts:7:1");
         assert_eq!(map.map_position("server/index.js:2:5"), "server/lib/a.ts:7:1");
@@ -247,7 +279,7 @@ mod tests {
 
     #[test]
     fn a_frame_with_no_mapping_stays_as_it_is() {
-        let map = StackMap::parse(MAP).unwrap();
+        let map = StackMap::parse("server/index.js", MAP).unwrap();
         let stack = [
             "Error: deep",
             "    at map (native)",
@@ -270,7 +302,7 @@ mod tests {
     fn a_map_of_empty_lines_keeps_only_its_tokens() {
         let map = format!(r#"{{"version":3,"sources":["a.ts"],"names":[],"mappings":"{}AAAA"}}"#, ";".repeat(1_000_000));
         let code = "x\n".repeat(1_000_001);
-        let parsed = StackMap::for_bundle(&code, &map).unwrap();
+        let parsed = StackMap::for_bundle("server/index.js", &code, &map).unwrap();
         assert_eq!(parsed.stored_entries(), 1);
         assert_eq!(parsed.map_position("server/index.js:1000001:1"), "a.ts:1:1");
     }
@@ -280,12 +312,12 @@ mod tests {
     #[test]
     fn a_map_with_more_lines_than_its_bundle_or_too_large_is_refused() {
         let three_lines = r#"{"version":3,"sources":["a.ts"],"names":[],"mappings":"AAAA;AACA;AACA"}"#;
-        assert!(matches!(StackMap::for_bundle("a\nb", three_lines), Err(LoadError::SourceMap(_))));
-        assert!(StackMap::for_bundle("a\nb\nc", three_lines).is_ok());
+        assert!(matches!(StackMap::for_bundle("server/index.js", "a\nb", three_lines), Err(LoadError::SourceMap(_))));
+        assert!(StackMap::for_bundle("server/index.js", "a\nb\nc", three_lines).is_ok());
         let large = format!(r#"{{"version":3,"sources":["a.ts"],"names":[],"mappings":"{}AAAA"}}"#, ";".repeat(MAX_MAP_BYTES));
-        assert!(matches!(StackMap::parse(&large), Err(LoadError::SourceMap(_))));
+        assert!(matches!(StackMap::parse("server/index.js", &large), Err(LoadError::SourceMap(_))));
         let at_the_cap = format!(r#"{{"version":3,"sources":["a.ts"],"names":[],"mappings":"{}AAAA"}}"#, ";".repeat(MAX_MAP_BYTES - 100));
-        assert!(StackMap::parse(&at_the_cap).is_ok());
+        assert!(StackMap::parse("server/index.js", &at_the_cap).is_ok());
     }
 
     /// Review 6 of 3a, item 3: a map with more than `MAX_TOKENS_PER_BYTE` tokens for each byte of its bundle maps
@@ -298,13 +330,14 @@ mod tests {
             format!(r#"{{"version":3,"sources":["a.ts"],"names":[],"mappings":"{mappings}"}}"#)
         };
         let code = "x".repeat(500_000);
-        let over = crate::Bundle { code: code.clone(), map: Some(tokens(2_000_001)), build_id: "b".to_string() };
+        let bundle = |map: String| crate::Bundle::single(ferrobase_data::PackageName::core(), code.clone(), Some(map), "b");
+        let over = bundle(tokens(2_000_001));
         let (logs, read) = ferrobase_testlog::capture(|| StackMap::of_bundle(&over));
-        assert!(matches!(read, Ok(None)), "the map was read: {:?}", read.map(|map| map.map(|map| map.tokens.len())));
+        assert!(matches!(read, Ok(None)), "the map was read: {:?}", read.map(|map| map.map(|map| map.token_count())));
         let warned = logs.events_named("source_map_too_large");
         assert_eq!(warned.len(), 1, "{:?}", logs.events);
         assert_eq!(warned[0].field("tokens"), Some("2000001"));
-        let at = crate::Bundle { code, map: Some(tokens(2_000_000)), build_id: "b".to_string() };
+        let at = bundle(tokens(2_000_000));
         assert!(matches!(StackMap::of_bundle(&at), Ok(Some(_))));
     }
 
@@ -314,10 +347,10 @@ mod tests {
     #[test]
     fn a_source_name_is_escaped_and_an_absolute_path_shows_its_file_name_only() {
         let control = r#"{"version":3,"sources":["a\nFORGED level=ERROR \u001b[31m.ts"],"names":[],"mappings":"AAAA"}"#;
-        let mapped = StackMap::parse(control).unwrap().map_stack("    at f (server/index.js:1:1)");
+        let mapped = StackMap::parse("server/index.js", control).unwrap().map_stack("    at f (server/index.js:1:1)");
         assert_eq!(mapped, "    at f (a\\nFORGED level=ERROR \\u{1b}[31m.ts:1:1)");
         let absolute = r#"{"version":3,"sourceRoot":"/Users/builder/app/","sources":["/home/builder/secret/a.ts","C:\\work\\b.ts","lib/c.ts"],"names":[],"mappings":"AAAA;ACAA;ACAA"}"#;
-        let map = StackMap::parse(absolute).unwrap();
+        let map = StackMap::parse("server/index.js", absolute).unwrap();
         assert_eq!(map.map_position("server/index.js:1:1"), "a.ts:1:1");
         assert_eq!(map.map_position("server/index.js:2:1"), "b.ts:1:1");
         // A relative source stays as it is, with no `sourceRoot`.
