@@ -399,7 +399,7 @@ async fn a_swap_that_changes_a_spec_plans_from_now_and_a_dropped_schedule_is_del
 /// The `LoadError::Registration` of a bundle that the pool refuses: its message and its position.
 fn refused(code: &str) -> (String, String) {
     match pool_of(code) {
-        Err(PoolError::Load(LoadError::Registration { message, position })) => (message, position),
+        Err(PoolError::Load(LoadError::Registration { message, position, .. })) => (message, position),
         Err(other) => panic!("expected a registration error, got {other}"),
         Ok(_) => panic!("the pool started with a bundle that must be refused"),
     }
@@ -449,7 +449,7 @@ fn a_bundle_with_a_bad_spec_an_unknown_job_or_a_name_twice_is_refused_with_the_p
     let pool = pool_of("cron.schedule('a', '* * * * *', 'tick', { payload: { t: 'x' } })\njobs.define('tick', () => {})\n").unwrap();
     let registrations = pool.registrations();
     assert_eq!(registrations.cron.len(), 1);
-    let entry = &registrations.cron["a"];
+    let entry = registrations.cron_named("a").unwrap();
     assert_eq!((entry.job.as_str(), entry.spec_text.as_str(), entry.payload.as_str()), ("tick", "* * * * *", r#"{"t":"x"}"#));
     assert!(pool_of("jobs.define('tick', () => {})\ncron.schedule('a', '* * * * *', 'tick')\n").is_ok());
     let at_limit =
@@ -506,7 +506,7 @@ cron.schedule('nightly', '0 3 * * 1-5', 'tick', { payload: { a: [1, 2, { b: true
 ";
     let pool = pool_of(code).unwrap();
     let registrations = pool.registrations();
-    let entry = &registrations.cron["nightly"];
+    let entry = registrations.cron_named("nightly").unwrap();
     assert_eq!(entry.name, "nightly");
     assert_eq!(entry.spec_text, "0 3 * * 1-5");
     assert_eq!(entry.job, "tick");
@@ -526,9 +526,9 @@ cron.schedule('empty', '* * * * *', 'tick', {})
 cron.schedule('own', '* * * * *', 'tick', { payload: { own: 1 } })
 ";
     let registrations = pool_of(code).unwrap().registrations();
-    assert_eq!(registrations.cron["plain"].payload, "null");
-    assert_eq!(registrations.cron["empty"].payload, "null");
-    assert_eq!(registrations.cron["own"].payload, r#"{"own":1}"#);
+    assert_eq!(registrations.cron_named("plain").unwrap().payload, "null");
+    assert_eq!(registrations.cron_named("empty").unwrap().payload, "null");
+    assert_eq!(registrations.cron_named("own").unwrap().payload, r#"{"own":1}"#);
     let getter = "jobs.define('tick', () => {})\ncron.schedule('g', '* * * * *', 'tick', { get payload() { return 1 } })\n";
     assert!(matches!(pool_of(getter), Err(PoolError::Load(_))));
 }

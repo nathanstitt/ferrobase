@@ -205,7 +205,7 @@ impl Inner {
         let mut failed = false;
         for (name, due_at) in due {
             // A schedule that the current table does not have is deleted by the sync that the swap wakes.
-            let Some(entry) = registrations.cron.get(&name) else { continue };
+            let Some(entry) = registrations.cron_named(&name) else { continue };
             let next = next_run(&entry.spec, due_at, now);
             self.firing.fetch_add(1, Ordering::SeqCst);
             let origin = self.origin(now);

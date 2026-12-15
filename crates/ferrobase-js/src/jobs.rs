@@ -263,9 +263,8 @@ impl Drop for Jobs {
 /// The runs of a job before it fails: the `attempts` of its `jobs.define`, else the setting.
 fn attempts_limit(registrations: &Registrations, settings: &JobSettings, name: &str) -> u32 {
     registrations
-        .jobs
-        .get(name)
-        .and_then(|index| registrations.all.get(*index))
+        .job_named(name)
+        .and_then(|index| registrations.all.get(index))
         .and_then(|registration| registration.attempts)
         .unwrap_or(settings.attempts)
 }

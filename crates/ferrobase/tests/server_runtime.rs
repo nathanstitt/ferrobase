@@ -24,6 +24,10 @@ fn schema() -> Schema {
     Schema::from_compiled(&PackageName::parse("notes").unwrap(), SCHEMA).unwrap()
 }
 
+fn access() -> ferrobase_data::PackageAccess {
+    ferrobase_data::PackageAccess::single(PackageName::parse("notes").unwrap())
+}
+
 use package_server::write_server;
 
 fn copy_tree(from: &Path, to: &Path) {
@@ -83,11 +87,11 @@ async fn a_built_typescript_bundle_loads_and_gives_its_table() {
     );
     let bundle = built(app.path()).await;
     let (_runtime, raw) = RuntimeThread::start(&bundle, &RuntimeSettings::default()).unwrap();
-    let table = Registrations::check(raw, &schema()).unwrap();
+    let table = Registrations::check(raw, &schema(), &access()).unwrap();
     let notes = CollectionName::parse("notes/notes").unwrap();
     assert_eq!(table.hooks.before[&(notes.clone(), Operation::Create)], vec![0]);
     assert_eq!(table.hooks.after[&(notes, Operation::Update)], vec![1]);
-    assert_eq!(table.jobs["send-notice"], 2);
+    assert_eq!(table.job_named("send-notice"), Some(2));
     assert_eq!(table.all[2].attempts, Some(3));
     // Each position is a line of the bundle (plan 2 maps it to the TypeScript file), and that line holds the call.
     let calls = ["hooks.before", "hooks.after", "jobs.define"];
@@ -130,7 +134,7 @@ async fn a_built_bundle_with_npm_modules_loads() {
     copy_tree(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../ferrobase-build/tests/fixture-server-pure"), &app);
     let bundle = built(&app).await;
     let (_runtime, raw) = RuntimeThread::start(&bundle, &RuntimeSettings::default()).unwrap();
-    let table = Registrations::check(raw, &schema()).unwrap();
+    let table = Registrations::check(raw, &schema(), &access()).unwrap();
     assert_eq!(table.all.len(), 1);
     let code = &bundle.modules[0].code;
     assert!(line_at(code, &table.all[0].position).contains("hooks.before"), "{}", code);

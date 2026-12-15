@@ -87,6 +87,10 @@ fn schema() -> Schema {
     Schema::from_compiled(&PackageName::parse("notes").unwrap(), SCHEMA).unwrap()
 }
 
+fn access() -> ferrobase_data::PackageAccess {
+    ferrobase_data::PackageAccess::single(PackageName::parse("notes").unwrap())
+}
+
 fn bundle(code: &str) -> Bundle {
     Bundle::single(ferrobase_data::PackageName::parse("notes").unwrap(), code, None, "test-build")
 }
@@ -133,14 +137,14 @@ fn load_error(code: &str) -> LoadError {
 /// The result of `Registrations::check` for a bundle that loads.
 fn check(code: &str) -> Result<Registrations, LoadError> {
     let (_runtime, raw) = start(code).unwrap();
-    Registrations::check(raw, &schema())
+    Registrations::check(raw, &schema(), &access())
 }
 
 /// The registration error of a bundle that loads: its message and its position.
 fn refused(code: &str) -> (String, String) {
     match check(code) {
         Ok(table) => panic!("the table must be refused; it is {table:?}"),
-        Err(LoadError::Registration { message, position }) => (message, position),
+        Err(LoadError::Registration { message, position, .. }) => (message, position),
         Err(other) => panic!("the error must be a registration error; it is {other:?}"),
     }
 }
@@ -171,14 +175,14 @@ jobs.define('send-notice', () => {}, { attempts: 3 })
 #[test]
 fn a_good_bundle_gives_its_table_in_registration_order() {
     let (_runtime, raw) = start(GOOD).unwrap();
-    let table = Registrations::check(raw, &schema()).unwrap();
+    let table = Registrations::check(raw, &schema(), &access()).unwrap();
     assert_eq!(table.all.len(), 6);
     let notes = CollectionName::parse("notes/notes").unwrap();
     assert_eq!(table.hooks.before[&(notes.clone(), Operation::Create)], vec![1, 2]);
     assert_eq!(table.hooks.guard[&(notes.clone(), Operation::Create)], vec![0]);
     assert_eq!(table.hooks.before_commit, vec![(3, notes.clone())]);
     assert_eq!(table.hooks.after[&(notes, Operation::Update)], vec![4]);
-    assert_eq!(table.jobs["send-notice"], 5);
+    assert_eq!(table.job_named("send-notice"), Some(5));
     assert_eq!(table.all[5].attempts, Some(3));
     assert!(table.all[1].position.starts_with("server/notes.js:4:"), "{}", table.all[1].position);
     let indexes: Vec<usize> = table.all.iter().map(|registration| registration.index).collect();
@@ -349,6 +353,10 @@ fn a_registration_for_a_collection_that_does_not_exist_names_it_and_its_line() {
     assert!(position.starts_with("server/notes.js:3:"), "{position}");
     let error = check("import { hooks } from 'ferrobase:server'\nhooks.beforeCommit('mail/messages', () => {})\n").unwrap_err();
     assert!(error.to_string().contains("mail/messages") && error.to_string().contains("server/notes.js:2:"), "{error}");
+    // A collection of a package that is not a peer is refused before the schema is asked (plan 4a-2, ruling 11).
+    assert_eq!(error.code(), "collection_not_a_peer");
+    // A missing collection of the package itself is a plain registration error.
+    let error = check("import { hooks } from 'ferrobase:server'\nhooks.beforeCommit('notes/drafts', () => {})\n").unwrap_err();
     assert_eq!(error.code(), "registration");
 }
 
@@ -500,7 +508,7 @@ fn a_bundle_with_no_registration_gives_an_empty_table() {
     let empty = Bundle::empty();
     assert_eq!((empty.modules.len(), empty.packages.len()), (0, 0));
     let (_runtime, raw) = RuntimeThread::start(&empty, &RuntimeSettings::default()).unwrap();
-    let table = Registrations::check(raw, &schema()).unwrap();
+    let table = Registrations::check(raw, &schema(), &access()).unwrap();
     assert!(table.all.is_empty() && table.jobs.is_empty());
     assert_eq!(table.hooks, ferrobase_data::HookTable::default());
 }
@@ -964,7 +972,7 @@ fn more_registrations_than_the_cap_fail_the_load() {
     let error = load_error(
         "import { hooks } from 'ferrobase:server'\nconst run = () => {}\nfor (let i = 0; i < 20000; i++) { try { hooks.before('notes/notes', 'create', run) } catch {} }\n",
     );
-    let LoadError::Registration { message, position } = &error else { panic!("{error:?}") };
+    let LoadError::Registration { message, position, .. } = &error else { panic!("{error:?}") };
     assert!(message.contains("10000"), "{message}");
     assert!(position.starts_with("server/notes.js:3:"), "{position}");
     let (_runtime, raw) = start(
@@ -1032,10 +1040,10 @@ fn the_registrations_survive_polluted_prototypes() {
             "import {{ hooks, jobs }} from 'ferrobase:server'\n{pollution}\nhooks.before('notes/notes', 'create', () => {{}})\njobs.define('step', () => {{}}, {{ attempts: 2 }})\nglobalThis.late = hooks\n"
         );
         let (runtime, raw) = start(&code).unwrap_or_else(|error| panic!("{pollution}: {error}"));
-        let table = Registrations::check(raw, &schema()).unwrap_or_else(|error| panic!("{pollution}: {error}"));
+        let table = Registrations::check(raw, &schema(), &access()).unwrap_or_else(|error| panic!("{pollution}: {error}"));
         let notes = CollectionName::parse("notes/notes").unwrap();
         assert_eq!(table.hooks.before[&(notes, Operation::Create)], vec![0], "{pollution}");
-        assert_eq!((table.jobs["step"], table.all[1].attempts), (1, Some(2)), "{pollution}");
+        assert_eq!((table.job_named("step"), table.all[1].attempts), (Some(1), Some(2)), "{pollution}");
         let line = 2 + pollution.lines().count();
         assert!(table.all[0].position.starts_with(&format!("server/notes.js:{line}:")), "{pollution}: {}", table.all[0].position);
         assert_eq!(eval(&runtime, "typeof globalThis.stolen"), "undefined", "{pollution}");

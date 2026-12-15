@@ -1,12 +1,14 @@
 //! The registration table of the load of a server bundle (spec 6.1 and 7.2).
 use std::collections::BTreeMap;
 
-use ferrobase_data::{CollectionName, HookTable, Operation, PackageName, Schema};
+use ferrobase_data::{CollectionName, HookTable, Operation, PackageAccess, PackageName, Schema};
 use serde_json::Value;
 
 use crate::error::RegistryRefusal;
 use crate::error::escape_control;
-use crate::registries::{Cardinality, Catalogue, MAX_REGISTRY_NAME_BYTES, MAX_REGISTRY_VALUE_BYTES, RegistryDecl, RegistryForm};
+use crate::registries::{
+    Cardinality, Catalogue, MAX_REGISTRY_NAME_BYTES, MAX_REGISTRY_VALUE_BYTES, RegistryDecl, RegistryForm, registry_name_ok,
+};
 use crate::routes::{MAX_ROUTE_PATH_BYTES, RouteEntry, RouteMethod, RoutePattern, RouteTable};
 use crate::{CronSpec, LoadError, StackMap};
 
@@ -190,6 +192,8 @@ pub struct CronEntry {
 pub struct RegistryEntry {
     /// The index of the registration in `Registrations::all`: the order of the call in the load.
     pub index: usize,
+    /// The package that gave the entry.
+    pub package: PackageName,
     /// The checked value of a data entry; `None` for a function entry.
     pub value: Option<serde_json::Value>,
 }
@@ -203,10 +207,10 @@ pub struct Registrations {
     pub all: Vec<Registration>,
     /// The hooks, as the write path consumes them.
     pub hooks: HookTable,
-    /// The index of each job, by name.
-    pub jobs: BTreeMap<String, usize>,
-    /// The schedules, by name.
-    pub cron: BTreeMap<String, CronEntry>,
+    /// The index of each job, by (package, name). The same name in two packages is two jobs.
+    pub jobs: BTreeMap<(PackageName, String), usize>,
+    /// The schedules, by (package, name). A schedule runs a job of its own package.
+    pub cron: BTreeMap<(PackageName, String), CronEntry>,
     /// The data steps of migrations, by `<package>/<file stem>`: the index of the `up` and of the `down` (when it has one).
     pub migration_steps: BTreeMap<String, (usize, Option<usize>)>,
     /// The entries of each registry, in the order of the calls.
@@ -214,40 +218,50 @@ pub struct Registrations {
 }
 
 impl Registrations {
-    /// Checks the raw table of a load against `schema`. Several hooks for one collection and operation are
-    /// permitted, in the order of their calls (spec 9.5).
+    /// Checks the raw table of a load against `schema` and `access`, with no registry. Several hooks for one collection
+    /// and operation are permitted, in the order of their calls (spec 9.5).
+    ///
+    /// # Errors
+    ///
+    /// As for `check_with`.
+    pub fn check(raw: Vec<RawRegistration>, schema: &Schema, access: &PackageAccess) -> Result<Registrations, LoadError> {
+        Registrations::check_with(raw, schema, None, &Catalogue::empty(), access)
+    }
+
+    /// The index of the job `name` of the first package that defines it. Until the job runner keys its rows by package
+    /// (plan 4a-2, Task 4), a job is found by its name.
+    #[must_use]
+    pub fn job_named(&self, name: &str) -> Option<usize> {
+        self.jobs.iter().find(|((_, job), _)| job == name).map(|(_, index)| *index)
+    }
+
+    /// The schedule `name` of the first package that gives it; found by name until Task 4, as `job_named`.
+    #[must_use]
+    pub fn cron_named(&self, name: &str) -> Option<&CronEntry> {
+        self.cron.iter().find(|((_, schedule), _)| schedule == name).map(|(_, entry)| entry)
+    }
+
+    /// Checks the raw table of a load against `schema`, with each position mapped through `map`
+    /// (`StackMap::map_position`), in the table and in an error, and the registries of `catalogue`: each
+    /// `registries.provide` names a registry of it, a registry of cardinality `One` gets one entry from each package at
+    /// most, and each data value passes the check of its registry. A hook or a registry entry of a package reaches only
+    /// what `access` lets the package address (plan 4a-2, rulings 11 and 13).
     ///
     /// # Errors
     ///
     /// `LoadError::Registration` for the first registration with an argument longer than its limit, a collection that
-    /// does not parse or that the schema does not have, an operation that is not `create`, `update` or `delete`, a
-    /// handler that is not a function, a job name that is not a text, does not match `[a-z][a-z0-9_.:-]*` or is given
-    /// twice, or `attempts` that is not a whole number from 1 to [`MAX_JOB_ATTEMPTS`]. Each text of server code in a
-    /// message has its control characters escaped.
-    pub fn check(raw: Vec<RawRegistration>, schema: &Schema) -> Result<Registrations, LoadError> {
-        Registrations::check_mapped(raw, schema, None)
-    }
-
-    /// As `check`, with each position mapped through `map` (`StackMap::map_position`), in the table and in an error.
-    ///
-    /// # Errors
-    ///
-    /// As for `check`.
-    pub fn check_mapped(raw: Vec<RawRegistration>, schema: &Schema, map: Option<&StackMap>) -> Result<Registrations, LoadError> {
-        Registrations::check_with(raw, schema, map, &Catalogue::empty())
-    }
-
-    /// As `check_mapped`, with the registries of `catalogue`: each `registries.provide` names a registry of it, a registry
-    /// of cardinality `One` gets one entry at most, and each data value passes the check of its registry.
-    ///
-    /// # Errors
-    ///
-    /// As for `check`, and `LoadError::Registry` for a refused entry.
+    /// does not parse or that the schema does not have, a collection of a package that is not a peer
+    /// (`collection_not_a_peer`), an operation that is not `create`, `update` or `delete`, a handler that is not a
+    /// function, a job name that is not a text, does not match `[a-z][a-z0-9_.:-]*` or is given twice in one package,
+    /// a data step of another package (`migration_step_package`), or `attempts` that is not a whole number from 1 to
+    /// [`MAX_JOB_ATTEMPTS`]. Each text of server code in a message has its control characters escaped.
+    /// `LoadError::Registry` for a refused registry entry.
     pub fn check_with(
         raw: Vec<RawRegistration>,
         schema: &Schema,
         map: Option<&StackMap>,
         catalogue: &Catalogue,
+        access: &PackageAccess,
     ) -> Result<Registrations, LoadError> {
         // A position is escaped already; a mapped one (a path of the map) is escaped here, one time.
         let raw = raw.into_iter().map(|registration| match map.map(|map| map.map_position(&registration.position)) {
@@ -267,10 +281,13 @@ impl Registrations {
         };
         for (index, registration) in raw.into_iter().enumerate() {
             if registration.kind == RegistrationKind::Registry {
-                let (checked, value) = check_registry(registration, index, catalogue)?;
-                table.add_registry(checked, value, catalogue)?;
+                match check_registry(registration, index, catalogue, access)? {
+                    CheckedEntry::Given(checked, value) => table.add_registry(checked, value, catalogue)?,
+                    // The registration keeps its place, so each index of `all` holds; no registry lists it.
+                    CheckedEntry::Dropped(checked) => table.all.push(checked),
+                }
             } else {
-                let checked = check_one(registration, index, schema)?;
+                let checked = check_one(registration, index, schema, access)?;
                 table.add(checked)?;
             }
         }
@@ -286,7 +303,7 @@ impl Registrations {
     fn check_cron_jobs(&self) -> Result<(), LoadError> {
         for registration in &self.all {
             let Some(entry) = &registration.cron else { continue };
-            if !self.jobs.contains_key(&entry.job) {
+            if !self.jobs.contains_key(&(registration.package.clone(), entry.job.clone())) {
                 return Err(refuse(
                     format!(
                         "cron.schedule: the schedule `{}` runs the job `{}`, which no jobs.define defines",
@@ -309,10 +326,13 @@ impl Registrations {
         let one = decl.is_some_and(|decl| decl.cardinality == Cardinality::One);
         let most = decl.map_or(0, |decl| usize::from(decl.max_entries));
         let entries = self.registries.entry(name.clone()).or_default();
-        if one && !entries.is_empty() {
+        if one && entries.iter().any(|entry| entry.package == registration.package) {
             return Err(registry_refusal(
                 RegistryRefusal::Conflict,
-                format!("registries.provide: the registry `{name}` takes one entry, and the bundle gives a second one"),
+                format!(
+                    "registries.provide: the registry `{name}` takes one entry for each package, and the package {} gives a second one",
+                    registration.package
+                ),
                 &registration.position,
             ));
         }
@@ -324,7 +344,7 @@ impl Registrations {
                 &registration.position,
             ));
         }
-        entries.push(RegistryEntry { index: registration.index, value });
+        entries.push(RegistryEntry { index: registration.index, package: registration.package.clone(), value });
         self.all.push(registration);
         Ok(())
     }
@@ -343,8 +363,11 @@ impl Registrations {
             }
             (RegistrationKind::BeforeCommit, Some(collection), _, _) => self.hooks.before_commit.push((index, collection.clone())),
             (RegistrationKind::Job, _, _, Some(job)) => {
-                if self.jobs.insert(job.clone(), index).is_some() {
-                    return Err(refuse(format!("jobs.define: the job `{job}` is defined twice"), &registration.position));
+                if self.jobs.insert((registration.package.clone(), job.clone()), index).is_some() {
+                    return Err(refuse(
+                        format!("jobs.define: the job `{job}` is defined twice in the package {}", registration.package),
+                        &registration.position,
+                    ));
                 }
             }
             (RegistrationKind::MigrationStep, _, _, Some(key)) => {
@@ -366,10 +389,14 @@ impl Registrations {
             }
             (RegistrationKind::Cron, _, _, _) if registration.cron.is_some() => {
                 if let Some(entry) = &registration.cron
-                    && self.cron.insert(entry.name.clone(), entry.clone()).is_some()
+                    && self.cron.insert((registration.package.clone(), entry.name.clone()), entry.clone()).is_some()
                 {
                     return Err(refuse(
-                        format!("cron.schedule: the schedule `{}` is defined twice", shown(&entry.name)),
+                        format!(
+                            "cron.schedule: the schedule `{}` is defined twice in the package {}",
+                            shown(&entry.name),
+                            registration.package
+                        ),
                         &registration.position,
                     ));
                 }
@@ -389,7 +416,12 @@ impl Registrations {
 /// The error of a refused registration. `position` is escaped already (`RawRegistration::position`), and each text of
 /// server code in `message` is escaped (`shown`).
 fn refuse(message: String, position: &str) -> LoadError {
-    LoadError::Registration { message, position: position.to_string() }
+    refuse_with("registration", message, position)
+}
+
+/// As `refuse`, with the stable code `code`.
+fn refuse_with(code: &'static str, message: String, position: &str) -> LoadError {
+    LoadError::Registration { code, message, position: position.to_string() }
 }
 
 /// The error of a refused `registries.provide` call. `position` is escaped already, and each text of server code in
@@ -405,7 +437,7 @@ fn shown(text: &str) -> String {
 
 /// The checks of a `registries.provide` call, in the order of its arguments: the name, then the value. A name of the
 /// catalogue is valid already; a name that is not in it is escaped in the message.
-fn check_registry(raw: RawRegistration, index: usize, catalogue: &Catalogue) -> Result<(Registration, Option<Value>), LoadError> {
+fn check_registry(raw: RawRegistration, index: usize, catalogue: &Catalogue, access: &PackageAccess) -> Result<CheckedEntry, LoadError> {
     let function = RegistrationKind::Registry.function_name();
     let unknown = |message: String| registry_refusal(RegistryRefusal::Unknown, message, &raw.position);
     let name = match (raw.too_long, &raw.name) {
@@ -413,7 +445,34 @@ fn check_registry(raw: RawRegistration, index: usize, catalogue: &Catalogue) -> 
         (_, Some(name)) => name.clone(),
         (_, None) => return Err(unknown(format!("{function}: the registry name is not a text"))),
     };
+    // The first segment of a registry name is the package that owns it, when that package is installed.
+    let owner = name.split('.').next().filter(|first| access.is_installed(first)).and_then(|first| PackageName::parse(first).ok());
+    if owner.as_ref().is_some_and(|owner| !access.can_address(&raw.package, Some(owner))) {
+        return Err(registry_refusal(
+            RegistryRefusal::NotAPeer,
+            format!(
+                "{function}: the package {} gives an entry to the registry `{}`, a registry of a package that is not a peer of {}",
+                raw.package,
+                shown(&name),
+                raw.package
+            ),
+            &raw.position,
+        ));
+    }
     let Some(decl) = catalogue.find(&name) else {
+        let absent_peer = registry_name_ok(&name)
+            && name.split('.').next().and_then(|first| PackageName::parse(first).ok()).is_some_and(|first| {
+                !access.is_installed(first.as_str()) && access.peers(&raw.package).is_some_and(|peers| peers.optional.contains(&first))
+            });
+        if absent_peer {
+            tracing::info!(
+                event = "registry_peer_absent",
+                package = %raw.package,
+                registry = %name,
+                "registry_peer_absent: the entry is dropped because its registry belongs to an optional peer that is not installed"
+            );
+            return Ok(CheckedEntry::Dropped(registration_of(&raw, index, Some(name))));
+        }
         return Err(unknown(format!("{function}: the core declares no registry `{}`", shown(&name))));
     };
     let refused = |why: String| {
@@ -425,7 +484,20 @@ fn check_registry(raw: RawRegistration, index: usize, catalogue: &Catalogue) -> 
         RegistryForm::Data if raw.function => return Err(refused("is a function: the registry takes data".to_string())),
         RegistryForm::Data => Some(data_value(&raw, decl).map_err(refused)?),
     };
-    let checked = Registration {
+    Ok(CheckedEntry::Given(registration_of(&raw, index, Some(name)), value))
+}
+
+/// What the checks make of a `registries.provide` call.
+enum CheckedEntry {
+    /// An entry of a registry of the catalogue, with its checked value (`None` for a function).
+    Given(Registration, Option<Value>),
+    /// An entry of a registry of an optional peer that is not installed.
+    Dropped(Registration),
+}
+
+/// The registration of a `registries.provide` call.
+fn registration_of(raw: &RawRegistration, index: usize, registry: Option<String>) -> Registration {
+    Registration {
         package: raw.package.clone(),
         kind: RegistrationKind::Registry,
         collection: None,
@@ -434,12 +506,11 @@ fn check_registry(raw: RawRegistration, index: usize, catalogue: &Catalogue) -> 
         attempts: None,
         cron: None,
         route: None,
-        registry: Some(name),
+        registry,
         step_down: false,
         index,
         position: raw.position.clone(),
-    };
-    Ok((checked, value))
+    }
 }
 
 /// The value of a data entry: its JSON text, parsed again (Rust trusts no text of the JS half) and checked.
@@ -469,7 +540,7 @@ fn job_name_ok(name: &str) -> bool {
 }
 
 /// The checks of one registration, in the order of its arguments.
-fn check_one(raw: RawRegistration, index: usize, schema: &Schema) -> Result<Registration, LoadError> {
+fn check_one(raw: RawRegistration, index: usize, schema: &Schema, access: &PackageAccess) -> Result<Registration, LoadError> {
     let function = match raw.method.as_deref() {
         Some(method) if raw.kind == RegistrationKind::Route => format!("routes.{}", method.to_ascii_lowercase()),
         _ => raw.kind.function_name().to_string(),
@@ -507,6 +578,19 @@ fn check_one(raw: RawRegistration, index: usize, schema: &Schema) -> Result<Regi
         let Some(key) = raw.job.filter(|key| key.contains('/') && !key.chars().any(char::is_control)) else {
             return Err(refuse(format!("{function}: the key is not `<package>/<file>`"), &checked.position));
         };
+        // The key names a step of the package that registers it: a package cannot run a step of another one.
+        if !key.starts_with(&format!("{}/", raw.package)) {
+            return Err(refuse_with(
+                "migration_step_package",
+                format!(
+                    "{function}: the data step `{}` is registered by the package {}, whose steps start with `{}/`",
+                    shown(&key),
+                    raw.package,
+                    raw.package
+                ),
+                &checked.position,
+            ));
+        }
         checked.step_down = match raw.operation.as_deref() {
             Some("up") => false,
             Some("down") => true,
@@ -560,10 +644,26 @@ fn check_one(raw: RawRegistration, index: usize, schema: &Schema) -> Result<Regi
     let Some(address) = raw.collection else {
         return Err(refuse(format!("{function}: the collection is not a text"), &checked.position));
     };
-    let collection =
-        CollectionName::parse(&address).ok().filter(|collection| schema.collections.contains_key(collection)).ok_or_else(|| {
-            refuse(format!("{function}: the collection `{}` does not exist in the schema", shown(&address)), &checked.position)
-        })?;
+    let parsed = CollectionName::parse(&address).ok();
+    // The peer check comes first: a package learns nothing about a collection that it cannot address, not even that it
+    // does not exist.
+    if let Some(collection) = &parsed
+        && !access.can_address(&raw.package, collection.package())
+    {
+        return Err(refuse_with(
+            "collection_not_a_peer",
+            format!(
+                "{function} of the package {} names {}, a collection of a package that is not a peer of {}",
+                raw.package,
+                shown(&address),
+                raw.package
+            ),
+            &checked.position,
+        ));
+    }
+    let collection = parsed.filter(|collection| schema.collections.contains_key(collection)).ok_or_else(|| {
+        refuse(format!("{function}: the collection `{}` does not exist in the schema", shown(&address)), &checked.position)
+    })?;
     let address = shown(&address);
     if raw.kind.has_operation() {
         let operation = match raw.operation.as_deref() {

@@ -149,7 +149,7 @@ fn place_timings(code: &str, idle_runtimes: usize, index: usize, count: usize) -
         }
     };
     // A top-level call names its job by name.
-    let Some(name) = pool.registrations().jobs.iter().find(|(_, at)| **at == index).map(|(name, _)| name.clone()) else {
+    let Some(name) = pool.registrations().jobs.iter().find(|(_, at)| **at == index).map(|((_, name), _)| name.clone()) else {
         eprintln!("the pool has no job at index {index}");
         std::process::exit(1);
     };

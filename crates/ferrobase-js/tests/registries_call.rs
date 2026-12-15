@@ -98,13 +98,17 @@ impl Server {
     /// `call_registry` of `test.greeters`, to its answer.
     fn greet(&self, input: Value, caller: Option<&User>) -> Vec<EntryOutcome> {
         let call = self.pool.call_registry("test.greeters", &input, caller);
-        self.runtime.block_on(async { tokio::time::timeout(HANG_GUARD, call).await.expect("an answer").unwrap() })
+        let answers = self.runtime.block_on(async { tokio::time::timeout(HANG_GUARD, call).await.expect("an answer").unwrap() });
+        answers.into_iter().map(|answer| answer.outcome).collect()
     }
 
     /// `call_registry` of `test.greeters` on a task of the runtime.
     fn spawn_greet(&self, input: Value) -> tokio::task::JoinHandle<Vec<EntryOutcome>> {
         let pool = self.pool.clone();
-        self.runtime.spawn(async move { pool.call_registry("test.greeters", &input, None).await.unwrap() })
+        self.runtime.spawn(async move {
+            let answers = pool.call_registry("test.greeters", &input, None).await.unwrap();
+            answers.into_iter().map(|answer| answer.outcome).collect()
+        })
     }
 
     fn join(&self, task: tokio::task::JoinHandle<Vec<EntryOutcome>>) -> Vec<EntryOutcome> {

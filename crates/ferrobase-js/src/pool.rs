@@ -512,7 +512,7 @@ fn load(
     if tables.iter().any(|raw| !same_table(raw, &table)) {
         return Err(LoadError::RegistrationDiffers.into());
     }
-    let mut checked = Registrations::check_with(table.clone(), schema, stacks.as_deref(), &settings.registries)?;
+    let mut checked = Registrations::check_with(table.clone(), schema, stacks.as_deref(), &settings.registries, &bundle.access)?;
     checked.routes.set_generation(number);
     let registrations = Arc::new(checked);
     if let Some(refusal) = sessions_refusal(settings, &registrations) {

@@ -62,6 +62,13 @@ fn harness() -> &'static Harness {
         std::fs::copy(client_fixtures().join("kinds/schema.ts"), app.join("packages/kinds/schema.ts")).unwrap();
         std::fs::copy(client_fixtures().join("harness/packages/notes/server/index.ts"), app.join("packages/notes/server/index.ts"))
             .unwrap();
+        // The harness code hooks `kinds/words`, so `notes` needs `kinds` as a peer: a hook reaches only the collections of
+        // its peers.
+        std::fs::write(
+            app.join("packages/notes/manifest.ts"),
+            "export default { name: 'notes', version: '1.0.0', description: 'Notes of the harness', peerVersions: { ferrobase: '*', kinds: '*' }, server: 'server/index.ts' }\n",
+        )
+        .unwrap();
         let app_arg = app.to_str().unwrap();
         run_ok(&["migrate", "generate", "--app", app_arg, "--package", "kinds", "--name", "init"]);
         run_ok(&["types", "--app", app_arg]);

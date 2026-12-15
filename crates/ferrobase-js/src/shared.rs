@@ -1262,8 +1262,8 @@ impl Place {
         let target = match &call.target {
             TopTarget::After { index } => CallTarget::After { index: *index },
             // The table of this place's generation, not the one of the first place of the call.
-            TopTarget::Job { name } => match self.generation.registrations.jobs.get(name) {
-                Some(index) => CallTarget::Job { index: *index },
+            TopTarget::Job { name } => match self.generation.registrations.job_named(name) {
+                Some(index) => CallTarget::Job { index },
                 None => return Attempt::Ended(Err(CallError::UnknownJob(name.clone()))),
             },
             // The entry is of the table that the request matched. The table of this place must have the same entry at

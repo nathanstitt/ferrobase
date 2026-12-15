@@ -57,6 +57,8 @@ pub enum LoadError {
     // would double each backslash.
     #[error("{message} (at {position})")]
     Registration {
+        /// The stable code: `registration`, `collection_not_a_peer` or `migration_step_package`.
+        code: &'static str,
         /// What is wrong, with the collection or the job; each text of server code in it is escaped.
         message: String,
         /// The position of the registration call: `server/index.js:12:7` as QuickJS gives it, which a pool maps
@@ -114,7 +116,7 @@ impl LoadError {
             LoadError::TooLarge { .. } => "too_large",
             LoadError::Glue(_) => "glue",
             LoadError::Poisoned => "poisoned",
-            LoadError::Registration { .. } => "registration",
+            LoadError::Registration { code, .. } => code,
             LoadError::Registry { refusal, .. } => refusal.code(),
             LoadError::RegistrationDiffers => "registration_differs",
             LoadError::Thread(_) => "thread",
@@ -134,6 +136,9 @@ pub enum RegistryRefusal {
     Conflict,
     /// `registry_value`: a data value fails its check, or the form of the entry is not the form of the registry.
     Value,
+    /// `registry_not_a_peer`: the registry belongs to an installed package that is no peer of the package that gives
+    /// the entry.
+    NotAPeer,
 }
 
 impl RegistryRefusal {
@@ -141,6 +146,7 @@ impl RegistryRefusal {
     #[must_use]
     pub fn code(self) -> &'static str {
         match self {
+            RegistryRefusal::NotAPeer => "registry_not_a_peer",
             RegistryRefusal::Unknown => "unknown_registry",
             RegistryRefusal::Conflict => "registry_conflict",
             RegistryRefusal::Value => "registry_value",

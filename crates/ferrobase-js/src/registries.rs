@@ -8,7 +8,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use ferrobase_data::{Origin, User};
+use ferrobase_data::{Origin, PackageName, User};
 use serde_json::{Value, json};
 
 use tracing::Instrument;
@@ -50,7 +50,7 @@ pub enum RegistryForm {
 pub enum Cardinality {
     /// Any number of entries.
     Many,
-    /// At most one entry; a second one refuses the bundle (`registry_conflict`).
+    /// At most one entry from each package; a second one from the same package refuses the bundle (`registry_conflict`).
     One,
 }
 
@@ -204,13 +204,13 @@ impl Pool {
         self.catalogue().find(name).copied().ok_or_else(|| RegistryError::Unknown(name.to_string()))
     }
 
-    /// The values of the data entries of the registry `name` in the current generation, in registration order; an empty
-    /// list when the bundle gives none. A consumer reads them again after each change of `Pool::swapped` (ruling 8).
+    /// The values of the data entries of the registry `name` in the current generation, each with the package that gave
+    /// it, in registration order; an empty list when the bundle gives none. A consumer reads them again after each change of `Pool::swapped` (ruling 8).
     ///
     /// # Errors
     ///
     /// `RegistryError::Unknown` when the catalogue has no `name`; `RegistryError::Form` for a function registry.
-    pub fn registry_data(&self, name: &str) -> Result<Vec<Value>, RegistryError> {
+    pub fn registry_data(&self, name: &str) -> Result<Vec<RegistryValue>, RegistryError> {
         if self.registry_decl(name)?.form != RegistryForm::Data {
             return Err(RegistryError::Form(name.to_string()));
         }
@@ -218,9 +218,32 @@ impl Pool {
         Ok(registrations
             .registries
             .get(name)
-            .map(|entries| entries.iter().filter_map(|entry| entry.value.clone()).collect())
+            .map(|entries| {
+                entries
+                    .iter()
+                    .filter_map(|entry| entry.value.clone().map(|value| RegistryValue { package: entry.package.clone(), value }))
+                    .collect()
+            })
             .unwrap_or_default())
     }
+}
+
+/// The value of one data entry of a registry, with the package that gave it (spec 10.4).
+#[derive(Debug, Clone, PartialEq)]
+pub struct RegistryValue {
+    /// The package that gave the entry.
+    pub package: PackageName,
+    /// The checked value.
+    pub value: Value,
+}
+
+/// The outcome of one function entry of a registry, with the package that gave it (spec 10.4).
+#[derive(Debug, Clone, PartialEq)]
+pub struct RegistryAnswer {
+    /// The package that gave the entry.
+    pub package: PackageName,
+    /// What the entry did.
+    pub outcome: EntryOutcome,
 }
 
 /// The outcome of one function entry of a registry (spec 6.4).
@@ -280,23 +303,24 @@ impl Pool {
         name: &str,
         input: &Value,
         caller: Option<&User>,
-    ) -> Result<Vec<EntryOutcome>, RegistryError> {
+    ) -> Result<Vec<RegistryAnswer>, RegistryError> {
         let decl = self.registry_decl(name)?;
         if decl.form != RegistryForm::Function {
             return Err(RegistryError::Form(name.to_string()));
         }
         let hold = self.hold_current();
         let generation = hold.generation();
-        let indices: Vec<usize> = hold
+        let indices: Vec<(usize, PackageName)> = hold
             .registrations()
             .registries
             .get(name)
-            .map(|entries| entries.iter().filter(|entry| entry.value.is_none()).map(|entry| entry.index).collect())
+            .map(|entries| entries.iter().filter(|entry| entry.value.is_none()).map(|entry| (entry.index, entry.package.clone())).collect())
             .unwrap_or_default();
         let limit = self.registry_limit(&decl);
         let mut outcomes = Vec::with_capacity(indices.len());
-        for (entry, index) in indices.into_iter().enumerate() {
-            outcomes.push(self.call_entry(EntryCall { decl: &decl, entry, index, generation, input, caller, limit }).await);
+        for (entry, (index, package)) in indices.into_iter().enumerate() {
+            let outcome = self.call_entry(EntryCall { decl: &decl, entry, index, generation, input, caller, limit }).await;
+            outcomes.push(RegistryAnswer { package, outcome });
         }
         drop(hold);
         Ok(outcomes)
@@ -537,14 +561,14 @@ pub mod test_registries {
         failure: "a data entry is never called",
     };
 
-    /// A data registry of one entry: a text of 1 to 64 bytes.
+    /// A data registry of one entry for each package, at most four in all: a text of 1 to 64 bytes.
     pub const THEME: RegistryDecl = RegistryDecl {
         name: "test.theme",
         form: RegistryForm::Data,
         cardinality: Cardinality::One,
         check: theme,
         limit: Duration::ZERO,
-        max_entries: 1,
+        max_entries: 4,
         failure: "a data entry is never called",
     };
 

@@ -680,7 +680,7 @@ pub fn tokio_runtime() -> tokio::runtime::Runtime {
 /// The top-level call of the job `name` of `pool`, with an empty payload and the limit `limit`. It is not a job run:
 /// it has no job id, so its writes have no key.
 pub fn job_call(pool: &Pool, name: &str, limit: Duration) -> TopCall {
-    assert!(pool.registrations().jobs.contains_key(name), "no job {name}");
+    assert!(pool.registrations().job_named(name).is_some(), "no job {name}");
     TopCall {
         target: TopTarget::Job { name: name.to_string() },
         input: format!("{{\"payload\":null,\"job\":{{\"id\":null,\"name\":\"{name}\",\"attempt\":1}}}}"),

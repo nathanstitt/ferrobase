@@ -278,6 +278,7 @@ impl Unit {
         }
         if let Some(position) = self.state.too_many.take() {
             return Err(LoadError::Registration {
+                code: "registration",
                 message: format!("the bundle makes more than {MAX_REGISTRATIONS} registrations"),
                 position,
             });

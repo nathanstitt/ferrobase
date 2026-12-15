@@ -15,6 +15,10 @@ use ferrobase_js::{
 };
 use support::pool_schema;
 
+fn access() -> ferrobase_data::PackageAccess {
+    ferrobase_data::PackageAccess::single(ferrobase_data::PackageName::parse("notes").unwrap())
+}
+
 fn entry(method: RouteMethod, pattern: &str, index: usize) -> RouteEntry {
     RouteEntry { method, pattern: RoutePattern::parse(pattern).unwrap(), public: false, stream: false, index }
 }
@@ -269,16 +273,16 @@ fn load(code: &str) -> (RuntimeThread, Vec<RawRegistration>) {
 /// The registration error of a bundle that loads: its message and its position.
 fn refused(code: &str) -> (String, String) {
     let (_runtime, raw) = load(code);
-    match Registrations::check(raw, &pool_schema()) {
+    match Registrations::check(raw, &pool_schema(), &access()) {
         Ok(table) => panic!("the table must be refused; it is {table:?}"),
-        Err(LoadError::Registration { message, position }) => (message, position),
+        Err(LoadError::Registration { message, position, .. }) => (message, position),
         Err(other) => panic!("the error must be a registration error; it is {other:?}"),
     }
 }
 
 fn checked(code: &str) -> Registrations {
     let (_runtime, raw) = load(code);
-    Registrations::check(raw, &pool_schema()).unwrap_or_else(|error| panic!("the table must be good: {error}"))
+    Registrations::check(raw, &pool_schema(), &access()).unwrap_or_else(|error| panic!("the table must be good: {error}"))
 }
 
 #[test]

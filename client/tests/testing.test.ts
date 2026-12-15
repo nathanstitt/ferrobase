@@ -26,6 +26,11 @@ beforeAll(() => {
     cpSync(source, app, { recursive: true, filter: (path) => !path.endsWith('/node_modules') })
     symlinkSync(join(source, 'node_modules'), join(app, 'node_modules'))
     cpSync(join(import.meta.dirname, 'fixtures/harness/packages/notes/server/index.ts'), join(app, 'packages/notes/server/index.ts'))
+    // The harness code hooks `kinds/words`, so `notes` needs `kinds` as a peer: a hook reaches only the collections of its peers.
+    writeFileSync(
+        join(app, 'packages/notes/manifest.ts'),
+        "export default { name: 'notes', version: '1.0.0', description: 'Notes of the harness', peerVersions: { ferrobase: '*', kinds: '*' }, server: 'server/index.ts' }\n"
+    )
     execFileSync(binary, ['types', '--app', app], { stdio: ['ignore', 'ignore', 'inherit'] })
     execFileSync(binary, ['build', '--app', app, '--out', web], { stdio: ['ignore', 'ignore', 'inherit'] })
 })
