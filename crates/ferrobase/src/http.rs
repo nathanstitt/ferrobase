@@ -17,13 +17,14 @@ use crate::ota::OtaService;
 use crate::static_files::Site;
 
 /// The first segment of each path below `/api/` that the core serves (spec 6.1). A new core router below `/api/` adds
-/// its segment here; `tests/reserved_names.rs` checks that each one is reserved. `app` is the route of server code
-/// (`/api/app/`) until the routes of a package move to `/api/<package>/`.
-pub const CORE_API_SEGMENTS: &[&str] = &["app", "auth", "files", "push"];
+/// its segment here; `tests/reserved_names.rs` checks that each one is reserved. The routes of a package are at
+/// `/api/<package>/`: the one route `/api/{*rest}` of `routes_http` splits the first segment, and `app` is no core
+/// segment (it stays a reserved package name).
+pub const CORE_API_SEGMENTS: &[&str] = &["auth", "files", "push"];
 
-/// The router: `/ws` for the sync protocol (behind `plain_http`), `api` below `/api/` (the router of [`ferrobase_auth::http::api`], before
-/// the static site; it holds the one `/api/{*rest}` route that answers 404 JSON), `routes` for `/api/app`
-/// (`routes_http`), `ota` (when the server serves updates: final review of 5c, S10) for `/ota/v1` and each path below
+/// The router: `/ws` for the sync protocol (behind `plain_http`), `api` below `/api/` (the router of
+/// [`ferrobase_auth::http::api_without_rest`], before the static site), `routes` for `/api/<package>` and the 404 JSON
+/// of each other path below `/api/` (the one route `/api/{*rest}` of `routes_http`), `ota` (when the server serves updates: final review of 5c, S10) for `/ota/v1` and each path below
 /// it (the raw path, with no percent-decoding: the prefix is reserved), and the files of `site` that serve now for every
 /// other request. Serve it with `into_make_service_with_connect_info::<SocketAddr>()`: the auth guard, the rule of `/ws`
 /// and the throttle of routes read the peer address.

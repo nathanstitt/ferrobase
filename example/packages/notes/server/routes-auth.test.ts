@@ -57,12 +57,12 @@ afterEach(async () => {
 type Caller = Awaited<ReturnType<TestServer['signIn']>>
 
 async function addNote(caller: Caller): Promise<void> {
-    const answer = await caller.fetch('/api/app/test-note', { method: 'POST' })
+    const answer = await caller.fetch('/api/notes/test-note', { method: 'POST' })
     expect(answer.status).toBe(200)
 }
 
 async function count(caller: Caller): Promise<unknown> {
-    const answer = await caller.fetch('/api/app/notes/count')
+    const answer = await caller.fetch('/api/notes/notes/count')
     expect(answer.status).toBe(200)
     const body: unknown = await answer.json()
     return typeof body === 'object' && body !== null && 'notes' in body ? body.notes : undefined
@@ -70,7 +70,7 @@ async function count(caller: Caller): Promise<unknown> {
 
 it('the count route counts only the notes of the caller', async () => {
     const server = await start()
-    expect((await server.fetch('/api/app/notes/count')).status, 'the route is private').toBe(401)
+    expect((await server.fetch('/api/notes/notes/count')).status, 'the route is private').toBe(401)
     const alice = await server.signIn()
     const bob = await server.signIn()
     expect(await count(alice)).toBe(0)

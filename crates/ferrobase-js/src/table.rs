@@ -201,8 +201,9 @@ pub struct RegistryEntry {
 /// The registration table of a bundle, checked against the schema.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Registrations {
-    /// The routes, for the match of a request.
-    pub routes: RouteTable,
+    /// The routes of each package that registered one, for the match of a request below `/api/<package>`. Two packages
+    /// with one pattern do not conflict.
+    pub routes: BTreeMap<PackageName, RouteTable>,
     /// Each registration, in the order of the calls; `all[i].index == i`.
     pub all: Vec<Registration>,
     /// The hooks, as the write path consumes them.
@@ -276,7 +277,7 @@ impl Registrations {
             _ => registration,
         });
         let mut table = Registrations {
-            routes: RouteTable::default(),
+            routes: BTreeMap::new(),
             all: Vec::with_capacity(raw.len()),
             hooks: HookTable::default(),
             jobs: BTreeMap::new(),
@@ -389,7 +390,11 @@ impl Registrations {
             }
             (RegistrationKind::Route, _, _, _) if registration.route.is_some() => {
                 if let Some(entry) = &registration.route {
-                    self.routes.insert(entry.clone()).map_err(|message| refuse(message, &registration.position))?;
+                    self.routes
+                        .entry(registration.package.clone())
+                        .or_default()
+                        .insert(entry.clone())
+                        .map_err(|message| refuse(message, &registration.position))?;
                 }
             }
             (RegistrationKind::Cron, _, _, _) if registration.cron.is_some() => {

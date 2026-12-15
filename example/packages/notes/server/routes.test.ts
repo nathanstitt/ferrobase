@@ -81,13 +81,13 @@ async function json(response: Response): Promise<Record<string, unknown>> {
 }
 
 async function seededNote(server: TestServer): Promise<string> {
-    const { id } = await json(await server.fetch('/api/app/test-seed', { method: 'POST' }))
+    const { id } = await json(await server.fetch('/api/notes/test-seed', { method: 'POST' }))
     if (typeof id !== 'string') throw new Error('the seed route gave no note id')
     return id
 }
 
 async function share(server: TestServer, note: string): Promise<{ token: string; shares: number }> {
-    const answer = await server.fetch('/api/app/share', { method: 'POST', body: JSON.stringify({ note }) })
+    const answer = await server.fetch('/api/notes/share', { method: 'POST', body: JSON.stringify({ note }) })
     expect(answer.status).toBe(200)
     const { token, shares } = await json(answer)
     if (typeof token !== 'string' || typeof shares !== 'number') throw new Error('the share route gave no token')
@@ -99,27 +99,27 @@ it('a shared note opens with its token and not with a changed token', async () =
     const note = await seededNote(server)
     const first = await share(server, note)
     expect(first.shares).toBe(1)
-    const opened = await server.fetch(`/api/app/shared/${first.token}`)
+    const opened = await server.fetch(`/api/notes/shared/${first.token}`)
     expect(opened.status).toBe(200)
     expect(await json(opened)).toEqual({ title: 'A shared note' })
 
     // The first character is part of the signed text: the signature no longer fits.
     const changed = first.token.replace(/^./, (letter) => (letter === 'A' ? 'B' : 'A'))
-    const refused = await server.fetch(`/api/app/shared/${changed}`)
+    const refused = await server.fetch(`/api/notes/shared/${changed}`)
     expect(refused.status).toBe(401)
     expect(await json(refused)).toMatchObject({ error: { code: 'invalid_token' } })
 
     // The counter of shares counts each share, and the second share has its own token that opens too.
     const second = await share(server, note)
     expect(second.shares).toBe(2)
-    expect((await server.fetch(`/api/app/shared/${second.token}`)).status).toBe(200)
+    expect((await server.fetch(`/api/notes/shared/${second.token}`)).status).toBe(200)
 })
 
 it('a share of a note that is missing is a 404, and a share with no note is a 400', async () => {
     const server = await start()
-    const missing = await server.fetch('/api/app/share', { method: 'POST', body: JSON.stringify({ note: '01ARZ3NDEKTSV4RRFFQ69G5FAV' }) })
+    const missing = await server.fetch('/api/notes/share', { method: 'POST', body: JSON.stringify({ note: '01ARZ3NDEKTSV4RRFFQ69G5FAV' }) })
     expect(missing.status).toBe(404)
-    const none = await server.fetch('/api/app/share', { method: 'POST', body: '{}' })
+    const none = await server.fetch('/api/notes/share', { method: 'POST', body: '{}' })
     expect(none.status).toBe(400)
 })
 
@@ -127,16 +127,16 @@ it('a note that was shared and then made private is not served', async () => {
     const server = await start()
     const note = await seededNote(server)
     const { token } = await share(server, note)
-    expect((await server.fetch(`/api/app/shared/${token}`)).status).toBe(200)
-    expect((await server.fetch(`/api/app/test-private/${note}`, { method: 'POST' })).status).toBe(200)
-    const answer = await server.fetch(`/api/app/shared/${token}`)
+    expect((await server.fetch(`/api/notes/shared/${token}`)).status).toBe(200)
+    expect((await server.fetch(`/api/notes/test-private/${note}`, { method: 'POST' })).status).toBe(200)
+    const answer = await server.fetch(`/api/notes/shared/${token}`)
     expect(answer.status).toBe(404)
     expect(await json(answer)).toMatchObject({ error: { code: 'not_found' } })
 })
 
 async function digestAt(server: TestServer): Promise<number> {
     await server.jobs.idle()
-    const { at } = await json(await server.fetch('/api/app/digest/last'))
+    const { at } = await json(await server.fetch('/api/notes/digest/last'))
     if (typeof at !== 'number') throw new Error('the digest has not run')
     return at
 }

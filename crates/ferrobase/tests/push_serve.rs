@@ -78,7 +78,7 @@ fn stopped_stderr(server: Server, reader: std::thread::JoinHandle<String>) -> St
     reader.join().unwrap()
 }
 
-/// A copy of the example app with one more route, `POST /api/app/push`, that sends a push to the caller.
+/// A copy of the example app with one more route, `POST /api/notes/push`, that sends a push to the caller.
 fn app_with_a_push_route() -> tempfile::TempDir {
     let app = example_copy();
     let server = app.path().join("packages/notes/server");
@@ -117,7 +117,7 @@ async fn a_route_of_the_app_sends_a_push_to_the_capture_file() {
     assert_eq!(status, 200, "{made}");
     let id = made["device"]["id"].as_str().unwrap().to_owned();
 
-    let (status, sent) = answer(client.post(url("/api/app/push")).bearer_auth(&token)).await;
+    let (status, sent) = answer(client.post(url("/api/notes/push")).bearer_auth(&token)).await;
     assert_eq!((status, &sent), (200, &json!({ "sent": 1, "failed": 0, "disabled": 0 })), "{sent}");
 
     let log = stopped_stderr(server, stderr);

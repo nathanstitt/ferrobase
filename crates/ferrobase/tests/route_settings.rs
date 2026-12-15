@@ -255,7 +255,7 @@ fn the_start_warns_for_a_range_that_reaches_a_sensitive_address() {
 }
 
 fn post_bytes(url: &str, count: usize) -> (u16, Value) {
-    let answer = ureq::post(&format!("{url}/api/app/len")).send_bytes(&vec![b'x'; count]);
+    let answer = ureq::post(&format!("{url}/api/notes/len")).send_bytes(&vec![b'x'; count]);
     let response = match answer {
         Ok(response) | Err(ureq::Error::Status(_, response)) => response,
         Err(error) => panic!("{error}"),
@@ -316,7 +316,7 @@ fn site() -> Site {
 
 fn fetched(url: &str, site: &Site) -> Value {
     let target = format!("http://127.0.0.1:{}/", site.port);
-    json_of(ureq::get(&format!("{url}/api/app/fetch")).query("u", &target).call().unwrap())
+    json_of(ureq::get(&format!("{url}/api/notes/fetch")).query("u", &target).call().unwrap())
 }
 
 /// Server code reaches a loopback address only when `--fetch-allow-cidr` opens its range.

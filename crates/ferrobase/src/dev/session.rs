@@ -1588,7 +1588,10 @@ impl DevSession {
             )
             .route("/api", any(api_answer(shared.api.clone())))
             .route("/api/", any(api_answer(shared.api.clone())))
-            .route("/api/{*rest}", any(api_answer(shared.api.clone())))
+            // The route `/api/{*rest}` is in `routes`: it answers a package and the 404 JSON of each other path.
+            .route("/api/auth", any(api_answer(shared.api.clone())))
+            .route("/api/auth/", any(api_answer(shared.api.clone())))
+            .route("/api/auth/{*rest}", any(api_answer(shared.api.clone())))
             .route("/__ferrobase/dev/client.js", get(shell))
             .route(
                 super::tls::CA_PATH,

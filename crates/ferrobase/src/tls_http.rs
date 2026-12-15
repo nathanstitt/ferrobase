@@ -153,7 +153,7 @@ mod tests {
 
     fn session_requests() -> Vec<axum::http::request::Builder> {
         vec![
-            Request::get("/api/app/x").header("host", "a.example").header("authorization", "Bearer x"),
+            Request::get("/api/notes/x").header("host", "a.example").header("authorization", "Bearer x"),
             Request::post("/api/auth/sign-in").header("host", "a.example"),
             Request::get("/api/auth").header("host", "a.example"),
             Request::get("/ws")
@@ -187,7 +187,7 @@ mod tests {
         }
         let response = send(&app, OUTSIDE, Request::get("/api/authority").header("host", "a.example")).await;
         assert_eq!(response.status(), 308, "the twin: `/api/authority` is not below `/api/auth`");
-        let response = send(&app, OUTSIDE, Request::get("/api/app/x").header("host", "a.example")).await;
+        let response = send(&app, OUTSIDE, Request::get("/api/notes/x").header("host", "a.example")).await;
         assert_eq!(response.status(), 308, "the twin: no session, no refusal");
     }
 

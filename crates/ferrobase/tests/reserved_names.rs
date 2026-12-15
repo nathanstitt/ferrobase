@@ -118,12 +118,13 @@ fn each_served_core_table_is_named() {
     }
 }
 
-/// R2: the first segment of each core path below `/api/` is reserved. `app` is one: `/api/app/` is served until the
-/// routes of a package move to `/api/<package>/`.
+/// R2: the first segment of each core path below `/api/` is reserved. `app` is no core segment (the routes of a package
+/// are at `/api/<package>/`), and it stays a reserved package name.
 #[test]
 fn each_core_api_segment_is_reserved() {
     assert!(!CORE_API_SEGMENTS.is_empty());
-    assert!(CORE_API_SEGMENTS.contains(&"app"));
+    assert!(!CORE_API_SEGMENTS.contains(&"app"));
+    assert_eq!(PackageName::parse("app"), Err(NameError::ReservedPackage("app".to_string())));
     for segment in CORE_API_SEGMENTS {
         assert_eq!(PackageName::parse(segment), Err(NameError::ReservedPackage((*segment).to_string())), "{segment}");
     }

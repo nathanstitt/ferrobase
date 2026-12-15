@@ -101,7 +101,7 @@ fn log_route() -> tempfile::TempDir {
 }
 
 fn post(server: &Server, path: &str) -> u16 {
-    key_routes::call_json("POST", &format!("{}/api/app{path}", server.url)).0
+    key_routes::call_json("POST", &format!("{}/api/notes{path}", server.url)).0
 }
 
 /// Each row of the log database of `data`.

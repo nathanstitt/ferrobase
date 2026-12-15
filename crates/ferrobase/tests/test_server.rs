@@ -168,7 +168,7 @@ fn test_server_prints_its_ready_line_and_stops_at_the_end_of_stdin_and_removes_i
     assert!(server.ready["buildId"].as_str().is_some_and(|id| !id.is_empty()), "{}", server.ready);
     let made = std::fs::read_dir(tmp.path()).unwrap().count();
     assert_eq!(made, 1, "it made one data directory in TMPDIR");
-    assert_eq!(server.get("/api/app/ping")["pong"], true);
+    assert_eq!(server.get("/api/notes/ping")["pong"], true);
     let status = server.end_stdin();
     assert!(status.success(), "{status}");
     let left: Vec<_> = std::fs::read_dir(tmp.path()).unwrap().map(|entry| entry.unwrap().file_name()).collect();
@@ -193,14 +193,14 @@ fn test_server_stops_at_sigterm_and_removes_its_data() {
 fn the_clock_route_moves_a_delayed_job_to_its_run() {
     let tmp = tempfile::tempdir().unwrap();
     let server = start_test_server(tmp.path());
-    assert_eq!(server.post("/api/app/later/j1")["queued"], true);
+    assert_eq!(server.post("/api/notes/later/j1")["queued"], true);
     assert_eq!(server.control("/_test/jobs-idle", &json!({})), json!({}), "no job is due: idle at once");
-    assert_eq!(server.get("/api/app/mark/j1")["value"], Value::Null, "the job waits for its time");
+    assert_eq!(server.get("/api/notes/mark/j1")["value"], Value::Null, "the job waits for its time");
     let before = server.control("/_test/clock", &json!({"advanceMs": 0}))["now"].as_i64().unwrap();
     let after = server.control("/_test/clock", &json!({"advanceMs": 60_000}))["now"].as_i64().unwrap();
     assert!(after >= before + 60_000, "{before} then {after}");
     assert_eq!(server.control("/_test/jobs-idle", &json!({})), json!({}));
-    assert_eq!(server.get("/api/app/mark/j1")["value"], "done", "the run of the job wrote its row");
+    assert_eq!(server.get("/api/notes/mark/j1")["value"], "done", "the run of the job wrote its row");
 }
 
 /// `Date.now()` and `new Date()` of server code read the clock that `/_test/clock` moves (the ruling of the review of
@@ -209,10 +209,10 @@ fn the_clock_route_moves_a_delayed_job_to_its_run() {
 fn date_in_server_code_follows_the_shifted_clock() {
     let tmp = tempfile::tempdir().unwrap();
     let server = start_test_server(tmp.path());
-    let first = server.get("/api/app/now");
+    let first = server.get("/api/notes/now");
     let advance = 3_600_000;
     server.control("/_test/clock", &json!({"advanceMs": advance}));
-    let second = server.get("/api/app/now");
+    let second = server.get("/api/notes/now");
     for field in ["now", "date"] {
         let moved = second[field].as_i64().unwrap() - first[field].as_i64().unwrap();
         assert!((advance..advance + 60_000).contains(&moved), "{field} moved by {moved}");
@@ -229,21 +229,21 @@ const PROBES_WHILE_GATED: usize = 200;
 fn settled_waits_for_the_after_hook_of_a_write() {
     let tmp = tempfile::tempdir().unwrap();
     let server = start_test_server(tmp.path());
-    assert_eq!(server.post("/api/app/write/w1")["written"], true);
+    assert_eq!(server.post("/api/notes/write/w1")["written"], true);
     // The hook is running (and waits at its gate) when it has set its `started` mark.
-    while server.get("/api/app/mark/started-w1")["value"].is_null() {}
+    while server.get("/api/notes/mark/started-w1")["value"].is_null() {}
     std::thread::scope(|scope| {
         let settled = scope.spawn(|| server.control("/_test/settled", &json!({})));
         // The gate is closed, so `settled` has not answered while the server serves this many other requests (a count of
         // requests, not a time: a `settled` that answers at once has answered by then).
         for _ in 0..PROBES_WHILE_GATED {
-            server.get("/api/app/mark/started-w1");
+            server.get("/api/notes/mark/started-w1");
         }
         assert!(!settled.is_finished(), "settled answered while the hook waits at its gate");
-        assert_eq!(server.post("/api/app/open/w1")["opened"], true);
+        assert_eq!(server.post("/api/notes/open/w1")["opened"], true);
         assert_eq!(settled.join().unwrap(), json!({}));
     });
-    assert_eq!(server.get("/api/app/mark/w1")["value"], "done", "the after hook ended before settled answered");
+    assert_eq!(server.get("/api/notes/mark/w1")["value"], "done", "the after hook ended before settled answered");
 }
 
 fn mode_of(path: &Path) -> u32 {
@@ -258,8 +258,8 @@ fn the_temporary_data_directory_and_its_files_are_private() {
     let tmp = tempfile::tempdir().unwrap();
     let mut server = start_test_server(tmp.path());
     // A write makes the WAL and its shared memory file.
-    assert_eq!(server.post("/api/app/write/p1")["written"], true);
-    assert_eq!(server.post("/api/app/open/p1")["opened"], true);
+    assert_eq!(server.post("/api/notes/write/p1")["written"], true);
+    assert_eq!(server.post("/api/notes/open/p1")["opened"], true);
     server.control("/_test/settled", &json!({}));
     let data = std::fs::read_dir(tmp.path()).unwrap().next().unwrap().unwrap().path();
     assert_eq!(mode_of(&data), 0o700, "the data directory");
@@ -338,7 +338,7 @@ fn the_test_server_gives_tokens_and_codes_a_key() {
     let web = tempfile::tempdir().unwrap();
     run_ok(&["build", "--app", app.path().to_str().unwrap(), "--out", web.path().to_str().unwrap()]);
     let mut server = start_test_server_on(app.path(), web.path(), tmp.path());
-    key_routes::assert_keys_work(&format!("{}/api/app", server.url));
+    key_routes::assert_keys_work(&format!("{}/api/notes", server.url));
     server.end_stdin();
 }
 
@@ -488,7 +488,7 @@ fn post_user(server: &TestServer, body: &str) -> (u16, Value) {
 fn the_user_route_makes_a_user_whose_token_reaches_a_private_route() {
     let tmp = tempfile::tempdir().unwrap();
     let server = start_test_server(tmp.path());
-    let whoami = format!("{}/api/app/whoami", server.url);
+    let whoami = format!("{}/api/notes/whoami", server.url);
     assert_eq!(get_with(&whoami, None).0, 401, "the route is private");
 
     let (status, member) = post_user(&server, "{\"role\":\"member\"}");

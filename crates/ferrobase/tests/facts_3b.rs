@@ -85,22 +85,36 @@ async fn a_body_streams_in_and_out_and_an_error_cuts_it() {
     assert!(cut.is_err(), "an Err chunk is a cut body for the client, not a clean end: {cut:?}");
 }
 
-/// Fact F54: a package route `/api/app/{*path}` merges with the catch-all `/api/{*rest}`, and the package route gets
-/// `/api/app/x`; two equal routes in one merge panic.
+/// Fact B9 (plan 4a-2): the routes `/api/{package}` and `/api/{package}/{*path}` do not build beside the catch-all
+/// `/api/{*rest}` (matchit refuses them, in either order), so the routes of the packages are the one route `/api/{*rest}`
+/// that splits the first segment. Beside it, the static routes of the core keep their paths: `/api/auth/x` and
+/// `/api/files/{id}` reach their own handlers, `/api/notes/x` and `/api/x` reach the catch-all; two equal routes in one
+/// merge panic.
 #[tokio::test]
-async fn a_package_prefix_wins_over_the_api_catch_all() {
-    let app = Router::new().route("/api/app/{*path}", get(|| async { "app" }));
+async fn the_packages_are_the_one_api_catch_all_beside_the_core_routes() {
+    for (first, second) in [("/api/{package}/{*path}", "/api/{*rest}"), ("/api/{*rest}", "/api/{package}/{*path}")] {
+        let refused = std::panic::catch_unwind(|| {
+            let one = Router::<()>::new().route(first, get(|| async { "a" }));
+            let two = Router::<()>::new().route(second, get(|| async { "b" }));
+            let _ = one.merge(two);
+        });
+        assert!(refused.is_err(), "{first} beside {second} does not build");
+    }
+
+    let core = Router::new().route("/api/auth/x", get(|| async { "auth" })).route("/api/files/{id}", get(|| async { "files" }));
     let catch_all = Router::new().route("/api/{*rest}", get(|| async { "rest" }));
-    let base = serve(app.merge(catch_all)).await;
+    let base = serve(core.merge(catch_all)).await;
     let client = ferrobase_client_tls::builder().unwrap().build().unwrap();
     let text = |path: &'static str| {
         let client = client.clone();
         let base = base.clone();
         async move { client.get(format!("{base}{path}")).send().await.unwrap().text().await.unwrap() }
     };
-    assert_eq!(text("/api/app/x").await, "app");
-    assert_eq!(text("/api/app/x/y").await, "app");
-    assert_eq!(text("/api/other/x").await, "rest");
+    assert_eq!(text("/api/auth/x").await, "auth");
+    assert_eq!(text("/api/files/f1").await, "files");
+    assert_eq!(text("/api/notes/x").await, "rest");
+    assert_eq!(text("/api/notes").await, "rest");
+    assert_eq!(text("/api/x").await, "rest");
 
     let twice = std::panic::catch_unwind(|| {
         let first = Router::<()>::new().route("/api/{*rest}", get(|| async { "a" }));

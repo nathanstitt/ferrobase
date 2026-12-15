@@ -129,7 +129,7 @@ fn server_with(code: &str, settings: PoolSettings) -> Server {
 impl Server {
     /// The request of `method` and `path` of `caller`, matched in the table of the pool.
     fn request(&self, method: &str, path: &str, caller: Option<RouteIdentity>, body: Option<RouteBody>) -> RouteRequest {
-        let matched = match self.pool.find_route(method, path) {
+        let matched = match self.pool.find_route("notes", method, path) {
             RouteLookup::Found(found) => found,
             other => panic!("{method} {path} finds no route: {other:?}"),
         };

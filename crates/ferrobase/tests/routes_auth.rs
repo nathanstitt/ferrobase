@@ -143,7 +143,7 @@ impl Scene {
     }
 
     fn url(&self, path: &str) -> String {
-        format!("{}/api/app{path}", self.base)
+        format!("{}/api/demo{path}", self.base)
     }
 
     /// The request of `method` at `path` with the bearer `token`.
@@ -399,7 +399,7 @@ async fn request_url_has_the_public_url() {
     let scene = Scene::start().await;
     let (_, token) = scene.member().await;
     let (status, body) = scene.get("/url?x=1", &token).await;
-    assert_eq!((status, body["url"].as_str()), (200, Some("https://app.example.test/api/app/url?x=1")), "{body}");
+    assert_eq!((status, body["url"].as_str()), (200, Some("https://app.example.test/api/demo/url?x=1")), "{body}");
 }
 
 /// A11 (pre-flight B2): a token with only `read` calls a `GET` route that writes through `ctx.db`: the write is refused
@@ -435,7 +435,7 @@ async fn a_cookie_gives_no_caller_and_the_bearer_and_the_cookie_never_reach_the_
 
 /// One request to `router` as the peer `peer`, with a bearer, over plain HTTP or over TLS. The answer: status and JSON.
 async fn from_peer(router: &axum::Router, peer: &str, path: &str, token: Option<&str>, tls: bool) -> (u16, Value) {
-    let mut request = axum::http::Request::builder().uri(format!("/api/app{path}"));
+    let mut request = axum::http::Request::builder().uri(format!("/api/demo{path}"));
     if let Some(token) = token {
         request = request.header(AUTHORIZATION, format!("Bearer {token}"));
     }

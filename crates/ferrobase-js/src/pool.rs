@@ -526,7 +526,9 @@ fn load(
         return Err(LoadError::RegistrationDiffers.into());
     }
     let mut checked = Registrations::check_with(table.clone(), schema, stacks.as_deref(), &settings.registries, &bundle.access)?;
-    checked.routes.set_generation(number);
+    for routes in checked.routes.values_mut() {
+        routes.set_generation(number);
+    }
     let registrations = Arc::new(checked);
     if let Some(refusal) = sessions_refusal(settings, &registrations) {
         return Err(PoolError::Settings(refusal));
@@ -1212,14 +1214,17 @@ impl Pool {
         (current.registrations.clone(), current.access.clone())
     }
 
-    /// The route of `method` and `path` in the table of the current generation (`RouteTable::find`). The match carries
-    /// the number of that generation, which the table itself names, so the table and the number are one value. It also
-    /// holds the generation (`Generation::holds`) until `route` takes a place: a swap in between does not end the idle
-    /// threads that the call needs.
+    /// The route of `method` and `path` (the part after `/api/<package>`) of `package` in the table of the current
+    /// generation (`RouteTable::find`); `NotFound` for a package with no routes or a text that is not a package name.
+    /// The match carries the number of that generation, which the table itself names, so the table and the number are
+    /// one value. It also holds the generation (`Generation::holds`) until `route` takes a place: a swap in between does
+    /// not end the idle threads that the call needs.
     #[must_use]
-    pub fn find_route(&self, method: &str, path: &str) -> RouteLookup {
+    pub fn find_route(&self, package: &str, method: &str, path: &str) -> RouteLookup {
+        let Ok(package) = PackageName::parse(package) else { return RouteLookup::NotFound };
         let hold = Arc::new(self.hold_current());
-        match hold.generation.registrations.routes.find(method, path) {
+        let Some(routes) = hold.generation.registrations.routes.get(&package) else { return RouteLookup::NotFound };
+        match routes.find(method, path) {
             RouteLookup::Found(mut found) => {
                 found.hold = Some(hold);
                 RouteLookup::Found(found)

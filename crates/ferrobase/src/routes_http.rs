@@ -1,5 +1,5 @@
-//! The HTTP layer of routes (plan 3b, Task 13): `/api/app` and `/api/app/{*path}` for each method. Each other path below
-//! `/api/` is the 404 JSON of `ferrobase_auth::http::api`.
+//! The HTTP layer of routes (plan 3b, Task 13): `/api/<package>` and `/api/<package>/{*path}` for each method, by the one
+//! route `/api/{*rest}`. Each other path below `/api/` is the 404 JSON of `ferrobase_auth::http::not_found_answer`.
 //!
 //! A request goes in this order: the pool of now, the match in the table of its generation, the bearer, the body, the
 //! call, and the answer. The layer decides nothing about the data: the call runs the route function, and the rules see
@@ -30,7 +30,7 @@ use ferrobase_auth::http::{PlainHttpPeers, TlsTransport};
 use ferrobase_auth::secrets::MacLabel;
 use ferrobase_auth::service::Auth;
 use ferrobase_auth::throttle::{LimitClass, Throttle, ThrottleKey};
-use ferrobase_data::{Clock, DbError};
+use ferrobase_data::{Clock, DbError, PackageName};
 use ferrobase_js::{
     BodyEnd, CHUNK_BYTES, CallerCheck, CallerGone, Pool, Recheck, RouteBody, RouteIdentity, RouteLimits, RouteLookup, RouteRequest,
     RouteResponse, RouteResponseBody, RouteScopes,
@@ -44,8 +44,25 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use zeroize::Zeroizing;
 
-/// The path below which the routes of the app are.
-const PREFIX: &str = "/api/app";
+/// The path below which the routes of the packages are: `/api/<package>`.
+const PREFIX: &str = "/api/";
+
+/// The package name and the path after it (the raw path of `uri`, which has no query: the query is the part after `?`
+/// and is never a part of a parameter) of a path below `/api/`: `/api/notes` gives `("notes", "")`, `/api/notes/` gives
+/// `("notes", "/")`. `None` when the first segment is not a package name.
+fn package_and_path(uri_path: &str) -> Option<(&str, &str)> {
+    let rest = uri_path.strip_prefix(PREFIX)?;
+    let end = rest.find('/').unwrap_or(rest.len());
+    let (name, path) = rest.split_at(end);
+    PackageName::parse(name).ok()?;
+    Some((name, path))
+}
+
+/// The 404 JSON of `/api/{*rest}` of auth: no route has this path.
+fn not_found_json() -> Response {
+    let error = ferrobase_auth::http::not_found_answer();
+    refuse(error.status, error.code, &error.message)
+}
 
 /// The chunks of a request body that wait for the route: the HTTP side reads ahead by at most this many.
 const BODY_CHUNKS: usize = 4;
@@ -317,15 +334,13 @@ impl RouteService {
     }
 }
 
-/// The router of `/api/app` and `/api/app/{*path}` for each method. The 404 JSON of each other path below `/api/` is
-/// the route `/api/{*rest}` of `ferrobase_auth::http::api`: a router of the server has one copy of it.
+/// The router of the one route `/api/{*rest}` for each method: it serves `/api/<package>`, `/api/<package>/` and
+/// `/api/<package>/<path>` of each package of the generation (ruling 14), and gives the 404 JSON of
+/// `ferrobase_auth::http::not_found_answer` for each other path. A route for each package is not possible: matchit
+/// refuses `/api/{package}` beside `/api/{*rest}`, so this router has the one route, and the router of auth
+/// (`api_without_rest`) has none.
 pub fn router(service: Arc<RouteService>) -> Router {
-    Router::new()
-        .route("/api/app", any(handle))
-        .route("/api/app/", any(handle))
-        .route("/api/app/{*path}", any(handle))
-        .with_state(service)
-        .layer(axum::middleware::map_response(finish))
+    Router::new().route("/api/{*rest}", any(handle)).with_state(service).layer(axum::middleware::map_response(finish))
 }
 
 /// The headers of each answer of this router (ruling 14).
@@ -650,6 +665,9 @@ async fn handle(State(service): State<Arc<RouteService>>, ConnectInfo(peer): Con
 }
 
 async fn serve(service: &Arc<RouteService>, parts: &axum::http::request::Parts, peer: IpAddr, body: &mut Option<Body>) -> Response {
+    // A first segment that is no package name is the 404 JSON of `/api/{*rest}`, which the limit of 1c did not count
+    // before this layer either.
+    let Some((package, path)) = package_and_path(parts.uri.path()) else { return not_found_json() };
     // Each request counts in the limit of 1c before anything is read, also one that no route matches (ruling 28).
     if let Err(refusal) = service.caller.admit(peer, forwarded_for(&parts.headers).as_deref()) {
         return refused(&refusal);
@@ -661,9 +679,11 @@ async fn serve(service: &Arc<RouteService>, parts: &axum::http::request::Parts, 
     }
     // `dev` has no backend between a failed load and the next good one: the client sends the request again.
     let Some(pool) = (service.pool)() else { return busy() };
-    // The path of `uri` has no query: the query is the part after `?` and is never a part of a parameter.
-    let path = parts.uri.path().strip_prefix(PREFIX).unwrap_or_default();
-    let matched = match pool.find_route(parts.method.as_str(), path) {
+    // A name that is no package of this generation is no package here: the 404 JSON of `/api/{*rest}`.
+    if !pool.access().is_installed(package) {
+        return not_found_json();
+    }
+    let matched = match pool.find_route(package, parts.method.as_str(), path) {
         RouteLookup::Found(matched) => matched,
         RouteLookup::NotFound => return refuse(404, "not_found", "no such route"),
         RouteLookup::BadPath => return refuse(400, "invalid_request", "the path is not valid"),

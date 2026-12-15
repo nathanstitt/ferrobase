@@ -19,6 +19,10 @@ fn access() -> ferrobase_data::PackageAccess {
     ferrobase_data::PackageAccess::single(ferrobase_data::PackageName::parse("notes").unwrap())
 }
 
+fn notes() -> ferrobase_data::PackageName {
+    ferrobase_data::PackageName::parse("notes").unwrap()
+}
+
 fn entry(method: RouteMethod, pattern: &str, index: usize) -> RouteEntry {
     RouteEntry { method, pattern: RoutePattern::parse(pattern).unwrap(), public: false, stream: false, index }
 }
@@ -302,13 +306,13 @@ fn two_routes_of_one_shape_refuse_the_bundle_with_both_patterns() {
          routes.get('/notes/:id/x', () => {})\nroutes.get('/notes/new', () => {})\nroutes.get('/notes/*rest', () => {})\n\
          routes.put('/:a/b', () => {})\nroutes.put('/a/:b', () => {})\n",
     );
-    match table.routes.find("PATCH", "/notes/1") {
+    match table.routes[&notes()].find("PATCH", "/notes/1") {
         RouteLookup::Found(found) => assert_eq!((found.entry.index, found.params), (2, params(&[("id", "1")]))),
         other => panic!("{other:?}"),
     }
     let all: Vec<usize> = table.all.iter().map(|registration| registration.index).collect();
     assert_eq!(all, [0, 1, 2, 3, 4, 5, 6, 7]);
-    match table.routes.find("GET", "/notes/new") {
+    match table.routes[&notes()].find("GET", "/notes/new") {
         RouteLookup::Found(found) => assert_eq!(found.entry.index, 4),
         other => panic!("{other:?}"),
     }
@@ -361,7 +365,7 @@ fn a_route_option_is_read_as_an_own_data_property() {
          routes.get('/a', () => {}, {})\nroutes.get('/b', () => {})\nroutes.get('/c', () => {}, { public: false })\n\
          routes.get('/d', () => {}, { public: true, stream: true })\n",
     );
-    let flags = |path: &str| match table.routes.find("GET", path) {
+    let flags = |path: &str| match table.routes[&notes()].find("GET", path) {
         RouteLookup::Found(found) => (found.entry.public, found.entry.stream),
         other => panic!("{path}: {other:?}"),
     };

@@ -356,7 +356,7 @@ declare module 'ferrobase:server' {
         (path: string, run: RouteFunction<boolean>, options: RouteOptions<boolean>): void
     }
     /**
-     * Routes below `/api/app`: they work only while the entry module loads. `path` is `/` and segments joined with `/`: a
+     * Routes below `/api/<package>`: they work only while the entry module loads. `path` is `/` and segments joined with `/`: a
      * literal (1 to 64 characters of `[A-Za-z0-9._~-]`), `:name`, and a last `*name` (the rest, one segment or more); a name is
      * `[a-z][A-Za-z0-9_]*`; a trailing `/` is refused. A literal wins over `:name`, which wins over `*name`. Two routes of one
      * method and one shape (`/notes/:id` and `/notes/:key`) refuse the bundle. A `GET` route serves `HEAD` too.

@@ -955,11 +955,15 @@ pub struct AuthServe {
 }
 
 impl AuthServe {
-    /// The parts of the binary `ferrobase`: the system timer, the routes of `ferrobase_auth::http::api`, nothing at
-    /// the open.
+    /// The parts of the binary `ferrobase`: the system timer, the routes of `ferrobase_auth::http::api_without_rest`
+    /// (the route `/api/{*rest}` is in the router of the routes of the packages), nothing at the open.
     #[must_use]
     pub fn product() -> AuthServe {
-        AuthServe { timer: Arc::new(ferrobase_sync::time::SystemTimer), api: Box::new(ferrobase_auth::http::api), opened: Box::new(|_| ()) }
+        AuthServe {
+            timer: Arc::new(ferrobase_sync::time::SystemTimer),
+            api: Box::new(ferrobase_auth::http::api_without_rest),
+            opened: Box::new(|_| ()),
+        }
     }
 }
 

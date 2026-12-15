@@ -270,9 +270,9 @@ impl Stack {
         titles
     }
 
-    /// The JSON answer of the public route `path` (a GET with no caller).
-    async fn route_json(&self, path: &str) -> serde_json::Value {
-        let matched = match self.pool.find_route("GET", path) {
+    /// The JSON answer of the public route `path` of `package` (a GET with no caller).
+    async fn route_json(&self, package: &str, path: &str) -> serde_json::Value {
+        let matched = match self.pool.find_route(package, "GET", path) {
             RouteLookup::Found(found) => found,
             other => panic!("GET {path} finds no route: {other:?}"),
         };
@@ -431,7 +431,7 @@ async fn cron_and_log_by_package() {
 
     // A route logs in the package of its registration.
     for package in ["notes", "crm"] {
-        server.route_json(&format!("/{package}-log")).await;
+        server.route_json(package, &format!("/{package}-log")).await;
     }
     let logs = server.logs.captured();
     for package in ["notes", "crm"] {
@@ -468,12 +468,12 @@ async fn the_record_api_reaches_only_peers() {
     assert_eq!(server.titles("notes/items"), ["other", "own"], "notes wrote its own row, and its peer wrote one");
 
     // `ctx.admin.db` of a route has full authority over the rows, and the same reach.
-    let notes = server.route_json("/notes-admin").await;
+    let notes = server.route_json("notes", "/notes-admin").await;
     assert_eq!(
         notes,
         serde_json::json!({ "own": "worked", "read": "collection_not_a_peer", "write": "collection_not_a_peer", "users": "worked" })
     );
-    let crm = server.route_json("/crm-admin").await;
+    let crm = server.route_json("crm", "/crm-admin").await;
     assert_eq!(crm, serde_json::json!({ "own": "worked", "read": "worked", "write": "worked", "users": "worked" }));
     assert_eq!(server.titles("crm/items"), ["own"]);
 }

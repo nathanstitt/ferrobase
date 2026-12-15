@@ -282,11 +282,11 @@ fn a_route_sends_a_mail() {
     let data = tempfile::tempdir().unwrap();
     let server = start_command(&mut serve_command(app.path(), data.path()));
 
-    let (status, body) = key_routes::call_json("POST", &format!("{}/api/app/mail/reset", server.url));
+    let (status, body) = key_routes::call_json("POST", &format!("{}/api/notes/mail/reset", server.url));
     assert_eq!((status, &body), (200, &serde_json::json!({ "code": "invalid_request" })));
     let capture = data.path().join("captured-mail.jsonl");
     assert_eq!(std::fs::read_to_string(&capture).unwrap(), "", "the refused mail left no line");
-    let (status, body) = key_routes::call_json("POST", &format!("{}/api/app/mail/send", server.url));
+    let (status, body) = key_routes::call_json("POST", &format!("{}/api/notes/mail/send", server.url));
     assert_eq!((status, &body), (200, &serde_json::json!({ "sent": { "transport": "capture", "code": null } })));
     let text = std::fs::read_to_string(&capture).unwrap();
     let lines: Vec<serde_json::Value> = text.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
