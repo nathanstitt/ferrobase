@@ -421,6 +421,56 @@ fn a_package_migration_does_not_write_the_rows_of_another_package() {
     }
 }
 
+/// The pragmas of the writer connection that a package file must not change.
+fn flags(conn: &Connection) -> Vec<i64> {
+    ["writable_schema", "trusted_schema", "recursive_triggers", "query_only", "foreign_keys"]
+        .iter()
+        .map(|flag| conn.query_row(&format!("PRAGMA {flag}"), [], |r| r.get(0)).expect(flag))
+        .collect()
+}
+
+/// A package file sets no pragma, also behind `EXPLAIN` (a flag pragma takes effect while the statement is prepared). The
+/// authorizer refuses the pragma action, so no way to write it past a check of the first word is left.
+#[test]
+fn a_package_file_sets_no_pragma() {
+    let baseline = {
+        let mut conn = open();
+        up(&mut conn, &[core_with_private(), notes(), crm_with("SELECT * FROM no_such_table;")]).expect_err("fails");
+        flags(&conn)
+    };
+    for change in [
+        "EXPLAIN PRAGMA writable_schema = 1;",
+        "EXPLAIN PRAGMA trusted_schema = 1;",
+        "EXPLAIN PRAGMA recursive_triggers = 0;",
+        "EXPLAIN PRAGMA query_only = 1;",
+        "EXPLAIN QUERY PLAN PRAGMA query_only = 1;",
+        "/* c */ EXPLAIN PRAGMA writable_schema = 1;",
+    ] {
+        let mut conn = open();
+        let error = up(&mut conn, &[core_with_private(), notes(), crm_with(change)]).expect_err(change);
+        let text = format!("{error:?}");
+        assert!(text.contains("not authorized") || text.contains("PRAGMA"), "{change}: {text}");
+        assert_eq!(flags(&conn), baseline, "{change}: the flags of the writer connection are as they were");
+        assert!(ledger(&conn).is_empty(), "{change}");
+    }
+}
+
+/// A package file writes no `sqlite_` table; its own AUTOINCREMENT table still works (the engine writes `sqlite_sequence`).
+#[test]
+fn a_package_file_writes_no_sqlite_table() {
+    let make = "CREATE TABLE crm_a (id INTEGER PRIMARY KEY AUTOINCREMENT, v TEXT);\nINSERT INTO crm_a (v) VALUES ('x');\n";
+    for change in
+        ["UPDATE sqlite_sequence SET seq = 9;", "DELETE FROM sqlite_sequence;", "INSERT INTO sqlite_sequence VALUES ('crm_a', 5);"]
+    {
+        let error = refused_change(&format!("{make}{change}"));
+        let RunError::Sql { source, .. } = &error else { panic!("{change}: {error:?}") };
+        assert!(source.to_string().contains("not authorized"), "{change}: {source}");
+    }
+    let mut conn = open();
+    up(&mut conn, &[core_with_private(), notes(), crm_with(make)]).expect("own autoincrement table");
+    assert_eq!(ledger(&conn).len(), 5);
+}
+
 /// G3: the owner of a table comes from its name.
 #[test]
 fn table_owner_reads_the_name() {

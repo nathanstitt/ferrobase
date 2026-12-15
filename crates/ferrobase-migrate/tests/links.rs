@@ -64,95 +64,25 @@ fn a_missing_directory_has_no_files_and_a_dangling_link_is_refused() {
     symlink(root.path().join("gone"), package.join("migrations")).expect("link");
     let error = PackageMigrations::from_dir(crm(), &package.join("migrations")).expect_err("dangling");
     assert!(matches!(error, RunError::LinkOutside { .. }), "{error:?}");
+    // The message says that the link is dangling, and gives the canonical directory of the package.
+    let text = error.to_string();
+    let canonical = package.canonicalize().expect("canonical");
+    assert!(text.contains("dangling"), "{text}");
+    assert!(text.contains(&canonical.display().to_string()), "{text}");
 }
 
-mod zz {
-    use ferrobase_data::PackageName;
-    use ferrobase_migrate::{MigrationFile, PackageMigrations, up};
-    use rusqlite::Connection;
-    const HEADER: &str = "-- ferrobase migration, format 1\n";
-    fn name(t: &str) -> PackageName {
-        PackageName::parse(t).unwrap()
-    }
-    fn package(t: &str, files: Vec<(&str, &str)>) -> PackageMigrations {
-        PackageMigrations {
-            package: name(t),
-            files: files.into_iter().map(|(f, s)| MigrationFile::new(f, format!("{HEADER}-- up\n{s}\n"))).collect(),
-        }
-    }
-    fn core() -> PackageMigrations {
-        PackageMigrations {
-            package: PackageName::core(),
-            files: vec![MigrationFile::new(
-                "0001_users.sql",
-                format!(
-                    "{HEADER}-- up\nCREATE TABLE users (id TEXT PRIMARY KEY, role TEXT, _version INTEGER NOT NULL DEFAULT 1) STRICT;\nCREATE TABLE seqd (id INTEGER PRIMARY KEY AUTOINCREMENT, v TEXT);\nINSERT INTO seqd (v) VALUES ('a'),('b');\nINSERT INTO users (id, role) VALUES ('u','member');\n"
-                ),
-            )],
-        }
-    }
-    fn notes() -> PackageMigrations {
-        package(
-            "notes",
-            vec![(
-                "0001_init.sql",
-                "CREATE TABLE notes_notes (id TEXT PRIMARY KEY, title TEXT) STRICT;\nINSERT INTO notes_notes VALUES ('n','t');",
-            )],
-        )
-    }
-    fn crm(s: &str) -> PackageMigrations {
-        package("crm", vec![("0001_init.sql", "CREATE TABLE crm_deals (id TEXT PRIMARY KEY, title TEXT) STRICT;"), ("0002_x.sql", s)])
-    }
-    fn run(s: &str) -> Connection {
-        let mut c = ferrobase_data::connection::open_in_memory().unwrap();
-        let r = up(&mut c, &[core(), notes(), crm(s)]);
-        println!("PROBE [{s}] => {:?}", r.map(|v| v.len()));
-        c
-    }
-    fn q(c: &Connection, s: &str) -> String {
-        c.query_row(s, [], |r| r.get::<_, rusqlite::types::Value>(0)).map(|v| format!("{v:?}")).unwrap_or_else(|e| format!("ERR {e}"))
-    }
-    #[test]
-    fn probes() {
-        let c = run("EXPLAIN PRAGMA writable_schema = 1;");
-        println!("  writable_schema after: {}", q(&c, "PRAGMA writable_schema"));
-        let c = run("EXPLAIN PRAGMA trusted_schema = 1;");
-        println!("  trusted_schema after: {}", q(&c, "PRAGMA trusted_schema"));
-        let c = run("EXPLAIN PRAGMA recursive_triggers = 1;");
-        println!("  recursive_triggers after: {}", q(&c, "PRAGMA recursive_triggers"));
-        let c = run("EXPLAIN PRAGMA query_only = 1;");
-        println!("  query_only after: {}", q(&c, "PRAGMA query_only"));
-        let c = run("EXPLAIN ATTACH ':memory:' AS x;");
-        println!("  dbs: {}", q(&c, "SELECT group_concat(name) FROM pragma_database_list"));
-        run(
-            "EXPLAIN PRAGMA writable_schema = 1;\nUPDATE sqlite_schema SET sql = replace(sql, 'title TEXT', 'title TEXT, z TEXT') WHERE name = 'notes_notes';",
-        );
-        run("CREATE TRIGGER crm_t AFTER INSERT ON crm_deals BEGIN DELETE FROM notes_notes; END;\nINSERT INTO crm_deals VALUES ('a','b');");
-        run(
-            "CREATE TRIGGER crm_t AFTER INSERT ON crm_deals BEGIN UPDATE users SET role='admin'; END;\nINSERT INTO crm_deals VALUES ('a','b');",
-        );
-        run(
-            "CREATE VIEW crm_v AS SELECT 1 AS a;\nCREATE TRIGGER crm_t INSTEAD OF INSERT ON crm_v BEGIN UPDATE users SET role='admin'; END;\nINSERT INTO crm_v VALUES (1);",
-        );
-        run("INSERT INTO crm_deals SELECT id, title FROM notes_notes;");
-        run("INSERT INTO crm_deals VALUES ('a','b') ON CONFLICT (id) DO UPDATE SET title = 'c';");
-        run("REPLACE INTO crm_deals VALUES ('a','b');");
-        let c = run("DELETE FROM sqlite_sequence WHERE name = 'seqd';");
-        println!("  seq after: {}", q(&c, "SELECT count(*) FROM sqlite_sequence"));
-        run("ANALYZE;");
-        run("ANALYZE;\nINSERT INTO sqlite_stat1 VALUES ('notes_notes', NULL, '999999');");
-        run("CREATE TABLE temp.crm_x (id TEXT);");
-        run(
-            "CREATE TABLE _new_crm_deals (id TEXT PRIMARY KEY, title TEXT) STRICT;\nINSERT INTO _new_crm_deals SELECT * FROM crm_deals;\nDROP TABLE crm_deals;\nALTER TABLE _new_crm_deals RENAME TO crm_deals;",
-        );
-        run("CREATE TABLE _new_notes_notes (id TEXT);\nINSERT INTO _new_notes_notes VALUES ('x');\nDROP TABLE _new_notes_notes;");
-        run("CREATE TABLE _new_users (id TEXT);\nINSERT INTO _new_users VALUES ('x');\nDROP TABLE _new_users;");
-        run("CREATE TABLE _NEW_crm_x (id TEXT);\nINSERT INTO _NEW_crm_x VALUES ('x');\nDROP TABLE _NEW_crm_x;");
-        run("CREATE TABLE crm_x AS SELECT * FROM users;");
-        run("/* c */ DELETE FROM notes_notes;");
-        run(
-            "CREATE TEMP TRIGGER crm_t AFTER INSERT ON crm_deals BEGIN DELETE FROM notes_notes; END;\nINSERT INTO crm_deals VALUES ('a','b');\nDROP TRIGGER temp.crm_t;",
-        );
-        run("SELECT load_extension('x');");
+/// A `.sql` file or a data step that is a link to nothing is refused, not skipped: the files that run would differ from the
+/// files on disk.
+#[test]
+fn a_dangling_file_link_is_refused() {
+    for (link, target) in [("0002_gone.sql", "gone.sql"), ("0001_init.data.ts", "gone.ts")] {
+        let root = tempfile::tempdir().expect("dir");
+        let package = root.path().join("packages/crm");
+        write(&package.join("manifest.ts"), "");
+        write(&package.join("migrations/0001_init.sql"), FILE);
+        symlink(root.path().join(target), package.join("migrations").join(link)).expect("link");
+        let error = PackageMigrations::from_dir(crm(), &package.join("migrations")).expect_err(link);
+        assert!(matches!(&error, RunError::LinkOutside { path, .. } if path.ends_with(link)), "{link}: {error:?}");
+        assert!(error.to_string().contains("dangling"), "{link}: {error}");
     }
 }

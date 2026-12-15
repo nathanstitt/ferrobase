@@ -181,7 +181,9 @@ impl PackageMigrations {
         if !dir.exists() {
             // A link that leads nowhere is no missing directory: it is refused as a link that leaves the package.
             if dir.symlink_metadata().is_ok() {
-                return Err(RunError::LinkOutside { path: dir.to_path_buf(), package_dir: dir.parent().unwrap_or(dir).to_path_buf() });
+                let parent = dir.parent().unwrap_or(dir);
+                let package_dir = parent.canonicalize().unwrap_or_else(|_| parent.to_path_buf());
+                return Err(RunError::LinkOutside { path: dir.to_path_buf(), package_dir, dangling: true });
             }
             return Ok(PackageMigrations { package, files: Vec::new() });
         }
@@ -194,7 +196,7 @@ impl PackageMigrations {
             if canonical.starts_with(&package_dir) {
                 Ok(())
             } else {
-                Err(RunError::LinkOutside { path: path.to_path_buf(), package_dir: package_dir.clone() })
+                Err(RunError::LinkOutside { path: path.to_path_buf(), package_dir: package_dir.clone(), dangling: false })
             }
         };
         inside(dir)?;
@@ -204,10 +206,16 @@ impl PackageMigrations {
         for entry in std::fs::read_dir(dir).map_err(read_dir)? {
             let path = entry.map_err(read_dir)?.path();
             let name = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+            let is_migration_file = name.ends_with(DATA_STEP_SUFFIX) || name.ends_with(".sql");
+            // A link to nothing is no file, but it is no file to skip either: the files that run would differ from the
+            // files that the directory lists.
+            if is_migration_file && !path.exists() && path.symlink_metadata().is_ok() {
+                return Err(RunError::LinkOutside { path, package_dir: package_dir.clone(), dangling: true });
+            }
             if !path.is_file() {
                 continue;
             }
-            if name.ends_with(DATA_STEP_SUFFIX) || name.ends_with(".sql") {
+            if is_migration_file {
                 inside(&path)?;
             }
             if let Some(stem) = name.strip_suffix(DATA_STEP_SUFFIX) {
@@ -581,13 +589,20 @@ pub enum RunError {
         #[source]
         source: std::io::Error,
     },
-    /// The migrations directory or a file in it is a link that leaves the package directory.
-    #[error("{} is a link that leads out of the package directory {}; a migration file stays inside its package", path.display(), package_dir.display())]
+    /// The migrations directory or a file in it is a link that leaves the package directory, or leads nowhere.
+    #[error(
+        "{} is {}; a migration file stays inside the package directory {}",
+        path.display(),
+        if *dangling { "a dangling link (it leads nowhere)" } else { "a link that leads out of the package directory" },
+        package_dir.display()
+    )]
     LinkOutside {
         /// The directory or file.
         path: PathBuf,
         /// The canonical directory of the package.
         package_dir: PathBuf,
+        /// True when the link leads to nothing.
+        dangling: bool,
     },
 }
 
@@ -913,6 +928,11 @@ fn rebuilt(table: &str) -> &str {
     if lower_prefix { &table[5..] } else { table }
 }
 
+/// True for the table of the schema of `main` or of the TEMP schema, under any of its names.
+fn is_schema_table(table: &str) -> bool {
+    ["sqlite_master", "sqlite_schema", "sqlite_temp_master", "sqlite_temp_schema"].iter().any(|name| table.eq_ignore_ascii_case(name))
+}
+
 /// True for a statement that starts as a statement that writes rows (`INSERT`, `UPDATE`, `DELETE`, `REPLACE`, or a `WITH`).
 fn writes_rows(statement: &str) -> bool {
     let mut rest = statement.trim_start();
@@ -922,6 +942,17 @@ fn writes_rows(statement: &str) -> bool {
     }
     let word: String = rest.chars().take_while(char::is_ascii_alphabetic).collect();
     ["insert", "update", "delete", "replace", "with"].iter().any(|keyword| word.eq_ignore_ascii_case(keyword))
+}
+
+/// True for a pragma that only reads: the shape of a table (the argument is its name), a check of the file, or a value
+/// with no argument. The engine runs some of them itself (FTS5 reads `data_version` and runs `quick_check`).
+fn read_only_pragma(name: &str, value: Option<&str>) -> bool {
+    const SHAPE: &[&str] =
+        &["table_info", "table_xinfo", "table_list", "index_list", "index_info", "index_xinfo", "foreign_key_list", "foreign_key_check"];
+    const CHECK: &[&str] = &["quick_check", "integrity_check"];
+    const VALUE: &[&str] = &["data_version", "user_version", "schema_version", "recursive_triggers", "foreign_keys", "query_only"];
+    let name = name.to_ascii_lowercase();
+    SHAPE.contains(&name.as_str()) || CHECK.contains(&name.as_str()) || (value.is_none() && VALUE.contains(&name.as_str()))
 }
 
 /// Refuses a statement that writes the rows of a table of another package of the run, while the statements of a
@@ -937,7 +968,9 @@ struct WriteGuard {
 }
 
 impl WriteGuard {
-    fn install(package: &PackageName, run: &BTreeSet<PackageName>) -> WriteGuard {
+    /// `tables` is false for a statement that does not write rows: a DDL statement also reports a delete or an update of
+    /// its own table, which the shape check judges, so only the pragma rule holds for it.
+    fn install(package: &PackageName, run: &BTreeSet<PackageName>, tables: bool) -> WriteGuard {
         use rusqlite::hooks::AuthAction;
         let package = package.clone();
         let run = run.clone();
@@ -946,9 +979,18 @@ impl WriteGuard {
         let layer = ferrobase_data::authorizer::push(Box::new(move |context: &rusqlite::hooks::AuthContext<'_>| {
             counted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             match context.action {
+                // The runner manages the pragmas. A flag pragma takes effect while the statement is prepared, also behind
+                // `EXPLAIN`, so a check of the first word of the statement is not enough: the authorizer sees them all.
+                AuthAction::Pragma { pragma_name, pragma_value } if !read_only_pragma(pragma_name, pragma_value) => {
+                    Err(format!("the migration of {package} may not run PRAGMA {pragma_name}"))
+                }
+                // The schema tables are written by the DDL that the shape check judges. Any other `sqlite_` table
+                // (`sqlite_sequence`, `sqlite_stat1`) belongs to the engine, and no package file writes it.
                 AuthAction::Insert { table_name } | AuthAction::Delete { table_name } | AuthAction::Update { table_name, .. }
-                    if !table_name.to_ascii_lowercase().starts_with("sqlite_")
-                        && ferrobase_data::table_owner(rebuilt(table_name), &run).is_none_or(|owner| *owner != package) =>
+                    if tables
+                        && !is_schema_table(table_name)
+                        && (table_name.to_ascii_lowercase().starts_with("sqlite_")
+                            || ferrobase_data::table_owner(rebuilt(table_name), &run).is_none_or(|owner| *owner != package)) =>
                 {
                     Err(format!("the migration of {package} may write only the tables of {package}, not {table_name}"))
                 }
@@ -996,14 +1038,14 @@ fn run_files(
             }
             // The `down` of a data step runs before the SQL down section: it reads the columns that the section drops.
             if !record {
-                let guard = held.then(|| WriteGuard::install(&item.package, run));
+                let guard = held.then(|| WriteGuard::install(&item.package, run, true));
                 item.run_step(conn, steps, Direction::Down, guard.as_ref())?;
             }
             let failed = |source| RunError::Sql { package: item.package.clone(), file: item.name.clone(), source };
             for statement in &item.statements {
-                // A DDL statement also reports a delete or an update of its table to the authorizer: the shape check
-                // below judges it, so only a statement that writes rows has the guard.
-                let _guard = (held && writes_rows(statement)).then(|| WriteGuard::install(&item.package, run));
+                // Each statement of a package file has the guard: it refuses a pragma, and a statement that writes rows
+                // refuses the rows of a table that the package does not own.
+                let _guard = held.then(|| WriteGuard::install(&item.package, run, writes_rows(statement)));
                 conn.execute_batch(statement).map_err(failed)?;
             }
             // The references of files follow a rename or a drop of their field in this same transaction. Each step is
@@ -1031,7 +1073,7 @@ fn run_files(
                 before = Some(after);
             }
             if record {
-                let guard = held.then(|| WriteGuard::install(&item.package, run));
+                let guard = held.then(|| WriteGuard::install(&item.package, run, true));
                 item.run_step(conn, steps, Direction::Up, guard.as_ref())?;
                 drop(guard);
                 conn.execute(
