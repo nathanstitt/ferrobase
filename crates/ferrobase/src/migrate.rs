@@ -20,7 +20,7 @@
 //! developer needs when the set fails its check, so they do not refuse a failing set: `status` shows the errors, and
 //! `down` loads only the manifest of its package.
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeSet,
     fmt::Write as _,
     path::{Path, PathBuf},
 };
@@ -156,24 +156,14 @@ fn migrations_of(package: &Package) -> anyhow::Result<PackageMigrations> {
     Ok(PackageMigrations::from_dir(package.name.clone(), &package.dir.join("migrations"))?)
 }
 
-/// The migrations of the required peers of `target`, and of their required peers, in the dependency order of
-/// `packages` (ruling 16 of plan 4a-1). A relation of `target` to a table of a peer needs that table in the database.
-fn peer_migrations(packages: &[Package], target: &Package) -> anyhow::Result<Vec<PackageMigrations>> {
-    let by_name: BTreeMap<&str, &Package> = packages.iter().map(|package| (package.name.as_str(), package)).collect();
-    let mut closure: BTreeSet<&str> = BTreeSet::new();
-    let mut waiting: Vec<&str> = target.manifest.required_peers();
-    while let Some(name) = waiting.pop() {
-        if closure.insert(name)
-            && let Some(peer) = by_name.get(name)
-        {
-            waiting.extend(peer.manifest.required_peers());
-        }
-    }
-    packages.iter().filter(|package| closure.contains(package.name.as_str())).map(migrations_of).collect()
+/// The migrations of every package of the app, in dependency order. `generate` and `check` run all of them, as `serve`
+/// does, so that a relation to a table of a peer finds the table, and a file that changes a table of another package of
+/// the app is refused here as it is at the start.
+fn all_migrations(packages: &[Package]) -> anyhow::Result<Vec<PackageMigrations>> {
+    packages.iter().map(migrations_of).collect()
 }
 
-/// The database that core's migrations, the migration files of the required peers of one package and the package's own
-/// files make, in memory.
+/// The database that core's migrations and the migration files of every package of the app make, in memory.
 struct Current {
     conn: Connection,
     /// The shape after core's migrations alone.
@@ -183,24 +173,23 @@ struct Current {
 }
 
 impl Current {
-    /// Runs core's migrations, reads the shape, then runs the files of the peers and of the package. The runner checks the
+    /// Runs core's migrations, reads the shape, then runs the files of every package. The runner checks the
     /// files first: names, numbers with no gap or duplicate, and that each parses.
-    fn build(owners: BTreeSet<PackageName>, peers: &[PackageMigrations], package: &PackageMigrations) -> anyhow::Result<Current> {
+    fn build(owners: BTreeSet<PackageName>, packages: &[PackageMigrations]) -> anyhow::Result<Current> {
         let mut conn = connection::open_in_memory().context("cannot open an in-memory database")?;
         let core = core_package::migrations();
         // The shape is what the SQL makes: a data step writes rows, not tables, so it is not run here.
         up_with(&mut conn, std::slice::from_ref(&core), &mut SkipDataSteps)?;
         let core_shape = read_shape(&conn).context("cannot read the tables of the core migrations")?;
         let mut current = Current { conn, core: core_shape, owners };
-        current.apply(peers, package)?;
+        current.apply(packages)?;
         Ok(current)
     }
 
-    /// Runs the files of the peers and of `package` that are not applied yet: core, then the peers, then the package.
-    fn apply(&mut self, peers: &[PackageMigrations], package: &PackageMigrations) -> anyhow::Result<()> {
+    /// Runs the files of the packages that are not applied yet: core, then the packages in the order given.
+    fn apply(&mut self, packages: &[PackageMigrations]) -> anyhow::Result<()> {
         let mut all = vec![core_package::migrations()];
-        all.extend_from_slice(peers);
-        all.push(package.clone());
+        all.extend_from_slice(packages);
         up_with(&mut self.conn, &all, &mut SkipDataSteps)?;
         Ok(())
     }
@@ -274,9 +263,9 @@ pub async fn generate(args: &GenerateArgs) -> anyhow::Result<Outcome> {
     let packages = base_set(&args.app, &mut BTreeSet::new()).await?;
     let package = find_package(&packages, &args.app, &args.package)?;
     let schema = crate::schema::compiled_schemas(&args.app, &packages, &[]).await?.0;
-    let peers = peer_migrations(&packages, package)?;
+    let all = all_migrations(&packages)?;
     let migrations = migrations_of(package)?;
-    let mut current = Current::build(owners(&packages), &peers, &migrations)?;
+    let mut current = Current::build(owners(&packages), &all)?;
     let part = current.part(&schema, &package.name)?;
     let migration = match generate_part(&part, &schema, &package.name, &decisions) {
         Ok(None) => {
@@ -299,7 +288,9 @@ pub async fn generate(args: &GenerateArgs) -> anyhow::Result<Outcome> {
     // written: a defect of the generator must never leave a file that makes `serve` refuse to start.
     let mut with_new = migrations.clone();
     with_new.files.push(MigrationFile::new(file_name.clone(), text.as_bytes()));
-    verify(&mut current, &peers, &with_new, &schema, &package.name).with_context(|| {
+    let with_new_all: Vec<PackageMigrations> =
+        all.iter().map(|item| if item.package == package.name { with_new.clone() } else { item.clone() }).collect();
+    verify(&mut current, &with_new_all, &schema, &package.name).with_context(|| {
         format!(
             "internal error: the migration that ferrobase generated for {path} does not make the tables that the schema wants, so it was not written. This is a bug of ferrobase: please report it with the change of the schema"
         )
@@ -348,14 +339,8 @@ fn write_new(dir: &Path, file_name: &str, text: &str) -> anyhow::Result<()> {
 
 /// Applies the new file on top of the current database and compares the package's tables with the
 /// tables that the schema wants.
-fn verify(
-    current: &mut Current,
-    peers: &[PackageMigrations],
-    with_new: &PackageMigrations,
-    schema: &Schema,
-    package: &PackageName,
-) -> anyhow::Result<()> {
-    current.apply(peers, with_new)?;
+fn verify(current: &mut Current, packages: &[PackageMigrations], schema: &Schema, package: &PackageName) -> anyhow::Result<()> {
+    current.apply(packages)?;
     let differences = compare(&current.part(schema, package)?, &wanted_part(schema, package)?);
     if !differences.is_empty() {
         let lines: Vec<String> = differences.iter().map(ToString::to_string).collect();
@@ -461,8 +446,8 @@ pub async fn check(app: &Path, package: Option<&str>, json: bool) -> anyhow::Res
     };
     let schema = crate::schema::compiled_schemas(app, &packages, &[]).await?.0;
     let mut differing = Vec::new();
+    let current = Current::build(owners(&packages), &all_migrations(&packages)?)?;
     for package in listed.iter().copied() {
-        let current = Current::build(owners(&packages), &peer_migrations(&packages, package)?, &migrations_of(package)?)?;
         let differences = compare(&current.part(&schema, &package.name)?, &wanted_part(&schema, &package.name)?);
         if !differences.is_empty() {
             differing.push((package, differences.iter().map(ToString::to_string).collect::<Vec<_>>()));
@@ -531,6 +516,8 @@ pub async fn status(app: &Path, data: &Path, json: bool) -> anyhow::Result<Outco
             (Some::<Vec<String>>(order), Vec::new())
         }
         Err(error) => {
+            // A directory name that is not a package name makes the list fail too; that failure is the first one in
+            // `errors` (`base_set` lists the directories with the same function), so nothing is lost by an empty list.
             for entry in crate::app::packages(app).unwrap_or_default() {
                 all.push(PackageMigrations::from_dir(entry.name, &entry.dir.join("migrations"))?);
             }
@@ -606,6 +593,34 @@ async fn steps_pool(app: &Path) -> anyhow::Result<std::sync::Arc<ferrobase_js::P
     crate::backend::start_pool(bundle, app.schema.clone(), settings, std::sync::Arc::new(ferrobase_data::SystemTimer)).await
 }
 
+/// Refuses to reverse a package while another package with applied migrations requires it: the dependant is reversed
+/// first. Only the manifest of each applied package is read, as for `down` itself, so a failing set does not block the
+/// way back. A package whose manifest cannot be read (or whose directory is gone) cannot be shown to need `package`: it
+/// is skipped, and `status` and `serve` show its error.
+async fn refuse_while_required(app: &Path, conn: &Connection, package: &Package) -> anyhow::Result<()> {
+    let has_ledger =
+        conn.query_row("SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE name = '_migrations')", [], |row| row.get::<_, bool>(0))?;
+    if !has_ledger {
+        return Ok(());
+    }
+    let applied: Vec<String> = conn
+        .prepare("SELECT DISTINCT package FROM _migrations ORDER BY package")?
+        .query_map([], |row| row.get(0))?
+        .collect::<Result<_, _>>()?;
+    for name in applied.iter().filter(|name| name.as_str() != package.name.as_str()) {
+        let Ok(other) = find_one_package(app, name).await else {
+            continue;
+        };
+        if other.manifest.required_peers().contains(&package.name.as_str()) {
+            bail!(
+                "the package {name} requires {}, and it has applied migrations: reverse {name} first (`ferrobase migrate down --package {name} --to none`)",
+                package.name
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Reverses the applied migrations of a package that come after `to` (a file name with or without
 /// `.sql`, or `none` for all of them). It takes the data-directory lock, as `serve` does.
 ///
@@ -615,12 +630,14 @@ async fn steps_pool(app: &Path) -> anyhow::Result<std::sync::Arc<ferrobase_js::P
 /// server holds, a target that is not applied, a migration with no down section, and a down step
 /// that fails (then nothing is changed).
 pub async fn down(app: &Path, data: &Path, package: &str, to: &str, json: bool) -> anyhow::Result<Outcome> {
+    // The dependants of the package go first (spec ruling 10).
     let package = find_one_package(app, package).await?;
     let file = database_file(data)?;
     let _lock = crate::lock_data_dir(data)?;
     let migrations = migrations_of(&package)?;
     let mut conn = connection::open_with_flags(&file, OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX)
         .with_context(|| format!("cannot open {}", file.display()))?;
+    refuse_while_required(app, &conn, &package).await?;
     // No pragma here: `ferrobase_migrate::down` writes only in the runner's transaction procedure, which turns
     // recursive triggers on (test: `the_connection_of_down_has_recursive_triggers_on`).
     let target = if to == "none" { None } else { Some(to.to_string()) };
@@ -729,12 +746,12 @@ mod tests {
         let schema = core_package::schema(&[]).expect("core");
         let package = PackageName::parse("notes").expect("name");
         let empty = PackageMigrations { package: package.clone(), files: Vec::new() };
-        let mut current = Current::build(BTreeSet::new(), &[], &empty).expect("build");
+        let mut current = Current::build(BTreeSet::new(), std::slice::from_ref(&empty)).expect("build");
         let mut wrong = empty.clone();
         wrong
             .files
             .push(MigrationFile::new("0001_wrong.sql", "-- ferrobase migration, format 1\n-- up\nCREATE TABLE notes_x (id TEXT);\n"));
-        let error = verify(&mut current, &[], &wrong, &schema, &package).expect_err("refused");
+        let error = verify(&mut current, &[wrong], &schema, &package).expect_err("refused");
         assert!(error.to_string().contains("notes_x"), "{error}");
     }
 

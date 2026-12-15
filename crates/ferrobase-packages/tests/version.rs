@@ -156,6 +156,9 @@ fn a_range_that_matches_no_version_is_refused_with_that_message() {
         ">1.2.3-rc.1 <1.2.3",
         ">1.2.3-alpha <1.2.3-beta",
         ">1.2.3-rc.1 <1.2.3-rc.2",
+        // A release lower bound with a pre-release upper bound: npm matches `1.2.4-0` and `1.2.4-alpha`.
+        ">1.2.3 <1.2.4-rc.1",
+        ">=1.2.3 <1.2.4-rc.1",
     ] {
         range(text);
     }

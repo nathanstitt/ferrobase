@@ -180,7 +180,8 @@ pub fn first_table_word(table: &str) -> Option<&str> {
 pub fn table_owner<'a>(table: &str, packages: &'a BTreeSet<PackageName>) -> Option<&'a PackageName> {
     let rest = table.strip_prefix('_').unwrap_or(table);
     let (word, _) = rest.split_once('_')?;
-    packages.iter().find(|package| package.as_str() == word)
+    // A table name is an SQL identifier: `Notes_x` is `notes_x`.
+    packages.iter().find(|package| package.as_str().eq_ignore_ascii_case(word))
 }
 
 fn package_text_ok(text: &str) -> bool {

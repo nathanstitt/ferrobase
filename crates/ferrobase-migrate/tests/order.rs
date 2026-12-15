@@ -2,7 +2,7 @@
 use std::collections::BTreeSet;
 
 use ferrobase_data::{PackageName, table_owner};
-use ferrobase_migrate::{MigrationFile, PackageMigrations, RunError, read_shape, status, up};
+use ferrobase_migrate::{MigrationFile, PackageMigrations, RunError, down, read_shape, status, up};
 use rusqlite::Connection;
 
 const HEADER: &str = "-- ferrobase migration, format 1\n";
@@ -159,6 +159,138 @@ fn a_package_with_no_pending_file_still_owns_its_tables() {
     let error = up(&mut conn, &[core(), notes(), crm_with("ALTER TABLE notes_notes ADD COLUMN x TEXT;")]).expect_err("refused");
     assert_eq!(foreign_change(&error).3, "notes");
     assert_eq!(ledger(&conn), pairs(&[("core", "0001_users.sql"), ("notes", "0001_init.sql")]));
+}
+
+/// Core with a private table of a Rust package (`_notes_priv`): core may make a `_` table, a package migration may not.
+fn core_with_private() -> PackageMigrations {
+    let mut core = core();
+    core.files
+        .push(MigrationFile::new("0002_priv.sql", format!("{HEADER}-- up\nCREATE TABLE _notes_priv (id TEXT PRIMARY KEY) STRICT;\n")));
+    core
+}
+
+/// The error of `change` as the second file of `crm`, on a database with core, `notes` and `crm`'s first file.
+fn refused_change(change: &str) -> RunError {
+    let mut conn = open();
+    let error = up(&mut conn, &[core_with_private(), notes(), crm_with(change)]).expect_err(change);
+    assert!(ledger(&conn).is_empty(), "{change}");
+    error
+}
+
+/// The names of a table are SQLite identifiers: case does not matter, and `main.` names the same table.
+#[test]
+fn the_owner_checks_ignore_case_and_the_schema_prefix() {
+    let changes = [
+        "CREATE TRIGGER crm_t AFTER INSERT ON NOTES_NOTES BEGIN SELECT 1; END;",
+        "CREATE TRIGGER crm_t AFTER INSERT ON main.Notes_Notes BEGIN SELECT 1; END;",
+        "CREATE INDEX main.crm_x ON NOTES_NOTES (title);",
+        "ALTER TABLE Notes_Notes ADD COLUMN x TEXT;",
+    ];
+    for change in changes {
+        let error = refused_change(change);
+        assert_eq!(foreign_change(&error).3, "notes", "{change}: {error:?}");
+    }
+    let error = refused_change("CREATE TRIGGER crm_t AFTER INSERT ON USERS BEGIN SELECT 1; END;");
+    assert!(matches!(&error, RunError::CoreTableChanged { table, .. } if table == "users"), "{error:?}");
+    let packages: BTreeSet<PackageName> = [name("notes")].into_iter().collect();
+    assert_eq!(table_owner("NOTES_x", &packages).map(PackageName::as_str), Some("notes"));
+    assert_eq!(table_owner("_Notes_x", &packages).map(PackageName::as_str), Some("notes"));
+}
+
+/// A package migration may not make, change or drop a table whose name starts with `_`.
+#[test]
+fn a_package_migration_leaves_the_private_tables_alone() {
+    for change in ["DROP TABLE _notes_priv;", "ALTER TABLE _notes_priv ADD COLUMN x TEXT;", "CREATE TABLE _notes_new (id TEXT) STRICT;"] {
+        let error = refused_change(change);
+        let (package, _, table, owner) = foreign_change(&error);
+        assert_eq!((package, owner), ("crm", "notes"), "{change}");
+        assert!(table.starts_with("_notes_"), "{change}: {table}");
+    }
+    for change in ["CREATE TABLE _users (id TEXT) STRICT;", "CREATE TABLE _crm_own (id TEXT) STRICT;"] {
+        let error = refused_change(change);
+        assert!(
+            matches!(&error, RunError::ObjectNotOwned { package, object, .. } if package.as_str() == "crm" && object.starts_with('_')),
+            "{change}: {error:?}"
+        );
+    }
+}
+
+/// Each object that a package migration makes has the package's own prefix, in the name and on the table.
+#[test]
+fn an_object_of_a_package_has_its_own_name() {
+    let squats = [
+        "CREATE TRIGGER notes_t AFTER INSERT ON crm_deals BEGIN SELECT 1; END;",
+        "CREATE INDEX notes_ix ON crm_deals (title);",
+        "CREATE VIEW NOTES_v AS SELECT 1 AS a;",
+        "CREATE TABLE Notes_other (id TEXT) STRICT;",
+    ];
+    for change in squats {
+        let error = refused_change(change);
+        let (package, _, _, owner) = foreign_change(&error);
+        assert_eq!((package, owner), ("crm", "notes"), "{change}");
+    }
+    for change in
+        ["CREATE INDEX other_ix ON crm_deals (title);", "CREATE TABLE other_t (id TEXT) STRICT;", "CREATE VIEW v AS SELECT 1 AS a;"]
+    {
+        let error = refused_change(change);
+        assert!(matches!(&error, RunError::ObjectNotOwned { package, .. } if package.as_str() == "crm"), "{change}: {error:?}");
+    }
+    // The twins: the package's own names, in any case, also the generator's `ix_<table>:<column>` form.
+    for change in [
+        "CREATE INDEX CRM_x ON crm_deals (title);",
+        r#"CREATE INDEX "ix_crm_deals:title" ON crm_deals (title);"#,
+        "CREATE VIEW crm_v AS SELECT 1 AS a;",
+        "CREATE TRIGGER Crm_t AFTER INSERT ON crm_deals BEGIN SELECT 1; END;",
+    ] {
+        let mut conn = open();
+        up(&mut conn, &[core_with_private(), notes(), crm_with(change)]).unwrap_or_else(|error| panic!("{change}: {error:?}"));
+    }
+}
+
+/// A down section is checked as an up section is.
+#[test]
+fn a_down_section_changes_only_its_own_tables() {
+    let crm = |down_sql: &str| PackageMigrations {
+        package: name("crm"),
+        files: vec![MigrationFile::new(
+            "0001_init.sql",
+            format!("{HEADER}-- up\nCREATE TABLE crm_deals (id TEXT PRIMARY KEY) STRICT;\n-- down\n{down_sql}\n"),
+        )],
+    };
+    let bad = crm("ALTER TABLE notes_notes ADD COLUMN x TEXT;\nDROP TABLE crm_deals;");
+    let mut conn = open();
+    up(&mut conn, &[core(), notes(), bad.clone()]).expect("up");
+    let error = down(&mut conn, &bad, None).expect_err("refused");
+    assert_eq!(foreign_change(&error), ("crm", "0001_init.sql", "notes_notes", "notes"));
+    assert_eq!(ledger(&conn).len(), 3, "nothing was reversed");
+
+    let good = crm("DROP TABLE crm_deals;");
+    let mut conn = open();
+    up(&mut conn, &[core(), notes(), good.clone()]).expect("up");
+    down(&mut conn, &good, None).expect("own table");
+    assert_eq!(ledger(&conn).len(), 2);
+}
+
+/// A package migration may not write the rows of a table that it does not own (core tables and its own are fine).
+#[test]
+fn a_package_migration_does_not_write_the_rows_of_another_package() {
+    for change in [
+        "INSERT INTO notes_notes (id) VALUES ('a');",
+        "UPDATE notes_notes SET title = 'x';",
+        "DELETE FROM notes_notes;",
+        "INSERT INTO _notes_priv (id) VALUES ('a');",
+    ] {
+        let error = refused_change(change);
+        let RunError::Sql { package, file, source } = &error else { panic!("{change}: {error:?}") };
+        assert_eq!((package.as_str(), file.as_str()), ("crm", "0002_x.sql"), "{change}");
+        assert!(source.to_string().contains("not authorized"), "{change}: {source}");
+    }
+    for change in ["INSERT INTO crm_deals (id) VALUES ('a');", "INSERT INTO users (id) VALUES ('u');"] {
+        let mut conn = open();
+        up(&mut conn, &[core_with_private(), notes(), crm_with(change)]).unwrap_or_else(|error| panic!("{change}: {error:?}"));
+        // The ledger rows are written after the file, with no authorizer in the way.
+        assert_eq!(ledger(&conn).len(), 5, "{change}");
+    }
 }
 
 /// G3: the owner of a table comes from its name.

@@ -185,7 +185,10 @@ fn satisfies_every_version(range: &nodejs_semver::Range, text: &str) -> bool {
 
 /// True when one `||` alternative matches none of a sample of versions: the lowest and the highest version, and the
 /// versions at and around each number that the alternative names (`<x`, `>*`, `<0.0.0`, `>1 <1`). The bounds of a range
-/// are numbers of its text, so a range that matches a version at all matches one of these.
+/// are numbers of its text, so a range of release bounds that matches a version at all matches one of these. With a
+/// pre-release bound the sample adds the pre-releases next to each bound and the lowest pre-release `M.m.p-0` of the
+/// version of each bound (see `sample_versions`); it is a sample, so a range that only some other pre-release holds is a
+/// case that it can miss.
 fn matches_no_version(alternative: &str) -> bool {
     if has_strict_wildcard_bound(alternative) {
         return true;
@@ -226,9 +229,11 @@ fn sample_versions(text: &str) -> Vec<String> {
         if nodejs_semver::Version::parse(bound).is_err() {
             continue;
         }
-        if bound.contains('-') {
+        if let Some((release, _)) = bound.split_once('-') {
             samples.push(format!("{bound}.0"));
             samples.push(format!("{bound}-"));
+            // The lowest pre-release of the bound's own version: `>1.2.3 <1.2.4-rc.1` holds `1.2.4-0`.
+            samples.push(format!("{release}-0"));
         } else {
             samples.push(format!("{bound}-0"));
         }

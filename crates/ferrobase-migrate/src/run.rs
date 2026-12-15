@@ -452,6 +452,18 @@ pub enum RunError {
         /// The package that owns the table.
         owner: PackageName,
     },
+    /// A package's migration made, changed or dropped an object whose name is not the package's own.
+    #[error(
+        "migration_object_name: the migration packages/{package}/migrations/{file} makes, changes or drops the object {object}; a package migration may use only names that start with {package}_ (a name that starts with `_` is private to core and to Rust packages)"
+    )]
+    ObjectNotOwned {
+        /// The package of the file.
+        package: PackageName,
+        /// The file name.
+        file: String,
+        /// The name of the object.
+        object: String,
+    },
     /// A file step that does not fit the package of its file or the tables after the SQL of its section.
     #[error("package {package}: the migration {file} has the file step \"{step}\", which {reason}; nothing was changed")]
     FileStep {
@@ -713,60 +725,154 @@ fn core_tables(packages: &[PackageMigrations]) -> Result<BTreeSet<String>, RunEr
     Ok(read_shape(&scratch).map_err(RunError::CoreShape)?.tables.into_keys().collect())
 }
 
-/// The part of the database that is core's: each core table (`None` when it is gone) and the
-/// triggers and other objects on the core tables.
-type CoreShape = (BTreeMap<String, Option<crate::Table>>, Vec<crate::SchemaObject>);
-
-fn core_shape(conn: &Connection, names: &BTreeSet<String>) -> Result<CoreShape, RunError> {
-    let shape = read_shape(conn).map_err(RunError::CoreShape)?;
-    let tables = names.iter().map(|name| (name.clone(), shape.tables.get(name).cloned())).collect();
-    let objects = shape.objects.into_iter().filter(|object| names.contains(&object.table)).collect();
-    Ok((tables, objects))
+/// One object of `sqlite_schema`: a table, an index, a trigger or a view.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SchemaRow {
+    name: String,
+    /// The table that the object is on (its own name for a table, a view and a virtual table).
+    table: String,
+    /// The stored SQL; `None` for the index of a constraint.
+    sql: Option<String>,
 }
 
-/// The first core table whose part of the shape differs.
-fn changed_core_table(before: &CoreShape, after: &CoreShape) -> Option<String> {
-    let table = before.0.iter().find(|(name, table)| after.0.get(*name) != Some(*table)).map(|(name, _)| name.clone());
-    table.or_else(|| {
-        let added = after.1.iter().find(|object| !before.1.contains(object));
-        let removed = before.1.iter().find(|object| !after.1.contains(object));
-        added.or(removed).map(|object| object.table.clone())
-    })
+/// Every object of the database, by (type, lower-case name). The `_` tables are in it: the shape does not read them.
+type Snapshot = BTreeMap<(String, String), SchemaRow>;
+
+fn snapshot(conn: &Connection) -> Result<Snapshot, RunError> {
+    let rows: Vec<(String, SchemaRow)> = conn
+        .prepare("SELECT type, name, tbl_name, sql FROM sqlite_schema")
+        .and_then(|mut statement| {
+            statement.query_map([], |r| Ok((r.get(0)?, SchemaRow { name: r.get(1)?, table: r.get(2)?, sql: r.get(3)? })))?.collect()
+        })
+        .map_err(step("read the objects of the database"))?;
+    Ok(rows.into_iter().map(|(kind, row)| ((kind, row.name.to_ascii_lowercase()), row)).collect())
 }
 
-/// The tables that a package of the run does not own, with the objects on them: the tables whose `table_owner` is
-/// another package of `run`. A table that is gone is not in the map.
-type ForeignShape = (BTreeMap<String, crate::Table>, Vec<crate::SchemaObject>);
-
-fn foreign_shape(conn: &Connection, package: &PackageName, run: &BTreeSet<PackageName>) -> Result<ForeignShape, RunError> {
-    let foreign = |table: &str| ferrobase_data::table_owner(table, run).is_some_and(|owner| owner != package);
-    let shape = read_shape(conn).map_err(RunError::CoreShape)?;
-    let tables = shape.tables.into_iter().filter(|(name, _)| foreign(name)).collect();
-    let objects = shape.objects.into_iter().filter(|object| foreign(&object.table)).collect();
-    Ok((tables, objects))
+/// The objects that differ between two snapshots, each with `true` when it is new.
+fn changed_rows<'a>(before: &'a Snapshot, after: &'a Snapshot) -> Vec<(&'a SchemaRow, bool)> {
+    let mut changed: Vec<(&SchemaRow, bool)> = Vec::new();
+    for (key, row) in after {
+        match before.get(key) {
+            None => changed.push((row, true)),
+            Some(old) if old != row => changed.push((row, false)),
+            Some(_) => {}
+        }
+    }
+    changed.extend(before.iter().filter(|(key, _)| !after.contains_key(*key)).map(|(_, row)| (row, false)));
+    changed
 }
 
-/// The first table of another package whose part of the shape differs, with its owner. A table that appeared or went is a
-/// difference too.
-fn changed_foreign_table(before: &ForeignShape, after: &ForeignShape, run: &BTreeSet<PackageName>) -> Option<(String, PackageName)> {
-    let table = before
-        .0
-        .iter()
-        .find(|(name, table)| after.0.get(*name) != Some(*table))
-        .map(|(name, _)| name.clone())
-        .or_else(|| after.0.keys().find(|name| !before.0.contains_key(*name)).cloned())
-        .or_else(|| {
-            let added = after.1.iter().find(|object| !before.1.contains(object));
-            let removed = before.1.iter().find(|object| !after.1.contains(object));
-            added.or(removed).map(|object| object.table.clone())
-        })?;
-    let owner = ferrobase_data::table_owner(&table, run)?.clone();
-    Some((table, owner))
+/// A table name as SQLite resolves it: with no `main.` or `temp.` in front, in lower case. The name of a table is an SQL
+/// identifier, so `Notes_Notes` and `notes_notes` are one table.
+fn plain_name(name: &str) -> String {
+    let lower = name.to_ascii_lowercase();
+    lower.strip_prefix("main.").or_else(|| lower.strip_prefix("temp.")).unwrap_or(&lower).to_string()
+}
+
+/// The table that a name belongs to: a search object (`_<table>:fts…`) belongs to its table.
+fn subject(table: &str) -> String {
+    let plain = plain_name(table);
+    match plain.strip_prefix('_').and_then(|rest| rest.split_once(':')) {
+        Some((base, _)) => base.to_string(),
+        None => plain,
+    }
+}
+
+/// True for a name that starts with `_` and is no search object: the private tables of core and of Rust packages.
+fn is_private(name: &str) -> bool {
+    name.starts_with('_') && !name.contains(':')
+}
+
+/// What the migration file of `package` did to the objects of core and of the other packages, and to the names that
+/// it does not own: the first violation of the rows that changed, or `None`.
+fn first_violation(
+    (package, file): (&PackageName, &str),
+    run: &BTreeSet<PackageName>,
+    core: &BTreeSet<String>,
+    changed: &[(&SchemaRow, bool)],
+) -> Option<RunError> {
+    let foreign = |table: &str, owner: PackageName| RunError::ForeignTableChanged {
+        package: package.clone(),
+        file: file.to_string(),
+        table: table.to_string(),
+        owner,
+    };
+    let not_owned =
+        |object: &str| RunError::ObjectNotOwned { package: package.clone(), file: file.to_string(), object: object.to_string() };
+    let own_prefix = format!("{package}_");
+    for (row, added) in changed {
+        let name = plain_name(&row.name);
+        if name.starts_with("sqlite_") {
+            continue;
+        }
+        let table = subject(&row.table);
+        if core.contains(&table) {
+            return Some(RunError::CoreTableChanged { package: package.clone(), file: file.to_string(), table });
+        }
+        let other = |text: &str| ferrobase_data::table_owner(text, run).filter(|owner| *owner != package).cloned();
+        if let Some(owner) = other(&table) {
+            return Some(foreign(&table, owner));
+        }
+        // The generator names an index `ix_<table>:<column>` and a search object `_<table>:fts…`.
+        let stem = name.strip_prefix("ix_").unwrap_or(&name);
+        let stem = stem.strip_prefix('_').unwrap_or(stem);
+        if let Some(owner) = other(&name).or_else(|| other(stem)) {
+            return Some(foreign(&name, owner));
+        }
+        if is_private(&name) || is_private(&table) {
+            return Some(not_owned(if is_private(&name) { &name } else { &table }));
+        }
+        if *added && !stem.starts_with(&own_prefix) {
+            return Some(not_owned(&name));
+        }
+    }
+    None
+}
+
+/// True for a statement that starts as a statement that writes rows (`INSERT`, `UPDATE`, `DELETE`, `REPLACE`, or a `WITH`).
+fn writes_rows(statement: &str) -> bool {
+    let mut rest = statement.trim_start();
+    // A comment in front of the statement.
+    while let Some(comment) = rest.strip_prefix("--") {
+        rest = comment.split_once('\n').map_or("", |(_, after)| after).trim_start();
+    }
+    let word: String = rest.chars().take_while(char::is_ascii_alphabetic).collect();
+    ["insert", "update", "delete", "replace", "with"].iter().any(|keyword| word.eq_ignore_ascii_case(keyword))
+}
+
+/// Refuses a statement that writes the rows of a table of another package of the run, while the statements of a
+/// migration file run. A table of core, of no package of the run, and of the package itself is fine.
+struct WriteGuard<'a> {
+    conn: &'a Connection,
+}
+
+impl<'a> WriteGuard<'a> {
+    fn install(conn: &'a Connection, package: &PackageName, run: &BTreeSet<PackageName>) -> WriteGuard<'a> {
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+        let package = package.clone();
+        let run = run.clone();
+        conn.authorizer(Some(move |context: AuthContext<'_>| match context.action {
+            AuthAction::Insert { table_name } | AuthAction::Delete { table_name } | AuthAction::Update { table_name, .. }
+                if ferrobase_data::table_owner(table_name, &run).is_some_and(|owner| *owner != package) =>
+            {
+                Authorization::Deny
+            }
+            _ => Authorization::Allow,
+        }));
+        WriteGuard { conn }
+    }
+}
+
+impl Drop for WriteGuard<'_> {
+    fn drop(&mut self) {
+        self.conn.authorizer(None::<fn(rusqlite::hooks::AuthContext<'_>) -> rusqlite::hooks::Authorization>);
+    }
 }
 
 /// Runs the statements of each file and records it in (or removes it from) the ledger, in one
-/// transaction with the foreign-key procedure. With `core_tables`, a package file that changes one of
-/// them fails the transaction; so does a file that changes a table that another package of `run` owns.
+/// transaction with the foreign-key procedure. A package file (not core's) is held to these rules: it changes no
+/// table of core (`core_tables`) or of another package of `run`, makes, changes or drops no `_` table, makes only
+/// objects with names of its own package, and writes no rows of another package.
 fn run_files(
     conn: &Connection,
     work: &[Work],
@@ -777,23 +883,27 @@ fn run_files(
 ) -> Result<(), RunError> {
     let applied_at = now_ms();
     let files: Vec<Applied> = work.iter().map(Work::applied).collect();
+    let core: BTreeSet<String> = core_tables.iter().map(|table| table.to_ascii_lowercase()).collect();
     in_migration_transaction(conn, &files, |conn| {
         conn.execute_batch(LEDGER).map_err(step("create the migration ledger"))?;
-        // Taken before the first package file: core's files come first.
-        let mut core_before: Option<CoreShape> = None;
+        // The objects of the database before the next package file. Core's files come first and are not checked, so
+        // it is read before the first package file; the objects after a file are the objects before the next one.
+        let mut before: Option<Snapshot> = None;
         for item in work {
-            if !item.package.is_core() && !core_tables.is_empty() && core_before.is_none() {
-                core_before = Some(core_shape(conn, core_tables)?);
+            let held = !item.package.is_core();
+            if held && before.is_none() {
+                before = Some(snapshot(conn)?);
             }
-            // With one package in the run, no table has another owner.
-            let foreign_before =
-                if !item.package.is_core() && run.len() > 1 { Some(foreign_shape(conn, &item.package, run)?) } else { None };
             // The `down` of a data step runs before the SQL down section: it reads the columns that the section drops.
             if !record {
+                let _guard = held.then(|| WriteGuard::install(conn, &item.package, run));
                 item.run_step(conn, steps, Direction::Down)?;
             }
             let failed = |source| RunError::Sql { package: item.package.clone(), file: item.name.clone(), source };
             for statement in &item.statements {
+                // A DDL statement also reports a delete or an update of its table to the authorizer: the shape check
+                // below judges it, so only a statement that writes rows has the guard.
+                let _guard = (held && writes_rows(statement)).then(|| WriteGuard::install(conn, &item.package, run));
                 conn.execute_batch(statement).map_err(failed)?;
             }
             // The references of files follow a rename or a drop of their field in this same transaction. Each step is
@@ -813,18 +923,17 @@ fn run_files(
                 let count = file_step.run(conn, applied_at).map_err(failed)?;
                 tracing::debug!(package = %item.package, name = %item.name, step = %file_step.line(), count, "file step");
             }
-            if let Some(before) = core_before.as_ref().filter(|_| !item.package.is_core())
-                && let Some(table) = changed_core_table(before, &core_shape(conn, core_tables)?)
-            {
-                return Err(RunError::CoreTableChanged { package: item.package.clone(), file: item.name.clone(), table });
-            }
-            if let Some(before) = &foreign_before
-                && let Some((table, owner)) = changed_foreign_table(before, &foreign_shape(conn, &item.package, run)?, run)
-            {
-                return Err(RunError::ForeignTableChanged { package: item.package.clone(), file: item.name.clone(), table, owner });
+            if let Some(held_before) = before.as_ref().filter(|_| held) {
+                let after = snapshot(conn)?;
+                if let Some(error) = first_violation((&item.package, &item.name), run, &core, &changed_rows(held_before, &after)) {
+                    return Err(error);
+                }
+                before = Some(after);
             }
             if record {
+                let guard = held.then(|| WriteGuard::install(conn, &item.package, run));
                 item.run_step(conn, steps, Direction::Up)?;
+                drop(guard);
                 conn.execute(
                     "INSERT INTO _migrations (package, name, checksum, applied_at) VALUES (?1, ?2, ?3, ?4)",
                     rusqlite::params![item.package.as_str(), item.name, item.checksum, applied_at],
@@ -1015,7 +1124,10 @@ fn down_inner(
         None => &mut skipped,
     };
     if !work.is_empty() {
-        run_files(conn, &work, false, &BTreeSet::new(), &BTreeSet::new(), steps)?;
+        // The packages that can own a table are those with an applied migration, and the package itself.
+        let run: BTreeSet<PackageName> =
+            ledger.keys().filter_map(|name| PackageName::parse(name).ok()).chain(std::iter::once(package.package.clone())).collect();
+        run_files(conn, &work, false, &BTreeSet::new(), &run, steps)?;
     }
     tracing::info!(reversed = work.len(), "migrations reversed");
     Ok(work.iter().map(Work::applied).collect())
