@@ -185,6 +185,7 @@ pub fn auth_json(data: &Path, args: &[&str], stdin: &str) -> serde_json::Value {
 
 /// The SQL of a test migration of `notes` that writes the marker row `marker` into `notes_notes`, a table the package
 /// owns and the schema declares. The row needs a user for its owner: see [`seed_owner`].
+#[allow(dead_code, reason = "only the backup tests write marker migrations")]
 pub fn marker_migration(marker: &str) -> String {
     format!(
         "-- ferrobase migration, format 1\n-- up\nINSERT INTO notes_notes (id, owner, private, title) SELECT '{marker}', id, 0, '{marker}' FROM users LIMIT 1;\n-- down\nDELETE FROM notes_notes WHERE id = '{marker}';\n"
@@ -192,6 +193,7 @@ pub fn marker_migration(marker: &str) -> String {
 }
 
 /// Whether the database at `db` has the marker row `marker` that [`marker_migration`] writes.
+#[allow(dead_code, reason = "only the backup tests write marker migrations")]
 pub fn has_marker_row(db: &Path, marker: &str) -> bool {
     let conn = ferrobase_data::connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
     let count: i64 = conn.query_row("SELECT count(*) FROM notes_notes WHERE id = ?1", [marker], |row| row.get(0)).unwrap();
@@ -200,6 +202,7 @@ pub fn has_marker_row(db: &Path, marker: &str) -> bool {
 
 /// Makes one user in the database of `data`, the owner of the marker rows of [`marker_migration`]; a second call does
 /// nothing.
+#[allow(dead_code, reason = "only the backup tests write marker migrations")]
 pub fn seed_owner(data: &Path) {
     if auth_json(data, &["token", "--user", &test_id("owner")], "")["ok"] == true {
         return;
