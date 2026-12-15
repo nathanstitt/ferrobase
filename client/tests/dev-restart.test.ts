@@ -55,6 +55,8 @@ process.on('exit', () => {
 /** `node_modules` of `app`, as `e2e/dev-server.ts` makes it: a link to each entry of the example's, and `tailwindcss`. */
 function linkModules(app: string) {
     const modules = join(app, 'node_modules')
+    // A fixture that was installed for the e2e runs has its own `node_modules`; the copy links the example's.
+    rmSync(modules, { recursive: true, force: true })
     mkdirSync(modules)
     for (const name of readdirSync(join(repo, 'example/node_modules'))) {
         symlinkSync(join(repo, 'example/node_modules', name), join(modules, name))

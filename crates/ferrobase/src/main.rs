@@ -1590,7 +1590,7 @@ async fn run(
                 migrate::generate(&GenerateArgs { app, package, name, flags, json, dry_run }).await
             }
             MigrateCommand::Check { app, package, json } => migrate::check(&app, package.as_deref(), json).await,
-            MigrateCommand::Status { app, data, json } => migrate::status(&app, &data, json),
+            MigrateCommand::Status { app, data, json } => migrate::status(&app, &data, json).await,
             MigrateCommand::Down { app, data, package, to, json } => migrate::down(&app, &data, &package, &to, json).await,
         },
         Command::Data { command: DataCommand::NewId { data, json } } => ferrobase::data_command::new_id(&data, json),

@@ -287,6 +287,7 @@ async fn after_a_shape_failure_the_sync_path_is_503_and_the_next_batch_recovers(
 async fn a_package_directory_that_is_added_restarts_and_reloads() {
     let mut h = start().await;
     let mut page = page(&mut h).await;
+    common::manifest::write_manifest(&h.app, "tags", &[]);
     let schema = h.write(
         "packages/tags/schema.ts",
         "import { and, collection, defineSchema, text } from '@ferrobase/client/schema'\n\nexport default defineSchema({\n    tags: collection({\n        fields: { name: text({ required: true }) },\n        rules: { read: () => and(), create: () => and(), update: () => and(), delete: () => and() },\n    }),\n})\n",

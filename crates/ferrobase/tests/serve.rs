@@ -284,6 +284,7 @@ fn a_table_of_a_package_that_is_gone_is_named_with_its_package() {
     let app = example_copy();
     let journal = app.path().join("packages/journal");
     copy_dir(&app.path().join("packages/notes"), &journal);
+    common::manifest::write_manifest(app.path(), "journal", &[]);
     for table in ["notes", "authors"] {
         rename_tables(&journal, &format!("notes_{table}"), &format!("journal_{table}"));
     }
@@ -867,7 +868,7 @@ fn a_relation_to_a_missing_collection_stops_serve_and_build_with_the_collection_
 #[test]
 fn an_invalid_collection_name_stops_serve_and_build_with_the_file_and_the_name() {
     let app = example_copy();
-    std::fs::create_dir_all(app.path().join("packages/bad")).unwrap();
+    common::manifest::write_manifest(app.path(), "bad", &[]);
     std::fs::write(
         app.path().join("packages/bad/schema.ts"),
         format!("{BUILDER}export default defineSchema({{ 'Bad-Name': collection({{ fields: {{}} }}) }})\n"),
@@ -971,6 +972,7 @@ async fn a_hook_runs_only_for_the_collection_of_its_own_package() {
     let app = example_copy();
     let journal = app.path().join("packages/journal");
     copy_dir(&app.path().join("packages/notes"), &journal);
+    common::manifest::write_manifest(app.path(), "journal", &[]);
     for table in ["notes", "authors"] {
         rename_tables(&journal, &format!("notes_{table}"), &format!("journal_{table}"));
     }

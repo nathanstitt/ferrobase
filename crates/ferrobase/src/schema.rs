@@ -8,7 +8,7 @@ use std::{
 use anyhow::Context;
 use ferrobase_data::{PackageName, Schema};
 
-use crate::app::{Package, packages};
+use crate::app::{Package, base_set};
 
 /// The merged and validated schema of the app in `app`: the core schema (`users`) first, then each package's `packages/<package>/schema.ts` in package-name order. A package with no
 /// `schema.ts` has no collections.
@@ -22,7 +22,7 @@ use crate::app::{Package, packages};
 /// `schema.ts` that does not build, throws, is not pure or gives a compiled schema that is not valid
 /// (the error names the file relative to the app); or a merged schema that is not valid.
 pub async fn load_schema(app: &Path) -> anyhow::Result<Schema> {
-    Ok(compiled_schemas(app, &packages(app)?, &[]).await?.0)
+    Ok(compiled_schemas(app, &base_set(app, &mut BTreeSet::new()).await?, &[]).await?.0)
 }
 
 /// As `load_schema` with `manager_roles` in the core rules, and also the compiled schema (JSON text) of core,

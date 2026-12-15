@@ -3,7 +3,7 @@
 //! `serve` builds, migrates and serves it, and [`migrate`] holds the commands that write, check, list and
 //! reverse migrations and print schemas. [`dev`] holds the parts of `ferrobase dev`.
 //! The binary parses the arguments, sets up the log and turns an error into the exit code.
-mod app;
+pub mod app;
 pub mod auth_command;
 mod backend;
 pub mod backup_command;

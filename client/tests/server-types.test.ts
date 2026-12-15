@@ -81,7 +81,9 @@ describe('the declarations of ferrobase:server', () => {
         const files = readdirSync(fixture, { recursive: true, withFileTypes: true })
             .filter((entry) => entry.isFile())
             .map((entry) => join(entry.parentPath, entry.name).slice(fixture.length + 1))
-        expect(files.sort()).toEqual([...shared, ...checked.map((file) => `server/${file}`), 'tsconfig.json'].sort())
+        // The manifest makes the directory a package of the app; tsc does not read it.
+        const extra = ['packages/notes/manifest.ts', 'tsconfig.json']
+        expect(files.sort()).toEqual([...shared, ...checked.map((file) => `server/${file}`), ...extra].sort())
     })
 
     it('S1 finds no error in each call form and context type', () => {
