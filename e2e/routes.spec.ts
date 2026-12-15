@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
 import { expect, test, type Page } from '@playwright/test'
-import { testHome } from './test-home'
+import { testHome, writeNotesManifest } from './test-home'
 
 // One's file routes in the production web build (docs/specs/2026-12-01-build-5a-web-build-design.md,
 // sections 5 and 11): each route file is a lazy chunk, and every route kind opens by a link and by a
@@ -28,6 +28,7 @@ test.beforeAll(async () => {
     work = mkdtempSync(join(tmpdir(), 'ferrobase-routes-'))
     const app = join(work, 'app')
     cpSync(join(root, 'crates/ferrobase-build/tests/fixture-routes'), app, { recursive: true })
+    writeNotesManifest(app)
     symlinkSync(join(root, 'example/node_modules'), join(app, 'node_modules'))
     // As start-server.sh: PATH is one empty directory, so no JS runtime is in reach of the server.
     const emptyPath = mkdtempSync(join(tmpdir(), 'ferrobase-path-'))
