@@ -583,7 +583,7 @@ pub async fn status(app: &Path, data: &Path, json: bool) -> anyhow::Result<Outco
         }));
     }
     let stdout = if json {
-        let mut value = json!({"status": "ok", "order": order, "packages": packages_json});
+        let mut value = json!({"status": if errors.is_empty() { "ok" } else { "error" }, "order": order, "packages": packages_json});
         if !errors.is_empty() {
             value["errors"] = json!(errors);
         }
@@ -591,7 +591,8 @@ pub async fn status(app: &Path, data: &Path, json: bool) -> anyhow::Result<Outco
     } else {
         text
     };
-    Ok(Outcome::success(stdout))
+    // The listing is complete, but a set that fails its check is a failure for a script.
+    Ok(Outcome { code: u8::from(!errors.is_empty()), stdout, stderr: String::new() })
 }
 
 /// The pool of the data steps of `migrate down`: the server code of the app, built and loaded as `serve` loads it, with

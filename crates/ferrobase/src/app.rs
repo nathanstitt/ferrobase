@@ -22,6 +22,25 @@ pub struct Package {
     pub manifest: CompiledManifest,
 }
 
+/// Every failure of the directories and manifests of `packages/`, in the order of the package names. A caller that gets
+/// it in an `anyhow` error can downcast to it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PackageLoadFailed(pub Vec<ManifestError>);
+
+impl std::fmt::Display for PackageLoadFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        for (index, failure) in self.0.iter().enumerate() {
+            if index > 0 {
+                f.write_str("\n")?;
+            }
+            write!(f, "{failure}")?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for PackageLoadFailed {}
+
 /// A directory of `packages/`, as the file watchers see it: with no manifest read.
 pub(crate) struct PackageDir {
     pub name: PackageName,
@@ -41,57 +60,129 @@ pub struct App {
     pub compiled: Vec<(String, String)>,
 }
 
-/// The directories `packages/*` of the app in `dir`, in name order. The directory name is the package name.
-pub(crate) fn packages(dir: &Path) -> anyhow::Result<Vec<PackageDir>> {
+/// What a scan of `packages/` found: the directories that can be packages, and the entries that cannot.
+struct Scan {
+    listed: Vec<PackageDir>,
+    failed: Vec<ManifestError>,
+}
+
+/// The entry of `packages/` at `path`, as a package directory sees it.
+enum Entry {
+    /// A file, a link to a file or anything else that is not a directory: ignored.
+    Ignored,
+    /// A directory, or a link to a directory inside the app.
+    Directory,
+    /// A link that leads nowhere or out of the app: the text for the operator.
+    BadLink(&'static str),
+}
+
+/// Looks at `path` without following a link twice: a link counts by its target (as `load_manifest` does).
+fn entry_of(path: &Path, app: &Path) -> anyhow::Result<Entry> {
+    let meta = std::fs::symlink_metadata(path).with_context(|| format!("cannot read {}", path.display()))?;
+    if !meta.is_symlink() {
+        return Ok(if meta.is_dir() { Entry::Directory } else { Entry::Ignored });
+    }
+    let Ok(target) = path.canonicalize() else {
+        return Ok(Entry::BadLink("the link does not lead to a file or a directory"));
+    };
+    Ok(match (target.is_dir(), target.starts_with(app)) {
+        (false, _) => Entry::Ignored,
+        (true, true) => Entry::Directory,
+        (true, false) => Entry::BadLink("the link leads to a directory outside the app"),
+    })
+}
+
+/// A failure of a directory of `packages/`, named by `shown` (the name, clipped and escaped).
+fn directory_failure(code: &'static str, shown: &str, message: String) -> ManifestError {
+    ManifestError { code, package: shown.to_string(), file: format!("packages/{shown}/manifest.ts"), field: String::new(), message }
+}
+
+/// Reads `packages/` of the app in `dir`: the names of the entries are sorted first, so that the order of the result does
+/// not depend on the order of `read_dir`. A name that starts with `.` (`.git`, `.cache`) is not a package and is skipped.
+fn scan(dir: &Path) -> anyhow::Result<Scan> {
     if !dir.is_dir() {
         bail!("the app directory {} does not exist", dir.display());
     }
-    let mut packages = Vec::new();
+    let mut scan = Scan { listed: Vec::new(), failed: Vec::new() };
     let packages_dir = dir.join("packages");
-    if packages_dir.is_dir() {
-        for entry in std::fs::read_dir(&packages_dir).context("cannot read the directory packages")? {
-            let path = entry?.path();
-            if path.is_dir() {
-                let text = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                let name = match path.file_name().and_then(|n| n.to_str()).map(PackageName::parse) {
-                    Some(Ok(name)) => name,
-                    refused => {
-                        let reason = match refused {
-                            Some(Err(error)) => error.to_string(),
-                            _ => "the name is not UTF-8".to_string(),
-                        };
-                        let shown: String = text.chars().take(40).flat_map(char::escape_debug).collect();
-                        return Err(anyhow::Error::new(ManifestError {
-                            code: "manifest_name",
-                            package: shown.clone(),
-                            file: format!("packages/{shown}/manifest.ts"),
-                            field: String::new(),
-                            message: format!("the package directory packages/{shown} does not have a valid package name: {reason}"),
-                        }));
-                    }
-                };
-                packages.push(PackageDir { name, dir: path });
+    if !packages_dir.is_dir() {
+        return Ok(scan);
+    }
+    let app = dir.canonicalize().with_context(|| format!("cannot read {}", dir.display()))?;
+    let mut names = Vec::new();
+    for entry in std::fs::read_dir(&packages_dir).context("cannot read the directory packages")? {
+        names.push(entry?.file_name());
+    }
+    names.sort();
+    for file_name in names {
+        let text = file_name.to_string_lossy();
+        if text.starts_with('.') {
+            continue;
+        }
+        let shown: String = text.chars().take(40).flat_map(char::escape_debug).collect();
+        let path = packages_dir.join(&file_name);
+        match entry_of(&path, &app)? {
+            Entry::Ignored => {}
+            Entry::BadLink(why) => {
+                scan.failed.push(directory_failure("manifest_path", &shown, format!("packages/{shown}: {why}")));
             }
+            Entry::Directory => match file_name.to_str().map(PackageName::parse) {
+                Some(Ok(name)) => scan.listed.push(PackageDir { name, dir: path }),
+                refused => {
+                    let reason = match refused {
+                        Some(Err(error)) => error.to_string(),
+                        _ => "the name is not UTF-8".to_string(),
+                    };
+                    let message = format!("the package directory packages/{shown} does not have a valid package name: {reason}");
+                    scan.failed.push(directory_failure("manifest_name", &shown, message));
+                }
+            },
         }
     }
-    packages.sort_by(|a, b| a.name.cmp(&b.name));
-    Ok(packages)
+    scan.listed.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(scan)
+}
+
+/// The directories `packages/*` of the app in `dir`, in name order. The directory name is the package name.
+///
+/// # Errors
+/// An app directory that is not there; a [`PackageLoadFailed`] with each directory that is not a package directory.
+pub(crate) fn packages(dir: &Path) -> anyhow::Result<Vec<PackageDir>> {
+    let scan = scan(dir)?;
+    if !scan.failed.is_empty() {
+        return Err(PackageLoadFailed(scan.failed).into());
+    }
+    Ok(scan.listed)
 }
 
 /// The base set of the app in `dir`: each directory of `packages/` with its manifest, checked as a set, in dependency
 /// order. `read` gets each file that the manifest bundles read.
 ///
 /// # Errors
-/// `manifest_missing` for a directory with no `manifest.ts`; each error of `load_manifest`; `package_source_later` for a
-/// name in `package.json` at `ferrobase.packages`; the failures of `check_set` (a `SetCheckFailed` in the chain, one line
-/// for each, with its code).
+/// `package_source_later` (a `ManifestError`) for a name in `package.json` at `ferrobase.packages`; a
+/// [`PackageLoadFailed`] with each directory that is not a package directory (`manifest_name`, `manifest_path`) and each
+/// error of `load_manifest` of a manifest (`manifest_missing` and the others), in the order of the names; the failures of
+/// `check_set` (a `SetCheckFailed` in the chain, one line for each, with its code); an error that is not a `ManifestError`
+/// (a thread that panicked, a file that cannot be read) at once.
 pub(crate) async fn base_set(dir: &Path, read: &mut BTreeSet<PathBuf>) -> anyhow::Result<Vec<Package>> {
-    let listed = packages(dir)?;
+    let Scan { listed, mut failed } = scan(dir)?;
     check_package_sources(dir)?;
     let mut manifests = Vec::with_capacity(listed.len());
-    for entry in &listed {
-        manifests.push(crate::manifest::load_manifest(dir, entry.name.as_str(), read).await?);
+    let mut loaded = Vec::with_capacity(listed.len());
+    for entry in listed {
+        match crate::manifest::load_manifest(dir, entry.name.as_str(), read).await {
+            Ok(manifest) => {
+                manifests.push(manifest);
+                loaded.push(entry);
+            }
+            Err(error) => failed.push(error.downcast::<ManifestError>()?),
+        }
     }
+    if !failed.is_empty() {
+        failed.sort_by(|a, b| a.package.cmp(&b.package));
+        return Err(PackageLoadFailed(failed).into());
+    }
+    let listed = loaded;
     let binary =
         PackageVersion::parse(env!("CARGO_PKG_VERSION")).context("the version of the ferrobase binary is not a package version")?;
     let order = check_set(&manifests, &binary)?;
@@ -119,10 +210,15 @@ fn check_package_sources(dir: &Path) -> anyhow::Result<()> {
     if packages.as_array().is_some_and(Vec::is_empty) {
         return Ok(());
     }
-    bail!(
-        "package_source_later: package.json ferrobase.packages names packages from a source, which this version cannot load; \
-         make each package a directory of packages/"
-    )
+    Err(anyhow::Error::new(ManifestError {
+        code: "package_source_later",
+        package: String::new(),
+        file: "package.json".to_string(),
+        field: "ferrobase.packages".to_string(),
+        message:
+            "ferrobase.packages names packages from a source, which this version cannot load; make each package a directory of packages/"
+                .to_string(),
+    }))
 }
 
 impl App {

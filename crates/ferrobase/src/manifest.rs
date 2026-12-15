@@ -72,7 +72,7 @@ pub async fn load_manifest(app: &Path, directory: &str, read: &mut BTreeSet<Path
             }));
         }
         Err(BuildError::ManifestBundle { reasons, .. }) => return Err(error("manifest_bundle_failed", reasons.join("; "))),
-        Err(other) => return Err(other.into()),
+        Err(other) => return Err(anyhow::Error::new(other_build_error(directory, &file, &other))),
     };
     // QuickJS blocks for up to the load limit; keep it off the async worker threads.
     let evaluated = tokio::task::spawn_blocking(move || ferrobase_js::evaluate_pure(&bundle, ferrobase_js::LOAD_LIMIT))
@@ -82,6 +82,19 @@ pub async fn load_manifest(app: &Path, directory: &str, read: &mut BTreeSet<Path
     let json =
         evaluated.map_err(|failure| error("manifest_eval", failure.to_string().replace("a schema must be", "a manifest must be")))?;
     Ok(compile_js(&package_dir, directory, &json)?)
+}
+
+/// A build error that has no code of its own (the app directory, a file operation, the bundler options): the manifest did
+/// not build.
+fn other_build_error(directory: &str, file: &str, error: &BuildError) -> ManifestError {
+    let cause = std::error::Error::source(error).map(|source| format!(": {source}")).unwrap_or_default();
+    ManifestError {
+        code: "manifest_bundle_failed",
+        package: directory.to_string(),
+        file: file.to_string(),
+        field: String::new(),
+        message: clip(&format!("{error}{cause}")),
+    }
 }
 
 /// The first `MAX_MESSAGE_CHARS` characters of `text`, with `...` when it is longer.
@@ -265,6 +278,22 @@ export default defineManifest({
             let error = load_manifest(app.path(), directory, &mut read).await.unwrap_err();
             assert_eq!(manifest_error(&error).code, "manifest_name", "{directory:?}");
             assert!(read.is_empty(), "{directory:?}: {read:?}");
+        }
+    }
+
+    /// A build error with no code of its own is a `manifest_bundle_failed` of the package, with the cause in its message.
+    #[test]
+    fn the_other_build_errors_have_a_code() {
+        let gone = std::io::Error::new(std::io::ErrorKind::NotFound, "gone");
+        let io = BuildError::Io { action: "create", path: PathBuf::from("/tmp/x"), source: gone };
+        let app_dir = BuildError::AppDir { path: PathBuf::from("/nowhere"), source: std::io::Error::other("unreadable") };
+        for (error, shown) in [(io, "cannot create /tmp/x"), (app_dir, "cannot read the app directory /nowhere")] {
+            let found = other_build_error("crm", "packages/crm/manifest.ts", &error);
+            assert_eq!(
+                (found.code, found.package.as_str(), found.file.as_str()),
+                ("manifest_bundle_failed", "crm", "packages/crm/manifest.ts")
+            );
+            assert!(found.message.contains(shown), "{found:?}");
         }
     }
 }

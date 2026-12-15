@@ -9,7 +9,8 @@ mod common;
 use std::{os::unix::fs::PermissionsExt as _, path::Path};
 
 use common::manifest::write_manifest;
-use ferrobase::app::App;
+use ferrobase::app::{App, PackageLoadFailed};
+use ferrobase_packages::manifest::ManifestError;
 
 fn app_dir() -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
@@ -78,12 +79,62 @@ async fn a_file_in_packages_is_ignored() {
 }
 
 #[tokio::test]
+async fn a_dot_directory_is_skipped() {
+    let app = app_dir();
+    write_manifest(app.path(), "notes", &[]);
+    std::fs::create_dir_all(app.path().join("packages/.git")).unwrap();
+    std::fs::create_dir_all(app.path().join("packages/.cache/inner")).unwrap();
+    assert_eq!(names_of(app.path()).await, ["notes"]);
+}
+
+#[tokio::test]
+async fn a_dangling_link_and_a_link_out_of_the_app_are_manifest_path() {
+    let app = app_dir();
+    write_manifest(app.path(), "notes", &[]);
+    let link = app.path().join("packages/crm");
+    std::os::unix::fs::symlink(app.path().join("gone"), &link).unwrap();
+    let message = error_of(app.path()).await;
+    assert!(message.contains("manifest_path") && message.contains("packages/crm"), "{message}");
+    std::fs::remove_file(&link).unwrap();
+
+    let outside = app_dir();
+    write_manifest(outside.path(), "crm", &[]);
+    std::os::unix::fs::symlink(outside.path().join("packages/crm"), &link).unwrap();
+    let message = error_of(app.path()).await;
+    assert!(message.contains("manifest_path") && message.contains("packages/crm"), "{message}");
+    std::fs::remove_file(&link).unwrap();
+
+    // The twin: a link to a directory inside the app is a package.
+    let inside = app.path().join("lib");
+    write_manifest(&inside, "crm", &[]);
+    std::os::unix::fs::symlink(inside.join("packages/crm"), &link).unwrap();
+    assert_eq!(names_of(app.path()).await, ["crm", "notes"]);
+}
+
+/// The failures of the directories and manifests are listed together, in the order of the names, not of `read_dir`.
+#[tokio::test]
+async fn load_failures_are_listed_in_name_order() {
+    let app = app_dir();
+    for name in ["my_c", "my_a", "my_b", "notes"] {
+        std::fs::create_dir_all(app.path().join("packages").join(name)).unwrap();
+    }
+    let error = App::load(app.path(), &[]).await.err().unwrap();
+    let failed = error.downcast_ref::<PackageLoadFailed>().unwrap_or_else(|| panic!("no PackageLoadFailed in {error:#}"));
+    let listed: Vec<(&str, &str)> = failed.0.iter().map(|failure| (failure.package.as_str(), failure.code)).collect();
+    assert_eq!(listed, [("my_a", "manifest_name"), ("my_b", "manifest_name"), ("my_c", "manifest_name"), ("notes", "manifest_missing")]);
+}
+
+#[tokio::test]
 async fn ferrobase_packages_is_later() {
     let app = app_dir();
     write_manifest(app.path(), "notes", &[]);
     std::fs::write(app.path().join("package.json"), r#"{"ferrobase": {"packages": ["mail"]}}"#).unwrap();
     let message = error_of(app.path()).await;
     assert!(message.contains("package_source_later"), "{message}");
+    let error = App::load(app.path(), &[]).await.err().unwrap();
+    let typed =
+        error.chain().find_map(|cause| cause.downcast_ref::<ManifestError>()).unwrap_or_else(|| panic!("no ManifestError in {error:#}"));
+    assert_eq!((typed.code, typed.file.as_str(), typed.field.as_str()), ("package_source_later", "package.json", "ferrobase.packages"));
 
     std::fs::write(app.path().join("package.json"), r#"{"ferrobase": {"packages": "mail"}}"#).unwrap();
     let message = error_of(app.path()).await;
@@ -122,4 +173,49 @@ fn package_json_with_an_empty_list_starts_serve() {
     std::fs::set_permissions(data.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
     let server = common::start_app(app.path(), data.path());
     assert!(server.url.starts_with("http"), "{}", server.url);
+}
+
+/// A schema of `crm` with a relation and an `exists` on the collection `notes/notes` of the example.
+const CRM_SCHEMA: &str = "import { and, collection, defineSchema, eq, exists, peerCollection, relation, text } from '@ferrobase/client/schema'
+
+export default defineSchema({
+    deals: collection({
+        fields: { title: text(), note: relation('notes/notes') },
+        rules: {
+            read: (deal) => exists(peerCollection('notes/notes', ['private']), (note) => and(eq(note.id, deal.note), eq(note.private, false))),
+        },
+    }),
+})
+";
+
+/// The example with a package `crm` whose manifest is `manifest` and whose schema is `CRM_SCHEMA`.
+fn crm_app(manifest: &str) -> tempfile::TempDir {
+    let app = common::example_copy();
+    std::fs::create_dir_all(app.path().join("packages/crm")).unwrap();
+    std::fs::write(app.path().join("packages/crm/manifest.ts"), manifest).unwrap();
+    std::fs::write(app.path().join("packages/crm/schema.ts"), CRM_SCHEMA).unwrap();
+    app
+}
+
+fn crm_manifest(peers: &str, optional: &str) -> String {
+    format!(
+        "export default {{ name: 'crm', version: '1.0.0', description: 'Test package crm', peerVersions: {{ ferrobase: '*'{peers} }}, optionalPeers: [{optional}] }}\n"
+    )
+}
+
+/// Covers `peers_of`: the relation and the `exists` of a package to a collection of `notes` need `notes` as a required
+/// peer, and nothing else.
+#[tokio::test]
+async fn a_schema_names_a_collection_of_a_peer_only_when_the_peer_is_required() {
+    let none = crm_app(&crm_manifest("", ""));
+    let message = error_of(none.path()).await;
+    assert!(message.contains("schema_foreign_collection") && message.contains("notes/notes"), "{message}");
+
+    let optional = crm_app(&crm_manifest(", notes: '^1.0'", "'notes'"));
+    let message = error_of(optional.path()).await;
+    assert!(message.contains("optional_peer_reference") && message.contains("notes/notes"), "{message}");
+
+    // The twin: the same schema with `notes` as a required peer loads, with `notes` first.
+    let required = crm_app(&crm_manifest(", notes: '^1.0'", ""));
+    assert_eq!(names_of(required.path()).await, ["notes", "crm"]);
 }

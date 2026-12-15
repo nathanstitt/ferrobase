@@ -102,6 +102,24 @@ fn validate_refuses_a_collection_whose_peers_are_not_recorded() {
     assert_eq!(error.code(), "schema_foreign_collection", "{error}");
 }
 
+/// A second part of one package would replace the peers of the first, and so its checks: it is refused, and nothing is added.
+#[test]
+fn a_second_part_of_one_package_is_refused() {
+    let required = peers(&["notes"], &[]);
+    let first = Schema::from_compiled_with_peers(&package("crm"), &crm_text(), &required).unwrap();
+    let mut schema = merged(first);
+    let second_text = crm_text().replace("\"deals\"", "\"tasks\"");
+    // The twin: a part of the same collections under another package merges.
+    let other = Schema::from_compiled_with_peers(&package("sales"), &second_text, &peers(&["notes"], &[])).unwrap();
+    let mut twin = schema.clone();
+    twin.merge(other).unwrap();
+
+    let second = Schema::from_compiled_with_peers(&package("crm"), &second_text, &required).unwrap();
+    let error = schema.merge(second).unwrap_err();
+    assert!(matches!(&error, SchemaError::DuplicatePackage(name) if name == "crm"), "{error}");
+    assert!(!schema.collections.contains_key(&ferrobase_data::CollectionName::parse("crm/tasks").unwrap()));
+}
+
 #[test]
 fn the_peers_of_a_merged_package_are_kept() {
     let part = Schema::from_compiled_with_peers(&package("crm"), &crm_text(), &peers(&["notes"], &[])).unwrap();

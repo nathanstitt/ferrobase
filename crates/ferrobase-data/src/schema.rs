@@ -662,6 +662,9 @@ pub enum SchemaError {
     /// Two schemas declare the same collection.
     #[error("collection \"{0}\" exists already")]
     Duplicate(CollectionName),
+    /// A second schema of one package: the peers of the first would be replaced, and with them its checks.
+    #[error("the schema of the package {0} was merged before; a package has one schema")]
+    DuplicatePackage(String),
     /// `schema_foreign_collection`: a relation or an `_exists` names a collection of a package that is not a required peer.
     #[error(
         "schema_foreign_collection: collection \"{collection}\" names \"{target}\" of the package {owner}, which is not a required peer of {package}"
@@ -1464,6 +1467,9 @@ impl Schema {
         }
         if let Some(name) = other.collections.keys().find(|name| self.collections.contains_key(*name)) {
             return Err(SchemaError::Duplicate(name.clone()));
+        }
+        if let Some(package) = other.peers.keys().find(|package| self.peers.contains_key(*package)) {
+            return Err(SchemaError::DuplicatePackage(package.to_string()));
         }
         self.collections.extend(other.collections);
         self.peers.extend(other.peers);

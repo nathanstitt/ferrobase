@@ -578,16 +578,16 @@ fn status_shows_the_errors_of_a_set_that_fails_its_check() {
     drop(start_app(app.path(), data.path()));
     write_manifest(app.path(), "crm", &[("ghost", "*")]);
     let json = migrate("status", app.path(), &["--data", text(data.path()), "--json"]);
-    json.assert_code(0);
+    json.assert_code(1);
     let value = json.json();
-    assert_eq!(value["status"], "ok");
+    assert_eq!(value["status"], "error");
     assert_eq!(value["order"], Value::Null, "{value}");
     let errors = value["errors"].as_array().unwrap();
     assert!(!errors.is_empty() && errors.iter().any(|e| e.as_str().unwrap().contains("ghost")), "{value}");
     let listed: Vec<&str> = value["packages"].as_array().unwrap().iter().map(|p| p["package"].as_str().unwrap()).collect();
     assert_eq!(listed, ["core", "crm", "notes"]);
     let plain = migrate("status", app.path(), &["--data", text(data.path())]);
-    plain.assert_code(0);
+    plain.assert_code(1);
     assert!(plain.stdout.starts_with("order: unavailable\nerror: "), "{}", plain.stdout);
     assert!(plain.stdout.contains("ghost"), "{}", plain.stdout);
 }

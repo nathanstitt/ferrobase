@@ -1246,7 +1246,6 @@ async fn start_with_hub(schema_json: &str, hub: Arc<Hub>, schema_version: &str) 
 /// When a schema is not valid.
 pub async fn start_with_schemas(schemas: &[(&str, &str, Peers)]) -> TestServer {
     let parts: Vec<Part> = schemas.iter().map(|(package, json, peers)| (package.to_string(), json.to_string(), peers.clone())).collect();
-    test_schema(&parts).validate().unwrap();
     let retention = ferrobase_data::DEFAULT_WRITE_KEY_RETENTION;
     start_with_options(&parts, Hub::new(), TEST_SCHEMA_VERSION, retention, Arc::new(SystemClock), None, None).await
 }
@@ -1265,7 +1264,29 @@ fn test_schema(parts: &[Part]) -> Schema {
     for (package, json, peers) in parts {
         schema.merge(Schema::from_compiled_with_peers(&PackageName::parse(package).unwrap(), json, peers).unwrap()).unwrap();
     }
+    schema.validate().unwrap();
     schema
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const BROKEN: &str = r#"{"formatVersion":6,"collections":{"things":{"fields":{"owner":{"type":"relation","target":"nothing","onDelete":"restrict","required":false}},"indexes":[],"rules":{"read":{},"create":null,"update":null,"delete":null}}}}"#;
+
+    /// Each start path gets a schema that passed `validate`, not only `start_with_schemas`.
+    #[test]
+    #[should_panic(expected = "does not exist")]
+    fn the_schema_of_a_test_server_is_validated() {
+        test_schema(&single(BROKEN));
+    }
+
+    #[test]
+    fn a_valid_schema_passes() {
+        test_schema(&single(
+            r#"{"formatVersion":6,"collections":{"things":{"fields":{},"indexes":[],"rules":{"read":{},"create":null,"update":null,"delete":null}}}}"#,
+        ));
+    }
 }
 
 /// The task that accepts the connections of a test server. Its drop cancels the task: the task holds the hub, and the
