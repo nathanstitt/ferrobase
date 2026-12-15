@@ -2,4 +2,5 @@
 //! dependency order.
 
 pub mod manifest;
+pub mod set;
 pub mod version;
