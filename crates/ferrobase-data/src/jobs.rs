@@ -256,7 +256,7 @@ pub(crate) fn serve(conn: &mut Connection, now_ms: i64, command: JobCommand) -> 
                 } else {
                     match waiting_twin(&tx, &id).map_err(write_storage)? {
                         Some(twin) => {
-                            log_replaced(&id, &twin);
+                            log_replaced(&tx, &id, &twin);
                             replace(&tx, &id, (STOPPED, &twin), now_ms)
                         }
                         None => tx.execute(
@@ -299,8 +299,14 @@ fn replace(conn: &Connection, id: &str, (own, twin): (&str, &str), now_ms: i64) 
 }
 
 /// Logs that the row `id` ended `replaced` by `twin` (in the recovery; the runner logs the end of a run itself).
-fn log_replaced(id: &str, twin: &str) {
-    tracing::warn!(job_id = %id, by = %twin, "job_replaced: a waiting job with the same name and key runs in the place of this job");
+fn log_replaced(conn: &Connection, id: &str, twin: &str) {
+    // The package is only for the log: a row that cannot be read here still ends `replaced`.
+    let package: String =
+        conn.query_row("SELECT package FROM _jobs WHERE id = ?1", [id], |row| row.get(0)).unwrap_or_else(|_| "unknown".to_string());
+    tracing::warn!(
+        job_id = %id, package = %package, by = %twin,
+        "job_replaced: a waiting job of the package {package} with the same name and key runs in the place of this job"
+    );
 }
 
 /// The id, the package, the name and the attempts of each `running` row.

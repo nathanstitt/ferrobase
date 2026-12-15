@@ -35,6 +35,9 @@ pub fn list(data: &Path, json: bool) -> anyhow::Result<Outcome> {
 
 /// One line for each row: `name  kind  origin  version  source`.
 fn list_text(rows: &[PackageRow]) -> String {
+    if rows.is_empty() {
+        return "no packages recorded\n".to_string();
+    }
     let mut text = String::new();
     for row in rows {
         let line = format!("{}  {}  {}  {}  {}", row.name, row.kind, row.origin, row.version, row.source);

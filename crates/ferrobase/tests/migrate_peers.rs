@@ -51,6 +51,34 @@ fn check_refuses_a_file_that_changes_a_table_of_a_package_that_is_not_a_peer() {
     migrate("check", app.path(), &["--package", "crm"]).assert_code(0);
 }
 
+/// A dependant whose manifest does not load may still require the package: it is not skipped, the way back names it.
+#[test]
+fn down_refuses_while_a_dependant_cannot_be_read() {
+    let app = example_copy();
+    write_manifest(app.path(), "crm", &[("notes", "*")]);
+    write_migration(app.path(), "crm", "0001_init.sql", "SELECT 1;");
+    let data = tempfile::tempdir().unwrap();
+    drop(start_app(app.path(), data.path()));
+    std::fs::write(app.path().join("packages/crm/manifest.ts"), "export default {\n").unwrap();
+    let refused = migrate("down", app.path(), &["--data", data.path().to_str().unwrap(), "--package", "notes", "--to", "none"]);
+    refused.assert_code(1);
+    assert!(refused.stderr.contains("crm") && refused.stderr.contains("cannot be read"), "{}", refused.stderr);
+}
+
+/// One directory that is no package does not empty the listing of `status`: the packages that load are listed, and the
+/// bad one is reported.
+#[test]
+fn status_lists_the_good_packages_beside_a_bad_directory() {
+    let app = example_copy();
+    let data = tempfile::tempdir().unwrap();
+    drop(start_app(app.path(), data.path()));
+    std::fs::create_dir_all(app.path().join("packages/Bad-Name")).unwrap();
+    let status = migrate("status", app.path(), &["--data", data.path().to_str().unwrap()]);
+    assert!(status.stdout.starts_with("order: unavailable\nerror: "), "{}", status.stdout);
+    assert!(status.stdout.contains("Bad-Name"), "{}", status.stdout);
+    assert!(status.stdout.contains("\nnotes\n") && status.stdout.contains("applied  0001_init.sql"), "{}", status.stdout);
+}
+
 /// Item 10 of the review: the package that is required is reversed after its dependants.
 #[test]
 fn down_waits_for_the_packages_that_require_it() {

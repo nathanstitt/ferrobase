@@ -117,6 +117,19 @@ fn list_after_a_start() {
 }
 
 #[test]
+fn list_says_so_when_no_package_is_recorded() {
+    let app = example_copy();
+    let data = tempfile::tempdir().unwrap();
+    drop(start_app(app.path(), data.path()));
+    ferrobase_data::connection::open(data.path().join("db/data.sqlite")).unwrap().execute("DELETE FROM _packages", []).unwrap();
+    let plain = run(&["package", "list", "--data", text(data.path())]);
+    plain.assert_code(0);
+    assert_eq!(plain.stdout, "no packages recorded\n");
+    let json = run(&["package", "list", "--data", text(data.path()), "--json"]);
+    assert_eq!(json.json()["packages"].as_array().unwrap().len(), 0);
+}
+
+#[test]
 fn list_needs_a_database() {
     let data = tempfile::tempdir().unwrap();
     let refused = run(&["package", "list", "--data", text(data.path())]);

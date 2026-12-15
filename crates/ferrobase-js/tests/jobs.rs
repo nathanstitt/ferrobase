@@ -679,6 +679,7 @@ async fn q1_a_retry_while_a_keyed_twin_waits_is_replaced_by_the_twin() {
     let replaced = server.events.named("job_replaced");
     assert_eq!(replaced.len(), 1, "{:?}", server.events.all());
     assert_eq!((replaced[0].field("job_id"), replaced[0].field("by")), (Some(first.as_str()), Some(twin.as_str())));
+    assert!(replaced[0].field("package").is_some(), "{:?}", replaced[0]);
     server.advance(ms(60_000));
     server.idle().await;
     assert_eq!(server.runs(), 1);

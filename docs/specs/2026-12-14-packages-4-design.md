@@ -173,7 +173,7 @@ export default defineManifest({
 | `grants` | JSON: the capabilities that the operator granted (section 16) |
 | `installed_at`, `updated_at` | Milliseconds since the epoch |
 
-- `_packages` is a core table, made by a core migration. Server code and rules cannot read or write it (the authorizer of part 1c, as for the private auth tables). The introspection of sub-project 7 and the CLI read it.
+- `_packages` is a core table, made by the DDL of the data core at open (as §20 and §26 say), not by a core migration. Server code and rules cannot read or write it (the authorizer of part 1c, as for the private auth tables). The introspection of sub-project 7 and the CLI read it.
 - "Active" is not stored. The server computes it at each start from the settings (section 12.4).
 
 ## 7. Namespaces

@@ -144,6 +144,16 @@ fn scan(dir: &Path) -> anyhow::Result<Scan> {
     Ok(scan)
 }
 
+/// The directories `packages/*` of the app in `dir` that can be packages, in name order, and the entries that cannot (a
+/// bad name, a link that leads out): the listing of a command that must show what it can when one entry is bad.
+///
+/// # Errors
+/// An app directory that is not there.
+pub(crate) fn packages_and_failures(dir: &Path) -> anyhow::Result<(Vec<PackageDir>, Vec<ManifestError>)> {
+    let scan = scan(dir)?;
+    Ok((scan.listed, scan.failed))
+}
+
 /// The directories `packages/*` of the app in `dir`, in name order. The directory name is the package name.
 ///
 /// # Errors

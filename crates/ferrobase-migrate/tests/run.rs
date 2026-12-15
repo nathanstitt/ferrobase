@@ -420,7 +420,10 @@ fn a_foreign_key_violation_found_before_the_commit_leaves_the_database_as_it_was
 
 #[test]
 fn a_unique_conflict_leaves_the_database_as_it_was() {
-    nothing_persists("INSERT INTO users (id) VALUES ('@alice');", &["notes", "0003_bad.sql", "UNIQUE constraint failed"]);
+    nothing_persists(
+        "INSERT INTO notes_notes (id, owner) VALUES ('@n1', '@alice');",
+        &["notes", "0003_bad.sql", "UNIQUE constraint failed"],
+    );
 }
 
 #[test]
@@ -851,8 +854,9 @@ fn a_file_that_writes_its_own_ledger_row_fails_up_and_changes_nothing() {
         "CREATE TABLE notes_notes (id TEXT PRIMARY KEY, _version INTEGER NOT NULL DEFAULT 1) STRICT; INSERT INTO _migrations (package, name, checksum, applied_at) VALUES ('notes', '0001_init.sql', 'x', 0);",
         None,
     );
-    let error = up(&mut conn, &[core(vec![users_file()]), notes(vec![sneaky])]).expect_err("the ledger insert fails");
-    assert!(matches!(error, RunError::Step { .. }), "{error:?}");
+    let error = up(&mut conn, &[core(vec![users_file()]), notes(vec![sneaky])]).expect_err("the ledger write is refused");
+    // A package migration writes only the tables of its package: the guard refuses the ledger before the runner's insert.
+    assert!(matches!(&error, RunError::Sql { source, .. } if source.to_string().contains("not authorized")), "{error:?}");
     assert_eq!(content(&conn), before);
     assert!(ledger(&conn).is_empty());
     assert_eq!(foreign_keys(&conn), 1);

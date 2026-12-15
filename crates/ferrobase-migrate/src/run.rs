@@ -179,9 +179,25 @@ impl PackageMigrations {
     /// `.sql` file of the same name; and an I/O error.
     pub fn from_dir(package: PackageName, dir: &Path) -> Result<PackageMigrations, RunError> {
         if !dir.exists() {
+            // A link that leads nowhere is no missing directory: it is refused as a link that leaves the package.
+            if dir.symlink_metadata().is_ok() {
+                return Err(RunError::LinkOutside { path: dir.to_path_buf(), package_dir: dir.parent().unwrap_or(dir).to_path_buf() });
+            }
             return Ok(PackageMigrations { package, files: Vec::new() });
         }
         let read_dir = |source| RunError::ReadDir { dir: dir.to_path_buf(), source };
+        // The migrations directory and each file in it resolve to a path inside the canonical directory of the package
+        // (the parent of `migrations`), as the files of a manifest do.
+        let package_dir = dir.parent().unwrap_or(dir).canonicalize().map_err(read_dir)?;
+        let inside = |path: &Path| -> Result<(), RunError> {
+            let canonical = path.canonicalize().map_err(|source| RunError::ReadFile { path: path.to_path_buf(), source })?;
+            if canonical.starts_with(&package_dir) {
+                Ok(())
+            } else {
+                Err(RunError::LinkOutside { path: path.to_path_buf(), package_dir: package_dir.clone() })
+            }
+        };
+        inside(dir)?;
         let mut files = Vec::new();
         // The data steps by the name of their SQL file: (the name of the step file, its bytes).
         let mut steps: BTreeMap<String, (String, Vec<u8>)> = BTreeMap::new();
@@ -190,6 +206,9 @@ impl PackageMigrations {
             let name = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
             if !path.is_file() {
                 continue;
+            }
+            if name.ends_with(DATA_STEP_SUFFIX) || name.ends_with(".sql") {
+                inside(&path)?;
             }
             if let Some(stem) = name.strip_suffix(DATA_STEP_SUFFIX) {
                 let sql_name = format!("{stem}.sql");
@@ -464,6 +483,18 @@ pub enum RunError {
         /// The name of the object.
         object: String,
     },
+    /// A package's migration made a TEMP table, view, trigger or index.
+    #[error(
+        "migration_temp_object: the migration packages/{package}/migrations/{file} makes the temporary object {object}; a package migration makes no TEMP object, which would live as long as the connection"
+    )]
+    TempObject {
+        /// The package of the file.
+        package: PackageName,
+        /// The file name.
+        file: String,
+        /// The name of the object.
+        object: String,
+    },
     /// A file step that does not fit the package of its file or the tables after the SQL of its section.
     #[error("package {package}: the migration {file} has the file step \"{step}\", which {reason}; nothing was changed")]
     FileStep {
@@ -549,6 +580,14 @@ pub enum RunError {
         /// The cause.
         #[source]
         source: std::io::Error,
+    },
+    /// The migrations directory or a file in it is a link that leaves the package directory.
+    #[error("{} is a link that leads out of the package directory {}; a migration file stays inside its package", path.display(), package_dir.display())]
+    LinkOutside {
+        /// The directory or file.
+        path: PathBuf,
+        /// The canonical directory of the package.
+        package_dir: PathBuf,
     },
 }
 
@@ -709,7 +748,14 @@ impl Work {
         };
         let failed = |message: String| RunError::DataStep { package: self.package.clone(), file: file.clone(), message };
         let result = steps.run(conn, &self.package, self.stem(), direction);
-        if guard.is_some_and(|guard| !guard.alive(conn)) {
+        let alive = match guard.map(|guard| guard.alive(conn)).transpose() {
+            Ok(alive) => alive.unwrap_or(true),
+            Err(error) => return Err(failed(format!("cannot check that the guard of the migration is still on the connection: {error}"))),
+        };
+        if !alive {
+            // The chain is made again with no layer, as the open of a connection makes it. A layer that the connection
+            // had before the migration is gone with the swap: only a Rust `DataStep` can swap (a JS step cannot reach the
+            // authorizer), and the run fails, so the caller opens its connection again.
             ferrobase_data::authorizer::install(conn, Vec::new());
             return Err(failed(
                 "a data step must not set the authorizer of the connection: it would remove the guard of the migration".into(),
@@ -746,19 +792,34 @@ struct SchemaRow {
     table: String,
     /// The stored SQL; `None` for the index of a constraint.
     sql: Option<String>,
+    /// True for an object of the TEMP schema of the connection.
+    temp: bool,
 }
 
-/// Every object of the database, by (type, lower-case name). The `_` tables are in it: the shape does not read them.
+/// Every object of the database, by (schema, type, lower-case name): the objects of `main` and of the TEMP schema. The `_`
+/// tables are in it: the shape does not read them.
 type Snapshot = BTreeMap<(String, String), SchemaRow>;
 
 fn snapshot(conn: &Connection) -> Result<Snapshot, RunError> {
-    let rows: Vec<(String, SchemaRow)> = conn
-        .prepare("SELECT type, name, tbl_name, sql FROM sqlite_schema")
-        .and_then(|mut statement| {
-            statement.query_map([], |r| Ok((r.get(0)?, SchemaRow { name: r.get(1)?, table: r.get(2)?, sql: r.get(3)? })))?.collect()
-        })
-        .map_err(step("read the objects of the database"))?;
-    Ok(rows.into_iter().map(|(kind, row)| ((kind, row.name.to_ascii_lowercase()), row)).collect())
+    let mut all = Snapshot::new();
+    // Two constant statements: the TEMP schema is a schema of its own, and a TEMP trigger can sit on a table of `main`.
+    for (temp, sql) in
+        [(false, "SELECT type, name, tbl_name, sql FROM sqlite_schema"), (true, "SELECT type, name, tbl_name, sql FROM sqlite_temp_schema")]
+    {
+        let rows: Vec<(String, SchemaRow)> = conn
+            .prepare(sql)
+            .and_then(|mut statement| {
+                statement
+                    .query_map([], |r| Ok((r.get(0)?, SchemaRow { name: r.get(1)?, table: r.get(2)?, sql: r.get(3)?, temp })))?
+                    .collect()
+            })
+            .map_err(step("read the objects of the database"))?;
+        for (kind, row) in rows {
+            let schema = if temp { "temp " } else { "" };
+            all.insert((format!("{schema}{kind}"), row.name.to_ascii_lowercase()), row);
+        }
+    }
+    Ok(all)
 }
 
 /// The objects that differ between two snapshots, each with `true` when it is new.
@@ -814,6 +875,9 @@ fn first_violation(
         |object: &str| RunError::ObjectNotOwned { package: package.clone(), file: file.to_string(), object: object.to_string() };
     let own_prefix = format!("{package}_");
     for (row, added) in changed {
+        if row.temp && *added {
+            return Some(RunError::TempObject { package: package.clone(), file: file.to_string(), object: row.name.clone() });
+        }
         let name = plain_name(&row.name);
         if name.starts_with("sqlite_") {
             continue;
@@ -840,6 +904,13 @@ fn first_violation(
         }
     }
     None
+}
+
+/// The table that a rebuild's temporary table `_new_<table>` stands for (see `generate`): the rebuild fills it, renames
+/// it to `<table>` and so leaves no `_` table. Any other name is as it is.
+fn rebuilt(table: &str) -> &str {
+    let lower_prefix = table.get(..5).is_some_and(|prefix| prefix.eq_ignore_ascii_case("_new_"));
+    if lower_prefix { &table[5..] } else { table }
 }
 
 /// True for a statement that starts as a statement that writes rows (`INSERT`, `UPDATE`, `DELETE`, `REPLACE`, or a `WITH`).
@@ -876,9 +947,10 @@ impl WriteGuard {
             counted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             match context.action {
                 AuthAction::Insert { table_name } | AuthAction::Delete { table_name } | AuthAction::Update { table_name, .. }
-                    if ferrobase_data::table_owner(table_name, &run).is_some_and(|owner| *owner != package) =>
+                    if !table_name.to_ascii_lowercase().starts_with("sqlite_")
+                        && ferrobase_data::table_owner(rebuilt(table_name), &run).is_none_or(|owner| *owner != package) =>
                 {
-                    Err(format!("the migration of {package} may not write the table {table_name} of another package"))
+                    Err(format!("the migration of {package} may write only the tables of {package}, not {table_name}"))
                 }
                 _ => Ok(()),
             }
@@ -887,10 +959,13 @@ impl WriteGuard {
     }
 
     /// True when the chain of `conn` still asks the layer: a prepare of a constant `SELECT` reaches it.
-    fn alive(&self, conn: &Connection) -> bool {
+    ///
+    /// # Errors
+    /// A prepare that fails says nothing about the chain, so its error is given and not read as a swapped authorizer.
+    fn alive(&self, conn: &Connection) -> Result<bool, rusqlite::Error> {
         let before = self.seen.load(std::sync::atomic::Ordering::Relaxed);
-        let _ = conn.prepare("SELECT 1");
-        self.seen.load(std::sync::atomic::Ordering::Relaxed) > before
+        conn.prepare("SELECT 1")?;
+        Ok(self.seen.load(std::sync::atomic::Ordering::Relaxed) > before)
     }
 }
 

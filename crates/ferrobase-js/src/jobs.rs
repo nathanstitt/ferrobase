@@ -442,8 +442,8 @@ async fn run_job(inner: Arc<Inner>, job: ClaimedJob, place: Place, permit: Owned
     span.in_scope(|| match ended {
         Ok(None) => {}
         Ok(Some(twin)) => tracing::warn!(
-            job_id = %job.id, by = %twin, name = %job.name,
-            "job_replaced: a waiting job with the same name and key runs in the place of this job"
+            job_id = %job.id, by = %twin, package = %job.package, name = %job.name,
+            "job_replaced: a waiting job of the package {} with the same name and key runs in the place of this job", job.package
         ),
         Err(error) => tracing::error!(
             job_id = %job.id, name = %job.name, error = %error,

@@ -34,12 +34,11 @@ fn private_data() -> tempfile::TempDir {
     data
 }
 
-/// Adds a migration file to the copy of the app. Its one statement writes the marker row `marker` into `_meta`: a table
-/// that the schema does not declare would fail the shape check of the start.
-fn add_migration(app: &Path, file: &str, marker: &str) {
-    let text = format!(
-        "-- ferrobase migration, format 1\n-- up\nINSERT INTO _meta (key, value) VALUES ('{marker}', 1);\n-- down\nDELETE FROM _meta WHERE key = '{marker}';\n"
-    );
+/// Adds a migration file to the copy of the app. Its one statement changes nothing: an object that the
+/// schema does not declare would fail the shape check of the start, and a package migration writes no `_` table. The file
+/// is found by its ledger row, with the name `<number>_<marker without mk_>.sql`.
+fn add_migration(app: &Path, file: &str, _marker: &str) {
+    let text = "-- ferrobase migration, format 1\n-- up\nSELECT 1;\n-- down\nSELECT 1;\n";
     std::fs::write(app.join(MIGRATIONS).join(file), text).unwrap();
 }
 
@@ -137,7 +136,13 @@ fn open_read_only(path: &Path) -> rusqlite::Connection {
 /// Whether the database at `db` has the marker row `name` of a test migration.
 fn has_table(db: &Path, name: &str) -> bool {
     let conn = open_read_only(db);
-    let count: i64 = conn.query_row("SELECT count(*) FROM _meta WHERE key = ?1", [name], |row| row.get(0)).unwrap();
+    let count: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM _migrations WHERE package = 'notes' AND name LIKE ?1 ESCAPE '\\'",
+            [format!("%\\_{}.sql", name.trim_start_matches("mk_"))],
+            |row| row.get(0),
+        )
+        .unwrap();
     count == 1
 }
 

@@ -516,9 +516,11 @@ pub async fn status(app: &Path, data: &Path, json: bool) -> anyhow::Result<Outco
             (Some::<Vec<String>>(order), Vec::new())
         }
         Err(error) => {
-            // A directory name that is not a package name makes the list fail too; that failure is the first one in
-            // `errors` (`base_set` lists the directories with the same function), so nothing is lost by an empty list.
-            for entry in crate::app::packages(app).unwrap_or_default() {
+            // The directories that can be packages are listed, and the entries that cannot are in `errors` (`base_set`
+            // reports them from the same scan). Only an app directory that is not there fails the scan, and then
+            // `base_set` has said so in `errors` and there is nothing to list.
+            let (listed, _) = crate::app::packages_and_failures(app).unwrap_or_default();
+            for entry in listed {
                 all.push(PackageMigrations::from_dir(entry.name, &entry.dir.join("migrations"))?);
             }
             (None, format!("{error:#}").lines().map(str::to_string).collect())
@@ -595,8 +597,8 @@ async fn steps_pool(app: &Path) -> anyhow::Result<std::sync::Arc<ferrobase_js::P
 
 /// Refuses to reverse a package while another package with applied migrations requires it: the dependant is reversed
 /// first. Only the manifest of each applied package is read, as for `down` itself, so a failing set does not block the
-/// way back. A package whose manifest cannot be read (or whose directory is gone) cannot be shown to need `package`: it
-/// is skipped, and `status` and `serve` show its error.
+/// way back. A package whose manifest cannot be read (or whose directory is gone) cannot be shown to not need `package`:
+/// it counts as a dependant, and the refusal names it.
 async fn refuse_while_required(app: &Path, conn: &Connection, package: &Package) -> anyhow::Result<()> {
     let has_ledger =
         conn.query_row("SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE name = '_migrations')", [], |row| row.get::<_, bool>(0))?;
@@ -607,9 +609,14 @@ async fn refuse_while_required(app: &Path, conn: &Connection, package: &Package)
         .prepare("SELECT DISTINCT package FROM _migrations ORDER BY package")?
         .query_map([], |row| row.get(0))?
         .collect::<Result<_, _>>()?;
-    for name in applied.iter().filter(|name| name.as_str() != package.name.as_str()) {
-        let Ok(other) = find_one_package(app, name).await else {
-            continue;
+    for name in applied.iter().filter(|name| name.as_str() != package.name.as_str() && name.as_str() != "core") {
+        let other = match find_one_package(app, name).await {
+            Ok(other) => other,
+            // It may require this package, and its tables may reference the tables of this one: it is not skipped.
+            Err(error) => bail!(
+                "the package {name} has applied migrations and its manifest cannot be read ({error:#}), so ferrobase cannot tell that it does not require {}: fix {name} or reverse it first",
+                package.name
+            ),
         };
         if other.manifest.required_peers().contains(&package.name.as_str()) {
             bail!(

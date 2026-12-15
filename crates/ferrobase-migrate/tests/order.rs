@@ -167,8 +167,12 @@ fn a_package_with_no_pending_file_still_owns_its_tables() {
 /// Core with a private table of a Rust package (`_notes_priv`): core may make a `_` table, a package migration may not.
 fn core_with_private() -> PackageMigrations {
     let mut core = core();
-    core.files
-        .push(MigrationFile::new("0002_priv.sql", format!("{HEADER}-- up\nCREATE TABLE _notes_priv (id TEXT PRIMARY KEY) STRICT;\n")));
+    core.files.push(MigrationFile::new(
+        "0002_priv.sql",
+        format!(
+            "{HEADER}-- up\nCREATE TABLE _notes_priv (id TEXT PRIMARY KEY) STRICT;\nCREATE TABLE _secret (id TEXT PRIMARY KEY) STRICT;\n"
+        ),
+    ));
     core
 }
 
@@ -366,6 +370,30 @@ fn a_data_step_cannot_drop_the_write_guard() {
     assert_eq!(titles(&conn), ["x"]);
 }
 
+/// A package migration makes no TEMP object: it would live as long as the connection, and fire on the rows of another
+/// package or of core.
+#[test]
+fn a_package_migration_makes_no_temp_object() {
+    for change in [
+        "CREATE TEMP TRIGGER crm_t AFTER INSERT ON main.notes_notes BEGIN DELETE FROM notes_notes; END;",
+        "CREATE TEMP TRIGGER crm_u AFTER INSERT ON main.users BEGIN UPDATE users SET id = id; END;",
+        "CREATE TEMP TRIGGER notes_t AFTER INSERT ON main.crm_deals BEGIN SELECT 1; END;",
+        "CREATE TEMPORARY VIEW crm_v AS SELECT 1 AS a;",
+        "CREATE TEMP TABLE crm_tmp (id TEXT);",
+    ] {
+        let error = refused_change(change);
+        assert!(
+            matches!(&error, RunError::TempObject { package, file, .. } if package.as_str() == "crm" && file == "0002_x.sql"),
+            "{change}: {error:?}"
+        );
+        assert!(error.to_string().starts_with("migration_temp_object:"), "{error}");
+    }
+    // The twin: a temp table that the file drops again leaves nothing, and passes.
+    let mut conn = open();
+    up(&mut conn, &[core_with_private(), notes(), crm_with("CREATE TEMP TABLE crm_tmp (id TEXT);\nDROP TABLE crm_tmp;")])
+        .expect("no survivor");
+}
+
 /// A package migration may not write the rows of a table that it does not own (core tables and its own are fine).
 #[test]
 fn a_package_migration_does_not_write_the_rows_of_another_package() {
@@ -374,13 +402,18 @@ fn a_package_migration_does_not_write_the_rows_of_another_package() {
         "UPDATE notes_notes SET title = 'x';",
         "DELETE FROM notes_notes;",
         "INSERT INTO _notes_priv (id) VALUES ('a');",
+        // Every table of core is refused, the `_` tables and the ledger too.
+        "INSERT INTO _secret (id) VALUES ('a');",
+        "DELETE FROM _migrations WHERE package = 'core';",
+        "UPDATE _migrations SET checksum = 'x';",
+        "INSERT INTO users (id) VALUES ('u');",
     ] {
         let error = refused_change(change);
         let RunError::Sql { package, file, source } = &error else { panic!("{change}: {error:?}") };
         assert_eq!((package.as_str(), file.as_str()), ("crm", "0002_x.sql"), "{change}");
         assert!(source.to_string().contains("not authorized"), "{change}: {source}");
     }
-    for change in ["INSERT INTO crm_deals (id) VALUES ('a');", "INSERT INTO users (id) VALUES ('u');"] {
+    for change in ["INSERT INTO crm_deals (id) VALUES ('a');", "UPDATE crm_deals SET id = id;", "DELETE FROM crm_deals;"] {
         let mut conn = open();
         up(&mut conn, &[core_with_private(), notes(), crm_with(change)]).unwrap_or_else(|error| panic!("{change}: {error:?}"));
         // The ledger rows are written after the file, with no authorizer in the way.

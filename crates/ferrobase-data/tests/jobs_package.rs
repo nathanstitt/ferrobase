@@ -91,6 +91,26 @@ fn a_claim_gives_the_package() {
     assert_eq!((claimed.package.as_str(), claimed.name.as_str()), ("crm", "digest"));
 }
 
+/// A waiting job of another package with the same name and key is no twin: a running `crm` job that retries waits again,
+/// and a waiting `crm` job (spec 11.2) is its twin and replaces it.
+#[test]
+fn a_waiting_job_of_another_package_is_no_twin() {
+    let retry = || ferrobase_data::JobEnd::Retry { run_at_ms: 1, error: "again".into() };
+    let fx = open();
+    let crm = fx.db.enqueue_job(&origin("a"), job("crm", "digest", Some("k")), None).unwrap();
+    assert_eq!(fx.db.claim_job().unwrap().expect("due").id, crm);
+    fx.db.enqueue_job(&origin("b"), job("notes", "digest", Some("k")), None).unwrap();
+    assert_eq!(fx.db.end_job(&crm, retry()).unwrap(), None, "no twin of the same package");
+    let states: Vec<(String, String)> = rows(&fx).into_iter().map(|(package, _, state)| (package, state)).collect();
+    assert_eq!(states, [("crm".to_string(), "waiting".to_string()), ("notes".to_string(), "waiting".to_string())]);
+
+    let fx = open();
+    let crm = fx.db.enqueue_job(&origin("a"), job("crm", "digest", Some("k")), None).unwrap();
+    fx.db.claim_job().unwrap().expect("due");
+    let twin = fx.db.enqueue_job(&origin("b"), job("crm", "digest", Some("k")), None).unwrap();
+    assert_eq!(fx.db.end_job(&crm, retry()).unwrap(), Some(twin));
+}
+
 #[test]
 fn recover_reads_the_limit_by_package_and_name() {
     let fx = open();
