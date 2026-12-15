@@ -868,7 +868,7 @@ fn plugin(
         assets: findings.assets.clone(),
         resolved: findings.resolved.clone(),
         top_level_await: findings.top_level_await.clone(),
-        server_code: crate::server_module::ServerCode::load(app)?,
+        server_code: crate::server_module::ServerCode::load(app, &crate::ServerEntries::new())?,
         entry_code: inputs.entry_code.clone(),
         tsconfig: inputs.tsconfig.cloned(),
         errors: findings.errors.clone(),

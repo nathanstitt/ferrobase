@@ -87,6 +87,8 @@ pub struct DevOptions {
     pub cache: Option<PathBuf>,
     /// The React Compiler compiles that run now.
     pub watch: CompileWatch,
+    /// The `server` of the compiled manifest of each package (see [`crate::ServerEntries`]).
+    pub server_entries: crate::ServerEntries,
     /// The number of this engine in the dev session (a new engine gets a new number). It is in the URL of each payload
     /// ([`payload_url`]), so a payload of a new engine never answers a page of an old one.
     pub engine: u64,
@@ -691,6 +693,7 @@ impl Core {
             react_compiler,
             cache: cache.as_ref(),
             watch: &options.watch,
+            server_entries: &options.server_entries,
             mode: Mode::Dev { fast_refresh },
             refresh_runtime: runtime.as_deref(),
         };

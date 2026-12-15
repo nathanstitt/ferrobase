@@ -22,7 +22,7 @@ use oxc::{
     allocator::Allocator,
     ast::ast::{
         Argument, ArrowFunctionExpression, CallExpression, ExportAllDeclaration, ExportFromDeclaration, Expression, Function,
-        ImportDeclaration, ImportExpression, ObjectProperty, PropertyKey, TryStatement,
+        ImportDeclaration, ImportExpression, TryStatement,
     },
     ast_visit::{Visit, walk},
     parser::Parser,
@@ -128,15 +128,24 @@ pub(crate) struct ServerCode {
 /// The extensions that a relative import of server code may leave out, as the server build resolves them.
 const SOURCE_EXTENSIONS: [&str; 5] = [".ts", ".tsx", ".mjs", ".js", ".json"];
 
+/// The `server` of the compiled manifest of each package, by package name, relative to the package. The caller that loads
+/// the manifests gives it in the options of a build (`ferrobase_build` does not evaluate manifests). A package with no
+/// entry here has the default entry `server/index.ts`.
+pub type ServerEntries = BTreeMap<String, String>;
+
 impl ServerCode {
     /// # Errors
-    /// `BuildError::Io` when `packages/` cannot be read: a guard that knows no server code would let it into the bundle.
-    pub(crate) fn load(app: &Path) -> Result<Self, BuildError> {
+    /// `BuildError::Io` when `packages/`, a package directory or a file of the server graph cannot be read: a guard that
+    /// knows no server code would let it into the bundle.
+    pub(crate) fn load(app: &Path, declared: &ServerEntries) -> Result<Self, BuildError> {
         let mut code = Self::default();
-        for (_, dir) in crate::schema_bundle::package_dirs(app)? {
-            let Ok(package) = dir.canonicalize() else { continue };
-            code.roots.extend(Some(package.join("server")).filter(|dir| dir.is_dir()).and_then(|dir| dir.canonicalize().ok()));
-            code.graph.extend(server_graph(&package));
+        for (name, dir) in crate::schema_bundle::package_dirs(app)? {
+            let package = dir.canonicalize().map_err(io("read", &dir))?;
+            let server = package.join("server");
+            if server.is_dir() {
+                code.roots.push(server.canonicalize().map_err(io("read", &server))?);
+            }
+            code.graph.extend(server_graph(&package, declared.get(&name).map_or(DEFAULT_ENTRY, String::as_str))?);
         }
         Ok(code)
     }
@@ -149,62 +158,60 @@ impl ServerCode {
     }
 }
 
-/// The `server` of a manifest text: the first property of that name with a string value.
-#[derive(Default)]
-struct ServerEntryFinder {
-    found: Option<String>,
-}
+/// The entry of the server code of a package that its manifest does not name.
+const DEFAULT_ENTRY: &str = "server/index.ts";
 
-impl<'a> Visit<'a> for ServerEntryFinder {
-    fn visit_object_property(&mut self, it: &ObjectProperty<'a>) {
-        let named = match &it.key {
-            PropertyKey::StaticIdentifier(name) => name.name.as_str() == "server",
-            PropertyKey::StringLiteral(text) => text.value.as_str() == Some("server"),
-            _ => false,
-        };
-        if let (true, None, Expression::StringLiteral(value)) = (named, &self.found, &it.value) {
-            self.found = value.value.as_str().map(String::from);
-        }
-        walk::walk_object_property(self, it);
-    }
-}
-
-/// The files that the server code of the package at `package` (canonical) starts from: its default entry, the `server` of its
-/// manifest, and its data steps.
-fn server_entries(package: &Path) -> Vec<PathBuf> {
-    let mut names = vec!["server/index.ts".to_string()];
-    if let Ok(text) = std::fs::read_to_string(package.join("manifest.ts")) {
-        let allocator = Allocator::default();
-        let parsed = Parser::new(&allocator, &text, SourceType::ts()).parse();
-        let mut finder = ServerEntryFinder::default();
-        finder.visit_program(&parsed.program);
-        names.extend(finder.found);
-    }
+/// The files that the server code of the package at `package` (canonical) starts from: its entry `entry` (the `server` of
+/// its manifest), and its data steps. A file that does not exist is no start; one that cannot be read is an error.
+fn server_entries(package: &Path, entry: &str) -> Result<Vec<PathBuf>, BuildError> {
+    let mut names = vec![entry.to_string()];
     let migrations = package.join(MIGRATIONS_DIR);
-    if let Ok(entries) = std::fs::read_dir(&migrations) {
-        let steps = entries.filter_map(Result::ok).map(|entry| entry.file_name().to_string_lossy().into_owned());
-        names.extend(steps.filter(|name| name.ends_with(DATA_STEP_SUFFIX)).map(|name| format!("{MIGRATIONS_DIR}/{name}")));
+    match std::fs::read_dir(&migrations) {
+        Ok(entries) => {
+            for found in entries {
+                let name = found.map_err(io("read", &migrations))?.file_name().to_string_lossy().into_owned();
+                if name.ends_with(DATA_STEP_SUFFIX) {
+                    names.push(format!("{MIGRATIONS_DIR}/{name}"));
+                }
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(io("read", &migrations)(error)),
     }
-    names.iter().filter_map(|name| package.join(name).canonicalize().ok()).filter(|file| in_package_source(package, file)).collect()
+    let mut files = Vec::new();
+    for name in names {
+        let path = package.join(&name);
+        match path.canonicalize() {
+            Ok(file) if in_package_source(package, &file) => files.push(file),
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(io("read", &path)(error)),
+        }
+    }
+    Ok(files)
 }
 
 /// The canonical files of the server module graph of the package at `package` (canonical): each entry of
 /// [`server_entries`] and each file of the package that a file of the graph imports by a relative path. An import that a
 /// bare name or a tsconfig alias gives is not followed here: the server build refuses it when it leaves the package.
-fn server_graph(package: &Path) -> BTreeSet<PathBuf> {
+///
+/// # Errors
+/// `BuildError::Io` for a file of the graph that cannot be read.
+fn server_graph(package: &Path, entry: &str) -> Result<BTreeSet<PathBuf>, BuildError> {
     let resolver = oxc_resolver::Resolver::new(oxc_resolver::ResolveOptions {
         extensions: SOURCE_EXTENSIONS.map(String::from).to_vec(),
         // `tsc` maps `./x.js` to `./x.ts`.
         extension_alias: vec![(".js".to_string(), [".ts", ".tsx", ".js"].map(String::from).to_vec())],
         ..oxc_resolver::ResolveOptions::default()
     });
-    let mut pending = server_entries(package);
+    let mut pending = server_entries(package, entry)?;
     let mut graph = BTreeSet::new();
     while let Some(file) = pending.pop() {
         if !graph.insert(file.clone()) {
             continue;
         }
-        let (Ok(text), Some(dir)) = (std::fs::read_to_string(&file), file.parent()) else { continue };
+        let text = std::fs::read_to_string(&file).map_err(io("read", &file))?;
+        let Some(dir) = file.parent() else { continue };
         let allocator = Allocator::default();
         let source_type = SourceType::from_path(&file).unwrap_or_else(|_| SourceType::ts());
         let parsed = Parser::new(&allocator, &text, source_type).parse();
@@ -215,7 +222,7 @@ fn server_graph(package: &Path) -> BTreeSet<PathBuf> {
             pending.extend(target.filter(|target| in_package_source(package, target)));
         }
     }
-    graph
+    Ok(graph)
 }
 
 /// The name of an entry module for Rolldown, and the prefix of its id: `virtual:ferrobase-server-entry/<package>`. Only an
@@ -1569,21 +1576,39 @@ fn npm_checks(owners: &Owners, roots: &[String], seen: &Seen, bundled: &BTreeSet
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::fs::PermissionsExt;
-
     use super::*;
 
-    /// A `packages` directory that cannot be read is an error, not a guard with no server code.
+    /// A server file that cannot be read is an error, not a guard with no server code. The file here is a directory: the
+    /// read fails for each user, also for the one that can read everything.
     #[test]
-    fn the_guard_does_not_load_when_the_packages_cannot_be_read() {
+    fn the_guard_does_not_load_when_a_server_file_cannot_be_read() {
         let app = tempfile::tempdir().unwrap();
-        let packages = app.path().join("packages");
-        std::fs::create_dir_all(packages.join("notes/server")).unwrap();
-        ServerCode::load(app.path()).unwrap();
-        std::fs::set_permissions(&packages, std::fs::Permissions::from_mode(0o000)).unwrap();
-        let loaded = ServerCode::load(app.path());
-        std::fs::set_permissions(&packages, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let server = app.path().join("packages/notes/server");
+        std::fs::create_dir_all(&server).unwrap();
+        ServerCode::load(app.path(), &ServerEntries::new()).unwrap();
+        std::fs::create_dir(server.join("index.ts")).unwrap();
+        let loaded = ServerCode::load(app.path(), &ServerEntries::new());
         assert!(matches!(loaded, Err(BuildError::Io { .. })), "{loaded:?}");
+    }
+
+    /// The entry of a package is the `server` of its compiled manifest, which the caller declares: a file that only the
+    /// entry imports is server code, and a `server` that the text of the manifest names elsewhere (a comment) is not read.
+    #[test]
+    fn the_guard_follows_the_entry_that_the_manifest_declares() {
+        let app = tempfile::tempdir().unwrap();
+        let package = app.path().join("packages/notes");
+        std::fs::create_dir_all(package.join("src")).unwrap();
+        std::fs::write(package.join("src/main.ts"), "import './helper'\n").unwrap();
+        std::fs::write(package.join("src/helper.ts"), "export {}\n").unwrap();
+        std::fs::write(package.join("manifest.ts"), "// server: 'src/decoy.ts'\nexport default {}\n").unwrap();
+        std::fs::write(package.join("src/decoy.ts"), "export {}\n").unwrap();
+        let helper = package.join("src/helper.ts").canonicalize().unwrap();
+        let decoy = package.join("src/decoy.ts").canonicalize().unwrap();
+        assert!(!ServerCode::load(app.path(), &ServerEntries::new()).unwrap().contains(&helper), "no entry is declared");
+        let declared = ServerEntries::from([("notes".to_string(), "src/main.ts".to_string())]);
+        let code = ServerCode::load(app.path(), &declared).unwrap();
+        assert!(code.contains(&helper));
+        assert!(!code.contains(&decoy));
     }
 
     fn scan(code: &str) -> Result<(), BuildError> {

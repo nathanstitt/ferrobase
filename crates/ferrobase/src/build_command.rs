@@ -484,6 +484,7 @@ async fn steps(args: BuildArgs, step: Step, cancel: Cancel, watch: CompileWatch)
         react_compiler: react_compiler_option(args.react_compiler),
         cache: args.cache.clone(),
         watch,
+        server_entries: crate::backend::server_entries_of(&app),
     };
     let mut output = ferrobase_build::build_web_with_report(&app.dir, &args.out, &options).await.map_err(BuildFailure::of)?;
     output.warnings.extend(stale_types);

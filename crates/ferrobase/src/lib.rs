@@ -605,9 +605,11 @@ async fn build_web(
 ) -> anyhow::Result<()> {
     let app_argument = app.dir.to_string_lossy().into_owned();
     let (server, _) = backend::build_server_bundle(app, server_fields_module.as_deref(), &app_argument).await;
+    let server_entries = backend::server_entries_of(app);
     let app = &app.dir;
     let server = server.with_context(|| format!("the web build of {} failed", app.display()))?;
     let mut options = BuildOptions {
+        server_entries,
         minify,
         source_maps,
         env: ferrobase_build::process_environment(),

@@ -65,8 +65,14 @@ fn write_file(app: &Path, relative: &str, text: &str) {
 /// The web build of `app` fails with `ServerCodeImported`; gives the importer and the import, and asserts that the
 /// server marker is in no output file.
 async fn refused_web_build(app: &Path) -> (String, String) {
+    refused_web_build_with(app, ferrobase_build::ServerEntries::new()).await
+}
+
+/// As `refused_web_build`, with the `server` of each compiled manifest.
+async fn refused_web_build_with(app: &Path, server_entries: ferrobase_build::ServerEntries) -> (String, String) {
     let out = tempfile::tempdir().unwrap();
-    let result = ferrobase_build::build_web(app, out.path(), &ferrobase_build::BuildOptions { minify: false, ..Default::default() }).await;
+    let options = ferrobase_build::BuildOptions { minify: false, server_entries, ..Default::default() };
+    let result = ferrobase_build::build_web(app, out.path(), &options).await;
     let Err(error) = result else { panic!("the web build must refuse the import of server code") };
     assert_eq!(error.code(), "server_code_imported", "{error}");
     for entry in walkdir::WalkDir::new(out.path()).into_iter().map(Result::unwrap).filter(|e| e.file_type().is_file()) {
@@ -135,7 +141,8 @@ async fn a_web_module_that_imports_a_file_of_the_server_graph_outside_the_server
         write_file(app.path(), "packages/notes/manifest.ts", manifest);
         write_file(app.path(), "packages/notes/src/main.ts", main);
         write_file(app.path(), "packages/notes/src/lib/secret.ts", SERVER_SECRET);
-        assert_eq!(refused_web_build(app.path()).await, ("app/index.tsx".to_string(), import.to_string()), "{import}");
+        let entries = ferrobase_build::ServerEntries::from([("notes".to_string(), "src/main.ts".to_string())]);
+        assert_eq!(refused_web_build_with(app.path(), entries).await, ("app/index.tsx".to_string(), import.to_string()), "{import}");
     }
     // A file of the package that the server entry does not import is client code.
     let app = tiny_web_app("import { known } from '../packages/notes/src/client'\nexport default function Page() { return known }\n");
@@ -144,7 +151,12 @@ async fn a_web_module_that_imports_a_file_of_the_server_graph_outside_the_server
     write_file(app.path(), "packages/notes/src/lib/secret.ts", SERVER_SECRET);
     write_file(app.path(), "packages/notes/src/client.ts", "export const known = 1\n");
     let out = tempfile::tempdir().unwrap();
-    ferrobase_build::build_web(app.path(), out.path(), &ferrobase_build::BuildOptions { minify: false, ..Default::default() })
-        .await
-        .unwrap();
+    let server_entries = ferrobase_build::ServerEntries::from([("notes".to_string(), "src/main.ts".to_string())]);
+    ferrobase_build::build_web(
+        app.path(),
+        out.path(),
+        &ferrobase_build::BuildOptions { minify: false, server_entries, ..Default::default() },
+    )
+    .await
+    .unwrap();
 }

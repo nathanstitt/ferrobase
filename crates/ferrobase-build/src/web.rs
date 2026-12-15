@@ -984,6 +984,8 @@ pub(crate) struct BuildInputs<'a> {
     pub(crate) cache: Option<&'a Arc<Cache>>,
     /// The React Compiler compiles that run now, for both bundle runs.
     pub(crate) watch: &'a CompileWatch,
+    /// The `server` of the compiled manifest of each package: the guard of server code starts from it.
+    pub(crate) server_entries: &'a crate::server_module::ServerEntries,
     pub(crate) mode: Mode,
     /// With `Mode::Dev { fast_refresh: true }`: the `runtime.js` of `react-refresh`, which the refresh script holds. The
     /// dev build gives it only when it found one (`preamble::refresh_runtime`); else Fast Refresh is off.
@@ -1105,10 +1107,10 @@ pub(crate) fn react_compiler_step(inputs: &BuildInputs<'_>) -> Result<Result<Arc
 ///
 /// A `BuildError::Io` when `<app>/packages` cannot be read.
 pub(crate) fn plugin(inputs: &BuildInputs<'_>, state: &PluginState, step: Option<Arc<Step>>) -> Result<OneEntryPlugin, BuildError> {
-    let BuildInputs { app, tsconfig, public, uniwind, .. } = *inputs;
+    let BuildInputs { app, tsconfig, public, uniwind, server_entries, .. } = *inputs;
     Ok(OneEntryPlugin {
         app: app.to_path_buf(),
-        server_code: crate::server_module::ServerCode::load(app)?,
+        server_code: crate::server_module::ServerCode::load(app, server_entries)?,
         uniwind: uniwind.cloned(),
         routes: state.routes.clone(),
         assets: state.assets.clone(),
@@ -1284,6 +1286,7 @@ async fn build_web_in_span(app: &Path, out: &Path, options: &BuildOptions, colle
         react_compiler,
         cache,
         watch,
+        server_entries: _,
     } = options;
     let minify = *minify;
     let fields_module = server_fields_module.as_deref();
@@ -1334,6 +1337,7 @@ async fn build_web_in_span(app: &Path, out: &Path, options: &BuildOptions, colle
         react_compiler,
         cache: cache.as_ref(),
         watch,
+        server_entries: &options.server_entries,
         mode: Mode::Production,
         refresh_runtime: None,
     };
