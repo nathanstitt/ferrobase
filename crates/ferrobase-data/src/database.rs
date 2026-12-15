@@ -1433,13 +1433,13 @@ struct RecordLayer {
 }
 
 impl RecordLayer {
-    fn push(feed: &Feed<'_>, collection: &CollectionName) -> RecordLayer {
+    fn push(conn: &Connection, feed: &Feed<'_>, collection: &CollectionName) -> RecordLayer {
         let refused = Arc::new(Mutex::new(None));
         let scope =
             feed.access.zip(collection.package()).map(|(access, package)| SqlScope { package: package.clone(), access: access.clone() });
         let pushed = scope.map(|scope| {
             let sink = refused.clone();
-            let mut peers = crate::raw_sql::PeerCheck::new(scope, "a record write");
+            let mut peers = crate::raw_sql::PeerCheck::new(scope, "a record write", conn);
             authorizer::push(Box::new(move |context| match peers.refusal(context) {
                 Some(message) => {
                     sink.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get_or_insert_with(|| message.clone());
@@ -1850,7 +1850,7 @@ pub(crate) fn apply(
             check_relations(w.conn, &collection, spec, &row, None)?;
             crate::files::refs::attach_new(w.conn, authority, &collection, spec, &row, None)?;
             let version = w.batch.deleted.version_after(w.conn, w.feed, &collection, &id)?;
-            let layer = RecordLayer::push(w.feed, &collection);
+            let layer = RecordLayer::push(w.conn, w.feed, &collection);
             layer.finish(insert_row(w.conn, &collection, spec, &row, w.batch.seq, version))?;
             stored_record(w.conn, &collection, spec, &id, place.records)
         }
@@ -1878,7 +1878,7 @@ pub(crate) fn apply(
             }
             check_relations(w.conn, &collection, spec, &new, Some(&old))?;
             crate::files::refs::attach_new(w.conn, authority, &collection, spec, &new, Some(&old))?;
-            let layer = RecordLayer::push(w.feed, &collection);
+            let layer = RecordLayer::push(w.conn, w.feed, &collection);
             layer.finish(update_row(w.conn, &collection, spec, &id, &new, w.batch.seq))?;
             stored_record(w.conn, &collection, spec, &id, place.records)
         }
@@ -1896,7 +1896,7 @@ pub(crate) fn apply(
             }
             let start = w.feed.capture.recorded();
             // A `restrict` failure ends the batch here; its rollback undoes the statement's actions.
-            let layer = RecordLayer::push(w.feed, &collection);
+            let layer = RecordLayer::push(w.conn, w.feed, &collection);
             layer.finish(delete_row(w.conn, &collection, &id))?;
             version_set_null_rows(w.conn, w.feed, start, w.batch.seq)?;
             Ok(None)

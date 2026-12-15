@@ -129,6 +129,8 @@ pub(crate) struct Outside {
     pub(crate) package: PackageName,
     /// The installed packages and the peers of each: what the package of the request can address.
     pub(crate) access: Arc<PackageAccess>,
+    /// The registration table of the generation of the call: the jobs that its code defines.
+    pub(crate) registrations: Arc<crate::Registrations>,
 }
 
 /// True when `text` is a request of the database primitive (a JSON object), not a request of `__test`.
@@ -1160,7 +1162,7 @@ async fn outside_request(outside: &Outside, request: TxRequest, key: Option<JobW
             // Its own small write transaction, with the claim of the request (spec 8.9; plan 2, Task 2): a job of a call
             // that ended before the writer reached it is not stored.
             // The JS half checks the pair (package, job) too; this check holds when a request skips it.
-            if outside.pool.registrations().job_of(&outside.package, &job.name).is_none() {
+            if outside.registrations.job_of(&outside.package, &job.name).is_none() {
                 Err(error(
                     "unknown_job",
                     format!("jobs.enqueue: the package {} defines no job named {}", outside.package.as_str(), job.name),

@@ -39,12 +39,6 @@ impl PackageAccess {
         self
     }
 
-    /// True when a table of `owner` is a table of a dependant of `writer`: `owner` requires `writer`.
-    #[must_use]
-    pub fn is_dependant(&self, owner: &PackageName, writer: &PackageName) -> bool {
-        self.packages.get(owner).is_some_and(|peers| peers.required.contains(writer))
-    }
-
     /// True when the table `table` has a foreign key to one of the tables `written` (lower case).
     #[must_use]
     pub fn relates_to_any(&self, table: &str, written: &BTreeSet<String>) -> bool {

@@ -540,7 +540,8 @@ fn a_swap_that_changes_the_peers_is_refused() {
     changed.access =
         PackageAccess::new([(name("notes"), Peers::default()), (name("crm"), Peers::default()), (name("quiet"), Peers::default())].into());
     let error = pool.swap(changed).unwrap_err();
-    assert!(error.to_string().contains("peers"), "{error}");
+    assert!(matches!(error, ferrobase_js::PoolError::PeersChanged), "{error}");
+    assert_eq!(error.code(), "peers_changed");
     assert_eq!(*pool.access(), access(), "the pool keeps its set");
     pool.swap(bundle_of(&[("notes", String::new()), ("crm", String::new()), ("quiet", String::new())])).unwrap();
 }

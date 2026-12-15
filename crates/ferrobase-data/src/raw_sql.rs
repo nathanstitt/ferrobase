@@ -20,7 +20,7 @@
 //! under them. A raw statement is always prepared through `Batch`, never taken from the statement cache. The layers of
 //! the connection (the guard of the auth tables) also judge each action of a raw statement, and they stay after it.
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     sync::{
         Arc, Mutex, PoisonError,
         atomic::{AtomicBool, Ordering},
@@ -423,21 +423,44 @@ fn index_shadow_write(table: &str) -> bool {
 /// of the package itself, of a peer, and for an action that names no table. A trigger action is judged the same way: a
 /// trigger of a table of the package cannot write the table of a package that the package cannot address.
 ///
-/// One exception, for the foreign-key actions of SQLite (cascade, set-null, restrict), which it compiles into the
-/// statement as steps with no trigger name: the statement of a package that writes a row of table T may also touch the
-/// table of a dependant (a package that requires it) when that table has a foreign key to a table that the statement
-/// has written already. A step of a trigger of the app (it has a trigger name) never has this exception.
+/// The table of the collection that a search-index table (`_<table>:<part>`, lower case) belongs to; `table` itself for
+/// each other table.
+fn index_base(table: &str) -> &str {
+    table.strip_prefix('_').and_then(|rest| rest.split_once(':')).map_or(table, |(base, _)| base)
+}
+
+/// Each write is judged against the package whose code makes it:
+/// - a write that has no trigger name and is the target of the statement: the package of the caller (itself, a peer);
+/// - a write that has no trigger name and is not the target: a foreign-key action of SQLite (cascade, set-null, restrict),
+///   which it compiles into the statement as steps with no trigger name. A relation of the dependant's schema declares it,
+///   and the schema check held that relation to a peer, so it passes at any depth;
+/// - an action inside a trigger: the package that owns the table of the trigger (the triggers of the search index of a
+///   table belong to that table's package): its own tables, and its peers.
+///
+/// A read that has no trigger name is the caller's too, and also passes when it is a step of a foreign-key action: the
+/// table has a foreign key to a table that the statement wrote already.
 pub(crate) struct PeerCheck {
     scope: SqlScope,
     /// Who is checked, for the message: `raw SQL` or `a record write`.
     what: &'static str,
+    /// The table (lower case) of each trigger of the database (lower case).
+    triggers: BTreeMap<String, String>,
+    /// The first table that the statement wrote: the target of the statement.
+    target: Option<String>,
     /// The tables (lower case) that the statement wrote so far. A check lives for one statement.
     written: BTreeSet<String>,
 }
 
 impl PeerCheck {
-    pub(crate) fn new(scope: SqlScope, what: &'static str) -> PeerCheck {
-        PeerCheck { scope, what, written: BTreeSet::new() }
+    /// A check of one statement on `conn`: it reads the triggers of the database now, before the layer of the statement
+    /// is pushed, because the authorizer gives the name of a trigger and not its table.
+    pub(crate) fn new(scope: SqlScope, what: &'static str, conn: &Connection) -> PeerCheck {
+        let triggers = conn
+            .prepare("SELECT lower(name), lower(tbl_name) FROM sqlite_master WHERE type = 'trigger'")
+            .and_then(|mut statement| statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?.collect())
+            // A database that cannot list its triggers gives each trigger the package of the caller: the stricter reading.
+            .unwrap_or_default();
+        PeerCheck { scope, what, triggers, target: None, written: BTreeSet::new() }
     }
 
     pub(crate) fn refusal(&mut self, context: &AuthContext<'_>) -> Option<String> {
@@ -448,25 +471,31 @@ impl PeerCheck {
             }
             _ => return None,
         };
+        let table = table_name.to_ascii_lowercase();
         let access = &self.scope.access;
+        let acting = context
+            .accessor
+            .and_then(|trigger| self.triggers.get(&trigger.to_ascii_lowercase()))
+            .and_then(|trigger_table| access.owner_of(trigger_table))
+            .unwrap_or(&self.scope.package);
         let allowed = match access.owner_of(table_name) {
             None => true,
-            Some(owner) if access.can_address(&self.scope.package, Some(owner)) => true,
-            Some(owner) => {
-                context.accessor.is_none()
-                    && access.is_dependant(owner, &self.scope.package)
-                    && access.relates_to_any(table_name, &self.written)
-            }
+            Some(owner) if access.can_address(acting, Some(owner)) => true,
+            Some(_) if context.accessor.is_some() => false,
+            Some(_) if writes => self.target.as_ref().is_some_and(|target| *target != table),
+            // The index tables of a search index are read by the index triggers of the table that was written.
+            Some(_) => access.relates_to_any(&table, &self.written) || self.written.contains(index_base(&table)),
         };
         if !allowed {
             let owner = access.owner_of(table_name).map(PackageName::as_str).unwrap_or_default();
             return Some(format!(
-                "{} of the package \"{}\" cannot reach the table \"{table_name}\": it belongs to the package \"{owner}\", which is not a peer",
-                self.what, self.scope.package
+                "{} of the package \"{acting}\" cannot reach the table \"{table_name}\": it belongs to the package \"{owner}\", which is not a peer",
+                self.what
             ));
         }
         if writes {
-            self.written.insert(table_name.to_ascii_lowercase());
+            self.target.get_or_insert_with(|| table.clone());
+            self.written.insert(table);
         }
         None
     }
@@ -613,7 +642,7 @@ impl<'c> Fence<'c> {
     ) -> Result<Fence<'c>, RawFailure> {
         let seen = Arc::new(Mutex::new(Seen::default()));
         let sink = seen.clone();
-        let mut peers = scope.map(|scope| PeerCheck::new(scope, "raw SQL"));
+        let mut peers = scope.map(|scope| PeerCheck::new(scope, "raw SQL", conn));
         let layer = authorizer::push(Box::new(move |context: &AuthContext<'_>| {
             let mut seen = sink.lock().unwrap_or_else(PoisonError::into_inner);
             seen.actions += 1;

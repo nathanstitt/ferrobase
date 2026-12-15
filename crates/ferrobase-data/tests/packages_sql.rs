@@ -167,17 +167,17 @@ fn raw_sql_reaches_only_peers() {
 }
 
 /// A3. A trigger cannot cross the line: the statement of `notes` on its table fires a trigger that writes a table of
-/// `crm`, and is refused with the row of its own table not written; the same statement of `crm`, which can address both
-/// tables, writes both.
+/// `crm`, and is refused with the row of its own table not written. The trigger is code of `notes`, so it stays refused
+/// when the statement of `crm`, which can address both tables, fires it (fix round 3: a write inside a trigger is judged
+/// by the package that owns the trigger).
 #[test]
 fn a_trigger_cannot_cross() {
     let fx = open(true);
     let insert = "INSERT INTO notes_items (id, title) VALUES (?, 'a')";
     assert_eq!(code_of(fx.outside("notes", insert, &[id("a")])), "sql_not_a_peer");
     assert_eq!(code_of(fx.in_transaction("notes", insert, vec![id("a")])), "sql_not_a_peer");
+    assert_eq!(code_of(fx.outside("crm", insert, &[id("b")])), "sql_not_a_peer");
     assert_eq!((fx.count("notes_items"), fx.count("crm_items")), (0, 0));
-    assert_eq!(code_of(fx.outside("crm", insert, &[id("b")])), "ok");
-    assert_eq!((fx.count("notes_items"), fx.count("crm_items")), (1, 1));
 }
 
 /// A4. The same trigger fired by a record write of `notes/items` is refused: the write fails with `sql_not_a_peer` and
@@ -325,6 +325,138 @@ fn a_direct_write_to_a_dependant_is_refused() {
         other => panic!("a trigger of notes must not write crm_lines: {other:?}"),
     }
     assert_eq!(fx.count("notes_items"), 1);
+}
+
+/// `notes` <- `crm` <- `sales`: `sales` requires `crm` only (not `notes`). `crm/lines` points to `notes/items` and
+/// `sales/deals` points to `crm/lines`, both with cascade. `search` gives `crm/lines` a full-text index.
+fn chain_schema(search: bool) -> Schema {
+    let search = if search { r#","search": { "fields": ["title"], "analyzer": "words", "prefixIndex": true }"# } else { "" };
+    let crm = format!(
+        r#"{{
+    "formatVersion": 6,
+    "collections": {{
+        "items": {{
+            "fields": {{ "title": {{ "type": "text", "required": false }} }},
+            "indexes": [],
+            "rules": {{ "read": {{}}, "create": {{}}, "update": {{}}, "delete": {{}} }}
+        }},
+        "lines": {{
+            "fields": {{
+                "title": {{ "type": "text", "required": false }},
+                "note": {{ "type": "relation", "target": "notes/items", "required": false, "onDelete": "cascade" }}
+            }},
+            "indexes": [],
+            "rules": {{ "read": {{}}, "create": {{}}, "update": {{}}, "delete": {{}} }}{search}
+        }}
+    }}
+}}"#
+    );
+    let sales = r#"{
+    "formatVersion": 6,
+    "collections": {
+        "deals": {
+            "fields": { "line": { "type": "relation", "target": "crm/lines", "required": false, "onDelete": "cascade" } },
+            "indexes": [],
+            "rules": { "read": {}, "create": {}, "update": {}, "delete": {} }
+        }
+    }
+}"#;
+    let mut schema = Schema::from_compiled(&name("notes"), SCHEMA).unwrap();
+    schema.merge(Schema::from_compiled_with_peers(&name("crm"), &crm, &crm_peers()).unwrap()).unwrap();
+    schema.merge(Schema::from_compiled_with_peers(&name("sales"), sales, &sales_peers()).unwrap()).unwrap();
+    schema
+}
+
+fn sales_peers() -> Peers {
+    Peers { required: [name("crm")].into(), optional: Default::default() }
+}
+
+fn chain_fixture(search: bool, extra: &str) -> Fx {
+    let schema = chain_schema(search);
+    let packages = [(name("notes"), Peers::default()), (name("crm"), crm_peers()), (name("sales"), sales_peers())];
+    let access = Arc::new(PackageAccess::new(packages.into()).with_relations_of(&schema));
+    let dir = tempfile::tempdir().unwrap();
+    let options = Options { durability: ferrobase_data::Durability::Off, packages: Some(access.clone()), ..Options::default() };
+    let ddl = format!("{}{extra}", support::ddl(&schema));
+    let db = Database::open(&dir.path().join("data"), schema, options).unwrap();
+    db.with_writer(move |conn| conn.execute_batch(&ddl)).unwrap().unwrap();
+    Fx { db: Arc::new(db), access, _dir: dir }
+}
+
+/// A `notes/items` row `n1`, a `crm/lines` row `l1` that points to it, and a `sales/deals` row `d1` that points to `l1`.
+fn fill_chain(fx: &Fx) {
+    let insert = |collection: &str, row: ferrobase_data::Row| Op::Insert { collection: CollectionName::parse(collection).unwrap(), row };
+    let line = [
+        ("id".to_string(), Value::Text(test_id("l1"))),
+        ("title".to_string(), Value::Text("fox".into())),
+        ("note".to_string(), Value::Text(test_id("n1"))),
+    ]
+    .into();
+    let deal = [("id".to_string(), Value::Text(test_id("d1"))), ("line".to_string(), Value::Text(test_id("l1")))].into();
+    let ops = vec![insert("notes/items", item_row("n1", "n")), insert("crm/lines", line), insert("sales/deals", deal)];
+    fx.db.write_as(&Authority::Full, ops).unwrap();
+}
+
+fn delete_n1(fx: &Fx, path: Path) -> Option<String> {
+    let delete = Op::Delete { collection: CollectionName::parse("notes/items").unwrap(), id: test_id("n1").into() };
+    let sql = "DELETE FROM notes_items WHERE id = ?";
+    match path {
+        Path::Record => fx.db.write_as(&Authority::Full, vec![delete]).err().map(|error| format!("{}: {error}", error.code())),
+        Path::Client => fx.db.write(&alice(), vec![delete]).err().map(|error| format!("{}: {error}", error.code())),
+        Path::Raw => fx.outside("notes", sql, &[id("n1")]).err().map(|error| format!("{}: {}", error.code, error.message)),
+        Path::RawInTransaction => {
+            fx.in_transaction("notes", sql, vec![id("n1")]).err().map(|error| format!("{}: {}", error.code, error.message))
+        }
+    }
+}
+
+const PATHS: [Path; 4] = [Path::Record, Path::Client, Path::Raw, Path::RawInTransaction];
+
+/// F3 (ruling of fix round 3). A foreign-key action is declared by the relation of the dependant's schema, so it passes
+/// at any depth: the delete of a `notes/items` row cascades through `crm/lines` into `sales/deals`, which requires `crm`
+/// only, by each of the four paths.
+#[test]
+fn a_cascade_passes_through_a_chain_of_dependants() {
+    for path in PATHS {
+        let fx = chain_fixture(false, "");
+        fill_chain(&fx);
+        assert_eq!(delete_n1(&fx, path), None, "{path:?}");
+        if !matches!(path, Path::RawInTransaction) {
+            assert_eq!((fx.count("notes_items"), fx.count("crm_lines"), fx.count("sales_deals")), (0, 0, 0), "{path:?}");
+        }
+    }
+}
+
+/// F4. The trigger of the search index of a dependant belongs to the dependant: a cascade into `crm/lines`, which has a
+/// search index, passes by each path.
+#[test]
+fn a_cascade_into_a_dependant_with_a_search_index_passes() {
+    for path in PATHS {
+        let fx = chain_fixture(true, "");
+        fill_chain(&fx);
+        assert_eq!(delete_n1(&fx, path), None, "{path:?}");
+        if !matches!(path, Path::RawInTransaction) {
+            assert_eq!((fx.count("notes_items"), fx.count("crm_lines"), fx.count("sales_deals")), (0, 0, 0), "{path:?}");
+        }
+    }
+}
+
+/// F5. An app trigger of the dependant, fired by the cascade, works as its owner: it may write the tables of `crm` and
+/// of its peer `notes`.
+#[test]
+fn an_app_trigger_of_a_dependant_fires_by_a_cascade() {
+    let trigger = "CREATE TRIGGER crm_lines_gone AFTER DELETE ON crm_lines BEGIN
+        INSERT INTO crm_items (id, title) VALUES ('7' || substr(OLD.id, 2), 'gone');
+        INSERT INTO notes_items (id, title) VALUES ('7' || substr(OLD.id, 2), 'gone');
+    END;";
+    for path in PATHS {
+        let fx = chain_fixture(false, trigger);
+        fill_chain(&fx);
+        assert_eq!(delete_n1(&fx, path), None, "{path:?}");
+        if !matches!(path, Path::RawInTransaction) {
+            assert_eq!((fx.count("crm_items"), fx.count("notes_items")), (1, 1), "{path:?}");
+        }
+    }
 }
 
 /// S1. Item 8 of the fix round: the SQLite table words are not package names.
