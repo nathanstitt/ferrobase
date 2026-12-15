@@ -687,6 +687,7 @@ These places assume the one package `app` or one server directory today. Each ch
 | `crates/ferrobase-data/src/schema.rs` (relation and `exists` of another package refused) | Refused for each other package | Allowed for required peers |
 | `crates/ferrobase-data/src/names.rs` (`PackageName::parse`) | `^[a-z][a-z0-9]*$`, not `core` | Up to 32 characters, and the reserved list |
 | `crates/ferrobase-data/src/jobs.rs` (`_jobs`) | No package | The column `package`, the key `(package, name, key)` |
+| `_packages` (spec 6.2) | — | A table of the data core made at open (plan 4a-1, ruling 18) |
 | `crates/ferrobase/src/reload.rs` | `SIGHUP` refuses a schema change (`schema_changed`) | `SIGHUP` runs a base set change as an operation (4c) |
 | The catalogue (`PoolSettings::registries`, 3c-1) | `Catalogue::empty()` | Core registries and the registries of the installed Rust packages (4b) |
 | `crates/ferrobase/src/dev/classify.rs` | The class Server is `server/` | `packages/<p>/server/`, and the manifest class (4e) |
@@ -806,3 +807,40 @@ Versions were read from crates.io on 2026-12-14 (`pubgrub`, `nodejs-semver`, `ta
 | `ferrobase` | each sub-part: the app loader, the operation runner, the commands, `rust_packages.rs` |
 | A new crate `ferrobase-packages` | 4a to 4g: the manifest validator, `PackageDecl`, `RustPackage`, the order, the check and the solver, the plan, the store, the npm client. It depends on `ferrobase-data` and `ferrobase-migrate`, and the binary and each Rust package depend on it |
 | `client` (`@ferrobase/client`) | 4a (`/manifest`), 4d (`/seed`), 4c (protocol 7, 4005), 4e (`ferrobase:packages` types) |
+
+## 26. Changes made during the build
+
+Sub-part 4a-1 (the model and the data layer) made these decisions. Where one differs from the text above, this section decides.
+
+**Names and versions**
+
+- The reserved list also holds `new` (the name of the temporary tables of a migration), `secrets`, `package` and `packages`, the first segments of the core paths below `/api/`, and the first word of each core table whose name starts with `_`. `app` stays reserved while the route `/api/app` exists; 4a-2 decides when it is free.
+- A range that accepts each version is accepted only as `*`. `>=0` and `>=0.0.0` are refused (write `*`). A range with a space or a control character around it, a dangling `||`, a non-ASCII character, `x-x`, `*-*`, `x.1` or `<x` is refused (`manifest_range`).
+- A range of npm does not match a pre-release version, so `*` does not match a pre-release binary. The binary is `0.0.1`; a pre-release binary needs a decision of the owner.
+
+**Manifest**
+
+- One resolver reads the files of `manifest.ts` and of `schema.ts`. It makes each path canonical and refuses a file outside the package directory. `packages/<name>` can itself be a link to a directory anywhere (for example a sibling repository); each file must stay inside that directory.
+- `@ferrobase/client/manifest` is part of the binary. The server never reads it from `node_modules`, and a bare import of another name is refused (`manifest_import`).
+- The schema builder is resolved from `node_modules` of the app root, which is code that the operator trusts, never from a package.
+- A type error of the manifest names its field. A map is read in name order. A message is cut at 120 characters.
+- The codes `manifest_peers`, `manifest_key`, `manifest_capability`, `manifest_client`, `manifest_description`, `manifest_native_module` and `manifest_bundle_failed` are public codes.
+- A package directory whose name starts with `.` is skipped. A dangling link is reported with a fixed code. Failures are listed in name order. A name in `ferrobase.packages` stops the load (`package_source_later`).
+
+**Migrations**
+
+- The runner works in dependency order, with core first. `migrate generate` and `migrate check` validate a package against all packages of the app.
+- A migration of a package changes only objects with its own `<package>_` prefix. The check of the owner ignores the case of the name and removes a schema prefix. A migration touches no table whose name starts with `_`. It cannot write rows of a table that it does not own (the authorizer). A write by a trigger at run time is a check of 4a-2 (`sql_not_a_peer`).
+- `migrate down <package>` is refused while an applied package that needs it is present: the dependants go first. It works when another, unrelated package fails its manifest or set check, so a recovery is never blocked. A package with data steps needs the full load of the app, because the steps run in the pool; an unrelated broken package blocks it until it is fixed.
+- A data step cannot replace the write guard of the migration.
+
+**Records and commands**
+
+- `_packages` is made by the data core at open, as `_jobs`, `_kv` and `_cron` are, and not by a core migration (plan 4a-1, ruling 18). At each start the binary writes one row for each package. A package that the record holds and the app lacks stops the start (`package_removed`) until 4c brings uninstall.
+- `ferrobase package list` reads the database with no lock. `ferrobase package check` loads the app with no database and prints the order. `ferrobase migrate status` prints the failures of the set and exits with code 1.
+- The test package is `demo`, not `notes`, in the tests of the data core and of the binary.
+
+**Jobs**
+
+- `_jobs.package` is `TEXT NOT NULL`. The key of a waiting job is `(package, name, key)`. The twin of a job that ends `replaced` is a job of the same package, name and key. There is no migration of old rows: a data directory made before 4a-1 must be deleted.
+- A job of a schedule has the package of its `_cron` row. In 4a-1 the JS side gives `app` as the package of each job it enqueues, and the runner looks up a registration by name only; 4a-2 gives the package of the module.

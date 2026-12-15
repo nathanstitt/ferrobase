@@ -147,7 +147,7 @@ pub(crate) fn fire_on(
             field: None,
             reason: None,
         })?;
-    let new = NewJob { name: job, payload, key: Some(format!("cron:{name}:{due}")), delay_ms: 0 };
+    let new = NewJob { package: package.to_string(), name: job, payload, key: Some(format!("cron:{name}:{due}")), delay_ms: 0 };
     let enqueued = crate::jobs::enqueue_on(conn, &new, origin, now_ms, &crate::jobs::new_job_id(now_ms))?;
     if !enqueued.added {
         // The row moved, so this due time passes with no job of its own: a waiting job already has the key (app code can

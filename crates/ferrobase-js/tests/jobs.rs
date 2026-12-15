@@ -152,7 +152,13 @@ impl Server {
 
     fn enqueue_with(&self, name: &str, payload: &str, key: Option<&str>, delay_ms: i64) -> String {
         let origin = Origin { request_id: "jobs-test".to_string(), caller: None, depth: 0, chain: Vec::new(), mark: None };
-        let job = NewJob { name: name.to_string(), payload: payload.to_string(), key: key.map(str::to_string), delay_ms };
+        let job = NewJob {
+            package: "app".to_string(),
+            name: name.to_string(),
+            payload: payload.to_string(),
+            key: key.map(str::to_string),
+            delay_ms,
+        };
         self.db.enqueue_job(&origin, job, None).unwrap()
     }
 
@@ -364,8 +370,8 @@ async fn a_claimed_job_of_an_unknown_name_fails_with_unknown_job() {
         .db
         .with_writer(|conn| {
             conn.execute(
-                "INSERT INTO _jobs (id, name, payload, key, state, attempts, run_at, origin, created_at, updated_at) \
-                 VALUES (?1, 'ghost', '{}', NULL, 'waiting', 0, 0, NULL, 0, 0)",
+                "INSERT INTO _jobs (id, package, name, payload, key, state, attempts, run_at, origin, created_at, updated_at) \
+                 VALUES (?1, 'app', 'ghost', '{}', NULL, 'waiting', 0, 0, NULL, 0, 0)",
                 [test_id("ghost")],
             )
         })
@@ -496,8 +502,8 @@ impl Server {
 async fn recover_sets_running_rows_to_waiting_and_a_row_at_its_limit_to_failed() {
     let insert = |conn: &rusqlite::Connection, name: &str, attempts: u32| {
         conn.execute(
-            "INSERT INTO _jobs (id, name, payload, key, state, attempts, run_at, origin, created_at, updated_at) \
-             VALUES (?1, ?2, '{}', NULL, 'running', ?3, 0, NULL, 0, 0)",
+            "INSERT INTO _jobs (id, package, name, payload, key, state, attempts, run_at, origin, created_at, updated_at) \
+             VALUES (?1, 'app', ?2, '{}', NULL, 'running', ?3, 0, NULL, 0, 0)",
             rusqlite::params![test_id(name), name, attempts],
         )
     };
@@ -596,8 +602,8 @@ async fn the_trim_removes_a_failed_job_after_the_retention() {
         .with_writer(move |conn| {
             for (name, updated_at) in [("old", now - retention_ms - 1), ("new", now - retention_ms + 1)] {
                 conn.execute(
-                    "INSERT INTO _jobs (id, name, payload, key, state, attempts, run_at, origin, error, created_at, updated_at) \
-                     VALUES (?1, ?2, '{}', NULL, 'failed', 5, 0, NULL, 'x', 0, ?3)",
+                    "INSERT INTO _jobs (id, package, name, payload, key, state, attempts, run_at, origin, error, created_at, updated_at) \
+                     VALUES (?1, 'app', ?2, '{}', NULL, 'failed', 5, 0, NULL, 'x', 0, ?3)",
                     rusqlite::params![test_id(name), name, updated_at],
                 )?;
             }
@@ -638,8 +644,8 @@ async fn a_job_step_that_enqueues_the_next_step_in_one_transaction_moves_forward
 /// The insert of a `running` row of the job `name` with the key `key` and its `attempts`, as a stop leaves it.
 fn insert_running(conn: &rusqlite::Connection, id: &str, name: &str, key: &str, attempts: u32) -> rusqlite::Result<usize> {
     conn.execute(
-        "INSERT INTO _jobs (id, name, payload, key, state, attempts, run_at, origin, created_at, updated_at) \
-         VALUES (?1, ?2, '{}', ?3, 'running', ?4, 0, NULL, 0, 0)",
+        "INSERT INTO _jobs (id, package, name, payload, key, state, attempts, run_at, origin, created_at, updated_at) \
+         VALUES (?1, 'app', ?2, '{}', ?3, 'running', ?4, 0, NULL, 0, 0)",
         rusqlite::params![id, name, key, attempts],
     )
 }
@@ -698,8 +704,8 @@ async fn q1_a_recovery_while_a_keyed_twin_waits_is_replaced_by_the_twin() {
             db.with_writer(move |conn| {
                 insert_running(conn, &cut_row, "k", "dedupe", 1)?;
                 conn.execute(
-                    "INSERT INTO _jobs (id, name, payload, key, state, attempts, run_at, origin, created_at, updated_at) \
-                     VALUES (?1, 'k', '{}', 'dedupe', 'waiting', 0, 0, NULL, 0, 0)",
+                    "INSERT INTO _jobs (id, package, name, payload, key, state, attempts, run_at, origin, created_at, updated_at) \
+                     VALUES (?1, 'app', 'k', '{}', 'dedupe', 'waiting', 0, 0, NULL, 0, 0)",
                     [&twin_row],
                 )
             })

@@ -337,7 +337,8 @@ fn the_writes_that_an_impersonation_write_causes_carry_its_mark_and_a_system_job
         ]);
         ferrobase_data::Op::Insert { collection: auth_fixture::notes(), row }
     };
-    let job = |name: &str| ferrobase_data::NewJob { name: name.into(), payload: "{}".into(), key: None, delay_ms: 0 };
+    let job =
+        |name: &str| ferrobase_data::NewJob { package: "app".into(), name: name.into(), payload: "{}".into(), key: None, delay_ms: 0 };
     let origin = |mark: Option<ferrobase_data::CommitMark>| ferrobase_data::Origin {
         request_id: "r".into(),
         caller: None,

@@ -1078,6 +1078,59 @@ The commands check the two files:
 - `ferrobase serve` without `--prebuilt` writes the two files at start, before it builds, when their text changed. It writes nothing for an app with no `server/` directory: that app has no server code. When it cannot write the files (for example, the app directory is read-only) and the build needs the field module, the server does not start: run `ferrobase types --app <dir>` on a copy of the app that you can write, or serve a build with `--prebuilt`. When the build does not need the files, the server starts and logs one warning with the command to run. With `--prebuilt` it writes nothing in the app.
 - `ferrobase build-native` does not check them: the native bundle holds no server code.
 
+## Packages
+
+An app is a set of packages. Each directory of `packages/` that has a `manifest.ts` is one package. A directory of `packages/` with no `manifest.ts` is the error `manifest_missing`. `packages/<name>` can be a link to a directory in another place (for example, a sibling repository). Each file of the package must stay inside that directory.
+
+```
+<app>/
+    package.json
+    packages/
+        notes/
+            manifest.ts
+            schema.ts
+            migrations/0001_init.sql, 0002_tags.sql
+            server/index.ts
+            seed.ts
+```
+
+`manifest.ts` default-exports the declaration of the package. The server bundles it and evaluates it with no clock, no random source and no I/O. It can import only `@ferrobase/client/manifest` and files of its package.
+
+```ts
+import { defineManifest } from '@ferrobase/client/manifest'
+
+export default defineManifest({
+    name: 'notes',
+    version: '1.0.0',
+    description: 'Notes, tags and authors of the example app',
+    peerVersions: { ferrobase: '>=0.0.1 <1', crm: '^1.2' },
+    optionalPeers: ['crm'],
+})
+```
+
+- `name`, `version`, `description` and `peerVersions` are required. `peerVersions` has the key `ferrobase` (the range of the binary). Each other key is a package that this package needs. `optionalPeers` names the keys that can be absent. An unknown field is the error `manifest_field`.
+- `name` is 1 to 32 characters of `a-z` and `0-9`, and starts with a letter. It must equal the name of the directory. A name of the core is reserved, for example `app`, `core`, `new`, `secrets`, `files`, `auth` and `package`. A reserved name is the error `manifest_name`.
+- `version` is SemVer 2.0 with no build metadata. A range has the syntax of npm. A range that accepts each version is written `*` and nothing else: `>=0` and `>=0.0.0` are refused.
+- A relation or an `exists` rule can name a collection of a package that is a required peer, as `crm/contacts`. An optional peer is refused there.
+- Each error of a manifest has a code that starts with `manifest_` (for example `manifest_range`, `manifest_path`, `manifest_import`, `manifest_eval` and `manifest_bundle_failed`) and names the package, the file and the field.
+
+The migrations of the packages run in dependency order: a package runs after each peer that is installed, and packages with no order between them run in name order. A migration of a package must follow these rules:
+
+- It creates and changes only objects whose name starts with `<package>_` (the check ignores the case of the name).
+- It touches no table whose name starts with `_`.
+- It does not change a table of the core or of another package, and does not write rows of such a table.
+- `migrate down` of a package is refused while an applied package that needs it is present. Reverse the dependants first.
+
+Commands:
+
+- `ferrobase package check --app <dir>` loads each manifest of the app with no database, checks the set, and prints the dependency order. It prints each failure (`peer_missing`, `peer_conflict`, `dependency_cycle`, `package_name_taken`, and the codes of a manifest) and exits with code 1 when one fails. `--json` prints one JSON document.
+- `ferrobase package list --data <dir>` prints the installed packages that the database holds: name, kind, origin, version and source. It reads the database and does not lock it. `--json` prints one JSON document.
+- `ferrobase migrate status` prints the errors of the set, and exits with code 1, when the set fails its check.
+
+At each start the server writes one row of `_packages` for each package. A package that the record holds and that the app no longer has stops the start (`package_removed`). `ferrobase.packages` in `package.json` must be an empty list for now: a name in it stops the load (`package_source_later`).
+
+A data directory made before this version has a `_jobs` table with no package: delete it.
+
 ## Use a collection in the app
 
 The app imports a package's `schema.ts` for its types. Client code has no generated type files.
