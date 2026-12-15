@@ -209,6 +209,27 @@ async fn a_new_package_directory_is_refused_with_base_set_changed() {
     assert_eq!(rejected_reason(&write_note(&server, data.path(), "n2", "a note").await), Some("new_package"));
 }
 
+/// A change of the peers of a package, with the same base set and the same schemas, is refused with its own event
+/// `peers_changed` (as `schema_changed` and `base_set_changed` have theirs), and the old build serves.
+#[tokio::test]
+async fn a_change_of_the_peers_is_refused_with_peers_changed() {
+    let app = example_copy();
+    common::manifest::write_manifest(app.path(), "ztools", &[]);
+    let data = tempfile::tempdir().unwrap();
+    let (server, lines, _) = serve(app.path(), data.path(), &[]);
+    common::manifest::write_manifest(app.path(), "ztools", &[("notes", "*")]);
+    set_server_code(app.path(), &rejecting("new_peers"));
+    sighup(&server);
+    let event = next_event(&lines, &["reloaded", "reload_failed", "schema_changed", "base_set_changed", "peers_changed"]);
+    assert_eq!(event["fields"]["event"], "peers_changed", "{event}");
+    assert_eq!(event["level"], "ERROR", "{event}");
+    assert_eq!(
+        rejected_reason(&write_note(&server, data.path(), "n1", " ").await),
+        Some("title_required"),
+        "the code of the refused build serves"
+    );
+}
+
 /// S5 (Review Focus 1; plan 2, E6): two signals in a row run two reloads, one after the other, and the last build
 /// serves. The second signal goes after the first request is seen (`reload_requested`), so that the two signals are
 /// two requests and not one signal of the system.

@@ -1066,7 +1066,7 @@ export default {
 - `ferrobase-fields.ts`: the field references of each collection of those schemas, and of the core collections. Server code imports `fields` from it and gives a field reference to the filter functions: `eq(fields['notes/notes'].owner, user.id)`. A `json` field has no field reference.
 - `tsconfig.json`: the TypeScript project of the package. It extends the `tsconfig.json` of the app and includes the directory `server/`. `tsc -p packages/<p>/server` then checks the package with only its own schemas. A call on a collection that the package cannot address, such as `db.find('notes/notes')` in a package that does not have `notes` as a peer, is a type error. The `tsc` of the app (`tsc` in the app directory) reads each package and sees every schema, so it is a wider check.
 
-The three files of a package differ from the files of another package when their peers differ.
+The `tsconfig.json` is the same for each package. The other two files of a package differ from the files of another package when their peers differ.
 
 The declaration file does not declare `Request` and `Response`, which the type of a route uses. They come from the TypeScript library of the app: put `"lib": ["DOM"]` in its `tsconfig.json` (the example has it), or declare both classes in the app.
 
@@ -2900,6 +2900,7 @@ Server code is TypeScript that runs inside the server: it checks and changes wri
 ### The directory and the entry
 
 - Each package has its own server code, in the directory `packages/<p>/server/`. The entry is the file that the `server` field of the manifest names, a path in the package. When the manifest has no `server` field, the entry is `packages/<p>/server/index.ts`. A package with no entry and no data step has no server code. An app can have no server code at all.
+- At run time a package cannot reach the code of another package. A dynamic `import()` of a module that is not in the bundle, such as `import('ferrobase:server/notes')` from the code of another package, fails with `import_refused`. At load time the load fails with that code. In a call the call throws an error whose message starts with `import_refused:`. A package can import only `ferrobase:server`, its own `ferrobase:server/<package>`, and the chunks of the bundle.
 - The app has no `<app>/server/` directory. A directory with that name is the build error `server_dir_removed`.
 - The build makes one module for each package, and the server loads each module with its own `ferrobase:server`. The packages load in dependency order: the hooks of `notes` register before the hooks of a package that needs `notes`.
 - A package file cannot import a file of another package. The build refuses it with `server_cross_package_import`. A file that is no file of a package (an npm module, or a file of the app outside `packages/`) cannot import `ferrobase:server`: the build refuses it with `server_import_outside_package`. A file outside `packages/` that does not import `ferrobase:server`, such as `lib/x.ts`, can be shared. Packages meet through collections and registries only.
@@ -3096,7 +3097,8 @@ The load refuses a bundle with one of these codes:
 | Code | Cause |
 |---|---|
 | `unknown_registry` | The server declares no registry of the name |
-| `registry_conflict` | A second entry for a registry that takes one entry, or more entries than the registry takes (its `max_entries`) |
+| `registry_not_a_peer` | The registry belongs to an installed package that is not a peer of the package that gives the entry |
+| `registry_conflict` | A second entry from the same package for a registry that takes one entry for each package, or more entries than the registry takes (its `max_entries`) |
 | `registry_value` | A data value that is not JSON or that the registry does not accept, or a function for a data registry (and the reverse) |
 
 A function entry that fails does not stop the other entries of its registry. The log gets `registry_entry_failed` (error, with the stack), `registry_result_invalid` (warn, with the path of the fault), `registry_busy` (warn: no place on the shared threads in 5 s) or `registry_unavailable` (warn: the pool ended, or its generation has no thread). Registry calls hold at most a quarter of the places of the shared threads, and route calls and registry calls together hold at most half of them, so `after` runs keep the other half. The span of a call is `ferrobase.registry`.
@@ -3109,7 +3111,7 @@ A function entry that fails does not stop the other entries of its registry. The
 
 ### `SIGHUP`
 
-`kill -HUP <pid>` reloads the server code. With `--prebuilt` the server reads the directory again; without it, it builds again. It checks the new build, loads it, and then replaces the web files and the server code together. A call that runs ends on the old code. A build with another schema version is refused (the event `schema_changed`): a schema change needs a restart. The events `reload_requested`, `reloaded` and `reload_failed` tell the result.
+`kill -HUP <pid>` reloads the server code. With `--prebuilt` the server reads the directory again; without it, it builds again. It checks the new build, loads it, and then replaces the web files and the server code together. A call that runs ends on the old code. The server refuses a reload in three cases, and each case has its own `error` event: a build with another schema version (`schema_changed`), a build with another set of packages or other package versions (`base_set_changed`), and a build with other peers for a package (`peers_changed`). The running build serves, and you must restart the server. The events `reload_requested`, `reloaded` and `reload_failed` tell the other results.
 
 ### Authority and raw SQL
 

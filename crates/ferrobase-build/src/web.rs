@@ -352,7 +352,7 @@ impl OneEntryPlugin {
         Ok(if query.is_empty() { id } else { format!("{id}?{query}") })
     }
 
-    /// A file of the app's server code: under the canonical `<app>/server/`, or a package's `server.<ext>`.
+    /// A file of the app's server code: under `packages/<p>/server/`, or a package's `server.<ext>`.
     ///
     /// The id is made canonical first: a link to a file or a directory leads to its real path, and on a file system
     /// that ignores case, the resolver can return the path as the import wrote it (`Server/index`), and the
@@ -409,7 +409,7 @@ impl Plugin for OneEntryPlugin {
     }
 
     /// The entry; the route files that the entry imports, by their path relative to the app; and the
-    /// refusal of server code: `ferrobase:server`, a file under `<app>/server/`, or a package's `server.*`,
+    /// refusal of server code: `ferrobase:server`, a file under `packages/<p>/server/`, or a package's `server.*`,
     /// imported by any module.
     async fn resolve_id(&self, ctx: &PluginContext, args: &HookResolveIdArgs<'_>) -> HookResolveIdReturn {
         if args.specifier == ENTRY {

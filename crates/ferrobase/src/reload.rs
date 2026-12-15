@@ -104,7 +104,7 @@ impl Reloader {
     }
 
     /// Runs one reload: build or read, verify, compare the schema version, load, replace. Logs `reloaded` (info),
-    /// `reload_failed` (error), `schema_changed` (error) or `base_set_changed` (error), each with `started_seq` and `ended_seq`.
+    /// `reload_failed` (error), `schema_changed` (error), `base_set_changed` (error) or `peers_changed` (error), each with `started_seq` and `ended_seq`.
     pub(crate) async fn reload(&self) -> ReloadOutcome {
         let started_seq = self.seq.fetch_add(1, Ordering::SeqCst);
         let result = match self.source.next().await {
@@ -145,6 +145,10 @@ impl Reloader {
             Err(Refusal { code: "base_set_changed", detail }) => {
                 tracing::error!(event = "base_set_changed", code = "base_set_changed", detail = %detail, started_seq, ended_seq, "base_set_changed: the reload is refused; the running build serves");
                 ReloadOutcome::Refused { code: "base_set_changed" }
+            }
+            Err(Refusal { code: "peers_changed", detail }) => {
+                tracing::error!(event = "peers_changed", code = "peers_changed", detail = %detail, started_seq, ended_seq, "peers_changed: the reload is refused; the running build serves");
+                ReloadOutcome::Refused { code: "peers_changed" }
             }
             Err(Refusal { code, detail }) => {
                 tracing::error!(event = "reload_failed", code, detail = %detail, started_seq, ended_seq, "reload_failed: the running build serves");

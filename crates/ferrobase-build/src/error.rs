@@ -206,7 +206,7 @@ pub enum BuildError {
     /// The app has the directory `server/`: the server code of an app is in its packages.
     #[error("server_dir_removed: the app has the directory server/; move its code to packages/<name>/server/")]
     ServerDirRemoved,
-    /// Web code imports a file under `<app>/server/` or the `ferrobase:server` module.
+    /// Web code imports a file under `packages/<p>/server/` or the `ferrobase:server` module.
     #[error("{importer} imports {import}: server code cannot be imported by the app (it runs on the server only)")]
     ServerCodeImported {
         /// The importing file, relative to the app.

@@ -380,7 +380,7 @@ export function isNull(x: Operand | SessionRef): RuleTree {
 /**
  * One frozen field reference for each name, as the row of a rule has them, with the collection address `address`.
  *
- * Only the generated module calls it: `ferrobase types` writes the calls in `<app>/server/ferrobase-fields.ts`, from the
+ * Only the generated module calls it: `ferrobase types` writes the calls in `packages/<p>/server/ferrobase-fields.ts`, from the
  * compiled schemas, and casts the result to `Fields<A>` of `ferrobase:server`. That type has the true kind and value
  * type of each field, from the schema files. App code does not call it.
  *
