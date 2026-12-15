@@ -149,17 +149,6 @@ fn live_db(data: &Path) -> PathBuf {
     data.join("db/data.sqlite")
 }
 
-/// Whether the ledger of the database at `db` has the test migration `<number>_<name without mk_>.sql` of `notes`: a package
-/// migration changes no declared table, so the ledger row is the trace that it ran.
-fn has_view(db: &Path, name: &str) -> bool {
-    let connection = ferrobase_data::connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
-    let pattern = format!("%\\_{}.sql", name.trim_start_matches("mk_"));
-    let count: i64 = connection
-        .query_row("SELECT count(*) FROM _migrations WHERE package = 'notes' AND name LIKE ?1 ESCAPE '\\'", [pattern], |row| row.get(0))
-        .unwrap();
-    count == 1
-}
-
 fn write_marker(data: &Path, name: &str) {
     let connection = ferrobase_data::connection::open(live_db(data)).unwrap();
     connection.execute("INSERT INTO _meta (key, value) VALUES (?1, 1)", [name]).unwrap();
@@ -587,9 +576,9 @@ fn a_bad_set_argument() {
 }
 
 /// A migration file of the copy of the app that writes the marker row `marker`.
-fn add_migration(app: &Path, file: &str, marker: &str) {
-    let text = format!("-- ferrobase migration, format 1\n-- up\nSELECT 1;\n-- down\nSELECT 1; -- {marker}\n");
-    std::fs::write(app.join("packages/notes/migrations").join(file), text).unwrap();
+fn add_migration(app: &Path, data: &Path, file: &str, marker: &str) {
+    common::seed_owner(data);
+    std::fs::write(app.join("packages/notes/migrations").join(file), common::marker_migration(marker)).unwrap();
 }
 
 /// L8: the set that `serve` makes before a pending migration is listed with `--from pre-migration`, and
@@ -599,9 +588,9 @@ fn a_pre_migration_set() {
     let app = example_copy();
     let data = private_dir();
     drop(start_command(&mut serve_command(app.path(), data.path())));
-    add_migration(app.path(), "0006_p.sql", "mk_p");
+    add_migration(app.path(), data.path(), "0006_p.sql", "mk_p");
     drop(start_command(&mut serve_command(app.path(), data.path())));
-    assert!(has_view(&live_db(data.path()), "mk_p"), "the migration ran");
+    assert!(common::has_marker_row(&live_db(data.path()), "mk_p"), "the migration ran");
 
     let output = exit_output(&mut json_command("list", &["--from", "pre-migration"], data.path()));
     assert_eq!(output.status.code(), Some(0), "{}", all_output(&output));
@@ -620,9 +609,9 @@ fn a_pre_migration_set() {
     assert_clean(&output, &[]);
     let report = json_of(&output);
     assert_eq!(report["kind"], "pre-migration");
-    assert!(!has_view(&live_db(data.path()), "mk_p"), "the database before the migration is back");
+    assert!(!common::has_marker_row(&live_db(data.path()), "mk_p"), "the database before the migration is back");
     let replaced = PathBuf::from(report["replaced"].as_str().unwrap());
-    assert!(has_view(&replaced.join("db/data.sqlite"), "mk_p"), "the migrated database is kept");
+    assert!(common::has_marker_row(&replaced.join("db/data.sqlite"), "mk_p"), "the migrated database is kept");
 }
 
 /// A target that another database owns is refused by `list`, with a clear message; `list` never claims a target: a

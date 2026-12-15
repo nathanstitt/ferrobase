@@ -183,6 +183,35 @@ pub fn auth_json(data: &Path, args: &[&str], stdin: &str) -> serde_json::Value {
     })
 }
 
+/// The SQL of a test migration of `notes` that writes the marker row `marker` into `notes_notes`, a table the package
+/// owns and the schema declares. The row needs a user for its owner: see [`seed_owner`].
+pub fn marker_migration(marker: &str) -> String {
+    format!(
+        "-- ferrobase migration, format 1\n-- up\nINSERT INTO notes_notes (id, owner, private, title) SELECT '{marker}', id, 0, '{marker}' FROM users LIMIT 1;\n-- down\nDELETE FROM notes_notes WHERE id = '{marker}';\n"
+    )
+}
+
+/// Whether the database at `db` has the marker row `marker` that [`marker_migration`] writes.
+pub fn has_marker_row(db: &Path, marker: &str) -> bool {
+    let conn = ferrobase_data::connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    let count: i64 = conn.query_row("SELECT count(*) FROM notes_notes WHERE id = ?1", [marker], |row| row.get(0)).unwrap();
+    count == 1
+}
+
+/// Makes one user in the database of `data`, the owner of the marker rows of [`marker_migration`]; a second call does
+/// nothing.
+pub fn seed_owner(data: &Path) {
+    if auth_json(data, &["token", "--user", &test_id("owner")], "")["ok"] == true {
+        return;
+    }
+    let created = auth_json(
+        data,
+        &["create-user", "--id", &test_id("owner"), "--email", "owner@example.test", "--role", "member", "--password-stdin"],
+        "a long password of a test user\n",
+    );
+    assert_eq!(created["ok"], true, "{created}");
+}
+
 /// An access token of the user with the test id of `name`, from `ferrobase auth token`. A user that `users` does not
 /// hold is made first with `create-user` (email `<name>@example.test`, role `member`).
 pub fn token_for(data: &Path, name: &str) -> String {
