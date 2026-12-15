@@ -1,0 +1,846 @@
+# Package system and seed data (sub-project 4): design
+
+Date: 2026-12-14
+Status: Approved by the owner 2026-12-14 (all section 'For the owner' recommendations accepted). Package crates: ferrobase-pkg-mail and ferrobase-pkg-dav (package names mail, dav); the outbound mailer keeps the crate ferrobase-mail.
+Parent: `docs/specs/2026-11-30-ferrobase-design.md`, section 7 ("Package system"), section 6 ("Runtime pool", "Extension points"), section 8 ("OTA"), section 10 ("Binary upgrade") and the row 4 of section 12. Builds on part 1a (`docs/specs/2026-11-30-data-core-1a-schema-migrations-design.md`: the schema file, the migration runner, the ledger `_migrations`), part 1b (rules and `exists`), part 1c (the master key, the control socket, API tokens), part 1e (`docs/specs/2026-12-12-services-1e-design.md`: the configuration registry, `_secrets`, backups), part 3a and 3b (`docs/specs/2026-12-06-js-runtime-3-design.md`: the server bundle, the pool, the swap, KV, cron, routes, the data step of a migration), part 3c (`docs/specs/2026-12-14-js-3c-registries-listeners-design.md`: the catalogue, registries, listeners) and parts 5a to 5e (the web build, native bundles, OTA, dev mode).
+
+The owner asked for the design to be decided with no questions. Each decision is a ruling in section 22, with its reason and its cost if it is wrong. Section 23 lists the decisions that the owner should confirm, with a recommendation for each. The mark **[hard]** shows a decision that is hard to reverse: a stored format, a file layout that apps write, a public name, or a semantics of versions and dependencies.
+
+## 1. Goal
+
+An app is a set of packages. A package brings collections, migrations, server code, client routes, settings, help and seed data. Some packages are TypeScript in the app repository or on npm (JS packages). Some packages are Rust code in the binary, such as the mail protocols and the DAV protocols (Rust packages). Both kinds have one identity, one namespace, one dependency model and one life cycle.
+
+An operator installs, upgrades, downgrades and uninstalls packages on a running server. The server builds the new bundles, tries the new server code, backs up the database, runs the migrations and swaps the code with no restart. A failure leaves the last good state. A developer and a test get the same seeded database each time, from a snapshot.
+
+After sub-project 4, no code of the server names the package `app`, and the core names no package.
+
+## 2. Not in sub-project 4
+
+| Item | Where it goes |
+|---|---|
+| The admin REST API, its OpenAPI document and MCP for packages | Sub-project 7. Sub-project 4 gives control-socket operations and CLI commands with `--json` (section 17) |
+| `ferrobase new package` (the scaffold) | Sub-project 7 |
+| The test server, `ferrobase test-server`, the Playwright fixture | Sub-project 8. Sub-project 4 gives the seed snapshot that it restores (section 15) |
+| The mail package (SMTP receive, IMAP) and the DAV package (WebDAV, CalDAV, CardDAV) | Their own projects. Sub-project 4 gives the model that they fit (section 12) and proves it with a test Rust package |
+| Listeners on public ports with TLS | Part 3c-3 and part 1e-8. Sub-project 4 gives listener names for each package |
+| RPC functions and channels | Part 2d. Sub-project 4 gives their names for each package (section 7) |
+| Registries that a JS package declares for other packages | Later (section 23, item 7). In sub-project 4 only Rust code declares a registry |
+| A virtual capability that more than one package can supply (`provides: "mail"`) | Later (section 23, item 6) |
+| The git source | Sub-part 4h, planned only when an app needs it (ruling 33) |
+| A package registry of Ferrobase (a server that lists packages) | Not in the design. npm is the registry |
+| Client extension points other than routes, nav, settings screens and help (slots, sidebar parts, setup steps) | Later, each as an addition to the manifest |
+| Package terms that an owner accepts | Later. tinycld has them; Ferrobase has no need now |
+| Signed packages | Not in the design. Trust is the integrity value of the lockfile and the operator's grant (section 16) |
+
+## 3. Terms
+
+| Term | Meaning |
+|---|---|
+| Package | A unit of an app with one name: collections, migrations, server code, client code, seed data. A JS package or a Rust package |
+| JS package | A package whose code is TypeScript: a directory with `manifest.ts` |
+| Rust package | A package whose code is a Rust crate that the binary links, behind a cargo feature |
+| Manifest | The declaration of a package. For a JS package, the default export of `manifest.ts`. For a Rust package, a `PackageDecl` constant |
+| Compiled manifest | The JSON that the server makes from a manifest and stores. Both kinds give the same JSON form |
+| Base set | The packages that the app repository names: each `packages/<name>/` with a `manifest.ts`, and the names in `package.json` at `ferrobase.packages` |
+| Installed set | The packages of the instance: the base set and the packages that an operator installed. The table `_packages` holds it |
+| Available | A Rust package that the binary contains. It is not installed until the app or the operator names it |
+| Active, inactive | An installed Rust package whose required settings are present (active) or not (inactive). An inactive package has its tables and its registries, and starts no service |
+| Origin | `app` (the package is in the base set) or `operator` (an operator installed it) |
+| Source | Where the files of a JS package come from: `local` (a directory of the app), `npm` or `git` |
+| Store | The content-addressed directory of package files and their npm dependencies, `<data>/packages/store/` |
+| Lockfile | The rows of `_package_lock`: the exact version and the integrity value of each package and each npm dependency of the installed set |
+| Operation | One change of the installed set: an install, an upgrade, a downgrade, an uninstall, or a mix of them. It has one plan, one migration transaction and one swap |
+| Plan | What an operation does: the solver result, the migrations to run, the data that it removes, the grants that it needs |
+| Generation | One set of server code, schema, web site and OTA release that serve together (part 3a: a pool generation) |
+| Grant | The operator's permission for a capability that a package asks for (section 16) |
+| Seed snapshot | A copy of the data directory after the seeds ran, keyed by a hash of its inputs |
+
+## 4. The sub-parts
+
+Each sub-part has its own plan, ships alone, and leaves a server that builds and passes its tests. The order follows the dependencies.
+
+| # | Sub-part | Contents | Depends on |
+|---|---|---|---|
+| 4a | Many local packages | `manifest.ts`; the package directory (schema, migrations, server code, seed, client code); the name rules; the table `_packages`; one server entry for each package and `ferrobase:server` for each package; routes, jobs, cron, KV, codes, tokens and logs for each package; the owner of each registration; relations, `exists` and hooks on the collections of a dependency; migrations in dependency order; the range check of the base set; `_jobs.package`. The package `app` and `<app>/server/` are removed | 3a, 3b, 3c-1 |
+| 4b | Rust packages | The trait `RustPackage` and `PackageDecl`; cargo features; the catalogue from core and the installed Rust packages; private tables; top-level paths; listener names; the keys `pkg.<package>.*` for both kinds, `config.get` and `secrets.get` in server code; active and inactive; the test package `fbtest` | 4a, 1e-1 |
+| 4c | Operations | Install, upgrade, downgrade and uninstall of local and Rust packages: at start and on a running server; the plan and `--dry-run`; `_package_ops`; the backup; migrations and the swap under one hold of the writer; the down text in `_migrations`; the clean-up of an uninstall; protocol 7 with the refusal of a stale client; the OTA release of an operation | 4a, 4b, 1e-6, 5c |
+| 4d | Seed data | The seed entry; the fixed clock and random source; the order; the snapshot and its key; `ferrobase seed`, `ferrobase dev --seed`, the restore | 4a; 4b for a Rust seed |
+| 4e | Client code for each package | The route tree with a mount for each package; the module `ferrobase:packages` (nav, settings screens, help); native modules in the manifest and their check; the dev watch of package directories | 4a, 5a to 5e |
+| 4f | Capabilities and grants | The capabilities `fetch`, `sql` and `listen`; their checks in the primitives; grants in `_packages`; `--grant` | 4c |
+| 4g | npm source, store and solver | npm metadata and tarballs in Rust, integrity, the store, the npm dependencies of a package, the lockfile, the solver (`pubgrub`) for versions | 4c, 4f |
+| 4h | git source | A tag with `gix`, a token or an SSH key | 4g. Planned only when an app needs it |
+
+4a is first because every other part needs more than one package. 4f comes before 4g because a package from npm is code from a stranger: the operator must see what it asks for before the server builds it.
+
+## 5. The manifest
+
+### 5.1 Format
+
+- A JS package has `manifest.ts` in its root. Its default export is a plain object. `defineManifest` from `@ferrobase/client/manifest` gives the types and returns its argument.
+- The server bundles `manifest.ts` and evaluates it in the pure QuickJS context of part 1a, with no clock, no random source and no I/O, as it does `schema.ts`. The file can import only `@ferrobase/client/manifest` and files of its package. Rust validates the result and uses only the compiled manifest.
+- A Rust package gives a `PackageDecl` constant (section 12.2). The binary turns it into the same compiled manifest JSON. One validator checks both.
+- The compiled manifest has `formatVersion: 1`. The server stores it in `_packages.manifest`.
+
+```ts
+import { defineManifest } from '@ferrobase/client/manifest'
+
+export default defineManifest({
+    name: 'crm',
+    version: '1.4.0',
+    description: 'Contacts and deals for the org',
+    peerVersions: { ferrobase: '>=0.9 <0.11', mail: '^1.2', calendar: '^2' },
+    optionalPeers: ['calendar'],
+    schema: 'schema.ts',
+    server: 'server/index.ts',
+    seed: 'seed.ts',
+    config: { syncDays: { type: 'int', default: 30, description: 'Days of mail to link to deals' } },
+    secrets: { apiKey: { description: 'Key of the enrichment service' } },
+    capabilities: { fetch: ['api.example.com'], sql: true },
+    client: {
+        routes: 'routes',
+        nav: { label: 'CRM', icon: 'users', order: 20 },
+        settings: [{ id: 'general', label: 'General', component: 'settings/general' }],
+        help: 'help',
+    },
+    nativeModules: [],
+})
+```
+
+### 5.2 Fields
+
+| Field | Required | Meaning |
+|---|---|---|
+| `name` | yes | The package name (section 6.1). It is the identity, not the npm name |
+| `version` | yes | A SemVer 2.0 version (section 9.1) |
+| `description` | yes | One line of text, 1 to 200 characters |
+| `peerVersions` | yes for a JS package | Ranges by package name. The key `ferrobase` is the range of the binary and is required. Each other key is a dependency (section 9) |
+| `optionalPeers` | no | Names of `peerVersions` that can be absent. When present, the range applies |
+| `schema` | no | The path of the schema file. Default `schema.ts` when the file exists |
+| `migrations` | no | The directory of migrations. Default `migrations` |
+| `server` | no | The server entry. Default `server/index.ts` when the file exists |
+| `seed` | no | The seed entry. Default `seed.ts` when the file exists |
+| `config` | no | Settings of the package: a key name, `type` (`string`, `int`, `bool`, `duration`), `default`, `description`. Each one becomes the key `pkg.<name>.<key>` (section 7.3) |
+| `secrets` | no | Secret settings: a key name and `description`. Each one becomes the secret key `pkg.<name>.<key>` |
+| `capabilities` | no | `fetch` (host patterns), `sql` (true), `listen` (listener names). Section 16 |
+| `client.routes` | no | The directory of client routes, mounted at `/<name>/` (section 14) |
+| `client.nav` | no | `label`, `icon`, `order`: one entry in the app's navigation |
+| `client.settings` | no | Settings screens: `id`, `label`, `component` (a module path in the package) |
+| `client.help` | no | The directory of help topics (`<id>.md` with front matter) |
+| `nativeModules` | no | The npm names of the native modules that the client code needs (section 14.3) |
+
+- An unknown field is an error (`manifest_field`). A typo must not turn a feature off with no message.
+- The manifest has no list of hooks, routes, jobs, registries or listeners. Server code registers them at load, as in part 3a. The introspection of sub-project 7 reads the registration table, not the manifest.
+- A Rust package has the same fields, less `server`, `seed` and the paths, and has more fields that only Rust can give (section 12.2).
+
+### 5.3 Validation
+
+`ferrobase check` and each load of a package run these checks. Each error names the package, the file and the field.
+
+1. The name passes the rules of section 6.1, and the directory name of a local package equals it (`manifest_name`).
+2. The version parses. Each range parses (`manifest_version`, `manifest_range`).
+3. Each path is relative, stays inside the package directory, and names a file or a directory that exists (`manifest_path`).
+4. Each `optionalPeers` name is a key of `peerVersions`. `ferrobase` is not optional.
+5. The `config` and `secrets` key names match `^[a-z][a-zA-Z0-9]{0,47}$`, and a key is not in both.
+6. Each `client.settings` id is unique in the package. Each `component` is a module path with no `..` segment.
+7. Each capability value has its form (section 16).
+8. `manifest.ts` bundles and evaluates (`manifest_bundle_failed` when it does not build, `manifest_import` for an import that is not allowed, `manifest_eval` when the evaluation throws or is not pure). A file that it reads and that is a link to a file outside the package directory is `manifest_path`. `@ferrobase/client/manifest` is supplied by the server, not read from `node_modules`.
+9. A list or a map of a manifest has at most 256 entries. A label and a description have no control character and no line separator.
+
+## 6. Identity
+
+### 6.1 The name
+
+- A package name matches `^[a-z][a-z0-9]{0,31}$`. This is the rule of `PackageName` in `ferrobase-data` today, with a length limit of 32. A name has no `_`, so the table `<package>_<collection>` gives its package back with no doubt.
+- **Reserved names.** A package cannot have the name of a part of the core:
+  - `core`, `app`, `ferrobase`, `pkg`, `api`, `admin`, `dev`, `test`, `ota`, `sync`, `ws`, `health`, `metrics`, `assets`, `static`;
+  - the first segment of each path below `/api/` that the core serves (`auth`, `files`, `push`, and each that a later part adds);
+  - the first word of the name of each core table that starts with `_` (`_files` gives `files`, `_route_codes` gives `route`, `_auth_events` gives `auth`, `_kv` gives `kv`, and so on).
+- A test lists the core tables and the core routes of the binary and fails when a name of them is not reserved. So a later core table cannot take a name from a package by accident.
+- The name is the identity in each place: the table prefix, the route prefix, the key prefix, the log field, the ledger. The npm name of a package (`@acme/ferrobase-crm`) is only its source. Two sources that give the same name are a conflict (`package_name_taken`).
+- A JS package and a Rust package share one namespace. A JS package cannot take the name of a Rust package that the binary contains, also when that Rust package is not installed (`package_name_reserved_by_binary`). So a later install of the Rust package never meets a JS package of its name.
+
+### 6.2 The table `_packages`
+
+| Column | Value |
+|---|---|
+| `name` | The package name. Primary key |
+| `kind` | `js` or `rust` |
+| `origin` | `app` or `operator` |
+| `version` | The installed version |
+| `source` | JSON: `{"local": "<path in the app>"}`, `{"npm": "<npm name>", "integrity": "sha512-…"}`, `{"git": …}` or `{"builtin": "<crate>"}` |
+| `manifest` | The compiled manifest JSON |
+| `schema` | The compiled schema JSON of the package (or null) |
+| `grants` | JSON: the capabilities that the operator granted (section 16) |
+| `installed_at`, `updated_at` | Milliseconds since the epoch |
+
+- `_packages` is a core table, made by the DDL of the data core at open (as §20 and §26 say), not by a core migration. Server code and rules cannot read or write it (the authorizer of part 1c, as for the private auth tables). The introspection of sub-project 7 and the CLI read it.
+- "Active" is not stored. The server computes it at each start from the settings (section 12.4).
+
+## 7. Namespaces
+
+### 7.1 One table of names
+
+| Thing | Name or key | State |
+|---|---|---|
+| Collection address | `<package>/<collection>` | Built (1a) |
+| Table | `<package>_<collection>` | Built (1a) |
+| FTS table | `_<package>_<collection>:fts` | Built (1d) |
+| Private table (Rust packages only) | `_<package>_<name>` | New (section 12.5) |
+| Ledger row | `_migrations (package, name)` | Built (1a) |
+| HTTP route | `/api/<package>/<path>` | New. Replaces `/api/app/<path>` (3b, ruling 4) |
+| Top-level path (Rust packages only) | Declared paths, such as `/.well-known/caldav` | New (section 12.6) |
+| Job | `(package, name)` | New: `_jobs.package` |
+| Cron schedule | `(package, name)` | Built (3b, ruling 22) |
+| KV row | `(package, key)` | Built (3b, ruling 21) |
+| Route code, signed token | bound to the package | Built (3b) |
+| RPC function, channel | `<package>.<name>` | Part 2d uses it |
+| Registry name declared by a Rust package | `<package>.<name>` | New (section 10.4) |
+| Registry entry | Owned by the package whose module gave it | New |
+| Listener | `<package>.<name>` | New. The bind key `listeners.bind` takes `<package>.<name>` |
+| Setting | `pkg.<package>.<key>` | New (section 7.3) |
+| Secret | `pkg.<package>.<key>` | New |
+| Log field | `package` in each span of server code | Built with the value `app`; now the real name |
+| Client route | `/<package>/…` | New (section 14) |
+| Help topic | `<package>:<id>` | New |
+
+### 7.2 What a package can address
+
+- A package addresses its own collections, the core collections (`users`), and the collections of each package in its `peerVersions` (not `ferrobase`). It addresses no other collection. This holds for relations, `exists`, hooks, the record API of server code and raw SQL (section 16.2).
+- A collection of an optional peer is addressable only in server code, and only while that peer is installed. A relation or an `exists` to it is refused (`optional_peer_reference`): the table must exist for each instance of the package.
+- No package has a "private" collection that its dependants cannot see. Each collection of a package is part of its public interface for the packages that name it. This is a choice for sub-project 4 (ruling 11).
+
+### 7.3 Settings and secrets of a package
+
+- A package's `config` and `secrets` enter the configuration registry of part 1e-1 at each start, before the registry checks the sources. A JS package adds them from its compiled manifest; a Rust package from its `PackageDecl`.
+- The key is `pkg.<package>.<key>`. The env name is `FERROBASE_PKG_<PACKAGE>_<KEY>`, with the 1e-1 rule for camel case (`pkg.crm.syncDays` is `FERROBASE_PKG_CRM_SYNC_DAYS`). A package name has no `_`, so the env name gives the package back.
+- The configuration file has a `[pkg.crm]` section.
+- A key under `pkg.<name>.` where `<name>` is not an installed or an available package is a warning (`unknown_package_setting`), not a stop. An operator can then set a key before the install. A key that is not declared by an installed package stops the start, as each unknown key does in 1e-1.
+- Server code reads a setting with `config.get(key)` and a secret with `await secrets.get(key)`. The key is the short key (`syncDays`), and the package is the package of the calling module. A package cannot read the key of another package. A secret changes at once (1e-1, ruling 11); a setting changes at a restart.
+- 1e-1 kept the names `app.*` free for secrets of app code. This design uses `pkg.*` in their place, and releases `app.*` (ruling 15).
+
+## 8. Schema and migrations
+
+### 8.1 What a package owns
+
+- A package owns each SQLite object whose name starts with `<package>_` or `_<package>_`, and each index and trigger on such a table. The name gives the owner. No list of objects is stored.
+- A JS package makes only the tables of its schema, as in 1a: after the migrations, the server compares the tables with the schema and refuses a table that the schema does not have.
+- A Rust package can also make private tables (section 12.5).
+- A migration of a package cannot change a core table (1a, built) and cannot change a table of another package. The runner extends the check of 1a: after each package file, the tables of each other package keep their shape. A change fails the whole transaction and names the file and the table (`migration_foreign_table`).
+
+### 8.2 References between packages
+
+- A relation field can point to a collection of a required peer. The foreign key then points to a table of that package (1a waited for this).
+- A rule `exists` can read a collection of a required peer (1b waited for this). The other limits of 1b stay.
+- `Schema::from_compiled` gets the set of required peers of the package. A relation or an `exists` to another package that is not in the set is refused (`schema_foreign_collection`), as today for each other package.
+- A subscription to a collection whose read rule reads a table of another package is recomputed after each commit that changes that table, as 1b does for a table of the same package. The list of tables that a rule reads already crosses packages.
+
+### 8.3 The order of migrations
+
+- An `up` runs core first. Then it runs the packages in **dependency order**: a package after each of its installed peers (required and optional). Packages with no order between them run in name order. Before sub-project 4 the order was core, then name order.
+- A cycle in the peers of the installed set is an error before anything runs (`dependency_cycle`), with the names of the cycle.
+- Inside one package the files run in number order, as in 1a.
+- A `down` (a downgrade or `migrate down`) runs in the reverse order: the dependants of a package first.
+- All pending files of all packages of one operation run in one transaction, as in 1a.
+
+### 8.4 The down text in the ledger
+
+- `_migrations` gets two columns: `down` (the SQL text of the down section of the file) and `down_step` (the bundled JavaScript of the `down` of its data step, or null).
+- The runner writes them when it applies a file, in the same transaction.
+- A down can then run when the file is gone: after a deploy of an older app, or a start of an older binary that lacks a Rust package's newer files. Such a down runs only with an explicit permission (section 13.5). Without it, a gone file still stops the start, as in 1a.
+- A data step that has an `up` and no `down` makes its migration irreversible. A down of it is refused (`irreversible_migration`).
+- The checksum of a file does not change: it covers the file, and the down text is a copy of a part of it.
+
+## 9. Dependencies and versions
+
+### 9.1 Versions and ranges
+
+- A version is SemVer 2.0 (`1.4.0`, `2.0.0-beta.1`). Build metadata (`+…`) is refused, because two versions that differ only in it compare equal.
+- A range has the syntax of npm's `node-semver`: `^1.2`, `~1.2.3`, `>=1.2 <2`, `1.x`, `||`. A pre-release version satisfies a range only when the range names a pre-release of the same `major.minor.patch`, as in npm.
+- The crate `nodejs-semver` parses versions and ranges. One parser serves the manifest, the solver and the start check.
+
+### 9.2 What a dependency means
+
+- Each key of `peerVersions`, other than `ferrobase`, is a **dependency**: the package needs that package installed at a version in the range. A required peer that is absent stops the operation (`peer_missing`), or the start.
+- An `optionalPeers` name can be absent. When it is installed, its range applies.
+- A dependency gives the order of migrations, of seeds and of hooks (sections 8.3, 15.2, 10.3), the right to address the collections of the peer (section 7.2), and the right to give an entry to a registry of the peer (section 10.4).
+- There is no second list of dependencies with no version. tinycld has `dependencies` (no version) beside `peerVersions`; Ferrobase has one list, because each dependency that changes the order or the access must also have a version.
+- A JS package can depend on a Rust package (`mail: '^1.2'`). A Rust package can depend on another Rust package. A Rust package cannot depend on a JS package: the binary cannot know a JS package when it is built.
+- `ferrobase: '<range>'` is the range of the binary's version. A JS package must have it. For a Rust package it is the binary itself, so it has none.
+
+### 9.3 The check and the solver
+
+- **4a to 4f (no npm source).** Each package has one version: the one in its directory or in the binary. The server **checks** the set: each range is satisfied, each required peer is present, no cycle exists. The first failure stops the start or the operation with a list of each failure, not only the first.
+- **4g (npm source).** An operation can ask for a range of a package from npm (`ferrobase package install crm@^1.4`). The server **solves**: it finds versions of the asked packages and of their missing peers from npm that satisfy every range of the installed set. The solver is the crate `pubgrub`. The installed packages that the operation does not name keep their version. A solve that fails gives pubgrub's explanation as the error text (`no_solution`).
+- The solver never changes the version of a package of the base set (origin `app`). The app repository decides them.
+- The solver never picks a Rust package version: a Rust package has the one version that the binary has. When a missing peer is an available Rust package, the plan installs it.
+- **A peer that moves with the operation.** The check uses the new manifest of each package that the operation changes, never its old manifest, and the old manifest of each other package. So two packages whose ranges hold each other can move together.
+
+### 9.4 A binary upgrade
+
+- At start, before it opens the database, the new binary checks the installed set against its own version and its Rust packages: each `ferrobase` range and each range on a Rust package. A failure stops the start (`peer_conflict`) and names the package, the range and the version. The old process continues (zero-downtime restart, master section 10).
+- A Rust package of the new binary with a newer version runs its new migrations at start, as core does.
+- A Rust package that the installed set has and the new binary lacks (a feature turned off) stops the start (`package_unavailable`). The operator uninstalls it first with the old binary, or turns the feature on.
+
+## 10. Server code for each package
+
+### 10.1 The bundle
+
+- Each JS package with a server entry gives one entry to **one** Rolldown build of server code for the installed set. The output has one ES module for each package and shared chunks for npm modules that more than one package imports. The build is in the build output, under the build id, as in 3a.
+- A file of package A cannot import a file of package B, also through a relative path or a link (`server_cross_package_import`). Packages meet only through collections, registries and (in 2d) RPC.
+- The build gives each package its own instance of the module `ferrobase:server`. A resolve hook turns `ferrobase:server` in a file of package `crm` into the external `ferrobase:server/crm`. The Rust module loader makes one instance of the declarations for each package name, and each function of that instance carries the package. So the package of a registration, a primitive call or a log line comes from the module, never from text that JS gives.
+- The pool loads every package module into each runtime, in dependency order. A load of one package that fails refuses the whole generation, with the package in the error. A refused generation never serves (3a, section 7.2).
+- The call runtimes of part 3a load all package modules at each call. Section 24, risk 2 has the cost.
+
+### 10.2 The registration table
+
+- Each registration of the table of 3a (hooks, routes, jobs, cron, registries, listeners) has a `package` field. The table hash covers it.
+- Two registrations of one name in one package are refused as today. The same name in two packages is two registrations.
+- A job is enqueued by its short name and runs in its package. `_jobs` gets the column `package`, and the unique key of a waiting job is `(package, name, key)`. An enqueue from package A cannot name a job of package B.
+- A route of package `crm` answers at `/api/crm/<path>`. The router of `routes_http.rs` dispatches on the first segment and then matches the path in the routes of that package, with the matcher of 3b.
+
+### 10.3 Hooks on collections of other packages
+
+- A package can give hooks for its own collections, for core collections, and for the collections of its required and optional peers.
+- On one collection, the hooks of one kind run in **package order**: the owner of the collection first, then the other packages in dependency order, then name order. Inside one package they run in registration order, as today.
+- A `guard` or a `before` hook of a dependant can reject a write to the collection of its peer. This is the point of the hook. The rejection names the package in the log.
+
+### 10.4 Registries
+
+- The catalogue is the union of the core registries and the registries of the installed Rust packages. The binary makes it at each start and at each operation (3c, build note 1: the catalogue is a value that the binary gives).
+- A registry that a Rust package declares has a name that starts with `<package>.` (`mail.inbound`, `dav.calendars`). A core registry has no package part, as in 3c.
+- A JS package can give an entry to a core registry, and to a registry of a required or an optional peer. An entry to a registry of a package that it does not name is refused (`registry_not_a_peer`), also when that package is installed.
+- An entry to a registry of an optional peer that is not installed is dropped at load with the `info` line `registry_peer_absent`. Without this rule, a package with an optional integration could not load where the peer is absent.
+- **Cardinality.** `One` means at most one entry **for each package** (3c). With many packages, a `One` registry can have one entry from each package. A consumer that needs one entry in all needs a new cardinality, `OneInAll`, added when a consumer needs it.
+- A registry result carries the package of its entry, so a consumer can name the package in its log and its answer.
+
+### 10.5 Types for each package
+
+- `ferrobase types` writes `ferrobase-env.d.ts` and `ferrobase-fields.ts` in the `server/` directory of each package (they were in `<app>/server/`). The file of package A lists the schemas of A, of the core and of A's peers, and no others. So `tsc` refuses a reference to a collection that A cannot address.
+- A Rust package publishes its `schema.ts` in an npm package (`@ferrobase/<name>-schema`), so client code and dependants get its types. Section 12.3.
+
+## 11. Directory layouts
+
+### 11.1 The app repository **[hard]**
+
+```
+<app>/
+    package.json            # "ferrobase": { "packages": ["mail", "@acme/ferrobase-crm"] }
+    app/                    # the shell's own client routes (One file routes)
+    packages/
+        notes/
+            manifest.ts
+            schema.ts
+            migrations/0001_init.sql, 0002_tags.sql, 0002_tags.data.ts
+            server/index.ts, server/ferrobase-env.d.ts, server/ferrobase-fields.ts
+            seed.ts
+            routes/         # client routes, mounted at /notes/
+            settings/       # settings screens
+            help/<id>.md
+```
+
+- Each directory of `packages/` with a `manifest.ts` is a package of the base set, of source `local`. A directory with no `manifest.ts` is an error (`manifest_missing`): a package that has no manifest is a mistake, not a choice.
+- `ferrobase.packages` in `package.json` lists the other packages of the base set. An entry with `@` or `/` is an npm package that the developer installed into `node_modules` with the package manager of the app. A bare name is a Rust package of the binary.
+- `<app>/server/` is removed. Its code moves into the server entry of a package. The example app's `server/` moves to `example/packages/notes/server/`.
+
+### 11.2 The data directory
+
+```
+<data>/packages/
+    store/sha512/<aa>/<bb>/<hex>/    # one unpacked npm tarball, read-only (4g)
+    sources/<name>/<version>/        # a link to the store entry of an operator package
+    ops/<operation id>/              # the build output of an operation in progress
+```
+
+- The store is content-addressed by the SHA-512 of the tarball, in two levels of directories, as the blob store of 1e-2 is. **[hard]**
+- An entry is written to a temporary directory, checked, and renamed into place. A reader never sees a part.
+- A store entry that no lockfile row names is deleted by the trim of the store, at the end of each operation.
+
+## 12. Rust packages
+
+### 12.1 The model
+
+- A Rust package is a crate that the binary links. The crate depends on the library crates of the core (`ferrobase-data`, `ferrobase-js`, `ferrobase-config`) and on nothing of the binary crate.
+- Each Rust package is behind a cargo feature of the binary, `pkg-<name>`, on by default. A build with `--no-default-features` has no Rust package. So an operator who does not want a protocol in the binary turns it off.
+- The binary has one list of its Rust packages, in one file (`crates/ferrobase/src/rust_packages.rs`), each line under its feature. This is the one place that names a package, as the composition root. The core crates name no package (ruling 21).
+- A compiled-in Rust package is **available**. It is installed only when the base set names it, when a peer of an installed package needs it, or when an operator installs it. An instance that does not use mail has no mail tables.
+
+### 12.2 The trait
+
+```rust
+pub struct PackageDecl {
+    pub name: &'static str,
+    pub version: &'static str,                          // the crate version
+    pub description: &'static str,
+    pub peer_versions: &'static [(&'static str, &'static str)],  // only Rust packages
+    pub schema: Option<&'static str>,                   // compiled schema JSON, embedded
+    pub migrations: &'static [EmbeddedMigration],       // name and SQL text, embedded
+    pub private_tables: &'static [&'static str],        // each `_<name>_…`
+    pub registries: &'static [RegistryDecl],            // 3c; each `<name>.…`
+    pub config: &'static [KeyDecl],                     // `pkg.<name>.…`
+    pub secrets: &'static [KeyDecl],
+    pub required: &'static [&'static str],              // keys that make it active
+    pub listeners: &'static [ListenerDecl],             // names; the core binds them
+    pub top_level_paths: &'static [&'static str],       // such as `/.well-known/caldav`
+    pub capabilities: Capabilities,                     // for the operator's view (section 16.4)
+}
+
+pub trait RustPackage: Send + Sync + 'static {
+    fn decl(&self) -> &'static PackageDecl;
+    /// The routes below `/api/<name>/` and the declared top-level paths.
+    fn router(&self, cx: &PackageContext) -> axum::Router;
+    /// Starts the services of an active package. Gets the bound listener sockets.
+    fn start(&self, cx: PackageContext) -> BoxFuture<'static, Result<PackageHandle, PackageError>>;
+    /// A seed, deterministic (section 15). Optional.
+    fn seed(&self, cx: SeedContext) -> Option<BoxFuture<'static, Result<(), PackageError>>> { None }
+}
+```
+
+- `PackageContext` gives the database with the authority of the package (section 16.2), the pool (to call registries), the settings and secrets of the package, the TLS certificates (1e-8), a change stream of the package's own collections (the capture of 1a), the log span with `package`, and the file store.
+- `PackageHandle` stops the services. The binary stops them before a swap that changes the package and at the end of the process.
+- The trait is an interface of the Rust library, not a public format. It can change with a release of the binary.
+
+### 12.3 The schema of a Rust package
+
+- A Rust package keeps its `schema.ts` in its crate. A build step of the crate is not used: the compiled JSON is a checked-in file, and a test of the crate evaluates `schema.ts` with the schema bundle of part 1a and requires the same JSON. The binary embeds the JSON and the migration files with `include_str!`.
+- So the binary never runs QuickJS to know a Rust package's schema, and the client and the dependants get its types from the same `schema.ts`, published as `@ferrobase/<name>-schema`.
+- The collections of a Rust package are normal collections: they sync, they have rules, hooks of dependants can be on them, and dependants can reference them.
+
+### 12.4 Active and inactive
+
+- An installed Rust package is **active** when each key of its `required` has a value from some source. Else it is **inactive**.
+- An inactive package has its tables and its registries. So a JS package that depends on it loads and can read its collections. Its routes answer 503 with the code `package_inactive` and the list of missing keys. It binds no listener and starts no service.
+- The server decides at each start, and each `info` line `package_state` names the package, the state and the missing keys. A setting changes at a restart (1e-1), so the state changes at a restart. A secret set through the control socket does not start a package; the answer of `config secret set` says that a restart is necessary when the key is in a `required` list.
+- This is "off until configured": a cargo feature that is on by default, a package that is installed only when it is named, and services that start only when configured.
+
+### 12.5 Private tables
+
+- A Rust package can make tables that are not in its schema. Each name is `_<name>_<table>` and is in `private_tables`. The schema check of 1a ignores them; the runner refuses a private table that the list does not have.
+- Server code (JS) cannot read or write a private table, by records or by raw SQL. The authorizer of part 1c gets each private table of each installed Rust package, as it has the private auth tables. Rules cannot name them.
+- The Rust package reads and writes them through its `PackageContext`, which marks its statements with the scope of the package, as the auth scope of 1c does.
+
+### 12.6 Routes, top-level paths and listeners
+
+- The routes of a Rust package are under `/api/<name>/`, as for a JS package.
+- A Rust package can also declare top-level paths, such as `/.well-known/caldav`, `/.well-known/carddav` and `/dav/`. The binary refuses a start where two packages declare overlapping paths or a path overlaps a core path (`path_conflict`). A JS package cannot declare a top-level path.
+- A Rust package declares listener names (`mail.imap`, `mail.smtp`). The operator binds them with the key `listeners.bind` of part 3c (`mail.imap`, or `mail.imap=127.0.0.1:1143/plain`). The core binds the socket and gives it to the package at `start`, so the socket passing of the zero-downtime restart covers it. A JS listener of part 3c has the name `<package>.<name>` and the same bind key.
+
+### 12.7 Replacing a Rust package
+
+- An operator can turn a Rust package off: with its cargo feature, or by not installing it. Then an app can install a JS package that does the same work under another name.
+- A JS package cannot take the name of a Rust package of the binary (section 6.1). So a dependant that names `mail` gets the Rust package, never a stranger.
+- A virtual name that more than one package can supply is not in sub-project 4 (section 23, item 6).
+
+### 12.8 The first Rust packages
+
+These are the owner's decisions of 2026-12-14, recorded as given:
+
+- **`mail`** (SMTP receive and IMAP) and **`dav`** (WebDAV, CalDAV, CardDAV) are Rust packages with a generic interface. Each can be turned off or replaced.
+- Each declares registries (the app code that it calls, such as the handling of an inbound mail and the access to an address book), routes or listeners, its own tables and migrations, and hooks for app code. It has a cargo feature, on by default, and is off until configured. It owns its store schema.
+- The crate `ferrobase-mail` today holds the **outbound** mailer of part 1e-3, a core service. The owner named the inbound package `ferrobase-mail`. Section 23, item 3 has the name question.
+
+### 12.9 The test package
+
+- The feature `test-support` adds the Rust package `fbtest`: one collection, two migrations, one private table, one function registry `fbtest.echo`, one data registry, one setting, one required secret, one listener name, one top-level path and a seed. Tests of sub-parts 4b to 4d use it. It is never in a product build.
+
+## 13. Operations
+
+### 13.1 The kinds
+
+| Operation | Origin | What starts it |
+|---|---|---|
+| Base set change | `app` | A start of `serve` whose app directory gives another base set than `_packages` (a deploy). Also `SIGHUP` (3a) |
+| Install, upgrade, downgrade, uninstall | `operator` | `ferrobase package install|upgrade|downgrade|uninstall` through the control socket (section 17) |
+| Binary change | `rust` | A start of a binary whose Rust packages have other versions (section 9.4) |
+
+An operation can change many packages. A deploy that adds one package and upgrades another is one operation.
+
+### 13.2 The steps of an install or an upgrade
+
+1. **Plan.** Read the sources. Check or solve the versions (section 9.3). Check the manifests. List the migrations to run, the grants that are missing, the native modules that change, and the data that a downgrade or an uninstall removes. `--dry-run` stops here and prints the plan.
+2. **Fetch.** Put the files of each new version into the store (4g) or read them from the app (local).
+3. **Build.** Build the web bundle, the native bundles of the platforms that `serve --native` serves, and the server bundle, into `<data>/packages/ops/<id>/`. A build failure stops the operation.
+4. **Load.** Load the new server bundle into a **full new pool** against the new schema in memory: every write runtime and every shared thread loads it (3a). A refused bundle stops the operation.
+5. **Back up.** Make the database backup before a migration (1e-6).
+6. **Migrate and swap.** Take the writer. Writes of clients wait. In one transaction: run the migrations of each package in order (section 8.3), the data steps, the clean-up of uninstalled packages (section 13.4), and the writes of `_packages` and `_package_lock`. Check the shape of the tables against the new schema. Commit. Then, still with the writer, swap the generation: the schema, the pool, the static site and the catalogue, together. Release the writer.
+7. **Publish.** Release the native bundles to the OTA store (5c, `Store::release`). Close each client socket of the old generation with 4005 (section 13.6). Drain the old pool with the deadline of 30 s (master section 6), then drop it.
+
+### 13.3 Atomicity and rollback
+
+- A failure in steps 1 to 5 changes nothing that a client sees. The new pool and the build output are dropped.
+- A failure in step 6 before the commit rolls the transaction back. The old generation keeps serving, and the writer is released.
+- The swap in step 6 only replaces values that step 4 made ready. It does no I/O and runs no code of packages, so it cannot fail in a way that leaves half a swap. This replaces step 7 of the master spec, where a failed swap restores the backup (ruling 25).
+- A failure in step 7 (an OTA release) is logged as an error and the operation ends as `done_with_errors`. The server serves the new generation. The release can be done again with `ferrobase ota publish`.
+- The backup of step 5 is for the operator: a data loss that the plan showed, or a fault that a test did not catch. Its path is in the operation's record.
+- A crash during step 6 is a crash in a migration transaction: SQLite rolls it back at the next start. The next start sees the operation `running` in `_package_ops` and marks it `interrupted`. A base set change runs again at that start; an operator operation does not.
+- **The time of the hold.** Writes wait while the migrations run. The data step limit of 3b (`--migration-step-limit-ms`) bounds each step. The plan shows the count of rows of each table that a migration changes, so an operator sees a long hold before it happens.
+
+### 13.4 Uninstall
+
+1. The plan refuses when an installed package has the package as a required peer (`package_required_by`, with the names). An optional peer does not stop it.
+2. The plan lists each object that the package owns (section 8.1), with the count of rows of each table, and each row of the core that points to it.
+3. Steps 3 to 7 of section 13.2 run, with these writes in the transaction of step 6:
+   - drop each FTS table of the package (with `SearchEngine::names(table).drop`, 1d), then each trigger, each index and each table that the package owns;
+   - delete its rows of `_kv`, `_cron`, `_route_codes`, `_jobs` (each state), `_file_refs` (by collection; the files become unattached, and the file trim of 1e-2 frees them), `_tombstones` (by collection), `_migrations`, `_package_lock` and `_packages`;
+   - delete its secrets from `_secrets` (`pkg.<name>.*`).
+4. The data is gone after the commit. The backup of step 5 holds it.
+
+Uninstall does not run down steps (master section 7): a drop of the owned objects is more reliable. Because the owner of an object comes from its name, an uninstall works also when the files of the package are gone, for example a Rust package whose feature is off (with `ferrobase package uninstall <name> --files-gone`).
+
+A setting of the package in the configuration file stays. It becomes a warning (section 7.3).
+
+### 13.5 Downgrade
+
+- A downgrade installs an older version. The migration files of the older version must be a prefix of the applied files of the package: the same names and the same checksums (`downgrade_diverged` else).
+- The applied files after that prefix run down, newest first, from the down text in the ledger (section 8.4). Packages run in reverse dependency order.
+- A downgrade needs `--allow-data-loss` when a down drops a column or a table that holds rows. The plan lists them.
+- **A deploy of an older app, or an older binary.** At start, a package whose installed version is above the version of the base set (or of the binary) stops the start with `package_ahead`. `serve --allow-downgrade <name>` runs the downgrade as a base set change. This needs the down text of section 8.4, because the older files do not have the newer migrations.
+
+### 13.6 Clients of an old generation
+
+The master spec says that after an upgrade the server refuses an old client. Part 5c gave this to sub-project 4.
+
+- **Protocol version 7.** `hello` gets `schemaVersion` (the schema version that the client's bundle was built with) and `build` (the build id of a web bundle, or the update id of a native bundle). **[hard]**
+- At a swap, the server closes each socket with the new close code **4005** (`generation_changed`). The client does not reconnect with the old bundle: a web tab reloads, a native app runs the OTA `check()` of 5c and then reloads.
+- A `hello` whose `schemaVersion` differs from the current one is refused with 4005. A `hello` whose `build` names no current build of its platform is refused with 4005 only when the server has a release for that platform and fingerprint; else it gets the 426 path of 5c at its next OTA check.
+- `ferrobase dev` does not refuse: it has its own reload (5d, 5e).
+- A server-only change (no schema change, no client change) still gives a new build id. The clients reload one time. This is simple and safe: a client never runs against server code that it was not built with.
+
+### 13.7 The record of operations
+
+`_package_ops` holds one row for each operation: `id` (ULID), `kind`, `plan` (JSON), `state` (`planned`, `running`, `done`, `done_with_errors`, `failed`, `interrupted`), `error` (JSON: code, step, message), `backup` (the path), `started_at`, `ended_at`, `actor` (`cli`, a user id, or `start`). The log lines of an operation have its `operation` id, and the log database of 1e-4 keeps them. Sub-project 7 serves both. One operation runs at a time; another gets `operation_running`.
+
+## 14. Client code for each package
+
+### 14.1 Routes
+
+- The build makes the route tree from the shell's `app/` directory and from the `client.routes` directory of each package, mounted at `/<package>/`. The rules of One's file routes (5a) apply in each directory.
+- A route of the shell under `app/<name>/` where `<name>` is a package name is a build error (`route_conflict_package`). So a package mount never hides a route of the shell.
+- A route file of a package can import files of its package, `@ferrobase/client`, npm modules and the published schema of its peers. It cannot import a file of another package (`client_cross_package_import`).
+
+### 14.2 The package registry of the client
+
+- The build gives the virtual module `ferrobase:packages`. It exports the list of installed packages that have client parts: name, version, `nav`, `settings` (each component as a lazy import), and help topics (the front matter, and the text as a lazy import).
+- The client shell reads it to make the navigation, the settings screens and the help hub. The shell of Ferrobase does not name a package.
+
+### 14.3 Native modules
+
+- `nativeModules` lists the npm names of the native modules that the package's client code needs. Each must be a dependency of the app's `package.json` (the store binary links them), else the build fails (`native_module_missing`).
+- The native build writes the list of the binary's native modules into `native.json` (it is an input of the fingerprint already).
+- The plan of an operator operation compares the native modules of the new set with the list of the current release. A new module is refused (`native_modules_changed`) unless the operator gives `--new-store-binary`. Then each phone with the old binary gets "update the app" (426, 5c).
+- An operation changes the bundle id and the update id of each platform. The OTA release of step 7 makes the new bundle the one that the server names.
+
+## 15. Seed data
+
+### 15.1 The seed entry
+
+```ts
+import { defineSeed } from '@ferrobase/client/seed'
+
+export default defineSeed(async (ctx) => {
+    const ann = await ctx.users.create({ email: 'ann@example.test', role: 'admin', password: 'seed-password' })
+    await ctx.db.insert('notes/notes', { id: ctx.newId(), owner: ann.id, title: 'First' })
+})
+```
+
+- `ctx.db` is the record API with full authority. Hooks and validation apply (master section 7).
+- `ctx.users.create` makes a user through the auth crate (a system write of 1c). `ctx.users.get(email)` reads a user that another seed made.
+- `ctx.newId()`, `Date`, `Math.random` and `crypto.getRandomValues` are fixed (section 15.3). `fetch` and the timers throw (`unavailable_here`). `ctx.files.put(name, bytes)` stores a file.
+- `ctx.mode` is `dev` or `test`. A seed can make more data for `dev`.
+
+### 15.2 The order
+
+- Core first (no seed today). Then each package in dependency order, then name order, as the migrations. A Rust package's `seed` runs at its place in the order.
+- Each seed runs in its own transaction. A seed that throws stops the seeding, and the database is deleted. A half-seeded database is never kept.
+
+### 15.3 Determinism
+
+- **The clock.** The seed clock starts at `2026-01-01T00:00:00.000Z` and moves 1 ms at each read. A test that needs another time sets the server clock with the control endpoint of the test server (sub-project 8).
+- **The random source.** A ChaCha20 generator for each package, seeded with the SHA-256 of `ferrobase-seed/1/<package>`. `newId()` uses the seed clock and this source, so the ids of one seed are the same at each run.
+- **The writer.** The seeds run on one write runtime, one at a time, so the commit order and the sequence numbers are the same at each run.
+- `after` hooks and jobs that seeds enqueue run to the end before the snapshot is taken, in the order of the job table. A job that fails stops the seeding.
+- A test of each sub-part checks that two runs give byte-equal row dumps.
+
+### 15.4 The snapshot
+
+- The key is the SHA-256 of: the binary version; the ledger (package, name, checksum of each migration, in order); the hash of the whole server bundle (seeds set off hooks and jobs, so their code is an input too); the version of each Rust package; and `ctx.mode`.
+- After the seeds, the server makes a copy with the SQLite backup API (1e-6) and copies the file blobs. The snapshot is `<cache>/seed/<key>/` with `db` and `files/`. `<cache>` is `<app>/.ferrobase/cache` for `dev` and the test server, and it is in the app's `.gitignore` (the scaffold of sub-project 7 writes it).
+- `ferrobase dev --seed` and each start of the test server copy the snapshot to the data directory. A missing snapshot is made first. Snapshots of other keys are kept up to 5, then the oldest is deleted.
+- A copy has a new database id, as each restore of 1e-6 does.
+
+### 15.5 The commands
+
+- `ferrobase seed --data <dir> --app <dir>` seeds a data directory. It refuses a database that has a row in any package table or more than zero users (`database_not_empty`).
+- On a data directory that is not a dev directory (no `dev` mark in `_meta`), `seed` also needs `--production-seed`. A seed then runs with `ctx.mode` `dev` and a warning line.
+- `ferrobase dev --seed` restores the snapshot at the start of the dev session, also when the dev database has data: dev data is not precious, and the flag says so.
+
+## 16. Security
+
+### 16.1 The trust model
+
+Part 3a says that package code is trusted with the data and bounded in resources. Sub-project 4 does not change this: an operator who installs a package trusts it. What sub-project 4 adds is a set of **boundaries that stop mistakes** and a **consent step** for what a package from outside asks for. They are not a sandbox against hostile code. The docs say so in one sentence on the install page.
+
+### 16.2 Boundaries between packages
+
+| Boundary | Where it is checked |
+|---|---|
+| A package addresses only its own collections, the core collections and those of its peers | `Schema::from_compiled` (relations, `exists`), the registration of hooks, the record API of server code (`collection_not_a_peer`), and the SQLite authorizer for raw SQL (each table that a statement reads or writes) |
+| A package cannot change a table of another package or of the core | The migration runner (section 8.1) and the authorizer (no DDL outside a migration, 3a) |
+| A package reads only its own KV, codes, cron, jobs, settings and secrets | The primitives take the package from the module instance (section 10.1) |
+| Server code cannot read a private table of a Rust package or the tables `_packages`, `_package_ops`, `_package_lock` | The authorizer |
+| A route of package A cannot answer at a path of package B | The router dispatches by the first segment |
+| A JS package cannot declare a top-level path, a registry or a private table | The validator of the manifest and the catalogue |
+
+- The authorizer of raw SQL knows the package of each statement, because the side request carries the package of its module. A raw statement of package A that names a table of a package that is not its peer fails with `sql_not_a_peer`.
+- Client access is unchanged: the rules of each collection decide, as in 1b.
+
+### 16.3 Capabilities and grants (4f)
+
+A package asks for a capability in its manifest. The operator grants it. A capability that is not granted does not work.
+
+| Capability | Form | What it permits | Without it |
+|---|---|---|---|
+| `fetch` | A list of host patterns: `api.example.com`, `*.example.com`, or `*` | `fetch` to those hosts, inside the egress rules of 3b | `fetch` throws `capability_missing` |
+| `sql` | `true` | `sql` (raw SQL with full authority) | `sql` throws `capability_missing`. The record API still works |
+| `listen` | A list of listener names | `listeners.define` of those names | The bundle is refused at load |
+
+- **The base set is granted by the app.** A package of origin `app` gets each capability that its manifest asks for: the app's developer wrote or chose it. A Rust package of the binary is the same.
+- **An operator package needs a grant.** The plan lists each capability that is not granted. The operation refuses (`grant_missing`) unless the command gives `--grant <package>:<capability>` for each, or `--grant-all`. The grants are stored in `_packages.grants`.
+- An upgrade that asks for a new capability, or a wider host list, needs a new grant. A narrower list needs none.
+- `ferrobase package grants <name>` lists them; `revoke` removes one, and the next swap applies it.
+
+### 16.4 Secrets and settings
+
+- A secret of a package is a secret key of 1e-1: sealed in `_secrets`, never in the configuration file, never in a log. Server code reads only the secrets of its own package (section 7.3).
+- The capabilities of a Rust package are shown in the plan and in `package list`, for the operator's knowledge. They need no grant: the binary is trusted.
+
+### 16.5 The npm source (4g)
+
+- A tarball is checked against the `integrity` value of the registry metadata (`sha512` only; a package that has only `sha1` is refused) and, after the first install, against the lockfile.
+- The server runs no install script and no code of a package on the host (part 5a, 3a section 5.3). A native addon in a server dependency is refused (3a).
+- A tarball entry with an absolute path, a `..` segment, a link that points out of the entry, or a device file is refused (`tarball_entry`). The unpacked size has a limit (`packages.maxUnpackedMb`, 256 by default).
+- A private registry uses a token, which is the secret key `packages.npmToken`.
+
+## 17. Commands and the admin surface
+
+### 17.1 Now (sub-project 4)
+
+Each command is never interactive and has `--json`. Each command that changes state has `--dry-run`. With a server running, a command goes through the control socket of 1c; else it works directly on the data directory.
+
+| Command | Sub-part |
+|---|---|
+| `ferrobase package list` | 4a: name, kind, origin, version, source, state (active or inactive), grants |
+| `ferrobase package check` (also part of `ferrobase check`) | 4a: the manifests and the range check of the base set |
+| `ferrobase package install <spec>…` | 4c (local path, Rust name), 4g (npm `name@range`) |
+| `ferrobase package upgrade <name>[@range]…` | 4c, 4g |
+| `ferrobase package downgrade <name>@<version>` | 4c |
+| `ferrobase package uninstall <name>… [--files-gone]` | 4c |
+| `ferrobase package ops [<id>]` | 4c: the record of operations |
+| `ferrobase package grants <name>`, `ferrobase package revoke <name>:<capability>` | 4f |
+| `ferrobase seed` | 4d |
+| `ferrobase migrate status` | 4a: also shows the package order |
+
+The control-socket operations have the same names (`package.list`, `package.install`, …). A long operation returns its id at once; `package.ops` gives its state.
+
+### 17.2 Later (sub-project 7)
+
+The REST routes, the OpenAPI document and MCP for the same operations; the introspection endpoint (packages, their registrations, registries, routes); `ferrobase new package`. Sub-project 7 maps each control-socket operation to a route, so sub-project 4 keeps the request and answer shapes JSON and stable.
+
+## 18. Dev mode and the test server
+
+- `ferrobase dev` loads the base set from the app directory. Each package of `packages/` is watched with the classes of 5d: a change of `manifest.ts` or of `package.json` at `ferrobase.packages` is a change of the base set (a full build and a backend restart); `packages/<p>/server/` is the class Server; `packages/<p>/routes/` is the class Routes; `packages/<p>/migrations/` is a backend restart that runs the pending migrations.
+- `dev` runs no operation through the control socket. A base set change in dev applies at the backend restart, with no backup and no 4005 close (dev has its own reload).
+- `dev` refuses `package install` from npm: in dev, the developer adds a package with the app's package manager and `ferrobase.packages`.
+- A Rust package in dev is active only when its required keys are set by flags or env, as in production.
+- `ferrobase test-server` (sub-project 8) restores the seed snapshot of `ctx.mode` `test` (section 15.4).
+- `serve --prebuilt` serves a build of the base set. An operator operation needs the app source and the store, so `serve --prebuilt` refuses it (`needs_app_source`).
+
+## 19. Testing strategy
+
+Each test is deterministic: no real network, no clock reads for decisions, waits on events and not on times (as the tests of 3a and 3c).
+
+- **Names and manifests.** Unit tests of the name rules, the reserved list (the test that lists the core tables and routes), and each validation error of section 5.3 with a fixture manifest.
+- **Order.** Property tests (with `proptest`, in the workspace) of the dependency order: for random graphs with no cycle, each package comes after its peers, and equal inputs give equal orders; a cycle gives `dependency_cycle` with its members.
+- **Schema across packages.** A relation and an `exists` to a peer pass; to a non-peer and to an optional peer fail. A subscription whose rule reads a peer's table gets a recompute when that table changes.
+- **Boundaries.** For each row of section 16.2, a test that the allowed path works and the refused path fails with its code. The raw SQL tests use the authorizer, as 1c's guard tests do.
+- **Server code.** Two packages that register the same job name, the same route path and the same KV key do not meet. A `One` registry with an entry from each of two packages loads. A hook of a dependant on a peer's collection runs after the owner's hook.
+- **Operations with faults.** The `test-support` feature has a fault seam (`OpFault`) at each step of section 13.2. For each step, a test makes that step fail and checks that the database bytes of the package tables, `_packages`, the served web files and the pool generation are those of before. A test holds a client write during step 6 and checks that it commits after the swap, against the new schema.
+- **Swap and clients.** A connected client gets 4005 at a swap; a `hello` with the old schema version gets 4005; a client with the new one gets `ready`.
+- **Downgrade and uninstall.** A downgrade from the down text with the files gone; `downgrade_diverged`; `irreversible_migration`; an uninstall removes each owned object and each core row of section 13.4, and `PRAGMA foreign_key_check` passes after it.
+- **Rust packages.** With `fbtest`: inactive without its secret (routes 503, no listener), active with it; its private table is refused to JS; its registry `fbtest.echo` gets an entry from a JS package that names it, and refuses one from a package that does not; a binary without the feature and with `fbtest` installed stops with `package_unavailable`.
+- **Seeds.** Two seed runs give byte-equal row dumps; the snapshot key changes when a migration, a seed module or the mode changes, and does not change for another file; a seed that throws leaves no database.
+- **npm.** An in-process registry (axum in `test-support`) serves fixture metadata and tarballs that the test makes with fixed times and modes. Tests of the integrity check, a wrong integrity, the tarball entry checks, the lockfile, the store trim, and the solver with a fixture index (`no_solution` text included).
+- **The example app.** The master spec's end-to-end test (section 11): the example app with two packages (`notes` and a second one that depends on it) is installed, upgraded, downgraded and uninstalled on a running server, with a web client connected, and the OTA release is checked by the Rust tests of 5c.
+
+## 20. What changes in the built code
+
+These places assume the one package `app` or one server directory today. Each changes in sub-part 4a unless this list says another sub-part.
+
+| Place | Today | After |
+|---|---|---|
+| `crates/ferrobase-js/src/primitives.rs` (`APP_PACKAGE`), `cron.rs`, `trace.rs` (`PACKAGE`) | The constant `"app"` for KV, codes, tokens, cron and the log field | The package of the module instance (section 10.1) |
+| `crates/ferrobase-js/src/table.rs` | Registrations with no package | Each registration has `package`; the table hash covers it |
+| `crates/ferrobase-js/src/routes.rs`, `crates/ferrobase/src/routes_http.rs` (`PREFIX = "/api/app"`) | One prefix | `/api/<package>/`, dispatch by package |
+| `crates/ferrobase-build/src/server_module.rs` (`app.join("server")`, `server/index.ts`, `FIELDS_MODULE`) | One entry, `<app>/server/index.ts` | One entry for each package, a resolve hook for `ferrobase:server/<package>`, the cross-package import error. `package_of_source` names an npm package in an error; its default text `app` becomes the package name |
+| `crates/ferrobase/src/types_command.rs` (`ENV_FILE`, `FIELDS_FILE`) | `<app>/server/…` | `packages/<p>/server/…`, schemas of the package and its peers only |
+| `crates/ferrobase/src/app.rs` (`packages`) | Each directory of `packages/` is a package, by its name | Packages with a `manifest.ts`, plus `ferrobase.packages`, plus Rust packages |
+| `crates/ferrobase-migrate/src/run.rs` | Core, then packages in name order; a package cannot change a core table | Dependency order; a package cannot change another package's table; the down text in the ledger (4c) |
+| `crates/ferrobase-data/src/schema.rs` (relation and `exists` of another package refused) | Refused for each other package | Allowed for required peers |
+| `crates/ferrobase-data/src/names.rs` (`PackageName::parse`) | `^[a-z][a-z0-9]*$`, not `core` | Up to 32 characters, and the reserved list |
+| `crates/ferrobase-data/src/jobs.rs` (`_jobs`) | No package | The column `package`, the key `(package, name, key)` |
+| `_packages` (spec 6.2) | — | A table of the data core made at open (plan 4a-1, ruling 18) |
+| `crates/ferrobase/src/reload.rs` | `SIGHUP` refuses a schema change (`schema_changed`) | `SIGHUP` runs a base set change as an operation (4c) |
+| The catalogue (`PoolSettings::registries`, 3c-1) | `Catalogue::empty()` | Core registries and the registries of the installed Rust packages (4b) |
+| `crates/ferrobase/src/dev/classify.rs` | The class Server is `server/` | `packages/<p>/server/`, and the manifest class (4e) |
+| `crates/ferrobase-sync` (`hello`) | Protocol 6 | Protocol 7, `schemaVersion`, `build`, close 4005 (4c) |
+| `crates/ferrobase-build` (route tree, 5a) | `app/` only | Package mounts and `ferrobase:packages` (4e) |
+| `example/server/` | The server code of package `app` | `example/packages/notes/server/` |
+| Tests that use `PackageName::parse("app")` (about 20 places in `ferrobase-data` and `ferrobase-sync`) | A schema of the package `app` | The name `notes`, because `app` is reserved |
+
+## 21. Sequence of a typical install
+
+A typical install of a package `crm` from npm on a running server, with `mail` (Rust) as its peer:
+
+1. `ferrobase package install @acme/ferrobase-crm@^1.4 --grant crm:fetch --json`
+2. The plan: crm 1.4.2 from npm, `mail` 1.2.0 (available) to install, migrations `mail/0001` to `0003` and `crm/0001` to `0004`, grants `crm:fetch` given, no native module change, no data loss.
+3. Fetch, build, load, back up (each logged with the operation id).
+4. One transaction: mail's migrations, then crm's; the `_packages` and `_package_lock` rows. Swap.
+5. 4005 to each client. OTA release. `mail` is inactive until `pkg.mail.*` required keys are set and the server restarts.
+
+## 22. Rulings
+
+Format: `Ruling: <what> — <why> — <cost if wrong>`. **[hard]** marks a ruling that is hard to reverse.
+
+1. Ruling: sub-project 4 is eight sub-parts (4a to 4h) in the order of section 4, each with its own plan — each ships alone; 4a unblocks the rest; 4f comes before code from strangers (4g) — a different order costs only the order of the plans.
+2. Ruling: the manifest is a TypeScript default export evaluated in the pure context, with a stored compiled JSON form (`formatVersion: 1`) **[hard]** — the master spec says TypeScript; the pure context of 1a is already built; the server uses only checked JSON — a manifest that needs a computed value cannot have one.
+3. Ruling: a Rust package gives a `PackageDecl` constant that becomes the same compiled manifest — one validator and one stored form for both kinds — a field that only one kind has needs care in the validator.
+4. Ruling: an unknown manifest field is an error — a typo must not turn a feature off in silence — an older binary refuses a manifest with a newer field; the `ferrobase` range covers this.
+5. Ruling: the package name is `^[a-z][a-z0-9]{0,31}$` with a reserved list made from the core's tables and routes, checked by a test **[hard]** — the name is in table names, routes, keys and env names; no `_` keeps the table prefix clear — a package with a `-` or a long name must take another name.
+6. Ruling: the identity is the manifest `name`, not the npm name; JS and Rust packages share one namespace, and a JS package cannot take the name of any Rust package of the binary **[hard]** — one name in each place; a dependant that names `mail` always gets the Rust package — a JS package can lose a name to a later Rust package of a later binary.
+7. Ruling: `_packages` is the record of the installed set, a core table that server code cannot read **[hard]** — the master spec needs a record of each package for uninstall and for the start check — a stored format.
+8. Ruling: the owner of a SQLite object comes from its name (`<package>_`, `_<package>_`); no list of objects is stored — the name rule already holds since 1a; an uninstall works with the files gone — a package cannot own an object of another name.
+9. Ruling: relations and `exists` may cross to required peers only; optional peers only in server code — the table must exist on each instance of the dependant — an optional integration that needs a foreign key must make the peer required.
+10. Ruling: migrations run in dependency order, then name order; downs in reverse — a foreign key to a peer's table needs that table first — none known.
+11. Ruling: each collection of a package is visible to the packages that name it as a peer; no private collections in sub-project 4 — simple, and dependants already accept the coupling of a version range — a package cannot hide an internal collection from its dependants until an `internal` flag exists.
+12. Ruling: `_migrations` stores the down text and the down data step of each applied file **[hard]** — a deploy of an older app or an older binary can then go down; the master spec's downgrade needs the files of the newer version — a larger ledger; a stored format.
+13. Ruling: one list, `peerVersions`, with `optionalPeers`; no second list of dependencies with no version **[hard]** — each dependency changes order and access, so it must have a version — a soft hint with no version is not possible.
+14. Ruling: versions are SemVer 2.0 with no build metadata; ranges have npm's syntax and npm's pre-release rule, through `nodejs-semver` **[hard]** — packages come from npm, and developers know that syntax — the rules of a range are a public semantics.
+15. Ruling: settings and secrets of a package are `pkg.<package>.<key>` (env `FERROBASE_PKG_<PACKAGE>_<KEY>`); `app.*` of 1e-1 is released **[hard]** — one form for both kinds; core sections such as `mail` stay apart from a package named `mail` — operators write these names in files and env.
+16. Ruling: one Rolldown build of server code for the set, one module for each package, shared chunks for npm modules, and `ferrobase:server/<package>` by a resolve hook — the package of each call comes from the module, never from JS text; shared npm code is loaded once — a bug in the resolve hook would give a call the wrong package; tests cover each primitive.
+17. Ruling: a package file cannot import a file of another package, on the server and on the client — packages meet through collections, registries and RPC; an import would make a peer a build dependency — a shared helper must go in an npm module.
+18. Ruling: hooks of one kind on one collection run in package order: owner first, then dependency order, then name order — deterministic and predictable — a dependant cannot run before the owner.
+19. Ruling: only Rust declares registries in sub-project 4; a Rust package's registry names start with `<package>.` — 3c ruling 3; a typo is a load error — JS packages cannot make extension points for each other yet.
+20. Ruling: `One` stays "one entry for each package" — 3c defined it so — a consumer that needs one in all needs a new cardinality.
+21. Ruling: the binary has one file that lists the Rust packages, each behind the cargo feature `pkg-<name>`, on by default; the core crates name no package — the master rule "the core never names a package"; the binary is the composition root — a new Rust package needs one line there.
+22. Ruling: a Rust package is installed only when it is named (base set, a peer, or an operator), and is active only when its required keys are set **[hard]** — an instance that does not use mail has no mail tables and no open port — an app must name `mail` to get it.
+23. Ruling: a Rust package keeps a checked-in compiled schema JSON and embedded SQL migrations; a test proves that the JSON equals its `schema.ts`; the `schema.ts` is published for types — the binary does not run QuickJS for its own packages; clients get the same types — a developer must update the JSON with the schema (the test fails when not).
+24. Ruling: private tables `_<package>_*` only for Rust packages, closed to JS — a protocol needs state that no client and no app code must see (sync tokens, raw blobs) — a JS package with the same need uses a collection with a deny-all read rule.
+25. Ruling: the new pool is fully loaded before the migration; the migrations and the swap run under one hold of the writer; the swap does no I/O — the swap then cannot fail halfway, so no restore of a backup on a live server is needed (1e-6 has no live restore) — memory for two pools during an operation; writes wait while the migrations run.
+26. Ruling: an operation is one plan, one transaction and one swap, also for many packages — a deploy that changes two packages is one change for clients — a large operation holds the writer longer.
+27. Ruling: uninstall drops the data (master spec), with a backup and a plan that lists rows — the master spec; a kept table would block a reinstall of another version — an operator who wanted the data back restores the backup.
+28. Ruling: protocol 7: `hello.schemaVersion`, `hello.build`, the close code 4005; each swap closes each socket **[hard]** — the master spec refuses old clients; 5c gave this to sub-project 4 — each operation reloads each client one time, also for a server-only change.
+29. Ruling: an operator operation that adds a native module is refused unless `--new-store-binary` — a phone cannot load a bundle that needs a module that it lacks — an operator who wants the module must ask for it.
+30. Ruling: the seed clock starts at `2026-01-01T00:00:00Z` and moves 1 ms at each read; the random source is ChaCha20 for each package from a fixed label **[hard]** — the same ids and data at each run, so tests can name them — seeded dates are old in a demo; tests that compare times must set the server clock.
+31. Ruling: the seed snapshot key covers the binary version, the ledger, the whole server bundle, the Rust package versions and the mode; snapshots live in `<app>/.ferrobase/cache/seed/` — seeds set off hooks and jobs, so all server code is an input; client code is not — each change of server code makes a new seed (a few seconds in dev).
+32. Ruling: capabilities are `fetch`, `sql` and `listen`; the base set and Rust packages are granted by the app; an operator package needs `--grant` **[hard]** — consent for code from strangers, with no friction for the app's own code — these are guards against surprise, not a sandbox, and the docs must say so.
+33. Ruling: sources in sub-project 4 are local directories, the binary (Rust) and npm; git is a sub-part planned only on need; no Ferrobase registry — the master spec names three sources; npm covers the publish path — an app that needs git waits for 4h.
+34. Ruling: the store is content-addressed by SHA-512 of the tarball, in `<data>/packages/store/`, and the lockfile is the table `_package_lock` **[hard]** — the integrity value of npm is SHA-512; the database is in each backup — a stored layout and format.
+35. Ruling: a binary downgrade or a deploy of an older app that meets a newer applied migration stops the start (`package_ahead`) unless `--allow-downgrade <name>` — a silent down can lose data — one more flag in a rollback.
+36. Ruling: `serve --prebuilt` refuses operator operations — an operation needs the source and the store to build — an instance that serves a prebuilt build cannot install at run time.
+37. Ruling: `_jobs` gets the column `package`, with no migration of old rows — the server is not live; no data exists to move — none.
+
+## 23. For the owner
+
+Each item is decided as the ruling says. The owner can veto. **[hard]** marks the items that are hard to reverse.
+
+1. **[hard]** The manifest format and its field names (rulings 2, 4, 13): `peerVersions` with `optionalPeers` as the one dependency list, and the key `ferrobase` required for each JS package. Recommendation: accept. It keeps the master spec's name and npm's meaning.
+2. **[hard]** The name rule and the namespaces (rulings 5, 6, 15): 32 characters, no `_`, the reserved list; `pkg.<package>.<key>` for settings and secrets, and the release of `app.*`. Recommendation: accept.
+3. The crate name of the inbound mail package. The crate `ferrobase-mail` already holds the outbound mailer of 1e-3, a core service (the config section `mail`, the `mail` primitive of server code). Decided by the owner 2026-12-14: the new crate is `ferrobase-pkg-mail` (package name `mail`) and the DAV crate is `ferrobase-pkg-dav` (package name `dav`). The outbound mailer keeps the crate `ferrobase-mail`; it is not renamed.
+4. **[hard]** Rust packages are installed only when named, and active only when configured (ruling 22). The other reading of "off until configured" installs each compiled-in Rust package on each instance, with its tables, and only starts its services when configured. Recommendation: install only when named. An instance with no use for mail then has no mail tables.
+5. **[hard]** Uninstall drops the data (ruling 27). An option `--keep-data`, which keeps the tables under the record of a detached package, is an addition. Recommendation: accept the master spec now, and add `--keep-data` only when an operator asks.
+6. A virtual capability (`provides: ['mail']`) so that a JS package can replace a Rust package for its dependants. Recommendation: not now. Replacement in sub-project 4 is "turn off the Rust package and install a package of another name" (section 12.7).
+7. Registries that a JS package declares for other JS packages (3c ruling 3 left this to sub-project 4). Recommendation: not now. Add them with a declaration in the manifest when two JS packages need one.
+8. **[hard]** Protocol 7 and 4005 at each swap (ruling 28): each operation reloads each client one time. Recommendation: accept. A finer rule (reload only on a schema or client change) can come later with no new protocol version, because the server alone decides when it sends 4005.
+9. **[hard]** The down text in `_migrations` (ruling 12). Recommendation: accept. Without it, a rollback of a deploy needs the newer files.
+10. **[hard]** The capability list and the grant model (ruling 32). Recommendation: accept, with the plain statement in the docs that a grant is consent, not a sandbox.
+11. **[hard]** The seed clock epoch and the random labels (ruling 30). Recommendation: accept. Dates near today for a demo can come later as a `dev`-mode option; the test seed stays fixed.
+12. **[hard]** The store layout and the lockfile table (ruling 34). Recommendation: accept.
+13. The cost of loading every package module in each call runtime (section 24, risk 2). Recommendation: accept for now and measure in 4a with the example app and a fixture of 8 packages. If a call costs more than 20 ms, the plan of 4a loads only the packages that the call can reach.
+
+## 24. Open risks
+
+1. **The hold of the writer during migrations.** A large data step holds every write of every client. The limit of 3b bounds it, and the plan shows row counts. A migration that must run longer has no path yet (no online migration).
+2. **The load cost of call runtimes.** Part 3c measured 2 ms to 18 ms for one runtime and one load on the Linux machine. Each package module adds to this. Eight packages can make each `after` hook, job and listener frame slower. Section 23, item 13 has the test and the fallback.
+3. **Two pools in memory during an operation.** With the defaults of 3a this doubles the runtime memory for the time of an operation. A small server can run out of memory. The plan of 4c checks the free memory against the pool limits before step 4 and refuses with `not_enough_memory`.
+4. **A build on the server.** An operator operation builds web and native bundles on the server (the master spec's step 3). The Hermes step takes seconds and memory. One build at a time, at low priority (master section 8), but a small server can be slow.
+5. **The npm resolver in Rust (4g).** The resolve of a package's own npm dependencies in Rust, with peers and the framework pins, is a large piece of work. pnpm's rules have many edge cases. The plan of 4g must name the subset (no workspaces, no aliases, no `overrides` from packages) and test it on real packages.
+6. **Rust packages and the binary's release cycle.** A fix of the mail package needs a new binary. A JS package that pins `mail` too tightly blocks a binary upgrade (`peer_conflict`).
+7. **Hooks across packages.** A dependant's `before` hook on a peer's collection can make the peer's own writes fail. The log names the package, but a peer author cannot test against all dependants.
+8. **The native module check needs `native.json` of the release.** An instance that serves no native platform has no list, so the check is skipped and a later `--native` start can find a missing module.
+9. **The 3c-1 registries are not on `main` yet.** Sub-part 4a and 4b wait for its merge.
+
+## 25. Crates
+
+| Crate | Version | Sub-part | Note |
+|---|---|---|---|
+| `nodejs-semver` | 8.0.1 | 4a | Versions and ranges with npm's rules. `semver` 1.0.28 (in the lock) has Cargo's range rules, which differ from npm's |
+| `pubgrub` | 0.4.0 | 4g | The solver; its error explanation is the text of `no_solution` |
+| `flate2` | 1.1.11 | 4g | In the lock already. Tarballs are gzip |
+| `tar` | 0.4.47 | 4g | Read only, with the entry checks of section 16.5 |
+| `reqwest` | 0.13.5 | 4g | In the workspace. npm metadata and tarballs |
+| `sha2` | 0.11.3 | 4g | In the workspace. SHA-512 of the integrity value |
+| `rand_chacha` | the workspace's | 4d | The seed random source |
+| `gix` | 0.91.0 | 4h | Only when 4h is planned |
+
+Versions were read from crates.io on 2026-12-14 (`pubgrub`, `nodejs-semver`, `tar`, `gix`) and from `Cargo.lock` (the others). Each plan checks them again.
+
+### Crates that change
+
+| Crate | Sub-parts |
+|---|---|
+| `ferrobase-data` | 4a (names, schema across packages, `_jobs.package`, the authorizer by package), 4b (private tables of Rust packages), 4c (uninstall clean-up) |
+| `ferrobase-migrate` | 4a (order, foreign tables), 4c (down text, downgrade) |
+| `ferrobase-js` | 4a (module instance for each package, registrations, primitives), 4b (catalogue, `config.get`, `secrets.get`), 4d (seed context), 4f (capability checks) |
+| `ferrobase-build` | 4a (server entries, resolve hook), 4e (route mounts, `ferrobase:packages`, native module list) |
+| `ferrobase-config` | 4b (keys of packages) |
+| `ferrobase-auth` | 4b (secrets of packages; the authorizer's private tables) |
+| `ferrobase-sync` | 4c (protocol 7, 4005) |
+| `ferrobase` | each sub-part: the app loader, the operation runner, the commands, `rust_packages.rs` |
+| A new crate `ferrobase-packages` | 4a to 4g: the manifest validator, `PackageDecl`, `RustPackage`, the order, the check and the solver, the plan, the store, the npm client. It depends on `ferrobase-data` and `ferrobase-migrate`, and the binary and each Rust package depend on it |
+| `client` (`@ferrobase/client`) | 4a (`/manifest`), 4d (`/seed`), 4c (protocol 7, 4005), 4e (`ferrobase:packages` types) |
+
+## 26. Changes made during the build
+
+Sub-part 4a-1 (the model and the data layer) made these decisions. Where one differs from the text above, this section decides.
+
+**Names and versions**
+
+- The reserved list also holds `new` (the name of the temporary tables of a migration), `secrets`, `package` and `packages`, the first segments of the core paths below `/api/`, and the first word of each core table whose name starts with `_`. `app` stays reserved while the route `/api/app` exists; 4a-2 decides when it is free.
+- A range that accepts each version is accepted only as `*`. `>=0` and `>=0.0.0` are refused (write `*`). A range with a space or a control character around it, a dangling `||`, a non-ASCII character, `x-x`, `*-*`, `x.1` or `<x` is refused (`manifest_range`).
+- A range of npm does not match a pre-release version, so `*` does not match a pre-release binary. The binary is `0.0.1`; a pre-release binary needs a decision of the owner.
+
+**Manifest**
+
+- One resolver reads the files of `manifest.ts` and of `schema.ts`. It makes each path canonical and refuses a file outside the package directory. `packages/<name>` can itself be a link to a directory anywhere (for example a sibling repository); each file must stay inside that directory.
+- `@ferrobase/client/manifest` is part of the binary. The server never reads it from `node_modules`, and a bare import of another name is refused (`manifest_import`).
+- The schema builder is resolved from `node_modules` of the app root, which is code that the operator trusts, never from a package.
+- A type error of the manifest names its field. A map is read in name order. A message is cut at 120 characters.
+- The codes `manifest_peers`, `manifest_key`, `manifest_capability`, `manifest_client`, `manifest_description`, `manifest_native_module` and `manifest_bundle_failed` are public codes.
+- A package directory whose name starts with `.` is skipped. A dangling link is reported with a fixed code. Failures are listed in name order. A name in `ferrobase.packages` stops the load (`package_source_later`).
+
+**Migrations**
+
+- The runner works in dependency order, with core first. `migrate generate` and `migrate check` validate a package against all packages of the app.
+- A migration of a package changes only objects with its own `<package>_` prefix. The check of the owner ignores the case of the name and removes a schema prefix. A migration touches no table whose name starts with `_`. It cannot write rows of a table that it does not own (the authorizer). A write by a trigger at run time is a check of 4a-2 (`sql_not_a_peer`).
+- `migrate down <package>` is refused while an applied package that needs it is present: the dependants go first. It works when another, unrelated package fails its manifest or set check, so a recovery is never blocked. A package with data steps needs the full load of the app, because the steps run in the pool; an unrelated broken package blocks it until it is fixed.
+- A data step cannot replace the write guard of the migration.
+
+**Records and commands**
+
+- `_packages` is made by the data core at open, as `_jobs`, `_kv` and `_cron` are, and not by a core migration (plan 4a-1, ruling 18). At each start the binary writes one row for each package. A package that the record holds and the app lacks stops the start (`package_removed`) until 4c brings uninstall.
+- `ferrobase package list` reads the database with no lock. `ferrobase package check` loads the app with no database and prints the order. `ferrobase migrate status` prints the failures of the set and exits with code 1.
+- The test package is `demo`, not `notes`, in the tests of the data core and of the binary.
+
+**Jobs**
+
+- `_jobs.package` is `TEXT NOT NULL`. The key of a waiting job is `(package, name, key)`. The twin of a job that ends `replaced` is a job of the same package, name and key. There is no migration of old rows: a data directory made before 4a-1 must be deleted.
+- A job of a schedule has the package of its `_cron` row. In 4a-1 the JS side gives `app` as the package of each job it enqueues, and the runner looks up a registration by name only; 4a-2 gives the package of the module.

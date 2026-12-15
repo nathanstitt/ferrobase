@@ -97,6 +97,9 @@ fn push(files: &mut Vec<File>, path: &str, bytes: impl Into<Vec<u8>>) {
 const PIXEL_PNG: &[u8] = include_bytes!("../fixture-css/app/pixel.png");
 const BG_PNG: &[u8] = include_bytes!("../fixture-css/app/bg.png");
 const FONT_WOFF2: &[u8] = include_bytes!("GeistMono-Regular.woff2");
+/// The manifest of the package, with no import (the generated tree has no `node_modules`).
+const NOTES_MANIFEST: &str =
+    "export default { name: 'notes', version: '1.0.0', description: 'Test package notes', peerVersions: { ferrobase: '*' } }\n";
 const NOTES_SCHEMA: &str = include_str!("../fixture-routes/packages/notes/schema.ts");
 const NOTES_MIGRATION: &str = include_str!("../fixture-routes/packages/notes/migrations/0001_init.sql");
 const NOTES_SEQ_MIGRATION: &str = include_str!("../fixture-routes/packages/notes/migrations/0002_seq.sql");
@@ -133,6 +136,7 @@ fn fixed_files(files: &mut Vec<File>, seed: u64) {
     push(files, "lib/media/pixel.png", PIXEL_PNG);
     push(files, "lib/media/bg.png", BG_PNG);
     push(files, "lib/media/fixture.woff2", FONT_WOFF2);
+    push(files, "packages/notes/manifest.ts", NOTES_MANIFEST);
     push(files, "packages/notes/schema.ts", NOTES_SCHEMA);
     push(files, "packages/notes/migrations/0001_init.sql", NOTES_MIGRATION);
     push(files, "packages/notes/migrations/0002_seq.sql", NOTES_SEQ_MIGRATION);

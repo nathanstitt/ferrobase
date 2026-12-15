@@ -127,7 +127,7 @@ fn target_identity() -> StoreIdentity {
 
 fn fixture() -> Fx {
     let dir = private_tempdir();
-    let schema = Schema::from_compiled(&PackageName::parse("app").unwrap(), SCHEMA).unwrap();
+    let schema = Schema::from_compiled(&PackageName::parse("demo").unwrap(), SCHEMA).unwrap();
     let options = Options { durability: Durability::Off, ..Options::default() };
     let db = Arc::new(Database::open(&dir.path().join("data"), schema, options).unwrap());
     let root = dir.path().join("files");

@@ -22,7 +22,7 @@ struct Fx {
 fn open() -> Fx {
     let dir = tempfile::tempdir().unwrap();
     let clock = TestClock::at(NOW);
-    let schema = Schema::from_compiled(&PackageName::parse("app").unwrap(), SCHEMA).unwrap();
+    let schema = Schema::from_compiled(&PackageName::parse("demo").unwrap(), SCHEMA).unwrap();
     let options = Options { clock: Arc::new(clock.clone()), durability: Durability::Off, ..Options::default() };
     let db = Database::open(&dir.path().join("data"), schema, options).unwrap();
     Fx { db, clock, _dir: dir }
@@ -187,7 +187,7 @@ fn r6_raw_sql_cannot_reach_the_tables() {
 #[test]
 fn r7_a_public_file_is_one_that_a_public_field_of_a_record_holds() {
     let place = |field: &str| FilePlace {
-        collection: CollectionName::parse("app/notes").unwrap(),
+        collection: CollectionName::parse("demo/notes").unwrap(),
         record: RowId::from(test_id("n1")),
         field: field.into(),
     };

@@ -383,6 +383,31 @@ pub enum BuildError {
         /// One line for each problem, with the file and the import that it names.
         reasons: Vec<String>,
     },
+    /// `manifest_import`: a manifest imports a module that is not `@ferrobase/client/manifest` or a file of its package.
+    #[error("manifest_import: {file} imports \"{import}\"; a manifest can import only @ferrobase/client/manifest and files of its package")]
+    ManifestImport {
+        /// The file that has the import, relative to the app directory.
+        file: String,
+        /// The text of the import.
+        import: String,
+    },
+    /// `package_file_outside`: a file that a package's `manifest.ts` or `schema.ts` reads is a link to a file outside the
+    /// package directory.
+    #[error("package_file_outside: packages/{package}/{file} is a link to a file outside the package")]
+    PackageFileOutside {
+        /// The package directory name.
+        package: String,
+        /// The path of the file in the package, with `/`.
+        file: String,
+    },
+    /// A package's `manifest.ts` does not exist, does not parse, or imports a name or a file that is not there.
+    #[error("the manifest {file} cannot be built: {}", reasons.join("; "))]
+    ManifestBundle {
+        /// The manifest file, relative to the app directory.
+        file: String,
+        /// One line for each problem, with the file and the import that it names.
+        reasons: Vec<String>,
+    },
     /// Rolldown, or the build's own checks of the imports, reported errors in a native bundle: a syntax
     /// error, an import that does not resolve, a missing export. Each one has its code, file, line and column.
     #[error("native build failed: {}", .0.iter().map(ToString::to_string).collect::<Vec<_>>().join("; "))]
@@ -577,6 +602,9 @@ impl BuildError {
             BuildError::Random { .. } => "random_source_failed",
             BuildError::RouteChunk { .. } => "route_chunk_missing",
             BuildError::SchemaBundle { .. } => "schema_bundle_failed",
+            BuildError::ManifestImport { .. } => "manifest_import",
+            BuildError::ManifestBundle { .. } => "manifest_bundle_failed",
+            BuildError::PackageFileOutside { .. } => "package_file_outside",
             BuildError::Native(_) => "native_build_failed",
             BuildError::NativeTransform { .. } => "native_transform",
             BuildError::StalePatch { .. } => "stale_patch",
@@ -637,12 +665,15 @@ impl BuildError {
             | BuildError::TsconfigOutsideApp { file, .. }
             | BuildError::Tailwind { file, .. }
             | BuildError::SchemaBundle { file, .. }
+            | BuildError::ManifestImport { file, .. }
+            | BuildError::ManifestBundle { file, .. }
             | BuildError::NativeTransform { file, .. }
             | BuildError::StalePatch { file, .. }
             | BuildError::PatchPackage { file, .. }
             | BuildError::NativeAsset { file, .. }
             | BuildError::ReactCompilerOtherReact { file, .. }
             | BuildError::IosLinkSetInvalid { file, .. } => vec![whole(Some(file))],
+            BuildError::PackageFileOutside { package, file } => vec![whole(Some(&format!("packages/{package}/{file}")))],
             BuildError::ServerNodeBuiltin { chain, .. }
             | BuildError::ServerNativeAddon { chain, .. }
             | BuildError::ServerExternalImport { chain, .. }
@@ -793,6 +824,9 @@ mod tests {
             BuildError::Random { source: getrandom::Error::UNSUPPORTED },
             BuildError::RouteChunk { route: text() },
             BuildError::SchemaBundle { file: text(), reasons: vec![] },
+            BuildError::ManifestImport { file: text(), import: text() },
+            BuildError::ManifestBundle { file: text(), reasons: vec![] },
+            BuildError::PackageFileOutside { package: text(), file: text() },
             BuildError::Native(vec![]),
             BuildError::NativeTransform { step: "flow-strip", file: text(), reason: text() },
             BuildError::StalePatch { patch: "x", file: text() },
@@ -853,6 +887,9 @@ mod tests {
                 | BuildError::Random { .. }
                 | BuildError::RouteChunk { .. }
                 | BuildError::SchemaBundle { .. }
+                | BuildError::ManifestImport { .. }
+                | BuildError::ManifestBundle { .. }
+                | BuildError::PackageFileOutside { .. }
                 | BuildError::Native(_)
                 | BuildError::NativeTransform { .. }
                 | BuildError::StalePatch { .. }

@@ -267,6 +267,7 @@ fn tsc_accepts_the_generated_files_for_package_names_that_are_reserved_words() {
     let app = example_copy();
     let names = ["class", "string", "await", "eval", "type", "default"];
     for name in names {
+        common::manifest::write_manifest(app.path(), name, &[]);
         write(
             app.path(),
             &format!("packages/{name}/schema.ts"),

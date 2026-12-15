@@ -136,7 +136,7 @@ impl Scene {
         let db_dir = data.join("db");
         std::fs::create_dir_all(&db_dir).unwrap();
         std::fs::set_permissions(&db_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let schema = Schema::from_compiled(&PackageName::parse("app").unwrap(), SCHEMA).unwrap();
+        let schema = Schema::from_compiled(&PackageName::parse("demo").unwrap(), SCHEMA).unwrap();
         let options = Options { durability: Durability::Off, ..Options::default() };
         let db = Arc::new(Database::open(&db_dir, schema, options).unwrap());
         let limits = FileLimits { max_upload_bytes: 1024, url_life: Duration::from_secs(60), unattached: Duration::from_secs(60) };

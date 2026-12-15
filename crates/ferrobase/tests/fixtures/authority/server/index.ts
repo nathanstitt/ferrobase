@@ -165,6 +165,17 @@ define('sql_misuse', async ({ payload }) => {
     return { string, asUser }
 })
 
+// The private table of the installed packages (plan 4a-1, Task 9): each statement on it is refused, and the twin read of a
+// constant runs.
+define('packages_probe', async () => ({
+    read: await codeOf(() => db.sql`SELECT * FROM _packages`),
+    count: await codeOf(() => db.sql`SELECT count(*) FROM _packages`),
+    insert: await codeOf(() => db.sql`INSERT INTO _packages (name) VALUES ('x')`),
+    update: await codeOf(() => db.sql`UPDATE _packages SET version = '9.9.9'`),
+    delete: await codeOf(() => db.sql`DELETE FROM _packages`),
+    twin: await codeOf(() => db.sql`SELECT 1`),
+}))
+
 /** A filter described as data, which `built` turns into a filter of the real builder functions. */
 type Description =
     | { op: 'eq' | 'ne' | 'lt' | 'lte' | 'gt' | 'gte'; field: string; value: unknown }

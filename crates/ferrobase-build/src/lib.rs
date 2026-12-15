@@ -12,10 +12,12 @@ mod error;
 mod fingerprint;
 #[cfg(feature = "test-support")]
 pub mod fixture_lock;
+mod manifest_bundle;
 #[cfg(feature = "test-support")]
 pub mod module_order;
 mod native;
 mod output;
+mod package_files;
 mod pnpm_patches;
 mod public;
 mod quickjs;
@@ -39,10 +41,12 @@ pub use fingerprint::{
     FINGERPRINT_MAX_DEPTH, FINGERPRINT_MAX_FILES, Fingerprint, InstalledPackage, NativePackage, debug_fingerprint, fingerprint,
     installed_package, update_fingerprint,
 };
+pub use manifest_bundle::build_manifest_bundle_with_files;
 pub use output::{
     BuildManifest, BuildOptions, Cancel, FORMAT_VERSION, FileEntry, ManifestError, PIPELINE_VERSION, ReactCompiler, ServerFiles,
     SourceMaps, no_duplicate_keys, read_manifest,
 };
+pub use package_files::is_package_directory;
 pub use pnpm_patches::{patch_key_includes, workspace_patched_dependencies};
 pub use public::public_files;
 pub use quickjs::{MEMORY_LIMIT, ScriptError};

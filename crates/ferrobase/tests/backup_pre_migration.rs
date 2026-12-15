@@ -34,13 +34,12 @@ fn private_data() -> tempfile::TempDir {
     data
 }
 
-/// Adds a migration file to the copy of the app. Its one statement writes the marker row `marker` into `_meta`: a table
-/// that the schema does not declare would fail the shape check of the start.
-fn add_migration(app: &Path, file: &str, marker: &str) {
-    let text = format!(
-        "-- ferrobase migration, format 1\n-- up\nINSERT INTO _meta (key, value) VALUES ('{marker}', 1);\n-- down\nDELETE FROM _meta WHERE key = '{marker}';\n"
-    );
-    std::fs::write(app.join(MIGRATIONS).join(file), text).unwrap();
+/// Adds a migration file to the copy of the app. Its one statement writes the marker row `marker` into `notes_notes`:
+/// a table that the schema does not declare would fail the shape check of the start, and a package migration writes no `_`
+/// table. The row needs a user, which the call makes first (the database exists: the app started once).
+fn add_migration(app: &Path, data: &Path, file: &str, marker: &str) {
+    common::seed_owner(data);
+    std::fs::write(app.join(MIGRATIONS).join(file), common::marker_migration(marker)).unwrap();
 }
 
 /// A running `serve`: its stdout, its stdin, and its stderr lines (read by a thread, given through a channel).
@@ -136,9 +135,7 @@ fn open_read_only(path: &Path) -> rusqlite::Connection {
 
 /// Whether the database at `db` has the marker row `name` of a test migration.
 fn has_table(db: &Path, name: &str) -> bool {
-    let conn = open_read_only(db);
-    let count: i64 = conn.query_row("SELECT count(*) FROM _meta WHERE key = ?1", [name], |row| row.get(0)).unwrap();
-    count == 1
+    common::has_marker_row(db, name)
 }
 
 /// Whether the ledger of the database at `db` holds the migration file `file`.
@@ -182,7 +179,7 @@ fn a_pending_migration_makes_a_set_first() {
     let app = example_copy();
     let data = private_data();
     start_and_stop(app.path(), data.path());
-    add_migration(app.path(), "0006_p.sql", "mk_p");
+    add_migration(app.path(), data.path(), "0006_p.sql", "mk_p");
     let log = start_and_stop(app.path(), data.path());
 
     let sets = sealed_sets(data.path());
@@ -230,13 +227,13 @@ fn the_last_three_stay() {
     };
     assert_eq!(stamps(data.path()), ["2020", "2021", "2022"], "the planted sets");
 
-    add_migration(app.path(), "0006_a.sql", "mk_a");
+    add_migration(app.path(), data.path(), "0006_a.sql", "mk_a");
     start_and_stop(app.path(), data.path());
     let after_one = stamps(data.path());
     assert_eq!((after_one.len(), &after_one[..2]), (3, &["2021".to_string(), "2022".to_string()][..]), "{after_one:?}");
     assert!(after_one[2].as_str() > "2022", "the set of the start is the newest: {after_one:?}");
 
-    add_migration(app.path(), "0007_b.sql", "mk_b");
+    add_migration(app.path(), data.path(), "0007_b.sql", "mk_b");
     start_and_stop(app.path(), data.path());
     let after_two = stamps(data.path());
     assert_eq!((after_two.len(), after_two[0].as_str()), (3, "2022"), "{after_two:?}");
@@ -257,7 +254,7 @@ fn a_failed_set_stops_the_start_before_the_migration() {
     let app = example_copy();
     let data = private_data();
     start_and_stop(app.path(), data.path());
-    add_migration(app.path(), "0006_p.sql", "mk_p");
+    add_migration(app.path(), data.path(), "0006_p.sql", "mk_p");
     let backups = data.path().join("backups");
     // The first start made `backups/` for the scheduled target (`backups/local`).
     std::fs::create_dir_all(&backups).unwrap();
@@ -289,7 +286,7 @@ fn the_lock_is_held() {
     let app = example_copy();
     let data = private_data();
     start_and_stop(app.path(), data.path());
-    add_migration(app.path(), "0006_p.sql", "mk_p");
+    add_migration(app.path(), data.path(), "0006_p.sql", "mk_p");
     let mut start = Start::spawn(app.path(), data.path(), &["--test-hold-start"]);
     start.wait_for("the start waits for a line on stdin");
     assert!(sealed_sets(data.path()).is_empty(), "no set before the hold ends");

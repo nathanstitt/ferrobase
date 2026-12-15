@@ -560,7 +560,7 @@ fn open_proxy_ranges_are_named_and_unknown_package_keys_are_refused() {
     let message = refused(&layers(&[], &[], &[], json!({ "ferrobase": { "nope": 1 } })));
     assert!(message.contains("package.json") && message.contains("ferrobase.nope"), "{message}");
     // The positive control: the keys that other parts of Ferrobase read.
-    let known = json!({ "ferrobase": { "auth": {}, "http": {}, "reactCompiler": false, "nativeAppName": "Notes", "nativeFiles": {} } });
+    let known = json!({ "ferrobase": { "auth": {}, "http": {}, "reactCompiler": false, "nativeAppName": "Notes", "nativeFiles": {}, "packages": [] } });
     load(&layers(&[], &[], &[], known));
 }
 

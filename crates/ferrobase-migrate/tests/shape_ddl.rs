@@ -5,9 +5,9 @@ use ferrobase_migrate::{DdlError, Shape, create_from_shape, create_statements, r
 use proptest::prelude::*;
 use support::things;
 
-/// The canonical SQL of `app_things` with each `(from, to)` replaced; each `from` must occur.
+/// The canonical SQL of `demo_things` with each `(from, to)` replaced; each `from` must occur.
 fn edited(edits: &[(&str, &str)]) -> String {
-    let mut sql = create_statements(&things(), "app_things").expect("ddl").join("\n");
+    let mut sql = create_statements(&things(), "demo_things").expect("ddl").join("\n");
     for (from, to) in edits {
         assert!(sql.contains(from), "the canonical DDL has no {from:?}:\n{sql}");
         sql = sql.replacen(from, to, 1);
@@ -45,24 +45,24 @@ fn with_table_constraint(constraint: &str) -> (&'static str, String) {
 
 /// The databases of the shape and comparison tests that the generator can write back.
 fn writable() -> Vec<String> {
-    let title_index = "\nCREATE UNIQUE INDEX \"ix_app_things:title\" ON \"app_things\" (\"title\");";
+    let title_index = "\nCREATE UNIQUE INDEX \"ix_demo_things:title\" ON \"demo_things\" (\"title\");";
     let (check_from, check_to) = with_table_constraint("CHECK (\"flag\" IN (0, 1)) ON CONFLICT IGNORE");
     let (unique_from, unique_to) = with_table_constraint("UNIQUE (\"title\" COLLATE NOCASE)");
     let (pk_from, pk_to) = with_table_constraint("PRIMARY KEY (\"id\", \"title\")");
     let (short_from, short_to) = with_table_constraint("CONSTRAINT \"short\" CHECK (\"n\" < length(\"title\"))");
     vec![
         edited(&[]),
-        "create table app_things (
+        "create table demo_things (
             id text primary key not null, title TEXT NOT NULL UNIQUE, `state` text check(state in ('a','b')),
             [owner] text references users on delete restrict, flag int not null default (0) check ((flag IN (0, 1))),
             label TEXT NOT NULL DEFAULT 'x', n INT NOT NULL DEFAULT +0, data TEXT CHECK(JSON_VALID(data)),
             _version integer not null default 1) strict;
-         create index things_by_owner on app_things(owner, state);"
+         create index things_by_owner on demo_things(owner, state);"
             .into(),
         edited(&[(") STRICT;", ");")]),
         edited(&[(") STRICT;", ") STRICT, WITHOUT ROWID;")]),
         edited(&[(
-            "    \"n\" INTEGER NOT NULL DEFAULT 0 CONSTRAINT \"ck_app_things_n\" CHECK (\"n\" BETWEEN -9007199254740991 AND 9007199254740991),\n",
+            "    \"n\" INTEGER NOT NULL DEFAULT 0 CONSTRAINT \"ck_demo_things_n\" CHECK (\"n\" BETWEEN -9007199254740991 AND 9007199254740991),\n",
             "",
         )]),
         edited(&[(LAST_LINE, "\"_seq\" INTEGER NOT NULL DEFAULT 0,\n    \"extra\" TEXT\n)")]),
@@ -75,7 +75,7 @@ fn writable() -> Vec<String> {
         edited(&[("DEFAULT 'x'", "DEFAULT CURRENT_TIMESTAMP")]),
         edited(&[("\"n\" INTEGER NOT NULL DEFAULT 0", "\"n\" INTEGER NOT NULL")]),
         edited(&[("DEFAULT 'x'", "DEFAULT \"x\"")]),
-        edited(&[(" CONSTRAINT \"ck_app_things_flag\" CHECK (\"flag\" IN (0, 1))", "")]),
+        edited(&[(" CONSTRAINT \"ck_demo_things_flag\" CHECK (\"flag\" IN (0, 1))", "")]),
         edited(&[("CHECK (\"flag\" IN (0, 1))", "CHECK (\"flag\" IN (0, 1, 2)) CHECK (\"flag\" >= 0)")]),
         edited(&[("ON DELETE RESTRICT", "ON DELETE CASCADE")]),
         edited(&[("ON DELETE RESTRICT", "ON DELETE RESTRICT ON UPDATE CASCADE")]),
@@ -84,12 +84,12 @@ fn writable() -> Vec<String> {
         edited(&[("\"id\" TEXT PRIMARY KEY NOT NULL", "\"id\" TEXT NOT NULL"), (pk_from, pk_to.as_str())]),
         edited(&[("\"title\" TEXT NOT NULL", "\"title\" TEXT NOT NULL COLLATE NOCASE")]),
         edited(&[(short_from, short_to.as_str())]),
-        format!("{}\nCREATE INDEX \"extra\" ON \"app_things\" (\"n\");", edited(&[])),
-        format!("{}\nCREATE INDEX \"zz_again\" ON \"app_things\" (\"owner\", \"state\");", edited(&[])),
-        edited(&[("CREATE UNIQUE INDEX \"ix_app_things:title\"", "CREATE INDEX \"ix_app_things:title\"")]),
+        format!("{}\nCREATE INDEX \"extra\" ON \"demo_things\" (\"n\");", edited(&[])),
+        format!("{}\nCREATE INDEX \"zz_again\" ON \"demo_things\" (\"owner\", \"state\");", edited(&[])),
+        edited(&[("CREATE UNIQUE INDEX \"ix_demo_things:title\"", "CREATE INDEX \"ix_demo_things:title\"")]),
         edited(&[("(\"owner\", \"state\");", "(\"owner\", \"state\") WHERE n > 0;")]),
-        format!("{}\nCREATE INDEX lower_title ON app_things (lower(title), n DESC);", edited(&[])),
-        edited(&[(" CONSTRAINT \"ck_app_things_flag\" CHECK (\"flag\" IN (0, 1))", ""), (check_from, check_to.as_str())]),
+        format!("{}\nCREATE INDEX lower_title ON demo_things (lower(title), n DESC);", edited(&[])),
+        edited(&[(" CONSTRAINT \"ck_demo_things_flag\" CHECK (\"flag\" IN (0, 1))", ""), (check_from, check_to.as_str())]),
         edited(&[(title_index, ""), (unique_from, unique_to.as_str())]),
         "CREATE TABLE counters (n INTEGER PRIMARY KEY, label TEXT);".into(),
     ]
@@ -108,9 +108,9 @@ fn every_writable_shape_reads_back_as_the_same_shape() {
 #[test]
 fn the_shape_of_the_canonical_ddl_is_written_back_as_the_canonical_ddl() {
     let wanted = wanted_shape(&things()).expect("wanted");
-    let mut canonical = create_statements(&things(), "app_things").expect("ddl");
+    let mut canonical = create_statements(&things(), "demo_things").expect("ddl");
     canonical.sort();
-    let mut written = create_from_shape("app_things", &wanted.tables["app_things"]).expect("ddl");
+    let mut written = create_from_shape("demo_things", &wanted.tables["demo_things"]).expect("ddl");
     written.sort();
     assert_eq!(written, canonical);
 }
@@ -120,20 +120,20 @@ fn a_clause_or_a_generated_column_is_not_written() {
     let cases = [
         (
             edited(&[("\"id\" TEXT PRIMARY KEY NOT NULL", "\"id\" TEXT PRIMARY KEY ON CONFLICT REPLACE NOT NULL")]),
-            "the table app_things cannot be written from its shape: the column id has ON CONFLICT REPLACE on its primary key, which the generator does not write",
+            "the table demo_things cannot be written from its shape: the column id has ON CONFLICT REPLACE on its primary key, which the generator does not write",
         ),
         (
             edited(&[("ON DELETE RESTRICT", "ON DELETE RESTRICT DEFERRABLE INITIALLY DEFERRED")]),
-            "the table app_things cannot be written from its shape: the column owner has DEFERRABLE INITIALLY DEFERRED on its foreign key, which the generator does not write",
+            "the table demo_things cannot be written from its shape: the column owner has DEFERRABLE INITIALLY DEFERRED on its foreign key, which the generator does not write",
         ),
         (
             edited(&[("\"n\" INTEGER NOT NULL DEFAULT 0", "\"n\" INTEGER NOT NULL GENERATED ALWAYS AS (0) STORED")]),
-            "the table app_things cannot be written from its shape: the column n is a generated column, and the shape does not keep its expression",
+            "the table demo_things cannot be written from its shape: the column n is a generated column, and the shape does not keep its expression",
         ),
     ];
     for (sql, message) in cases {
         let shape = shape_of(&sql);
-        let error = create_from_shape("app_things", &shape.tables["app_things"]).expect_err("not writable");
+        let error = create_from_shape("demo_things", &shape.tables["demo_things"]).expect_err("not writable");
         assert!(matches!(error, DdlError::NotWritable { .. }), "{error:?}");
         assert_eq!(error.to_string(), message);
     }

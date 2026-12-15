@@ -16,7 +16,7 @@ const NOW: i64 = 1_796_860_800_000;
 const RULES: &str = r#""rules": { "read": {}, "create": {}, "update": {}, "delete": {} }"#;
 
 fn package() -> PackageName {
-    PackageName::parse("app").unwrap()
+    PackageName::parse("demo").unwrap()
 }
 
 /// The schema of the package `app` with one collection `collection` whose `file` field is `field` (none for `None`).
@@ -132,7 +132,7 @@ impl Fx {
 }
 
 fn name(collection: &str) -> CollectionName {
-    CollectionName::parse(&format!("app/{collection}")).unwrap()
+    CollectionName::parse(&format!("demo/{collection}")).unwrap()
 }
 
 fn place(collection: &str, field: &str) -> Option<FilePlace> {
@@ -218,11 +218,11 @@ fn m7_a_step_line_that_does_not_fit_the_tables_is_refused() {
     fx.attach("f1", "notes", "photo");
     let refusals = [
         ("-- This step frees the files of: users.avatar\nSELECT 1;", "of another package"),
-        ("-- This step frees the files of: app/notes.photo\nSELECT 1;", "is still a file field"),
-        ("-- This step moves the files of: app/notes.photo to app/notes.title\nSELECT 1;", "is still a file field"),
+        ("-- This step frees the files of: demo/notes.photo\nSELECT 1;", "is still a file field"),
+        ("-- This step moves the files of: demo/notes.photo to demo/notes.title\nSELECT 1;", "is still a file field"),
         (
-            "-- This step moves the files of: app/notes.photo to app/notes.title\n\
-             ALTER TABLE app_notes RENAME COLUMN photo TO old_photo;",
+            "-- This step moves the files of: demo/notes.photo to demo/notes.title\n\
+             ALTER TABLE demo_notes RENAME COLUMN photo TO old_photo;",
             "is not a file field",
         ),
     ];
@@ -241,8 +241,8 @@ fn m8_a_hand_written_rename_with_its_move_line_keeps_the_file() {
     let mut fx = Fx::new(schema("notes", Some("photo")));
     fx.attach("f1", "notes", "photo");
     fx.hand_written(
-        "-- This step moves the files of: app/notes.photo to app/notes.picture\n\
-         ALTER TABLE app_notes RENAME COLUMN photo TO picture;",
+        "-- This step moves the files of: demo/notes.photo to demo/notes.picture\n\
+         ALTER TABLE demo_notes RENAME COLUMN photo TO picture;",
     )
     .unwrap();
     assert_eq!(fx.get("f1").expect("the file").place, place("notes", "picture"));

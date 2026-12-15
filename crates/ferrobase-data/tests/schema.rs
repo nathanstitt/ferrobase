@@ -125,8 +125,13 @@ fn a_relation_to_a_collection_of_another_package_is_refused_by_validate() {
     things.fields.get_mut("title").unwrap().field_type =
         FieldType::Relation { target: address("billing/things"), on_delete: OnDelete::Restrict };
     merged.merge(notes).unwrap();
-    let error = merged.validate().unwrap_err().to_string();
-    assert!(error.contains("notes/things") && error.contains("\"title\"") && error.contains("billing/things"), "{error}");
+    let error = merged.validate().unwrap_err();
+    assert_eq!(error.code(), "schema_foreign_collection", "{error}");
+    let error = error.to_string();
+    assert!(
+        error.contains("notes/things") && error.contains("billing/things") && error.contains("not a required peer of notes"),
+        "{error}"
+    );
 }
 
 #[test]

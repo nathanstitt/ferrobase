@@ -42,15 +42,15 @@ const SCHEMA: &str = r#"{
 }"#;
 
 fn schema() -> Schema {
-    Schema::from_compiled(&PackageName::parse("app").unwrap(), SCHEMA).unwrap()
+    Schema::from_compiled(&PackageName::parse("demo").unwrap(), SCHEMA).unwrap()
 }
 
 fn notes() -> CollectionName {
-    CollectionName::parse("app/notes").unwrap()
+    CollectionName::parse("demo/notes").unwrap()
 }
 
 fn tags() -> CollectionName {
-    CollectionName::parse("app/tags").unwrap()
+    CollectionName::parse("demo/tags").unwrap()
 }
 
 fn member(name: &str) -> User {
@@ -200,7 +200,7 @@ fn check_of_an_update_without_set_runs_the_rule_on_the_stored_row() {
 fn check_of_an_unknown_collection_is_an_error() {
     let dir = tempfile::tempdir().unwrap();
     let db = open(dir.path());
-    let other = CollectionName::parse("app/other").unwrap();
+    let other = CollectionName::parse("demo/other").unwrap();
     let error = db.check(&member("alice"), CheckOperation::Read, &other, &note("n1", &member("alice")), None).unwrap_err();
     assert_eq!(error.code(), "unknown_collection");
 }
@@ -257,7 +257,7 @@ fn full_authority_keeps_each_check_of_the_schema_and_of_the_table() {
     assert_eq!(error.code(), "invalid_row");
     assert!(error.to_string().contains("field \"note\""), "{error}");
     assert_eq!(full(Op::Insert { collection: notes(), row: note("n1", &alice) }).code(), "conflict");
-    let other = CollectionName::parse("app/other").unwrap();
+    let other = CollectionName::parse("demo/other").unwrap();
     assert_eq!(full(Op::Insert { collection: other, row: note("n2", &alice) }).code(), "unknown_collection");
     assert_eq!(full(Op::Delete { collection: notes(), id: test_id("n9").into() }).code(), "not_found");
     let bad_id = row(&[("id", text("not-a-ulid")), ("owner", text(alice.id.as_str())), ("title", text("a"))]);
@@ -482,6 +482,12 @@ const ENTRIES: &[(&str, Bound)] = &[
     ("database::Database::cron_rows", Bound::Unruled("reads the cron table of the server only: no row of a collection")),
     ("database::Database::cron_sync", Bound::Unruled("writes the cron table of the server only: no row of a collection")),
     ("database::Database::cron_fire", Bound::Unruled("writes the cron table and one job row of the server: no row of a collection")),
+    (
+        "packages::rows_on",
+        Bound::Unruled("reads the table of the installed packages only on the connection that it is given: no row of a collection"),
+    ),
+    ("database::Database::package_rows", Bound::Unruled("reads the table of the installed packages only: no row of a collection")),
+    ("database::Database::record_packages", Bound::Unruled("writes the table of the installed packages only: no row of a collection")),
     ("database::Database::code_issue", Bound::Unruled("writes the one-time code table of the server only: no row of a collection")),
     ("database::Database::code_redeem", Bound::Unruled("writes the one-time code table of the server only: no row of a collection")),
     // Part 1d (the merge of 2026-12-11): the search reads take the user, as the other reads of a client do.

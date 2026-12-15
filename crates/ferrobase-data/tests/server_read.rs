@@ -46,15 +46,15 @@ const SCHEMA: &str = r#"{
 }"#;
 
 fn schema() -> Schema {
-    Schema::from_compiled(&PackageName::parse("app").unwrap(), SCHEMA).unwrap()
+    Schema::from_compiled(&PackageName::parse("demo").unwrap(), SCHEMA).unwrap()
 }
 
 fn notes() -> CollectionName {
-    CollectionName::parse("app/notes").unwrap()
+    CollectionName::parse("demo/notes").unwrap()
 }
 
 fn hidden() -> CollectionName {
-    CollectionName::parse("app/hidden").unwrap()
+    CollectionName::parse("demo/hidden").unwrap()
 }
 
 fn member(name: &str) -> User {
@@ -353,7 +353,7 @@ fn a_filter_with_a_user_value_is_refused() {
 fn an_unknown_collection_an_unknown_field_and_a_json_field_are_refused() {
     let dir = tempfile::tempdir().unwrap();
     let db = open(dir.path());
-    let other = CollectionName::parse("app/other").unwrap();
+    let other = CollectionName::parse("demo/other").unwrap();
     for authority in [Authority::Full, as_alice()] {
         let error = db.find_records(&authority, &other, None, &[], None).unwrap_err();
         assert_eq!(error, QueryError::UnknownCollection(other.clone()));
@@ -468,7 +468,7 @@ fn stored_rows_gives_none_for_a_missing_id_and_keeps_the_order() {
     // Full rows: also the fields that no member can read.
     assert_eq!(rows[0].as_ref().unwrap()["vault"], text("v"));
     assert!(db.stored_rows(&bob(), &[]).unwrap().is_empty());
-    let error = db.stored_rows(&bob(), &[(CollectionName::parse("app/other").unwrap(), RowId::from(test_id("x").as_str()))]).unwrap_err();
+    let error = db.stored_rows(&bob(), &[(CollectionName::parse("demo/other").unwrap(), RowId::from(test_id("x").as_str()))]).unwrap_err();
     assert_eq!(error.code(), "unknown_collection");
 }
 

@@ -16,6 +16,7 @@ pub const MAX_JOB_PAYLOAD: usize = 256 * 1024;
 /// `mark_actor`, `mark_user`: all three or none; ruling 3 of the merge of 3a into 1c).
 pub(crate) const JOBS_DDL: &str = "CREATE TABLE IF NOT EXISTS _jobs (
     id TEXT PRIMARY KEY,
+    package TEXT NOT NULL,
     name TEXT NOT NULL,
     payload TEXT NOT NULL,
     key TEXT,
@@ -32,16 +33,18 @@ pub(crate) const JOBS_DDL: &str = "CREATE TABLE IF NOT EXISTS _jobs (
     CHECK ((mark_session IS NULL) = (mark_actor IS NULL) AND (mark_actor IS NULL) = (mark_user IS NULL))
 ) STRICT;
 CREATE INDEX IF NOT EXISTS _jobs_due ON _jobs (state, run_at);
-CREATE UNIQUE INDEX IF NOT EXISTS _jobs_key ON _jobs (name, key) WHERE key IS NOT NULL AND state = 'waiting';";
+CREATE UNIQUE INDEX IF NOT EXISTS _jobs_key ON _jobs (package, name, key) WHERE key IS NOT NULL AND state = 'waiting';";
 
 /// A job to enqueue. `payload` is JSON text.
 #[derive(Debug, Clone, PartialEq)]
 pub struct NewJob {
+    /// The package of the job (spec 10.2): the package of the module that enqueues it.
+    pub package: String,
     /// The name of a defined job.
     pub name: String,
     /// The payload as JSON text, at most [`MAX_JOB_PAYLOAD`] bytes.
     pub payload: String,
-    /// The dedupe key: one waiting job for each name and key.
+    /// The dedupe key: one waiting job for each package, name and key.
     pub key: Option<String>,
     /// The wait before the first run, in milliseconds.
     pub delay_ms: i64,
@@ -77,10 +80,11 @@ pub(crate) fn enqueue_on(conn: &Connection, job: &NewJob, origin: &Origin, now_m
     let mark = origin.mark.as_ref();
     let added = conn
         .execute(
-            "INSERT OR IGNORE INTO _jobs (id, name, payload, key, state, attempts, run_at, origin, created_at, updated_at, \
-             mark_session, mark_actor, mark_user) VALUES (?1, ?2, ?3, ?4, 'waiting', 0, ?5, ?6, ?7, ?7, ?8, ?9, ?10)",
+            "INSERT OR IGNORE INTO _jobs (id, package, name, payload, key, state, attempts, run_at, origin, created_at, updated_at, \
+             mark_session, mark_actor, mark_user) VALUES (?1, ?2, ?3, ?4, ?5, 'waiting', 0, ?6, ?7, ?8, ?8, ?9, ?10, ?11)",
             params![
                 id,
+                job.package,
                 job.name,
                 job.payload,
                 job.key,
@@ -97,7 +101,11 @@ pub(crate) fn enqueue_on(conn: &Connection, job: &NewJob, origin: &Origin, now_m
         return Ok(Enqueued { id: id.to_string(), added: true });
     }
     let waiting: Option<String> = conn
-        .query_row("SELECT id FROM _jobs WHERE name = ?1 AND key = ?2 AND state = 'waiting'", params![job.name, job.key], |row| row.get(0))
+        .query_row(
+            "SELECT id FROM _jobs WHERE package = ?1 AND name = ?2 AND key = ?3 AND state = 'waiting'",
+            params![job.package, job.name, job.key],
+            |row| row.get(0),
+        )
         .optional()
         .map_err(|error| storage(&error))?;
     match waiting {
@@ -119,6 +127,8 @@ pub const MAX_JOB_ERROR: usize = 8 * 1024;
 pub struct ClaimedJob {
     /// The id of the job.
     pub id: String,
+    /// The package of the job.
+    pub package: String,
     /// The name of the job.
     pub name: String,
     /// The payload as JSON text.
@@ -174,7 +184,7 @@ pub(crate) enum JobAnswer {
 /// The claim of spec 11.3, a constant: the due waiting job with the lowest `run_at`, then id.
 const CLAIM: &str = "UPDATE _jobs SET state = 'running', attempts = attempts + 1, updated_at = ?1 \
      WHERE id = (SELECT id FROM _jobs WHERE state = 'waiting' AND run_at <= ?1 ORDER BY run_at, id LIMIT 1) \
-     RETURNING id, name, payload, attempts, origin, mark_session, mark_actor, mark_user";
+     RETURNING id, package, name, payload, attempts, origin, mark_session, mark_actor, mark_user";
 
 /// The mark of a claimed row: its three columns, all set or none (the table's `CHECK`).
 fn mark_of(session: Option<String>, actor: Option<String>, user: Option<String>) -> Option<CommitMark> {
@@ -200,11 +210,12 @@ pub(crate) fn serve(conn: &mut Connection, now_ms: i64, command: JobCommand) -> 
                 .query_row(CLAIM, [now_ms], |row| {
                     Ok(ClaimedJob {
                         id: row.get(0)?,
-                        name: row.get(1)?,
-                        payload: row.get(2)?,
-                        attempts: row.get(3)?,
-                        origin: row.get(4)?,
-                        mark: mark_of(row.get(5)?, row.get(6)?, row.get(7)?),
+                        package: row.get(1)?,
+                        name: row.get(2)?,
+                        payload: row.get(3)?,
+                        attempts: row.get(4)?,
+                        origin: row.get(5)?,
+                        mark: mark_of(row.get(6)?, row.get(7)?, row.get(8)?),
                     })
                 })
                 .optional()
@@ -245,7 +256,7 @@ pub(crate) fn serve(conn: &mut Connection, now_ms: i64, command: JobCommand) -> 
                 } else {
                     match waiting_twin(&tx, &id).map_err(write_storage)? {
                         Some(twin) => {
-                            log_replaced(&id, &twin);
+                            log_replaced(&tx, &id, &twin);
                             replace(&tx, &id, (STOPPED, &twin), now_ms)
                         }
                         None => tx.execute(
@@ -263,12 +274,12 @@ pub(crate) fn serve(conn: &mut Connection, now_ms: i64, command: JobCommand) -> 
     Ok(answer)
 }
 
-/// The id of the waiting twin of the row `id`: a waiting job with the same name and key (spec 11.2 makes one while the
-/// row runs). The key means "at most one job waiting", so the row cannot wait again beside it.
+/// The id of the waiting twin of the row `id`: a waiting job with the same package, name and key (spec 11.2 makes one
+/// while the row runs). The key means "at most one job waiting", so the row cannot wait again beside it.
 fn waiting_twin(conn: &Connection, id: &str) -> rusqlite::Result<Option<String>> {
     conn.query_row(
         "SELECT twin.id FROM _jobs AS row JOIN _jobs AS twin \
-         ON twin.name = row.name AND twin.key = row.key AND twin.state = 'waiting' AND twin.id <> row.id \
+         ON twin.package = row.package AND twin.name = row.name AND twin.key = row.key AND twin.state = 'waiting' AND twin.id <> row.id \
          WHERE row.id = ?1 AND row.key IS NOT NULL",
         [id],
         |row| row.get(0),
@@ -288,14 +299,20 @@ fn replace(conn: &Connection, id: &str, (own, twin): (&str, &str), now_ms: i64) 
 }
 
 /// Logs that the row `id` ended `replaced` by `twin` (in the recovery; the runner logs the end of a run itself).
-fn log_replaced(id: &str, twin: &str) {
-    tracing::warn!(job_id = %id, by = %twin, "job_replaced: a waiting job with the same name and key runs in the place of this job");
+fn log_replaced(conn: &Connection, id: &str, twin: &str) {
+    // The package is only for the log: a row that cannot be read here still ends `replaced`.
+    let package: String =
+        conn.query_row("SELECT package FROM _jobs WHERE id = ?1", [id], |row| row.get(0)).unwrap_or_else(|_| "unknown".to_string());
+    tracing::warn!(
+        job_id = %id, package = %package, by = %twin,
+        "job_replaced: a waiting job of the package {package} with the same name and key runs in the place of this job"
+    );
 }
 
-/// The id, the name and the attempts of each `running` row.
-pub(crate) fn running_rows(conn: &Connection) -> rusqlite::Result<Vec<(String, String, u32)>> {
-    let mut statement = conn.prepare("SELECT id, name, attempts FROM _jobs WHERE state = 'running' ORDER BY id")?;
-    statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?.collect()
+/// The id, the package, the name and the attempts of each `running` row.
+pub(crate) fn running_rows(conn: &Connection) -> rusqlite::Result<Vec<(String, String, String, u32)>> {
+    let mut statement = conn.prepare("SELECT id, package, name, attempts FROM _jobs WHERE state = 'running' ORDER BY id")?;
+    statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))?.collect()
 }
 
 /// The `run_at` of the next waiting job.

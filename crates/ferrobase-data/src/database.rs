@@ -3264,6 +3264,7 @@ fn open_writer_connection(dir: &Path, scope: &ScopeFlag) -> Result<Connection, O
     conn.execute_batch(crate::kv::KV_DDL).map_err(|source| OpenError::Setup { path: path.clone(), source })?;
     conn.execute_batch(crate::route_codes::ROUTE_CODES_DDL).map_err(|source| OpenError::Setup { path: path.clone(), source })?;
     conn.execute_batch(crate::cron::CRON_DDL).map_err(|source| OpenError::Setup { path: path.clone(), source })?;
+    conn.execute_batch(crate::packages::PACKAGES_DDL).map_err(|source| OpenError::Setup { path: path.clone(), source })?;
     conn.execute_batch(crate::files::FILES_DDL).map_err(|source| OpenError::Setup { path: path.clone(), source })?;
     conn.execute_batch(crate::search::WRITER_PRAGMAS).map_err(|source| OpenError::Setup { path: path.clone(), source })?;
     conn.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true).map_err(|source| OpenError::Setup { path: path.clone(), source })?;
@@ -5048,6 +5049,27 @@ impl Database {
         answer.recv().map_err(|_| DbError::from(&writer_gone()))?
     }
 
+    /// The rows of `_packages`, by name.
+    ///
+    /// # Errors
+    /// `QueryError` of SQLite.
+    pub fn package_rows(&self) -> Result<Vec<crate::PackageRow>, QueryError> {
+        self.with_reader(|conn| crate::packages::rows_on(conn).map_err(storage))
+    }
+
+    /// Writes the base set `rows` (each with `installed_at` and `updated_at` ignored: the writer's time is used) in one
+    /// small write transaction: a new name is inserted; a row whose `version`, `manifest`, `schema` or `source` differs is
+    /// updated with `updated_at`; an equal row is not written. A stored row whose name is not in `rows` is left (the
+    /// caller refused the start before, ruling 19). Gives the names that it inserted or updated.
+    ///
+    /// # Errors
+    /// `WriteError` of the writer.
+    pub fn record_packages(&self, rows: Vec<crate::PackageRow>) -> Result<Vec<String>, WriteError> {
+        let now_ms = self.clock.now_ms();
+        let (_, changed) = self.system_write(Vec::new(), move |tx| crate::packages::record_on(tx, &rows, now_ms).map_err(write_storage))?;
+        Ok(changed)
+    }
+
     fn cron_command(&self, op: crate::cron::CronOp) -> Result<crate::cron::CronAnswer, DbError> {
         let (reply, answer) = mpsc::channel();
         let command = WriterCommand::Cron { op, span: crate::TraceContext::capture(), reply };
@@ -5091,17 +5113,17 @@ impl Database {
         }
     }
 
-    /// Sets each `running` row to `waiting` with `run_at = now`, or to `failed` when its attempts are at `limit_of(name)`
+    /// Sets each `running` row to `waiting` with `run_at = now`, or to `failed` when its attempts are at `limit_of(package, name)`
     /// (spec 11.5): the runs that a stop of the server cut. Returns the count. The runner calls it before it starts.
     ///
     /// # Errors
     ///
     /// `storage` for a failure of SQLite; `server_busy` when the writer has stopped.
-    pub fn recover_jobs(&self, limit_of: &dyn Fn(&str) -> u32) -> Result<usize, WriteError> {
+    pub fn recover_jobs(&self, limit_of: &dyn Fn(&str, &str) -> u32) -> Result<usize, WriteError> {
         let running = self
             .with_reader(|conn| crate::jobs::running_rows(conn).map_err(storage))
             .map_err(|error| write_storage(format!("the running jobs could not be read: {error}")))?;
-        let decided = running.into_iter().map(|(id, name, attempts)| (id, attempts >= limit_of(&name))).collect();
+        let decided = running.into_iter().map(|(id, package, name, attempts)| (id, attempts >= limit_of(&package, &name))).collect();
         match self.job_command(crate::jobs::JobCommand::Recover(decided))? {
             crate::jobs::JobAnswer::Recovered(count) => Ok(count),
             other => Err(write_storage(format!("the recovery of the jobs got the answer {other:?}"))),
@@ -6716,7 +6738,7 @@ mod tests {
         let synchronous = |options: Options| {
             let dir = tempfile::tempdir().unwrap();
             let schema =
-                Schema::from_compiled(&crate::PackageName::parse("app").unwrap(), r#"{"formatVersion":6,"collections":{}}"#).unwrap();
+                Schema::from_compiled(&crate::PackageName::parse("demo").unwrap(), r#"{"formatVersion":6,"collections":{}}"#).unwrap();
             let db = Database::open(dir.path(), schema, options).unwrap();
             db.with_writer(|conn| conn.query_row("PRAGMA synchronous", [], |r| r.get::<_, i64>(0)).unwrap()).unwrap()
         };
@@ -6751,7 +6773,7 @@ mod tests {
     #[test]
     fn after_open_the_writer_and_a_pooled_reader_enforce_foreign_keys() {
         let dir = tempfile::tempdir().unwrap();
-        let schema = Schema::from_compiled(&crate::PackageName::parse("app").unwrap(), r#"{"formatVersion":6,"collections":{}}"#).unwrap();
+        let schema = Schema::from_compiled(&crate::PackageName::parse("demo").unwrap(), r#"{"formatVersion":6,"collections":{}}"#).unwrap();
         let db = Database::open(dir.path(), schema, Options::default()).unwrap();
         let read = |conn: &Connection| conn.query_row("PRAGMA foreign_keys", [], |r| r.get::<_, i64>(0));
         assert_eq!(db.with_writer(move |conn| read(conn).unwrap()).unwrap(), 1);
@@ -6764,7 +6786,7 @@ mod tests {
     fn after_a_burst_of_50_concurrent_reads_the_pool_keeps_at_most_the_bound() {
         const BURST: usize = 50;
         let dir = tempfile::tempdir().unwrap();
-        let schema = Schema::from_compiled(&crate::PackageName::parse("app").unwrap(), r#"{"formatVersion":6,"collections":{}}"#).unwrap();
+        let schema = Schema::from_compiled(&crate::PackageName::parse("demo").unwrap(), r#"{"formatVersion":6,"collections":{}}"#).unwrap();
         let db = Database::open(dir.path(), schema, Options::default()).unwrap();
         // Every read waits until all 50 hold a reader, so 50 readers are open at once.
         let all_open = std::sync::Barrier::new(BURST);
@@ -6789,13 +6811,13 @@ mod tests {
     #[test]
     fn shutdown_reports_a_writer_thread_that_panicked() {
         let dir = tempfile::tempdir().unwrap();
-        let schema = Schema::from_compiled(&crate::PackageName::parse("app").unwrap(), r#"{"formatVersion":6,"collections":{}}"#).unwrap();
+        let schema = Schema::from_compiled(&crate::PackageName::parse("demo").unwrap(), r#"{"formatVersion":6,"collections":{}}"#).unwrap();
         let db = Database::open(dir.path(), schema, Options::default()).unwrap();
         db.kill_writer_for_tests();
         assert!(matches!(db.shutdown(), Err(WriterPanicked)));
         assert!(db.shutdown().is_ok(), "the second call");
         let dir = tempfile::tempdir().unwrap();
-        let schema = Schema::from_compiled(&crate::PackageName::parse("app").unwrap(), r#"{"formatVersion":6,"collections":{}}"#).unwrap();
+        let schema = Schema::from_compiled(&crate::PackageName::parse("demo").unwrap(), r#"{"formatVersion":6,"collections":{}}"#).unwrap();
         let db = Database::open(dir.path(), schema, Options::default()).unwrap();
         assert!(db.shutdown().is_ok(), "a writer that did not panic");
     }
@@ -6805,7 +6827,7 @@ mod tests {
     #[test]
     fn shutdown_waits_for_a_reader_in_use_and_leaves_no_connection_open() {
         let dir = tempfile::tempdir().unwrap();
-        let schema = Schema::from_compiled(&crate::PackageName::parse("app").unwrap(), r#"{"formatVersion":6,"collections":{}}"#).unwrap();
+        let schema = Schema::from_compiled(&crate::PackageName::parse("demo").unwrap(), r#"{"formatVersion":6,"collections":{}}"#).unwrap();
         let db = Database::open(dir.path(), schema, Options::default()).unwrap();
         assert!(db.open_connections() >= 2, "the writer and the readers of the pool are open");
         let order = Mutex::new(Vec::new());
@@ -6854,7 +6876,7 @@ mod tests {
         let (p1, c1, c2, nobody) = (crate::test_id("p1"), crate::test_id("c1"), crate::test_id("c2"), crate::test_id("nobody"));
         conn.execute("INSERT INTO p VALUES (?1)", [&p1]).unwrap();
         conn.execute("INSERT INTO c (id, p) VALUES (?1, ?2)", [&c1, &p1]).unwrap();
-        let name = CollectionName::parse("app/c").unwrap();
+        let name = CollectionName::parse("demo/c").unwrap();
         let id = RowId::from(c2.as_str());
         let failed = |sql: &str, params: &[&String], statement: Statement| {
             sqlite_error(&name, &id, None, statement, conn.execute(sql, rusqlite::params_from_iter(params)).unwrap_err())
@@ -6882,24 +6904,24 @@ mod tests {
     #[test]
     fn a_unique_failure_names_the_fields_of_its_index() {
         let schema = Schema::from_compiled(
-            &crate::PackageName::parse("app").unwrap(),
+            &crate::PackageName::parse("demo").unwrap(),
             r#"{"formatVersion":6,"collections":{"c":{
                 "fields":{"a":{"type":"text","required":false},"b":{"type":"text","required":false}},
                 "indexes":[{"fields":["a"],"unique":true},{"fields":["a","b"],"unique":true}],
                 "rules":{}}}}"#,
         )
         .unwrap();
-        let name = CollectionName::parse("app/c").unwrap();
+        let name = CollectionName::parse("demo/c").unwrap();
         let spec = &schema.collections[&name];
         let id = RowId::from(crate::test_id("c1").as_str());
         let failure = |detail: Option<&str>| unique_failure(&name, &id, Some(spec), detail);
         let taken =
             |fields: &[&str]| WriteError::Taken { collection: name.clone(), fields: fields.iter().map(ToString::to_string).collect() };
-        assert_eq!(failure(Some("UNIQUE constraint failed: app_c.a")), taken(&["a"]));
-        assert_eq!(failure(Some("UNIQUE constraint failed: app_c.a, app_c.b")), taken(&["a", "b"]));
-        assert_eq!(failure(Some("UNIQUE constraint failed: index 'ix_app_c:a,b'")), taken(&["a", "b"]));
-        assert_eq!(failure(Some("UNIQUE constraint failed: app_c.id")), WriteError::Conflict { collection: name.clone(), id: id.clone() });
-        for detail in [None, Some("UNIQUE constraint failed: index 'ix_app_c:z'"), Some("UNIQUE constraint failed: "), Some("other")] {
+        assert_eq!(failure(Some("UNIQUE constraint failed: demo_c.a")), taken(&["a"]));
+        assert_eq!(failure(Some("UNIQUE constraint failed: demo_c.a, demo_c.b")), taken(&["a", "b"]));
+        assert_eq!(failure(Some("UNIQUE constraint failed: index 'ix_demo_c:a,b'")), taken(&["a", "b"]));
+        assert_eq!(failure(Some("UNIQUE constraint failed: demo_c.id")), WriteError::Conflict { collection: name.clone(), id: id.clone() });
+        for detail in [None, Some("UNIQUE constraint failed: index 'ix_demo_c:z'"), Some("UNIQUE constraint failed: "), Some("other")] {
             let error = failure(detail);
             assert_eq!(error.code(), "storage", "{detail:?}: {error}");
         }
@@ -6920,14 +6942,14 @@ mod tests {
         "indexes":[{"fields":["title"],"unique":false}],
         "rules":{"read":{},"create":{},"update":{},"delete":{}}}}}"#;
 
-    const WINDOW_DDL: &str = r#"CREATE TABLE "app_items" ("id" TEXT PRIMARY KEY, "owner" TEXT NOT NULL,
+    const WINDOW_DDL: &str = r#"CREATE TABLE "demo_items" ("id" TEXT PRIMARY KEY, "owner" TEXT NOT NULL,
         "rank" INTEGER CHECK ("rank" BETWEEN -9007199254740991 AND 9007199254740991), "secret" INTEGER CHECK ("secret" BETWEEN -9007199254740991 AND 9007199254740991),
         "state" TEXT CHECK ("state" IN ('a', 'b')), "title" TEXT, "_version" INTEGER NOT NULL DEFAULT 1, "_seq" INTEGER NOT NULL DEFAULT 0) STRICT;
-        CREATE INDEX "ix_app_items:_seq" ON "app_items" ("_seq");
-        CREATE INDEX "ix_app_items:title" ON "app_items" ("title");"#;
+        CREATE INDEX "ix_demo_items:_seq" ON "demo_items" ("_seq");
+        CREATE INDEX "ix_demo_items:title" ON "demo_items" ("title");"#;
 
     fn window_schema() -> Schema {
-        Schema::from_compiled(&crate::PackageName::parse("app").unwrap(), WINDOW_SCHEMA).unwrap()
+        Schema::from_compiled(&crate::PackageName::parse("demo").unwrap(), WINDOW_SCHEMA).unwrap()
     }
 
     fn asc_last(field: &str) -> OrderTerm {
@@ -6945,10 +6967,10 @@ mod tests {
     #[test]
     fn the_order_by_has_binary_text_explicit_nulls_and_the_id_last() {
         let schema = window_schema();
-        let items = &schema.collections[&CollectionName::parse("app/items").unwrap()];
+        let items = &schema.collections[&CollectionName::parse("demo/items").unwrap()];
         let checked = |order: &[OrderTerm]| -> crate::FilterSql {
             let order = items.checked_order(order, &Extent::All, &as_member()).unwrap();
-            items.query_sql("app_items", None, order, &as_member())
+            items.query_sql("demo_items", None, order, &as_member())
         };
         let desc_first = |field: &str| OrderTerm { field: field.into(), direction: crate::Direction::Desc, nulls: crate::Nulls::First };
         let asc_first = |field: &str| OrderTerm { field: field.into(), direction: crate::Direction::Asc, nulls: crate::Nulls::First };
@@ -6961,10 +6983,10 @@ mod tests {
         assert_eq!(sql.condition, "(1)");
         let plain = checked(&[asc_last("state")]);
         assert_eq!(plain.order_by, r#"r."state" COLLATE BINARY ASC NULLS LAST, r."id" COLLATE BINARY ASC"#);
-        assert_eq!(plain.source, r#""app_items" AS r"#);
+        assert_eq!(plain.source, r#""demo_items" AS r"#);
         let id_only = checked(&[OrderTerm { field: "id".into(), direction: crate::Direction::Desc, nulls: crate::Nulls::Last }]);
         assert_eq!(id_only.order_by, r#"r."id" COLLATE BINARY DESC NULLS LAST, r."id" COLLATE BINARY ASC"#);
-        assert_eq!(items.query_sql("app_items", None, CheckedOrder::ID, &as_member()).order_by, r#"r."id" COLLATE BINARY ASC"#);
+        assert_eq!(items.query_sql("demo_items", None, CheckedOrder::ID, &as_member()).order_by, r#"r."id" COLLATE BINARY ASC"#);
     }
 
     /// The plans of the two statements of a window, from the statement texts that `end_value` and
@@ -6977,7 +6999,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db = Database::open(dir.path(), window_schema(), Options::default()).unwrap();
         db.with_writer(|conn| conn.execute_batch(WINDOW_DDL)).unwrap().unwrap();
-        let name = CollectionName::parse("app/items").unwrap();
+        let name = CollectionName::parse("demo/items").unwrap();
         let definition = db.definition(&name).unwrap();
         let explain = |text: &str, params: &[Scalar]| -> Vec<String> {
             db.with_reader(|conn| {
@@ -6999,8 +7021,8 @@ mod tests {
             (end, explain(&text, &params))
         };
         let (end, rows) = plans("title", Scalar::Text("m".into()));
-        assert_eq!(end, [r#"SCAN r USING COVERING INDEX ix_app_items:title"#], "{end:?}");
-        assert!(rows[0].starts_with(r#"SEARCH r USING INDEX ix_app_items:title (title<?)"#), "{rows:?}");
+        assert_eq!(end, [r#"SCAN r USING COVERING INDEX ix_demo_items:title"#], "{end:?}");
+        assert!(rows[0].starts_with(r#"SEARCH r USING INDEX ix_demo_items:title (title<?)"#), "{rows:?}");
         let (end, rows) = plans("rank", Scalar::Int(5));
         assert_eq!(end, ["SCAN r", "USE TEMP B-TREE FOR ORDER BY"]);
         assert_eq!(rows, ["SCAN r", "USE TEMP B-TREE FOR ORDER BY"]);
@@ -7028,13 +7050,13 @@ mod tests {
             "indexes":[],
             "rules":{"read":{}}}}}"#;
 
-    const EXPAND_DDL: &str = r#"CREATE TABLE "app_notes" ("id" TEXT PRIMARY KEY, "_version" INTEGER NOT NULL DEFAULT 1, "_seq" INTEGER NOT NULL DEFAULT 0) STRICT;
-        CREATE TABLE "app_authors" ("id" TEXT PRIMARY KEY, "owner" TEXT NOT NULL, "private" INTEGER NOT NULL CHECK ("private" IN (0, 1)), "secret" TEXT,
+    const EXPAND_DDL: &str = r#"CREATE TABLE "demo_notes" ("id" TEXT PRIMARY KEY, "_version" INTEGER NOT NULL DEFAULT 1, "_seq" INTEGER NOT NULL DEFAULT 0) STRICT;
+        CREATE TABLE "demo_authors" ("id" TEXT PRIMARY KEY, "owner" TEXT NOT NULL, "private" INTEGER NOT NULL CHECK ("private" IN (0, 1)), "secret" TEXT,
             "_version" INTEGER NOT NULL DEFAULT 1, "_seq" INTEGER NOT NULL DEFAULT 0) STRICT;
-        CREATE TABLE "app_comments" ("id" TEXT PRIMARY KEY, "note" TEXT REFERENCES "app_notes"("id") ON DELETE CASCADE, "owner" TEXT NOT NULL,
+        CREATE TABLE "demo_comments" ("id" TEXT PRIMARY KEY, "note" TEXT REFERENCES "demo_notes"("id") ON DELETE CASCADE, "owner" TEXT NOT NULL,
             "private" INTEGER NOT NULL CHECK ("private" IN (0, 1)), "secret" TEXT, "_version" INTEGER NOT NULL DEFAULT 1, "_seq" INTEGER NOT NULL DEFAULT 0) STRICT;
-        CREATE INDEX "ix_app_comments:note" ON "app_comments" ("note");
-        CREATE TABLE "app_loose" ("id" TEXT PRIMARY KEY, "note" TEXT REFERENCES "app_notes"("id") ON DELETE CASCADE,
+        CREATE INDEX "ix_demo_comments:note" ON "demo_comments" ("note");
+        CREATE TABLE "demo_loose" ("id" TEXT PRIMARY KEY, "note" TEXT REFERENCES "demo_notes"("id") ON DELETE CASCADE,
             "_version" INTEGER NOT NULL DEFAULT 1, "_seq" INTEGER NOT NULL DEFAULT 0) STRICT;"#;
 
     /// The plans of the statements of an expansion (spec section 6.4, fact X7), from the statement texts
@@ -7045,7 +7067,7 @@ mod tests {
     #[test]
     fn an_expansion_reads_a_forward_node_by_primary_key_and_a_back_node_by_the_index_on_its_field() {
         let dir = tempfile::tempdir().unwrap();
-        let schema = Schema::from_compiled(&crate::PackageName::parse("app").unwrap(), EXPAND_SCHEMA).unwrap();
+        let schema = Schema::from_compiled(&crate::PackageName::parse("demo").unwrap(), EXPAND_SCHEMA).unwrap();
         let db = Database::open(dir.path(), schema, Options::default()).unwrap();
         db.with_writer(|conn| conn.execute_batch(EXPAND_DDL)).unwrap().unwrap();
         let explain = |text: &str, params: &[Scalar]| -> Vec<String> {
@@ -7057,7 +7079,7 @@ mod tests {
             .unwrap()
         };
         let condition = |short: &str| {
-            let name = CollectionName::parse(&format!("app/{short}")).unwrap();
+            let name = CollectionName::parse(&format!("demo/{short}")).unwrap();
             let definition = db.definition(&name).unwrap();
             db.condition(definition, &as_member(), &name, None, CheckedOrder::ID).unwrap()
         };
@@ -7067,7 +7089,7 @@ mod tests {
         let ids: Vec<Scalar> = keys.iter().map(|id| Scalar::Text(id.to_string())).collect();
         // The read rule's SQL is that of `RowRule::to_sql` (tested there); here: where it stands.
         let (text, params) = ids_statement(&condition("authors"), &keys).unwrap();
-        let prefix = r#"SELECT r."id", r."owner", r."private", r."secret", r."_version" FROM "app_authors" AS r WHERE (("#;
+        let prefix = r#"SELECT r."id", r."owner", r."private", r."secret", r."_version" FROM "demo_authors" AS r WHERE (("#;
         let suffix = r#")) AND r."id" IN (?, ?, ?) ORDER BY r."id" COLLATE BINARY ASC"#;
         assert!(text.starts_with(prefix) && text.ends_with(suffix), "{text}");
         assert!(params.ends_with(&ids), "{params:?}");
@@ -7079,7 +7101,7 @@ mod tests {
         let (text, params) = children_statement(&condition("comments"), "note", &keys, 2).unwrap();
         let prefix = concat!(
             r#"SELECT "id", "note", "owner", "private", "secret", "_version" FROM (SELECT r."id", r."note", r."owner", r."private", r."secret", r."_version", "#,
-            r#"ROW_NUMBER() OVER (PARTITION BY r."note" ORDER BY r."id" COLLATE BINARY) AS "__n" FROM "app_comments" AS r WHERE (("#
+            r#"ROW_NUMBER() OVER (PARTITION BY r."note" ORDER BY r."id" COLLATE BINARY) AS "__n" FROM "demo_comments" AS r WHERE (("#
         );
         let suffix = r#")) AND r."note" IN (?, ?, ?)) WHERE "__n" <= ? ORDER BY "note" COLLATE BINARY, "id" COLLATE BINARY"#;
         assert!(text.starts_with(prefix) && text.ends_with(suffix), "{text}");
@@ -7103,7 +7125,7 @@ mod tests {
     #[test]
     fn a_key_read_searches_the_primary_key_or_the_index_of_its_relation_and_never_scans_the_table() {
         let dir = tempfile::tempdir().unwrap();
-        let schema = Schema::from_compiled(&crate::PackageName::parse("app").unwrap(), EXPAND_SCHEMA).unwrap();
+        let schema = Schema::from_compiled(&crate::PackageName::parse("demo").unwrap(), EXPAND_SCHEMA).unwrap();
         let db = Database::open(dir.path(), schema, Options::default()).unwrap();
         db.with_writer(|conn| conn.execute_batch(EXPAND_DDL)).unwrap().unwrap();
         let explain = |text: &str, params: &[Scalar]| -> Vec<String> {
@@ -7114,13 +7136,13 @@ mod tests {
             })
             .unwrap()
         };
-        let comments = CollectionName::parse("app/comments").unwrap();
+        let comments = CollectionName::parse("demo/comments").unwrap();
         for count in [1, 500, 10_000] {
             let values: Vec<RowId> = (0..count).map(|index| RowId::from(crate::test_id(&format!("v{index}")))).collect();
             let list = Scalar::Text(serde_json::to_string(&values).unwrap());
             for (field, search) in [
-                ("id", "SEARCH r USING INDEX sqlite_autoindex_app_comments_1 (id=?)"),
-                ("note", "SEARCH r USING INDEX ix_app_comments:note (note=?)"),
+                ("id", "SEARCH r USING INDEX sqlite_autoindex_demo_comments_1 (id=?)"),
+                ("note", "SEARCH r USING INDEX ix_demo_comments:note (note=?)"),
             ] {
                 let key = db.schema().key_field(&comments, field).unwrap();
                 let condition = db.key_condition(&as_member(), &key, &values).unwrap();
@@ -7200,7 +7222,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db = Database::open(dir.path(), window_schema(), Options::default()).unwrap();
         db.with_writer(|conn| conn.execute_batch(WINDOW_DDL)).unwrap().unwrap();
-        let name = CollectionName::parse("app/items").unwrap();
+        let name = CollectionName::parse("demo/items").unwrap();
         let explain = |text: &str, params: &[Scalar]| -> Vec<String> {
             db.with_reader(|conn| {
                 let mut statement = conn.prepare(&format!("EXPLAIN QUERY PLAN {text}")).map_err(storage)?;
@@ -7217,10 +7239,10 @@ mod tests {
             let plan = explain(&text, &params);
             // The derived table of a masked field is flattened: SQLite reads its inner alias.
             let alias = if filter.is_some() { "m" } else { "r" };
-            let search = format!("SEARCH {alias} USING INDEX ix_app_items:_seq (_seq>?)");
+            let search = format!("SEARCH {alias} USING INDEX ix_demo_items:_seq (_seq>?)");
             assert_eq!(plan, [search.as_str(), "USE TEMP B-TREE FOR ORDER BY"], "{filter:?} {window:?}");
         }
-        let tombstones = explain(TOMBSTONE_STATEMENT, &[Scalar::Text("app/items".into()), Scalar::Int(3), Scalar::Int(10)]);
+        let tombstones = explain(TOMBSTONE_STATEMENT, &[Scalar::Text("demo/items".into()), Scalar::Int(3), Scalar::Int(10)]);
         assert_eq!(tombstones, ["SEARCH _tombstones USING COVERING INDEX _tombstones_seq (collection=? AND seq>?)"]);
     }
 
@@ -7230,20 +7252,20 @@ mod tests {
     #[test]
     fn check_plan_refuses_an_unindexed_back_field_and_a_parent_after_its_node() {
         let dir = tempfile::tempdir().unwrap();
-        let schema = Schema::from_compiled(&crate::PackageName::parse("app").unwrap(), EXPAND_SCHEMA).unwrap();
+        let schema = Schema::from_compiled(&crate::PackageName::parse("demo").unwrap(), EXPAND_SCHEMA).unwrap();
         let db = Database::open(dir.path(), schema, Options::default()).unwrap();
         db.with_writer(|conn| conn.execute_batch(EXPAND_DDL)).unwrap().unwrap();
-        let notes = CollectionName::parse("app/notes").unwrap();
+        let notes = CollectionName::parse("demo/notes").unwrap();
         let node = |path: &str, parent, collection: &str| crate::ExpandNode {
             path: path.into(),
             parent,
             collection: CollectionName::parse(collection).unwrap(),
             link: Link::Back { field: "note".into() },
         };
-        let unindexed = ExpandPlan { nodes: vec![node("loose_via_note", None, "app/loose")] };
+        let unindexed = ExpandPlan { nodes: vec![node("loose_via_note", None, "demo/loose")] };
         let refused = db.query_expanded(&member(), &notes, None, None, &unindexed, ExpandLimits::default()).unwrap_err();
         assert!(matches!(refused, QueryError::InvalidExpand(ExpandError::UnindexedLink { .. })), "{refused:?}");
-        let backwards = ExpandPlan { nodes: vec![node("comments_via_note", Some(0), "app/comments")] };
+        let backwards = ExpandPlan { nodes: vec![node("comments_via_note", Some(0), "demo/comments")] };
         let refused = db.query_expanded(&member(), &notes, None, None, &backwards, ExpandLimits::default()).unwrap_err();
         assert!(matches!(refused, QueryError::Internal(_)), "{refused:?}");
         assert_eq!(refused.code(), "storage");

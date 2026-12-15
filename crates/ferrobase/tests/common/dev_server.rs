@@ -25,6 +25,10 @@ pub fn dev_copy() -> (tempfile::TempDir, PathBuf, PathBuf) {
     let app = dir.path().join("app");
     copy_dir(Path::new(DEV_FIXTURE), &app);
     let modules = app.join("node_modules");
+    // A fixture that was installed for the e2e runs has its own `node_modules`; the copy links the example's.
+    if modules.exists() {
+        std::fs::remove_dir_all(&modules).unwrap();
+    }
     std::fs::create_dir(&modules).unwrap();
     for entry in std::fs::read_dir(Path::new(EXAMPLE).join("node_modules")).unwrap() {
         let entry = entry.unwrap();

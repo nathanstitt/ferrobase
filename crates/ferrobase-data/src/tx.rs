@@ -658,13 +658,13 @@ mod tests {
     }
 
     fn notes() -> CollectionName {
-        CollectionName::parse("app/notes").unwrap()
+        CollectionName::parse("demo/notes").unwrap()
     }
 
     fn open() -> (Database, Arc<Mutex<Vec<Arc<Commit>>>>, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
         let schema = Schema::from_compiled(
-            &PackageName::parse("app").unwrap(),
+            &PackageName::parse("demo").unwrap(),
             r#"{"formatVersion":6,"collections":{"notes":{"fields":{"title":{"type":"text","required":true}},"indexes":[],
                 "rules":{"read":{},"create":{},"update":{},"delete":{}}}}}"#,
         )

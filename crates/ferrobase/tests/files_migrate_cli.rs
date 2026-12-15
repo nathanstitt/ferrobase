@@ -487,7 +487,7 @@ async fn stalled_scene() -> Stalled {
     let clock = TestClock::at(START_MS);
     let server = S3Server::start(Arc::new(clock.clone()), BUCKET, "us-east-1", KEY_ID, SECRET).await;
     let dir = data_dir();
-    let schema = Schema::from_compiled(&PackageName::parse("app").unwrap(), r#"{"formatVersion": 6, "collections": {}}"#).unwrap();
+    let schema = Schema::from_compiled(&PackageName::parse("demo").unwrap(), r#"{"formatVersion": 6, "collections": {}}"#).unwrap();
     let database =
         Arc::new(Database::open(&dir.path().join("data"), schema, Options { durability: Durability::Off, ..Options::default() }).unwrap());
     let root = dir.path().join("files");

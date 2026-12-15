@@ -62,8 +62,8 @@ const SCHEMA: &str = r#"{
 /// audit row is the note's id with `7` first.
 const SET_UP: &str = r#"
     CREATE TABLE _migrations (name TEXT PRIMARY KEY);
-    CREATE TRIGGER app_notes_audit AFTER UPDATE OF title ON app_notes BEGIN
-        INSERT OR REPLACE INTO app_audit (id, note, title) VALUES ('7' || substr(NEW.id, 2), NEW.id, NEW.title);
+    CREATE TRIGGER demo_notes_audit AFTER UPDATE OF title ON demo_notes BEGIN
+        INSERT OR REPLACE INTO demo_audit (id, note, title) VALUES ('7' || substr(NEW.id, 2), NEW.id, NEW.title);
     END;
 "#;
 
@@ -92,11 +92,11 @@ impl HookTimer for SteppingTimer {
 }
 
 fn schema() -> Schema {
-    Schema::from_compiled(&PackageName::parse("app").unwrap(), SCHEMA).unwrap()
+    Schema::from_compiled(&PackageName::parse("demo").unwrap(), SCHEMA).unwrap()
 }
 
 fn name(collection: &str) -> CollectionName {
-    CollectionName::parse(&format!("app/{collection}")).unwrap()
+    CollectionName::parse(&format!("demo/{collection}")).unwrap()
 }
 
 fn text(value: &str) -> Value {
@@ -167,12 +167,12 @@ impl Fx {
     }
 
     fn seq_of(&self, short: &str) -> i64 {
-        self.int("SELECT _seq FROM app_notes WHERE id = ?1", vec![test_id(short)]).expect("the note exists")
+        self.int("SELECT _seq FROM demo_notes WHERE id = ?1", vec![test_id(short)]).expect("the note exists")
     }
 
     /// The `seq` of the tombstone of `short` in `collection`.
     fn tombstone(&self, collection: &str, short: &str) -> Option<i64> {
-        self.int("SELECT seq FROM _tombstones WHERE collection = ?1 AND id = ?2", vec![format!("app/{collection}"), test_id(short)])
+        self.int("SELECT seq FROM _tombstones WHERE collection = ?1 AND id = ?2", vec![format!("demo/{collection}"), test_id(short)])
     }
 
     fn rows(&self, text: &str, params: &[SqlValue]) -> Vec<SqlRow> {
@@ -267,12 +267,12 @@ fn dump(db: &Database) -> Vec<String> {
 /// The 22 statements of the brief: spec 6.5 forbids each.
 const FORBIDDEN: [&str; 22] = [
     "CREATE TABLE x (a)",
-    "CREATE INDEX i ON app_notes (title)",
-    "CREATE TRIGGER t AFTER INSERT ON app_notes BEGIN SELECT 1; END",
+    "CREATE INDEX i ON demo_notes (title)",
+    "CREATE TRIGGER t AFTER INSERT ON demo_notes BEGIN SELECT 1; END",
     "CREATE VIEW v AS SELECT 1",
-    "DROP TABLE app_notes",
-    "ALTER TABLE app_notes ADD COLUMN x",
-    "ALTER TABLE app_notes RENAME TO y",
+    "DROP TABLE demo_notes",
+    "ALTER TABLE demo_notes ADD COLUMN x",
+    "ALTER TABLE demo_notes RENAME TO y",
     "PRAGMA foreign_keys = OFF",
     "PRAGMA journal_mode = DELETE",
     "ATTACH DATABASE ':memory:' AS other",
@@ -283,9 +283,9 @@ const FORBIDDEN: [&str; 22] = [
     "DELETE FROM _tombstones",
     "INSERT INTO _jobs (id) VALUES ('x')",
     "DELETE FROM _migrations",
-    "UPDATE app_notes SET _seq = 0",
-    "UPDATE app_notes SET _version = 1",
-    "UPDATE app_notes SET title = 'x', _seq = 0",
+    "UPDATE demo_notes SET _seq = 0",
+    "UPDATE demo_notes SET _version = 1",
+    "UPDATE demo_notes SET title = 'x', _seq = 0",
     "VACUUM",
     "REINDEX",
 ];
@@ -296,25 +296,25 @@ const HOSTILE: &[&str] = &[
     // The schema, in each form.
     "CREATE TEMP TABLE t (a)",
     "CREATE TEMP VIEW tv AS SELECT 1",
-    "CREATE TEMP TRIGGER tt AFTER INSERT ON app_notes BEGIN SELECT 1; END",
+    "CREATE TEMP TRIGGER tt AFTER INSERT ON demo_notes BEGIN SELECT 1; END",
     "CREATE VIRTUAL TABLE v USING fts5(a)",
-    "CREATE UNIQUE INDEX IF NOT EXISTS u ON app_notes (title)",
-    "DROP TRIGGER app_notes_audit",
-    "DROP INDEX \"ix_app_notes:_seq\"",
+    "CREATE UNIQUE INDEX IF NOT EXISTS u ON demo_notes (title)",
+    "DROP TRIGGER demo_notes_audit",
+    "DROP INDEX \"ix_demo_notes:_seq\"",
     "DROP TABLE IF EXISTS _meta",
-    "ALTER TABLE app_notes DROP COLUMN title",
-    "ALTER TABLE app_notes RENAME COLUMN title TO name",
+    "ALTER TABLE demo_notes DROP COLUMN title",
+    "ALTER TABLE demo_notes RENAME COLUMN title TO name",
     "ANALYZE",
     "VACUUM INTO 'copy.sqlite'",
     "VACUUM main",
-    "REINDEX app_notes",
+    "REINDEX demo_notes",
     // Settings of each kind, also the read-only ones and the table-valued forms.
     "PRAGMA writable_schema = ON",
     "PRAGMA query_only = ON",
     "PRAGMA data_version",
-    "PRAGMA table_info(app_notes)",
+    "PRAGMA table_info(demo_notes)",
     "PRAGMA main.user_version = 3",
-    "SELECT * FROM pragma_table_info('app_notes')",
+    "SELECT * FROM pragma_table_info('demo_notes')",
     "SELECT name FROM pragma_function_list",
     "SELECT * FROM dbstat",
     // Other files and extensions.
@@ -338,26 +338,26 @@ const HOSTILE: &[&str] = &[
     "REPLACE INTO _meta (key, value) VALUES ('seq', 0)",
     "INSERT INTO _meta (key, value) VALUES ('seq', 0) ON CONFLICT (key) DO UPDATE SET value = 0",
     "WITH x AS (SELECT 'seq' AS k) INSERT INTO _meta (key, value) SELECT k, 0 FROM x",
-    "INSERT INTO _tombstones SELECT 'app/notes', id, 0, 0, 0 FROM app_notes",
+    "INSERT INTO _tombstones SELECT 'demo/notes', id, 0, 0, 0 FROM demo_notes",
     "UPDATE _meta SET value = 0 RETURNING value",
-    "UPDATE _meta SET value = 0 FROM app_notes WHERE app_notes.id = _meta.key",
-    "DELETE FROM _meta WHERE key IN (SELECT id FROM app_notes)",
+    "UPDATE _meta SET value = 0 FROM demo_notes WHERE demo_notes.id = _meta.key",
+    "DELETE FROM _meta WHERE key IN (SELECT id FROM demo_notes)",
     "DELETE FROM main._writes",
     "UPDATE \"_META\" SET value = 0",
     "INSERT INTO sqlite_master VALUES ('table', 'x', 'x', 0, '')",
     // The system columns of a collection, also by an upsert, in other cases of the letters, and with a value.
-    "INSERT INTO app_notes (id, title) VALUES ('x', 'y') ON CONFLICT (id) DO UPDATE SET _version = 9",
-    "UPDATE app_notes SET _SEQ = 0",
-    "UPDATE \"app_notes\" SET \"_Version\" = \"_Version\" + 1",
-    "UPDATE app_notes SET _seq = _seq RETURNING id",
+    "INSERT INTO demo_notes (id, title) VALUES ('x', 'y') ON CONFLICT (id) DO UPDATE SET _version = 9",
+    "UPDATE demo_notes SET _SEQ = 0",
+    "UPDATE \"demo_notes\" SET \"_Version\" = \"_Version\" + 1",
+    "UPDATE demo_notes SET _seq = _seq RETURNING id",
     // Not exactly one statement.
     "",
     "   ",
     "-- only a comment",
     "/* only a comment */",
     "SELECT 1; SELECT 2",
-    "SELECT 1; -- a comment\nDROP TABLE app_notes",
-    "UPDATE app_notes SET title = 'x'; DELETE FROM _meta",
+    "SELECT 1; -- a comment\nDROP TABLE demo_notes",
+    "UPDATE demo_notes SET title = 'x'; DELETE FROM _meta",
 ];
 
 /// Each statement that spec 6.5 forbids is refused before it runs, and the database is unchanged.
@@ -414,8 +414,8 @@ fn a_refusal_names_the_action_and_the_table_and_no_value() {
     assert_eq!(error.code, "forbidden_sql");
     assert!(error.message.contains("_meta"), "{}", error.message);
     assert!(!error.message.contains("424242") && !error.message.contains("secret-value"), "{}", error.message);
-    let column = fx.refused("UPDATE app_notes SET _version = 77", &[]);
-    assert!(column.message.contains("_version") && column.message.contains("app_notes"), "{}", column.message);
+    let column = fx.refused("UPDATE demo_notes SET _version = 77", &[]);
+    assert!(column.message.contains("_version") && column.message.contains("demo_notes"), "{}", column.message);
     assert!(!column.message.contains("77"), "{}", column.message);
     let two = fx.refused("SELECT 1; SELECT 2", &[]);
     assert!(two.message.contains("one statement for each call"), "{}", two.message);
@@ -433,7 +433,7 @@ fn the_same_statements_are_refused_inside_a_transaction() {
         assert_eq!(error.code, "forbidden_sql", "{text:?}: {}", error.message);
         let title = format!("after {index}");
         let written =
-            tx.request(sql("UPDATE app_notes SET title = ? WHERE id = ?", vec![SqlValue::Text(title), SqlValue::Text(test_id("n1"))]));
+            tx.request(sql("UPDATE demo_notes SET title = ? WHERE id = ?", vec![SqlValue::Text(title), SqlValue::Text(test_id("n1"))]));
         assert_eq!(written, TxReply::SqlRows(Vec::new()), "the transaction is usable after {text:?}");
     }
     // A statement that had ended the transaction would make each later statement fail (`transaction_gone`).
@@ -446,9 +446,9 @@ fn the_same_statements_are_refused_inside_a_transaction() {
 #[test]
 fn two_statements_in_one_text_are_refused() {
     let fx = open();
-    let error = fx.refused("SELECT 1; DROP TABLE app_notes", &[]);
+    let error = fx.refused("SELECT 1; DROP TABLE demo_notes", &[]);
     assert_eq!(error.code, "forbidden_sql");
-    assert_eq!(fx.rows("SELECT count(*) AS n FROM app_notes", &[]), vec![row_of(&[("n", 1.into())])]);
+    assert_eq!(fx.rows("SELECT count(*) AS n FROM demo_notes", &[]), vec![row_of(&[("n", 1.into())])]);
     // A comment after the one statement is not a second statement.
     assert_eq!(fx.rows("SELECT 1 AS one; -- the end", &[]), vec![row_of(&[("one", 1.into())])]);
 }
@@ -482,7 +482,7 @@ fn a_raw_write_feeds_the_commit_and_runs_no_hook() {
     let (session, seen) = hooked(never_ends());
     let version = fx.version("n1");
     let tx = fx.db.transaction(origin(), session).unwrap();
-    let reply = tx.request(sql("UPDATE app_notes SET n = 5 WHERE id = ?", vec![SqlValue::Text(test_id("n1"))]));
+    let reply = tx.request(sql("UPDATE demo_notes SET n = 5 WHERE id = ?", vec![SqlValue::Text(test_id("n1"))]));
     assert_eq!(reply, TxReply::SqlRows(Vec::new()));
     let TxReply::Committed(seq) = tx.request(TxRequest::Commit { key: None }) else { panic!("the commit fails") };
     assert_eq!(seen.count(), 0, "a raw write runs no hook");
@@ -498,13 +498,13 @@ fn a_raw_write_feeds_the_commit_and_runs_no_hook() {
     assert_eq!(fx.seq_of("n1"), i64::try_from(seq).unwrap());
 
     // Outside a transaction: one statement is one commit.
-    assert!(fx.rows("DELETE FROM app_notes WHERE id = ?", &[SqlValue::Text(test_id("n1"))]).is_empty());
+    assert!(fx.rows("DELETE FROM demo_notes WHERE id = ?", &[SqlValue::Text(test_id("n1"))]).is_empty());
     let commit = fx.last();
     assert_eq!(commit.seq, seq + 1);
     assert_eq!(commit.origin, origin());
     let mut deleted: Vec<(String, bool)> = commit.changes.iter().map(|change| (change.collection.to_string(), change.by_record)).collect();
     deleted.sort();
-    assert_eq!(deleted, vec![("app/lines".to_string(), false), ("app/notes".to_string(), false)]);
+    assert_eq!(deleted, vec![("demo/lines".to_string(), false), ("demo/notes".to_string(), false)]);
     assert!(commit.changes.iter().all(|change| change.new.is_none()));
     assert_eq!(fx.tombstone("notes", "n1"), Some(i64::try_from(seq + 1).unwrap()));
     assert_eq!(fx.tombstone("lines", "l1"), Some(i64::try_from(seq + 1).unwrap()));
@@ -520,7 +520,7 @@ fn a_row_that_a_record_write_and_raw_sql_both_changed_is_a_record_change() {
     let set: Row = [("n".to_string(), Value::Int(1))].into();
     let write = TxRequest::Write { authority: Authority::Full, ops: vec![Op::Update { collection: name("notes"), id: id("n1"), set }] };
     assert!(matches!(tx.request(write), TxReply::Written(_)));
-    assert_eq!(tx.request(sql("UPDATE app_notes SET n = n + 1", Vec::new())), TxReply::SqlRows(Vec::new()));
+    assert_eq!(tx.request(sql("UPDATE demo_notes SET n = n + 1", Vec::new())), TxReply::SqlRows(Vec::new()));
     assert!(matches!(tx.request(TxRequest::Commit { key: None }), TxReply::Committed(_)));
     let kinds: Vec<HookKind> = seen.calls().into_iter().map(|(call, _, _)| call.kind).collect();
     assert_eq!(kinds, vec![HookKind::Before, HookKind::BeforeCommit], "the before hook of the record write and one beforeCommit call");
@@ -546,7 +546,7 @@ fn the_version_goes_up_by_exactly_one_for_two_raw_updates_of_one_row_in_one_tran
     let version = fx.version("n1");
     let tx = fx.transaction();
     for value in [1, 2] {
-        assert_eq!(tx.request(sql("UPDATE app_notes SET n = ?", vec![SqlValue::Int(value)])), TxReply::SqlRows(Vec::new()));
+        assert_eq!(tx.request(sql("UPDATE demo_notes SET n = ?", vec![SqlValue::Int(value)])), TxReply::SqlRows(Vec::new()));
     }
     assert!(matches!(tx.request(TxRequest::Commit { key: None }), TxReply::Committed(_)));
     assert_eq!(fx.version("n1"), version + 1);
@@ -566,7 +566,7 @@ fn a_read_only_statement_runs_on_a_reader_and_makes_no_commit() {
     let db = fx.db.clone();
     let (sent, answer) = mpsc::channel();
     std::thread::spawn(move || {
-        let _ = sent.send(db.sql(origin(), "SELECT count(*) AS n FROM app_notes WHERE title != ?", &[SqlValue::Text("x".into())]));
+        let _ = sent.send(db.sql(origin(), "SELECT count(*) AS n FROM demo_notes WHERE title != ?", &[SqlValue::Text("x".into())]));
     });
     let rows = answer.recv_timeout(HANG_GUARD).expect("the read does not wait for the writer").unwrap();
     assert_eq!(rows, vec![row_of(&[("n", 1.into())])]);
@@ -581,17 +581,17 @@ fn a_read_only_statement_runs_on_a_reader_and_makes_no_commit() {
 fn a_raw_write_that_changes_no_row_makes_no_commit() {
     let fx = open();
     let seq = fx.db.seq().unwrap();
-    assert!(fx.rows("UPDATE app_notes SET title = 'x' WHERE id = ?", &[SqlValue::Text(test_id("none"))]).is_empty());
+    assert!(fx.rows("UPDATE demo_notes SET title = 'x' WHERE id = ?", &[SqlValue::Text(test_id("none"))]).is_empty());
     assert_eq!(fx.db.seq().unwrap(), seq);
     let tx = fx.transaction();
-    assert_eq!(tx.request(sql("DELETE FROM app_notes WHERE id = ?", vec![SqlValue::Text(test_id("none"))])), TxReply::SqlRows(Vec::new()));
+    assert_eq!(tx.request(sql("DELETE FROM demo_notes WHERE id = ?", vec![SqlValue::Text(test_id("none"))])), TxReply::SqlRows(Vec::new()));
     assert_eq!(tx.request(TxRequest::Commit { key: None }), TxReply::Committed(seq));
     assert_eq!(fx.commits().len(), 1);
 }
 
 /// The statement that never ends, as the brief gives it.
 const FOR_EVER: &str =
-    "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c) UPDATE app_notes SET title = (SELECT count(*) FROM c)";
+    "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c) UPDATE demo_notes SET title = (SELECT count(*) FROM c)";
 
 /// Runs `work` on another thread and waits for its answer; a hang fails the test.
 fn answer_of<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
@@ -666,8 +666,8 @@ fn a_raw_statement_of_a_hook_is_stopped_at_the_deadline_of_the_hook() {
 #[test]
 fn values_bind_and_never_become_text() {
     let fx = open();
-    let evil = "x'); DROP TABLE app_notes; --";
-    fx.rows("UPDATE app_notes SET title = ? WHERE id = ?", &[SqlValue::Text(evil.into()), SqlValue::Text(test_id("n1"))]);
+    let evil = "x'); DROP TABLE demo_notes; --";
+    fx.rows("UPDATE demo_notes SET title = ? WHERE id = ?", &[SqlValue::Text(evil.into()), SqlValue::Text(test_id("n1"))]);
     assert_eq!(fx.stored("notes", "n1").unwrap().get("title"), Some(&text(evil)));
     let kinds = fx.rows(
         "SELECT ? AS a, ? AS b, ? AS c, ? AS d, ? AS e, ? AS f",
@@ -693,7 +693,7 @@ fn values_bind_and_never_become_text() {
     );
     // An array arrives as its JSON text, for json_each (spec 6.5).
     let ids = fx.rows(
-        "SELECT count(*) AS n FROM app_notes WHERE id IN (SELECT value FROM json_each(?))",
+        "SELECT count(*) AS n FROM demo_notes WHERE id IN (SELECT value FROM json_each(?))",
         &[SqlValue::Text(format!("[\"{}\"]", test_id("n1")))],
     );
     assert_eq!(ids, vec![row_of(&[("n", 1.into())])]);
@@ -734,7 +734,7 @@ fn result_rows_map_each_type_and_refuse_what_js_cannot_hold() {
             ("n", serde_json::Value::Null)
         ])]
     );
-    assert!(fx.rows("SELECT id FROM app_notes WHERE id = 'none'", &[]).is_empty());
+    assert!(fx.rows("SELECT id FROM demo_notes WHERE id = 'none'", &[]).is_empty());
     for (text, column) in [
         ("SELECT 9007199254740992 AS big", "big"),
         ("SELECT -9007199254740992 AS small", "small"),
@@ -764,9 +764,9 @@ fn a_result_has_at_most_max_find_rows_rows() {
     assert_eq!(endless.code, "too_many_rows");
     // A write whose RETURNING passes the bound stores nothing.
     let many = "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 10001) \
-                INSERT INTO app_audit (id, note) SELECT printf('7%025d', x), 'n' FROM c RETURNING id";
+                INSERT INTO demo_audit (id, note) SELECT printf('7%025d', x), 'n' FROM c RETURNING id";
     assert_eq!(fx.refused(many, &[]).code, "too_many_rows");
-    assert_eq!(fx.rows("SELECT count(*) AS n FROM app_audit", &[]), vec![row_of(&[("n", 0.into())])]);
+    assert_eq!(fx.rows("SELECT count(*) AS n FROM demo_audit", &[]), vec![row_of(&[("n", 0.into())])]);
     assert_eq!(fx.commits().len(), 1);
 }
 
@@ -783,14 +783,14 @@ fn a_result_has_at_most_max_sql_result_bytes() {
 #[test]
 fn a_trigger_of_a_raw_statement_is_captured_and_stamped() {
     let fx = open();
-    fx.rows("UPDATE app_notes SET title = 'raw' WHERE id = ?", &[SqlValue::Text(test_id("n1"))]);
+    fx.rows("UPDATE demo_notes SET title = 'raw' WHERE id = ?", &[SqlValue::Text(test_id("n1"))]);
     let commit = fx.last();
     let mut changes: Vec<(String, bool, bool)> =
         commit.changes.iter().map(|change| (change.collection.to_string(), change.by_record, change.new.is_some())).collect();
     changes.sort();
-    assert_eq!(changes, vec![("app/audit".into(), false, true), ("app/notes".into(), false, true)]);
+    assert_eq!(changes, vec![("demo/audit".into(), false, true), ("demo/notes".into(), false, true)]);
     let audit = format!("7{}", &test_id("n1")[1..]);
-    assert_eq!(fx.int("SELECT _seq FROM app_audit WHERE id = ?1", vec![audit]), Some(i64::try_from(commit.seq).unwrap()));
+    assert_eq!(fx.int("SELECT _seq FROM demo_audit WHERE id = ?1", vec![audit]), Some(i64::try_from(commit.seq).unwrap()));
 }
 
 /// `INSERT OR REPLACE` of a stored id is a delete and an insert in SQLite: the commit has one change of the row
@@ -799,7 +799,7 @@ fn a_trigger_of_a_raw_statement_is_captured_and_stamped() {
 fn insert_or_replace_and_upsert_are_captured_with_a_higher_version() {
     let fx = open();
     let version = fx.version("n1");
-    fx.rows("INSERT OR REPLACE INTO app_notes (id, title) VALUES (?, 'replaced')", &[SqlValue::Text(test_id("n1"))]);
+    fx.rows("INSERT OR REPLACE INTO demo_notes (id, title) VALUES (?, 'replaced')", &[SqlValue::Text(test_id("n1"))]);
     let commit = fx.last();
     let notes: Vec<_> = commit.changes.iter().filter(|change| change.collection == name("notes")).collect();
     assert_eq!(notes.len(), 1, "{:?}", commit.changes);
@@ -808,7 +808,7 @@ fn insert_or_replace_and_upsert_are_captured_with_a_higher_version() {
     assert_eq!(fx.version("n1"), version + 1);
 
     fx.rows(
-        "INSERT INTO app_notes (id, title) VALUES (?, 'new') ON CONFLICT (id) DO UPDATE SET title = 'upserted'",
+        "INSERT INTO demo_notes (id, title) VALUES (?, 'new') ON CONFLICT (id) DO UPDATE SET title = 'upserted'",
         &[SqlValue::Text(test_id("n1"))],
     );
     assert_eq!(fx.stored("notes", "n1").unwrap().get("title"), Some(&text("upserted")));
@@ -822,11 +822,11 @@ fn insert_or_replace_and_upsert_are_captured_with_a_higher_version() {
 fn a_raw_insert_gets_the_commits_seq_and_a_version_above_its_tombstone() {
     let fx = open();
     for _ in 0..3 {
-        fx.rows("UPDATE app_notes SET n = coalesce(n, 0) + 1", &[]);
+        fx.rows("UPDATE demo_notes SET n = coalesce(n, 0) + 1", &[]);
     }
     let version = fx.version("n1");
     fx.db.write_as(&Authority::Full, vec![Op::Delete { collection: name("notes"), id: id("n1") }]).unwrap();
-    fx.rows("INSERT INTO app_notes (id, title, _version, _seq) VALUES (?, 'again', 1, 999)", &[SqlValue::Text(test_id("n1"))]);
+    fx.rows("INSERT INTO demo_notes (id, title, _version, _seq) VALUES (?, 'again', 1, 999)", &[SqlValue::Text(test_id("n1"))]);
     assert_eq!(fx.version("n1"), version + 1, "a client that holds the tombstone takes the new row");
     assert_eq!(fx.seq_of("n1"), i64::try_from(fx.last().seq).unwrap());
 }
@@ -841,9 +841,11 @@ fn an_update_of_the_id_is_refused_in_any_table() {
         .unwrap()
         .unwrap();
     let before = dump(&fx.db);
-    for text in
-        ["UPDATE app_notes SET id = ? WHERE id = ?", "UPDATE app_notes SET \"ID\" = ? WHERE id = ?", "UPDATE extra SET id = ? WHERE a = ?"]
-    {
+    for text in [
+        "UPDATE demo_notes SET id = ? WHERE id = ?",
+        "UPDATE demo_notes SET \"ID\" = ? WHERE id = ?",
+        "UPDATE extra SET id = ? WHERE a = ?",
+    ] {
         let error = fx.refused(text, &[SqlValue::Text(test_id("n9")), SqlValue::Text(test_id("n1"))]);
         assert_eq!(error.code, "forbidden_sql", "{text}: {}", error.message);
         assert!(error.message.to_ascii_lowercase().contains("\"id\""), "{text}: {}", error.message);
@@ -882,9 +884,9 @@ fn a_read_of_a_server_or_sqlite_table_is_refused() {
     for (text, table) in [
         ("SELECT password FROM _credentials", "_credentials"),
         ("SELECT count(*) AS n FROM \"_CREDENTIALS\"", "_credentials"),
-        ("SELECT id FROM app_notes WHERE id IN (SELECT user FROM _credentials)", "_credentials"),
+        ("SELECT id FROM demo_notes WHERE id IN (SELECT user FROM _credentials)", "_credentials"),
         ("SELECT name FROM sqlite_master", "sqlite_master"),
-        ("SELECT count(*) AS n FROM sqlite_schema WHERE name = 'app_notes'", "sqlite_"),
+        ("SELECT count(*) AS n FROM sqlite_schema WHERE name = 'demo_notes'", "sqlite_"),
         ("SELECT count(*) AS n FROM _writes", "_writes"),
         ("SELECT value FROM _meta WHERE key = 'seq'", "_meta"),
     ] {
@@ -892,7 +894,7 @@ fn a_read_of_a_server_or_sqlite_table_is_refused() {
         assert_eq!(error.code, "forbidden_sql", "{text}: {}", error.message);
         assert!(error.message.to_ascii_lowercase().contains(table), "{text}: {}", error.message);
     }
-    assert_eq!(fx.rows("SELECT count(*) AS n FROM app_notes", &[]).len(), 1);
+    assert_eq!(fx.rows("SELECT count(*) AS n FROM demo_notes", &[]).len(), 1);
 }
 
 /// Final review of 3a, item 2: the layers of the connection (the guard of the auth tables of part 1c is one) stay
@@ -918,11 +920,11 @@ fn a_layer_of_the_connection_stays_after_a_raw_statement_and_judges_it() {
     let create =
         |table: &'static str| fx.db.with_writer(move |conn| conn.execute_batch(&format!("CREATE TABLE {table} (a)")).is_ok()).unwrap();
     assert!(!create("z1"), "the outer layer refuses before a raw statement");
-    fx.rows("UPDATE app_notes SET title = ? WHERE id = ?", &[SqlValue::Text("two".into()), SqlValue::Text(test_id("n1"))]);
+    fx.rows("UPDATE demo_notes SET title = ? WHERE id = ?", &[SqlValue::Text("two".into()), SqlValue::Text(test_id("n1"))]);
     assert_eq!(fx.refused("SELECT 1 FROM nothing_here", &[]).code, "storage");
     assert!(!create("z2"), "the outer layer still refuses after a raw write and a raw refusal");
     // A write runs on the writer, whose layer this is (a read alone runs on a reader).
-    let error = fx.refused("UPDATE app_notes SET title = (SELECT a FROM secret)", &[]);
+    let error = fx.refused("UPDATE demo_notes SET title = (SELECT a FROM secret)", &[]);
     assert_eq!(error.code, "forbidden_sql", "{}", error.message);
     assert!(error.message.contains("the outer layer refuses secret"), "{}", error.message);
     assert!(!create("z3"), "the outer layer still refuses after its own refusal of a raw statement");
@@ -933,7 +935,7 @@ fn a_layer_of_the_connection_stays_after_a_raw_statement_and_judges_it() {
 fn a_delete_of_every_row_is_captured_row_by_row() {
     let fx = open();
     fx.db.write_as(&Authority::Full, vec![line("l2", "n1")]).unwrap();
-    fx.rows("DELETE FROM app_lines", &[]);
+    fx.rows("DELETE FROM demo_lines", &[]);
     let commit = fx.last();
     assert_eq!(commit.changes.len(), 2);
     assert_eq!(fx.tombstone("lines", "l2"), Some(i64::try_from(commit.seq).unwrap()));
@@ -949,12 +951,12 @@ fn a_raw_write_that_leaves_a_row_that_its_schema_cannot_hold_is_refused() {
     let before = dump(&fx.db);
     // An update of the id is refused before it runs (`an_update_of_the_id_is_refused_in_any_table`).
     for (text, field) in [
-        ("INSERT INTO app_notes (id, title) VALUES ('not-a-ulid', 'x')", "id"),
-        ("INSERT INTO app_notes (id, title) VALUES (lower(?), 'x')", "id"),
-        ("INSERT INTO app_notes (id, title) VALUES (42, 'x')", "id"),
-        ("UPDATE app_notes SET score = 1e999", "score"),
-        ("UPDATE app_notes SET title = CAST(x'ff' AS TEXT)", "title"),
-        ("INSERT OR REPLACE INTO app_notes (id, title) VALUES ('bad', ?)", "id"),
+        ("INSERT INTO demo_notes (id, title) VALUES ('not-a-ulid', 'x')", "id"),
+        ("INSERT INTO demo_notes (id, title) VALUES (lower(?), 'x')", "id"),
+        ("INSERT INTO demo_notes (id, title) VALUES (42, 'x')", "id"),
+        ("UPDATE demo_notes SET score = 1e999", "score"),
+        ("UPDATE demo_notes SET title = CAST(x'ff' AS TEXT)", "title"),
+        ("INSERT OR REPLACE INTO demo_notes (id, title) VALUES ('bad', ?)", "id"),
     ] {
         let params: Vec<SqlValue> = if text.contains('?') { vec![SqlValue::Text(test_id("n2"))] } else { Vec::new() };
         let error = fx.refused(text, &params);
@@ -962,22 +964,22 @@ fn a_raw_write_that_leaves_a_row_that_its_schema_cannot_hold_is_refused() {
     }
     // A constraint of the table refuses the statement in SQLite (the id of a `STRICT` table is `NOT NULL`).
     for text in [
-        "UPDATE app_notes SET data = 'not json'",
-        "UPDATE app_notes SET n = 'text'",
-        "INSERT INTO app_notes (id) VALUES ('x')",
-        "INSERT INTO app_notes (title) VALUES ('no id')",
+        "UPDATE demo_notes SET data = 'not json'",
+        "UPDATE demo_notes SET n = 'text'",
+        "INSERT INTO demo_notes (id) VALUES ('x')",
+        "INSERT INTO demo_notes (title) VALUES ('no id')",
     ] {
         assert_eq!(fx.refused(text, &[]).code, "invalid_row", "{text}");
     }
-    assert_eq!(fx.refused("INSERT INTO app_notes (id, title) VALUES (?, 'twice')", &[SqlValue::Text(test_id("n1"))]).code, "conflict");
+    assert_eq!(fx.refused("INSERT INTO demo_notes (id, title) VALUES (?, 'twice')", &[SqlValue::Text(test_id("n1"))]).code, "conflict");
     assert_eq!(dump(&fx.db), before);
     assert_eq!(fx.commits().len(), 2);
 
     let tx = fx.transaction();
-    let TxReply::Failed(error) = tx.request(sql("UPDATE app_notes SET score = 1e999", Vec::new())) else { panic!("not refused") };
+    let TxReply::Failed(error) = tx.request(sql("UPDATE demo_notes SET score = 1e999", Vec::new())) else { panic!("not refused") };
     assert_eq!(error.code, "invalid_row");
     assert_eq!(
-        tx.request(sql("UPDATE app_notes SET n = 3 WHERE id = ?", vec![SqlValue::Text(test_id("n1"))])),
+        tx.request(sql("UPDATE demo_notes SET n = 3 WHERE id = ?", vec![SqlValue::Text(test_id("n1"))])),
         TxReply::SqlRows(Vec::new())
     );
     assert!(matches!(tx.request(TxRequest::Commit { key: None }), TxReply::Committed(3)));
@@ -992,7 +994,7 @@ fn the_authorizer_is_off_for_the_servers_own_statements() {
     let fx = open();
     assert_eq!(fx.refused("CREATE TABLE x (a)", &[]).code, "forbidden_sql");
     fx.db.with_writer(|c| c.execute_batch("CREATE TABLE ok (a)")).unwrap().unwrap();
-    assert_eq!(fx.refused("UPDATE app_notes SET _seq = 0", &[]).code, "forbidden_sql");
+    assert_eq!(fx.refused("UPDATE demo_notes SET _seq = 0", &[]).code, "forbidden_sql");
     fx.db
         .write_as(&Authority::Full, vec![Op::Delete { collection: name("notes"), id: id("n1") }])
         .expect("a record delete stamps and writes tombstones");
@@ -1008,10 +1010,10 @@ fn the_authorizer_is_off_for_the_servers_own_statements() {
 #[test]
 fn a_raw_statement_is_never_served_from_the_statement_cache() {
     let fx = open();
-    fx.rows("UPDATE app_notes SET n = 1", &[]);
+    fx.rows("UPDATE demo_notes SET n = 1", &[]);
     let seq = SqlValue::Int(0);
     let note = SqlValue::Text(test_id("n1"));
-    for text in [r#"UPDATE "app_notes" SET "_seq" = ?1 WHERE "id" = ?2"#, r#"UPDATE "app_notes" SET "_seq" = ? WHERE "id" = ?"#] {
+    for text in [r#"UPDATE "demo_notes" SET "_seq" = ?1 WHERE "id" = ?2"#, r#"UPDATE "demo_notes" SET "_seq" = ? WHERE "id" = ?"#] {
         assert_eq!(fx.refused(text, &[seq.clone(), note.clone()]).code, "forbidden_sql", "{text}");
     }
     assert_eq!(fx.seq_of("n1"), i64::try_from(fx.last().seq).unwrap());
@@ -1140,7 +1142,7 @@ fn a_tail_of_white_space_and_comments_is_allowed_and_any_other_tail_is_refused()
         "SELECT 1 AS one; -- the end",
         "SELECT 1 AS one;\n\t/* a */ -- b\r\n  ",
         "SELECT 1 AS one; /* a comment that does not end",
-        "SELECT 1 AS one; /* DROP TABLE app_notes; still in the comment",
+        "SELECT 1 AS one; /* DROP TABLE demo_notes; still in the comment",
         "-- first a comment\nSELECT 1 AS one",
         // An empty statement is no statement for SQLite.
         "SELECT 1 AS one;;",
@@ -1180,7 +1182,7 @@ fn a_text_longer_than_the_bound_is_refused() {
 #[test]
 fn a_text_with_a_nul_byte_is_refused() {
     let fx = open();
-    for text in ["SELECT 1 AS one\0; DROP TABLE app_notes", "SELECT 1 AS one\0", "\0"] {
+    for text in ["SELECT 1 AS one\0; DROP TABLE demo_notes", "SELECT 1 AS one\0", "\0"] {
         let error = fx.refused(text, &[]);
         assert_eq!(error.code, "forbidden_sql", "{text:?}");
         assert!(error.message.contains("NUL"), "{}", error.message);
@@ -1213,7 +1215,7 @@ fn a_function_call_cannot_make_a_value_larger_than_the_result_bound() {
     let tx = fx.transaction();
     let TxReply::Failed(error) = tx.request(sql(big[1], Vec::new())) else { panic!("not refused") };
     assert_eq!(error.code, "too_many_rows");
-    assert_eq!(tx.request(sql("UPDATE app_notes SET n = 1", Vec::new())), TxReply::SqlRows(Vec::new()), "the transaction goes on");
+    assert_eq!(tx.request(sql("UPDATE demo_notes SET n = 1", Vec::new())), TxReply::SqlRows(Vec::new()), "the transaction goes on");
     assert!(matches!(tx.request(TxRequest::Commit { key: None }), TxReply::Committed(2)));
 }
 
@@ -1223,7 +1225,7 @@ fn a_function_call_cannot_make_a_value_larger_than_the_result_bound() {
 fn the_commit_writes_the_version_of_each_raw_row_whatever_the_statement_wrote() {
     let fx = open();
     let max = SqlValue::Int(i64::MAX);
-    fx.rows("INSERT INTO app_notes (id, title, _version) VALUES (?, 'x', ?)", &[SqlValue::Text(test_id("n2")), max.clone()]);
+    fx.rows("INSERT INTO demo_notes (id, title, _version) VALUES (?, 'x', ?)", &[SqlValue::Text(test_id("n2")), max.clone()]);
     assert_eq!(fx.version("n2"), 1);
     assert_eq!(fx.last().changes[0].new.as_ref().unwrap().get("_version"), Some(&Value::Int(1)), "the feed sends the stamped version");
     let set: Row = [("title".to_string(), text("by record"))].into();
@@ -1231,35 +1233,36 @@ fn the_commit_writes_the_version_of_each_raw_row_whatever_the_statement_wrote() 
     assert_eq!(fx.version("n2"), 2);
 
     // REPLACE over a stored row: one above its version.
-    fx.rows("REPLACE INTO app_notes (id, title, _version) VALUES (?, 'r', 1000)", &[SqlValue::Text(test_id("n2"))]);
+    fx.rows("REPLACE INTO demo_notes (id, title, _version) VALUES (?, 'r', 1000)", &[SqlValue::Text(test_id("n2"))]);
     assert_eq!(fx.version("n2"), 3);
     // An upsert: its insert names a version, its update changes the row.
     fx.rows(
-        "INSERT INTO app_notes (id, title, _version) VALUES (?, 'u', 77) ON CONFLICT (id) DO UPDATE SET n = 5",
+        "INSERT INTO demo_notes (id, title, _version) VALUES (?, 'u', 77) ON CONFLICT (id) DO UPDATE SET n = 5",
         &[SqlValue::Text(test_id("n2"))],
     );
     assert_eq!(fx.stored("notes", "n2").unwrap().get("n"), Some(&Value::Int(5)));
     assert_eq!(fx.version("n2"), 4);
     fx.rows(
-        "INSERT INTO app_notes (id, title, _version) VALUES (?, 'u', 77) ON CONFLICT (id) DO NOTHING",
+        "INSERT INTO demo_notes (id, title, _version) VALUES (?, 'u', 77) ON CONFLICT (id) DO NOTHING",
         &[SqlValue::Text(test_id("n3"))],
     );
     assert_eq!(fx.version("n3"), 1);
     // Over a tombstone: one above the tombstone's version, also when the statement wrote a higher one.
     fx.db.write_as(&Authority::Full, vec![Op::Delete { collection: name("notes"), id: id("n2") }]).unwrap();
-    fx.rows("INSERT INTO app_notes (id, title, _version) VALUES (?, 'again', 5000)", &[SqlValue::Text(test_id("n2"))]);
+    fx.rows("INSERT INTO demo_notes (id, title, _version) VALUES (?, 'again', 5000)", &[SqlValue::Text(test_id("n2"))]);
     assert_eq!(fx.version("n2"), 5);
     // A negative version; a NULL and a text version break the column's constraints.
-    fx.rows("INSERT INTO app_notes (id, title, _version) VALUES (?, 'neg', -9)", &[SqlValue::Text(test_id("n4"))]);
+    fx.rows("INSERT INTO demo_notes (id, title, _version) VALUES (?, 'neg', -9)", &[SqlValue::Text(test_id("n4"))]);
     assert_eq!(fx.version("n4"), 1);
     for value in [SqlValue::Null, SqlValue::Text("abc".into())] {
-        let error = fx.refused("INSERT INTO app_notes (id, title, _version) VALUES (?, 'bad', ?)", &[SqlValue::Text(test_id("n5")), value]);
+        let error =
+            fx.refused("INSERT INTO demo_notes (id, title, _version) VALUES (?, 'bad', ?)", &[SqlValue::Text(test_id("n5")), value]);
         assert_eq!(error.code, "invalid_row");
     }
     // `_seq` too: a raw insert that names the commit's own number, or another one, keeps the commit's number.
     let next = i64::try_from(fx.db.seq().unwrap()).unwrap() + 1;
     for (short, seq) in [("n6", next), ("n7", 0)] {
-        fx.rows("INSERT INTO app_notes (id, title, _seq) VALUES (?, 's', ?)", &[SqlValue::Text(test_id(short)), SqlValue::Int(seq)]);
+        fx.rows("INSERT INTO demo_notes (id, title, _seq) VALUES (?, 's', ?)", &[SqlValue::Text(test_id(short)), SqlValue::Int(seq)]);
         assert_eq!(fx.seq_of(short), i64::try_from(fx.last().seq).unwrap());
     }
 }
@@ -1270,7 +1273,7 @@ fn the_commit_writes_the_version_of_each_raw_row_whatever_the_statement_wrote() 
 fn the_stamp_of_many_raw_rows_stops_at_the_end_of_the_time() {
     let fx = open_stepping(HookLimits { db_transaction: Duration::from_secs(3600), ..long_limits() });
     let many = "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 200) \
-                INSERT INTO app_audit (id, note) SELECT printf('7%025d', x), 'n' FROM c";
+                INSERT INTO demo_audit (id, note) SELECT printf('7%025d', x), 'n' FROM c";
     let db = fx.db.clone();
     let error = answer_of(move || db.sql(origin(), many, &[])).unwrap_err();
     assert_eq!((error.code, error.reason.as_deref()), ("hook_timeout", Some("db_transaction")), "{}", error.message);
@@ -1278,6 +1281,6 @@ fn the_stamp_of_many_raw_rows_stops_at_the_end_of_the_time() {
     assert_eq!(tx.request(sql(many, Vec::new())), TxReply::SqlRows(Vec::new()));
     let TxReply::Failed(error) = tx.request(TxRequest::Commit { key: None }) else { panic!("the commit is not stopped") };
     assert_eq!((error.code, error.reason.as_deref()), ("hook_timeout", Some("db_transaction")));
-    assert_eq!(fx.rows("SELECT count(*) AS n FROM app_audit", &[]), vec![row_of(&[("n", 0.into())])]);
+    assert_eq!(fx.rows("SELECT count(*) AS n FROM demo_audit", &[]), vec![row_of(&[("n", 0.into())])]);
     assert_eq!(fx.commits().len(), 1);
 }

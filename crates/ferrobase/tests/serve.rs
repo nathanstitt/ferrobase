@@ -171,8 +171,8 @@ fn serve_names_the_package_and_file_of_a_migration_with_a_sql_error_and_applies_
         .unwrap()
         .collect::<Result<_, _>>()
         .unwrap();
-    // The tables of the database itself (the open makes `_jobs`, `_kv`, `_cron`, `_route_codes` and the three tables of
-    // files too), and none of a migration.
+    // The tables of the database itself (the open makes `_jobs`, `_kv`, `_cron`, `_route_codes`, `_packages` and the
+    // three tables of files too), and none of a migration.
     assert_eq!(
         tables,
         [
@@ -185,6 +185,7 @@ fn serve_names_the_package_and_file_of_a_migration_with_a_sql_error_and_applies_
             "_jobs",
             "_kv",
             "_meta",
+            "_packages",
             "_route_codes",
             "_tombstones",
             "_writes"
@@ -284,12 +285,22 @@ fn a_table_of_a_package_that_is_gone_is_named_with_its_package() {
     let app = example_copy();
     let journal = app.path().join("packages/journal");
     copy_dir(&app.path().join("packages/notes"), &journal);
+    common::manifest::write_manifest(app.path(), "journal", &[]);
     for table in ["notes", "authors"] {
         rename_tables(&journal, &format!("notes_{table}"), &format!("journal_{table}"));
     }
     let data = tempfile::tempdir().unwrap();
     drop(start_app(app.path(), data.path()));
     std::fs::remove_dir_all(&journal).unwrap();
+    // A start stops at `package_removed` while `_packages` still names the package (`package_command.rs`, P2). The row goes
+    // here, so that this test keeps the message of the shape check for a table that no package declares.
+    let output = exit_output(&mut serve_command(app.path(), data.path()));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("package_removed") && stderr.contains("journal"), "{stderr}");
+    let conn = ferrobase_data::connection::open(data.path().join("db/data.sqlite")).unwrap();
+    assert_eq!(conn.execute("DELETE FROM _packages WHERE name = 'journal'", []).unwrap(), 1);
+    drop(conn);
     let output = exit_output(&mut serve_command(app.path(), data.path()));
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(output.status.code(), Some(1), "{stderr}");
@@ -867,7 +878,7 @@ fn a_relation_to_a_missing_collection_stops_serve_and_build_with_the_collection_
 #[test]
 fn an_invalid_collection_name_stops_serve_and_build_with_the_file_and_the_name() {
     let app = example_copy();
-    std::fs::create_dir_all(app.path().join("packages/bad")).unwrap();
+    common::manifest::write_manifest(app.path(), "bad", &[]);
     std::fs::write(
         app.path().join("packages/bad/schema.ts"),
         format!("{BUILDER}export default defineSchema({{ 'Bad-Name': collection({{ fields: {{}} }}) }})\n"),
@@ -971,6 +982,7 @@ async fn a_hook_runs_only_for_the_collection_of_its_own_package() {
     let app = example_copy();
     let journal = app.path().join("packages/journal");
     copy_dir(&app.path().join("packages/notes"), &journal);
+    common::manifest::write_manifest(app.path(), "journal", &[]);
     for table in ["notes", "authors"] {
         rename_tables(&journal, &format!("notes_{table}"), &format!("journal_{table}"));
     }

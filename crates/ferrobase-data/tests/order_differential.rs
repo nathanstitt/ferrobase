@@ -115,11 +115,11 @@ const PARENTS: [&str; 3] = ["p1", "p2", "P1"];
 const USERS: [&str; 3] = ["alice", "bob", "carol"];
 
 fn rows() -> CollectionName {
-    CollectionName::parse("app/things").unwrap()
+    CollectionName::parse("demo/things").unwrap()
 }
 
 fn schema() -> Schema {
-    Schema::from_compiled(&PackageName::parse("app").unwrap(), SCHEMA).unwrap()
+    Schema::from_compiled(&PackageName::parse("demo").unwrap(), SCHEMA).unwrap()
 }
 
 /// The user whose id is `test_id(name)`.
@@ -209,10 +209,10 @@ fn store(db: &Database, data: &Data) {
     let rows = data.rows.clone();
     db.with_writer(move |conn| {
         let tx = conn.transaction().unwrap();
-        tx.execute("DELETE FROM app_things", []).unwrap();
+        tx.execute("DELETE FROM demo_things", []).unwrap();
         {
             let mut insert =
-                tx.prepare("INSERT INTO app_things (id, t, n, r, b, d, e, p, owner, h) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)").unwrap();
+                tx.prepare("INSERT INTO demo_things (id, t, n, r, b, d, e, p, owner, h) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)").unwrap();
             for (id, cells) in &rows {
                 let params: Vec<Scalar> = std::iter::once(Scalar::Text(id.clone())).chain(cells.iter().cloned()).collect();
                 insert.execute(rusqlite::params_from_iter(params.iter())).unwrap();
@@ -343,7 +343,7 @@ fn open(dir: &Path) -> Database {
     db.with_writer(move |conn| {
         conn.execute_batch(&ddl).unwrap();
         for parent in PARENTS {
-            conn.execute("INSERT INTO app_parents (id) VALUES (?1)", [test_id(parent)]).unwrap();
+            conn.execute("INSERT INTO demo_parents (id) VALUES (?1)", [test_id(parent)]).unwrap();
         }
     })
     .unwrap();

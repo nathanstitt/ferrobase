@@ -16,7 +16,7 @@ use ferrobase_auth::{
 };
 use ferrobase_backup::{copy::SystemPacer, manifest::Kind, target::LocalTarget};
 use ferrobase_data::files::{Files, FilesOp};
-use ferrobase_data::{Commit, Database, Durability, HookTimer, Options, Schema, SystemTimer, WriterPanicked};
+use ferrobase_data::{Commit, Database, Durability, HookTimer, Options, PackageRow, Schema, SystemTimer, WriterPanicked};
 use ferrobase_js::{Bundle, Cron, Jobs, Pool, PoolDataSteps, PoolSettings};
 use ferrobase_migrate::{PackageMigrations, ShapeCheckError, ShapeMismatch, check_shape, file_checksum, up_with};
 use ferrobase_sync::{
@@ -779,6 +779,8 @@ fn after_open(
     pre_migration: Option<&PreMigration>,
 ) -> Result<(String, Ledger, u64), StartFailure> {
     let app = &inputs.app;
+    // Before the backup set and the migrations: an app that lost an installed package changes nothing.
+    refuse_lost_packages(database, app)?;
     // No client is connected yet: `with_writer` runs these with change capture off. The migrations run in one
     // transaction: a failure leaves the database as it was. A data step writes with no `_seq` stamp, so a start that ran
     // one gives the database a new id in that same transaction: each client takes new snapshots (ruling 2).
@@ -825,6 +827,7 @@ fn after_open(
             ));
         }
     }
+    record_base_set(database, app)?;
     // After the migrations: the version covers the ledger as it is when clients connect.
     let ledger = database
         .with_writer(read_ledger)
@@ -836,6 +839,59 @@ fn after_open(
     tracing::info!(schema_version = %version, "schema version");
     let seq = database.seq().map_err(|e| StartFailure::After(anyhow::anyhow!("cannot read the sequence number: {e}")))?;
     Ok((version, ledger, seq))
+}
+
+/// Stops the start when `_packages` names a package that the base set of `app` lacks (ruling 19 of plan 4a-1): its
+/// uninstall comes with sub-part 4c, and a start with no package would find its tables unowned.
+fn refuse_lost_packages(database: &Database, app: &App) -> Result<(), StartFailure> {
+    let stored =
+        database.package_rows().map_err(|error| StartFailure::Unchanged(anyhow::anyhow!("cannot read the installed packages: {error}")))?;
+    let lost: Vec<String> = stored
+        .iter()
+        .filter(|row| !app.packages.iter().any(|package| package.name.as_str() == row.name))
+        .map(|row| {
+            format!(
+                "package_removed: the package {name} is installed and the app no longer has packages/{name}; its uninstall comes with a later version (sub-part 4c); restore the directory or use a new data directory",
+                name = row.name
+            )
+        })
+        .collect();
+    if lost.is_empty() {
+        return Ok(());
+    }
+    Err(StartFailure::Unchanged(anyhow::anyhow!("{}", lost.join("\n"))))
+}
+
+/// Writes one row of `_packages` for each package of the base set (ruling 19 of plan 4a-1): a package that is new or
+/// whose version, manifest, schema or source changed. A start with no change writes no row.
+fn record_base_set(database: &Database, app: &App) -> Result<(), StartFailure> {
+    let rows = app
+        .packages
+        .iter()
+        .map(|package| {
+            let name = package.name.as_str();
+            Ok(PackageRow {
+                name: name.to_string(),
+                kind: "js".to_string(),
+                origin: "app".to_string(),
+                version: package.manifest.version.clone(),
+                source: serde_json::json!({ "local": format!("packages/{name}") }).to_string(),
+                manifest: package.manifest.to_json()?,
+                schema: app.compiled.iter().find(|(owner, _)| owner == name).map(|(_, json)| json.clone()),
+                grants: "{}".to_string(),
+                installed_at: 0,
+                updated_at: 0,
+            })
+        })
+        .collect::<Result<Vec<_>, serde_json::Error>>()
+        .map_err(|error| StartFailure::After(anyhow::anyhow!("cannot write the manifest of a package: {error}")))?;
+    let changed = database
+        .record_packages(rows)
+        .map_err(|error| StartFailure::After(anyhow::anyhow!("cannot record the installed packages: {error}")))?;
+    if !changed.is_empty() {
+        tracing::info!(packages = %changed.join(", "), "packages_recorded");
+    }
+    Ok(())
 }
 
 /// The build id of a server module that `dev` built: the pool names its generation by it.
@@ -885,7 +941,8 @@ pub(crate) async fn check_load(app: &App, bundle: Bundle) -> anyhow::Result<()> 
     tokio::task::spawn_blocking(move || drop(pool)).await.context("the check of the server code stopped")
 }
 
-/// The migrations of core and of each package of the app.
+/// The migrations of core and of each package of the app, in the dependency order of `app.packages`: the runner keeps
+/// this order, so a package runs after each of its peers.
 fn migrations_of(app: &App) -> anyhow::Result<Vec<PackageMigrations>> {
     let mut all = vec![core_package::migrations()];
     for package in &app.packages {
@@ -1269,7 +1326,7 @@ mod tests {
         let open = || {
             let dir = tempfile::tempdir().unwrap();
             let schema = ferrobase_data::Schema::from_compiled(
-                &ferrobase_data::PackageName::parse("app").unwrap(),
+                &ferrobase_data::PackageName::parse("demo").unwrap(),
                 r#"{"formatVersion":6,"collections":{}}"#,
             )
             .unwrap();

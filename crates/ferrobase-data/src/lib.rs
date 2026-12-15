@@ -21,6 +21,7 @@ pub mod keys;
 mod kv;
 pub mod names;
 pub mod order;
+pub mod packages;
 mod raw_sql;
 pub mod restore_marker;
 mod route_codes;
@@ -64,11 +65,15 @@ pub use keys::{KeyError, KeyField};
 pub use kv::{KvAnswer, KvOp, MAX_KV_KEY_BYTES, MAX_KV_LIST, MAX_KV_LIST_BYTES, MAX_KV_TTL_MS, MAX_KV_VALUE_BYTES};
 #[cfg(any(test, feature = "test-support"))]
 pub use names::test_id;
-pub use names::{CollectionName, NameError, PackageName, RowId, UlidMaker, UserId, is_ulid, job_ulid, new_ulid};
+pub use names::{
+    CollectionName, MAX_PACKAGE_NAME_BYTES, NameError, PackageName, RESERVED_PACKAGE_NAMES, RowId, UlidMaker, UserId, first_table_word,
+    is_ulid, job_ulid, new_ulid, table_owner,
+};
 pub use order::{
     Direction, Extent, MAX_LIMIT, MAX_ORDER_TERMS, Nulls, OrderError, OrderTerm, OrderedSnapshot, Window, WindowEnd, compare_rows,
     effective_filter, window_range,
 };
+pub use packages::PackageRow;
 pub use raw_sql::{ALLOWED_SQL_FUNCTIONS, DENIED_SQL_FUNCTIONS, MAX_SQL_RESULT_BYTES, MAX_SQL_TEXT_BYTES, SqlRow, SqlValue, run_unstamped};
 pub use route_codes::{MAX_CODE_TRIES, Redeemed, mac_eq};
 pub use rule::{Exists, Operand, ROW_ALIAS, RowRule, RuleTree, UserValue};
@@ -77,7 +82,7 @@ pub use scalar::test_user;
 pub use scalar::{
     MAX_DATE, MAX_INT, MAX_JSON_DEPTH, NotAScalar, Row, Scalar, SessionKindValue, SessionValues, StoredValueError, User, Value,
 };
-pub use schema::{Collection, Field, FieldType, FileOptions, FilterSql, Index, OnDelete, Rules, Schema, SchemaError, index_name};
+pub use schema::{Collection, Field, FieldType, FileOptions, FilterSql, Index, OnDelete, Peers, Rules, Schema, SchemaError, index_name};
 pub use search::{
     Analyzer, CheckedSearch, IndexNames, IndexObjects, MAX_SEARCH_FIELDS, MAX_SEARCH_OPS, MAX_SEARCH_TERMS, MAX_SEARCH_TEXT_BYTES,
     MAX_SNIPPET_TOKENS, MAX_SNIPPETS, MIN_PREFIX_CHARS, SEARCH_OPS_INTERVAL, Scope, SearchEngine, SearchError, SearchIndex, SearchQuery,

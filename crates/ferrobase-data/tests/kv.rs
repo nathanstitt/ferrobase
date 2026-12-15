@@ -32,7 +32,7 @@ const SCHEMA: &str = r#"{
 const NOW: i64 = 1_796_860_800_000;
 
 fn schema() -> Schema {
-    Schema::from_compiled(&PackageName::parse("app").unwrap(), SCHEMA).unwrap()
+    Schema::from_compiled(&PackageName::parse("demo").unwrap(), SCHEMA).unwrap()
 }
 
 struct Fx {
@@ -298,7 +298,7 @@ fn raw_sql_cannot_read_or_write_kv() {
         "SELECT * FROM \"_KV\"",
         "WITH x AS (SELECT * FROM _kv) SELECT * FROM x",
         "SELECT (SELECT value FROM _kv LIMIT 1)",
-        "SELECT * FROM app_notes WHERE title IN (SELECT key FROM _kv)",
+        "SELECT * FROM demo_notes WHERE title IN (SELECT key FROM _kv)",
         "SELECT * FROM _kv UNION SELECT * FROM _kv",
         "INSERT INTO _kv (package, key, value, updated_at) VALUES ('app', 'x', '1', 0)",
         "REPLACE INTO _kv (package, key, value, updated_at) VALUES ('app', 'k', '2', 0)",
@@ -308,7 +308,7 @@ fn raw_sql_cannot_read_or_write_kv() {
         "INSERT INTO _kv SELECT * FROM _kv",
         "WITH x AS (SELECT 'app' AS p) INSERT INTO _kv (package, key, value, updated_at) SELECT p, 'y', '1', 0 FROM x",
         "UPDATE _kv SET value = '9'",
-        "UPDATE _kv SET value = '9' FROM app_notes",
+        "UPDATE _kv SET value = '9' FROM demo_notes",
         "DELETE FROM _kv",
         "DELETE FROM main._kv WHERE key = 'k'",
         "DROP TABLE _kv",
@@ -319,8 +319,8 @@ fn raw_sql_cannot_read_or_write_kv() {
         "CREATE TEMP TABLE kv_copy AS SELECT * FROM _kv",
         "CREATE VIEW kv_view AS SELECT * FROM _kv",
         "CREATE TEMP VIEW kv_view AS SELECT * FROM _kv",
-        "CREATE TRIGGER kv_spy AFTER INSERT ON app_notes BEGIN DELETE FROM _kv; END",
-        "CREATE TEMP TRIGGER kv_spy AFTER INSERT ON app_notes BEGIN INSERT OR REPLACE INTO _kv VALUES ('app', 'z', '1', NULL, 0); END",
+        "CREATE TRIGGER kv_spy AFTER INSERT ON demo_notes BEGIN DELETE FROM _kv; END",
+        "CREATE TEMP TRIGGER kv_spy AFTER INSERT ON demo_notes BEGIN INSERT OR REPLACE INTO _kv VALUES ('app', 'z', '1', NULL, 0); END",
         "CREATE INDEX kv_by_value ON _kv (value)",
         "ATTACH DATABASE ':memory:' AS other",
         "ATTACH DATABASE 'data/db.sqlite' AS twin",
@@ -383,10 +383,10 @@ fn no_client_frame_reads_kv() {
     let alice = ferrobase_data::test_user(test_id("alice"), "member");
     // The name of the table is not a collection, in any form that a `sub` can carry.
     // A name with a leading underscore is not a collection name at all, so no frame can carry it.
-    for name in ["_kv", "app/_kv"] {
+    for name in ["_kv", "demo/_kv"] {
         assert!(CollectionName::parse(name).is_err(), "{name} parses");
     }
-    for name in ["kv", "app/kv"] {
+    for name in ["kv", "demo/kv"] {
         let Ok(collection) = CollectionName::parse(name) else { continue };
         match fx.db.query(&alice, &collection, None) {
             Err(QueryError::UnknownCollection(unknown)) => assert_eq!(unknown, collection),

@@ -1535,6 +1535,7 @@ dependencies = [
  "ferrobase-log",
  "ferrobase-mail",
  "ferrobase-migrate",
+ "ferrobase-packages",
  "ferrobase-push",
  "ferrobase-s3",
  "ferrobase-sync",
@@ -1845,6 +1846,20 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tracing",
+]
+
+[[package]]
+name = "ferrobase-packages"
+version = "0.0.1"
+dependencies = [
+ "ferrobase-data",
+ "nodejs-semver",
+ "proptest",
+ "serde",
+ "serde_json",
+ "serde_path_to_error",
+ "tempfile",
+ "thiserror",
 ]
 
 [[package]]
@@ -3435,6 +3450,16 @@ name = "nodejs-built-in-modules"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a5eb86a92577833b75522336f210c49d9ebd7dd55a44d80a92e68c668a75f27c"
+
+[[package]]
+name = "nodejs-semver"
+version = "8.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "63379122a1a60f1e944550c098caadfdb3f102e651c91f652aec9453a905dd18"
+dependencies = [
+ "smallvec",
+ "thiserror",
+]
 
 [[package]]
 name = "nom"

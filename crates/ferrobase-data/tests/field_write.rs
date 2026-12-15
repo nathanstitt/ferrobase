@@ -43,11 +43,11 @@ const SCHEMA: &str = r#"{
 }"#;
 
 fn schema() -> Schema {
-    Schema::from_compiled(&PackageName::parse("app").unwrap(), SCHEMA).unwrap()
+    Schema::from_compiled(&PackageName::parse("demo").unwrap(), SCHEMA).unwrap()
 }
 
 fn pay() -> CollectionName {
-    CollectionName::parse("app/pay").unwrap()
+    CollectionName::parse("demo/pay").unwrap()
 }
 
 fn alice() -> User {
@@ -120,7 +120,7 @@ fn an_update_with_a_new_value_of_a_write_protected_field_is_denied_and_names_the
     assert_eq!(error, denied("salary"));
     assert_eq!(error.code(), "rule_denied");
     let message = error.to_string();
-    assert!(message.contains("\"salary\"") && message.contains("app/pay"), "{message}");
+    assert!(message.contains("\"salary\"") && message.contains("demo/pay"), "{message}");
     assert!(!message.contains("100") && !message.contains("200"), "{message}");
     assert_eq!(stored(&db, &test_id("p1")).unwrap()["salary"], Value::Int(100));
 }
@@ -270,7 +270,7 @@ fn the_row_rule_is_checked_first_then_the_field_rules_then_the_types() {
     assert_eq!(error, row_denied("update"));
     // update: a stored row that fails the update rule gives the row rule's denial, with no field named
     db.write(&carol(), vec![insert(&[("id", text(&test_id("p2"))), ("owner", text(&test_id("bob"))), ("title", text("t"))])]).unwrap();
-    db.with_writer(|conn| conn.execute("UPDATE app_pay SET title = 'frozen' WHERE id = ?1", [test_id("p2")])).unwrap().unwrap();
+    db.with_writer(|conn| conn.execute("UPDATE demo_pay SET title = 'frozen' WHERE id = ?1", [test_id("p2")])).unwrap().unwrap();
     assert_eq!(db.write(&bob(), vec![update(&test_id("p2"), &[("salary", Value::Int(5))])]).unwrap_err(), row_denied("update"));
     // update: the field rule comes before the type check
     assert_eq!(db.write(&alice(), vec![update(&test_id("p1"), &[("salary", text("x"))])]).unwrap_err(), denied("salary"));
@@ -361,7 +361,7 @@ const UNREADABLE: &str = r#"{
 }"#;
 
 fn unreadable_db(dir: &Path) -> Database {
-    let schema = Schema::from_compiled(&PackageName::parse("app").unwrap(), UNREADABLE).unwrap();
+    let schema = Schema::from_compiled(&PackageName::parse("demo").unwrap(), UNREADABLE).unwrap();
     let ddl = support::ddl(&schema);
     let db = Database::open(&dir.join("data"), schema, Options::default()).unwrap();
     db.with_writer(move |conn| conn.execute_batch(&ddl)).unwrap().unwrap();
@@ -369,7 +369,7 @@ fn unreadable_db(dir: &Path) -> Database {
 }
 
 fn in_app(collection: &str) -> CollectionName {
-    CollectionName::parse(&format!("app/{collection}")).unwrap()
+    CollectionName::parse(&format!("demo/{collection}")).unwrap()
 }
 
 fn set_status(collection: &str, id: &str, status: &str) -> Op {

@@ -12,6 +12,7 @@
         "./auth/native": "./src/auth/native.ts",
         "./schema": "./src/schema.ts",
         "./filter": "./src/filter.ts",
+        "./manifest": "./src/manifest.ts",
         "./server": {
             "types": "./src/server.d.ts"
         },

@@ -16,11 +16,11 @@ import { type FakeSocket, fakeSockets, fakeToken, READY_TIME, ready } from './fa
 import { testId } from './helpers.ts'
 
 function insert(row: Record<string, unknown>): WriteOp[] {
-    return [{ op: 'insert', collection: 'app/items', row } as WriteOp]
+    return [{ op: 'insert', collection: 'demo/items', row } as WriteOp]
 }
 
 function update(set: Record<string, unknown>): WriteOp[] {
-    return [{ op: 'update', collection: 'app/items', id: testId('i1'), set } as WriteOp]
+    return [{ op: 'update', collection: 'demo/items', id: testId('i1'), set } as WriteOp]
 }
 
 const noJson: ReadonlySet<string> = new Set()
@@ -494,7 +494,7 @@ describe('the filter of each frame that leaves the client', () => {
             return found
         }
         const frames = (index: number, t: string) => (socket(index).frames() as SentFrame[]).filter((frame) => frame.t === t)
-        const notes = createCollection(ferrobaseCollection({ connection, package: 'app', collection: fakeApp.notes }))
+        const notes = createCollection(ferrobaseCollection({ connection, package: 'demo', collection: fakeApp.notes }))
         return { connection, socket, frames, notes, reports }
     }
 
@@ -520,7 +520,7 @@ describe('the filter of each frame that leaves the client', () => {
     it('not(isNull) and not(isUndefined) send _is_null false; not(eq(.., null)) folds to _not of {}; inArray sends _in without null and not(inArray) _nin', async () => {
         const { connection, socket, frames, notes } = openFake()
         // A collection shares a sub among loads with the same tree, so each spelling of "is not null" gets its own collection.
-        const own = () => createCollection(ferrobaseCollection({ connection, package: 'app', collection: fakeApp.notes }))
+        const own = () => createCollection(ferrobaseCollection({ connection, package: 'demo', collection: fakeApp.notes }))
         const [second, third] = [own(), own()]
         const views = [
             createLiveQueryCollection((q) => q.from({ note: notes }).where(({ note }) => not(isNull(note.author)))),
@@ -555,7 +555,7 @@ describe('the filter of each frame that leaves the client', () => {
         filtered.subscribeChanges(() => {}, { includeInitialState: true })
         window.subscribeChanges(() => {}, { includeInitialState: true })
         const groups = createCollection(
-            ferrobaseAggregate({ connection, package: 'app', collection: fakeApp.notes, where: (n) => ruleNot(ruleIsNull(n.author)), measures: [{ fn: 'count', as: 'notes' }] })
+            ferrobaseAggregate({ connection, package: 'demo', collection: fakeApp.notes, where: (n) => ruleNot(ruleIsNull(n.author)), measures: [{ fn: 'count', as: 'notes' }] })
         )
         groups.subscribeChanges(() => {}, { includeInitialState: true })
         socket(0).fireOpen()
@@ -592,15 +592,15 @@ describe('the filter of each frame that leaves the client', () => {
         const twoLiterals: Expr = { eq: [{ value: 1 }, { value: 1 }] }
         const errors: FerrobaseError[] = []
         const handlers = { onSnapshot: () => {}, onDelta: () => {}, onInsert: () => {}, onUpdate: () => {}, onDelete: () => {}, onError: (error: FerrobaseError) => errors.push(error) }
-        connection.subscribe('app/notes', { where: twoLiterals }, handlers)
-        connection.aggregate('app/notes', { where: twoLiterals, groupBy: [], measures: [{ fn: 'count', as: 'notes' }] }, { onSnapshot: () => {}, onChange: () => {}, onError: (error) => errors.push(error) })
+        connection.subscribe('demo/notes', { where: twoLiterals }, handlers)
+        connection.aggregate('demo/notes', { where: twoLiterals, groupBy: [], measures: [{ fn: 'count', as: 'notes' }] }, { onSnapshot: () => {}, onChange: () => {}, onError: (error) => errors.push(error) })
         await flush()
         expect(errors.map((error) => error.code)).toEqual(['unsupported_expression', 'unsupported_expression'])
         expect(errors.every((error) => error instanceof FerrobaseError)).toBe(true)
         expect(frames(0, 'sub')).toEqual([])
         expect(frames(0, 'agg')).toEqual([])
         expect(connection.status()).toBe('open')
-        connection.subscribe('app/notes', { where: { eq: [{ field: 'private' }, { value: true }] } }, handlers)
+        connection.subscribe('demo/notes', { where: { eq: [{ field: 'private' }, { value: true }] } }, handlers)
         await flush()
         expect(frames(0, 'sub').map((frame) => frame.where)).toEqual([{ private: { _eq: true } }])
     })
@@ -608,8 +608,8 @@ describe('the filter of each frame that leaves the client', () => {
     it('a live query folds a comparison of two literals: true is {}, false is { _or: [] }', async () => {
         const { connection, socket, frames, notes } = openFake()
         const isAdmin = true
-        const other = createCollection(ferrobaseCollection({ connection, package: 'app', collection: fakeApp.notes }))
-        const third = createCollection(ferrobaseCollection({ connection, package: 'app', collection: fakeApp.notes }))
+        const other = createCollection(ferrobaseCollection({ connection, package: 'demo', collection: fakeApp.notes }))
+        const third = createCollection(ferrobaseCollection({ connection, package: 'demo', collection: fakeApp.notes }))
         // TanStack DB evaluates a where that reads no field itself, and splits a top-level and: such a part never
         // reaches the adapter. Inside an `or` with a field, the comparison of two literals does.
         const views = [
@@ -638,7 +638,7 @@ describe('the filter of each frame that leaves the client', () => {
             (n) => ruleAnd(ruleEq(n.private, false), ruleEq(true, false)),
         ]
         for (const where of wheres) {
-            createCollection(ferrobaseAggregate({ connection, package: 'app', collection: fakeApp.notes, where, measures: [{ fn: 'count', as: 'notes' }] })).subscribeChanges(() => {}, {
+            createCollection(ferrobaseAggregate({ connection, package: 'demo', collection: fakeApp.notes, where, measures: [{ fn: 'count', as: 'notes' }] })).subscribeChanges(() => {}, {
                 includeInitialState: true,
             })
         }
@@ -663,7 +663,7 @@ describe('the filter of each frame that leaves the client', () => {
             (n) => ruleIsNull(n.author),
         ]
         for (const where of wheres) {
-            createCollection(ferrobaseAggregate({ connection, package: 'app', collection: fakeApp.notes, where, measures: [{ fn: 'count', as: 'notes' }] })).subscribeChanges(() => {}, {
+            createCollection(ferrobaseAggregate({ connection, package: 'demo', collection: fakeApp.notes, where, measures: [{ fn: 'count', as: 'notes' }] })).subscribeChanges(() => {}, {
                 includeInitialState: true,
             })
         }

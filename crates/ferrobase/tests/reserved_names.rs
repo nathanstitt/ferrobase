@@ -1,0 +1,130 @@
+//! The reserved package names (plan 4a-1, Task 2, spec 6.1): each name of the core that a package could take is in
+//! `RESERVED_PACKAGE_NAMES`. The first word of each `_` table of a data directory that `serve` opened and the first
+//! segment of each core path below `/api/` are checked against it, so a new core table or path that has no entry in the
+//! list fails here.
+//!
+//! Test rules: no sleep, no poll, no time bound, no random input. The data directory is a `tempdir` with mode 0700; the
+//! test waits on the ready line of the server.
+#[allow(dead_code, reason = "this binary uses a part of the helpers")]
+mod common;
+
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::Path;
+
+use ferrobase::CORE_API_SEGMENTS;
+use ferrobase_data::{NameError, PackageName, first_table_word};
+
+/// The names of the `_` tables of the database of a data directory that `serve` has opened on the example app: the open
+/// of the data core, auth, the files store, push, TLS and backup make their tables before the ready line.
+fn core_tables() -> Vec<String> {
+    let data = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(data.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let server = common::start_app(Path::new(common::EXAMPLE), data.path());
+    let conn = ferrobase_data::connection::open_with_flags(data.path().join("db/data.sqlite"), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .unwrap();
+    let tables = conn
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE '\\_%' ESCAPE '\\' ORDER BY name")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<Vec<String>, _>>()
+        .unwrap();
+    drop(server);
+    // A package of the example app has `_` tables too (its search tables, `_<package>_<collection>:fts`): they are not
+    // tables of the core, and the name of a package is not reserved.
+    let packages: Vec<String> = std::fs::read_dir(Path::new(common::EXAMPLE).join("packages"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    assert!(!packages.is_empty());
+    tables.into_iter().filter(|table| !packages.iter().any(|package| table.starts_with(&format!("_{package}_")))).collect()
+}
+
+/// R1: the first word of each core table is reserved.
+#[test]
+fn each_core_table_word_is_reserved() {
+    let tables = core_tables();
+    assert!(!tables.is_empty());
+    for table in ["_jobs", "_kv"] {
+        assert!(tables.iter().any(|name| name == table), "{table} is not in {tables:?}");
+    }
+    for table in &tables {
+        let word = first_table_word(table).unwrap_or_else(|| panic!("{table} has no first word"));
+        assert_eq!(PackageName::parse(word), Err(NameError::ReservedPackage(word.to_string())), "{table}");
+    }
+}
+
+/// Every `_` table that the core names in code (the `CREATE TABLE` of each crate and the migration temporary
+/// `_new_<table>`), also those that a fresh data directory does not have (`_changes`, `_marks`). A table added to the
+/// core goes in here; R4 fails when `serve` makes a table that is not here.
+const NAMED_CORE_TABLES: &[&str] = &[
+    "_acme_accounts",
+    "_api_tokens",
+    "_auth_changes",
+    "_auth_events",
+    "_auth_tokens",
+    "_changes",
+    "_credentials",
+    "_cron",
+    "_file_refs",
+    "_file_store",
+    "_file_thumbs",
+    "_file_trash",
+    "_files",
+    "_impersonation_commits",
+    "_jobs",
+    "_kv",
+    "_marks",
+    "_meta",
+    "_migrations",
+    "_new_notes_notes",
+    "_oauth_flows",
+    "_oauth_identities",
+    "_oauth_providers",
+    "_otp",
+    "_packages",
+    "_pending",
+    "_push_devices",
+    "_recovery_codes",
+    "_route_codes",
+    "_secrets",
+    "_session_seq",
+    "_sessions",
+    "_settings",
+    "_signing_keys",
+    "_tls_certs",
+    "_tombstones",
+    "_totp",
+    "_writes",
+];
+
+/// R3: the first word of each table that the core names in code is reserved.
+#[test]
+fn each_named_core_table_word_is_reserved() {
+    assert!(!NAMED_CORE_TABLES.is_empty());
+    for table in NAMED_CORE_TABLES {
+        let word = first_table_word(table).unwrap_or_else(|| panic!("{table} has no first word"));
+        assert_eq!(PackageName::parse(word), Err(NameError::ReservedPackage(word.to_string())), "{table}");
+    }
+}
+
+/// R4: each core table that `serve` makes is in [`NAMED_CORE_TABLES`], so that R3 covers it.
+#[test]
+fn each_served_core_table_is_named() {
+    let served = core_tables();
+    assert!(!served.is_empty());
+    for table in &served {
+        assert!(NAMED_CORE_TABLES.contains(&table.as_str()), "{table} is not in NAMED_CORE_TABLES");
+    }
+}
+
+/// R2: the first segment of each core path below `/api/` is reserved. `app` is one: `/api/app/` is served until the
+/// routes of a package move to `/api/<package>/`.
+#[test]
+fn each_core_api_segment_is_reserved() {
+    assert!(!CORE_API_SEGMENTS.is_empty());
+    assert!(CORE_API_SEGMENTS.contains(&"app"));
+    for segment in CORE_API_SEGMENTS {
+        assert_eq!(PackageName::parse(segment), Err(NameError::ReservedPackage((*segment).to_string())), "{segment}");
+    }
+}

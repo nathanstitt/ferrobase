@@ -80,13 +80,13 @@ fn schema(shape: &Shape) -> Schema {
     }}"#,
         READ_RULES[shape.read_rule]
     );
-    let mut schema = Schema::from_compiled(&PackageName::parse("app").unwrap(), &json).unwrap();
+    let mut schema = Schema::from_compiled(&PackageName::parse("demo").unwrap(), &json).unwrap();
     schema.validate().unwrap();
     schema
 }
 
 fn name(short: &str) -> CollectionName {
-    CollectionName::parse(&format!("app/{short}")).unwrap()
+    CollectionName::parse(&format!("demo/{short}")).unwrap()
 }
 
 fn user(short: &str) -> User {

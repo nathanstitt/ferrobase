@@ -48,11 +48,11 @@ const SCHEMA: &str = r#"{
 }"#;
 
 fn schema() -> Schema {
-    Schema::from_compiled(&PackageName::parse("app").unwrap(), SCHEMA).unwrap()
+    Schema::from_compiled(&PackageName::parse("demo").unwrap(), SCHEMA).unwrap()
 }
 
 fn name(collection: &str) -> CollectionName {
-    CollectionName::parse(&format!("app/{collection}")).unwrap()
+    CollectionName::parse(&format!("demo/{collection}")).unwrap()
 }
 
 fn alice() -> User {
@@ -549,7 +549,7 @@ fn depth_9_fails_with_the_chain() {
     let (session, seen) = Scripted::boxed(before(&[("notes", Operation::Create, &[0])]), vec![writes_again]);
     let error = write(&fx, vec![note("a", "a")], session).unwrap_err();
     let WriteError::ServerError(detail) = &error else { panic!("{error:?}") };
-    assert_eq!(detail.matches("app/notes").count(), 9, "{detail}");
+    assert_eq!(detail.matches("demo/notes").count(), 9, "{detail}");
     assert_eq!((error.code(), error.to_string()), ("server_error", "the server could not do this write".into()));
     assert_eq!(seen.count(), 9);
     assert_eq!(seen.calls().iter().map(|(call, _, _)| call.origin.depth).max(), Some(8));
@@ -705,7 +705,7 @@ fn hooks_slow_is_logged_once() {
     let event = slow_events[0];
     assert_eq!(event.level, tracing::Level::WARN);
     assert_eq!(event.fields.get("calls").map(String::as_str), Some("2"));
-    assert!(event.fields.get("collections").is_some_and(|text| text.contains("app/notes")));
+    assert!(event.fields.get("collections").is_some_and(|text| text.contains("demo/notes")));
     assert_eq!(event.fields.get("duration_ms").map(String::as_str), Some("60"), "the hook time is what the timer says");
 }
 

@@ -3,7 +3,7 @@
 //! `serve` builds, migrates and serves it, and [`migrate`] holds the commands that write, check, list and
 //! reverse migrations and print schemas. [`dev`] holds the parts of `ferrobase dev`.
 //! The binary parses the arguments, sets up the log and turns an error into the exit code.
-mod app;
+pub mod app;
 pub mod auth_command;
 mod backend;
 pub mod backup_command;
@@ -27,10 +27,12 @@ pub mod log_settings;
 pub mod logs_command;
 pub mod mail_service;
 pub mod mail_settings;
+pub mod manifest;
 pub mod memory;
 pub mod migrate;
 pub mod ota;
 pub mod ota_command;
+pub mod package_command;
 pub mod push_command;
 pub mod push_http;
 pub mod push_service;
@@ -78,6 +80,7 @@ use ferrobase_sync::{
     server::Hub,
     time::Timer,
 };
+pub use http::CORE_API_SEGMENTS;
 pub use schema::load_schema;
 pub use server_code_settings::{
     FilledFrom, LogFormat, MAX_AFTER_HOOK_BACKLOG, MAX_AFTER_HOOK_CONCURRENCY, MAX_FETCH_CALLS, MAX_FETCH_CONNECTIONS, MAX_IDLE_RUNTIMES,

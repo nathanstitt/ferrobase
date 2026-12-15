@@ -394,7 +394,7 @@ impl Scene {
             row.insert("doc".into(), Cell::Null);
         }
         row.insert(field.into(), Cell::Text(file.to_string()));
-        Op::Insert { collection: CollectionName::parse(&format!("app/{collection}")).unwrap(), row }
+        Op::Insert { collection: CollectionName::parse(&format!("demo/{collection}")).unwrap(), row }
     }
 
     /// Writes a note of `user` whose `field` holds `file`, as `user`; gives the id of the note.
@@ -415,7 +415,7 @@ impl Scene {
     pub fn replace(&self, user: &str, note: &RowId, field: &str, file: &str) {
         let mut set = Row::new();
         set.insert(field.into(), Cell::Text(file.to_string()));
-        let op = Op::Update { collection: CollectionName::parse("app/notes").unwrap(), id: note.clone(), set };
+        let op = Op::Update { collection: CollectionName::parse("demo/notes").unwrap(), id: note.clone(), set };
         self.write_as(user, vec![op]);
     }
 
@@ -423,7 +423,7 @@ impl Scene {
     pub fn clear(&self, user: &str, note: &RowId, field: &str) {
         let mut set = Row::new();
         set.insert(field.into(), Cell::Null);
-        let op = Op::Update { collection: CollectionName::parse("app/notes").unwrap(), id: note.clone(), set };
+        let op = Op::Update { collection: CollectionName::parse("demo/notes").unwrap(), id: note.clone(), set };
         self.write_as(user, vec![op]);
     }
 
@@ -431,13 +431,13 @@ impl Scene {
     pub fn give_private(&self, user: &str, note: &RowId, owner: &str) {
         let mut set = Row::new();
         set.insert("owner".into(), Cell::Text(owner.to_string()));
-        let op = Op::Update { collection: CollectionName::parse("app/private_notes").unwrap(), id: note.clone(), set };
+        let op = Op::Update { collection: CollectionName::parse("demo/private_notes").unwrap(), id: note.clone(), set };
         self.write_as(user, vec![op]);
     }
 
     /// Deletes the note `note`, as `user`.
     pub fn delete_note(&self, user: &str, note: &RowId) {
-        self.write_as(user, vec![Op::Delete { collection: CollectionName::parse("app/notes").unwrap(), id: note.clone() }]);
+        self.write_as(user, vec![Op::Delete { collection: CollectionName::parse("demo/notes").unwrap(), id: note.clone() }]);
     }
 
     /// A member with a session: the user id and the access token.

@@ -8,7 +8,7 @@ use std::{
 };
 
 use rolldown::{
-    Bundler, BundlerOptions, BundlerTransformOptions, InputItem, OutputFormat, Platform, ResolveOptions,
+    Bundler,
     plugin::{
         __inner::Pluginable, HookLoadArgs, HookLoadOutput, HookLoadReturn, HookResolveIdArgs, HookResolveIdOutput, HookResolveIdReturn,
         HookUsage, Plugin, PluginContext, PluginContextResolveOptions, SharedLoadPluginContext,
@@ -18,6 +18,9 @@ use rolldown_error::BuildDiagnostic;
 use tracing::Instrument;
 
 use crate::error::{BuildError, io};
+use crate::package_files::{
+    Refusal, bundler_options, canonical_in_package, directory_refusal, first_outside, is_package_directory, resolve_in_root,
+};
 use crate::web::describe;
 
 const ENTRY: &str = "virtual:ferrobase-schema";
@@ -46,7 +49,7 @@ pub(crate) fn package_dirs(app: &Path) -> Result<Vec<(String, PathBuf)>, BuildEr
 }
 
 /// A path relative to the app, with `/`, as errors name files.
-fn relative(app: &Path, file: &Path) -> String {
+pub(crate) fn relative(app: &Path, file: &Path) -> String {
     file.strip_prefix(app).unwrap_or(file).to_string_lossy().replace('\\', "/")
 }
 
@@ -81,12 +84,14 @@ struct SchemaPlugin {
     builder_dir: Mutex<Option<PathBuf>>,
     /// The imports that were refused, one line each: reported instead of Rolldown's plugin errors.
     refused: Arc<Mutex<Vec<String>>>,
+    /// The paths in the package of the files that are links to a file outside it.
+    outside: Arc<Mutex<Vec<String>>>,
     /// What the bundle read (`read_files`).
     reads: Arc<Reads>,
 }
 
 /// The extensions of the resolve options of a schema bundle.
-const EXTENSIONS: [&str; 4] = [".ts", ".mjs", ".js", ".json"];
+pub(crate) const EXTENSIONS: [&str; 4] = [".ts", ".mjs", ".js", ".json"];
 
 /// What the plugin of a bundle records for [`read_files`].
 #[derive(Debug, Default)]
@@ -268,7 +273,7 @@ impl SchemaPlugin {
     }
 }
 
-fn is_relative(specifier: &str) -> bool {
+pub(crate) fn is_relative(specifier: &str) -> bool {
     specifier.starts_with("./") || specifier.starts_with("../") || specifier == "." || specifier == ".."
 }
 
@@ -302,22 +307,17 @@ impl Plugin for SchemaPlugin {
             *self.builder_dir.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = builder_dir;
             return Ok(Some(HookResolveIdOutput::from_id(resolved.id.as_str())));
         }
-        if !is_relative(args.specifier) {
-            return Err(self.refuse(&importer, args.specifier, ONLY));
-        }
         let Some(root) = self.root_of(Path::new(&importer)) else {
             return Err(self.refuse(&importer, args.specifier, ONLY));
         };
-        // A path that does not resolve is left to Rolldown, which reports it as an unresolved import.
-        let Ok(resolved) = ctx.resolve(args.specifier, Some(&importer), Some(options)).await? else {
-            let resolver = ctx.resolver().clone_default_resolver();
-            self.reads.missing_import(Some(&importer), args.specifier, resolver.options());
-            return Ok(None);
-        };
-        if !Path::new(resolved.id.as_str()).starts_with(&root) {
-            return Err(self.refuse(&importer, args.specifier, ONLY));
+        match resolve_in_root(ctx, args, &importer, &root, &self.reads).await? {
+            Ok(resolved) => Ok(resolved),
+            Err(Refusal::Import { importer, import }) => Err(self.refuse(&importer, &import, ONLY)),
+            Err(Refusal::Outside { file }) => {
+                self.outside.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(file.clone());
+                Err(anyhow::anyhow!("{file} is a link to a file outside the package"))
+            }
         }
-        Ok(Some(HookResolveIdOutput::from_id(resolved.id.as_str())))
     }
 
     async fn load(&self, _ctx: SharedLoadPluginContext, args: &HookLoadArgs<'_>) -> HookLoadReturn {
@@ -381,9 +381,16 @@ async fn build_in_span(app: &Path, package: &str) -> (Result<String, BuildError>
         Ok(app) => app,
         Err(source) => return (Err(BuildError::AppDir { path: app.to_path_buf(), source }), Vec::new()),
     };
-    let package_dir = app.join("packages").join(package);
+    if !is_package_directory(package) {
+        let (file, reasons) = directory_refusal(package, "schema.ts");
+        return (Err(BuildError::SchemaBundle { file, reasons }), Vec::new());
+    }
+    // A package directory that is a link counts by its target: the check of the imports compares real paths.
+    let linked = app.join("packages").join(package);
+    let package_dir = linked.canonicalize().unwrap_or(linked);
     let file = package_dir.join("schema.ts");
-    build_file(&app, &package_dir, &file, &file).await
+    // The builder is looked up from the app, never from the package: a `node_modules` of the package has no effect.
+    build_file(&app, package, &package_dir, &file, &app.join("schema.ts")).await
 }
 
 /// One script from the schema file `file`, which is outside an app: `@ferrobase/client/schema` is
@@ -398,15 +405,22 @@ pub async fn build_schema_bundle_at(file: &Path, resolve_root: &Path) -> Result<
     let root = resolve_root.canonicalize().map_err(|source| BuildError::AppDir { path: resolve_root.to_path_buf(), source })?;
     let file = file.canonicalize().map_err(io("read", file.to_path_buf()))?;
     let dir = file.parent().map(Path::to_path_buf).unwrap_or_default();
-    build_file(&root, &dir, &file, &root.join("schema.ts")).instrument(tracing::info_span!("schema_bundle_at")).await.0
+    let label = dir.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+    build_file(&root, &label, &dir, &file, &root.join("schema.ts")).instrument(tracing::info_span!("schema_bundle_at")).await.0
 }
 
-/// The bundle of `file`, which may import files of `package_dir`, and the files that it read (also when it failed);
-/// the builder is resolved from `resolve_from`.
-async fn build_file(app: &Path, package_dir: &Path, file: &Path, resolve_from: &Path) -> (Result<String, BuildError>, Vec<PathBuf>) {
+/// The bundle of `file`, which may import files of `package_dir` (canonical; `label` is the name of the package in
+/// errors), and the files that it read (also when it failed); the builder is resolved from `resolve_from`.
+async fn build_file(
+    app: &Path,
+    label: &str,
+    package_dir: &Path,
+    file: &Path,
+    resolve_from: &Path,
+) -> (Result<String, BuildError>, Vec<PathBuf>) {
     let reads = Arc::new(Reads::default());
     let mut watched = Vec::new();
-    let result = bundle_file(app, package_dir, file, resolve_from, &reads, &mut watched).await;
+    let result = bundle_file(app, label, package_dir, file, resolve_from, &reads, &mut watched).await;
     (result, read_files(app, &reads, &watched))
 }
 
@@ -414,42 +428,26 @@ async fn build_file(app: &Path, package_dir: &Path, file: &Path, resolve_from: &
 /// watches for the bundle, also when it fails.
 async fn bundle_file(
     app: &Path,
+    label: &str,
     package_dir: &Path,
-    file: &Path,
+    linked_file: &Path,
     resolve_from: &Path,
     reads: &Arc<Reads>,
     watched: &mut Vec<String>,
 ) -> Result<String, BuildError> {
     let app = app.to_path_buf();
     let package_dir = package_dir.to_path_buf();
-    let file = file.to_path_buf();
-    let name = relative(&app, &file);
+    let name = relative(&app, linked_file);
     let failure = |reasons: Vec<String>| BuildError::SchemaBundle { file: name.clone(), reasons };
-    if !file.is_file() {
+    if !linked_file.is_file() {
         return Err(failure(vec!["the file does not exist".into()]));
     }
+    // The file that is read is the one that its links lead to, and it lies in the package.
+    let file = canonical_in_package(linked_file, &package_dir, label, "schema.ts")?;
     let out = tempfile::tempdir().map_err(io("create", std::env::temp_dir()))?;
-    let options = BundlerOptions {
-        input: Some(vec![InputItem { name: Some("schema".into()), import: ENTRY.into() }]),
-        cwd: Some(app.clone()),
-        dir: Some(out.path().display().to_string()),
-        platform: Some(Platform::Neutral),
-        format: Some(OutputFormat::Iife),
-        code_splitting: Some(rolldown::CodeSplittingMode::Bool(false)),
-        resolve: Some(ResolveOptions {
-            extensions: Some(EXTENSIONS.map(String::from).to_vec()),
-            condition_names: Some(["import", "default"].map(String::from).to_vec()),
-            main_fields: Some(["module", "main"].map(String::from).to_vec()),
-            ..Default::default()
-        }),
-        // As for the server bundle: keep an unused value import, so that a wrong path in it fails.
-        transform: Some(BundlerTransformOptions {
-            typescript: Some(rolldown::TypeScriptOptions { only_remove_type_imports: Some(true), ..Default::default() }),
-            ..Default::default()
-        }),
-        ..Default::default()
-    };
+    let options = bundler_options(&app, out.path(), "schema", ENTRY);
     let refused = Arc::new(Mutex::new(Vec::new()));
+    let outside = Arc::new(Mutex::new(Vec::<String>::new()));
     let plugin = SchemaPlugin {
         app: app.clone(),
         entry_code: entry_code(&file, &name),
@@ -458,6 +456,7 @@ async fn bundle_file(
         resolve_from: resolve_from.to_path_buf(),
         builder_dir: Mutex::new(None),
         refused: refused.clone(),
+        outside: outside.clone(),
         reads: reads.clone(),
     };
     let mut bundler = Bundler::with_plugins(options, vec![Arc::new(Pluginable::new(plugin))]).map_err(BuildError::Bundler)?;
@@ -469,6 +468,9 @@ async fn bundle_file(
             let refused = std::mem::take(&mut *refused.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
             if !refused.is_empty() {
                 return Err(failure(refused));
+            }
+            if let Some(file) = first_outside(&outside) {
+                return Err(BuildError::PackageFileOutside { package: label.to_string(), file });
             }
             return Err(failure(errors.into_vec().iter().map(|d| explain(d, &app)).collect()));
         }

@@ -10,13 +10,17 @@
 //! - Before anything runs, every package is checked: a bad name, a gap or a duplicate number, an
 //!   applied file that changed or is gone, a pending file that sorts before an applied one, and a file
 //!   that [`crate::parse`] refuses. Each error names the package and the file.
-//! - All pending files of one `up` run in one transaction: core first, then the packages in name order,
-//!   the files in number order. A failure rolls everything back.
+//! - All pending files of one `up` run in one transaction: core first, then the packages in the order that the caller
+//!   gives (the binary gives the dependency order), the files in number order. A failure rolls everything back.
 //! - A package cannot change a core table. The core tables are the tables that core's files make
 //!   (run alone in a scratch in-memory database). After each package file, their shape (columns,
 //!   constraints, indexes, and the triggers on them) must be what it was before the first package file
 //!   of the `up`; else the whole `up` fails and names the file and the table. This needs core's files in
 //!   the call, as `serve` and the commands always give them.
+//! - A package changes only its own tables. The owner of a table comes from its name
+//!   ([`ferrobase_data::table_owner`], over every package that the `up` is given). After each package file, the tables
+//!   of the other packages of the run, with their indexes and triggers, must be what they were before it
+//!   ([`RunError::ForeignTableChanged`]).
 //! - [`run_statements`] is the one place that runs migration SQL. It turns foreign keys off before
 //!   `BEGIN IMMEDIATE` (with foreign keys on, the `DROP TABLE` of a table rebuild deletes or nulls the
 //!   rows of the tables that reference it, and the commit succeeds), runs
@@ -175,17 +179,44 @@ impl PackageMigrations {
     /// `.sql` file of the same name; and an I/O error.
     pub fn from_dir(package: PackageName, dir: &Path) -> Result<PackageMigrations, RunError> {
         if !dir.exists() {
+            // A link that leads nowhere is no missing directory: it is refused as a link that leaves the package.
+            if dir.symlink_metadata().is_ok() {
+                let parent = dir.parent().unwrap_or(dir);
+                let package_dir = parent.canonicalize().unwrap_or_else(|_| parent.to_path_buf());
+                return Err(RunError::LinkOutside { path: dir.to_path_buf(), package_dir, dangling: true });
+            }
             return Ok(PackageMigrations { package, files: Vec::new() });
         }
         let read_dir = |source| RunError::ReadDir { dir: dir.to_path_buf(), source };
+        // The migrations directory and each file in it resolve to a path inside the canonical directory of the package
+        // (the parent of `migrations`), as the files of a manifest do.
+        let package_dir = dir.parent().unwrap_or(dir).canonicalize().map_err(read_dir)?;
+        let inside = |path: &Path| -> Result<(), RunError> {
+            let canonical = path.canonicalize().map_err(|source| RunError::ReadFile { path: path.to_path_buf(), source })?;
+            if canonical.starts_with(&package_dir) {
+                Ok(())
+            } else {
+                Err(RunError::LinkOutside { path: path.to_path_buf(), package_dir: package_dir.clone(), dangling: false })
+            }
+        };
+        inside(dir)?;
         let mut files = Vec::new();
         // The data steps by the name of their SQL file: (the name of the step file, its bytes).
         let mut steps: BTreeMap<String, (String, Vec<u8>)> = BTreeMap::new();
         for entry in std::fs::read_dir(dir).map_err(read_dir)? {
             let path = entry.map_err(read_dir)?.path();
             let name = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+            let is_migration_file = name.ends_with(DATA_STEP_SUFFIX) || name.ends_with(".sql");
+            // A link to nothing is no file, but it is no file to skip either: the files that run would differ from the
+            // files that the directory lists.
+            if is_migration_file && !path.exists() && path.symlink_metadata().is_ok() {
+                return Err(RunError::LinkOutside { path, package_dir: package_dir.clone(), dangling: true });
+            }
             if !path.is_file() {
                 continue;
+            }
+            if is_migration_file {
+                inside(&path)?;
             }
             if let Some(stem) = name.strip_suffix(DATA_STEP_SUFFIX) {
                 let sql_name = format!("{stem}.sql");
@@ -434,6 +465,44 @@ pub enum RunError {
         /// The core table.
         table: String,
     },
+    /// A package's migration changed, dropped, or added an index or a trigger to a table of another package.
+    #[error(
+        "migration_foreign_table: the migration packages/{package}/migrations/{file} changes the table {table} of the package {owner}; a package changes only its own tables"
+    )]
+    ForeignTableChanged {
+        /// The package of the file.
+        package: PackageName,
+        /// The file name.
+        file: String,
+        /// The table.
+        table: String,
+        /// The package that owns the table.
+        owner: PackageName,
+    },
+    /// A package's migration made, changed or dropped an object whose name is not the package's own.
+    #[error(
+        "migration_object_name: the migration packages/{package}/migrations/{file} makes, changes or drops the object {object}; a package migration may use only names that start with {package}_ (a name that starts with `_` is private to core and to Rust packages)"
+    )]
+    ObjectNotOwned {
+        /// The package of the file.
+        package: PackageName,
+        /// The file name.
+        file: String,
+        /// The name of the object.
+        object: String,
+    },
+    /// A package's migration made a TEMP table, view, trigger or index.
+    #[error(
+        "migration_temp_object: the migration packages/{package}/migrations/{file} makes the temporary object {object}; a package migration makes no TEMP object, which would live as long as the connection"
+    )]
+    TempObject {
+        /// The package of the file.
+        package: PackageName,
+        /// The file name.
+        file: String,
+        /// The name of the object.
+        object: String,
+    },
     /// A file step that does not fit the package of its file or the tables after the SQL of its section.
     #[error("package {package}: the migration {file} has the file step \"{step}\", which {reason}; nothing was changed")]
     FileStep {
@@ -519,6 +588,21 @@ pub enum RunError {
         /// The cause.
         #[source]
         source: std::io::Error,
+    },
+    /// The migrations directory or a file in it is a link that leaves the package directory, or leads nowhere.
+    #[error(
+        "{} is {}; a migration file stays inside the package directory {}",
+        path.display(),
+        if *dangling { "a dangling link (it leads nowhere)" } else { "a link that leads out of the package directory" },
+        package_dir.display()
+    )]
+    LinkOutside {
+        /// The directory or file.
+        path: PathBuf,
+        /// The canonical directory of the package.
+        package_dir: PathBuf,
+        /// True when the link leads to nothing.
+        dangling: bool,
     },
 }
 
@@ -629,11 +713,11 @@ fn parsed(package: &PackageName, file: &MigrationFile) -> Result<crate::ParsedMi
     parse(text).map_err(|source| RunError::Parse { package: package.clone(), file: file.name.clone(), source })
 }
 
-/// Core first, then the packages in name order.
+/// Core first, then the packages in the order that the caller gives: a stable partition, no sort. The order is the
+/// caller's, because only the caller knows the dependencies of the packages.
 fn ordered(packages: &[PackageMigrations]) -> Vec<&PackageMigrations> {
-    let mut ordered: Vec<&PackageMigrations> = packages.iter().collect();
-    ordered.sort_by(|a, b| (!a.package.is_core(), &a.package).cmp(&(!b.package.is_core(), &b.package)));
-    ordered
+    let (core, others): (Vec<_>, Vec<_>) = packages.iter().partition(|migrations| migrations.package.is_core());
+    core.into_iter().chain(others).collect()
 }
 
 fn now_ms() -> i64 {
@@ -664,15 +748,35 @@ impl Work {
     }
 
     /// Runs the data step in `direction`, and maps its failure to the error that names the package and the file.
-    fn run_step(&self, conn: &Connection, steps: &mut dyn DataStep, direction: Direction) -> Result<(), RunError> {
+    ///
+    /// A step that replaced the authorizer of the connection (the chain, with `guard` in it) fails the run: the
+    /// chain is made again with no layer, as the open of a connection makes it.
+    fn run_step(
+        &self,
+        conn: &Connection,
+        steps: &mut dyn DataStep,
+        direction: Direction,
+        guard: Option<&WriteGuard>,
+    ) -> Result<(), RunError> {
         let Some(file) = &self.data_step else {
             return Ok(());
         };
-        steps.run(conn, &self.package, self.stem(), direction).map_err(|message| RunError::DataStep {
-            package: self.package.clone(),
-            file: file.clone(),
-            message,
-        })
+        let failed = |message: String| RunError::DataStep { package: self.package.clone(), file: file.clone(), message };
+        let result = steps.run(conn, &self.package, self.stem(), direction);
+        let alive = match guard.map(|guard| guard.alive(conn)).transpose() {
+            Ok(alive) => alive.unwrap_or(true),
+            Err(error) => return Err(failed(format!("cannot check that the guard of the migration is still on the connection: {error}"))),
+        };
+        if !alive {
+            // The chain is made again with no layer, as the open of a connection makes it. A layer that the connection
+            // had before the migration is gone with the swap: only a Rust `DataStep` can swap (a JS step cannot reach the
+            // authorizer), and the run fails, so the caller opens its connection again.
+            ferrobase_data::authorizer::install(conn, Vec::new());
+            return Err(failed(
+                "a data step must not set the authorizer of the connection: it would remove the guard of the migration".into(),
+            ));
+        }
+        result.map_err(failed)
     }
 }
 
@@ -695,53 +799,253 @@ fn core_tables(packages: &[PackageMigrations]) -> Result<BTreeSet<String>, RunEr
     Ok(read_shape(&scratch).map_err(RunError::CoreShape)?.tables.into_keys().collect())
 }
 
-/// The part of the database that is core's: each core table (`None` when it is gone) and the
-/// triggers and other objects on the core tables.
-type CoreShape = (BTreeMap<String, Option<crate::Table>>, Vec<crate::SchemaObject>);
-
-fn core_shape(conn: &Connection, names: &BTreeSet<String>) -> Result<CoreShape, RunError> {
-    let shape = read_shape(conn).map_err(RunError::CoreShape)?;
-    let tables = names.iter().map(|name| (name.clone(), shape.tables.get(name).cloned())).collect();
-    let objects = shape.objects.into_iter().filter(|object| names.contains(&object.table)).collect();
-    Ok((tables, objects))
+/// One object of `sqlite_schema`: a table, an index, a trigger or a view.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SchemaRow {
+    name: String,
+    /// The table that the object is on (its own name for a table, a view and a virtual table).
+    table: String,
+    /// The stored SQL; `None` for the index of a constraint.
+    sql: Option<String>,
+    /// True for an object of the TEMP schema of the connection.
+    temp: bool,
 }
 
-/// The first core table whose part of the shape differs.
-fn changed_core_table(before: &CoreShape, after: &CoreShape) -> Option<String> {
-    let table = before.0.iter().find(|(name, table)| after.0.get(*name) != Some(*table)).map(|(name, _)| name.clone());
-    table.or_else(|| {
-        let added = after.1.iter().find(|object| !before.1.contains(object));
-        let removed = before.1.iter().find(|object| !after.1.contains(object));
-        added.or(removed).map(|object| object.table.clone())
-    })
+/// Every object of the database, by (schema, type, lower-case name): the objects of `main` and of the TEMP schema. The `_`
+/// tables are in it: the shape does not read them.
+type Snapshot = BTreeMap<(String, String), SchemaRow>;
+
+fn snapshot(conn: &Connection) -> Result<Snapshot, RunError> {
+    let mut all = Snapshot::new();
+    // Two constant statements: the TEMP schema is a schema of its own, and a TEMP trigger can sit on a table of `main`.
+    for (temp, sql) in
+        [(false, "SELECT type, name, tbl_name, sql FROM sqlite_schema"), (true, "SELECT type, name, tbl_name, sql FROM sqlite_temp_schema")]
+    {
+        let rows: Vec<(String, SchemaRow)> = conn
+            .prepare(sql)
+            .and_then(|mut statement| {
+                statement
+                    .query_map([], |r| Ok((r.get(0)?, SchemaRow { name: r.get(1)?, table: r.get(2)?, sql: r.get(3)?, temp })))?
+                    .collect()
+            })
+            .map_err(step("read the objects of the database"))?;
+        for (kind, row) in rows {
+            let schema = if temp { "temp " } else { "" };
+            all.insert((format!("{schema}{kind}"), row.name.to_ascii_lowercase()), row);
+        }
+    }
+    Ok(all)
+}
+
+/// The objects that differ between two snapshots, each with `true` when it is new.
+fn changed_rows<'a>(before: &'a Snapshot, after: &'a Snapshot) -> Vec<(&'a SchemaRow, bool)> {
+    let mut changed: Vec<(&SchemaRow, bool)> = Vec::new();
+    for (key, row) in after {
+        match before.get(key) {
+            None => changed.push((row, true)),
+            Some(old) if old != row => changed.push((row, false)),
+            Some(_) => {}
+        }
+    }
+    changed.extend(before.iter().filter(|(key, _)| !after.contains_key(*key)).map(|(_, row)| (row, false)));
+    changed
+}
+
+/// A table name as SQLite resolves it: with no `main.` or `temp.` in front, in lower case. The name of a table is an SQL
+/// identifier, so `Notes_Notes` and `notes_notes` are one table.
+fn plain_name(name: &str) -> String {
+    let lower = name.to_ascii_lowercase();
+    lower.strip_prefix("main.").or_else(|| lower.strip_prefix("temp.")).unwrap_or(&lower).to_string()
+}
+
+/// The table that a name belongs to: a search object (`_<table>:fts…`) belongs to its table.
+fn subject(table: &str) -> String {
+    let plain = plain_name(table);
+    match plain.strip_prefix('_').and_then(|rest| rest.split_once(':')) {
+        Some((base, _)) => base.to_string(),
+        None => plain,
+    }
+}
+
+/// True for a name that starts with `_` and is no search object: the private tables of core and of Rust packages.
+fn is_private(name: &str) -> bool {
+    name.starts_with('_') && !name.contains(':')
+}
+
+/// What the migration file of `package` did to the objects of core and of the other packages, and to the names that
+/// it does not own: the first violation of the rows that changed, or `None`.
+fn first_violation(
+    (package, file): (&PackageName, &str),
+    run: &BTreeSet<PackageName>,
+    core: &BTreeSet<String>,
+    changed: &[(&SchemaRow, bool)],
+) -> Option<RunError> {
+    let foreign = |table: &str, owner: PackageName| RunError::ForeignTableChanged {
+        package: package.clone(),
+        file: file.to_string(),
+        table: table.to_string(),
+        owner,
+    };
+    let not_owned =
+        |object: &str| RunError::ObjectNotOwned { package: package.clone(), file: file.to_string(), object: object.to_string() };
+    let own_prefix = format!("{package}_");
+    for (row, added) in changed {
+        if row.temp && *added {
+            return Some(RunError::TempObject { package: package.clone(), file: file.to_string(), object: row.name.clone() });
+        }
+        let name = plain_name(&row.name);
+        if name.starts_with("sqlite_") {
+            continue;
+        }
+        let table = subject(&row.table);
+        if core.contains(&table) {
+            return Some(RunError::CoreTableChanged { package: package.clone(), file: file.to_string(), table });
+        }
+        let other = |text: &str| ferrobase_data::table_owner(text, run).filter(|owner| *owner != package).cloned();
+        if let Some(owner) = other(&table) {
+            return Some(foreign(&table, owner));
+        }
+        // The generator names an index `ix_<table>:<column>` and a search object `_<table>:fts…`.
+        let stem = name.strip_prefix("ix_").unwrap_or(&name);
+        let stem = stem.strip_prefix('_').unwrap_or(stem);
+        if let Some(owner) = other(&name).or_else(|| other(stem)) {
+            return Some(foreign(&name, owner));
+        }
+        if is_private(&name) || is_private(&table) {
+            return Some(not_owned(if is_private(&name) { &name } else { &table }));
+        }
+        if *added && !stem.starts_with(&own_prefix) {
+            return Some(not_owned(&name));
+        }
+    }
+    None
+}
+
+/// The table that a rebuild's temporary table `_new_<table>` stands for (see `generate`): the rebuild fills it, renames
+/// it to `<table>` and so leaves no `_` table. Any other name is as it is.
+fn rebuilt(table: &str) -> &str {
+    let lower_prefix = table.get(..5).is_some_and(|prefix| prefix.eq_ignore_ascii_case("_new_"));
+    if lower_prefix { &table[5..] } else { table }
+}
+
+/// True for the table of the schema of `main` or of the TEMP schema, under any of its names.
+fn is_schema_table(table: &str) -> bool {
+    ["sqlite_master", "sqlite_schema", "sqlite_temp_master", "sqlite_temp_schema"].iter().any(|name| table.eq_ignore_ascii_case(name))
+}
+
+/// True for a statement that starts as a statement that writes rows (`INSERT`, `UPDATE`, `DELETE`, `REPLACE`, or a `WITH`).
+fn writes_rows(statement: &str) -> bool {
+    let mut rest = statement.trim_start();
+    // A comment in front of the statement.
+    while let Some(comment) = rest.strip_prefix("--") {
+        rest = comment.split_once('\n').map_or("", |(_, after)| after).trim_start();
+    }
+    let word: String = rest.chars().take_while(char::is_ascii_alphabetic).collect();
+    ["insert", "update", "delete", "replace", "with"].iter().any(|keyword| word.eq_ignore_ascii_case(keyword))
+}
+
+/// True for a pragma that only reads: the shape of a table (the argument is its name), a check of the file, or a value
+/// with no argument. The engine runs some of them itself (FTS5 reads `data_version` and runs `quick_check`).
+fn read_only_pragma(name: &str, value: Option<&str>) -> bool {
+    const SHAPE: &[&str] =
+        &["table_info", "table_xinfo", "table_list", "index_list", "index_info", "index_xinfo", "foreign_key_list", "foreign_key_check"];
+    const CHECK: &[&str] = &["quick_check", "integrity_check"];
+    const VALUE: &[&str] = &["data_version", "user_version", "schema_version", "recursive_triggers", "foreign_keys", "query_only"];
+    let name = name.to_ascii_lowercase();
+    SHAPE.contains(&name.as_str()) || CHECK.contains(&name.as_str()) || (value.is_none() && VALUE.contains(&name.as_str()))
+}
+
+/// Refuses a statement that writes the rows of a table of another package of the run, while the statements of a
+/// migration file run. A table of core, of no package of the run, and of the package itself is fine.
+///
+/// It is a layer of the authorizer chain of the connection ([`ferrobase_data::authorizer`]), so it composes with the
+/// layers of the connection and leaves them as they were when it drops. A data step that sets an authorizer of its own
+/// replaces the whole chain, and the guard with it: [`WriteGuard::alive`] sees that, and the step is refused.
+struct WriteGuard {
+    /// The number of actions that the layer has seen.
+    seen: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    _layer: ferrobase_data::authorizer::Pushed,
+}
+
+impl WriteGuard {
+    /// `tables` is false for a statement that does not write rows: a DDL statement also reports a delete or an update of
+    /// its own table, which the shape check judges, so only the pragma rule holds for it.
+    fn install(package: &PackageName, run: &BTreeSet<PackageName>, tables: bool) -> WriteGuard {
+        use rusqlite::hooks::AuthAction;
+        let package = package.clone();
+        let run = run.clone();
+        let seen = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = seen.clone();
+        let layer = ferrobase_data::authorizer::push(Box::new(move |context: &rusqlite::hooks::AuthContext<'_>| {
+            counted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            match context.action {
+                // The runner manages the pragmas. A flag pragma takes effect while the statement is prepared, also behind
+                // `EXPLAIN`, so a check of the first word of the statement is not enough: the authorizer sees them all.
+                AuthAction::Pragma { pragma_name, pragma_value } if !read_only_pragma(pragma_name, pragma_value) => {
+                    Err(format!("the migration of {package} may not run PRAGMA {pragma_name}"))
+                }
+                // The schema tables are written by the DDL that the shape check judges. Any other `sqlite_` table
+                // (`sqlite_sequence`, `sqlite_stat1`) belongs to the engine, and no package file writes it.
+                AuthAction::Insert { table_name } | AuthAction::Delete { table_name } | AuthAction::Update { table_name, .. }
+                    if tables
+                        && !is_schema_table(table_name)
+                        && (table_name.to_ascii_lowercase().starts_with("sqlite_")
+                            || ferrobase_data::table_owner(rebuilt(table_name), &run).is_none_or(|owner| *owner != package)) =>
+                {
+                    Err(format!("the migration of {package} may write only the tables of {package}, not {table_name}"))
+                }
+                _ => Ok(()),
+            }
+        }));
+        WriteGuard { seen, _layer: layer }
+    }
+
+    /// True when the chain of `conn` still asks the layer: a prepare of a constant `SELECT` reaches it.
+    ///
+    /// # Errors
+    /// A prepare that fails says nothing about the chain, so its error is given and not read as a swapped authorizer.
+    fn alive(&self, conn: &Connection) -> Result<bool, rusqlite::Error> {
+        let before = self.seen.load(std::sync::atomic::Ordering::Relaxed);
+        conn.prepare("SELECT 1")?;
+        Ok(self.seen.load(std::sync::atomic::Ordering::Relaxed) > before)
+    }
 }
 
 /// Runs the statements of each file and records it in (or removes it from) the ledger, in one
-/// transaction with the foreign-key procedure. With `core_tables`, a package file that changes one of
-/// them fails the transaction.
+/// transaction with the foreign-key procedure. A package file (not core's) is held to these rules: it changes no
+/// table of core (`core_tables`) or of another package of `run`, makes, changes or drops no `_` table, makes only
+/// objects with names of its own package, and writes no rows of another package.
 fn run_files(
     conn: &Connection,
     work: &[Work],
     record: bool,
     core_tables: &BTreeSet<String>,
+    run: &BTreeSet<PackageName>,
     steps: &mut dyn DataStep,
 ) -> Result<(), RunError> {
     let applied_at = now_ms();
     let files: Vec<Applied> = work.iter().map(Work::applied).collect();
+    let core: BTreeSet<String> = core_tables.iter().map(|table| table.to_ascii_lowercase()).collect();
     in_migration_transaction(conn, &files, |conn| {
         conn.execute_batch(LEDGER).map_err(step("create the migration ledger"))?;
-        // Taken before the first package file: core's files come first.
-        let mut core_before: Option<CoreShape> = None;
+        // The objects of the database before the next package file. Core's files come first and are not checked, so
+        // it is read before the first package file; the objects after a file are the objects before the next one.
+        let mut before: Option<Snapshot> = None;
         for item in work {
-            if !item.package.is_core() && !core_tables.is_empty() && core_before.is_none() {
-                core_before = Some(core_shape(conn, core_tables)?);
+            let held = !item.package.is_core();
+            if held && before.is_none() {
+                before = Some(snapshot(conn)?);
             }
             // The `down` of a data step runs before the SQL down section: it reads the columns that the section drops.
             if !record {
-                item.run_step(conn, steps, Direction::Down)?;
+                let guard = held.then(|| WriteGuard::install(&item.package, run, true));
+                item.run_step(conn, steps, Direction::Down, guard.as_ref())?;
             }
             let failed = |source| RunError::Sql { package: item.package.clone(), file: item.name.clone(), source };
             for statement in &item.statements {
+                // Each statement of a package file has the guard: it refuses a pragma, and a statement that writes rows
+                // refuses the rows of a table that the package does not own.
+                let _guard = held.then(|| WriteGuard::install(&item.package, run, writes_rows(statement)));
                 conn.execute_batch(statement).map_err(failed)?;
             }
             // The references of files follow a rename or a drop of their field in this same transaction. Each step is
@@ -761,13 +1065,17 @@ fn run_files(
                 let count = file_step.run(conn, applied_at).map_err(failed)?;
                 tracing::debug!(package = %item.package, name = %item.name, step = %file_step.line(), count, "file step");
             }
-            if let Some(before) = core_before.as_ref().filter(|_| !item.package.is_core())
-                && let Some(table) = changed_core_table(before, &core_shape(conn, core_tables)?)
-            {
-                return Err(RunError::CoreTableChanged { package: item.package.clone(), file: item.name.clone(), table });
+            if let Some(held_before) = before.as_ref().filter(|_| held) {
+                let after = snapshot(conn)?;
+                if let Some(error) = first_violation((&item.package, &item.name), run, &core, &changed_rows(held_before, &after)) {
+                    return Err(error);
+                }
+                before = Some(after);
             }
             if record {
-                item.run_step(conn, steps, Direction::Up)?;
+                let guard = held.then(|| WriteGuard::install(&item.package, run, true));
+                item.run_step(conn, steps, Direction::Up, guard.as_ref())?;
+                drop(guard);
                 conn.execute(
                     "INSERT INTO _migrations (package, name, checksum, applied_at) VALUES (?1, ?2, ?3, ?4)",
                     rusqlite::params![item.package.as_str(), item.name, item.checksum, applied_at],
@@ -803,7 +1111,7 @@ fn replace_id_after_steps(conn: &Connection, work: &[Work]) -> Result<(), RunErr
     Ok(())
 }
 
-/// Applies every pending migration of `packages`, core first, then the packages in name order, each
+/// Applies every pending migration of `packages`, core first, then the packages in the order given, each
 /// package's files in number order, in one transaction. Returns what it applied, in that order.
 ///
 /// # Errors
@@ -859,7 +1167,10 @@ fn up_inner(conn: &mut Connection, packages: &[PackageMigrations], steps: Option
     };
     if !work.is_empty() {
         let core_tables = if work.iter().any(|item| !item.package.is_core()) { core_tables(packages)? } else { BTreeSet::new() };
-        run_files(conn, &work, true, &core_tables, steps)?;
+        // Every package that the caller gives, also one with nothing pending: its tables are in the database.
+        let run: BTreeSet<PackageName> =
+            packages.iter().map(|migrations| migrations.package.clone()).filter(|name| !name.is_core()).collect();
+        run_files(conn, &work, true, &core_tables, &run, steps)?;
     }
     for item in &work {
         tracing::debug!(package = %item.package, name = %item.name, "migration applied");
@@ -884,7 +1195,7 @@ fn up_inner(conn: &mut Connection, packages: &[PackageMigrations], steps: Option
 /// a foreign-key violation, and a failure to turn foreign keys on again. On every error but the last,
 /// nothing is changed.
 pub fn down(conn: &mut Connection, package: &PackageMigrations, to: Option<&str>) -> Result<Vec<Applied>, RunError> {
-    down_inner(conn, package, to, None)
+    down_inner(conn, package, to, None, None)
 }
 
 /// As [`down`], with a runner of data steps: the `down` of the data step of a migration runs right before its SQL down
@@ -899,7 +1210,23 @@ pub fn down_with(
     to: Option<&str>,
     steps: &mut dyn DataStep,
 ) -> Result<Vec<Applied>, RunError> {
-    down_inner(conn, package, to, Some(steps))
+    down_inner(conn, package, to, Some(steps), None)
+}
+
+/// As [`down_with`] (`steps` is optional), and a down section is also held to core's tables: `core` is the core
+/// package, whose files make the tables that no package may change. A package file of `up` is held to the same rule.
+///
+/// # Errors
+///
+/// Those of [`down_with`], and [`RunError::CoreTableChanged`].
+pub fn down_in(
+    conn: &mut Connection,
+    package: &PackageMigrations,
+    to: Option<&str>,
+    steps: Option<&mut dyn DataStep>,
+    core: &PackageMigrations,
+) -> Result<Vec<Applied>, RunError> {
+    down_inner(conn, package, to, steps, Some(core))
 }
 
 fn down_inner(
@@ -907,6 +1234,7 @@ fn down_inner(
     package: &PackageMigrations,
     to: Option<&str>,
     steps: Option<&mut dyn DataStep>,
+    core: Option<&PackageMigrations>,
 ) -> Result<Vec<Applied>, RunError> {
     let span = tracing::info_span!("migrate_down", package = %package.package);
     let _entered = span.enter();
@@ -955,13 +1283,20 @@ fn down_inner(
         None => &mut skipped,
     };
     if !work.is_empty() {
-        run_files(conn, &work, false, &BTreeSet::new(), steps)?;
+        // The packages that can own a table are those with an applied migration, and the package itself.
+        let run: BTreeSet<PackageName> =
+            ledger.keys().filter_map(|name| PackageName::parse(name).ok()).chain(std::iter::once(package.package.clone())).collect();
+        let core_tables = match core {
+            Some(core) => core_tables(std::slice::from_ref(core))?,
+            None => BTreeSet::new(),
+        };
+        run_files(conn, &work, false, &core_tables, &run, steps)?;
     }
     tracing::info!(reversed = work.len(), "migrations reversed");
     Ok(work.iter().map(Work::applied).collect())
 }
 
-/// The applied and pending migrations of each package, core first. A pure read: it creates no ledger.
+/// The applied and pending migrations of each package, core first, then in the order given. A pure read: it creates no ledger.
 ///
 /// # Errors
 ///

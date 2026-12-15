@@ -27,7 +27,7 @@ const PROJECTS: usize = 3;
 const MAX_NOTES: usize = 30;
 
 fn notes() -> CollectionName {
-    CollectionName::parse("app/notes").expect("notes")
+    CollectionName::parse("demo/notes").expect("notes")
 }
 
 fn id_asc() -> Vec<OrderTerm> {
@@ -277,7 +277,7 @@ impl Case {
             }
         } });
         let mut schema = Schema::from_compiled(&PackageName::core(), &core.to_string()).expect("core schema");
-        let own = Schema::from_compiled(&PackageName::parse("app").expect("package"), &app.to_string()).expect("app schema");
+        let own = Schema::from_compiled(&PackageName::parse("demo").expect("package"), &app.to_string()).expect("app schema");
         schema.merge(own).expect("merge");
         schema.validate().expect("valid");
         schema
@@ -335,14 +335,14 @@ fn insert_rows(db: &Database, case: &Case) -> Result<(), String> {
             tx.execute(r#"INSERT INTO "users" ("id") VALUES (?1)"#, [user_id(i)])?;
         }
         for i in 0..PROJECTS {
-            tx.execute(r#"INSERT INTO "app_projects" ("id", "name") VALUES (?1, 'p')"#, [project_id(i)])?;
+            tx.execute(r#"INSERT INTO "demo_projects" ("id", "name") VALUES (?1, 'p')"#, [project_id(i)])?;
         }
         for (id, project, user) in members {
-            tx.execute(r#"INSERT INTO "app_members" ("id", "project", "user") VALUES (?1, ?2, ?3)"#, [id, project, user])?;
+            tx.execute(r#"INSERT INTO "demo_members" ("id", "project", "user") VALUES (?1, ?2, ?3)"#, [id, project, user])?;
         }
         for (id, title, body, state, secret, private, owner, project) in notes {
             tx.execute(
-                r#"INSERT INTO "app_notes" ("id", "title", "body", "state", "secret", "private", "owner", "project") VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)"#,
+                r#"INSERT INTO "demo_notes" ("id", "title", "body", "state", "secret", "private", "owner", "project") VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)"#,
                 rusqlite::params![id, title, body, state, secret, private, owner, project],
             )?;
         }
@@ -361,7 +361,7 @@ fn one_case(case: &Case, stats: &Stats) -> Result<(), String> {
     }
     let (_dir, db) = search_db(schema, Options::default());
     insert_rows(&db, case)?;
-    if !integrity(&db, "app_notes") {
+    if !integrity(&db, "demo_notes") {
         return Err("the index differs from the rows".into());
     }
     let collection = &db.schema().collections[&notes()];

@@ -153,7 +153,7 @@ impl Server {
 
     fn enqueue(&self, request_id: &str, name: &str) -> String {
         let origin = Origin { request_id: request_id.to_string(), caller: None, depth: 0, chain: Vec::new(), mark: None };
-        let job = NewJob { name: name.to_string(), payload: "{}".to_string(), key: None, delay_ms: 0 };
+        let job = NewJob { package: "app".to_string(), name: name.to_string(), payload: "{}".to_string(), key: None, delay_ms: 0 };
         self.db.enqueue_job(&origin, job, None).unwrap()
     }
 

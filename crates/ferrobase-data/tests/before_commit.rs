@@ -59,11 +59,11 @@ const SCHEMA: &str = r#"{
 const HANG_GUARD: Duration = Duration::from_secs(60);
 
 fn schema() -> Schema {
-    Schema::from_compiled(&PackageName::parse("app").unwrap(), SCHEMA).unwrap()
+    Schema::from_compiled(&PackageName::parse("demo").unwrap(), SCHEMA).unwrap()
 }
 
 fn name(collection: &str) -> CollectionName {
-    CollectionName::parse(&format!("app/{collection}")).unwrap()
+    CollectionName::parse(&format!("demo/{collection}")).unwrap()
 }
 
 fn alice() -> User {
@@ -424,7 +424,7 @@ fn the_writes_of_a_hook_are_stamped_with_the_commit() {
         .db
         .with_writer(move |conn| {
             let tombstone: i64 = conn.query_row("SELECT seq FROM _tombstones WHERE id = ?1", [t1.as_str()], |r| r.get(0)).unwrap();
-            let entry_seq: i64 = conn.query_row("SELECT _seq FROM app_entries WHERE id = ?1", [e1.as_str()], |r| r.get(0)).unwrap();
+            let entry_seq: i64 = conn.query_row("SELECT _seq FROM demo_entries WHERE id = ?1", [e1.as_str()], |r| r.get(0)).unwrap();
             (tombstone, entry_seq)
         })
         .unwrap();
@@ -556,18 +556,18 @@ fn a_late_change_fails_and_names_both_hooks() {
     let error = write(&fx, "late-ran", vec![entry("e2", "two"), line("l1", "e1", 5)], session).unwrap_err();
     assert_eq!(seen.count(), 2, "each hook runs one time");
     let WriteError::ServerError(detail) = &error else { panic!("expected a server error, got {error:?}") };
-    assert!(detail.contains("register the hook of app/entries after the hook of app/lines"), "{detail}");
+    assert!(detail.contains("register the hook of demo/entries after the hook of demo/lines"), "{detail}");
     assert_eq!(error.to_string(), "the server could not do this write", "the client gets no detail");
     assert!(!DbError::from(&error).message.contains("register"));
     let logged = events_named("late-ran", "before_commit_late_change");
     assert_eq!(logged.len(), 1, "{logged:?}");
     assert_eq!(logged[0].level, tracing::Level::ERROR);
     assert!(
-        logged[0].fields["detail"].contains("register the hook of app/entries after the hook of app/lines"),
+        logged[0].fields["detail"].contains("register the hook of demo/entries after the hook of demo/lines"),
         "the detail is in the log"
     );
-    assert_eq!(logged[0].fields.get("hook").map(String::as_str), Some("app/entries"));
-    assert_eq!(logged[0].fields.get("by").map(String::as_str), Some("app/lines"));
+    assert_eq!(logged[0].fields.get("hook").map(String::as_str), Some("demo/entries"));
+    assert_eq!(logged[0].fields.get("by").map(String::as_str), Some("demo/lines"));
     assert_eq!(state(&fx), start);
 
     // The hook of `entries` had its turn with no change, so it did not run; the change after it is still late.
@@ -575,7 +575,7 @@ fn a_late_change_fails_and_names_both_hooks() {
     let error = write(&fx, "late-idle", vec![line("l1", "e1", 5)], session).unwrap_err();
     assert_eq!(seen.count(), 1);
     let WriteError::ServerError(detail) = &error else { panic!("expected a server error, got {error:?}") };
-    assert!(detail.contains("register the hook of app/entries after the hook of app/lines"), "{detail}");
+    assert!(detail.contains("register the hook of demo/entries after the hook of demo/lines"), "{detail}");
     assert_eq!(state(&fx), start);
 }
 
@@ -629,12 +629,12 @@ fn a_write_of_the_second_hook_of_one_collection_to_that_collection_is_a_late_cha
     };
     assert_eq!(error.code(), by_other.code());
     assert_eq!(error.to_string(), by_other.to_string(), "the client gets the same fixed message");
-    assert!(detail.contains("register the hook of app/lines after the hook of app/lines"), "{detail}");
+    assert!(detail.contains("register the hook of demo/lines after the hook of demo/lines"), "{detail}");
     let logged = events_named("late-same", "before_commit_late_change");
     assert_eq!(logged.len(), 1, "{logged:?}");
     assert_eq!(logged[0].level, tracing::Level::ERROR);
-    assert_eq!(logged[0].fields.get("hook").map(String::as_str), Some("app/lines"));
-    assert_eq!(logged[0].fields.get("by").map(String::as_str), Some("app/lines"));
+    assert_eq!(logged[0].fields.get("hook").map(String::as_str), Some("demo/lines"));
+    assert_eq!(logged[0].fields.get("by").map(String::as_str), Some("demo/lines"));
     assert_eq!(state(&fx), start, "the transaction rolled back");
     assert_writer_serves(&fx, "after-same");
 }
@@ -744,7 +744,7 @@ fn hooks_slow_is_logged_after_the_before_commit_hooks_and_counts_their_time() {
     assert_eq!(logged[0].level, tracing::Level::WARN);
     assert_eq!(logged[0].fields.get("duration_ms").map(String::as_str), Some("1100"));
     assert_eq!(logged[0].fields.get("calls").map(String::as_str), Some("1"));
-    assert_eq!(logged[0].fields.get("collections").map(String::as_str), Some("app/lines"));
+    assert_eq!(logged[0].fields.get("collections").map(String::as_str), Some("demo/lines"));
 }
 
 #[test]
@@ -942,7 +942,7 @@ fn a_before_commit_hook_that_cancels_the_changes_leaves_no_commit() {
 fn a_raw_statement_that_leaves_each_row_as_it_was_makes_no_commit() {
     let fx = open();
     let start = state(&fx);
-    fx.db.sql(origin("raw-same"), "UPDATE app_lines SET amount = amount", &[]).unwrap();
+    fx.db.sql(origin("raw-same"), "UPDATE demo_lines SET amount = amount", &[]).unwrap();
     assert_eq!(state(&fx), start);
 }
 
@@ -1069,7 +1069,7 @@ fn a_late_change_by_a_before_hook_of_a_hook_s_write_names_both_hooks() {
     let (session, seen) = Scripted::boxed(table, vec![done(), writes(|| vec![tag("t2", "e1")]), sets_total_of_the_tag]);
     let error = write(&fx, "late-indirect", vec![line("l1", "e1", 1)], session).unwrap_err();
     assert_eq!(order(&seen), vec![(1, name("lines")), (2, name("tags"))]);
-    assert!(late_detail(&error).contains("register the hook of app/entries after the hook of app/lines"), "{error:?}");
+    assert!(late_detail(&error).contains("register the hook of demo/entries after the hook of demo/lines"), "{error:?}");
     assert_eq!(state(&fx), start);
 }
 
@@ -1082,7 +1082,7 @@ fn a_late_change_by_a_cascade_names_both_hooks() {
     let (session, seen) = Scripted::boxed(table, vec![done(), writes(|| vec![delete("entries", "e1")])]);
     let error = write(&fx, "late-cascade", vec![line("l1", "e1", 1), tag("t2", "e1")], session).unwrap_err();
     assert_eq!(order(&seen), vec![(0, name("lines")), (1, name("tags"))]);
-    assert!(late_detail(&error).contains("register the hook of app/lines after the hook of app/tags"), "{error:?}");
+    assert!(late_detail(&error).contains("register the hook of demo/lines after the hook of demo/tags"), "{error:?}");
     assert_eq!(state(&fx), start);
 }
 
@@ -1125,7 +1125,7 @@ fn break_memo(fx: &Fx, short: &str) {
     let row_id = test_id(short);
     let changed = fx
         .db
-        .with_writer(move |conn| conn.execute("UPDATE app_lines SET memo = CAST(x'ff' AS TEXT) WHERE id = ?1", [row_id.as_str()]))
+        .with_writer(move |conn| conn.execute("UPDATE demo_lines SET memo = CAST(x'ff' AS TEXT) WHERE id = ?1", [row_id.as_str()]))
         .unwrap()
         .unwrap();
     assert_eq!(changed, 1);
@@ -1188,14 +1188,14 @@ fn raw_sql_cannot_make_a_row_that_does_not_convert_and_can_repair_one() {
     fx.db.write_as(&Authority::Full, vec![line("l1", "e1", 1)]).unwrap();
     let bad_update = fx
         .db
-        .sql(origin("raw-bad-update"), "UPDATE app_lines SET memo = CAST(x'ff' AS TEXT) WHERE id = ?", &[SqlValue::Text(test_id("l1"))])
+        .sql(origin("raw-bad-update"), "UPDATE demo_lines SET memo = CAST(x'ff' AS TEXT) WHERE id = ?", &[SqlValue::Text(test_id("l1"))])
         .unwrap_err();
     assert_eq!((bad_update.code, bad_update.field.as_deref()), ("invalid_row", Some("memo")));
     let bad_insert = fx
         .db
         .sql(
             origin("raw-bad-insert"),
-            "INSERT INTO app_lines (id, entry, amount, memo) VALUES (?, ?, 1, CAST(x'ff' AS TEXT))",
+            "INSERT INTO demo_lines (id, entry, amount, memo) VALUES (?, ?, 1, CAST(x'ff' AS TEXT))",
             &[SqlValue::Text(test_id("l2")), SqlValue::Text(test_id("e1"))],
         )
         .unwrap_err();
@@ -1204,7 +1204,7 @@ fn raw_sql_cannot_make_a_row_that_does_not_convert_and_can_repair_one() {
     assert!(stored(&fx, "lines", "l2").is_none());
 
     break_memo(&fx, "l0");
-    let repair = || raw("UPDATE app_lines SET memo = ? WHERE id = ?", vec![SqlValue::Text("ok".into()), SqlValue::Text(test_id("l0"))]);
+    let repair = || raw("UPDATE demo_lines SET memo = ? WHERE id = ?", vec![SqlValue::Text("ok".into()), SqlValue::Text(test_id("l0"))]);
     // A record write of the repaired row in the same transaction merges with the raw change: its first old row does
     // not convert, so the hook input cannot be built.
     let (session, seen) = Scripted::boxed(commit_hooks(&[(0, "lines")]), vec![done()]);
@@ -1241,7 +1241,7 @@ fn a_collection_with_only_raw_changes_gets_no_before_commit_call() {
     let raw_line = script(|_, tx, session, _| {
         let reply = tx.serve(
             raw(
-                "INSERT INTO app_lines (id, entry, amount) VALUES (?, ?, 7)",
+                "INSERT INTO demo_lines (id, entry, amount) VALUES (?, ?, 7)",
                 vec![SqlValue::Text(test_id("l7")), SqlValue::Text(test_id("e1"))],
             ),
             session,
@@ -1260,7 +1260,7 @@ fn a_collection_with_only_raw_changes_gets_no_before_commit_call() {
     // An explicit transaction whose only change is raw.
     let (session, seen) = Scripted::boxed(commit_hooks(&[(0, "lines")]), vec![done()]);
     let tx = fx.db.transaction(origin("raw-only-tx"), session).unwrap();
-    let reply = tx.request(raw("UPDATE app_lines SET amount = 8 WHERE id = ?", vec![SqlValue::Text(test_id("l7"))]));
+    let reply = tx.request(raw("UPDATE demo_lines SET amount = 8 WHERE id = ?", vec![SqlValue::Text(test_id("l7"))]));
     assert!(matches!(reply, TxReply::SqlRows(_)), "{reply:?}");
     let seq = committed(tx.request(TxRequest::Commit { key: None }));
     assert_eq!(seen.count(), 0);
@@ -1275,7 +1275,7 @@ fn a_raw_change_by_a_later_hook_is_not_late() {
     let raw_line = script(|_, tx, session, _| {
         let reply = tx.serve(
             raw(
-                "INSERT INTO app_lines (id, entry, amount) VALUES (?, ?, 7)",
+                "INSERT INTO demo_lines (id, entry, amount) VALUES (?, ?, 7)",
                 vec![SqlValue::Text(test_id("l7")), SqlValue::Text(test_id("e1"))],
             ),
             session,

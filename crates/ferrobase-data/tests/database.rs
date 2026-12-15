@@ -213,15 +213,15 @@ fn merge_refuses_an_invalid_collection() {
 fn a_collection_with_no_read_rule_gives_no_rows() {
     let dir = tempfile::tempdir().unwrap();
     let compiled = r#"{"formatVersion":6,"collections":{"secrets":{"fields":{"body":{"type":"text","required":true}},"indexes":[],"rules":{"read":null,"create":null,"update":null,"delete":null}}}}"#;
-    let schema = Schema::from_compiled(&PackageName::parse("secrets").unwrap(), compiled).unwrap();
-    let secrets = CollectionName::parse("secrets/secrets").unwrap();
+    let schema = Schema::from_compiled(&PackageName::parse("vault").unwrap(), compiled).unwrap();
+    let secrets = CollectionName::parse("vault/secrets").unwrap();
     let db = Database::open(&dir.path().join("data"), schema, Options::default()).unwrap();
     create_tables(
         &db,
-        "CREATE TABLE secrets_secrets (id TEXT PRIMARY KEY, body TEXT NOT NULL, _version INTEGER NOT NULL DEFAULT 1, _seq INTEGER NOT NULL DEFAULT 0);",
+        "CREATE TABLE vault_secrets (id TEXT PRIMARY KEY, body TEXT NOT NULL, _version INTEGER NOT NULL DEFAULT 1, _seq INTEGER NOT NULL DEFAULT 0);",
     );
     let conn = ferrobase_data::connection::open(dir.path().join("data").join("data.sqlite")).unwrap();
-    conn.execute("INSERT INTO secrets_secrets (id, body) VALUES (?1, 'x')", [test_id("1")]).unwrap();
+    conn.execute("INSERT INTO vault_secrets (id, body) VALUES (?1, 'x')", [test_id("1")]).unwrap();
     assert!(db.query(&alice(), &secrets, None).unwrap().rows.is_empty());
     let filter = Expr::Eq(Box::new(Expr::Field("id".into())), Box::new(Expr::Value(Scalar::Text(test_id("1")))));
     assert!(db.query(&alice(), &secrets, Some(&filter)).unwrap().rows.is_empty());
@@ -745,15 +745,15 @@ const TYPES: &str = r#"{
 }"#;
 
 fn types_schema() -> Schema {
-    Schema::from_compiled(&PackageName::parse("app").unwrap(), TYPES).unwrap()
+    Schema::from_compiled(&PackageName::parse("demo").unwrap(), TYPES).unwrap()
 }
 
 fn items() -> CollectionName {
-    CollectionName::parse("app/items").unwrap()
+    CollectionName::parse("demo/items").unwrap()
 }
 
 fn people() -> CollectionName {
-    CollectionName::parse("app/people").unwrap()
+    CollectionName::parse("demo/people").unwrap()
 }
 
 /// A database with the types schema, its tables made as the generator will make them, and the commits it records.
@@ -831,7 +831,7 @@ fn the_create_rule_and_the_hook_see_the_defaults() {
     // A create rule on a defaulted field passes on a row that leaves the field out.
     let (people_part, items_part) = TYPES.split_at(TYPES.find("\"items\"").unwrap());
     let rule = format!("{people_part}{}", items_part.replace(r#""create": {}"#, r#""create": { "state": { "_eq": "draft" } }"#));
-    let schema = Schema::from_compiled(&PackageName::parse("app").unwrap(), &rule).unwrap();
+    let schema = Schema::from_compiled(&PackageName::parse("demo").unwrap(), &rule).unwrap();
     let dir = tempfile::tempdir().unwrap();
     let ddl = support::ddl(&schema);
     let db = Database::open(&dir.path().join("data"), schema, Options::default()).unwrap();
@@ -976,9 +976,9 @@ fn a_json_field_takes_any_json_value_and_reads_back_equal() {
     }
     // Stored as compact JSON text.
     let conn = ferrobase_data::connection::open(dir.path().join("data").join("data.sqlite")).unwrap();
-    let text: String = conn.query_row("SELECT data FROM app_items WHERE id = ?1", [test_id("j2")], |r| r.get(0)).unwrap();
+    let text: String = conn.query_row("SELECT data FROM demo_items WHERE id = ?1", [test_id("j2")], |r| r.get(0)).unwrap();
     assert_eq!(text, r#"[1,[2,[3]],"four"]"#);
-    let null: Option<String> = conn.query_row("SELECT data FROM app_items WHERE id = ?1", [test_id("j8")], |r| r.get(0)).unwrap();
+    let null: Option<String> = conn.query_row("SELECT data FROM demo_items WHERE id = ?1", [test_id("j8")], |r| r.get(0)).unwrap();
     assert_eq!(null, None);
 }
 
@@ -1124,12 +1124,12 @@ fn a_hook_can_change_a_json_field_and_its_plain_values_are_normalized() {
 }
 
 /// A table without the CHECK constraints, and triggers that store values that the fields cannot hold.
-const LOOSE: &str = "CREATE TABLE app_people (id TEXT PRIMARY KEY, name TEXT NOT NULL, _version INTEGER NOT NULL DEFAULT 1, _seq INTEGER NOT NULL DEFAULT 0);
-CREATE TABLE app_items (id TEXT PRIMARY KEY, title TEXT NOT NULL, note TEXT, count INTEGER NOT NULL DEFAULT 3, ratio REAL,
+const LOOSE: &str = "CREATE TABLE demo_people (id TEXT PRIMARY KEY, name TEXT NOT NULL, _version INTEGER NOT NULL DEFAULT 1, _seq INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE demo_items (id TEXT PRIMARY KEY, title TEXT NOT NULL, note TEXT, count INTEGER NOT NULL DEFAULT 3, ratio REAL,
     done INTEGER NOT NULL DEFAULT 0, due INTEGER, state TEXT NOT NULL DEFAULT 'draft', data TEXT, meta TEXT NOT NULL,
-    person TEXT REFERENCES app_people(id), _version INTEGER NOT NULL DEFAULT 1, _seq INTEGER NOT NULL DEFAULT 0);
-CREATE TRIGGER bad_done AFTER INSERT ON app_items WHEN NEW.title = 'bad done' BEGIN UPDATE app_items SET done = 2 WHERE id = NEW.id; END;
-CREATE TRIGGER bad_data AFTER INSERT ON app_items WHEN NEW.title = 'bad data' BEGIN UPDATE app_items SET data = 'not json' WHERE id = NEW.id; END;";
+    person TEXT REFERENCES demo_people(id), _version INTEGER NOT NULL DEFAULT 1, _seq INTEGER NOT NULL DEFAULT 0);
+CREATE TRIGGER bad_done AFTER INSERT ON demo_items WHEN NEW.title = 'bad done' BEGIN UPDATE demo_items SET done = 2 WHERE id = NEW.id; END;
+CREATE TRIGGER bad_data AFTER INSERT ON demo_items WHEN NEW.title = 'bad data' BEGIN UPDATE demo_items SET data = 'not json' WHERE id = NEW.id; END;";
 
 #[test]
 fn a_stored_value_that_does_not_convert_is_a_storage_error_in_a_snapshot_and_is_never_sent_in_a_change() {
@@ -1690,19 +1690,19 @@ fn a_cascaded_row_with_text_that_is_not_utf8_is_a_delete_with_its_id() {
         "owners":{"fields":{},"indexes":[],"rules":{"read":{},"create":{},"update":{},"delete":{}}},
         "notes":{"fields":{"owner":{"type":"relation","target":"owners","onDelete":"cascade","required":true},"body":{"type":"text","required":false}},
             "indexes":[],"rules":{"read":{},"create":{},"update":{},"delete":{}}}}}"#;
-    let schema = Schema::from_compiled(&PackageName::parse("app").unwrap(), SCHEMA).unwrap();
+    let schema = Schema::from_compiled(&PackageName::parse("demo").unwrap(), SCHEMA).unwrap();
     let dir = tempfile::tempdir().unwrap();
     let commits = Arc::new(Mutex::new(Vec::new()));
     let sink = commits.clone();
     let options = Options { on_commit: Box::new(move |commit| sink.lock().unwrap().push(commit)), ..Options::default() };
     let db = Database::open(&dir.path().join("data"), schema.clone(), options).unwrap();
     create_tables(&db, &support::ddl(&schema));
-    let (owners, notes) = (CollectionName::parse("app/owners").unwrap(), CollectionName::parse("app/notes").unwrap());
+    let (owners, notes) = (CollectionName::parse("demo/owners").unwrap(), CollectionName::parse("demo/notes").unwrap());
     db.write(&alice(), vec![Op::Insert { collection: owners.clone(), row: values(&[("id", Value::Text(test_id("o1")))]) }]).unwrap();
     let note = values(&[("id", Value::Text(test_id("n1"))), ("owner", Value::Text(test_id("o1"))), ("body", Value::Text("x".into()))]);
     db.write(&alice(), vec![Op::Insert { collection: notes.clone(), row: note }]).unwrap();
     let raw = ferrobase_data::connection::open(dir.path().join("data").join("data.sqlite")).unwrap();
-    raw.execute("UPDATE app_notes SET body = CAST(x'ff' AS TEXT) WHERE id = ?1", [test_id("n1")]).unwrap();
+    raw.execute("UPDATE demo_notes SET body = CAST(x'ff' AS TEXT) WHERE id = ?1", [test_id("n1")]).unwrap();
     drop(raw);
 
     db.write(&alice(), vec![Op::Delete { collection: owners.clone(), id: test_id("o1").into() }]).unwrap();

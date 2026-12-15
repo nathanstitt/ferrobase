@@ -1,6 +1,9 @@
 //! The collections, their fields, indexes and access rules, read from the compiled schema that the
 //! schema builder of `@ferrobase/client/schema` makes.
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    cell::RefCell,
+    collections::{BTreeMap, BTreeSet},
+};
 
 use serde::{Deserialize, Deserializer};
 
@@ -614,6 +617,9 @@ pub struct FilterSql {
 pub struct Schema {
     /// The collections by name. Run `validate` after a change.
     pub collections: BTreeMap<CollectionName, Collection>,
+    /// The peers of each package whose schema was read; `validate` lets a collection name only a collection of its
+    /// own package, of core, or of a required peer. A package with no entry has no peers.
+    peers: BTreeMap<PackageName, Peers>,
 }
 
 /// Why a schema was refused.
@@ -656,6 +662,58 @@ pub enum SchemaError {
     /// Two schemas declare the same collection.
     #[error("collection \"{0}\" exists already")]
     Duplicate(CollectionName),
+    /// A second schema of one package: the peers of the first would be replaced, and with them its checks.
+    #[error("the schema of the package {0} was merged before; a package has one schema")]
+    DuplicatePackage(String),
+    /// `schema_foreign_collection`: a relation or an `_exists` names a collection of a package that is not a required peer.
+    #[error(
+        "schema_foreign_collection: collection \"{collection}\" names \"{target}\" of the package {owner}, which is not a required peer of {package}"
+    )]
+    ForeignCollection {
+        /// The package whose schema has the reference.
+        package: String,
+        /// The collection that has the reference.
+        collection: String,
+        /// The collection that it names, as written.
+        target: String,
+        /// The package of that collection.
+        owner: String,
+    },
+    /// `optional_peer_reference`: a relation or an `_exists` names a collection of an optional peer.
+    #[error(
+        "optional_peer_reference: collection \"{collection}\" names \"{target}\"; {owner} is an optional peer of {package}, so its table can be absent; make it a required peer"
+    )]
+    OptionalPeerReference {
+        /// The package whose schema has the reference.
+        package: String,
+        /// The collection that has the reference.
+        collection: String,
+        /// The collection that it names, as written.
+        target: String,
+        /// The package of that collection.
+        owner: String,
+    },
+}
+
+impl SchemaError {
+    /// The code of the error: `schema_foreign_collection`, `optional_peer_reference`, else `schema_invalid`.
+    #[must_use]
+    pub fn code(&self) -> &'static str {
+        match self {
+            SchemaError::ForeignCollection { .. } => "schema_foreign_collection",
+            SchemaError::OptionalPeerReference { .. } => "optional_peer_reference",
+            _ => "schema_invalid",
+        }
+    }
+}
+
+/// The packages that a package names in its manifest (spec 7.2): its required peers and its optional peers.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Peers {
+    /// The keys of `peerVersions` but `ferrobase` and the optional peers.
+    pub required: BTreeSet<PackageName>,
+    /// `optionalPeers`.
+    pub optional: BTreeSet<PackageName>,
 }
 
 /// Why a name cannot go into SQL text, or `None` when it can. Names go into SQL text as quoted
@@ -898,9 +956,78 @@ fn default_value(field_type: &FieldType, json: serde_json::Value) -> Result<Valu
     }
 }
 
+/// A reference to a collection of another package that the peers of the package do not allow.
+struct PeerRefusal {
+    /// The reference as written, `<package>/<collection>`.
+    target: String,
+    /// The package of the collection.
+    owner: PackageName,
+    /// True when the owner is an optional peer, false when it is no peer.
+    optional: bool,
+}
+
+impl PeerRefusal {
+    fn into_error(self, package: &PackageName, collection: &CollectionName) -> SchemaError {
+        let (package, collection) = (package.to_string(), collection.to_string());
+        let (target, owner) = (self.target, self.owner.to_string());
+        if self.optional {
+            SchemaError::OptionalPeerReference { package, collection, target, owner }
+        } else {
+            SchemaError::ForeignCollection { package, collection, target, owner }
+        }
+    }
+}
+
+/// The reading of the references of one compiled schema to collections of other packages. A refusal that is about
+/// the peers is kept in `refusal`, so that the caller can give it as its own error, not as a text.
+struct References<'a> {
+    package: &'a PackageName,
+    peers: &'a Peers,
+    refusal: RefCell<Option<PeerRefusal>>,
+}
+
+impl References<'_> {
+    /// The collection that `text` names, when `text` has a `/`: `core/<x>` is a core collection, `<package>/<x>` a
+    /// collection of the package itself or of a required peer.
+    ///
+    /// # Errors
+    /// The problem as text. A package that is not a required peer is kept in `refusal`.
+    fn address(&self, text: &str) -> Result<CollectionName, String> {
+        if let Some(short) = text.strip_prefix("core/") {
+            return CollectionName::new(&PackageName::core(), short).map_err(|e| e.to_string());
+        }
+        let name = CollectionName::parse(text).map_err(|e| e.to_string())?;
+        let Some(owner) = name.package() else { return Ok(name) };
+        if owner == self.package {
+            return Ok(name);
+        }
+        let optional = self.peers.optional.contains(owner);
+        if !optional && self.peers.required.contains(owner) {
+            return Ok(name);
+        }
+        let message = format!("names \"{text}\" of the package {owner}, which is not a required peer of {}", self.package);
+        *self.refusal.borrow_mut() = Some(PeerRefusal { target: text.to_string(), owner: owner.clone(), optional });
+        Err(message)
+    }
+
+    /// The error of a refusal about the peers, if there is one, else `other`.
+    fn error(&self, collection: &CollectionName, other: impl FnOnce() -> SchemaError) -> SchemaError {
+        match self.refusal.take() {
+            Some(refusal) => refusal.into_error(self.package, collection),
+            None => other(),
+        }
+    }
+}
+
 /// The resolved field of the compiled schema. `local` holds the short names of the package's collections.
 /// An error of a field rule names the rule (`<field>.read`, `<field>.write`); `name` is the field's name.
-fn compile_field(package: &PackageName, local: &BTreeSet<String>, name: &str, compiled: CompiledField) -> Result<Field, String> {
+fn compile_field(
+    package: &PackageName,
+    references: &References<'_>,
+    local: &BTreeSet<String>,
+    name: &str,
+    compiled: CompiledField,
+) -> Result<Field, String> {
     let CompiledField { field_type, required, default, values, target, on_delete, public, max_bytes, types, thumbs, read, write } =
         compiled;
     let field_rule = |kind: &str, json: Option<Json>| {
@@ -956,9 +1083,14 @@ fn compile_field(package: &PackageName, local: &BTreeSet<String>, name: &str, co
                 Some(other) => return Err(format!("unknown onDelete \"{other}\"; use restrict, cascade or setNull")),
                 None => return Err("a field of type relation needs \"onDelete\"".into()),
             };
-            // A short name of this package first, else a core collection.
-            let owner = if local.contains(&target) { package.clone() } else { PackageName::core() };
-            let target = CollectionName::new(&owner, &target).map_err(|e| format!("the relation target: {e}"))?;
+            // An address `<package>/<collection>`; else a short name of this package first, else a core collection.
+            let target = if target.contains('/') {
+                references.address(&target)
+            } else {
+                let owner = if local.contains(&target) { package.clone() } else { PackageName::core() };
+                CollectionName::new(&owner, &target).map_err(|e| e.to_string())
+            }
+            .map_err(|e| format!("the relation target: {e}"))?;
             FieldType::Relation { target, on_delete }
         }
         other => return Err(format!("unknown type \"{other}\"")),
@@ -1136,6 +1268,15 @@ impl Schema {
     /// does not parse, or a collection that the checks of `validate` refuse (other than its relation
     /// targets and the core collections of its `exists`).
     pub fn from_compiled(package: &PackageName, json: &str) -> Result<Schema, SchemaError> {
+        Schema::from_compiled_with_peers(package, json, &Peers::default())
+    }
+
+    /// As [`Schema::from_compiled`], where a relation target and an `_exists` can name `<peer>/<collection>` of a
+    /// required peer (ruling 13 of plan 4a-1). The schema keeps `peers` for `validate`.
+    ///
+    /// # Errors
+    /// Those of `from_compiled`, `ForeignCollection` and `OptionalPeerReference`.
+    pub fn from_compiled_with_peers(package: &PackageName, json: &str, peers: &Peers) -> Result<Schema, SchemaError> {
         // The version first, so that a schema of another format gets the version message, not an error of its shape.
         let version: VersionProbe = serde_json::from_str(json).map_err(SchemaError::Parse)?;
         match version.format_version {
@@ -1155,12 +1296,11 @@ impl Schema {
             message,
         })?;
         let local: BTreeSet<String> = compiled_collections.keys().cloned().collect();
+        let references = References { package, peers, refusal: RefCell::new(None) };
         let resolve = |text: &str| -> Result<CollectionName, String> {
-            let (owner, short) = match text.strip_prefix("core/") {
-                Some(short) => (PackageName::core(), short),
-                None => (package.clone(), text),
-            };
-            CollectionName::new(&owner, short).map_err(|e| format!("\"_exists\" names the collection {}: {e}", shown_key(text)))
+            let named =
+                if text.contains('/') { references.address(text) } else { CollectionName::new(package, text).map_err(|e| e.to_string()) };
+            named.map_err(|e| format!("\"_exists\" names the collection {}: {e}", shown_key(text)))
         };
         let mut collections = BTreeMap::new();
         for (short, CompiledCollection { fields: compiled_fields, indexes, rules, search }) in compiled_collections {
@@ -1180,16 +1320,19 @@ impl Schema {
                 if field_name == "id" {
                     return Err(invalid(&field_name, "id is implicit: every collection has it, and a schema cannot declare it".into()));
                 }
-                let field = compile_field(package, &local, &field_name, field).map_err(|message| invalid(&field_name, message))?;
+                let field = compile_field(package, &references, &local, &field_name, field)
+                    .map_err(|message| references.error(&name, || invalid(&field_name, message)))?;
                 fields.insert(field_name, field);
             }
             fields.insert("id".into(), id_field());
             let row_rule = |rule_name: &str, json: Option<Json>| {
                 json.map(|json| {
-                    parse_row_rule(&json, &resolve).map_err(|message| SchemaError::Invalid {
-                        collection: name.to_string(),
-                        field: None,
-                        message: format!("rule \"{rule_name}\": {message}"),
+                    parse_row_rule(&json, &resolve).map_err(|message| {
+                        references.error(&name, || SchemaError::Invalid {
+                            collection: name.to_string(),
+                            field: None,
+                            message: format!("rule \"{rule_name}\": {message}"),
+                        })
                     })
                 })
                 .transpose()
@@ -1218,7 +1361,7 @@ impl Schema {
         for (name, collection) in &collections {
             check_exists_targets(&collections, name, collection, |target| target.package() == name.package())?;
         }
-        Ok(Schema { collections })
+        Ok(Schema { collections, peers: BTreeMap::from([(package.clone(), peers.clone())]) })
     }
 
     /// Checks every collection, the table names, each relation and each `exists`. Names go into SQL text, so a schema must pass this
@@ -1247,27 +1390,39 @@ impl Schema {
                 let FieldType::Relation { target, .. } = &field.field_type else { continue };
                 let invalid =
                     |message: String| SchemaError::Invalid { collection: name.to_string(), field: Some(field_name.clone()), message };
-                if target.package().is_some() && target.package() != name.package() {
-                    return Err(invalid(format!("the relation target \"{target}\" is a collection of another package")));
+                if let Some(refusal) = self.peer_refusal(name, target) {
+                    return Err(refusal);
                 }
                 if !self.collections.contains_key(target) {
                     return Err(invalid(format!("the relation target \"{target}\" does not exist")));
                 }
             }
-            for (rule_name, rule) in collection.rules.named() {
-                if let Some(target) =
-                    rule.dependencies().into_iter().find(|target| target.package().is_some() && target.package() != name.package())
-                {
-                    return Err(SchemaError::Invalid {
-                        collection: name.to_string(),
-                        field: None,
-                        message: format!("rule \"{rule_name}\": \"_exists\" names the collection \"{target}\" of another package"),
-                    });
+            for (_, rule) in collection.rules.named() {
+                if let Some(refusal) = rule.dependencies().iter().find_map(|target| self.peer_refusal(name, target)) {
+                    return Err(refusal);
                 }
             }
             check_exists_targets(&self.collections, name, collection, |_| true)?;
         }
         Ok(())
+    }
+
+    /// The refusal of a reference from `from` to `target`, or `None` when it is allowed: `target` is a core collection,
+    /// a collection of the package of `from`, or a collection of a required peer of that package.
+    fn peer_refusal(&self, from: &CollectionName, target: &CollectionName) -> Option<SchemaError> {
+        let owner = target.package().filter(|owner| from.package() != Some(*owner))?;
+        let peers = from.package().and_then(|package| self.peers.get(package));
+        let optional = peers.is_some_and(|peers| peers.optional.contains(owner));
+        if !optional && peers.is_some_and(|peers| peers.required.contains(owner)) {
+            return None;
+        }
+        let package = from.package().map_or_else(|| PackageName::core().to_string(), ToString::to_string);
+        let (collection, target, owner) = (from.to_string(), target.to_string(), owner.to_string());
+        Some(if optional {
+            SchemaError::OptionalPeerReference { package, collection, target, owner }
+        } else {
+            SchemaError::ForeignCollection { package, collection, target, owner }
+        })
     }
 
     /// The collections whose read rule names `collection` in an `exists`, sorted. A change to a row of
@@ -1313,7 +1468,11 @@ impl Schema {
         if let Some(name) = other.collections.keys().find(|name| self.collections.contains_key(*name)) {
             return Err(SchemaError::Duplicate(name.clone()));
         }
+        if let Some(package) = other.peers.keys().find(|package| self.peers.contains_key(*package)) {
+            return Err(SchemaError::DuplicatePackage(package.to_string()));
+        }
         self.collections.extend(other.collections);
+        self.peers.extend(other.peers);
         Ok(())
     }
 }

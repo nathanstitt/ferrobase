@@ -34,11 +34,11 @@ const SCHEMA: &str = r#"{
 const NOW: i64 = 1_796_860_800_000;
 
 fn schema() -> Schema {
-    Schema::from_compiled(&PackageName::parse("app").unwrap(), SCHEMA).unwrap()
+    Schema::from_compiled(&PackageName::parse("demo").unwrap(), SCHEMA).unwrap()
 }
 
 fn notes() -> CollectionName {
-    CollectionName::parse("app/notes").unwrap()
+    CollectionName::parse("demo/notes").unwrap()
 }
 
 /// A clock for the writer that moves only when the test moves it.
@@ -83,7 +83,7 @@ fn origin(request_id: &str) -> Origin {
 }
 
 fn job(name: &str, key: Option<&str>, delay_ms: i64) -> NewJob {
-    NewJob { name: name.into(), payload: "{}".into(), key: key.map(str::to_string), delay_ms }
+    NewJob { package: "app".into(), name: name.into(), payload: "{}".into(), key: key.map(str::to_string), delay_ms }
 }
 
 fn begin(fx: &Fx, request_id: &str) -> TxHandle {

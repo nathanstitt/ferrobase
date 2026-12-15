@@ -330,7 +330,8 @@ fn origin() -> ferrobase_data::Origin {
 
 /// Enqueues the job `work` of the fixture with the payload `spec`, outside any write.
 fn enqueue_work(built: &Built, spec: serde_json::Value) -> String {
-    let job = ferrobase_data::NewJob { name: "work".to_string(), payload: spec.to_string(), key: None, delay_ms: 0 };
+    let job =
+        ferrobase_data::NewJob { package: "app".to_string(), name: "work".to_string(), payload: spec.to_string(), key: None, delay_ms: 0 };
     built.server.database.enqueue_job(&origin(), job, None).unwrap()
 }
 
@@ -406,7 +407,13 @@ fn f6_a_job_that_fails_five_times() {
     run(|log| async move {
         let built = start(settings()).await;
         let origin = origin();
-        let job = ferrobase_data::NewJob { name: "always-fails".to_string(), payload: "{}".to_string(), key: None, delay_ms: 0 };
+        let job = ferrobase_data::NewJob {
+            package: "app".to_string(),
+            name: "always-fails".to_string(),
+            payload: "{}".to_string(),
+            key: None,
+            delay_ms: 0,
+        };
         built.server.database.enqueue_job(&origin, job, None).unwrap();
         idle(&built).await;
         assert_eq!(attempts_of(&built, "always-fails"), [1]);
@@ -784,7 +791,13 @@ async fn native_loop_child(log: Arc<Capturing>, code: String) {
         .database
         .enqueue_job(
             &origin(),
-            ferrobase_data::NewJob { name: "native-loop".to_string(), payload: "{}".to_string(), key: None, delay_ms: 0 },
+            ferrobase_data::NewJob {
+                package: "app".to_string(),
+                name: "native-loop".to_string(),
+                payload: "{}".to_string(),
+                key: None,
+                delay_ms: 0,
+            },
             None,
         )
         .unwrap();

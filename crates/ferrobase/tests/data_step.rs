@@ -249,7 +249,7 @@ fn a_migrating_start_after_a_data_step_still_owns_its_backups() {
     assert_ne!(database_id(data.path()), before, "the data step gave the database a new id");
     assert_eq!(pre_migration_owners(data.path()).len(), 1, "the start of the data step made a set first");
 
-    let third = "-- ferrobase migration, format 1\n-- up\nINSERT INTO _meta (key, value) VALUES ('mk_third', 1);\n-- down\nDELETE FROM _meta WHERE key = 'mk_third';\n";
+    let third = "-- ferrobase migration, format 1\n-- up\nSELECT 1;\n-- down\nSELECT 1;\n";
     std::fs::write(app.path().join(MIGRATIONS).join("0003_third.sql"), third).unwrap();
     start_and_stop(app.path(), data.path());
     let owners = pre_migration_owners(data.path());

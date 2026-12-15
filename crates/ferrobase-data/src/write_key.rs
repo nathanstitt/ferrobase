@@ -278,7 +278,7 @@ mod tests {
 
     fn insert(row: &[(&str, Value)]) -> Op {
         Op::Insert {
-            collection: CollectionName::parse("app/docs").unwrap(),
+            collection: CollectionName::parse("demo/docs").unwrap(),
             row: row.iter().map(|(field, value)| ((*field).to_string(), value.clone())).collect(),
         }
     }

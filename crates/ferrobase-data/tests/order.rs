@@ -58,11 +58,11 @@ const SCHEMA: &str = r#"{
 }"#;
 
 fn schema() -> Schema {
-    Schema::from_compiled(&PackageName::parse("app").unwrap(), SCHEMA).unwrap()
+    Schema::from_compiled(&PackageName::parse("demo").unwrap(), SCHEMA).unwrap()
 }
 
 fn name(short: &str) -> CollectionName {
-    CollectionName::parse(&format!("app/{short}")).unwrap()
+    CollectionName::parse(&format!("demo/{short}")).unwrap()
 }
 
 fn items() -> CollectionName {

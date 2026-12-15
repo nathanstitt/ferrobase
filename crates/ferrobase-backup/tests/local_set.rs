@@ -180,7 +180,7 @@ impl Scene {
         let data = dir.path().join("data");
         let db_dir = data.join("db");
         private_subdir(&db_dir);
-        let schema = Schema::from_compiled(&PackageName::parse("app").unwrap(), SCHEMA).unwrap();
+        let schema = Schema::from_compiled(&PackageName::parse("demo").unwrap(), SCHEMA).unwrap();
         let options = Options { durability: Durability::Off, ..Options::default() };
         let db = Arc::new(Database::open(&db_dir, schema, options).unwrap());
         let limits = FileLimits { max_upload_bytes: 1024, url_life: Duration::from_secs(60), unattached: Duration::from_secs(60) };

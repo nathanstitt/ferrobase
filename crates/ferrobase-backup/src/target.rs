@@ -10,14 +10,16 @@ use crate::manifest::{Kind, MANIFEST_MAX_BYTES, Manifest, PartEntry, SetId, is_l
 use crate::writer::{SetReport, WorkFiles, checked_manifest_bytes};
 use data_encoding::HEXLOWER;
 use ferrobase_data::files::LocalBlobs;
+use nix::errno::Errno;
 use nix::fcntl::OFlag;
 use sha2::{Digest as _, Sha256};
-use std::fs::{DirBuilder, File, OpenOptions, TryLockError};
+use std::collections::BTreeSet;
+use std::fs::{DirBuilder, File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
 use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 /// The most pool hashes of one page.
@@ -267,8 +269,67 @@ struct Inner {
     /// The writer of the pool; `None` for a read-only view.
     blobs: Option<LocalBlobs>,
     work: PathBuf,
-    // Held while the target lives: the lock goes with the file. A read-only view holds none.
-    _lock: Option<File>,
+    // Held while the target lives. A read-only view holds none.
+    _lock: Option<RootLock>,
+}
+
+/// The roots (device and inode) whose lock this process holds.
+static HELD_ROOTS: Mutex<BTreeSet<(u64, u64)>> = Mutex::new(BTreeSet::new());
+
+/// The lock of a root: a record lock (`fcntl` `F_SETLK`) on its `lock` file, for the other processes, and an entry of
+/// [`HELD_ROOTS`], for this process.
+///
+/// Not `flock`: a `flock` lock belongs to the open file description, and a child that another thread forks shares the
+/// description until its exec. A target that was dropped then stayed locked for that window, and the next set of this
+/// process got `Running`. A record lock belongs to the process, and a child never gets it. A record lock does not
+/// exclude this process and goes when ANY descriptor of the file in this process closes, so the entry of
+/// `HELD_ROOTS` excludes this process, and the file is opened only while no entry names the root.
+#[derive(Debug)]
+struct RootLock {
+    key: (u64, u64),
+    file: Option<File>,
+}
+
+impl RootLock {
+    fn take(root: &Path, key: (u64, u64)) -> Result<RootLock, BackupError> {
+        let mut held = HELD_ROOTS.lock().unwrap_or_else(PoisonError::into_inner);
+        if held.contains(&key) {
+            return Err(BackupError::Running);
+        }
+        let file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(OFlag::O_NOFOLLOW.bits())
+            .open(root.join("lock"))?;
+        match nix::fcntl::fcntl(&file, nix::fcntl::FcntlArg::F_SETLK(&whole_file_write_lock())) {
+            Ok(_) => {}
+            Err(Errno::EAGAIN | Errno::EACCES) => return Err(BackupError::Running),
+            Err(error) => return Err(std::io::Error::from(error).into()),
+        }
+        held.insert(key);
+        Ok(RootLock { key, file: Some(file) })
+    }
+}
+
+/// The write lock of a whole file, for `F_SETLK`.
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::unnecessary_cast,
+    reason = "the field types are those of the C struct of each platform; F_WRLCK and SEEK_SET are small constants"
+)]
+fn whole_file_write_lock() -> nix::libc::flock {
+    nix::libc::flock { l_type: nix::libc::F_WRLCK as _, l_whence: nix::libc::SEEK_SET as _, l_start: 0, l_len: 0, l_pid: 0 }
+}
+
+impl Drop for RootLock {
+    fn drop(&mut self) {
+        let mut held = HELD_ROOTS.lock().unwrap_or_else(PoisonError::into_inner);
+        // The close lets the record lock go; the entry goes after it, so no open of this process meets the old lock.
+        drop(self.file.take());
+        held.remove(&self.key);
+    }
 }
 
 /// The local target (rulings 5, 8). Its methods also have blocking forms for the pre-migration set (ruling 11).
@@ -279,8 +340,8 @@ pub struct LocalTarget {
 
 impl LocalTarget {
     /// Opens (and makes, 0700) the root; refuses a root that another user owns or that the group or others can write
-    /// (`BackupError::UnsafeTarget`), and a root whose `lock` another process holds (`BackupError::Running`). The lock is
-    /// held while the value lives. Empties `blobs/tmp/` and `work/`.
+    /// (`BackupError::UnsafeTarget`), and a root whose lock another process or another target of this process holds
+    /// (`BackupError::Running`). The lock is held while the value lives. Empties `blobs/tmp/` and `work/`.
     ///
     /// # Errors
     /// `UnsafeTarget`, `Running`, or `Io`.
@@ -291,18 +352,7 @@ impl LocalTarget {
         if !meta.is_dir() || !owner_ok || meta.mode() & 0o022 != 0 {
             return Err(BackupError::UnsafeTarget);
         }
-        let lock = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .custom_flags(OFlag::O_NOFOLLOW.bits())
-            .open(root.join("lock"))?;
-        match lock.try_lock() {
-            Ok(()) => {}
-            Err(TryLockError::WouldBlock) => return Err(BackupError::Running),
-            Err(TryLockError::Error(error)) => return Err(error.into()),
-        }
+        let lock = RootLock::take(root, (meta.dev(), meta.ino()))?;
         // A directory of the root that is a link (to a place outside the root) is refused before anything is made in it.
         let blobs_root = root.join("blobs");
         for dir in [root.join("sets"), blobs_root.clone(), blobs_root.join("sha256"), blobs_root.join("tmp")] {

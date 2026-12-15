@@ -528,7 +528,7 @@ mod tests {
     }
 
     fn members() -> CollectionName {
-        CollectionName::parse("app/members").unwrap()
+        CollectionName::parse("demo/members").unwrap()
     }
 
     fn resolve(name: &str) -> Result<CollectionName, String> {

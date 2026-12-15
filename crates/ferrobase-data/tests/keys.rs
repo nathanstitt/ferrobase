@@ -62,13 +62,13 @@ fn schema_json() -> String {
 }
 
 fn schema() -> Schema {
-    let mut schema = Schema::from_compiled(&PackageName::parse("app").unwrap(), &schema_json()).unwrap();
+    let mut schema = Schema::from_compiled(&PackageName::parse("demo").unwrap(), &schema_json()).unwrap();
     schema.validate().unwrap();
     schema
 }
 
 fn name(short: &str) -> CollectionName {
-    CollectionName::parse(&format!("app/{short}")).unwrap()
+    CollectionName::parse(&format!("demo/{short}")).unwrap()
 }
 
 fn user(short: &str) -> User {
@@ -242,7 +242,7 @@ fn a_key_field_of_another_schema_is_refused_as_invalid_keys() {
             r#""title": { "type": "relation", "target": "teams", "onDelete": "setNull", "required": false }"#,
         )
         .replace(r#"{ "fields": ["title", "second"], "unique": false }"#, r#"{ "fields": ["title"], "unique": false }"#);
-    let mut other = Schema::from_compiled(&PackageName::parse("app").unwrap(), &other_json).unwrap();
+    let mut other = Schema::from_compiled(&PackageName::parse("demo").unwrap(), &other_json).unwrap();
     other.validate().unwrap();
     let key = other.key_field(&name("items"), "title").unwrap();
     let refused = db.query_keys(&user("alice"), &key, &values(&["g1"])).unwrap_err();

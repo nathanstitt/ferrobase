@@ -573,8 +573,9 @@ fn provider_secrets(env: &EnvValues) -> AuthResult<ProviderSecrets> {
 }
 
 /// The keys of `"ferrobase"` in an app's `package.json`: the settings (`auth`, `http`) and the build's options
-/// (`reactCompiler`, `nativeAppName`, `nativeFiles`). A new key of the build goes here too.
-const PACKAGE_KEYS: [&str; 5] = ["auth", "http", "reactCompiler", "nativeAppName", "nativeFiles"];
+/// (`reactCompiler`, `nativeAppName`, `nativeFiles`), and the packages that come from a source (`packages`, read by the
+/// base set of the app). A new key of the build goes here too.
+const PACKAGE_KEYS: [&str; 6] = ["auth", "http", "reactCompiler", "nativeAppName", "nativeFiles", "packages"];
 
 /// The shape of `"ferrobase"` in `package.json`: a key that no part of Ferrobase reads, a secret at any depth and an
 /// unknown setting are refused. The layers read the values; the places of the keys (a deployment value) are theirs.

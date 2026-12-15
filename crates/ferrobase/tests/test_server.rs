@@ -58,7 +58,7 @@ fn harness() -> &'static Harness {
             }
         }
         std::os::unix::fs::symlink(Path::new(EXAMPLE).join("node_modules").canonicalize().unwrap(), app.join("node_modules")).unwrap();
-        std::fs::create_dir_all(app.join("packages/kinds")).unwrap();
+        common::manifest::write_manifest(&app, "kinds", &[]);
         std::fs::copy(client_fixtures().join("kinds/schema.ts"), app.join("packages/kinds/schema.ts")).unwrap();
         std::fs::copy(client_fixtures().join("harness/server/index.ts"), app.join("server/index.ts")).unwrap();
         let app_arg = app.to_str().unwrap();

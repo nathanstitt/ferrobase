@@ -454,6 +454,7 @@ fn parse(text: &str, schema: Option<&Schema>) -> Result<Parsed, DbError> {
             };
             let delay_ms = message.get("delay").and_then(Value::as_i64).ok_or_else(|| invalid(&name, "a delay is a whole number"))?;
             Request::Data(TxRequest::Enqueue(NewJob {
+                package: APP_PACKAGE.to_string(),
                 name: text_of(&message, "job", &name)?.to_string(),
                 payload: text_of(&message, "payload", &name)?.to_string(),
                 key,

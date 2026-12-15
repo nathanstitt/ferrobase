@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
 import { expect, test } from '@playwright/test'
-import { testHome } from './test-home'
+import { testHome, writeNotesManifest } from './test-home'
 
 // Env values in the production web build (docs/specs/2026-12-01-build-5a-web-build-design.md, section 5,
 // step 4): `ferrobase serve` builds a copy of crates/ferrobase-build/tests/fixture-env. Its `.env` has a
@@ -25,6 +25,7 @@ test.beforeAll(async () => {
     work = mkdtempSync(join(tmpdir(), 'ferrobase-env-'))
     const app = join(work, 'app')
     cpSync(join(root, 'crates/ferrobase-build/tests/fixture-env'), app, { recursive: true })
+    writeNotesManifest(app)
     symlinkSync(join(root, 'example/node_modules'), join(app, 'node_modules'))
     const emptyPath = mkdtempSync(join(tmpdir(), 'ferrobase-path-'))
     const args = ['serve', '--app', app, '--data', join(work, 'data'), '--port', String(port), '--public-url', `http://localhost:${port}`]

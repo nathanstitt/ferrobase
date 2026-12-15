@@ -30,11 +30,11 @@ fn schema(wide: usize) -> Schema {
         "formatVersion": 6,
         "collections": { "items": { "fields": fields, "indexes": [], "rules": { "read": all, "create": all, "update": all, "delete": all } } }
     });
-    Schema::from_compiled(&PackageName::parse("app").unwrap(), &compiled.to_string()).unwrap()
+    Schema::from_compiled(&PackageName::parse("demo").unwrap(), &compiled.to_string()).unwrap()
 }
 
 fn items() -> CollectionName {
-    CollectionName::parse("app/items").unwrap()
+    CollectionName::parse("demo/items").unwrap()
 }
 
 fn alice() -> User {
@@ -162,7 +162,7 @@ fn the_derived_table_keeps_the_search_by_id_and_the_index_of_an_exists() {
     conn.execute_batch("CREATE TABLE mem (id TEXT PRIMARY KEY, status TEXT) STRICT; CREATE INDEX mem_status ON mem (status);").unwrap();
     let schema = schema(0);
     let filter = expr(json!({ "f": { "_in": [1, 2] } }));
-    let sql = schema.collections[&items()].filter_sql("app_items", &filter, &alice());
+    let sql = schema.collections[&items()].filter_sql("demo_items", &filter, &alice());
     assert!(sql.source.starts_with("(SELECT m.*,"), "{}", sql.source);
     let plan = |rule: &str| -> Vec<String> {
         let text = format!(
@@ -174,7 +174,7 @@ fn the_derived_table_keeps_the_search_by_id_and_the_index_of_an_exists() {
         let mut statement = conn.prepare(&text).unwrap();
         statement.query_map(rusqlite::params_from_iter(params.iter()), |r| r.get::<_, String>(3)).unwrap().map(Result::unwrap).collect()
     };
-    let by_id = "SEARCH m USING INDEX sqlite_autoindex_app_items_1 (id=?)";
+    let by_id = "SEARCH m USING INDEX sqlite_autoindex_demo_items_1 (id=?)";
     assert_eq!(plan("(1)"), [by_id]);
     let with_exists = plan(r#"(EXISTS (SELECT 1 FROM "mem" AS o0 WHERE o0."status" COLLATE BINARY IS r."status"))"#);
     assert_eq!(with_exists[0], by_id, "{with_exists:#?}");

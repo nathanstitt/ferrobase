@@ -220,7 +220,7 @@ mod tests {
 
     fn schema() -> Schema {
         let json = r#"{"formatVersion":6,"collections":{"items":{"fields":{"name":{"type":"text","required":false}},"indexes":[],"rules":{"read":null,"create":null,"update":null,"delete":null}}}}"#;
-        Schema::from_compiled(&PackageName::parse("app").unwrap(), json).unwrap()
+        Schema::from_compiled(&PackageName::parse("demo").unwrap(), json).unwrap()
     }
 
     /// A change of a table that the schema names but whose columns the writer does not know is an
@@ -228,10 +228,10 @@ mod tests {
     #[test]
     fn a_captured_change_of_a_table_without_known_columns_is_an_error() {
         let conn = crate::connection::open_in_memory().unwrap();
-        conn.execute_batch("CREATE TABLE app_items (id TEXT PRIMARY KEY, name TEXT, _seq INTEGER NOT NULL DEFAULT 0)").unwrap();
+        conn.execute_batch("CREATE TABLE demo_items (id TEXT PRIMARY KEY, name TEXT, _seq INTEGER NOT NULL DEFAULT 0)").unwrap();
         let capture = Capture::default();
         capture.install(&conn);
-        conn.execute("INSERT INTO app_items (id, name) VALUES (?1, 'a')", [crate::test_id("i1")]).unwrap();
+        conn.execute("INSERT INTO demo_items (id, name) VALUES (?1, 'a')", [crate::test_id("i1")]).unwrap();
         let schema = schema();
         let tables = table_names(&schema);
         let no_columns = BTreeMap::new();
@@ -239,6 +239,6 @@ mod tests {
         let feed = Feed { capture: &capture, tables: &tables, columns: &no_columns, file_fields: &no_files, auth_triggers: &[] };
         let error = stamp(&conn, &feed, 1, 0, None).err().expect("the pass refuses a change it cannot map");
         assert_eq!(error.code(), "storage");
-        assert!(error.to_string().contains("app/items"), "{error}");
+        assert!(error.to_string().contains("demo/items"), "{error}");
     }
 }

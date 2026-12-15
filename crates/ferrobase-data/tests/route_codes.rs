@@ -31,7 +31,7 @@ const NOW: i64 = 1_796_860_800_000;
 const DAY: u64 = 86_400_000;
 
 fn schema() -> Schema {
-    Schema::from_compiled(&PackageName::parse("app").unwrap(), SCHEMA).unwrap()
+    Schema::from_compiled(&PackageName::parse("demo").unwrap(), SCHEMA).unwrap()
 }
 
 struct Fx {
@@ -242,7 +242,7 @@ fn raw_sql_cannot_read_route_codes() {
         "SELECT * FROM \"_ROUTE_CODES\"",
         "WITH x AS (SELECT * FROM _route_codes) SELECT * FROM x",
         "SELECT (SELECT subject FROM _route_codes LIMIT 1)",
-        "SELECT * FROM app_notes WHERE title IN (SELECT id FROM _route_codes)",
+        "SELECT * FROM demo_notes WHERE title IN (SELECT id FROM _route_codes)",
         "SELECT * FROM _route_codes UNION SELECT * FROM _route_codes",
         "INSERT INTO _route_codes (package, id, purpose, subject, mac, expires_at, tries, created_at) VALUES ('app', 'x', 'login', 'u', x'00', 0, 0, 0)",
         "INSERT OR REPLACE INTO _route_codes (package, id, purpose, subject, mac, expires_at, tries, created_at) VALUES ('app', 'code-1', 'login', 'u', x'00', 0, 0, 0)",
@@ -256,7 +256,7 @@ fn raw_sql_cannot_read_route_codes() {
         "CREATE TABLE codes_copy AS SELECT * FROM _route_codes",
         "CREATE TEMP TABLE codes_copy AS SELECT * FROM _route_codes",
         "CREATE VIEW codes_view AS SELECT * FROM _route_codes",
-        "CREATE TRIGGER codes_spy AFTER INSERT ON app_notes BEGIN DELETE FROM _route_codes; END",
+        "CREATE TRIGGER codes_spy AFTER INSERT ON demo_notes BEGIN DELETE FROM _route_codes; END",
         "CREATE INDEX codes_by_mac ON _route_codes (mac)",
         "ATTACH DATABASE ':memory:' AS other",
         "VACUUM INTO 'copy.db'",

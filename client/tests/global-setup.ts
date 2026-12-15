@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process'
-import { cpSync, existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync } from 'node:fs'
+import { cpSync, existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, relative, resolve } from 'node:path'
 import { nodeVersionProblem } from './node-version.ts'
@@ -76,6 +76,11 @@ function fill(ferrobase: string, copyRoot: string, remove: () => void): ExampleC
         const target = join(app, 'packages', name)
         mkdirSync(target)
         cpSync(join(import.meta.dirname, 'fixtures', name, 'schema.ts'), join(target, 'schema.ts'))
+        // A package is a directory with a manifest (no import, so the copy needs nothing of node_modules for it).
+        writeFileSync(
+            join(target, 'manifest.ts'),
+            `export default { name: '${name}', version: '1.0.0', description: 'Test package ${name}', peerVersions: { ferrobase: '*' } }\n`
+        )
         execFileSync(ferrobase, ['migrate', 'generate', '--app', app, '--package', name, '--name', 'init'], { stdio: ['ignore', 'ignore', 'inherit'] })
     }
     // The new packages change the generated types that the example's server code imports: `build` writes nothing in

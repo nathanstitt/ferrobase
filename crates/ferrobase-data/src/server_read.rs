@@ -347,8 +347,8 @@ mod tests {
     fn the_expand_object_of_many_roots_has_each_roots_own_related_rows() {
         let plan = ExpandPlan {
             nodes: vec![
-                node("author", "app/authors", Link::Forward { field: "author".into() }),
-                node("comments_via_note", "app/comments", Link::Back { field: "note".into() }),
+                node("author", "demo/authors", Link::Forward { field: "author".into() }),
+                node("comments_via_note", "demo/comments", Link::Back { field: "note".into() }),
             ],
         };
         let id = |prefix: &str, number: usize| format!("{prefix}{number:06}");

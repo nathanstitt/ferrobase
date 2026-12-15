@@ -418,7 +418,7 @@ mod tests {
 
     const ALLOW: &str = r#""rules": { "read": {}, "create": {}, "update": {}, "delete": {} }"#;
 
-    /// A database with `app/notes` (title, body) and a search index on both, with 4000 notes of `many` and 20 of `few`.
+    /// A database with `demo/notes` (title, body) and a search index on both, with 4000 notes of `many` and 20 of `few`.
     fn budget_db() -> (tempfile::TempDir, Database) {
         let core = format!(r#"{{"formatVersion": 6, "collections": {{ "users": {{ "fields": {{}}, "indexes": [], {ALLOW} }} }} }}"#);
         let app = format!(
@@ -429,17 +429,17 @@ mod tests {
             }} }} }}"#
         );
         let mut schema = Schema::from_compiled(&PackageName::core(), &core).expect("core");
-        schema.merge(Schema::from_compiled(&PackageName::parse("app").expect("package"), &app).expect("app")).expect("merge");
+        schema.merge(Schema::from_compiled(&PackageName::parse("demo").expect("package"), &app).expect("app")).expect("merge");
         schema.validate().expect("valid");
         let index = schema.collections[&notes()].search.clone().expect("index");
         let mut ddl = String::from(
             r#"CREATE TABLE "users" ("id" TEXT PRIMARY KEY, "_version" INTEGER NOT NULL DEFAULT 1, "_seq" INTEGER NOT NULL DEFAULT 0) STRICT;
-            CREATE TABLE "app_notes" ("id" TEXT NOT NULL UNIQUE, "title" TEXT NOT NULL, "body" TEXT, "_version" INTEGER NOT NULL DEFAULT 1,
+            CREATE TABLE "demo_notes" ("id" TEXT NOT NULL UNIQUE, "title" TEXT NOT NULL, "body" TEXT, "_version" INTEGER NOT NULL DEFAULT 1,
                 "_seq" INTEGER NOT NULL DEFAULT 0, "_doc" INTEGER PRIMARY KEY) STRICT;
-            CREATE INDEX "ix_app_notes:_seq" ON "app_notes" ("_seq");
+            CREATE INDEX "ix_demo_notes:_seq" ON "demo_notes" ("_seq");
             "#,
         );
-        for statement in engine().objects("app_notes", &index).create {
+        for statement in engine().objects("demo_notes", &index).create {
             ddl.push_str(&statement);
             ddl.push('\n');
         }
@@ -449,7 +449,7 @@ mod tests {
             conn.execute_batch(&ddl)?;
             let tx = conn.transaction()?;
             {
-                let mut insert = tx.prepare(r#"INSERT INTO "app_notes" ("id", "title", "body") VALUES (?1, ?2, 'text')"#)?;
+                let mut insert = tx.prepare(r#"INSERT INTO "demo_notes" ("id", "title", "body") VALUES (?1, ?2, 'text')"#)?;
                 for i in 0..4020 {
                     insert.execute(rusqlite::params![test_id(&format!("m{i:05}")), if i < 4000 { "many words" } else { "few words" }])?;
                 }
@@ -462,7 +462,7 @@ mod tests {
     }
 
     fn notes() -> CollectionName {
-        CollectionName::parse("app/notes").expect("notes")
+        CollectionName::parse("demo/notes").expect("notes")
     }
 
     fn alice() -> User {
@@ -519,7 +519,7 @@ mod tests {
         let read = db.ordered_read(&Authority::User(user.clone()), &notes(), None, &order, &extent).expect("read");
         let index = read.definition.search.clone().expect("index");
         let query = read_text("many", false).expect("text");
-        let by_ids = engine().condition("app_notes", &index, &query, Scope::Ids);
+        let by_ids = engine().condition("demo_notes", &index, &query, Scope::Ids);
         let ids: Vec<crate::names::RowId> = ["m00001", "m00002", "m00003"].iter().map(|n| crate::names::RowId::from(test_id(n))).collect();
         let id_refs: Vec<&crate::names::RowId> = ids.iter().collect();
         let condition = with_condition(&read.base, by_ids);

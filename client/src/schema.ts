@@ -126,6 +126,8 @@ const otherOwners = new WeakMap<object, object>()
 const existsTargets = new WeakMap<object, object>()
 // The fields of each collection definition that `collection` made.
 const definitionFields = new WeakMap<object, FieldMap>()
+// The address `<peer>/<collection>` of each definition that `peerCollection` made; `defineSchema` resolves it to that name.
+const peerAddresses = new WeakMap<object, string>()
 
 function fieldRef(field: string): FieldRef {
     return madeOperand({ field })
@@ -864,6 +866,38 @@ export function collection<F extends FieldMap, R = {}, const X extends TextField
     return definition as unknown as CollectionDefinition<F, ReadRuleKeys<R>, UnknownRuleKeys<F, R>, X>
 }
 
+/**
+ * A collection of a required peer package, for `exists` (spec 8.2): `address` is `<peer>/<collection>`, and `fields`
+ * names each field that a condition reads. The server checks that the peer is a required peer and has the fields.
+ * A relation to it is `relation('<peer>/<collection>')`. A pair of `exists` is an equality, so each field has the
+ * kind `equality`.
+ */
+export function peerCollection<const K extends string>(
+    address: `${string}/${string}`,
+    fields: readonly K[]
+): CollectionDefinition<Record<K, FieldSpec<unknown, boolean, boolean, 'equality'>>> {
+    if (typeof address !== 'string' || !/^[a-z][a-z0-9]*\/[a-z][a-z0-9_]*$/.test(address)) {
+        throw new Error(`peerCollection: the address ${describeValue(address)} must be "<package>/<collection>", with a package name and a collection name`)
+    }
+    const peerFields: FieldMap = {}
+    for (const field of fields) {
+        if (typeof field !== 'string' || !/^[a-z][a-z0-9_]*$/.test(field) || field === 'id') {
+            throw new Error(`peerCollection("${address}"): the field ${describeValue(field)} must be a field name, and "id" is implicit`)
+        }
+        // The type of a peer's field is not known here (the server checks that the field exists, and that a pair does not
+        // compare a json field): a text spec is the placeholder that lets `exists` read the name.
+        peerFields[field] = spec({ type: 'text', required: false }, false)
+    }
+    const definition = {
+        compile: () => {
+            throw new Error(`peerCollection("${address}") is a collection of a peer package, not a collection of this schema: use it only in exists`)
+        },
+    }
+    definitionFields.set(definition, peerFields)
+    peerAddresses.set(definition, address)
+    return definition as unknown as CollectionDefinition<Record<K, FieldSpec<unknown, boolean, boolean, 'equality'>>>
+}
+
 // ---- Row types ----
 
 type Simplify<T> = { [K in keyof T]: T[K] } & {}
@@ -1168,6 +1202,10 @@ export function defineSchema<const S extends SchemaDefinition>(definitions: S): 
     // An exists names a collection of this schema by its name, and a core collection that is not in it as `core/<name>`.
     const names = new Map<object, string>()
     for (const [name, definition] of Object.entries(definitions)) {
+        const peer = peerAddresses.get(definition)
+        if (peer !== undefined) {
+            throw new Error(`collection "${name}" is peerCollection("${peer}"), a collection of a peer package: it is not a collection of this schema; use it only in exists`)
+        }
         const other = names.get(definition)
         if (other !== undefined) {
             throw new Error(`collection "${other}" and collection "${name}" are the same collection definition; each name needs its own collection()`)
@@ -1175,7 +1213,7 @@ export function defineSchema<const S extends SchemaDefinition>(definitions: S): 
         names.set(definition, name)
     }
     const coreNames = new Map<object, string>(Object.entries(core).map(([name, definition]) => [definition, `core/${name}`]))
-    const resolve: ResolveCollection = (definition) => names.get(definition) ?? coreNames.get(definition)
+    const resolve: ResolveCollection = (definition) => names.get(definition) ?? coreNames.get(definition) ?? peerAddresses.get(definition)
     for (const [name, definition] of Object.entries(definitions)) {
         refuseUncarriable('collection name', name)
         if (RESERVED.includes(name)) {
