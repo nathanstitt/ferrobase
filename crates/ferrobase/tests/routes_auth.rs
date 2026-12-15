@@ -94,7 +94,7 @@ impl Scene {
         ));
         let app_router = router(service).into_make_service_with_connect_info::<SocketAddr>();
         tokio::spawn(axum::serve(ferrobase_sync::server::listener(listener), app_router).into_future());
-        Scene { auth, base, client: reqwest::Client::new(), _pool: pool, _app: app }
+        Scene { auth, base, client: ferrobase_client_tls::builder().unwrap().build().unwrap(), _pool: pool, _app: app }
     }
 
     /// A route router of the same pool and auth service with the rule `plain_http`, for requests that a test sends with

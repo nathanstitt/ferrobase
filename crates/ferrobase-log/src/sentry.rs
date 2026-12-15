@@ -85,13 +85,15 @@ impl TransportFactory for OwnTransport {
 }
 
 fn own_transport(connect: Duration, total: Duration) -> Result<Arc<dyn TransportFactory>, SentryError> {
-    let client = reqwest::Client::builder()
+    let builder = reqwest::Client::builder()
         .no_proxy()
         // HTTP/1.1 only: the workspace turns on `http2` for push (1e-7 ruling 2).
         .http1_only()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(connect)
-        .timeout(total)
+        .timeout(total);
+    let client = ferrobase_client_tls::ring_tls(builder, &ferrobase_client_tls::Roots::System, ferrobase_client_tls::Alpn::Http1)
+        .map_err(|_| SentryError::Transport)?
         .build()
         .map_err(|_| SentryError::Transport)?;
     Ok(Arc::new(OwnTransport { client }))

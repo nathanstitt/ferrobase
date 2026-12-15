@@ -77,7 +77,7 @@ impl ConfigFile {
     /// # Errors
     /// A `ConfigError` that names the path, when the file cannot be read or a check refuses it.
     pub fn read_as(path: &Path, euid: u32) -> Result<ConfigFile, ConfigError> {
-        let text = read_checked(path, euid)?;
+        let text = read_checked(path, "configuration file", CONFIG_RULE, euid)?;
         let entries = parse(path, &text)?;
         Ok(ConfigFile { path: path.to_path_buf(), entries })
     }
@@ -112,10 +112,39 @@ impl ConfigFile {
     }
 }
 
+/// The checks of a file of the operator beside the link, FIFO and type checks (ruling 20).
+#[derive(Debug, Clone, Copy)]
+pub struct FileRule {
+    /// The most bytes.
+    pub max_bytes: u64,
+    /// True for a key: no bit for the group or others. False: no write bit for the group or others.
+    pub private: bool,
+}
+
+/// Reads `path` with the checks of the configuration file and `rule`. Messages say "the <what> <path> ...".
+///
+/// # Errors
+/// `ConfigError` with the path as given and the rule.
+pub fn read_checked_file(path: &Path, what: &str, rule: FileRule) -> Result<Zeroizing<Vec<u8>>, ConfigError> {
+    read_checked(path, what, rule, nix::unistd::geteuid().as_raw())
+}
+
+/// The rule of the configuration file: the group and others must not write it.
+const CONFIG_RULE: FileRule = FileRule { max_bytes: MAX_CONFIG_BYTES, private: false };
+
+/// A byte limit in the words of a message: whole MiB as MiB, else bytes.
+fn limit_text(bytes: u64) -> String {
+    if bytes != 0 && bytes.is_multiple_of(MAX_CONFIG_BYTES) {
+        format!("{} MiB", bytes / MAX_CONFIG_BYTES)
+    } else {
+        format!("{bytes} bytes")
+    }
+}
+
 /// The bytes of the file, after the checks on the open file.
-fn read_checked(path: &Path, euid: u32) -> Result<Zeroizing<Vec<u8>>, ConfigError> {
+fn read_checked(path: &Path, what: &str, rule: FileRule, euid: u32) -> Result<Zeroizing<Vec<u8>>, ConfigError> {
     let shown = path.display();
-    let unreadable = |error: &dyn std::fmt::Display| refuse(format!("the configuration file {shown} cannot be read: {error}"));
+    let unreadable = |error: &dyn std::fmt::Display| refuse(format!("the {what} {shown} cannot be read: {error}"));
     let meta = std::fs::symlink_metadata(path).map_err(|error| unreadable(&error))?;
     let is_link = meta.file_type().is_symlink();
     let to_open = if is_link {
@@ -129,36 +158,33 @@ fn read_checked(path: &Path, euid: u32) -> Result<Zeroizing<Vec<u8>>, ConfigErro
     let flags = nix::fcntl::OFlag::O_NOFOLLOW | nix::fcntl::OFlag::O_NONBLOCK | nix::fcntl::OFlag::O_NOCTTY;
     let file = std::fs::OpenOptions::new().read(true).custom_flags(flags.bits()).open(&to_open).map_err(|error| {
         if is_link && error.raw_os_error() == Some(nix::errno::Errno::ELOOP as i32) {
-            refuse(format!("the configuration file {shown} is a link to a link, which is refused"))
+            refuse(format!("the {what} {shown} is a link to a link, which is refused"))
         } else if is_link {
-            refuse(format!("the configuration file {shown} is a link whose target cannot be opened: {error}"))
+            refuse(format!("the {what} {shown} is a link whose target cannot be opened: {error}"))
         } else {
             unreadable(&error)
         }
     })?;
     let meta = file.metadata().map_err(|error| unreadable(&error))?;
     if !meta.is_file() {
-        return Err(refuse(format!("the configuration file {shown} is not a file")));
+        return Err(refuse(format!("the {what} {shown} is not a file")));
     }
     if meta.uid() != euid && meta.uid() != 0 {
-        return Err(refuse(format!(
-            "the configuration file {shown} has the owner {}, not the user of this process ({euid}) or root",
-            meta.uid()
-        )));
+        return Err(refuse(format!("the {what} {shown} has the owner {}, not the user of this process ({euid}) or root", meta.uid())));
+    }
+    if rule.private && meta.mode() & 0o077 != 0 {
+        return Err(refuse(format!("the {what} {shown} has mode {:03o}; the group and others must have no access", meta.mode() & 0o777)));
     }
     if meta.mode() & 0o022 != 0 {
-        return Err(refuse(format!(
-            "the configuration file {shown} has mode {:03o}; the group and others must not write it",
-            meta.mode() & 0o777
-        )));
+        return Err(refuse(format!("the {what} {shown} has mode {:03o}; the group and others must not write it", meta.mode() & 0o777)));
     }
-    let too_large = || refuse(format!("the configuration file {shown} is larger than 1 MiB"));
-    if meta.len() > MAX_CONFIG_BYTES {
+    let too_large = || refuse(format!("the {what} {shown} is larger than {}", limit_text(rule.max_bytes)));
+    if meta.len() > rule.max_bytes {
         return Err(too_large());
     }
     let mut bytes = Zeroizing::new(Vec::new());
-    file.take(MAX_CONFIG_BYTES + 1).read_to_end(&mut bytes).map_err(|error| unreadable(&error))?;
-    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_CONFIG_BYTES {
+    file.take(rule.max_bytes.saturating_add(1)).read_to_end(&mut bytes).map_err(|error| unreadable(&error))?;
+    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > rule.max_bytes {
         return Err(too_large());
     }
     Ok(bytes)

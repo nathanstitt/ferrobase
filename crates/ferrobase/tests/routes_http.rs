@@ -98,7 +98,7 @@ async fn serve_with(pool: PoolSettings, edit: impl FnOnce(RouteSettings) -> Rout
     ));
     let app = router(service.clone()).into_make_service_with_connect_info::<SocketAddr>();
     tokio::spawn(axum::serve(ferrobase_sync::server::listener(listener), app).into_future());
-    Served { built, base, addr, service, client: reqwest::Client::new() }
+    Served { built, base, addr, service, client: ferrobase_client_tls::builder().unwrap().build().unwrap() }
 }
 
 impl Served {
@@ -442,7 +442,7 @@ async fn an_over_limit_body_that_is_sent_in_full_gets_the_413_every_time() {
     .await;
     // 16 times the limit, and within the bound of the drain.
     for round in 0..20 {
-        let client = reqwest::Client::new();
+        let client = ferrobase_client_tls::builder().unwrap().build().unwrap();
         let answer = client
             .post(served.url("/upload"))
             .header(AUTHORIZATION, "Bearer t-alice")
@@ -453,7 +453,7 @@ async fn an_over_limit_body_that_is_sent_in_full_gets_the_413_every_time() {
         assert_eq!(answer.status().as_u16(), 413, "round {round}, a Content-Length body");
     }
     for round in 0..20 {
-        let client = reqwest::Client::new();
+        let client = ferrobase_client_tls::builder().unwrap().build().unwrap();
         let answer = client
             .post(served.url("/upload"))
             .header(AUTHORIZATION, "Bearer t-alice")
@@ -465,7 +465,7 @@ async fn an_over_limit_body_that_is_sent_in_full_gets_the_413_every_time() {
     }
     // The same for each refusal before the body: no bearer.
     for round in 0..20 {
-        let client = reqwest::Client::new();
+        let client = ferrobase_client_tls::builder().unwrap().build().unwrap();
         let answer = client
             .post(served.url("/upload"))
             .body(vec![7_u8; 1024 * 1024])
@@ -544,7 +544,7 @@ async fn the_bytes_of_a_body_are_given_back_when_the_call_has_its_place() {
 async fn an_upload_of_twice_the_limit_gets_the_413_every_time() {
     let served = serve_routes().await;
     for round in 0..20 {
-        let client = reqwest::Client::new();
+        let client = ferrobase_client_tls::builder().unwrap().build().unwrap();
         let answer = client
             .post(served.url("/upload"))
             .header(AUTHORIZATION, "Bearer t-alice")

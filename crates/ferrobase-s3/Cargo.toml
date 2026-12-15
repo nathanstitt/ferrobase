@@ -24,6 +24,7 @@ test-support = [
 [dependencies]
 rusty-s3.workspace = true
 reqwest.workspace = true
+ferrobase-client-tls = { path = "../ferrobase-client-tls" }
 url.workspace = true
 thiserror.workspace = true
 tokio.workspace = true

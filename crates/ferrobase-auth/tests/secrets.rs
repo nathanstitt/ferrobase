@@ -23,8 +23,15 @@ const SIGNING_KEYS: &str = "CREATE TABLE _signing_keys (kid TEXT PRIMARY KEY NOT
 const START: i64 = 1_000_000_000_000;
 const MINUTE: u64 = 60_000;
 
-const WRAP_LABELS: [WrapLabel; 5] =
-    [WrapLabel::SigningKey, WrapLabel::Totp, WrapLabel::Oauth, WrapLabel::RefreshGrace, WrapLabel::RefreshFamily];
+const WRAP_LABELS: [WrapLabel; 7] = [
+    WrapLabel::SigningKey,
+    WrapLabel::Totp,
+    WrapLabel::Oauth,
+    WrapLabel::RefreshGrace,
+    WrapLabel::RefreshFamily,
+    WrapLabel::ConfigSecret,
+    WrapLabel::Tls,
+];
 const MAC_LABELS: [MacLabel; 6] =
     [MacLabel::Code, MacLabel::Throttle, MacLabel::FileUrl, MacLabel::LogName, MacLabel::RouteToken, MacLabel::RouteCode];
 

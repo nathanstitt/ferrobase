@@ -931,3 +931,40 @@ fn the_readme_has_a_push_section() {
         assert!(row.is_some(), "the section \"Push\" has no table row for {}", key.key);
     }
 }
+
+/// The part "TLS" of README.md has a row for each key and names the modes, the rules, the ports and the loss of a
+/// restore with another master key.
+#[test]
+fn the_readme_has_a_tls_section() {
+    let readme = std::fs::read_to_string(Path::new(ROOT).join("README.md")).unwrap();
+    let (_, after) = readme.split_once("\n## TLS\n").expect("README.md has a section \"TLS\"");
+    let section = after.split("\n## ").next().unwrap_or(after);
+    for needle in [
+        "staging",
+        "CAP_NET_BIND_SERVICE",
+        "insecure_transport",
+        "Strict-Transport-Security",
+        "max-age=31536000",
+        "FERROBASE_TLS_MODE",
+        "FERROBASE_TLS_CERT_FILE",
+        "tls-alpn-01",
+        "http-01",
+        "SIGHUP",
+        "reset-secrets",
+        "ACME account",
+        "308",
+        "tls_renewal_failed",
+        "tls_files_cert_ended",
+    ] {
+        assert!(section.contains(needle), "the section \"TLS\" does not name {needle}");
+    }
+    assert!(!ferrobase::tls_settings::TlsSettings::KEYS.is_empty());
+    for key in ferrobase::tls_settings::TlsSettings::KEYS {
+        let row = section.lines().find(|line| line.starts_with('|') && line.contains(&format!("`{}`", key.key)));
+        assert!(row.is_some(), "the section \"TLS\" has no table row for {}", key.key);
+    }
+    // The restore text names what a restore with another master key loses.
+    let (_, backups) = readme.split_once("\n## Backups\n").expect("README.md has a section \"Backups\"");
+    let backups = backups.split("\n## ").next().unwrap_or(backups);
+    assert!(backups.contains("TLS certificates and the ACME account"), "the section \"Backups\" lacks the loss of the TLS certificates");
+}

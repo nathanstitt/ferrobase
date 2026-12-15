@@ -10,7 +10,7 @@ mod registry;
 
 pub use env::{EnvSource, EnvValues};
 #[cfg(unix)]
-pub use file::{CONFIG_FILE, ConfigFile, FileValue, MAX_CONFIG_BYTES};
+pub use file::{CONFIG_FILE, ConfigFile, FileRule, FileValue, MAX_CONFIG_BYTES, read_checked_file};
 #[cfg(unix)]
 pub use layers::{Layers, Raw, Source};
 #[cfg(feature = "test-support")]

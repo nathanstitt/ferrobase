@@ -41,6 +41,7 @@ zeroize.workspace = true
 data-encoding.workspace = true
 # `fetch` (`fetch.rs`, `egress.rs`): the HTTP client (no proxy, no redirects of its own) and the ranges of the egress limits.
 reqwest.workspace = true
+ferrobase-client-tls = { path = "../ferrobase-client-tls" }
 ipnet.workspace = true
 
 [dev-dependencies]

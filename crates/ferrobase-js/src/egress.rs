@@ -202,12 +202,14 @@ impl Egress {
             #[cfg(feature = "test-support")]
             hosts: settings.hosts.clone(),
         };
-        let client = reqwest::Client::builder()
+        let builder = reqwest::Client::builder()
             .no_proxy()
             // HTTP/1.1 only: the workspace turns on `http2` for push (1e-7 ruling 2).
             .http1_only()
             .redirect(reqwest::redirect::Policy::none())
-            .dns_resolver(Arc::new(guard))
+            .dns_resolver(Arc::new(guard));
+        let client = ferrobase_client_tls::ring_tls(builder, &ferrobase_client_tls::Roots::System, ferrobase_client_tls::Alpn::Http1)
+            .map_err(|error| PoolError::Settings(format!("the HTTP client of fetch did not start: {error}")))?
             .build()
             .map_err(|error| PoolError::Settings(format!("the HTTP client of fetch did not start: {error}")))?;
         Ok(Egress { client, allow, per_call: settings.per_call, connections: Arc::new(Semaphore::new(settings.connections)) })

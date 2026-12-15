@@ -66,6 +66,10 @@ ferrobase-mail = { path = "../ferrobase-mail" }
 ferrobase-backup = { path = "../ferrobase-backup" }
 # The keys `push.*` (`push_settings`): `ApnsConfig`.
 ferrobase-push = { path = "../ferrobase-push" }
+# The keys `tls.*` (`tls_settings`) and the routers of TLS (`tls_http`): `ChallengeKind`, `Challenges`, `FileSource`.
+ferrobase-tls = { path = "../ferrobase-tls" }
+# `tls_settings`: the public URL and the ACME directory URL.
+url.workspace = true
 # The checks of the keys `files.s3.*` (`S3Config`).
 ferrobase-s3 = { path = "../ferrobase-s3" }
 # `thumbs_http`: the size of a thumbnail, the source formats and the decode.
@@ -127,6 +131,7 @@ ureq = { version = "2", default-features = false }
 # `tests/facts_3b.rs` and `tests/routes_http.rs`: a streamed body in and out of an axum handler, read by a client that
 # gives the frames.
 reqwest.workspace = true
+ferrobase-client-tls = { path = "../ferrobase-client-tls" }
 ferrobase-sync = { path = "../ferrobase-sync", features = ["test-support"] }
 # `test_id`: the fixed ULIDs of the test rows and users.
 ferrobase-data = { path = "../ferrobase-data", features = ["test-support"] }
@@ -155,6 +160,8 @@ png = "0.18"
 ferrobase-log = { path = "../ferrobase-log", features = ["test-support"] }
 # The hidden test flags of `serve` for `tests/serve.rs`, and the test hooks of the binary that the tests run.
 ferrobase = { path = ".", features = ["test-support"] }
+# `tests/tls_serve.rs`: the test ACME server in the process of the test.
+ferrobase-tls = { path = "../ferrobase-tls", features = ["test-support"] }
 # The tests of the development CA verify a chain with the CA as the only trust anchor.
 rustls-webpki.workspace = true
 # The paused clock of tokio: the test of the handshake limit of the TLS listener, and the unit tests of the body limits

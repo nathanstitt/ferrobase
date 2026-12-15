@@ -379,9 +379,10 @@ async fn b5_a_failed_handshake_is_a_connect_error() {
     let server_chain = chain();
     let server = ApnsServer::start(Arc::clone(&server_chain.server), TEAM, KEY, sec1_of_pkcs8_pem(P256)).await.expect("a server");
     let other = chain();
-    let client = reqwest::Client::builder()
+    let roots = ferrobase_client_tls::Roots::Only(vec![other.ca.clone()]);
+    let client = ferrobase_client_tls::ring_tls(reqwest::Client::builder(), &roots, ferrobase_client_tls::Alpn::H2)
+        .expect("the TLS")
         .http2_prior_knowledge()
-        .tls_certs_only([reqwest::Certificate::from_der(&other.ca).expect("the CA")])
         .no_proxy()
         .build()
         .expect("a client");

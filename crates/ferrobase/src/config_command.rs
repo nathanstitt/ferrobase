@@ -27,6 +27,7 @@ use crate::{
     migrate::Outcome,
     push_settings::{PushSettings, PushTransport},
     serve_settings::{self, ServeGiven, ServeValues},
+    tls_settings::TlsSettings,
 };
 
 /// The subcommands of `ferrobase config`.
@@ -366,6 +367,7 @@ struct Defaults {
     push: PushSettings,
     log: LogSettings,
     backup: BackupSettings,
+    tls: TlsSettings,
     /// The default of `backup.dir`, whatever the target is.
     backup_dir: std::path::PathBuf,
 }
@@ -386,8 +388,9 @@ fn entries(common: &ConfigCommon, registry: &Registry) -> anyhow::Result<Vec<Ent
     let push = PushSettings::resolve(&layers, registry)?;
     let log = LogSettings::resolve(&layers, registry)?;
     let backup = BackupSettings::resolve(&layers, registry, &common.data)?;
+    let tls = TlsSettings::resolve(&layers, registry)?;
     let backup_dir = BackupSettings::default_dir(&common.data);
-    let defaults = Defaults { serve, code, auth, files, mail, push, log, backup, backup_dir };
+    let defaults = Defaults { serve, code, auth, files, mail, push, log, backup, tls, backup_dir };
     let mut entries: Vec<Entry> = registry.keys().map(|spec| entry(spec, &layers, registry, &defaults)).collect();
     entries.extend(provider_secrets(&layers, registry));
     Ok(entries)
@@ -482,7 +485,7 @@ fn level_name(level: tracing::level_filters::LevelFilter) -> &'static str {
 
 /// The value of a key that no layer gives, and whether the server derives it from other settings.
 fn default_of(key: &str, defaults: &Defaults) -> (Value, bool) {
-    let Defaults { serve, code, auth, files, mail, push, log, backup, backup_dir } = defaults;
+    let Defaults { serve, code, auth, files, mail, push, log, backup, tls, backup_dir } = defaults;
     let derived = |value: Value| (value, true);
     let plain = |value: Value| (value, false);
     match key {
@@ -575,6 +578,14 @@ fn default_of(key: &str, defaults: &Defaults) -> (Value, bool) {
         "backup.s3.prefix" => plain(json!("")),
         "backup.s3.pathStyle" => plain(json!(false)),
         "backup.s3.endpoint" | "backup.s3.bucket" | "backup.s3.accessKeyId" => plain(Value::Null),
+        "tls.mode" => plain(json!("off")),
+        "tls.port" => plain(json!(tls.port)),
+        "tls.bind" => plain(json!(tls.bind.iter().map(ToString::to_string).collect::<Vec<_>>())),
+        "tls.domains" => derived(json!(tls.domains)),
+        "tls.acme.directory" => plain(json!("letsencrypt")),
+        "tls.acme.challenge" => plain(json!("tls-alpn-01")),
+        "tls.httpPort" => plain(json!(crate::tls_settings::DEFAULT_HTTP_PORT)),
+        "tls.acme.email" | "tls.certFile" | "tls.keyFile" => plain(Value::Null),
         "auth.firstRole" => derived(json!(auth.first_role)),
         "auth.issuerName" => derived(json!(auth.issuer_name)),
         _ => plain(auth_default(key)),

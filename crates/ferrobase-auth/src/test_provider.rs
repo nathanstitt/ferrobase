@@ -605,7 +605,11 @@ impl Browser {
     /// A browser with no cookie.
     #[must_use]
     pub fn new() -> Browser {
-        let client = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build().expect("an HTTP client");
+        let builder = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none());
+        let client = ferrobase_client_tls::ring_tls(builder, &ferrobase_client_tls::Roots::System, ferrobase_client_tls::Alpn::Any)
+            .expect("the TLS of an HTTP client")
+            .build()
+            .expect("an HTTP client");
         Browser { cookies: Vec::new(), client }
     }
 

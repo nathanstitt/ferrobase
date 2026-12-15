@@ -54,9 +54,10 @@ fn rsa_private_der() -> Vec<u8> {
 }
 
 fn h2_client(chain: &Chain) -> reqwest::Client {
-    reqwest::Client::builder()
+    let roots = ferrobase_client_tls::Roots::Only(vec![chain.ca.clone()]);
+    ferrobase_client_tls::ring_tls(reqwest::Client::builder(), &roots, ferrobase_client_tls::Alpn::H2)
+        .expect("the TLS")
         .http2_prior_knowledge()
-        .tls_certs_only([reqwest::Certificate::from_der(&chain.ca).expect("the CA")])
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .build()
@@ -71,7 +72,7 @@ async fn apns() -> (Chain, ApnsServer) {
 
 async fn fcm() -> (FcmServer, reqwest::Client) {
     let server = FcmServer::start(ACCOUNT, pkcs1_public_of_pkcs8_pem(RSA)).await.expect("an FCM server");
-    (server, reqwest::Client::builder().no_proxy().http1_only().build().expect("a client"))
+    (server, ferrobase_client_tls::builder().expect("the TLS").no_proxy().http1_only().build().expect("a client"))
 }
 
 async fn push(client: &reqwest::Client, server: &ApnsServer, device: &str, token: &str) -> reqwest::Response {
@@ -157,9 +158,10 @@ async fn s2_the_apns_server_speaks_h2_only() {
     assert_eq!(requests[0].body, json!({"aps": {"alert": "hi"}}));
 
     // B4: a client that offers `http/1.1` only has no shared ALPN with the server.
-    let http1 = reqwest::Client::builder()
+    let roots = ferrobase_client_tls::Roots::Only(vec![chain.ca.clone()]);
+    let http1 = ferrobase_client_tls::ring_tls(reqwest::Client::builder(), &roots, ferrobase_client_tls::Alpn::Http1)
+        .expect("the TLS")
         .http1_only()
-        .tls_certs_only([reqwest::Certificate::from_der(&chain.ca).expect("the CA")])
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .build()

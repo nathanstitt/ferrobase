@@ -213,7 +213,7 @@ pub enum AuthCommand {
         key_out: Option<PathBuf>,
     },
     /// For a lost master key, with no server: a new master key and signing key; each TOTP enrolment, recovery code
-    /// and provider secret is deleted, and each session ends.
+    /// and provider secret, and the TLS certificates and the ACME account, are deleted, and each session ends.
     ResetSecrets {
         /// The data directory and the output.
         #[command(flatten)]
@@ -749,7 +749,7 @@ async fn reset_secrets(common: &Common, yes: bool) -> Value {
     if !yes {
         return failure(
             "invalid_request",
-            "reset-secrets deletes each TOTP enrolment, recovery code, provider secret and stored configuration secret, and ends each session: give --yes",
+            "reset-secrets deletes each TOTP enrolment, recovery code, provider secret and stored configuration secret, and the TLS certificates and the ACME account, and ends each session: give --yes",
         );
     }
     let lock = match control::reach(&common.data) {

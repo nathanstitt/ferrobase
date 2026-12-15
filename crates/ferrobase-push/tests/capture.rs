@@ -91,8 +91,11 @@ async fn c1_a_capture_line_for_each_device_and_no_token() {
 
     let lines = lines_of(&capture);
     assert_eq!(lines.len(), 2);
-    let ios: Value = serde_json::from_str(&lines[0]).expect("a JSON line");
-    let android: Value = serde_json::from_str(&lines[1]).expect("a JSON line");
+    // The devices of one send are delivered at the same time, so the order of their lines is not a contract: each line
+    // is found by its device.
+    let parsed: Vec<Value> = lines.iter().map(|line| serde_json::from_str(line).expect("a JSON line")).collect();
+    let by_device = |device: &str| parsed.iter().find(|line| line["device"] == device).expect("a line of the device").clone();
+    let (ios, android) = (by_device("d-ios"), by_device("d-android"));
     let apns_body: Value =
         serde_json::from_str(r#"{"aps":{"alert":{"title":"Hi","body":"There"},"badge":3,"sound":"ping.caf"},"room":"r1"}"#).expect("M1");
     assert_eq!(

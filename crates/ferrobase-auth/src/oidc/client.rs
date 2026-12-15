@@ -7,6 +7,7 @@ use std::{
     time::Duration,
 };
 
+use ferrobase_client_tls::{Alpn, Roots, ring_tls};
 use ferrobase_sync::time::Timer;
 use serde_json::Value;
 use url::Url;
@@ -66,20 +67,20 @@ impl ProviderHttp {
     ///
     /// `storage` when the TLS client cannot be made, or `http_origin` is not a URL.
     pub fn new(timer: Arc<dyn Timer>, http_origin: Option<&str>) -> AuthResult<ProviderHttp> {
-        let client = reqwest::Client::builder()
+        let failed = || {
+            // The text of a reqwest error can name a URL or a path: only the static call site and this text go out.
+            tracing::warn!(event = "provider_client_failed", "the HTTPS client of the providers cannot be made");
+            AuthError::storage(CLIENT_FAILED)
+        };
+        let builder = reqwest::Client::builder()
             // A proxy of the environment would get each request of a provider and bypass the check of the URL.
             .no_proxy()
             // HTTP/1.1 only: the workspace turns on `http2` for push (1e-7 ruling 2).
             .http1_only()
             .redirect(reqwest::redirect::Policy::none())
             // GitHub's API refuses a request with no User-Agent.
-            .user_agent(USER_AGENT)
-            .build()
-            .map_err(|_| {
-                // The text of a reqwest error can name a URL or a path: only the static call site and this text go out.
-                tracing::warn!(event = "provider_client_failed", "the HTTPS client of the providers cannot be made");
-                AuthError::storage(CLIENT_FAILED)
-            })?;
+            .user_agent(USER_AGENT);
+        let client = ring_tls(builder, &Roots::System, Alpn::Http1).map_err(|_| failed())?.build().map_err(|_| failed())?;
         let http_origin = match http_origin {
             Some(text) => Some(
                 Url::parse(text).map_err(|_| AuthError::storage("the plain HTTP origin of the provider client is not a URL"))?.origin(),

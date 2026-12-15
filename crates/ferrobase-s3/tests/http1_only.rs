@@ -15,7 +15,7 @@ async fn the_s3_client_offers_http1_only() {
 #[tokio::test]
 async fn a_client_with_the_defaults_offers_h2() {
     let hello = HelloListener::start();
-    let client = reqwest::Client::builder().no_proxy().build().expect("a client");
+    let client = ferrobase_client_tls::builder().expect("the TLS").no_proxy().build().expect("a client");
     assert!(client.get(format!("https://127.0.0.1:{}/", hello.port())).send().await.is_err());
     assert_eq!(hello.alpn(), ["h2", "http/1.1"]);
 }

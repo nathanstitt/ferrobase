@@ -57,7 +57,7 @@ async fn a_body_streams_in_and_out_and_an_error_cuts_it() {
         )
         .with_state(out_rx);
     let base = serve(router).await;
-    let client = reqwest::Client::new();
+    let client = ferrobase_client_tls::builder().unwrap().build().unwrap();
 
     // In: the first chunk of 1 KiB is sent, and the rest of the body waits on `release`.
     let (release, held) = oneshot::channel::<()>();
@@ -92,7 +92,7 @@ async fn a_package_prefix_wins_over_the_api_catch_all() {
     let app = Router::new().route("/api/app/{*path}", get(|| async { "app" }));
     let catch_all = Router::new().route("/api/{*rest}", get(|| async { "rest" }));
     let base = serve(app.merge(catch_all)).await;
-    let client = reqwest::Client::new();
+    let client = ferrobase_client_tls::builder().unwrap().build().unwrap();
     let text = |path: &'static str| {
         let client = client.clone();
         let base = base.clone();

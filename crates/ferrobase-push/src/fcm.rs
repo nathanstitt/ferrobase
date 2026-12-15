@@ -19,6 +19,8 @@ use zeroize::Zeroizing;
 
 use crate::deadline::{DEVICE_LIMIT, before, millis};
 use crate::endpoints::Endpoints;
+use ferrobase_client_tls::Alpn;
+
 use crate::http::{client_builder, read_limited, transport_fault};
 use crate::message::PushMessage;
 use crate::pem::pkcs8_der_of;
@@ -182,7 +184,7 @@ impl Fcm {
     /// `PushError::Endpoint` for a bad endpoint, `PushError::Client` when the HTTP client cannot be made.
     pub fn new(secret: Arc<dyn PushSecret>, endpoints: &Endpoints, clock: Arc<dyn Clock>) -> Result<Fcm, PushError> {
         endpoints.check()?;
-        let client = client_builder(&endpoints.roots)?.http1_only().build().map_err(|_| PushError::Client)?;
+        let client = client_builder(&endpoints.roots, Alpn::Http1)?.http1_only().build().map_err(|_| PushError::Client)?;
         Ok(Fcm {
             client,
             token_url: endpoints.fcm_token.clone(),

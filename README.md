@@ -54,7 +54,7 @@ Part 1c built the auth of the server. The spec is `docs/specs/2026-12-10-auth-1c
 - **Sessions:** an access token of 10 minutes (EdDSA) and a refresh token that changes at each use. A reuse of an old refresh token ends the session. A disable, a delete, a password reset and a sign-out end sessions at once, and the server closes their sockets with 4003.
 - **Other paths:** invites (by a manager or `create-user --invite`), first-run setup with a one-time token that `serve` writes to stderr when no superuser exists, personal API tokens with scopes, and impersonation of a user by a superuser, with a record of each write.
 - **Settings:** a flag (`--set <key>=<value>`), the process environment (`auth.passwordMinLength` is `FERROBASE_AUTH_PASSWORD_MIN_LENGTH`), `<data>/.env`, and `"ferrobase": {"auth": {…}}` in the app's `package.json`, in that order (spec section 24). A secret (the master key, a client secret of a provider) never comes from `package.json` or from a command-line argument.
-- **Keys:** the master key is in `<data>/secret.key`, or in `FERROBASE_SECRET_KEY`. `ferrobase auth rotate-key` adds a signing key; `ferrobase auth rotate-master-key` seals each wrapped value again while the server runs. For a lost master key, `ferrobase auth reset-secrets` on a stopped server makes new keys; it deletes each TOTP enrolment, recovery code and provider secret, and ends each session.
+- **Keys:** the master key is in `<data>/secret.key`, or in `FERROBASE_SECRET_KEY`. `ferrobase auth rotate-key` adds a signing key; `ferrobase auth rotate-master-key` seals each wrapped value again while the server runs. For a lost master key, `ferrobase auth reset-secrets` on a stopped server makes new keys; it deletes each TOTP enrolment, recovery code and provider secret, and the TLS certificates and the ACME account (see "TLS"), and ends each session.
 
 The client module is `@ferrobase/client/auth`: `createAuth({ url, storage })` gives an `auth`, and `connect({ url, auth })` takes the token of each `hello` from it (`example/lib/auth.ts`). On the web, the server keeps the refresh token in the cookie `__Host-fb_refresh` (HttpOnly, Secure, SameSite=Strict). On native, `secureStorage()` of `@ferrobase/client/auth/native` keeps it in the OS key store through `react-native-keychain`.
 
@@ -72,9 +72,9 @@ cargo run --release -p ferrobase -- auth events --data /tmp/ferrobase-data --lim
 
 ### Behind a reverse proxy
 
-`serve` listens on `127.0.0.1` only. Put a reverse proxy on the same host in front of it, and let the proxy end TLS. Set the public URL to the `https` origin of the proxy.
+With `tls.mode` off, `serve` listens on `127.0.0.1` only. (With TLS on, it also listens on the TLS port, and on `tls.httpPort` with `http-01`: see "TLS".) Put a reverse proxy on the same host in front of it, and let the proxy end TLS. Set the public URL to the `https` origin of the proxy.
 
-Over plain HTTP, `serve` takes a session only from this host or from a trusted proxy. This rule applies to each request to `/api/auth` (a sign-in gives a token), to each request with an `Authorization` header to `/api/app` and `/api/files`, and to each upgrade of `/ws`. Any other peer gets `403 insecure_transport`. `serve` has no TLS listener yet; when one is added, a request that comes in over TLS is not limited. The rule reads the address of the connection, never `X-Forwarded-For` and never `Origin`.
+Over plain HTTP, `serve` takes a session only from this host or from a trusted proxy. This rule applies to each request to `/api/auth` (a sign-in gives a token), to each request with an `Authorization` header to `/api/app` and `/api/files`, and to each upgrade of `/ws`. Any other peer gets `403 insecure_transport`. The rule does not limit a request that comes in on the TLS listener of `serve` (see "TLS"). The listener of `tls.httpPort` never serves the app: it answers a request that the rule refuses with `403 insecure_transport` or a redirect. The rule reads the address of the connection, never `X-Forwarded-For` and never `Origin`.
 
 - A proxy on the same host connects from a loopback address. It needs no flag.
 - A proxy on another address needs `--trusted-proxy <CIDR>` (or `http.trustedProxy`; the env name is `FERROBASE_HTTP_TRUSTED_PROXY`). Give the range of the proxy only, such as `10.0.0.5/32`. The server also reads `X-Forwarded-For` from this proxy to find the client address.
@@ -2633,13 +2633,168 @@ The restore writes nothing to the backup target. Before the first rename, it wri
 When the restore ends, it prints the id of the new database and:
 
 - The old directory or prefix belongs to the deployment that made the sets: give the restored deployment a new `backup.dir` or `backup.s3.prefix`. The old local sets of `<dir>/backups/` are in `replaced/`.
-- The master key. A set holds no master key. The start of the restored directory needs the master key of the deployment that made the set (`FERROBASE_SECRET_KEY`, or the file `secret.key`). The restore compares the key of the directory with the database and says if it fits. With another master key, `ferrobase auth reset-secrets --yes` starts again with a new key and loses each TOTP enrolment and recovery code, each provider secret, each stored configuration secret (`_secrets`), and each session.
+- The master key. A set holds no master key. The start of the restored directory needs the master key of the deployment that made the set (`FERROBASE_SECRET_KEY`, or the file `secret.key`). The restore compares the key of the directory with the database and says if it fits. With another master key, `ferrobase auth reset-secrets --yes` starts again with a new key and loses each TOTP enrolment and recovery code, each provider secret, each stored configuration secret (`_secrets`), the TLS certificates and the ACME account (the next start orders the certificates again), and each session.
 
 A restore from `--from pre-migration` is the way back from a migration that went wrong: it holds the database only, so the blobs of the files stay as they are in `<dir>/files`.
 
 ### Stop and cancel
 
 `serve` waits for a running set when it stops. The copy of the database checks the stop after each step of 1 000 pages. The last step after four restarts, `step(-1)`, does not stop for a cancel, so a stop can wait for one whole copy of the database. The copy of a blob checks the stop between its chunks of 64 KiB: the read from the files store, the encryption and the upload to S3 (also between the parts of a multipart upload, which is then aborted). So a stop waits for one chunk of a blob, not for the whole blob. The upload of the database file and of the other files of a set does not check the stop, so a stop can wait for one of them. A set that is cut leaves files with no seal, and the next prune deletes them.
+
+## TLS
+
+`serve` can end TLS itself. With `tls.mode` set, `serve` listens on `tls.port` with HTTPS, and it gets its certificate from an ACME service (Let's Encrypt) or from two files. A reverse proxy in front of the server is the other choice: leave `tls.mode` at `off`, end TLS at the proxy, and give `http.trustedProxy` its address (see "Auth"). The spec is `docs/specs/2026-12-12-services-1e-design.md`, section 11.2.
+
+The loopback listener of `http.port` stays when TLS is on. A health check and a proxy on the same host keep using it. The plain HTTP rule of `serve` (see "Auth") does not limit a request that comes in on the TLS listener.
+
+### The modes
+
+| `tls.mode` | What it does |
+|---|---|
+| `off` | The default. No TLS listener. A `tls.*` key that is set gives one `warn` line, `tls_keys_unused`, and has no effect |
+| `acme` | The server orders its certificates from an ACME service, stores them, and renews them |
+| `files` | The server serves the certificate chain and the key that you give in two files |
+
+Setting `tls.mode = acme` is your agreement to the terms of the ACME service. For Let's Encrypt, these are the terms of its Subscriber Agreement. There is no separate key for this agreement.
+
+### The keys
+
+Each key is a deployment key (no flag). The env name of a key is `FERROBASE_TLS_` and the rest of the key in capitals (`FERROBASE_TLS_MODE`, `FERROBASE_TLS_HTTP_PORT`, `FERROBASE_TLS_CERT_FILE`). `tls.bind` and `tls.domains` are lists: in the file, a TOML array; in the env, a comma-separated list. No key is a secret.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `tls.mode` | `off` | `off`, `acme` or `files` |
+| `tls.port` | `443` | The port of the TLS listener, 0 to 65 535. 0 is a free port (for tests) |
+| `tls.bind` | `0.0.0.0` and `::` | The IP addresses that the TLS listener and the HTTP-01 listener bind. An IPv6 address is bound with `IPV6_V6ONLY`. On a host with no IPv6, the default list starts without `::` and the start writes one `warn` line, `tls_ipv6_unavailable`. Another bind fault stops the start |
+| `tls.domains` | the host of `http.publicUrl` | The names that get a certificate (see the rules below) |
+| `tls.acme.directory` | `letsencrypt` | `letsencrypt`, `staging` (the staging service of Let's Encrypt), or an `https` URL without user information or fragment |
+| `tls.acme.email` | none | A contact address for the ACME account. The server never prints it |
+| `tls.acme.challenge` | `tls-alpn-01` | `tls-alpn-01` or `http-01` |
+| `tls.httpPort` | `80` | The port of the HTTP-01 listener, 0 to 65 535. Used only with `http-01` |
+| `tls.certFile` | none | The PEM chain, leaf first. Required with `files`, refused with `acme` |
+| `tls.keyFile` | none | The PEM private key (PKCS #8, SEC1 or PKCS #1). Required with `files`, refused with `acme` |
+
+**The rules for `tls.domains`.** Each entry is a DNS name. A bad entry stops the start with the key, its source and the rule.
+
+- An entry in upper case is changed to lower case. An IDN is given as punycode.
+- An entry has 1 to 253 bytes and at least two labels. A label has 1 to 63 bytes of letters, digits and `-`, and does not start or end with `-`.
+- The last label has at least one letter. An IP address (also a number or hex form) and a wildcard (`*`) are refused.
+- A name that appears two times is refused.
+
+**The public URL.** With `tls.mode` on, `http.publicUrl` must be an `https` URL, and its host must be in `tls.domains`. With `acme`, the host must be a DNS name, not an IP address. With `files`, an IP host is allowed. The port of the URL is not checked, so a port map works. When `tls.domains` is not set, the host of the public URL is the one domain. With TLS on and no public URL, the start stops.
+
+### Example: ACME with TLS-ALPN-01
+
+```toml
+[http]
+publicUrl = "https://app.example.com"
+
+[tls]
+mode = "acme"
+domains = ["app.example.com"]
+
+[tls.acme]
+email = "ops@example.com"
+```
+
+TLS-ALPN-01 is the default. The ACME service validates on port 443, so port 443 must be open to the internet and `tls.port` must be 443 when you use the real service. No port 80 listener starts.
+
+### Example: ACME with HTTP-01
+
+```toml
+[http]
+publicUrl = "https://app.example.com"
+
+[tls]
+mode = "acme"
+domains = ["app.example.com", "www.example.com"]
+
+[tls.acme]
+challenge = "http-01"
+```
+
+With `http-01`, a second listener binds `tls.bind` on `tls.httpPort` (80). Port 80 must be open to the internet. This listener never serves the app. It answers in this order:
+
+1. `GET /.well-known/acme-challenge/<token>` for a live challenge gives `200` with the key authorization, and each other request there gives `404`. This is for any peer: the validator of the ACME service is not loopback.
+2. A request that carries a session (an `Authorization` header, a path at or below `/api/auth`, or the path `/ws`) from a peer that the plain HTTP rule refuses gets `403 insecure_transport`, never a redirect.
+3. Each other request gets `308` to `https://<host><path and query>`. The host is the `Host` of the request when it is one of `tls.domains`, else the first domain. The port is added when `tls.port` is not 443.
+
+### Example: certificate files
+
+```toml
+[http]
+publicUrl = "https://app.example.com"
+
+[tls]
+mode = "files"
+certFile = "/etc/ferrobase/app.pem"
+keyFile = "/etc/ferrobase/app.key"
+```
+
+- A file is read with the rules of the configuration file: one link is followed, a link to a link is refused, a FIFO or other special file is refused, the size is at most 1 MiB, and the owner is the user of the server or root.
+- The certificate file must not be writable by the group or others. The key file must have no group or other bit (mode `0600` or `0400`).
+- The chain must cover each name of `tls.domains` (a SAN of the same name, or a wildcard SAN of one label above it), the key must match the certificate, and the certificate must not have ended. Else the start stops with the path and the rule.
+- The server reads both files again each 5 minutes and at each `SIGHUP` (`kill -HUP <pid>`). When the bytes changed and pass the checks, the next handshake gets the new certificate (`info` line `tls_files_reloaded`). When they fail, the old certificate stays and one `error` line, `tls_files_reload_failed`, goes out (to Sentry it carries the code only).
+- At each check, a certificate with less than a third of its life left gives one `warn` line, `tls_files_cert_ends_soon`. When the served certificate has ended, the server writes one `error` line, `tls_files_cert_ended`, and keeps serving it.
+- The `files` mode stores nothing in the database.
+
+### Ports below 1024
+
+Ports 443 and 80 are below 1024. On Linux, a process that is not root needs the capability `CAP_NET_BIND_SERVICE` to bind them. Either set it on the binary:
+
+```bash
+sudo setcap cap_net_bind_service=+ep /usr/local/bin/ferrobase
+```
+
+or set it in the systemd unit of the server:
+
+```ini
+[Service]
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+```
+
+The sockets are bound in `start`, before the ready line. With `tls.mode` on, the ready line has `"tls": {"port": <bound TLS port>, "httpPort": <bound port or null>}`. `url` is still the loopback URL.
+
+### The TLS listener
+
+- It speaks TLS 1.2 and TLS 1.3, asks for no client certificate, and speaks HTTP/1.1 only (ALPN `http/1.1`). A client that offers only `h2` fails the handshake. A connection with the ALPN `acme-tls/1` is a validation: the server closes it after the handshake.
+- A request on this listener has the `TlsTransport` mark, so the plain HTTP rule does not limit it for any peer.
+- At most 256 connections wait in a handshake, and a handshake has 10 s. A slow peer is cut.
+- The server uses the `ring` crypto provider only. Each HTTP client of the server has an explicit `ring` TLS configuration.
+
+### HSTS
+
+With `tls.mode` on, each answer of `serve` has `Strict-Transport-Security: max-age=31536000`. This holds for the TLS listener, the loopback listener and the port 80 listener. There is no `includeSubDomains` and no `preload`: set them at a proxy if you want them. A browser ignores the header over plain HTTP. One exception: an answer that `hyper` makes before the request reaches the router (for example, a request head that is not valid HTTP) has no HSTS.
+
+### Certificates with `acme`
+
+- One certificate for each entry of `tls.domains`, one order for each certificate, and a new ECDSA P-256 key for each order. One order runs at a time, in the order of `tls.domains`, and one order has a limit of 10 minutes.
+- A chain is checked before it is stored or served: it parses, its first certificate names the domain, its key matches, and it has not ended. If not, the order fails.
+- **Renewal.** A certificate is renewed when a third of its life is left (30 days of a 90-day certificate). At the start, a name with no stored certificate, or with one that is past its renewal time, is ordered at once.
+- **A failed renewal keeps the old certificate.** The server writes one `error` line, `tls_renewal_failed`, with a code (the Sentry event has the code only), and tries again after 5 minutes, then 10, 20, and so on, at most 6 hours between two tries, until it succeeds.
+- Let's Encrypt has rate limits for new orders, and one order for each domain makes more orders than one certificate with many names. Do not restart the server in a loop. Use `staging` for tests.
+
+### Storage and the master key
+
+The certificates and the ACME account are in two private tables of the database, `_tls_certs` and `_acme_accounts`. A private key and the account credentials are sealed with the master key (the label `ferrobase/1/wrap/tls`). The chain is public and is stored as it is. No log line, error text or answer holds a private key, an account credential or `tls.acme.email`.
+
+`ferrobase auth reset-secrets --yes` starts again with a new master key. It deletes the TLS certificates and the ACME account, and the next start orders each certificate again. A restore with another master key loses the TLS certificates and the ACME account in the same way (see "Backups"), and the next start orders them again, within the rate limits of the ACME service.
+
+### A checklist: Let's Encrypt staging
+
+The tests do not use the real Let's Encrypt service. Before you use `letsencrypt`, try the staging service once. The server stores the directory that gave each certificate. When you change `tls.acme.directory`, the server does not use the old certificate: it orders a new one at start.
+
+1. Use a host with a public DNS name that points to it, and set `http.publicUrl` to that name with `https`.
+2. Open ports 443 (and 80 for `http-01`) to the internet. Give the server `CAP_NET_BIND_SERVICE`.
+3. Set `tls.mode = "acme"` and `tls.acme.directory = "staging"`, and start the server.
+4. Wait for the ready line and the log line `tls_certificate_stored`.
+5. Test with `curl --cacert <staging root> https://<name>/`. The staging root is on the Let's Encrypt site. A browser does not trust it.
+6. Staging cannot make a short-lived certificate, so you cannot force a renewal. Look in the log instead: the line `tls_renewed` has `renew_at_ms`, the time of the next renewal, in milliseconds since 1970.
+7. Stop the server, set `tls.acme.directory = "letsencrypt"`, and start it again. The server orders a real certificate and replaces the staging one.
+
+### Not covered by the tests
+
+The tests do not order from the real Let's Encrypt, validate from the internet (the test validator is on the same host), renew a real certificate (they use a test clock and a test CA), or bind port 443 or 80 with `CAP_NET_BIND_SERVICE`. A flood of slow handshakes larger than the queue of 256 holds the TLS listener until each handshake ends (10 s at most). The TLS listener and the listener of `tls.httpPort` cut a slow request head and an idle keep-alive connection after 30 s, and refuse a connection over a cap with no byte: 4,096 open connections for TLS, 1,024 for port 80, and 32 for one peer address (an IPv4 address, or an IPv6 /64) at each, below the 256 places of the handshake queue. A peer that takes no byte of an answer for 30 s, or sends no byte of a request body for 30 s, is cut. The refusals of a cap are one `warn` line a minute for each listener, `public_conn_refused`, with the listener, the kind of cap (`open` or `peer`) and the count since the last line; the peer address is in a `debug` line only. These values are not settings. The loopback listener has the first-head limit only. The TLS listener of `ferrobase dev` has no head limit after its handshake.
 
 ## Sync protocol
 

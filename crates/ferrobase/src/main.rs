@@ -260,6 +260,10 @@ enum Command {
         #[cfg(feature = "test-support")]
         #[arg(long, hide = true)]
         test_panic_at_stop: bool,
+        /// A test setting (feature `test-support`): the PEM roots of the ACME client, in place of the system roots.
+        #[cfg(feature = "test-support")]
+        #[arg(long, value_name = "PATH", hide = true)]
+        test_acme_root: Option<PathBuf>,
         /// Build the native bundle of the app for this platform (ios or android) at start, with the Hermes compiler of
         /// this binary, and release it to the update store. Any number of times. An iOS bundle is imported only when
         /// the store has the link-set record of its fingerprint (`ferrobase ota register`).
@@ -516,7 +520,8 @@ enum BackupCli {
     /// or without --replace, an old <data>/backups goes there too. The blobs are added to <data>/files, and the restored
     /// database records no S3 files store (use files.store = local, or run `files migrate-store --to s3`). An S3 set is
     /// decrypted straight into <data>/restore/. secret.key and .env are not in a set: a restore with another
-    /// master key loses each TOTP enrolment, recovery code, provider secret and stored configuration secret (the command
+    /// master key loses each TOTP enrolment, recovery code, provider secret and stored configuration secret, and the TLS
+    /// certificates and the ACME account (the command
     /// prints this; `ferrobase auth reset-secrets --yes` starts again with a new key). An S3 set needs
     /// FERROBASE_BACKUP_KEY and FERROBASE_BACKUP_S3_SECRET_ACCESS_KEY in the environment.
     Restore {
@@ -1422,6 +1427,8 @@ async fn run(
             test_hold_job_ends,
             #[cfg(feature = "test-support")]
             test_panic_at_stop,
+            #[cfg(feature = "test-support")]
+            test_acme_root,
             native,
             native_channel,
             prebuilt_native,
@@ -1454,6 +1461,8 @@ async fn run(
             let push = ferrobase::push_settings::PushSettings::resolve(&layers, &registry)?;
             let log = ferrobase::log_settings::LogSettings::resolve(&layers, &registry)?;
             let backup = ferrobase::backup_settings::BackupSettings::resolve(&layers, &registry, &data)?;
+            let tls = ferrobase::tls_settings::TlsSettings::resolve(&layers, &registry)?;
+            tls.check_http_port(values.port)?;
             let mut server_code = *server_code;
             let filled = server_code.fill_from(&layers, &registry)?;
             let defaults = ferrobase::SyncSettings::default();
@@ -1486,6 +1495,7 @@ async fn run(
                 push,
                 log,
                 backup,
+                tls,
                 delivery,
                 native,
                 harness: None,
@@ -1501,6 +1511,7 @@ async fn run(
                     timer: None,
                     hold_job_ends: test_hold_job_ends,
                     panic_at_stop: test_panic_at_stop,
+                    acme_root: test_acme_root,
                 },
             };
             ferrobase::serve(&app, &data, values.port, values.source_maps, prebuilt.as_deref(), settings).await.map(done)

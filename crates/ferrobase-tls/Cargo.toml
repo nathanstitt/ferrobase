@@ -1,0 +1,64 @@
+[package]
+name = "ferrobase-tls"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[features]
+# The test ACME server (part 1e-8, Task 4) and the start watch of the listener go behind this feature.
+test-support = [
+    "dep:p256",
+    "dep:data-encoding",
+    "dep:sha2",
+    "dep:getrandom",
+    "dep:time",
+    "ferrobase-data/test-support",
+]
+
+[dependencies]
+rustls.workspace = true
+rustls-pki-types.workspace = true
+x509-parser.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+axum.workspace = true
+hyper = { workspace = true, features = ["server", "http1"] }
+hyper-util.workspace = true
+tower.workspace = true
+tracing.workspace = true
+ferrobase-sync = { path = "../ferrobase-sync" }
+ferrobase-data = { path = "../ferrobase-data" }
+ferrobase-client-tls = { path = "../ferrobase-client-tls" }
+# The ACME client (ruling 2): `ring` only, over our own `HttpClient` (`acme_http`).
+instant-acme.workspace = true
+reqwest.workspace = true
+http-body-util.workspace = true
+bytes.workspace = true
+zeroize.workspace = true
+rcgen.workspace = true
+serde_json.workspace = true
+p256 = { workspace = true, optional = true }
+data-encoding = { workspace = true, optional = true }
+sha2 = { workspace = true, optional = true }
+getrandom = { workspace = true, optional = true }
+time = { workspace = true, optional = true }
+
+# `Ipv6V6Only` (fact B7) and the error numbers of a host with no IPv6; the same pin as the other crates.
+[target.'cfg(unix)'.dependencies]
+nix = { version = "=0.30.1", default-features = false, features = ["net"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+# The test of the listener waits on `started_watch`, which exists with `test-support` only.
+ferrobase-tls = { path = ".", features = ["test-support"] }
+ferrobase-sync = { path = "../ferrobase-sync", features = ["test-support"] }
+time.workspace = true
+ferrobase-data = { path = "../ferrobase-data", features = ["test-support"] }
+rustls-webpki.workspace = true
+ferrobase-testlog = { path = "../ferrobase-testlog" }
+
+[lints]
+workspace = true

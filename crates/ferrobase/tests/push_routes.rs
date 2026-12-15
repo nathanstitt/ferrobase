@@ -121,7 +121,13 @@ impl Scene {
         let base = format!("http://{}", listener.local_addr().unwrap());
         let app = router.clone().into_make_service_with_connect_info::<SocketAddr>();
         tokio::spawn(axum::serve(listener, app).into_future());
-        Scene { auth, base, client: reqwest::Client::builder().no_proxy().build().unwrap(), router, waits: tokio::sync::Mutex::new(waits) }
+        Scene {
+            auth,
+            base,
+            client: ferrobase_client_tls::builder().unwrap().no_proxy().build().unwrap(),
+            router,
+            waits: tokio::sync::Mutex::new(waits),
+        }
     }
 
     /// One request through the router with the peer address `peer`: the status and the JSON answer.
