@@ -290,7 +290,7 @@ A rule can read other tables (for example, "the user is a member of this project
 - **Routes:** HTTP handlers under `/api/<package>/`, with the caller's auth.
 - **RPC functions and channels:** see section 5.
 - **Jobs and cron:** registered by calls while the server entry loads, as hooks and routes are; not declared in the manifest. Persistent, with retries.
-- **Registries:** the core declares named extension points (search sources, quota, offboard, audit, OAuth scopes). Packages implement them. The core never names a package.
+- **Registries:** the core declares named extension points (search sources, quota, offboard, audit, OAuth scopes). Packages implement them. The core never names a package. Part 3c builds the mechanism: the binary gives the catalogue, with the registries of each Rust package of the server. Each named registry comes with its core consumer.
 - **Listeners:** a package can ask for a TCP/TLS port (for example IMAP on 993). Rust accepts the connection, does TLS, and splits lines or frames. JS handles each command.
   - A connection is pinned to one runtime and keeps its state in JS memory. This is a question for part 3c: in the pool of part 3a, a runtime can be recreated because of another call (the 3a spec, section 20).
   - On a pool swap, the old pool drains with a deadline (30 s), then closes its connections. Clients reconnect.
@@ -629,7 +629,7 @@ Sub-project 3 is built in three parts. Each part has its own spec, plan and buil
 |---|---|---|---|
 | 3a | Runtime pool, the server bundle, limits, the database primitive, record hooks (`guard`, `before`, `beforeCommit`, `after`), jobs, `log` | 1b, 5a | |
 | 3b | HTTP routes (also public routes with a token or a one-time code, upload and download), `fetch` and a subset of the WinterTC globals, KV, cron, the test harness, the TypeScript data step of a migration | 3a; 1c for the caller of a route; 1e for files | built (`docs/specs/2026-12-06-js-runtime-3-design.md`, section 22; plans `docs/plans/2026-12-12-js-runtime-3b.md` and `docs/plans/2026-12-12-js-runtime-3b-part2.md`). Proved: the rulings of section 22.1, by Rust and client tests, and the routes, the harness and the cron example against the example app. Not proved: a real public network for `fetch` (CI uses local servers), TLS of `fetch` against a public certificate chain, a load test of routes, time zones of cron (UTC only), files (part 1e) |
-| 3c | Registries and listeners | 3a, 3b | |
+| 3c | Registries and listeners | 3a, 3b | 3c-1, registries: built (`docs/specs/2026-12-14-js-3c-registries-listeners-design.md`, sections 6 and 17; plan `docs/plans/2026-12-14-js-3c1-registries.md`). 3c-2 and 3c-3, listeners: deferred by the owner on 2026-12-14 until an app needs a custom protocol |
 
 ### Spike results (sub-project 0)
 

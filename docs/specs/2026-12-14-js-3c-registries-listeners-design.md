@@ -431,6 +431,10 @@ The options of a definition (section 7) are checked at load: `maxLine` 1 to 64 K
 | `registry_conflict` | load | A second entry for a registry of cardinality `One` |
 | `registry_value` | load | A data entry failed the check of its registry |
 | `registry_result_invalid` | log (`warn`) | A function entry gave a result of the wrong shape |
+| `registry_entry_failed` | log (`error`) | A function entry threw, ran too long or ran out of memory |
+| `registry_busy` | log (`warn`) | A function entry found no place in `registry_wait` (5 s); the consumer gets `server_busy` |
+| `registry_unavailable` | log (`warn`) | A function entry found no place because the pool ended or its generation has no thread (`EntryOutcome::Unavailable`) |
+| `unknown_registry`, `registry_form` | consumer (Rust) | `RegistryError`: a consumer asked for a registry that the catalogue does not have, or called a data registry or read a function registry |
 | `listener_definition` | load | A listener name, count or option out of range, or two listeners of one name |
 | `listener_unknown`, `listener_port_conflict`, `listener_bind`, `listener_needs_tls` | start | Section 8.2 and section 9 |
 | `listener_busy`, `listener_result_invalid`, `listener_not_defined`, `listener_not_bound` | log (`warn`) | Sections 8.5 and 8.9 |
@@ -535,3 +539,26 @@ Each item is decided above. The owner can veto it. Each item has a recommendatio
 | `client` | 3c-1, 3c-2 | `server.d.ts` (`Registries`, `registries`, `listeners` and their types), `@ferrobase/client/testing` (`server.listeners`) |
 
 No new crate of crates.io. `tokio`, `rustls`, `tokio-rustls` and `ipnet` are in the workspace already.
+
+## 17. Sub-part 3c-1: the rulings, and what the build changed
+
+Date: 2026-12-14. Plan: `docs/plans/2026-12-14-js-3c1-registries.md`; facts: `docs/plans/2026-12-14-js-3c1-registries-facts.md`. Each item is a ruling of the plan (the number of the plan is in brackets). An item that says "Departure" differs from sections 6.2 to 6.4 or 10 above. A line "*Built as:*" says where a fix round changed it.
+
+1. **The catalogue is a value that the binary gives** (`PoolSettings::registries`, `Catalogue::new`), not a static list in `ferrobase-js` (plan 1). `ferrobase-js` declares no registry. A Rust package of the server exports its `RegistryDecl` constants, and the binary adds them to the catalogue (the owner's instruction of 2026-12-14: mail and dav call app code through registries). The 3c-1 binary gives `Catalogue::empty()`.
+2. **An entry travels in the fields of the registration record** (`name`, `payload`, `spec`), so the table hash and `registration_differs` cover it with no new code (plan 2). A data value is at most 256 KiB of JSON.
+3. **The load codes** are `LoadError::Registry` with `unknown_registry`, `registry_conflict` and `registry_value` (plan 3).
+4. **Departure: the test registries are three.** `test.greeters`, `test.labels` and a third one, `test.theme` (data, one entry), which test 1 of section 6.6 needs (plan 4).
+5. **Registry calls share the half of the places of route calls** (plan 5): at most `registry_calls` (a quarter), and route calls and registry calls together at most `route_calls`. `after` runs keep the other half.
+6. **No flag in 3c-1** (plan 6). `registry_calls` and `registry_wait` are pool settings; the flags `--registry-calls` and `--registry-wait-ms` of section 6.4 come with the first consumer.
+7. **Entries run one after the other**, in registration order, each with its own wait and limit, on the generation that was current when the consumer called (plan 7).
+8. **Departure: `Pool::swapped()` replaces `Pool::generation_changed()`** (plan 8), the watch that cron uses. A consumer reads `registry_data` again after each change.
+9. **Departure: `registryCopy` replaces the deep copy of 3b** (plan 9) in sections 6.3 and 6.4. It copies into objects and arrays with no prototype and reads own data properties only: an accessor, a hole of an array, a class instance and a lone surrogate are faults, each with its path (`$`, `$.a`, `$[2]`).
+10. **Departure: a wrong result is `Invalid`, not `Failed`** (plan 10). The module makes the wrapper of the result (`{value}` or `{fault}`), copied with own data properties only; Rust reads it again, refuses more than 1 MiB, and checks it with the declaration. `undefined` is `null`. Each fault is `EntryOutcome::Invalid` with the `warn` line `registry_result_invalid`.
+11. **Departure: the primitives are module exports, not members of `ctx`** (plan 11). The context is `{ registry, entry, user, db, as }`, frozen; `log`, `kv`, `jobs.enqueue`, `fetch` and the timers are the module exports.
+12. **Departure: the log lines and the span** (plan 12). The new line is `registry_busy` (warn); the span is `ferrobase.registry` at `debug`, with `entry` the place of the entry in its registry. Task 4 adds `EntryOutcome::Unavailable`, the code `registry_unavailable` and its `warn` line, for an entry whose place wait ended because the pool is closed or its generation has no thread; only a wait that timed out is `Busy`. Section 10 lists both.
+13. **A test sets the limit of a registry** with `Pool::set_registry_limit_for_tests` (plan 13); `Catalogue::new` refuses a function registry with a limit of zero or above 10 s, and a data registry with a limit that is not zero.
+14. **Departure: a consumer fault is an error** (plan 14). A registry that the catalogue has not is `unknown_registry`; a data registry that is called, or a function registry that is read, is the new code `registry_form` (`RegistryError`). A registry of the catalogue with no entry gives an empty list.
+15. **Test 7 of section 6.6** uses `crypto.randomUUID()` in the value, not `Math.random()`, so its outcome is not random (plan 15).
+16. **Departure: the members of `Registries` come from a package's own declaration file** (plan 16). `server.d.ts` has `Registries` (empty), `RegistryContext`, `RegistryFunction<I, R>` and `registries`; a Rust package adds its members to `Registries` by interface merging. The types of the test registries are not declared.
+
+*Built as:* (item 9) a fault text is cut by UTF-8 bytes to 256, the path is cut and the reason stays whole, and `registryCopy` skips non-enumerable own keys, as JSON does. (item 3 and `Pool`) `PoolSettings::refusal` refuses `registry_calls == 0`, and the session refusal text names function registry entries.
