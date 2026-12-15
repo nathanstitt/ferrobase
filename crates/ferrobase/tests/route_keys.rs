@@ -52,7 +52,7 @@ impl Built {
     async fn new() -> Built {
         let app = server_code::fixture_copy("route_keys");
         let bundle = server_code::built_bundle(app.path()).await;
-        let script = ferrobase_build::build_schema_bundle(app.path(), "app").await.unwrap_or_else(|error| panic!("{error}"));
+        let script = ferrobase_build::build_schema_bundle(app.path(), "demo").await.unwrap_or_else(|error| panic!("{error}"));
         let schema_json = tokio::task::spawn_blocking(move || ferrobase_js::evaluate_pure(&script, ferrobase_js::LOAD_LIMIT))
             .await
             .unwrap()
@@ -75,7 +75,7 @@ struct Scene {
 impl Scene {
     async fn on(built: &Built, auth: TestAuth) -> Scene {
         let mut schema = Schema::from_compiled(&PackageName::core(), CORE_SCHEMA).unwrap();
-        schema.merge(Schema::from_compiled(&PackageName::parse("app").unwrap(), &built.schema_json).unwrap()).unwrap();
+        schema.merge(Schema::from_compiled(&PackageName::parse("demo").unwrap(), &built.schema_json).unwrap()).unwrap();
         let settings = PoolSettings {
             write_runtimes: 2,
             server_sessions: 1,

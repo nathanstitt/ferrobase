@@ -1082,7 +1082,7 @@ mod tests {
 
     fn typed_fields() -> BTreeMap<String, Field> {
         let field = |field_type: FieldType| Field { field_type, required: false, default: None, read: None, write: None };
-        let target = crate::names::CollectionName::parse("app/people").unwrap();
+        let target = crate::names::CollectionName::parse("demo/people").unwrap();
         [
             ("t", field(FieldType::Text)),
             ("n", field(FieldType::Int)),

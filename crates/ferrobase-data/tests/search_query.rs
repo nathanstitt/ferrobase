@@ -46,17 +46,17 @@ fn ruled_schema() -> Schema {
         }} }}"#
     );
     let mut schema = Schema::from_compiled(&PackageName::core(), &core).expect("core schema");
-    schema.merge(Schema::from_compiled(&PackageName::parse("app").expect("package"), &app).expect("app schema")).expect("merge");
+    schema.merge(Schema::from_compiled(&PackageName::parse("demo").expect("package"), &app).expect("app schema")).expect("merge");
     schema.validate().expect("valid");
     schema
 }
 
 fn notes() -> CollectionName {
-    CollectionName::parse("app/notes").expect("notes")
+    CollectionName::parse("demo/notes").expect("notes")
 }
 
 fn projects() -> CollectionName {
-    CollectionName::parse("app/projects").expect("projects")
+    CollectionName::parse("demo/projects").expect("projects")
 }
 
 fn user(name: &str) -> User {
@@ -109,7 +109,7 @@ fn insert(db: &Database, notes: &[Note<'_>]) {
         }
         {
             let mut statement = tx.prepare(
-                r#"INSERT INTO "app_notes" ("id", "title", "body", "state", "owner", "private") VALUES (?1, ?2, ?3, ?4, ?5, ?6)"#,
+                r#"INSERT INTO "demo_notes" ("id", "title", "body", "state", "owner", "private") VALUES (?1, ?2, ?3, ?4, ?5, ?6)"#,
             )?;
             for (id, title, body, state, owner, private) in rows {
                 statement.execute(rusqlite::params![id, title, body, state, owner, private])?;
@@ -420,11 +420,11 @@ fn an_explicit_null_and_an_unknown_key_of_a_request_are_refused() {
 fn a_collection_with_no_search_is_refused() {
     let (_dir, db) = ruled_db(&[]);
     let error = checked_in(&db, &projects(), json!({ "text": "fox" })).expect_err("no index");
-    assert_eq!(error, SearchError::NoIndex { collection: "app/projects".into() });
+    assert_eq!(error, SearchError::NoIndex { collection: "demo/projects".into() });
     // `Database::search` refuses it too, with a search that was checked for another collection.
     let fox = checked(&db, json!({ "text": "fox" }));
     let answer = db.search(&alice(), &projects(), None, &fox, &id_desc(), 10, MAX_SEARCH_OPS);
-    assert_eq!(answer, Err(QueryError::InvalidSearch(SearchError::NoIndex { collection: "app/projects".into() })));
+    assert_eq!(answer, Err(QueryError::InvalidSearch(SearchError::NoIndex { collection: "demo/projects".into() })));
     assert_eq!(answer.expect_err("refused").code(), "invalid_search");
 }
 
@@ -452,7 +452,7 @@ fn debug_of_a_request_holds_no_text() {
 fn a_short_trigram_term_is_ignored_and_named() {
     let (_dir, db) = search_db(notes_schema(Analyzer::Trigram), Options::default());
     let id = test_id("n1");
-    db.with_writer(move |conn| conn.execute(r#"INSERT INTO "app_notes" ("id", "title") VALUES (?1, 'the fox jumps')"#, [id]))
+    db.with_writer(move |conn| conn.execute(r#"INSERT INTO "demo_notes" ("id", "title") VALUES (?1, 'the fox jumps')"#, [id]))
         .expect("writer")
         .expect("insert");
     let run = |text: &str| {
@@ -537,7 +537,7 @@ fn budget_db() -> (tempfile::TempDir, Database) {
         .map(|(i, id)| note(id, if i < 4000 { "many words" } else { "few words" }, Some("text"), "alice", false))
         .collect();
     let (dir, db) = ruled_db(&rows);
-    assert!(integrity(&db, "app_notes"));
+    assert!(integrity(&db, "demo_notes"));
     (dir, db)
 }
 
@@ -594,7 +594,7 @@ fn analyzer_db(analyzer: Analyzer, titles: &[&str]) -> (tempfile::TempDir, Datab
         titles.iter().enumerate().map(|(i, title)| (test_id(&format!("t{i}")), (*title).to_owned())).collect();
     db.with_writer(move |conn| -> rusqlite::Result<()> {
         for (id, title) in rows {
-            conn.execute(r#"INSERT INTO "app_notes" ("id", "title") VALUES (?1, ?2)"#, [id, title])?;
+            conn.execute(r#"INSERT INTO "demo_notes" ("id", "title") VALUES (?1, ?2)"#, [id, title])?;
         }
         Ok(())
     })
@@ -643,7 +643,7 @@ fn trigram_finds_substrings_and_ignores_short_terms() {
     assert_eq!(found(&db, "\"ox ju\"", false), ["t1"]);
     // No `*` with trigram: a prefix search is the same search.
     let index = db.schema().collections[&notes()].search.clone().expect("index");
-    let prefixed = engine().condition("app_notes", &index, &read_text("fox jum", true).expect("text"), Scope::All);
+    let prefixed = engine().condition("demo_notes", &index, &read_text("fox jum", true).expect("text"), Scope::All);
     let [Scalar::Text(text)] = prefixed.params.as_slice() else { panic!("{prefixed:?}") };
     assert!(!text.contains('*'), "{text}");
     assert_eq!(found(&db, "fox jum", true), found(&db, "fox jum", false));
@@ -726,7 +726,7 @@ fn a_collection_with_no_search_is_refused_by_the_window_forms() {
     let (_dir, db) = ruled_db(&[]);
     let fox = checked(&db, json!({ "text": "fox" }));
     let window = window_of(id_desc(), WindowEnd::Open);
-    let refused = || Err(QueryError::InvalidSearch(SearchError::NoIndex { collection: "app/projects".into() }));
+    let refused = || Err(QueryError::InvalidSearch(SearchError::NoIndex { collection: "demo/projects".into() }));
     assert_eq!(db.search_window(&alice(), &projects(), None, &fox, &window, MAX_SEARCH_OPS).map(|s| s.rows), refused());
     let asked = row_ids(&["a1"]);
     assert_eq!(db.search_window_ids(&alice(), &projects(), None, &fox, &window, &asked, MAX_SEARCH_OPS).map(|s| s.rows), refused());

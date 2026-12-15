@@ -37,11 +37,11 @@ const SCHEMA: &str = r#"{
 }"#;
 
 fn schema() -> Schema {
-    Schema::from_compiled(&PackageName::parse("app").unwrap(), SCHEMA).unwrap()
+    Schema::from_compiled(&PackageName::parse("demo").unwrap(), SCHEMA).unwrap()
 }
 
 fn people() -> CollectionName {
-    CollectionName::parse("app/people").unwrap()
+    CollectionName::parse("demo/people").unwrap()
 }
 
 fn user(id: &str, role: &str) -> User {
@@ -209,7 +209,7 @@ fn a_filter_on_a_statically_hidden_field_is_invalid_expression_and_names_the_fie
 fn the_read_rule_of_the_row_sees_the_real_value_of_a_hidden_field() {
     let dir = tempfile::tempdir().unwrap();
     let db = open(dir.path());
-    let pay = CollectionName::parse("app/pay").unwrap();
+    let pay = CollectionName::parse("demo/pay").unwrap();
     let insert = |id: &str, amount: i64| Op::Insert {
         collection: pay.clone(),
         row: [("id".to_string(), Value::Text(id.into())), ("amount".to_string(), Value::Int(amount))].into(),

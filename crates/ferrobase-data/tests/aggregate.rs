@@ -77,11 +77,11 @@ const SCHEMA: &str = r#"{
 }"#;
 
 fn schema() -> Schema {
-    Schema::from_compiled(&PackageName::parse("app").unwrap(), SCHEMA).unwrap()
+    Schema::from_compiled(&PackageName::parse("demo").unwrap(), SCHEMA).unwrap()
 }
 
 fn name(short: &str) -> CollectionName {
-    CollectionName::parse(&format!("app/{short}")).unwrap()
+    CollectionName::parse(&format!("demo/{short}")).unwrap()
 }
 
 fn things() -> CollectionName {
@@ -103,7 +103,7 @@ fn open(dir: &Path) -> Database {
     db.with_writer(move |conn| {
         conn.execute_batch(&ddl).unwrap();
         for parent in ["p1", "p2"] {
-            conn.execute("INSERT INTO app_parents (id) VALUES (?1)", [test_id(parent)]).unwrap();
+            conn.execute("INSERT INTO demo_parents (id) VALUES (?1)", [test_id(parent)]).unwrap();
         }
     })
     .unwrap();
@@ -124,7 +124,7 @@ fn insert(db: &Database, rows: Vec<(&str, Vec<(&str, Scalar)>)>) {
             cells.push(("id".into(), Scalar::Text(test_id(&id))));
             let columns: Vec<String> = cells.iter().map(|(column, _)| format!("\"{column}\"")).collect();
             let marks = vec!["?"; cells.len()].join(", ");
-            let sql = format!("INSERT INTO app_things ({}) VALUES ({marks})", columns.join(", "));
+            let sql = format!("INSERT INTO demo_things ({}) VALUES ({marks})", columns.join(", "));
             tx.execute(&sql, rusqlite::params_from_iter(cells.iter().map(|(_, value)| value))).unwrap();
         }
         tx.commit().unwrap();

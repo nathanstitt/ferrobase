@@ -1014,7 +1014,7 @@ fn open_database_with(
     // impersonation, spec 21): `app/notes` with a text `title` and rules that allow each user. A patch can give the
     // schema of the package `app` instead.
     let app_schema = patch.app_schema.as_deref().unwrap_or(APP_SCHEMA);
-    let app = Schema::from_compiled(&PackageName::parse("app").expect("a package name"), app_schema).expect("the app schema");
+    let app = Schema::from_compiled(&PackageName::parse("demo").expect("a package name"), app_schema).expect("the app schema");
     schema.merge(app).expect("the schemas merge");
     schema.validate().expect("a valid core schema");
     let (forward, on_commit) = match server {

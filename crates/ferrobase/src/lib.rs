@@ -78,6 +78,7 @@ use ferrobase_sync::{
     server::Hub,
     time::Timer,
 };
+pub use http::CORE_API_SEGMENTS;
 pub use schema::load_schema;
 pub use server_code_settings::{
     FilledFrom, LogFormat, MAX_AFTER_HOOK_BACKLOG, MAX_AFTER_HOOK_CONCURRENCY, MAX_FETCH_CALLS, MAX_FETCH_CONNECTIONS, MAX_IDLE_RUNTIMES,

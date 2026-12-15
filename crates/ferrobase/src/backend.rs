@@ -1269,7 +1269,7 @@ mod tests {
         let open = || {
             let dir = tempfile::tempdir().unwrap();
             let schema = ferrobase_data::Schema::from_compiled(
-                &ferrobase_data::PackageName::parse("app").unwrap(),
+                &ferrobase_data::PackageName::parse("demo").unwrap(),
                 r#"{"formatVersion":6,"collections":{}}"#,
             )
             .unwrap();

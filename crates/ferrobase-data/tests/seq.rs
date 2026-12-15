@@ -47,11 +47,11 @@ fn schema_json() -> String {
 }
 
 fn schema() -> Schema {
-    Schema::from_compiled(&PackageName::parse("app").unwrap(), &schema_json()).unwrap()
+    Schema::from_compiled(&PackageName::parse("demo").unwrap(), &schema_json()).unwrap()
 }
 
 fn name(collection: &str) -> CollectionName {
-    CollectionName::parse(&format!("app/{collection}")).unwrap()
+    CollectionName::parse(&format!("demo/{collection}")).unwrap()
 }
 
 fn alice() -> User {
@@ -205,7 +205,7 @@ fn meta(db: &Database, key: &'static str) -> Option<i64> {
 // The helpers below take the name of each id: the id is `test_id` of the name.
 
 fn key(collection: &str, id: &str) -> (String, String) {
-    (format!("app/{collection}"), test_id(id))
+    (format!("demo/{collection}"), test_id(id))
 }
 
 fn parent(id: &str) -> Op {
@@ -359,7 +359,7 @@ fn version_of(db: &Database, id: &str) -> Option<i64> {
 fn tombstone_version(db: &Database, id: &str) -> Option<i64> {
     let id = test_id(id);
     db.with_writer(move |conn| {
-        conn.query_row("SELECT version FROM _tombstones WHERE collection = 'app/parents' AND id = ?1", [id], |r| r.get(0))
+        conn.query_row("SELECT version FROM _tombstones WHERE collection = 'demo/parents' AND id = ?1", [id], |r| r.get(0))
             .optional()
             .unwrap()
     })
@@ -526,7 +526,7 @@ fn a_schema_field_named_seq_is_refused() {
         r#""_seq": { "type": "int", "required": false } }, "indexes": [], "rules""#,
     );
     assert!(json.contains("_seq"));
-    let refused = Schema::from_compiled(&PackageName::parse("app").unwrap(), &json).unwrap_err();
+    let refused = Schema::from_compiled(&PackageName::parse("demo").unwrap(), &json).unwrap_err();
     assert!(matches!(&refused, SchemaError::Invalid { field: Some(field), .. } if field == "_seq"), "{refused}");
 }
 
@@ -542,10 +542,10 @@ fn the_stamping_pass_covers_rows_that_raw_sql_writes_inside_a_batch() {
     db.with_writer(|conn| {
         // A trigger cannot bind values: the ids are in its text.
         conn.execute_batch(&format!(
-            "CREATE TRIGGER make_tag AFTER INSERT ON app_parents WHEN NEW.id = '{p2}' BEGIN
-                 INSERT INTO app_tags (id, title, parent) VALUES ('{raw}', 'r', NEW.id);
-                 UPDATE app_tags SET title = 'touched' WHERE id = '{t1}';
-                 DELETE FROM app_parents WHERE id = '{old}';
+            "CREATE TRIGGER make_tag AFTER INSERT ON demo_parents WHEN NEW.id = '{p2}' BEGIN
+                 INSERT INTO demo_tags (id, title, parent) VALUES ('{raw}', 'r', NEW.id);
+                 UPDATE demo_tags SET title = 'touched' WHERE id = '{t1}';
+                 DELETE FROM demo_parents WHERE id = '{old}';
              END;",
             p2 = test_id("p2"),
             raw = test_id("raw"),
@@ -739,14 +739,14 @@ fn with_writer_row_writes_get_no_seq_and_raise_the_horizon_themselves() {
     let (db, _clock, _commits) = open_clocked(dir.path(), 1_000);
     db.write(&alice(), vec![parent("p1")]).unwrap();
     assert_eq!(db.horizon().unwrap(), 0);
-    db.with_writer(|conn| conn.execute("INSERT INTO app_parents (id, title) VALUES (?1, 'd')", [test_id("dev")]).unwrap()).unwrap();
+    db.with_writer(|conn| conn.execute("INSERT INTO demo_parents (id, title) VALUES (?1, 'd')", [test_id("dev")]).unwrap()).unwrap();
     assert_eq!(seqs(&db, "parents"), BTreeMap::from([(test_id("dev"), 0), (test_id("p1"), 1)]));
     assert_eq!(db.horizon().unwrap(), 1, "the closure changed a collection row: no delta may start below it");
 }
 
 #[test]
 fn a_with_writer_closure_that_updates_or_deletes_a_collection_row_raises_the_horizon() {
-    for sql in ["UPDATE app_parents SET title = 'x' WHERE id = ?1", "DELETE FROM app_parents WHERE id = ?1"] {
+    for sql in ["UPDATE demo_parents SET title = 'x' WHERE id = ?1", "DELETE FROM demo_parents WHERE id = ?1"] {
         let dir = tempfile::tempdir().unwrap();
         let (db, _clock, _commits) = open_clocked(dir.path(), 1_000);
         db.write(&alice(), vec![parent("p1")]).unwrap();
@@ -772,9 +772,9 @@ fn a_with_writer_closure_that_reads_or_changes_only_bookkeeping_does_not_raise_t
     let dir = tempfile::tempdir().unwrap();
     let (db, _clock, _commits) = open_clocked(dir.path(), 1_000);
     db.write(&alice(), vec![parent("p1")]).unwrap();
-    db.with_writer(|conn| conn.query_row("SELECT count(*) FROM app_parents", [], |r| r.get::<_, i64>(0)).unwrap()).unwrap();
+    db.with_writer(|conn| conn.query_row("SELECT count(*) FROM demo_parents", [], |r| r.get::<_, i64>(0)).unwrap()).unwrap();
     db.with_writer(|conn| conn.execute("INSERT OR REPLACE INTO _meta (key, value) VALUES ('other', 1)", []).unwrap()).unwrap();
-    db.with_writer(|conn| conn.execute("CREATE TABLE app_extra (id TEXT PRIMARY KEY)", []).unwrap()).unwrap();
+    db.with_writer(|conn| conn.execute("CREATE TABLE demo_extra (id TEXT PRIMARY KEY)", []).unwrap()).unwrap();
     assert_eq!(db.horizon().unwrap(), 0);
 }
 
@@ -784,7 +784,7 @@ fn a_failed_with_writer_closure_that_changed_rows_still_raises_the_horizon() {
     let (db, _clock, _commits) = open_clocked(dir.path(), 1_000);
     db.write(&alice(), vec![parent("p1")]).unwrap();
     let panicked = db.with_writer(|conn| {
-        conn.execute("INSERT INTO app_parents (id, title) VALUES (?1, 'd')", [test_id("dev")]).unwrap();
+        conn.execute("INSERT INTO demo_parents (id, title) VALUES (?1, 'd')", [test_id("dev")]).unwrap();
         panic!("the closure broke");
     });
     assert!(panicked.is_err());
@@ -811,7 +811,7 @@ fn an_open_that_finds_the_marker_of_an_unfinished_closure_raises_the_horizon_to_
     // The crash, by hand: the marker is set, a row changes, and the horizon is not raised.
     let conn = ferrobase_data::connection::open(dir.path().join("data").join("data.sqlite")).unwrap();
     conn.execute_batch("INSERT OR REPLACE INTO _meta (key, value) VALUES ('dirty', 1);").unwrap();
-    conn.execute("UPDATE app_parents SET title = 'x' WHERE id = ?1", [test_id("p1")]).unwrap();
+    conn.execute("UPDATE demo_parents SET title = 'x' WHERE id = ?1", [test_id("p1")]).unwrap();
     drop(conn);
     let reopen = || Database::open(&dir.path().join("data"), schema(), Options::default()).unwrap();
     let db = reopen();
@@ -836,7 +836,7 @@ fn a_with_writer_closure_sets_the_marker_while_it_runs_and_leaves_none() {
     assert_eq!(inside, Some(1), "the marker is set before the closure runs");
     assert_eq!(dirty_marker(dir.path()), None, "a read-only closure leaves no marker");
     assert_eq!(db.horizon().unwrap(), 0, "a read-only closure does not raise the horizon");
-    db.with_writer(|conn| conn.execute("UPDATE app_parents SET title = 'x' WHERE id = ?1", [test_id("p1")]).unwrap()).unwrap();
+    db.with_writer(|conn| conn.execute("UPDATE demo_parents SET title = 'x' WHERE id = ?1", [test_id("p1")]).unwrap()).unwrap();
     assert_eq!((dirty_marker(dir.path()), db.horizon().unwrap()), (None, 1));
     assert!(db.with_writer(|_| panic!("the closure broke")).is_err());
     assert_eq!(dirty_marker(dir.path()), None, "a panicked closure leaves no marker");
@@ -853,8 +853,8 @@ fn raw_sql_that_changes_an_id_in_a_batch_gives_a_tombstone_to_the_old_id_and_the
     db.with_writer(|conn| {
         // A trigger cannot bind values: the ids are in its text.
         conn.execute_batch(&format!(
-            "CREATE TRIGGER move_tag AFTER INSERT ON app_parents WHEN NEW.id = '{p2}' BEGIN
-                 UPDATE app_tags SET id = '{moved}' WHERE id = '{t1}';
+            "CREATE TRIGGER move_tag AFTER INSERT ON demo_parents WHEN NEW.id = '{p2}' BEGIN
+                 UPDATE demo_tags SET id = '{moved}' WHERE id = '{t1}';
              END;",
             p2 = test_id("p2"),
             moved = test_id("moved"),

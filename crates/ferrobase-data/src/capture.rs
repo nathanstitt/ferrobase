@@ -491,14 +491,14 @@ mod tests {
 
     fn schema() -> Schema {
         let json = r#"{"formatVersion":6,"collections":{"items":{"fields":{"name":{"type":"text","required":false},"done":{"type":"bool","required":false}},"indexes":[],"rules":{"read":null,"create":null,"update":null,"delete":null}}}}"#;
-        Schema::from_compiled(&PackageName::parse("app").unwrap(), json).unwrap()
+        Schema::from_compiled(&PackageName::parse("demo").unwrap(), json).unwrap()
     }
 
     fn items() -> CollectionName {
-        CollectionName::parse("app/items").unwrap()
+        CollectionName::parse("demo/items").unwrap()
     }
 
-    /// The values of a row of `app_items`, in the column order `id, name, done, _version`. The id is
+    /// The values of a row of `demo_items`, in the column order `id, name, done, _version`. The id is
     /// `test_id(id)`.
     fn stored(id: &str, name: &str, done: i64, version: i64) -> Vec<Stored> {
         vec![
@@ -510,7 +510,7 @@ mod tests {
     }
 
     fn raw(old: Option<Vec<Stored>>, new: Option<Vec<Stored>>) -> RawChange {
-        RawChange { table: "app_items".into(), old, new, by_record: true }
+        RawChange { table: "demo_items".into(), old, new, by_record: true }
     }
 
     fn convert(raw: Vec<RawChange>) -> Vec<Change> {
@@ -593,31 +593,31 @@ mod tests {
     fn the_capture_ignores_the_shadow_tables_of_a_search_index() {
         let conn = crate::connection::open_in_memory().unwrap();
         conn.execute_batch(
-            r#"CREATE TABLE "app_items" ("id" TEXT NOT NULL UNIQUE, "name" TEXT, "_doc" INTEGER PRIMARY KEY);
-               CREATE TABLE "_app_items:fts_data" ("id" INTEGER PRIMARY KEY, "block" BLOB);
-               CREATE TABLE "_app_items:fts_idx" ("segid" INTEGER, "term" TEXT, "pgno" INTEGER, PRIMARY KEY ("segid", "term"));
-               CREATE TABLE "_app_items:fts_docsize" ("id" INTEGER PRIMARY KEY, "sz" BLOB);
-               CREATE TRIGGER "_app_items:fts_ai" AFTER INSERT ON "app_items" BEGIN
-                   INSERT INTO "_app_items:fts_data"("block") VALUES (new."name");
-                   INSERT INTO "_app_items:fts_idx" VALUES (new."_doc", new."name", 1);
-                   INSERT INTO "_app_items:fts_docsize" VALUES (new."_doc", NULL);
+            r#"CREATE TABLE "demo_items" ("id" TEXT NOT NULL UNIQUE, "name" TEXT, "_doc" INTEGER PRIMARY KEY);
+               CREATE TABLE "_demo_items:fts_data" ("id" INTEGER PRIMARY KEY, "block" BLOB);
+               CREATE TABLE "_demo_items:fts_idx" ("segid" INTEGER, "term" TEXT, "pgno" INTEGER, PRIMARY KEY ("segid", "term"));
+               CREATE TABLE "_demo_items:fts_docsize" ("id" INTEGER PRIMARY KEY, "sz" BLOB);
+               CREATE TRIGGER "_demo_items:fts_ai" AFTER INSERT ON "demo_items" BEGIN
+                   INSERT INTO "_demo_items:fts_data"("block") VALUES (new."name");
+                   INSERT INTO "_demo_items:fts_idx" VALUES (new."_doc", new."name", 1);
+                   INSERT INTO "_demo_items:fts_docsize" VALUES (new."_doc", NULL);
                END;
-               CREATE TRIGGER "_app_items:fts_ad" AFTER DELETE ON "app_items" BEGIN
-                   DELETE FROM "_app_items:fts_docsize" WHERE "id" = old."_doc";
+               CREATE TRIGGER "_demo_items:fts_ad" AFTER DELETE ON "demo_items" BEGIN
+                   DELETE FROM "_demo_items:fts_docsize" WHERE "id" = old."_doc";
                END;"#,
         )
         .unwrap();
         let capture = Capture::default();
         capture.install(&conn);
-        conn.execute(r#"INSERT INTO "app_items"("id", "name") VALUES (?1, 'a')"#, [crate::test_id("i1")]).unwrap();
-        conn.execute(r#"DELETE FROM "app_items""#, []).unwrap();
-        let written: i64 = conn.query_row(r#"SELECT count(*) FROM "_app_items:fts_data""#, [], |r| r.get(0)).unwrap();
+        conn.execute(r#"INSERT INTO "demo_items"("id", "name") VALUES (?1, 'a')"#, [crate::test_id("i1")]).unwrap();
+        conn.execute(r#"DELETE FROM "demo_items""#, []).unwrap();
+        let written: i64 = conn.query_row(r#"SELECT count(*) FROM "_demo_items:fts_data""#, [], |r| r.get(0)).unwrap();
         assert_eq!(written, 1, "the trigger wrote to the shadow-named tables");
         let tables: Vec<String> = capture.take().into_iter().map(|change| change.table).collect();
-        assert_eq!(tables, ["app_items", "app_items"]);
-        // With recording off, only the change of `app_items` counts as unrecorded.
+        assert_eq!(tables, ["demo_items", "demo_items"]);
+        // With recording off, only the change of `demo_items` counts as unrecorded.
         capture.set_enabled(false);
-        conn.execute(r#"INSERT INTO "app_items"("id", "name") VALUES (?1, 'b')"#, [crate::test_id("i2")]).unwrap();
+        conn.execute(r#"INSERT INTO "demo_items"("id", "name") VALUES (?1, 'b')"#, [crate::test_id("i2")]).unwrap();
         assert_eq!(capture.take_unrecorded(), 1);
     }
 

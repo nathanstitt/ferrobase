@@ -82,7 +82,7 @@ fn field_type(column: &str) -> FieldType {
         "b" => FieldType::Bool,
         "d" => FieldType::Date,
         "e" => FieldType::Enum(ENUM_VALUES.iter().map(|value| (*value).to_string()).collect()),
-        _ => FieldType::Relation { target: CollectionName::parse("app/parent").unwrap(), on_delete: OnDelete::Restrict },
+        _ => FieldType::Relation { target: CollectionName::parse("demo/parent").unwrap(), on_delete: OnDelete::Restrict },
     }
 }
 

@@ -88,12 +88,12 @@ string_id!(
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum NameError {
-    /// The package name does not match `^[a-z][a-z0-9]*$`.
-    #[error("the package name \"{0}\" must match ^[a-z][a-z0-9]*$")]
+    /// The package name does not match `^[a-z][a-z0-9]{0,31}$`.
+    #[error("the package name \"{0}\" must match ^[a-z][a-z0-9]{{0,31}}$")]
     Package(String),
-    /// `core` is the package of the core collections; an address does not name it.
-    #[error("the package name \"core\" is reserved")]
-    ReservedPackage,
+    /// A name of [`RESERVED_PACKAGE_NAMES`]: a name of the core.
+    #[error("the package name \"{0}\" is reserved: it is a name of the core")]
+    ReservedPackage(String),
     /// The collection name does not match `^[a-z][a-z0-9_]*$`.
     #[error("the collection name \"{0}\" must match ^[a-z][a-z0-9_]*$")]
     Collection(String),
@@ -110,9 +110,72 @@ pub enum NameError {
 
 const CORE: &str = "core";
 
+/// The longest package name, in bytes (spec 6.1).
+pub const MAX_PACKAGE_NAME_BYTES: usize = 32;
+
+/// The names that no package can have (spec 6.1, ruling 4 of plan 4a-1), sorted: the names of the core, the first
+/// segment of each core path below `/api/`, and the first word of each core table whose name starts with `_`. A test of
+/// the binary (`tests/reserved_names.rs`) fails when a core table or a core path has a word that is not here.
+pub const RESERVED_PACKAGE_NAMES: &[&str] = &[
+    "acme",
+    "admin",
+    "api",
+    "app",
+    "assets",
+    "auth",
+    "changes",
+    "core",
+    "credentials",
+    "cron",
+    "dev",
+    "ferrobase",
+    "file",
+    "files",
+    "health",
+    "impersonation",
+    "jobs",
+    "kv",
+    "marks",
+    "meta",
+    "metrics",
+    "migrations",
+    "oauth",
+    "ota",
+    "otp",
+    "package",
+    "packages",
+    "pending",
+    "pkg",
+    "push",
+    "recovery",
+    "route",
+    "secrets",
+    "session",
+    "sessions",
+    "settings",
+    "signing",
+    "static",
+    "sync",
+    "test",
+    "tls",
+    "tombstones",
+    "totp",
+    "writes",
+    "ws",
+];
+
+/// The first word of a core table whose name starts with `_`: the text after the `_` up to the first character that is
+/// not `[a-z0-9]`. `None` for a name that does not start with `_` or has no such word.
+#[must_use]
+pub fn first_table_word(table: &str) -> Option<&str> {
+    let rest = table.strip_prefix('_')?;
+    let end = rest.find(|c: char| !matches!(c, 'a'..='z' | '0'..='9')).unwrap_or(rest.len());
+    (end > 0).then(|| &rest[..end])
+}
+
 fn package_text_ok(text: &str) -> bool {
     let mut chars = text.chars();
-    matches!(chars.next(), Some('a'..='z')) && chars.all(|c| matches!(c, 'a'..='z' | '0'..='9'))
+    text.len() <= MAX_PACKAGE_NAME_BYTES && matches!(chars.next(), Some('a'..='z')) && chars.all(|c| matches!(c, 'a'..='z' | '0'..='9'))
 }
 
 /// True when `text` matches `^[a-z][a-z0-9_]*$`, the form of a collection name and a field name.
@@ -121,23 +184,23 @@ pub(crate) fn short_name_ok(text: &str) -> bool {
     matches!(chars.next(), Some('a'..='z')) && chars.all(|c| matches!(c, 'a'..='z' | '0'..='9' | '_'))
 }
 
-/// The name of a package: `^[a-z][a-z0-9]*$` (no underscore, so a table name maps back to one
-/// package), or the reserved package `core` of the core collections.
+/// The name of a package: `^[a-z][a-z0-9]{0,31}$` (no underscore, so a table name maps back to one
+/// package) and not reserved, or the package `core` of the core collections (only [`PackageName::core`] makes it).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PackageName(String);
 
 impl PackageName {
-    /// Parses the name of an app package.
+    /// Parses the name of a package: `^[a-z][a-z0-9]{0,31}$`, not in [`RESERVED_PACKAGE_NAMES`].
     ///
     /// # Errors
     ///
-    /// A name that does not match `^[a-z][a-z0-9]*$`, or `core`.
+    /// `NameError::Package` for a name of another form, `NameError::ReservedPackage` for a reserved name (`core` too).
     pub fn parse(text: &str) -> Result<PackageName, NameError> {
-        if text == CORE {
-            return Err(NameError::ReservedPackage);
-        }
         if !package_text_ok(text) {
             return Err(NameError::Package(text.to_string()));
+        }
+        if RESERVED_PACKAGE_NAMES.binary_search(&text).is_ok() {
+            return Err(NameError::ReservedPackage(text.to_string()));
         }
         Ok(PackageName(text.to_string()))
     }
@@ -380,7 +443,55 @@ pub fn test_id(name: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{UlidMaker, is_ulid, job_ulid, new_ulid, test_id};
+    use super::{NameError, PackageName, RESERVED_PACKAGE_NAMES, UlidMaker, first_table_word, is_ulid, job_ulid, new_ulid, test_id};
+
+    /// N1: the form `^[a-z][a-z0-9]{0,31}$`; a name of 32 bytes is the longest.
+    #[test]
+    fn the_name_rule() {
+        for good in ["a", "notes", "crm2", &"a".repeat(32)] {
+            assert_eq!(PackageName::parse(good).map(|name| name.to_string()), Ok(good.to_string()), "{good}");
+        }
+        for bad in [&"a".repeat(33), "", "2x", "no_te", "no-te", "Notes", "nötes"] {
+            assert_eq!(PackageName::parse(bad), Err(NameError::Package(bad.to_string())), "{bad:?}");
+        }
+    }
+
+    /// N2: each reserved name is refused with its own text; a twin that only looks like one parses.
+    #[test]
+    fn reserved_names_are_refused() {
+        assert!(!RESERVED_PACKAGE_NAMES.is_empty());
+        assert!(RESERVED_PACKAGE_NAMES.contains(&"core") && RESERVED_PACKAGE_NAMES.contains(&"app"));
+        for name in RESERVED_PACKAGE_NAMES {
+            assert_eq!(PackageName::parse(name), Err(NameError::ReservedPackage((*name).to_string())), "{name}");
+        }
+        for twin in ["appx", "filesx", "core2"] {
+            assert!(PackageName::parse(twin).is_ok(), "{twin}");
+        }
+    }
+
+    /// N3: the list is sorted and has no duplicate, so `binary_search` is right.
+    #[test]
+    fn the_list_is_sorted_and_unique() {
+        assert!(!RESERVED_PACKAGE_NAMES.is_empty());
+        assert!(RESERVED_PACKAGE_NAMES.windows(2).all(|pair| pair[0] < pair[1]));
+    }
+
+    /// N4: the first word of a core table.
+    #[test]
+    fn the_first_word_of_a_table() {
+        for (table, word) in [
+            ("_files", Some("files")),
+            ("_file_refs", Some("file")),
+            ("_route_codes", Some("route")),
+            ("_users:fts", Some("users")),
+            ("_x1_y", Some("x1")),
+            ("users", None),
+            ("_", None),
+            ("_A", None),
+        ] {
+            assert_eq!(first_table_word(table), word, "{table}");
+        }
+    }
 
     /// The ids of a job run keep the time part of the job id, are the same for the same label, differ for other labels
     /// and other jobs, and need a job id that is a ULID.

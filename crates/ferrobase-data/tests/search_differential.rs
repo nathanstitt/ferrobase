@@ -24,7 +24,7 @@ use serde_json::json;
 const MAX_ROWS: usize = 40;
 
 fn notes() -> CollectionName {
-    CollectionName::parse("app/notes").expect("notes")
+    CollectionName::parse("demo/notes").expect("notes")
 }
 
 fn reader() -> User {
@@ -162,15 +162,15 @@ fn one_case(db: &Database, analyzer: Analyzer, case: &Case, stats: &Stats) -> Re
     let rows = stored.clone();
     db.with_writer(move |conn| -> rusqlite::Result<()> {
         let tx = conn.transaction()?;
-        tx.execute(r#"DELETE FROM "app_notes""#, [])?;
+        tx.execute(r#"DELETE FROM "demo_notes""#, [])?;
         for (id, title, body) in rows {
-            tx.execute(r#"INSERT INTO "app_notes" ("id", "title", "body") VALUES (?1, ?2, ?3)"#, rusqlite::params![id, title, body])?;
+            tx.execute(r#"INSERT INTO "demo_notes" ("id", "title", "body") VALUES (?1, ?2, ?3)"#, rusqlite::params![id, title, body])?;
         }
         tx.commit()
     })
     .map_err(|e| format!("writer: {e}"))?
     .map_err(|e| format!("rows: {e}"))?;
-    if !integrity(db, "app_notes") {
+    if !integrity(db, "demo_notes") {
         return Err("the index differs from the rows".into());
     }
 

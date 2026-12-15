@@ -66,11 +66,11 @@ fn schema_json() -> String {
 }
 
 fn schema() -> Schema {
-    Schema::from_compiled(&PackageName::parse("app").unwrap(), &schema_json()).unwrap()
+    Schema::from_compiled(&PackageName::parse("demo").unwrap(), &schema_json()).unwrap()
 }
 
 fn name(collection: &str) -> CollectionName {
-    CollectionName::parse(&format!("app/{collection}")).unwrap()
+    CollectionName::parse(&format!("demo/{collection}")).unwrap()
 }
 
 fn items() -> CollectionName {
@@ -685,7 +685,7 @@ fn shelf_schema() -> Schema {
         }}
     }}"#
     );
-    Schema::from_compiled(&PackageName::parse("app").unwrap(), &schema).unwrap()
+    Schema::from_compiled(&PackageName::parse("demo").unwrap(), &schema).unwrap()
 }
 
 fn shelf_row(id: &str, zone: &str, kind: &str, rank: i64, note: &str) -> Op {
@@ -767,7 +767,7 @@ fn family_schema() -> Schema {
         }}
     }}"#
     );
-    Schema::from_compiled(&PackageName::parse("app").unwrap(), &schema).unwrap()
+    Schema::from_compiled(&PackageName::parse("demo").unwrap(), &schema).unwrap()
 }
 
 fn family_op(collection: &str, id: &str, fields: &[(&str, Value)]) -> Op {

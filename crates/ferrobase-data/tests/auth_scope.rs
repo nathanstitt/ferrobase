@@ -117,7 +117,7 @@ fn a_delete_of_a_user_passes_and_its_cascade_runs() {
     ]);
     db.system_write(vec![ferrobase_data::Op::Insert { collection: auth_fixture::notes(), row: note }], |_| Ok(())).unwrap();
     assert_eq!(raw(&db, "DELETE FROM users"), Ok(1));
-    assert_eq!(db.reader_read(|conn| conn.query_row("SELECT count(*) FROM app_notes", [], |r| r.get::<_, i64>(0))).unwrap(), 0);
+    assert_eq!(db.reader_read(|conn| conn.query_row("SELECT count(*) FROM demo_notes", [], |r| r.get::<_, i64>(0))).unwrap(), 0);
 }
 
 #[test]
@@ -253,7 +253,7 @@ fn a_marked_batch_writes_its_mark_in_its_transaction() {
     assert!(matches!(refused, Err(ferrobase_data::WriteError::Storage(_))), "{refused:?}");
     assert_eq!(marks(&db), expected, "no mark of a failed or refused batch");
     let count =
-        |db: &Database| db.reader_read(|conn| conn.query_row("SELECT count(*) FROM app_notes", [], |r| r.get::<_, i64>(0))).unwrap();
+        |db: &Database| db.reader_read(|conn| conn.query_row("SELECT count(*) FROM demo_notes", [], |r| r.get::<_, i64>(0))).unwrap();
     assert_eq!(count(&db), 2, "the refused batch stored nothing");
 
     let bare_dir = tempfile::tempdir().unwrap();
@@ -390,7 +390,7 @@ fn the_writes_that_an_impersonation_write_causes_carry_its_mark_and_a_system_job
         panic!("the commit of the transaction")
     };
     let raw_params = [ferrobase_data::SqlValue::Text(id("n1"))];
-    db.sql(after, "UPDATE app_notes SET title = 'raw' WHERE id = ?", &raw_params).expect("the raw statement");
+    db.sql(after, "UPDATE demo_notes SET title = 'raw' WHERE id = ?", &raw_params).expect("the raw statement");
     let raw_seq = seen.commits().last().map(|commit| commit.seq).expect("the raw commit");
     let row = |seq: u64| (i64::try_from(seq).unwrap(), "s1".to_string(), id("root"), id("alice"));
     let expected = vec![row(first.seq), row(runs[0]), row(in_tx), row(raw_seq)];
@@ -426,7 +426,7 @@ fn an_impersonation_write_needs_its_mark() {
     };
     let key = |text: &str| ferrobase_data::WriteKey::parse(text).unwrap();
     let count =
-        |db: &Database| db.reader_read(|conn| conn.query_row("SELECT count(*) FROM app_notes", [], |r| r.get::<_, i64>(0))).unwrap();
+        |db: &Database| db.reader_read(|conn| conn.query_row("SELECT count(*) FROM demo_notes", [], |r| r.get::<_, i64>(0))).unwrap();
     let refusals = [
         ("write, no mark", db.write(&acting, note("n1"))),
         ("write_keyed, no mark", db.write_keyed(&acting, &key("0123456789abcde1"), note("n2"))),

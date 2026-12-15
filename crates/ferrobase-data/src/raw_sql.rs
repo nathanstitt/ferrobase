@@ -976,7 +976,7 @@ mod tests {
 
     fn connection() -> Connection {
         let conn = crate::connection::open_in_memory().unwrap();
-        conn.execute_batch("CREATE TABLE app_notes (id TEXT PRIMARY KEY, title TEXT)").unwrap();
+        conn.execute_batch("CREATE TABLE demo_notes (id TEXT PRIMARY KEY, title TEXT)").unwrap();
         conn
     }
 
@@ -1107,9 +1107,9 @@ mod tests {
             crate::Options { durability: crate::Durability::Off, ..crate::Options::default() },
         )
         .unwrap();
-        db.with_writer(|conn| conn.execute_batch("CREATE TABLE app_notes (id TEXT PRIMARY KEY, title TEXT)")).unwrap().unwrap();
+        db.with_writer(|conn| conn.execute_batch("CREATE TABLE demo_notes (id TEXT PRIMARY KEY, title TEXT)")).unwrap().unwrap();
         let failure = db
-            .with_reader(|conn| Ok(run_raw(conn, "INSERT INTO app_notes (id, title) VALUES ('a', 'b')", &[], far(), &timer(), None)))
+            .with_reader(|conn| Ok(run_raw(conn, "INSERT INTO demo_notes (id, title) VALUES ('a', 'b')", &[], far(), &timer(), None)))
             .unwrap()
             .unwrap_err();
         assert!(matches!(&failure, RawFailure::Fatal(WriteError::Storage(text)) if text.contains("readonly")), "{failure:?}");

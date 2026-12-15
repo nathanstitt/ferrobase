@@ -64,7 +64,10 @@ pub use keys::{KeyError, KeyField};
 pub use kv::{KvAnswer, KvOp, MAX_KV_KEY_BYTES, MAX_KV_LIST, MAX_KV_LIST_BYTES, MAX_KV_TTL_MS, MAX_KV_VALUE_BYTES};
 #[cfg(any(test, feature = "test-support"))]
 pub use names::test_id;
-pub use names::{CollectionName, NameError, PackageName, RowId, UlidMaker, UserId, is_ulid, job_ulid, new_ulid};
+pub use names::{
+    CollectionName, MAX_PACKAGE_NAME_BYTES, NameError, PackageName, RESERVED_PACKAGE_NAMES, RowId, UlidMaker, UserId, first_table_word,
+    is_ulid, job_ulid, new_ulid,
+};
 pub use order::{
     Direction, Extent, MAX_LIMIT, MAX_ORDER_TERMS, Nulls, OrderError, OrderTerm, OrderedSnapshot, Window, WindowEnd, compare_rows,
     effective_filter, window_range,

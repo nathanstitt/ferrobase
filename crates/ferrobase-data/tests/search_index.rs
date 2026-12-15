@@ -20,14 +20,14 @@ use proptest::{
 };
 use search_fixture::{integrity, notes_schema, search_db};
 
-const NOTES: &str = "app_notes";
+const NOTES: &str = "demo_notes";
 
 fn notes() -> CollectionName {
-    CollectionName::parse("app/notes").expect("notes")
+    CollectionName::parse("demo/notes").expect("notes")
 }
 
 fn projects() -> CollectionName {
-    CollectionName::parse("app/projects").expect("projects")
+    CollectionName::parse("demo/projects").expect("projects")
 }
 
 fn users() -> CollectionName {
@@ -409,7 +409,7 @@ fn one_note(db: &Database, name: &str, title: &str) -> String {
 
 fn index_blocks(db: &Database) -> Vec<(i64, Vec<u8>)> {
     db.with_writer(|conn| {
-        let mut statement = conn.prepare(r#"SELECT id, block FROM "_app_notes:fts_data" ORDER BY id"#)?;
+        let mut statement = conn.prepare(r#"SELECT id, block FROM "_demo_notes:fts_data" ORDER BY id"#)?;
         statement.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()
     })
     .expect("writer")
@@ -520,7 +520,7 @@ fn index_is_intact_is_false_for_a_wrong_index_and_true_after_rebuild_index() {
         })
         .expect("the writer runs the closure")
         .expect("the statements run");
-    assert_eq!(tables, [NOTES], "app_projects and users have no index");
+    assert_eq!(tables, [NOTES], "demo_projects and users have no index");
     assert!(good, "a fresh index is intact");
     assert!(!wrong, "a title changed with no update trigger");
     drop(db);

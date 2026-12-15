@@ -16,6 +16,10 @@ use ferrobase_sync::server::{Hub, upgrade_on};
 use crate::ota::OtaService;
 use crate::static_files::Site;
 
+/// The first segment of each path below `/api/` that the core serves (spec 6.1). A new core router below `/api/` adds
+/// its segment here; `tests/reserved_names.rs` checks that each one is reserved.
+pub const CORE_API_SEGMENTS: &[&str] = &["auth", "files", "push"];
+
 /// The router: `/ws` for the sync protocol (behind `plain_http`), `api` below `/api/` (the router of [`ferrobase_auth::http::api`], before
 /// the static site; it holds the one `/api/{*rest}` route that answers 404 JSON), `routes` for `/api/app`
 /// (`routes_http`), `ota` (when the server serves updates: final review of 5c, S10) for `/ota/v1` and each path below

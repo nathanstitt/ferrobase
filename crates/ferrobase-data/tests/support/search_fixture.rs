@@ -27,8 +27,8 @@ pub fn notes_schema(analyzer: Analyzer) -> Schema {
         }} }}"#
     );
     let mut schema = Schema::from_compiled(&PackageName::core(), &core).expect("core schema");
-    let mut own = Schema::from_compiled(&PackageName::parse("app").expect("package"), &app).expect("app schema");
-    let notes = own.collections.iter_mut().find(|(name, _)| name.table() == "app_notes").expect("notes").1;
+    let mut own = Schema::from_compiled(&PackageName::parse("demo").expect("package"), &app).expect("app schema");
+    let notes = own.collections.iter_mut().find(|(name, _)| name.table() == "demo_notes").expect("notes").1;
     notes.search = Some(SearchIndex { fields: vec!["title".into(), "body".into()], analyzer, prefix_index: analyzer != Analyzer::Trigram });
     schema.merge(own).expect("merge");
     schema.validate().expect("valid");

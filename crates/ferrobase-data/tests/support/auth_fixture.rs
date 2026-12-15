@@ -62,7 +62,7 @@ const PRIVATE_DDL: &str = r#"
 
 pub fn schema() -> Schema {
     let mut schema = Schema::from_compiled(&PackageName::core(), CORE).unwrap();
-    schema.merge(Schema::from_compiled(&PackageName::parse("app").unwrap(), APP).unwrap()).unwrap();
+    schema.merge(Schema::from_compiled(&PackageName::parse("demo").unwrap(), APP).unwrap()).unwrap();
     schema
 }
 
@@ -71,7 +71,7 @@ pub fn users() -> CollectionName {
 }
 
 pub fn notes() -> CollectionName {
-    CollectionName::parse("app/notes").unwrap()
+    CollectionName::parse("demo/notes").unwrap()
 }
 
 pub fn row(fields: &[(&str, Value)]) -> Row {

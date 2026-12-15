@@ -271,11 +271,11 @@ mod tests {
 
     fn key() -> KeyField {
         let schema = Schema::from_compiled(
-            &PackageName::parse("app").unwrap(),
+            &PackageName::parse("demo").unwrap(),
             r#"{"formatVersion":6,"collections":{"items":{"fields":{"team":{"type":"text","required":false}},"indexes":[],"rules":{"read":{}}}}}"#,
         )
         .unwrap();
-        schema.key_field(&CollectionName::parse("app/items").unwrap(), "id").unwrap()
+        schema.key_field(&CollectionName::parse("demo/items").unwrap(), "id").unwrap()
     }
 
     fn ids(names: &[&str]) -> Vec<RowId> {

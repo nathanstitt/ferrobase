@@ -180,7 +180,7 @@ pub fn compiled(package: &PackageName, collections: &str) -> Schema {
 
 const NO_RULES: &str = r#""rules":{"read":null,"create":null,"update":null,"delete":null}"#;
 
-/// The core collection `users` and the collection `app/things`, whose table `app_things` has a field
+/// The core collection `users` and the collection `demo/things`, whose table `demo_things` has a field
 /// of each kind that has a constraint: json, bool, a text and an int default, a relation, an enum, a
 /// required text, a unique index and a two-field index.
 pub fn things() -> Schema {
@@ -195,7 +195,7 @@ pub fn things() -> Schema {
         "title": {"type": "text", "required": true}"#;
     let indexes = r#"{"fields": ["title"], "unique": true}, {"fields": ["owner", "state"], "unique": false}"#;
     let app = compiled(
-        &PackageName::parse("app").expect("package"),
+        &PackageName::parse("demo").expect("package"),
         &format!(r#""things":{{"fields":{{{fields}}},"indexes":[{indexes}],{NO_RULES}}}"#),
     );
     schema.merge(app).expect("merge");

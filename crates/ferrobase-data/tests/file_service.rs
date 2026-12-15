@@ -53,7 +53,7 @@ fn open_files(root: &Path, db: &Arc<Database>) -> Files {
 fn open() -> Fx {
     let dir = tempfile::tempdir().unwrap();
     let clock = TestClock::at(NOW);
-    let schema = Schema::from_compiled(&PackageName::parse("app").unwrap(), SCHEMA).unwrap();
+    let schema = Schema::from_compiled(&PackageName::parse("demo").unwrap(), SCHEMA).unwrap();
     let options = Options { clock: Arc::new(clock.clone()), durability: Durability::Off, ..Options::default() };
     let db = Arc::new(Database::open(&dir.path().join("data"), schema, options).unwrap());
     let root = dir.path().join("files");

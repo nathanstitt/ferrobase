@@ -43,11 +43,11 @@ fn schema() -> Schema {
         }}
     }}"#
     );
-    Schema::from_compiled(&PackageName::parse("app").unwrap(), &json).unwrap()
+    Schema::from_compiled(&PackageName::parse("demo").unwrap(), &json).unwrap()
 }
 
 fn name(collection: &str) -> CollectionName {
-    CollectionName::parse(&format!("app/{collection}")).unwrap()
+    CollectionName::parse(&format!("demo/{collection}")).unwrap()
 }
 
 /// The user whose id is `test_id(name)`.
@@ -219,7 +219,7 @@ fn a_decided_refusal_is_stored_and_returned_again_with_no_run() {
     let alice = user("alice");
     f.write(&alice, vec![parent("taken", "t")]).unwrap();
     let missing = Op::Update { collection: name("parents"), id: test_id("nope").into(), set: row(&[("title", text("x"))]) };
-    let unknown = Op::Delete { collection: CollectionName::parse("app/nothing").unwrap(), id: test_id("x").into() };
+    let unknown = Op::Delete { collection: CollectionName::parse("demo/nothing").unwrap(), id: test_id("x").into() };
     let cases: Vec<(&str, Vec<Op>)> = vec![
         ("rule_denied", vec![insert("locked", &[("id", text(&test_id("l1"))), ("title", text("x"))])]),
         ("invalid_row", vec![insert("parents", &[("id", text(&test_id("p9")))])]),

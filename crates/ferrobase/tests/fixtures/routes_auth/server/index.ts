@@ -10,9 +10,9 @@ routes.get('/pub', async (_request, ctx) => Response.json({ user: ctx.user ?? nu
 // The rows that the rules of `proved` and `kinds` show to the caller, through `ctx.db` and through `ctx.admin.db`.
 routes.get('/seen', async (_request, ctx) =>
     Response.json({
-        proved: (await ctx.db.find('app/proved', {})).length,
-        provedAdmin: (await ctx.admin.db.find('app/proved', {})).length,
-        kinds: (await ctx.db.find('app/kinds', {})).length,
+        proved: (await ctx.db.find('demo/proved', {})).length,
+        provedAdmin: (await ctx.admin.db.find('demo/proved', {})).length,
+        kinds: (await ctx.db.find('demo/kinds', {})).length,
     })
 )
 
@@ -26,45 +26,45 @@ routes.get('/headers', async (request) => {
 
 // A `GET` that writes through `ctx.db`: a token with only `read` must not write through it.
 routes.get('/write-get', async (_request, ctx) => {
-    await ctx.db.create('app/notes', { title: 'by get' })
+    await ctx.db.create('demo/notes', { title: 'by get' })
     return Response.json({ done: true })
 })
 
 routes.post('/write-post', async (_request, ctx) => {
-    await ctx.db.create('app/notes', { title: 'by post' })
+    await ctx.db.create('demo/notes', { title: 'by post' })
     return Response.json({ done: true })
 })
 
 // A write of `ctx.admin.db`, in the call of the caller.
 routes.post('/write-admin', async (_request, ctx) => {
-    await ctx.admin.db.create('app/notes', { title: 'by admin' })
+    await ctx.admin.db.create('demo/notes', { title: 'by admin' })
     return Response.json({ done: true })
 })
 
 // A write in a transaction of `ctx.db`: its commit carries the mark of an impersonation caller.
 routes.post('/write-tx', async (_request, ctx) => {
     await ctx.db.transaction(async (tx) => {
-        await tx.create('app/notes', { title: 'by tx' })
+        await tx.create('demo/notes', { title: 'by tx' })
     })
     return Response.json({ done: true })
 })
 
 // `can` and `authorize` of the caller, and the rows that `ctx.db` shows to the same caller: the three agree.
 routes.get('/can', async (_request, ctx) => {
-    const [kind] = await ctx.admin.db.find('app/kinds', {})
-    const [proved] = await ctx.admin.db.find('app/proved', {})
+    const [kind] = await ctx.admin.db.find('demo/kinds', {})
+    const [proved] = await ctx.admin.db.find('demo/proved', {})
     let authorized = true
     try {
-        await authorize(ctx.user, 'read', 'app/kinds', kind)
+        await authorize(ctx.user, 'read', 'demo/kinds', kind)
     } catch (error) {
         authorized = false
     }
     return Response.json({
-        can: await can(ctx.user, 'read', 'app/kinds', kind),
+        can: await can(ctx.user, 'read', 'demo/kinds', kind),
         authorized,
-        db: (await ctx.db.find('app/kinds', {})).length,
-        canProved: await can(ctx.user, 'read', 'app/proved', proved),
-        dbProved: (await ctx.db.find('app/proved', {})).length,
+        db: (await ctx.db.find('demo/kinds', {})).length,
+        canProved: await can(ctx.user, 'read', 'demo/proved', proved),
+        dbProved: (await ctx.db.find('demo/proved', {})).length,
     })
 })
 
@@ -90,7 +90,7 @@ routes.post(
                             await ctx.db.transaction(async () => {})
                         } else {
                             await reader.read()
-                            await ctx.db.create(`app/${to}`, { title: 'late' })
+                            await ctx.db.create(`demo/${to}`, { title: 'late' })
                         }
                         controller.enqueue(bytesOf('wrote'))
                     } catch (error) {

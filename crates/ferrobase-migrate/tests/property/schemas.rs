@@ -14,7 +14,7 @@ use ferrobase_data::{
 use super::pick::Picker;
 
 /// The package of the generated collections.
-pub const PACKAGE: &str = "app";
+pub const PACKAGE: &str = "demo";
 /// The short names of the collections.
 pub const COLLECTIONS: [&str; 6] = ["note", "note_tags", "a", "a_b", "ab", "tags"];
 /// The names of the fields.

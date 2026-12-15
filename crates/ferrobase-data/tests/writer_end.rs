@@ -17,7 +17,7 @@ const SCHEMA: &str = r#"{
 }"#;
 
 fn schema() -> Schema {
-    Schema::from_compiled(&PackageName::parse("app").unwrap(), SCHEMA).unwrap()
+    Schema::from_compiled(&PackageName::parse("demo").unwrap(), SCHEMA).unwrap()
 }
 
 fn open(dir: &Path) -> Database {
@@ -29,7 +29,7 @@ fn open(dir: &Path) -> Database {
 
 fn insert(id: &str) -> Vec<Op> {
     let row: Row = [("id".to_string(), Value::Text(test_id(id))), ("title".to_string(), Value::Text("t".into()))].into();
-    vec![Op::Insert { collection: ferrobase_data::CollectionName::parse("app/notes").unwrap(), row }]
+    vec![Op::Insert { collection: ferrobase_data::CollectionName::parse("demo/notes").unwrap(), row }]
 }
 
 /// Mutation: the writer thread records no end after a panic → `wait_for_writer_end` never returns (the test hangs:

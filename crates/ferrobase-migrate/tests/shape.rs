@@ -279,15 +279,15 @@ fn two_indexes_with_one_name_are_an_error() {
     let things = schema.collections.values_mut().find(|c| c.fields.contains_key("title")).expect("things");
     things.indexes.push(ferrobase_data::Index { fields: vec!["title".into()], unique: false });
     assert_eq!(
-        create_statements(&schema, "app_things"),
-        Err(DdlError::DuplicateIndex { table: "app_things".into(), name: "ix_app_things:title".into() })
+        create_statements(&schema, "demo_things"),
+        Err(DdlError::DuplicateIndex { table: "demo_things".into(), name: "ix_demo_things:title".into() })
     );
     assert!(matches!(wanted_shape(&schema), Err(ShapeError::Ddl(DdlError::DuplicateIndex { .. }))));
 }
 
 #[test]
 fn a_table_that_no_collection_has_is_an_error() {
-    assert_eq!(create_statements(&things(), "app_other"), Err(DdlError::NoTable { table: "app_other".into() }));
+    assert_eq!(create_statements(&things(), "demo_other"), Err(DdlError::NoTable { table: "demo_other".into() }));
 }
 
 #[test]
@@ -295,21 +295,21 @@ fn a_shape_splits_by_package() {
     let schema = things();
     let conn = database(&all_statements(&schema));
     conn.execute_batch(
-        "CREATE TABLE app_old (id TEXT PRIMARY KEY) STRICT;
+        "CREATE TABLE demo_old (id TEXT PRIMARY KEY) STRICT;
          CREATE TABLE misc (id TEXT PRIMARY KEY) STRICT;
          CREATE TABLE other_x (id TEXT PRIMARY KEY) STRICT;
-         CREATE TRIGGER app_trigger AFTER INSERT ON users BEGIN SELECT 1; END;
-         CREATE VIEW app_view AS SELECT 1;",
+         CREATE TRIGGER demo_trigger AFTER INSERT ON users BEGIN SELECT 1; END;
+         CREATE VIEW demo_view AS SELECT 1;",
     )
     .expect("extras");
     let shape = read_shape(&conn).expect("read");
-    let app = shape.for_package(&schema, &PackageName::parse("app").expect("package"));
-    assert_eq!(app.tables.keys().collect::<Vec<_>>(), ["app_old", "app_things"]);
-    assert_eq!(app.objects.iter().map(|o| o.name.as_str()).collect::<Vec<_>>(), ["app_view"]);
+    let app = shape.for_package(&schema, &PackageName::parse("demo").expect("package"));
+    assert_eq!(app.tables.keys().collect::<Vec<_>>(), ["demo_old", "demo_things"]);
+    assert_eq!(app.objects.iter().map(|o| o.name.as_str()).collect::<Vec<_>>(), ["demo_view"]);
     let core = shape.for_package(&schema, &PackageName::core());
     // `other` is not a package of the schema, so its table counts as core.
     assert_eq!(core.tables.keys().collect::<Vec<_>>(), ["misc", "other_x", "users"]);
-    assert_eq!(core.objects.iter().map(|o| o.name.as_str()).collect::<Vec<_>>(), ["app_trigger"]);
+    assert_eq!(core.objects.iter().map(|o| o.name.as_str()).collect::<Vec<_>>(), ["demo_trigger"]);
     let wanted = wanted_shape(&schema).expect("shape");
     assert_eq!(wanted.for_package(&schema, &PackageName::core()).tables.keys().collect::<Vec<_>>(), ["users"]);
 }
@@ -321,30 +321,30 @@ fn ledgers_and_sqlite_tables_are_not_read_and_other_objects_are_listed() {
         "CREATE TABLE _meta (key TEXT PRIMARY KEY, value INTEGER NOT NULL);
          CREATE TABLE _migrations (package TEXT NOT NULL, name TEXT NOT NULL, PRIMARY KEY (package, name));
          CREATE TABLE counters (n INTEGER PRIMARY KEY AUTOINCREMENT);
-         CREATE VIEW v AS SELECT id FROM app_things;
-         CREATE TRIGGER t AFTER INSERT ON app_things BEGIN SELECT 1; END;
-         CREATE VIRTUAL TABLE app_search USING fts5(body);",
+         CREATE VIEW v AS SELECT id FROM demo_things;
+         CREATE TRIGGER t AFTER INSERT ON demo_things BEGIN SELECT 1; END;
+         CREATE VIRTUAL TABLE demo_search USING fts5(body);",
     )
     .expect("extras");
     let shape = read_shape(&conn).expect("read");
     assert_eq!(
         shape.tables.keys().collect::<Vec<_>>(),
-        ["app_things", "counters", "users"],
+        ["counters", "demo_things", "users"],
         "no _meta, sqlite_sequence or fts shadow table"
     );
     assert_eq!(
         shape.objects,
         [
             SchemaObject { kind: ObjectKind::View, name: "v".into(), table: "v".into() },
-            SchemaObject { kind: ObjectKind::Trigger, name: "t".into(), table: "app_things".into() },
-            SchemaObject { kind: ObjectKind::VirtualTable, name: "app_search".into(), table: "app_search".into() },
+            SchemaObject { kind: ObjectKind::Trigger, name: "t".into(), table: "demo_things".into() },
+            SchemaObject { kind: ObjectKind::VirtualTable, name: "demo_search".into(), table: "demo_search".into() },
         ]
     );
 }
 
-/// The canonical SQL of `app_things` with each `(from, to)` replaced; each `from` must occur.
+/// The canonical SQL of `demo_things` with each `(from, to)` replaced; each `from` must occur.
 fn edited(edits: &[(&str, &str)]) -> String {
-    let mut sql = create_statements(&things(), "app_things").expect("ddl").join("\n");
+    let mut sql = create_statements(&things(), "demo_things").expect("ddl").join("\n");
     for (from, to) in edits {
         assert!(sql.contains(from), "the canonical DDL has no {from:?}:\n{sql}");
         sql = sql.replacen(from, to, 1);
@@ -373,7 +373,7 @@ fn a_hand_written_table_in_another_form_reads_as_the_canonical_shape() {
     // order, unnamed checks with other spacing, redundant parentheses and a `+` before a number, REFERENCES with no column,
     // INT for INTEGER, a column UNIQUE for the unique index, another index name, DEFAULT (0) and +0.
     assert_equal_to_canonical(
-        "create table app_things (
+        "create table demo_things (
             -- the key
             id text primary key not null,
             title   TEXT   NOT NULL UNIQUE,  /* a unique column, not an index */
@@ -386,28 +386,28 @@ fn a_hand_written_table_in_another_form_reads_as_the_canonical_shape() {
             _version integer not null default 1,
             _seq integer not null default 0
         ) strict;
-        create index things_by_owner on app_things(owner, state);
-        create index by_seq on app_things(_seq);",
+        create index things_by_owner on demo_things(owner, state);
+        create index by_seq on demo_things(_seq);",
     );
 }
 
 #[test]
 fn a_hand_written_table_with_table_constraints_reads_as_the_canonical_shape() {
     assert_equal_to_canonical(
-        r#"CREATE TABLE "app_things" ("id" TEXT NOT NULL, "data" TEXT, "flag" INTEGER NOT NULL DEFAULT 0, "label" TEXT NOT NULL DEFAULT 'x',
+        r#"CREATE TABLE "demo_things" ("id" TEXT NOT NULL, "data" TEXT, "flag" INTEGER NOT NULL DEFAULT 0, "label" TEXT NOT NULL DEFAULT 'x',
             "n" INTEGER NOT NULL DEFAULT 0, "owner" TEXT, "state" TEXT, "title" TEXT NOT NULL, "_version" INTEGER NOT NULL DEFAULT 1,
             "_seq" INTEGER NOT NULL DEFAULT 0, PRIMARY KEY ("id"), CHECK (flag IN (0,1)), CHECK ((n BETWEEN -9007199254740991 AND 9007199254740991)), CONSTRAINT other_name CHECK (json_valid(data)), CHECK ("state" IN ('a', 'b')),
             FOREIGN KEY (owner) REFERENCES users(id) ON DELETE RESTRICT, UNIQUE (title)) STRICT;
-           CREATE INDEX "x" ON app_things ("owner", "state"); CREATE INDEX "y" ON app_things ("_seq");"#,
+           CREATE INDEX "x" ON demo_things ("owner", "state"); CREATE INDEX "y" ON demo_things ("_seq");"#,
     );
 }
 
 #[test]
 fn columns_added_later_read_as_the_canonical_shape() {
     // ALTER TABLE ADD COLUMN appends: the column order differs from a new table's.
-    let sql = edited(&[("    \"data\" TEXT CONSTRAINT \"ck_app_things_data\" CHECK (json_valid(\"data\")),\n", "")]);
+    let sql = edited(&[("    \"data\" TEXT CONSTRAINT \"ck_demo_things_data\" CHECK (json_valid(\"data\")),\n", "")]);
     assert_equal_to_canonical(&format!(
-        "{sql}\nALTER TABLE app_things ADD COLUMN \"data\" TEXT CONSTRAINT \"ck_app_things_data\" CHECK (json_valid(\"data\"));"
+        "{sql}\nALTER TABLE demo_things ADD COLUMN \"data\" TEXT CONSTRAINT \"ck_demo_things_data\" CHECK (json_valid(\"data\"));"
     ));
 }
 
@@ -418,8 +418,8 @@ fn a_composite_foreign_key_is_a_read_error() {
         "\"_seq\" INTEGER NOT NULL DEFAULT 0,\n    FOREIGN KEY (\"owner\", \"state\") REFERENCES \"pairs\"(\"a\", \"b\")\n)",
     )]);
     let error = shape_of(&sql).expect_err("composite");
-    assert!(matches!(&error, ShapeError::CompositeForeignKey { table } if table == "app_things"), "{error:?}");
-    assert_eq!(error.to_string(), "the table app_things has a foreign key of more than one column, which Ferrobase does not support");
+    assert!(matches!(&error, ShapeError::CompositeForeignKey { table } if table == "demo_things"), "{error:?}");
+    assert_eq!(error.to_string(), "the table demo_things has a foreign key of more than one column, which Ferrobase does not support");
 }
 
 #[test]
@@ -429,7 +429,7 @@ fn a_column_with_two_foreign_keys_is_a_read_error() {
         "\"_seq\" INTEGER NOT NULL DEFAULT 0,\n    FOREIGN KEY (\"owner\") REFERENCES \"other\"(\"id\")\n)",
     )]);
     let error = shape_of(&sql).expect_err("two keys");
-    assert_eq!(error.to_string(), "the column app_things.owner has more than one foreign key, which Ferrobase does not support");
+    assert_eq!(error.to_string(), "the column demo_things.owner has more than one foreign key, which Ferrobase does not support");
 }
 
 #[test]
@@ -438,7 +438,7 @@ fn a_reference_with_no_column_to_a_table_with_no_single_key_is_a_read_error() {
     let error = shape_of(&format!("CREATE TABLE pairs (a TEXT, b TEXT, PRIMARY KEY (a, b));\n{sql}")).expect_err("unresolved");
     assert_eq!(
         error.to_string(),
-        "the column app_things.owner references pairs with no column, and pairs has no single-column primary key"
+        "the column demo_things.owner references pairs with no column, and pairs has no single-column primary key"
     );
 }
 
@@ -601,16 +601,16 @@ fn a_trigger_with_the_name_of_a_table_does_not_change_how_the_table_reads() {
     let conn = database(&create_statements(&schema, "users").expect("ddl"));
     conn.execute_batch(
         "CREATE TABLE side (id TEXT PRIMARY KEY);
-         CREATE TRIGGER app_things AFTER INSERT ON side BEGIN SELECT 1; END;",
+         CREATE TRIGGER demo_things AFTER INSERT ON side BEGIN SELECT 1; END;",
     )
     .expect("trigger");
-    for statement in create_statements(&schema, "app_things").expect("ddl") {
+    for statement in create_statements(&schema, "demo_things").expect("ddl") {
         conn.execute_batch(&statement).expect("table");
     }
     let shape = read_shape(&conn).expect("read");
     let wanted = wanted_shape(&schema).expect("shape");
-    assert_eq!(shape.tables["app_things"], wanted.tables["app_things"]);
-    assert!(shape.objects.iter().any(|o| o.name == "app_things" && o.table == "side"), "{:?}", shape.objects);
+    assert_eq!(shape.tables["demo_things"], wanted.tables["demo_things"]);
+    assert!(shape.objects.iter().any(|o| o.name == "demo_things" && o.table == "side"), "{:?}", shape.objects);
 }
 
 #[test]

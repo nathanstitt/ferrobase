@@ -19,7 +19,7 @@ fn compiled6(field: &str) -> String {
 }
 
 fn parse(field: &str) -> Result<Schema, String> {
-    Schema::from_compiled(&PackageName::parse("app").unwrap(), &compiled6(field)).map_err(|error| error.to_string())
+    Schema::from_compiled(&PackageName::parse("demo").unwrap(), &compiled6(field)).map_err(|error| error.to_string())
 }
 
 const NONE: &str = r#""public": false, "maxBytes": null, "types": [], "thumbs": []"#;
@@ -79,7 +79,7 @@ fn f2_each_option_is_checked() {
 fn f4_the_format_is_6() {
     assert_eq!(ferrobase_data::schema::FORMAT_VERSION, 6);
     let old = compiled(&format!(r#"{{"type": "file", "required": false, {NONE}}}"#));
-    let error = Schema::from_compiled(&PackageName::parse("app").unwrap(), &old).err().unwrap().to_string();
+    let error = Schema::from_compiled(&PackageName::parse("demo").unwrap(), &old).err().unwrap().to_string();
     assert!(error.contains("formatVersion 5") && error.contains("reads formatVersion 6"), "{error}");
 }
 

@@ -22,7 +22,7 @@ const SCHEMA: &str = r#"{
 const NOW: i64 = 1_796_860_800_000;
 
 fn schema() -> Schema {
-    Schema::from_compiled(&PackageName::parse("app").unwrap(), SCHEMA).unwrap()
+    Schema::from_compiled(&PackageName::parse("demo").unwrap(), SCHEMA).unwrap()
 }
 
 struct Fx {
@@ -152,7 +152,7 @@ fn raw_sql_cannot_read_or_write_cron() {
         "DROP TABLE _cron",
         "ALTER TABLE _cron RENAME TO cron_stolen",
         "CREATE TABLE cron_copy AS SELECT * FROM _cron",
-        "CREATE TEMP TRIGGER cron_spy AFTER INSERT ON app_notes BEGIN DELETE FROM _cron; END",
+        "CREATE TEMP TRIGGER cron_spy AFTER INSERT ON demo_notes BEGIN DELETE FROM _cron; END",
         "PRAGMA table_info(_cron)",
         "SELECT * FROM pragma_table_info('_cron')",
     ];

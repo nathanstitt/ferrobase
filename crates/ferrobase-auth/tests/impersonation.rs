@@ -292,7 +292,7 @@ fn marks(auth: &TestAuth) -> Vec<(i64, String, String, String)> {
 /// A write of a new row `note` of `app/notes` on `client`: the `writeResult`.
 async fn rename(client: &mut Client, id: &str, key: &str, note: &str) -> Value {
     let row = json!({"id": ferrobase_data::test_id(note), "title": format!("a note {key}")});
-    let op = json!({"op": "insert", "collection": "app/notes", "row": row});
+    let op = json!({"op": "insert", "collection": "demo/notes", "row": row});
     client.send(json!({"t": "write", "id": id, "key": key, "ops": [op]})).await;
     loop {
         let message = client.next().await;
@@ -352,7 +352,7 @@ async fn acting_after_actor_change(auth: &TestAuth, sql: &'static str) -> (Strin
 /// socket first).
 async fn answer_of_a_write(client: &mut Client) -> Value {
     let row = json!({"id": ferrobase_data::test_id("n2"), "title": "a note"});
-    let op = json!({"op": "insert", "collection": "app/notes", "row": row});
+    let op = json!({"op": "insert", "collection": "demo/notes", "row": row});
     client.send(json!({"t": "write", "id": "w2", "key": "0123456789abcde0", "ops": [op]})).await;
     let mut frame = client.next().await;
     while frame["t"] == "commit" {

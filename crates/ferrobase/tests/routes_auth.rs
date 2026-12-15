@@ -40,7 +40,7 @@ async fn guard<T>(what: &str, future: impl Future<Output = T>) -> T {
 
 /// The compiled schema of the package `app` of the fixture copy `app`, as JSON text.
 async fn compiled_schema(app: &std::path::Path) -> String {
-    let script = ferrobase_build::build_schema_bundle(app, "app").await.unwrap_or_else(|error| panic!("{error}"));
+    let script = ferrobase_build::build_schema_bundle(app, "demo").await.unwrap_or_else(|error| panic!("{error}"));
     tokio::task::spawn_blocking(move || ferrobase_js::evaluate_pure(&script, ferrobase_js::LOAD_LIMIT))
         .await
         .unwrap()
@@ -65,7 +65,7 @@ impl Scene {
         // Roles of the tests: `admin` is a role that a role change gives.
         let auth = TestAuth::start(SettingsPatch::default().app_schema(&schema_json).set("auth.roles", "admin,member")).await;
         let mut schema = Schema::from_compiled(&PackageName::core(), CORE_SCHEMA).unwrap();
-        schema.merge(Schema::from_compiled(&PackageName::parse("app").unwrap(), &schema_json).unwrap()).unwrap();
+        schema.merge(Schema::from_compiled(&PackageName::parse("demo").unwrap(), &schema_json).unwrap()).unwrap();
         let settings = PoolSettings {
             write_runtimes: 2,
             server_sessions: 1,
@@ -163,12 +163,12 @@ impl Scene {
         json_of(guard("a POST", self.request(reqwest::Method::POST, path, Some(token)).send()).await.unwrap()).await
     }
 
-    /// The rows of `app_notes`: (the commit number, the title).
+    /// The rows of `demo_notes`: (the commit number, the title).
     fn notes(&self) -> Vec<(i64, String)> {
         self.auth
             .database()
             .read_for_tests(|conn| {
-                conn.prepare("SELECT _seq, title FROM app_notes ORDER BY _seq")?
+                conn.prepare("SELECT _seq, title FROM demo_notes ORDER BY _seq")?
                     .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
                     .collect()
             })
@@ -244,7 +244,7 @@ fn code(body: &Value) -> &str {
 #[tokio::test]
 async fn a_signed_in_caller_reaches_a_private_route_as_itself_with_its_role_and_session() {
     let scene = Scene::start().await;
-    scene.seed("app/kinds", "kind row").await;
+    scene.seed("demo/kinds", "kind row").await;
     let (user, token) = scene.member().await;
     let (status, body) = scene.get("/me", &token).await;
     assert_eq!((status, &body), (200, &json!({ "id": user.id, "role": "member" })));
@@ -351,7 +351,7 @@ async fn a_write_of_an_impersonation_caller_has_its_mark() {
 #[tokio::test]
 async fn a_rule_on_session_mfa_sees_the_session_of_the_caller() {
     let scene = Scene::start().await;
-    scene.seed("app/proved", "proved row").await;
+    scene.seed("demo/proved", "proved row").await;
     let (_, token) = scene.member().await;
     let (status, body) = scene.get("/seen", &token).await;
     assert_eq!((status, &body["proved"], &body["provedAdmin"]), (200, &json!(0), &json!(1)), "{body}");
@@ -479,8 +479,8 @@ async fn a_bearer_over_plain_http_from_an_unlisted_peer_is_refused_insecure_tran
 #[tokio::test]
 async fn can_and_authorize_of_the_caller_see_its_session_as_ctx_db_does() {
     let scene = Scene::start().await;
-    scene.seed("app/kinds", "kind row").await;
-    scene.seed("app/proved", "proved row").await;
+    scene.seed("demo/kinds", "kind row").await;
+    scene.seed("demo/proved", "proved row").await;
     let (user, signed) = scene.member_signed().await;
     let (_, body) = scene.get("/can", &signed.access_token).await;
     assert_eq!(body, json!({ "can": true, "authorized": true, "db": 1, "canProved": false, "dbProved": 0 }), "a session of kind user");
@@ -504,7 +504,7 @@ async fn an_open_call_of_an_unchanged_caller_writes() {
     let scene = Scene::start().await;
     let (_, token) = scene.member().await;
     assert_eq!(scene.open_gate("/gated?to=notes", &token).await.go().await, "wrote");
-    assert_eq!(scene.count("app_notes"), 1);
+    assert_eq!(scene.count("demo_notes"), 1);
 }
 
 /// I3: the session ends while the call is open: the next write is refused with `session_ended`, and so is the next begin.
@@ -518,7 +518,7 @@ async fn a_write_after_the_session_ended_is_refused_session_ended() {
         assert_eq!(out.status, 204, "{out:?}");
         assert_eq!(gate.go().await, "refused:session_ended", "{to}");
     }
-    assert_eq!(scene.count("app_notes"), 0);
+    assert_eq!(scene.count("demo_notes"), 0);
 }
 
 /// I3: the user is disabled while the call is open.
@@ -531,7 +531,7 @@ async fn a_write_after_the_user_was_disabled_is_refused_session_ended() {
     scene.system_sql("UPDATE users SET disabled = 1 WHERE id = ?1", &user.id).await;
     scene.auth.user_changes_settled().await;
     assert_eq!(gate.go().await, "refused:session_ended");
-    assert_eq!(scene.count("app_notes"), 0);
+    assert_eq!(scene.count("demo_notes"), 0);
 }
 
 /// I3: the actor of an impersonation caller is no superuser any more while the call is open.
@@ -548,7 +548,7 @@ async fn a_write_after_the_actor_was_demoted_is_refused_session_ended() {
     scene.system_sql("UPDATE users SET superuser = 0 WHERE id = ?1", &actor.id).await;
     scene.auth.user_changes_settled().await;
     assert_eq!(gate.go().await, "refused:session_ended");
-    assert_eq!(scene.count("app_notes"), 0);
+    assert_eq!(scene.count("demo_notes"), 0);
 }
 
 /// I3: a write after a role change uses the new role: a member is refused by the rule of `admins`; the same call after
@@ -563,7 +563,7 @@ async fn a_write_after_a_role_change_uses_the_new_role() {
     let changed = scene.auth.control(&json!({"v": 1, "op": "user.set_role", "args": {"user": user.id, "role": "admin"}})).await;
     assert_eq!(changed["ok"], true, "{changed}");
     assert_eq!(gate.go().await, "wrote", "the role of now");
-    assert_eq!(scene.count("app_admins"), 1);
+    assert_eq!(scene.count("demo_admins"), 1);
 }
 
 /// Minor 1: `X-Forwarded-For` of a peer that is no trusted proxy is not read: it cannot move a request to another bucket.
@@ -611,7 +611,7 @@ async fn a_spent_budget_of_1c_does_not_stop_the_routes() {
 #[tokio::test]
 async fn a_session_with_a_second_factor_reads_a_row_that_a_rule_on_mfa_guards() {
     let scene = Scene::start().await;
-    scene.seed("app/proved", "proved row").await;
+    scene.seed("demo/proved", "proved row").await;
     let (_, signed) = scene.member_signed().await;
     scene.system_sql("UPDATE _sessions SET mfa_at = 1 WHERE id = ?1", &signed.session).await;
     let (_, body) = scene.get("/seen", &signed.access_token).await;

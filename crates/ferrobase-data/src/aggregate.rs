@@ -503,8 +503,8 @@ mod tests {
     }"#;
 
     fn things() -> Collection {
-        let schema = Schema::from_compiled(&PackageName::parse("app").unwrap(), SCHEMA).unwrap();
-        schema.collections[&CollectionName::parse("app/things").unwrap()].clone()
+        let schema = Schema::from_compiled(&PackageName::parse("demo").unwrap(), SCHEMA).unwrap();
+        schema.collections[&CollectionName::parse("demo/things").unwrap()].clone()
     }
 
     fn measure(function: AggregateFn, field: Option<&str>, name: &str) -> Measure {
@@ -530,9 +530,9 @@ mod tests {
         let query = AggregateQuery { group_by: vec![], measures: every_measure() };
         let checked = collection.checked_aggregate(&query).unwrap();
         assert_eq!(
-            checked.statement("\"app_things\" AS r", "(1) AND (1)"),
+            checked.statement("\"demo_things\" AS r", "(1) AND (1)"),
             "SELECT COUNT(*), COUNT(r.\"t\"), SUM(r.\"n\"), CAST(SUM(r.\"n\") AS REAL) / COUNT(r.\"n\"), AVG(r.\"r\"), \
-             MIN(r.\"t\" COLLATE BINARY), MAX(r.\"t\" COLLATE BINARY), MAX(r.\"b\") FROM \"app_things\" AS r WHERE (1) AND (1) LIMIT ?"
+             MIN(r.\"t\" COLLATE BINARY), MAX(r.\"t\" COLLATE BINARY), MAX(r.\"b\") FROM \"demo_things\" AS r WHERE (1) AND (1) LIMIT ?"
         );
     }
 
@@ -542,8 +542,8 @@ mod tests {
         let query = AggregateQuery { group_by: vec!["t".into(), "n".into()], measures: vec![measure(AggregateFn::Count, None, "rows")] };
         let checked = collection.checked_aggregate(&query).unwrap();
         assert_eq!(
-            checked.statement("\"app_things\" AS r", "(1) AND (1)"),
-            "SELECT r.\"t\", r.\"n\", COUNT(*) FROM \"app_things\" AS r WHERE (1) AND (1) \
+            checked.statement("\"demo_things\" AS r", "(1) AND (1)"),
+            "SELECT r.\"t\", r.\"n\", COUNT(*) FROM \"demo_things\" AS r WHERE (1) AND (1) \
              GROUP BY r.\"t\", r.\"n\" ORDER BY r.\"t\" COLLATE BINARY ASC NULLS FIRST, r.\"n\" ASC NULLS FIRST LIMIT ?"
         );
     }
@@ -553,14 +553,14 @@ mod tests {
         let collection = things();
         let filter: Expr = serde_json::from_str(r#"{"h": {"_eq": 5}}"#).unwrap();
         let user = crate::scalar::test_user(crate::test_id("alice"), "member");
-        let sql = collection.filter_sql("app_things", &filter, &user);
+        let sql = collection.filter_sql("demo_things", &filter, &user);
         let query = AggregateQuery { group_by: vec!["t".into()], measures: vec![measure(AggregateFn::Sum, Some("n"), "sumN")] };
         let checked = collection.checked_aggregate(&query).unwrap();
         let condition = format!("(1) AND ({})", sql.condition);
         let statement = checked.statement(&sql.source, &condition);
         // The source is the derived table with the masked column; the filter reads only that column.
         assert!(sql.source.starts_with("(SELECT m.*, (CASE WHEN "), "{}", sql.source);
-        assert!(sql.source.ends_with(" THEN m.\"h\" ELSE NULL END) AS \"__m_h\" FROM \"app_things\" AS m) AS r"), "{}", sql.source);
+        assert!(sql.source.ends_with(" THEN m.\"h\" ELSE NULL END) AS \"__m_h\" FROM \"demo_things\" AS m) AS r"), "{}", sql.source);
         assert!(sql.condition.contains("r.\"__m_h\"") && !sql.condition.contains("r.\"h\""), "{}", sql.condition);
         assert_eq!(
             statement,

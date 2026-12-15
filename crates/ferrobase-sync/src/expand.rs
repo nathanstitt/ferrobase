@@ -109,7 +109,7 @@ mod tests {
     /// to `authors`.
     fn plan(paths: &[&str]) -> ExpandPlan {
         let schema = Schema::from_compiled(
-            &PackageName::parse("app").unwrap(),
+            &PackageName::parse("demo").unwrap(),
             r#"{"formatVersion":6,"collections":{
                 "authors":{"fields":{},"indexes":[],"rules":{"read":{}}},
                 "notes":{"fields":{"author":{"type":"relation","target":"authors","onDelete":"setNull","required":false},
@@ -121,7 +121,7 @@ mod tests {
         )
         .unwrap();
         let paths: Vec<String> = paths.iter().map(ToString::to_string).collect();
-        schema.expand_plan(&CollectionName::parse("app/notes").unwrap(), &paths).unwrap()
+        schema.expand_plan(&CollectionName::parse("demo/notes").unwrap(), &paths).unwrap()
     }
 
     /// Each node of each row, as (node, ids, number of capped parents).

@@ -196,15 +196,15 @@ fn a_package_with_no_files_and_no_packages_change_nothing() {
 #[test]
 fn a_migration_runs_with_recursive_triggers_on() {
     let mut conn = open();
-    let app = PackageName::parse("app").expect("package");
+    let app = PackageName::parse("demo").expect("package");
     let probe = file(
         "0001_probe.sql",
-        r#"CREATE TABLE "app_probe" ("x" INTEGER) STRICT; INSERT INTO "app_probe" SELECT recursive_triggers FROM pragma_recursive_triggers;"#,
+        r#"CREATE TABLE "demo_probe" ("x" INTEGER) STRICT; INSERT INTO "demo_probe" SELECT recursive_triggers FROM pragma_recursive_triggers;"#,
         None,
     );
     up(&mut conn, &[package(&app, vec![probe])]).expect("up");
     let found: Vec<i64> = conn
-        .prepare(r#"SELECT "x" FROM "app_probe""#)
+        .prepare(r#"SELECT "x" FROM "demo_probe""#)
         .expect("prepare")
         .query_map([], |r| r.get(0))
         .expect("query")

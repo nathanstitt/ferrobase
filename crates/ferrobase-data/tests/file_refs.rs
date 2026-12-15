@@ -54,7 +54,7 @@ fn schema_text(public_photo: bool, with_doc: bool) -> String {
 }
 
 fn schema(public_photo: bool, with_doc: bool) -> Schema {
-    Schema::from_compiled(&PackageName::parse("app").unwrap(), &schema_text(public_photo, with_doc)).unwrap()
+    Schema::from_compiled(&PackageName::parse("demo").unwrap(), &schema_text(public_photo, with_doc)).unwrap()
 }
 
 struct Fx {
@@ -84,7 +84,7 @@ fn reopen(fx: Fx, schema: Schema) -> Fx {
 }
 
 fn name(collection: &str) -> CollectionName {
-    CollectionName::parse(&format!("app/{collection}")).unwrap()
+    CollectionName::parse(&format!("demo/{collection}")).unwrap()
 }
 
 fn text(value: &str) -> Value {
@@ -294,11 +294,11 @@ fn a5_raw_sql_clears_and_cannot_set() {
     small(db, "f1", "u1");
     small(db, "f2", "u1");
     db.write(&u1, vec![insert("notes", "n1", &[("doc", text(&test_id("f1")))]), insert("notes", "n2", &[])]).unwrap();
-    db.sql(origin(), "UPDATE app_notes SET doc = NULL WHERE id = ?", &[SqlValue::Text(test_id("n1"))]).unwrap();
+    db.sql(origin(), "UPDATE demo_notes SET doc = NULL WHERE id = ?", &[SqlValue::Text(test_id("n1"))]).unwrap();
     assert!(get(db, "f1").is_none(), "a raw clear frees the file");
     assert_eq!(trash(db), vec![hash_of("f1")]);
     let error = db
-        .sql(origin(), "UPDATE app_notes SET doc = ? WHERE id = ?", &[SqlValue::Text(test_id("f2")), SqlValue::Text(test_id("n2"))])
+        .sql(origin(), "UPDATE demo_notes SET doc = ? WHERE id = ?", &[SqlValue::Text(test_id("f2")), SqlValue::Text(test_id("n2"))])
         .expect_err("a raw set is refused");
     assert_eq!(error.code, "invalid_row");
     assert!(error.message.contains("set only by a record write"), "{}", error.message);
@@ -315,7 +315,7 @@ fn a5b_raw_sql_cannot_copy_an_attached_file_to_another_record() {
     small(db, "f1", "u1");
     db.write(&u1, vec![insert("notes", "n1", &[("doc", text(&test_id("f1")))]), insert("notes", "n2", &[])]).unwrap();
     let error = db
-        .sql(origin(), "UPDATE app_notes SET doc = ? WHERE id = ?", &[SqlValue::Text(test_id("f1")), SqlValue::Text(test_id("n2"))])
+        .sql(origin(), "UPDATE demo_notes SET doc = ? WHERE id = ?", &[SqlValue::Text(test_id("f1")), SqlValue::Text(test_id("n2"))])
         .expect_err("a copy is refused");
     assert_eq!(error.code, "invalid_row");
     assert_eq!(get(db, "f1").expect("the file").place, Some(place("notes", "n1", "doc")));
@@ -372,7 +372,7 @@ fn a7_the_sweep_of_references() {
         assert_eq!(swept(db), 0, "a true reference stays");
         // A path that the settle does not see: a closure on the writer sees no capture.
         let id = test_id("n2");
-        db.with_writer(move |conn| conn.execute("DELETE FROM app_notes WHERE id = ?1", [id])).unwrap().unwrap();
+        db.with_writer(move |conn| conn.execute("DELETE FROM demo_notes WHERE id = ?1", [id])).unwrap().unwrap();
         assert_eq!(swept(db), 1);
         assert!(get(db, "f_gone").is_none(), "the record is gone: the file is freed");
         assert!(trash(db).contains(&hash_of("f_gone")));
@@ -401,9 +401,9 @@ fn a7b_the_sweep_keeps_a_reference_of_an_unknown_collection_and_frees_a_mark() {
     let (moved, mark) = (test_id("f_moved"), test_id("f_mark"));
     let record = test_id("n1");
     db.with_writer(move |conn| {
-        conn.execute("INSERT INTO _file_refs (file, collection, record, field) VALUES (?1, 'app/gone', ?2, 'photo')", [&moved, &record])?;
+        conn.execute("INSERT INTO _file_refs (file, collection, record, field) VALUES (?1, 'demo/gone', ?2, 'photo')", [&moved, &record])?;
         conn.execute(
-            "INSERT INTO _file_refs (file, collection, record, field) VALUES (?1, 'app/notes', ?2, '!photo:' || ?1)",
+            "INSERT INTO _file_refs (file, collection, record, field) VALUES (?1, 'demo/notes', ?2, '!photo:' || ?1)",
             [&mark, &record],
         )
     })
@@ -424,7 +424,7 @@ fn b1_a_stray_value_cannot_free_a_file_that_another_record_holds() {
     db.write(&u1, vec![insert("notes", "na", &[])]).unwrap();
     // A path that no capture sees (a data step, a kind change) leaves the id in a field with no reference.
     let (stray, note) = (test_id("victim"), test_id("na"));
-    db.with_writer(move |conn| conn.execute("UPDATE app_notes SET photo = ?1 WHERE id = ?2", [stray, note])).unwrap().unwrap();
+    db.with_writer(move |conn| conn.execute("UPDATE demo_notes SET photo = ?1 WHERE id = ?2", [stray, note])).unwrap().unwrap();
     db.write(&u1, vec![set("notes", "na", &[("photo", Value::Null)])]).unwrap();
     let kept = get(db, "victim").expect("the file that nv holds is not freed");
     assert_eq!(kept.place, Some(place("notes", "nv", "doc")));
@@ -482,7 +482,8 @@ fn b6_the_mark_of_a_replaced_file_names_its_field() {
     let (session, _) = Scripted::boxed(HookTable::default(), Vec::new());
     let tx = db.transaction(origin(), session).unwrap();
     // A raw copy to another field of the same record, then a record write that replaces the file in `doc`.
-    let copy = TxRequest::Sql { text: "UPDATE app_notes SET photo = doc WHERE id = ?".into(), params: vec![SqlValue::Text(test_id("n1"))] };
+    let copy =
+        TxRequest::Sql { text: "UPDATE demo_notes SET photo = doc WHERE id = ?".into(), params: vec![SqlValue::Text(test_id("n1"))] };
     assert!(matches!(tx.request(copy), TxReply::SqlRows(_)), "the copy runs inside the transaction");
     let replace =
         TxRequest::Write { authority: Authority::User(u1.clone()), ops: vec![set("notes", "n1", &[("doc", text(&test_id("f_b")))])] };
