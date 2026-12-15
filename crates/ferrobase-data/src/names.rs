@@ -4,7 +4,7 @@
 //! their text. A `CollectionName` is an address, `<package>/<collection>` or `<collection>` for core:
 //! it parses its text and cannot hold one that does not parse. `Schema::validate` checks the rest of
 //! what goes into SQL (keywords and the names that SQLite reserves).
-use std::{borrow::Borrow, fmt, str::FromStr};
+use std::{borrow::Borrow, collections::BTreeSet, fmt, str::FromStr};
 
 use serde::{Deserialize, Serialize};
 
@@ -172,6 +172,15 @@ pub fn first_table_word(table: &str) -> Option<&str> {
     let rest = table.strip_prefix('_')?;
     let end = rest.find(|c: char| !matches!(c, 'a'..='z' | '0'..='9')).unwrap_or(rest.len());
     (end > 0).then(|| &rest[..end])
+}
+
+/// The package that owns the table `table` (spec 8.1): `p` for `p_…` and `_p_…` when `p` is in `packages`; `None` for a
+/// core table and for a table of a package that is not in `packages`.
+#[must_use]
+pub fn table_owner<'a>(table: &str, packages: &'a BTreeSet<PackageName>) -> Option<&'a PackageName> {
+    let rest = table.strip_prefix('_').unwrap_or(table);
+    let (word, _) = rest.split_once('_')?;
+    packages.iter().find(|package| package.as_str() == word)
 }
 
 fn package_text_ok(text: &str) -> bool {

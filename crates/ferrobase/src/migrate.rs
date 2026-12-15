@@ -9,19 +9,24 @@
 //! Code 2 stays clap's code for a usage error, so that an agent can tell a typo from a needed decision.
 //!
 //! `generate` and `check` touch no data directory. The current shape of a package comes from its
-//! migration files: core's embedded migrations and the package's files run through the real runner
+//! migration files: core's embedded migrations, the files of each required peer of the package (the closure, in the
+//! dependency order of the app) and the package's files run through the real runner
 //! ([`up`]) into a new in-memory database. The package's part of that shape is what its own
-//! migrations made (the tables that are new after its files, never a core table: the runner refuses a
-//! package file that changes one), and the tables of its collections. So a package whose `schema.ts` declares no collection
-//! still owns the tables that its migrations made, and its last collection can be dropped.
+//! migrations made (the tables that are new after its files, never a core table or a table of a peer: the runner
+//! refuses a package file that changes one), and the tables of its collections. So a package whose `schema.ts` declares
+//! no collection still owns the tables that its migrations made, and its last collection can be dropped.
+//!
+//! Each command loads the base set of the app one time. `status` and `down` of one package are the commands that a
+//! developer needs when the set fails its check, so they do not refuse a failing set: `status` shows the errors, and
+//! `down` loads only the manifest of its package.
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fmt::Write as _,
     path::{Path, PathBuf},
 };
 
 use anyhow::{Context, bail};
-use ferrobase_data::{PackageName, Schema, connection};
+use ferrobase_data::{PackageName, Schema, connection, table_owner};
 use ferrobase_js::PoolDataSteps;
 use ferrobase_migrate::{
     Decisions, Down, GenerateError, Migration, MigrationFile, Needed, PackageMigrations, Shape, SkipDataSteps, compare, down_with,
@@ -116,60 +121,112 @@ pub struct GenerateArgs {
 }
 
 /// The package of the app with this name. Core is refused: its migrations are embedded in the binary.
-async fn find_package(app: &Path, name: &str) -> anyhow::Result<Package> {
+fn find_package<'a>(packages: &'a [Package], app: &Path, name: &str) -> anyhow::Result<&'a Package> {
+    refuse_core(name)?;
+    packages.iter().find(|package| package.name.as_str() == name).ok_or_else(|| no_such_package(app, name))
+}
+
+fn refuse_core(name: &str) -> anyhow::Result<()> {
     if name == PackageName::core().as_str() {
         bail!(
             "the migrations of the core package are embedded in the ferrobase binary and cannot be changed with this command; name a package of the app"
         );
     }
-    let all = base_set(app, &mut BTreeSet::new()).await?;
-    all.into_iter()
-        .find(|package| package.name.as_str() == name)
-        .ok_or_else(|| anyhow::anyhow!("the app {} has no package \"{name}\": there is no directory packages/{name}", app.display()))
+    Ok(())
+}
+
+fn no_such_package(app: &Path, name: &str) -> anyhow::Error {
+    anyhow::anyhow!("the app {} has no package \"{name}\": there is no directory packages/{name}", app.display())
+}
+
+/// The package of the app with this name, from its own manifest alone: the other packages and the set check are not
+/// read, so that the way back from a failing package (`migrate down`) is never blocked by another one.
+async fn find_one_package(app: &Path, name: &str) -> anyhow::Result<Package> {
+    refuse_core(name)?;
+    let dir = app.join("packages").join(name);
+    let parsed = PackageName::parse(name).ok().filter(|_| dir.is_dir());
+    let Some(package) = parsed else {
+        return Err(no_such_package(app, name));
+    };
+    let manifest = crate::manifest::load_manifest(app, name, &mut BTreeSet::new()).await?;
+    Ok(Package { name: package, dir, manifest })
 }
 
 fn migrations_of(package: &Package) -> anyhow::Result<PackageMigrations> {
     Ok(PackageMigrations::from_dir(package.name.clone(), &package.dir.join("migrations"))?)
 }
 
-/// The database that core's migrations and one package's migration files make, in memory.
+/// The migrations of the required peers of `target`, and of their required peers, in the dependency order of
+/// `packages` (ruling 16 of plan 4a-1). A relation of `target` to a table of a peer needs that table in the database.
+fn peer_migrations(packages: &[Package], target: &Package) -> anyhow::Result<Vec<PackageMigrations>> {
+    let by_name: BTreeMap<&str, &Package> = packages.iter().map(|package| (package.name.as_str(), package)).collect();
+    let mut closure: BTreeSet<&str> = BTreeSet::new();
+    let mut waiting: Vec<&str> = target.manifest.required_peers();
+    while let Some(name) = waiting.pop() {
+        if closure.insert(name)
+            && let Some(peer) = by_name.get(name)
+        {
+            waiting.extend(peer.manifest.required_peers());
+        }
+    }
+    packages.iter().filter(|package| closure.contains(package.name.as_str())).map(migrations_of).collect()
+}
+
+/// The database that core's migrations, the migration files of the required peers of one package and the package's own
+/// files make, in memory.
 struct Current {
     conn: Connection,
     /// The shape after core's migrations alone.
     core: Shape,
+    /// The packages of the app: a table that another one of them owns is not in the part of the package.
+    owners: BTreeSet<PackageName>,
 }
 
 impl Current {
-    /// Runs core's migrations, reads the shape, then runs the package's files. The runner checks the
+    /// Runs core's migrations, reads the shape, then runs the files of the peers and of the package. The runner checks the
     /// files first: names, numbers with no gap or duplicate, and that each parses.
-    fn build(package: &PackageMigrations) -> anyhow::Result<Current> {
+    fn build(owners: BTreeSet<PackageName>, peers: &[PackageMigrations], package: &PackageMigrations) -> anyhow::Result<Current> {
         let mut conn = connection::open_in_memory().context("cannot open an in-memory database")?;
         let core = core_package::migrations();
         // The shape is what the SQL makes: a data step writes rows, not tables, so it is not run here.
         up_with(&mut conn, std::slice::from_ref(&core), &mut SkipDataSteps)?;
         let core_shape = read_shape(&conn).context("cannot read the tables of the core migrations")?;
-        up_with(&mut conn, &[core, package.clone()], &mut SkipDataSteps)?;
-        Ok(Current { conn, core: core_shape })
+        let mut current = Current { conn, core: core_shape, owners };
+        current.apply(peers, package)?;
+        Ok(current)
     }
 
-    /// Runs the files of `package` that are not applied yet.
-    fn apply(&mut self, package: &PackageMigrations) -> anyhow::Result<()> {
-        up_with(&mut self.conn, &[core_package::migrations(), package.clone()], &mut SkipDataSteps)?;
+    /// Runs the files of the peers and of `package` that are not applied yet: core, then the peers, then the package.
+    fn apply(&mut self, peers: &[PackageMigrations], package: &PackageMigrations) -> anyhow::Result<()> {
+        let mut all = vec![core_package::migrations()];
+        all.extend_from_slice(peers);
+        all.push(package.clone());
+        up_with(&mut self.conn, &all, &mut SkipDataSteps)?;
         Ok(())
     }
 
     /// The package's part of the current shape: the tables and objects that are new after the
     /// package's migrations, and the tables of the package's collections. A core table is never in
-    /// it: the runner refuses a package file that changes one.
+    /// it: the runner refuses a package file that changes one. A table of a peer is not in it either.
     fn part(&self, schema: &Schema, package: &PackageName) -> anyhow::Result<Shape> {
         let now = read_shape(&self.conn).context("cannot read the tables that the migrations make")?;
         let declared: BTreeSet<String> =
             schema.collections.keys().filter(|name| name.package() == Some(package)).map(ferrobase_data::CollectionName::table).collect();
         let is_core = |table: &String| self.core.tables.contains_key(table);
-        let tables = now.tables.into_iter().filter(|(name, _)| declared.contains(name) || !is_core(name)).collect();
-        let objects = now.objects.into_iter().filter(|object| !self.core.objects.contains(object) && !is_core(&object.table)).collect();
+        let is_peer = |table: &String| table_owner(table, &self.owners).is_some_and(|owner| owner != package);
+        let tables = now.tables.into_iter().filter(|(name, _)| declared.contains(name) || !(is_core(name) || is_peer(name))).collect();
+        let objects = now
+            .objects
+            .into_iter()
+            .filter(|object| !self.core.objects.contains(object) && !is_core(&object.table) && !is_peer(&object.table))
+            .collect();
         Ok(Shape { tables, objects })
     }
+}
+
+/// The names of the packages of the app.
+fn owners(packages: &[Package]) -> BTreeSet<PackageName> {
+    packages.iter().map(|package| package.name.clone()).collect()
 }
 
 /// The tables that the schema wants for the package.
@@ -214,10 +271,12 @@ pub async fn generate(args: &GenerateArgs) -> anyhow::Result<Outcome> {
         bail!("--name must be one or more of a-z, 0-9 and _ ([a-z0-9_]+); {:?} is not", args.name);
     }
     let decisions = args.flags.decisions()?;
-    let package = find_package(&args.app, &args.package).await?;
-    let schema = crate::load_schema(&args.app).await?;
-    let migrations = migrations_of(&package)?;
-    let mut current = Current::build(&migrations)?;
+    let packages = base_set(&args.app, &mut BTreeSet::new()).await?;
+    let package = find_package(&packages, &args.app, &args.package)?;
+    let schema = crate::schema::compiled_schemas(&args.app, &packages, &[]).await?.0;
+    let peers = peer_migrations(&packages, package)?;
+    let migrations = migrations_of(package)?;
+    let mut current = Current::build(owners(&packages), &peers, &migrations)?;
     let part = current.part(&schema, &package.name)?;
     let migration = match generate_part(&part, &schema, &package.name, &decisions) {
         Ok(None) => {
@@ -240,7 +299,7 @@ pub async fn generate(args: &GenerateArgs) -> anyhow::Result<Outcome> {
     // written: a defect of the generator must never leave a file that makes `serve` refuse to start.
     let mut with_new = migrations.clone();
     with_new.files.push(MigrationFile::new(file_name.clone(), text.as_bytes()));
-    verify(&mut current, &with_new, &schema, &package.name).with_context(|| {
+    verify(&mut current, &peers, &with_new, &schema, &package.name).with_context(|| {
         format!(
             "internal error: the migration that ferrobase generated for {path} does not make the tables that the schema wants, so it was not written. This is a bug of ferrobase: please report it with the change of the schema"
         )
@@ -289,8 +348,14 @@ fn write_new(dir: &Path, file_name: &str, text: &str) -> anyhow::Result<()> {
 
 /// Applies the new file on top of the current database and compares the package's tables with the
 /// tables that the schema wants.
-fn verify(current: &mut Current, with_new: &PackageMigrations, schema: &Schema, package: &PackageName) -> anyhow::Result<()> {
-    current.apply(with_new)?;
+fn verify(
+    current: &mut Current,
+    peers: &[PackageMigrations],
+    with_new: &PackageMigrations,
+    schema: &Schema,
+    package: &PackageName,
+) -> anyhow::Result<()> {
+    current.apply(peers, with_new)?;
     let differences = compare(&current.part(schema, package)?, &wanted_part(schema, package)?);
     if !differences.is_empty() {
         let lines: Vec<String> = differences.iter().map(ToString::to_string).collect();
@@ -389,14 +454,15 @@ fn needs_decision(args: &GenerateArgs, needed: &[Needed]) -> Outcome {
 /// A package that is not there, a schema that does not load, and migration files that the runner
 /// refuses (a bad name, a gap, a duplicate, a file that does not parse or whose SQL fails).
 pub async fn check(app: &Path, package: Option<&str>, json: bool) -> anyhow::Result<Outcome> {
-    let listed = match package {
-        Some(name) => vec![find_package(app, name).await?],
-        None => base_set(app, &mut BTreeSet::new()).await?,
+    let packages = base_set(app, &mut BTreeSet::new()).await?;
+    let listed: Vec<&Package> = match package {
+        Some(name) => vec![find_package(&packages, app, name)?],
+        None => packages.iter().collect(),
     };
-    let schema = crate::load_schema(app).await?;
+    let schema = crate::schema::compiled_schemas(app, &packages, &[]).await?.0;
     let mut differing = Vec::new();
-    for package in &listed {
-        let current = Current::build(&migrations_of(package)?)?;
+    for package in listed.iter().copied() {
+        let current = Current::build(owners(&packages), &peer_migrations(&packages, package)?, &migrations_of(package)?)?;
         let differences = compare(&current.part(&schema, &package.name)?, &wanted_part(&schema, &package.name)?);
         if !differences.is_empty() {
             differing.push((package, differences.iter().map(ToString::to_string).collect::<Vec<_>>()));
@@ -442,8 +508,11 @@ fn rfc3339(conn: &Connection, ms: i64) -> anyhow::Result<String> {
         .query_row("SELECT strftime('%Y-%m-%dT%H:%M:%S', ?1 / 1000, 'unixepoch') || printf('.%03dZ', ?1 % 1000)", [ms], |row| row.get(0))?)
 }
 
-/// Lists the applied and the pending migrations of core and each package. It opens the database
-/// read-only and takes no lock, so it runs beside a server; it never creates the database.
+/// Lists the applied and the pending migrations of core and each package, in the order that `serve` runs them: core,
+/// then the packages in dependency order (the first line is `order: core, …`, the JSON has `"order"`). When the set
+/// fails its check, the order is not known: the line is `order: unavailable`, the JSON `"order": null` with `"errors"`,
+/// and the packages are listed in name order. It opens the database read-only and takes no lock, so it runs beside a
+/// server; it never creates the database.
 ///
 /// # Errors
 ///
@@ -452,15 +521,34 @@ fn rfc3339(conn: &Connection, ms: i64) -> anyhow::Result<String> {
 pub async fn status(app: &Path, data: &Path, json: bool) -> anyhow::Result<Outcome> {
     let file = database_file(data)?;
     let mut all = vec![core_package::migrations()];
-    for package in base_set(app, &mut BTreeSet::new()).await? {
-        all.push(migrations_of(&package)?);
-    }
+    // A set that fails its check still has migrations to list: the errors are shown, and the packages are in name order.
+    let (order, errors) = match base_set(app, &mut BTreeSet::new()).await {
+        Ok(packages) => {
+            for package in &packages {
+                all.push(migrations_of(package)?);
+            }
+            let order = std::iter::once("core").chain(packages.iter().map(|package| package.name.as_str())).map(str::to_string).collect();
+            (Some::<Vec<String>>(order), Vec::new())
+        }
+        Err(error) => {
+            for entry in crate::app::packages(app).unwrap_or_default() {
+                all.push(PackageMigrations::from_dir(entry.name, &entry.dir.join("migrations"))?);
+            }
+            (None, format!("{error:#}").lines().map(str::to_string).collect())
+        }
+    };
     let conn = connection::open_with_flags(&file, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)
         .with_context(|| format!("cannot open {} to read", file.display()))?;
     let statuses = ferrobase_migrate::status(&conn, &all)?;
     let mut packages_json = Vec::new();
-    let mut text = String::new();
-    for (status, migrations) in statuses.iter().zip(sorted(&all)) {
+    let mut text = match &order {
+        Some(order) => format!("order: {}\n", order.join(", ")),
+        None => "order: unavailable\n".to_string(),
+    };
+    for error in &errors {
+        let _ = writeln!(text, "error: {error}");
+    }
+    for (status, migrations) in statuses.iter().zip(&all) {
         let _ = writeln!(text, "{}", status.package);
         let mut applied = Vec::new();
         for item in &status.applied {
@@ -494,15 +582,16 @@ pub async fn status(app: &Path, data: &Path, json: bool) -> anyhow::Result<Outco
             "dataSteps": data_steps,
         }));
     }
-    let stdout = if json { document(&json!({"status": "ok", "packages": packages_json})) } else { text };
+    let stdout = if json {
+        let mut value = json!({"status": "ok", "order": order, "packages": packages_json});
+        if !errors.is_empty() {
+            value["errors"] = json!(errors);
+        }
+        document(&value)
+    } else {
+        text
+    };
     Ok(Outcome::success(stdout))
-}
-
-/// The packages in the order of [`ferrobase_migrate::status`]: core first, then by name.
-fn sorted(all: &[PackageMigrations]) -> Vec<&PackageMigrations> {
-    let mut sorted: Vec<&PackageMigrations> = all.iter().collect();
-    sorted.sort_by(|a, b| (!a.package.is_core(), &a.package).cmp(&(!b.package.is_core(), &b.package)));
-    sorted
 }
 
 /// The pool of the data steps of `migrate down`: the server code of the app, built and loaded as `serve` loads it, with
@@ -525,7 +614,7 @@ async fn steps_pool(app: &Path) -> anyhow::Result<std::sync::Arc<ferrobase_js::P
 /// server holds, a target that is not applied, a migration with no down section, and a down step
 /// that fails (then nothing is changed).
 pub async fn down(app: &Path, data: &Path, package: &str, to: &str, json: bool) -> anyhow::Result<Outcome> {
-    let package = find_package(app, package).await?;
+    let package = find_one_package(app, package).await?;
     let file = database_file(data)?;
     let _lock = crate::lock_data_dir(data)?;
     let migrations = migrations_of(&package)?;
@@ -573,9 +662,10 @@ pub async fn down(app: &Path, data: &Path, package: &str, to: &str, json: bool) 
 /// A package that is not there or has no `schema.ts`, and a schema that does not load (the error names
 /// the file and the reason).
 pub async fn print_schema(app: &Path, package: &str, pretty: bool) -> anyhow::Result<Outcome> {
-    let package = find_package(app, package).await?;
+    let packages = base_set(app, &mut BTreeSet::new()).await?;
+    let package = find_package(&packages, app, package)?;
     // The package texts do not depend on the manager roles; only core's text has them.
-    let (_, texts) = crate::schema::compiled_schemas(app, &base_set(app, &mut BTreeSet::new()).await?, &[]).await?;
+    let (_, texts) = crate::schema::compiled_schemas(app, &packages, &[]).await?;
     let Some((_, text)) = texts.into_iter().find(|(name, _)| *name == package.name) else {
         bail!("the package {} has no packages/{}/schema.ts", package.name, package.name);
     };
@@ -638,12 +728,12 @@ mod tests {
         let schema = core_package::schema(&[]).expect("core");
         let package = PackageName::parse("notes").expect("name");
         let empty = PackageMigrations { package: package.clone(), files: Vec::new() };
-        let mut current = Current::build(&empty).expect("build");
+        let mut current = Current::build(BTreeSet::new(), &[], &empty).expect("build");
         let mut wrong = empty.clone();
         wrong
             .files
             .push(MigrationFile::new("0001_wrong.sql", "-- ferrobase migration, format 1\n-- up\nCREATE TABLE notes_x (id TEXT);\n"));
-        let error = verify(&mut current, &wrong, &schema, &package).expect_err("refused");
+        let error = verify(&mut current, &[], &wrong, &schema, &package).expect_err("refused");
         assert!(error.to_string().contains("notes_x"), "{error}");
     }
 

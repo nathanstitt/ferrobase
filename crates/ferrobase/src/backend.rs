@@ -885,7 +885,8 @@ pub(crate) async fn check_load(app: &App, bundle: Bundle) -> anyhow::Result<()> 
     tokio::task::spawn_blocking(move || drop(pool)).await.context("the check of the server code stopped")
 }
 
-/// The migrations of core and of each package of the app.
+/// The migrations of core and of each package of the app, in the dependency order of `app.packages`: the runner keeps
+/// this order, so a package runs after each of its peers.
 fn migrations_of(app: &App) -> anyhow::Result<Vec<PackageMigrations>> {
     let mut all = vec![core_package::migrations()];
     for package in &app.packages {

@@ -27,7 +27,7 @@ pub async fn load_schema(app: &Path) -> anyhow::Result<Schema> {
 
 /// As `load_schema` with `manager_roles` in the core rules, and also the compiled schema (JSON text) of core,
 /// with the roles filled in, then of each package that has a `schema.ts` (as `schema.ts` gives it), in
-/// package-name order.
+/// the dependency order of `packages` (the schema version hashes the texts in this order).
 pub(crate) async fn compiled_schemas(
     app: &Path,
     packages: &[Package],

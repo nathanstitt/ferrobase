@@ -10,13 +10,17 @@
 //! - Before anything runs, every package is checked: a bad name, a gap or a duplicate number, an
 //!   applied file that changed or is gone, a pending file that sorts before an applied one, and a file
 //!   that [`crate::parse`] refuses. Each error names the package and the file.
-//! - All pending files of one `up` run in one transaction: core first, then the packages in name order,
-//!   the files in number order. A failure rolls everything back.
+//! - All pending files of one `up` run in one transaction: core first, then the packages in the order that the caller
+//!   gives (the binary gives the dependency order), the files in number order. A failure rolls everything back.
 //! - A package cannot change a core table. The core tables are the tables that core's files make
 //!   (run alone in a scratch in-memory database). After each package file, their shape (columns,
 //!   constraints, indexes, and the triggers on them) must be what it was before the first package file
 //!   of the `up`; else the whole `up` fails and names the file and the table. This needs core's files in
 //!   the call, as `serve` and the commands always give them.
+//! - A package changes only its own tables. The owner of a table comes from its name
+//!   ([`ferrobase_data::table_owner`], over every package that the `up` is given). After each package file, the tables
+//!   of the other packages of the run, with their indexes and triggers, must be what they were before it
+//!   ([`RunError::ForeignTableChanged`]).
 //! - [`run_statements`] is the one place that runs migration SQL. It turns foreign keys off before
 //!   `BEGIN IMMEDIATE` (with foreign keys on, the `DROP TABLE` of a table rebuild deletes or nulls the
 //!   rows of the tables that reference it, and the commit succeeds), runs
@@ -434,6 +438,20 @@ pub enum RunError {
         /// The core table.
         table: String,
     },
+    /// A package's migration changed, dropped, or added an index or a trigger to a table of another package.
+    #[error(
+        "migration_foreign_table: the migration packages/{package}/migrations/{file} changes the table {table} of the package {owner}; a package changes only its own tables"
+    )]
+    ForeignTableChanged {
+        /// The package of the file.
+        package: PackageName,
+        /// The file name.
+        file: String,
+        /// The table.
+        table: String,
+        /// The package that owns the table.
+        owner: PackageName,
+    },
     /// A file step that does not fit the package of its file or the tables after the SQL of its section.
     #[error("package {package}: the migration {file} has the file step \"{step}\", which {reason}; nothing was changed")]
     FileStep {
@@ -629,11 +647,11 @@ fn parsed(package: &PackageName, file: &MigrationFile) -> Result<crate::ParsedMi
     parse(text).map_err(|source| RunError::Parse { package: package.clone(), file: file.name.clone(), source })
 }
 
-/// Core first, then the packages in name order.
+/// Core first, then the packages in the order that the caller gives: a stable partition, no sort. The order is the
+/// caller's, because only the caller knows the dependencies of the packages.
 fn ordered(packages: &[PackageMigrations]) -> Vec<&PackageMigrations> {
-    let mut ordered: Vec<&PackageMigrations> = packages.iter().collect();
-    ordered.sort_by(|a, b| (!a.package.is_core(), &a.package).cmp(&(!b.package.is_core(), &b.package)));
-    ordered
+    let (core, others): (Vec<_>, Vec<_>) = packages.iter().partition(|migrations| migrations.package.is_core());
+    core.into_iter().chain(others).collect()
 }
 
 fn now_ms() -> i64 {
@@ -716,14 +734,45 @@ fn changed_core_table(before: &CoreShape, after: &CoreShape) -> Option<String> {
     })
 }
 
+/// The tables that a package of the run does not own, with the objects on them: the tables whose `table_owner` is
+/// another package of `run`. A table that is gone is not in the map.
+type ForeignShape = (BTreeMap<String, crate::Table>, Vec<crate::SchemaObject>);
+
+fn foreign_shape(conn: &Connection, package: &PackageName, run: &BTreeSet<PackageName>) -> Result<ForeignShape, RunError> {
+    let foreign = |table: &str| ferrobase_data::table_owner(table, run).is_some_and(|owner| owner != package);
+    let shape = read_shape(conn).map_err(RunError::CoreShape)?;
+    let tables = shape.tables.into_iter().filter(|(name, _)| foreign(name)).collect();
+    let objects = shape.objects.into_iter().filter(|object| foreign(&object.table)).collect();
+    Ok((tables, objects))
+}
+
+/// The first table of another package whose part of the shape differs, with its owner. A table that appeared or went is a
+/// difference too.
+fn changed_foreign_table(before: &ForeignShape, after: &ForeignShape, run: &BTreeSet<PackageName>) -> Option<(String, PackageName)> {
+    let table = before
+        .0
+        .iter()
+        .find(|(name, table)| after.0.get(*name) != Some(*table))
+        .map(|(name, _)| name.clone())
+        .or_else(|| after.0.keys().find(|name| !before.0.contains_key(*name)).cloned())
+        .or_else(|| {
+            let added = after.1.iter().find(|object| !before.1.contains(object));
+            let removed = before.1.iter().find(|object| !after.1.contains(object));
+            added.or(removed).map(|object| object.table.clone())
+        })?;
+    let owner = ferrobase_data::table_owner(&table, run)?.clone();
+    Some((table, owner))
+}
+
 /// Runs the statements of each file and records it in (or removes it from) the ledger, in one
 /// transaction with the foreign-key procedure. With `core_tables`, a package file that changes one of
-/// them fails the transaction.
+/// them fails the transaction; so does a file that changes a table that another package of `run` owns.
 fn run_files(
     conn: &Connection,
     work: &[Work],
     record: bool,
     core_tables: &BTreeSet<String>,
+    run: &BTreeSet<PackageName>,
     steps: &mut dyn DataStep,
 ) -> Result<(), RunError> {
     let applied_at = now_ms();
@@ -736,6 +785,9 @@ fn run_files(
             if !item.package.is_core() && !core_tables.is_empty() && core_before.is_none() {
                 core_before = Some(core_shape(conn, core_tables)?);
             }
+            // With one package in the run, no table has another owner.
+            let foreign_before =
+                if !item.package.is_core() && run.len() > 1 { Some(foreign_shape(conn, &item.package, run)?) } else { None };
             // The `down` of a data step runs before the SQL down section: it reads the columns that the section drops.
             if !record {
                 item.run_step(conn, steps, Direction::Down)?;
@@ -765,6 +817,11 @@ fn run_files(
                 && let Some(table) = changed_core_table(before, &core_shape(conn, core_tables)?)
             {
                 return Err(RunError::CoreTableChanged { package: item.package.clone(), file: item.name.clone(), table });
+            }
+            if let Some(before) = &foreign_before
+                && let Some((table, owner)) = changed_foreign_table(before, &foreign_shape(conn, &item.package, run)?, run)
+            {
+                return Err(RunError::ForeignTableChanged { package: item.package.clone(), file: item.name.clone(), table, owner });
             }
             if record {
                 item.run_step(conn, steps, Direction::Up)?;
@@ -803,7 +860,7 @@ fn replace_id_after_steps(conn: &Connection, work: &[Work]) -> Result<(), RunErr
     Ok(())
 }
 
-/// Applies every pending migration of `packages`, core first, then the packages in name order, each
+/// Applies every pending migration of `packages`, core first, then the packages in the order given, each
 /// package's files in number order, in one transaction. Returns what it applied, in that order.
 ///
 /// # Errors
@@ -859,7 +916,10 @@ fn up_inner(conn: &mut Connection, packages: &[PackageMigrations], steps: Option
     };
     if !work.is_empty() {
         let core_tables = if work.iter().any(|item| !item.package.is_core()) { core_tables(packages)? } else { BTreeSet::new() };
-        run_files(conn, &work, true, &core_tables, steps)?;
+        // Every package that the caller gives, also one with nothing pending: its tables are in the database.
+        let run: BTreeSet<PackageName> =
+            packages.iter().map(|migrations| migrations.package.clone()).filter(|name| !name.is_core()).collect();
+        run_files(conn, &work, true, &core_tables, &run, steps)?;
     }
     for item in &work {
         tracing::debug!(package = %item.package, name = %item.name, "migration applied");
@@ -955,13 +1015,13 @@ fn down_inner(
         None => &mut skipped,
     };
     if !work.is_empty() {
-        run_files(conn, &work, false, &BTreeSet::new(), steps)?;
+        run_files(conn, &work, false, &BTreeSet::new(), &BTreeSet::new(), steps)?;
     }
     tracing::info!(reversed = work.len(), "migrations reversed");
     Ok(work.iter().map(Work::applied).collect())
 }
 
-/// The applied and pending migrations of each package, core first. A pure read: it creates no ledger.
+/// The applied and pending migrations of each package, core first, then in the order given. A pure read: it creates no ledger.
 ///
 /// # Errors
 ///

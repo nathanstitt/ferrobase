@@ -5,7 +5,7 @@ mod common;
 
 use std::path::Path;
 
-use common::{EXAMPLE, connect_as, example_copy, exit_output, ferrobase, start_app};
+use common::{EXAMPLE, connect_as, example_copy, exit_output, ferrobase, manifest::write_manifest, start_app};
 use ferrobase_sync::test_support::test_id;
 use serde_json::{Value, json};
 
@@ -544,6 +544,96 @@ async fn status_reads_beside_a_running_server_and_down_is_refused_while_it_runs(
     assert!(refused.stderr.contains(text(data.path())) && refused.stderr.contains("another ferrobase server"), "{}", refused.stderr);
     // The server still serves the note.
     assert_eq!(read_notes(server.port(), data.path()).await[0]["id"], test_id("n1"));
+}
+
+/// An app with `crm`, which needs `notes`. In name order `crm` comes first; in dependency order it comes last.
+fn app_with_crm() -> tempfile::TempDir {
+    let app = example_copy();
+    write_manifest(app.path(), "crm", &[("notes", "*")]);
+    app
+}
+
+/// G4: status gives the order of the run, its text first line and its JSON.
+#[test]
+fn status_shows_the_order() {
+    let app = app_with_crm();
+    let data = tempfile::tempdir().unwrap();
+    drop(start_app(app.path(), data.path()));
+    let json = migrate("status", app.path(), &["--data", text(data.path()), "--json"]);
+    json.assert_code(0);
+    let value = json.json();
+    assert_eq!(value["order"], json!(["core", "notes", "crm"]), "{value}");
+    let listed: Vec<&str> = value["packages"].as_array().unwrap().iter().map(|p| p["package"].as_str().unwrap()).collect();
+    assert_eq!(listed, ["core", "notes", "crm"]);
+    let plain = migrate("status", app.path(), &["--data", text(data.path())]);
+    plain.assert_code(0);
+    assert_eq!(plain.stdout.lines().next(), Some("order: core, notes, crm"), "{}", plain.stdout);
+}
+
+/// A set that fails its check does not stop `status`: it names each failure and still lists the migrations.
+#[test]
+fn status_shows_the_errors_of_a_set_that_fails_its_check() {
+    let app = example_copy();
+    let data = tempfile::tempdir().unwrap();
+    drop(start_app(app.path(), data.path()));
+    write_manifest(app.path(), "crm", &[("ghost", "*")]);
+    let json = migrate("status", app.path(), &["--data", text(data.path()), "--json"]);
+    json.assert_code(0);
+    let value = json.json();
+    assert_eq!(value["status"], "ok");
+    assert_eq!(value["order"], Value::Null, "{value}");
+    let errors = value["errors"].as_array().unwrap();
+    assert!(!errors.is_empty() && errors.iter().any(|e| e.as_str().unwrap().contains("ghost")), "{value}");
+    let listed: Vec<&str> = value["packages"].as_array().unwrap().iter().map(|p| p["package"].as_str().unwrap()).collect();
+    assert_eq!(listed, ["core", "crm", "notes"]);
+    let plain = migrate("status", app.path(), &["--data", text(data.path())]);
+    plain.assert_code(0);
+    assert!(plain.stdout.starts_with("order: unavailable\nerror: "), "{}", plain.stdout);
+    assert!(plain.stdout.contains("ghost"), "{}", plain.stdout);
+}
+
+/// `down` of one package needs no set check of the others, so the way back from a broken package is open. `up`
+/// (`serve`, `generate`) still refuses the set.
+#[test]
+fn down_works_when_an_unrelated_package_fails_its_set_check() {
+    let app = example_copy();
+    let data = tempfile::tempdir().unwrap();
+    drop(start_app(app.path(), data.path()));
+    write_manifest(app.path(), "crm", &[("ghost", "*")]);
+    let refused = migrate("generate", app.path(), &["--package", "notes", "--name", "x"]);
+    refused.assert_code(1);
+    assert!(refused.stderr.contains("ghost"), "{}", refused.stderr);
+    let reversed = migrate("down", app.path(), &["--data", text(data.path()), "--package", "notes", "--to", "0004_search", "--json"]);
+    reversed.assert_code(0);
+    assert_eq!(reversed.json(), json!({"status": "reversed", "package": "notes", "reversed": ["0005_author_note_count.sql"]}));
+}
+
+/// G5: a relation to the collection of a required peer makes a table that references the peer's table, and the
+/// peer's table is not part of the package.
+#[test]
+fn generate_with_a_peer() {
+    let app = app_with_crm();
+    std::fs::write(
+        app.path().join("packages/crm/schema.ts"),
+        "import { and, collection, defineSchema, relation, text } from '@ferrobase/client/schema'\n\
+         \n\
+         export default defineSchema({\n\
+         \x20   deals: collection({\n\
+         \x20       fields: { title: text({ required: true }), note: relation('notes/notes') },\n\
+         \x20       rules: { read: () => and(), create: () => and(), update: () => and(), delete: () => and() },\n\
+         \x20   }),\n\
+         })\n",
+    )
+    .unwrap();
+    let written = migrate("generate", app.path(), &["--package", "crm", "--name", "init", "--dry-run"]);
+    written.assert_code(0);
+    assert!(written.stdout.contains(r#"CREATE TABLE "crm_deals""#), "{}", written.stdout);
+    assert!(written.stdout.contains(r#"REFERENCES "notes_notes""#), "{}", written.stdout);
+    assert!(!written.stdout.contains(r#"DROP TABLE "notes_notes""#), "{}", written.stdout);
+    // The file that was written passes `check`, with the peer's table out of the part of `crm`.
+    let real = migrate("generate", app.path(), &["--package", "crm", "--name", "init"]);
+    real.assert_code(0);
+    migrate("check", app.path(), &["--package", "crm"]).assert_code(0);
 }
 
 /// The connection of `migrate down` has `recursive_triggers` on (spec section 6.2): a trigger that the test adds
