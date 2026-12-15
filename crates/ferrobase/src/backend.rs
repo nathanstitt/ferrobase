@@ -925,15 +925,18 @@ pub(crate) async fn build_server(app: &App, read: &mut BTreeSet<PathBuf>) -> any
     Ok(bundle)
 }
 
-/// The packages of the base set that have server code: a `server` in the manifest, or a data step. In the order of
-/// `app.packages` (the dependency order, the load order of the pool).
-fn server_packages(app: &App) -> impl Iterator<Item = &crate::app::Package> {
-    app.packages.iter().filter(|package| package.manifest.server.is_some() || ferrobase_build::has_data_steps(&package.dir))
+/// The packages of the base set that have server code, with how that code starts (`ferrobase_build::server_entry`, the one
+/// rule of each server build). In the order of `app.packages` (the dependency order, the load order of the pool).
+fn server_packages(app: &App) -> impl Iterator<Item = (&crate::app::Package, ferrobase_build::ServerEntry)> {
+    app.packages
+        .iter()
+        .filter_map(|package| ferrobase_build::server_entry(&package.dir, package.manifest.server.as_deref()).map(|entry| (package, entry)))
 }
 
-/// The names of the packages with server code, in load order. A prebuilt build must have these packages in this order.
-pub(crate) fn server_package_names(app: &App) -> Vec<String> {
-    server_packages(app).map(|package| package.name.to_string()).collect()
+/// The name and the version of each package with server code, in load order. A prebuilt build must have these packages, with
+/// these versions, in this order.
+pub(crate) fn server_package_versions(app: &App) -> Vec<(String, String)> {
+    server_packages(app).map(|(package, _)| (package.name.to_string(), package.manifest.version.clone())).collect()
 }
 
 /// One build of the server code of `app`: an entry module for each package with server code, with the entry file that its
@@ -944,11 +947,14 @@ pub(crate) async fn build_server_bundle(
     fields: Option<&str>,
     app_argument: &str,
 ) -> (Result<ferrobase_build::ServerBundle, ferrobase_build::BuildError>, Vec<PathBuf>) {
-    let inputs: Vec<ferrobase_build::ServerPackageInput<'_>> = server_packages(app)
-        .map(|package| ferrobase_build::ServerPackageInput {
+    let found: Vec<_> = server_packages(app).collect();
+    let inputs: Vec<ferrobase_build::ServerPackageInput<'_>> = found
+        .iter()
+        .map(|(package, entry)| ferrobase_build::ServerPackageInput {
             name: package.name.as_str(),
             dir: &package.dir,
-            entry: package.manifest.server.as_deref(),
+            entry: entry.file(),
+            version: package.manifest.version.as_str(),
             fields_module: fields,
         })
         .collect();
@@ -976,9 +982,10 @@ pub(crate) fn bundle_of(app: &App, server: &ferrobase_build::ServerBundle, build
         .map(|module| ferrobase_js::BundleModule { name: module.file.clone(), code: module.code.clone(), map: Some(module.map.clone()) })
         .collect();
     let mut packages = Vec::new();
-    for (name, entry) in &server.packages {
+    for built in &server.packages {
+        let name = &built.name;
         let package = ferrobase_data::PackageName::parse(name).with_context(|| format!("\"{name}\" is not a package name"))?;
-        packages.push(ferrobase_js::BundlePackage { package, entry: entry.clone() });
+        packages.push(ferrobase_js::BundlePackage { package, entry: built.entry.clone() });
     }
     Ok(Bundle { modules, packages, access: access_of(app)?, build_id: build_id.to_string() })
 }

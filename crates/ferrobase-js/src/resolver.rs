@@ -5,7 +5,7 @@
 //!
 //! - `ferrobase:runtime` from an instance module `ferrobase:server/<p>`;
 //! - `ferrobase:server`, and `ferrobase:server/<p>` of its own name, from the entry module of `p` (both give
-//!   `ferrobase:server/<p>`);
+//!   `ferrobase:server/<p>`), and the same from a chunk `server/<p>_<hash>.js` (a lazy `import()` of files of `p`);
 //! - `./<file>` from a module of the bundle, when `server/<file>` is a chunk of the bundle.
 //!
 //! Each other import fails with a message that starts `import_refused:`. So no module of one package reaches the instance
@@ -55,13 +55,25 @@ impl ImportTable {
         let allowed = if name == RUNTIME_MODULE {
             self.instances.contains(base).then(|| name.to_string())
         } else if name == "ferrobase:server" {
-            self.entries.get(base).map(instance_of)
+            self.package_of(base).map(|package| instance_of(&package))
         } else if name.starts_with(INSTANCE_PREFIX) {
-            self.entries.get(base).map(instance_of).filter(|own| own == name)
+            self.package_of(base).map(|package| instance_of(&package)).filter(|own| own == name)
         } else {
             self.chunk_of(base, name)
         };
         allowed.ok_or_else(|| format!("{REFUSED} the module {} cannot import {}", shown(base), shown(name)))
+    }
+
+    /// The package whose instance the module `base` may import: the package of an entry module, or the package that a
+    /// chunk of the bundle is named for (`server/<package>_<hash>.js`, a chunk that holds files of that package only; the
+    /// build names it so, and no other chunk has a `_` after a package name).
+    fn package_of(&self, base: &str) -> Option<PackageName> {
+        if let Some(package) = self.entries.get(base) {
+            return Some(package.clone());
+        }
+        let file = base.strip_prefix(MODULE_DIRECTORY)?;
+        let (name, _) = file.split_once('_')?;
+        self.chunks.contains_key(base).then(|| self.entries.values().find(|package| package.as_str() == name).cloned()).flatten()
     }
 
     /// `server/<file>` for the import `./<file>` of a module of the bundle, when it is a chunk.
@@ -167,7 +179,15 @@ mod tests {
         let module = |name: &str| BundleModule { name: name.to_string(), code: String::new(), map: None };
         let entry = |package: &str| BundlePackage { package: name(package), entry: format!("server/{package}.js") };
         ImportTable::of(&Bundle {
-            modules: vec![module("server/notes.js"), module("server/crm.js"), module("server/chunk-a.js"), module("server/chunk-b.js")],
+            modules: vec![
+                module("server/notes.js"),
+                module("server/crm.js"),
+                module("server/chunk-a.js"),
+                module("server/chunk-b.js"),
+                module("server/notes_h1.js"),
+                module("server/chunk-a_b.js"),
+                module("server/other_h1.js"),
+            ],
             packages: vec![entry("notes"), entry("crm")],
             access: PackageAccess::new([(name("notes"), Default::default()), (name("crm"), Default::default())].into()),
             build_id: String::new(),
@@ -184,6 +204,25 @@ mod tests {
         assert_eq!(table.resolve("server/crm.js", "ferrobase:server/crm"), Ok("ferrobase:server/crm".to_string()));
         assert_eq!(table.resolve("server/notes.js", "./chunk-a.js"), Ok("server/chunk-a.js".to_string()));
         assert_eq!(table.resolve("server/chunk-a.js", "./chunk-b.js"), Ok("server/chunk-b.js".to_string()));
+        // A chunk named `<package>_<hash>.js` holds files of that package: it gets the instance of that package.
+        assert_eq!(table.resolve("server/notes_h1.js", "ferrobase:server"), Ok("ferrobase:server/notes".to_string()));
+        assert_eq!(table.resolve("server/notes_h1.js", "ferrobase:server/notes"), Ok("ferrobase:server/notes".to_string()));
+        assert_eq!(table.resolve("server/notes.js", "./notes_h1.js"), Ok("server/notes_h1.js".to_string()));
+    }
+
+    #[test]
+    fn a_chunk_gets_only_the_instance_of_the_package_that_it_is_named_for() {
+        let table = table();
+        let refused = [
+            ("server/notes_h1.js", "ferrobase:server/crm", "the instance of another package"),
+            ("server/notes_h1.js", "ferrobase:runtime", "the runtime module"),
+            ("server/chunk-a_b.js", "ferrobase:server", "a shared chunk, whose name holds a `_`"),
+            ("server/other_h1.js", "ferrobase:server", "a chunk named for no package of the bundle"),
+        ];
+        for (base, name, why) in refused {
+            let message = table.resolve(base, name).unwrap_err();
+            assert!(message.starts_with("import_refused:"), "{why}: {message}");
+        }
     }
 
     #[test]

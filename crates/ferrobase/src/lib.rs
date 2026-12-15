@@ -728,20 +728,25 @@ fn read_server_file(
 }
 
 /// The server bundle of a verified build: the entry module of each package and the chunks, with their maps, and the set of
-/// `app`. The packages of the build must be the packages of `app` that have server code, in the same order: a build made
-/// for another set of packages would load code that the app does not name, or leave one out (plan 4a-2, ruling 14).
+/// `app`. The packages of the build must be the packages of `app` that have server code, at the same versions and in the
+/// same order: a build made for another set of packages would load code that the app does not name, or leave one out
+/// (plan 4a-2, ruling 14), and a build of another version of a package is the code of that version.
 fn read_server_bundle(
     dir: &Path,
     manifest: &ferrobase_build::BuildManifest,
-    expected: &[String],
+    expected: &[(String, String)],
     access: ferrobase_data::PackageAccess,
 ) -> anyhow::Result<Bundle> {
-    let built: Vec<&str> = manifest.server.packages.iter().map(|package| package.name.as_str()).collect();
+    let built: Vec<(String, String)> =
+        manifest.server.packages.iter().map(|package| (package.name.clone(), package.version.clone())).collect();
     if built != expected {
+        let list = |packages: &[(String, String)]| {
+            packages.iter().map(|(name, version)| format!("{name}@{version}")).collect::<Vec<_>>().join(", ")
+        };
         bail!(
-            "the build has the server code of the packages [{}], and the app has server code in the packages [{}], in this order: build the app again",
-            built.join(", "),
-            expected.join(", ")
+            "the build has the server code of the packages [{}], and the app has server code in the packages [{}], at these versions and in this order: build the app again",
+            list(&built),
+            list(expected)
         );
     }
     let read = |name: &str, map: &str| -> anyhow::Result<ferrobase_js::BundleModule> {
@@ -771,7 +776,7 @@ fn read_server_bundle(
 async fn load_build(dir: &Path, settings: &AuthSettings, app: &App) -> anyhow::Result<LoadedBuild> {
     let dir = dir.to_path_buf();
     let settings = settings.clone();
-    let expected = backend::server_package_names(app);
+    let expected = backend::server_package_versions(app);
     let access = backend::access_of(app)?;
     tokio::task::spawn_blocking(move || {
         let refused = || format!("the build in {} cannot be served", dir.display());

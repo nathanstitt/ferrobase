@@ -121,3 +121,30 @@ async fn a_web_module_that_imports_a_file_of_the_server_directory_through_a_syml
     std::os::unix::fs::symlink(outside.path(), app.path().join("packages/notes/server")).unwrap();
     assert_eq!(refused_web_build(app.path()).await, ("app/index.tsx".to_string(), "../packages/notes/server/lib/secret".to_string()));
 }
+
+/// The guard covers the server module graph of a package: its entry (the `server` of the manifest, any file of the
+/// package) and each file of the package that the entry imports, not only `packages/<p>/server/`. A file of the package
+/// outside that graph is no server code.
+#[tokio::test]
+async fn a_web_module_that_imports_a_file_of_the_server_graph_outside_the_server_directory_is_refused() {
+    let manifest = "export default { server: 'src/main.ts' }\n";
+    let main = "import { secret } from './lib/secret'\nexport const server = secret\n";
+    for import in ["../packages/notes/src/main", "../packages/notes/src/lib/secret"] {
+        let app =
+            tiny_web_app(&format!("import * as server from '{import}'\nexport default function Page() {{ return String(server) }}\n"));
+        write_file(app.path(), "packages/notes/manifest.ts", manifest);
+        write_file(app.path(), "packages/notes/src/main.ts", main);
+        write_file(app.path(), "packages/notes/src/lib/secret.ts", SERVER_SECRET);
+        assert_eq!(refused_web_build(app.path()).await, ("app/index.tsx".to_string(), import.to_string()), "{import}");
+    }
+    // A file of the package that the server entry does not import is client code.
+    let app = tiny_web_app("import { known } from '../packages/notes/src/client'\nexport default function Page() { return known }\n");
+    write_file(app.path(), "packages/notes/manifest.ts", manifest);
+    write_file(app.path(), "packages/notes/src/main.ts", main);
+    write_file(app.path(), "packages/notes/src/lib/secret.ts", SERVER_SECRET);
+    write_file(app.path(), "packages/notes/src/client.ts", "export const known = 1\n");
+    let out = tempfile::tempdir().unwrap();
+    ferrobase_build::build_web(app.path(), out.path(), &ferrobase_build::BuildOptions { minify: false, ..Default::default() })
+        .await
+        .unwrap();
+}

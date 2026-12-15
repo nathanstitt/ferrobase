@@ -32,7 +32,7 @@ pub async fn build_one_with_files(app: &Path, fields_module: Option<&str>, app_a
     let dir = app.join("packages/notes");
     std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("cannot create {}: {e}", dir.display()));
     let entry = dir.join("server/index.ts").is_file().then_some("server/index.ts");
-    let inputs = [ServerPackageInput { name: "notes", dir: &dir, entry, fields_module }];
+    let inputs = [ServerPackageInput { name: "notes", dir: &dir, entry, version: "1.0.0", fields_module }];
     let (result, files) = build_server_bundle_with_files(app, &inputs, app_argument).await;
     (result.map(one_of), files)
 }

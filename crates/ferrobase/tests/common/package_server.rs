@@ -56,6 +56,7 @@ pub async fn built_bundle(app: &Path) -> Bundle {
             name,
             dir,
             entry: index.then_some("server/index.ts"),
+            version: "1.0.0",
             fields_module: None,
         })
         .collect();
@@ -67,10 +68,10 @@ pub async fn built_bundle(app: &Path) -> Bundle {
         .collect();
     let mut packages = Vec::new();
     let mut access = std::collections::BTreeMap::new();
-    for (name, entry) in &server.packages {
-        let package = PackageName::parse(name).unwrap();
+    for built in &server.packages {
+        let package = PackageName::parse(&built.name).unwrap();
         access.insert(package.clone(), Peers::default());
-        packages.push(BundlePackage { package, entry: entry.clone() });
+        packages.push(BundlePackage { package, entry: built.entry.clone() });
     }
     Bundle { modules, packages, access: PackageAccess::new(access), build_id: "built".to_string() }
 }

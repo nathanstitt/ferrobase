@@ -250,7 +250,7 @@ async fn build_json_is_pretty_with_sorted_keys_unix_line_ends_and_a_final_newlin
     let server_keys: Vec<&str> = value["server"].as_object().unwrap().keys().map(String::as_str).collect();
     assert_eq!(server_keys, ["files", "modules", "packages"]);
     let package_keys: Vec<&str> = value["server"]["packages"][0].as_object().unwrap().keys().map(String::as_str).collect();
-    assert_eq!(package_keys, ["entry", "map", "name"]);
+    assert_eq!(package_keys, ["entry", "map", "name", "version"]);
 }
 
 // The server bundle in the output (spec 5.4).
@@ -297,7 +297,11 @@ async fn a_server_module_given_in_the_options_is_written_and_not_built_again() {
     };
     let given = ferrobase_build::ServerBundle {
         modules: vec![module("server/notes.js", "export const given = 'MARKER_GIVEN'\n"), module("server/chunk-abc.js", "export {}\n")],
-        packages: vec![("notes".to_string(), "server/notes.js".to_string())],
+        packages: vec![ferrobase_build::ServerBundlePackage {
+            name: "notes".to_string(),
+            entry: "server/notes.js".to_string(),
+            version: "1.0.0".to_string(),
+        }],
         warnings: Vec::new(),
     };
     let options = BuildOptions { server_bundle: Some(given.clone()), ..options(true, SourceMaps::None) };
@@ -415,6 +419,21 @@ async fn a_changed_server_file_fails_the_verification() {
     write(&dir, "server/extra.js", "x");
     let error = read_manifest(&dir).unwrap_err();
     assert!(matches!(&error, ManifestError::Unlisted { file, .. } if file == "server/extra.js"), "{error}");
+}
+
+/// The manifest of format 2 (one server `entry` and its `map`, no `packages` and no `modules`) is refused: the README
+/// says that a build of format 1 or 2 is built again.
+#[tokio::test]
+async fn a_version_2_manifest_is_refused() {
+    let (_root, dir, _) = built_copy().await;
+    rewrite_manifest(&dir, |m| {
+        m["formatVersion"] = serde_json::json!(2);
+        let files = m["server"]["files"].clone();
+        m["server"] = serde_json::json!({ "entry": "server/notes.js", "files": files, "map": "server/notes.js.map" });
+    });
+    let error = read_manifest(&dir).unwrap_err();
+    assert!(matches!(&error, ManifestError::UnsupportedVersion { found, supported: 3, .. } if found == "2"), "{error}");
+    assert!(error.to_string().contains("formatVersion 2"), "{error}");
 }
 
 #[tokio::test]

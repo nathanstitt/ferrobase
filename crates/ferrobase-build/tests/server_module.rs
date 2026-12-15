@@ -382,6 +382,12 @@ async fn an_import_that_would_stay_external_fails_with_its_chain() {
         assert_eq!(error.code(), code, "{import}: {error}");
         if code == "server_bundle_failed" {
             assert!(error.to_string().contains(&format!("Could not resolve '{import}' in packages/notes/server/index.ts")), "{error}");
+        } else {
+            assert!(
+                matches!(&error, BuildError::ServerExternalImport { import: i, chain } if i == import && chain == &["packages/notes/server/index.ts"]),
+                "{import}: {error}"
+            );
+            assert!(error.to_string().contains(import), "the message names the import: {error}");
         }
     }
 }

@@ -482,6 +482,14 @@ fn a_directory_that_does_not_verify_stops_the_start_and_names_the_directory_and_
         rewrite_manifest(version.path(), |m| m["formatVersion"] = serde_json::json!(value));
         refused(version.path(), &[&name(&version), "formatVersion"]);
     }
+    // The real output of format 2: one server `entry` and its `map`.
+    let old = prebuilt_copy();
+    rewrite_manifest(old.path(), |m| {
+        m["formatVersion"] = serde_json::json!(2);
+        let files = m["server"]["files"].clone();
+        m["server"] = serde_json::json!({ "entry": "server/notes.js", "files": files, "map": "server/notes.js.map" });
+    });
+    refused(old.path(), &[&name(&old), "formatVersion 2"]);
 
     // A changed server bundle stops the start as a changed web file does.
     let server = prebuilt_copy();
@@ -814,6 +822,38 @@ async fn a_prebuilt_output_of_two_packages_loads_both() {
     }
 }
 
+/// A file of a package that only a lazy `import()` loads, and that uses `ferrobase:server`, is a chunk named for the
+/// package (`server/crm_<hash>.js`). The runtime gives that chunk the instance of `crm`: the output loads, and the hook
+/// that the chunk registers runs.
+#[tokio::test]
+async fn a_chunk_of_the_files_of_one_package_gets_the_instance_of_its_package() {
+    let app = example_with_a_second_server_package();
+    let hooks = "import { hooks } from 'ferrobase:server'\n\nhooks.before('crm/things', 'create', ({ record }) => {\n    record.label = record.label.trim()\n})\n";
+    package_server::write_server(app.path(), "crm", "lazy.ts", hooks);
+    package_server::write_server(app.path(), "crm", "index.ts", "await import('./lazy.ts')\n");
+    let out = tempfile::tempdir().unwrap();
+    let target = out.path().join("web");
+    let built = exit_output(&mut ferrobase(&["build", "--app", app.path().to_str().unwrap(), "--out", target.to_str().unwrap()]));
+    assert_eq!(built.status.code(), Some(0), "{}", String::from_utf8_lossy(&built.stderr));
+    let manifest = manifest_of(&target);
+    assert!(manifest.server.modules.iter().any(|chunk| chunk.file.starts_with("server/crm_")), "{:?}", manifest.server.modules);
+
+    let started = start_prebuilt_with(app.path(), &target);
+    let (mut alice, _) = connect_as(started.server.port(), started.data.path(), "alice", None).await;
+    let id = ferrobase_data::test_id("c1");
+    let row = serde_json::json!({"id": id, "label": "  padded  "});
+    let ok = alice.write("crm/things", serde_json::json!([{"op": "insert", "collection": "crm/things", "row": row}])).await;
+    assert_eq!(ok["ok"], true, "{ok}");
+    alice.send(serde_json::json!({"t": "sub", "id": "crm/things", "collection": "crm/things", "where": null})).await;
+    let snapshot = loop {
+        let message = alice.next().await;
+        if message["t"] == "snapshot" {
+            break message;
+        }
+    };
+    assert_eq!(snapshot["rows"][0]["label"], "padded");
+}
+
 /// Plan 4a-2, ruling 14: a prebuilt output is refused when its packages are not the packages of the app that have server
 /// code, in the same order. The output of the example has `notes` alone; the app has `crm` too.
 #[test]
@@ -824,5 +864,42 @@ fn a_prebuilt_output_whose_packages_differ_from_the_apps_is_refused() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(output.status.code(), Some(1), "{stderr}");
     assert!(output.stdout.is_empty(), "no ready line: {}", String::from_utf8_lossy(&output.stdout));
-    assert!(stderr.contains("[notes]") && stderr.contains("[crm, notes]"), "{stderr}");
+    assert!(stderr.contains("[notes@") && stderr.contains("[crm@"), "{stderr}");
+}
+
+/// `build` of the app with two server packages, and the directory of its output (kept by the returned handles).
+fn built_with_a_second_package() -> (tempfile::TempDir, tempfile::TempDir, std::path::PathBuf) {
+    let app = example_with_a_second_server_package();
+    let out = tempfile::tempdir().unwrap();
+    let target = out.path().join("web");
+    let built = exit_output(&mut ferrobase(&["build", "--app", app.path().to_str().unwrap(), "--out", target.to_str().unwrap()]));
+    assert_eq!(built.status.code(), Some(0), "{}", String::from_utf8_lossy(&built.stderr));
+    (app, out, target)
+}
+
+/// The same packages in another order are another build: the load order of the packages is the order of the dependencies.
+#[test]
+fn a_prebuilt_output_with_the_packages_of_the_app_in_another_order_is_refused() {
+    let (app, _out, target) = built_with_a_second_package();
+    let data = tempfile::tempdir().unwrap();
+    rewrite_manifest(&target, |m| m["server"]["packages"].as_array_mut().unwrap().reverse());
+    let output = exit_output(&mut serve_prebuilt_command(app.path(), &target, data.path()));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(output.stdout.is_empty(), "no ready line: {}", String::from_utf8_lossy(&output.stdout));
+    assert!(stderr.contains("[notes@") && stderr.contains("[crm@") && stderr.contains("build the app again"), "{stderr}");
+}
+
+/// A build of the same package at another version is not the build of this app: its code is not the code of the version
+/// that the app has.
+#[test]
+fn a_prebuilt_output_of_another_version_of_a_package_is_refused() {
+    let (app, _out, target) = built_with_a_second_package();
+    rewrite_manifest(&target, |m| m["server"]["packages"][0]["version"] = serde_json::json!("9.9.9"));
+    let data = tempfile::tempdir().unwrap();
+    let output = exit_output(&mut serve_prebuilt_command(app.path(), &target, data.path()));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(output.stdout.is_empty(), "no ready line: {}", String::from_utf8_lossy(&output.stdout));
+    assert!(stderr.contains("crm@9.9.9") && stderr.contains("build the app again"), "{stderr}");
 }

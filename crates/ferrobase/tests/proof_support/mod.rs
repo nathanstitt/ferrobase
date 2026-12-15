@@ -42,6 +42,7 @@ pub fn bundle() -> &'static str {
                     name: "notes",
                     dir: &package,
                     entry: Some("server/index.ts"),
+                    version: "1.0.0",
                     fields_module: None,
                 }];
                 ferrobase_build::build_server_bundle_with_files(&app, &inputs, "app").await.0

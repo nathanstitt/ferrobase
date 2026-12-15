@@ -7,6 +7,10 @@
 //
 // The builder functions of a filter are not in this module: they come from `@ferrobase/client/filter`, and the field
 // references of each collection come from the generated `<app>/server/ferrobase-fields.ts` (spec section 6.10).
+//
+// Packages trust each other (spec section 16.1): the packages of one app run in one runtime, and a package that replaces a
+// built-in can reach the functions of another package. The boundaries between packages stop mistakes and are not a
+// sandbox. Install only packages that you trust.
 
 declare module 'ferrobase:server' {
     import type { FieldRef, Filter } from '@ferrobase/client/filter'

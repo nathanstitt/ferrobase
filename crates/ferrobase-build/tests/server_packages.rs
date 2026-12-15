@@ -41,6 +41,7 @@ async fn build_with_files(app: &Path, names: &[&str]) -> (Result<ServerBundle, B
             name,
             dir,
             entry: dir.join("server/index.ts").is_file().then_some("server/index.ts"),
+            version: "1.2.3",
             fields_module: None,
         })
         .collect();
@@ -80,9 +81,9 @@ async fn two_packages_and_a_shared_npm_module() {
     let dir = app(&[("packages/notes/server/index.ts", NOTES_INDEX), ("packages/crm/server/index.ts", CRM_INDEX)]);
     let bundle = built(dir.path(), &["notes", "crm"]).await;
     assert_eq!(
-        bundle.packages,
-        [("notes".to_string(), "server/notes.js".to_string()), ("crm".to_string(), "server/crm.js".to_string())],
-        "the packages in the order of the input"
+        bundle.packages.iter().map(|p| (p.name.as_str(), p.entry.as_str(), p.version.as_str())).collect::<Vec<_>>(),
+        [("notes", "server/notes.js", "1.2.3"), ("crm", "server/crm.js", "1.2.3")],
+        "the packages in the order of the input, with their versions"
     );
     let files: Vec<&str> = bundle.modules.iter().map(|module| module.file.as_str()).collect();
     let chunks: Vec<&str> = files.iter().copied().filter(|file| file.starts_with("server/chunk-")).collect();
@@ -240,7 +241,7 @@ async fn data_steps_by_package() {
 async fn a_package_with_no_server_code_gets_an_empty_entry() {
     let dir = app(&[("packages/notes/server/index.ts", NOTES_INDEX), ("packages/crm/manifest.ts", "export default {}\n")]);
     let bundle = built(dir.path(), &["crm", "notes"]).await;
-    assert_eq!(bundle.packages.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(), ["crm", "notes"]);
+    assert_eq!(bundle.packages.iter().map(|package| package.name.as_str()).collect::<Vec<_>>(), ["crm", "notes"]);
     assert!(!code_of(&bundle, "server/crm.js").contains("notes-code"));
     assert!(code_of(&bundle, "server/notes.js").contains("notes-code"));
 }
@@ -251,13 +252,13 @@ async fn a_package_name_that_breaks_the_grammar_is_refused_at_input() {
     let dir = app(&[("packages/notes/server/index.ts", NOTES_INDEX)]);
     let notes = dir.path().join("packages/notes");
     for bad in ["Notes", "no tes", "notes/../x", "app", "core", "", "9notes", "a\"b"] {
-        let input = ServerPackageInput { name: bad, dir: &notes, entry: Some("server/index.ts"), fields_module: None };
+        let input = ServerPackageInput { name: bad, dir: &notes, entry: Some("server/index.ts"), version: "1.0.0", fields_module: None };
         let (result, _) = build_server_bundle_with_files(dir.path(), &[input], "app").await;
         let error = result.expect_err(bad);
         assert!(matches!(&error, BuildError::ServerBundle(diagnostics) if diagnostics.len() == 1), "{bad:?}: {error:?}");
         assert!(error.to_string().contains("package name"), "{bad:?}: {error}");
     }
-    let input = ServerPackageInput { name: "notes", dir: &notes, entry: Some("server/index.ts"), fields_module: None };
+    let input = ServerPackageInput { name: "notes", dir: &notes, entry: Some("server/index.ts"), version: "1.0.0", fields_module: None };
     assert!(build_server_bundle_with_files(dir.path(), &[input], "app").await.0.is_ok());
 }
 
@@ -269,7 +270,7 @@ async fn the_entry_is_the_file_of_the_manifest() {
         ("packages/notes/server/index.ts", "import { hooks } from 'ferrobase:server'\nhooks.use('code-of-the-default-entry')\n"),
     ]);
     let notes = dir.path().join("packages/notes");
-    let input = ServerPackageInput { name: "notes", dir: &notes, entry: Some("src/main.ts"), fields_module: None };
+    let input = ServerPackageInput { name: "notes", dir: &notes, entry: Some("src/main.ts"), version: "1.0.0", fields_module: None };
     let bundle = build_server_bundle_with_files(dir.path(), &[input], "app").await.0.unwrap();
     assert!(code_of(&bundle, "server/notes.js").contains("code-of-the-manifest-entry"));
     assert!(!code_of(&bundle, "server/notes.js").contains("code-of-the-default-entry"));
@@ -316,8 +317,14 @@ async fn the_fields_module_is_checked_for_each_package_with_its_own_text() {
     let crm = dir.path().join("packages/crm");
     let run = |notes_text: &'static str, crm_text: &'static str| {
         let inputs = [
-            ServerPackageInput { name: "notes", dir: &notes, entry: Some("server/index.ts"), fields_module: Some(notes_text) },
-            ServerPackageInput { name: "crm", dir: &crm, entry: Some("server/index.ts"), fields_module: Some(crm_text) },
+            ServerPackageInput {
+                name: "notes",
+                dir: &notes,
+                entry: Some("server/index.ts"),
+                version: "1.0.0",
+                fields_module: Some(notes_text),
+            },
+            ServerPackageInput { name: "crm", dir: &crm, entry: Some("server/index.ts"), version: "1.0.0", fields_module: Some(crm_text) },
         ];
         let root = dir.path().to_path_buf();
         async move { build_server_bundle_with_files(&root, &inputs, "my-app").await.0 }
@@ -341,4 +348,72 @@ async fn the_files_that_the_build_read_name_each_entry_file() {
     let root = dir.path().canonicalize().unwrap();
     assert!(files.contains(&root.join("packages/notes/server/index.ts")), "{files:?}");
     assert!(files.contains(&root.join("node_modules/left-pad-fixture/index.js")), "{files:?}");
+}
+
+/// P7: a literal `import()` of a file of the package that uses `ferrobase:server` builds. The file is a module of its own
+/// that only its package loads, and it gets the instance of its package.
+#[tokio::test]
+async fn a_lazy_import_of_a_package_file_that_uses_the_instance_builds() {
+    let index = "import { hooks } from 'ferrobase:server'\nimport { both } from './both.ts'\nhooks.use(both())\nexport const later = () => import('./lazy.ts')\n";
+    let lazy = "import { hooks } from 'ferrobase:server'\nimport { both } from './both.ts'\nhooks.use('lazy-code-of-notes' + both())\n";
+    let dir = app(&[
+        ("packages/notes/server/index.ts", index),
+        ("packages/notes/server/lazy.ts", lazy),
+        ("packages/notes/server/both.ts", "export const both = (): string => 'code-of-both'\n"),
+        ("packages/crm/server/index.ts", CRM_INDEX),
+    ]);
+    let bundle = built(dir.path(), &["notes", "crm"]).await;
+    let lazy_modules: Vec<&str> =
+        bundle.modules.iter().filter(|module| module.code.contains("lazy-code-of-notes")).map(|module| module.file.as_str()).collect();
+    assert_eq!(lazy_modules.len(), 1, "one module holds the lazy file: {lazy_modules:?}");
+    assert!(lazy_modules[0].starts_with("server/notes_"), "a module of one package is named for it: {lazy_modules:?}");
+    assert!(code_of(&bundle, lazy_modules[0]).contains("from \"ferrobase:server/notes\""), "it imports the instance of its package");
+    assert!(!code_of(&bundle, "server/crm.js").contains("lazy-code-of-notes"), "the other entry has no code of it");
+    assert!(!code_of(&bundle, "server/crm.js").contains("ferrobase:server/notes"));
+}
+
+/// The one rule that chooses the packages with server code, and their entry file: the `server` of the manifest, else
+/// `server/index.ts` when it exists; a package with a data step and no entry file still has server code.
+#[test]
+fn one_rule_chooses_the_server_entry_of_a_package() {
+    let step = ("packages/steps/migrations/0001_x.data.ts", "export default { up: () => 1 }\n");
+    let dir = app(&[
+        ("packages/plain/server/index.ts", NOTES_INDEX),
+        ("packages/moved/src/main.ts", NOTES_INDEX),
+        ("packages/moved/server/index.ts", NOTES_INDEX),
+        step,
+        ("packages/none/manifest.ts", "export default {}\n"),
+    ]);
+    let at = |name: &str| dir.path().join("packages").join(name);
+    let entry = |name: &str, declared: Option<&str>| ferrobase_build::server_entry(&at(name), declared);
+    assert_eq!(entry("plain", None), Some(ferrobase_build::ServerEntry::File("server/index.ts".to_string())));
+    assert_eq!(entry("moved", Some("src/main.ts")), Some(ferrobase_build::ServerEntry::File("src/main.ts".to_string())));
+    assert_eq!(entry("moved", None), Some(ferrobase_build::ServerEntry::File("server/index.ts".to_string())));
+    assert_eq!(entry("steps", None), Some(ferrobase_build::ServerEntry::DataStepsOnly));
+    assert_eq!(entry("none", None), None);
+    assert_eq!(ferrobase_build::ServerEntry::DataStepsOnly.file(), None);
+    assert_eq!(ferrobase_build::ServerEntry::File("a.ts".to_string()).file(), Some("a.ts"));
+}
+
+/// B3: the files under `packages/<p>/node_modules/` are no files of `p`. An npm module there that imports
+/// `ferrobase:server` is refused, as one of the `node_modules` of the app is.
+#[tokio::test]
+async fn an_npm_module_inside_a_package_gets_no_instance() {
+    let own = "import { hooks } from 'ferrobase:server'\nimport { mark } from 'inner-fixture'\nhooks.use(mark())\n";
+    let inner_package = r#"{"name":"inner-fixture","version":"1.0.0","main":"index.js"}"#;
+    let importing = "import { hooks } from 'ferrobase:server'\nexport const mark = () => String(hooks)\n";
+    let dir = app(&[
+        ("packages/notes/server/index.ts", own),
+        ("packages/notes/node_modules/inner-fixture/package.json", inner_package),
+        ("packages/notes/node_modules/inner-fixture/index.js", importing),
+    ]);
+    let error = refused(dir.path(), &["notes"]).await;
+    assert!(
+        matches!(&error, BuildError::ServerImportOutsidePackage { importer } if importer == "node_modules/inner-fixture/index.js"),
+        "{error:?}"
+    );
+    // The twin: the same module with no such import builds.
+    write(dir.path(), "packages/notes/node_modules/inner-fixture/index.js", "export const mark = () => 'inner-module-code'\n");
+    let bundle = built(dir.path(), &["notes"]).await;
+    assert!(code_of(&bundle, "server/notes.js").contains("inner-module-code"));
 }

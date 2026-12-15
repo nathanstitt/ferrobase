@@ -53,7 +53,10 @@ pub use quickjs::{MEMORY_LIMIT, ScriptError};
 pub use react_compiler::{CompileWatch, FailedFile, FunctionDiagnostic, ReactCompilerReport, SLOW_COMPILE, SkippedFunction};
 pub use routes::{Route, RouteKind, RouteScan, route_table_module, scan_routes};
 pub use schema_bundle::{build_schema_bundle, build_schema_bundle_at, build_schema_bundle_with_files};
-pub use server_module::{OutputModule, ServerBundle, ServerPackageInput, build_server_bundle_with_files, has_data_steps};
+pub use server_module::{
+    OutputModule, ServerBundle, ServerBundlePackage, ServerEntry, ServerPackageInput, build_server_bundle_with_files, has_data_steps,
+    server_entry,
+};
 pub use text::{same_generated_text, shell_word};
 pub use web::{EntryCss, WebOutput, build_web, build_web_with_report, one_artifact_stub, tailwind_entry_css};
 

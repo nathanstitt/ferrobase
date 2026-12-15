@@ -22,7 +22,7 @@ use oxc::{
     allocator::Allocator,
     ast::ast::{
         Argument, ArrowFunctionExpression, CallExpression, ExportAllDeclaration, ExportFromDeclaration, Expression, Function,
-        ImportDeclaration, ImportExpression, TryStatement,
+        ImportDeclaration, ImportExpression, ObjectProperty, PropertyKey, TryStatement,
     },
     ast_visit::{Visit, walk},
     parser::Parser,
@@ -66,6 +66,9 @@ pub struct ServerPackageInput<'a> {
     /// The entry file, relative to `dir`: the `server` of the manifest of the package (ruling 15). `None`: the package has
     /// no entry file (it can still have data steps).
     pub entry: Option<&'a str>,
+    /// The version of the package (its manifest). The build records it, and `serve` loads a build only for the version that
+    /// the app has. A build with no manifest (the directory fallback of the web build) gives `""`.
+    pub version: &'a str,
     /// The text that `server/ferrobase-fields.ts` of the package must have: the text that `ferrobase types` writes for
     /// the schemas that the package can address. When server code of the package imports the module and the file is
     /// absent or has another text, the build fails with `server_fields_stale`. `None`: no check.
@@ -83,11 +86,22 @@ pub struct OutputModule {
     pub map: String,
 }
 
+/// One package of a server build.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServerBundlePackage {
+    /// The package.
+    pub name: String,
+    /// The entry module: `server/<package>.js`.
+    pub entry: String,
+    /// The version of the package that the code was built from ([`ServerPackageInput::version`]).
+    pub version: String,
+}
+
 /// The server build of an app (ruling 7).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServerBundle {
-    /// `(package, entry file)` in the order of the input (dependency order).
-    pub packages: Vec<(String, String)>,
+    /// Each package, with its entry file and its version, in the order of the input (dependency order).
+    pub packages: Vec<ServerBundlePackage>,
     /// The entry module of each package (in the order of `packages`), then the chunks that the packages share (in the
     /// order of their names).
     pub modules: Vec<OutputModule>,
@@ -99,27 +113,109 @@ pub struct ServerBundle {
 pub(crate) const FIELDS_MODULE: &str = "server/ferrobase-fields.ts";
 
 /// The server code of the app, by canonical path, for the guard of the web and native builds: each file under the
-/// canonical `packages/<p>/server/` of a package (spec 5.1). The path is the real directory, wherever it is, so a file is
-/// server code by this directory, not by where its import points.
+/// canonical `packages/<p>/server/` of a package (spec 5.1), and each file of the package that its server module graph
+/// reaches: the entry (the `server` of its manifest, any file of the package), the data steps, and what they import by a
+/// relative path. The path is the real file, wherever it is, so a file is server code by this path, not by where its
+/// import points.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct ServerCode {
     /// The canonical `server/` directory of each package that has one.
     roots: Vec<PathBuf>,
+    /// The canonical files of the server module graph of each package.
+    graph: BTreeSet<PathBuf>,
 }
 
+/// The extensions that a relative import of server code may leave out, as the server build resolves them.
+const SOURCE_EXTENSIONS: [&str; 5] = [".ts", ".tsx", ".mjs", ".js", ".json"];
+
 impl ServerCode {
-    pub(crate) fn load(app: &Path) -> Self {
-        let dirs = crate::schema_bundle::package_dirs(app).unwrap_or_default();
-        let roots =
-            dirs.into_iter().map(|(_, dir)| dir.join("server")).filter(|dir| dir.is_dir()).filter_map(|dir| dir.canonicalize().ok());
-        Self { roots: roots.collect() }
+    /// # Errors
+    /// `BuildError::Io` when `packages/` cannot be read: a guard that knows no server code would let it into the bundle.
+    pub(crate) fn load(app: &Path) -> Result<Self, BuildError> {
+        let mut code = Self::default();
+        for (_, dir) in crate::schema_bundle::package_dirs(app)? {
+            let Ok(package) = dir.canonicalize() else { continue };
+            code.roots.extend(Some(package.join("server")).filter(|dir| dir.is_dir()).and_then(|dir| dir.canonicalize().ok()));
+            code.graph.extend(server_graph(&package));
+        }
+        Ok(code)
     }
 
-    /// Whether `canonical` (a canonical path) is a file under the `server/` directory of a package. The canonical path
-    /// has the case on disk, so an import with other letter case is judged by the real file.
+    /// Whether `canonical` (a canonical path) is server code: a file under the `server/` directory of a package, or a file
+    /// of the server module graph of a package. The canonical path has the case on disk, so an import with other letter
+    /// case is judged by the real file.
     pub(crate) fn contains(&self, canonical: &Path) -> bool {
-        self.roots.iter().any(|root| canonical.starts_with(root))
+        self.graph.contains(canonical) || self.roots.iter().any(|root| canonical.starts_with(root))
     }
+}
+
+/// The `server` of a manifest text: the first property of that name with a string value.
+#[derive(Default)]
+struct ServerEntryFinder {
+    found: Option<String>,
+}
+
+impl<'a> Visit<'a> for ServerEntryFinder {
+    fn visit_object_property(&mut self, it: &ObjectProperty<'a>) {
+        let named = match &it.key {
+            PropertyKey::StaticIdentifier(name) => name.name.as_str() == "server",
+            PropertyKey::StringLiteral(text) => text.value.as_str() == Some("server"),
+            _ => false,
+        };
+        if let (true, None, Expression::StringLiteral(value)) = (named, &self.found, &it.value) {
+            self.found = value.value.as_str().map(String::from);
+        }
+        walk::walk_object_property(self, it);
+    }
+}
+
+/// The files that the server code of the package at `package` (canonical) starts from: its default entry, the `server` of its
+/// manifest, and its data steps.
+fn server_entries(package: &Path) -> Vec<PathBuf> {
+    let mut names = vec!["server/index.ts".to_string()];
+    if let Ok(text) = std::fs::read_to_string(package.join("manifest.ts")) {
+        let allocator = Allocator::default();
+        let parsed = Parser::new(&allocator, &text, SourceType::ts()).parse();
+        let mut finder = ServerEntryFinder::default();
+        finder.visit_program(&parsed.program);
+        names.extend(finder.found);
+    }
+    let migrations = package.join(MIGRATIONS_DIR);
+    if let Ok(entries) = std::fs::read_dir(&migrations) {
+        let steps = entries.filter_map(Result::ok).map(|entry| entry.file_name().to_string_lossy().into_owned());
+        names.extend(steps.filter(|name| name.ends_with(DATA_STEP_SUFFIX)).map(|name| format!("{MIGRATIONS_DIR}/{name}")));
+    }
+    names.iter().filter_map(|name| package.join(name).canonicalize().ok()).filter(|file| in_package_source(package, file)).collect()
+}
+
+/// The canonical files of the server module graph of the package at `package` (canonical): each entry of
+/// [`server_entries`] and each file of the package that a file of the graph imports by a relative path. An import that a
+/// bare name or a tsconfig alias gives is not followed here: the server build refuses it when it leaves the package.
+fn server_graph(package: &Path) -> BTreeSet<PathBuf> {
+    let resolver = oxc_resolver::Resolver::new(oxc_resolver::ResolveOptions {
+        extensions: SOURCE_EXTENSIONS.map(String::from).to_vec(),
+        // `tsc` maps `./x.js` to `./x.ts`.
+        extension_alias: vec![(".js".to_string(), [".ts", ".tsx", ".js"].map(String::from).to_vec())],
+        ..oxc_resolver::ResolveOptions::default()
+    });
+    let mut pending = server_entries(package);
+    let mut graph = BTreeSet::new();
+    while let Some(file) = pending.pop() {
+        if !graph.insert(file.clone()) {
+            continue;
+        }
+        let (Ok(text), Some(dir)) = (std::fs::read_to_string(&file), file.parent()) else { continue };
+        let allocator = Allocator::default();
+        let source_type = SourceType::from_path(&file).unwrap_or_else(|_| SourceType::ts());
+        let parsed = Parser::new(&allocator, &text, source_type).parse();
+        let mut scan = ImportScan::default();
+        scan.visit_program(&parsed.program);
+        for specifier in scan.specifiers.into_iter().flatten().filter(|text| text.starts_with("./") || text.starts_with("../")) {
+            let target = resolver.resolve(dir, &specifier).ok().and_then(|resolution| resolution.full_path().canonicalize().ok());
+            pending.extend(target.filter(|target| in_package_source(package, target)));
+        }
+    }
+    graph
 }
 
 /// The name of an entry module for Rolldown, and the prefix of its id: `virtual:ferrobase-server-entry/<package>`. Only an
@@ -177,12 +273,13 @@ impl Owners {
         Ok(Owners { app: app.to_path_buf(), packages })
     }
 
-    /// The index of the package whose directory holds `file`: the deepest one.
+    /// The index of the package whose directory holds `file`: the deepest one. A file under the `node_modules` of a
+    /// package is an npm module, no file of the package: it gets no instance of `ferrobase:server`.
     fn owner_of(&self, file: &Path) -> Option<usize> {
         self.packages
             .iter()
             .enumerate()
-            .filter(|(_, owner)| file.starts_with(&owner.dir))
+            .filter(|(_, owner)| in_package_source(&owner.dir, file))
             .max_by_key(|(_, owner)| owner.dir.components().count())
             .map(|(index, _)| index)
     }
@@ -194,9 +291,6 @@ impl Owners {
 
     fn in_package_name(&self, file: &Path) -> Option<String> {
         let owner = &self.packages[self.owner_of(file)?];
-        if !in_package_source(&owner.dir, file) {
-            return None;
-        }
         let rest = file.strip_prefix(&owner.dir).ok()?;
         Some(format!("packages/{}/{}", owner.name, rest.to_string_lossy().replace('\\', "/")))
     }
@@ -218,6 +312,32 @@ impl Owners {
     fn roots(&self) -> Vec<String> {
         (0..self.packages.len()).map(|index| self.root(index)).collect()
     }
+}
+
+/// The name of the file of a chunk that is not an entry: `<package>_[hash].js` for a chunk that holds a file of a package
+/// (only that package reaches it: `check_chunk_owners` checks it), else `chunk-[hash].js`.
+fn chunk_filenames(owners: Arc<Owners>) -> rolldown_common::ChunkFilenamesOutputOption {
+    rolldown_common::ChunkFilenamesOutputOption::Fn(Arc::new(move |chunk| {
+        let owners = owners.clone();
+        let owner = chunk.module_ids.iter().find_map(|id| {
+            let id: &str = id.as_ref();
+            if id.starts_with('\0') {
+                return None;
+            }
+            let file = Path::new(split_query(id).0);
+            owners.owner_of(&file.canonicalize().unwrap_or_else(|_| file.to_path_buf()))
+        });
+        let template = match owner {
+            Some(index) => format!("{}_[hash].js", owners.packages[index].name),
+            None => "chunk-[hash].js".to_string(),
+        };
+        Box::pin(async move { Ok(template) })
+    }))
+}
+
+/// The package that a chunk file is named for: `server/<package>_<hash>.js`.
+fn chunk_package(file: &str) -> Option<&str> {
+    file.split_once('_').map(|(name, _)| name)
 }
 
 /// Rolldown's hook that renames the sources of each map.
@@ -919,9 +1039,43 @@ pub fn has_data_steps(dir: &Path) -> bool {
         .is_ok_and(|entries| entries.filter_map(Result::ok).any(|entry| entry.file_name().to_string_lossy().ends_with(DATA_STEP_SUFFIX)))
 }
 
-/// The server build of the packages that the app holds as directories of `packages/` (no manifest is read): each directory
-/// with `server/index.ts` or a data step, in the order of the names, with `server/index.ts` as its entry file. The web
-/// build uses it when its caller gives no server build. The text `fields_module` is the text of each package.
+/// How the server code of a package starts (see [`server_entry`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ServerEntry {
+    /// The entry file, relative to the directory of the package.
+    File(String),
+    /// No entry file; the package has data steps.
+    DataStepsOnly,
+}
+
+impl ServerEntry {
+    /// The entry file for [`ServerPackageInput::entry`].
+    #[must_use]
+    pub fn file(&self) -> Option<&str> {
+        match self {
+            ServerEntry::File(file) => Some(file),
+            ServerEntry::DataStepsOnly => None,
+        }
+    }
+}
+
+/// The one rule that chooses the packages with server code: `declared` (the `server` of the manifest of the package at
+/// `dir`), else `server/index.ts` when it is a file; with neither, the package has server code only when it has a data
+/// step. `None`: the package has no server code. Each server build of the app uses this rule.
+#[must_use]
+pub fn server_entry(dir: &Path, declared: Option<&str>) -> Option<ServerEntry> {
+    if let Some(declared) = declared {
+        return Some(ServerEntry::File(declared.to_string()));
+    }
+    if dir.join("server/index.ts").is_file() {
+        return Some(ServerEntry::File("server/index.ts".to_string()));
+    }
+    has_data_steps(dir).then_some(ServerEntry::DataStepsOnly)
+}
+
+/// The server build of the packages that the app holds as directories of `packages/` (no manifest is read, so each entry
+/// is the default one of [`server_entry`]), in the order of the names. The web build uses it when its caller gives no server
+/// build. The text `fields_module` is the text of each package.
 ///
 /// # Errors
 /// Those of [`build_server_bundle_with_files`].
@@ -934,17 +1088,10 @@ pub(crate) async fn build_directory_packages(
         Ok(dirs) => dirs,
         Err(error) => return (Err(error), Vec::new()),
     };
-    let held: Vec<(String, PathBuf, bool)> = dirs
-        .into_iter()
-        .filter_map(|(name, dir)| {
-            let entry = dir.join("server/index.ts").is_file();
-            (entry || has_data_steps(&dir)).then_some((name, dir, entry))
-        })
-        .collect();
-    let inputs: Vec<ServerPackageInput<'_>> = held
-        .iter()
-        .map(|(name, dir, entry)| ServerPackageInput { name, dir, entry: entry.then_some("server/index.ts"), fields_module })
-        .collect();
+    let held: Vec<(String, PathBuf, ServerEntry)> =
+        dirs.into_iter().filter_map(|(name, dir)| server_entry(&dir, None).map(|entry| (name, dir, entry))).collect();
+    let inputs: Vec<ServerPackageInput<'_>> =
+        held.iter().map(|(name, dir, entry)| ServerPackageInput { name, dir, entry: entry.file(), version: "", fields_module }).collect();
     build_server_bundle_with_files(app, &inputs, app_argument).await
 }
 
@@ -1038,10 +1185,12 @@ async fn build_in_span(
         platform: Some(Platform::Neutral),
         format: Some(OutputFormat::Esm),
         // One entry for each package, and the modules that two packages share in chunks (ruling 7). The name of an entry is
-        // its package; a chunk is named by its hash, and no package name has a `-`, so no chunk is named as an entry.
+        // its package. A chunk of files of one package (a lazy `import()`) is `<package>_<hash>.js`: the runtime gives it the
+        // instance of that package. Any other chunk is `chunk-<hash>.js`. No package name has a `-` or a `_`, so no chunk is
+        // named as an entry, and no shared chunk is named for a package.
         code_splitting: Some(rolldown::CodeSplittingMode::Bool(true)),
         entry_filenames: Some("[name].js".to_string().into()),
-        chunk_filenames: Some("chunk-[hash].js".to_string().into()),
+        chunk_filenames: Some(chunk_filenames(owners.clone())),
         minify: Some(RawMinifyOptions::Bool(false)),
         sourcemap: Some(SourceMapType::Hidden),
         sourcemap_exclude_sources: Some(true),
@@ -1113,6 +1262,23 @@ async fn build_in_span(
     }
     let is_entry = |file: &str| owners.packages.iter().any(|owner| entry_file(owner) == file);
     let chunk_files: BTreeSet<String> = chunks.iter().map(|chunk| chunk.filename.to_string()).filter(|file| !is_entry(file)).collect();
+    // The package that each chunk of its own files is named for, checked: only that package reaches the chunk.
+    let mut chunk_owner: BTreeMap<&str, &Owner> = BTreeMap::new();
+    for chunk in chunks.iter().filter(|chunk| !is_entry(&chunk.filename)) {
+        let Some(owner) = chunk_package(&chunk.filename).and_then(|name| owners.packages.iter().find(|owner| owner.name == name)) else {
+            continue;
+        };
+        let reached =
+            chunk.module_ids.iter().filter(|id| !id.starts_with('\0')).find(|id| packages_of(&owners, &seen.edges, id) != owner.name);
+        if let Some(id) = reached {
+            let shown = owners.name(Path::new(split_query(id).0));
+            return Err(failed(format!(
+                "the module {shown} is in the chunk {} of the package {}, and another package reaches it too",
+                chunk.filename, owner.name
+            )));
+        }
+        chunk_owner.insert(chunk.filename.as_str(), owner);
+    }
 
     // Only the code in the bundle counts: an import of a module that tree-shaking dropped is no import of the module.
     let bundled: BTreeSet<String> = chunks.iter().flat_map(|chunk| chunk.module_ids.iter().map(ToString::to_string)).collect();
@@ -1130,8 +1296,9 @@ async fn build_in_span(
     for chunk in &chunks {
         let own_instance = owners.packages.iter().find(|owner| entry_file(owner) == chunk.filename.as_str());
         let mut allowed: BTreeSet<String> = chunk_files.iter().map(|file| format!("./{file}")).collect();
-        allowed.extend(own_instance.map(|owner| format!("{INSTANCE_PREFIX}{}", owner.name)));
-        let label = own_instance.map_or_else(
+        let instance_owner = own_instance.or_else(|| chunk_owner.get(chunk.filename.as_str()).copied());
+        allowed.extend(instance_owner.map(|owner| format!("{INSTANCE_PREFIX}{}", owner.name)));
+        let label = instance_owner.map_or_else(
             || owners.packages.iter().map(|owner| owner.name.as_str()).collect::<Vec<_>>().join(", "),
             |owner| owner.name.clone(),
         );
@@ -1146,10 +1313,10 @@ async fn build_in_span(
     }
     let mut modules = Vec::new();
     let mut entries = Vec::new();
-    for owner in &owners.packages {
+    for (input, owner) in inputs.iter().zip(&owners.packages) {
         let file = entry_file(owner);
         if let Some(module) = made.remove(&file) {
-            entries.push((owner.name.clone(), module.file.clone()));
+            entries.push(ServerBundlePackage { name: owner.name.clone(), entry: module.file.clone(), version: input.version.to_string() });
             modules.push(module);
         }
     }
@@ -1402,7 +1569,22 @@ fn npm_checks(owners: &Owners, roots: &[String], seen: &Seen, bundled: &BTreeSet
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
     use super::*;
+
+    /// A `packages` directory that cannot be read is an error, not a guard with no server code.
+    #[test]
+    fn the_guard_does_not_load_when_the_packages_cannot_be_read() {
+        let app = tempfile::tempdir().unwrap();
+        let packages = app.path().join("packages");
+        std::fs::create_dir_all(packages.join("notes/server")).unwrap();
+        ServerCode::load(app.path()).unwrap();
+        std::fs::set_permissions(&packages, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let loaded = ServerCode::load(app.path());
+        std::fs::set_permissions(&packages, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(matches!(loaded, Err(BuildError::Io { .. })), "{loaded:?}");
+    }
 
     fn scan(code: &str) -> Result<(), BuildError> {
         let owners = Owners { app: PathBuf::from("/app"), packages: Vec::new() };

@@ -55,10 +55,13 @@ use crate::{
 
 /// The version of the build pipeline. It is part of the build id: a change of the pipeline that changes
 /// the output for the same input must change this number.
-pub const PIPELINE_VERSION: u32 = 2;
+///
+/// 3: the server bundle has one entry module for each package, and the chunks of the files of one package are named for it.
+pub const PIPELINE_VERSION: u32 = 3;
 
-/// The `formatVersion` that this crate writes and reads. Version 2 has the key `server` (spec 5.4); version 3 has one
-/// entry module for each package and the chunks that the packages share (plan 4a-2, ruling 8).
+/// The `formatVersion` that this crate writes and reads. Version 2 has the key `server` (spec 5.4) with one `entry` and its
+/// `map`; version 3 has one entry module for each package, with its version, and the chunks (plan 4a-2, ruling 8). A
+/// build of format 1 or 2 is refused.
 pub const FORMAT_VERSION: u32 = 3;
 
 /// The directory of the output that holds the server bundle. The static handler serves only `files`, and no path
@@ -242,13 +245,16 @@ pub struct ServerPackageFile {
     pub map: String,
     /// The package.
     pub name: String,
+    /// The version of the package that the code was built from: `serve` loads a build only for the version that the app has.
+    pub version: String,
 }
 
-/// A chunk that the packages share, in the output.
+/// A chunk of the server bundle that is no entry, in the output.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ServerModuleFile {
-    /// The chunk, relative to the output: `server/chunk-<hash>.js`.
+    /// The chunk, relative to the output: `server/chunk-<hash>.js` for a chunk that packages share, and
+    /// `server/<package>_<hash>.js` for a chunk of the files of one package (a lazy `import()`).
     pub file: String,
     /// The source map of the chunk, relative to the output.
     pub map: String,
@@ -276,7 +282,7 @@ impl ServerFiles {
 
     /// The listed packages and chunks of `bundle`, with no file digest yet.
     pub(crate) fn of_bundle(bundle: &crate::ServerBundle) -> ServerFiles {
-        let entries: Vec<&str> = bundle.packages.iter().map(|(_, entry)| entry.as_str()).collect();
+        let entries: Vec<&str> = bundle.packages.iter().map(|package| package.entry.as_str()).collect();
         ServerFiles {
             files: BTreeMap::new(),
             modules: bundle
@@ -288,7 +294,12 @@ impl ServerFiles {
             packages: bundle
                 .packages
                 .iter()
-                .map(|(name, entry)| ServerPackageFile { entry: entry.clone(), map: Self::map_of(entry), name: name.clone() })
+                .map(|package| ServerPackageFile {
+                    entry: package.entry.clone(),
+                    map: Self::map_of(&package.entry),
+                    name: package.name.clone(),
+                    version: package.version.clone(),
+                })
                 .collect(),
         }
     }
@@ -407,6 +418,7 @@ fn build_id(parts: &ManifestParts<'_>, files: &BTreeMap<String, FileEntry>, serv
     put(&mut hasher, &parts.server.packages.len().to_string());
     for package in &parts.server.packages {
         put(&mut hasher, &package.name);
+        put(&mut hasher, &package.version);
         put(&mut hasher, &package.entry);
     }
     hex(&hasher.finalize())
