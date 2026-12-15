@@ -388,7 +388,7 @@ async fn a_swap_that_changes_a_spec_plans_from_now_and_a_dropped_schedule_is_del
         [("five".to_string(), START_MS + 10 * MINUTE), ("fresh".to_string(), START_MS + 3 * MINUTE), ("steady".to_string(), steady),],
         "a changed spec is planned from now, a new name too, an unchanged schedule keeps its time, `gone` is deleted"
     );
-    let rows: Vec<String> = disk.db.cron_rows("app").unwrap().into_iter().map(|row| row.name).collect();
+    let rows: Vec<String> = disk.db.cron_rows("notes").unwrap().into_iter().map(|row| row.name).collect();
     assert_eq!(rows, ["five", "fresh", "steady"]);
     // The swapped schedule runs: the minute of `fresh` is due after one more minute.
     disk.advance(Duration::from_secs(60));
@@ -449,7 +449,7 @@ fn a_bundle_with_a_bad_spec_an_unknown_job_or_a_name_twice_is_refused_with_the_p
     let pool = pool_of("cron.schedule('a', '* * * * *', 'tick', { payload: { t: 'x' } })\njobs.define('tick', () => {})\n").unwrap();
     let registrations = pool.registrations();
     assert_eq!(registrations.cron.len(), 1);
-    let entry = registrations.cron_named("a").unwrap();
+    let entry = registrations.cron_of(&PackageName::parse("notes").unwrap(), "a").unwrap();
     assert_eq!((entry.job.as_str(), entry.spec_text.as_str(), entry.payload.as_str()), ("tick", "* * * * *", r#"{"t":"x"}"#));
     assert!(pool_of("jobs.define('tick', () => {})\ncron.schedule('a', '* * * * *', 'tick')\n").is_ok());
     let at_limit =
@@ -489,7 +489,7 @@ async fn cron_schedule_after_the_load_throws_unavailable_here() {
     let result = tokio::time::timeout(HANG_GUARD, stack.pool.run_for_tests("late", "{}")).await.unwrap().unwrap();
     assert_eq!(result, "\"unavailable_here\"");
     stack.idle().await;
-    assert!(disk.db.cron_rows("app").unwrap().is_empty());
+    assert!(disk.db.cron_rows("notes").unwrap().is_empty());
 }
 
 /// The arguments of `cron.schedule` reach Rust as the app wrote them, whatever `toJSON` the app set.
@@ -506,7 +506,7 @@ cron.schedule('nightly', '0 3 * * 1-5', 'tick', { payload: { a: [1, 2, { b: true
 ";
     let pool = pool_of(code).unwrap();
     let registrations = pool.registrations();
-    let entry = registrations.cron_named("nightly").unwrap();
+    let entry = registrations.cron_of(&PackageName::parse("notes").unwrap(), "nightly").unwrap();
     assert_eq!(entry.name, "nightly");
     assert_eq!(entry.spec_text, "0 3 * * 1-5");
     assert_eq!(entry.job, "tick");
@@ -526,9 +526,10 @@ cron.schedule('empty', '* * * * *', 'tick', {})
 cron.schedule('own', '* * * * *', 'tick', { payload: { own: 1 } })
 ";
     let registrations = pool_of(code).unwrap().registrations();
-    assert_eq!(registrations.cron_named("plain").unwrap().payload, "null");
-    assert_eq!(registrations.cron_named("empty").unwrap().payload, "null");
-    assert_eq!(registrations.cron_named("own").unwrap().payload, r#"{"own":1}"#);
+    let notes = PackageName::parse("notes").unwrap();
+    assert_eq!(registrations.cron_of(&notes, "plain").unwrap().payload, "null");
+    assert_eq!(registrations.cron_of(&notes, "empty").unwrap().payload, "null");
+    assert_eq!(registrations.cron_of(&notes, "own").unwrap().payload, r#"{"own":1}"#);
     let getter = "jobs.define('tick', () => {})\ncron.schedule('g', '* * * * *', 'tick', { get payload() { return 1 } })\n";
     assert!(matches!(pool_of(getter), Err(PoolError::Load(_))));
 }
@@ -562,7 +563,7 @@ async fn a_failed_fire_is_tried_again_after_a_second_on_the_clock() {
     assert_eq!(disk.runs().len(), 0);
     // The table is back with the row as it was; nothing but the clock can make the scheduler try again.
     disk.db.with_writer(|conn| conn.execute_batch("ALTER TABLE _cron_away RENAME TO _cron")).unwrap().unwrap();
-    assert_eq!(disk.db.cron_rows("app").unwrap()[0].next_at, due);
+    assert_eq!(disk.db.cron_rows("notes").unwrap()[0].next_at, due);
     assert_eq!(disk.runs().len(), 0, "no retry before the second has passed");
     disk.advance(Duration::from_secs(1));
     stack.idle().await;

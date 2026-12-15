@@ -117,7 +117,7 @@ fn the_stored_error_of_a_failed_job_is_mapped() {
         let built = start_built("stack", settings(), JobSettings::for_pool(&settings())).await;
         let origin = Origin { request_id: "stack-test".to_string(), caller: None, depth: 0, chain: Vec::new(), mark: None };
         let job =
-            NewJob { package: "app".to_string(), name: "fails-deep".to_string(), payload: "null".to_string(), key: None, delay_ms: 0 };
+            NewJob { package: "notes".to_string(), name: "fails-deep".to_string(), payload: "null".to_string(), key: None, delay_ms: 0 };
         built.server.database.enqueue_job(&origin, job, None).unwrap();
         tokio::time::timeout(HANG_GUARD, built.jobs.idle()).await.expect("the jobs did not become idle");
         built
@@ -140,7 +140,7 @@ fn stored_error_of(name: &str) -> String {
         let jobs = JobSettings { attempts: 1, ..JobSettings::for_pool(&settings()) };
         let built = start_built("stack", settings(), jobs).await;
         let origin = Origin { request_id: "stack-test".to_string(), caller: None, depth: 0, chain: Vec::new(), mark: None };
-        let job = NewJob { package: "app".to_string(), name: name.to_string(), payload: "null".to_string(), key: None, delay_ms: 0 };
+        let job = NewJob { package: "notes".to_string(), name: name.to_string(), payload: "null".to_string(), key: None, delay_ms: 0 };
         built.server.database.enqueue_job(&origin, job, None).unwrap();
         tokio::time::timeout(HANG_GUARD, built.jobs.idle()).await.expect("the jobs did not become idle");
         let name = name.to_string();

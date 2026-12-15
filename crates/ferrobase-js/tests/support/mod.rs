@@ -680,9 +680,10 @@ pub fn tokio_runtime() -> tokio::runtime::Runtime {
 /// The top-level call of the job `name` of `pool`, with an empty payload and the limit `limit`. It is not a job run:
 /// it has no job id, so its writes have no key.
 pub fn job_call(pool: &Pool, name: &str, limit: Duration) -> TopCall {
-    assert!(pool.registrations().job_named(name).is_some(), "no job {name}");
+    let package = ferrobase_data::PackageName::parse("notes").unwrap();
+    assert!(pool.registrations().job_of(&package, name).is_some(), "no job {name}");
     TopCall {
-        target: TopTarget::Job { name: name.to_string() },
+        target: TopTarget::Job { package, name: name.to_string() },
         input: format!("{{\"payload\":null,\"job\":{{\"id\":null,\"name\":\"{name}\",\"attempt\":1}}}}"),
         origin: Origin { request_id: format!("job-{name}"), caller: None, depth: 0, chain: Vec::new(), mark: None },
         limit,

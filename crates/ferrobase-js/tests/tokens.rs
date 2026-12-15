@@ -278,7 +278,7 @@ fn a_signed_token_verifies_with_its_purpose_subject_and_data() {
         String::from_utf8(payload).unwrap(),
         format!(r#"{{"p":"login","s":"user-1","d":{{"a":[1,2],"b":"x"}},"e":{}}}"#, START_MS + 60_000)
     );
-    let mac = FixedKey.token_mac(&[b"ferrobase-route-token", b"app", parts[1].as_bytes()]);
+    let mac = FixedKey.token_mac(&[b"ferrobase-route-token", b"notes", parts[1].as_bytes()]);
     assert_eq!(parts[2], BASE64URL_NOPAD.encode(&mac));
     assert!(!token.contains('='), "no padding");
 }
@@ -388,9 +388,9 @@ fn a_code_redeems_once_and_a_second_redeem_is_invalid_code() {
     assert!(code.bytes().all(|byte| byte.is_ascii_digit()), "{code}");
     // The row holds the keyed hash and never the code.
     let rows = server.code_rows();
-    let expected = FixedKey.code_mac(&[b"ferrobase-route-code", b"app", id.as_bytes(), code.as_bytes()]);
+    let expected = FixedKey.code_mac(&[b"ferrobase-route-code", b"notes", id.as_bytes(), code.as_bytes()]);
     let row = CodeRow {
-        package: "app".to_string(),
+        package: "notes".to_string(),
         id: id.clone(),
         purpose: "login".to_string(),
         subject: "user-1".to_string(),
@@ -576,8 +576,8 @@ fn no_code_token_or_mac_is_in_the_log() {
         assert!(matches!(answer, RouteResponse::Error { status: 500, .. }), "the route did not catch the error");
     }
     let token_parts = parts(token);
-    let code_mac = FixedKey.code_mac(&[b"ferrobase-route-code", b"app", id.as_bytes(), code.as_bytes()]);
-    let token_mac = FixedKey.token_mac(&[b"ferrobase-route-token", b"app", token_parts[1].as_bytes()]);
+    let code_mac = FixedKey.code_mac(&[b"ferrobase-route-code", b"notes", id.as_bytes(), code.as_bytes()]);
+    let token_mac = FixedKey.token_mac(&[b"ferrobase-route-token", b"notes", token_parts[1].as_bytes()]);
     let mut secrets = vec![
         token.to_string(),
         token_parts[1].clone(),

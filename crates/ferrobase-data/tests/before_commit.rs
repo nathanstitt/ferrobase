@@ -1116,7 +1116,7 @@ fn a_rollback_runs_no_before_commit_hook() {
 }
 
 fn raw(text: &str, params: Vec<SqlValue>) -> TxRequest {
-    TxRequest::Sql { text: text.into(), params }
+    TxRequest::Sql { text: text.into(), params, scope: None }
 }
 
 /// Puts bytes that are not UTF-8 in the `memo` of the line `short`, on the writer's raw connection: a stored value

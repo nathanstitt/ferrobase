@@ -182,7 +182,7 @@ fn a_good_bundle_gives_its_table_in_registration_order() {
     assert_eq!(table.hooks.guard[&(notes.clone(), Operation::Create)], vec![0]);
     assert_eq!(table.hooks.before_commit, vec![(3, notes.clone())]);
     assert_eq!(table.hooks.after[&(notes, Operation::Update)], vec![4]);
-    assert_eq!(table.job_named("send-notice"), Some(5));
+    assert_eq!(table.job_of(&PackageName::parse("notes").unwrap(), "send-notice"), Some(5));
     assert_eq!(table.all[5].attempts, Some(3));
     assert!(table.all[1].position.starts_with("server/notes.js:4:"), "{}", table.all[1].position);
     let indexes: Vec<usize> = table.all.iter().map(|registration| registration.index).collect();
@@ -1043,7 +1043,7 @@ fn the_registrations_survive_polluted_prototypes() {
         let table = Registrations::check(raw, &schema(), &access()).unwrap_or_else(|error| panic!("{pollution}: {error}"));
         let notes = CollectionName::parse("notes/notes").unwrap();
         assert_eq!(table.hooks.before[&(notes, Operation::Create)], vec![0], "{pollution}");
-        assert_eq!((table.job_named("step"), table.all[1].attempts), (Some(1), Some(2)), "{pollution}");
+        assert_eq!((table.job_of(&PackageName::parse("notes").unwrap(), "step"), table.all[1].attempts), (Some(1), Some(2)), "{pollution}");
         let line = 2 + pollution.lines().count();
         assert!(table.all[0].position.starts_with(&format!("server/notes.js:{line}:")), "{pollution}: {}", table.all[0].position);
         assert_eq!(eval(&runtime, "typeof globalThis.stolen"), "undefined", "{pollution}");

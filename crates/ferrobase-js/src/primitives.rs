@@ -13,8 +13,8 @@ use std::time::Instant;
 
 use ferrobase_data::{
     AggregateQuery, Authority, CheckOperation, CollectionName, Database, DbError, ExpandPlan, HookSession, JobCommit, JobWriteKey,
-    KvAnswer, KvOp, Measure, NewJob, Op, OrderTerm, Origin, QueryError, Row, RowId, Schema, SqlValue, TxHandle, TxReply, TxRequest, User,
-    Value as RowValue, WriteClaim, WriteKey, condition_from_str,
+    KvAnswer, KvOp, Measure, NewJob, Op, OrderTerm, Origin, PackageAccess, PackageName, QueryError, Row, RowId, Schema, SqlScope, SqlValue,
+    TxHandle, TxReply, TxRequest, User, Value as RowValue, WriteClaim, WriteKey, condition_from_str,
 };
 use serde_json::{Map, Value, json};
 use zeroize::Zeroizing;
@@ -125,6 +125,10 @@ pub(crate) struct Outside {
     pub(crate) job: Option<JobRun>,
     /// The caller of a route call; `None` for each other call.
     pub(crate) route: Option<RouteScope>,
+    /// The package of the request: the package of the natives that made it, else the package of the call.
+    pub(crate) package: PackageName,
+    /// The installed packages and the peers of each: what the package of the request can address.
+    pub(crate) access: Arc<PackageAccess>,
 }
 
 /// True when `text` is a request of the database primitive (a JSON object), not a request of `__test`.
@@ -359,8 +363,8 @@ fn sql_value(value: &Value, name: &str) -> Result<SqlValue, DbError> {
     }
 }
 
-/// Parses one request.
-fn parse(text: &str, schema: Option<&Schema>) -> Result<Parsed, DbError> {
+/// Parses one request of the package `package`, which can address what `access` says.
+fn parse(text: &str, schema: Option<&Schema>, package: &PackageName, access: &Arc<PackageAccess>) -> Result<Parsed, DbError> {
     let mut message: Map<String, Value> =
         serde_json::from_str(text).map_err(|cause| invalid("db", &format!("the request is not a JSON object: {cause}")))?;
     let name = message.get("name").and_then(Value::as_str).unwrap_or("db").to_string();
@@ -443,7 +447,8 @@ fn parse(text: &str, schema: Option<&Schema>) -> Result<Parsed, DbError> {
                 Some(Value::Array(values)) => values.iter().map(|value| sql_value(value, &name)).collect::<Result<Vec<_>, _>>()?,
                 _ => Vec::new(),
             };
-            Request::Data(TxRequest::Sql { text: text_of(&message, "text", &name)?.to_string(), params })
+            let scope = SqlScope { package: package.clone(), access: access.clone() };
+            Request::Data(TxRequest::Sql { text: text_of(&message, "text", &name)?.to_string(), params, scope: Some(scope) })
         }
         // `jobs.enqueue`: the JS half checked the name, the payload, the delay and the key (spec 11.2; plan 2, E4).
         "enqueue" => {
@@ -454,7 +459,7 @@ fn parse(text: &str, schema: Option<&Schema>) -> Result<Parsed, DbError> {
             };
             let delay_ms = message.get("delay").and_then(Value::as_i64).ok_or_else(|| invalid(&name, "a delay is a whole number"))?;
             Request::Data(TxRequest::Enqueue(NewJob {
-                package: APP_PACKAGE.to_string(),
+                package: package.as_str().to_string(),
                 name: text_of(&message, "job", &name)?.to_string(),
                 payload: text_of(&message, "payload", &name)?.to_string(),
                 key,
@@ -463,12 +468,38 @@ fn parse(text: &str, schema: Option<&Schema>) -> Result<Parsed, DbError> {
         }
         // `kv.get`, `kv.set`, `kv.delete` and `kv.list` (ruling 20): the JS half checked the limits, and the data core checks
         // them again. The request names no package: a field `package` is ignored, and the package is the one of the call.
-        "kv" => Request::Data(TxRequest::Kv(kv_of(&message, &name)?)),
+        "kv" => Request::Data(TxRequest::Kv(kv_of(&message, package, &name)?)),
         // `tokens.sign`, `tokens.verify`, `codes.issue` and `codes.redeem` (ruling 23): the JS half checked the limits, and
         // `tokens.rs` checks them again. The request names no package: it is the package of the call.
         "token.sign" | "token.verify" | "code.issue" | "code.redeem" => Request::Secret(secret_of(&op, &mut message, &name)?),
         _ => return Err(invalid(&name, "the request names no known operation")),
     };
+    if let Request::Data(data) = &request {
+        let named = match data {
+            TxRequest::Get { collection, .. }
+            | TxRequest::Find { collection, .. }
+            | TxRequest::Aggregate { collection, .. }
+            | TxRequest::Check { collection, .. } => vec![collection],
+            TxRequest::Write { ops, .. } => ops
+                .iter()
+                .map(|op| match op {
+                    Op::Insert { collection, .. } | Op::Update { collection, .. } | Op::Delete { collection, .. } => collection,
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        // A package reaches the collections of itself, of its peers and of core: the same rule as a hook of the table. A
+        // collection of a package that is not installed does not exist: `unknown_collection` says that, below.
+        let installed = |collection: &&CollectionName| collection.package().is_some_and(|owner| access.is_installed(owner.as_str()));
+        if let Some(refused) =
+            named.into_iter().find(|collection| installed(collection) && !access.can_address(package, collection.package()))
+        {
+            return Err(error(
+                "collection_not_a_peer",
+                format!("{name}: the package {} cannot name the collection {refused}: its package is not a peer", package.as_str()),
+            ));
+        }
+    }
     // The own key of a write of a job run (plan 2, Task 2B): the JS half checked it. Only a record write and the begin
     // of a transaction have one.
     let key = match (message.get("key"), &request) {
@@ -607,9 +638,6 @@ fn route_rules(scope: &CallScope, outside: &Outside, parsed: &mut Parsed, fresh:
     }
 }
 
-/// The package of the KV rows that server code reaches: sub-project 4 replaces it with the package of the call (ruling 21).
-pub(crate) const APP_PACKAGE: &str = "app";
-
 fn optional_text(message: &Map<String, Value>, key: &str, name: &str) -> Result<Option<String>, DbError> {
     match message.get(key) {
         None | Some(Value::Null) => Ok(None),
@@ -619,8 +647,8 @@ fn optional_text(message: &Map<String, Value>, key: &str, name: &str) -> Result<
 }
 
 /// The KV operation of a request `{ op: 'kv', kind, key, value, ttl, ifAbsent, prefix, after, limit }`.
-fn kv_of(message: &Map<String, Value>, name: &str) -> Result<KvOp, DbError> {
-    let package = APP_PACKAGE.to_string();
+fn kv_of(message: &Map<String, Value>, package: &PackageName, name: &str) -> Result<KvOp, DbError> {
+    let package = package.as_str().to_string();
     let key = || -> Result<String, DbError> { Ok(text_of(message, "key", name)?.to_string()) };
     match text_of(message, "kind", name)? {
         "get" => Ok(KvOp::Get { package, key: key()? }),
@@ -689,16 +717,16 @@ const NO_KEY: &str = "no key is attached";
 const CODES_NOT_HERE: &str = "a code is not part of a record write: use codes outside a transaction, a hook and a guard";
 
 /// `tokens.sign` or `tokens.verify`: the key and the clock of the database, and no table.
-fn token_value(pool: &Pool, name: &str, secret: &Secret) -> Result<Value, DbError> {
+fn token_value(pool: &Pool, package: &PackageName, name: &str, secret: &Secret) -> Result<Value, DbError> {
     let key = pool.token_key().ok_or_else(|| unavailable(name, NO_KEY))?;
     let database = pool.database().ok_or_else(|| unavailable(name, "the database is not attached to the pool"))?;
     let now_ms = database.clock().now_ms();
     match secret {
         Secret::Sign { purpose, subject, data, ttl_ms } => {
             let request = SignRequest { purpose, subject, data, ttl_ms: *ttl_ms };
-            tokens::sign(key.as_ref(), APP_PACKAGE, &request, now_ms).map(|token| json!({ "token": token }))
+            tokens::sign(key.as_ref(), package.as_str(), &request, now_ms).map(|token| json!({ "token": token }))
         }
-        Secret::Verify { text, purpose } => tokens::verify(key.as_ref(), APP_PACKAGE, text, purpose, now_ms)
+        Secret::Verify { text, purpose } => tokens::verify(key.as_ref(), package.as_str(), text, purpose, now_ms)
             .map(|verified| json!({ "subject": verified.subject, "data": verified.data, "expiresAt": verified.expires_at })),
         Secret::Issue { .. } | Secret::Redeem { .. } => Err(invalid(name, "this is not a request of a token")),
     }
@@ -727,7 +755,8 @@ async fn code_value(outside: &Outside, name: &str, secret: Secret) -> Result<Val
             let mut random = [0_u8; 10];
             getrandom::fill(&mut random).map_err(|cause| no_bytes(&cause))?;
             let id = ferrobase_data::new_ulid(u64::try_from(now_ms).unwrap_or(0), random);
-            let mac = tokens::code_hash(key.as_ref(), APP_PACKAGE, &id, &code)?;
+            let package = outside.package.as_str().to_string();
+            let mac = tokens::code_hash(key.as_ref(), &package, &id, &code)?;
             let expires_at = now_ms.checked_add(ttl_ms).ok_or_else(|| invalid(name, "the clock is at its end"))?;
             let stored_id = id.clone();
             let claim = AbandonOnDrop(outside.claim.clone());
@@ -735,7 +764,7 @@ async fn code_value(outside: &Outside, name: &str, secret: Secret) -> Result<Val
             let stored = blocking(move || {
                 #[cfg(feature = "test-support")]
                 pool.note_for_tests("outside:code.issue");
-                database.code_issue(APP_PACKAGE, &stored_id, &purpose, &subject, *mac, expires_at, Some(held))
+                database.code_issue(&package, &stored_id, &purpose, &subject, *mac, expires_at, Some(held))
             })
             .await;
             drop(claim);
@@ -747,13 +776,14 @@ async fn code_value(outside: &Outside, name: &str, secret: Secret) -> Result<Val
             if !ferrobase_data::is_ulid(&id) || !tokens::code_shape_ok(&code) || !tokens::purpose_ok(&purpose) {
                 return Err(tokens::invalid_code());
             }
-            let mac = tokens::code_hash(key.as_ref(), APP_PACKAGE, &id, &code)?;
+            let package = outside.package.as_str().to_string();
+            let mac = tokens::code_hash(key.as_ref(), &package, &id, &code)?;
             let claim = AbandonOnDrop(outside.claim.clone());
             let held = claim.0.clone();
             let answer = blocking(move || {
                 #[cfg(feature = "test-support")]
                 pool.note_for_tests("outside:code.redeem");
-                database.code_redeem(APP_PACKAGE, &id, &purpose, *mac, Some(held))
+                database.code_redeem(&package, &id, &purpose, *mac, Some(held))
             })
             .await;
             drop(claim);
@@ -771,7 +801,7 @@ async fn serve_secret(outside: &Outside, name: &str, view: View, in_transaction:
     let answer = if view == View::Transaction && !in_transaction {
         Err(error("transaction_closed", format!("{name}: the transaction has ended")))
     } else if matches!(secret, Secret::Sign { .. } | Secret::Verify { .. }) {
-        token_value(&outside.pool, name, &secret)
+        token_value(&outside.pool, &outside.package, name, &secret)
     } else if in_transaction {
         Err(unavailable(name, CODES_NOT_HERE))
     } else {
@@ -782,13 +812,13 @@ async fn serve_secret(outside: &Outside, name: &str, view: View, in_transaction:
 
 /// The answer to a request of `tokens` or `codes` that a guard, a hook or a data step made, or `None` for each other
 /// request. A token works in a hook (ruling 23: each call kind but a guard and the load); a code does not.
-pub(crate) fn secret_in_lease(scope: &CallScope, text: &str, pool: &Pool) -> Option<String> {
+pub(crate) fn secret_in_lease(scope: &CallScope, text: &str, pool: &Pool, who: (&PackageName, &Arc<PackageAccess>)) -> Option<String> {
     if !text.contains("\"token.") && !text.contains("\"code.") {
         return None;
     }
-    let Parsed { name, request: Request::Secret(secret), .. } = parse(text, None).ok()? else { return None };
+    let Parsed { name, request: Request::Secret(secret), .. } = parse(text, None, who.0, who.1).ok()? else { return None };
     let answer = match (scope, &secret) {
-        (CallScope::Hook, Secret::Sign { .. } | Secret::Verify { .. }) => token_value(pool, &name, &secret),
+        (CallScope::Hook, Secret::Sign { .. } | Secret::Verify { .. }) => token_value(pool, who.0, &name, &secret),
         (CallScope::Hook, _) => Err(unavailable(&name, CODES_NOT_HERE)),
         (CallScope::Guard { .. }, _) => {
             Err(unavailable(&name, "a guard reads the request; it cannot sign or verify a token, or issue or redeem a code"))
@@ -802,8 +832,13 @@ pub(crate) fn secret_in_lease(scope: &CallScope, text: &str, pool: &Pool) -> Opt
 /// Turns one request of a guard or a hook into a `TxRequest`, or gives the refusal as the answer text. A guard reads
 /// as its user (`get` and `find` only); a hook reads and writes in the transaction of its write. A request of the
 /// global `db`, a `tx` request and the begin or end of a transaction are refused.
-pub(crate) fn hook_request(scope: &CallScope, request: &str, schema: Option<&Schema>) -> Result<TxRequest, String> {
-    let parsed = parse(request, schema).map_err(|refusal| error_text(&refusal))?;
+pub(crate) fn hook_request(
+    scope: &CallScope,
+    request: &str,
+    schema: Option<&Schema>,
+    who: (&PackageName, &Arc<PackageAccess>),
+) -> Result<TxRequest, String> {
+    let parsed = parse(request, schema, who.0, who.1).map_err(|refusal| error_text(&refusal))?;
     let refuse = |refusal: DbError| Err(error_text(&refusal));
     let name = parsed.name.as_str();
     if parsed.key.is_some() {
@@ -860,7 +895,7 @@ async fn blocking<T: Send + 'static>(work: impl FnOnce() -> Result<T, DbError> +
 /// After a divergence of the job run, each answer says so (`diverged: true`): the JS half then makes the ids of the
 /// rest of the run random (spec 11.4).
 pub(crate) async fn serve_outside(scope: &mut CallScope, outside: &Outside, request: &str) -> String {
-    let ruled = match parse(request, Some(outside.database.schema())) {
+    let ruled = match parse(request, Some(outside.database.schema()), &outside.package, &outside.access) {
         Ok(mut parsed) => match fresh_caller(outside, &parsed).await {
             Ok(fresh) => route_rules(scope, outside, &mut parsed, fresh.as_ref()).map(|()| parsed),
             Err(refusal) => Err(refusal),
@@ -1092,7 +1127,7 @@ async fn outside_request(outside: &Outside, request: TxRequest, key: Option<JobW
             })
             .await
         }
-        TxRequest::Sql { text, params } => {
+        TxRequest::Sql { text, params, scope } => {
             // A raw write has the claim of the request, as a record write has (a read-only statement runs on a reader).
             let origin = outside.origin.clone();
             let claim = AbandonOnDrop(outside.claim.clone());
@@ -1102,7 +1137,7 @@ async fn outside_request(outside: &Outside, request: TxRequest, key: Option<JobW
             let rows = blocking(move || {
                 #[cfg(feature = "test-support")]
                 pool.note_for_tests("outside:sql");
-                database.sql_unless_gone(origin, &text, &params, held).map(TxReply::SqlRows)
+                database.sql_unless_gone(origin, (&text, &params), held, scope).map(TxReply::SqlRows)
             })
             .await;
             drop(claim);

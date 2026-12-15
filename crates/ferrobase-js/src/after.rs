@@ -16,14 +16,14 @@ use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use ferrobase_data::{CollectionName, Commit, OldRow, Operation, Origin, Row, User, Value as RowValue};
+use ferrobase_data::{CollectionName, Commit, OldRow, Operation, Origin, PackageName, Row, User, Value as RowValue};
 use serde_json::{Map, Value, json};
 
 use tracing::Instrument;
 
 use crate::pool::{Generation, Shared};
 use crate::shared::{self, CallError, Class, Place, PlaceWait, TopCall, TopTarget};
-use crate::trace::{Outcome, PACKAGE, record_end};
+use crate::trace::{Outcome, record_end};
 
 /// One `after` hook call that waits or runs.
 #[derive(Clone)]
@@ -427,7 +427,8 @@ impl Drop for Running {
 /// Runs one `after` hook on its place and logs its end. `running` is the guard of the run, made before the task.
 async fn run_one(place: Place, run: AfterRun, mut running: Running) {
     let shared = running.shared.clone();
-    let span = span_of(&run, place.build_id());
+    let package = run.generation.registrations.package_of(run.index).map(PackageName::as_str);
+    let span = span_of(&run, package, place.build_id());
     let started = std::time::Instant::now();
     let result = match input_text(&run) {
         Ok(input) => {
@@ -460,10 +461,10 @@ async fn run_one(place: Place, run: AfterRun, mut running: Running) {
 
 /// The span of an `after` run (spec 12.2, item 2): `debug`, with the request id of the write and the sequence number
 /// of its commit; `duration_us`, `outcome` and `reason` are recorded at its end.
-fn span_of(run: &AfterRun, build_id: &str) -> tracing::Span {
+fn span_of(run: &AfterRun, package: Option<&str>, build_id: &str) -> tracing::Span {
     tracing::debug_span!(
         "ferrobase.after",
-        package = PACKAGE,
+        package,
         kind = "after",
         collection = %run.collection,
         operation = run.operation.as_str(),

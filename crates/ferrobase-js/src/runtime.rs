@@ -992,6 +992,11 @@ pub(crate) struct State {
     pub(crate) out_of_memory: Cell<bool>,
     /// The call whose JS runs now.
     pub(crate) call: Cell<Option<u64>>,
+    /// The package of each registration of the load, by its index.
+    pub(crate) packages: RefCell<Vec<PackageName>>,
+    /// The package of the call whose JS runs now (the package of its registration), or of the module that loads: the
+    /// package of a line of `console`, which is a global and has no package of its own (ruling 5 of plan 4a-2).
+    pub(crate) call_package: RefCell<Option<PackageName>>,
     /// The id of the next request of the runtime.
     next_request: Cell<u64>,
     /// The open requests.
@@ -1087,6 +1092,8 @@ impl State {
             rejection: RefCell::default(),
             out_of_memory: Cell::new(false),
             call: Cell::new(None),
+            packages: RefCell::default(),
+            call_package: RefCell::default(),
             next_request: Cell::new(0),
             requests: RefCell::default(),
             entry: RefCell::default(),
@@ -1194,7 +1201,9 @@ impl State {
         flags: i32,
         package: Option<&PackageName>,
     ) -> rquickjs::Result<()> {
-        let package = package.map(PackageName::as_str);
+        // A package logs through its own native; `console` logs through the shared one, in the package of the call.
+        let in_call = self.call_package.borrow().clone();
+        let package = package.or(in_call.as_ref()).map(PackageName::as_str);
         let field = |value: &Value<'_>| -> rquickjs::Result<Option<(String, bool)>> { log_text(value, MAX_LOG_TEXT_BYTES) };
         let context = field(context)?.map(|(text, _)| text).unwrap_or_default();
         let message = field(message)?.map(|(text, _)| text).unwrap_or_default();

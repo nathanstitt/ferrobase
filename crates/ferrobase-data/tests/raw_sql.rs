@@ -126,7 +126,7 @@ fn line(short: &str, note: &str) -> Op {
 }
 
 fn sql(text: &str, params: Vec<SqlValue>) -> TxRequest {
-    TxRequest::Sql { text: text.into(), params }
+    TxRequest::Sql { text: text.into(), params, scope: None }
 }
 
 struct Fx {

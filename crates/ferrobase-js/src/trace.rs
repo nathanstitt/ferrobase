@@ -8,12 +8,10 @@
 //! The type is the one of the data core, whose writer thread carries the context of each command too.
 use std::time::Instant;
 
+use ferrobase_data::PackageName;
 pub use ferrobase_data::TraceContext;
 
 use crate::CallError;
-
-/// The value of the field `package` of each span of a call in 3a.
-pub(crate) const PACKAGE: &str = "app";
 
 /// The end of a call, as its span records it: `outcome` and, for a time-out or a recreation, `reason`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -36,13 +34,20 @@ impl Outcome {
     }
 }
 
-/// The span of a route call (ruling 30): `info`, with the method, the pattern of the route (never the values of the
-/// path), the id of the request and the user. `status` is recorded at the head of the answer; `duration_us`, `outcome`
-/// and `reason` at the end of the call.
-pub(crate) fn route_span(method: &str, route: &str, request_id: &str, user: Option<&str>, build_id: &str) -> tracing::Span {
+/// The span of a route call (ruling 30): `info`, with the package of the route, the method, the pattern of the route
+/// (never the values of the path), the id of the request and the user. `status` is recorded at the head of the answer;
+/// `duration_us`, `outcome` and `reason` at the end of the call.
+pub(crate) fn route_span(
+    package: &PackageName,
+    method: &str,
+    route: &str,
+    request_id: &str,
+    user: Option<&str>,
+    build_id: &str,
+) -> tracing::Span {
     tracing::info_span!(
         "ferrobase.route",
-        package = PACKAGE,
+        package = package.as_str(),
         kind = "route",
         method,
         route,

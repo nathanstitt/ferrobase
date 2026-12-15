@@ -234,7 +234,7 @@ impl Server {
 
     fn enqueue(&self, name: &str, spec: serde_json::Value) -> String {
         let origin = Origin { request_id: "pool-model".to_string(), caller: None, depth: 0, chain: Vec::new(), mark: None };
-        let job = NewJob { package: "app".to_string(), name: name.to_string(), payload: spec.to_string(), key: None, delay_ms: 0 };
+        let job = NewJob { package: "notes".to_string(), name: name.to_string(), payload: spec.to_string(), key: None, delay_ms: 0 };
         self.db.enqueue_job(&origin, job, None).unwrap()
     }
 

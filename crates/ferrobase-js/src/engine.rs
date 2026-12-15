@@ -287,7 +287,12 @@ impl Unit {
         if self.state.entry().is_none() {
             return Err(LoadError::Glue("the module ferrobase:server gave no entry function".to_string()));
         }
-        Ok(self.state.raw.take())
+        // The package of each registration, by its index: a call finds the package of its function here, for the lines of
+        // `console`, which has no package of its own.
+        *self.state.call_package.borrow_mut() = None;
+        let raw = self.state.raw.take();
+        *self.state.packages.borrow_mut() = raw.iter().map(|registration| registration.package.clone()).collect();
+        Ok(raw)
     }
 
     /// Sets the shared natives and evaluates `ferrobase:runtime` (its synchronous part). Gives the function `stage` of the
@@ -322,6 +327,8 @@ impl Unit {
         let Some(entry) = bundle.modules.iter().find(|module| module.name == package.entry) else {
             return Err(LoadError::Glue(format!("the bundle has no module {}", package.entry)));
         };
+        // A line of `console` while this package loads is of this package.
+        *self.state.call_package.borrow_mut() = Some(package.package.clone());
         let instance = instance_of(&package.package);
         self.context
             .with(|ctx| -> Result<Loading, LoadError> {
@@ -1014,6 +1021,8 @@ impl Engine {
         unit.arm(Some(deadline), turn_end, None, false);
         unit.state.call.set(Some(id));
         unit.state.budget.set(budget);
+        let package = self.calls.get(&id).and_then(|call| unit.state.packages.borrow().get(call.begun.target.parts().1).cloned());
+        *unit.state.call_package.borrow_mut() = package;
         *unit.state.clock.borrow_mut() = self.calls.get(&top).and_then(|call| call.begun.clock.clone());
         self.control.set_running(Some((id, turn_end.map_or(deadline, |end| end.min(deadline)))));
         let ran = unit.run(action).await;
@@ -1043,6 +1052,7 @@ impl Engine {
         };
         self.control.set_running(None);
         unit.state.call.set(None);
+        *unit.state.call_package.borrow_mut() = None;
         let budget = unit.state.budget.get();
         let fired = unit.take_fired();
         if let Some(call) = self.calls.get_mut(&top) {

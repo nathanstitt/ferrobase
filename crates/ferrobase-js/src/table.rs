@@ -228,17 +228,22 @@ impl Registrations {
         Registrations::check_with(raw, schema, None, &Catalogue::empty(), access)
     }
 
-    /// The index of the job `name` of the first package that defines it. Until the job runner keys its rows by package
-    /// (plan 4a-2, Task 4), a job is found by its name.
+    /// The index of the job `name` of `package`. A name that two packages share is two jobs: each package finds its own.
     #[must_use]
-    pub fn job_named(&self, name: &str) -> Option<usize> {
-        self.jobs.iter().find(|((_, job), _)| job == name).map(|(_, index)| *index)
+    pub fn job_of(&self, package: &PackageName, name: &str) -> Option<usize> {
+        self.jobs.get(&(package.clone(), name.to_string())).copied()
     }
 
-    /// The schedule `name` of the first package that gives it; found by name until Task 4, as `job_named`.
+    /// The schedule `name` of `package`.
     #[must_use]
-    pub fn cron_named(&self, name: &str) -> Option<&CronEntry> {
-        self.cron.iter().find(|((_, schedule), _)| schedule == name).map(|(_, entry)| entry)
+    pub fn cron_of(&self, package: &PackageName, name: &str) -> Option<&CronEntry> {
+        self.cron.get(&(package.clone(), name.to_string()))
+    }
+
+    /// The package of the registration at `index`.
+    #[must_use]
+    pub fn package_of(&self, index: usize) -> Option<&PackageName> {
+        self.all.get(index).map(|registration| &registration.package)
     }
 
     /// Checks the raw table of a load against `schema`, with each position mapped through `map`

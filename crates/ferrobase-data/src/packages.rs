@@ -47,6 +47,15 @@ impl PackageAccess {
         self.packages.keys().any(|installed| installed.as_str() == name)
     }
 
+    /// The installed package that owns the table `table` (spec 8.1, [`crate::table_owner`]); `None` for a core table and
+    /// for a table of a package that is not installed.
+    #[must_use]
+    pub fn owner_of(&self, table: &str) -> Option<&PackageName> {
+        let word = crate::names::table_word(table)?;
+        // A table name is an SQL identifier: `Notes_x` is `notes_x`.
+        self.packages.keys().find(|package| package.as_str().eq_ignore_ascii_case(word))
+    }
+
     /// The peers of `package`.
     #[must_use]
     pub fn peers(&self, package: &PackageName) -> Option<&Peers> {

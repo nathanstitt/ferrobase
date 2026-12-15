@@ -11,7 +11,8 @@ use std::time::{Duration, Instant};
 use ferrobase_data::files::Files;
 use ferrobase_data::{
     Authority, Busy, Commit, Database, DbError, HookCall, HookInput, HookKind, HookLimits, HookReply, HookSession, HookTable, HookTimer,
-    Limit, Op, Operation, Origin, Row, Schema, ServerCode, SystemTimer, TxReply, TxRequest, TxServer, User, WriteError, write_error,
+    Limit, Op, Operation, Origin, PackageAccess, PackageName, Row, Schema, ServerCode, SystemTimer, TxReply, TxRequest, TxServer, User,
+    WriteError, write_error,
 };
 
 use crate::after::{self, Backlog};
@@ -260,6 +261,8 @@ pub(crate) struct Generation {
     pub(crate) stacks: Option<Arc<StackMap>>,
     /// The checked table.
     pub(crate) registrations: Arc<Registrations>,
+    /// The installed packages and the peers of each: what a call of a package can address.
+    pub(crate) access: Arc<PackageAccess>,
     /// The holds on the generation: each write lease of it and each of its `after` runs that waits in the backlog. An
     /// old shared thread of the generation ends only when it has no call and the generation has no hold: a commit of an
     /// old lease, and a run that waits, run the `after` hooks of their generation on it (the ruling after review 6 of
@@ -314,6 +317,11 @@ impl Generation {
     /// The build id of the bundle, for the spans of the calls.
     pub(crate) fn build_id(&self) -> &str {
         &self.bundle.build_id
+    }
+
+    /// The package of the registration that `target` names: the package of the call (ruling 5 of plan 4a-2).
+    pub(crate) fn package_of(&self, target: crate::CallTarget) -> Option<PackageName> {
+        self.registrations.package_of(target.parts().1).cloned()
     }
 }
 
@@ -519,7 +527,8 @@ fn load(
         return Err(PoolError::Settings(refusal));
     }
     let shared = threads.split_off(settings.write_runtimes);
-    let generation = Arc::new(Generation { number, bundle, table, stacks, registrations, holds: AtomicUsize::new(0) });
+    let access = Arc::new(bundle.access.clone());
+    let generation = Arc::new(Generation { number, bundle, table, stacks, registrations, access, holds: AtomicUsize::new(0) });
     Ok(Loaded { write: threads, shared, generation })
 }
 
@@ -781,14 +790,24 @@ impl Pool {
     /// Runs the registered job `job` as a top-level call on a shared thread, with the limit `settings.call_limit`.
     /// The function gets `{ payload: <input>, job: { id: null, name: <job>, attempt: 1 }, db }`; `input` is JSON text.
     /// The call is not a job run: it has no job id, and its writes have no key. A name that is not a registered job
-    /// gives `CallError::UnknownJob`.
+    /// gives `CallError::UnknownJob`, and so does a name that two packages define (use `run_package_for_tests`).
     ///
     /// # Errors
     ///
     /// As for `Place::run`; `CallError::Recreated("thread_ended")` when the pool ends before the call gets a place.
     #[cfg(feature = "test-support")]
     pub async fn run_for_tests(self: &Arc<Self>, job: &str, input: &str) -> Result<String, CallError> {
-        self.run_test_call(None, job, input).await
+        self.run_test_call((None, None), job, input).await
+    }
+
+    /// `run_for_tests` for the job `job` of the package `package`.
+    ///
+    /// # Errors
+    ///
+    /// As for `run_for_tests`.
+    #[cfg(feature = "test-support")]
+    pub async fn run_package_for_tests(self: &Arc<Self>, package: &PackageName, job: &str, input: &str) -> Result<String, CallError> {
+        self.run_test_call((Some(package), None), job, input).await
     }
 
     /// `run_for_tests` as a run of the job with the id `id`: each write of the run has a key from the id and its order
@@ -799,16 +818,34 @@ impl Pool {
     /// As for `run_for_tests`.
     #[cfg(feature = "test-support")]
     pub async fn run_job_for_tests(self: &Arc<Self>, id: &str, job: &str, input: &str) -> Result<String, CallError> {
-        self.run_test_call(Some(id), job, input).await
+        self.run_test_call((None, Some(id)), job, input).await
+    }
+
+    /// The package of the job `job` for a test call: the one that is given, or the only package that defines the name.
+    #[cfg(feature = "test-support")]
+    fn package_of_job_for_tests(&self, given: Option<&PackageName>, job: &str) -> Option<PackageName> {
+        if let Some(package) = given {
+            return Some(package.clone());
+        }
+        let registrations = self.registrations();
+        let mut owners = registrations.jobs.keys().filter(|(_, name)| name == job).map(|(package, _)| package);
+        let owner = owners.next()?;
+        owners.next().is_none().then(|| owner.clone())
     }
 
     #[cfg(feature = "test-support")]
-    async fn run_test_call(self: &Arc<Self>, id: Option<&str>, job: &str, input: &str) -> Result<String, CallError> {
+    async fn run_test_call(
+        self: &Arc<Self>,
+        (package, id): (Option<&PackageName>, Option<&str>),
+        job: &str,
+        input: &str,
+    ) -> Result<String, CallError> {
+        let Some(package) = self.package_of_job_for_tests(package, job) else { return Err(CallError::UnknownJob(job.to_string())) };
         let Some(place) = self.place(Class::Job).await else { return Err(CallError::Recreated("thread_ended")) };
         let name = serde_json::to_string(job).unwrap_or_else(|_| "null".to_string());
         let id_text = id.map_or_else(|| "null".to_string(), |id| serde_json::to_string(id).unwrap_or_else(|_| "null".to_string()));
         let call = TopCall {
-            target: crate::TopTarget::Job { name: job.to_string() },
+            target: crate::TopTarget::Job { package, name: job.to_string() },
             input: format!("{{\"payload\":{input},\"job\":{{\"id\":{id_text},\"name\":{name},\"attempt\":1}}}}"),
             origin: ferrobase_data::Origin { request_id: "test".to_string(), caller: None, depth: 0, chain: Vec::new(), mark: None },
             limit: self.call_limit,
@@ -1152,6 +1189,13 @@ impl Pool {
     #[must_use]
     pub fn registrations(&self) -> Arc<Registrations> {
         self.shared.current().registrations.clone()
+    }
+
+    /// The registration table and the installed packages of the current generation, as one snapshot of it: the scheduler
+    /// makes the rows of each package equal to the schedules of the table.
+    pub(crate) fn schedules_snapshot(&self) -> (Arc<Registrations>, Arc<PackageAccess>) {
+        let current = self.shared.current();
+        (current.registrations.clone(), current.access.clone())
     }
 
     /// The route of `method` and `path` in the table of the current generation (`RouteTable::find`). The match carries

@@ -149,12 +149,14 @@ fn place_timings(code: &str, idle_runtimes: usize, index: usize, count: usize) -
         }
     };
     // A top-level call names its job by name.
-    let Some(name) = pool.registrations().jobs.iter().find(|(_, at)| **at == index).map(|((_, name), _)| name.clone()) else {
+    let Some((package, name)) =
+        pool.registrations().jobs.iter().find(|(_, at)| **at == index).map(|((package, name), _)| (package.clone(), name.clone()))
+    else {
         eprintln!("the pool has no job at index {index}");
         std::process::exit(1);
     };
     let call = TopCall {
-        target: TopTarget::Job { name },
+        target: TopTarget::Job { package, name },
         input: "{\"payload\":null,\"job\":{\"id\":\"load\",\"name\":\"load\",\"attempt\":1}}".to_string(),
         origin: Origin { request_id: "call-load".to_string(), caller: None, depth: 0, chain: Vec::new(), mark: None },
         limit: Duration::from_secs(60),

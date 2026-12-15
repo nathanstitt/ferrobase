@@ -15,7 +15,7 @@ use tracing::Instrument;
 
 use crate::after::{detail, stack_of};
 use crate::shared::PlaceWait;
-use crate::trace::{Outcome, PACKAGE, record_end};
+use crate::trace::{Outcome, record_end};
 use crate::{CallError, Class, Place, Pool, TopCall, TopTarget};
 
 /// The longest registry name, in bytes.
@@ -279,6 +279,8 @@ impl EntryOutcome {
 /// One function entry to call.
 struct EntryCall<'a> {
     decl: &'a RegistryDecl,
+    /// The package that gave the entry.
+    package: &'a PackageName,
     /// The place of the entry among the entries of its registry, from 0.
     entry: usize,
     /// The index of the registration.
@@ -319,7 +321,8 @@ impl Pool {
         let limit = self.registry_limit(&decl);
         let mut outcomes = Vec::with_capacity(indices.len());
         for (entry, (index, package)) in indices.into_iter().enumerate() {
-            let outcome = self.call_entry(EntryCall { decl: &decl, entry, index, generation, input, caller, limit }).await;
+            let outcome =
+                self.call_entry(EntryCall { decl: &decl, package: &package, entry, index, generation, input, caller, limit }).await;
             outcomes.push(RegistryAnswer { package, outcome });
         }
         drop(hold);
@@ -346,7 +349,7 @@ impl Pool {
     async fn call_entry(self: &Arc<Self>, call: EntryCall<'_>) -> EntryOutcome {
         // The span starts before the wait for a place, so its `duration_us` holds the wait, and an entry that found no
         // place has a span too. The build id is known when the place is.
-        let span = registry_span(call.decl.name, call.entry, call.caller);
+        let span = registry_span(call.package, call.decl.name, call.entry, call.caller);
         let started = std::time::Instant::now();
         let place = match self.registry_place(call.generation).instrument(span.clone()).await {
             Ok(place) => place,
@@ -406,10 +409,10 @@ fn span_outcome(outcome: &EntryOutcome) -> Outcome {
 
 /// The span of one entry (ruling 12): `debug`, as the span of an `after` run; `entry` is the place of the entry among the
 /// entries of its registry.
-fn registry_span(registry: &str, entry: usize, caller: Option<&User>) -> tracing::Span {
+fn registry_span(package: &PackageName, registry: &str, entry: usize, caller: Option<&User>) -> tracing::Span {
     tracing::debug_span!(
         "ferrobase.registry",
-        package = PACKAGE,
+        package = package.as_str(),
         kind = "registry",
         registry,
         entry,

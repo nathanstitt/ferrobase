@@ -44,11 +44,24 @@ use crate::{
         Begun, Deadline, Feed, HookTimer, QueryError, Tools, WriteClaim, WriteError, begin_batch, finish_batch, transaction_gone,
         write_storage,
     },
+    names::PackageName,
+    packages::PackageAccess,
     scalar::MAX_INT,
     schema::Schema,
     server_read::MAX_FIND_ROWS,
     session::{DbError, Limit, Origin},
 };
+
+/// The package of a raw statement and what it can address (spec 7.2, ruling 11 of plan 4a-2). A statement of server code
+/// that reads or writes a table of a package that `package` cannot address is refused with `sql_not_a_peer`, also when a
+/// trigger of the statement's table does it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SqlScope {
+    /// The package of the code that runs the statement.
+    pub package: PackageName,
+    /// The installed packages and the peers of each.
+    pub access: Arc<PackageAccess>,
+}
 
 /// A bound value of a raw statement. An array or an object of JS arrives as `Text` with its JSON.
 #[derive(Debug, Clone, PartialEq)]
@@ -347,6 +360,9 @@ struct Seen {
     actions: usize,
     /// The first refused action, as the message of `forbidden_sql`.
     denied: Option<String>,
+    /// The first action on a table of a package that the package of the statement cannot address, as the message of
+    /// `sql_not_a_peer`. It comes before `denied`: the refusal is of a package, not of the allow-list.
+    not_a_peer: Option<String>,
     /// The statement of server code was prepared and checked: an action that comes now is of a statement that SQLite or
     /// a module (FTS5) prepares while the statement runs, not of the text of server code.
     prepared: bool,
@@ -401,6 +417,26 @@ fn index_trigger_write(table: &str, accessor: Option<&str>) -> bool {
 fn index_shadow_write(table: &str) -> bool {
     let Some((collection, _)) = table.strip_prefix('_').and_then(|rest| rest.rsplit_once(':')) else { return false };
     crate::search::engine().names(collection).shadow_tables.iter().any(|name| name == table)
+}
+
+/// The message of the refusal of an action on a table of a package that `scope` cannot address; `None` for a table of core,
+/// of the package itself, of a peer, and for an action that names no table. A trigger action is judged the same way: a
+/// trigger of a table of the package cannot write the table of a package that the package cannot address.
+pub(crate) fn not_a_peer(action: &AuthAction<'_>, scope: &SqlScope) -> Option<String> {
+    let (AuthAction::Read { table_name, .. }
+    | AuthAction::Insert { table_name }
+    | AuthAction::Update { table_name, .. }
+    | AuthAction::Delete { table_name }) = action
+    else {
+        return None;
+    };
+    let owner = scope.access.owner_of(table_name)?;
+    (!scope.access.can_address(&scope.package, Some(owner))).then(|| {
+        format!(
+            "raw SQL of the package \"{}\" cannot reach the table \"{table_name}\": it belongs to the package \"{owner}\", which is not a peer",
+            scope.package
+        )
+    })
 }
 
 /// The allow-list of the authorizer. The message of a refusal names the action and its table, column or function,
@@ -540,12 +576,17 @@ impl<'c> Fence<'c> {
         end: Instant,
         timer: Arc<dyn HookTimer>,
         auth_triggers: &'static [&'static str],
+        scope: Option<SqlScope>,
     ) -> Result<Fence<'c>, RawFailure> {
         let seen = Arc::new(Mutex::new(Seen::default()));
         let sink = seen.clone();
         let layer = authorizer::push(Box::new(move |context: &AuthContext<'_>| {
             let mut seen = sink.lock().unwrap_or_else(PoisonError::into_inner);
             seen.actions += 1;
+            if let Some(message) = scope.as_ref().and_then(|scope| not_a_peer(&context.action, scope)) {
+                seen.not_a_peer.get_or_insert_with(|| message.clone());
+                return Err(message);
+            }
             if let AuthAction::Insert { table_name } | AuthAction::Update { table_name, .. } = context.action
                 && context.accessor.is_none()
                 && table_name.eq_ignore_ascii_case(crate::guard::USERS_TABLE)
@@ -575,6 +616,11 @@ impl<'c> Fence<'c> {
     fn seen(&self) -> (usize, Option<String>) {
         let seen = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
         (seen.actions, seen.denied.clone())
+    }
+
+    /// The message of the first action on a table of a package that the statement cannot address.
+    fn not_a_peer(&self) -> Option<String> {
+        self.seen.lock().unwrap_or_else(PoisonError::into_inner).not_a_peer.clone()
     }
 
     /// The statement of server code was prepared and checked (`Seen::prepared`).
@@ -646,6 +692,7 @@ fn prepare_error(error: &rusqlite::Error, limit: Limit) -> RawFailure {
 /// `forbidden_sql` for a text longer than [`MAX_SQL_TEXT_BYTES`] or with a NUL byte (SQLite stops at a NUL and
 /// ignores the rest), for a refused action, for a text that is not exactly one statement, and for values that do not
 /// fit the statement's `?` markers (each marker must be a plain `?`); the errors of `prepare_error`.
+#[expect(clippy::too_many_arguments, reason = "each argument is one input of the fence; a struct would only rename them")]
 pub(crate) fn prepare_raw<'c>(
     conn: &'c Connection,
     text: &str,
@@ -654,6 +701,7 @@ pub(crate) fn prepare_raw<'c>(
     timer: &Arc<dyn HookTimer>,
     stopped: Option<&Arc<AtomicBool>>,
     auth_triggers: &'static [&'static str],
+    scope: Option<&SqlScope>,
 ) -> Result<Prepared<'c>, RawFailure> {
     if text.len() > MAX_SQL_TEXT_BYTES {
         return Err(forbidden(format!("the text is longer than {MAX_SQL_TEXT_BYTES} bytes")));
@@ -666,10 +714,13 @@ pub(crate) fn prepare_raw<'c>(
     if first_keyword(text).is_some_and(|keyword| keyword.eq_ignore_ascii_case("vacuum")) {
         return Err(forbidden("raw SQL cannot run VACUUM"));
     }
-    let fence = Fence::install(conn, end.at, timer.clone(), auth_triggers)?;
+    let fence = Fence::install(conn, end.at, timer.clone(), auth_triggers, scope.cloned())?;
     let mut batch = Batch::new(conn, text);
     let first = batch.next();
     let (actions, denied) = fence.seen();
+    if let Some(message) = fence.not_a_peer() {
+        return Err(refused("sql_not_a_peer", message, None));
+    }
     if let Some(message) = denied {
         return Err(forbidden(message));
     }
@@ -823,6 +874,7 @@ impl Prepared<'_> {
 /// # Errors
 ///
 /// As `prepare_raw` and `Prepared::run`.
+#[cfg(test)]
 pub(crate) fn run_raw(
     conn: &Connection,
     text: &str,
@@ -831,7 +883,7 @@ pub(crate) fn run_raw(
     timer: &Arc<dyn HookTimer>,
     capture: Option<&Capture>,
 ) -> Result<Vec<SqlRow>, RawFailure> {
-    prepare_raw(conn, text, params, end, timer, None, &[])?.run(capture)
+    prepare_raw(conn, text, params, end, timer, None, &[], None)?.run(capture)
 }
 
 /// One statement of server code on `conn` under the raw layer of the authorizer (no DDL, no `_` table, no `PRAGMA`),
@@ -851,9 +903,10 @@ pub fn run_unstamped(
     values: &[SqlValue],
     at: Instant,
     timer: &Arc<dyn HookTimer>,
+    scope: Option<&SqlScope>,
 ) -> Result<Vec<SqlRow>, DbError> {
     let end = Deadline { at, real: at, limit: Limit::DbTransaction };
-    run_raw(conn, text, values, end, timer, None).map_err(RawFailure::into_db_error)
+    prepare_raw(conn, text, values, end, timer, None, &[], scope).and_then(|prepared| prepared.run(None)).map_err(RawFailure::into_db_error)
 }
 
 /// A raw statement on the writer's open transaction, in a savepoint: the changes of a refused or failed statement
@@ -869,14 +922,13 @@ pub(crate) fn raw_on_writer(
     conn: &Connection,
     schema: &Schema,
     feed: &Feed<'_>,
-    text: &str,
-    params: &[SqlValue],
+    (text, params, scope): (&str, &[SqlValue], Option<&SqlScope>),
     end: Deadline,
     timer: &Arc<dyn HookTimer>,
 ) -> Result<Vec<SqlRow>, RawFailure> {
     let start = feed.capture.recorded();
     conn.execute_batch(&format!("SAVEPOINT {SAVEPOINT}")).map_err(|error| RawFailure::Fatal(write_storage(error)))?;
-    let result = prepare_raw(conn, text, params, end, timer, None, feed.auth_triggers)
+    let result = prepare_raw(conn, text, params, end, timer, None, feed.auth_triggers, scope)
         .and_then(|prepared| prepared.run(Some(feed.capture)))
         .and_then(|rows| check_new_rows(feed, schema, start).map(|()| rows).map_err(|error| RawFailure::Refused(DbError::from(&error))));
     // A fatal error first: SQLite rolls the whole transaction back when it stops a write, and the cause is the limit.
@@ -909,6 +961,8 @@ pub(crate) struct SqlCommand {
     pub(crate) params: Vec<SqlValue>,
     /// The claim of a raw write of a call (`WriteClaim`): taken at the start and at the commit step.
     pub(crate) claim: Option<Arc<WriteClaim>>,
+    /// The package of the statement and what it can address; `None` for a statement that is no code of a package.
+    pub(crate) scope: Option<SqlScope>,
     pub(crate) span: crate::TraceContext,
     pub(crate) reply: Sender<Result<Vec<SqlRow>, DbError>>,
 }
@@ -934,7 +988,8 @@ pub(crate) fn run_sql_command(
         Err(error) => return Err(DbError::from(&error)),
     };
     let end = Deadline::after(tools.timer.as_ref(), tools.limits.db_transaction, Limit::DbTransaction);
-    let rows = raw_on_writer(&tx, schema, feed, &command.text, &command.params, end, tools.timer).map_err(RawFailure::into_db_error)?;
+    let statement = (command.text.as_str(), command.params.as_slice(), command.scope.as_ref());
+    let rows = raw_on_writer(&tx, schema, feed, statement, end, tools.timer).map_err(RawFailure::into_db_error)?;
     if !has_net_change(feed) {
         // "No change, no commit", also when the statement left each row as it was: the transaction rolls back when it
         // is dropped.
@@ -1013,9 +1068,10 @@ mod tests {
     fn a_raw_read_with_its_stop_flag_set_keeps_its_own_error() {
         let conn = connection();
         let stopped = Arc::new(AtomicBool::new(true));
-        let syntax = prepare_raw(&conn, "SELEC 1", &[], far(), &timer(), Some(&stopped), &[]).map(|_| ()).unwrap_err();
+        let syntax = prepare_raw(&conn, "SELEC 1", &[], far(), &timer(), Some(&stopped), &[], None).map(|_| ()).unwrap_err();
         assert!(matches!(&syntax, RawFailure::Refused(DbError { code: "storage", .. })), "{syntax:?}");
-        let step = prepare_raw(&conn, "SELECT json('{') AS j", &[], far(), &timer(), Some(&stopped), &[]).unwrap().run(None).unwrap_err();
+        let step =
+            prepare_raw(&conn, "SELECT json('{') AS j", &[], far(), &timer(), Some(&stopped), &[], None).unwrap().run(None).unwrap_err();
         assert!(matches!(&step, RawFailure::Fatal(WriteError::Storage(_))), "{step:?}");
     }
 
@@ -1030,14 +1086,14 @@ mod tests {
         assert_eq!(run_raw(&conn, "SELECT 1 AS one", &[], far(), &timer(), None).unwrap().len(), 1);
         conn.execute_batch("CREATE TABLE after_success (a)").expect("no authorizer after a success");
         let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _fence = Fence::install(&conn, Instant::now(), timer(), &[]).unwrap();
+            let _fence = Fence::install(&conn, Instant::now(), timer(), &[], None).unwrap();
             panic!("a panic while the fence is on");
         }));
         assert!(panicked.is_err());
         conn.execute_batch("CREATE TABLE after_panic (a)").expect("no authorizer after a panic");
         // A deadline that passed: with the handler left on, this statement would be stopped.
         let past = Deadline::after(&SystemTimer, Duration::ZERO, Limit::DbTransaction);
-        drop(Fence::install(&conn, past.at, timer(), &[]).unwrap());
+        drop(Fence::install(&conn, past.at, timer(), &[], None).unwrap());
         let count: i64 = conn
             .query_row("WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 100000) SELECT count(*) FROM c", [], |r| {
                 r.get(0)
@@ -1054,7 +1110,7 @@ mod tests {
         let before: Vec<i32> = raw_limits().iter().map(|(limit, _)| conn.limit(*limit).unwrap()).collect();
         assert!(before.iter().zip(raw_limits()).all(|(old, (_, value))| *old > value), "each limit is lower than SQLite's default");
         {
-            let _fence = Fence::install(&conn, far().at, timer(), &[]).unwrap();
+            let _fence = Fence::install(&conn, far().at, timer(), &[], None).unwrap();
             for (limit, value) in raw_limits() {
                 assert_eq!(conn.limit(limit).unwrap(), value, "{limit:?}");
             }
@@ -1067,7 +1123,7 @@ mod tests {
         assert_eq!(run_raw(&conn, "SELECT 1 AS one", &[], far(), &timer(), None).unwrap().len(), 1);
         assert_eq!(now(&conn), before, "after a success");
         let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _fence = Fence::install(&conn, far().at, timer(), &[]).unwrap();
+            let _fence = Fence::install(&conn, far().at, timer(), &[], None).unwrap();
             panic!("a panic while the fence is on");
         }));
         assert!(panicked.is_err());

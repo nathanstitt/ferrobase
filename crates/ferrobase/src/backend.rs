@@ -561,7 +561,9 @@ pub(crate) fn open_backend(
     // Each `users` change, by any path, reaches the auth service (rulings R-c and R-f of 1c). The database opens before
     // the service, so the cell keeps the changes until `attach`.
     let user_changes = UserChanges::new();
+    let packages = access_of(&inputs.app).map_err(StartFailure::Unchanged)?;
     let mut options = Options {
+        packages: Some(Arc::new(packages)),
         on_user_changes: user_changes.callback(),
         on_commit: Box::new(move |commit: Arc<Commit>| {
             to_hub(commit.clone());

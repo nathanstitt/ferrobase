@@ -1,0 +1,370 @@
+//! The primitives of server code by package (plan 4a-2, Task 4, a security task): KV, jobs, cron, tokens, codes and log
+//! lines belong to the package of the call, and the record API reaches only the collections of the package itself, its
+//! peers and core.
+//!
+//! Test rules: no sleep, no poll, no time bound, no random input; `HANG_GUARD` is a failure path only. The database has
+//! a `TestClock` that only the test moves, and the pool a held timer.
+#[allow(dead_code, reason = "each test binary uses a part of the support module")]
+mod support;
+
+#[path = "../../ferrobase-data/tests/support/mod.rs"]
+#[allow(dead_code, reason = "this binary uses the DDL of the support module of the data core")]
+mod data_support;
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use ferrobase_data::{
+    Authority, CollectionName, Database, Durability, Options, PackageAccess, PackageName, Peers, Schema, TestClock, Value,
+};
+use ferrobase_js::{Bundle, BundleModule, BundlePackage, Cron, JobSettings, Jobs, Pool, PoolSettings, TokenKey};
+use ferrobase_testlog::Capturing;
+use hmac::{Hmac, KeyInit, Mac};
+use sha2::Sha256;
+use support::{CALL_MEMORY, HANG_GUARD, TestTimer};
+
+const NOTES_SCHEMA: &str = r#"{
+    "formatVersion": 6,
+    "collections": {
+        "items": {
+            "fields": { "title": { "type": "text", "required": false } },
+            "indexes": [],
+            "rules": { "read": {}, "create": {}, "update": {}, "delete": {} }
+        }
+    }
+}"#;
+
+/// The start of the clock of the database: 2026-01-01T00:00:00Z in milliseconds.
+const START_MS: i64 = 1_767_225_600_000;
+const HOUR: u64 = 3_600;
+
+fn name(text: &str) -> PackageName {
+    PackageName::parse(text).unwrap()
+}
+
+fn schema() -> Schema {
+    let mut schema = Schema::from_compiled(&name("notes"), NOTES_SCHEMA).unwrap();
+    schema.merge(Schema::from_compiled(&name("crm"), NOTES_SCHEMA).unwrap()).unwrap();
+    schema
+}
+
+/// `notes` has no peer, `crm` requires `notes`, and `quiet` has no code at all.
+fn access() -> PackageAccess {
+    let none = Peers::default();
+    let crm = Peers { required: [name("notes")].into(), optional: Default::default() };
+    PackageAccess::new([(name("notes"), none.clone()), (name("crm"), crm), (name("quiet"), none)].into())
+}
+
+fn settings() -> PoolSettings {
+    PoolSettings {
+        write_runtimes: 2,
+        server_sessions: 1,
+        shared_threads: 1,
+        shared_call_memory_bytes: CALL_MEMORY,
+        shared_thread_memory_bytes: 8 * CALL_MEMORY,
+        ..PoolSettings::default()
+    }
+}
+
+const PRELUDE: &str = "import { jobs, cron, db, kv, tokens, codes, log } from 'ferrobase:server'\n";
+
+/// The code of a package: a job `kv`, a job `same` that writes a row of its own collection, a schedule `nightly` that
+/// runs `same`, jobs that sign and check a token and that issue and redeem a code, and a job that logs.
+fn code_of(package: &str) -> String {
+    format!(
+        "{PRELUDE}
+jobs.define('kv', async () => {{
+    await kv.set('shared', '{package}')
+    return await kv.get('shared')
+}})
+jobs.define('same', async () => {{ await db.create('{package}/items', {{ title: '{package}-ran' }}) }})
+jobs.define('enqueue', async () => {{ await jobs.enqueue('same', {{}}) }})
+jobs.define('enqueue-foreign', async () => {{
+    try {{ await jobs.enqueue('only-notes', {{}}) }} catch (error) {{ return error.code }}
+    return 'enqueued'
+}})
+cron.schedule('nightly', '0 3 * * *', 'same')
+jobs.define('sign', async () => tokens.sign({{ purpose: 'login', subject: '{package}', ttl: 60000 }}))
+jobs.define('verify', async ({{ payload }}) => {{
+    try {{ return {{ ok: (await tokens.verify(payload, {{ purpose: 'login' }})).subject }} }} catch (error) {{ return {{ code: error.code }} }}
+}})
+jobs.define('issue', async () => codes.issue({{ purpose: 'reset', subject: '{package}', ttl: 60000, digits: 6 }}))
+jobs.define('redeem', async ({{ payload }}) => {{
+    try {{ return {{ ok: await codes.redeem(payload) }} }} catch (error) {{ return {{ code: error.code }} }}
+}})
+jobs.define('log', async () => {{
+    log.info('who', 'line-of-{package}')
+    console.log('console-of-{package}')
+}})
+"
+    )
+}
+
+const NOTES_ONLY: &str = "jobs.define('only-notes', async () => {})\n";
+
+/// A job that tries each address of the record API and gives the code of each answer.
+fn reach_of(own: &str, other: &str) -> String {
+    format!(
+        "jobs.define('reach', async () => {{
+    const out = {{}}
+    const attempts = {{
+        own: () => db.create('{own}/items', {{ title: 'own' }}),
+        read: () => db.find('{other}/items', {{}}),
+        write: () => db.create('{other}/items', {{ title: 'other' }}),
+        update: () => db.update('{other}/items', 'aaaaaaaaaaaaaaa', {{ title: 'other' }}),
+    }}
+    for (const [key, call] of Object.entries(attempts)) {{
+        try {{ await call(); out[key] = 'worked' }} catch (error) {{ out[key] = error.code }}
+    }}
+    return out
+}})
+"
+    )
+}
+
+fn bundle_of(entries: &[(&str, String)]) -> Bundle {
+    Bundle {
+        modules: entries
+            .iter()
+            .map(|(package, code)| BundleModule { name: format!("server/{package}.js"), code: code.clone(), map: None })
+            .collect(),
+        packages: entries
+            .iter()
+            .map(|(package, _)| BundlePackage { package: name(package), entry: format!("server/{package}.js") })
+            .collect(),
+        access: access(),
+        build_id: "primitives".to_string(),
+    }
+}
+
+/// A key of fixed bytes: HMAC-SHA-256, with the parts each prefixed by its length.
+struct FixedKey;
+
+fn mac_of(key: &[u8], parts: &[&[u8]]) -> [u8; 32] {
+    let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(key).unwrap();
+    for part in parts {
+        mac.update(&u64::try_from(part.len()).unwrap().to_be_bytes());
+        mac.update(part);
+    }
+    mac.finalize().into_bytes().into()
+}
+
+impl TokenKey for FixedKey {
+    fn token_mac(&self, parts: &[&[u8]]) -> Result<[u8; 32], ferrobase_data::DbError> {
+        Ok(mac_of(b"test token key", parts))
+    }
+
+    fn code_mac(&self, parts: &[&[u8]]) -> Result<[u8; 32], ferrobase_data::DbError> {
+        Ok(mac_of(b"test code key", parts))
+    }
+}
+
+struct Stack {
+    _dir: tempfile::TempDir,
+    db: Arc<Database>,
+    pool: Arc<Pool>,
+    jobs: Arc<Jobs>,
+    clock: TestClock,
+    logs: Capturing,
+}
+
+/// The server of `notes`, `crm` and `quiet` on one database. The capture of the log starts before the pool.
+fn stack(notes: &str, crm: &str) -> Stack {
+    let logs = Capturing::start();
+    let timer = TestTimer::held();
+    let bundle = bundle_of(&[("notes", notes.to_string()), ("crm", crm.to_string()), ("quiet", String::new())]);
+    let pool = Pool::start_with_timer(bundle, Arc::new(schema()), settings(), timer.clone())
+        .unwrap_or_else(|error| panic!("the pool did not start: {error}"));
+    let dir = tempfile::tempdir().unwrap();
+    let clock = TestClock::at(START_MS);
+    let options = Options {
+        durability: Durability::Off,
+        hook_timer: timer,
+        clock: Arc::new(clock.clone()),
+        on_commit: Box::new(pool.after_listener()),
+        packages: Some(Arc::new(access())),
+        ..Options::default()
+    };
+    let db = Database::open(&dir.path().join("data"), schema(), options).unwrap();
+    let ddl = data_support::ddl(&schema());
+    db.with_writer(move |conn| conn.execute_batch(&ddl)).unwrap().unwrap();
+    let db = Arc::new(db);
+    pool.attach(db.clone());
+    pool.attach_token_key(Arc::new(FixedKey));
+    let jobs = Jobs::start(pool.clone(), db.clone(), JobSettings::for_pool(&settings())).unwrap();
+    Stack { _dir: dir, db, pool, jobs, clock, logs }
+}
+
+impl Stack {
+    /// The result of the job `job` of `package`, as JSON.
+    async fn run(&self, package: &str, job: &str, payload: &str) -> serde_json::Value {
+        match tokio::time::timeout(HANG_GUARD, self.pool.run_package_for_tests(&name(package), job, payload)).await {
+            Ok(Ok(result)) => serde_json::from_str(&result).unwrap_or_else(|error| panic!("{result} is not JSON: {error}")),
+            Ok(Err(error)) => panic!("the job {job} of {package} failed: {error:?}"),
+            Err(_) => panic!("the job {job} of {package} did not end in {HANG_GUARD:?}"),
+        }
+    }
+
+    async fn idle(&self) {
+        if tokio::time::timeout(HANG_GUARD, self.jobs.idle()).await.is_err() {
+            panic!("the job runner did not become idle in {HANG_GUARD:?}");
+        }
+    }
+
+    /// The titles of the rows of `collection`, sorted.
+    fn titles(&self, collection: &str) -> Vec<String> {
+        let collection = CollectionName::parse(collection).unwrap();
+        let mut titles: Vec<String> = self
+            .db
+            .find_records(&Authority::Full, &collection, None, &[], None)
+            .unwrap()
+            .into_iter()
+            .map(|row| match row.get("title") {
+                Some(Value::Text(title)) => title.clone(),
+                other => panic!("a row has no title: {other:?}"),
+            })
+            .collect();
+        titles.sort();
+        titles
+    }
+
+    /// The rows of a query of one text column pair of a server table.
+    fn pairs(&self, sql: &'static str) -> Vec<(String, String)> {
+        self.db
+            .read_for_tests(move |conn| {
+                let mut statement = conn.prepare(sql)?;
+                statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?.collect()
+            })
+            .unwrap()
+    }
+}
+
+fn pair(package: &str, text: &str) -> (String, String) {
+    (package.to_string(), text.to_string())
+}
+
+/// K1. Two packages write the key `shared`: each reads its own value, and the rows are of two packages.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn kv_by_package() {
+    let server = stack(&code_of("notes"), &code_of("crm"));
+    assert_eq!(server.run("notes", "kv", "{}").await, "notes");
+    assert_eq!(server.run("crm", "kv", "{}").await, "crm");
+    assert_eq!(server.run("notes", "kv", "{}").await, "notes", "the second write of crm did not replace the row of notes");
+    assert_eq!(
+        server.pairs("SELECT package, value FROM _kv WHERE key = 'shared' ORDER BY package"),
+        [pair("crm", "\"crm\""), pair("notes", "\"notes\"")]
+    );
+}
+
+/// K2. A job belongs to the package that enqueued it: two packages with a job of one name run each their own, a row of a
+/// package for a name that only another package defines fails with `unknown_job`, and `jobs.enqueue` of such a name is
+/// refused in the package.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn jobs_by_package() {
+    let server = stack(&format!("{}{NOTES_ONLY}", code_of("notes")), &code_of("crm"));
+    server.run("notes", "enqueue", "{}").await;
+    server.run("crm", "enqueue", "{}").await;
+    assert_eq!(server.run("crm", "enqueue-foreign", "{}").await, "unknown_job");
+    server
+        .db
+        .with_writer(|conn| {
+            conn.execute(
+                "INSERT INTO _jobs (id, package, name, payload, key, state, attempts, run_at, origin, created_at, updated_at) \
+                 VALUES (?1, 'crm', 'only-notes', '{}', NULL, 'waiting', 0, 0, NULL, 0, 0)",
+                [ferrobase_data::test_id("foreign")],
+            )
+        })
+        .unwrap()
+        .unwrap();
+    server.idle().await;
+    assert_eq!(server.titles("notes/items"), ["notes-ran"]);
+    assert_eq!(server.titles("crm/items"), ["crm-ran"]);
+    assert_eq!(
+        server.pairs("SELECT package || '/' || name, state || ':' || ifnull(error, '') FROM _jobs ORDER BY id"),
+        [pair("crm/only-notes", "failed:unknown_job")]
+    );
+}
+
+/// K3. A token and a code of a package are invalid in another package, and a code row is of its package.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tokens_and_codes_by_package() {
+    let server = stack(&code_of("notes"), &code_of("crm"));
+    let token = server.run("notes", "sign", "{}").await;
+    let token = token.as_str().unwrap_or_else(|| panic!("a token is text: {token}")).to_string();
+    let payload = serde_json::Value::String(token.clone()).to_string();
+    assert_eq!(server.run("notes", "verify", &payload).await, serde_json::json!({ "ok": "notes" }));
+    assert_eq!(server.run("crm", "verify", &payload).await, serde_json::json!({ "code": "invalid_token" }));
+
+    let issued = server.run("notes", "issue", "{}").await;
+    assert_eq!(server.pairs("SELECT package, subject FROM _route_codes"), [pair("notes", "notes")]);
+    let redeem = serde_json::json!({ "id": issued["id"], "code": issued["code"], "purpose": "reset" }).to_string();
+    assert_eq!(server.run("crm", "redeem", &redeem).await, serde_json::json!({ "code": "invalid_code" }));
+    assert_eq!(server.run("notes", "redeem", &redeem).await, serde_json::json!({ "ok": "notes" }));
+}
+
+/// K4. A schedule of a package fires its own job, an installed package with no schedule loses its old rows, and the
+/// lines of the log (`log` and `console`, and the span of the call) name the package of the call.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cron_and_log_by_package() {
+    let server = stack(&code_of("notes"), &code_of("crm"));
+    server
+        .db
+        .with_writer(|conn| {
+            conn.execute(
+                "INSERT INTO _cron (package, name, spec, job, payload, next_at, updated_at) \
+                 VALUES ('quiet', 'old', '* * * * *', 'x', 'null', 0, 0)",
+                [],
+            )
+        })
+        .unwrap()
+        .unwrap();
+    let cron = Cron::start(server.pool.clone(), server.db.clone()).unwrap();
+    if tokio::time::timeout(HANG_GUARD, cron.idle()).await.is_err() {
+        panic!("the scheduler did not become idle in {HANG_GUARD:?}");
+    }
+    assert_eq!(
+        server.pairs("SELECT package, name FROM _cron ORDER BY package, name"),
+        [pair("crm", "nightly"), pair("notes", "nightly")],
+        "a row of each package that has a schedule, and none of the package that has none"
+    );
+    server.clock.advance(Duration::from_secs(3 * HOUR));
+    if tokio::time::timeout(HANG_GUARD, cron.idle()).await.is_err() {
+        panic!("the scheduler did not become idle in {HANG_GUARD:?}");
+    }
+    server.idle().await;
+    assert_eq!(server.titles("notes/items"), ["notes-ran"]);
+    assert_eq!(server.titles("crm/items"), ["crm-ran"]);
+
+    server.run("notes", "log", "{}").await;
+    server.run("crm", "log", "{}").await;
+    let logs = server.logs.captured();
+    for package in ["notes", "crm"] {
+        let lines: Vec<_> = logs
+            .events
+            .iter()
+            .filter(|event| event.target == "ferrobase::server_code" && event.message.contains(&format!("-of-{package}")))
+            .collect();
+        assert_eq!(lines.len(), 2, "a line of log and a line of console for {package}: {:?}", logs.events);
+        assert!(lines.iter().all(|event| event.field("package") == Some(package)), "{package}: {lines:?}");
+    }
+    let spans = logs.spans_named("ferrobase.job");
+    for package in ["notes", "crm"] {
+        let own = spans.iter().filter(|span| span.fields.get("package").is_some_and(|of| of == package)).count();
+        assert_eq!(own, 1, "the span of the scheduled run of {package} names it: {spans:?}");
+    }
+}
+
+/// A1. The record API reaches the collections of the package itself, of its peers and of core: `notes` has no peer, so
+/// `crm/items` is refused for it, and `crm` requires `notes`, so `notes/items` works for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_record_api_reaches_only_peers() {
+    let server = stack(&format!("{PRELUDE}{}", reach_of("notes", "crm")), &format!("{PRELUDE}{}", reach_of("crm", "notes")));
+    let refused = serde_json::json!({
+        "own": "worked", "read": "collection_not_a_peer", "write": "collection_not_a_peer", "update": "collection_not_a_peer"
+    });
+    assert_eq!(server.run("notes", "reach", "{}").await, refused);
+    let peer = server.run("crm", "reach", "{}").await;
+    assert_eq!((peer["own"].as_str(), peer["read"].as_str(), peer["write"].as_str()), (Some("worked"), Some("worked"), Some("worked")));
+    assert_eq!(server.titles("crm/items"), ["own"], "the refused writes of notes left no row");
+    assert_eq!(server.titles("notes/items"), ["other", "own"], "notes wrote its own row, and its peer wrote one");
+}

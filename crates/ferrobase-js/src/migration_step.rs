@@ -91,13 +91,15 @@ struct StepServer<'c> {
 impl TxServer for StepServer<'_> {
     fn serve(&mut self, request: TxRequest, _session: &mut dyn HookSession) -> TxReply {
         match request {
-            TxRequest::Sql { text, params } => match run_unstamped(self.conn, &text, &params, self.deadline, &self.timer) {
-                Ok(rows) => TxReply::SqlRows(rows),
-                Err(error) => {
-                    self.timed_out |= error.code == "hook_timeout";
-                    TxReply::Failed(error)
+            TxRequest::Sql { text, params, scope } => {
+                match run_unstamped(self.conn, &text, &params, self.deadline, &self.timer, scope.as_ref()) {
+                    Ok(rows) => TxReply::SqlRows(rows),
+                    Err(error) => {
+                        self.timed_out |= error.code == "hook_timeout";
+                        TxReply::Failed(error)
+                    }
                 }
-            },
+            }
             _ => TxReply::Failed(DbError {
                 code: "unavailable_here",
                 message: "a data step has only sql: the record API checks the current schema, which this migration does not have yet"

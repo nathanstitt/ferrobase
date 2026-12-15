@@ -91,7 +91,7 @@ async fn a_built_typescript_bundle_loads_and_gives_its_table() {
     let notes = CollectionName::parse("notes/notes").unwrap();
     assert_eq!(table.hooks.before[&(notes.clone(), Operation::Create)], vec![0]);
     assert_eq!(table.hooks.after[&(notes, Operation::Update)], vec![1]);
-    assert_eq!(table.job_named("send-notice"), Some(2));
+    assert_eq!(table.job_of(&PackageName::parse("notes").unwrap(), "send-notice"), Some(2));
     assert_eq!(table.all[2].attempts, Some(3));
     // Each position is a line of the bundle (plan 2 maps it to the TypeScript file), and that line holds the call.
     let calls = ["hooks.before", "hooks.after", "jobs.define"];

@@ -482,8 +482,11 @@ fn b6_the_mark_of_a_replaced_file_names_its_field() {
     let (session, _) = Scripted::boxed(HookTable::default(), Vec::new());
     let tx = db.transaction(origin(), session).unwrap();
     // A raw copy to another field of the same record, then a record write that replaces the file in `doc`.
-    let copy =
-        TxRequest::Sql { text: "UPDATE demo_notes SET photo = doc WHERE id = ?".into(), params: vec![SqlValue::Text(test_id("n1"))] };
+    let copy = TxRequest::Sql {
+        text: "UPDATE demo_notes SET photo = doc WHERE id = ?".into(),
+        params: vec![SqlValue::Text(test_id("n1"))],
+        scope: None,
+    };
     assert!(matches!(tx.request(copy), TxReply::SqlRows(_)), "the copy runs inside the transaction");
     let replace =
         TxRequest::Write { authority: Authority::User(u1.clone()), ops: vec![set("notes", "n1", &[("doc", text(&test_id("f_b")))])] };

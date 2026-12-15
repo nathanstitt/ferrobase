@@ -108,7 +108,7 @@ impl Server {
 }
 
 fn row(key: &str, value: &str) -> (String, String, String) {
-    ("app".to_string(), key.to_string(), value.to_string())
+    ("notes".to_string(), key.to_string(), value.to_string())
 }
 
 /// V1.
