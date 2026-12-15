@@ -103,15 +103,15 @@ fn any_version_is_written_with_a_star_only() {
         assert_eq!(error.code(), "manifest_range");
         assert_eq!(error.to_string(), format!("\"{text}\" means any version; write * for that"));
     }
-    // The twins: a range with a number is not "any version".
-    for text in ["1.x", "^1", ">=0.0.1", "1.2.x || 2.x", "<99999999999.0.0"] {
+    // The twins: a range with a number is not "any version", and a pre-release gap does not make it one.
+    for text in ["1.x", "^1", ">=0.0.1", "1.2.x || 2.x", "<99999999999.0.0", "<1 || >=2"] {
         range(text);
     }
 }
 
 #[test]
 fn a_range_that_every_version_satisfies_is_refused_also_when_it_is_written_in_a_less_plain_way() {
-    for text in ["x - x", "* - *", "x.1", ">=0.0.0", ">=0", "<=x", "^1 || >=0.0.0"] {
+    for text in ["x - x", "* - *", "x.1", ">=0.0.0", ">=0", "<=x", "^1 || >=0.0.0", "<1.0.0-rc.1 || >=1.0.0"] {
         let error = VersionRange::parse(text).expect_err(text);
         assert_eq!(error, VersionError::AnyVersion(text.to_owned()), "{text:?}");
     }
@@ -143,7 +143,20 @@ fn a_range_that_matches_no_version_is_refused_with_that_message() {
         assert!(error.to_string().contains("matches no version"), "{error}");
     }
     // The twins: a bound with a number, and ranges that look close to the refused ones.
-    for text in ["<2", "<0.0.1", ">1 <3", ">=1 <1.0.1", ">0", "^1 || >1 <3", "<1 || >=2", "1.2.3-rc.1", ">=1.0.0-rc.1 <1.0.0"] {
+    for text in [
+        "<2",
+        "<0.0.1",
+        ">1 <3",
+        ">=1 <1.0.1",
+        ">0",
+        "^1 || >1 <3",
+        "<1 || >=2",
+        "1.2.3-rc.1",
+        ">=1.0.0-rc.1 <1.0.0",
+        ">1.2.3-rc.1 <1.2.3",
+        ">1.2.3-alpha <1.2.3-beta",
+        ">1.2.3-rc.1 <1.2.3-rc.2",
+    ] {
         range(text);
     }
 }

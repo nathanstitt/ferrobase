@@ -177,10 +177,10 @@ impl VersionRange {
     }
 }
 
-/// True when `range` (written `text`) holds every version of the sample of `sample_versions`: the lowest and a huge
-/// version, and the versions around each number of the text. The same sample decides `matches_no_version`.
+/// True when `range` (written `text`) holds every version of `release_samples`. Pre-releases are left out on purpose:
+/// npm matches a pre-release only for a comparator of the same `major.minor.patch`, so no range holds all of them.
 fn satisfies_every_version(range: &nodejs_semver::Range, text: &str) -> bool {
-    sample_versions(text).iter().filter_map(|sample| nodejs_semver::Version::parse(sample).ok()).all(|version| range.satisfies(&version))
+    release_samples(text).iter().filter_map(|sample| nodejs_semver::Version::parse(sample).ok()).all(|version| range.satisfies(&version))
 }
 
 /// True when one `||` alternative matches none of a sample of versions: the lowest and the highest version, and the
@@ -215,12 +215,34 @@ fn has_strict_wildcard_bound(alternative: &str) -> bool {
     })
 }
 
-/// The versions that `matches_no_version` tries.
+/// The versions that `matches_no_version` tries: `release_samples`, plus the pre-releases around each bound that the text
+/// names. For a bound `1.2.3-rc.1` they are the bound itself and the next pre-releases above it (`1.2.3-rc.1.0`,
+/// `1.2.3-rc.1-`); for a release bound `1.2.3` the lowest pre-release `1.2.3-0`. A range with only pre-release bounds
+/// (`>1.2.3-rc.1 <1.2.3`) holds one of these.
 fn sample_versions(text: &str) -> Vec<String> {
+    let mut samples = release_samples(text);
+    for part in text.split_whitespace() {
+        let bound = part.trim_start_matches(['^', '~', '<', '>', '=', 'v']);
+        if nodejs_semver::Version::parse(bound).is_err() {
+            continue;
+        }
+        if bound.contains('-') {
+            samples.push(format!("{bound}.0"));
+            samples.push(format!("{bound}-"));
+        } else {
+            samples.push(format!("{bound}-0"));
+        }
+        samples.push(bound.to_owned());
+    }
+    samples
+}
+
+/// The release versions that both checks try: the lowest and a huge version, and the versions around each number of the
+/// text. A range is "any version" when it holds all of these, so a gap of pre-releases (`<1.0.0-rc.1 || >=1.0.0`) does
+/// not count.
+fn release_samples(text: &str) -> Vec<String> {
     let mut samples: Vec<String> =
         ["0.0.0", "0.0.1", "0.1.0", "1.0.0", "999999999999.999999999999.999999999999"].map(String::from).to_vec();
-    // A pre-release that the text names whole (`1.2.3-rc.1`) is a version that the range can hold alone.
-    samples.extend(text.split_whitespace().map(|part| part.trim_start_matches(['^', '~', '<', '>', '=', 'v']).to_owned()));
     for token in text.split(|c: char| !(c.is_ascii_digit() || c == '.')) {
         let numbers: Vec<u64> = token.split('.').filter_map(|part| part.parse().ok()).collect();
         if numbers.is_empty() {
