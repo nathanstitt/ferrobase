@@ -517,6 +517,7 @@ fn canonical(registration: &RawRegistration) -> String {
         RegistrationKind::Cron => "cron",
         RegistrationKind::Route => "route",
         RegistrationKind::MigrationStep => "migrationStep",
+        RegistrationKind::Registry => "registry",
     };
     let text = |text: Option<&str>| text.map_or_else(|| "-".to_string(), |text| format!("{}:{text}", text.len()));
     let bits = |number: Option<f64>| number.map_or_else(|| "-".to_string(), |number| format!("{:016x}", number.to_bits()));

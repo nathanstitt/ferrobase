@@ -445,6 +445,7 @@ fn report(error: &CallError) {
         CallError::Recreated(reason) => ("lost its thread", (*reason).to_string(), ""),
         CallError::Abandoned => ("ran on an abandoned thread", String::new(), ""),
         CallError::UnknownJob(name) => ("is not in the table of its generation", name.clone(), ""),
+        CallError::UnknownRegistryEntry { registry, .. } => ("ran a registry target", registry.clone(), ""),
     };
     tracing::error!(error = %detail, stack, "route_failed: the route {what}");
 }

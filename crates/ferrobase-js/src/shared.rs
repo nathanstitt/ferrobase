@@ -34,6 +34,9 @@ pub enum Class {
     /// A call of a route with `stream`: a route call that also counts against `PoolSettings::stream_route_calls` (a
     /// quarter of the route calls, at least 1), so that streams cannot take the places of the normal routes.
     StreamRoute,
+    /// A function entry of a registry (part 3c-1): at most `PoolSettings::registry_calls` at one time, and with route
+    /// calls at most `route_calls`.
+    Registry,
 }
 
 impl Class {
@@ -44,6 +47,7 @@ impl Class {
             Class::Job => 1,
             Class::Route => 2,
             Class::StreamRoute => 3,
+            Class::Registry => 4,
         }
     }
 
@@ -73,6 +77,15 @@ pub enum TopTarget {
     Route {
         /// The entry of the match: method, pattern, `public`, `stream` and the index of the registration.
         entry: crate::RouteEntry,
+    },
+    /// A function entry of a registry: the name of the registry and the index of the registration. The attempt finds the
+    /// entry in the table of its own place's generation, and fails closed when it is not a function entry of that
+    /// registry.
+    Registry {
+        /// The name of the registry.
+        name: String,
+        /// The index of the registration.
+        index: usize,
     },
 }
 
@@ -127,6 +140,14 @@ pub enum CallError {
     /// The generation of the place defines no job with the name of the call (a job that moved to a new generation
     /// whose bundle dropped it); the text is the name.
     UnknownJob(String),
+    /// The generation of the place has no function entry at the index of a registry call: the call fails closed and
+    /// never runs another function.
+    UnknownRegistryEntry {
+        /// The name of the registry.
+        registry: String,
+        /// The index of the registration.
+        index: usize,
+    },
 }
 
 impl CallError {
@@ -134,7 +155,11 @@ impl CallError {
     #[must_use]
     pub fn outcome(&self) -> &'static str {
         match self {
-            CallError::Thrown { .. } | CallError::NeverEnds | CallError::LoadFailed(_) | CallError::UnknownJob(_) => "error",
+            CallError::Thrown { .. }
+            | CallError::NeverEnds
+            | CallError::LoadFailed(_)
+            | CallError::UnknownJob(_)
+            | CallError::UnknownRegistryEntry { .. } => "error",
             CallError::Timeout(_) => "timeout",
             CallError::OutOfMemory => "out_of_memory",
             CallError::Recreated(_) => "recreated",
@@ -150,6 +175,7 @@ impl CallError {
             CallError::Timeout(TimeoutOf::Turn) => Some("turn"),
             CallError::Timeout(TimeoutOf::Load) => Some("load"),
             CallError::Recreated(reason) => Some(reason),
+            CallError::UnknownRegistryEntry { .. } => Some("unknown_registry_entry"),
             CallError::Thrown { .. }
             | CallError::OutOfMemory
             | CallError::NeverEnds
@@ -319,13 +345,15 @@ struct State {
     slots: Slots,
     /// The callers of `place` that wait.
     waiting: usize,
-    /// The calls of each class (`After`, `Job`, `Route`, `StreamRoute`) that wait to start again, at the head of their
-    /// class: their thread ended before it started them.
-    head: [usize; 4],
+    /// The calls of each class (`After`, `Job`, `Route`, `StreamRoute`, `Registry`) that wait to start again, at the head
+    /// of their class: their thread ended before it started them.
+    head: [usize; 5],
     /// The places that `after` runs hold.
     after: usize,
     /// The places that route calls hold (`Route` and `StreamRoute`).
     route: usize,
+    /// The places that registry calls hold.
+    registry: usize,
     /// The places that calls of `stream` routes hold.
     route_stream: usize,
     /// The id of the next place.
@@ -445,6 +473,8 @@ pub(crate) struct Threads {
     route_calls: usize,
     /// The places that calls of `stream` routes take at most.
     stream_calls: usize,
+    /// The places that registry calls take at most.
+    registry_calls: usize,
     /// How a new thread starts.
     start: ThreadStart,
 }
@@ -464,7 +494,7 @@ impl Threads {
         threads: Vec<RuntimeThread>,
         generation: &Arc<Generation>,
         places: usize,
-        (after_calls, route_calls, stream_calls): (usize, usize, usize),
+        (after_calls, route_calls, stream_calls, registry_calls): (usize, usize, usize, usize),
         start: ThreadStart,
     ) -> Threads {
         let mut slots = Slots::default();
@@ -475,9 +505,10 @@ impl Threads {
             state: Mutex::new(State {
                 slots,
                 waiting: 0,
-                head: [0, 0, 0, 0],
+                head: [0, 0, 0, 0, 0],
                 after: 0,
                 route: 0,
+                registry: 0,
                 route_stream: 0,
                 next_place: 0,
                 unstarted: HashMap::new(),
@@ -496,6 +527,7 @@ impl Threads {
             after_calls,
             route_calls,
             stream_calls,
+            registry_calls,
             start,
         }
     }
@@ -597,10 +629,15 @@ impl Threads {
         if class == Class::After && state.after >= self.after_calls {
             return None;
         }
-        if class.is_route() && state.route >= self.route_calls {
+        // Route calls and registry calls share one half of the places, so `after` runs keep the other (ruling 5).
+        let half_taken = state.route + state.registry >= self.route_calls;
+        if class.is_route() && half_taken {
             return None;
         }
         if class == Class::StreamRoute && state.route_stream >= self.stream_calls {
+            return None;
+        }
+        if class == Class::Registry && (half_taken || state.registry >= self.registry_calls) {
             return None;
         }
         let mut best: Option<(usize, usize)> = None;
@@ -680,6 +717,9 @@ impl Drop for Place {
             }
             if self.class == Class::StreamRoute {
                 state.route_stream = state.route_stream.saturating_sub(1);
+            }
+            if self.class == Class::Registry {
+                state.registry = state.registry.saturating_sub(1);
             }
             state.unstarted.remove(&self.id);
             // A count at the head that no wait took over (the future of the call was dropped) is given back.
@@ -812,6 +852,9 @@ async fn wait_for_place<'a>(shared: &'a Arc<Shared>, class: Class, mut waiting: 
                 }
                 if class == Class::StreamRoute {
                     state.route_stream += 1;
+                }
+                if class == Class::Registry {
+                    state.registry += 1;
                 }
                 let id = state.next_place;
                 state.next_place += 1;
@@ -1191,8 +1234,9 @@ impl Place {
                         }
                     };
                     // An `after` run stays on the generation of its commit (the ruling after review 6 of 3a), and a route
-                    // call on the generation whose table it matched (ruling 31); a job goes to the current generation.
-                    let only = (class == Class::After || class.is_route()).then_some(self.generation.number);
+                    // call on the generation whose table it matched (ruling 31), and a registry entry on the generation of its
+                    // consumer call (ruling 7); a job goes to the current generation.
+                    let only = (class == Class::After || class.is_route() || class == Class::Registry).then_some(self.generation.number);
                     drop(self);
                     let next = async {
                         #[cfg(feature = "test-support")]
@@ -1231,6 +1275,20 @@ impl Place {
                     return Attempt::Ended(Err(CallError::UnknownJob(format!("route {} {}", entry.method.as_str(), entry.pattern.text()))));
                 }
                 CallTarget::Route { index: entry.index }
+            }
+            // The entry is a function entry of the registry in the table of this place's generation, or the call fails
+            // closed: it never runs another function.
+            TopTarget::Registry { name, index } => {
+                let function = self
+                    .generation
+                    .registrations
+                    .registries
+                    .get(name)
+                    .is_some_and(|entries| entries.iter().any(|entry| entry.index == *index && entry.value.is_none()));
+                if !function {
+                    return Attempt::Ended(Err(CallError::UnknownRegistryEntry { registry: name.clone(), index: *index }));
+                }
+                CallTarget::Registry { index: *index }
             }
         };
         let id = shared.call_id();

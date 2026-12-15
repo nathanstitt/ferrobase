@@ -42,6 +42,7 @@ mod primitives;
 mod pure;
 pub mod push;
 mod queue;
+pub mod registries;
 mod route_call;
 mod routes;
 mod runtime;
@@ -61,7 +62,7 @@ pub use call::{CallEnd, CallEvent, CallStart, CallTarget, EventSink, RuntimeKind
 pub use cron::Cron;
 pub use cron_spec::{CronError, CronSpec};
 pub use egress::EgressSettings;
-pub use error::LoadError;
+pub use error::{LoadError, RegistryRefusal};
 pub use jobs::{JobSettings, Jobs};
 pub use lease::Lease;
 pub use migration_step::PoolDataSteps;
@@ -70,6 +71,9 @@ pub use pool::OutgoingEvent;
 pub use pool::{Pool, PoolCounts, PoolError, PoolSettings, RouteHold, SessionFor, WAIT_GUARD, default_server_sessions};
 pub use pure::{MAX_RESULT_BYTES, evaluate_pure};
 pub use queue::QUEUE_FULL_LOG_PERIOD;
+pub use registries::{
+    Cardinality, Catalogue, CatalogueError, EntryOutcome, RegistryDecl, RegistryError, RegistryForm, ValueCheck, ValueFault,
+};
 pub use route_call::{
     BodyEnd, CallerCheck, CallerGone, Recheck, RouteBody, RouteChannels, RouteIdentity, RouteLimits, RouteRequest, RouteResponse,
     RouteResponseBody, RouteScopes,
@@ -86,7 +90,7 @@ pub use side::CHUNK_BYTES;
 pub use stack::{MAX_MAP_BYTES, StackMap};
 pub use table::{
     Bundle, CronEntry, MAX_ADDRESS_BYTES, MAX_CRON_SPEC_BYTES, MAX_JOB_ATTEMPTS, MAX_JOB_NAME_BYTES, MAX_OPERATION_BYTES,
-    MAX_POSITION_BYTES, MAX_REGISTRATIONS, RawRegistration, Registration, RegistrationKind, Registrations,
+    MAX_POSITION_BYTES, MAX_REGISTRATIONS, RawRegistration, Registration, RegistrationKind, Registrations, RegistryEntry,
 };
 pub use tokens::{ByteSource, TokenKey, digit_of, make_code};
 pub use trace::TraceContext;

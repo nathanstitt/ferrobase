@@ -20,6 +20,7 @@ import {
     type OrderBy,
     type ReadDb,
     type Rec,
+    type RegistryFunction,
     type SqlValue,
     type Tx,
     type User,
@@ -33,6 +34,7 @@ import {
     jobs,
     kv,
     log,
+    registries,
     routes,
     newId,
     reject,
@@ -238,3 +240,16 @@ export const step = {
         await sql`DELETE FROM notes_notes`
     },
 } satisfies DataStep
+
+// A Rust package of the server declares its registries by interface merging; the app gives entries at load.
+declare module 'ferrobase:server' {
+    interface Registries {
+        'demo.labels': readonly string[]
+        'demo.greet': RegistryFunction<{ readonly name: string }, { readonly greeting: string }>
+    }
+}
+registries.provide('demo.labels', ['a', 'b'])
+registries.provide('demo.greet', async (input, ctx) => {
+    const others = ctx.as === null ? 0 : (await ctx.as.find('notes/notes')).length
+    return { greeting: `hello ${input.name} from entry ${ctx.entry} of ${ctx.registry}, ${others} notes` }
+})

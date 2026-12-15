@@ -366,6 +366,39 @@ declare module 'ferrobase:server' {
     }
 
     /**
+     * The registries of the server: a Rust package of the server adds each of its registries as a member, in its own
+     * declaration file (interface merging), with the type of the value of a data registry or the function type of a
+     * function registry (`RegistryFunction`). With no such package the interface is empty, and no name is valid.
+     */
+    export interface Registries {}
+
+    /** The context of a function entry of a registry. */
+    export interface RegistryContext {
+        /** The name of the registry. */
+        readonly registry: string
+        /** The place of this entry among the entries of the registry, from 0. */
+        readonly entry: number
+        /** The user that the server acts for, or null. */
+        readonly user: Caller | null
+        /** Full authority, as in an `after` hook. */
+        readonly db: Db
+        /** `db.as(user)`: the rules of `user`. Null when `user` is null. */
+        readonly as: UserDb | null
+    }
+
+    /** A function entry of a registry. Its result must be JSON (own data properties only) that the registry accepts. */
+    export type RegistryFunction<I, R> = (input: I, ctx: RegistryContext) => R | Promise<R>
+
+    /**
+     * Gives an entry to a registry of the server. It works only while the entry module loads. A name that the server does
+     * not declare refuses the bundle (`unknown_registry`), so does a second entry of a registry of one entry
+     * (`registry_conflict`) and a data value that its registry does not accept (`registry_value`).
+     */
+    export const registries: {
+        provide<N extends keyof Registries & string>(name: N, value: Registries[N]): void
+    }
+
+    /**
      * The key-value store of the package. A key is 1 to 512 bytes of UTF-8; a value is JSON of at most 64 KiB. In a hook or
      * in `db.transaction` a set or a delete is part of the transaction; outside, it is its own small write. A guard cannot
      * use it (`unavailable_here`).

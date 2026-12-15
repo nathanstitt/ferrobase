@@ -312,7 +312,7 @@ fn jobs_with_no_server_session_refuse_the_start() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(!output.status.success(), "the example started with 0 server sessions: {stderr}");
     assert!(stderr.contains("--server-sessions") && stderr.contains("--write-runtimes"), "{stderr}");
-    assert!(stderr.contains("jobs or after hooks"), "{stderr}");
+    assert!(stderr.contains("jobs, after hooks or function registry entries"), "{stderr}");
 }
 
 #[test]
@@ -495,9 +495,16 @@ fn the_pool_settings_come_from_the_server_code_settings() {
         after_backlog,
         after_calls,
         route_calls,
+        registry_calls,
+        registry_wait,
         guard_limits,
         egress,
+        registries,
     } = pool;
+    assert!(registries.decls().is_empty());
+    // A quarter of 2 threads of 7 places.
+    assert_eq!(registry_calls, 3);
+    assert_eq!(registry_wait, Duration::from_secs(5));
     assert_eq!(write_runtimes, 3);
     assert_eq!(shared_threads, 2);
     assert_eq!(runtime, RuntimeSettings { memory_bytes: 5 * MIB, load_limit: ms(13) });

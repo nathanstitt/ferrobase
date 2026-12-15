@@ -557,6 +557,7 @@ fn error_text(failure: &CallError) -> String {
         CallError::NeverEnds => "error: never_ends".to_string(),
         CallError::LoadFailed(reason) => format!("error: load_failed: {reason}"),
         CallError::UnknownJob(_) => "unknown_job".to_string(),
+        CallError::UnknownRegistryEntry { .. } => "unknown_registry_entry".to_string(),
         CallError::Timeout(_) => format!("{}: {}", failure.outcome(), failure.reason().unwrap_or_default()),
     }
 }

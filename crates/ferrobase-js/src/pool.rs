@@ -20,6 +20,7 @@ use crate::lease::{Lease, NoRuntime};
 use crate::mail::AppMail;
 use crate::push::AppPush;
 use crate::queue::{Changes, Grant, Kind, Queue};
+use crate::registries::Catalogue;
 use crate::shared::{self, ThreadStart, Threads};
 #[cfg(feature = "test-support")]
 use crate::shared::{CallError, SharedTestCounts, TopCall};
@@ -72,10 +73,17 @@ pub struct PoolSettings {
     pub after_calls: usize,
     /// The route calls at one time: half of the places of the shared threads, at least 1.
     pub route_calls: usize,
+    /// The registry calls at one time: a quarter of the places of the shared threads, at least 1. Route calls and registry
+    /// calls together hold at most `route_calls`, so `after` runs keep the other half.
+    pub registry_calls: usize,
+    /// The longest wait of one function entry for a place: 5 s; then the entry is `EntryOutcome::Busy`.
+    pub registry_wait: Duration,
     /// `guard` is the limit of the guards of one op; `transaction` is the limit of the guards of one batch.
     pub guard_limits: HookLimits,
     /// The limits of `fetch`: the open ranges, the fetches of one call, the connections of the process.
     pub egress: EgressSettings,
+    /// The registries that the embedder declares (part 3c-1). Empty by default: the core declares none.
+    pub registries: Catalogue,
 }
 
 impl Default for PoolSettings {
@@ -98,11 +106,15 @@ impl Default for PoolSettings {
             after_backlog: 10_000,
             after_calls: 1,
             route_calls: 1,
+            registry_calls: 1,
+            registry_wait: Duration::from_secs(5),
             guard_limits: HookLimits::default(),
             egress: EgressSettings::default(),
+            registries: Catalogue::empty(),
         };
         settings.after_calls = settings.half_of_the_places();
         settings.route_calls = settings.half_of_the_places();
+        settings.registry_calls = settings.quarter_of_the_places();
         settings
     }
 }
@@ -112,6 +124,12 @@ impl PoolSettings {
     #[must_use]
     pub fn stream_route_calls(&self) -> usize {
         (self.route_calls / 4).max(1)
+    }
+
+    /// The registry calls at one time by default: a quarter of the places of the shared threads, at least 1.
+    #[must_use]
+    pub fn quarter_of_the_places(&self) -> usize {
+        (self.shared_threads.saturating_mul(self.places_of_a_thread()) / 4).max(1)
     }
 
     /// Half of the places of the shared threads, at least 1: the default of `after_calls` and of `route_calls`.
@@ -143,6 +161,9 @@ impl PoolSettings {
         }
         if self.egress.per_call == 0 || self.egress.connections == 0 {
             return Some("fetch_calls and fetch_connections must be above 0: no fetch could ever start".to_string());
+        }
+        if self.registry_calls == 0 {
+            return Some("registry_calls is 0: no function entry of a registry could ever get a place".to_string());
         }
         if self.shared_threads > 0 && self.places_of_a_thread() == 0 {
             return Some(format!(
@@ -258,6 +279,11 @@ impl RouteHold {
     #[must_use]
     pub fn generation(&self) -> u64 {
         self.generation.number
+    }
+
+    /// The table of the held generation.
+    pub(crate) fn registrations(&self) -> Arc<Registrations> {
+        self.generation.registrations.clone()
     }
 }
 
@@ -483,7 +509,7 @@ fn load(
     if tables.iter().any(|raw| !same_table(raw, &table)) {
         return Err(LoadError::RegistrationDiffers.into());
     }
-    let mut checked = Registrations::check_mapped(table.clone(), schema, stacks.as_deref())?;
+    let mut checked = Registrations::check_with(table.clone(), schema, stacks.as_deref(), &settings.registries)?;
     checked.routes.set_generation(number);
     let registrations = Arc::new(checked);
     if let Some(refusal) = sessions_refusal(settings, &registrations) {
@@ -494,14 +520,17 @@ fn load(
     Ok(Loaded { write: threads, shared, generation })
 }
 
-/// The refusal of a bundle with a job or an `after` hook when the pool has no server session (review 8 of 3a, item 3):
+/// The refusal of a bundle with a job, an `after` hook or a function registry entry when the pool has no server session (review 8 of 3a, item 3):
 /// each write with hooks of such a call would get `server_busy` at once. 0 server sessions is allowed for a bundle
 /// with neither.
 fn sessions_refusal(settings: &PoolSettings, registrations: &Registrations) -> Option<String> {
-    let needs = !registrations.jobs.is_empty() || !registrations.hooks.after.is_empty();
+    // A function entry of a registry writes with `ctx.db`, as a job step does.
+    let needs = !registrations.jobs.is_empty()
+        || !registrations.hooks.after.is_empty()
+        || registrations.registries.values().flatten().any(|entry| entry.value.is_none());
     (needs && settings.server_sessions == 0).then(|| {
         format!(
-            "server_sessions is 0 (--server-sessions; the default is 0 with --write-runtimes 1, now {}), and the bundle has jobs or after hooks, whose writes with hooks need a server session: raise --write-runtimes to 2 or more, or give --server-sessions above 0",
+            "server_sessions is 0 (--server-sessions; the default is 0 with --write-runtimes 1, now {}), and the bundle has jobs, after hooks or function registry entries, whose writes with hooks need a server session: raise --write-runtimes to 2 or more, or give --server-sessions above 0",
             settings.write_runtimes
         )
     })
@@ -533,6 +562,9 @@ pub struct Pool {
     /// Gets the name of the thread of the drop of the pool (`drop_thread_for_tests`).
     #[cfg(feature = "test-support")]
     drop_thread: Mutex<Option<std::sync::mpsc::Sender<String>>>,
+    /// The limits of registries that a test set (`set_registry_limit_for_tests`).
+    #[cfg(feature = "test-support")]
+    registry_limits: Mutex<std::collections::BTreeMap<String, Duration>>,
 }
 
 impl Pool {
@@ -579,7 +611,7 @@ impl Pool {
                 shared_threads,
                 &generation,
                 settings.places_of_a_thread(),
-                (settings.after_calls, settings.route_calls, settings.stream_route_calls()),
+                (settings.after_calls, settings.route_calls, settings.stream_route_calls(), settings.registry_calls),
                 shared_start(&settings),
             ),
             generations: Mutex::new(vec![Arc::downgrade(&generation)]),
@@ -613,6 +645,8 @@ impl Pool {
             code_bytes: Mutex::new(None),
             #[cfg(feature = "test-support")]
             drop_thread: Mutex::new(None),
+            #[cfg(feature = "test-support")]
+            registry_limits: Mutex::new(std::collections::BTreeMap::new()),
         });
         // Set one time, here: a new `OnceLock` has no value.
         let _ = pool.shared.pool.set(Arc::downgrade(&pool));
@@ -708,6 +742,11 @@ impl Pool {
     /// The number of the current generation.
     pub(crate) fn current_generation(&self) -> u64 {
         self.shared.current().number
+    }
+
+    /// The registries of the pool (`PoolSettings::registries`).
+    pub(crate) fn catalogue(&self) -> &Catalogue {
+        &self.settings.registries
     }
 
     /// A receiver that changes after each swap, with the number of the new generation. A registration table that a
@@ -1118,15 +1157,7 @@ impl Pool {
     /// threads that the call needs.
     #[must_use]
     pub fn find_route(&self, method: &str, path: &str) -> RouteLookup {
-        // The hold is counted under the lock of the current generation: a swap cannot install a new one between the read
-        // and the count, so it sees the hold (`Shared::release` reads the count after a swap).
-        let generation = {
-            let current = self.shared.current_locked();
-            let generation = current.clone();
-            Shared::hold(&generation);
-            generation
-        };
-        let hold = Arc::new(RouteHold { shared: self.shared.clone(), generation });
+        let hold = Arc::new(self.hold_current());
         match hold.generation.registrations.routes.find(method, path) {
             RouteLookup::Found(mut found) => {
                 found.hold = Some(hold);
@@ -1136,13 +1167,54 @@ impl Pool {
         }
     }
 
+    /// A hold on the current generation, taken under the lock of the current generation (as `find_route` takes it): until
+    /// its drop, the threads of the generation stay, also after a swap. The hold is counted under that lock: a swap cannot
+    /// install a new generation between the read and the count, so it sees the hold (`Shared::release` reads the count
+    /// after a swap).
+    pub(crate) fn hold_current(&self) -> RouteHold {
+        let generation = {
+            let current = self.shared.current_locked();
+            let generation = current.clone();
+            Shared::hold(&generation);
+            generation
+        };
+        RouteHold { shared: self.shared.clone(), generation }
+    }
+
+    /// Sets the limit of the registry `name` for the calls after this one (a test of a limit: zero, and its twin of one
+    /// hour).
+    #[cfg(feature = "test-support")]
+    pub fn set_registry_limit_for_tests(&self, name: &str, limit: Duration) {
+        self.registry_limits.lock().unwrap_or_else(PoisonError::into_inner).insert(name.to_string(), limit);
+    }
+
+    /// The limit of one call of an entry of `decl`: its declaration's, or the one that a test set.
+    pub(crate) fn registry_limit(&self, decl: &crate::registries::RegistryDecl) -> Duration {
+        #[cfg(feature = "test-support")]
+        if let Some(limit) = self.registry_limits.lock().unwrap_or_else(PoisonError::into_inner).get(decl.name) {
+            return *limit;
+        }
+        decl.limit
+    }
+
+    /// The longest wait of a function entry for a place (`PoolSettings::registry_wait`).
+    pub(crate) fn registry_wait(&self) -> Duration {
+        self.settings.registry_wait
+    }
+
     /// Waits for a place of `class` on a thread of the generation `generation`, old or current. `None` when the pool
     /// ends or no thread of that generation is left (ruling 31: the call never runs on another table).
     pub(crate) async fn place_in(self: &Arc<Self>, class: Class, generation: u64) -> Option<Place> {
-        match shared::place_of(&self.shared, class, generation).await {
+        match self.place_wait_in(class, generation).await {
             shared::PlaceWait::Place(place) => Some(place),
             shared::PlaceWait::Closed | shared::PlaceWait::Gone => None,
         }
+    }
+
+    /// `place_in`, with the reason that there is no place: the pool ended (`Closed`) or no thread of the generation is
+    /// left (`Gone`).
+    pub(crate) async fn place_wait_in(self: &Arc<Self>, class: Class, generation: u64) -> shared::PlaceWait {
+        shared::place_of(&self.shared, class, generation).await
     }
 
     /// The route calls at one time (`PoolSettings::route_calls`): the HTTP side caps the bytes that wait for a place by it.

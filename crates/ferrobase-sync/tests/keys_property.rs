@@ -47,7 +47,9 @@
 //! number, gets a delta (`full: false`).
 //!
 //! Each case runs on a current-thread runtime: `TestServer::write_as` blocks the thread until the commit, so
-//! the connection tasks run only while the test reads frames. Every wait is on a frame, never on a time.
+//! the connection tasks run only while the test reads frames. Their reads of the database run on blocking
+//! threads, so a step that writes after such a wait first lets each connection finish its reads (`held`, `lag`).
+//! Every wait is on a frame or an event, never on a time.
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::atomic::{AtomicUsize, Ordering},
@@ -1845,8 +1847,10 @@ impl Run<'_> {
 
     /// Holds every permit of the queries of `sub` and `keys`, writes `first` (fitted already) and reads its
     /// frames on `conn`, so that the `keys` frames that they cause wait in the server's query slot (the `pong` of
-    /// a `ping` shows that the server took them); then writes each batch of `then` (fitted at its turn when `fit`
-    /// is true) and gives the permits back.
+    /// a `ping` shows that the server took them), and reads its frames on the other connections quietly; then
+    /// writes each batch of `then` (fitted at its turn when `fit` is true) and gives the permits back once the
+    /// connections have taken those commits from their channels. Each read of the server so runs between the
+    /// same two commits on every machine.
     async fn held(&mut self, conn: usize, user: usize, first: &[Op], then: &[Vec<Op>], fit: bool) {
         if self.conns[conn].client.is_none() {
             return;
@@ -1859,6 +1863,7 @@ impl Run<'_> {
         }
         self.conns[conn].client.as_mut().expect("a connected client").send(json!({"t": "ping"})).await;
         while !self.read_frame(conn).await {}
+        let others = self.read_others_quietly(conn).await;
         for batch in then {
             if fit {
                 self.write_fitted(user, batch);
@@ -1866,7 +1871,15 @@ impl Run<'_> {
                 self.write(user, batch);
             }
         }
+        // The connections take those commits into their queues while their queries wait, so that the commits go
+        // out before the answers. Else a query that ends before its task reads the channel answers first, at a
+        // later `seq`, and the frames of those commits never come: the order would depend on the speed of the
+        // machine.
+        self.server().hub.until("the connections take the commits of the wait", |hub| hub.unread_commits() == 0).await;
         drop(permits);
+        for other in others {
+            self.send_outbox(other).await;
+        }
     }
 
     /// The `Lag` step (see `Step::Lag`); `then` is none for a targeted one.
@@ -1927,13 +1940,29 @@ impl Run<'_> {
             self.write(user, &[batch]);
         }
         // The frames of those commits, and then of the last one, are read and applied; the frames that they ask
-        // for wait, so the server handles the last commit before them.
+        // for wait, so the server handles the last commit before them. The other connections read theirs too
+        // before the last commit (see `read_others_quietly`).
         self.read_quietly(conn).await;
+        let others = self.read_others_quietly(conn).await;
         let last = if then.is_some() { self.fitted(&last) } else { last };
         if !last.is_empty() && self.write(user, &last) {
             self.read_quietly(conn).await;
         }
         self.send_outbox(conn).await;
+        for other in others {
+            self.send_outbox(other).await;
+        }
+    }
+
+    /// Reads the frames of the connections other than `conn` up to the last commit, keeping the frames that they
+    /// ask for in the outbox, and returns them. A commit's prefetch runs on a blocking thread: without this read,
+    /// a commit that the test writes next comes before or after that read, by the speed of the machine.
+    async fn read_others_quietly(&mut self, conn: usize) -> Vec<usize> {
+        let others: Vec<usize> = (0..self.conns.len()).filter(|other| *other != conn && self.conns[*other].client.is_some()).collect();
+        for other in &others {
+            self.read_quietly(*other).await;
+        }
+        others
     }
 
     async fn step(&mut self, step: &Step) {

@@ -3010,6 +3010,31 @@ hooks.after('notes/notes', 'create', async ({ record }) => {
 - A run that fails goes back to waiting after 10 s, then 20 s, 40 s and so on, up to `--job-retry-max-ms`. After the last attempt the job is `failed`, with its error, and stays for `--failed-job-retention-days`.
 - A job has full authority and no caller. A job that acts for a user uses `db.as(user)`.
 
+### Registries
+
+A registry is a named extension point that the server declares in Rust: the core, or a Rust package of the server (such as a mail or dav package). Server code gives entries to it while its entry module loads:
+
+```typescript
+import { registries } from 'ferrobase:server'
+
+registries.provide('<registry name>', value)
+```
+
+- A **data** registry takes a JSON value. The server reads it one time at load. The value is copied with its own data properties only: a getter, a function, a class instance, `NaN` or a cycle refuses the bundle with the path of the fault.
+- A **function** registry takes a function `(input, ctx) => result`. The server calls it when it needs it, on a shared thread, as an `after` hook runs: `ctx.db` has full authority, and `ctx.as` is `db.as(ctx.user)` when the server acts for a user (else `null`). `kv`, `jobs.enqueue`, `fetch` and the timers work. The result must be JSON that the registry accepts.
+- `registries.provide` works only while the entry module loads. After the load it throws `unavailable_here`.
+- The names come from the server, never from the app. The declarations in `ferrobase:server` list each registry that the server has (the interface `Registries`). This version of the server declares none, so each name refuses the bundle until a package of the server declares one.
+
+The load refuses a bundle with one of these codes:
+
+| Code | Cause |
+|---|---|
+| `unknown_registry` | The server declares no registry of the name |
+| `registry_conflict` | A second entry for a registry that takes one entry, or more entries than the registry takes (its `max_entries`) |
+| `registry_value` | A data value that is not JSON or that the registry does not accept, or a function for a data registry (and the reverse) |
+
+A function entry that fails does not stop the other entries of its registry. The log gets `registry_entry_failed` (error, with the stack), `registry_result_invalid` (warn, with the path of the fault), `registry_busy` (warn: no place on the shared threads in 5 s) or `registry_unavailable` (warn: the pool ended, or its generation has no thread). Registry calls hold at most a quarter of the places of the shared threads, and route calls and registry calls together hold at most half of them, so `after` runs keep the other half. The span of a call is `ferrobase.registry`.
+
 ### The log
 
 `log.debug`, `log.info`, `log.warn` and `log.error` take a context (a short, stable text), a message and an optional `extra` value. The server writes one event for each call, and a span for each guard, hook and job run, with the package (`app`), the kind, the outcome and the request id. The log goes to stderr. A thrown error has its stack mapped to your TypeScript source.

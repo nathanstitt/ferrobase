@@ -1021,6 +1021,14 @@ impl Hub {
         locked(&self.connections).by_session.get(id).map_or(0, HashSet::len)
     }
 
+    /// The commits in the channels of the connections that their tasks have not taken yet (to handle or to
+    /// queue). A test reading; [`Hub::until`] sees each change.
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn unread_commits(&self) -> usize {
+        locked(&self.connections).feeds.values().map(|feed| feed.commits.max_capacity() - feed.commits.capacity()).sum()
+    }
+
     /// The count of revokes so far (`Index::revokes`).
     fn revokes(&self) -> u64 {
         locked(&self.connections).revokes
@@ -4205,6 +4213,8 @@ async fn serve(mut socket: Socket, hub: Arc<Hub>, id: u64, slot: SocketSlot) {
                 }
             }
             Some(commit) = next_commit(&mut connection.commits) => {
+                // `Hub::unread_commits` changed.
+                connection.hub.slots.changed();
                 if busy {
                     connection.queue_commit(commit);
                     Vec::new()

@@ -63,6 +63,18 @@ pub enum LoadError {
         /// through the source map of the bundle (`server/index.ts:5:1`).
         position: String,
     },
+    /// A `registries.provide` call is refused (part 3c-1): the catalogue has no such registry, a registry of one entry
+    /// gets a second one, or a data value fails its check. The message names the registry and the path of a fault; each
+    /// text of server code in it is escaped.
+    #[error("{message} (at {position})")]
+    Registry {
+        /// Which refusal.
+        refusal: RegistryRefusal,
+        /// What is wrong.
+        message: String,
+        /// The position of the call, mapped through the source map of the bundle when it has one.
+        position: String,
+    },
     /// Two runtimes of one bundle gave different registration tables (spec 7.2): the load used a random value or
     /// the clock to decide what to register.
     #[error("the runtimes of the bundle registered different tables: the load must register the same hooks and jobs each time")]
@@ -89,9 +101,33 @@ impl LoadError {
             LoadError::Glue(_) => "glue",
             LoadError::Poisoned => "poisoned",
             LoadError::Registration { .. } => "registration",
+            LoadError::Registry { refusal, .. } => refusal.code(),
             LoadError::RegistrationDiffers => "registration_differs",
             LoadError::Thread(_) => "thread",
             LoadError::SourceMap(_) => "source_map",
+        }
+    }
+}
+
+/// Why a `registries.provide` call is refused (spec 3c, section 10).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RegistryRefusal {
+    /// `unknown_registry`: the catalogue has no registry of the name, or the name is not a text of at most 64 bytes.
+    Unknown,
+    /// `registry_conflict`: a second entry for a registry of cardinality `One`.
+    Conflict,
+    /// `registry_value`: a data value fails its check, or the form of the entry is not the form of the registry.
+    Value,
+}
+
+impl RegistryRefusal {
+    /// The stable code.
+    #[must_use]
+    pub fn code(self) -> &'static str {
+        match self {
+            RegistryRefusal::Unknown => "unknown_registry",
+            RegistryRefusal::Conflict => "registry_conflict",
+            RegistryRefusal::Value => "registry_value",
         }
     }
 }

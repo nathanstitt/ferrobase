@@ -379,6 +379,123 @@ export const cron = ObjectFreeze({
     },
 })
 
+// The longest fault text of a value of a registry, in UTF-8 bytes: the limit of the `spec` field (256) that Rust checks.
+const MAX_FAULT_BYTES = 256
+
+/** The longest start of `text` that has at most `limit` bytes of UTF-8, cut at a character border. */
+function cutUtf8(text, limit) {
+    let bytes = 0
+    for (let i = 0; i < text.length; i++) {
+        const unit = StringCharCodeAt(text, i)
+        let size = unit < 0x80 ? 1 : unit < 0x800 ? 2 : 3
+        let width = 1
+        if (unit >= 0xd800 && unit <= 0xdbff && i + 1 < text.length) {
+            const next = StringCharCodeAt(text, i + 1)
+            if (next >= 0xdc00 && next <= 0xdfff) {
+                size = 4
+                width = 2
+            }
+        }
+        if (bytes + size > limit) return StringSlice(text, 0, i)
+        bytes += size
+        i += width - 1
+    }
+    return text
+}
+
+/** True when `text` has a surrogate unit with no partner: JSON text of it is not valid UTF-8. */
+function hasLoneSurrogate(text) {
+    for (let i = 0; i < text.length; i++) {
+        const unit = StringCharCodeAt(text, i)
+        if (unit >= 0xdc00 && unit <= 0xdfff) return true
+        if (unit >= 0xd800 && unit <= 0xdbff) {
+            const next = i + 1 < text.length ? StringCharCodeAt(text, i + 1) : 0
+            if (next < 0xdc00 || next > 0xdfff) return true
+            i++
+        }
+    }
+    return false
+}
+
+/** The text of a fault, at most `MAX_FAULT_BYTES` of UTF-8: the path is cut, and the reason (ASCII) stays whole. */
+function faultText(fault) {
+    const room = MAX_FAULT_BYTES - 2 - fault.why.length
+    return `${cutUtf8(fault.path, room)}: ${fault.why}`
+}
+
+/**
+ * The copy of a value of a registry (a data value of `registries.provide`) into objects and arrays with no prototype
+ * (plan 3c-1, ruling 9). It reads own data properties only, so no getter of a property and no `toJSON` of the app runs and
+ * a change of a prototype has no effect. The traps of a Proxy (`getPrototypeOf`, `ownKeys`, `getOwnPropertyDescriptor`) do
+ * run, as app code at load; that is safe, because the output is plain data that Rust checks again, and a trap that is
+ * not deterministic gives another table hash (`registration_differs`). A text with a lone surrogate (JSON cannot hold
+ * it) is a fault too. An accessor, a hole of an array, a value that JSON cannot hold (`undefined`, a function, a
+ * symbol, a `bigint`, a number that is not finite, an object that is not plain), a depth over `MAX_VALUE_DEPTH` and a
+ * cycle are faults. It gives `{ value, fault }`: `fault` is null, or `{ path, why }` of the first fault (`$`, `$.name`,
+ * `$[2]`).
+ */
+function registryCopy(root) {
+    let fault = null
+    const fail = (path, why) => {
+        if (fault === null) fault = { __proto__: null, path, why }
+        return null
+    }
+    const copy = (value, path, depth) => {
+        if (typeof value === 'string') return hasLoneSurrogate(value) ? fail(path, 'contains a lone surrogate') : value
+        if (value === null || typeof value === 'boolean') return value
+        if (typeof value === 'number') return NumberIsFinite(value) ? value : fail(path, 'is a number that is not finite')
+        if (typeof value !== 'object') return fail(path, `is ${typeof value === 'undefined' ? 'undefined' : 'a ' + typeof value}`)
+        if (depth >= MAX_VALUE_DEPTH) return fail(path, `is nested deeper than ${MAX_VALUE_DEPTH} levels, or has a cycle`)
+        if (ArrayIsArray(value)) {
+            const length = ReflectGetOwnPropertyDescriptor(value, 'length')
+            if (length === undefined || typeof length.value !== 'number') return fail(path, 'is not a plain object or an array')
+            const list = nullList()
+            for (let i = 0; i < length.value && fault === null; i++) {
+                const at = `${path}[${i}]`
+                const descriptor = ReflectGetOwnPropertyDescriptor(value, i)
+                if (descriptor === undefined) return fail(at, 'is a hole')
+                if (ReflectGetOwnPropertyDescriptor(descriptor, 'value') === undefined) return fail(at, 'is an accessor')
+                append(list, copy(descriptor.value, at, depth + 1))
+            }
+            return list
+        }
+        if (!isPlainObject(value)) return fail(path, 'is not a plain object or an array')
+        const object = { __proto__: null }
+        const keys = ReflectOwnKeys(value)
+        for (let i = 0; i < keys.length && fault === null; i++) {
+            if (typeof keys[i] !== 'string') continue
+            const descriptor = ReflectGetOwnPropertyDescriptor(value, keys[i])
+            // JSON leaves out a key that is not enumerable.
+            if (descriptor === undefined || descriptor.enumerable !== true) continue
+            if (hasLoneSurrogate(keys[i])) return fail(path, 'has a key with a lone surrogate')
+            const at = `${path}.${keys[i]}`
+            if (ReflectGetOwnPropertyDescriptor(descriptor, 'value') === undefined) return fail(at, 'is an accessor')
+            defineValue(object, keys[i], copy(descriptor.value, at, depth + 1))
+        }
+        return object
+    }
+    const value = copy(root, '$', 0)
+    return { __proto__: null, value: fault === null ? value : null, fault }
+}
+
+/**
+ * `registries.provide(name, value)` (part 3c-1): at the load only. A function is a function entry; any other value is a
+ * data entry, sent as the JSON text of its copy (`registryCopy`), or with the fault of the copy. Rust checks the name
+ * against the catalogue and the value against its registry, and names the position of the call in a refusal.
+ */
+export const registries = ObjectFreeze({
+    provide(name, value) {
+        if (typeof value === 'function') {
+            register('registry', 'registries.provide', null, null, null, null, value, name)
+            return
+        }
+        const copied = registryCopy(value)
+        const fault = copied.fault === null ? null : faultText(copied.fault)
+        const text = copied.fault === null ? JSONStringify(copied.value) : null
+        register('registry', 'registries.provide', null, null, null, null, null, name, fault, text)
+    },
+})
+
 /**
  * A boolean option of a route as Rust reads it: null when it is not given, 1 or 0, NaN for another value. The key is an
  * own data property only (`ownOption`), so `Object.prototype.public = true` is no option.
@@ -1358,6 +1475,30 @@ function dbFor(kind) {
 }
 
 /**
+ * A function entry of a registry (part 3c-1, ruling 11): `run(input, ctx)`. `ctx.db` is the global `db` (full
+ * authority); `ctx.as` is `db.as(ctx.user)` when the server gave a user, else null. The result goes to Rust in a wrapper
+ * that this module makes (ruling 10): `{ value }`, the copy of `registryCopy`, or `{ fault }` when the value is not JSON.
+ * `undefined` is `null`.
+ */
+async function runRegistry(entry, context) {
+    const user = context.user
+    const ctx = ObjectFreeze({ registry: context.registry, entry: context.entry, user, db, as: user === null ? null : db.as(user) })
+    const value = await entry.run(context.input, ctx)
+    const copied = registryCopy(value === undefined ? null : value)
+    // The path of a fault can hold a key of app code: it is cut as at load (`faultText`), and the reason stays whole.
+    const fault =
+        copied.fault === null
+            ? null
+            : {
+                  __proto__: null,
+                  path: cutUtf8(copied.fault.path, MAX_FAULT_BYTES - 2 - copied.fault.why.length),
+                  why: copied.fault.why,
+              }
+    const answer = fault === null ? { __proto__: null, value: copied.value } : { __proto__: null, fault }
+    return { __proto__: null, result: JSONStringify(answer), record: null }
+}
+
+/**
  * The entry function of the calls. Rust calls it with the kind and the index of the registration and the context
  * object as JSON text; its promise gives the JSON text of the result (`null` for `undefined`), and for a create or
  * update `before` hook the JSON text of the record after the call. The function of the registration runs at once, so
@@ -1385,6 +1526,7 @@ async function runCall(kind, index, input) {
     // A route has its own context (`ctx.db` acts for the caller; `ctx.admin.db` has full authority) and answers with a
     // `Response`: `web/route.js`. The module's `db` has no place in it, so `dbFor('route')` gives an object that throws.
     if (kind === 'route') return runRoute(entry, context)
+    if (kind === 'registry') return runRegistry(entry, context)
     if (kind === 'migrationStep') {
         // A data step has `sql` only: no record API (it checks the current schema, which the migration does not have yet),
         // no `db`, no `kv`, no `jobs.enqueue`.

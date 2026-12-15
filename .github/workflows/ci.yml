@@ -523,6 +523,13 @@ jobs:
             # fixture links this tailwindcss).
             - run: pnpm install --frozen-lockfile
               working-directory: crates/ferrobase-build/tests/fixture-uniwind
+            # The browsers are cached by the lock file of e2e (it pins the Playwright version, and so the browser
+            # builds): a slow download of the browsers stopped a run at the 10 minutes of the step below. With a
+            # cache hit, the install only adds the system packages.
+            - uses: actions/cache@v4
+              with:
+                  path: ~/.cache/ms-playwright
+                  key: playwright-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('e2e/pnpm-lock.yaml') }}
             # The download hung once for the 90 minutes of the job limit. A hang now fails after 10 minutes.
             # Firefox and WebKit for the storage tests (playwright.storage.config.ts).
             - run: pnpm exec playwright install --with-deps chromium firefox webkit
