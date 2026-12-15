@@ -112,7 +112,7 @@ impl Loader for ChunkLoader {
         match self.0.chunks.get(name) {
             Some(code) => Module::declare(ctx.clone(), name, code.as_str()),
             None => {
-                let message = format!("{REFUSED} nothing loads by name");
+                let message = format!("{REFUSED} the loader has no module {}", shown(name));
                 self.1.record(&message);
                 Err(Error::new_loading_message(name, message))
             }

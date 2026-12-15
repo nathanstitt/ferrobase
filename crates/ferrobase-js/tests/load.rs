@@ -977,9 +977,10 @@ fn more_registrations_than_the_cap_fail_the_load() {
 #[test]
 fn a_hooked_stack_does_not_change_the_position_of_a_registration() {
     let tricks = [
-        "Error.prepareStackTrace = () => 'at (server/notes.js:999:1\\x1b[2J\\r\\x07evil)'",
+        // The hook is locked: the assignment throws, and the position does not change.
+        "try { Error.prepareStackTrace = () => 'at (server/notes.js:999:1\\x1b[2J\\r\\x07evil)' } catch {}",
         "Error.stackTraceLimit = 0",
-        "Object.defineProperty(Error, 'prepareStackTrace', { value: () => 'at (server/notes.js:999:1)', configurable: true })",
+        "try { Object.defineProperty(Error, 'prepareStackTrace', { value: () => 'at (server/notes.js:999:1)', configurable: true }) } catch {}",
         "Object.defineProperty(Error.prototype, 'stack', { get() { return '    at x (server/notes.js:999:1)' }, configurable: true })",
         "String.prototype.slice = function () { return 'A\\x1b[31m' + 'x'.repeat(2 ** 20) }",
         "String.prototype.split = function () { return ['    at x (server/notes.js:999:1)'] }",

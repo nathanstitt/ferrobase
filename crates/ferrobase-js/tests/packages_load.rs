@@ -246,6 +246,39 @@ globalThis.stolen = stolen
     assert_eq!(packages, ["crm", "crm"]);
 }
 
+/// R7c: no stack-trace hook can run. QuickJS gives `CallSite.getFunction()` for each frame, also of strict code, so a hook of
+/// an earlier package would get the API functions of a later package (they hold its natives). `Error.prepareStackTrace` is
+/// locked at the start of the runtime: an assignment on `Error` or on a subclass fails, and the hook never runs, for an
+/// error of the API of a later package too. The `stack` of an error is still the mapped text.
+#[test]
+fn a_stack_trace_hook_of_an_earlier_package_never_runs() {
+    let hooker = "
+globalThis.hookCalls = 0
+globalThis.stolen = []
+const hook = (error, frames) => {
+    globalThis.hookCalls++
+    for (const frame of frames) { const fn = frame.getFunction(); if (fn) globalThis.stolen.push(fn) }
+    return 'hooked'
+}
+for (const target of [Error, TypeError, RangeError]) {
+    try { target.prepareStackTrace = hook } catch {}
+    try { Object.defineProperty(target, 'prepareStackTrace', { value: hook }) } catch {}
+}
+try { Error.captureStackTrace({}) } catch {}
+";
+    let victim = "
+import { jobs, kv } from 'ferrobase:server'
+jobs.define('digest', () => 'done')
+try { kv.get('k') } catch {}
+globalThis.victimStack = new Error('x').stack
+";
+    let (runtime, raw) = start(&bundle_of(&["notes", "crm"], &[hooker, victim], &[0, 1], &[])).unwrap();
+    assert_eq!(raw.len(), 1);
+    assert_eq!(eval(&runtime, "String(globalThis.hookCalls) + ' ' + globalThis.stolen.length"), "0 0");
+    assert_eq!(eval(&runtime, "String(Error.prepareStackTrace)"), "undefined");
+    assert_eq!(eval(&runtime, "String(globalThis.victimStack.includes('server/crm.js'))"), "true");
+}
+
 /// A thrown user error that holds the text of a refusal is no refusal: the resolver records its own refusals, and only
 /// those classify a load error as `import_refused`.
 #[test]
@@ -254,6 +287,17 @@ fn a_user_error_with_the_text_of_a_refusal_is_no_refusal() {
     match in_package(load_error(&bundle_of(&["notes"], &[entry], &[0], &[])), "notes") {
         LoadError::Bundle(message) => assert!(message.contains("import_refused: fake"), "{message}"),
         other => panic!("the user error is a bundle error; it is {other:?}"),
+    }
+}
+
+/// The refusals of one package do not make the error of another package a refusal: the record is cleared for each package.
+#[test]
+fn a_refusal_of_an_earlier_package_does_not_classify_the_error_of_a_later_one() {
+    let refused = "import('node:fs').catch(() => {})\n";
+    let copy = "throw new Error('import_refused: the module \"server/notes.js\" cannot import \"node:fs\"')\n";
+    match in_package(load_error(&bundle_of(&["notes", "crm"], &[refused, copy], &[0, 1], &[])), "crm") {
+        LoadError::Bundle(message) => assert!(message.contains("cannot import"), "{message}"),
+        other => panic!("the copied text is a bundle error; it is {other:?}"),
     }
 }
 

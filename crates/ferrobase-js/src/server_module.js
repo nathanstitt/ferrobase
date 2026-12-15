@@ -91,6 +91,12 @@ const getPrepareStackTrace = getter(Error, 'prepareStackTrace')
 const setPrepareStackTrace = setter(Error, 'prepareStackTrace')
 const getStackTraceLimit = getter(Error, 'stackTraceLimit')
 const setStackTraceLimit = setter(Error, 'stackTraceLimit')
+// Then the hook is locked to `undefined` (not writable, not configurable), before any code of a package runs. QuickJS
+// gives `CallSite.getFunction()` for each frame, also of strict code, so a hook of one package would get the API functions
+// of another package, which hold its natives. A subclass inherits the property, so no assignment on `Error` or on a
+// subclass reaches the hook, and no define changes it. Only the captured accessors above change the hook of the
+// context, which `callerPosition` does for the time of one capture.
+ReflectDefineProperty(Error, 'prepareStackTrace', { __proto__: null, value: undefined, writable: false, enumerable: false, configurable: false })
 const getStack = getter(Error.prototype, 'stack')
 
 // The call-site objects of the engine (QuickJS-ng gives V8's form to a `prepareStackTrace` function). The module

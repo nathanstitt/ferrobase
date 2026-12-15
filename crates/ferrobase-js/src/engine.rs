@@ -256,6 +256,8 @@ impl Unit {
             // The packages load one after the other, in the order of the bundle (dependency order): the jobs of a package
             // run before the next package loads.
             for package in &bundle.packages {
+                // A refusal of an earlier package must not make an error of this one a refusal.
+                self.state.refusals.clear();
                 let loading = self.start_package(bundle, package, &mut stage).await.map_err(|error| in_package(&package.package, error));
                 // A native call does not stop at the interrupt; it can end after the deadline.
                 if past() {
