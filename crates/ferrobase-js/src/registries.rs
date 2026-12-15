@@ -11,6 +11,12 @@ use std::time::Duration;
 use ferrobase_data::{Origin, User};
 use serde_json::{Value, json};
 
+use tracing::Instrument;
+
+use crate::after::{detail, stack_of};
+use crate::error::escape_control;
+use crate::shared::PlaceWait;
+use crate::trace::{Outcome, PACKAGE, record_end};
 use crate::{CallError, Class, Place, Pool, TopCall, TopTarget};
 
 /// The longest registry name, in bytes.
@@ -204,6 +210,9 @@ pub enum EntryOutcome {
     Answered(Value),
     /// The entry found no place in `PoolSettings::registry_wait` (`server_busy`).
     Busy,
+    /// The entry could not get a place because the pool ended or no thread of its generation is left
+    /// (`registry_unavailable`); a wait that timed out is `Busy`.
+    Unavailable,
     /// The result is not JSON, is too large, or fails the check of the declaration (`registry_result_invalid`).
     Invalid(ValueFault),
     /// The call failed: a throw, a limit, the memory limit, the end of its thread (`registry_entry_failed`).
@@ -217,6 +226,7 @@ impl EntryOutcome {
         match self {
             EntryOutcome::Answered(_) => None,
             EntryOutcome::Busy => Some("server_busy"),
+            EntryOutcome::Unavailable => Some("registry_unavailable"),
             EntryOutcome::Invalid(_) => Some("registry_result_invalid"),
             EntryOutcome::Failed(_) => Some("registry_entry_failed"),
         }
@@ -263,7 +273,7 @@ impl Pool {
             .get(name)
             .map(|entries| entries.iter().filter(|entry| entry.value.is_none()).map(|entry| entry.index).collect())
             .unwrap_or_default();
-        let limit = decl.limit;
+        let limit = self.registry_limit(&decl);
         let mut outcomes = Vec::with_capacity(indices.len());
         for (entry, index) in indices.into_iter().enumerate() {
             outcomes.push(self.call_entry(EntryCall { decl: &decl, entry, index, generation, input, caller, limit }).await);
@@ -274,23 +284,30 @@ impl Pool {
 
     /// Waits for a place of `Class::Registry` on the generation `generation`: at most `registry_wait`; with a held timer
     /// (a test) with no bound.
-    async fn registry_place(self: &Arc<Self>, generation: u64) -> Option<Place> {
+    async fn registry_place(self: &Arc<Self>, generation: u64) -> Result<Place, EntryOutcome> {
         let wait = self.registry_wait();
-        let place = self.place_in(Class::Registry, generation);
-        if wait.is_zero() {
-            return tokio::time::timeout(Duration::ZERO, place).await.ok().flatten();
-        }
-        if self.timer_is_held() {
-            return place.await;
-        }
-        tokio::time::timeout(wait, place).await.ok().flatten()
+        let place = self.place_wait_in(Class::Registry, generation);
+        let waited = if wait.is_zero() {
+            tokio::time::timeout(Duration::ZERO, place).await.ok()
+        } else if self.timer_is_held() {
+            Some(place.await)
+        } else {
+            tokio::time::timeout(wait, place).await.ok()
+        };
+        // Only a wait that timed out is a busy server.
+        waited.map_or(Err(EntryOutcome::Busy), placed)
     }
 
-    /// Runs one function entry and reads its result.
+    /// Runs one function entry, reads its result and writes the log line of an entry that did not answer.
     async fn call_entry(self: &Arc<Self>, call: EntryCall<'_>) -> EntryOutcome {
-        let Some(place) = self.registry_place(call.generation).await else {
-            return EntryOutcome::Busy;
+        let place = match self.registry_place(call.generation).await {
+            Ok(place) => place,
+            Err(outcome) => {
+                report(call.decl.name, call.entry, &outcome);
+                return outcome;
+            }
         };
+        let span = registry_span(call.decl.name, call.entry, call.caller, place.build_id());
         let input = json!({
             "input": call.input,
             "registry": call.decl.name,
@@ -305,13 +322,107 @@ impl Pool {
             job: None,
             route: None,
         };
-        match place.run(top).await {
+        let started = std::time::Instant::now();
+        let result = place.run(top).instrument(span.clone()).await;
+        let outcome = match result {
             Ok(text) => match read_result(&text, call.decl) {
                 Ok(value) => EntryOutcome::Answered(value),
                 Err(fault) => EntryOutcome::Invalid(fault),
             },
             Err(error) => EntryOutcome::Failed(error),
+        };
+        record_end(&span, started, span_outcome(&outcome));
+        span.in_scope(|| report(call.decl.name, call.entry, &outcome));
+        outcome
+    }
+}
+
+/// The place of a wait that ended, or why the entry has none.
+fn placed(wait: PlaceWait) -> Result<Place, EntryOutcome> {
+    match wait {
+        PlaceWait::Place(place) => Ok(place),
+        PlaceWait::Closed | PlaceWait::Gone => Err(EntryOutcome::Unavailable),
+    }
+}
+
+/// How the span of an entry ends: as the call ended, except that a result that the declaration refuses is `invalid`.
+fn span_outcome(outcome: &EntryOutcome) -> Outcome {
+    match outcome {
+        EntryOutcome::Failed(error) => Outcome { outcome: error.outcome(), reason: error.reason() },
+        EntryOutcome::Invalid(_) => Outcome { outcome: "invalid", reason: Some("registry_result_invalid") },
+        EntryOutcome::Answered(_) | EntryOutcome::Busy | EntryOutcome::Unavailable => Outcome::OK,
+    }
+}
+
+/// The span of one entry (ruling 12): `debug`, as the span of an `after` run; `entry` is the place of the entry among the
+/// entries of its registry.
+fn registry_span(registry: &str, entry: usize, caller: Option<&User>, build_id: &str) -> tracing::Span {
+    tracing::debug_span!(
+        "ferrobase.registry",
+        package = PACKAGE,
+        kind = "registry",
+        registry,
+        entry,
+        request_id = "",
+        user.id = caller.map(|user| user.id.as_str()),
+        build_id,
+        duration_us = tracing::field::Empty,
+        outcome = tracing::field::Empty,
+        reason = tracing::field::Empty,
+    )
+}
+
+/// The log line of an entry that did not answer: `registry_entry_failed` (error, with the mapped stack),
+/// `registry_result_invalid` (warn, with the path), `registry_busy` or `registry_unavailable` (warn). A line holds no
+/// value of an entry and no result; the path and the reason of a fault are escaped and cut, as they can hold text of
+/// server code. `detail` and `stack` are the texts of a failure, as in `after_hook_failed`: the text formatter of the log
+/// escapes each field.
+fn report(registry: &str, entry: usize, outcome: &EntryOutcome) {
+    match outcome {
+        EntryOutcome::Answered(_) => {}
+        EntryOutcome::Busy => {
+            tracing::warn!(registry, entry, "registry_busy: an entry of a registry found no place in time; the consumer gets server_busy");
         }
+        EntryOutcome::Unavailable => tracing::warn!(
+            registry,
+            entry,
+            "registry_unavailable: an entry of a registry found no place because the pool ended or its generation has no thread"
+        ),
+        EntryOutcome::Invalid(fault) => tracing::warn!(
+            registry,
+            entry,
+            path = %escape_control(&fault.path, MAX_FAULT_TEXT_BYTES),
+            why = %escape_control(&fault.why, MAX_FAULT_TEXT_BYTES),
+            "registry_result_invalid: an entry of a registry gave a result that its registry does not accept; the consumer drops it"
+        ),
+        EntryOutcome::Failed(error) => tracing::error!(
+            registry,
+            entry,
+            outcome = error.outcome(),
+            reason = error.reason().unwrap_or_default(),
+            detail = %detail(error),
+            stack = stack_of(error),
+            "registry_entry_failed: an entry of a registry failed; the other entries still answer"
+        ),
+    }
+}
+
+/// The longest path or reason of a fault in a log line, in bytes.
+const MAX_FAULT_TEXT_BYTES: usize = 512;
+
+#[cfg(test)]
+mod tests {
+    use super::{EntryOutcome, placed};
+    use crate::shared::PlaceWait;
+
+    /// The end of the pool and the loss of the threads of a generation are not a busy server: only a wait that timed out
+    /// is `server_busy`.
+    #[test]
+    fn a_closed_pool_and_a_gone_generation_are_unavailable_not_busy() {
+        assert!(matches!(placed(PlaceWait::Closed), Err(EntryOutcome::Unavailable)));
+        assert!(matches!(placed(PlaceWait::Gone), Err(EntryOutcome::Unavailable)));
+        assert_eq!(EntryOutcome::Unavailable.code(), Some("registry_unavailable"));
+        assert_eq!(EntryOutcome::Busy.code(), Some("server_busy"));
     }
 }
 

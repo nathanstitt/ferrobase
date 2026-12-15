@@ -562,6 +562,9 @@ pub struct Pool {
     /// Gets the name of the thread of the drop of the pool (`drop_thread_for_tests`).
     #[cfg(feature = "test-support")]
     drop_thread: Mutex<Option<std::sync::mpsc::Sender<String>>>,
+    /// The limits of registries that a test set (`set_registry_limit_for_tests`).
+    #[cfg(feature = "test-support")]
+    registry_limits: Mutex<std::collections::BTreeMap<String, Duration>>,
 }
 
 impl Pool {
@@ -642,6 +645,8 @@ impl Pool {
             code_bytes: Mutex::new(None),
             #[cfg(feature = "test-support")]
             drop_thread: Mutex::new(None),
+            #[cfg(feature = "test-support")]
+            registry_limits: Mutex::new(std::collections::BTreeMap::new()),
         });
         // Set one time, here: a new `OnceLock` has no value.
         let _ = pool.shared.pool.set(Arc::downgrade(&pool));
@@ -1176,6 +1181,22 @@ impl Pool {
         RouteHold { shared: self.shared.clone(), generation }
     }
 
+    /// Sets the limit of the registry `name` for the calls after this one (a test of a limit: zero, and its twin of one
+    /// hour).
+    #[cfg(feature = "test-support")]
+    pub fn set_registry_limit_for_tests(&self, name: &str, limit: Duration) {
+        self.registry_limits.lock().unwrap_or_else(PoisonError::into_inner).insert(name.to_string(), limit);
+    }
+
+    /// The limit of one call of an entry of `decl`: its declaration's, or the one that a test set.
+    pub(crate) fn registry_limit(&self, decl: &crate::registries::RegistryDecl) -> Duration {
+        #[cfg(feature = "test-support")]
+        if let Some(limit) = self.registry_limits.lock().unwrap_or_else(PoisonError::into_inner).get(decl.name) {
+            return *limit;
+        }
+        decl.limit
+    }
+
     /// The longest wait of a function entry for a place (`PoolSettings::registry_wait`).
     pub(crate) fn registry_wait(&self) -> Duration {
         self.settings.registry_wait
@@ -1184,10 +1205,16 @@ impl Pool {
     /// Waits for a place of `class` on a thread of the generation `generation`, old or current. `None` when the pool
     /// ends or no thread of that generation is left (ruling 31: the call never runs on another table).
     pub(crate) async fn place_in(self: &Arc<Self>, class: Class, generation: u64) -> Option<Place> {
-        match shared::place_of(&self.shared, class, generation).await {
+        match self.place_wait_in(class, generation).await {
             shared::PlaceWait::Place(place) => Some(place),
             shared::PlaceWait::Closed | shared::PlaceWait::Gone => None,
         }
+    }
+
+    /// `place_in`, with the reason that there is no place: the pool ended (`Closed`) or no thread of the generation is
+    /// left (`Gone`).
+    pub(crate) async fn place_wait_in(self: &Arc<Self>, class: Class, generation: u64) -> shared::PlaceWait {
+        shared::place_of(&self.shared, class, generation).await
     }
 
     /// The route calls at one time (`PoolSettings::route_calls`): the HTTP side caps the bytes that wait for a place by it.

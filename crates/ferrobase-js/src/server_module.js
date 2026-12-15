@@ -1485,7 +1485,16 @@ async function runRegistry(entry, context) {
     const ctx = ObjectFreeze({ registry: context.registry, entry: context.entry, user, db, as: user === null ? null : db.as(user) })
     const value = await entry.run(context.input, ctx)
     const copied = registryCopy(value === undefined ? null : value)
-    const answer = copied.fault === null ? { __proto__: null, value: copied.value } : { __proto__: null, fault: copied.fault }
+    // The path of a fault can hold a key of app code: it is cut as at load (`faultText`), and the reason stays whole.
+    const fault =
+        copied.fault === null
+            ? null
+            : {
+                  __proto__: null,
+                  path: cutUtf8(copied.fault.path, MAX_FAULT_BYTES - 2 - copied.fault.why.length),
+                  why: copied.fault.why,
+              }
+    const answer = fault === null ? { __proto__: null, value: copied.value } : { __proto__: null, fault }
     return { __proto__: null, result: JSONStringify(answer), record: null }
 }
 

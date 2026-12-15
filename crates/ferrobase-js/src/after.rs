@@ -507,8 +507,8 @@ fn report(run: &AfterRun, result: &Result<String, CallError>) {
 }
 
 /// The text of a failure for the log: the message of a thrown value (its stack is the field `stack`), the reason of a
-/// failed load.
-fn detail(error: &CallError) -> String {
+/// failed load. The text is not escaped here: the text formatter of the log escapes each field.
+pub(crate) fn detail(error: &CallError) -> String {
     match error {
         CallError::Thrown { message, .. } => message.clone(),
         CallError::NeverEnds => "the call awaits a promise that nothing resolves".to_string(),
@@ -519,7 +519,7 @@ fn detail(error: &CallError) -> String {
 }
 
 /// The mapped stack of a thrown value; empty for each other failure.
-fn stack_of(error: &CallError) -> &str {
+pub(crate) fn stack_of(error: &CallError) -> &str {
     match error {
         CallError::Thrown { stack, .. } => stack,
         _ => "",

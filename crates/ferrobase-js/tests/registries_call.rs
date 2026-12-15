@@ -17,8 +17,7 @@ use std::time::Duration;
 
 use ferrobase_data::{Database, Durability, Options, PackageName, Schema, User, test_id};
 use ferrobase_js::registries::test_registries;
-// Task 4 adds `TimeoutOf` and `ValueFault` to this line with its tests (an unused import fails clippy).
-use ferrobase_js::{CallError, Class, EntryOutcome, Pool, PoolSettings, RegistryError};
+use ferrobase_js::{Bundle, CallError, Class, EntryOutcome, Pool, PoolSettings, RegistryError, TimeoutOf, TopCall, TopTarget, ValueFault};
 use serde_json::{Value, json};
 use support::{HANG_GUARD, TestTimer, bundle, collect_events, shared_settings, tokio_runtime_with, wait_for};
 
@@ -67,9 +66,16 @@ fn server(code: &str) -> Server {
 }
 
 fn server_with(code: &str, settings: PoolSettings) -> Server {
+    server_from(bundle(&format!("{PRELUDE}{code}")), settings)
+}
+
+/// A map of the bundle that maps its first 3 lines to the same lines of `server/load.ts`.
+const LINE_MAP: &str = r#"{"version":3,"sources":["server/load.ts"],"names":[],"mappings":"AAAA;AACA;AACA"}"#;
+
+fn server_from(bundle: Bundle, settings: PoolSettings) -> Server {
     let events = collect_events();
     let timer = TestTimer::held();
-    let pool = match Pool::start_with_timer(bundle(&format!("{PRELUDE}{code}")), Arc::new(schema()), settings, timer.clone()) {
+    let pool = match Pool::start_with_timer(bundle, Arc::new(schema()), settings, timer.clone()) {
         Ok(pool) => pool,
         Err(error) => panic!("the pool did not start: {error}"),
     };
@@ -131,6 +137,18 @@ registries.provide('test.greeters', (input, ctx) => ({ greeting: 'entry ' + ctx.
     // No entry found no place and no result was invalid, so the log holds neither line.
     assert!(server.events.named("registry_busy").is_empty());
     assert!(server.events.named("registry_result_invalid").is_empty());
+    // The twins: the same lines appear when an entry has no place and when a result is invalid.
+    let invalid = server_with("registries.provide('test.greeters', () => ({ greet: 'x' }))", settings());
+    assert_eq!(invalid.greet(json!({ "name": "ann" }), None).len(), 1);
+    assert_eq!(invalid.events.named("registry_result_invalid").len(), 1);
+    let gated = "registries.provide('test.greeters', async (input) => { await __test.wait(input.gate); return { greeting: 'x' } })";
+    let busy = server_with(gated, PoolSettings { registry_calls: 1, registry_wait: Duration::ZERO, ..settings() });
+    let held = busy.spawn_greet(json!({ "gate": "p1" }));
+    wait_for(&busy.pool, |counts| counts.shared_calls == 1);
+    assert_eq!(busy.greet(json!({ "gate": "p1b" }), None), [EntryOutcome::Busy]);
+    assert_eq!(busy.events.named("registry_busy").len(), 1);
+    busy.pool.open_for_tests("p1");
+    assert_eq!(busy.join(held), [answered("x")]);
     // A registry with no entry gives an empty list; a consumer fault is an error (ruling 14).
     let empty = server_with("registries.provide('test.labels', ['a'])", settings());
     assert_eq!(empty.greet(json!({ "name": "ann" }), None), Vec::<EntryOutcome>::new());
@@ -219,4 +237,216 @@ fn the_default_registry_calls_are_a_quarter_of_the_places() {
     assert_eq!(settings.quarter_of_the_places(), 4);
     assert_eq!(PoolSettings { shared_threads: 1, ..shared_settings(1, 2) }.quarter_of_the_places(), 1);
     assert_eq!(PoolSettings::default().registry_wait, Duration::from_secs(5));
+}
+
+/// E1 (spec 6.6, test 2, the log): a failed entry writes one error line with the stack of its throw, mapped through the
+/// source map of the bundle.
+#[test]
+fn a_failed_entry_writes_registry_entry_failed_with_its_mapped_stack() {
+    let code = format!(
+        "{PRELUDE}registries.provide('test.greeters', function greetBadly() {{ throw new Error('the first entry fails') }})
+registries.provide('test.greeters', () => ({{ greeting: 'still here' }}))"
+    );
+    let server = server_from(Bundle { code, map: Some(LINE_MAP.to_string()), build_id: "t4".to_string() }, settings());
+    let outcomes = server.greet(json!({ "name": "ann" }), None);
+    assert_eq!(outcomes[1], answered("still here"));
+    let EntryOutcome::Failed(CallError::Thrown { stack, .. }) = &outcomes[0] else { panic!("{outcomes:?}") };
+    assert!(stack.contains("greetBadly"), "{stack}");
+    assert!(stack.contains("server/load.ts:3:"), "the stack is not mapped: {stack}");
+    let captured = server.events.captured();
+    let failed = captured.events_named("registry_entry_failed");
+    assert_eq!(failed.len(), 1, "{:?}", captured.events);
+    assert_eq!(failed[0].level, tracing::Level::ERROR);
+    assert_eq!(failed[0].field("registry"), Some("test.greeters"));
+    assert_eq!(failed[0].field("entry"), Some("0"));
+    assert_eq!(failed[0].field("stack"), Some(stack.as_str()));
+    assert!(failed[0].field("detail").is_some_and(|detail| detail.contains("the first entry fails")));
+    // The twin: the good entry writes no line of a registry.
+    assert_eq!(captured.events.iter().filter(|event| event.message.starts_with("registry_")).count(), 1);
+}
+
+/// E2 (spec 6.6, test 3; Review Focus 2): a result of the wrong shape, an accessor, a function or a text over 1 MiB is
+/// an invalid entry with one warn line and a span that says so; a change of a prototype has no effect on the copy.
+#[test]
+fn a_result_of_the_wrong_shape_is_registry_result_invalid() {
+    let server = server(
+        "Object.prototype.toJSON = () => ({ greeting: 'forged' })
+Array.prototype.toJSON = () => ['forged']
+registries.provide('test.greeters', () => ({ greet: 'x' }))
+registries.provide('test.greeters', () => ({ get greeting() { return 'from a getter' } }))
+registries.provide('test.greeters', () => () => 1)
+registries.provide('test.greeters', () => ({ greeting: 'x'.repeat(1100000) }))
+registries.provide('test.greeters', () => undefined)
+registries.provide('test.greeters', () => ({ greeting: 'real' }))",
+    );
+    let outcomes = server.greet(json!({ "name": "ann" }), None);
+    assert_eq!(
+        outcomes,
+        [
+            EntryOutcome::Invalid(ValueFault::new("$.greet", "is not a member of a greeting")),
+            EntryOutcome::Invalid(ValueFault::new("$.greeting", "is an accessor")),
+            EntryOutcome::Invalid(ValueFault::new("$", "is a function")),
+            EntryOutcome::Invalid(ValueFault::new("$", "is longer than 1048576 bytes of JSON")),
+            EntryOutcome::Invalid(ValueFault::new("$", "is not an object")),
+            answered("real"),
+        ]
+    );
+    let captured = server.events.captured();
+    let invalid = captured.events_named("registry_result_invalid");
+    assert_eq!(invalid.len(), 5, "{:?}", captured.events);
+    assert_eq!(invalid[0].level, tracing::Level::WARN);
+    assert_eq!(invalid[0].field("path"), Some("$.greet"));
+    assert_eq!(invalid[1].field("entry"), Some("1"));
+    let spans = captured.spans_named("ferrobase.registry");
+    assert_eq!(spans.len(), 6);
+    for span in &spans[..5] {
+        assert_eq!(span.fields.get("outcome").map(String::as_str), Some("invalid"), "{span:?}");
+        assert_eq!(span.fields.get("reason").map(String::as_str), Some("registry_result_invalid"), "{span:?}");
+    }
+    assert_eq!(spans[5].fields.get("outcome").map(String::as_str), Some("ok"));
+}
+
+/// The fault of a result that the JS half finds keeps its path short (the path can hold a key of app code), as the fault
+/// of a load does; the log line is short too. The twin: a short path stays whole.
+#[test]
+fn the_path_of_a_fault_in_a_result_is_cut() {
+    let server = server(
+        "const accessor = (key) => { const result = {}; Object.defineProperty(result, key, { get() { return 1 }, enumerable: true }); return result }
+registries.provide('test.greeters', () => accessor('k'.repeat(5000)))
+registries.provide('test.greeters', () => accessor('short'))",
+    );
+    let outcomes = server.greet(json!({ "name": "ann" }), None);
+    assert_eq!(outcomes.len(), 2, "{outcomes:?}");
+    let EntryOutcome::Invalid(long) = &outcomes[0] else { panic!("{outcomes:?}") };
+    assert_eq!(long.why, "is an accessor");
+    assert!(long.path.starts_with("$.kkk"), "{}", long.path);
+    assert!(long.path.len() <= 256, "{}", long.path.len());
+    assert_eq!(outcomes[1], EntryOutcome::Invalid(ValueFault::new("$.short", "is an accessor")));
+    let captured = server.events.captured();
+    let invalid = captured.events_named("registry_result_invalid");
+    assert_eq!(invalid.len(), 2);
+    assert!(invalid[0].field("path").is_some_and(|path| path.len() <= 512));
+}
+
+/// E3 (spec 6.6, test 4): an entry that loops is cut at the limit of its registry (zero); the thread serves the next call;
+/// the twin of one hour ends clean.
+#[test]
+fn an_entry_that_loops_is_cut_at_its_limit_and_the_twin_of_one_hour_ends_clean() {
+    let server = server("registries.provide('test.greeters', (input) => { if (input.loop) { for (;;) {} } return { greeting: 'done' } })");
+    server.pool.set_registry_limit_for_tests("test.greeters", Duration::ZERO);
+    assert_eq!(server.greet(json!({ "loop": true }), None), [EntryOutcome::Failed(CallError::Timeout(TimeoutOf::Call))]);
+    let job = server
+        .runtime
+        .block_on(async { tokio::time::timeout(HANG_GUARD, server.pool.run_for_tests("noop", "null")).await.expect("an answer") });
+    assert_eq!(job.unwrap(), "\"ok\"", "the thread serves the next call");
+    let twin = server_with(
+        "registries.provide('test.greeters', async (input) => { await __test.wait(input.gate); return { greeting: 'done' } })",
+        settings(),
+    );
+    twin.pool.set_registry_limit_for_tests("test.greeters", Duration::from_secs(3600));
+    let held = twin.spawn_greet(json!({ "gate": "e3" }));
+    wait_for(&twin.pool, |counts| counts.shared_calls == 1);
+    twin.pool.open_for_tests("e3");
+    assert_eq!(twin.join(held), [answered("done")]);
+}
+
+/// E4: the span of an entry.
+#[test]
+fn each_entry_has_a_span_ferrobase_registry() {
+    let server = server(
+        "registries.provide('test.greeters', () => ({ greeting: 'hi' }))\nregistries.provide('test.greeters', () => { throw new Error('no') })",
+    );
+    let alice = alice();
+    server.greet(json!({ "name": "ann" }), Some(&alice));
+    let captured = server.events.captured();
+    let spans = captured.spans_named("ferrobase.registry");
+    assert_eq!(spans.len(), 2);
+    assert_eq!(spans[0].level, tracing::Level::DEBUG);
+    assert_eq!(spans[0].fields.get("registry").map(String::as_str), Some("test.greeters"));
+    assert_eq!(spans[0].fields.get("entry").map(String::as_str), Some("0"));
+    assert_eq!(spans[0].fields.get("outcome").map(String::as_str), Some("ok"));
+    assert_eq!(spans[0].fields.get("user.id").map(String::as_str), Some(test_id("alice").as_str()));
+    assert_eq!(spans[1].fields.get("outcome").map(String::as_str), Some("error"));
+}
+
+/// E5: an entry with no place writes one warn line `registry_busy`.
+#[test]
+fn a_busy_entry_writes_registry_busy() {
+    let gated = "registries.provide('test.greeters', async (input) => { await __test.wait(input.gate); return { greeting: input.gate } })";
+    let server = server_with(gated, PoolSettings { registry_calls: 1, registry_wait: Duration::ZERO, ..settings() });
+    let first = server.spawn_greet(json!({ "gate": "e5" }));
+    wait_for(&server.pool, |counts| counts.shared_calls == 1);
+    assert_eq!(server.greet(json!({ "gate": "e5b" }), None), [EntryOutcome::Busy]);
+    server.pool.open_for_tests("e5");
+    assert_eq!(server.join(first), [answered("e5")]);
+    let captured = server.events.captured();
+    let busy = captured.events_named("registry_busy");
+    assert_eq!(busy.len(), 1, "{:?}", captured.events);
+    assert_eq!(busy[0].level, tracing::Level::WARN);
+}
+
+/// E6 (Review Focus 1; ruling 7): a call keeps the generation of its start; the next call runs the new code.
+#[test]
+fn a_swap_during_a_call_does_not_move_the_call_to_the_new_table() {
+    let server = server(
+        "registries.provide('test.greeters', async (input) => { await __test.wait(input.gate); return { greeting: 'old a' } })
+registries.provide('test.greeters', () => ({ greeting: 'old b' }))",
+    );
+    let held = server.spawn_greet(json!({ "gate": "e6" }));
+    wait_for(&server.pool, |counts| counts.shared_calls == 1);
+    let new = format!("{PRELUDE}registries.provide('test.greeters', () => ({{ greeting: 'new' }}))\n");
+    server.pool.swap(bundle(&new)).unwrap();
+    server.pool.open_for_tests("e6");
+    assert_eq!(server.join(held), [answered("old a"), answered("old b")]);
+    assert_eq!(server.greet(json!({ "name": "x" }), None), [answered("new")]);
+}
+
+/// P3, the other half (ruling 5): route calls that hold the half leave no place to a registry entry, which is busy; the
+/// twin: with the places free, the entry answers.
+#[test]
+fn route_calls_that_hold_the_half_leave_no_place_to_a_registry_entry() {
+    let server = server_with(
+        "registries.provide('test.greeters', () => ({ greeting: 'ok' }))",
+        PoolSettings { route_calls: 2, registry_calls: 2, registry_wait: Duration::ZERO, ..settings() },
+    );
+    let pool = server.pool.clone();
+    let held = server.runtime.block_on(async move {
+        let first = pool.place(Class::Route).await;
+        let second = pool.place(Class::Route).await;
+        (first, second)
+    });
+    assert!(held.0.is_some() && held.1.is_some(), "the route calls must get their places");
+    assert_eq!(server.greet(json!({ "name": "ann" }), None), [EntryOutcome::Busy]);
+    assert_eq!(server.events.named("registry_busy").len(), 1);
+    drop(held);
+    wait_for(&server.pool, |counts| counts.shared_calls == 0);
+    assert_eq!(server.greet(json!({ "name": "ann" }), None), [answered("ok")]);
+}
+
+/// The fail-closed arm of a registry call: a place whose table has no function entry at the target runs no function. The
+/// twin: the function entry at its own index runs.
+#[test]
+fn a_registry_call_whose_target_is_not_a_function_entry_of_the_table_fails_closed() {
+    let server = server("registries.provide('test.labels', ['a'])\nregistries.provide('test.greeters', () => ({ greeting: 'ok' }))");
+    let run = |index: usize| {
+        let pool = server.pool.clone();
+        server.runtime.block_on(async move {
+            let place = tokio::time::timeout(HANG_GUARD, pool.place(Class::Registry)).await.expect("a place").expect("a place");
+            let origin = ferrobase_data::Origin { request_id: String::new(), caller: None, depth: 0, chain: Vec::new(), mark: None };
+            let call = TopCall {
+                target: TopTarget::Registry { name: "test.greeters".to_string(), index },
+                input: json!({ "input": { "name": "x" }, "registry": "test.greeters", "entry": 0, "user": null }).to_string(),
+                origin,
+                limit: Duration::from_secs(3600),
+                job: None,
+                route: None,
+            };
+            place.run(call).await
+        })
+    };
+    // The index 0 is the job of the prelude, 1 the data entry, 2 the function entry.
+    assert_eq!(run(2).unwrap(), "{\"value\":{\"greeting\":\"ok\"}}");
+    for index in [0, 1, 99] {
+        assert!(matches!(run(index), Err(CallError::UnknownJob(_))), "index {index}");
+    }
 }
