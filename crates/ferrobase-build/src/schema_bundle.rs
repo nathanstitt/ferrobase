@@ -46,7 +46,7 @@ pub(crate) fn package_dirs(app: &Path) -> Result<Vec<(String, PathBuf)>, BuildEr
 }
 
 /// A path relative to the app, with `/`, as errors name files.
-fn relative(app: &Path, file: &Path) -> String {
+pub(crate) fn relative(app: &Path, file: &Path) -> String {
     file.strip_prefix(app).unwrap_or(file).to_string_lossy().replace('\\', "/")
 }
 
@@ -86,7 +86,7 @@ struct SchemaPlugin {
 }
 
 /// The extensions of the resolve options of a schema bundle.
-const EXTENSIONS: [&str; 4] = [".ts", ".mjs", ".js", ".json"];
+pub(crate) const EXTENSIONS: [&str; 4] = [".ts", ".mjs", ".js", ".json"];
 
 /// What the plugin of a bundle records for [`read_files`].
 #[derive(Debug, Default)]
@@ -268,7 +268,7 @@ impl SchemaPlugin {
     }
 }
 
-fn is_relative(specifier: &str) -> bool {
+pub(crate) fn is_relative(specifier: &str) -> bool {
     specifier.starts_with("./") || specifier.starts_with("../") || specifier == "." || specifier == ".."
 }
 

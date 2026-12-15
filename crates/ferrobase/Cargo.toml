@@ -59,6 +59,8 @@ ferrobase-js = { path = "../ferrobase-js" }
 ferrobase-sync = { path = "../ferrobase-sync" }
 ferrobase-build = { path = "../ferrobase-build" }
 ferrobase-migrate = { path = "../ferrobase-migrate" }
+# `manifest::load_manifest`: the compiled manifest of a package.
+ferrobase-packages = { path = "../ferrobase-packages" }
 ferrobase-auth = { path = "../ferrobase-auth" }
 # The default templates of the mail of auth, in `AuthParts`.
 ferrobase-mail = { path = "../ferrobase-mail" }

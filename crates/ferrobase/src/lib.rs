@@ -27,6 +27,7 @@ pub mod log_settings;
 pub mod logs_command;
 pub mod mail_service;
 pub mod mail_settings;
+pub mod manifest;
 pub mod memory;
 pub mod migrate;
 pub mod ota;

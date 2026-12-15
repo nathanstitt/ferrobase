@@ -12,6 +12,7 @@ mod error;
 mod fingerprint;
 #[cfg(feature = "test-support")]
 pub mod fixture_lock;
+mod manifest_bundle;
 #[cfg(feature = "test-support")]
 pub mod module_order;
 mod native;
@@ -39,6 +40,7 @@ pub use fingerprint::{
     FINGERPRINT_MAX_DEPTH, FINGERPRINT_MAX_FILES, Fingerprint, InstalledPackage, NativePackage, debug_fingerprint, fingerprint,
     installed_package, update_fingerprint,
 };
+pub use manifest_bundle::build_manifest_bundle_with_files;
 pub use output::{
     BuildManifest, BuildOptions, Cancel, FORMAT_VERSION, FileEntry, ManifestError, PIPELINE_VERSION, ReactCompiler, ServerFiles,
     SourceMaps, no_duplicate_keys, read_manifest,
