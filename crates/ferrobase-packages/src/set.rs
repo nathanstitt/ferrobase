@@ -6,7 +6,7 @@ use std::fmt;
 use ferrobase_data::PackageName;
 
 use crate::manifest::CompiledManifest;
-use crate::version::PackageVersion;
+use crate::version::{PackageVersion, VersionRange};
 
 /// One failure of the set check (spec 9.3). The set check gives each one, not only the first.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -69,16 +69,51 @@ pub fn dependency_order(edges: &BTreeMap<PackageName, BTreeSet<PackageName>>) ->
         return Ok(order);
     }
     let placed: BTreeSet<&PackageName> = order.iter().collect();
-    Err(find_cycle(edges, &placed))
+    let left: BTreeSet<&PackageName> = edges.keys().filter(|name| !placed.contains(name)).collect();
+    Err(left.first().map_or_else(Vec::new, |start| cycle_from(edges, &left, start)))
 }
 
-/// The cycle that the smallest left name reaches. A left node always has a left peer; when it has none (it cannot
-/// happen) the left nodes are the answer.
-fn find_cycle(edges: &BTreeMap<PackageName, BTreeSet<PackageName>>, placed: &BTreeSet<&PackageName>) -> Vec<PackageName> {
-    let left: Vec<&PackageName> = edges.keys().filter(|name| !placed.contains(name)).collect();
-    let Some(&start) = left.first() else {
-        return Vec::new();
-    };
+/// Every cycle of `edges`: one for each strongly connected component that has more than one node or a node that needs
+/// itself, in the order of its smallest name. Each cycle is in the form that `dependency_order` gives.
+#[must_use]
+pub fn dependency_cycles(edges: &BTreeMap<PackageName, BTreeSet<PackageName>>) -> Vec<Vec<PackageName>> {
+    let reach: BTreeMap<&PackageName, BTreeSet<&PackageName>> = edges.keys().map(|name| (name, reachable(edges, name))).collect();
+    let mut seen: BTreeSet<&PackageName> = BTreeSet::new();
+    let mut cycles = Vec::new();
+    for (name, forward) in &reach {
+        if seen.contains(name) || !forward.contains(name) {
+            continue;
+        }
+        let component: BTreeSet<&PackageName> =
+            forward.iter().copied().filter(|other| reach.get(other).is_some_and(|back| back.contains(name))).collect();
+        seen.extend(component.iter().copied());
+        cycles.push(cycle_from(edges, &component, name));
+    }
+    cycles
+}
+
+/// The names that `from` reaches by one or more edges.
+fn reachable<'a>(edges: &'a BTreeMap<PackageName, BTreeSet<PackageName>>, from: &'a PackageName) -> BTreeSet<&'a PackageName> {
+    let mut found = BTreeSet::new();
+    let mut stack = vec![from];
+    while let Some(current) = stack.pop() {
+        for peer in edges.get(current).into_iter().flatten() {
+            if edges.contains_key(peer) && found.insert(peer) {
+                stack.push(peer);
+            }
+        }
+    }
+    found
+}
+
+/// The cycle that `start` reaches inside `allowed`: step to the smallest peer in `allowed` until a name repeats; the
+/// cycle is the path from the first repeat, rotated to its smallest name. Each name of `allowed` has a peer in it; when
+/// one has none (it cannot happen) `allowed` is the answer.
+fn cycle_from(
+    edges: &BTreeMap<PackageName, BTreeSet<PackageName>>,
+    allowed: &BTreeSet<&PackageName>,
+    start: &PackageName,
+) -> Vec<PackageName> {
     let mut path: Vec<&PackageName> = Vec::new();
     let mut current = start;
     loop {
@@ -89,10 +124,10 @@ fn find_cycle(edges: &BTreeMap<PackageName, BTreeSet<PackageName>>, placed: &BTr
             return cycle;
         }
         path.push(current);
-        let next = edges.get(current).and_then(|peers| peers.iter().find(|peer| edges.contains_key(*peer) && !placed.contains(peer)));
+        let next = edges.get(current).and_then(|peers| peers.iter().find(|peer| allowed.contains(peer)));
         match next {
             Some(next) => current = next,
-            None => return left.into_iter().cloned().collect(),
+            None => return allowed.iter().map(|name| (*name).clone()).collect(),
         }
     }
 }
@@ -102,7 +137,8 @@ fn find_cycle(edges: &BTreeMap<PackageName, BTreeSet<PackageName>>, placed: &BTr
 ///
 /// # Errors
 /// Every failure, in the order: names taken, then for each package in name order its `ferrobase` range, its peers in
-/// name order, then the cycle.
+/// name order, then each cycle. A name that two manifests have is `package_name_taken` only: neither manifest is
+/// checked, and no peer is checked against it, so that the failures do not depend on the order of `manifests`.
 pub fn check_set(manifests: &[CompiledManifest], binary: &PackageVersion) -> Result<Vec<PackageName>, SetCheckFailed> {
     let mut failures = Vec::new();
     let mut by_name: BTreeMap<&str, &CompiledManifest> = BTreeMap::new();
@@ -112,29 +148,32 @@ pub fn check_set(manifests: &[CompiledManifest], binary: &PackageVersion) -> Res
             taken.insert(manifest.name.as_str());
         }
     }
-    for name in taken {
+    by_name.retain(|name, _| !taken.contains(name));
+    for name in &taken {
         failures.push(SetFailure {
             code: "package_name_taken",
-            package: name.to_owned(),
+            package: (*name).to_owned(),
             message: format!("more than one package has the name {name}"),
         });
     }
     let mut edges: BTreeMap<PackageName, BTreeSet<PackageName>> = BTreeMap::new();
     for (name, manifest) in &by_name {
-        check_manifest(name, manifest, &by_name, binary, &mut failures, &mut edges);
+        check_manifest(name, manifest, &by_name, &taken, binary, &mut failures, &mut edges);
     }
     match dependency_order(&edges) {
         Ok(order) if failures.is_empty() => Ok(order),
         Ok(_) => Err(SetCheckFailed(failures)),
-        Err(cycle) => {
-            let mut path: Vec<&str> = cycle.iter().map(PackageName::as_str).collect();
-            let first = path.first().copied().unwrap_or_default();
-            path.push(first);
-            failures.push(SetFailure {
-                code: "dependency_cycle",
-                package: first.to_owned(),
-                message: format!("the peers of the set make a cycle: {}", path.join(" -> ")),
-            });
+        Err(_) => {
+            for cycle in dependency_cycles(&edges) {
+                let mut path: Vec<&str> = cycle.iter().map(PackageName::as_str).collect();
+                let first = path.first().copied().unwrap_or_default();
+                path.push(first);
+                failures.push(SetFailure {
+                    code: "dependency_cycle",
+                    package: first.to_owned(),
+                    message: format!("the peers of the set make a cycle: {}", path.join(" -> ")),
+                });
+            }
             Err(SetCheckFailed(failures))
         }
     }
@@ -145,6 +184,7 @@ fn check_manifest(
     name: &str,
     manifest: &CompiledManifest,
     by_name: &BTreeMap<&str, &CompiledManifest>,
+    taken: &BTreeSet<&str>,
     binary: &PackageVersion,
     failures: &mut Vec<SetFailure>,
     edges: &mut BTreeMap<PackageName, BTreeSet<PackageName>>,
@@ -154,19 +194,23 @@ fn check_manifest(
         failures.push(conflict(format!("the package name {name} is not valid")));
         return;
     };
+    if let Some(range_text) = manifest.peer_versions.get("ferrobase") {
+        match VersionRange::parse(range_text) {
+            Ok(range) if range.satisfies(binary) => {}
+            Ok(_) => failures.push(conflict(format!("{name} needs ferrobase {range_text}; this binary is {binary}"))),
+            Err(error) => failures.push(conflict(format!("{name} needs ferrobase {range_text}; {error}"))),
+        }
+    }
     let mut peers = BTreeSet::new();
-    for (peer, range_text) in &manifest.peer_versions {
-        let range = match crate::version::VersionRange::parse(range_text) {
+    for (peer, range_text) in manifest.peer_versions.iter().filter(|(peer, _)| *peer != "ferrobase") {
+        let range = match VersionRange::parse(range_text) {
             Ok(range) => range,
             Err(error) => {
                 failures.push(conflict(format!("{name} needs {peer} {range_text}; {error}")));
                 continue;
             }
         };
-        if peer == "ferrobase" {
-            if !range.satisfies(binary) {
-                failures.push(conflict(format!("{name} needs ferrobase {range_text}; this binary is {binary}")));
-            }
+        if taken.contains(peer.as_str()) {
             continue;
         }
         let optional = manifest.optional_peers.contains(peer);

@@ -8,7 +8,7 @@ use std::{
 };
 
 use rolldown::{
-    Bundler, BundlerOptions, BundlerTransformOptions, InputItem, OutputFormat, Platform, ResolveOptions,
+    Bundler,
     plugin::{
         __inner::Pluginable, HookLoadArgs, HookLoadOutput, HookLoadReturn, HookResolveIdArgs, HookResolveIdOutput, HookResolveIdReturn,
         HookUsage, Plugin, PluginContext, PluginContextResolveOptions, SharedLoadPluginContext,
@@ -18,7 +18,9 @@ use rolldown_error::BuildDiagnostic;
 use tracing::Instrument;
 
 use crate::error::{BuildError, io};
-use crate::package_files::{Refusal, is_package_directory, resolve_in_root};
+use crate::package_files::{
+    Refusal, bundler_options, canonical_in_package, directory_refusal, first_outside, is_package_directory, resolve_in_root,
+};
 use crate::web::describe;
 
 const ENTRY: &str = "virtual:ferrobase-schema";
@@ -380,9 +382,8 @@ async fn build_in_span(app: &Path, package: &str) -> (Result<String, BuildError>
         Err(source) => return (Err(BuildError::AppDir { path: app.to_path_buf(), source }), Vec::new()),
     };
     if !is_package_directory(package) {
-        let shown: String = package.chars().take(40).flat_map(char::escape_debug).collect();
-        let reasons = vec!["the package directory name must match ^[a-z][a-z0-9]{0,31}$".to_string()];
-        return (Err(BuildError::SchemaBundle { file: format!("packages/{shown}/schema.ts"), reasons }), Vec::new());
+        let (file, reasons) = directory_refusal(package, "schema.ts");
+        return (Err(BuildError::SchemaBundle { file, reasons }), Vec::new());
     }
     // A package directory that is a link counts by its target: the check of the imports compares real paths.
     let linked = app.join("packages").join(package);
@@ -442,31 +443,9 @@ async fn bundle_file(
         return Err(failure(vec!["the file does not exist".into()]));
     }
     // The file that is read is the one that its links lead to, and it lies in the package.
-    let file = linked_file.canonicalize().map_err(io("read", linked_file))?;
-    if !file.starts_with(&package_dir) {
-        return Err(BuildError::PackageFileOutside { package: label.to_string(), file: "schema.ts".to_string() });
-    }
+    let file = canonical_in_package(linked_file, &package_dir, label, "schema.ts")?;
     let out = tempfile::tempdir().map_err(io("create", std::env::temp_dir()))?;
-    let options = BundlerOptions {
-        input: Some(vec![InputItem { name: Some("schema".into()), import: ENTRY.into() }]),
-        cwd: Some(app.clone()),
-        dir: Some(out.path().display().to_string()),
-        platform: Some(Platform::Neutral),
-        format: Some(OutputFormat::Iife),
-        code_splitting: Some(rolldown::CodeSplittingMode::Bool(false)),
-        resolve: Some(ResolveOptions {
-            extensions: Some(EXTENSIONS.map(String::from).to_vec()),
-            condition_names: Some(["import", "default"].map(String::from).to_vec()),
-            main_fields: Some(["module", "main"].map(String::from).to_vec()),
-            ..Default::default()
-        }),
-        // As for the server bundle: keep an unused value import, so that a wrong path in it fails.
-        transform: Some(BundlerTransformOptions {
-            typescript: Some(rolldown::TypeScriptOptions { only_remove_type_imports: Some(true), ..Default::default() }),
-            ..Default::default()
-        }),
-        ..Default::default()
-    };
+    let options = bundler_options(&app, out.path(), "schema", ENTRY);
     let refused = Arc::new(Mutex::new(Vec::new()));
     let outside = Arc::new(Mutex::new(Vec::<String>::new()));
     let plugin = SchemaPlugin {
@@ -490,9 +469,7 @@ async fn bundle_file(
             if !refused.is_empty() {
                 return Err(failure(refused));
             }
-            let mut outside = std::mem::take(&mut *outside.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
-            outside.sort();
-            if let Some(file) = outside.into_iter().next() {
+            if let Some(file) = first_outside(&outside) {
                 return Err(BuildError::PackageFileOutside { package: label.to_string(), file });
             }
             return Err(failure(errors.into_vec().iter().map(|d| explain(d, &app)).collect()));

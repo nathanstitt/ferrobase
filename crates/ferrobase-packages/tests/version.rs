@@ -136,14 +136,16 @@ fn a_range_with_a_character_that_is_not_ascii_is_refused() {
 
 #[test]
 fn a_range_that_matches_no_version_is_refused_with_that_message() {
-    for text in ["<x", "<*", "<x.x", "^1 || <x"] {
+    for text in ["<x", "<*", "<x.x", "^1 || <x", "< x", "<0.0.0", ">1 <1", ">x", ">*", ">=2 <1", "^1 || >1 <1"] {
         let error = VersionRange::parse(text).expect_err(text);
         assert_eq!(error, VersionError::NoVersion(text.to_owned()), "{text:?}");
         assert_eq!(error.code(), "manifest_range");
         assert!(error.to_string().contains("matches no version"), "{error}");
     }
-    // The twin: a bound with a number.
-    range("<2");
+    // The twins: a bound with a number, and ranges that look close to the refused ones.
+    for text in ["<2", "<0.0.1", ">1 <3", ">=1 <1.0.1", ">0", "^1 || >1 <3", "1.2.3-rc.1", ">=1.0.0-rc.1 <1.0.0"] {
+        range(text);
+    }
 }
 
 #[test]

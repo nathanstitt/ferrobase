@@ -154,7 +154,7 @@ impl VersionRange {
             return Err(refused());
         }
         let parsed = nodejs_semver::Range::parse(text).map_err(|_| refused())?;
-        if text.split("||").any(has_empty_bound) {
+        if text.split("||").any(matches_no_version) {
             return Err(VersionError::NoVersion(text.to_owned()));
         }
         if text != "*" && (text.split("||").any(is_wildcard_only) || satisfies_every_version(&parsed)) {
@@ -186,13 +186,64 @@ fn satisfies_every_version(range: &nodejs_semver::Range) -> bool {
     holds("0.0.0") && holds(HIGHEST)
 }
 
-/// True when one `||` alternative has a bound `<` with a wildcard (`<x`, `<*`): it matches no version.
-fn has_empty_bound(alternative: &str) -> bool {
-    alternative.split_whitespace().any(|comparator| {
-        comparator.strip_prefix('<').is_some_and(|version| {
-            !version.starts_with('=') && !version.is_empty() && version.split('.').all(|part| matches!(part, "*" | "x" | "X"))
-        })
+/// True when one `||` alternative matches none of a sample of versions: the lowest and the highest version, and the
+/// versions at and around each number that the alternative names (`<x`, `>*`, `<0.0.0`, `>1 <1`). The bounds of a range
+/// are numbers of its text, so a range that matches a version at all matches one of these.
+fn matches_no_version(alternative: &str) -> bool {
+    if has_strict_wildcard_bound(alternative) {
+        return true;
+    }
+    let Ok(range) = nodejs_semver::Range::parse(alternative) else {
+        return false;
+    };
+    sample_versions(alternative).iter().all(|text| nodejs_semver::Version::parse(text).map_or(true, |version| !range.satisfies(&version)))
+}
+
+/// True when a comparator is `<` or `>` (not `<=`, `>=`) with a wildcard (`>x`, `<*`, `> x`). npm reads each as a bound that
+/// no version meets, and `nodejs_semver` reads `>x` as every version, so the sample cannot decide it.
+fn has_strict_wildcard_bound(alternative: &str) -> bool {
+    let mut squeezed = String::with_capacity(alternative.len());
+    let mut after_operator = false;
+    for c in alternative.chars() {
+        if c.is_whitespace() && after_operator {
+            continue;
+        }
+        after_operator = matches!(c, '<' | '>');
+        squeezed.push(c);
+    }
+    squeezed.split_whitespace().any(|comparator| {
+        comparator
+            .strip_prefix(['<', '>'])
+            .is_some_and(|version| !version.is_empty() && version.split('.').all(|part| matches!(part, "*" | "x" | "X")))
     })
+}
+
+/// The versions that `matches_no_version` tries.
+fn sample_versions(text: &str) -> Vec<String> {
+    let mut samples: Vec<String> =
+        ["0.0.0", "0.0.1", "0.1.0", "1.0.0", "999999999999.999999999999.999999999999"].map(String::from).to_vec();
+    // A pre-release that the text names whole (`1.2.3-rc.1`) is a version that the range can hold alone.
+    samples.extend(text.split_whitespace().map(|part| part.trim_start_matches(['^', '~', '<', '>', '=', 'v']).to_owned()));
+    for token in text.split(|c: char| !(c.is_ascii_digit() || c == '.')) {
+        let numbers: Vec<u64> = token.split('.').filter_map(|part| part.parse().ok()).collect();
+        if numbers.is_empty() {
+            continue;
+        }
+        let at = |index: usize| numbers.get(index).copied().unwrap_or(0);
+        let (major, minor, patch) = (at(0), at(1), at(2));
+        for (a, b, c) in [
+            (major, minor, patch),
+            (major, minor, patch.saturating_add(1)),
+            (major, minor, patch.saturating_sub(1)),
+            (major, minor.saturating_add(1), 0),
+            (major, minor.saturating_sub(1), 0),
+            (major.saturating_add(1), 0, 0),
+            (major.saturating_sub(1), 0, 0),
+        ] {
+            samples.push(format!("{a}.{b}.{c}"));
+        }
+    }
+    samples
 }
 
 /// True when each comparator of one `||` alternative is a wildcard (`*`, `x`, `X`, `x.x`), with or without an operator.

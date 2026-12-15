@@ -58,6 +58,29 @@ fn name(index: usize) -> PackageName {
     PackageName::parse(&node(index)).expect("name")
 }
 
+/// The smallest topological order by brute force: every order that puts a node after its peers, the least one. The names
+/// `p0` to `p7` sort as their indexes.
+fn smallest_order(peers: &[BTreeSet<usize>]) -> Vec<usize> {
+    fn extend(peers: &[BTreeSet<usize>], placed: &mut Vec<usize>, best: &mut Option<Vec<usize>>) {
+        if placed.len() == peers.len() {
+            if best.as_ref().is_none_or(|current| *placed < *current) {
+                *best = Some(placed.clone());
+            }
+            return;
+        }
+        for next in 0..peers.len() {
+            if !placed.contains(&next) && peers[next].iter().all(|peer| placed.contains(peer)) {
+                placed.push(next);
+                extend(peers, placed, best);
+                placed.pop();
+            }
+        }
+    }
+    let mut best = None;
+    extend(peers, &mut Vec::new(), &mut best);
+    best.unwrap_or_default()
+}
+
 proptest! {
     #![proptest_config(config())]
 
@@ -84,6 +107,12 @@ proptest! {
             for peer in set {
                 prop_assert!(position[&name(*peer)] < position[&name(i)]);
             }
+        }
+
+        // The order is the smallest topological order by name (ruling 11); six nodes keep the search small.
+        if count <= 6 {
+            let found: Vec<usize> = first.iter().map(|n| n.as_str()[1..].parse().expect("index")).collect();
+            prop_assert_eq!(found, smallest_order(&peers));
         }
     }
 

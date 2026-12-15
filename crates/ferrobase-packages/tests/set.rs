@@ -76,6 +76,50 @@ fn each_failure_is_listed() {
 }
 
 #[test]
+fn the_ferrobase_range_is_checked_before_the_peers() {
+    // `crm` sorts before `ferrobase` among the peers, but the range of the binary is listed first.
+    let set = [manifest("a", "1.0.0", &[("crm", "^1"), ("ferrobase", ">=2")], &[])];
+    let list = failures(check_set(&set, &binary()));
+    let codes: Vec<&str> = list.iter().map(|f| f.code).collect();
+    assert_eq!(codes, ["peer_conflict", "peer_missing"]);
+    assert!(list[0].message.contains("ferrobase"), "{}", list[0].message);
+}
+
+#[test]
+fn a_name_twice_gives_the_same_failures_in_each_input_order() {
+    let notes_old = manifest("notes", "1.0.0", &[("mail", "^1")], &[]);
+    let notes_new = manifest("notes", "1.1.0", &[], &[]);
+    let crm = manifest("crm", "1.0.0", &[("notes", "^1.1")], &[]);
+    let one = failures(check_set(&[notes_old.clone(), notes_new.clone(), crm.clone()], &binary()));
+    let other = failures(check_set(&[crm, notes_new, notes_old], &binary()));
+    assert_eq!(one, other);
+    let codes: Vec<&str> = one.iter().map(|f| f.code).collect();
+    assert_eq!(codes, ["package_name_taken"]);
+}
+
+#[test]
+fn each_cycle_is_listed() {
+    let set = [
+        manifest("d", "1.0.0", &[("c", "^1")], &[]),
+        manifest("c", "1.0.0", &[("d", "^1")], &[]),
+        manifest("b", "1.0.0", &[("a", "^1")], &[]),
+        manifest("a", "1.0.0", &[("b", "^1")], &[]),
+        manifest("s", "1.0.0", &[("s", "^1")], &[]),
+        manifest("z", "1.0.0", &[], &[]),
+    ];
+    let list = failures(check_set(&set, &binary()));
+    let cycles: Vec<(&str, &str, &str)> = list.iter().map(|f| (f.code, f.package.as_str(), f.message.as_str())).collect();
+    assert_eq!(
+        cycles,
+        [
+            ("dependency_cycle", "a", "the peers of the set make a cycle: a -> b -> a"),
+            ("dependency_cycle", "c", "the peers of the set make a cycle: c -> d -> c"),
+            ("dependency_cycle", "s", "the peers of the set make a cycle: s -> s"),
+        ]
+    );
+}
+
+#[test]
 fn ranges_of_peers() {
     let crm = |range| manifest("crm", "1.0.0", &[("notes", range)], &[]);
     let list = failures(check_set(&[crm("^2"), manifest("notes", "1.4.0", &[], &[])], &binary()));
