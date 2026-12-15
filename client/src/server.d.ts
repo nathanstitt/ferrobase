@@ -1,15 +1,17 @@
 // The declarations of `ferrobase:server`, the module of server code (spec section 6). The server supplies the module
-// at run time; it does not exist on disk. An app gets these declarations through its generated
-// `<app>/server/ferrobase-env.d.ts`, which references `@ferrobase/client/server` and fills `Schemas`.
+// at run time; it does not exist on disk. Each package gets these declarations through its generated
+// `packages/<p>/server/ferrobase-env.d.ts`, which references `@ferrobase/client/server` and fills `Schemas` with the schemas
+// that the package can address: its own, core's, and those of its required peers and installed optional peers.
 //
 // The routes use the classes `Request` and `Response`, which this file does not declare: they come from the TypeScript
 // library of the app (`"lib": ["DOM"]`). An app with no DOM library declares both classes itself.
 //
 // The builder functions of a filter are not in this module: they come from `@ferrobase/client/filter`, and the field
-// references of each collection come from the generated `<app>/server/ferrobase-fields.ts` (spec section 6.10).
+// references of each collection come from the generated `packages/<p>/server/ferrobase-fields.ts` (spec section 6.10).
 //
-// Packages trust each other (spec section 16.1): the packages of one app run in one runtime, and a package that replaces a
-// built-in can reach the functions of another package. The boundaries between packages stop mistakes and are not a
+// Packages trust each other (spec section 16.1): the packages of one app run in one runtime, and the globals are shared.
+// A package that replaces a built-in can reach the functions of another package. The boundaries between packages (no
+// import of a file of another package, one instance of this module for each package) stop mistakes and are not a
 // sandbox. Install only packages that you trust.
 
 declare module 'ferrobase:server' {
@@ -17,8 +19,8 @@ declare module 'ferrobase:server' {
     import type { CollectionHandle, coreSchema, FieldsOf, InferInsert, InferRow, KindOf, ValueOf } from '@ferrobase/client/schema'
 
     /**
-     * The schemas of the app, by package name: `notes: typeof notes` for `packages/notes/schema.ts`. It is empty here;
-     * the generated declaration file `<app>/server/ferrobase-env.d.ts` fills it.
+     * The schemas that the package can address, by package name: `notes: typeof notes` for `packages/notes/schema.ts`. It
+     * is empty here; the generated declaration file `packages/<p>/server/ferrobase-env.d.ts` fills it.
      */
     export interface Schemas {}
 

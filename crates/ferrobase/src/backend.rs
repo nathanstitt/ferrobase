@@ -910,13 +910,13 @@ const DEV_BUILD_ID: &str = "dev";
 ///
 /// The server code does not build or load.
 pub(crate) async fn build_server(app: &App, read: &mut BTreeSet<PathBuf>) -> anyhow::Result<Bundle> {
-    let generated = types_command::generated_types(app)?;
-    for warning in types_command::stale_declaration_warnings(app, &generated.env, &app.dir) {
+    let fields_modules = types_command::fields_modules(app)?;
+    for warning in types_command::stale_declaration_warnings(app, &app.dir)? {
         tracing::warn!(code = %ferrobase_build::printable(&warning.code), "warning: {}", ferrobase_build::printable(&warning.to_string()));
     }
     let app_argument = app.dir.to_string_lossy();
     // The messages name no path of the machine: the files of the app are named relative to it.
-    let (server, files) = build_server_bundle(app, Some(&generated.fields), &app_argument).await;
+    let (server, files) = build_server_bundle(app, &fields_modules, &app_argument).await;
     read.extend(files);
     let server = server.context("the server code failed to build")?;
     for warning in &server.warnings {
@@ -942,11 +942,12 @@ pub(crate) fn server_package_versions(app: &App) -> Vec<(String, String)> {
 }
 
 /// One build of the server code of `app`: an entry module for each package with server code, with the entry file that its
-/// manifest names (`server`, ruling 15), and `fields` as the text that each `server/ferrobase-fields.ts` must have.
-/// The list has each file that the build read, also when it fails.
+/// manifest names (`server`, ruling 15), and `fields_modules` as the text that the `server/ferrobase-fields.ts` of each
+/// package must have (a package with no text is not checked). The list has each file that the build read, also when it
+/// fails.
 pub(crate) async fn build_server_bundle(
     app: &App,
-    fields: Option<&str>,
+    fields_modules: &std::collections::BTreeMap<String, String>,
     app_argument: &str,
 ) -> (Result<ferrobase_build::ServerBundle, ferrobase_build::BuildError>, Vec<PathBuf>) {
     let found: Vec<_> = server_packages(app).collect();
@@ -957,7 +958,7 @@ pub(crate) async fn build_server_bundle(
             dir: &package.dir,
             entry: entry.file(),
             version: package.manifest.version.as_str(),
-            fields_module: fields,
+            fields_module: fields_modules.get(package.name.as_str()).map(String::as_str),
         })
         .collect();
     ferrobase_build::build_server_bundle_with_files(&app.dir, &inputs, app_argument).await

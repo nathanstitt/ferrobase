@@ -35,7 +35,7 @@ The example page signs in with an email and a password (`example/app/sign-in.tsx
 
 Open http://127.0.0.1:4200/ in three browsers (or private windows: one browser keeps one session), and sign in as `alice@example.test`, `bob@example.test` and `carol@example.test`. The page keeps the session over a reload; "Sign out" ends it in each tab of that browser. The browser keeps the refresh token in an HttpOnly cookie that Chromium and Firefox accept on `http://localhost` and `http://127.0.0.1`; Safari needs TLS for it.
 
-A note that Alice adds appears on Bob's page. A private note stays hidden from Bob. A hook in `example/server/index.ts` trims each title. Carol is an admin: she can delete the notes of each user.
+A note that Alice adds appears on Bob's page. A private note stays hidden from Bob. A hook in `example/packages/notes/server/index.ts` trims each title. Carol is an admin: she can delete the notes of each user.
 
 The server writes its log to stderr; stdout has only the JSON ready line. Set `RUST_LOG` to change the log filter, for example `RUST_LOG=debug` or `RUST_LOG=ferrobase_sync=debug`. The default is `info`.
 
@@ -330,13 +330,13 @@ The overlay of the kinds `build` and `backend` covers the page; the bar of the k
 
 ### Server code and schemas
 
-A change of the server code (each file under `server/`, and each file that `server/index.ts` imports), of `schema.ts`, or of a migration file runs the checks of `serve` and starts the backend again in the process. The page and the port stay; each sync client connects again and resumes.
+A change of the server code of a package (each file under `packages/<p>/server/`, and each file that its entry imports), of a `manifest.ts`, of a `schema.ts`, or of a migration file runs the checks of `serve` and starts the backend again in the process. The page and the port stay; each sync client connects again and resumes.
 
-The backend of `dev` is the backend of `serve`: the pool of the server code (its hooks and its `after` hooks), the job runner, the database and the sync hub. Each load checks the server code as `build` does, and as `build` it writes nothing in the app: when the schemas change, run `ferrobase types --app <dir>` (a stale `server/ferrobase-fields.ts` that server code imports is the error `server_fields_stale`). A restart first stops the old backend, in this order: each sync socket closes with 1012, the job runner stops, the database closes, and the old pool ends. Then the new backend starts: a new pool loads the server code, the database opens and migrates, and a new runner starts. A job that a restart cut stays `running` and the new runner runs it again, as after a stop of `serve`. `dev` uses the defaults of the server-code settings of `serve`, and it does not reload on `SIGHUP`: a change of a file starts the backend again.
+The backend of `dev` is the backend of `serve`: the pool of the server code (its hooks and its `after` hooks), the job runner, the database and the sync hub. Each load checks the server code as `build` does, and as `build` it writes nothing in the app: when the schemas change, run `ferrobase types --app <dir>` (a stale `ferrobase-fields.ts` that server code imports is the error `server_fields_stale`). A restart first stops the old backend, in this order: each sync socket closes with 1012, the job runner stops, the database closes, and the old pool ends. Then the new backend starts: a new pool loads the server code, the database opens and migrates, and a new runner starts. A job that a restart cut stays `running` and the new runner runs it again, as after a stop of `serve`. `dev` uses the defaults of the server-code settings of `serve`, and it does not reload on `SIGHUP`: a change of a file starts the backend again.
 
 | Change | Backend | Page |
 |---|---|---|
-| `server/index.ts` or a file that it imports | Starts again | Stays; the sync socket connects again |
+| `packages/<p>/server/index.ts` or a file that it imports, or `packages/<p>/manifest.ts` | Starts again | Stays; the sync socket connects again |
 | A rule in `schema.ts` | Starts again; the schema version changes | Reload |
 | A field or a collection in `schema.ts`, with no migration file | Stays, with the old schema (`pending`) | Stays; a bar names the command `ferrobase migrate generate` |
 | A new migration file | Starts again and applies it | Reload when the schema version changed |
@@ -603,7 +603,7 @@ The server bundle (the server entry of each package and what it imports) has the
 | `server_node_builtin` | Bundled server code imports a Node built-in module (`node:fs`, `fs`, `child_process`, and the other names of Node's list), and no package of `node_modules` has that name. The runtime of the server has no Node built-ins and no polyfills. | Remove the import, or use a package that does not need Node. When a package does it, the message names the package: replace the package. |
 | `server_native_addon` | A package of the server bundle has a native addon. The message names the check that found it: `import` (a `.node` file is imported), `file` (the package holds a `.node` file), `binding.gyp`, `gypfile`, or `dependency:<name>` (a loader or builder of addons in its dependencies). The runtime cannot load native code. | Use a package in plain JavaScript in its place. |
 | `server_imports_schema` | Server code imports a value from a schema module (`@ferrobase/client/schema` or a `packages/<package>/schema.ts`). An inline `import { type X }` counts as a value import. | Import the filter builders from `@ferrobase/client/filter`. Import the types of a schema with `import type { ... } from`. |
-| `server_fields_stale` | Server code imports `server/ferrobase-fields.ts`, and the file is absent, or its text is not the text that `ferrobase types` writes for the schemas of the app. The message says `is absent` or `differs`. The module is code of the server bundle. | Run `ferrobase types --app <dir>` and commit the file. See "Types of the server code". |
+| `server_fields_stale` | Server code imports the `ferrobase-fields.ts` of its package, and the file is absent, or its text is not the text that `ferrobase types` writes for the schemas that the package can address. The message says `is absent` or `differs`. The module is code of the server bundle. | Run `ferrobase types --app <dir>` and commit the file. See "Types of the server code". |
 | `server_external_import` | An import would stay in the server module as an import of another module: a URL, or a module that the build cannot bundle. The runtime gives only the module `ferrobase:server`. A `data:` import also has this code: the imports inside it would skip the rules of the server bundle. | Bundle the code: import a file of the app or a package of `node_modules`. Server code has no network, so code from a URL cannot load. |
 | `server_require` | A call of `require` stays in the server module outside a `try` block: a computed name (`require(name)`), or a module that the build did not bundle. The runtime has no `require`, so the call always throws. | Import the module by a static name. If the module is optional, put the call in a `try` block. |
 | `server_optional_require` | A warning, not an error. A package of the server bundle calls `require` in a `try` block for a module that the build did not bundle (an optional dependency). The call always throws on the server, so the package runs its `catch` block. The message gives the package and the name. | If the package needs that module on the server, use another package. Else no action is necessary. |
@@ -625,7 +625,7 @@ Warning codes:
 | `style_warning` | A warning from the CSS step (Lightning CSS, Tailwind or uniwind). |
 | `server_install_script` | A package of the server bundle has an install script, which Ferrobase does not run. See the table of the server bundle above. |
 | `server_optional_require` | A package of the server bundle calls `require` in a `try` block for a module that the build did not bundle. See the table of the server bundle above. |
-| `server_types_stale` | The app has a `server/` directory, and `server/ferrobase-env.d.ts` is absent or is not the text that `ferrobase types` writes. `tsc` checks the server code with old types. Run `ferrobase types --app <dir>`. See "Types of the server code". |
+| `server_types_stale` | A package has a `server/` directory, and its `ferrobase-env.d.ts` is absent or is not the text that `ferrobase types` writes for that package. `tsc` checks the server code with old types. Run `ferrobase types --app <dir>`. See "Types of the server code". |
 | `react_compiler_failed` | `build` and `build-native`: React Compiler cannot compile a file as a whole (its parser does not read the file, or the compiler stopped). The build uses the file as it is. |
 | `react_compiler_cache` | The React Compiler cache cannot read or write a file (a read-only directory, a full disk). The message gives the first error. The build compiles the files itself, and its output is the same. |
 | `react_compiler_restart` | A counter of React Compiler for the whole process is at half of its range, so this process does not compile more files. The files that it did not compile are built as they are. Restart the process. |
@@ -1060,25 +1060,28 @@ export default {
 
 ### Types of the server code
 
-`ferrobase types --app <dir>` writes two files in `<dir>/server/`. It makes the directory when it is absent.
+`ferrobase types --app <dir>` writes three files in `packages/<p>/server/` of each package `<p>` that has a `server/` directory. It writes nothing for a package with no `server/` directory.
 
-- `ferrobase-env.d.ts`: the declaration file. It gives the types of `ferrobase:server` (from `@ferrobase/client/server`) the list of the schemas of the app. `tsc` reads it.
-- `ferrobase-fields.ts`: the field references of each collection, also of the core collections. Server code imports `fields` from it and gives a field reference to the filter functions: `eq(fields['notes/notes'].owner, user.id)`. A `json` field has no field reference.
+- `ferrobase-env.d.ts`: the declaration file. It gives the types of `ferrobase:server` (from `@ferrobase/client/server`) the list of the schemas that the package can address: its own, and those of its required peers and of its optional peers that are installed. `tsc` reads it.
+- `ferrobase-fields.ts`: the field references of each collection of those schemas, and of the core collections. Server code imports `fields` from it and gives a field reference to the filter functions: `eq(fields['notes/notes'].owner, user.id)`. A `json` field has no field reference.
+- `tsconfig.json`: the TypeScript project of the package. It extends the `tsconfig.json` of the app and includes the directory `server/`. `tsc -p packages/<p>/server` then checks the package with only its own schemas. A call on a collection that the package cannot address, such as `db.find('notes/notes')` in a package that does not have `notes` as a peer, is a type error. The `tsc` of the app (`tsc` in the app directory) reads each package and sees every schema, so it is a wider check.
+
+The three files of a package differ from the files of another package when their peers differ.
 
 The declaration file does not declare `Request` and `Response`, which the type of a route uses. They come from the TypeScript library of the app: put `"lib": ["DOM"]` in its `tsconfig.json` (the example has it), or declare both classes in the app.
 
 Run the command after each change of a `schema.ts`. It writes only a file whose text changed, and prints the path of each file that it wrote, one on each line. When the files are current, it prints nothing. Exit codes: `0` done, `1` the app does not load or a file cannot be written, `2` a usage error.
 
-Commit the two files. They are source files of the app: `tsc` and the build read them, and a build from a new clone must find them. The text depends only on the schemas: the same schemas give the same bytes on each machine (fixed order, LF line ends, no time, no path of the machine). Do not edit them: the next run of the command writes them again.
+Commit the files. They are source files of the app: `tsc` and the build read them, and a build from a new clone must find them. The text depends only on the schemas and the peers: the same input gives the same bytes on each machine (fixed order, LF line ends, no time, no path of the machine). Do not edit them: the next run of the command writes them again.
 
-Do not format the two files. Exclude them from your formatters: for example, add `server/ferrobase-*` to `.prettierignore`, and to `files.includes` of `biome.json` as `!server/ferrobase-*`. A formatter changes their bytes (quotes, commas, line breaks), and the checks below then find them not current.
+Do not format the three files. Exclude them from your formatters: for example, add `packages/*/server/ferrobase-*` and `packages/*/server/tsconfig.json` to `.prettierignore`, and to `files.includes` of `biome.json` as `!packages/*/server/ferrobase-*` and `!packages/*/server/tsconfig.json`. A formatter changes their bytes (quotes, commas, line breaks), and the checks below then find them not current.
 
 A file that differs only because its lines end in CRLF (a Git checkout with `core.autocrlf=true`) is current: the checks read each CRLF as LF, and `ferrobase types` does not write the file again.
 
-The commands check the two files:
+The commands check the files:
 
-- `ferrobase build` writes nothing in the app. When the app has a `server/` directory and `ferrobase-env.d.ts` is absent, cannot be read, or is not current, the build gives the warning `server_types_stale` and continues. When server code imports `ferrobase-fields.ts` and the file is absent or not current, the build fails with `server_fields_stale`. A file that is not current only because of a change by hand counts as not current. The message of each gives the command to run, with the `--app` value that you gave.
-- `ferrobase serve` without `--prebuilt` writes the two files at start, before it builds, when their text changed. It writes nothing for an app with no `server/` directory: that app has no server code. When it cannot write the files (for example, the app directory is read-only) and the build needs the field module, the server does not start: run `ferrobase types --app <dir>` on a copy of the app that you can write, or serve a build with `--prebuilt`. When the build does not need the files, the server starts and logs one warning with the command to run. With `--prebuilt` it writes nothing in the app.
+- `ferrobase build` writes nothing in the app. When a package has a `server/` directory and its `ferrobase-env.d.ts` is absent, cannot be read, or is not current, the build gives the warning `server_types_stale` and continues. When server code imports the `ferrobase-fields.ts` of its package and the file is absent or not current, the build fails with `server_fields_stale`. A file that is not current only because of a change by hand counts as not current. The message of each gives the command to run, with the `--app` value that you gave. The build does not check the `tsconfig.json`.
+- `ferrobase serve` without `--prebuilt` writes the files at start, before it builds, when their text changed. It writes nothing for a package with no `server/` directory: that package has no server code. When it cannot write the files (for example, the app directory is read-only) and the build needs the field module, the server does not start: run `ferrobase types --app <dir>` on a copy of the app that you can write, or serve a build with `--prebuilt`. When the build does not need the files, the server starts and logs one warning with the command to run. With `--prebuilt` it writes nothing in the app.
 - `ferrobase build-native` does not check them: the native bundle holds no server code.
 
 ## Packages
@@ -2896,7 +2899,13 @@ Server code is TypeScript that runs inside the server: it checks and changes wri
 
 ### The directory and the entry
 
-- Server code is the directory `<app>/server/`. Its entry is `<app>/server/index.ts`. An app with no entry has no server code.
+- Each package has its own server code, in the directory `packages/<p>/server/`. The entry is the file that the `server` field of the manifest names, a path in the package. When the manifest has no `server` field, the entry is `packages/<p>/server/index.ts`. A package with no entry and no data step has no server code. An app can have no server code at all.
+- The app has no `<app>/server/` directory. A directory with that name is the build error `server_dir_removed`.
+- The build makes one module for each package, and the server loads each module with its own `ferrobase:server`. The packages load in dependency order: the hooks of `notes` register before the hooks of a package that needs `notes`.
+- A package file cannot import a file of another package. The build refuses it with `server_cross_package_import`. A file that is no file of a package (an npm module, or a file of the app outside `packages/`) cannot import `ferrobase:server`: the build refuses it with `server_import_outside_package`. A file outside `packages/` that does not import `ferrobase:server`, such as `lib/x.ts`, can be shared. Packages meet through collections and registries only.
+- A package can address its own collections, the core collections, the collections of its required peers, and the collections of its optional peers that are installed. A hook, a record call of `db` and a raw `sql` statement that name any other collection or table are refused (`collection_not_a_peer`, `sql_not_a_peer`). A write is checked against the package whose code makes it. Keys of `kv`, jobs, cron schedules, route codes, tokens and log lines are by package: two packages can use the same name and do not meet.
+- A route of a package answers below `/api/<package>/`. Package `notes` with `routes.get('/hello', …)` answers `GET /api/notes/hello`. One route handler of the server reads the first path segment after `/api/`: a package of the app gets its routes, and the core paths (`/api/auth/…`, `/api/files/…`, `/api/push/…`) keep their own answers. Other first segments, and a package name that does not exist, get a 404 JSON answer. A package cannot answer at a core segment: the core names, and `app`, are reserved package names.
+- A reload on `SIGHUP` and a change of the packages: a reload does not load another set of packages or other versions. The reload that finds one is refused with `base_set_changed`, and a change of the peers with `peers_changed`. The running build serves. Restart the server.
 - The entry can import other files and npm modules that are pure JavaScript. A module that needs a Node built-in or a native addon does not build.
 - A web module must not import a file of the server code of a package: a file under `packages/<package>/server/`, the entry that the manifest names (`server`, any file of the package), a data step, a file of the package that one of them imports by a relative path, or the module `ferrobase:server`.
 - **Packages trust each other.** The packages of one app run in one runtime and trust each other: a package that replaces a built-in can reach the functions of another package. The boundaries between packages (no import of the files of another package, one instance of `ferrobase:server` for each package) stop mistakes. They are not a sandbox. Install only packages that you trust. This is the rule of section 16.1 of the spec, and it does not change.
@@ -3325,8 +3334,8 @@ client/                       # @ferrobase/client (TypeScript)
 example/                      # the example One app
     lib/db.ts                 # the notes collection, the notes search and the own users row, typed from the schemas
     lib/queue-storage.*.ts    # the queue's storage: IndexedDB on the web, SQLite on native
-    packages/notes/           # schema.ts, migrations/
-    server/                   # index.ts (the server code), and the files of `ferrobase types`
+    packages/notes/           # manifest.ts, schema.ts, migrations/
+        server/               # index.ts (the server code), and the files of `ferrobase types`
 e2e/                          # Playwright tests against the binary
 e2e-native/                   # native e2e: fixture app, binary build script, runner, Maestro flows
 spike/                        # the earlier spike and its answers

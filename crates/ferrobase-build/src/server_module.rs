@@ -1082,13 +1082,13 @@ pub fn server_entry(dir: &Path, declared: Option<&str>) -> Option<ServerEntry> {
 
 /// The server build of the packages that the app holds as directories of `packages/` (no manifest is read, so each entry
 /// is the default one of [`server_entry`]), in the order of the names. The web build uses it when its caller gives no server
-/// build. The text `fields_module` is the text of each package.
+/// build. `fields_modules` gives the text of each package by name.
 ///
 /// # Errors
 /// Those of [`build_server_bundle_with_files`].
 pub(crate) async fn build_directory_packages(
     app: &Path,
-    fields_module: Option<&str>,
+    fields_modules: &BTreeMap<String, String>,
     app_argument: &str,
 ) -> (Result<ServerBundle, BuildError>, Vec<PathBuf>) {
     let dirs = match crate::schema_bundle::package_dirs(app) {
@@ -1097,8 +1097,16 @@ pub(crate) async fn build_directory_packages(
     };
     let held: Vec<(String, PathBuf, ServerEntry)> =
         dirs.into_iter().filter_map(|(name, dir)| server_entry(&dir, None).map(|entry| (name, dir, entry))).collect();
-    let inputs: Vec<ServerPackageInput<'_>> =
-        held.iter().map(|(name, dir, entry)| ServerPackageInput { name, dir, entry: entry.file(), version: "", fields_module }).collect();
+    let inputs: Vec<ServerPackageInput<'_>> = held
+        .iter()
+        .map(|(name, dir, entry)| ServerPackageInput {
+            name,
+            dir,
+            entry: entry.file(),
+            version: "",
+            fields_module: fields_modules.get(name).map(String::as_str),
+        })
+        .collect();
     build_server_bundle_with_files(app, &inputs, app_argument).await
 }
 

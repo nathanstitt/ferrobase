@@ -189,12 +189,13 @@ pub struct BuildOptions {
     pub env: BuildEnv,
     /// Stops the build before it changes the output (see [`Cancel`]). The default token is never cancelled.
     pub cancel: Cancel,
-    /// The text that `server/ferrobase-fields.ts` of each package must have when its server code imports it (see
-    /// [`crate::ServerPackageInput`]); `None`: no check.
-    pub server_fields_module: Option<String>,
+    /// The text that `server/ferrobase-fields.ts` of each package must have when its server code imports it, by package
+    /// name (see [`crate::ServerPackageInput`]): the text differs by package, as the schemas that a package can address
+    /// differ. A package with no entry is not checked.
+    pub server_fields_modules: BTreeMap<String, String>,
     /// The `--app` text of the command as the user gave it, for the message of `server_fields_stale`.
     pub app_argument: String,
-    /// The server build of the app when the caller built it already (with the same `server_fields_module` and
+    /// The server build of the app when the caller built it already (with the same `server_fields_modules` and
     /// `app_argument`): the build writes it as it is and does not build it again. `None`: the build builds the packages
     /// that `packages/` holds as directories.
     pub server_bundle: Option<crate::ServerBundle>,

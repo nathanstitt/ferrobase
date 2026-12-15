@@ -157,7 +157,7 @@ fn classes_of(layout: &Layout, parts: &[&str], change: &FileChange) -> Classes {
     // The mail templates of the app (plan 1e-3, fact B9): a file that changed is in `server_read`; a file that comes or
     // goes is not there yet (or no more), and it changes the templates that the backend loads.
     let mail = top == "mail";
-    let server = (package && parts.len() == 3 && name == "schema.ts")
+    let server = (package && parts.len() == 3 && (name == "schema.ts" || name == "manifest.ts"))
         || server_code
         || migration
         || (mail && comes_or_goes)
@@ -279,6 +279,8 @@ mod tests {
             ("public/logo.png", Update, "public web"),
             ("public/.well-known/x", Update, "public web"),
             ("packages/notes/schema.ts", Update, "server web style"),
+            // The manifest names the server entry and the peers: a change of it is a new base set for the backend.
+            ("packages/notes/manifest.ts", Update, "server web style"),
             ("server/index.ts", Update, "server"),
             ("server/helpers/x.ts", Create, "server"),
             ("server/ferrobase-fields.ts", Update, "server"),
@@ -291,6 +293,9 @@ mod tests {
             ("packages/notes/server.ts", Update, "web style"),
             ("packages/notes/migrations/0002_x.sql", Create, "server"),
             ("/w/linked/notes/schema.ts", Update, "server web style"),
+            // A package that is a link to a directory outside the app: its server code and its manifest are the app's.
+            ("/w/linked/notes/server/index.ts", Update, "server"),
+            ("/w/linked/notes/manifest.ts", Update, "server web style"),
             ("lib/rules.ts", Update, "server web style"),
             ("lib/part.css", Update, "web style"),
             ("lib/x.ts", Update, "web style"),

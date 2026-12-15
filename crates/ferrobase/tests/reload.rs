@@ -181,6 +181,34 @@ async fn a_changed_schema_is_refused_with_schema_changed() {
     );
 }
 
+/// T4 (plan 4a-2, ruling 16): a package directory that comes after the start changes the base set, and a reload does not
+/// load a new base set (4c does): the reload is refused with `base_set_changed`, and the old build serves. The new
+/// package has no schema, so the schema version is the same and only the base set differs.
+#[tokio::test]
+async fn a_new_package_directory_is_refused_with_base_set_changed() {
+    let app = example_copy();
+    let data = tempfile::tempdir().unwrap();
+    let (server, lines, _) = serve(app.path(), data.path(), &[]);
+    common::manifest::write_manifest(app.path(), "crm", &[]);
+    set_server_code(app.path(), &rejecting("new_package"));
+    sighup(&server);
+    let event = next_event(&lines, &["reloaded", "reload_failed", "schema_changed", "base_set_changed"]);
+    assert_eq!(event["fields"]["event"], "base_set_changed", "{event}");
+    assert_eq!(event["level"], "ERROR", "{event}");
+    assert_eq!(
+        rejected_reason(&write_note(&server, data.path(), "n1", " ").await),
+        Some("title_required"),
+        "the code of the refused build serves"
+    );
+
+    // The twin: with the directory gone, the same code reloads.
+    std::fs::remove_dir_all(app.path().join("packages/crm")).unwrap();
+    sighup(&server);
+    let event = next_event(&lines, &["reloaded", "reload_failed", "schema_changed", "base_set_changed"]);
+    assert_eq!(event["fields"]["event"], "reloaded", "{event}");
+    assert_eq!(rejected_reason(&write_note(&server, data.path(), "n2", "a note").await), Some("new_package"));
+}
+
 /// S5 (Review Focus 1; plan 2, E6): two signals in a row run two reloads, one after the other, and the last build
 /// serves. The second signal goes after the first request is seen (`reload_requested`), so that the two signals are
 /// two requests and not one signal of the system.

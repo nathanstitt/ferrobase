@@ -104,7 +104,7 @@ impl Reloader {
     }
 
     /// Runs one reload: build or read, verify, compare the schema version, load, replace. Logs `reloaded` (info),
-    /// `reload_failed` (error) or `schema_changed` (error), each with `started_seq` and `ended_seq`.
+    /// `reload_failed` (error), `schema_changed` (error) or `base_set_changed` (error), each with `started_seq` and `ended_seq`.
     pub(crate) async fn reload(&self) -> ReloadOutcome {
         let started_seq = self.seq.fetch_add(1, Ordering::SeqCst);
         let result = match self.source.next().await {
@@ -141,6 +141,10 @@ impl Reloader {
             Err(Refusal { code: "schema_changed", detail }) => {
                 tracing::error!(event = "schema_changed", code = "schema_changed", detail = %detail, started_seq, ended_seq, "schema_changed: the reload is refused; the running build serves");
                 ReloadOutcome::Refused { code: "schema_changed" }
+            }
+            Err(Refusal { code: "base_set_changed", detail }) => {
+                tracing::error!(event = "base_set_changed", code = "base_set_changed", detail = %detail, started_seq, ended_seq, "base_set_changed: the reload is refused; the running build serves");
+                ReloadOutcome::Refused { code: "base_set_changed" }
             }
             Err(Refusal { code, detail }) => {
                 tracing::error!(event = "reload_failed", code, detail = %detail, started_seq, ended_seq, "reload_failed: the running build serves");
@@ -213,6 +217,9 @@ pub(crate) struct ServeSource {
     pub(crate) source_maps: bool,
     /// The migration ledger at the start: no migration runs after it.
     pub(crate) ledger: Vec<(String, String, String)>,
+    /// The name and the version of each package of the base set at the start ([`base_set_of`]): a reload does not load
+    /// another base set (4c makes that an operation).
+    pub(crate) base_set: Vec<(String, String)>,
     /// The number of the last reload build.
     pub(crate) builds: AtomicU64,
     /// The start-time settings of auth (1c): the manager roles of the core rules, and the policy of the HTML answers of
@@ -220,9 +227,22 @@ pub(crate) struct ServeSource {
     pub(crate) auth: ferrobase_auth::settings::AuthSettings,
 }
 
+/// The name and the version of each package of the base set of `app`, in the order of the base set.
+pub(crate) fn base_set_of(app: &App) -> Vec<(String, String)> {
+    app.packages.iter().map(|package| (package.name.to_string(), package.manifest.version.clone())).collect()
+}
+
 impl ServeSource {
     async fn candidate(&self) -> Result<Candidate, Refusal> {
         let app = App::load(&self.app_dir, &self.auth.manager_roles).await.map_err(|error| Refusal::new("app", &error))?;
+        let base_set = base_set_of(&app);
+        if base_set != self.base_set {
+            let detail = format!(
+                "the base set of the build is {base_set:?}, and the running server has {:?}: a change of the packages or of their versions needs a start",
+                self.base_set
+            );
+            return Err(Refusal { code: "base_set_changed", detail });
+        }
         let schema_version = crate::schema_version::schema_version(&app.compiled, &self.ledger);
         let (loaded, dir) = match &self.prebuilt {
             Some(dir) => (crate::load_build(dir, &self.auth, &app).await.map_err(|error| Refusal::new("verify", &error))?, None),
@@ -233,10 +253,10 @@ impl ServeSource {
                 let number = self.builds.fetch_add(1, Ordering::SeqCst) + 1;
                 let out = self.data.join("build").join("reloads").join(number.to_string());
                 let maps = if self.source_maps { ferrobase_build::SourceMaps::Served } else { ferrobase_build::SourceMaps::None };
-                let fields = crate::types_command::generated_types(&app).map_err(|error| Refusal::new("app", &error))?.fields;
+                let fields_modules = crate::types_command::fields_modules(&app).map_err(|error| Refusal::new("app", &error))?;
                 // The cache of the start: the reload build reads and writes it, as the build of the start does.
                 let cache = self.data.join("cache");
-                if let Err(error) = crate::build_web(&app, Some(fields), &out, false, maps, cache).await {
+                if let Err(error) = crate::build_web(&app, fields_modules, &out, false, maps, cache).await {
                     remove_dir(Some(&out));
                     return Err(Refusal::new("build", &error));
                 }

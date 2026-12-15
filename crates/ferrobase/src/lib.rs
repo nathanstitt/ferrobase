@@ -586,8 +586,8 @@ impl std::fmt::Debug for TestSeams {
 }
 
 /// The web build of `serve` of the app in `app` (the web app and the server code of each package, into `out`), with the
-/// React Compiler cache in `cache`. `server_fields_module` is the text that `server/ferrobase-fields.ts` of a package must
-/// have when its server code imports it (`None`: no check). The server code is built here, in the order of the base set,
+/// React Compiler cache in `cache`. `server_fields_modules` is the text that `server/ferrobase-fields.ts` of each package
+/// must have when its server code imports it, by package (no text: no check). The server code is built here, in the order of the base set,
 /// so that a prebuilt build and a build of `serve` load the same packages in the same order. Each warning of the build is
 /// one log line at `warn` and does not stop anything;
 /// React Compiler gives at most one warning `react_compiler_restart` for a build, whose text tells the operator to
@@ -597,14 +597,14 @@ impl std::fmt::Debug for TestSeams {
 /// `info`.
 async fn build_web(
     app: &App,
-    server_fields_module: Option<String>,
+    server_fields_modules: std::collections::BTreeMap<String, String>,
     out: &Path,
     minify: bool,
     source_maps: SourceMaps,
     cache: PathBuf,
 ) -> anyhow::Result<()> {
     let app_argument = app.dir.to_string_lossy().into_owned();
-    let (server, _) = backend::build_server_bundle(app, server_fields_module.as_deref(), &app_argument).await;
+    let (server, _) = backend::build_server_bundle(app, &server_fields_modules, &app_argument).await;
     let server_entries = backend::server_entries_of(app);
     let app = &app.dir;
     let server = server.with_context(|| format!("the web build of {} failed", app.display()))?;
@@ -613,7 +613,7 @@ async fn build_web(
         minify,
         source_maps,
         env: ferrobase_build::process_environment(),
-        server_fields_module,
+        server_fields_modules,
         app_argument,
         cache: Some(cache),
         server_bundle: Some(server),
@@ -1445,6 +1445,7 @@ async fn start(
     }
     // The manager roles go into the core rules, so the schema version changes with them (1c spec 5.1).
     let app = App::load(app_dir, &auth_inputs.settings.manager_roles).await?;
+    let base_set = reload::base_set_of(&app);
     // A directory that does not verify stops the start before anything is built: no fallback to a build. It loads after
     // the app: the bundle of the build must have the packages of the app (plan 4a-2, ruling 14).
     let prebuilt_build = match prebuilt {
@@ -1463,8 +1464,8 @@ async fn start(
             // the web build reads and writes `cache`: the database is in `db`.
             let build = data.join("build");
             let maps = if source_maps { SourceMaps::Served } else { SourceMaps::None };
-            let fields = types_command::generated_types(&app)?.fields;
-            let built = build_web(&app, Some(fields), &build, false, maps, data.join("cache")).await;
+            let fields_modules = types_command::fields_modules(&app)?;
+            let built = build_web(&app, fields_modules, &build, false, maps, data.join("cache")).await;
             if let Some(types_command::ServeTypes::NotWritten(error)) = &types {
                 let command = types_command::types_command_line(&app.dir);
                 if let Err(build_error) = built {
@@ -1586,6 +1587,7 @@ async fn start(
         prebuilt: prebuilt.map(Path::to_path_buf),
         source_maps,
         ledger,
+        base_set,
         builds: std::sync::atomic::AtomicU64::new(0),
         auth: reload_settings,
     });
@@ -1800,9 +1802,16 @@ mod tests {
         let log = crate::test_log::Capture::start();
         let _bounds = ferrobase_build::compiler_bounds::zero_bounds();
         let loaded = crate::app::App::load(app.path(), &[]).await.unwrap();
-        super::build_web(&loaded, None, &data.path().join("build"), false, super::SourceMaps::None, data.path().join("cache"))
-            .await
-            .unwrap();
+        super::build_web(
+            &loaded,
+            Default::default(),
+            &data.path().join("build"),
+            false,
+            super::SourceMaps::None,
+            data.path().join("cache"),
+        )
+        .await
+        .unwrap();
         let text = log.text();
         let warnings: Vec<&str> = text.lines().filter(|l| l.contains(" WARN ")).collect();
         assert_eq!(warnings.len(), 1, "{text}");

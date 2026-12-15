@@ -462,23 +462,23 @@ async fn steps(args: BuildArgs, step: Step, cancel: Cancel, watch: CompileWatch)
     // The build writes nothing in the app: it checks the generated files of `ferrobase types` (spec 6.9). A stale
     // declaration file is a warning (only `tsc` reads it); a stale field module that server code imports is an error
     // of the server module build (it is code of the bundle).
-    let generated = crate::types_command::generated_types(&app).map_err(|e| failure_of(&e, "app_invalid"))?;
+    let fields_modules = crate::types_command::fields_modules(&app).map_err(|e| failure_of(&e, "app_invalid"))?;
     set_step(&step, "loading the server code");
     tracing::info!("loading the server code");
-    let server_bundle = check_server_code(&app, &generated.fields, &args.app).await?;
+    let server_bundle = check_server_code(&app, &fields_modules, &args.app).await?;
     // The same load as `serve`: a bad mail template fails the build before the output is written, and the output (which
     // holds no template) does not change (plan 1e-3, ruling 5).
     crate::backend::load_templates(&app).map_err(|e| failure_of(&e, "mail_template_invalid"))?;
     set_step(&step, "building the web app");
     tracing::info!("building the web app");
-    let stale_types = crate::types_command::stale_declaration_warnings(&app, &generated.env, &args.app);
+    let stale_types = crate::types_command::stale_declaration_warnings(&app, &args.app).map_err(|e| failure_of(&e, "app_invalid"))?;
     watch.set_server_entries(crate::backend::server_entries_of(&app));
     let options = BuildOptions {
         minify: args.minify,
         source_maps: args.source_maps.clone().map_or(SourceMaps::None, SourceMaps::Directory),
         env: ferrobase_build::process_environment(),
         cancel,
-        server_fields_module: Some(generated.fields),
+        server_fields_modules: fields_modules,
         app_argument: args.app.to_string_lossy().into_owned(),
         // The one build of the server code: the output gets the modules that the check loaded.
         server_bundle: Some(server_bundle),
@@ -503,9 +503,13 @@ pub(crate) fn react_compiler_option(on: bool) -> ferrobase_build::ReactCompiler 
 /// has two tables to compare. The pool is dropped after the check. This is the one build of the server code: the web
 /// build writes the modules that this returns. A package that does not build stops the build here with its errors (the
 /// errors of the web bundle then come at the next build).
-async fn check_server_code(app: &App, fields: &str, app_argument: &std::path::Path) -> Result<ferrobase_build::ServerBundle, BuildFailure> {
+async fn check_server_code(
+    app: &App,
+    fields_modules: &std::collections::BTreeMap<String, String>,
+    app_argument: &std::path::Path,
+) -> Result<ferrobase_build::ServerBundle, BuildFailure> {
     let app_argument = app_argument.to_string_lossy();
-    let server = crate::backend::build_server_bundle(app, Some(fields), &app_argument)
+    let server = crate::backend::build_server_bundle(app, fields_modules, &app_argument)
         .await
         .0
         .map_err(|error| BuildFailure { errors: error.diagnostics(), ..BuildFailure::default() })?;
