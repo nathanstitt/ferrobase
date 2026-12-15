@@ -320,12 +320,22 @@ impl Registrations {
         let Some(name) = registration.registry.clone() else {
             return Err(refuse("registries.provide: the registration is not complete".to_string(), &registration.position));
         };
-        let one = catalogue.find(&name).is_some_and(|decl| decl.cardinality == Cardinality::One);
+        let decl = catalogue.find(&name);
+        let one = decl.is_some_and(|decl| decl.cardinality == Cardinality::One);
+        let most = decl.map_or(0, |decl| usize::from(decl.max_entries));
         let entries = self.registries.entry(name.clone()).or_default();
         if one && !entries.is_empty() {
             return Err(registry_refusal(
                 RegistryRefusal::Conflict,
                 format!("registries.provide: the registry `{name}` takes one entry, and the bundle gives a second one"),
+                &registration.position,
+            ));
+        }
+        // The entries of a function registry are called one after the other, so their count bounds the time of one call.
+        if entries.len() >= most {
+            return Err(registry_refusal(
+                RegistryRefusal::Conflict,
+                format!("registries.provide: the registry `{name}` takes at most {most} entries, and the bundle gives more"),
                 &registration.position,
             ));
         }

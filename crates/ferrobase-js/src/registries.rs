@@ -14,7 +14,6 @@ use serde_json::{Value, json};
 use tracing::Instrument;
 
 use crate::after::{detail, stack_of};
-use crate::error::escape_control;
 use crate::shared::PlaceWait;
 use crate::trace::{Outcome, PACKAGE, record_end};
 use crate::{CallError, Class, Place, Pool, TopCall, TopTarget};
@@ -24,6 +23,12 @@ pub const MAX_REGISTRY_NAME_BYTES: usize = 64;
 
 /// The largest time limit of a function registry: the call limit of part 3a.
 pub const MAX_REGISTRY_LIMIT: Duration = Duration::from_secs(10);
+
+/// The largest `max_entries` of a function registry.
+pub const MAX_FUNCTION_ENTRIES: u16 = 64;
+
+/// The largest `max_entries` of a data registry.
+pub const MAX_DATA_ENTRIES: u16 = 1024;
 
 /// The longest JSON text of a data value: the limit of a job payload.
 pub const MAX_REGISTRY_VALUE_BYTES: usize = ferrobase_data::MAX_JOB_PAYLOAD;
@@ -82,6 +87,10 @@ pub struct RegistryDecl {
     pub check: ValueCheck,
     /// The time limit of one call of a function entry, at most [`MAX_REGISTRY_LIMIT`]; zero for a data registry.
     pub limit: Duration,
+    /// The most entries that one bundle gives to the registry (a bundle with more is refused: `registry_conflict`). A
+    /// function registry has 1 to [`MAX_FUNCTION_ENTRIES`], a data registry 1 to [`MAX_DATA_ENTRIES`]: one `call_registry`
+    /// runs the entries one after the other, so the count bounds the time that it holds its generation.
+    pub max_entries: u16,
     /// What a failed entry means to the consumer, for the docs.
     pub failure: &'static str,
 }
@@ -98,6 +107,9 @@ pub enum CatalogueError {
     /// A function registry has a limit of zero or above 10 s, or a data registry has a limit.
     #[error("the registry `{0}` has a limit out of its range: a function registry has 1 ns to 10 s, a data registry zero")]
     Limit(String),
+    /// A function registry has `max_entries` of 0 or above 64, or a data registry has 0 or above 1,024.
+    #[error("the registry `{0}` has max_entries out of its range: a function registry has 1 to 64, a data registry 1 to 1024")]
+    Entries(String),
 }
 
 /// The registries that a pool knows: the declarations that the embedder gives (`PoolSettings::registries`).
@@ -123,7 +135,8 @@ impl Catalogue {
     ///
     /// # Errors
     ///
-    /// The first declaration with a name that is not valid, a name that an earlier one has, or a limit out of its range.
+    /// The first declaration with a name that is not valid, a name that an earlier one has, or a limit or a `max_entries`
+    /// out of its range.
     pub fn new(decls: &[RegistryDecl]) -> Result<Catalogue, CatalogueError> {
         for (at, decl) in decls.iter().enumerate() {
             if !registry_name_ok(decl.name) {
@@ -138,6 +151,13 @@ impl Catalogue {
             };
             if !limit_ok {
                 return Err(CatalogueError::Limit(decl.name.to_string()));
+            }
+            let most = match decl.form {
+                RegistryForm::Data => MAX_DATA_ENTRIES,
+                RegistryForm::Function => MAX_FUNCTION_ENTRIES,
+            };
+            if !(1..=most).contains(&decl.max_entries) {
+                return Err(CatalogueError::Entries(decl.name.to_string()));
             }
         }
         Ok(Catalogue { decls: Arc::from(decls.to_vec()) })
@@ -300,14 +320,19 @@ impl Pool {
 
     /// Runs one function entry, reads its result and writes the log line of an entry that did not answer.
     async fn call_entry(self: &Arc<Self>, call: EntryCall<'_>) -> EntryOutcome {
-        let place = match self.registry_place(call.generation).await {
+        // The span starts before the wait for a place, so its `duration_us` holds the wait, and an entry that found no
+        // place has a span too. The build id is known when the place is.
+        let span = registry_span(call.decl.name, call.entry, call.caller);
+        let started = std::time::Instant::now();
+        let place = match self.registry_place(call.generation).instrument(span.clone()).await {
             Ok(place) => place,
             Err(outcome) => {
-                report(call.decl.name, call.entry, &outcome);
+                record_end(&span, started, span_outcome(&outcome));
+                span.in_scope(|| report(call.decl.name, call.entry, &outcome));
                 return outcome;
             }
         };
-        let span = registry_span(call.decl.name, call.entry, call.caller, place.build_id());
+        span.record("build_id", place.build_id());
         let input = json!({
             "input": call.input,
             "registry": call.decl.name,
@@ -322,7 +347,6 @@ impl Pool {
             job: None,
             route: None,
         };
-        let started = std::time::Instant::now();
         let result = place.run(top).instrument(span.clone()).await;
         let outcome = match result {
             Ok(text) => match read_result(&text, call.decl) {
@@ -350,13 +374,15 @@ fn span_outcome(outcome: &EntryOutcome) -> Outcome {
     match outcome {
         EntryOutcome::Failed(error) => Outcome { outcome: error.outcome(), reason: error.reason() },
         EntryOutcome::Invalid(_) => Outcome { outcome: "invalid", reason: Some("registry_result_invalid") },
-        EntryOutcome::Answered(_) | EntryOutcome::Busy | EntryOutcome::Unavailable => Outcome::OK,
+        EntryOutcome::Busy => Outcome { outcome: "busy", reason: Some("server_busy") },
+        EntryOutcome::Unavailable => Outcome { outcome: "unavailable", reason: Some("registry_unavailable") },
+        EntryOutcome::Answered(_) => Outcome::OK,
     }
 }
 
 /// The span of one entry (ruling 12): `debug`, as the span of an `after` run; `entry` is the place of the entry among the
 /// entries of its registry.
-fn registry_span(registry: &str, entry: usize, caller: Option<&User>, build_id: &str) -> tracing::Span {
+fn registry_span(registry: &str, entry: usize, caller: Option<&User>) -> tracing::Span {
     tracing::debug_span!(
         "ferrobase.registry",
         package = PACKAGE,
@@ -365,7 +391,7 @@ fn registry_span(registry: &str, entry: usize, caller: Option<&User>, build_id: 
         entry,
         request_id = "",
         user.id = caller.map(|user| user.id.as_str()),
-        build_id,
+        build_id = tracing::field::Empty,
         duration_us = tracing::field::Empty,
         outcome = tracing::field::Empty,
         reason = tracing::field::Empty,
@@ -374,9 +400,9 @@ fn registry_span(registry: &str, entry: usize, caller: Option<&User>, build_id: 
 
 /// The log line of an entry that did not answer: `registry_entry_failed` (error, with the mapped stack),
 /// `registry_result_invalid` (warn, with the path), `registry_busy` or `registry_unavailable` (warn). A line holds no
-/// value of an entry and no result; the path and the reason of a fault are escaped and cut, as they can hold text of
-/// server code. `detail` and `stack` are the texts of a failure, as in `after_hook_failed`: the text formatter of the log
-/// escapes each field.
+/// value of an entry and no result. The path and the reason of a fault can hold text of server code, so they are cut (at
+/// a border of a character); `detail` and `stack` are the texts of a failure, as in `after_hook_failed`. No field is
+/// escaped here: the text formatter of the log escapes each field one time.
 fn report(registry: &str, entry: usize, outcome: &EntryOutcome) {
     match outcome {
         EntryOutcome::Answered(_) => {}
@@ -391,8 +417,8 @@ fn report(registry: &str, entry: usize, outcome: &EntryOutcome) {
         EntryOutcome::Invalid(fault) => tracing::warn!(
             registry,
             entry,
-            path = %escape_control(&fault.path, MAX_FAULT_TEXT_BYTES),
-            why = %escape_control(&fault.why, MAX_FAULT_TEXT_BYTES),
+            path = cut(&fault.path),
+            why = cut(&fault.why),
             "registry_result_invalid: an entry of a registry gave a result that its registry does not accept; the consumer drops it"
         ),
         EntryOutcome::Failed(error) => tracing::error!(
@@ -410,10 +436,28 @@ fn report(registry: &str, entry: usize, outcome: &EntryOutcome) {
 /// The longest path or reason of a fault in a log line, in bytes.
 const MAX_FAULT_TEXT_BYTES: usize = 512;
 
+/// `text` cut to `MAX_FAULT_TEXT_BYTES` at a border of a character.
+fn cut(text: &str) -> &str {
+    let mut end = text.len().min(MAX_FAULT_TEXT_BYTES);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
 #[cfg(test)]
 mod tests {
     use super::{EntryOutcome, placed};
+    use crate::CallError;
+    use crate::after::detail;
     use crate::shared::PlaceWait;
+
+    /// A registry call that fails closed names the registry and the entry, not a job.
+    #[test]
+    fn the_text_of_a_failed_closed_registry_call_names_the_registry() {
+        let error = CallError::UnknownRegistryEntry { registry: "test.greeters".to_string(), index: 7 };
+        assert_eq!(detail(&error), "the table of the generation has no function entry 7 of the registry test.greeters");
+    }
 
     /// The end of the pool and the loss of the threads of a generation are not a busy server: only a wait that timed out
     /// is `server_busy`.
@@ -478,6 +522,7 @@ pub mod test_registries {
         cardinality: Cardinality::Many,
         check: greeting,
         limit: Duration::from_secs(10),
+        max_entries: 8,
         failure: "the consumer of a test leaves out the greeting of a failed entry",
     };
 
@@ -488,6 +533,7 @@ pub mod test_registries {
         cardinality: Cardinality::Many,
         check: labels,
         limit: Duration::ZERO,
+        max_entries: 4,
         failure: "a data entry is never called",
     };
 
@@ -498,6 +544,7 @@ pub mod test_registries {
         cardinality: Cardinality::One,
         check: theme,
         limit: Duration::ZERO,
+        max_entries: 1,
         failure: "a data entry is never called",
     };
 

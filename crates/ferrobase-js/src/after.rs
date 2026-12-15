@@ -491,7 +491,8 @@ fn report(run: &AfterRun, result: &Result<String, CallError>) {
         | CallError::OutOfMemory
         | CallError::NeverEnds
         | CallError::LoadFailed(_)
-        | CallError::UnknownJob(_) => {
+        | CallError::UnknownJob(_)
+        | CallError::UnknownRegistryEntry { .. } => {
             tracing::error!(
                 collection = %run.collection,
                 operation = run.operation.as_str(),
@@ -514,6 +515,9 @@ pub(crate) fn detail(error: &CallError) -> String {
         CallError::NeverEnds => "the call awaits a promise that nothing resolves".to_string(),
         CallError::LoadFailed(reason) => format!("the load of the runtime failed: {reason}"),
         CallError::UnknownJob(name) => format!("no job is defined with the name {name}"),
+        CallError::UnknownRegistryEntry { registry, index } => {
+            format!("the table of the generation has no function entry {index} of the registry {registry}")
+        }
         CallError::Timeout(_) | CallError::OutOfMemory | CallError::Recreated(_) | CallError::Abandoned => String::new(),
     }
 }

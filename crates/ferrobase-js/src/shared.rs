@@ -140,6 +140,14 @@ pub enum CallError {
     /// The generation of the place defines no job with the name of the call (a job that moved to a new generation
     /// whose bundle dropped it); the text is the name.
     UnknownJob(String),
+    /// The generation of the place has no function entry at the index of a registry call: the call fails closed and
+    /// never runs another function.
+    UnknownRegistryEntry {
+        /// The name of the registry.
+        registry: String,
+        /// The index of the registration.
+        index: usize,
+    },
 }
 
 impl CallError {
@@ -147,7 +155,11 @@ impl CallError {
     #[must_use]
     pub fn outcome(&self) -> &'static str {
         match self {
-            CallError::Thrown { .. } | CallError::NeverEnds | CallError::LoadFailed(_) | CallError::UnknownJob(_) => "error",
+            CallError::Thrown { .. }
+            | CallError::NeverEnds
+            | CallError::LoadFailed(_)
+            | CallError::UnknownJob(_)
+            | CallError::UnknownRegistryEntry { .. } => "error",
             CallError::Timeout(_) => "timeout",
             CallError::OutOfMemory => "out_of_memory",
             CallError::Recreated(_) => "recreated",
@@ -163,6 +175,7 @@ impl CallError {
             CallError::Timeout(TimeoutOf::Turn) => Some("turn"),
             CallError::Timeout(TimeoutOf::Load) => Some("load"),
             CallError::Recreated(reason) => Some(reason),
+            CallError::UnknownRegistryEntry { .. } => Some("unknown_registry_entry"),
             CallError::Thrown { .. }
             | CallError::OutOfMemory
             | CallError::NeverEnds
@@ -1273,7 +1286,7 @@ impl Place {
                     .get(name)
                     .is_some_and(|entries| entries.iter().any(|entry| entry.index == *index && entry.value.is_none()));
                 if !function {
-                    return Attempt::Ended(Err(CallError::UnknownJob(format!("registry {name} entry {index}"))));
+                    return Attempt::Ended(Err(CallError::UnknownRegistryEntry { registry: name.clone(), index: *index }));
                 }
                 CallTarget::Registry { index: *index }
             }

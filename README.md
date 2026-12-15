@@ -3030,7 +3030,7 @@ The load refuses a bundle with one of these codes:
 | Code | Cause |
 |---|---|
 | `unknown_registry` | The server declares no registry of the name |
-| `registry_conflict` | A second entry for a registry that takes one entry |
+| `registry_conflict` | A second entry for a registry that takes one entry, or more entries than the registry takes (its `max_entries`) |
 | `registry_value` | A data value that is not JSON or that the registry does not accept, or a function for a data registry (and the reverse) |
 
 A function entry that fails does not stop the other entries of its registry. The log gets `registry_entry_failed` (error, with the stack), `registry_result_invalid` (warn, with the path of the fault), `registry_busy` (warn: no place on the shared threads in 5 s) or `registry_unavailable` (warn: the pool ended, or its generation has no thread). Registry calls hold at most a quarter of the places of the shared threads, and route calls and registry calls together hold at most half of them, so `after` runs keep the other half. The span of a call is `ferrobase.registry`.

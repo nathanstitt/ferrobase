@@ -104,7 +104,7 @@ So part 3c builds the mechanism only, and proves it with a registry of the tests
 
 ### 6.2 The catalogue
 
-- A part of the core declares a registry in Rust with a `RegistryDecl`: its `name`, its `form` (`Data` or `Function`), its `cardinality` (`Many`, or `One` for each package), a check of the value (for `Data`) or of the result (for `Function`), and for `Function` a time limit (at most the call limit of 3a, 10 s).
+- A part of the core declares a registry in Rust with a `RegistryDecl`: its `name`, its `form` (`Data` or `Function`), its `cardinality` (`Many`, or `One` for each package), a check of the value (for `Data`) or of the result (for `Function`), for `Function` a time limit (at most the call limit of 3a, 10 s), and `max_entries` (1 to 64 for `Function`, 1 to 1,024 for `Data`): the most entries that one bundle gives it.
 - The catalogue is a static list in the binary (`ferrobase_js::registries::Catalogue`). Part 3c has no entry in the product build. The feature `test-support` adds the registry `test.greeters` (a `Function` registry) and `test.labels` (a `Data` registry).
 - A registry name is `[a-z][a-z0-9]*(\.[a-z][a-z0-9]*)*`, at most 64 bytes. The core names it by what it is, never by a package.
 
@@ -162,7 +162,7 @@ declare module 'ferrobase:server' {
 ```ts
 declare module 'ferrobase:server' {
     /** The next frame of a connection. */
-    export type NextFrame =
+        export type NextFrame =
         | 'line'                                                   // up to LF; a CR before the LF is removed too
         | { readonly bytes: number }                               // exactly this count of bytes
         | { readonly until: string }                               // the lines up to a line equal to this text
@@ -428,7 +428,7 @@ The options of a definition (section 7) are checked at load: `maxLine` 1 to 64 K
 | Code | Where | Meaning |
 |---|---|---|
 | `unknown_registry` | load | `registries.provide` with a name that the catalogue does not have |
-| `registry_conflict` | load | A second entry for a registry of cardinality `One` |
+| `registry_conflict` | load | A second entry for a registry of cardinality `One`, or more entries than the `max_entries` of the registry |
 | `registry_value` | load | A data entry failed the check of its registry |
 | `registry_result_invalid` | log (`warn`) | A function entry gave a result of the wrong shape |
 | `registry_entry_failed` | log (`error`) | A function entry threw, ran too long or ran out of memory |
@@ -555,10 +555,10 @@ Date: 2026-12-14. Plan: `docs/plans/2026-12-14-js-3c1-registries.md`; facts: `do
 9. **Departure: `registryCopy` replaces the deep copy of 3b** (plan 9) in sections 6.3 and 6.4. It copies into objects and arrays with no prototype and reads own data properties only: an accessor, a hole of an array, a class instance and a lone surrogate are faults, each with its path (`$`, `$.a`, `$[2]`).
 10. **Departure: a wrong result is `Invalid`, not `Failed`** (plan 10). The module makes the wrapper of the result (`{value}` or `{fault}`), copied with own data properties only; Rust reads it again, refuses more than 1 MiB, and checks it with the declaration. `undefined` is `null`. Each fault is `EntryOutcome::Invalid` with the `warn` line `registry_result_invalid`.
 11. **Departure: the primitives are module exports, not members of `ctx`** (plan 11). The context is `{ registry, entry, user, db, as }`, frozen; `log`, `kv`, `jobs.enqueue`, `fetch` and the timers are the module exports.
-12. **Departure: the log lines and the span** (plan 12). The new line is `registry_busy` (warn); the span is `ferrobase.registry` at `debug`, with `entry` the place of the entry in its registry. Task 4 adds `EntryOutcome::Unavailable`, the code `registry_unavailable` and its `warn` line, for an entry whose place wait ended because the pool is closed or its generation has no thread; only a wait that timed out is `Busy`. Section 10 lists both.
+12. **Departure: the log lines and the span** (plan 12). The new line is `registry_busy` (warn); the span is `ferrobase.registry` at `debug`, with `entry` the place of the entry in its registry. Task 4 adds `EntryOutcome::Unavailable`, the code `registry_unavailable` and its `warn` line, for an entry whose place wait ended because the pool is closed or its generation has no thread; only a wait that timed out is `Busy`. Section 10 lists both. The span starts before the wait for a place, so its `duration_us` holds the wait, and an entry with no place has a span too: `outcome` `busy` (reason `server_busy`) or `unavailable` (reason `registry_unavailable`). A result that the declaration refuses ends its span with `outcome` `invalid` (reason `registry_result_invalid`). The `path` and `why` fields of `registry_result_invalid` are cut at 512 bytes and not escaped by the module: the text formatter of the log escapes each field one time. A registry call whose place has no such function entry in its table fails closed with `CallError::UnknownRegistryEntry` (reason `unknown_registry_entry`), not `UnknownJob`.
 13. **A test sets the limit of a registry** with `Pool::set_registry_limit_for_tests` (plan 13); `Catalogue::new` refuses a function registry with a limit of zero or above 10 s, and a data registry with a limit that is not zero.
 14. **Departure: a consumer fault is an error** (plan 14). A registry that the catalogue has not is `unknown_registry`; a data registry that is called, or a function registry that is read, is the new code `registry_form` (`RegistryError`). A registry of the catalogue with no entry gives an empty list.
-15. **Test 7 of section 6.6** uses `crypto.randomUUID()` in the value, not `Math.random()`, so its outcome is not random (plan 15).
+15. **Test 7 of section 6.6** (and the final fix pass: `max_entries`) uses `crypto.randomUUID()` in the value, not `Math.random()`, so its outcome is not random (plan 15).
 16. **Departure: the members of `Registries` come from a package's own declaration file** (plan 16). `server.d.ts` has `Registries` (empty), `RegistryContext`, `RegistryFunction<I, R>` and `registries`; a Rust package adds its members to `Registries` by interface merging. The types of the test registries are not declared.
 
 *Built as:* (item 9) a fault text is cut by UTF-8 bytes to 256, the path is cut and the reason stays whole, and `registryCopy` skips non-enumerable own keys, as JSON does. (item 3 and `Pool`) `PoolSettings::refusal` refuses `registry_calls == 0`, and the session refusal text names function registry entries.

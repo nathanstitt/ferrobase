@@ -383,6 +383,50 @@ fn a_busy_entry_writes_registry_busy() {
     let busy = captured.events_named("registry_busy");
     assert_eq!(busy.len(), 1, "{:?}", captured.events);
     assert_eq!(busy[0].level, tracing::Level::WARN);
+    // The entry that found no place has a span too, which ends busy, with the time of its wait.
+    let spans = captured.spans_named("ferrobase.registry");
+    assert_eq!(spans.len(), 2, "{spans:?}");
+    assert_eq!(spans[0].fields.get("outcome").map(String::as_str), Some("ok"));
+    assert_eq!(spans[1].fields.get("outcome").map(String::as_str), Some("busy"), "{:?}", spans[1]);
+    assert_eq!(spans[1].fields.get("reason").map(String::as_str), Some("server_busy"));
+    assert!(spans[1].fields.contains_key("duration_us"), "{:?}", spans[1]);
+}
+
+/// A call that runs on the same thread when another call is cut by its limit still answers.
+#[test]
+fn a_call_in_flight_survives_the_cut_of_another_call_on_its_thread() {
+    let server = server(
+        "registries.provide('test.greeters', async (input) => {
+    if (input.loop) { for (;;) {} }
+    await __test.wait(input.gate)
+    return { greeting: 'held' }
+})",
+    );
+    server.pool.set_registry_limit_for_tests("test.greeters", Duration::from_secs(3600));
+    let held = server.spawn_greet(json!({ "gate": "e7" }));
+    wait_for(&server.pool, |counts| counts.shared_calls == 1);
+    server.pool.set_registry_limit_for_tests("test.greeters", Duration::ZERO);
+    assert_eq!(server.greet(json!({ "loop": true }), None), [EntryOutcome::Failed(CallError::Timeout(TimeoutOf::Call))]);
+    server.pool.open_for_tests("e7");
+    assert_eq!(server.join(held), [answered("held")]);
+}
+
+/// The path of a fault is a raw text in the log field: the text formatter escapes it one time, so a line feed of a key
+/// is not escaped twice. The twin: a key with no control character stays as it is.
+#[test]
+fn the_path_in_the_log_is_cut_only_and_not_escaped_before_the_formatter() {
+    let server = server(
+        "const accessor = (key) => { const result = {}; Object.defineProperty(result, key, { get() { return 1 }, enumerable: true }); return result }
+registries.provide('test.greeters', () => accessor('a\\nb'))
+registries.provide('test.greeters', () => accessor('plain'))",
+    );
+    let outcomes = server.greet(json!({ "name": "ann" }), None);
+    assert_eq!(outcomes[0], EntryOutcome::Invalid(ValueFault::new("$.a\nb", "is an accessor")));
+    let captured = server.events.captured();
+    let invalid = captured.events_named("registry_result_invalid");
+    assert_eq!(invalid.len(), 2);
+    assert_eq!(invalid[0].field("path"), Some("$.a\nb"));
+    assert_eq!(invalid[1].field("path"), Some("$.plain"));
 }
 
 /// E6 (Review Focus 1; ruling 7): a call keeps the generation of its start; the next call runs the new code.
@@ -447,6 +491,8 @@ fn a_registry_call_whose_target_is_not_a_function_entry_of_the_table_fails_close
     // The index 0 is the job of the prelude, 1 the data entry, 2 the function entry.
     assert_eq!(run(2).unwrap(), "{\"value\":{\"greeting\":\"ok\"}}");
     for index in [0, 1, 99] {
-        assert!(matches!(run(index), Err(CallError::UnknownJob(_))), "index {index}");
+        let error = run(index).unwrap_err();
+        assert_eq!(error, CallError::UnknownRegistryEntry { registry: "test.greeters".to_string(), index }, "index {index}");
+        assert_eq!(error.reason(), Some("unknown_registry_entry"));
     }
 }

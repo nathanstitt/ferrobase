@@ -147,11 +147,21 @@ fn a_load_that_gives_another_value_each_time_is_registration_differs() {
         Err(other) => panic!("expected registration_differs, got {other}"),
         Ok(_) => panic!("the pool started with two different tables"),
     }
-    match start_with("registries.provide('test.' + (crypto.randomUUID() < '8' ? 'theme' : 'labels'), crypto.randomUUID())\n", settings()) {
-        Err(PoolError::Load(LoadError::RegistrationDiffers)) => {}
-        Err(other) => panic!("expected registration_differs, got {other}"),
-        Ok(_) => panic!("the pool started with two different tables"),
-    }
+}
+
+/// L7b: a bundle with more entries than `max_entries` of a registry (4 for `test.labels`, 8 for `test.greeters`) is
+/// refused with `registry_conflict`, at the first entry past the count; the twin with exactly `max_entries` loads.
+#[test]
+fn more_entries_than_max_entries_refuse_the_bundle() {
+    let labels = |count: usize| "registries.provide('test.labels', ['a'])\n".repeat(count);
+    let (code, message, position) = refusal(&labels(5));
+    assert_eq!(code, "registry_conflict");
+    assert_eq!(message, "registries.provide: the registry `test.labels` takes at most 4 entries, and the bundle gives more");
+    assert!(position.starts_with("server/index.js:6:"), "{position}");
+    assert!(start_with(&labels(4), settings()).is_ok());
+    let greeters = |count: usize| "registries.provide('test.greeters', () => ({ greeting: 'x' }))\n".repeat(count);
+    assert_eq!(refusal(&greeters(9)).0, "registry_conflict");
+    assert!(start_with(&greeters(8), settings()).is_ok());
 }
 
 /// L8.

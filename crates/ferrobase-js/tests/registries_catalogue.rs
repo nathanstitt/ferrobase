@@ -13,7 +13,7 @@ fn any(_: &serde_json::Value) -> Result<(), ValueFault> {
 }
 
 fn decl(name: &'static str, form: RegistryForm, limit: Duration) -> RegistryDecl {
-    RegistryDecl { name, form, cardinality: Cardinality::Many, check: any, limit, failure: "a test" }
+    RegistryDecl { name, form, cardinality: Cardinality::Many, check: any, limit, max_entries: 1, failure: "a test" }
 }
 
 /// C1.
@@ -65,6 +65,20 @@ fn a_name_is_declared_one_time_and_each_limit_is_in_its_range() {
         );
     }
     assert!(Catalogue::new(&[decl("a.b", RegistryForm::Function, MAX_REGISTRY_LIMIT)]).is_ok());
+}
+
+/// C3b: `max_entries` is 1 to 64 for a function registry and 1 to 1024 for a data registry.
+#[test]
+fn max_entries_is_in_its_range() {
+    let with = |form, limit, max_entries| RegistryDecl { max_entries, ..decl("a.b", form, limit) };
+    let function = |max| with(RegistryForm::Function, Duration::from_secs(1), max);
+    let data = |max| with(RegistryForm::Data, Duration::ZERO, max);
+    for bad in [function(0), function(65), data(0), data(1025)] {
+        assert_eq!(Catalogue::new(&[bad]).unwrap_err(), CatalogueError::Entries("a.b".to_string()), "{bad:?}");
+    }
+    for good in [function(1), function(64), data(1), data(1024)] {
+        assert!(Catalogue::new(&[good]).is_ok(), "{good:?}");
+    }
 }
 
 /// C4.
