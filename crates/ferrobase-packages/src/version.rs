@@ -157,7 +157,7 @@ impl VersionRange {
         if text.split("||").any(matches_no_version) {
             return Err(VersionError::NoVersion(text.to_owned()));
         }
-        if text != "*" && (text.split("||").any(is_wildcard_only) || satisfies_every_version(&parsed)) {
+        if text != "*" && (text.split("||").any(is_wildcard_only) || satisfies_every_version(&parsed, text)) {
             return Err(VersionError::AnyVersion(text.to_owned()));
         }
         Ok(VersionRange { text: text.to_owned(), parsed })
@@ -177,13 +177,10 @@ impl VersionRange {
     }
 }
 
-/// True when `range` holds the lowest version and the highest version that its parser reads: such a range holds every
-/// version that a package can have.
-fn satisfies_every_version(range: &nodejs_semver::Range) -> bool {
-    // A number that `nodejs_semver` reads (it refuses numbers above 2^53 - 1) and that no real package reaches.
-    const HIGHEST: &str = "999999999999.999999999999.999999999999";
-    let holds = |text: &str| nodejs_semver::Version::parse(text).is_ok_and(|version| range.satisfies(&version));
-    holds("0.0.0") && holds(HIGHEST)
+/// True when `range` (written `text`) holds every version of the sample of `sample_versions`: the lowest and a huge
+/// version, and the versions around each number of the text. The same sample decides `matches_no_version`.
+fn satisfies_every_version(range: &nodejs_semver::Range, text: &str) -> bool {
+    sample_versions(text).iter().filter_map(|sample| nodejs_semver::Version::parse(sample).ok()).all(|version| range.satisfies(&version))
 }
 
 /// True when one `||` alternative matches none of a sample of versions: the lowest and the highest version, and the

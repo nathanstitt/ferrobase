@@ -143,7 +143,7 @@ fn a_range_that_matches_no_version_is_refused_with_that_message() {
         assert!(error.to_string().contains("matches no version"), "{error}");
     }
     // The twins: a bound with a number, and ranges that look close to the refused ones.
-    for text in ["<2", "<0.0.1", ">1 <3", ">=1 <1.0.1", ">0", "^1 || >1 <3", "1.2.3-rc.1", ">=1.0.0-rc.1 <1.0.0"] {
+    for text in ["<2", "<0.0.1", ">1 <3", ">=1 <1.0.1", ">0", "^1 || >1 <3", "<1 || >=2", "1.2.3-rc.1", ">=1.0.0-rc.1 <1.0.0"] {
         range(text);
     }
 }
