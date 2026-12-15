@@ -247,14 +247,16 @@ impl Unit {
         self.state.reset_rejections();
         let result = async {
             // The resolver and the loader come before the first module: QuickJS asks the resolver at each declare.
-            let (resolver, loader) = crate::resolver::for_bundle(bundle);
+            self.state.refusals.clear();
+            let (resolver, loader) = crate::resolver::for_bundle(bundle, self.state.refusals.clone());
             self.runtime.set_loader(resolver, loader).await;
-            let loading = self.start_runtime().await;
-            self.settle(loading?).await?;
+            let (loading, stage) = self.start_runtime().await?;
+            let mut stage = Some(stage);
+            self.settle(loading).await?;
             // The packages load one after the other, in the order of the bundle (dependency order): the jobs of a package
             // run before the next package loads.
             for package in &bundle.packages {
-                let loading = self.start_package(bundle, package).await.map_err(|error| in_package(&package.package, error));
+                let loading = self.start_package(bundle, package, &mut stage).await.map_err(|error| in_package(&package.package, error));
                 // A native call does not stop at the interrupt; it can end after the deadline.
                 if past() {
                     return Err(LoadError::Timeout(limit));
@@ -285,23 +287,34 @@ impl Unit {
         Ok(self.state.raw.take())
     }
 
-    /// Sets the shared natives and evaluates `ferrobase:runtime` (its synchronous part).
-    async fn start_runtime(&self) -> Result<Loading, LoadError> {
+    /// Sets the shared natives and evaluates `ferrobase:runtime` (its synchronous part). Gives the function `stage` of the
+    /// module, read from its namespace: no code of a package can import the module, so only Rust holds it.
+    async fn start_runtime(&self) -> Result<(Loading, Persistent<Function<'static>>), LoadError> {
         self.context
-            .with(|ctx| -> Result<Loading, LoadError> {
+            .with(|ctx| -> Result<(Loading, Persistent<Function<'static>>), LoadError> {
                 set_natives(&ctx, &self.state)?;
-                let (_, module) = Module::declare(ctx.clone(), RUNTIME_MODULE, crate::web::runtime_module())
+                let (declared, promise) = Module::declare(ctx.clone(), RUNTIME_MODULE, crate::web::runtime_module())
                     .and_then(Module::eval)
                     .map_err(|error| LoadError::Glue(describe(&ctx, error)))?;
-                Ok(Loading { what: RUNTIME_MODULE.to_string(), module: Persistent::save(&ctx, module), entry: None })
+                let stage = declared
+                    .get::<_, Function>("stage")
+                    .map_err(|error| LoadError::Glue(format!("ferrobase:runtime has no stage: {}", describe(&ctx, error))))?;
+                let loading = Loading { what: RUNTIME_MODULE.to_string(), module: Persistent::save(&ctx, promise), entry: None };
+                Ok((loading, Persistent::save(&ctx, stage)))
             })
             .await
     }
 
-    /// Sets the natives of `package`, evaluates its instance of `ferrobase:server`, and evaluates its entry module (their
-    /// synchronous parts). The instance takes the natives (`bind` deletes the global), and no other code of the package
-    /// runs before it: the entry module is declared after the instance.
-    async fn start_package(&self, bundle: &Bundle, package: &BundlePackage) -> Result<Loading, LoadError> {
+    /// Stages the natives of `package` in the private slot of `ferrobase:runtime` (its function `stage`, which only Rust
+    /// holds), evaluates its instance of `ferrobase:server`, which takes them once, and evaluates its entry module (their
+    /// synchronous parts). No other code of the package runs before the instance: the entry module is declared after it.
+    /// A failure to stage is a fault of the glue, and its message names the cause.
+    async fn start_package(
+        &self,
+        bundle: &Bundle,
+        package: &BundlePackage,
+        stage: &mut Option<Persistent<Function<'static>>>,
+    ) -> Result<Loading, LoadError> {
         let memory = self.memory;
         let Some(entry) = bundle.modules.iter().find(|module| module.name == package.entry) else {
             return Err(LoadError::Glue(format!("the bundle has no module {}", package.entry)));
@@ -309,17 +322,24 @@ impl Unit {
         let instance = instance_of(&package.package);
         self.context
             .with(|ctx| -> Result<Loading, LoadError> {
-                set_package_natives(&ctx, &self.state, &package.package)?;
+                let Some(saved) = stage.take() else {
+                    return Err(LoadError::Glue("the function stage of ferrobase:runtime is gone".to_string()));
+                };
+                let function = saved.restore(&ctx).map_err(|error| LoadError::Glue(describe(&ctx, error)))?;
+                let staged = set_package_natives(&ctx, &self.state, &package.package)
+                    .and_then(|natives| function.call::<_, ()>((natives,)))
+                    .map_err(|error| {
+                        LoadError::Glue(format!("the natives of {} were not staged: {}", package.package.as_str(), describe(&ctx, error)))
+                    });
+                *stage = Some(Persistent::save(&ctx, function));
+                staged?;
                 let (_, module) = Module::declare(ctx.clone(), instance.as_str(), INSTANCE_MODULE)
                     .and_then(Module::eval)
                     .map_err(|error| LoadError::Glue(describe(&ctx, error)))?;
-                if ctx.globals().contains_key("__ferrobasePackage")? {
-                    return Err(LoadError::Glue(format!("the instance of {} did not take its natives", package.package.as_str())));
-                }
                 let module = Persistent::save(&ctx, module);
                 let (_, entry) = Module::declare(ctx.clone(), entry.name.as_str(), entry.code.as_str())
                     .and_then(Module::eval)
-                    .map_err(|error| load_error(Thrown::with_stack(&ctx, error), memory))?;
+                    .map_err(|error| load_error(Thrown::with_stack(&ctx, error), memory, &self.state.refusals))?;
                 Ok(Loading { what: instance.clone(), module, entry: Some(Persistent::save(&ctx, entry)) })
             })
             .await
@@ -340,7 +360,7 @@ impl Unit {
                 if let Err(job) = idle {
                     let thrown =
                         job.into_value(&ctx).map_or_else(|error| Thrown::Message(error.to_string()), |value| Thrown::read(value, true));
-                    return Err(load_error(thrown, memory));
+                    return Err(load_error(thrown, memory, &self.state.refusals));
                 }
                 match module.state() {
                     PromiseState::Resolved => {}
@@ -354,7 +374,7 @@ impl Unit {
                         PromiseState::Pending => return Err(LoadError::Bundle(NEVER_RESOLVES.to_string())),
                         PromiseState::Rejected => {
                             return match entry.result::<Value>() {
-                                Some(Err(error)) => Err(load_error(Thrown::with_stack(&ctx, error), memory)),
+                                Some(Err(error)) => Err(load_error(Thrown::with_stack(&ctx, error), memory, &self.state.refusals)),
                                 _ => Err(LoadError::Bundle("the entry module was rejected with no reason".to_string())),
                             };
                         }

@@ -15,6 +15,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use ferrobase_data::{HookTimer, PackageName, SystemTimer};
+use rquickjs::object::Property;
 use rquickjs::{ArrayBuffer, Ctx, Function, Object, Persistent, Promise, Runtime, Value};
 
 use crate::call::{Begun, CallEnd, CallEvent, CallStart, EventSink, RuntimeKind, ThreadGone};
@@ -1006,6 +1007,8 @@ pub(crate) struct State {
     /// The `CryptoKey`s of `crypto.subtle`. The key bytes stay here; it is dropped with the runtime.
     keys: RefCell<crate::web_crypto::KeyTable>,
     control: Arc<Control>,
+    /// The imports that the resolver of the load refused (the structured source of `ImportRefused`).
+    pub(crate) refusals: Arc<crate::resolver::Refusals>,
 }
 
 /// A text field of a registration record, read with a limit on its length before any copy to Rust.
@@ -1092,6 +1095,7 @@ impl State {
             ids: RefCell::default(),
             keys: RefCell::default(),
             control,
+            refusals: Arc::default(),
         }
     }
 
@@ -1560,41 +1564,49 @@ pub(crate) fn set_natives<'js>(ctx: &Ctx<'js>, state: &Rc<State>) -> rquickjs::R
     ctx.globals().set("__ferrobaseNative", natives)
 }
 
-/// Sets the global `__ferrobasePackage`: the natives of the package `package` (`register`, `request`, `requestBytes` and
-/// `log`), which `bind` of `ferrobase:runtime` takes and deletes. Each closure holds the package, so the package of a
-/// registration or of a request is a value of Rust, and no text of JS can name another one. The property is defined (not
-/// set), so a setter that an earlier module put on the global object does not run: it is replaced, or the define fails
-/// and the load with it.
-pub(crate) fn set_package_natives<'js>(ctx: &Ctx<'js>, state: &Rc<State>, package: &PackageName) -> rquickjs::Result<()> {
+/// The natives of the package `package` (`register`, `request`, `requestBytes` and `log`), which Rust gives to the
+/// function `stage` of `ferrobase:runtime`. Each closure holds the package, so the package of a registration or of a
+/// request is a value of Rust, and no text of JS can name another one. The object has no prototype and each property is
+/// defined (not assigned, not writable, not configurable), so no getter or setter that an earlier module put on
+/// `Object.prototype` can see or replace a native.
+pub(crate) fn set_package_natives<'js>(ctx: &Ctx<'js>, state: &Rc<State>, package: &PackageName) -> rquickjs::Result<Object<'js>> {
     let natives = Object::new(ctx.clone())?;
+    natives.set_prototype(None)?;
     let registrations = state.clone();
     let owner = package.clone();
-    natives.set("register", Function::new(ctx.clone(), move |record: Object<'_>| registrations.register(&record, &owner))?)?;
+    natives
+        .prop("register", Property::from(Function::new(ctx.clone(), move |record: Object<'_>| registrations.register(&record, &owner))?))?;
     let log = state.clone();
     let owner = package.clone();
-    natives.set(
+    natives.prop(
         "log",
-        Function::new(ctx.clone(), move |level: String, context: Value<'_>, message: Value<'_>, extra: Value<'_>, flags: Value<'_>| {
-            log.log(&level, (&context, &message, &extra), flags.as_int().unwrap_or(0), Some(&owner))
-        })?,
+        Property::from(Function::new(
+            ctx.clone(),
+            move |level: String, context: Value<'_>, message: Value<'_>, extra: Value<'_>, flags: Value<'_>| {
+                log.log(&level, (&context, &message, &extra), flags.as_int().unwrap_or(0), Some(&owner))
+            },
+        )?),
     )?;
     let requests = state.clone();
     let owner = package.clone();
-    natives.set(
+    natives.prop(
         "request",
-        Function::new(ctx.clone(), move |ctx: Ctx<'js>, text: String| -> rquickjs::Result<Promise<'js>> {
+        Property::from(Function::new(ctx.clone(), move |ctx: Ctx<'js>, text: String| -> rquickjs::Result<Promise<'js>> {
             requests.request(&ctx, text, Asker::Package(owner.clone()))
-        })?,
+        })?),
     )?;
     let with_bytes = state.clone();
     let owner = package.clone();
-    natives.set(
+    natives.prop(
         "requestBytes",
-        Function::new(ctx.clone(), move |ctx: Ctx<'js>, text: String, view: Value<'js>| -> rquickjs::Result<Promise<'js>> {
-            with_bytes.request_bytes(&ctx, text, view, Asker::Package(owner.clone()))
-        })?,
+        Property::from(Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>, text: String, view: Value<'js>| -> rquickjs::Result<Promise<'js>> {
+                with_bytes.request_bytes(&ctx, text, view, Asker::Package(owner.clone()))
+            },
+        )?),
     )?;
-    ctx.globals().prop("__ferrobasePackage", rquickjs::object::Property::from(natives).configurable().writable().enumerable())
+    Ok(natives)
 }
 
 /// The natives of `__test` (feature `test-support`).
@@ -1652,10 +1664,10 @@ pub(crate) fn rejection_tracker(state: &Rc<State>) -> rquickjs::runtime::Rejecti
 }
 
 /// The load error of a thrown value of the server bundle.
-pub(crate) fn load_error(thrown: Thrown, memory: usize) -> LoadError {
+pub(crate) fn load_error(thrown: Thrown, memory: usize, refusals: &crate::resolver::Refusals) -> LoadError {
     match thrown {
         Thrown::OutOfMemory => LoadError::MemoryLimit { bytes: memory },
-        Thrown::Message(message) if crate::resolver::is_refusal(&message) => LoadError::ImportRefused(message),
+        Thrown::Message(message) if refusals.hold(&message) => LoadError::ImportRefused(message),
         Thrown::Message(message) => LoadError::Bundle(message),
     }
 }

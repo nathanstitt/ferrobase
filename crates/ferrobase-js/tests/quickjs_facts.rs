@@ -319,12 +319,12 @@ const SERVER_MODULE: &str = include_str!("../src/server_module.js");
 /// The fixed text of each instance of `ferrobase:server`.
 const INSTANCE_MODULE: &str = include_str!("../src/instance.js");
 
-/// Sets the globals that the product's modules take at their load: `__ferrobasePackage` (the natives of one package, which
-/// the instance of `ferrobase:server` takes), where `register` pushes the collection of each registration to `table` and
-/// returns its index, and `request`, `requestBytes` and `log` do nothing; and `__ferrobaseNative` (the shared natives, which
-/// `ferrobase:runtime` takes), where `log`, `randomBytes` and `setEntry` (the entry function of the calls, which the module
-/// gives at its load) do nothing.
-fn set_server_natives(ctx: &Ctx<'_>, table: &Rc<RefCell<Vec<String>>>) {
+/// Sets the global that the product's runtime module takes at its load: `__ferrobaseNative` (the shared natives), where
+/// `log`, `randomBytes` and `setEntry` (the entry function of the calls, which the module gives at its load) do nothing.
+/// Gives the natives of one package, which the test stages in `ferrobase:runtime` for the instance of `ferrobase:server`:
+/// `register` pushes the collection of each registration to `table` and returns its index, and `request`, `requestBytes`
+/// and `log` do nothing.
+fn set_server_natives<'js>(ctx: &Ctx<'js>, table: &Rc<RefCell<Vec<String>>>) -> Object<'js> {
     let package = Object::new(ctx.clone()).unwrap();
     let table = table.clone();
     let register = Function::new(ctx.clone(), move |record: Object<'_>| {
@@ -337,7 +337,6 @@ fn set_server_natives(ctx: &Ctx<'_>, table: &Rc<RefCell<Vec<String>>>) {
     package.set("log", Function::new(ctx.clone(), || {}).unwrap()).unwrap();
     package.set("request", Function::new(ctx.clone(), || {}).unwrap()).unwrap();
     package.set("requestBytes", Function::new(ctx.clone(), || {}).unwrap()).unwrap();
-    ctx.globals().set("__ferrobasePackage", package).unwrap();
     let natives = Object::new(ctx.clone()).unwrap();
     natives.set("log", Function::new(ctx.clone(), || {}).unwrap()).unwrap();
     natives.set("randomBytes", Function::new(ctx.clone(), |length: usize| vec![0_u8; length]).unwrap()).unwrap();
@@ -354,6 +353,7 @@ fn set_server_natives(ctx: &Ctx<'_>, table: &Rc<RefCell<Vec<String>>>) {
     // these globals stand in for them; no fact calls them.
     ctx.eval::<(), _>("globalThis.filesPut = globalThis.filesGet = globalThis.filesUrl = globalThis.filesDelete = () => {}").unwrap();
     ctx.eval::<(), _>("globalThis.mailSend = globalThis.pushSend = () => {}").unwrap();
+    package
 }
 
 /// The entry module of the tests with the product's modules: one registration, and a counter in module state.
@@ -364,12 +364,13 @@ const ENTRY: &str = "import { hooks } from 'ferrobase:server'\nlet count = 0\nho
 async fn load_server_module(context: &AsyncContext, table: &Rc<RefCell<Vec<String>>>) -> Result<(), (Option<String>, Option<String>)> {
     context
         .with(|ctx| {
-            set_server_natives(&ctx, table);
-            let (_, module) = Module::declare(ctx.clone(), "ferrobase:runtime", SERVER_MODULE).and_then(Module::eval).unwrap();
+            let package = set_server_natives(&ctx, table);
+            let (declared, module) = Module::declare(ctx.clone(), "ferrobase:runtime", SERVER_MODULE).and_then(Module::eval).unwrap();
             if module.finish::<()>().is_err() {
                 let (name, message, _) = caught(&ctx);
                 return Err((name, message));
             }
+            declared.get::<_, Function>("stage").unwrap().call::<_, ()>((package,)).unwrap();
             let (_, instance) = Module::declare(ctx.clone(), "ferrobase:server", INSTANCE_MODULE).and_then(Module::eval).unwrap();
             instance.finish::<()>().unwrap();
             let (_, loaded) = Module::declare(ctx.clone(), "server/index.js", ENTRY).and_then(Module::eval).unwrap();

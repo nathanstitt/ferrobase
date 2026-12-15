@@ -4,10 +4,10 @@
 // engine gives it. The shared native functions come from the global `__ferrobaseNative`, which this module takes and
 // removes before any code of the app runs.
 //
-// The module has one export, `bind` (and `stage`, for the tests of Rust). Each package has its own instance of
-// `ferrobase:server` (`instance.js`), which calls `bind` one time: Rust sets `__ferrobasePackage` to the natives of
-// that package (`register`, `request`, `requestBytes`, `log`, each bound to the package) just before it evaluates the
-// instance, and `bind` takes and deletes it. Each primitive of a package asks through those natives, so the package of a
+// The module has two exports, `stage` (for Rust only) and `bind`. Each package has its own instance of
+// `ferrobase:server` (`instance.js`), which calls `bind` one time: Rust calls `stage` with the natives of that package
+// (`register`, `request`, `requestBytes`, `log`, each bound to the package) just before it evaluates the instance, and
+// `bind` takes them from a private slot of this module and empties it. Each primitive of a package asks through those natives, so the package of a
 // registration or of a request is a value of Rust, never a text of JS. The resolver of Rust lets no other module import
 // this one (`resolver.rs`).
 //
@@ -1647,16 +1647,26 @@ function logOf(P) {
     })
 }
 
+// The natives of the package that loads next: a binding of this module, which no global or other module reaches.
+let staged = null
+
 /**
- * The API of `ferrobase:server` for one package (the one export of this module). The instance module of the package
- * (`instance.js`) calls it one time: Rust sets `__ferrobasePackage` to the natives of the package just before it evaluates
- * that module, and this takes and deletes it. No other module can import this one (`resolver.rs`), so no code of an app
- * binds again, or binds as another package.
+ * Rust calls this (through the namespace of this module, which it holds) with the natives of a package before it evaluates
+ * the instance of that package. Only the instance's `bind` reads the slot, one time.
+ */
+export function stage(natives) {
+    staged = natives
+}
+
+/**
+ * The API of `ferrobase:server` for one package. The instance module of the package (`instance.js`) calls it one time: it
+ * takes the natives that Rust staged, and the slot is empty after. No other module can import this one (`resolver.rs`),
+ * so no code of an app binds again, or binds as another package.
  */
 export function bind() {
-    const natives = globalThis.__ferrobasePackage
-    delete globalThis.__ferrobasePackage
-    if (natives === undefined || natives === null || typeof natives !== 'object') {
+    const natives = staged
+    staged = null
+    if (natives === null || typeof natives !== 'object') {
         throw new ErrorConstructor('ferrobase:runtime: bind needs the natives of a package')
     }
     const P = packageContext(natives)

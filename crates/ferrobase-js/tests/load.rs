@@ -106,14 +106,16 @@ fn start(code: &str) -> Result<(RuntimeThread, Vec<RawRegistration>), LoadError>
 }
 
 /// The error of a load of the package `notes` without its `Package` wrapper: the tests of this file load one package, and
-/// `packages_load.rs` tests the wrapper. A time limit and a fault of the glue come with no wrapper.
+/// the wrapper must be there, with the package `notes`. Only a time limit, the memory limit, a fault of the glue and the cap of
+/// registrations come with no wrapper.
 fn in_package(error: LoadError) -> LoadError {
     match error {
         LoadError::Package { package, error } => {
             assert_eq!(package.as_str(), "notes");
             *error
         }
-        other => other,
+        LoadError::Timeout(_) | LoadError::MemoryLimit { .. } | LoadError::Glue(_) | LoadError::Registration { .. } => error,
+        other => panic!("the load error of a package has no Package wrapper: {other:?}"),
     }
 }
 

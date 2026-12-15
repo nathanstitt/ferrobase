@@ -1,5 +1,5 @@
-// One instance of `ferrobase:server` for one package (plan 4a-2, ruling 4). Rust sets `__ferrobasePackage` to the natives of
-// the package before it evaluates this module; `bind` takes and deletes it.
+// One instance of `ferrobase:server` for one package (plan 4a-2, ruling 4). Rust stages the natives of the package in a
+// private slot of `ferrobase:runtime` before it evaluates this module; `bind` takes them from it one time.
 import { bind } from 'ferrobase:runtime'
 const api = bind()
 export const hooks = api.hooks

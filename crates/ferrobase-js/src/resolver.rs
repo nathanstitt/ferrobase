@@ -12,7 +12,7 @@
 //! of another package, and no module but an instance reaches the runtime module. A chunk that the bundle holds loads
 //! when its first importer is declared: the loader serves the chunks of the bundle and nothing else.
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use ferrobase_data::PackageName;
 use rquickjs::Ctx;
@@ -81,7 +81,7 @@ fn shown(text: &str) -> String {
 }
 
 /// The resolver of a runtime of the engine.
-pub(crate) struct BundleResolver(Arc<ImportTable>);
+pub(crate) struct BundleResolver(Arc<ImportTable>, Arc<Refusals>);
 
 impl Resolver for BundleResolver {
     fn resolve<'js>(
@@ -91,13 +91,16 @@ impl Resolver for BundleResolver {
         name: &str,
         _attributes: Option<ImportAttributes<'js>>,
     ) -> rquickjs::Result<String> {
-        self.0.resolve(base, name).map_err(|message| Error::new_resolving_message(base, name, message))
+        self.0.resolve(base, name).map_err(|message| {
+            self.1.record(&message);
+            Error::new_resolving_message(base, name, message)
+        })
     }
 }
 
 /// The loader of a runtime of the engine: it declares a chunk of the bundle by its name, and refuses each other name
 /// (the runtime module, the instances and the entries are declared by the engine, in order).
-pub(crate) struct ChunkLoader(Arc<ImportTable>);
+pub(crate) struct ChunkLoader(Arc<ImportTable>, Arc<Refusals>);
 
 impl Loader for ChunkLoader {
     fn load<'js>(
@@ -108,20 +111,45 @@ impl Loader for ChunkLoader {
     ) -> rquickjs::Result<Module<'js, Declared>> {
         match self.0.chunks.get(name) {
             Some(code) => Module::declare(ctx.clone(), name, code.as_str()),
-            None => Err(Error::new_loading_message(name, format!("{REFUSED} nothing loads by name"))),
+            None => {
+                let message = format!("{REFUSED} nothing loads by name");
+                self.1.record(&message);
+                Err(Error::new_loading_message(name, message))
+            }
         }
     }
 }
 
-/// The resolver and the loader for `bundle`.
-pub(crate) fn for_bundle(bundle: &Bundle) -> (BundleResolver, ChunkLoader) {
+/// The resolver and the loader for `bundle`; each refusal they make goes to `refusals`.
+pub(crate) fn for_bundle(bundle: &Bundle, refusals: Arc<Refusals>) -> (BundleResolver, ChunkLoader) {
     let table = Arc::new(ImportTable::of(bundle));
-    (BundleResolver(table.clone()), ChunkLoader(table))
+    (BundleResolver(table.clone(), refusals.clone()), ChunkLoader(table, refusals))
 }
 
-/// True when a thrown message is the refusal of an import of the resolver.
-pub(crate) fn is_refusal(message: &str) -> bool {
-    message.contains("Error resolving module '") && message.contains(REFUSED)
+/// The refusals that the resolver and the loader of a load made. A load error is an `ImportRefused` only when it holds the
+/// text of one of them, so a user error that only looks like a refusal stays a bundle error. The record is a value of
+/// Rust that the module code cannot write.
+#[derive(Debug, Default)]
+pub(crate) struct Refusals(Mutex<Vec<String>>);
+
+impl Refusals {
+    fn list(&self) -> MutexGuard<'_, Vec<String>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn record(&self, message: &str) {
+        self.list().push(message.to_string());
+    }
+
+    /// Forgets the refusals of an earlier load.
+    pub(crate) fn clear(&self) {
+        self.list().clear();
+    }
+
+    /// True when `thrown` holds the text of a refusal that was made.
+    pub(crate) fn hold(&self, thrown: &str) -> bool {
+        self.list().iter().any(|message| thrown.contains(message.as_str()))
+    }
 }
 
 #[cfg(test)]

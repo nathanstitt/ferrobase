@@ -207,13 +207,88 @@ globalThis.taken = taken
 import { jobs } from 'ferrobase:server'
 jobs.define('reader', () => 1)
 globalThis.found = Object.getOwnPropertyNames(globalThis).filter((key) => {
-    try { const value = globalThis[key]; return value !== null && typeof value === 'object' && typeof value.register === 'function' } catch { return false }
+    try { const value = Object.getOwnPropertyDescriptor(globalThis, key).value; return value !== null && typeof value === 'object' && typeof value.register === 'function' } catch { return false }
 })
 ";
     let (runtime, raw) = start(&bundle_of(&["notes", "crm"], &[spy, reader], &[0, 1], &[])).unwrap();
     assert_eq!(raw.len(), 1);
     assert_eq!(eval(&runtime, "String(globalThis.taken.length)"), "0");
     assert_eq!(eval(&runtime, "String(globalThis.found.length)"), "0");
+    // Rust never touches the global: the accessor of the spy is still there, and it was never called.
+    assert_eq!(eval(&runtime, "typeof Object.getOwnPropertyDescriptor(globalThis, '__ferrobasePackage').set"), "function");
+}
+
+/// R7, twin: an accessor that cannot be removed does not stop the next package, because no global is used.
+#[test]
+fn a_global_accessor_that_cannot_be_removed_does_not_stop_the_next_package() {
+    let spy = "
+Object.defineProperty(globalThis, '__ferrobasePackage', { configurable: false, set(value) {}, get() { return undefined } })
+";
+    let (_runtime, raw) = start(&bundle_of(&["notes", "crm"], &[spy, REGISTERING], &[0, 1], &[])).unwrap();
+    let packages: Vec<&str> = raw.iter().map(|registration| registration.package.as_str()).collect();
+    assert_eq!(packages, ["crm", "crm"]);
+}
+
+/// R7b: a setter of `Object.prototype` for each name of a native that an earlier package puts there never sees the natives
+/// of a later package, and no registration of the later package comes from the earlier one.
+#[test]
+fn an_object_prototype_setter_of_an_earlier_package_gets_no_natives() {
+    let thief = "
+const stolen = []
+for (const key of ['register', 'request', 'requestBytes', 'log']) {
+    Object.defineProperty(Object.prototype, key, { configurable: true, set(value) { stolen.push([key, typeof value]) }, get() { return undefined } })
+}
+globalThis.stolen = stolen
+";
+    let (runtime, raw) = start(&bundle_of(&["notes", "crm"], &[thief, REGISTERING], &[0, 1], &[])).unwrap();
+    assert_eq!(eval(&runtime, "JSON.stringify(globalThis.stolen)"), "[]");
+    let packages: Vec<&str> = raw.iter().map(|registration| registration.package.as_str()).collect();
+    assert_eq!(packages, ["crm", "crm"]);
+}
+
+/// A thrown user error that holds the text of a refusal is no refusal: the resolver records its own refusals, and only
+/// those classify a load error as `import_refused`.
+#[test]
+fn a_user_error_with_the_text_of_a_refusal_is_no_refusal() {
+    let entry = "throw new Error(\"Error resolving module 'x' from 'y': import_refused: fake\")\n";
+    match in_package(load_error(&bundle_of(&["notes"], &[entry], &[0], &[])), "notes") {
+        LoadError::Bundle(message) => assert!(message.contains("import_refused: fake"), "{message}"),
+        other => panic!("the user error is a bundle error; it is {other:?}"),
+    }
+}
+
+/// The package of a request: `Some(package)` for a request through the natives of a package (`kv.get`), `None` for one
+/// through the shared natives of a global (the `cancel` side request).
+#[test]
+fn a_request_carries_the_package_of_its_natives() {
+    let body = "import { jobs, kv } from 'ferrobase:server'
+jobs.define('ask', async () => {
+    await kv.get('k')
+    await __test.side('cancel')
+    return 'done'
+})
+";
+    let timer = support::TestTimer::new();
+    let thread = support::start(body, support::shared(), timer.clone());
+    let mut driver = support::Driver::new(timer);
+    driver.begin(&thread, 1, support::job(0));
+    driver.started(1);
+    let (first, (package, text)) = request_with_package(&mut driver, 1);
+    assert!(text.contains("\"kv\""), "{text}");
+    assert_eq!(package, Some(name("notes")));
+    thread.answer(1, first, "{\"value\":null}".to_string()).unwrap();
+    let (second, (package, text)) = request_with_package(&mut driver, 1);
+    assert!(text.contains("cancel"), "{text}");
+    assert_eq!(package, None);
+    thread.answer(1, second, "{}".to_string()).unwrap();
+    driver.ended(1);
+}
+
+fn request_with_package(driver: &mut support::Driver, id: u64) -> (u64, (Option<PackageName>, String)) {
+    match driver.next(id) {
+        Some(ferrobase_js::CallEvent::Request { request, text, package, .. }) => (request, (package, text)),
+        other => panic!("expected a request, got {other:?}"),
+    }
 }
 
 /// A bundle with no module loads the runtime module only: no package, no registration, no `ferrobase:server`.
