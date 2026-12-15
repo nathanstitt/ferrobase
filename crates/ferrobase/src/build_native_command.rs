@@ -97,11 +97,14 @@ async fn run_with(args: &BuildNativeArgs, compiler: Option<HermesCompiler>, inte
     };
     let cancel = Cancel::new();
     let watch = CompileWatch::default();
-    match crate::backend::server_entries_at(&args.app).await {
-        Ok(entries) => watch.set_server_entries(entries),
-        Err(error) => {
-            let failure = BuildFailure::one(Diagnostic::new("app_invalid", format!("{error:#}")));
-            return render_failure(args.json, &failure);
+    // A missing app directory is the error of the build itself (`app_dir_unreadable`): the manifests are read when there is one.
+    if args.app.is_dir() {
+        match crate::backend::server_entries_at(&args.app).await {
+            Ok(entries) => watch.set_server_entries(entries),
+            Err(error) => {
+                let failure = BuildFailure::one(Diagnostic::new("app_invalid", format!("{error:#}")));
+                return render_failure(args.json, &failure);
+            }
         }
     }
     let options = NativeOptions {
