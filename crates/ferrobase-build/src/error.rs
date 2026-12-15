@@ -6,7 +6,20 @@ use rolldown_error::BatchedBuildDiagnostic;
 use crate::diagnostic::Diagnostic;
 use crate::react_compiler::ReactCompilerReport;
 
-/// Why `build_web`, `build_server_module` or `build_schema_bundle` failed.
+/// The facts of `BuildError::ServerCrossPackageImport` (boxed there: the error type stays small).
+#[derive(Debug)]
+pub struct CrossPackageImport {
+    /// The importing file, as an error names it.
+    pub importer: String,
+    /// The import as written; for a file that the package reaches through another file, the file reached.
+    pub import: String,
+    /// The package whose server code reaches the file.
+    pub package: String,
+    /// The package that owns the file.
+    pub other: String,
+}
+
+/// Why `build_web`, `build_server_bundle_with_files` or `build_schema_bundle` failed.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum BuildError {
@@ -159,19 +172,40 @@ pub enum BuildError {
         /// What is wrong with the default export.
         reason: String,
     },
-    /// Server code imports `server/ferrobase-fields.ts`, and the file is not the text that `ferrobase types` writes for
-    /// the schemas of the app (spec 6.9): the module is code of the bundle.
+    /// Server code imports `packages/<package>/server/ferrobase-fields.ts`, and the file is not the text that
+    /// `ferrobase types` writes for the schemas of that package (spec 6.9): the module is code of the bundle.
     #[error(
-        "server/ferrobase-fields.ts {}: server code imports it, and it must be the text that `ferrobase types` writes for the schemas of the app. Run `ferrobase types --app {}` and build again",
+        "{file} {}: server code imports it, and it must be the text that `ferrobase types` writes for the schemas of the package. Run `ferrobase types --app {}` and build again",
         fields_state(reason),
         crate::text::shell_word(app)
     )]
     ServerFieldsStale {
         /// `absent` (no file) or `differs` (another text).
         reason: &'static str,
-        /// The `--app` text of the command, as the user gave it (see `ServerModuleInputs::app_argument`).
+        /// The `--app` text of the command, as the user gave it (see `build_server_bundle_with_files`).
         app: String,
+        /// The module, relative to the app: `packages/<package>/server/ferrobase-fields.ts`.
+        file: String,
     },
+    /// A file of one package imports a file of another package, by a path, by a link, or through a file that belongs to
+    /// no package. Packages meet through collections and registries only.
+    #[error(
+        "server_cross_package_import: {} (package {}) imports {}, a file of the package {}; packages meet through collections and registries",
+        .0.importer, .0.package, .0.import, .0.other
+    )]
+    ServerCrossPackageImport(Box<CrossPackageImport>),
+    /// A file that is no file of a package (an npm module, or a file of the app outside `packages/`) imports
+    /// `ferrobase:server`: the module is the instance of one package.
+    #[error(
+        "server_import_outside_package: {importer} imports ferrobase:server, but it is not a file of a package; only files of packages/<name>/ can"
+    )]
+    ServerImportOutsidePackage {
+        /// The importing file, as an error names it.
+        importer: String,
+    },
+    /// The app has the directory `server/`: the server code of an app is in its packages.
+    #[error("server_dir_removed: the app has the directory server/; move its code to packages/<name>/server/")]
+    ServerDirRemoved,
     /// Web code imports a file under `<app>/server/` or the `ferrobase:server` module.
     #[error("{importer} imports {import}: server code cannot be imported by the app (it runs on the server only)")]
     ServerCodeImported {
@@ -575,6 +609,9 @@ impl BuildError {
             BuildError::ServerImportsSchema { .. } => "server_imports_schema",
             BuildError::MigrationStepShape { .. } => "migration_step_shape",
             BuildError::ServerFieldsStale { .. } => "server_fields_stale",
+            BuildError::ServerCrossPackageImport(_) => "server_cross_package_import",
+            BuildError::ServerImportOutsidePackage { .. } => "server_import_outside_package",
+            BuildError::ServerDirRemoved => "server_dir_removed",
             BuildError::ServerExternalImport { .. } => "server_external_import",
             BuildError::ServerRequire { .. } => "server_require",
             BuildError::RouteConflict { .. } => "route_conflict",
@@ -682,10 +719,13 @@ impl BuildError {
             }
             BuildError::ServerCodeImported { importer, .. }
             | BuildError::ServerImportsSchema { importer, .. }
+            | BuildError::ServerImportOutsidePackage { importer }
             | BuildError::UnsupportedImport { importer, .. }
             | BuildError::FileRefused { importer, .. } => vec![whole(Some(importer))],
+            BuildError::ServerCrossPackageImport(found) => vec![whole(Some(&found.importer))],
             BuildError::Public { path, .. } => vec![whole(Some(&format!("public/{path}")))],
-            BuildError::ServerFieldsStale { .. } => vec![whole(Some(crate::server_module::FIELDS_MODULE))],
+            BuildError::ServerFieldsStale { file, .. } => vec![whole(Some(file))],
+            BuildError::ServerDirRemoved => vec![whole(Some("server"))],
             BuildError::AppDir { .. }
             | BuildError::Io { .. }
             | BuildError::Bundler(_)
@@ -796,7 +836,15 @@ mod tests {
             BuildError::ServerNativeAddon { package: text(), check: "file", chain: vec![] },
             BuildError::ServerImportsSchema { importer: text(), import: text() },
             BuildError::MigrationStepShape { file: text(), reason: text() },
-            BuildError::ServerFieldsStale { reason: "absent", app: text() },
+            BuildError::ServerFieldsStale { reason: "absent", app: text(), file: text() },
+            BuildError::ServerCrossPackageImport(Box::new(CrossPackageImport {
+                importer: text(),
+                import: text(),
+                package: text(),
+                other: text(),
+            })),
+            BuildError::ServerImportOutsidePackage { importer: text() },
+            BuildError::ServerDirRemoved,
             BuildError::ServerExternalImport { import: text(), chain: vec![] },
             BuildError::ServerRequire { call: text(), chain: vec![] },
             BuildError::RouteConflict { pattern: text(), first: text(), second: text() },
@@ -860,6 +908,9 @@ mod tests {
                 | BuildError::ServerImportsSchema { .. }
                 | BuildError::MigrationStepShape { .. }
                 | BuildError::ServerFieldsStale { .. }
+                | BuildError::ServerCrossPackageImport(_)
+                | BuildError::ServerImportOutsidePackage { .. }
+                | BuildError::ServerDirRemoved
                 | BuildError::ServerExternalImport { .. }
                 | BuildError::ServerRequire { .. }
                 | BuildError::RouteConflict { .. }

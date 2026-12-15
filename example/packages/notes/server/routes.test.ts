@@ -7,7 +7,7 @@ import { join, resolve } from 'node:path'
 import { startServer, type TestServer } from '@ferrobase/client/testing'
 import { afterAll, afterEach, beforeAll, expect, it } from 'vitest'
 
-const example = resolve(import.meta.dirname, '..')
+const example = resolve(import.meta.dirname, '../../..')
 const binary = process.env.FERROBASE_BIN ?? resolve(example, '../target/release/ferrobase')
 
 // The seed route is of this test only: the test server has no signed-in user and no client, so a note has no other way in.
@@ -52,8 +52,8 @@ beforeAll(() => {
     web = join(root, 'web')
     cpSync(example, app, { recursive: true, filter: (path) => !/\/(node_modules|dist)$/.test(path) && !path.endsWith('/vite.config.ts') })
     symlinkSync(join(example, 'node_modules'), join(app, 'node_modules'))
-    writeFileSync(join(app, 'server/test-seed.ts'), SEED)
-    const entry = join(app, 'server/index.ts')
+    writeFileSync(join(app, 'packages/notes/server/test-seed.ts'), SEED)
+    const entry = join(app, 'packages/notes/server/index.ts')
     writeFileSync(entry, `${readFileSync(entry, 'utf8')}\nimport './test-seed'\n`)
     execFileSync(binary, ['build', '--app', app, '--out', web], { stdio: ['ignore', 'ignore', 'inherit'] })
 })

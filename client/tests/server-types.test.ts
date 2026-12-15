@@ -2,8 +2,8 @@
 // (tests/fixtures/server/). tsc checks each fixture file in its own run, with the files that an app has
 // beside it: the declaration file, the field references and the schema.
 //
-// The fixture is an app: `packages/notes/schema.ts`, and the server code in `server/`. The two generated files in
-// `server/` are the output of `ferrobase types` for that schema: the test `types_of_the_client_fixture_equal_its_files`
+// The fixture is an app: `packages/notes/schema.ts`, and the server code in `packages/notes/server/`. The two generated
+// files in `packages/notes/server/` are the output of `ferrobase types` for that schema: the test `types_of_the_client_fixture_equal_its_files`
 // of `crates/ferrobase/tests/types_command.rs` generates them again and compares them, so the two cannot drift.
 //
 // The fixture runs as an app: a copy of it in a temporary directory, with `node_modules/@ferrobase/client` linked to
@@ -20,7 +20,7 @@ import { afterAll, describe, expect, it } from 'vitest'
 const client = fileURLToPath(new URL('..', import.meta.url))
 const fixture = join(client, 'tests/fixtures/server')
 const tsc = join(client, 'node_modules/.bin/tsc')
-const shared = ['server/ferrobase-env.d.ts', 'server/ferrobase-fields.ts', 'packages/notes/schema.ts']
+const shared = ['packages/notes/server/ferrobase-env.d.ts', 'packages/notes/server/ferrobase-fields.ts', 'packages/notes/schema.ts']
 const checked = ['good.ts', 'bad-field.ts', 'bad-order.ts', 'bad-null.ts', 'bad-collection.ts', 'bad-bare-field.ts', 'bad-other-field.ts', 'bad-user-literal.ts', 'bad-kv.ts', 'bad-cron.ts', 'bad-route-user.ts', 'bad-aggregate.ts', 'bad-step.ts', 'bad-registry.ts']
 const MARK = '// error here'
 
@@ -48,7 +48,7 @@ interface Check {
 /** One run of tsc with the fixture's tsconfig, for the shared files and `server/<file>`. */
 function check(file: string): Check {
     const config = join(app, `${basename(file, '.ts')}.tsconfig.json`)
-    writeFileSync(config, JSON.stringify({ extends: './tsconfig.json', files: [...shared, `server/${file}`] }))
+    writeFileSync(config, JSON.stringify({ extends: './tsconfig.json', files: [...shared, `packages/notes/server/${file}`] }))
     const result = spawnSync(tsc, ['--noEmit', '--pretty', 'false', '--listFiles', '-p', config], { cwd: client, encoding: 'utf8' })
     const output = `${result.stdout}${result.stderr}`
     const diagnostics: Diagnostic[] = []
@@ -70,7 +70,7 @@ function check(file: string): Check {
 
 /** The line (from 1) of the one mark in a fixture file of `server/`. */
 function markedLine(file: string): number {
-    const lines = readFileSync(join(fixture, 'server', file), 'utf8').split('\n')
+    const lines = readFileSync(join(fixture, 'packages/notes/server', file), 'utf8').split('\n')
     const marked = lines.flatMap((text, index) => (text.includes(MARK) ? [index + 1] : []))
     expect(marked, `${file} has one mark`).toHaveLength(1)
     return marked[0] ?? 0
@@ -83,7 +83,7 @@ describe('the declarations of ferrobase:server', () => {
             .map((entry) => join(entry.parentPath, entry.name).slice(fixture.length + 1))
         // The manifest makes the directory a package of the app; tsc does not read it.
         const extra = ['packages/notes/manifest.ts', 'tsconfig.json']
-        expect(files.sort()).toEqual([...shared, ...checked.map((file) => `server/${file}`), ...extra].sort())
+        expect(files.sort()).toEqual([...shared, ...checked.map((file) => `packages/notes/server/${file}`), ...extra].sort())
     })
 
     it('S1 finds no error in each call form and context type', () => {

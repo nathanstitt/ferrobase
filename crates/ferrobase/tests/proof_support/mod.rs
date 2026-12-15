@@ -36,9 +36,19 @@ pub fn bundle() -> &'static str {
         let app = dir.path().to_path_buf();
         let built = std::thread::spawn(move || {
             let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-            runtime.block_on(ferrobase_build::build_server_module(&app))
+            runtime.block_on(async {
+                let package = app.join("packages/notes");
+                let inputs = [ferrobase_build::ServerPackageInput {
+                    name: "notes",
+                    dir: &package,
+                    entry: Some("server/index.ts"),
+                    fields_module: None,
+                }];
+                ferrobase_build::build_server_bundle_with_files(&app, &inputs, "app").await.0
+            })
         });
-        built.join().unwrap().unwrap_or_else(|error| panic!("{error}")).code
+        let server = built.join().unwrap().unwrap_or_else(|error| panic!("{error}"));
+        server.modules.into_iter().find(|module| module.file == "server/notes.js").map(|module| module.code).unwrap_or_default()
     })
 }
 

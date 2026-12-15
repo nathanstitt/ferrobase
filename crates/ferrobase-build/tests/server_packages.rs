@@ -1,0 +1,344 @@
+//! The server build of an app with several packages (plan 4a-2, Task 2): one entry module for each package, the chunks that
+//! they share, and the refusals that keep the code of one package from the code of another.
+use std::path::{Path, PathBuf};
+
+use ferrobase_build::{BuildError, ServerBundle, ServerPackageInput, build_server_bundle_with_files};
+
+fn write(app: &Path, relative: &str, text: &str) {
+    let file = app.join(relative);
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(file, text).unwrap();
+}
+
+/// An app in a temporary directory with the files `files` (path relative to the app, text), and the npm module
+/// `left-pad-fixture` that two packages share.
+fn app(files: &[(&str, &str)]) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), "node_modules/left-pad-fixture/package.json", r#"{"name":"left-pad-fixture","version":"1.0.0","main":"index.js"}"#);
+    write(
+        dir.path(),
+        "node_modules/left-pad-fixture/index.js",
+        "export function pad(text) {\n    return ' ' + text + ' ' + 'from-left-pad-fixture'\n}\n",
+    );
+    for (relative, text) in files {
+        write(dir.path(), relative, text);
+    }
+    dir
+}
+
+/// The server build of `names` (in this order) of the app at `app`: each has `packages/<name>/server/index.ts` or no
+/// entry file.
+async fn build(app: &Path, names: &[&str]) -> Result<ServerBundle, BuildError> {
+    build_with_files(app, names).await.0
+}
+
+async fn build_with_files(app: &Path, names: &[&str]) -> (Result<ServerBundle, BuildError>, Vec<PathBuf>) {
+    let dirs: Vec<PathBuf> = names.iter().map(|name| app.join("packages").join(name)).collect();
+    let inputs: Vec<ServerPackageInput<'_>> = names
+        .iter()
+        .zip(&dirs)
+        .map(|(name, dir)| ServerPackageInput {
+            name,
+            dir,
+            entry: dir.join("server/index.ts").is_file().then_some("server/index.ts"),
+            fields_module: None,
+        })
+        .collect();
+    build_server_bundle_with_files(app, &inputs, "app").await
+}
+
+async fn built(app: &Path, names: &[&str]) -> ServerBundle {
+    match build(app, names).await {
+        Ok(bundle) => bundle,
+        Err(error) => panic!("the build of {names:?} failed: {error}"),
+    }
+}
+
+async fn refused(app: &Path, names: &[&str]) -> BuildError {
+    match build(app, names).await {
+        Ok(bundle) => {
+            panic!("the build of {names:?} must fail; files {:?}", bundle.modules.iter().map(|m| m.file.as_str()).collect::<Vec<_>>())
+        }
+        Err(error) => error,
+    }
+}
+
+const NOTES_INDEX: &str =
+    "import { hooks } from 'ferrobase:server'\nimport { pad } from 'left-pad-fixture'\nhooks.use(pad('notes-code'))\n";
+const CRM_INDEX: &str = "import { hooks } from 'ferrobase:server'\nimport { pad } from 'left-pad-fixture'\nhooks.use(pad('crm-code'))\n";
+
+fn code_of<'a>(bundle: &'a ServerBundle, file: &str) -> &'a str {
+    match bundle.modules.iter().find(|module| module.file == file) {
+        Some(module) => &module.code,
+        None => panic!("no module {file}; the modules are {:?}", bundle.modules.iter().map(|m| m.file.as_str()).collect::<Vec<_>>()),
+    }
+}
+
+/// B1: two packages that share an npm module give one entry file for each package and one shared chunk.
+#[tokio::test]
+async fn two_packages_and_a_shared_npm_module() {
+    let dir = app(&[("packages/notes/server/index.ts", NOTES_INDEX), ("packages/crm/server/index.ts", CRM_INDEX)]);
+    let bundle = built(dir.path(), &["notes", "crm"]).await;
+    assert_eq!(
+        bundle.packages,
+        [("notes".to_string(), "server/notes.js".to_string()), ("crm".to_string(), "server/crm.js".to_string())],
+        "the packages in the order of the input"
+    );
+    let files: Vec<&str> = bundle.modules.iter().map(|module| module.file.as_str()).collect();
+    let chunks: Vec<&str> = files.iter().copied().filter(|file| file.starts_with("server/chunk-")).collect();
+    assert_eq!(chunks.len(), 1, "one shared chunk: {files:?}");
+    assert_eq!(files.len(), 3, "the two entries and the chunk: {files:?}");
+    assert!(files.contains(&"server/notes.js") && files.contains(&"server/crm.js"), "{files:?}");
+    assert!(code_of(&bundle, chunks[0]).contains("from-left-pad-fixture"), "the shared module is in the chunk");
+    for (file, package, other) in [("server/notes.js", "notes", "crm"), ("server/crm.js", "crm", "notes")] {
+        let code = code_of(&bundle, file);
+        assert!(code.contains(&format!("from \"ferrobase:server/{package}\"")), "{file} imports its instance:\n{code}");
+        assert!(code.contains(&format!("from \"./{}\"", chunks[0].trim_start_matches("server/"))), "{file} imports the chunk:\n{code}");
+        assert!(!code.contains(&format!("ferrobase:server/{other}")), "{file} does not name the other instance");
+        assert!(!code.contains("from-left-pad-fixture"), "{file} holds no code of the shared module");
+    }
+    assert!(bundle.modules.iter().all(|module| serde_json::from_str::<serde_json::Value>(&module.map).is_ok()), "each map is JSON");
+}
+
+const HELPERS: &str = "export const helper = (): string => 'from-the-helper-of-notes'\n";
+
+/// B2: a file of a package that imports a file of another package is refused, by a path, by a link and through a
+/// file that is no package's; the twin that imports its own helper builds.
+#[tokio::test]
+async fn an_import_across_packages_is_refused() {
+    let own = "import { hooks } from 'ferrobase:server'\nimport { helper } from './helpers.ts'\nhooks.use(helper())\n";
+    let across = "import { hooks } from 'ferrobase:server'\nimport { helper } from '../../notes/server/helpers.ts'\nhooks.use(helper())\n";
+    let notes = [("packages/notes/server/index.ts", NOTES_INDEX), ("packages/notes/server/helpers.ts", HELPERS)];
+
+    // The twin: its own `./helpers.ts`.
+    let mut files = notes.to_vec();
+    files.extend([("packages/crm/server/index.ts", own), ("packages/crm/server/helpers.ts", HELPERS)]);
+    built(app(&files).path(), &["notes", "crm"]).await;
+
+    let mut files = notes.to_vec();
+    files.push(("packages/crm/server/index.ts", across));
+    let error = refused(app(&files).path(), &["notes", "crm"]).await;
+    assert!(
+        matches!(&error, BuildError::ServerCrossPackageImport(found)
+            if found.importer == "packages/crm/server/index.ts" && found.import == "../../notes/server/helpers.ts" && found.package == "crm" && found.other == "notes"),
+        "{error:?}"
+    );
+    let message = error.to_string();
+    assert!(message.starts_with("server_cross_package_import:") && message.contains("crm") && message.contains("notes"), "{message}");
+
+    // Through a link: `packages/crm/server/h.ts` is the file of `notes`.
+    let dir = app(&[
+        ("packages/notes/server/index.ts", NOTES_INDEX),
+        ("packages/notes/server/helpers.ts", HELPERS),
+        (
+            "packages/crm/server/index.ts",
+            "import { hooks } from 'ferrobase:server'\nimport { helper } from './h.ts'\nhooks.use(helper())\n",
+        ),
+    ]);
+    std::os::unix::fs::symlink("../../notes/server/helpers.ts", dir.path().join("packages/crm/server/h.ts")).unwrap();
+    let error = refused(dir.path(), &["notes", "crm"]).await;
+    assert!(matches!(&error, BuildError::ServerCrossPackageImport(found) if found.package == "crm" && found.other == "notes"), "{error:?}");
+
+    // Through a file of the app that is no package's: `crm` reaches the file of `notes`, and that is refused too.
+    let files = [
+        ("packages/notes/server/index.ts", NOTES_INDEX),
+        ("packages/notes/server/helpers.ts", HELPERS),
+        ("lib/x.ts", "export { helper } from '../packages/notes/server/helpers.ts'\n"),
+        (
+            "packages/crm/server/index.ts",
+            "import { hooks } from 'ferrobase:server'\nimport { helper } from '../../../lib/x.ts'\nhooks.use(helper())\n",
+        ),
+    ];
+    let error = refused(app(&files).path(), &["notes", "crm"]).await;
+    assert!(
+        matches!(&error, BuildError::ServerCrossPackageImport(found)
+            if found.importer == "lib/x.ts" && found.package == "crm" && found.other == "notes"),
+        "{error:?}"
+    );
+}
+
+/// B3: `ferrobase:server` is for the files of a package: a file of the app outside `packages/` and an npm module are
+/// refused; the twin that has no such import is shared by both packages.
+#[tokio::test]
+async fn ferrobase_server_outside_a_package_is_refused() {
+    let uses = |path: &str| format!("import {{ hooks }} from 'ferrobase:server'\nimport {{ mark }} from '{path}'\nhooks.use(mark())\n");
+    let (via_lib_y, via_lib_x) = (uses("../../../lib/y.ts"), uses("../../../lib/x.ts"));
+    let twin = [
+        ("lib/y.ts", "export const mark = (): string => 'mark-of-the-shared-lib-file'\n"),
+        ("packages/notes/server/index.ts", via_lib_y.as_str()),
+        ("packages/crm/server/index.ts", via_lib_y.as_str()),
+    ];
+    let bundle = built(app(&twin).path(), &["notes", "crm"]).await;
+    assert!(bundle.modules.iter().any(|module| module.code.contains("mark-of-the-shared-lib-file")), "the shared file is in the output");
+
+    let files = [
+        ("lib/x.ts", "import { hooks } from 'ferrobase:server'\nexport const mark = (): string => String(hooks)\n"),
+        ("packages/notes/server/index.ts", via_lib_x.as_str()),
+    ];
+    let error = refused(app(&files).path(), &["notes"]).await;
+    assert!(matches!(&error, BuildError::ServerImportOutsidePackage { importer } if importer == "lib/x.ts"), "{error:?}");
+    assert!(error.to_string().starts_with("server_import_outside_package:"), "{error}");
+
+    let via_module = uses("fixture-with-the-import");
+    let dir = app(&[("packages/notes/server/index.ts", via_module.as_str()), ("packages/crm/server/index.ts", CRM_INDEX)]);
+    write(
+        dir.path(),
+        "node_modules/fixture-with-the-import/package.json",
+        r#"{"name":"fixture-with-the-import","version":"1.0.0","main":"index.js"}"#,
+    );
+    write(
+        dir.path(),
+        "node_modules/fixture-with-the-import/index.js",
+        "import { hooks } from 'ferrobase:server'\nexport const mark = () => String(hooks)\n",
+    );
+    let error = refused(dir.path(), &["notes", "crm"]).await;
+    assert!(
+        matches!(&error, BuildError::ServerImportOutsidePackage { importer } if importer == "node_modules/fixture-with-the-import/index.js"),
+        "{error:?}"
+    );
+}
+
+/// B3, the other names: a source that names the instance of a package itself is no import that the build gives.
+#[tokio::test]
+async fn a_source_that_names_an_instance_is_an_external_import() {
+    let own = "import { hooks } from 'ferrobase:server/notes'\nhooks.use(1)\n";
+    let error = refused(app(&[("packages/notes/server/index.ts", own)]).path(), &["notes"]).await;
+    assert!(matches!(&error, BuildError::ServerExternalImport { import, .. } if import == "ferrobase:server/notes"), "{error:?}");
+    built(app(&[("packages/notes/server/index.ts", "import { hooks } from 'ferrobase:server'\nhooks.use(1)\n")]).path(), &["notes"]).await;
+}
+
+/// B4: the directory `<app>/server/` is removed.
+#[tokio::test]
+async fn the_old_server_directory_is_refused() {
+    let files = [("server/index.ts", "import 'ferrobase:server'\n"), ("packages/notes/server/index.ts", NOTES_INDEX)];
+    let error = refused(app(&files).path(), &["notes"]).await;
+    assert!(matches!(error, BuildError::ServerDirRemoved), "{error:?}");
+    assert!(error.to_string().starts_with("server_dir_removed:"), "{error}");
+    built(app(&files[1..]).path(), &["notes"]).await;
+}
+
+/// B5: the entry of a package registers the data steps of its own migrations only.
+#[tokio::test]
+async fn data_steps_by_package() {
+    let dir = app(&[
+        ("packages/notes/server/index.ts", NOTES_INDEX),
+        ("packages/notes/migrations/0002_x.data.ts", "export default { up: () => 'step-x-of-notes' }\n"),
+        ("packages/crm/server/index.ts", CRM_INDEX),
+        ("packages/crm/migrations/0001_y.data.ts", "export default { up: () => 'step-y-of-crm' }\n"),
+    ]);
+    let bundle = built(dir.path(), &["notes", "crm"]).await;
+    let notes = code_of(&bundle, "server/notes.js");
+    let crm = code_of(&bundle, "server/crm.js");
+    assert!(notes.contains("\"notes/0002_x\"") && notes.contains("step-x-of-notes"), "{notes}");
+    assert!(!notes.contains("crm/0001_y") && !notes.contains("step-y-of-crm"), "{notes}");
+    assert!(crm.contains("\"crm/0001_y\"") && crm.contains("step-y-of-crm"), "{crm}");
+    assert!(!crm.contains("notes/0002_x") && !crm.contains("step-x-of-notes"), "{crm}");
+}
+
+/// A package with no server file and no step gets an entry with no code, so that the order of the packages holds.
+#[tokio::test]
+async fn a_package_with_no_server_code_gets_an_empty_entry() {
+    let dir = app(&[("packages/notes/server/index.ts", NOTES_INDEX), ("packages/crm/manifest.ts", "export default {}\n")]);
+    let bundle = built(dir.path(), &["crm", "notes"]).await;
+    assert_eq!(bundle.packages.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(), ["crm", "notes"]);
+    assert!(!code_of(&bundle, "server/crm.js").contains("notes-code"));
+    assert!(code_of(&bundle, "server/notes.js").contains("notes-code"));
+}
+
+/// Rule 19: a name that breaks the grammar of a package is refused before the build makes a module name of it.
+#[tokio::test]
+async fn a_package_name_that_breaks_the_grammar_is_refused_at_input() {
+    let dir = app(&[("packages/notes/server/index.ts", NOTES_INDEX)]);
+    let notes = dir.path().join("packages/notes");
+    for bad in ["Notes", "no tes", "notes/../x", "app", "core", "", "9notes", "a\"b"] {
+        let input = ServerPackageInput { name: bad, dir: &notes, entry: Some("server/index.ts"), fields_module: None };
+        let (result, _) = build_server_bundle_with_files(dir.path(), &[input], "app").await;
+        let error = result.expect_err(bad);
+        assert!(matches!(&error, BuildError::ServerBundle(diagnostics) if diagnostics.len() == 1), "{bad:?}: {error:?}");
+        assert!(error.to_string().contains("package name"), "{bad:?}: {error}");
+    }
+    let input = ServerPackageInput { name: "notes", dir: &notes, entry: Some("server/index.ts"), fields_module: None };
+    assert!(build_server_bundle_with_files(dir.path(), &[input], "app").await.0.is_ok());
+}
+
+/// Ruling 15: the entry of a package is the file that its manifest names.
+#[tokio::test]
+async fn the_entry_is_the_file_of_the_manifest() {
+    let dir = app(&[
+        ("packages/notes/src/main.ts", "import { hooks } from 'ferrobase:server'\nhooks.use('code-of-the-manifest-entry')\n"),
+        ("packages/notes/server/index.ts", "import { hooks } from 'ferrobase:server'\nhooks.use('code-of-the-default-entry')\n"),
+    ]);
+    let notes = dir.path().join("packages/notes");
+    let input = ServerPackageInput { name: "notes", dir: &notes, entry: Some("src/main.ts"), fields_module: None };
+    let bundle = build_server_bundle_with_files(dir.path(), &[input], "app").await.0.unwrap();
+    assert!(code_of(&bundle, "server/notes.js").contains("code-of-the-manifest-entry"));
+    assert!(!code_of(&bundle, "server/notes.js").contains("code-of-the-default-entry"));
+}
+
+/// Ruling 13: the files of a package that the app links from outside it are readable for that package, and a file
+/// outside its directory is not.
+#[tokio::test]
+async fn a_linked_package_builds_and_its_import_outside_its_directory_is_refused() {
+    let elsewhere = tempfile::tempdir().unwrap();
+    let real = elsewhere.path().join("crm");
+    write(&real, "server/index.ts", "import { hooks } from 'ferrobase:server'\nimport { own } from './own.ts'\nhooks.use(own())\n");
+    write(&real, "server/own.ts", "export const own = (): string => 'own-file-of-the-linked-package'\n");
+    let dir =
+        app(&[("packages/notes/server/index.ts", NOTES_INDEX), ("lib/y.ts", "export const mark = (): string => 'a-file-of-the-app'\n")]);
+    std::os::unix::fs::symlink(&real, dir.path().join("packages/crm")).unwrap();
+    let bundle = built(dir.path(), &["notes", "crm"]).await;
+    assert!(code_of(&bundle, "server/crm.js").contains("own-file-of-the-linked-package"));
+    let map: serde_json::Value = serde_json::from_str(&bundle.modules.iter().find(|m| m.file == "server/crm.js").unwrap().map).unwrap();
+    let sources: Vec<&str> = map["sources"].as_array().unwrap().iter().map(|s| s.as_str().unwrap()).collect();
+    assert!(!sources.is_empty() && sources.iter().all(|source| !source.starts_with('/')), "no absolute path in the map: {sources:?}");
+
+    let outside = dir.path().join("lib/y.ts");
+    write(
+        &real,
+        "server/index.ts",
+        &format!("import {{ hooks }} from 'ferrobase:server'\nimport {{ mark }} from '{}'\nhooks.use(mark())\n", outside.display()),
+    );
+    let error = refused(dir.path(), &["notes", "crm"]).await;
+    assert!(matches!(&error, BuildError::FileRefused { .. }), "{error:?}");
+}
+
+/// The check of `server/ferrobase-fields.ts` runs for each package with the text of that package.
+#[tokio::test]
+async fn the_fields_module_is_checked_for_each_package_with_its_own_text() {
+    let uses = "import { hooks } from 'ferrobase:server'\nimport { fields } from './ferrobase-fields.ts'\nhooks.use(fields)\n";
+    let dir = app(&[
+        ("packages/notes/server/index.ts", uses),
+        ("packages/notes/server/ferrobase-fields.ts", "export const fields = 'the-text-of-notes'\n"),
+        ("packages/crm/server/index.ts", uses),
+        ("packages/crm/server/ferrobase-fields.ts", "export const fields = 'the-text-of-crm'\n"),
+    ]);
+    let notes = dir.path().join("packages/notes");
+    let crm = dir.path().join("packages/crm");
+    let run = |notes_text: &'static str, crm_text: &'static str| {
+        let inputs = [
+            ServerPackageInput { name: "notes", dir: &notes, entry: Some("server/index.ts"), fields_module: Some(notes_text) },
+            ServerPackageInput { name: "crm", dir: &crm, entry: Some("server/index.ts"), fields_module: Some(crm_text) },
+        ];
+        let root = dir.path().to_path_buf();
+        async move { build_server_bundle_with_files(&root, &inputs, "my-app").await.0 }
+    };
+    assert!(run("export const fields = 'the-text-of-notes'\n", "export const fields = 'the-text-of-crm'\n").await.is_ok());
+    // The text of `notes` for `crm` too: only `crm` is stale.
+    let error = run("export const fields = 'the-text-of-notes'\n", "export const fields = 'the-text-of-notes'\n").await.unwrap_err();
+    assert!(
+        matches!(&error, BuildError::ServerFieldsStale { reason, file, .. } if *reason == "differs" && file == "packages/crm/server/ferrobase-fields.ts"),
+        "{error:?}"
+    );
+    assert!(error.to_string().contains("packages/crm/server/ferrobase-fields.ts") && error.to_string().contains("--app my-app"), "{error}");
+}
+
+/// The files that the build read name the entry file of a package and an npm module, for the watch of the dev session.
+#[tokio::test]
+async fn the_files_that_the_build_read_name_each_entry_file() {
+    let dir = app(&[("packages/notes/server/index.ts", NOTES_INDEX), ("packages/crm/manifest.ts", "export default {}\n")]);
+    let (result, files) = build_with_files(dir.path(), &["notes", "crm"]).await;
+    result.unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    assert!(files.contains(&root.join("packages/notes/server/index.ts")), "{files:?}");
+    assert!(files.contains(&root.join("node_modules/left-pad-fixture/index.js")), "{files:?}");
+}

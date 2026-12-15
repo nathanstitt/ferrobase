@@ -6,6 +6,9 @@ use ferrobase_data::{HookTimer, TestClock};
 use ferrobase_js::{Bundle, JobSettings, Jobs, Pool, PoolSettings};
 use ferrobase_sync::test_support::{TestServer, start_with_bundle};
 
+#[path = "package_server.rs"]
+pub mod package_server;
+
 /// The time of the job clock at the start: 2026-01-01, in ms.
 pub const START_MS: i64 = 1_767_225_600_000;
 
@@ -123,10 +126,9 @@ pub fn copy_dir(from: &Path, to: &Path) {
     }
 }
 
-/// The server module of `app` as the pool loads it: the code and its source map.
+/// The server code of `app` as the pool loads it: the entry module of each package with server code, and their source maps.
 pub async fn built_bundle(app: &Path) -> Bundle {
-    let module = ferrobase_build::build_server_module(app).await.unwrap_or_else(|error| panic!("{error}"));
-    Bundle::single(ferrobase_data::PackageName::parse("notes").unwrap(), module.code, Some(module.map), "built")
+    package_server::built_bundle(app).await
 }
 
 /// The compiled schema of the package `notes` of `app`, as JSON text.

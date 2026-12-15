@@ -415,7 +415,7 @@ jobs:
               working-directory: crates/ferrobase-js/tests/fixtures/boards
             # The two generated files of the example app are current: `ferrobase types` writes nothing that changes them.
             - run: ./target/release/ferrobase types --app example
-            - run: git diff --exit-code example/server
+            - run: git diff --exit-code example/packages/notes/server
             - run: pnpm exec tsc --noEmit -p ../tools/dev-client
               working-directory: e2e
             - run: pnpm exec tsc --noEmit

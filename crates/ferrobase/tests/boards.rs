@@ -1,5 +1,5 @@
 //! The boards fixture (docs/specs/2026-12-06-js-runtime-3-design.md, section 16.3; plan 2, Task 9): eight cases of real
-//! server code, each a hook of `crates/ferrobase-js/tests/fixtures/boards/server/index.ts`, each with a test that goes
+//! server code, each a hook of `crates/ferrobase-js/tests/fixtures/boards/packages/notes/server/index.ts`, each with a test that goes
 //! through the sync server with real client frames. The fixture is built in process (plan 1, D9).
 //!
 //! Test rules: no sleep, no poll with a deadline, no bound on elapsed time. The pool's limits are held; the jobs have a

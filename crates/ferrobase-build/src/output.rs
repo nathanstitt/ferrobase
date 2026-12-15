@@ -57,18 +57,13 @@ use crate::{
 /// the output for the same input must change this number.
 pub const PIPELINE_VERSION: u32 = 2;
 
-/// The `formatVersion` that this crate writes and reads. Version 2 has the key `server` (spec 5.4).
-pub const FORMAT_VERSION: u32 = 2;
+/// The `formatVersion` that this crate writes and reads. Version 2 has the key `server` (spec 5.4); version 3 has one
+/// entry module for each package and the chunks that the packages share (plan 4a-2, ruling 8).
+pub const FORMAT_VERSION: u32 = 3;
 
 /// The directory of the output that holds the server bundle. The static handler serves only `files`, and no path
 /// of `files` is under it.
 pub(crate) const SERVER_DIR: &str = "server";
-
-/// The server module in the output.
-pub(crate) const SERVER_ENTRY: &str = "server/index.js";
-
-/// The source map of the server module in the output.
-pub(crate) const SERVER_MAP: &str = "server/index.js.map";
 
 /// The size above which a `build.json` is no manifest: 16 MiB (the 300-route output has about 100 KB).
 pub(crate) const MANIFEST_LIMIT: u64 = 16 * 1024 * 1024;
@@ -191,14 +186,15 @@ pub struct BuildOptions {
     pub env: BuildEnv,
     /// Stops the build before it changes the output (see [`Cancel`]). The default token is never cancelled.
     pub cancel: Cancel,
-    /// The text that `server/ferrobase-fields.ts` must have when server code imports it (see
-    /// [`crate::ServerModuleInputs`]); `None`: no check.
+    /// The text that `server/ferrobase-fields.ts` of each package must have when its server code imports it (see
+    /// [`crate::ServerPackageInput`]); `None`: no check.
     pub server_fields_module: Option<String>,
     /// The `--app` text of the command as the user gave it, for the message of `server_fields_stale`.
     pub app_argument: String,
-    /// The server module of the app when the caller built it already (with the same `server_fields_module` and
-    /// `app_argument`): the build writes it as it is and does not build it again. `None`: the build builds it.
-    pub server_module: Option<crate::ServerModule>,
+    /// The server build of the app when the caller built it already (with the same `server_fields_module` and
+    /// `app_argument`): the build writes it as it is and does not build it again. `None`: the build builds the packages
+    /// that `packages/` holds as directories.
+    pub server_bundle: Option<crate::ServerBundle>,
     /// Whether the build runs React Compiler on app and package source.
     pub react_compiler: ReactCompiler,
     /// The directory of the React Compiler cache, or none (no cache). The build reads the compiler's result of a
@@ -236,17 +232,74 @@ pub struct FileEntry {
     pub sha256: String,
 }
 
-/// The server bundle of an output directory (spec 5.4): the server module and its source map, under `server/`.
-/// These files are never served: the static handler serves only [`BuildManifest::files`].
+/// The entry module of one package in the output (plan 4a-2, ruling 8).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServerPackageFile {
+    /// The module, relative to the output: `server/<package>.js`.
+    pub entry: String,
+    /// The source map of the module, relative to the output: `server/<package>.js.map`.
+    pub map: String,
+    /// The package.
+    pub name: String,
+}
+
+/// A chunk that the packages share, in the output.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServerModuleFile {
+    /// The chunk, relative to the output: `server/chunk-<hash>.js`.
+    pub file: String,
+    /// The source map of the chunk, relative to the output.
+    pub map: String,
+}
+
+/// The server bundle of an output directory (spec 5.4, plan 4a-2): the entry module of each package, the chunks that
+/// they share, and their source maps, under `server/`. These files are never served: the static handler serves only
+/// [`BuildManifest::files`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ServerFiles {
-    /// The server module, relative to the output: `server/index.js`.
-    pub entry: String,
-    /// Every file under `server/`, by relative path with `/`: the module and its map.
+    /// Every file under `server/`, by relative path with `/`: the modules and their maps.
     pub files: BTreeMap<String, FileEntry>,
-    /// The source map of the module, relative to the output: `server/index.js.map`.
-    pub map: String,
+    /// The chunks that the packages share, in the order of their names.
+    pub modules: Vec<ServerModuleFile>,
+    /// The entry module of each package, in dependency order: the load order.
+    pub packages: Vec<ServerPackageFile>,
+}
+
+impl ServerFiles {
+    /// The path of the source map of the module `file`.
+    fn map_of(file: &str) -> String {
+        format!("{file}.map")
+    }
+
+    /// The listed packages and chunks of `bundle`, with no file digest yet.
+    pub(crate) fn of_bundle(bundle: &crate::ServerBundle) -> ServerFiles {
+        let entries: Vec<&str> = bundle.packages.iter().map(|(_, entry)| entry.as_str()).collect();
+        ServerFiles {
+            files: BTreeMap::new(),
+            modules: bundle
+                .modules
+                .iter()
+                .filter(|module| !entries.contains(&module.file.as_str()))
+                .map(|module| ServerModuleFile { file: module.file.clone(), map: Self::map_of(&module.file) })
+                .collect(),
+            packages: bundle
+                .packages
+                .iter()
+                .map(|(name, entry)| ServerPackageFile { entry: entry.clone(), map: Self::map_of(entry), name: name.clone() })
+                .collect(),
+        }
+    }
+
+    /// Each file that the entries and the chunks name, with its map: the files that `files` must list, in order.
+    pub(crate) fn listed(&self) -> Vec<&str> {
+        let mut all: Vec<&str> = self.packages.iter().flat_map(|p| [p.entry.as_str(), p.map.as_str()]).collect();
+        all.extend(self.modules.iter().flat_map(|m| [m.file.as_str(), m.map.as_str()]));
+        all.sort_unstable();
+        all
+    }
 }
 
 /// The manifest of an output directory: `build.json`. The fields are in the order of the file, which is
@@ -350,6 +403,12 @@ fn build_id(parts: &ManifestParts<'_>, files: &BTreeMap<String, FileEntry>, serv
         put(&mut hasher, path);
         put(&mut hasher, &entry.sha256);
     }
+    // The load order of the packages is code too: two builds with the same files and another order are not one build.
+    put(&mut hasher, &parts.server.packages.len().to_string());
+    for package in &parts.server.packages {
+        put(&mut hasher, &package.name);
+        put(&mut hasher, &package.entry);
+    }
     hex(&hasher.finalize())
 }
 
@@ -360,6 +419,8 @@ pub(crate) struct ManifestParts<'a> {
     pub(crate) entry: String,
     pub(crate) styles: Vec<String>,
     pub(crate) routes: BTreeMap<String, String>,
+    /// The server bundle that the output holds: its packages and chunks (`ServerFiles::of_bundle`).
+    pub(crate) server: ServerFiles,
     /// The React Compiler field of the id (`ReactCompilerReport::id_text`).
     pub(crate) react_compiler: &'a str,
 }
@@ -374,7 +435,7 @@ pub(crate) fn write_manifest(dir: &Path, parts: ManifestParts<'_>) -> Result<Bui
         files,
         format_version: FORMAT_VERSION,
         routes: parts.routes,
-        server: ServerFiles { entry: SERVER_ENTRY.to_string(), files: server, map: SERVER_MAP.to_string() },
+        server: ServerFiles { files: server, ..parts.server },
         styles: parts.styles,
     };
     write_json(&dir.join(MANIFEST_NAME), &manifest)?;
@@ -1018,7 +1079,8 @@ fn read_error<'a>(manifest: &'static str, file: &'a str) -> impl FnOnce(std::io:
 /// this version reads (a manifest of version 1 has no server bundle and is refused); every path is a clean
 /// relative path below the directory (no `..`, no leading `/`, no backslash); no path of `files` is under
 /// `server/` (in any letter case), and every path of `server.files` is; `entry`, each style and each route are
-/// listed files, `index.html` is listed, and `server.entry` and `server.map` are listed server files; every
+/// listed files, `index.html` is listed, and the entry and the map of each package, and the file and the map of each
+/// chunk, are listed server files, which no other server file is; every
 /// listed file (of `files` and of `server.files`) exists, is a regular file with no symlink above it, and has
 /// the listed size and SHA-256; and no other file is in the directory (a directory of the build is replaced as
 /// a whole, so a file that the build did not write was added after it). Every error names the file.
@@ -1051,10 +1113,40 @@ pub fn read_manifest(dir: &Path) -> Result<BuildManifest, ManifestError> {
     if !manifest.files.contains_key("index.html") {
         return Err(ManifestError::NotListed { manifest: MANIFEST_NAME, path: "index.html".into(), role: "the index".into() });
     }
-    reader.listed(&manifest.server.files, &manifest.server.entry, "the server entry")?;
-    reader.listed(&manifest.server.files, &manifest.server.map, "the server map")?;
+    check_server_listing(&reader, &manifest.server)?;
     reader.verify(&all, &[])?;
     Ok(manifest)
+}
+
+/// The packages and chunks of `server` are listed server files, each package has its entry `server/<name>.js` and each map
+/// is the file with `.map`, and no file of `server.files` is left out of the packages and the chunks.
+fn check_server_listing(reader: &ManifestReader<'_>, server: &ServerFiles) -> Result<(), ManifestError> {
+    let bad = |path: &str, reason: &str| ManifestError::BadPath { manifest: MANIFEST_NAME, path: path.to_string(), reason: reason.into() };
+    for package in &server.packages {
+        reader.listed(&server.files, &package.entry, "a server entry")?;
+        reader.listed(&server.files, &package.map, "a server map")?;
+        if package.entry != format!("{SERVER_DIR}/{}.js", package.name) || package.map != format!("{}.map", package.entry) {
+            return Err(bad(
+                &package.entry,
+                "it is not the entry of its package: the entry is server/<package>.js and its map the file with .map",
+            ));
+        }
+    }
+    for chunk in &server.modules {
+        reader.listed(&server.files, &chunk.file, "a server chunk")?;
+        reader.listed(&server.files, &chunk.map, "a server chunk map")?;
+        if chunk.map != format!("{}.map", chunk.file) {
+            return Err(bad(&chunk.file, "the map of a chunk is the file with .map"));
+        }
+    }
+    let listed = server.listed();
+    if let Some(path) = server.files.keys().find(|path| !listed.contains(&path.as_str())) {
+        return Err(bad(path, "it is a file of the server bundle that no package and no chunk names"));
+    }
+    if listed.windows(2).any(|pair| pair[0] == pair[1]) {
+        return Err(bad("server", "a package or a chunk names a file twice"));
+    }
+    Ok(())
 }
 
 /// The steps of a manifest reader that the web and the native manifest share: `name` is the manifest

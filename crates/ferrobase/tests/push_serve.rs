@@ -81,7 +81,7 @@ fn stopped_stderr(server: Server, reader: std::thread::JoinHandle<String>) -> St
 /// A copy of the example app with one more route, `POST /api/app/push`, that sends a push to the caller.
 fn app_with_a_push_route() -> tempfile::TempDir {
     let app = example_copy();
-    let server = app.path().join("server");
+    let server = app.path().join("packages/notes/server");
     std::fs::write(
         server.join("push-route.ts"),
         "import { push, routes } from 'ferrobase:server'\n\

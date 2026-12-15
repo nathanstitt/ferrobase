@@ -8,6 +8,9 @@ use std::{
 use ferrobase_build::{BuildError, BuildOptions, FileEntry, ManifestError, SourceMaps, WebOutput, read_manifest, scan_routes};
 use sha2::{Digest, Sha256};
 
+#[path = "support/server_one.rs"]
+mod server_one;
+
 fn repo() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize().unwrap()
 }
@@ -34,6 +37,7 @@ fn copy_tree(from: &Path, to: &Path) {
 /// A copy of the fixture `name` at `to`, with the example's `node_modules`.
 fn fixture_app(name: &str, to: &Path) {
     copy_tree(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join(name), to);
+    default_server_package(to);
     std::os::unix::fs::symlink(repo().join("example/node_modules"), to.join("node_modules")).unwrap();
 }
 
@@ -41,6 +45,7 @@ fn fixture_app(name: &str, to: &Path) {
 fn uniwind_app(to: &Path) {
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixture-uniwind");
     copy_tree(&fixture, to);
+    default_server_package(to);
     let modules = to.join("node_modules");
     std::fs::create_dir_all(&modules).unwrap();
     for entry in std::fs::read_dir(repo().join("example/node_modules")).unwrap() {
@@ -58,9 +63,16 @@ fn tiny_app(root: &Path, files: &[(&str, &str)]) {
     write(root, "package.json", "{\"name\": \"tiny\"}");
     write(root, "node_modules/one/package.json", "{\"name\": \"one\", \"main\": \"index.js\"}");
     write(root, "node_modules/one/index.js", "export function createApp() {}\nexport function registerPreloadedRoute() {}\n");
+    default_server_package(root);
     for (name, text) in files {
         write(root, name, text);
     }
+}
+
+/// The package `notes` with a server module, so that the output of an app has the server files `server/notes.js` and its
+/// map (the build writes one entry for each package that has server code).
+fn default_server_package(root: &Path) {
+    write(root, "packages/notes/server/index.ts", "export const noted = 1\n");
 }
 
 const PAGE: &str = "export default function Page() { return 'MARKER_PAGE' }\n";
@@ -69,7 +81,7 @@ const PAGE: &str = "export default function Page() { return 'MARKER_PAGE' }\n";
 fn server_app(root: &Path) {
     tiny_app(root, &[("app/index.tsx", PAGE)]);
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixture-server-pure");
-    copy_tree(&fixture.join("server"), &root.join("server"));
+    copy_tree(&fixture.join("packages/notes/server"), &root.join("packages/notes/server"));
     for package in ["pure-esm", "pure-cjs"] {
         copy_tree(&fixture.join("node_modules").join(package), &root.join("node_modules").join(package));
     }
@@ -96,7 +108,7 @@ fn walk(dir: &Path) -> BTreeMap<String, Vec<u8>> {
 fn web_files(dir: &Path) -> BTreeMap<String, Vec<u8>> {
     let mut files = walk(dir);
     let server: Vec<String> = files.keys().filter(|n| n.starts_with("server/")).cloned().collect();
-    assert_eq!(server, ["server/index.js", "server/index.js.map"], "the server bundle of {}", dir.display());
+    assert_eq!(server, ["server/notes.js", "server/notes.js.map"], "the server bundle of {}", dir.display());
     files.retain(|n, _| !n.starts_with("server/"));
     files
 }
@@ -172,7 +184,7 @@ async fn build_json_lists_every_file_the_entry_the_styles_and_the_routes_of_one(
     let out = root.path().join("out");
     let result = ferrobase_build::build_web(&app, &out, &options(true, SourceMaps::Served)).await.unwrap();
     let manifest = &result.manifest;
-    assert_eq!(manifest.format_version, 2);
+    assert_eq!(manifest.format_version, 3);
     assert_eq!(manifest.build_id.len(), 64);
     assert!(manifest.build_id.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
     assert!(manifest.entry.starts_with("assets/entry-") && manifest.entry.ends_with(".js"), "{}", manifest.entry);
@@ -185,7 +197,7 @@ async fn build_json_lists_every_file_the_entry_the_styles_and_the_routes_of_one(
     let mut on_disk = walk(&out);
     assert!(on_disk.remove("build.json").is_some());
     let server: Vec<String> = on_disk.keys().filter(|n| n.starts_with("server/")).cloned().collect();
-    assert_eq!(server, ["server/index.js", "server/index.js.map"]);
+    assert_eq!(server, ["server/notes.js", "server/notes.js.map"]);
     assert_eq!(manifest.server.files.keys().cloned().collect::<Vec<_>>(), server);
     for name in &server {
         let bytes = on_disk.remove(name).unwrap();
@@ -236,54 +248,66 @@ async fn build_json_is_pretty_with_sorted_keys_unix_line_ends_and_a_final_newlin
     let keys: Vec<&str> = value.as_object().unwrap().keys().map(String::as_str).collect();
     assert_eq!(keys, ["buildId", "entry", "files", "formatVersion", "routes", "server", "styles"]);
     let server_keys: Vec<&str> = value["server"].as_object().unwrap().keys().map(String::as_str).collect();
-    assert_eq!(server_keys, ["entry", "files", "map"]);
+    assert_eq!(server_keys, ["files", "modules", "packages"]);
+    let package_keys: Vec<&str> = value["server"]["packages"][0].as_object().unwrap().keys().map(String::as_str).collect();
+    assert_eq!(package_keys, ["entry", "map", "name"]);
 }
 
 // The server bundle in the output (spec 5.4).
 
 #[tokio::test]
-async fn the_manifest_has_format_version_2_and_lists_the_server_files_apart() {
+async fn the_manifest_has_format_version_3_and_lists_the_server_files_apart() {
     let root = tempfile::tempdir().unwrap();
     let app = root.path().join("app");
     server_app(&app);
     let out = root.path().join("out");
     let result = ferrobase_build::build_web(&app, &out, &options(true, SourceMaps::Served)).await.unwrap();
     let manifest = &result.manifest;
-    assert_eq!(manifest.format_version, 2);
-    assert_eq!(ferrobase_build::FORMAT_VERSION, 2);
+    assert_eq!(manifest.format_version, 3);
+    assert_eq!(ferrobase_build::FORMAT_VERSION, 3);
     assert!(!manifest.files.is_empty());
     let served_server: Vec<&String> = manifest.files.keys().filter(|n| n.to_ascii_lowercase().starts_with("server/")).collect();
     assert!(served_server.is_empty(), "the list of served files holds {served_server:?}");
-    assert_eq!(manifest.server.entry, "server/index.js");
-    assert_eq!(manifest.server.map, "server/index.js.map");
-    assert_eq!(manifest.server.files.keys().map(String::as_str).collect::<Vec<_>>(), ["server/index.js", "server/index.js.map"]);
-    // The files are the module of `ferrobase_build::build_server_module`, byte for byte.
-    let module = ferrobase_build::build_server_module(&app).await.unwrap();
-    assert!(module.code.contains("ferrobase:server") && module.code.contains("toLowerCase"), "{}", module.code);
-    assert_eq!(std::fs::read_to_string(out.join("server/index.js")).unwrap(), module.code);
-    assert_eq!(std::fs::read_to_string(out.join("server/index.js.map")).unwrap(), module.map);
+    let [package] = manifest.server.packages.as_slice() else { panic!("{:?}", manifest.server) };
+    assert_eq!((package.name.as_str(), package.entry.as_str(), package.map.as_str()), ("notes", "server/notes.js", "server/notes.js.map"));
+    assert!(manifest.server.modules.is_empty(), "{:?}", manifest.server.modules);
+    assert_eq!(manifest.server.files.keys().map(String::as_str).collect::<Vec<_>>(), ["server/notes.js", "server/notes.js.map"]);
+    // The files are the module of `ferrobase_build::build_server_bundle_with_files`, byte for byte.
+    let module = server_one::build_one(&app).await.unwrap();
+    assert!(module.code.contains("ferrobase:server/notes") && module.code.contains("toLowerCase"), "{}", module.code);
+    assert_eq!(std::fs::read_to_string(out.join("server/notes.js")).unwrap(), module.code);
+    assert_eq!(std::fs::read_to_string(out.join("server/notes.js.map")).unwrap(), module.map);
     // The result lists every file of the directory, the server files too.
     assert_eq!(result.files, walk(&out).keys().cloned().collect::<Vec<_>>());
     assert_eq!(&read_manifest(&out).unwrap(), manifest);
 }
 
-/// A server module that the caller built (`ferrobase build` builds it one time, for its load check) is written as it
-/// is, and the build does not build it again: the app's `server/index.ts` here does not even parse.
+/// A server bundle that the caller built (`ferrobase build` builds it one time, for its load check) is written as it
+/// is, and the build does not build it again: the `server/index.ts` of the package here does not even parse.
 #[tokio::test]
 async fn a_server_module_given_in_the_options_is_written_and_not_built_again() {
     let root = tempfile::tempdir().unwrap();
     let app = root.path().join("app");
-    tiny_app(&app, &[("app/index.tsx", PAGE), ("server/index.ts", "this is not ( code\n")]);
+    tiny_app(&app, &[("app/index.tsx", PAGE), ("packages/notes/server/index.ts", "this is not ( code\n")]);
     let out = root.path().join("out");
-    let given = ferrobase_build::ServerModule {
-        code: "export const given = 'MARKER_GIVEN'\n".to_string(),
+    let module = |file: &str, code: &str| ferrobase_build::OutputModule {
+        file: file.to_string(),
+        code: code.to_string(),
         map: r#"{"version":3,"sources":[],"names":[],"mappings":""}"#.to_string(),
+    };
+    let given = ferrobase_build::ServerBundle {
+        modules: vec![module("server/notes.js", "export const given = 'MARKER_GIVEN'\n"), module("server/chunk-abc.js", "export {}\n")],
+        packages: vec![("notes".to_string(), "server/notes.js".to_string())],
         warnings: Vec::new(),
     };
-    let options = BuildOptions { server_module: Some(given.clone()), ..options(true, SourceMaps::None) };
-    ferrobase_build::build_web(&app, &out, &options).await.unwrap();
-    assert_eq!(std::fs::read_to_string(out.join("server/index.js")).unwrap(), given.code);
-    assert_eq!(std::fs::read_to_string(out.join("server/index.js.map")).unwrap(), given.map);
+    let options = BuildOptions { server_bundle: Some(given.clone()), ..options(true, SourceMaps::None) };
+    let result = ferrobase_build::build_web(&app, &out, &options).await.unwrap();
+    for written in &given.modules {
+        assert_eq!(std::fs::read_to_string(out.join(&written.file)).unwrap(), written.code);
+        assert_eq!(std::fs::read_to_string(out.join(format!("{}.map", written.file))).unwrap(), written.map);
+    }
+    let chunks: Vec<&str> = result.manifest.server.modules.iter().map(|chunk| chunk.file.as_str()).collect();
+    assert_eq!(chunks, ["server/chunk-abc.js"]);
 }
 
 /// The README tells the user that `server/` holds the server code, not minified, and that its map holds no source
@@ -295,24 +319,40 @@ async fn the_server_map_holds_no_source_text_and_the_server_code_is_not_minified
     server_app(&app);
     let out = root.path().join("out");
     ferrobase_build::build_web(&app, &out, &options(true, SourceMaps::Served)).await.unwrap();
-    let map: serde_json::Value = serde_json::from_slice(&std::fs::read(out.join("server/index.js.map")).unwrap()).unwrap();
+    let map: serde_json::Value = serde_json::from_slice(&std::fs::read(out.join("server/notes.js.map")).unwrap()).unwrap();
     let sources = map["sources"].as_array().unwrap();
-    assert!(sources.iter().any(|s| s.as_str() == Some("server/index.ts")), "{map}");
+    assert!(sources.iter().any(|s| s.as_str() == Some("packages/notes/server/index.ts")), "{map}");
     assert!(map.get("sourcesContent").is_none_or(serde_json::Value::is_null), "the server map holds source text: {map}");
     // A minifier gives the parameter `record` a short name.
-    let code = std::fs::read_to_string(out.join("server/index.js")).unwrap();
+    let code = std::fs::read_to_string(out.join("server/notes.js")).unwrap();
     assert!(code.contains("record.title = "), "{code}");
 }
 
+/// A package with no server code still has its entry module: the entry has no code, and its map has no source.
 #[tokio::test]
-async fn an_app_with_no_server_code_gets_the_two_files_of_an_empty_module() {
+async fn a_package_with_no_server_code_gets_the_two_files_of_an_empty_module() {
     let root = tempfile::tempdir().unwrap();
     let app = good_app(root.path());
+    std::fs::remove_dir_all(app.join("packages/notes/server")).unwrap();
+    write(&app, "packages/notes/migrations/0001_init.sql", "-- ferrobase migration, format 1\n-- up\nSELECT 1;\n");
+    write(&app, "packages/notes/migrations/0002_titles.data.ts", "export default { up() {} }\n");
     let out = root.path().join("out");
     let result = ferrobase_build::build_web(&app, &out, &options(true, SourceMaps::None)).await.unwrap();
-    assert_eq!(result.manifest.server.files.keys().map(String::as_str).collect::<Vec<_>>(), ["server/index.js", "server/index.js.map"]);
-    let map: serde_json::Value = serde_json::from_slice(&std::fs::read(out.join("server/index.js.map")).unwrap()).unwrap();
+    assert_eq!(result.manifest.server.files.keys().map(String::as_str).collect::<Vec<_>>(), ["server/notes.js", "server/notes.js.map"]);
+    let map: serde_json::Value = serde_json::from_slice(&std::fs::read(out.join("server/notes.js.map")).unwrap()).unwrap();
     assert_eq!(map["version"], 3);
+}
+
+/// An app with no package that has server code has no server file.
+#[tokio::test]
+async fn an_app_with_no_server_code_has_no_server_file() {
+    let root = tempfile::tempdir().unwrap();
+    let app = good_app(root.path());
+    std::fs::remove_dir_all(app.join("packages")).unwrap();
+    let out = root.path().join("out");
+    let result = ferrobase_build::build_web(&app, &out, &options(true, SourceMaps::None)).await.unwrap();
+    assert!(result.manifest.server.files.is_empty() && result.manifest.server.packages.is_empty(), "{:?}", result.manifest.server);
+    assert!(!out.join("server").exists());
 }
 
 #[tokio::test]
@@ -321,7 +361,7 @@ async fn the_build_id_changes_when_only_server_code_changes() {
     let app = root.path().join("app");
     server_app(&app);
     let first = ferrobase_build::build_web(&app, &root.path().join("o1"), &options(true, SourceMaps::Served)).await.unwrap();
-    let index = app.join("server/index.ts");
+    let index = app.join("packages/notes/server/index.ts");
     let text = std::fs::read_to_string(&index).unwrap();
     std::fs::write(&index, format!("{text}export const MARKER_CHANGED_SERVER_LINE = 1\n")).unwrap();
     let second = ferrobase_build::build_web(&app, &root.path().join("o2"), &options(true, SourceMaps::Served)).await.unwrap();
@@ -342,16 +382,20 @@ async fn two_builds_of_an_app_with_server_code_at_two_paths_are_byte_identical()
     server_app(&app);
     let out = root.path().join("out");
     let result = ferrobase_build::build_web(&app, &out, &options(true, SourceMaps::Served)).await.unwrap();
-    let code = std::fs::read_to_string(out.join(&result.manifest.server.entry)).unwrap();
+    let package = &result.manifest.server.packages[0];
+    let code = std::fs::read_to_string(out.join(&package.entry)).unwrap();
     assert!(code.contains("toLowerCase"), "{code}");
-    let map: serde_json::Value = serde_json::from_slice(&std::fs::read(out.join(&result.manifest.server.map)).unwrap()).unwrap();
-    assert_eq!(sources_of(&map), ["node_modules/pure-esm/lib/index.mjs", "node_modules/pure-cjs/index.js", "server/index.ts"]);
+    let map: serde_json::Value = serde_json::from_slice(&std::fs::read(out.join(&package.map)).unwrap()).unwrap();
+    assert_eq!(
+        sources_of(&map),
+        ["node_modules/pure-esm/lib/index.mjs", "node_modules/pure-cjs/index.js", "packages/notes/server/index.ts"]
+    );
 }
 
 #[tokio::test]
 async fn a_changed_server_file_fails_the_verification() {
     let (_root, dir, _) = built_copy().await;
-    for name in ["server/index.js", "server/index.js.map"] {
+    for name in ["server/notes.js", "server/notes.js.map"] {
         let original = std::fs::read(dir.join(name)).unwrap();
         let mut longer = original.clone();
         longer.push(b' ');
@@ -363,11 +407,11 @@ async fn a_changed_server_file_fails_the_verification() {
         read_manifest(&dir).unwrap();
     }
     // A missing server file, and an extra file under server/.
-    let code = std::fs::read(dir.join("server/index.js")).unwrap();
-    std::fs::remove_file(dir.join("server/index.js")).unwrap();
+    let code = std::fs::read(dir.join("server/notes.js")).unwrap();
+    std::fs::remove_file(dir.join("server/notes.js")).unwrap();
     let error = read_manifest(&dir).unwrap_err();
-    assert!(matches!(&error, ManifestError::Missing { file, .. } if file == "server/index.js"), "{error}");
-    std::fs::write(dir.join("server/index.js"), code).unwrap();
+    assert!(matches!(&error, ManifestError::Missing { file, .. } if file == "server/notes.js"), "{error}");
+    std::fs::write(dir.join("server/notes.js"), code).unwrap();
     write(&dir, "server/extra.js", "x");
     let error = read_manifest(&dir).unwrap_err();
     assert!(matches!(&error, ManifestError::Unlisted { file, .. } if file == "server/extra.js"), "{error}");
@@ -381,7 +425,7 @@ async fn a_version_1_manifest_is_refused() {
         m.as_object_mut().unwrap().remove("server");
     });
     let error = read_manifest(&dir).unwrap_err();
-    assert!(matches!(&error, ManifestError::UnsupportedVersion { found, supported: 2, .. } if found == "1"), "{error}");
+    assert!(matches!(&error, ManifestError::UnsupportedVersion { found, supported: 3, .. } if found == "1"), "{error}");
 }
 
 #[tokio::test]
@@ -389,12 +433,12 @@ async fn a_manifest_that_lists_a_server_file_as_served_or_names_a_server_file_th
     // The server entry in `files`: the static handler would serve it.
     let (_root, dir, _) = built_copy().await;
     rewrite_manifest(&dir, |m| {
-        let entry = m["server"]["files"]["server/index.js"].clone();
-        m["files"]["server/index.js"] = entry;
-        m["server"]["files"].as_object_mut().unwrap().remove("server/index.js");
+        let entry = m["server"]["files"]["server/notes.js"].clone();
+        m["files"]["server/notes.js"] = entry;
+        m["server"]["files"].as_object_mut().unwrap().remove("server/notes.js");
     });
     let error = read_manifest(&dir).unwrap_err();
-    assert!(matches!(&error, ManifestError::BadPath { path, .. } if path == "server/index.js"), "{error}");
+    assert!(matches!(&error, ManifestError::BadPath { path, .. } if path == "server/notes.js"), "{error}");
     // In another letter case, it is the same file on a case-insensitive file system.
     let (_root, dir, _) = built_copy().await;
     rewrite_manifest(&dir, |m| {
@@ -419,10 +463,10 @@ async fn a_manifest_that_lists_a_server_file_as_served_or_names_a_server_file_th
     });
     let error = read_manifest(&dir).unwrap_err();
     assert!(matches!(&error, ManifestError::BadPath { path, .. } if path == "other.js"), "{error}");
-    // The entry and the map must be listed server files.
+    // The entry and the map of a package must be listed server files.
     for key in ["entry", "map"] {
         let (_root, dir, _) = built_copy().await;
-        rewrite_manifest(&dir, |m| m["server"][key] = serde_json::json!("server/nothing.js"));
+        rewrite_manifest(&dir, |m| m["server"]["packages"][0][key] = serde_json::json!("server/nothing.js"));
         let error = read_manifest(&dir).unwrap_err();
         assert!(matches!(&error, ManifestError::NotListed { path, .. } if path == "server/nothing.js"), "{key}: {error}");
     }
@@ -1325,7 +1369,7 @@ async fn no_source_maps_means_no_map_and_no_comment() {
     assert!(holds(&files, "sourceMappingURL").is_empty());
     assert_eq!(names(root.path()), ["app", "out"]);
     // The server bundle always has its map (spec 5.4), and the module has no comment that names it.
-    assert!(out.join("server/index.js.map").is_file());
+    assert!(out.join("server/notes.js.map").is_file());
     assert!(holds(&walk(&out), "sourceMappingURL").is_empty());
 }
 
@@ -1507,14 +1551,14 @@ async fn read_manifest_refuses_an_unknown_key_and_an_unknown_format_version() {
     rewrite_manifest(&dir, |m| m["extra"] = serde_json::json!(1));
     let error = read_manifest(&dir).unwrap_err();
     assert!(matches!(&error, ManifestError::Invalid { reason, .. } if reason.contains("extra")), "{error}");
-    for version in [serde_json::json!(3), serde_json::json!(1), serde_json::json!(0), serde_json::json!("2"), serde_json::json!(null)] {
+    for version in [serde_json::json!(4), serde_json::json!(1), serde_json::json!(0), serde_json::json!("2"), serde_json::json!(null)] {
         let (_root, dir, _) = built_copy().await;
         rewrite_manifest(&dir, |m| m["formatVersion"] = version.clone());
         let error = read_manifest(&dir).unwrap_err();
         assert!(matches!(error, ManifestError::UnsupportedVersion { .. } | ManifestError::Invalid { .. }), "{version}: {error}");
         assert!(error.to_string().contains("formatVersion"), "{error}");
-        if version == serde_json::json!(3) {
-            assert!(error.to_string().contains("supports formatVersion 2"), "{error}");
+        if version == serde_json::json!(4) {
+            assert!(error.to_string().contains("supports formatVersion 3"), "{error}");
         }
     }
     // A missing key, and a hash that is no hash.
@@ -1615,7 +1659,7 @@ async fn a_served_map_holds_the_client_sources_and_never_a_server_only_file() {
         &app,
         &[
             ("app/index.tsx", "export default function Page() { return 'MARKER_CLIENT_SOURCE' }\n"),
-            ("server/index.ts", "export default { hooks: 'MARKER_SERVER_ONLY' }\n"),
+            ("packages/notes/server/index.ts", "export const hooks = { name: 'MARKER_SERVER_ONLY' }\n"),
             ("packages/notes/schema.ts", "export default 'MARKER_SCHEMA_ONLY'\n"),
         ],
     );
@@ -1629,7 +1673,7 @@ async fn a_served_map_holds_the_client_sources_and_never_a_server_only_file() {
         assert!(holds(&files, marker).is_empty(), "{marker}: {:?}", holds(&files, marker));
     }
     // The server code is in the output, in the server bundle only, which is never served.
-    assert_eq!(holds(&walk(&out), "MARKER_SERVER_ONLY"), ["server/index.js"]);
+    assert_eq!(holds(&walk(&out), "MARKER_SERVER_ONLY"), ["server/notes.js"]);
     // What a served map does hold: the source text of each bundled client module.
     let maps: Vec<&String> = holds(&files, "MARKER_CLIENT_SOURCE").iter().map(|n| files.get_key_value(n).unwrap().0).collect();
     assert!(maps.iter().any(|n| n.ends_with(".map")), "the client source text is in a map: {maps:?}");

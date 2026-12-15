@@ -140,9 +140,10 @@ fn classes_of(layout: &Layout, parts: &[&str], change: &FileChange) -> Classes {
     // file directly in `packages/` (a name with an extension that is no package name) is neither.
     let package = top == "packages"
         && (parts.len() >= 3 || (parts.len() == 2 && (PackageName::parse(parts[1]).is_ok() || Path::new(name).extension().is_none())));
-    // The server code of part 3a: each file under `server/` (spec 5.1 of part 3), the entry `server/index.ts` and what
-    // it imports there, and the generated files of `ferrobase types`. A Create or a Delete there can be the entry.
-    let server_code = top == "server";
+    // The server code of a package: each file under `packages/<name>/server/`, the entry and what it imports there, and
+    // the generated files of `ferrobase types`. A Create or a Delete there can be the entry. A `server/` of the app root
+    // is refused by the build (`server_dir_removed`), so it is server code too: its change shows the error.
+    let server_code = top == "server" || (top == "packages" && parts.len() >= 3 && folded[2] == "server");
     let migration = package && parts.len() >= 3 && folded[2] == "migrations";
     // Production's route walk reads each `.ts` and `.tsx` file under `app/`, also in a dot directory. A Delete can be
     // of a directory (also one with a dot in its name, `app/v1.2`) that held routes that no batch named.
@@ -282,7 +283,11 @@ mod tests {
             ("server/helpers/x.ts", Create, "server"),
             ("server/ferrobase-fields.ts", Update, "server"),
             ("server", Delete, "server"),
-            // Part 3a has one server directory: a `server.ts` of a package is a file of the package.
+            ("packages/notes/server/index.ts", Update, "server"),
+            ("packages/notes/server/helpers/x.ts", Create, "server"),
+            ("packages/notes/server/ferrobase-fields.ts", Update, "server"),
+            ("packages/notes/server", Delete, "server"),
+            // Only a directory `server/` of a package is server code: a `server.ts` is a file of the package.
             ("packages/notes/server.ts", Update, "web style"),
             ("packages/notes/migrations/0002_x.sql", Create, "server"),
             ("/w/linked/notes/schema.ts", Update, "server web style"),

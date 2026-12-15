@@ -618,7 +618,7 @@ async fn no_refusal_keeps_the_hold_of_its_generation() {
 #[test]
 fn serve_answers_private_routes_with_401_until_1c() {
     let app = common::example_copy();
-    let index = app.path().join("server/index.ts");
+    let index = app.path().join("packages/notes/server/index.ts");
     let mut code = std::fs::read_to_string(&index).unwrap();
     code.push_str(
         "\nimport { routes } from 'ferrobase:server'\n\

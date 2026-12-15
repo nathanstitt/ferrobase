@@ -274,8 +274,8 @@ fn a_route_sends_a_mail() {
             try { await mail.send({ to: 'ann@b.example', template: 'reset', data: { link: 'https://evil.example/x' } }); return Response.json({ sent: true }) }\n\
             catch (error) { return Response.json({ code: error.code }) }\n\
         }, { public: true })\n";
-    std::fs::write(app.path().join("server/mail_route.ts"), routes).unwrap();
-    let index = app.path().join("server/index.ts");
+    std::fs::write(app.path().join("packages/notes/server/mail_route.ts"), routes).unwrap();
+    let index = app.path().join("packages/notes/server/index.ts");
     let mut text = std::fs::read_to_string(&index).unwrap();
     text.push_str("\nimport './mail_route'\n");
     std::fs::write(index, text).unwrap();

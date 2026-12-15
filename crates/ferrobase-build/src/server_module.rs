@@ -1,5 +1,16 @@
-//! The server module of an app (spec 5.1 to 5.3): `<app>/server/index.ts` bundled by Rolldown into one ES module
-//! and its source map, in memory. The import of `ferrobase:server` stays in the module: the runtime supplies it.
+//! The server code of an app (spec 5.1 to 5.3, plan 4a-2): the code of each package that has server code, bundled by
+//! Rolldown in one build with one entry for each package and the chunks that the packages share, in memory. The import of
+//! `ferrobase:server` of a file of package `p` stays in the output as an import of `ferrobase:server/<p>`: the runtime
+//! gives each package its own instance of the module.
+//!
+//! What keeps one package from the code of another (plan 4a-2, ruling 7):
+//! - a file of a package that imports a file of another package, by a path, by a link or through a file that no package
+//!   owns, is `server_cross_package_import`;
+//! - a file that is no file of a package (an npm module, a file of the app outside `packages/`) that imports
+//!   `ferrobase:server` is `server_import_outside_package`;
+//! - the app directory `server/` is `server_dir_removed`;
+//! - each output module imports only what the runtime gives it: an entry its own instance and the chunks, a chunk the
+//!   chunks.
 use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -19,93 +30,204 @@ use oxc::{
     syntax::scope::ScopeFlags,
 };
 use rolldown::{
-    Bundler, BundlerOptions, BundlerTransformOptions, InputItem, OutputFormat, Platform, RawMinifyOptions, ResolveOptions, SourceMapType,
+    Bundler, BundlerOptions, BundlerTransformOptions, InputItem, OutputFormat, Platform, RawMinifyOptions, ResolveOptions,
+    SourceMapPathTransform, SourceMapType,
     plugin::{
         __inner::Pluginable, HookLoadArgs, HookLoadOutput, HookLoadReturn, HookResolveIdArgs, HookResolveIdOutput, HookResolveIdReturn,
         HookUsage, Plugin, PluginContext, PluginContextResolveOptions, PluginHookMeta, PluginOrder, SharedLoadPluginContext,
     },
 };
-use rolldown_common::{Output, ResolvedExternal, TsConfig};
+use rolldown_common::{Output, ResolvedExternal, TsConfig, side_effects::HookSideEffects};
 use rolldown_error::BuildDiagnostic;
 use tracing::Instrument;
 
 use crate::{
     diagnostic::Diagnostic,
-    error::{BuildError, io},
+    error::{BuildError, CrossPackageImport, io},
     resolve::Tsconfig,
     schema_bundle::Reads,
     server_npm::{NODE_BUILTINS, Package, is_node_builtin, package_root},
-    sources::{Refusal, check_app_read, check_read, check_script, display, linked_package_label, node_package_root, path_from},
-    web::{SERVER_MODULE, is_script, map_path_transform, split_query},
+    sources::{
+        Refusal, check_package_file, check_read, check_script, display, in_package_source, linked_package_label, node_package_root,
+        path_from,
+    },
+    web::{SERVER_MODULE, is_script, map_source_name, split_query},
 };
 
-/// The server bundle of an app: one ES module and its source map.
+/// One package of the server build: its name, its directory, its entry file and the text that its
+/// `server/ferrobase-fields.ts` must have.
+#[derive(Debug, Clone, Copy)]
+pub struct ServerPackageInput<'a> {
+    /// The name of the package. The build checks it against the grammar of a package name before it makes a module name
+    /// of it.
+    pub name: &'a str,
+    /// The directory of the package: `packages/<name>` of the app, or the directory that the app links there.
+    pub dir: &'a Path,
+    /// The entry file, relative to `dir`: the `server` of the manifest of the package (ruling 15). `None`: the package has
+    /// no entry file (it can still have data steps).
+    pub entry: Option<&'a str>,
+    /// The text that `server/ferrobase-fields.ts` of the package must have: the text that `ferrobase types` writes for
+    /// the schemas that the package can address. When server code of the package imports the module and the file is
+    /// absent or has another text, the build fails with `server_fields_stale`. `None`: no check.
+    pub fields_module: Option<&'a str>,
+}
+
+/// One output module: `server/<file>`, its code and its map.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ServerModule {
-    /// The module text. It keeps `import … from "ferrobase:server"`.
+pub struct OutputModule {
+    /// `server/<file>`, `<file>` of `[A-Za-z0-9_-]+\.js`.
+    pub file: String,
+    /// The module text.
     pub code: String,
     /// The source map (version 3, no `sourcesContent`); paths are relative to the app.
     pub map: String,
+}
+
+/// The server build of an app (ruling 7).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServerBundle {
+    /// `(package, entry file)` in the order of the input (dependency order).
+    pub packages: Vec<(String, String)>,
+    /// The entry module of each package (in the order of `packages`), then the chunks that the packages share (in the
+    /// order of their names).
+    pub modules: Vec<OutputModule>,
     /// `server_install_script` and other warnings.
     pub warnings: Vec<Diagnostic>,
 }
 
-/// The module of the field references that `ferrobase types` writes (spec 6.10), relative to the app.
+/// The module of the field references that `ferrobase types` writes (spec 6.10), relative to its package.
 pub(crate) const FIELDS_MODULE: &str = "server/ferrobase-fields.ts";
 
-/// What the server module build checks besides the app's files.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct ServerModuleInputs<'a> {
-    /// The text that `server/ferrobase-fields.ts` must have: the text that `ferrobase types` writes for the schemas of
-    /// the app. When server code imports the module and the file is absent or has another text, the build fails with
-    /// `server_fields_stale`. `None`: no check (a test of the build alone, which has no schemas).
-    pub fields_module: Option<&'a str>,
-    /// The `--app` text of the command as the user gave it, for the message of `server_fields_stale` (the build itself
-    /// works on the canonical path, which is not what the user typed).
-    pub app_argument: &'a str,
-}
-
-/// The server code of an app, by canonical path, for the guard of the web and native builds: each file under the
-/// canonical `<app>/server/` (spec 5.1). The path is the real directory, wherever it is, so a file is server code by
-/// this directory, not by where its import points.
+/// The server code of the app, by canonical path, for the guard of the web and native builds: each file under the
+/// canonical `packages/<p>/server/` of a package (spec 5.1). The path is the real directory, wherever it is, so a file is
+/// server code by this directory, not by where its import points.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct ServerCode {
-    /// The canonical `<app>/server/`; `None` when the app has none.
-    root: Option<PathBuf>,
+    /// The canonical `server/` directory of each package that has one.
+    roots: Vec<PathBuf>,
 }
 
 impl ServerCode {
     pub(crate) fn load(app: &Path) -> Self {
-        let dir = app.join("server");
-        Self { root: if dir.is_dir() { dir.canonicalize().ok() } else { None } }
+        let dirs = crate::schema_bundle::package_dirs(app).unwrap_or_default();
+        let roots =
+            dirs.into_iter().map(|(_, dir)| dir.join("server")).filter(|dir| dir.is_dir()).filter_map(|dir| dir.canonicalize().ok());
+        Self { roots: roots.collect() }
     }
 
-    /// Whether `canonical` (a canonical path) is a file under `<app>/server/`. The canonical path has the case on disk,
-    /// so an import with other letter case is judged by the real file.
+    /// Whether `canonical` (a canonical path) is a file under the `server/` directory of a package. The canonical path
+    /// has the case on disk, so an import with other letter case is judged by the real file.
     pub(crate) fn contains(&self, canonical: &Path) -> bool {
-        self.root.as_ref().is_some_and(|root| canonical.starts_with(root))
+        self.roots.iter().any(|root| canonical.starts_with(root))
     }
 }
 
-/// The entry of an app with no `server/index.ts`: an empty module.
-const EMPTY_ENTRY: &str = "virtual:ferrobase-server-empty";
-const EMPTY_ENTRY_RESOLVED: &str = "\0virtual:ferrobase-server-empty";
-/// The entry of an app with data steps of migrations: it imports `server/index.ts` (when it exists), then each data step
-/// file in package and file order, and registers each step with the hidden function of `ferrobase:server`.
-const GENERATED_ENTRY: &str = "virtual:ferrobase-server-entry";
-const GENERATED_ENTRY_RESOLVED: &str = "\0virtual:ferrobase-server-entry";
+/// The name of an entry module for Rolldown, and the prefix of its id: `virtual:ferrobase-server-entry/<package>`. Only an
+/// input of the build resolves to it (a source that names it is an unresolved import).
+const ENTRY_PREFIX: &str = "virtual:ferrobase-server-entry/";
+const ENTRY_PREFIX_RESOLVED: &str = "\0virtual:ferrobase-server-entry/";
+/// The prefix of the name of the instance of `ferrobase:server` of a package.
+const INSTANCE_PREFIX: &str = "ferrobase:server/";
 /// The end of the name of a data step file, and the directory of the migrations of a package.
 const DATA_STEP_SUFFIX: &str = ".data.ts";
 const MIGRATIONS_DIR: &str = "migrations";
-/// The source map of the module of the empty entry: version 3, with no source.
+/// The source map of a module with no mapped source: version 3, with no source.
 const EMPTY_MAP: &str = r#"{"version":3,"sources":[],"names":[],"mappings":""}"#;
 
 /// The directory that Rolldown names the output in, relative to the app. `generate` writes no file, so it never
-/// exists; the map's sources are made relative to the app from it (`crate::web::map_path_transform`).
+/// exists; the map's sources are made relative to the app from it.
 const OUTPUT_DIR: &str = ".ferrobase-server";
 
 /// The Rolldown warnings that are errors of the server bundle, in app code and in `node_modules` alike.
 const FATAL_WARNINGS: [&str; 2] = ["UNRESOLVED_IMPORT", "MISSING_EXPORT"];
+
+/// One package of the build: its name and its canonical directory.
+#[derive(Debug)]
+struct Owner {
+    name: String,
+    dir: PathBuf,
+}
+
+/// The packages of a build, by canonical directory, and the canonical app: the owner of a file, and the name of a file
+/// as an error and a source map name it.
+#[derive(Debug)]
+struct Owners {
+    app: PathBuf,
+    packages: Vec<Owner>,
+}
+
+impl Owners {
+    /// The packages `inputs` of `app` (canonical).
+    ///
+    /// # Errors
+    /// A name that breaks the grammar of a package name, a name twice, a directory that cannot be made canonical.
+    fn new(app: &Path, inputs: &[ServerPackageInput<'_>]) -> Result<Owners, BuildError> {
+        let failed = |message: String| BuildError::ServerBundle(vec![Diagnostic::new("server_bundle_failed", message)]);
+        let mut packages: Vec<Owner> = Vec::new();
+        for input in inputs {
+            if let Err(error) = ferrobase_data::PackageName::parse(input.name) {
+                return Err(failed(format!("{}: the package name {:?} cannot name server code", error, input.name)));
+            }
+            if packages.iter().any(|owner| owner.name == input.name) {
+                return Err(failed(format!("the package name {:?} is in the server build twice", input.name)));
+            }
+            let dir = input.dir.canonicalize().map_err(io("read", input.dir))?;
+            packages.push(Owner { name: input.name.to_string(), dir });
+        }
+        Ok(Owners { app: app.to_path_buf(), packages })
+    }
+
+    /// The index of the package whose directory holds `file`: the deepest one.
+    fn owner_of(&self, file: &Path) -> Option<usize> {
+        self.packages
+            .iter()
+            .enumerate()
+            .filter(|(_, owner)| file.starts_with(&owner.dir))
+            .max_by_key(|(_, owner)| owner.dir.components().count())
+            .map(|(index, _)| index)
+    }
+
+    /// `packages/<name>/<path>` for a file of a package (not under its `node_modules`), else the name of `module_name`.
+    fn name(&self, file: &Path) -> String {
+        self.in_package_name(file).unwrap_or_else(|| module_name(&self.app, file))
+    }
+
+    fn in_package_name(&self, file: &Path) -> Option<String> {
+        let owner = &self.packages[self.owner_of(file)?];
+        if !in_package_source(&owner.dir, file) {
+            return None;
+        }
+        let rest = file.strip_prefix(&owner.dir).ok()?;
+        Some(format!("packages/{}/{}", owner.name, rest.to_string_lossy().replace('\\', "/")))
+    }
+
+    /// The name of a source of a source map, from the directory of the map.
+    fn source_name(&self, map_dir: &Path, source: &str) -> String {
+        if let Some(at) = source.find('\0') {
+            return source[at + 1..].to_string();
+        }
+        let file = crate::sources::normalize(&map_dir.join(source));
+        self.in_package_name(&file).unwrap_or_else(|| map_source_name(&self.app, map_dir, source))
+    }
+
+    /// The id of the virtual entry of package `index`.
+    fn root(&self, index: usize) -> String {
+        format!("{ENTRY_PREFIX_RESOLVED}{}", self.packages[index].name)
+    }
+
+    fn roots(&self) -> Vec<String> {
+        (0..self.packages.len()).map(|index| self.root(index)).collect()
+    }
+}
+
+/// Rolldown's hook that renames the sources of each map.
+fn source_path_transform(owners: Arc<Owners>) -> SourceMapPathTransform {
+    SourceMapPathTransform::new(Arc::new(move |sources: Vec<String>, map_path: &str| {
+        let owners = owners.clone();
+        let map_dir = Path::new(map_path).parent().map(Path::to_path_buf).unwrap_or_default();
+        Box::pin(async move { Ok(sources.iter().map(|source| owners.source_name(&map_dir, source)).collect()) })
+    }))
+}
 
 /// What the plugin saw while Rolldown loaded the modules. Rolldown resolves in parallel, so each list is sorted
 /// before it is read.
@@ -121,15 +243,17 @@ struct Seen {
     schema_imports: Vec<(String, String)>,
     /// The imports that the read rule refused, with a key to sort them by.
     refused: Vec<(String, BuildError)>,
-    /// The imports that Rolldown itself makes external (a URL): `(importer id, import as written)`.
+    /// The imports that Rolldown itself makes external (a URL), and the names of `ferrobase:` that no source may use:
+    /// `(importer id, import as written)`.
     externals: Vec<(String, String)>,
-    /// A module imports `server/ferrobase-fields.ts` (a value import: `import type` is removed before the resolve).
-    fields_imported: bool,
+    /// The packages (by index) of which a module imports their `server/ferrobase-fields.ts` (a value import: `import
+    /// type` is removed before the resolve).
+    fields_imported: BTreeSet<usize>,
 }
 
 #[derive(Debug)]
 struct ServerModulePlugin {
-    app: PathBuf,
+    owners: Arc<Owners>,
     /// The app's own tsconfig, for the read rule of a `paths` alias.
     tsconfig: Option<Tsconfig>,
     /// The canonical schema modules: `packages/<package>/schema.ts` and the file of `@ferrobase/client/schema`.
@@ -137,17 +261,17 @@ struct ServerModulePlugin {
     seen: Arc<Mutex<Seen>>,
     /// What the bundle read (`schema_bundle::read_files`), for the watch of the dev session.
     reads: Arc<Reads>,
-    /// The text of the generated entry, when the app has data steps.
-    generated: Option<String>,
+    /// The text of the entry of each package, by package name.
+    generated: BTreeMap<String, String>,
 }
 
 /// The names that a relative import of the field module can end in: the file with no extension, or with the extension
 /// of the source or of its output (`tsc` maps `.js` to `.ts`).
 const FIELDS_IMPORT_NAMES: [&str; 3] = ["ferrobase-fields", "ferrobase-fields.ts", "ferrobase-fields.js"];
 
-/// True when the relative import `specifier` of the file `importer` names `<app>/server/ferrobase-fields.ts`, also when
-/// the file does not exist. The path is joined as text, with `.` and `..` removed, so a missing file is found too.
-fn names_fields_module(app: &Path, importer: &Path, specifier: &str) -> bool {
+/// True when the relative import `specifier` of the file `importer` names `<package_dir>/server/ferrobase-fields.ts`, also
+/// when the file does not exist. The path is joined as text, with `.` and `..` removed, so a missing file is found too.
+fn names_fields_module(package_dir: &Path, importer: &Path, specifier: &str) -> bool {
     if !(specifier.starts_with("./") || specifier.starts_with("../")) {
         return false;
     }
@@ -162,7 +286,7 @@ fn names_fields_module(app: &Path, importer: &Path, specifier: &str) -> bool {
             other => path.push(other),
         }
     }
-    let server = app.join("server");
+    let server = package_dir.join("server");
     path.parent() == Some(server.as_path()) && path.file_name().is_some_and(|name| FIELDS_IMPORT_NAMES.iter().any(|n| name == *n))
 }
 
@@ -175,14 +299,47 @@ impl ServerModulePlugin {
         Ok(Some(HookResolveIdOutput { id: id.into(), external: Some(ResolvedExternal::Bool(true)), ..Default::default() }))
     }
 
-    fn refuse(&self, importer: &str, specifier: &str, refusal: Refusal) -> anyhow::Error {
-        let import = if Path::new(specifier).is_absolute() { path_from(&self.app, Path::new(specifier)) } else { specifier.to_string() };
-        let importer = module_name(&self.app, Path::new(importer));
+    /// Records `error` as the refusal of the import `specifier` of `importer`, and gives the error of the hook.
+    fn refuse_with(&self, importer: &str, specifier: &str, error: BuildError) -> anyhow::Error {
         let key = format!("{importer}\0{specifier}");
-        let error = BuildError::FileRefused { importer, import, path: refusal.path, reason: refusal.reason };
         let message = error.to_string();
         self.seen().refused.push((key, error));
         anyhow::anyhow!(message)
+    }
+
+    fn refuse(&self, importer: &str, specifier: &str, refusal: Refusal) -> anyhow::Error {
+        let import =
+            if Path::new(specifier).is_absolute() { path_from(&self.owners.app, Path::new(specifier)) } else { specifier.to_string() };
+        let importer = self.owners.name(Path::new(importer));
+        let error = BuildError::FileRefused { importer: importer.clone(), import, path: refusal.path, reason: refusal.reason };
+        self.refuse_with(&importer, specifier, error)
+    }
+
+    /// The package of `importer`, a module id: the package that a virtual entry is for, or the package whose directory holds
+    /// the file.
+    fn package_of(&self, importer: &str) -> Option<usize> {
+        if let Some(name) = importer.strip_prefix(ENTRY_PREFIX_RESOLVED) {
+            return self.owners.packages.iter().position(|owner| owner.name == name);
+        }
+        if importer.starts_with('\0') {
+            return None;
+        }
+        let file = Path::new(split_query(importer).0);
+        self.owners.owner_of(&file.canonicalize().unwrap_or_else(|_| file.to_path_buf()))
+    }
+
+    /// The import of `ferrobase:server` by `importer`: the instance of its package, or the refusal.
+    fn instance_import(&self, importer: Option<&str>) -> HookResolveIdReturn {
+        let Some(importer) = importer else { return Ok(None) };
+        match self.package_of(importer) {
+            Some(index) => Self::external(&format!("{INSTANCE_PREFIX}{}", self.owners.packages[index].name)),
+            None if importer.starts_with('\0') => anyhow::bail!("{}", unknown_virtual(importer, SERVER_MODULE)),
+            None => {
+                let name = self.owners.name(Path::new(split_query(importer).0));
+                let error = BuildError::ServerImportOutsidePackage { importer: name.clone() };
+                Err(self.refuse_with(&name, SERVER_MODULE, error))
+            }
+        }
     }
 }
 
@@ -191,12 +348,14 @@ impl Plugin for ServerModulePlugin {
         "ferrobase:server-module".into()
     }
 
-    /// `ferrobase:server` and the Node built-ins are external; each other import resolves as Rolldown resolves it,
-    /// and the plugin records it: the graph for the import chains, a `.node` file, a schema module. The read rule
-    /// of `crate::sources` applies to each resolved file.
+    /// `ferrobase:server` (as the instance of the package of its importer) and the Node built-ins are external; each other
+    /// import resolves as Rolldown resolves it, and the plugin records it: the graph for the import chains, a `.node` file,
+    /// a schema module. The read rule of `crate::sources` applies to each resolved file, and a file of a package may not
+    /// import a file of another package.
     ///
     /// No import skips the checks because a module id starts with `\0`. The virtual modules of this build:
-    /// - `\0virtual:ferrobase-server-empty`: this plugin's empty entry; it imports nothing.
+    /// - `\0virtual:ferrobase-server-entry/<package>`: the entry of a package, an input of the build; it imports the files
+    ///   that the build checked already, and `ferrobase:server` for the data steps.
     /// - `\0rolldown/runtime.js`: Rolldown's runtime helpers (CommonJS interop is a helper of it, not a module); on
     ///   the neutral platform it imports nothing, and Rolldown loads it with no resolve hook.
     /// - `\0@oxc-project+runtime…/helpers/…`: Oxc's transform helpers. Rolldown's own plugin, which runs before this
@@ -208,21 +367,27 @@ impl Plugin for ServerModulePlugin {
     /// is refused.
     async fn resolve_id(&self, ctx: &PluginContext, args: &HookResolveIdArgs<'_>) -> HookResolveIdReturn {
         let specifier = args.specifier;
-        if specifier == EMPTY_ENTRY {
-            return Ok(Some(HookResolveIdOutput::from_id(EMPTY_ENTRY_RESOLVED)));
-        }
-        if specifier == GENERATED_ENTRY {
-            return Ok(Some(HookResolveIdOutput::from_id(GENERATED_ENTRY_RESOLVED)));
+        if args.importer.is_none()
+            && let Some(name) = specifier.strip_prefix(ENTRY_PREFIX)
+            && self.generated.contains_key(name)
+        {
+            return Ok(Some(HookResolveIdOutput::from_id(format!("{ENTRY_PREFIX_RESOLVED}{name}"))));
         }
         if specifier == SERVER_MODULE {
-            return Self::external(SERVER_MODULE);
+            return self.instance_import(args.importer);
         }
         let Some(importer) = args.importer else { return Ok(None) };
-        if importer == GENERATED_ENTRY_RESOLVED {
-            // The imports of the generated entry are the canonical paths of files that the build has checked already
-            // (`check_app_read`): `server/index.ts` and the data steps.
+        // No source names an instance or the runtime module itself: the build gives each package its own instance.
+        if specifier.starts_with("ferrobase:") {
+            self.seen().externals.push((importer.to_string(), specifier.to_string()));
+            return Self::external(specifier);
+        }
+        if importer.starts_with(ENTRY_PREFIX_RESOLVED) {
+            // The imports of the entry are the canonical paths of files that the build has checked already (the entry file
+            // and the data steps). Their module may have side effects whatever the `package.json` above it says: the
+            // entry imports them for their registrations.
             self.seen().edges.entry(importer.to_string()).or_default().insert(specifier.to_string());
-            return Ok(Some(HookResolveIdOutput::from_id(specifier)));
+            return Ok(Some(HookResolveIdOutput { side_effects: Some(HookSideEffects::True), ..HookResolveIdOutput::from_id(specifier) }));
         }
         if importer.starts_with('\0') {
             anyhow::bail!("{}", unknown_virtual(importer, specifier));
@@ -239,8 +404,11 @@ impl Plugin for ServerModulePlugin {
             self.seen().addon_imports.insert(importer.to_string());
             return Self::external(specifier);
         }
-        if names_fields_module(&self.app, Path::new(split_query(importer).0), split_query(specifier).0) {
-            self.seen().fields_imported = true;
+        let importer_package = self.package_of(importer);
+        if let Some(index) = importer_package
+            && names_fields_module(&self.owners.packages[index].dir, Path::new(split_query(importer).0), split_query(specifier).0)
+        {
+            self.seen().fields_imported.insert(index);
         }
         let options = PluginContextResolveOptions { import_kind: args.kind, skip_self: true, ..Default::default() };
         let resolved = match ctx.resolve(specifier, Some(importer), Some(options)).await? {
@@ -260,7 +428,7 @@ impl Plugin for ServerModulePlugin {
         };
         let id = resolved.id.to_string();
         if resolved.external.is_external() {
-            // A URL: Rolldown keeps it as an import of the output. The runtime loads no module but `ferrobase:server`.
+            // A URL: Rolldown keeps it as an import of the output. The runtime loads no module but its own.
             self.seen().externals.push((importer.to_string(), specifier.to_string()));
             return Self::external(specifier);
         }
@@ -273,36 +441,60 @@ impl Plugin for ServerModulePlugin {
             return Self::external(specifier);
         }
         let (importer_file, _) = split_query(importer);
-        let checked = if is_script(&id) {
+        let target = Path::new(file).canonicalize().ok();
+        let target_package = target.as_deref().and_then(|target| self.owners.owner_of(target));
+        // The first rule of the packages: a file of one package never imports a file of another (the target is the real
+        // file, so a link does not hide it).
+        if let (Some(from), Some(to)) = (importer_package, target_package)
+            && from != to
+        {
+            let importer_name = self.owners.name(Path::new(importer_file));
+            let import =
+                if Path::new(specifier).is_absolute() { path_from(&self.owners.app, Path::new(specifier)) } else { specifier.to_string() };
+            let error = BuildError::ServerCrossPackageImport(Box::new(CrossPackageImport {
+                importer: importer_name.clone(),
+                import,
+                package: self.owners.packages[from].name.clone(),
+                other: self.owners.packages[to].name.clone(),
+            }));
+            return Err(self.refuse_with(&importer_name, specifier, error));
+        }
+        let own_file = match (importer_package, target_package, &target) {
+            (Some(from), Some(to), Some(target)) if from == to && in_package_source(&self.owners.packages[from].dir, target) => Some(from),
+            _ => None,
+        };
+        let checked = if let Some(index) = own_file {
+            // A file of the package, also when the app links the package from outside the app.
+            check_package_file(&self.owners.app, &self.owners.packages[index].dir, Path::new(file))
+        } else if is_script(&id) {
             let by_alias = self.tsconfig.as_ref().is_some_and(|t| t.has_alias(specifier));
-            check_script(&self.app, Path::new(importer_file), split_query(specifier).0, by_alias, Path::new(file))
+            check_script(&self.owners.app, Path::new(importer_file), split_query(specifier).0, by_alias, Path::new(file))
         } else {
-            check_read(&self.app, Path::new(importer_file), split_query(specifier).0, Path::new(file))
+            check_read(&self.owners.app, Path::new(importer_file), split_query(specifier).0, Path::new(file))
         };
         let canonical = checked.map_err(|refusal| self.refuse(importer, specifier, refusal))?;
         let mut seen = self.seen();
         // By a tsconfig alias too: the resolved file is the module.
-        if canonical == self.app.join(FIELDS_MODULE) {
-            seen.fields_imported = true;
+        if let Some(index) = self.owners.owner_of(&canonical)
+            && canonical == self.owners.packages[index].dir.join(FIELDS_MODULE)
+        {
+            seen.fields_imported.insert(index);
         }
         if self.schema_files.contains(&canonical) {
-            seen.schema_imports.push((module_name(&self.app, Path::new(importer_file)), specifier.to_string()));
+            seen.schema_imports.push((self.owners.name(Path::new(importer_file)), specifier.to_string()));
         }
         seen.edges.entry(importer.to_string()).or_default().insert(id);
         Ok(None)
     }
 
     async fn load(&self, _ctx: SharedLoadPluginContext, args: &HookLoadArgs<'_>) -> HookLoadReturn {
-        if args.id == GENERATED_ENTRY_RESOLVED
-            && let Some(code) = &self.generated
+        if let Some(name) = args.id.strip_prefix(ENTRY_PREFIX_RESOLVED)
+            && let Some(code) = self.generated.get(name)
         {
             return Ok(Some(HookLoadOutput { code: code.clone().into(), ..Default::default() }));
         }
-        if args.id != EMPTY_ENTRY_RESOLVED {
-            self.reads.load(args.id);
-            return Ok(None);
-        }
-        Ok(Some(HookLoadOutput { code: "export {}\n".into(), ..Default::default() }))
+        self.reads.load(args.id);
+        Ok(None)
     }
 
     /// Before Rolldown's data URL plugin, so that a `data:` import reaches this hook (see `resolve_id`).
@@ -355,41 +547,39 @@ struct DataStepFile {
     path: PathBuf,
 }
 
-/// The data steps of the app, in package and file order, each read and checked for its shape.
-fn data_steps(app: &Path) -> Result<Vec<DataStepFile>, BuildError> {
+/// The data steps of the package `owner`, in file order, each read and checked for its shape.
+fn data_steps(app: &Path, owner: &Owner) -> Result<Vec<DataStepFile>, BuildError> {
     let mut steps = Vec::new();
-    for (package, dir) in crate::schema_bundle::package_dirs(app)? {
-        let migrations = dir.join(MIGRATIONS_DIR);
-        if !migrations.is_dir() {
-            continue;
+    let migrations = owner.dir.join(MIGRATIONS_DIR);
+    if !migrations.is_dir() {
+        return Ok(steps);
+    }
+    let mut names: Vec<String> = std::fs::read_dir(&migrations)
+        .map_err(io("read", &migrations))?
+        .filter_map(|entry| entry.ok().map(|entry| entry.file_name().to_string_lossy().into_owned()))
+        .filter(|name| name.ends_with(DATA_STEP_SUFFIX))
+        .collect();
+    names.sort();
+    for name in names {
+        let file = migrations.join(&name);
+        let shown = format!("packages/{}/{MIGRATIONS_DIR}/{name}", owner.name);
+        let stem = name.strip_suffix(DATA_STEP_SUFFIX).unwrap_or(&name);
+        // The rule of `PackageMigrations::from_dir`, so that a misnamed step fails the build and not the start.
+        if !is_migration_stem(stem) {
+            return Err(BuildError::MigrationStepShape {
+                file: shown,
+                reason: "the name is not NNNN_<name>.data.ts (four digits, then a name of a-z, 0-9 and _)".to_string(),
+            });
         }
-        let mut names: Vec<String> = std::fs::read_dir(&migrations)
-            .map_err(io("read", &migrations))?
-            .filter_map(|entry| entry.ok().map(|entry| entry.file_name().to_string_lossy().into_owned()))
-            .filter(|name| name.ends_with(DATA_STEP_SUFFIX))
-            .collect();
-        names.sort();
-        for name in names {
-            let file = migrations.join(&name);
-            let shown = display(app, &file);
-            let stem = name.strip_suffix(DATA_STEP_SUFFIX).unwrap_or(&name);
-            // The rule of `PackageMigrations::from_dir`, so that a misnamed step fails the build and not the start.
-            if !is_migration_stem(stem) {
-                return Err(BuildError::MigrationStepShape {
-                    file: shown,
-                    reason: "the name is not NNNN_<name>.data.ts (four digits, then a name of a-z, 0-9 and _)".to_string(),
-                });
-            }
-            let path = check_app_read(app, &file).map_err(|refusal| BuildError::FileRefused {
-                importer: shown.clone(),
-                import: shown.clone(),
-                path: refusal.path,
-                reason: refusal.reason,
-            })?;
-            let text = std::fs::read_to_string(&path).map_err(io("read", &path))?;
-            check_step_shape(&shown, &text)?;
-            steps.push(DataStepFile { key: format!("{package}/{stem}"), path });
-        }
+        let path = check_package_file(app, &owner.dir, &file).map_err(|refusal| BuildError::FileRefused {
+            importer: shown.clone(),
+            import: shown.clone(),
+            path: refusal.path,
+            reason: refusal.reason,
+        })?;
+        let text = std::fs::read_to_string(&path).map_err(io("read", &path))?;
+        check_step_shape(&shown, &text)?;
+        steps.push(DataStepFile { key: format!("{}/{stem}", owner.name), path });
     }
     Ok(steps)
 }
@@ -407,20 +597,27 @@ fn is_migration_stem(stem: &str) -> bool {
         && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
 }
 
-/// The text of the generated entry: `server/index.ts` first, so that its registrations come first, then each data step,
-/// then the registration of each step with the hidden function of `ferrobase:server`.
+/// The text of the entry of a package: its entry file first, so that its registrations come first, then each data step,
+/// then the registration of each step with the hidden function of `ferrobase:server`. A package with neither gets an
+/// entry with no code.
 fn generated_entry(index: Option<&str>, steps: &[DataStepFile]) -> String {
     let quoted = |text: &str| serde_json::to_string(text).unwrap_or_else(|_| "\"\"".to_string());
     let mut code = String::new();
     if let Some(index) = index {
-        code.push_str(&format!("import {};\n", quoted(index)));
+        // `export *`, not a bare import: the code of the file stays as it was written, also when nothing in it has an effect.
+        code.push_str(&format!("export * from {};\n", quoted(index)));
     }
     for (number, step) in steps.iter().enumerate() {
         code.push_str(&format!("import * as step{number} from {};\n", quoted(&step.path.to_string_lossy())));
     }
-    code.push_str(&format!("import {{ __registerMigrationStep }} from {};\n", quoted(SERVER_MODULE)));
+    if !steps.is_empty() {
+        code.push_str(&format!("import {{ __registerMigrationStep }} from {};\n", quoted(SERVER_MODULE)));
+    }
     for (number, step) in steps.iter().enumerate() {
         code.push_str(&format!("__registerMigrationStep({}, step{number}.default?.up, step{number}.default?.down);\n", quoted(&step.key)));
+    }
+    if index.is_none() && steps.is_empty() {
+        code.push_str("export {};\n");
     }
     code
 }
@@ -538,13 +735,18 @@ fn check_step_shape(name: &str, text: &str) -> Result<(), BuildError> {
     }
 }
 
-/// The first import chain from the entry to a module for which `found` is true: a walk of the graph in breadth
-/// order, each importer's imports in the order of their names, so the chain is one of the shortest and does not
-/// depend on the order in which Rolldown resolved the imports. Each file as an error names it.
-fn import_chain(app: &Path, edges: &BTreeMap<String, BTreeSet<String>>, entry: &str, found: impl Fn(&str) -> bool) -> Vec<String> {
+/// The first import chain from an entry to a module for which `found` is true: a walk of the graph in breadth order from
+/// the entries (in the order of `roots`), each importer's imports in the order of their names, so the chain is one of the
+/// shortest and does not depend on the order in which Rolldown resolved the imports. Each file as an error names it.
+fn import_chain(
+    owners: &Owners,
+    edges: &BTreeMap<String, BTreeSet<String>>,
+    roots: &[String],
+    found: impl Fn(&str) -> bool,
+) -> Vec<String> {
     let mut parent: BTreeMap<&str, &str> = BTreeMap::new();
-    let mut queue = VecDeque::from([entry]);
-    let mut visited = BTreeSet::from([entry]);
+    let mut queue: VecDeque<&str> = roots.iter().map(String::as_str).collect();
+    let mut visited: BTreeSet<&str> = queue.iter().copied().collect();
     while let Some(id) = queue.pop_front() {
         if found(id) {
             let mut chain = vec![id];
@@ -553,16 +755,16 @@ fn import_chain(app: &Path, edges: &BTreeMap<String, BTreeSet<String>>, entry: &
                 chain.push(up);
                 at = up;
             }
-            // The generated entry is no file of the app: a chain starts at the first file that it imports.
+            // The entry of a package is no file of the app: a chain starts at the first file that it imports.
             return chain
                 .into_iter()
                 .rev()
-                .filter(|id| *id != GENERATED_ENTRY_RESOLVED)
-                .map(|id| module_name(app, Path::new(id)))
+                .filter(|id| !id.starts_with(ENTRY_PREFIX_RESOLVED))
+                .map(|id| owners.name(Path::new(split_query(id).0)))
                 .collect();
         }
         let mut next: Vec<&str> = edges.get(id).map(|set| set.iter().map(String::as_str).collect()).unwrap_or_default();
-        next.sort_by_cached_key(|id| module_name(app, Path::new(id)));
+        next.sort_by_cached_key(|id| owners.name(Path::new(split_query(id).0)));
         for child in next {
             if visited.insert(child) {
                 parent.insert(child, id);
@@ -573,65 +775,115 @@ fn import_chain(app: &Path, edges: &BTreeMap<String, BTreeSet<String>>, entry: &
     Vec::new()
 }
 
+/// The first file that a package reaches (through files that no package owns, since a direct import is refused at the
+/// resolve) and that another package owns, as the error of the build. The walk of each package is in breadth order.
+fn reached_other_package(owners: &Owners, edges: &BTreeMap<String, BTreeSet<String>>) -> Option<BuildError> {
+    for (index, owner) in owners.packages.iter().enumerate() {
+        let root = owners.root(index);
+        let mut queue = VecDeque::from([root.as_str()]);
+        let mut visited = BTreeSet::from([root.as_str()]);
+        while let Some(id) = queue.pop_front() {
+            let mut next: Vec<&str> = edges.get(id).map(|set| set.iter().map(String::as_str).collect()).unwrap_or_default();
+            next.sort_by_cached_key(|id| owners.name(Path::new(split_query(id).0)));
+            for child in next {
+                if !visited.insert(child) {
+                    continue;
+                }
+                let file = Path::new(split_query(child).0);
+                let found = owners.owner_of(&file.canonicalize().unwrap_or_else(|_| file.to_path_buf())).filter(|other| *other != index);
+                if let Some(other) = found {
+                    return Some(BuildError::ServerCrossPackageImport(Box::new(CrossPackageImport {
+                        importer: owners.name(Path::new(split_query(id).0)),
+                        import: owners.name(file),
+                        package: owner.name.clone(),
+                        other: owners.packages[other].name.clone(),
+                    })));
+                }
+                queue.push_back(child);
+            }
+        }
+    }
+    None
+}
+
+/// The names of the packages whose entry reaches the module `id`, or, for a file of a package, that package: the package
+/// that an error or a warning names for a module.
+fn packages_of(owners: &Owners, edges: &BTreeMap<String, BTreeSet<String>>, id: &str) -> String {
+    let file = Path::new(split_query(id).0);
+    if let Some(index) = owners.owner_of(&file.canonicalize().unwrap_or_else(|_| file.to_path_buf())) {
+        return owners.packages[index].name.clone();
+    }
+    let reached = |index: usize| {
+        let root = owners.root(index);
+        let mut queue = VecDeque::from([root.as_str()]);
+        let mut visited = BTreeSet::from([root.as_str()]);
+        while let Some(at) = queue.pop_front() {
+            if at == id {
+                return true;
+            }
+            for child in edges.get(at).into_iter().flatten() {
+                if visited.insert(child.as_str()) {
+                    queue.push_back(child.as_str());
+                }
+            }
+        }
+        false
+    };
+    let names: Vec<&str> =
+        (0..owners.packages.len()).filter(|index| reached(*index)).map(|index| owners.packages[index].name.as_str()).collect();
+    names.join(", ")
+}
+
 /// The error of Rolldown's diagnostics, each with its own code (`unresolved_import`, `missing_export`, ...) and its
 /// place relative to the app.
 fn bundle_error<D: std::borrow::Borrow<BuildDiagnostic>>(diagnostics: &[D], app: &Path) -> BuildError {
     BuildError::ServerBundle(diagnostics.iter().map(|d| Diagnostic::from_rolldown(d.borrow(), app)).collect())
 }
 
-/// Bundles `<app>/server/index.ts`. An app with no such file gives the bundle of an empty entry.
+/// Builds the server code of `packages` (in dependency order) of `app`: one entry module for each package, and the
+/// chunks that they share. Each import of `ferrobase:server` of a package stays in its module as an import of
+/// `ferrobase:server/<package>` (the runtime gives each package its own instance).
 ///
-/// The module is one ES module with no code splitting and no minify; the import of `ferrobase:server` stays in it.
-/// TypeScript types are removed (`import type` only: an unused value import stays, so a wrong path in it is an
-/// error). Bare imports resolve from `<app>/node_modules` with the conditions `import` and `default` and the main
-/// fields `module` and `main`; `process.env.NODE_ENV` is `"production"`. The source map has no `sourcesContent`,
-/// and its sources are relative to the app. The function writes no file, and the same app gives the same bytes
-/// wherever it is.
+/// The output is ES modules with code splitting and no minify. TypeScript types are removed (`import type` only: an unused
+/// value import stays, so a wrong path in it is an error). Bare imports resolve from `<app>/node_modules` with the
+/// conditions `import` and `default` and the main fields `module` and `main`; `process.env.NODE_ENV` is `"production"`.
+/// The source maps have no `sourcesContent`, and their sources are relative to the app (`packages/<name>/…` for a file of a
+/// package, also a package that the app links from outside it). The function writes no file, and the same app gives the
+/// same bytes wherever it is.
+///
+/// The entry of a package imports its entry file (`ServerPackageInput::entry`), then each data step of its migrations, and
+/// registers each step. The check of `server/ferrobase-fields.ts` of each package runs when its code imports the module.
+/// `app_argument` is the `--app` text of the command, as the user gave it, for the message of `server_fields_stale`.
+///
+/// The list that comes with the result has each file that the build read (canonical, sorted; no virtual module; see
+/// `schema_bundle::read_files`), and the entry file of a package that has none, also when it does not exist. The list is
+/// there also when the build failed: the dev session watches the files of a failed build, so that their fix builds it again.
 ///
 /// # Errors
 ///
-/// - `BuildError::AppDir`: the app directory cannot be read.
+/// - `BuildError::ServerDirRemoved`: the app has the directory `server/`.
+/// - `BuildError::ServerBundle`: a name that breaks the grammar of a package name; a Rolldown error, an unresolved import
+///   or a missing export (in app code and in `node_modules`); an import by a virtual module that the build does not know.
+/// - `BuildError::ServerCrossPackageImport`: the code of a package reaches a file of another package.
+/// - `BuildError::ServerImportOutsidePackage`: a file that is no file of a package imports `ferrobase:server`.
 /// - `BuildError::FileRefused`: an import that the read rule of `crate::sources` refuses.
 /// - `BuildError::ServerImportsSchema`: a module imports a value from a schema module.
-/// - `BuildError::ServerBundle`: a Rolldown error, an unresolved import or a missing export (in app code and in
-///   `node_modules`).
+/// - `BuildError::ServerFieldsStale`: see above.
 /// - `BuildError::ServerNativeAddon`: a package of the bundle has a native addon (the five checks of spec 5.3).
 /// - `BuildError::ServerNodeBuiltin`: bundled code imports a Node built-in.
-/// - `BuildError::ServerExternalImport`: the module would import a module other than `ferrobase:server` (a URL), or
-///   code imports a `data:` URL.
+/// - `BuildError::ServerExternalImport`: an output module would import a module that the runtime does not give (a URL, a
+///   `data:` URL, a name of `ferrobase:`).
 /// - `BuildError::ServerRequire`: a call of `require` stays in the module outside a `try` block.
-/// - `BuildError::ServerBundle`: also an import by a virtual module that the build does not know.
 ///
 /// The warning `server_optional_require`: a call of `require` stays in the module inside a `try` block.
 ///
 /// Only bundled code counts for the built-in, addon-import and external-import rules: a module that tree-shaking
 /// drops does not.
-///
-/// This form does not check `server/ferrobase-fields.ts`: see [`build_server_module_with`].
-pub async fn build_server_module(app: &Path) -> Result<ServerModule, BuildError> {
-    build_server_module_with(app, ServerModuleInputs::default()).await
-}
-
-/// As [`build_server_module`], with the checks of `inputs`.
-///
-/// # Errors
-///
-/// Those of [`build_server_module`], and `BuildError::ServerFieldsStale` when `inputs.fields_module` is set, a module
-/// imports `server/ferrobase-fields.ts` (by a relative path, also of a file that does not exist, or by a tsconfig
-/// alias), and the file is absent or is not the text (each CRLF of the file counts as LF). A module that only names the file in an `import
-/// type` does not import it. This check comes before the errors of Rolldown, so an absent module is this error and
-/// not an unresolved import.
-pub async fn build_server_module_with(app: &Path, inputs: ServerModuleInputs<'_>) -> Result<ServerModule, BuildError> {
-    build_server_module_with_files(app, inputs).await.0
-}
-
-/// As [`build_server_module_with`], and each file that the build read (canonical, sorted; no virtual module; see
-/// `schema_bundle::read_files`), with `server/index.ts` also when it does not exist. The list is there also when the
-/// build failed: the dev session watches the files of a failed build, so that their fix builds it again.
-pub async fn build_server_module_with_files(
+pub async fn build_server_bundle_with_files(
     app: &Path,
-    inputs: ServerModuleInputs<'_>,
-) -> (Result<ServerModule, BuildError>, Vec<PathBuf>) {
+    packages: &[ServerPackageInput<'_>],
+    app_argument: &str,
+) -> (Result<ServerBundle, BuildError>, Vec<PathBuf>) {
     let span =
         tracing::info_span!("server_module", app = %app.display(), duration_ms = tracing::field::Empty, warnings = tracing::field::Empty);
     let started = std::time::Instant::now();
@@ -641,67 +893,129 @@ pub async fn build_server_module_with_files(
     };
     let reads = Arc::new(Reads::default());
     let mut watched = Vec::new();
-    let result = build_in_span(&app, inputs, &reads, &mut watched).instrument(span.clone()).await;
+    let result = build_in_span(&app, packages, app_argument, &reads, &mut watched).instrument(span.clone()).await;
     span.record("duration_ms", u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
-    if let Ok(module) = &result {
-        span.record("warnings", module.warnings.len());
+    if let Ok(bundle) = &result {
+        span.record("warnings", bundle.warnings.len());
     }
     let mut files = crate::schema_bundle::read_files(&app, &reads, &watched);
-    let index = app.join("server/index.ts");
-    if !files.contains(&index) {
-        files.push(index);
-        files.sort();
+    // The file that a package would get when it has none: the dev session watches it, so that its creation builds again.
+    files.extend(packages.iter().filter(|package| package.entry.is_none()).map(|package| {
+        let dir = package.dir.canonicalize().unwrap_or_else(|_| package.dir.to_path_buf());
+        dir.join("server/index.ts")
+    }));
+    if app.join("server").is_dir() {
+        files.push(app.join("server"));
     }
+    files.sort();
+    files.dedup();
     (result, files)
 }
 
-/// The check of `server/ferrobase-fields.ts` against the text that it must have (CRLF counts as LF:
+/// Whether the package at `dir` has data steps: a file `migrations/*.data.ts`. A package with a data step has server
+/// code, also with no entry file.
+pub fn has_data_steps(dir: &Path) -> bool {
+    std::fs::read_dir(dir.join(MIGRATIONS_DIR))
+        .is_ok_and(|entries| entries.filter_map(Result::ok).any(|entry| entry.file_name().to_string_lossy().ends_with(DATA_STEP_SUFFIX)))
+}
+
+/// The server build of the packages that the app holds as directories of `packages/` (no manifest is read): each directory
+/// with `server/index.ts` or a data step, in the order of the names, with `server/index.ts` as its entry file. The web
+/// build uses it when its caller gives no server build. The text `fields_module` is the text of each package.
+///
+/// # Errors
+/// Those of [`build_server_bundle_with_files`].
+pub(crate) async fn build_directory_packages(
+    app: &Path,
+    fields_module: Option<&str>,
+    app_argument: &str,
+) -> (Result<ServerBundle, BuildError>, Vec<PathBuf>) {
+    let dirs = match crate::schema_bundle::package_dirs(app) {
+        Ok(dirs) => dirs,
+        Err(error) => return (Err(error), Vec::new()),
+    };
+    let held: Vec<(String, PathBuf, bool)> = dirs
+        .into_iter()
+        .filter_map(|(name, dir)| {
+            let entry = dir.join("server/index.ts").is_file();
+            (entry || has_data_steps(&dir)).then_some((name, dir, entry))
+        })
+        .collect();
+    let inputs: Vec<ServerPackageInput<'_>> = held
+        .iter()
+        .map(|(name, dir, entry)| ServerPackageInput { name, dir, entry: entry.then_some("server/index.ts"), fields_module })
+        .collect();
+    build_server_bundle_with_files(app, &inputs, app_argument).await
+}
+
+/// The check of `server/ferrobase-fields.ts` of `owner` against the text that it must have (CRLF counts as LF:
 /// `crate::text::same_generated_text`). `app_argument` is the `--app` text for the message.
-fn check_fields_module(app: &Path, expected: &str, app_argument: &str) -> Result<(), BuildError> {
-    let path = app.join(FIELDS_MODULE);
-    let stale = |reason| BuildError::ServerFieldsStale { reason, app: app_argument.to_string() };
+fn check_fields_module(owner: &Owner, expected: &str, app_argument: &str) -> Result<(), BuildError> {
+    let path = owner.dir.join(FIELDS_MODULE);
+    let file = format!("packages/{}/{FIELDS_MODULE}", owner.name);
+    let stale = |reason| BuildError::ServerFieldsStale { reason, app: app_argument.to_string(), file: file.clone() };
     match std::fs::read(&path) {
         Ok(bytes) if crate::text::same_generated_text(&bytes, expected) => Ok(()),
         Ok(_) => Err(stale("differs")),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Err(stale("absent")),
-        Err(error) => Err(io("read", FIELDS_MODULE)(error)),
+        Err(error) => Err(io("read", &file)(error)),
     }
 }
 
-/// The build of `build_server_module_with_files` for the canonical `app`. The plugin records what it read in `reads`,
+/// The file name of an output chunk: `[A-Za-z0-9_-]+\.js`, as the runtime names a module of the bundle.
+fn file_name_ok(file: &str) -> bool {
+    file.strip_suffix(".js")
+        .is_some_and(|stem| !stem.is_empty() && stem.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-'))
+}
+
+/// Whether `file` is `server/<file>` with a file name of [`file_name_ok`]: the name of a module of an output.
+pub(crate) fn output_file_ok(file: &str) -> bool {
+    file.strip_prefix("server/").is_some_and(file_name_ok)
+}
+
+fn failed(message: String) -> BuildError {
+    BuildError::ServerBundle(vec![Diagnostic::new("server_bundle_failed", message)])
+}
+
+/// The build of `build_server_bundle_with_files` for the canonical `app`. The plugin records what it read in `reads`,
 /// and `watched` gets the files that Rolldown watches for the build, also when it fails.
 async fn build_in_span(
     app: &Path,
-    inputs: ServerModuleInputs<'_>,
+    inputs: &[ServerPackageInput<'_>],
+    app_argument: &str,
     reads: &Arc<Reads>,
     watched: &mut Vec<String>,
-) -> Result<ServerModule, BuildError> {
-    let index = app.join("server/index.ts");
-    let index_entry = if index.is_file() {
-        let canonical = check_app_read(app, &index).map_err(|refusal| BuildError::FileRefused {
-            importer: "server/index.ts".into(),
-            import: "server/index.ts".into(),
-            path: refusal.path,
-            reason: refusal.reason,
-        })?;
-        Some(canonical.to_string_lossy().into_owned())
-    } else {
-        None
-    };
-    let steps = data_steps(app)?;
-    // With data steps the entry is generated; its imports are the roots of the import chains.
-    let generated = (!steps.is_empty()).then(|| generated_entry(index_entry.as_deref(), &steps));
-    let entry = match (&generated, index_entry) {
-        (Some(_), _) => GENERATED_ENTRY.to_string(),
-        (None, Some(index)) => index,
-        (None, None) => EMPTY_ENTRY.to_string(),
-    };
-    let root = if generated.is_some() { GENERATED_ENTRY_RESOLVED.to_string() } else { entry.clone() };
+) -> Result<ServerBundle, BuildError> {
+    if app.join("server").is_dir() {
+        return Err(BuildError::ServerDirRemoved);
+    }
+    let owners = Arc::new(Owners::new(app, inputs)?);
+    if inputs.is_empty() {
+        return Ok(ServerBundle { packages: Vec::new(), modules: Vec::new(), warnings: Vec::new() });
+    }
+    // Each package has an entry that imports its entry file, then each data step; its imports are the roots of the import
+    // chains.
+    let mut generated = BTreeMap::new();
+    for (input, owner) in inputs.iter().zip(&owners.packages) {
+        let index = match input.entry {
+            Some(relative) => {
+                let shown = format!("packages/{}/{relative}", owner.name);
+                let canonical = check_package_file(app, &owner.dir, &owner.dir.join(relative)).map_err(|refusal| {
+                    BuildError::FileRefused { importer: shown.clone(), import: shown.clone(), path: refusal.path, reason: refusal.reason }
+                })?;
+                Some(canonical.to_string_lossy().into_owned())
+            }
+            None => None,
+        };
+        let steps = data_steps(app, owner)?;
+        generated.insert(owner.name.clone(), generated_entry(index.as_deref(), &steps));
+    }
+    let roots = owners.roots();
     let seen = Arc::new(Mutex::new(Seen::default()));
     let tsconfig = Tsconfig::load(app)?;
     let tsconfig_option = tsconfig.as_ref().map_or(TsConfig::Auto(false), |t| TsConfig::Manual(t.file().to_path_buf()));
     let plugin = ServerModulePlugin {
-        app: app.to_path_buf(),
+        owners: owners.clone(),
         tsconfig,
         schema_files: schema_files(app)?,
         seen: seen.clone(),
@@ -712,16 +1026,26 @@ async fn build_in_span(
         // Only the app's own tsconfig (as in the web build): none above the app, so that the bytes do not depend on
         // the directories around the app. Its `paths` apply to server code, as `tsc` reads them (spec 5.2).
         tsconfig: Some(tsconfig_option),
-        input: Some(vec![InputItem { name: Some("index".into()), import: entry.clone() }]),
+        input: Some(
+            owners
+                .packages
+                .iter()
+                .map(|owner| InputItem { name: Some(owner.name.clone()), import: format!("{ENTRY_PREFIX}{}", owner.name) })
+                .collect(),
+        ),
         cwd: Some(app.to_path_buf()),
         dir: Some(app.join(OUTPUT_DIR).display().to_string()),
         platform: Some(Platform::Neutral),
         format: Some(OutputFormat::Esm),
-        code_splitting: Some(rolldown::CodeSplittingMode::Bool(false)),
+        // One entry for each package, and the modules that two packages share in chunks (ruling 7). The name of an entry is
+        // its package; a chunk is named by its hash, and no package name has a `-`, so no chunk is named as an entry.
+        code_splitting: Some(rolldown::CodeSplittingMode::Bool(true)),
+        entry_filenames: Some("[name].js".to_string().into()),
+        chunk_filenames: Some("chunk-[hash].js".to_string().into()),
         minify: Some(RawMinifyOptions::Bool(false)),
         sourcemap: Some(SourceMapType::Hidden),
         sourcemap_exclude_sources: Some(true),
-        sourcemap_path_transform: Some(map_path_transform(app)),
+        sourcemap_path_transform: Some(source_path_transform(owners.clone())),
         // No `// <path>` line at the start of each module: Rolldown writes the path relative to the app, which for a
         // package that the app links from outside it depends on where the app is. The map names each source.
         experimental: Some(rolldown_common::ExperimentalOptions {
@@ -752,14 +1076,19 @@ async fn build_in_span(
     if let Some((_, error)) = std::mem::take(&mut seen.refused).into_iter().next() {
         return Err(error);
     }
+    if let Some(error) = reached_other_package(&owners, &seen.edges) {
+        return Err(error);
+    }
     seen.schema_imports.sort();
     if let Some((importer, import)) = std::mem::take(&mut seen.schema_imports).into_iter().next() {
         return Err(BuildError::ServerImportsSchema { importer, import });
     }
-    if let Some(expected) = inputs.fields_module
-        && seen.fields_imported
-    {
-        check_fields_module(app, expected, inputs.app_argument)?;
+    for (input, (index, owner)) in inputs.iter().zip(owners.packages.iter().enumerate()) {
+        if let Some(expected) = input.fields_module
+            && seen.fields_imported.contains(&index)
+        {
+            check_fields_module(owner, expected, app_argument)?;
+        }
     }
     let output = result.map_err(|errors| bundle_error(&errors.into_vec(), app))?;
     let chunks: Vec<_> = output
@@ -770,39 +1099,66 @@ async fn build_in_span(
             Output::Asset(_) => None,
         })
         .collect();
-    let [chunk] = chunks.as_slice() else {
-        return Err(BuildError::ServerBundle(vec![Diagnostic::new(
-            "server_bundle_failed",
-            format!("the server bundle must be one module; Rolldown made {} chunks", chunks.len()),
-        )]));
-    };
+    if let Some(chunk) = chunks.iter().find(|chunk| !file_name_ok(&chunk.filename)) {
+        return Err(failed(format!(
+            "Rolldown named an output module {:?}, which is no name of a module of the server bundle",
+            chunk.filename
+        )));
+    }
+    let entry_file = |owner: &Owner| format!("{}.js", owner.name);
+    for owner in &owners.packages {
+        if !chunks.iter().any(|chunk| chunk.filename == entry_file(owner)) {
+            return Err(failed(format!("Rolldown made no entry module for the package {}", owner.name)));
+        }
+    }
+    let is_entry = |file: &str| owners.packages.iter().any(|owner| entry_file(owner) == file);
+    let chunk_files: BTreeSet<String> = chunks.iter().map(|chunk| chunk.filename.to_string()).filter(|file| !is_entry(file)).collect();
 
     // Only the code in the bundle counts: an import of a module that tree-shaking dropped is no import of the module.
-    let bundled: BTreeSet<String> = chunk.module_ids.iter().map(ToString::to_string).collect();
+    let bundled: BTreeSet<String> = chunks.iter().flat_map(|chunk| chunk.module_ids.iter().map(ToString::to_string)).collect();
     seen.builtins.retain(|(importer, _)| bundled.contains(importer));
     seen.addon_imports.retain(|importer| bundled.contains(importer));
     seen.externals.retain(|(importer, _)| bundled.contains(importer));
-    let warnings = npm_checks(app, &root, &seen, &bundled)?;
+    let warnings = npm_checks(&owners, &roots, &seen, &bundled)?;
     let (fatal, other): (Vec<_>, Vec<_>) = output.warnings.iter().partition(|w| FATAL_WARNINGS.contains(&w.kind().to_string().as_str()));
     if !fatal.is_empty() {
         return Err(bundle_error(&fatal, app));
     }
-    let require_warnings = output_imports(app, &root, &seen, &chunk.code, &source_locator(&chunk.code, chunk.map.as_ref()))?;
-    let map = match &chunk.map {
-        Some(map) => map.to_json_string(),
-        // Rolldown makes no map for a module with no mapped source; the empty entry still gets its map (spec 5.4).
-        None if entry == EMPTY_ENTRY => EMPTY_MAP.to_string(),
-        None => {
-            return Err(BuildError::ServerBundle(vec![Diagnostic::new(
-                "server_bundle_failed",
-                "Rolldown made no source map for the server bundle",
-            )]));
+    check_externals(&owners, &roots, &seen)?;
+    let mut require_warnings = Vec::new();
+    let mut made: BTreeMap<String, OutputModule> = BTreeMap::new();
+    for chunk in &chunks {
+        let own_instance = owners.packages.iter().find(|owner| entry_file(owner) == chunk.filename.as_str());
+        let mut allowed: BTreeSet<String> = chunk_files.iter().map(|file| format!("./{file}")).collect();
+        allowed.extend(own_instance.map(|owner| format!("{INSTANCE_PREFIX}{}", owner.name)));
+        let label = own_instance.map_or_else(
+            || owners.packages.iter().map(|owner| owner.name.as_str()).collect::<Vec<_>>().join(", "),
+            |owner| owner.name.clone(),
+        );
+        let locate = source_locator(&chunk.code, chunk.map.as_ref());
+        require_warnings.extend(output_imports(&owners, &roots, &seen, &chunk.code, &allowed, &label, &locate)?);
+        let map = match &chunk.map {
+            Some(map) => map.to_json_string(),
+            // Rolldown makes no map for a module with no mapped source (an entry with no code of its own).
+            None => EMPTY_MAP.to_string(),
+        };
+        made.insert(chunk.filename.to_string(), OutputModule { file: format!("server/{}", chunk.filename), code: chunk.code.clone(), map });
+    }
+    let mut modules = Vec::new();
+    let mut entries = Vec::new();
+    for owner in &owners.packages {
+        let file = entry_file(owner);
+        if let Some(module) = made.remove(&file) {
+            entries.push((owner.name.clone(), module.file.clone()));
+            modules.push(module);
         }
-    };
+    }
+    // The chunks in the order of their names (`made` is ordered by name).
+    modules.extend(made.into_values());
     let mut all: Vec<Diagnostic> = other.iter().map(|w| Diagnostic::from_rolldown(w, app)).collect();
     all.extend(warnings);
     all.extend(require_warnings);
-    Ok(ServerModule { code: chunk.code.clone(), map, warnings: all })
+    Ok(ServerBundle { packages: entries, modules, warnings: all })
 }
 
 /// A call of `require` that stays in the output: Rolldown writes `__require(…)` for a `require` of CommonJS code that
@@ -893,45 +1249,51 @@ impl<'a> Visit<'a> for ImportScan {
     }
 }
 
-/// The rules of the output module:
-/// - An import that Rolldown made external (a URL, a `data:` URL) fails with its import chain.
-/// - The scan of the module text: the specifier of each import and export declaration and each `import()` must be
-///   `ferrobase:server`, the one module that the runtime gives.
+/// An import that Rolldown made external (a URL, a `data:` URL) or that names a module of `ferrobase:` fails with its
+/// import chain. It is the first check of the output: no output module is read before it.
+fn check_externals(owners: &Owners, roots: &[String], seen: &Seen) -> Result<(), BuildError> {
+    let mut externals: Vec<(String, &str, &str)> = seen
+        .externals
+        .iter()
+        .map(|(importer, import)| (owners.name(Path::new(split_query(importer).0)), importer.as_str(), import.as_str()))
+        .collect();
+    externals.sort_unstable();
+    if let Some((_, importer, import)) = externals.first() {
+        let chain = import_chain(owners, &seen.edges, roots, |id| id == *importer);
+        return Err(BuildError::ServerExternalImport { import: (*import).to_string(), chain });
+    }
+    Ok(())
+}
+
+/// The rules of one output module (`code`):
+/// - The scan of the module text: the specifier of each import and export declaration and each `import()` must be in
+///   `allowed`: for the entry of a package its own instance of `ferrobase:server` and the chunks, for a chunk the chunks.
+///   No module imports the instance of another package, and no chunk imports an instance.
 /// - Each call of `require` or `__require` that stays in the text: the runtime has no `require`, so the call
 ///   always throws. Outside a `try` block of its function it fails the build (`server_require`); inside one (an
 ///   optional dependency) it is the warning `server_optional_require`, which this returns.
 ///
 /// The scan does not find a `require` that the code reads in another way (`const r = require; r(x)`, or
 /// `globalThis.require`): that also throws at run time, with no build error. `locate` gives the source file of a
-/// byte offset of `code`, from the source map.
+/// byte offset of `code`, from the source map. `label` is the package, or the packages, that a module of the output
+/// belongs to, for a file that no package owns.
 fn output_imports(
-    app: &Path,
-    entry: &str,
+    owners: &Owners,
+    roots: &[String],
     seen: &Seen,
     code: &str,
+    allowed: &BTreeSet<String>,
+    label: &str,
     locate: &dyn Fn(u32) -> Option<String>,
 ) -> Result<Vec<Diagnostic>, BuildError> {
-    let mut externals: Vec<(String, &str, &str)> = seen
-        .externals
-        .iter()
-        .map(|(importer, import)| (module_name(app, Path::new(importer)), importer.as_str(), import.as_str()))
-        .collect();
-    externals.sort_unstable();
-    if let Some((_, importer, import)) = externals.first() {
-        let chain = import_chain(app, &seen.edges, entry, |id| id == *importer);
-        return Err(BuildError::ServerExternalImport { import: (*import).to_string(), chain });
-    }
     let allocator = Allocator::default();
     let parsed = Parser::new(&allocator, code, SourceType::mjs()).parse();
     if let Some(error) = parsed.diagnostics.first() {
-        return Err(BuildError::ServerBundle(vec![Diagnostic::new(
-            "server_bundle_failed",
-            format!("the server module that Rolldown made does not parse: {error}"),
-        )]));
+        return Err(failed(format!("the server module that Rolldown made does not parse: {error}")));
     }
     let mut scan = ImportScan::default();
     scan.visit_program(&parsed.program);
-    if let Some(specifier) = scan.specifiers.into_iter().find(|specifier| specifier.as_deref() != Some(SERVER_MODULE)) {
+    if let Some(specifier) = scan.specifiers.into_iter().find(|specifier| !specifier.as_ref().is_some_and(|text| allowed.contains(text))) {
         return Err(BuildError::ServerExternalImport {
             import: specifier.unwrap_or_else(|| "import() of a computed value".to_string()),
             chain: Vec::new(),
@@ -947,14 +1309,14 @@ fn output_imports(
         if !call.guarded {
             let chain = match &file {
                 Some(file) => {
-                    let found = import_chain(app, &seen.edges, entry, |id| module_name(app, Path::new(id)) == *file);
+                    let found = import_chain(owners, &seen.edges, roots, |id| owners.name(Path::new(split_query(id).0)) == *file);
                     if found.is_empty() { vec![file.clone()] } else { found }
                 }
                 None => Vec::new(),
             };
             return Err(BuildError::ServerRequire { call: import, chain });
         }
-        let package = file.as_deref().map_or_else(|| "app".to_string(), package_of_source);
+        let package = file.as_deref().map_or_else(|| label.to_string(), |file| package_of_source(owners, file, label));
         let place = file.as_deref().unwrap_or("the server module");
         let message = format!(
             "the package {package} of the server bundle calls {import} in a try block ({place}). The server runtime has no require, so the call always throws, and the package runs its catch block."
@@ -968,15 +1330,21 @@ fn output_imports(
     Ok(warnings)
 }
 
-/// The npm package of a source name of the map (`node_modules/<name>/…` or `node_modules/@scope/<name>/…`, the last
-/// `node_modules` part); `app` for a file of the app.
-fn package_of_source(source: &str) -> String {
-    let Some((_, rest)) = source.rsplit_once("node_modules/") else { return "app".to_string() };
-    let mut parts = rest.split('/');
-    match (parts.next(), parts.next()) {
-        (Some(scope), Some(name)) if scope.starts_with('@') => format!("{scope}/{name}"),
-        (Some(name), _) => name.to_string(),
-        _ => "app".to_string(),
+/// The package of a source name of the map: the npm package (`node_modules/<name>/…` or `node_modules/@scope/<name>/…`,
+/// the last `node_modules` part), the package of the app for a file of `packages/<name>/`, else `fallback`.
+fn package_of_source(owners: &Owners, source: &str, fallback: &str) -> String {
+    if let Some((_, rest)) = source.rsplit_once("node_modules/") {
+        let mut parts = rest.split('/');
+        return match (parts.next(), parts.next()) {
+            (Some(scope), Some(name)) if scope.starts_with('@') => format!("{scope}/{name}"),
+            (Some(name), _) => name.to_string(),
+            _ => fallback.to_string(),
+        };
+    }
+    let owner = source.strip_prefix("packages/").and_then(|rest| rest.split('/').next());
+    match owner {
+        Some(name) if owners.packages.iter().any(|package| package.name == name) => name.to_string(),
+        _ => fallback.to_string(),
     }
 }
 
@@ -996,22 +1364,23 @@ fn source_locator<'m>(code: &'m str, map: Option<&'m oxc_sourcemap::SourceMap<'s
 
 /// The rules for the npm packages of the bundle (spec 5.3), on the packages of `bundled`: a native addon, then a
 /// Node built-in, are errors; the install scripts of a package with no addon are the warnings that this returns.
-fn npm_checks(app: &Path, entry: &str, seen: &Seen, bundled: &BTreeSet<String>) -> Result<Vec<Diagnostic>, BuildError> {
+fn npm_checks(owners: &Owners, roots: &[String], seen: &Seen, bundled: &BTreeSet<String>) -> Result<Vec<Diagnostic>, BuildError> {
+    let app = owners.app.as_path();
     let root_of = |id: &str| package_root(app, Path::new(split_query(id).0));
-    let roots: BTreeSet<PathBuf> = bundled.iter().filter(|id| !id.starts_with('\0')).filter_map(|id| root_of(id)).collect();
-    let mut packages = roots.iter().map(|root| Package::read(root)).collect::<Result<Vec<_>, _>>()?;
+    let roots_of_npm: BTreeSet<PathBuf> = bundled.iter().filter(|id| !id.starts_with('\0')).filter_map(|id| root_of(id)).collect();
+    let mut packages = roots_of_npm.iter().map(|root| Package::read(root)).collect::<Result<Vec<_>, _>>()?;
     packages.sort_by_cached_key(|p| (p.name.clone(), p.manifest_name(app)));
 
-    // App code that imports a `.node` file: the addon is the app's own.
+    // Code of the app that imports a `.node` file: the addon is the package's own.
     if let Some(importer) = seen.addon_imports.iter().find(|id| root_of(id).is_none()) {
-        let chain = import_chain(app, &seen.edges, entry, |id| id == importer);
-        return Err(BuildError::ServerNativeAddon { package: "app".into(), check: "import", chain });
+        let chain = import_chain(owners, &seen.edges, roots, |id| id == importer);
+        return Err(BuildError::ServerNativeAddon { package: packages_of(owners, &seen.edges, importer), check: "import", chain });
     }
     let mut warnings = Vec::new();
     for package in &packages {
         let imports_addon = seen.addon_imports.iter().any(|id| root_of(id).as_ref() == Some(&package.root));
         if let Some(check) = package.native_addon(imports_addon)? {
-            let chain = import_chain(app, &seen.edges, entry, |id| root_of(id).as_ref() == Some(&package.root));
+            let chain = import_chain(owners, &seen.edges, roots, |id| root_of(id).as_ref() == Some(&package.root));
             return Err(BuildError::ServerNativeAddon { package: package.name.clone(), check, chain });
         }
         warnings.extend(package.install_script_warnings(app));
@@ -1020,12 +1389,12 @@ fn npm_checks(app: &Path, entry: &str, seen: &Seen, bundled: &BTreeSet<String>) 
     let mut builtins: Vec<(String, &str, &str)> = seen
         .builtins
         .iter()
-        .map(|(importer, module)| (module_name(app, Path::new(importer)), importer.as_str(), module.as_str()))
+        .map(|(importer, module)| (owners.name(Path::new(split_query(importer).0)), importer.as_str(), module.as_str()))
         .collect();
     builtins.sort_unstable();
     if let Some((_, importer, module)) = builtins.first() {
         let package = root_of(importer).and_then(|root| packages.iter().find(|p| p.root == root)).map(|p| p.name.clone());
-        let chain = import_chain(app, &seen.edges, entry, |id| id == *importer);
+        let chain = import_chain(owners, &seen.edges, roots, |id| id == *importer);
         return Err(BuildError::ServerNodeBuiltin { module: (*module).to_string(), package, chain });
     }
     Ok(warnings)
@@ -1036,16 +1405,21 @@ mod tests {
     use super::*;
 
     fn scan(code: &str) -> Result<(), BuildError> {
-        output_imports(Path::new("/app"), "/app/server/index.ts", &Seen::default(), code, &|_| None).map(|_| ())
+        let owners = Owners { app: PathBuf::from("/app"), packages: Vec::new() };
+        let allowed = BTreeSet::from(["ferrobase:server/notes".to_string(), "./chunk-a.js".to_string()]);
+        output_imports(&owners, &[], &Seen::default(), code, &allowed, "notes", &|_| None).map(|_| ())
     }
 
     /// The scan of the output finds each form of an import, also one that no resolve hook saw.
     #[test]
-    fn the_output_may_import_only_ferrobase_server() {
-        scan("import { db } from \"ferrobase:server\";\nexport * from \"ferrobase:server\";\nexport { x } from \"ferrobase:server\";\nconst m = () => import(\"ferrobase:server\");\n").unwrap();
+    fn an_output_module_may_import_only_what_the_runtime_gives_it() {
+        scan("import { db } from \"ferrobase:server/notes\";\nexport * from \"./chunk-a.js\";\nexport { x } from \"ferrobase:server/notes\";\nconst m = () => import(\"./chunk-a.js\");\n").unwrap();
         for (code, expected) in [
             ("import \"other\";\n", "other"),
-            ("import x from \"ferrobase:server\";\nimport y from \"node:fs\";\n", "node:fs"),
+            ("import x from \"ferrobase:server/notes\";\nimport y from \"node:fs\";\n", "node:fs"),
+            ("import x from \"ferrobase:server\";\n", "ferrobase:server"),
+            ("import x from \"ferrobase:server/crm\";\n", "ferrobase:server/crm"),
+            ("import x from \"ferrobase:runtime\";\n", "ferrobase:runtime"),
             ("export * from \"https://cdn.example/a.js\";\n", "https://cdn.example/a.js"),
             ("export { a } from \"./a.js\";\n", "./a.js"),
             ("const m = () => import(\"//cdn.example/b.js\");\n", "//cdn.example/b.js"),
@@ -1057,5 +1431,16 @@ mod tests {
                 "{code}: {error}"
             );
         }
+    }
+
+    /// A chunk may import no instance: its allowed set has the chunks only.
+    #[test]
+    fn a_chunk_may_import_no_instance() {
+        let owners = Owners { app: PathBuf::from("/app"), packages: Vec::new() };
+        let allowed = BTreeSet::from(["./chunk-a.js".to_string()]);
+        let run = |code: &str| output_imports(&owners, &[], &Seen::default(), code, &allowed, "notes", &|_| None).map(|_| ());
+        run("import \"./chunk-a.js\";\n").unwrap();
+        let error = run("import \"ferrobase:server/notes\";\n").unwrap_err();
+        assert!(matches!(&error, BuildError::ServerExternalImport { import, .. } if import == "ferrobase:server/notes"), "{error}");
     }
 }

@@ -1,5 +1,5 @@
 //! `ferrobase test-server`: the real binary of the test build (`--features test-support`) on a copy of the example app
-//! with the server code of the harness fixture (`client/tests/fixtures/harness/server/index.ts`, which the client tests
+//! with the server code of the harness fixture (`client/tests/fixtures/harness/packages/notes/server/index.ts`, which the client tests
 //! of `@ferrobase/client/testing` use too), and the control router on its own.
 #[allow(dead_code, reason = "the helpers of all the tests of the binary; this file uses some of them")]
 mod common;
@@ -60,7 +60,8 @@ fn harness() -> &'static Harness {
         std::os::unix::fs::symlink(Path::new(EXAMPLE).join("node_modules").canonicalize().unwrap(), app.join("node_modules")).unwrap();
         common::manifest::write_manifest(&app, "kinds", &[]);
         std::fs::copy(client_fixtures().join("kinds/schema.ts"), app.join("packages/kinds/schema.ts")).unwrap();
-        std::fs::copy(client_fixtures().join("harness/server/index.ts"), app.join("server/index.ts")).unwrap();
+        std::fs::copy(client_fixtures().join("harness/packages/notes/server/index.ts"), app.join("packages/notes/server/index.ts"))
+            .unwrap();
         let app_arg = app.to_str().unwrap();
         run_ok(&["migrate", "generate", "--app", app_arg, "--package", "kinds", "--name", "init"]);
         run_ok(&["types", "--app", app_arg]);

@@ -6,6 +6,9 @@ use std::path::Path;
 use ferrobase_data::{CollectionName, Operation, PackageName, Schema};
 use ferrobase_js::{Bundle, LoadError, Registrations, RuntimeSettings, RuntimeThread};
 
+#[path = "common/package_server.rs"]
+mod package_server;
+
 const SCHEMA: &str = r#"{
     "formatVersion": 6,
     "collections": {
@@ -21,11 +24,7 @@ fn schema() -> Schema {
     Schema::from_compiled(&PackageName::parse("notes").unwrap(), SCHEMA).unwrap()
 }
 
-fn write(app: &Path, relative: &str, text: &str) {
-    let file = app.join(relative);
-    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
-    std::fs::write(file, text).unwrap();
-}
+use package_server::write_server;
 
 fn copy_tree(from: &Path, to: &Path) {
     std::fs::create_dir_all(to).unwrap();
@@ -41,8 +40,7 @@ fn copy_tree(from: &Path, to: &Path) {
 }
 
 async fn built(app: &Path) -> Bundle {
-    let module = ferrobase_build::build_server_module(app).await.unwrap();
-    Bundle::single(ferrobase_data::PackageName::parse("notes").unwrap(), module.code, Some(module.map), "built")
+    package_server::built_bundle(app).await
 }
 
 /// The line of `code` that a position `server/notes.js:<line>:<column>` names.
@@ -55,9 +53,10 @@ fn line_at<'a>(code: &'a str, position: &str) -> &'a str {
 #[tokio::test]
 async fn a_built_typescript_bundle_loads_and_gives_its_table() {
     let app = tempfile::tempdir().unwrap();
-    write(
+    write_server(
         app.path(),
-        "server/index.ts",
+        "notes",
+        "index.ts",
         "import { hooks, jobs } from 'ferrobase:server'\n\
          import { tag, Counter } from './lib/tag'\n\
          \n\
@@ -69,9 +68,10 @@ async fn a_built_typescript_bundle_loads_and_gives_its_table() {
          hooks.after(ready as 'notes/notes', 'update', async () => {})\n\
          jobs.define('send-notice', async (): Promise<void> => {}, { attempts: 3 })\n",
     );
-    write(
+    write_server(
         app.path(),
-        "server/lib/tag.ts",
+        "notes",
+        "lib/tag.ts",
         "export const tag = (text: string, n: number): string => `[${text} ${n}]`\n\
          export class Counter {\n\
              private count = 0\n\
@@ -100,14 +100,16 @@ async fn a_built_typescript_bundle_loads_and_gives_its_table() {
 #[tokio::test]
 async fn a_registration_in_a_helper_module_has_the_position_of_its_call_whatever_the_name() {
     let app = tempfile::tempdir().unwrap();
-    write(
+    write_server(
         app.path(),
-        "server/index.ts",
+        "notes",
+        "index.ts",
         "import { hooks } from 'ferrobase:server'\nimport { register } from './lib/register'\n\nregister(hooks)\n",
     );
-    write(
+    write_server(
         app.path(),
-        "server/lib/register.ts",
+        "notes",
+        "lib/register.ts",
         "export function register(hooks: { before: (c: string, o: string, f: () => void) => void }): void {\n\
          \x20   const inner = () => hooks.before('notes/notes', 'create', () => {})\n\
          \x20   Object.defineProperty(inner, 'name', { value: 'x\\n    at spoofed (server/evil.js:7:7)' })\n\
@@ -137,10 +139,16 @@ async fn a_built_bundle_with_npm_modules_loads() {
 #[tokio::test]
 async fn a_built_bundle_that_throws_at_load_names_its_line_in_the_bundle() {
     let app = tempfile::tempdir().unwrap();
-    write(app.path(), "server/index.ts", "import { hooks } from 'ferrobase:server'\nimport { check } from './check'\n\ncheck(hooks)\n");
-    write(
+    write_server(
         app.path(),
-        "server/check.ts",
+        "notes",
+        "index.ts",
+        "import { hooks } from 'ferrobase:server'\nimport { check } from './check'\n\ncheck(hooks)\n",
+    );
+    write_server(
+        app.path(),
+        "notes",
+        "check.ts",
         "export function check(value: unknown): void {\n    if (value) throw new Error('the config is missing')\n}\n",
     );
     let bundle = built(app.path()).await;

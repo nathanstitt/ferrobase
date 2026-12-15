@@ -46,7 +46,7 @@ fn json_of(response: ureq::Response) -> Value {
 /// A copy of the example app with the server code of the fixture.
 fn app_with_routes() -> tempfile::TempDir {
     let app = example_copy();
-    std::fs::write(app.path().join("server/index.ts"), SERVER).unwrap();
+    std::fs::write(app.path().join("packages/notes/server/index.ts"), SERVER).unwrap();
     app
 }
 
@@ -283,7 +283,7 @@ fn route_body_limit_mb_sets_the_limit_of_a_body_on_serve() {
 #[test]
 fn route_body_limit_mb_sets_the_limit_of_a_body_on_dev() {
     let (_dir, app, data) = dev_copy();
-    std::fs::write(app.join("server/index.ts"), SERVER).unwrap();
+    std::fs::write(app.join("packages/notes/server/index.ts"), SERVER).unwrap();
     let count = 1536 * 1024;
     let default = start_dev(&app, &data, &[]);
     assert_eq!(post_bytes(&default.url, count).0, 413);

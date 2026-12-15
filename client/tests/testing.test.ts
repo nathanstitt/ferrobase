@@ -25,7 +25,7 @@ beforeAll(() => {
     if (source === undefined) throw new Error('FERROBASE_TEST_APP is not set: run the tests with vitest')
     cpSync(source, app, { recursive: true, filter: (path) => !path.endsWith('/node_modules') })
     symlinkSync(join(source, 'node_modules'), join(app, 'node_modules'))
-    cpSync(join(import.meta.dirname, 'fixtures/harness/server/index.ts'), join(app, 'server/index.ts'))
+    cpSync(join(import.meta.dirname, 'fixtures/harness/packages/notes/server/index.ts'), join(app, 'packages/notes/server/index.ts'))
     execFileSync(binary, ['types', '--app', app], { stdio: ['ignore', 'ignore', 'inherit'] })
     execFileSync(binary, ['build', '--app', app, '--out', web], { stdio: ['ignore', 'ignore', 'inherit'] })
 })

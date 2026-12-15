@@ -12,5 +12,10 @@
         "allowImportingTsExtensions": true,
         "verbatimModuleSyntax": true
     },
-    "files": ["server/ferrobase-env.d.ts", "server/ferrobase-fields.ts", "packages/notes/schema.ts", "server/good.ts"]
+    "files": [
+        "packages/notes/server/ferrobase-env.d.ts",
+        "packages/notes/server/ferrobase-fields.ts",
+        "packages/notes/schema.ts",
+        "packages/notes/server/good.ts"
+    ]
 }

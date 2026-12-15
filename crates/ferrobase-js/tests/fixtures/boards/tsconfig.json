@@ -12,5 +12,5 @@
         "types": [],
         "lib": ["esnext", "dom"]
     },
-    "include": ["packages/**/*.ts", "server/**/*.ts"]
+    "include": ["packages/**/*.ts"]
 }

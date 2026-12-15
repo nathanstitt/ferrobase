@@ -36,7 +36,7 @@ mod web;
 
 pub use diagnostic::{Diagnostic, hides_text, printable};
 pub use env::{BuildEnv, PUBLIC_PREFIX, process_environment};
-pub use error::{BuildError, FailedBuild};
+pub use error::{BuildError, CrossPackageImport, FailedBuild};
 pub use fingerprint::{
     FINGERPRINT_MAX_DEPTH, FINGERPRINT_MAX_FILES, Fingerprint, InstalledPackage, NativePackage, debug_fingerprint, fingerprint,
     installed_package, update_fingerprint,
@@ -44,7 +44,7 @@ pub use fingerprint::{
 pub use manifest_bundle::build_manifest_bundle_with_files;
 pub use output::{
     BuildManifest, BuildOptions, Cancel, FORMAT_VERSION, FileEntry, ManifestError, PIPELINE_VERSION, ReactCompiler, ServerFiles,
-    SourceMaps, no_duplicate_keys, read_manifest,
+    ServerModuleFile, ServerPackageFile, SourceMaps, no_duplicate_keys, read_manifest,
 };
 pub use package_files::is_package_directory;
 pub use pnpm_patches::{patch_key_includes, workspace_patched_dependencies};
@@ -53,7 +53,7 @@ pub use quickjs::{MEMORY_LIMIT, ScriptError};
 pub use react_compiler::{CompileWatch, FailedFile, FunctionDiagnostic, ReactCompilerReport, SLOW_COMPILE, SkippedFunction};
 pub use routes::{Route, RouteKind, RouteScan, route_table_module, scan_routes};
 pub use schema_bundle::{build_schema_bundle, build_schema_bundle_at, build_schema_bundle_with_files};
-pub use server_module::{ServerModule, ServerModuleInputs, build_server_module, build_server_module_with, build_server_module_with_files};
+pub use server_module::{OutputModule, ServerBundle, ServerPackageInput, build_server_bundle_with_files, has_data_steps};
 pub use text::{same_generated_text, shell_word};
 pub use web::{EntryCss, WebOutput, build_web, build_web_with_report, one_artifact_stub, tailwind_entry_css};
 

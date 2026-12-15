@@ -1,7 +1,8 @@
-//! `ferrobase types`: the two generated files of an app's server code (spec 6.9 and 6.10).
+//! `ferrobase types`: the two generated files of the server code of each package (spec 6.9 and 6.10). Each package with a
+//! `server` directory has both, with the same text.
 //!
-//! - `<app>/server/ferrobase-env.d.ts` gives the declarations of `ferrobase:server` the list of the app's schemas.
-//! - `<app>/server/ferrobase-fields.ts` holds the field references of each collection, core collections included.
+//! - `<package>/server/ferrobase-env.d.ts` gives the declarations of `ferrobase:server` the list of the app's schemas.
+//! - `<package>/server/ferrobase-fields.ts` holds the field references of each collection, core collections included.
 //!
 //! The text depends only on the compiled schemas: the same schemas give the same bytes on each machine and in each
 //! directory (names in a fixed order, LF line ends, no time, no absolute path). `build` checks the two files against
@@ -23,9 +24,9 @@ use ferrobase_data::{CollectionName, FieldType, PackageName};
 
 use crate::{app::App, migrate::Outcome};
 
-/// The declaration file, relative to the app.
+/// The declaration file, relative to a package.
 pub const ENV_FILE: &str = "server/ferrobase-env.d.ts";
-/// The module of the field references, relative to the app.
+/// The module of the field references, relative to a package.
 pub const FIELDS_FILE: &str = "server/ferrobase-fields.ts";
 
 /// The first line of each generated file. A formatter changes the bytes (quotes, commas, line width), and the checks
@@ -196,7 +197,8 @@ pub fn generated_types(app: &App) -> anyhow::Result<GeneratedTypes> {
         .collect::<Result<_, _>>()?;
     let mut env = format!("{HEADER}/// <reference types=\"@ferrobase/client/server\" />\n");
     for package in &packages {
-        env.push_str(&format!("import type {} from {}\n", binding(package), quote(&format!("../packages/{package}/schema"))));
+        // The file is in `packages/<name>/server/`, so a schema is two directories up and then the package.
+        env.push_str(&format!("import type {} from {}\n", binding(package), quote(&format!("../../{package}/schema"))));
     }
     if packages.is_empty() {
         // A module, as with imports: the block below then adds to the declarations, and does not declare them again.
@@ -227,22 +229,30 @@ pub fn generated_types(app: &App) -> anyhow::Result<GeneratedTypes> {
     Ok(GeneratedTypes { env, fields })
 }
 
-/// The directory `<app>/server`, made when it is absent. It must be a directory inside the app: a link to a directory
-/// outside the app is refused, so that nothing is written outside the app.
-fn server_dir(app: &Path) -> anyhow::Result<PathBuf> {
-    let dir = app.join("server");
-    if std::fs::symlink_metadata(&dir).is_err() {
-        std::fs::create_dir(&dir).with_context(|| format!("cannot create {}", dir.display()))?;
-    }
-    if !dir.is_dir() {
-        bail!("{} is not a directory", dir.display());
-    }
-    let root = app.canonicalize().with_context(|| format!("cannot read the app directory {}", app.display()))?;
+/// The packages of the app that have a `server` directory, with that directory: the packages that the generated files are
+/// for. A package without one has no server code, and nothing is written for it. (A manifest that names a `server`
+/// entry needs the directory: the app does not load without it.)
+fn server_dirs(app: &App) -> Vec<(&PackageName, PathBuf)> {
+    app.packages.iter().map(|package| (&package.name, package.dir.join("server"))).filter(|(_, dir)| dir.is_dir()).collect()
+}
+
+/// The directory `<package>/server` that `dir` names, checked: it must stay inside its package, so that a link in the
+/// package to a directory outside it is refused and nothing is written outside the package. (The package itself may be a
+/// link: a package lives anywhere.)
+fn checked_server_dir(package: &PackageName, dir: &Path) -> anyhow::Result<PathBuf> {
+    let root = dir
+        .parent()
+        .and_then(|package_dir| package_dir.canonicalize().ok())
+        .with_context(|| format!("cannot read the directory of the package {package}"))?;
     let canonical = dir.canonicalize().with_context(|| format!("cannot read {}", dir.display()))?;
     if !canonical.starts_with(&root) {
-        bail!("{} is a link to {}, outside the app: ferrobase types writes only inside the app", dir.display(), canonical.display());
+        bail!(
+            "{} is a link to {}, outside the package {package}: ferrobase types writes only inside the package",
+            dir.display(),
+            canonical.display()
+        );
     }
-    Ok(dir)
+    Ok(dir.to_path_buf())
 }
 
 /// Writes `text` to `path` when the file is not that text (a file that differs only by CRLF line ends is that text:
@@ -274,20 +284,23 @@ fn write_if_changed(path: &Path, text: &str) -> anyhow::Result<bool> {
     Ok(true)
 }
 
-/// Writes each generated file whose content differs, and makes `<app>/server` when it is absent. Returns the paths
-/// that it wrote: the declaration file first.
+/// Writes each generated file whose content differs, in the `server` directory of each package that has one (the text is
+/// the same for each package). A package with no `server` directory gets no file. Returns the paths that it wrote: for each
+/// package in the order of the base set, the declaration file first.
 ///
 /// # Errors
 ///
-/// A `server` that is not a directory or that links outside the app, or a file that cannot be read or written.
+/// A `server` that links outside its package, or a file that cannot be read or written.
 pub fn write_types(app: &App) -> anyhow::Result<Vec<PathBuf>> {
     let generated = generated_types(app)?;
-    let dir = server_dir(&app.dir)?;
     let mut written = Vec::new();
-    for (name, text) in [(ENV_FILE, &generated.env), (FIELDS_FILE, &generated.fields)] {
-        let path = dir.join(name.trim_start_matches("server/"));
-        if write_if_changed(&path, text)? {
-            written.push(path);
+    for (package, dir) in server_dirs(app) {
+        let dir = checked_server_dir(package, &dir)?;
+        for (name, text) in [(ENV_FILE, &generated.env), (FIELDS_FILE, &generated.fields)] {
+            let path = dir.join(name.trim_start_matches("server/"));
+            if write_if_changed(&path, text)? {
+                written.push(path);
+            }
         }
     }
     Ok(written)
@@ -298,31 +311,34 @@ pub(crate) fn types_command_line(app_argument: &Path) -> String {
     format!("ferrobase types --app {}", ferrobase_build::shell_word(&app_argument.to_string_lossy()))
 }
 
-/// The warning `server_types_stale` of `build` when the app has a `server` directory and its declaration file is
-/// absent, cannot be read, or differs from `expected` (CRLF counts as LF). An app with no `server` directory has no
-/// server code and gets no warning. `app_argument` is the `--app` text of the command.
-pub(crate) fn stale_declaration_warning(app: &Path, expected: &str, app_argument: &Path) -> Option<ferrobase_build::Diagnostic> {
-    if !app.join("server").is_dir() {
-        return None;
+/// The warnings `server_types_stale` of `build`: one for each package that has a `server` directory and whose declaration
+/// file is absent, cannot be read, or differs from `expected` (CRLF counts as LF). A package with no `server` directory has
+/// no server code and gets no warning. The file of a warning is relative to the app. `app_argument` is the `--app` text of
+/// the command.
+pub(crate) fn stale_declaration_warnings(app: &App, expected: &str, app_argument: &Path) -> Vec<ferrobase_build::Diagnostic> {
+    let mut warnings = Vec::new();
+    for (package, dir) in server_dirs(app) {
+        let file = format!("packages/{package}/{ENV_FILE}");
+        let state = match std::fs::read(dir.join(ENV_FILE.trim_start_matches("server/"))) {
+            Ok(bytes) if ferrobase_build::same_generated_text(&bytes, expected) => continue,
+            Ok(_) => "differs from the text that `ferrobase types` writes".to_string(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => "is absent".to_string(),
+            Err(error) => format!("cannot be read ({error})"),
+        };
+        warnings.push(
+            ferrobase_build::Diagnostic::new(
+                "server_types_stale",
+                format!("{file} {state}: tsc checks server code with old types. Run `{}`", types_command_line(app_argument)),
+            )
+            .in_file(&file),
+        );
     }
-    let state = match std::fs::read(app.join(ENV_FILE)) {
-        Ok(bytes) if ferrobase_build::same_generated_text(&bytes, expected) => return None,
-        Ok(_) => "differs from the text that `ferrobase types` writes".to_string(),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => "is absent".to_string(),
-        Err(error) => format!("cannot be read ({error})"),
-    };
-    Some(
-        ferrobase_build::Diagnostic::new(
-            "server_types_stale",
-            format!("{ENV_FILE} {state}: tsc checks server code with old types. Run `{}`", types_command_line(app_argument)),
-        )
-        .in_file(ENV_FILE),
-    )
+    warnings
 }
 
-/// What `serve` did with the two files at start.
+/// What `serve` did with the generated files at start.
 pub(crate) enum ServeTypes {
-    /// The app has no `server` directory: no server code, and nothing was written.
+    /// No package has a `server` directory: no server code, and nothing was written.
     NoServerCode,
     /// The files are current: they were current, or they were written now.
     Current,
@@ -330,10 +346,10 @@ pub(crate) enum ServeTypes {
     NotWritten(anyhow::Error),
 }
 
-/// `serve` (without `--prebuilt`) at start: writes the files that are not current, only when the app has a `server`
-/// directory. An app with no `server` directory has no server code, and `build` treats it so: nothing is written.
+/// `serve` (without `--prebuilt`) at start: writes the files that are not current, only for a package that has a `server`
+/// directory. An app with none has no server code, and `build` treats it so: nothing is written.
 pub(crate) fn write_types_for_serve(app: &App) -> ServeTypes {
-    if !app.dir.join("server").is_dir() {
+    if server_dirs(app).is_empty() {
         return ServeTypes::NoServerCode;
     }
     match write_types(app) {

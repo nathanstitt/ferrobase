@@ -1,7 +1,7 @@
 //! The fault tests of the JS runtime (docs/specs/2026-12-06-js-runtime-3-design.md, section 16.4; plan 2, Task 10): a
 //! hook that never ends, a hook that fills its memory, a reject in the middle of a batch, a stop at each step of a
 //! write, jobs that fail, loop or fill their memory, a pool swap with calls in flight, a native loop, and the end of a
-//! thread while a job has a transaction open. The server code is `tests/fixtures/faults/server/index.ts`; each test
+//! thread while a job has a transaction open. The server code is `tests/fixtures/faults/packages/notes/server/index.ts`; each test
 //! goes through the sync server with real client frames.
 //!
 //! Test rules: no sleep, no poll with a deadline, no bound on elapsed time. The limits of the pool and of the hooks are
@@ -494,7 +494,7 @@ async fn result_of(client: &mut Client, id: &str) -> serde_json::Value {
 fn f8_a_pool_swap_with_calls_in_flight() {
     run(|_| async {
         let built = start(settings()).await;
-        let source = built.app.path().join("server/index.ts");
+        let source = built.app.path().join("packages/notes/server/index.ts");
         let text = std::fs::read_to_string(&source).unwrap();
         std::fs::write(&source, text.replace("const VERSION = 1", "const VERSION = 2")).unwrap();
         let second = server_code::built_bundle(built.app.path()).await;
@@ -777,7 +777,7 @@ async fn native_loop_child(log: Arc<Capturing>, code: String) {
     let pool = PoolSettings { turn_limit: Duration::from_millis(30), ..settings() };
     let jobs = JobSettings { concurrency: 3, ..JobSettings::for_pool(&pool) };
     let app = server_code::fixture_copy("faults");
-    let index = app.path().join("server/index.ts");
+    let index = app.path().join("packages/notes/server/index.ts");
     let source = std::fs::read_to_string(&index).unwrap();
     let job = format!("\njobs.define('native-loop', async () => {{\n    __test.mark('native-loop')\n{code}\n}}, {{ attempts: 1 }})\n");
     std::fs::write(&index, source + &job).unwrap();

@@ -80,7 +80,7 @@ fn rejecting(reason: &str) -> String {
 }
 
 fn set_server_code(app: &Path, code: &str) {
-    std::fs::write(app.join("server/index.ts"), code).unwrap();
+    std::fs::write(app.join("packages/notes/server/index.ts"), code).unwrap();
 }
 
 /// A write of a note with `title` by alice (a user of the server on `data`); the write result.

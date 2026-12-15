@@ -141,7 +141,7 @@ pub(crate) async fn start_control(auth: Arc<Auth>, data: &Path) -> anyhow::Resul
 pub(crate) struct BackendInputs {
     /// The app: its packages and the merged schema.
     pub app: App,
-    /// The server module (`server/index.js` and its map), which the pool of the backend loads.
+    /// The server modules (the entry of each package, its chunks and their maps), which the pool of the backend loads.
     pub bundle: Bundle,
     /// The migrations of core and of each package.
     pub migrations: Vec<PackageMigrations>,
@@ -909,21 +909,78 @@ const DEV_BUILD_ID: &str = "dev";
 /// The server code does not build or load.
 pub(crate) async fn build_server(app: &App, read: &mut BTreeSet<PathBuf>) -> anyhow::Result<Bundle> {
     let generated = types_command::generated_types(app)?;
-    if let Some(warning) = types_command::stale_declaration_warning(&app.dir, &generated.env, &app.dir) {
+    for warning in types_command::stale_declaration_warnings(app, &generated.env, &app.dir) {
         tracing::warn!(code = %ferrobase_build::printable(&warning.code), "warning: {}", ferrobase_build::printable(&warning.to_string()));
     }
     let app_argument = app.dir.to_string_lossy();
-    let inputs = ferrobase_build::ServerModuleInputs { fields_module: Some(&generated.fields), app_argument: &app_argument };
     // The messages name no path of the machine: the files of the app are named relative to it.
-    let (module, files) = ferrobase_build::build_server_module_with_files(&app.dir, inputs).await;
+    let (server, files) = build_server_bundle(app, Some(&generated.fields), &app_argument).await;
     read.extend(files);
-    let module = module.context("the server code failed to build")?;
-    for warning in &module.warnings {
+    let server = server.context("the server code failed to build")?;
+    for warning in &server.warnings {
         tracing::warn!(code = %ferrobase_build::printable(&warning.code), "warning: {}", ferrobase_build::printable(&warning.to_string()));
     }
-    let bundle = Bundle::single(ferrobase_data::PackageName::core(), module.code, Some(module.map), DEV_BUILD_ID);
+    let bundle = bundle_of(app, &server, DEV_BUILD_ID)?;
     check_load(app, bundle.clone()).await.with_context(|| format!("the server code of {} failed to load", app.dir.display()))?;
     Ok(bundle)
+}
+
+/// The packages of the base set that have server code: a `server` in the manifest, or a data step. In the order of
+/// `app.packages` (the dependency order, the load order of the pool).
+fn server_packages(app: &App) -> impl Iterator<Item = &crate::app::Package> {
+    app.packages.iter().filter(|package| package.manifest.server.is_some() || ferrobase_build::has_data_steps(&package.dir))
+}
+
+/// The names of the packages with server code, in load order. A prebuilt build must have these packages in this order.
+pub(crate) fn server_package_names(app: &App) -> Vec<String> {
+    server_packages(app).map(|package| package.name.to_string()).collect()
+}
+
+/// One build of the server code of `app`: an entry module for each package with server code, with the entry file that its
+/// manifest names (`server`, ruling 15), and `fields` as the text that each `server/ferrobase-fields.ts` must have.
+/// The list has each file that the build read, also when it fails.
+pub(crate) async fn build_server_bundle(
+    app: &App,
+    fields: Option<&str>,
+    app_argument: &str,
+) -> (Result<ferrobase_build::ServerBundle, ferrobase_build::BuildError>, Vec<PathBuf>) {
+    let inputs: Vec<ferrobase_build::ServerPackageInput<'_>> = server_packages(app)
+        .map(|package| ferrobase_build::ServerPackageInput {
+            name: package.name.as_str(),
+            dir: &package.dir,
+            entry: package.manifest.server.as_deref(),
+            fields_module: fields,
+        })
+        .collect();
+    ferrobase_build::build_server_bundle_with_files(&app.dir, &inputs, app_argument).await
+}
+
+/// The packages that the code of a package may address: every package of the base set, with its peers.
+pub(crate) fn access_of(app: &App) -> anyhow::Result<ferrobase_data::PackageAccess> {
+    let mut packages = std::collections::BTreeMap::new();
+    for package in &app.packages {
+        packages.insert(package.name.clone(), crate::schema::peers_of(package)?);
+    }
+    Ok(ferrobase_data::PackageAccess::new(packages))
+}
+
+/// The bundle that a pool loads, from one build of the server code: its modules, its packages in load order, and the set
+/// of the app.
+///
+/// # Errors
+/// A package name that is not one, or a peer name that is not one: the manifest check refuses both before.
+pub(crate) fn bundle_of(app: &App, server: &ferrobase_build::ServerBundle, build_id: &str) -> anyhow::Result<Bundle> {
+    let modules = server
+        .modules
+        .iter()
+        .map(|module| ferrobase_js::BundleModule { name: module.file.clone(), code: module.code.clone(), map: Some(module.map.clone()) })
+        .collect();
+    let mut packages = Vec::new();
+    for (name, entry) in &server.packages {
+        let package = ferrobase_data::PackageName::parse(name).with_context(|| format!("\"{name}\" is not a package name"))?;
+        packages.push(ferrobase_js::BundlePackage { package, entry: entry.clone() });
+    }
+    Ok(Bundle { modules, packages, access: access_of(app)?, build_id: build_id.to_string() })
 }
 
 /// Loads `bundle` in a scratch pool and drops it: a throw at load, a registration for a collection that the schema
@@ -1074,14 +1131,13 @@ mod tests {
         }
     }
 
-    /// A copy of the example app's packages and server code, with a link to its `node_modules` (the schema builder and
+    /// A copy of the example app's packages (with their server code), with a link to its `node_modules` (the schema builder and
     /// the filter module of the server code).
     fn example_app() -> (tempfile::TempDir, PathBuf) {
         let example = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../example").canonicalize().unwrap();
         let dir = tempfile::tempdir().unwrap();
         let app = dir.path().canonicalize().unwrap().join("app");
         copy_dir(&example.join("packages"), &app.join("packages"));
-        copy_dir(&example.join("server"), &app.join("server"));
         std::os::unix::fs::symlink(example.join("node_modules"), app.join("node_modules")).unwrap();
         (dir, app)
     }
@@ -1174,9 +1230,13 @@ mod tests {
         let notes = app.join("packages/notes");
         let base = load(&app).await.unwrap();
         assert!(base.same_as(&load(&app).await.unwrap()));
-        let server = app.join("server/index.ts");
+        let server = app.join("packages/notes/server/index.ts");
         assert!(base.read.contains(&notes.join("schema.ts")) && base.read.contains(&server), "{:#?}", base.read);
-        assert!(base.read.contains(&app.join("server/ferrobase-fields.ts")), "a module that the server code imports: {:#?}", base.read);
+        assert!(
+            base.read.contains(&app.join("packages/notes/server/ferrobase-fields.ts")),
+            "a module that the server code imports: {:#?}",
+            base.read
+        );
 
         replace(&server, "A note needs a title", "A note needs a name");
         assert!(!base.same_as(&load(&app).await.unwrap()), "a changed hook text");
@@ -1246,7 +1306,7 @@ mod tests {
     #[tokio::test]
     async fn a_backend_runs_its_server_code_and_keeps_its_jobs_across_a_restart() {
         let (_dir, app) = example_app();
-        replace(&app.join("server/index.ts"), "delay: 1000", "delay: 3_600_000");
+        replace(&app.join("packages/notes/server/index.ts"), "delay: 1000", "delay: 3_600_000");
         let data = tempfile::tempdir().unwrap();
         let inputs = load(&app).await.unwrap();
         let (backend, token) = started_with_user(&inputs, data.path()).await;

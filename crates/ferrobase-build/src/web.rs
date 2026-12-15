@@ -27,7 +27,7 @@ use crate::dev::preamble::{FOOTER, jsx_options};
 use crate::diagnostic::{Diagnostic, locate_specifier};
 use crate::env::{ClientTarget, DefinedNames, EnvMode, EnvReport, PublicEnv, client_defines, scan_env_uses};
 use crate::error::{BuildError, Collected, FailedBuild, io};
-use crate::output::{BuildManifest, BuildOptions, Destination, ManifestParts, SourceMaps, write_manifest};
+use crate::output::{BuildManifest, BuildOptions, Destination, ManifestParts, ServerFiles, SourceMaps, write_manifest};
 use crate::public::copy_public;
 use crate::react_compiler::{
     Build, CompileWatch, ReactCompilerReport, Setting, Step, cache::Cache, is_source, off_report, source_packages,
@@ -720,7 +720,7 @@ fn chunk_filenames(route_chunks: Arc<BTreeMap<String, String>>) -> ChunkFilename
 /// the app as an error names it: relative to the app inside it, from the last `node_modules` for a
 /// package (also a package that is a link to a directory outside the app), else a path from the app. A
 /// virtual module (`\0virtual:one-entry`) keeps its name without the NUL byte. Never an absolute path.
-fn map_source_name(app: &Path, map_dir: &Path, source: &str) -> String {
+pub(crate) fn map_source_name(app: &Path, map_dir: &Path, source: &str) -> String {
     if let Some(virtual_name) = source.rsplit('/').next().and_then(|last| last.strip_prefix('\0')) {
         return virtual_name.to_string();
     }
@@ -904,11 +904,11 @@ async fn bundle_web(inputs: &BuildInputs<'_>, collected: &mut Collected) -> Resu
 
 /// The error of a failed web bundle, with the error of the server module when that fails too: one run shows the
 /// errors of the two parts, the web errors first. A cancelled build is only cancelled.
-async fn with_server_errors(web: BuildError, app: &Path, inputs: crate::server_module::ServerModuleInputs<'_>) -> BuildError {
+async fn with_server_errors(web: BuildError, app: &Path, fields_module: Option<&str>, app_argument: &str) -> BuildError {
     if matches!(web, BuildError::Cancelled) {
         return web;
     }
-    match crate::server_module::build_server_module_with(app, inputs).await {
+    match crate::server_module::build_directory_packages(app, fields_module, app_argument).await.0 {
         Ok(_) => web,
         Err(server) => BuildError::WebAndServer { web: Box::new(web), server: Box::new(server) },
     }
@@ -1221,8 +1221,9 @@ fn vite_config_warning(app: &Path) -> Option<Diagnostic> {
 }
 
 /// Builds the app's web SPA into `out`: `index.html`, `assets/*`, the files of `public/`, the server bundle
-/// (`server/index.js` and `server/index.js.map`, from `build_server_module`; its warnings join the build's) and
-/// the manifest `build.json`. The manifest lists the server bundle apart from `files`, so it is never served.
+/// (`server/<package>.js`, the chunks that the packages share, and their maps, from `build_server_bundle_with_files`;
+/// its warnings join the build's) and the manifest `build.json`. The manifest lists the server bundle apart from
+/// `files`, so it is never served.
 /// The app needs its `node_modules` (One, React). Ports `one build` in SPA mode.
 ///
 /// The output is a product: the same app, options and environment give the same files with the same
@@ -1279,14 +1280,14 @@ async fn build_web_in_span(app: &Path, out: &Path, options: &BuildOptions, colle
         cancel: _,
         server_fields_module,
         app_argument,
-        server_module: _,
+        server_bundle: _,
         react_compiler,
         cache,
         watch,
     } = options;
     let minify = *minify;
-    let server_inputs =
-        crate::server_module::ServerModuleInputs { fields_module: server_fields_module.as_deref(), app_argument: app_argument.as_str() };
+    let fields_module = server_fields_module.as_deref();
+    let app_argument = app_argument.as_str();
     // Rolldown resolves the imports of a dependency against paths that must not depend on the working directory.
     let app = app.canonicalize().map_err(|source| BuildError::AppDir { path: app.to_path_buf(), source })?;
     let app = app.as_path();
@@ -1339,8 +1340,8 @@ async fn build_web_in_span(app: &Path, out: &Path, options: &BuildOptions, colle
     let bundled = match bundle_web(&inputs, collected).await {
         Ok(bundled) => bundled,
         // A server module that the caller built has no error to add.
-        Err(web) if options.server_module.is_some() => return Err(web),
-        Err(web) => return Err(with_server_errors(web, app, server_inputs).await),
+        Err(web) if options.server_bundle.is_some() => return Err(web),
+        Err(web) => return Err(with_server_errors(web, app, fields_module, app_argument).await),
     };
     collected.warnings.extend(bundled.env_warnings);
     collected.keep_pending();
@@ -1387,11 +1388,12 @@ async fn build_web_in_span(app: &Path, out: &Path, options: &BuildOptions, colle
     let entry = chunk_names.iter().find(|name| name.starts_with("entry-") && name.ends_with(".js")).ok_or(BuildError::NoEntryChunk)?;
     // The server bundle (spec 5.4): in the output under the same build id, and never served (it is not in `files`).
     // It comes after the web bundle, so that a web module that imports server code gets the web guard's error.
-    let server = match &options.server_module {
+    let server = match &options.server_bundle {
         Some(server) => server.clone(),
-        None => crate::server_module::build_server_module_with(app, server_inputs).await?,
+        None => crate::server_module::build_directory_packages(app, fields_module, app_argument).await.0?,
     };
-    write_server_module(out, &server)?;
+    write_server_bundle(out, &server)?;
+    let server_files = ServerFiles::of_bundle(&server);
     collected.warnings.extend(server.warnings);
     let public_env = public.pairs();
     let manifest = write_manifest(
@@ -1402,6 +1404,7 @@ async fn build_web_in_span(app: &Path, out: &Path, options: &BuildOptions, colle
             entry: format!("assets/{entry}"),
             styles: stylesheets.clone(),
             routes,
+            server: server_files,
             react_compiler: &bundled.react_compiler.id_text(Build::Web),
         },
     )?;
@@ -1421,13 +1424,22 @@ async fn build_web_in_span(app: &Path, out: &Path, options: &BuildOptions, colle
     Ok(WebOutput { files, stylesheets, public_files, warnings, public_env, manifest, react_compiler: bundled.react_compiler })
 }
 
-/// Writes the server module and its source map to `server/index.js` and `server/index.js.map` below `out`.
-fn write_server_module(out: &Path, server: &crate::server_module::ServerModule) -> Result<(), BuildError> {
-    let dir = out.join(crate::output::SERVER_DIR);
-    std::fs::create_dir_all(&dir).map_err(io("create", &dir))?;
-    for (name, text) in [(crate::output::SERVER_ENTRY, &server.code), (crate::output::SERVER_MAP, &server.map)] {
-        let path = out.join(name);
-        std::fs::write(&path, text).map_err(io("write", path))?;
+/// Writes each module of the server bundle and its source map (`server/<file>` and `server/<file>.map`) below `out`.
+fn write_server_bundle(out: &Path, server: &crate::ServerBundle) -> Result<(), BuildError> {
+    for module in &server.modules {
+        if !crate::server_module::output_file_ok(&module.file) {
+            return Err(BuildError::ServerBundle(vec![Diagnostic::new(
+                "server_bundle_failed",
+                format!("the server module {:?} is not server/<file>.js with a file of [A-Za-z0-9_-]", module.file),
+            )]));
+        }
+        for (name, text) in [(module.file.clone(), &module.code), (format!("{}.map", module.file), &module.map)] {
+            let path = out.join(&name);
+            if let Some(dir) = path.parent() {
+                std::fs::create_dir_all(dir).map_err(io("create", dir))?;
+            }
+            std::fs::write(&path, text).map_err(io("write", path))?;
+        }
     }
     Ok(())
 }

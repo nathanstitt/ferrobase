@@ -4,7 +4,7 @@
 //! For each case: a schema of the package `notes` whose `items` have rules drawn from owner = user, a role test, a
 //! comparison of two fields, a comparison with a literal, `_is_null`, one `_exists` on `members`, `_not`, `_and`/`_or`
 //! of these, and a missing rule; 0 to 6 rows and 0 to 4 members, seeded with full authority; one op. For each of the
-//! three users, the job `check` of the fixture (`tests/fixtures/authority/server/index.ts`) gives what `db.as(user)`
+//! three users, the job `check` of the fixture (`tests/fixtures/authority/packages/notes/server/index.ts`) gives what `db.as(user)`
 //! finds with the case's filter, whether its write passes (inside `db.transaction`, rolled back; or, for a create in
 //! some cases, as a plain write that the test then removes), `can` of the op and `can(read)` of the op's row. Then a
 //! client of the user subscribes with the same filter and with none, and sends the same op: the rows, and the code of

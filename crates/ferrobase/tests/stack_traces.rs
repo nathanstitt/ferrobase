@@ -91,7 +91,7 @@ fn a_throw_three_calls_deep_is_logged_with_the_typescript_files_and_lines() {
 #[test]
 fn a_registration_for_an_unknown_collection_names_its_typescript_line() {
     let app = example_with_stack_server();
-    let index = app.path().join("server/index.ts");
+    let index = app.path().join("packages/notes/server/index.ts");
     let mut code = std::fs::read_to_string(&index).unwrap();
     let line = code.lines().count() + 1;
     code.push_str("hooks.before('notes/nowhere', 'create', (): void => {})\n");
@@ -155,10 +155,10 @@ fn stored_error_of(name: &str) -> String {
 /// The position `server/lib/wide.ts:<line>:<column>` of the call of `made` on the line `line` of the fixture's
 /// `lib/wide.ts`, with the column in UTF-16 units from 1, as the source map counts it.
 fn position_of_made(line: usize) -> String {
-    let text = std::fs::read_to_string(fixture_dir("stack").join("server/lib/wide.ts")).unwrap();
+    let text = std::fs::read_to_string(fixture_dir("stack").join("packages/notes/server/lib/wide.ts")).unwrap();
     let source = text.lines().nth(line - 1).unwrap();
     let before = &source[..source.find("made()").unwrap()];
-    format!("server/lib/wide.ts:{line}:{}", before.encode_utf16().count() + 1)
+    format!("packages/notes/server/lib/wide.ts:{line}:{}", before.encode_utf16().count() + 1)
 }
 
 /// Task 5 follow-up (a ruling): QuickJS counts the column of a frame in bytes of UTF-8, and the map counts UTF-16 units.
@@ -211,8 +211,8 @@ fn example_with_stack_server() -> tempfile::TempDir {
         }
     }
     std::os::unix::fs::symlink(example.join("node_modules").canonicalize().unwrap(), app.path().join("node_modules")).unwrap();
-    let server = fixture_dir("stack").join("server");
-    std::fs::copy(server.join("index.ts"), app.path().join("server/index.ts")).unwrap();
-    copy_dir(&server.join("lib"), &app.path().join("server/lib"));
+    let server = fixture_dir("stack").join("packages/notes/server");
+    std::fs::copy(server.join("index.ts"), app.path().join("packages/notes/server/index.ts")).unwrap();
+    copy_dir(&server.join("lib"), &app.path().join("packages/notes/server/lib"));
     app
 }

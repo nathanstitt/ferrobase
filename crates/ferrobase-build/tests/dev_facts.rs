@@ -945,10 +945,12 @@ async fn u3_a_refused_file_behind_a_lib_module_then_its_fix_builds() {
 #[tokio::test]
 async fn u3_a_failed_route_blocks_no_other_route_and_opens_after_its_fix() {
     let app = App::new();
-    // The server code of part 3a: the web guard refuses an import of a file under `server/`.
-    app.write("server/index.ts", "export const hooks = {}\n");
-    let route =
-        app.write("app/srv.tsx", "import { hooks } from '../server/index'\nexport default function Page() { return String(hooks) }\n");
+    // The server code of part 3a: the web guard refuses an import of a file under `packages/<name>/server/`.
+    app.write("packages/notes/server/index.ts", "export const hooks = {}\n");
+    let route = app.write(
+        "app/srv.tsx",
+        "import { hooks } from '../packages/notes/server/index'\nexport default function Page() { return String(hooks) }\n",
+    );
     let (dev, first) = start(&app).await;
     output(&first);
     // Route A fails.

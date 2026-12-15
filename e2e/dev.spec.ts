@@ -434,7 +434,7 @@ test('11 a change of the server code', async ({ page }) => {
     await expect(page.getByTestId('notes-ready')).toHaveText('ready')
     await stay(page)
     const restarted = server.nextEvent('backend')
-    edit(server, 'server/index.ts', (text) =>
+    edit(server, 'packages/notes/server/index.ts', (text) =>
         text.replace('record.title = record.title.trim()', "record.title = 'NEW:' + record.title.trim()"),
     )
     expect((await restarted).state).toBe('restarted')

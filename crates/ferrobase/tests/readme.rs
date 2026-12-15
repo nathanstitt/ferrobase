@@ -712,12 +712,13 @@ fn the_code_blocks_of_the_server_code_section_compile() {
     copy_tree(&fixture, app.path());
     std::fs::create_dir_all(app.path().join("node_modules/@ferrobase")).unwrap();
     std::os::unix::fs::symlink(client.canonicalize().unwrap(), app.path().join("node_modules/@ferrobase/client")).unwrap();
-    let mut files = vec!["server/ferrobase-env.d.ts", "server/ferrobase-fields.ts", "packages/notes/schema.ts"]
-        .into_iter()
-        .map(String::from)
-        .collect::<Vec<_>>();
+    let mut files =
+        vec!["packages/notes/server/ferrobase-env.d.ts", "packages/notes/server/ferrobase-fields.ts", "packages/notes/schema.ts"]
+            .into_iter()
+            .map(String::from)
+            .collect::<Vec<_>>();
     for (index, block) in blocks.iter().enumerate() {
-        let name = format!("server/readme-{index}.ts");
+        let name = format!("packages/notes/server/readme-{index}.ts");
         std::fs::write(app.path().join(&name), block).unwrap();
         files.push(name);
     }

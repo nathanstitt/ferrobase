@@ -225,7 +225,7 @@ impl ServeSource {
         let app = App::load(&self.app_dir, &self.auth.manager_roles).await.map_err(|error| Refusal::new("app", &error))?;
         let schema_version = crate::schema_version::schema_version(&app.compiled, &self.ledger);
         let (loaded, dir) = match &self.prebuilt {
-            Some(dir) => (crate::load_build(dir, &self.auth).await.map_err(|error| Refusal::new("verify", &error))?, None),
+            Some(dir) => (crate::load_build(dir, &self.auth, &app).await.map_err(|error| Refusal::new("verify", &error))?, None),
             None => {
                 if let crate::types_command::ServeTypes::NotWritten(error) = crate::types_command::write_types_for_serve(&app) {
                     tracing::warn!("the generated types of the server code could not be written ({error:#})");
@@ -236,11 +236,11 @@ impl ServeSource {
                 let fields = crate::types_command::generated_types(&app).map_err(|error| Refusal::new("app", &error))?.fields;
                 // The cache of the start: the reload build reads and writes it, as the build of the start does.
                 let cache = self.data.join("cache");
-                if let Err(error) = crate::build_web(&app.dir, Some(fields), &out, false, maps, cache).await {
+                if let Err(error) = crate::build_web(&app, Some(fields), &out, false, maps, cache).await {
                     remove_dir(Some(&out));
                     return Err(Refusal::new("build", &error));
                 }
-                match crate::load_build(&out, &self.auth).await {
+                match crate::load_build(&out, &self.auth, &app).await {
                     Ok(loaded) => (loaded, Some(out)),
                     Err(error) => {
                         remove_dir(Some(&out));
