@@ -162,7 +162,7 @@ declare module 'ferrobase:server' {
 ```ts
 declare module 'ferrobase:server' {
     /** The next frame of a connection. */
-        export type NextFrame =
+    export type NextFrame =
         | 'line'                                                   // up to LF; a CR before the LF is removed too
         | { readonly bytes: number }                               // exactly this count of bytes
         | { readonly until: string }                               // the lines up to a line equal to this text
