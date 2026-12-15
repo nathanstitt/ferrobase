@@ -79,9 +79,14 @@ async fn a_log_call_in_a_before_hook_is_inside_its_hook_its_write_and_its_connec
     let names: Vec<&str> = event.spans.iter().map(|(name, _)| name.as_str()).collect();
     assert_eq!(names, ["connection", "write", "ferrobase.before"]);
     let hook = logs.span(event, "ferrobase.before").unwrap();
-    for (field, value) in
-        [("package", "app"), ("kind", "before"), ("collection", "notes/notes"), ("operation", "create"), ("depth", "0"), ("outcome", "ok")]
-    {
+    for (field, value) in [
+        ("package", "notes"),
+        ("kind", "before"),
+        ("collection", "notes/notes"),
+        ("operation", "create"),
+        ("depth", "0"),
+        ("outcome", "ok"),
+    ] {
         assert_eq!(hook[field], value, "{field}");
     }
     assert_eq!(hook["user.id"], test_id("alice"));
