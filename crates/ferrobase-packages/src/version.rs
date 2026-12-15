@@ -24,6 +24,9 @@ pub enum VersionError {
     /// A range that means "any version" and is not written `*` (`x`, `>=x`, `1.x || x`).
     #[error("\"{0}\" means any version; write * for that")]
     AnyVersion(String),
+    /// A range with a bound that no version meets (`<x`).
+    #[error("\"{0}\" matches no version")]
+    NoVersion(String),
 }
 
 impl VersionError {
@@ -32,7 +35,7 @@ impl VersionError {
     pub fn code(&self) -> &'static str {
         match self {
             VersionError::Version(_) | VersionError::BuildMetadata(_) => "manifest_version",
-            VersionError::Range(_) | VersionError::AnyVersion(_) => "manifest_range",
+            VersionError::Range(_) | VersionError::AnyVersion(_) | VersionError::NoVersion(_) => "manifest_range",
         }
     }
 }
@@ -138,17 +141,23 @@ impl VersionRange {
     ///
     /// # Errors
     /// `VersionError::Range` for a text that is not a range, is empty or only white space or `||`, has white space at an end
-    /// or a control character; `VersionError::AnyVersion` for "any version" written other than `*`.
+    /// or a control character, has a character that is not ASCII, or has an empty alternative (`^1 ||`); `VersionError::NoVersion`
+    /// for a bound that no version meets (`<x`); `VersionError::AnyVersion` for a range that every version satisfies and that
+    /// is not written `*`. Whether every version satisfies it is checked by meaning, not by spelling (`x - x`, `x.1`, `>=0`).
     pub fn parse(text: &str) -> Result<VersionRange, VersionError> {
         let refused = || VersionError::Range(text.to_owned());
         let outer_space = text.starts_with(char::is_whitespace) || text.ends_with(char::is_whitespace);
-        let no_alternative = text.split("||").all(|part| part.trim().is_empty());
-        if text.len() > MAX_RANGE_BYTES || outer_space || no_alternative || text.chars().any(char::is_control) {
+        // `^1 ||` has an empty alternative, which npm reads as `*`.
+        let empty_alternative = text.split("||").any(|part| part.trim().is_empty());
+        let plain = text.is_ascii() && !text.chars().any(char::is_control);
+        if text.len() > MAX_RANGE_BYTES || outer_space || empty_alternative || !plain {
             return Err(refused());
         }
         let parsed = nodejs_semver::Range::parse(text).map_err(|_| refused())?;
-        // A manifest writes `*` when it means any version, as it does for the empty text.
-        if text != "*" && text.split("||").any(is_wildcard_only) {
+        if text.split("||").any(has_empty_bound) {
+            return Err(VersionError::NoVersion(text.to_owned()));
+        }
+        if text != "*" && (text.split("||").any(is_wildcard_only) || satisfies_every_version(&parsed)) {
             return Err(VersionError::AnyVersion(text.to_owned()));
         }
         Ok(VersionRange { text: text.to_owned(), parsed })
@@ -166,6 +175,24 @@ impl VersionRange {
     pub fn as_str(&self) -> &str {
         &self.text
     }
+}
+
+/// True when `range` holds the lowest version and the highest version that its parser reads: such a range holds every
+/// version that a package can have.
+fn satisfies_every_version(range: &nodejs_semver::Range) -> bool {
+    // A number that `nodejs_semver` reads (it refuses numbers above 2^53 - 1) and that no real package reaches.
+    const HIGHEST: &str = "999999999999.999999999999.999999999999";
+    let holds = |text: &str| nodejs_semver::Version::parse(text).is_ok_and(|version| range.satisfies(&version));
+    holds("0.0.0") && holds(HIGHEST)
+}
+
+/// True when one `||` alternative has a bound `<` with a wildcard (`<x`, `<*`): it matches no version.
+fn has_empty_bound(alternative: &str) -> bool {
+    alternative.split_whitespace().any(|comparator| {
+        comparator.strip_prefix('<').is_some_and(|version| {
+            !version.starts_with('=') && !version.is_empty() && version.split('.').all(|part| matches!(part, "*" | "x" | "X"))
+        })
+    })
 }
 
 /// True when each comparator of one `||` alternative is a wildcard (`*`, `x`, `X`, `x.x`), with or without an operator.

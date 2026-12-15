@@ -255,3 +255,101 @@ fn the_version_is_checked() {
     assert_eq!(refused(&with(&[("version", json!("1.0"))]), "manifest_version").field, "version");
     assert_eq!(refused(&with(&[("version", json!("1.0.0+b"))]), "manifest_version").field, "version");
 }
+
+#[test]
+fn a_type_error_names_its_field() {
+    assert_eq!(refused(&with(&[("version", json!(1))]), "manifest_field").field, "version");
+    let nav = json!({"nav": {"label": "Notes", "icon": "users", "order": 1.5}});
+    assert_eq!(refused(&with(&[("client", nav)]), "manifest_field").field, "client.nav.order");
+    let settings = json!({"settings": [{"id": 5, "label": "General", "component": "a"}]});
+    assert_eq!(refused(&with(&[("client", settings)]), "manifest_field").field, "client.settings[0].id");
+    assert_eq!(refused(&with(&[("peerVersions", json!({"ferrobase": 1}))]), "manifest_field").field, "peerVersions.ferrobase");
+    // An unknown field and a missing field still name the field itself.
+    let typo =
+        json!({"name": "notes", "version": "1.0.0", "description": "Notes", "peerVersions": {"ferrobase": "*"}, "client": {"route": "r"}});
+    assert_eq!(refused(&typo, "manifest_field").field, "client.route");
+    assert_eq!(refused(&json!({"version": "1.0.0", "description": "Notes"}), "manifest_field").field, "name");
+}
+
+#[test]
+fn the_clip_cuts_the_value_and_never_the_field_or_the_expected_fields() {
+    let typo = json!({"name": "notes", "version": "1.0.0", "description": "Notes", "peerVersions": {"ferrobase": "*"}, "peerVersion": {}});
+    let error = refused(&typo, "manifest_field");
+    assert!(error.message.contains("`nativeModules`"), "the list of expected fields is whole: {error}");
+    assert_eq!(error.field, "peerVersion");
+
+    let long = "x".repeat(500);
+    let mut typo = base();
+    typo[long.as_str()] = json!(1);
+    let error = refused(&typo, "manifest_field");
+    assert!(error.message.contains("`nativeModules`") && error.message.contains("..."), "{error}");
+    assert!(error.message.len() < 700, "the long name is cut: {}", error.message.len());
+
+    let mut value = base();
+    value["version"] = json!(long);
+    let error = refused(&value, "manifest_version");
+    assert!(error.message.len() < 400 && error.field == "version", "{error}");
+}
+
+#[test]
+fn a_label_has_no_control_character_and_a_description_is_one_line() {
+    let nav = |label: &str| with(&[("client", json!({"nav": {"label": label, "icon": "users", "order": 1}}))]);
+    for label in ["a\nb", "a\u{0}b", "a\u{7f}", "a\u{85}b"] {
+        refused(&nav(label), "manifest_client");
+    }
+    ok(&nav("Notes and more"));
+    let screen = |label: &str| with(&[("client", json!({"settings": [{"id": "g", "label": label, "component": "a"}]}))]);
+    refused(&screen("a\tb"), "manifest_client");
+    ok(&screen("General"));
+    for text in ["a\u{2028}b", "a\u{2029}b"] {
+        refused(&with(&[("description", json!(text))]), "manifest_description");
+        refused(&with(&[("config", json!({"k": {"type": "int", "description": text}}))]), "manifest_description");
+    }
+}
+
+#[test]
+fn a_list_or_a_map_has_at_most_256_entries() {
+    let many = |count: usize, make: &dyn Fn(usize) -> String| (0..count).map(make).collect::<Vec<_>>();
+    let modules = |count| with(&[("nativeModules", json!(many(count, &|i| format!("m{i}"))))]);
+    ok(&modules(256));
+    refused(&modules(257), "manifest_native_module");
+
+    let fetch = |count| with(&[("capabilities", json!({"fetch": many(count, &|i| format!("h{i}.example.com"))}))]);
+    ok(&fetch(256));
+    refused(&fetch(257), "manifest_capability");
+    let listen = |count| with(&[("capabilities", json!({"listen": many(count, &|i| format!("l{i}"))}))]);
+    ok(&listen(256));
+    refused(&listen(257), "manifest_capability");
+
+    let settings = |count| {
+        let screens: Vec<Value> = (0..count).map(|i| json!({"id": format!("s{i}"), "label": "S", "component": "a"})).collect();
+        with(&[("client", json!({"settings": screens}))])
+    };
+    ok(&settings(256));
+    refused(&settings(257), "manifest_client");
+
+    let config = |count: usize| {
+        let keys: serde_json::Map<String, Value> =
+            (0..count).map(|i| (format!("k{i}"), json!({"type": "int", "description": "d"}))).collect();
+        with(&[("config", Value::Object(keys))])
+    };
+    ok(&config(256));
+    refused(&config(257), "manifest_key");
+    let secrets = |count: usize| {
+        let keys: serde_json::Map<String, Value> = (0..count).map(|i| (format!("k{i}"), json!({"description": "d"}))).collect();
+        with(&[("secrets", Value::Object(keys))])
+    };
+    ok(&secrets(256));
+    refused(&secrets(257), "manifest_key");
+
+    let peers = |count: usize| {
+        let mut peers = serde_json::Map::new();
+        peers.insert("ferrobase".into(), json!("*"));
+        for i in 0..count {
+            peers.insert(format!("p{i}"), json!("^1"));
+        }
+        with(&[("peerVersions", Value::Object(peers))])
+    };
+    ok(&peers(255));
+    refused(&peers(256), "manifest_peers");
+}

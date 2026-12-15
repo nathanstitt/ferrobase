@@ -70,6 +70,8 @@ serde = { version = "1", features = ["derive"] }
 # where another crate turns them on: `preserve_order` keeps the key order of a json value, and
 # `arbitrary_precision` keeps the text of a number inside a json value.
 serde_json = { version = "1", features = ["preserve_order", "arbitrary_precision"] }
+# The path of the field that a type error of a manifest names (spec 5.3). In Cargo.lock already.
+serde_path_to_error = "0.1.20"
 proptest = "1"
 axum = { version = "0.8", features = ["ws"] }
 tempfile = "3"

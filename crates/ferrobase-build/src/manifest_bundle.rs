@@ -10,19 +10,24 @@ use rolldown::{
     Bundler, BundlerOptions, BundlerTransformOptions, InputItem, OutputFormat, Platform, ResolveOptions,
     plugin::{
         __inner::Pluginable, HookLoadArgs, HookLoadOutput, HookLoadReturn, HookResolveIdArgs, HookResolveIdOutput, HookResolveIdReturn,
-        HookUsage, Plugin, PluginContext, PluginContextResolveOptions, SharedLoadPluginContext,
+        HookUsage, Plugin, PluginContext, SharedLoadPluginContext,
     },
 };
 use tracing::Instrument;
 
 use crate::error::{BuildError, io};
-use crate::schema_bundle::{EXTENSIONS, Reads, is_relative, read_files, relative};
+use crate::package_files::{Refusal, is_package_directory, resolve_in_root};
+use crate::schema_bundle::{EXTENSIONS, Reads, read_files, relative};
 use crate::web::describe;
 
 const ENTRY: &str = "virtual:ferrobase-manifest";
 const ENTRY_RESOLVED: &str = "\0virtual:ferrobase-manifest";
 /// The one package import that a manifest may use.
 const BUILDER: &str = "@ferrobase/client/manifest";
+const BUILDER_RESOLVED: &str = "\0ferrobase:client-manifest";
+/// `@ferrobase/client/manifest`, which ferrobase itself supplies (`client/src/manifest.ts` has its types). A test of this
+/// crate checks that the function is the one of that file.
+const BUILDER_CODE: &str = "export function defineManifest(manifest) {\n    return manifest\n}\n";
 
 /// A text as a JSON string literal, so that a path enters the code of the entry as data.
 fn json_string(text: &str, file: &str) -> Result<String, BuildError> {
@@ -42,10 +47,10 @@ struct ManifestPlugin {
     /// `manifest.ts`.
     file: PathBuf,
     entry_code: String,
-    /// The directory of the resolved builder; the builder's own relative imports stay in it.
-    builder_dir: Mutex<Option<PathBuf>>,
     /// The imports that were refused, as (file relative to the app, import text).
     refused: Arc<Mutex<Vec<(String, String)>>>,
+    /// The paths in the package of the files that are links to a file outside it.
+    outside: Arc<Mutex<Vec<String>>>,
     /// What the bundle read (`read_files`).
     reads: Arc<Reads>,
 }
@@ -56,15 +61,6 @@ impl ManifestPlugin {
         let line = format!("{file} imports \"{specifier}\"");
         self.refused.lock().unwrap_or_else(PoisonError::into_inner).push((file, specifier.to_string()));
         anyhow::anyhow!(line)
-    }
-
-    /// The directory that the imports of `importer` must stay in: the package, or the builder's directory.
-    fn root_of(&self, importer: &Path) -> Option<PathBuf> {
-        if importer.starts_with(&self.package) {
-            return Some(self.package.clone());
-        }
-        let builder_dir = self.builder_dir.lock().unwrap_or_else(PoisonError::into_inner).clone();
-        builder_dir.filter(|dir| importer.starts_with(dir))
     }
 }
 
@@ -88,38 +84,32 @@ impl Plugin for ManifestPlugin {
         if args.kind.is_dynamic() {
             return Err(self.refuse(&importer, args.specifier));
         }
-        let options = PluginContextResolveOptions { import_kind: args.kind, skip_self: true, ..Default::default() };
+        // The builder is part of ferrobase: no file of the app or of `node_modules` takes its place.
         if args.specifier == BUILDER {
-            let file = self.file.display().to_string();
-            let resolved = ctx.resolve(args.specifier, Some(&file), Some(options)).await?.map_err(|_| self.refuse(&file, BUILDER))?;
-            let builder_dir = Path::new(resolved.id.as_str()).parent().map(Path::to_path_buf);
-            *self.builder_dir.lock().unwrap_or_else(PoisonError::into_inner) = builder_dir;
-            return Ok(Some(HookResolveIdOutput::from_id(resolved.id.as_str())));
+            return Ok(Some(HookResolveIdOutput::from_id(BUILDER_RESOLVED)));
         }
-        let Some(root) = self.root_of(Path::new(&importer)) else {
+        if !Path::new(&importer).starts_with(&self.package) {
             return Err(self.refuse(&importer, args.specifier));
-        };
-        let Ok(resolved) = ctx.resolve(args.specifier, Some(&importer), Some(options)).await? else {
-            if !is_relative(args.specifier) {
-                return Err(self.refuse(&importer, args.specifier));
+        }
+        match resolve_in_root(ctx, args, &importer, &self.package, &self.reads).await? {
+            Ok(resolved) => Ok(resolved),
+            Err(Refusal::Import { importer, import }) => Err(self.refuse(&importer, &import)),
+            Err(Refusal::Outside { file }) => {
+                self.outside.lock().unwrap_or_else(PoisonError::into_inner).push(file.clone());
+                Err(anyhow::anyhow!("{file} is a link to a file outside the package"))
             }
-            // A relative path that does not resolve is left to Rolldown, which reports it as an unresolved import.
-            let resolver = ctx.resolver().clone_default_resolver();
-            self.reads.missing_import(Some(&importer), args.specifier, resolver.options());
-            return Ok(None);
-        };
-        if !Path::new(resolved.id.as_str()).starts_with(&root) {
-            return Err(self.refuse(&importer, args.specifier));
         }
-        Ok(Some(HookResolveIdOutput::from_id(resolved.id.as_str())))
     }
 
     async fn load(&self, _ctx: SharedLoadPluginContext, args: &HookLoadArgs<'_>) -> HookLoadReturn {
-        if args.id != ENTRY_RESOLVED {
-            self.reads.load(args.id);
-            return Ok(None);
+        match args.id {
+            ENTRY_RESOLVED => Ok(Some(HookLoadOutput { code: self.entry_code.clone().into(), ..Default::default() })),
+            BUILDER_RESOLVED => Ok(Some(HookLoadOutput { code: BUILDER_CODE.into(), ..Default::default() })),
+            id => {
+                self.reads.load(id);
+                Ok(None)
+            }
         }
-        Ok(Some(HookLoadOutput { code: self.entry_code.clone().into(), ..Default::default() }))
     }
 
     fn register_hook_usage(&self) -> HookUsage {
@@ -152,13 +142,18 @@ async fn build_in_span(app: &Path, directory: &str) -> (Result<String, BuildErro
         Ok(app) => app,
         Err(source) => return (Err(BuildError::AppDir { path: app.to_path_buf(), source }), Vec::new()),
     };
+    if !is_package_directory(directory) {
+        let shown: String = directory.chars().take(40).flat_map(char::escape_debug).collect();
+        let reasons = vec!["the package directory name must match ^[a-z][a-z0-9]{0,31}$".to_string()];
+        return (Err(BuildError::ManifestBundle { file: format!("packages/{shown}/manifest.ts"), reasons }), Vec::new());
+    }
     // A package directory that is a link counts by its target: the check of the imports compares real paths.
     let linked = app.join("packages").join(directory);
     let package = linked.canonicalize().unwrap_or(linked);
     let file = package.join("manifest.ts");
     let reads = Arc::new(Reads::default());
     let mut watched = Vec::new();
-    let result = bundle_file(&app, &package, &file, &reads, &mut watched).await;
+    let result = bundle_file(&app, directory, &package, &file, &reads, &mut watched).await;
     (result, read_files(&app, &reads, &watched))
 }
 
@@ -174,12 +169,25 @@ fn explain(diagnostic: &rolldown_error::BuildDiagnostic, app: &Path) -> String {
 
 /// The bundle of `build_in_span`. The plugin records what it read in `reads`, and `watched` gets the files that Rolldown
 /// watches for the bundle, also when it fails.
-async fn bundle_file(app: &Path, package: &Path, file: &Path, reads: &Arc<Reads>, watched: &mut Vec<String>) -> Result<String, BuildError> {
-    let name = relative(app, file);
+async fn bundle_file(
+    app: &Path,
+    directory: &str,
+    package: &Path,
+    linked_file: &Path,
+    reads: &Arc<Reads>,
+    watched: &mut Vec<String>,
+) -> Result<String, BuildError> {
+    let name = relative(app, linked_file);
     let failure = |reasons: Vec<String>| BuildError::ManifestBundle { file: name.clone(), reasons };
-    if !file.is_file() {
+    if !linked_file.is_file() {
         return Err(failure(vec!["the file does not exist".into()]));
     }
+    // The file that is read is the one that its links lead to, and it lies in the package.
+    let file = linked_file.canonicalize().map_err(io("read", linked_file))?;
+    if !file.starts_with(package) {
+        return Err(BuildError::PackageFileOutside { package: directory.to_string(), file: "manifest.ts".to_string() });
+    }
+    let file = file.as_path();
     let out = tempfile::tempdir().map_err(io("create", std::env::temp_dir()))?;
     let options = BundlerOptions {
         input: Some(vec![InputItem { name: Some("manifest".into()), import: ENTRY.into() }]),
@@ -202,13 +210,14 @@ async fn bundle_file(app: &Path, package: &Path, file: &Path, reads: &Arc<Reads>
         ..Default::default()
     };
     let refused = Arc::new(Mutex::new(Vec::new()));
+    let outside = Arc::new(Mutex::new(Vec::<String>::new()));
     let plugin = ManifestPlugin {
         app: app.to_path_buf(),
         entry_code: entry_code(file, &name)?,
         package: package.to_path_buf(),
         file: file.to_path_buf(),
-        builder_dir: Mutex::new(None),
         refused: refused.clone(),
+        outside: outside.clone(),
         reads: reads.clone(),
     };
     let mut bundler = Bundler::with_plugins(options, vec![Arc::new(Pluginable::new(plugin))]).map_err(BuildError::Bundler)?;
@@ -222,6 +231,11 @@ async fn bundle_file(app: &Path, package: &Path, file: &Path, reads: &Arc<Reads>
             refused.sort();
             if let Some((file, import)) = refused.into_iter().next() {
                 return Err(BuildError::ManifestImport { file, import });
+            }
+            let mut outside = std::mem::take(&mut *outside.lock().unwrap_or_else(PoisonError::into_inner));
+            outside.sort();
+            if let Some(file) = outside.into_iter().next() {
+                return Err(BuildError::PackageFileOutside { package: directory.to_string(), file });
             }
             return Err(failure(errors.into_vec().iter().map(|d| explain(d, app)).collect()));
         }

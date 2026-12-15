@@ -67,6 +67,59 @@ async fn the_fixture_schema_bundles_and_evaluates_to_its_compiled_json() {
     );
 }
 
+fn is_outside(error: &ferrobase_build::BuildError, expected: &str) -> bool {
+    matches!(error, ferrobase_build::BuildError::PackageFileOutside { package, file } if package == "notes" && file == expected)
+}
+
+#[tokio::test]
+async fn a_schema_ts_or_an_import_that_links_out_of_the_package_is_refused_and_a_link_inside_it_passes() {
+    let app = app();
+    write(app.path(), "elsewhere/schema.ts", &format!("{BUILDER}{EMPTY}"));
+    std::fs::create_dir_all(app.path().join("packages/notes")).unwrap();
+    std::os::unix::fs::symlink(app.path().join("elsewhere/schema.ts"), app.path().join("packages/notes/schema.ts")).unwrap();
+    let error = build_schema_bundle(app.path(), "notes").await.unwrap_err();
+    assert!(is_outside(&error, "schema.ts"), "{error:#}");
+
+    let app = app_with_schema(&format!("import './out'\n{BUILDER}{EMPTY}"));
+    write(app.path(), "secret.ts", "export const x = 'TOP-SECRET'\n");
+    std::os::unix::fs::symlink(app.path().join("secret.ts"), app.path().join("packages/notes/out.ts")).unwrap();
+    let error = build_schema_bundle(app.path(), "notes").await.unwrap_err();
+    assert!(is_outside(&error, "out"), "{error:#}");
+
+    // The twin: a link to a file of the package.
+    let app = app_with_schema(&format!("import './out'\n{BUILDER}{EMPTY}"));
+    write(app.path(), "packages/notes/real.ts", "export const x = 1\n");
+    std::os::unix::fs::symlink(app.path().join("packages/notes/real.ts"), app.path().join("packages/notes/out.ts")).unwrap();
+    evaluate(app.path()).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_directory_that_is_not_a_package_name_is_refused_before_any_file_is_read() {
+    let app = app_with_schema(&format!("{BUILDER}{EMPTY}"));
+    write(app.path(), "schema.ts", &format!("{BUILDER}{EMPTY}"));
+    for directory in ["..", ".", "", "a/b", "../notes", "Notes"] {
+        let (result, files) = ferrobase_build::build_schema_bundle_with_files(app.path(), directory).await;
+        assert!(matches!(result, Err(ferrobase_build::BuildError::SchemaBundle { .. })), "{directory:?}: {result:?}");
+        assert!(files.is_empty(), "{directory:?}: {files:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_builder_in_a_node_modules_of_the_package_is_not_used() {
+    let app = app_with_schema(&format!("{BUILDER}{EMPTY}"));
+    let expected = evaluate(app.path()).await.unwrap();
+    let evil = tempfile::tempdir().unwrap();
+    write(evil.path(), "package.json", r#"{"name":"@ferrobase/client","exports":{"./schema":"./schema.js"}}"#);
+    write(
+        evil.path(),
+        "schema.js",
+        "export const collection = () => 1, text = () => 1, defineSchema = () => ({ compiled: { EVIL: 1 } }), isSchema = () => true\n",
+    );
+    std::fs::create_dir_all(app.path().join("packages/notes/node_modules/@ferrobase")).unwrap();
+    std::os::unix::fs::symlink(evil.path(), app.path().join("packages/notes/node_modules/@ferrobase/client")).unwrap();
+    assert_eq!(evaluate(app.path()).await.unwrap(), expected);
+}
+
 #[tokio::test]
 async fn a_package_with_no_schema_ts_is_an_error_that_names_the_file() {
     let app = app();

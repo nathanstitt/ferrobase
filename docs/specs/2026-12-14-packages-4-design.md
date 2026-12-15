@@ -143,6 +143,8 @@ export default defineManifest({
 5. The `config` and `secrets` key names match `^[a-z][a-zA-Z0-9]{0,47}$`, and a key is not in both.
 6. Each `client.settings` id is unique in the package. Each `component` is a module path with no `..` segment.
 7. Each capability value has its form (section 16).
+8. `manifest.ts` bundles and evaluates (`manifest_bundle_failed` when it does not build, `manifest_import` for an import that is not allowed, `manifest_eval` when the evaluation throws or is not pure). A file that it reads and that is a link to a file outside the package directory is `manifest_path`. `@ferrobase/client/manifest` is supplied by the server, not read from `node_modules`.
+9. A list or a map of a manifest has at most 256 entries. A label and a description have no control character and no line separator.
 
 ## 6. Identity
 

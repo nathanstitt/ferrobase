@@ -195,7 +195,7 @@ pub struct ManifestError {
 /// The first [`ManifestError`] (ruling 7).
 pub fn compile_js(dir: &Path, directory: &str, json: &str) -> Result<CompiledManifest, ManifestError> {
     let ctx = Ctx { directory, file: format!("packages/{directory}/manifest.ts") };
-    let raw: RawManifest = serde_json::from_str(json).map_err(|error| ctx.serde_error(&error))?;
+    let raw = ctx.parse(json)?;
 
     check_name(&ctx, &raw.name)?;
     let version = PackageVersion::parse(&raw.version).map_err(|error| ctx.err(error.code(), "version", error.to_string()))?;
@@ -296,16 +296,35 @@ impl Ctx<'_> {
         }
     }
 
-    /// A serde error names the field only for an unknown or a missing field; for another error the position
-    /// in the text is all that serde knows, so `field` is `""`.
-    fn serde_error(&self, error: &serde_json::Error) -> ManifestError {
-        let message = error.to_string();
-        let field = ["unknown field `", "missing field `"]
-            .iter()
-            .find_map(|prefix| message.strip_prefix(prefix))
-            .and_then(|rest| rest.split_once('`'))
-            .map_or_else(String::new, |(name, _)| name.to_string());
-        self.err("manifest_field", &field, message)
+    fn parse(&self, json: &str) -> Checked<RawManifest> {
+        let mut deserializer = serde_json::Deserializer::from_str(json);
+        let raw: RawManifest = serde_path_to_error::deserialize(&mut deserializer).map_err(|error| self.serde_error(&error))?;
+        deserializer.end().map_err(|error| self.err("manifest_field", "", error.to_string()))?;
+        Ok(raw)
+    }
+
+    /// The field of a serde error is its path (`client.nav.order`); for an unknown or a missing field the path is the
+    /// parent and the field is added to it. The message is clipped by value, never as a whole: the name of the field
+    /// and the list of the expected fields stay whole.
+    fn serde_error(&self, error: &serde_path_to_error::Error<serde_json::Error>) -> ManifestError {
+        let message = error.inner().to_string();
+        let path = error.path().to_string();
+        let mut field = if path == "." { String::new() } else { path };
+        // The path of an unknown field already ends in its name.
+        let named = message.strip_prefix("missing field `").and_then(|rest| rest.split_once('`')).map(|(name, _)| name);
+        if let Some(name) = named {
+            if !field.is_empty() {
+                field.push('.');
+            }
+            field.push_str(name);
+        }
+        ManifestError {
+            code: "manifest_field",
+            package: self.directory.to_string(),
+            file: self.file.clone(),
+            field: clip(&field),
+            message: clip_quoted(&message),
+        }
     }
 
     /// The path of one field: the given one, else the default when it exists with the right kind, else `None`.
@@ -346,6 +365,44 @@ fn clip(text: &str) -> String {
     }
 }
 
+/// `message` with the text inside each pair of `"` or of `` ` `` clipped by `clip`: the value that an error repeats is cut,
+/// the words of the error and the names that it lists are not.
+fn clip_quoted(message: &str) -> String {
+    let mut out = String::with_capacity(message.len());
+    let mut chars = message.chars();
+    while let Some(c) = chars.next() {
+        out.push(c);
+        if c != '"' && c != '`' {
+            continue;
+        }
+        let mut inner = String::new();
+        let mut escaped = false;
+        let mut closed = false;
+        for d in chars.by_ref() {
+            if d == c && !escaped {
+                closed = true;
+                break;
+            }
+            escaped = d == '\\' && !escaped;
+            inner.push(d);
+        }
+        out.push_str(&clip(&inner));
+        if closed {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// True for a character that a one-line text cannot have: a control character or a line or paragraph separator.
+fn is_line_break_or_control(c: char) -> bool {
+    c.is_control() || matches!(c, '\u{2028}' | '\u{2029}')
+}
+
+/// The most entries of a list or a map of a manifest (`peerVersions`, `config`, `secrets`, `fetch`, `listen`,
+/// `settings`, `nativeModules`). The stored manifest and each check stay small.
+const MAX_ENTRIES: usize = 256;
+
 fn is_plain_relative(text: &str) -> bool {
     !text.is_empty()
         && text.len() <= MAX_PATH_BYTES
@@ -363,7 +420,7 @@ fn check_name(ctx: &Ctx, name: &str) -> Checked<()> {
 
 fn check_description(ctx: &Ctx, field: &str, text: &str) -> Checked<()> {
     let length = text.chars().count();
-    if (1..=MAX_DESCRIPTION_CHARS).contains(&length) && !text.chars().any(char::is_control) {
+    if (1..=MAX_DESCRIPTION_CHARS).contains(&length) && !text.chars().any(is_line_break_or_control) {
         return Ok(());
     }
     Err(ctx.err("manifest_description", field, "a description is one line of 1 to 200 characters"))
@@ -371,6 +428,9 @@ fn check_description(ctx: &Ctx, field: &str, text: &str) -> Checked<()> {
 
 fn check_peers(ctx: &Ctx, name: &str, peers: Option<BTreeMap<String, String>>) -> Checked<BTreeMap<String, String>> {
     let peers = peers.ok_or_else(|| ctx.err("manifest_peers", "peerVersions", "a package gives peerVersions with the key ferrobase"))?;
+    if peers.len() > MAX_ENTRIES {
+        return Err(ctx.err("manifest_peers", "peerVersions", format!("peerVersions has more than {MAX_ENTRIES} entries")));
+    }
     if !peers.contains_key("ferrobase") {
         return Err(ctx.err("manifest_peers", "peerVersions", "peerVersions has no key ferrobase (the range of the binary)"));
     }
@@ -417,6 +477,11 @@ fn check_settings(ctx: &Ctx, config: &BTreeMap<String, ConfigKey>, secrets: &BTr
         }
         Err(ctx.err("manifest_key", section, format!("the key \"{}\" must match ^[a-z][a-zA-Z0-9]{{0,47}}$", clip(key))))
     };
+    for (section, count) in [("config", config.len()), ("secrets", secrets.len())] {
+        if count > MAX_ENTRIES {
+            return Err(ctx.err("manifest_key", section, format!("{section} has more than {MAX_ENTRIES} keys")));
+        }
+    }
     for (key, setting) in config {
         check_key("config", key)?;
         let field = format!("config.{key}");
@@ -463,6 +528,11 @@ fn is_lower_name(text: &str, max: usize, dash: bool) -> bool {
 
 fn check_capabilities(ctx: &Ctx, raw: RawCapabilities) -> Checked<Capabilities> {
     let fail = |field: &str, message: &str| ctx.err("manifest_capability", field, message);
+    for (field, count) in [("capabilities.fetch", raw.fetch.len()), ("capabilities.listen", raw.listen.len())] {
+        if count > MAX_ENTRIES {
+            return Err(fail(field, &format!("more than {MAX_ENTRIES} entries")));
+        }
+    }
     let mut seen = BTreeSet::new();
     for entry in &raw.fetch {
         if entry != "*" && !is_host(entry.strip_prefix("*.").unwrap_or(entry)) {
@@ -488,7 +558,7 @@ fn check_capabilities(ctx: &Ctx, raw: RawCapabilities) -> Checked<Capabilities> 
 }
 
 fn is_label(text: &str) -> bool {
-    (1..=MAX_LABEL_CHARS).contains(&text.chars().count())
+    (1..=MAX_LABEL_CHARS).contains(&text.chars().count()) && !text.chars().any(is_line_break_or_control)
 }
 
 fn is_component(text: &str) -> bool {
@@ -500,6 +570,9 @@ fn is_component(text: &str) -> bool {
 
 fn check_client(ctx: &Ctx, client: &ClientParts) -> Checked<()> {
     let fail = |field: &str, message: &str| ctx.err("manifest_client", field, message);
+    if client.settings.len() > MAX_ENTRIES {
+        return Err(fail("client.settings", &format!("more than {MAX_ENTRIES} screens")));
+    }
     if let Some(nav) = &client.nav {
         if !is_label(&nav.label) {
             return Err(fail("client.nav.label", "a label is 1 to 64 characters"));
@@ -548,6 +621,9 @@ fn is_native_module(text: &str) -> bool {
 }
 
 fn check_native_modules(ctx: &Ctx, modules: Vec<String>) -> Checked<Vec<String>> {
+    if modules.len() > MAX_ENTRIES {
+        return Err(ctx.err("manifest_native_module", "nativeModules", format!("more than {MAX_ENTRIES} modules")));
+    }
     let mut seen = BTreeSet::new();
     for module in &modules {
         let message = if !is_native_module(module) {

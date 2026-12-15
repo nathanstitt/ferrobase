@@ -104,9 +104,46 @@ fn any_version_is_written_with_a_star_only() {
         assert_eq!(error.to_string(), format!("\"{text}\" means any version; write * for that"));
     }
     // The twins: a range with a number is not "any version".
-    for text in ["1.x", "^1", ">=0.0.0", "1.2.x || 2.x"] {
+    for text in ["1.x", "^1", ">=0.0.1", "1.2.x || 2.x", "<99999999999.0.0"] {
         range(text);
     }
+}
+
+#[test]
+fn a_range_that_every_version_satisfies_is_refused_also_when_it_is_written_in_a_less_plain_way() {
+    for text in ["x - x", "* - *", "x.1", ">=0.0.0", ">=0", "<=x", "^1 || >=0.0.0"] {
+        let error = VersionRange::parse(text).expect_err(text);
+        assert_eq!(error, VersionError::AnyVersion(text.to_owned()), "{text:?}");
+    }
+}
+
+#[test]
+fn a_range_with_an_empty_alternative_is_refused() {
+    for text in ["^1 ||", "|| ^1", "^1 || || ^2", "^1 ||  ", "^1 || \t|| ^2"] {
+        assert!(matches!(VersionRange::parse(text), Err(VersionError::Range(_))), "{text:?}");
+    }
+    // The twin.
+    range("^1 || ^2");
+}
+
+#[test]
+fn a_range_with_a_character_that_is_not_ascii_is_refused() {
+    for text in [">=1\u{a0}<2", "^1\u{ff11}", "\u{2212}1", "^1 \u{2003}|| ^2", "^1\u{200b}"] {
+        assert!(matches!(VersionRange::parse(text), Err(VersionError::Range(_))), "{text:?}");
+    }
+    range(">=1 <2");
+}
+
+#[test]
+fn a_range_that_matches_no_version_is_refused_with_that_message() {
+    for text in ["<x", "<*", "<x.x", "^1 || <x"] {
+        let error = VersionRange::parse(text).expect_err(text);
+        assert_eq!(error, VersionError::NoVersion(text.to_owned()), "{text:?}");
+        assert_eq!(error.code(), "manifest_range");
+        assert!(error.to_string().contains("matches no version"), "{error}");
+    }
+    // The twin: a bound with a number.
+    range("<2");
 }
 
 #[test]

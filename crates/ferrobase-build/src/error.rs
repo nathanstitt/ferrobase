@@ -391,6 +391,15 @@ pub enum BuildError {
         /// The text of the import.
         import: String,
     },
+    /// `package_file_outside`: a file that a package's `manifest.ts` or `schema.ts` reads is a link to a file outside the
+    /// package directory.
+    #[error("package_file_outside: packages/{package}/{file} is a link to a file outside the package")]
+    PackageFileOutside {
+        /// The package directory name.
+        package: String,
+        /// The path of the file in the package, with `/`.
+        file: String,
+    },
     /// A package's `manifest.ts` does not exist, does not parse, or imports a name or a file that is not there.
     #[error("the manifest {file} cannot be built: {}", reasons.join("; "))]
     ManifestBundle {
@@ -595,6 +604,7 @@ impl BuildError {
             BuildError::SchemaBundle { .. } => "schema_bundle_failed",
             BuildError::ManifestImport { .. } => "manifest_import",
             BuildError::ManifestBundle { .. } => "manifest_bundle_failed",
+            BuildError::PackageFileOutside { .. } => "package_file_outside",
             BuildError::Native(_) => "native_build_failed",
             BuildError::NativeTransform { .. } => "native_transform",
             BuildError::StalePatch { .. } => "stale_patch",
@@ -663,6 +673,7 @@ impl BuildError {
             | BuildError::NativeAsset { file, .. }
             | BuildError::ReactCompilerOtherReact { file, .. }
             | BuildError::IosLinkSetInvalid { file, .. } => vec![whole(Some(file))],
+            BuildError::PackageFileOutside { package, file } => vec![whole(Some(&format!("packages/{package}/{file}")))],
             BuildError::ServerNodeBuiltin { chain, .. }
             | BuildError::ServerNativeAddon { chain, .. }
             | BuildError::ServerExternalImport { chain, .. }
@@ -815,6 +826,7 @@ mod tests {
             BuildError::SchemaBundle { file: text(), reasons: vec![] },
             BuildError::ManifestImport { file: text(), import: text() },
             BuildError::ManifestBundle { file: text(), reasons: vec![] },
+            BuildError::PackageFileOutside { package: text(), file: text() },
             BuildError::Native(vec![]),
             BuildError::NativeTransform { step: "flow-strip", file: text(), reason: text() },
             BuildError::StalePatch { patch: "x", file: text() },
@@ -877,6 +889,7 @@ mod tests {
                 | BuildError::SchemaBundle { .. }
                 | BuildError::ManifestImport { .. }
                 | BuildError::ManifestBundle { .. }
+                | BuildError::PackageFileOutside { .. }
                 | BuildError::Native(_)
                 | BuildError::NativeTransform { .. }
                 | BuildError::StalePatch { .. }

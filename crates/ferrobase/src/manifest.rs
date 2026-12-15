@@ -13,8 +13,10 @@ const MAX_MESSAGE_CHARS: usize = 120;
 
 /// Bundles, evaluates and validates `packages/<directory>/manifest.ts`. `read` gets each file that the bundle read. A
 /// missing file is `manifest_missing`; an evaluation that throws or is not pure is `manifest_eval`; a refused import is
-/// `manifest_import`; else the errors of `compile_js`. Each error names the file relative to the app. A bundle that does
-/// not build (a syntax error, an import that is not found) is the `BuildError` that names the file.
+/// `manifest_import`; a file that is a link to a file outside the package is `manifest_path`; a bundle that does not build
+/// (a syntax error, an import that is not found) is `manifest_bundle_failed`; a directory name that is not one path part
+/// of the form of a package name is `manifest_name`, checked before any path is joined; else the errors of `compile_js`.
+/// Each error names the file relative to the app.
 ///
 /// The evaluation runs in the pure context of `ferrobase_js::evaluate_pure`: no clock, no random source, no I/O, a memory
 /// limit and the load time limit.
@@ -33,6 +35,17 @@ pub async fn load_manifest(app: &Path, directory: &str, read: &mut BTreeSet<Path
             message: clip(&message),
         })
     };
+    // Nothing of `directory` is joined to a path before it is one normal path part of the form of a package name.
+    if !ferrobase_build::is_package_directory(directory) {
+        let shown: String = directory.chars().take(40).flat_map(char::escape_debug).collect();
+        return Err(anyhow::Error::new(ManifestError {
+            code: "manifest_name",
+            package: shown.clone(),
+            file: format!("packages/{shown}/manifest.ts"),
+            field: String::new(),
+            message: "the directory of a package must match ^[a-z][a-z0-9]{0,31}$".to_string(),
+        }));
+    }
     // `is_file` follows a link; a directory or a missing file is no manifest.
     if !package_dir.join("manifest.ts").is_file() {
         return Err(error("manifest_missing", "the package has no manifest.ts".into()));
@@ -47,6 +60,18 @@ pub async fn load_manifest(app: &Path, directory: &str, read: &mut BTreeSet<Path
                 format!("{importer} imports \"{import}\"; a manifest can import only @ferrobase/client/manifest and files of its package"),
             ));
         }
+        Err(BuildError::PackageFileOutside { package, file: inside }) => {
+            // The message is the fixed one of the build error; the field is the path in the package.
+            let message = BuildError::PackageFileOutside { package, file: inside.clone() }.to_string();
+            return Err(anyhow::Error::new(ManifestError {
+                code: "manifest_path",
+                package: directory.to_string(),
+                file: file.clone(),
+                field: clip(&inside),
+                message: clip(&message),
+            }));
+        }
+        Err(BuildError::ManifestBundle { reasons, .. }) => return Err(error("manifest_bundle_failed", reasons.join("; "))),
         Err(other) => return Err(other.into()),
     };
     // QuickJS blocks for up to the load limit; keep it off the async worker threads.
@@ -206,10 +231,40 @@ export default defineManifest({
     }
 
     #[tokio::test]
-    async fn a_syntax_error_names_the_manifest_file() {
+    async fn a_syntax_error_is_manifest_bundle_failed_and_names_the_manifest_file() {
         let app = app();
         write(app.path(), "packages/crm/manifest.ts", "export default {\n");
         let error = load(app.path()).await.0.unwrap_err();
-        assert!(format!("{error:#}").contains("packages/crm/manifest.ts"), "{error:#}");
+        let found = manifest_error(&error);
+        assert_eq!(
+            (found.code, found.package.as_str(), found.file.as_str()),
+            ("manifest_bundle_failed", "crm", "packages/crm/manifest.ts")
+        );
+        assert!(!found.message.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_link_out_of_the_package_is_manifest_path_with_the_package_relative_file() {
+        let app = app();
+        write(app.path(), "elsewhere/real.ts", &manifest_with("'x'"));
+        std::fs::create_dir_all(app.path().join("packages/crm")).unwrap();
+        std::os::unix::fs::symlink(app.path().join("elsewhere/real.ts"), app.path().join("packages/crm/manifest.ts")).unwrap();
+        let (result, _read) = load(app.path()).await;
+        let error = result.unwrap_err();
+        let found = manifest_error(&error);
+        assert_eq!((found.code, found.field.as_str()), ("manifest_path", "manifest.ts"));
+        assert!(found.message.contains("packages/crm/manifest.ts is a link to a file outside the package"), "{found:?}");
+    }
+
+    #[tokio::test]
+    async fn a_directory_that_is_not_a_package_name_is_manifest_name_before_any_path_is_joined() {
+        let app = app();
+        write(app.path(), "manifest.ts", &manifest_with("'x'"));
+        for directory in ["..", ".", "", "a/b", "../crm", "Crm"] {
+            let mut read = BTreeSet::new();
+            let error = load_manifest(app.path(), directory, &mut read).await.unwrap_err();
+            assert_eq!(manifest_error(&error).code, "manifest_name", "{directory:?}");
+            assert!(read.is_empty(), "{directory:?}: {read:?}");
+        }
     }
 }

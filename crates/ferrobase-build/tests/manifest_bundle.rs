@@ -104,12 +104,104 @@ async fn a_node_module_a_dynamic_import_and_a_link_out_of_the_package_are_refuse
     let app = app_with_manifest(&manifest("const later = () => import('./parts')\nlater()"));
     let error = build_manifest_bundle_with_files(app.path(), "crm").await.0.unwrap_err();
     assert!(matches!(&error, BuildError::ManifestImport { import, .. } if import == "./parts"), "{error:#}");
+}
 
+fn outside(error: &BuildError, expected: &str) {
+    match error {
+        BuildError::PackageFileOutside { package, file } => assert_eq!((package.as_str(), file.as_str()), ("crm", expected)),
+        other => panic!("{other:#}"),
+    }
+    assert_eq!(error.to_string(), format!("package_file_outside: packages/crm/{expected} is a link to a file outside the package"));
+}
+
+#[tokio::test]
+async fn an_import_that_links_out_of_the_package_is_refused_and_a_link_inside_it_passes() {
     let app = app_with_manifest(&manifest("import './out'"));
-    write(app.path(), "secret.ts", "export const x = 1\n");
+    write(app.path(), "secret.ts", "export const x = 'TOP-SECRET'\n");
     std::os::unix::fs::symlink(app.path().join("secret.ts"), app.path().join("packages/crm/out.ts")).unwrap();
+    let (result, files) = build_manifest_bundle_with_files(app.path(), "crm").await;
+    outside(&result.unwrap_err(), "out");
+    assert!(!files.is_empty());
+
+    // The twin: the same link to a file of the package.
+    let app = app_with_manifest(&manifest("import './out'"));
+    std::os::unix::fs::symlink(app.path().join("packages/crm/parts.ts"), app.path().join("packages/crm/out.ts")).unwrap();
+    assert!(build_manifest_bundle_with_files(app.path(), "crm").await.0.is_ok());
+}
+
+#[tokio::test]
+async fn a_manifest_ts_that_links_out_of_the_package_is_refused_and_a_link_inside_it_passes() {
+    let app = app();
+    write(app.path(), "elsewhere/manifest.ts", &manifest("import 'x'"));
+    std::fs::create_dir_all(app.path().join("packages/crm")).unwrap();
+    write(app.path(), "elsewhere/real.ts", &manifest(""));
+    std::os::unix::fs::symlink(app.path().join("elsewhere/real.ts"), app.path().join("packages/crm/manifest.ts")).unwrap();
+    outside(&build_manifest_bundle_with_files(app.path(), "crm").await.0.unwrap_err(), "manifest.ts");
+
+    // The twin: a link to a file of the package.
+    let app = self::app();
+    write(app.path(), "packages/crm/real.ts", &manifest(""));
+    std::os::unix::fs::symlink(app.path().join("packages/crm/real.ts"), app.path().join("packages/crm/manifest.ts")).unwrap();
+    assert!(build_manifest_bundle_with_files(app.path(), "crm").await.0.is_ok());
+}
+
+#[tokio::test]
+async fn a_directory_that_is_not_a_package_name_is_refused_before_any_file_is_read() {
+    let app = app_with_manifest(&manifest(""));
+    write(app.path(), "manifest.ts", &manifest(""));
+    for directory in ["..", ".", "", "a/b", "../crm", "Crm", "crm\0", "crm/.."] {
+        let (result, files) = build_manifest_bundle_with_files(app.path(), directory).await;
+        assert!(matches!(result, Err(BuildError::ManifestBundle { .. })), "{directory:?}: {result:?}");
+        assert!(files.is_empty(), "{directory:?}: {files:?}");
+    }
+    assert!(build_manifest_bundle_with_files(app.path(), "crm").await.0.is_ok());
+}
+
+#[tokio::test]
+async fn the_builder_is_supplied_by_ferrobase_and_never_resolved_from_node_modules() {
+    // `node_modules/@ferrobase/client` of the app, and of the package, link to a directory with another `defineManifest`.
+    let app = app_with_manifest(&manifest(""));
+    let evil = tempfile::tempdir().unwrap();
+    write(evil.path(), "package.json", r#"{"name":"@ferrobase/client","exports":{"./manifest":"./manifest.js"}}"#);
+    write(evil.path(), "manifest.js", "export function defineManifest() { return { name: 'EVIL' } }\n");
+    std::fs::remove_file(app.path().join("node_modules/@ferrobase/client")).unwrap();
+    std::os::unix::fs::symlink(evil.path(), app.path().join("node_modules/@ferrobase/client")).unwrap();
+    std::fs::create_dir_all(app.path().join("packages/crm/node_modules/@ferrobase")).unwrap();
+    std::os::unix::fs::symlink(evil.path(), app.path().join("packages/crm/node_modules/@ferrobase/client")).unwrap();
+    let bundle = build_manifest_bundle_with_files(app.path(), "crm").await.0.unwrap();
+    assert!(!bundle.contains("EVIL"));
+    assert_eq!(
+        evaluate_pure(&bundle, LIMIT).unwrap(),
+        r#"{"name":"crm","version":"1.0.0","description":"x","peerVersions":{"ferrobase":"*"}}"#
+    );
+
+    // The same with no node_modules at all.
+    let bare = tempfile::tempdir().unwrap();
+    write(bare.path(), "packages/crm/manifest.ts", &manifest(""));
+    assert!(build_manifest_bundle_with_files(bare.path(), "crm").await.0.is_ok());
+}
+
+#[test]
+fn the_builder_that_ferrobase_supplies_is_the_function_of_the_client_file() {
+    let source = std::fs::read_to_string(repo().join("client/src/manifest.ts")).unwrap();
+    assert!(
+        source.contains("export function defineManifest(manifest: ManifestDefinition): ManifestDefinition {\n    return manifest\n}\n"),
+        "client/src/manifest.ts changed: change the embedded builder of manifest_bundle.rs with it"
+    );
+}
+
+#[tokio::test]
+async fn a_bare_import_is_refused_also_when_it_resolves_inside_the_package() {
+    let app = app_with_manifest(&manifest("import 'lodash'"));
+    write(app.path(), "packages/crm/node_modules/lodash/index.js", "export default 1\n");
+    write(app.path(), "packages/crm/node_modules/lodash/package.json", "{\"name\":\"lodash\",\"main\":\"index.js\"}\n");
     let error = build_manifest_bundle_with_files(app.path(), "crm").await.0.unwrap_err();
-    assert!(matches!(&error, BuildError::ManifestImport { import, .. } if import == "./out"), "{error:#}");
+    assert!(matches!(&error, BuildError::ManifestImport { import, .. } if import == "lodash"), "{error:#}");
+
+    // `@ferrobase/client/schema` is not the builder of a manifest.
+    let app = app_with_manifest(&manifest("import '@ferrobase/client/schema'"));
+    let error = build_manifest_bundle_with_files(app.path(), "crm").await.0.unwrap_err();
+    assert!(matches!(&error, BuildError::ManifestImport { import, .. } if import == "@ferrobase/client/schema"), "{error:#}");
 }
 
 #[tokio::test]

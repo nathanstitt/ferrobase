@@ -17,6 +17,7 @@ mod manifest_bundle;
 pub mod module_order;
 mod native;
 mod output;
+mod package_files;
 mod pnpm_patches;
 mod public;
 mod quickjs;
@@ -45,6 +46,7 @@ pub use output::{
     BuildManifest, BuildOptions, Cancel, FORMAT_VERSION, FileEntry, ManifestError, PIPELINE_VERSION, ReactCompiler, ServerFiles,
     SourceMaps, no_duplicate_keys, read_manifest,
 };
+pub use package_files::is_package_directory;
 pub use pnpm_patches::{patch_key_includes, workspace_patched_dependencies};
 pub use public::public_files;
 pub use quickjs::{MEMORY_LIMIT, ScriptError};
