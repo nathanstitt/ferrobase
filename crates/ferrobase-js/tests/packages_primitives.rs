@@ -17,7 +17,11 @@ use std::time::Duration;
 use ferrobase_data::{
     Authority, CollectionName, Database, Durability, Options, PackageAccess, PackageName, Peers, Schema, TestClock, Value,
 };
-use ferrobase_js::{Bundle, BundleModule, BundlePackage, Cron, JobSettings, Jobs, Pool, PoolSettings, TokenKey};
+use ferrobase_js::{
+    Bundle, BundleModule, BundlePackage, Cron, JobSettings, Jobs, Pool, PoolDataSteps, PoolSettings, RouteLimits, RouteLookup,
+    RouteRequest, RouteResponse, RouteResponseBody, TokenKey,
+};
+use ferrobase_migrate::{DataStep, Direction};
 use ferrobase_testlog::Capturing;
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
@@ -42,9 +46,21 @@ fn name(text: &str) -> PackageName {
     PackageName::parse(text).unwrap()
 }
 
+const CORE_SCHEMA: &str = r#"{
+    "formatVersion": 6,
+    "collections": {
+        "users": {
+            "fields": { "name": { "type": "text", "required": false } },
+            "indexes": [],
+            "rules": { "read": {}, "create": null, "update": null, "delete": null }
+        }
+    }
+}"#;
+
 fn schema() -> Schema {
     let mut schema = Schema::from_compiled(&name("notes"), NOTES_SCHEMA).unwrap();
     schema.merge(Schema::from_compiled(&name("crm"), NOTES_SCHEMA).unwrap()).unwrap();
+    schema.merge(Schema::from_compiled(&PackageName::core(), CORE_SCHEMA).unwrap()).unwrap();
     schema
 }
 
@@ -66,7 +82,7 @@ fn settings() -> PoolSettings {
     }
 }
 
-const PRELUDE: &str = "import { jobs, cron, db, kv, tokens, codes, log } from 'ferrobase:server'\n";
+const PRELUDE: &str = "import { jobs, cron, db, kv, tokens, codes, log, routes } from 'ferrobase:server'\n";
 
 /// The code of a package: a job `kv`, a job `same` that writes a row of its own collection, a schedule `nightly` that
 /// runs `same`, jobs that sign and check a token and that issue and redeem a code, and a job that logs.
@@ -96,6 +112,13 @@ jobs.define('log', async () => {{
     log.info('who', 'line-of-{package}')
     console.log('console-of-{package}')
 }})
+jobs.define('kvset', async () => {{ await kv.set('private', '{package}') }})
+jobs.define('kvget', async () => ({{ value: await kv.get('private'), list: await kv.list({{}}) }}))
+routes.get('/{package}-log', async () => {{
+    log.info('who', 'route-line-of-{package}')
+    console.log('route-console-of-{package}')
+    return Response.json({{ ok: true }})
+}}, {{ public: true }})
 "
     )
 }
@@ -112,12 +135,31 @@ fn reach_of(own: &str, other: &str) -> String {
         read: () => db.find('{other}/items', {{}}),
         write: () => db.create('{other}/items', {{ title: 'other' }}),
         update: () => db.update('{other}/items', 'aaaaaaaaaaaaaaa', {{ title: 'other' }}),
+        users: () => db.find('users', {{}}),
+        ghost: () => db.find('ghost/items', {{}}),
     }}
     for (const [key, call] of Object.entries(attempts)) {{
         try {{ await call(); out[key] = 'worked' }} catch (error) {{ out[key] = error.code }}
     }}
     return out
 }})
+jobs.define('sqlreach', async () => {{
+    try {{ await db.sql`SELECT id FROM {other}_items` }} catch (error) {{ return error.code }}
+    return 'worked'
+}})
+routes.get('/{own}-admin', async (request, ctx) => {{
+    const out = {{}}
+    const attempts = {{
+        own: () => ctx.admin.db.find('{own}/items', {{}}),
+        read: () => ctx.admin.db.find('{other}/items', {{}}),
+        write: () => ctx.admin.db.create('{other}/items', {{ title: 'admin' }}),
+        users: () => ctx.admin.db.find('users', {{}}),
+    }}
+    for (const [key, call] of Object.entries(attempts)) {{
+        try {{ await call(); out[key] = 'worked' }} catch (error) {{ out[key] = error.code }}
+    }}
+    return Response.json(out)
+}}, {{ public: true }})
 "
     )
 }
@@ -228,6 +270,33 @@ impl Stack {
         titles
     }
 
+    /// The JSON answer of the public route `path` (a GET with no caller).
+    async fn route_json(&self, path: &str) -> serde_json::Value {
+        let matched = match self.pool.find_route("GET", path) {
+            RouteLookup::Found(found) => found,
+            other => panic!("GET {path} finds no route: {other:?}"),
+        };
+        let request = RouteRequest {
+            matched,
+            method: "GET".to_string(),
+            url: format!("https://app.test{path}"),
+            headers: Vec::new(),
+            caller: None,
+            body: None,
+            request_id: "request-1".to_string(),
+        };
+        let limits = RouteLimits { call: Duration::from_secs(10), stream_call: Duration::from_secs(10), wait: Duration::ZERO };
+        match tokio::time::timeout(HANG_GUARD, self.pool.route(request, limits)).await {
+            Ok(RouteResponse::Head { status, body: RouteResponseBody::Bytes(bytes), .. }) => {
+                assert_eq!(status, 200, "{path}");
+                serde_json::from_slice(&bytes).unwrap()
+            }
+            Ok(RouteResponse::Error { status, code, message, .. }) => panic!("the route {path} gave {status} {code}: {message}"),
+            Ok(_) => panic!("the route {path} gave no whole body"),
+            Err(_) => panic!("the route {path} did not answer in {HANG_GUARD:?}"),
+        }
+    }
+
     /// The rows of a query of one text column pair of a server table.
     fn pairs(&self, sql: &'static str) -> Vec<(String, String)> {
         self.db
@@ -253,6 +322,13 @@ async fn kv_by_package() {
     assert_eq!(
         server.pairs("SELECT package, value FROM _kv WHERE key = 'shared' ORDER BY package"),
         [pair("crm", "\"crm\""), pair("notes", "\"notes\"")]
+    );
+    // A key that only `notes` set is no value of `crm`, and `crm` does not list it.
+    server.run("notes", "kvset", "{}").await;
+    assert_eq!(server.run("crm", "kvget", "{}").await, serde_json::json!({ "value": null, "list": [{ "key": "shared", "value": "crm" }] }));
+    assert_eq!(
+        server.run("notes", "kvget", "{}").await,
+        serde_json::json!({ "value": "notes", "list": [{ "key": "private", "value": "notes" }, { "key": "shared", "value": "notes" }] })
     );
 }
 
@@ -352,6 +428,27 @@ async fn cron_and_log_by_package() {
         let own = spans.iter().filter(|span| span.fields.get("package").is_some_and(|of| of == package)).count();
         assert_eq!(own, 1, "the span of the scheduled run of {package} names it: {spans:?}");
     }
+
+    // A route logs in the package of its registration.
+    for package in ["notes", "crm"] {
+        server.route_json(&format!("/{package}-log")).await;
+    }
+    let logs = server.logs.captured();
+    for package in ["notes", "crm"] {
+        let lines: Vec<_> =
+            logs.events
+                .iter()
+                .filter(|event| event.target == "ferrobase::server_code" && event.message.contains(&format!("route-line-of-{package}")))
+                .chain(logs.events.iter().filter(|event| {
+                    event.target == "ferrobase::server_code" && event.message.contains(&format!("route-console-of-{package}"))
+                }))
+                .collect();
+        assert_eq!(lines.len(), 2, "a line of log and a line of console of the route of {package}: {:?}", logs.events);
+        assert!(lines.iter().all(|event| event.field("package") == Some(package)), "{package}: {lines:?}");
+        let routes = logs.spans_named("ferrobase.route");
+        let own = routes.iter().filter(|span| span.fields.get("package").is_some_and(|of| of == package)).count();
+        assert_eq!(own, 1, "the span of the route of {package}: {routes:?}");
+    }
 }
 
 /// A1. The record API reaches the collections of the package itself, of its peers and of core: `notes` has no peer, so
@@ -360,11 +457,90 @@ async fn cron_and_log_by_package() {
 async fn the_record_api_reaches_only_peers() {
     let server = stack(&format!("{PRELUDE}{}", reach_of("notes", "crm")), &format!("{PRELUDE}{}", reach_of("crm", "notes")));
     let refused = serde_json::json!({
-        "own": "worked", "read": "collection_not_a_peer", "write": "collection_not_a_peer", "update": "collection_not_a_peer"
+        "own": "worked", "read": "collection_not_a_peer", "write": "collection_not_a_peer", "update": "collection_not_a_peer",
+        "users": "worked", "ghost": "unknown_collection"
     });
     assert_eq!(server.run("notes", "reach", "{}").await, refused);
     let peer = server.run("crm", "reach", "{}").await;
     assert_eq!((peer["own"].as_str(), peer["read"].as_str(), peer["write"].as_str()), (Some("worked"), Some("worked"), Some("worked")));
+    assert_eq!((peer["users"].as_str(), peer["ghost"].as_str()), (Some("worked"), Some("unknown_collection")));
     assert_eq!(server.titles("crm/items"), ["own"], "the refused writes of notes left no row");
     assert_eq!(server.titles("notes/items"), ["other", "own"], "notes wrote its own row, and its peer wrote one");
+
+    // `ctx.admin.db` of a route has full authority over the rows, and the same reach.
+    let notes = server.route_json("/notes-admin").await;
+    assert_eq!(
+        notes,
+        serde_json::json!({ "own": "worked", "read": "collection_not_a_peer", "write": "collection_not_a_peer", "users": "worked" })
+    );
+    let crm = server.route_json("/crm-admin").await;
+    assert_eq!(crm, serde_json::json!({ "own": "worked", "read": "worked", "write": "worked", "users": "worked" }));
+    assert_eq!(server.titles("crm/items"), ["own"]);
+}
+
+/// A5. The `sql` of server code carries the package of the call: `notes` has no peer and `crm` requires it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_sql_of_server_code_carries_its_package() {
+    let server = stack(&format!("{PRELUDE}{}", reach_of("notes", "crm")), &format!("{PRELUDE}{}", reach_of("crm", "notes")));
+    assert_eq!(server.run("notes", "sqlreach", "{}").await, "sql_not_a_peer");
+    assert_eq!(server.run("crm", "sqlreach", "{}").await, "worked");
+}
+
+/// A6. The data step of a package carries its package too.
+#[test]
+fn the_sql_of_a_data_step_carries_its_package() {
+    let notes = "import { __registerMigrationStep } from 'ferrobase:server'
+__registerMigrationStep('notes/0002_a', async ({ sql }) => { await sql`SELECT id FROM crm_items` })
+__registerMigrationStep('notes/0003_b', async ({ sql }) => { await sql`SELECT id FROM notes_items` })
+";
+    let bundle = bundle_of(&[("notes", notes.to_string()), ("crm", String::new()), ("quiet", String::new())]);
+    let pool = Pool::start_with_timer(bundle, Arc::new(schema()), settings(), TestTimer::held()).unwrap();
+    let mut steps = PoolDataSteps { pool, limit: Duration::from_secs(3600) };
+    let conn = ferrobase_data::connection::open_in_memory().unwrap();
+    conn.execute_batch("CREATE TABLE notes_items (id TEXT PRIMARY KEY) STRICT; CREATE TABLE crm_items (id TEXT PRIMARY KEY) STRICT;")
+        .unwrap();
+    let error = steps.run(&conn, &name("notes"), "0002_a", Direction::Up).unwrap_err();
+    assert!(error.contains("not a peer"), "{error}");
+    steps.run(&conn, &name("notes"), "0003_b", Direction::Up).unwrap();
+}
+
+/// J1. Rust checks the pair (package, job) at the enqueue: a request that skips the check of the JS half is refused with
+/// `unknown_job` and writes no row.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rust_refuses_the_enqueue_of_a_job_the_package_does_not_define() {
+    let notes = format!(
+        "{PRELUDE}jobs.define('only-notes', async () => {{}})
+jobs.define('raw', async ({{ payload }}) => {{
+    const text = JSON.stringify({{ op: 'enqueue', name: 'jobs.enqueue', view: 'ctx', as: null, job: payload.job, payload: '{{}}', delay: 0, key: null }})
+    return JSON.parse(await __test.request(text))
+}})
+"
+    );
+    let crm = notes.replace("jobs.define('only-notes', async () => {})\n", "");
+    let server = stack(&notes, &crm);
+    let answer = server.run("crm", "raw", r#"{"job":"only-notes"}"#).await;
+    assert!(answer.to_string().contains("unknown_job"), "{answer}");
+    assert_eq!(server.pairs("SELECT package, name FROM _jobs"), Vec::<(String, String)>::new());
+    let answer = server.run("notes", "raw", r#"{"job":"only-notes"}"#).await;
+    assert!(!answer.to_string().contains("unknown_job"), "{answer}");
+}
+
+/// P1. A reload that changes the peers of the packages is refused, so the record layer of the writer and the pool keep one
+/// set of peers.
+#[test]
+fn a_swap_that_changes_the_peers_is_refused() {
+    let pool = Pool::start_with_timer(
+        bundle_of(&[("notes", String::new()), ("crm", String::new()), ("quiet", String::new())]),
+        Arc::new(schema()),
+        settings(),
+        TestTimer::held(),
+    )
+    .unwrap();
+    let mut changed = bundle_of(&[("notes", String::new()), ("crm", String::new()), ("quiet", String::new())]);
+    changed.access =
+        PackageAccess::new([(name("notes"), Peers::default()), (name("crm"), Peers::default()), (name("quiet"), Peers::default())].into());
+    let error = pool.swap(changed).unwrap_err();
+    assert!(error.to_string().contains("peers"), "{error}");
+    assert_eq!(*pool.access(), access(), "the pool keeps its set");
+    pool.swap(bundle_of(&[("notes", String::new()), ("crm", String::new()), ("quiet", String::new())])).unwrap();
 }

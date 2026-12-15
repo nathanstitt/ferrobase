@@ -189,6 +189,10 @@ pub enum PoolError {
     /// Settings that cannot work; the text names them.
     #[error("the settings of the pool cannot work: {0}")]
     Settings(String),
+    /// A swap whose packages or peers differ from the running ones: the record layer of the writer keeps the set of the
+    /// start, so one set must serve until a new start.
+    #[error("the installed packages or their peers changed: a change of the peers needs a start")]
+    PeersChanged,
 }
 
 impl PoolError {
@@ -199,6 +203,7 @@ impl PoolError {
             PoolError::Load(error) => error.code(),
             PoolError::Spawn(_) => "spawn",
             PoolError::Settings(_) => "settings",
+            PoolError::PeersChanged => "peers_changed",
         }
     }
 }
@@ -708,6 +713,9 @@ impl Pool {
         let _one_at_a_time = self.swapping.lock().unwrap_or_else(PoisonError::into_inner);
         let shared = &self.shared;
         let number = shared.current().number + 1;
+        if *shared.current().access != bundle.access {
+            return Err(PoolError::PeersChanged);
+        }
         // The load holds no lock of the queue or of the shared threads: calls go on while it runs.
         let Loaded { write, shared: shared_threads, generation } =
             load(bundle, &self.schema, &self.settings, &shared.timer, &shared.dispatch, number)?;
@@ -1189,6 +1197,12 @@ impl Pool {
     #[must_use]
     pub fn registrations(&self) -> Arc<Registrations> {
         self.shared.current().registrations.clone()
+    }
+
+    /// The installed packages and the peers of each, in the current generation.
+    #[must_use]
+    pub fn access(&self) -> Arc<PackageAccess> {
+        self.shared.current().access.clone()
     }
 
     /// The registration table and the installed packages of the current generation, as one snapshot of it: the scheduler

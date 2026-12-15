@@ -1159,19 +1159,27 @@ async fn outside_request(outside: &Outside, request: TxRequest, key: Option<JobW
         TxRequest::Enqueue(job) => {
             // Its own small write transaction, with the claim of the request (spec 8.9; plan 2, Task 2): a job of a call
             // that ended before the writer reached it is not stored.
-            let origin = outside.origin.clone();
-            let claim = AbandonOnDrop(outside.claim.clone());
-            let held = claim.0.clone();
-            #[cfg(feature = "test-support")]
-            let pool = outside.pool.clone();
-            let enqueued = blocking(move || {
+            // The JS half checks the pair (package, job) too; this check holds when a request skips it.
+            if outside.pool.registrations().job_of(&outside.package, &job.name).is_none() {
+                Err(error(
+                    "unknown_job",
+                    format!("jobs.enqueue: the package {} defines no job named {}", outside.package.as_str(), job.name),
+                ))
+            } else {
+                let origin = outside.origin.clone();
+                let claim = AbandonOnDrop(outside.claim.clone());
+                let held = claim.0.clone();
                 #[cfg(feature = "test-support")]
-                pool.note_for_tests("outside:enqueue");
-                database.enqueue_job(&origin, job, Some(held)).map(TxReply::Enqueued)
-            })
-            .await;
-            drop(claim);
-            enqueued
+                let pool = outside.pool.clone();
+                let enqueued = blocking(move || {
+                    #[cfg(feature = "test-support")]
+                    pool.note_for_tests("outside:enqueue");
+                    database.enqueue_job(&origin, job, Some(held)).map(TxReply::Enqueued)
+                })
+                .await;
+                drop(claim);
+                enqueued
+            }
         }
         TxRequest::Kv(op) => {
             // A read is on a reader connection; a write is its own small write transaction, with the claim of the request,

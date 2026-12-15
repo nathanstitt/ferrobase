@@ -422,21 +422,54 @@ fn index_shadow_write(table: &str) -> bool {
 /// The message of the refusal of an action on a table of a package that `scope` cannot address; `None` for a table of core,
 /// of the package itself, of a peer, and for an action that names no table. A trigger action is judged the same way: a
 /// trigger of a table of the package cannot write the table of a package that the package cannot address.
-pub(crate) fn not_a_peer(action: &AuthAction<'_>, scope: &SqlScope) -> Option<String> {
-    let (AuthAction::Read { table_name, .. }
-    | AuthAction::Insert { table_name }
-    | AuthAction::Update { table_name, .. }
-    | AuthAction::Delete { table_name }) = action
-    else {
-        return None;
-    };
-    let owner = scope.access.owner_of(table_name)?;
-    (!scope.access.can_address(&scope.package, Some(owner))).then(|| {
-        format!(
-            "raw SQL of the package \"{}\" cannot reach the table \"{table_name}\": it belongs to the package \"{owner}\", which is not a peer",
-            scope.package
-        )
-    })
+///
+/// One exception, for the foreign-key actions of SQLite (cascade, set-null, restrict), which it compiles into the
+/// statement as steps with no trigger name: the statement of a package that writes a row of table T may also touch the
+/// table of a dependant (a package that requires it) when that table has a foreign key to a table that the statement
+/// has written already. A step of a trigger of the app (it has a trigger name) never has this exception.
+pub(crate) struct PeerCheck {
+    scope: SqlScope,
+    /// Who is checked, for the message: `raw SQL` or `a record write`.
+    what: &'static str,
+    /// The tables (lower case) that the statement wrote so far. A check lives for one statement.
+    written: BTreeSet<String>,
+}
+
+impl PeerCheck {
+    pub(crate) fn new(scope: SqlScope, what: &'static str) -> PeerCheck {
+        PeerCheck { scope, what, written: BTreeSet::new() }
+    }
+
+    pub(crate) fn refusal(&mut self, context: &AuthContext<'_>) -> Option<String> {
+        let (table_name, writes) = match context.action {
+            AuthAction::Read { table_name, .. } => (table_name, false),
+            AuthAction::Insert { table_name } | AuthAction::Update { table_name, .. } | AuthAction::Delete { table_name } => {
+                (table_name, true)
+            }
+            _ => return None,
+        };
+        let access = &self.scope.access;
+        let allowed = match access.owner_of(table_name) {
+            None => true,
+            Some(owner) if access.can_address(&self.scope.package, Some(owner)) => true,
+            Some(owner) => {
+                context.accessor.is_none()
+                    && access.is_dependant(owner, &self.scope.package)
+                    && access.relates_to_any(table_name, &self.written)
+            }
+        };
+        if !allowed {
+            let owner = access.owner_of(table_name).map(PackageName::as_str).unwrap_or_default();
+            return Some(format!(
+                "{} of the package \"{}\" cannot reach the table \"{table_name}\": it belongs to the package \"{owner}\", which is not a peer",
+                self.what, self.scope.package
+            ));
+        }
+        if writes {
+            self.written.insert(table_name.to_ascii_lowercase());
+        }
+        None
+    }
 }
 
 /// The allow-list of the authorizer. The message of a refusal names the action and its table, column or function,
@@ -580,10 +613,11 @@ impl<'c> Fence<'c> {
     ) -> Result<Fence<'c>, RawFailure> {
         let seen = Arc::new(Mutex::new(Seen::default()));
         let sink = seen.clone();
+        let mut peers = scope.map(|scope| PeerCheck::new(scope, "raw SQL"));
         let layer = authorizer::push(Box::new(move |context: &AuthContext<'_>| {
             let mut seen = sink.lock().unwrap_or_else(PoisonError::into_inner);
             seen.actions += 1;
-            if let Some(message) = scope.as_ref().and_then(|scope| not_a_peer(&context.action, scope)) {
+            if let Some(message) = peers.as_mut().and_then(|peers| peers.refusal(context)) {
                 seen.not_a_peer.get_or_insert_with(|| message.clone());
                 return Err(message);
             }

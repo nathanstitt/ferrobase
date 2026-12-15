@@ -176,6 +176,16 @@ fn a_hook_on_a_non_peer_is_refused() {
     assert_eq!(error_code, "collection_not_a_peer");
 }
 
+/// H2b. A collection of a package that is not installed gives `unknown_collection` for a hook, as the record API does: the
+/// refusal does not tell a package that is installed and not a peer from one that is absent.
+#[test]
+fn a_hook_on_an_uninstalled_package_is_an_unknown_collection() {
+    let access = access(&[("notes", Peers::default()), ("crm", Peers::default())]);
+    let code = GUARD_OF.replace("ADDRESS", "ghost/things");
+    let (error_code, _) = refused(check(&bundle(&[("notes", ""), ("crm", &code)], access), &none()));
+    assert_eq!(error_code, "unknown_collection");
+}
+
 const SAME_NAMES: &str = "import { jobs, cron, __registerMigrationStep } from 'ferrobase:server'
 jobs.define('digest', () => 'done')
 cron.schedule('nightly', '0 3 * * *', 'digest')

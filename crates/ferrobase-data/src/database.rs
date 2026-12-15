@@ -1439,7 +1439,8 @@ impl RecordLayer {
             feed.access.zip(collection.package()).map(|(access, package)| SqlScope { package: package.clone(), access: access.clone() });
         let pushed = scope.map(|scope| {
             let sink = refused.clone();
-            authorizer::push(Box::new(move |context| match crate::raw_sql::not_a_peer(&context.action, &scope) {
+            let mut peers = crate::raw_sql::PeerCheck::new(scope, "a record write");
+            authorizer::push(Box::new(move |context| match peers.refusal(context) {
                 Some(message) => {
                     sink.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get_or_insert_with(|| message.clone());
                     Err(message)

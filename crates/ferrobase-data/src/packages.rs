@@ -3,7 +3,7 @@
 //! The rows are in the table `_packages` of the main database. The name starts with `_`, so the change capture ignores the
 //! table, raw SQL of server code cannot read or write it, and no client collection names it. The binary writes one row
 //! for each package of its base set at each start. The statements are constants with bound values.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use rusqlite::{Connection, OptionalExtension, params};
 
@@ -14,19 +14,47 @@ use crate::schema::Peers;
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PackageAccess {
     packages: BTreeMap<PackageName, Peers>,
+    /// The foreign keys of the tables: the table (lower case) and the tables that its relation fields point to.
+    relations: BTreeMap<String, BTreeSet<String>>,
 }
 
 impl PackageAccess {
     /// The set `packages`.
     #[must_use]
     pub fn new(packages: BTreeMap<PackageName, Peers>) -> PackageAccess {
-        PackageAccess { packages }
+        PackageAccess { packages, relations: BTreeMap::new() }
+    }
+
+    /// The set with the relations of `schema` (the foreign keys of the tables).
+    #[must_use]
+    pub fn with_relations_of(mut self, schema: &crate::schema::Schema) -> PackageAccess {
+        for (name, collection) in &schema.collections {
+            for field in collection.fields.values() {
+                if let crate::schema::FieldType::Relation { target, .. } = &field.field_type {
+                    let child = name.table().to_ascii_lowercase();
+                    self.relations.entry(child).or_default().insert(target.table().to_ascii_lowercase());
+                }
+            }
+        }
+        self
+    }
+
+    /// True when a table of `owner` is a table of a dependant of `writer`: `owner` requires `writer`.
+    #[must_use]
+    pub fn is_dependant(&self, owner: &PackageName, writer: &PackageName) -> bool {
+        self.packages.get(owner).is_some_and(|peers| peers.required.contains(writer))
+    }
+
+    /// True when the table `table` has a foreign key to one of the tables `written` (lower case).
+    #[must_use]
+    pub fn relates_to_any(&self, table: &str, written: &BTreeSet<String>) -> bool {
+        self.relations.get(&table.to_ascii_lowercase()).is_some_and(|targets| targets.iter().any(|target| written.contains(target)))
     }
 
     /// One package with no peers.
     #[must_use]
     pub fn single(package: PackageName) -> PackageAccess {
-        PackageAccess { packages: BTreeMap::from([(package, Peers::default())]) }
+        PackageAccess::new(BTreeMap::from([(package, Peers::default())]))
     }
 
     /// True when code of `from` may name a collection of `owner` (`None`: a core collection): core, `from` itself, a

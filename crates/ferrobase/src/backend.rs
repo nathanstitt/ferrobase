@@ -969,7 +969,7 @@ pub(crate) fn access_of(app: &App) -> anyhow::Result<ferrobase_data::PackageAcce
     for package in &app.packages {
         packages.insert(package.name.clone(), crate::schema::peers_of(package)?);
     }
-    Ok(ferrobase_data::PackageAccess::new(packages))
+    Ok(ferrobase_data::PackageAccess::new(packages).with_relations_of(&app.schema))
 }
 
 /// The bundle that a pool loads, from one build of the server code: its modules, its packages in load order, and the set

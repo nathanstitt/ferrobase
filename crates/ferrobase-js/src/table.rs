@@ -650,8 +650,18 @@ fn check_one(raw: RawRegistration, index: usize, schema: &Schema, access: &Packa
         return Err(refuse(format!("{function}: the collection is not a text"), &checked.position));
     };
     let parsed = CollectionName::parse(&address).ok();
-    // The peer check comes first: a package learns nothing about a collection that it cannot address, not even that it
-    // does not exist.
+    // A collection of a package that is not installed does not exist: the same code as the record API gives.
+    if let Some(owner) = parsed.as_ref().and_then(CollectionName::package)
+        && !access.is_installed(owner.as_str())
+    {
+        return Err(refuse_with(
+            "unknown_collection",
+            format!("{function}: the collection `{}` does not exist in the schema", shown(&address)),
+            &checked.position,
+        ));
+    }
+    // The peer check comes before the schema is asked: a package learns nothing about a collection that it cannot
+    // address, not even that it does not exist.
     if let Some(collection) = &parsed
         && !access.can_address(&raw.package, collection.package())
     {

@@ -32,20 +32,43 @@ fn name(text: &str) -> PackageName {
     PackageName::parse(text).unwrap()
 }
 
+fn crm_peers() -> Peers {
+    Peers { required: [name("notes")].into(), optional: Default::default() }
+}
+
 fn schema() -> Schema {
     let mut schema = Schema::from_compiled(&name("notes"), SCHEMA).unwrap();
-    schema.merge(Schema::from_compiled(&name("crm"), SCHEMA).unwrap()).unwrap();
+    schema.merge(Schema::from_compiled_with_peers(&name("crm"), SCHEMA, &crm_peers()).unwrap()).unwrap();
+    schema
+}
+
+/// `crm` has a collection `lines` whose field `note` points to `notes/items`, with the action `on_delete`.
+fn fk_schema(on_delete: &str) -> Schema {
+    let crm = format!(
+        r#"{{
+    "formatVersion": 6,
+    "collections": {{
+        "items": {{
+            "fields": {{ "title": {{ "type": "text", "required": false }} }},
+            "indexes": [],
+            "rules": {{ "read": {{}}, "create": {{}}, "update": {{}}, "delete": {{}} }}
+        }},
+        "lines": {{
+            "fields": {{ "note": {{ "type": "relation", "target": "notes/items", "required": false, "onDelete": "{on_delete}" }} }},
+            "indexes": [],
+            "rules": {{ "read": {{}}, "create": {{}}, "update": {{}}, "delete": {{}} }}
+        }}
+    }}
+}}"#
+    );
+    let mut schema = Schema::from_compiled(&name("notes"), SCHEMA).unwrap();
+    schema.merge(Schema::from_compiled_with_peers(&name("crm"), &crm, &crm_peers()).unwrap()).unwrap();
     schema
 }
 
 /// `notes` has no peer; `crm` requires `notes`.
-fn access() -> Arc<PackageAccess> {
-    let crm = Peers { required: [name("notes")].into(), optional: Default::default() };
-    Arc::new(PackageAccess::new([(name("notes"), Peers::default()), (name("crm"), crm)].into()))
-}
-
-fn scope(package: &str) -> SqlScope {
-    SqlScope { package: name(package), access: access() }
+fn access_of(schema: &Schema) -> Arc<PackageAccess> {
+    Arc::new(PackageAccess::new([(name("notes"), Peers::default()), (name("crm"), crm_peers())].into()).with_relations_of(schema))
 }
 
 fn origin() -> Origin {
@@ -59,23 +82,34 @@ END;";
 
 struct Fx {
     db: Arc<Database>,
+    access: Arc<PackageAccess>,
     _dir: tempfile::TempDir,
 }
 
 fn open(with_trigger: bool) -> Fx {
+    open_with(schema(), if with_trigger { LEAK } else { "" })
+}
+
+/// A database of `schema` with the SQL `extra` (triggers) after its tables.
+fn open_with(schema: Schema, extra: &str) -> Fx {
     let dir = tempfile::tempdir().unwrap();
-    let options = Options { durability: ferrobase_data::Durability::Off, packages: Some(access()), ..Options::default() };
-    let db = Database::open(&dir.path().join("data"), schema(), options).unwrap();
-    let ddl = format!("{}{}", support::ddl(&schema()), if with_trigger { LEAK } else { "" });
+    let access = access_of(&schema);
+    let options = Options { durability: ferrobase_data::Durability::Off, packages: Some(access.clone()), ..Options::default() };
+    let ddl = format!("{}{extra}", support::ddl(&schema));
+    let db = Database::open(&dir.path().join("data"), schema, options).unwrap();
     db.with_writer(move |conn| conn.execute_batch(&ddl)).unwrap().unwrap();
-    Fx { db: Arc::new(db), _dir: dir }
+    Fx { db: Arc::new(db), access, _dir: dir }
 }
 
 impl Fx {
+    fn scope(&self, package: &str) -> SqlScope {
+        SqlScope { package: name(package), access: self.access.clone() }
+    }
+
     /// The statement `text` of `package` in a transaction, which holds the writer.
     fn in_transaction(&self, package: &str, text: &str, params: Vec<SqlValue>) -> Result<(), DbError> {
         let tx = self.db.transaction(origin(), Scripted::boxed(HookTable::default(), Vec::new()).0).unwrap();
-        let answer = tx.request(TxRequest::Sql { text: text.into(), params, scope: Some(scope(package)) });
+        let answer = tx.request(TxRequest::Sql { text: text.into(), params, scope: Some(self.scope(package)) });
         match answer {
             TxReply::SqlRows(_) => Ok(()),
             TxReply::Failed(error) => Err(error),
@@ -85,7 +119,7 @@ impl Fx {
 
     /// The statement `text` of `package` outside a transaction.
     fn outside(&self, package: &str, text: &str, params: &[SqlValue]) -> Result<(), DbError> {
-        self.db.sql_unless_gone(origin(), (text, params), WriteClaim::new(), Some(scope(package))).map(|_| ())
+        self.db.sql_unless_gone(origin(), (text, params), WriteClaim::new(), Some(self.scope(package))).map(|_| ())
     }
 
     fn count(&self, table: &'static str) -> i64 {
@@ -154,8 +188,147 @@ fn a_trigger_of_a_record_write_cannot_cross() {
     let row = [("id".to_string(), Value::Text(test_id("a"))), ("title".to_string(), Value::Text("a".into()))].into();
     let insert = Op::Insert { collection: CollectionName::parse("notes/items").unwrap(), row };
     match fx.db.write_as(&Authority::Full, vec![insert]) {
-        Err(error @ WriteError::NotAPeer(_)) => assert_eq!(error.code(), "sql_not_a_peer"),
+        Err(error @ WriteError::NotAPeer(_)) => {
+            assert_eq!(error.code(), "sql_not_a_peer");
+            assert!(error.to_string().contains("record write") && !error.to_string().contains("raw SQL"), "{error}");
+        }
         other => panic!("the write must be refused with sql_not_a_peer: {other:?}"),
     }
     assert_eq!((fx.count("notes_items"), fx.count("crm_items")), (0, 0));
+    // The client write of a user takes the same path.
+    let client = Op::Insert { collection: CollectionName::parse("notes/items").unwrap(), row: item_row("a", "a") };
+    match fx.db.write(&alice(), vec![client]) {
+        Err(error @ WriteError::NotAPeer(_)) => assert_eq!(error.code(), "sql_not_a_peer"),
+        other => panic!("the client write must be refused with sql_not_a_peer: {other:?}"),
+    }
+    assert_eq!((fx.count("notes_items"), fx.count("crm_items")), (0, 0));
+}
+
+fn alice() -> ferrobase_data::User {
+    ferrobase_data::test_user(test_id("alice"), "member")
+}
+
+fn item_row(short: &str, title: &str) -> ferrobase_data::Row {
+    [("id".to_string(), Value::Text(test_id(short))), ("title".to_string(), Value::Text(title.into()))].into()
+}
+
+/// A4 twin. A trigger of `crm` that a record write of `crm/items` fires may write the table of its peer `notes`.
+#[test]
+fn a_trigger_of_a_record_write_may_reach_a_peer() {
+    let copy = "CREATE TRIGGER crm_items_copy AFTER INSERT ON crm_items BEGIN
+        INSERT INTO notes_items (id, title) VALUES ('7' || substr(NEW.id, 2), NEW.title);
+    END;";
+    let fx = open_with(schema(), copy);
+    let insert = Op::Insert { collection: CollectionName::parse("crm/items").unwrap(), row: item_row("a", "a") };
+    fx.db.write_as(&Authority::Full, vec![insert]).unwrap();
+    assert_eq!((fx.count("notes_items"), fx.count("crm_items")), (1, 1));
+    let client = Op::Insert { collection: CollectionName::parse("crm/items").unwrap(), row: item_row("b", "b") };
+    fx.db.write(&alice(), vec![client]).unwrap();
+    assert_eq!((fx.count("notes_items"), fx.count("crm_items")), (2, 2));
+}
+
+/// How a delete of the `notes/items` row `n1` is made.
+#[derive(Debug, Clone, Copy)]
+enum Path {
+    Record,
+    Client,
+    Raw,
+    RawInTransaction,
+}
+
+const FK_ACTIONS: [&str; 3] = ["cascade", "setNull", "restrict"];
+
+fn lines_of(fx: &Fx) -> (i64, i64) {
+    let rows = fx.count("crm_lines");
+    let with_note =
+        fx.db.read_for_tests(|conn| conn.query_row("SELECT count(*) FROM crm_lines WHERE note IS NOT NULL", [], |row| row.get(0))).unwrap();
+    (rows, with_note)
+}
+
+/// F1 (ruling of fix round 1). `crm` requires `notes` and has a relation to `notes/items`: the delete of a `notes/items`
+/// row works for each action of the relation, with and without a child row, by the record API, by a client write and by
+/// raw SQL of `notes`, and the action runs (cascade deletes the child, set-null clears it, restrict refuses the delete
+/// with a child and passes with none).
+#[test]
+fn a_delete_of_a_row_that_a_dependant_relates_to_works() {
+    for action in FK_ACTIONS {
+        for with_child in [false, true] {
+            for path in [Path::Record, Path::Client, Path::Raw, Path::RawInTransaction] {
+                let fx = open_with(fk_schema(action), "");
+                let note =
+                    |short: &str| Op::Insert { collection: CollectionName::parse("notes/items").unwrap(), row: item_row(short, "n") };
+                fx.db.write_as(&Authority::Full, vec![note("n1")]).unwrap();
+                if with_child {
+                    let row = [("id".to_string(), Value::Text(test_id("l1"))), ("note".to_string(), Value::Text(test_id("n1")))].into();
+                    fx.db
+                        .write_as(&Authority::Full, vec![Op::Insert { collection: CollectionName::parse("crm/lines").unwrap(), row }])
+                        .unwrap();
+                }
+                let delete = Op::Delete { collection: CollectionName::parse("notes/items").unwrap(), id: test_id("n1").into() };
+                let sql = "DELETE FROM notes_items WHERE id = ?";
+                let code = match path {
+                    Path::Record => fx.db.write_as(&Authority::Full, vec![delete]).err().map(|error| error.code().to_string()),
+                    Path::Client => fx.db.write(&alice(), vec![delete]).err().map(|error| error.code().to_string()),
+                    Path::Raw => fx.outside("notes", sql, &[id("n1")]).err().map(|error| error.code.to_string()),
+                    Path::RawInTransaction => fx.in_transaction("notes", sql, vec![id("n1")]).err().map(|error| error.code.to_string()),
+                };
+                let context = format!("{action}, child {with_child}, {path:?}");
+                if action == "restrict" && with_child {
+                    let code = code.unwrap_or_else(|| panic!("a restrict with a child must refuse the delete: {context}"));
+                    assert_ne!(code, "sql_not_a_peer", "{context}");
+                    continue;
+                }
+                assert_eq!(code, None, "{context}");
+                if matches!(path, Path::RawInTransaction) {
+                    continue;
+                }
+                assert_eq!(fx.count("notes_items"), 0, "{context}");
+                let expected = match (action, with_child) {
+                    ("cascade", _) | (_, false) => (0, 0),
+                    _ => (1, 0),
+                };
+                assert_eq!(lines_of(&fx), expected, "{context}");
+            }
+        }
+    }
+}
+
+/// F2. The foreign-key rule is narrow: a direct write or read of the table of the dependant is refused, and so is the
+/// write of a trigger of `notes` to it, also when the table has a foreign key to the table that the statement writes.
+#[test]
+fn a_direct_write_to_a_dependant_is_refused() {
+    let trigger = "CREATE TRIGGER notes_items_cut AFTER DELETE ON notes_items BEGIN
+        DELETE FROM crm_lines WHERE note = OLD.id;
+    END;";
+    let fx = open_with(fk_schema("cascade"), "");
+    for text in [
+        "DELETE FROM crm_lines",
+        "UPDATE crm_lines SET note = NULL",
+        "INSERT INTO crm_lines (id, note) VALUES (?, NULL)",
+        "SELECT * FROM crm_lines",
+        "INSERT INTO crm_items (id, title) VALUES (?, 'x')",
+    ] {
+        let params: Vec<SqlValue> = if text.contains('?') { vec![id("a")] } else { Vec::new() };
+        assert_eq!(code_of(fx.outside("notes", text, &params)), "sql_not_a_peer", "outside: {text}");
+        assert_eq!(code_of(fx.in_transaction("notes", text, params)), "sql_not_a_peer", "in a transaction: {text}");
+    }
+    // A dependant is no peer of its own peer: `crm` cannot write `notes` rows through this rule, and it keeps its own.
+    assert_eq!(code_of(fx.outside("crm", "DELETE FROM crm_lines", &[])), "ok");
+
+    let fx = open_with(fk_schema("restrict"), trigger);
+    let note = Op::Insert { collection: CollectionName::parse("notes/items").unwrap(), row: item_row("n1", "n") };
+    fx.db.write_as(&Authority::Full, vec![note]).unwrap();
+    assert_eq!(code_of(fx.outside("notes", "DELETE FROM notes_items WHERE id = ?", &[id("n1")])), "sql_not_a_peer");
+    let delete = Op::Delete { collection: CollectionName::parse("notes/items").unwrap(), id: test_id("n1").into() };
+    match fx.db.write_as(&Authority::Full, vec![delete]) {
+        Err(error @ WriteError::NotAPeer(_)) => assert_eq!(error.code(), "sql_not_a_peer"),
+        other => panic!("a trigger of notes must not write crm_lines: {other:?}"),
+    }
+    assert_eq!(fx.count("notes_items"), 1);
+}
+
+/// S1. Item 8 of the fix round: the SQLite table words are not package names.
+#[test]
+fn sqlite_is_not_a_package_name() {
+    assert!(PackageName::parse("sqlite").is_err());
 }

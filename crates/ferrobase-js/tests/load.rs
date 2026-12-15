@@ -353,8 +353,8 @@ fn a_registration_for_a_collection_that_does_not_exist_names_it_and_its_line() {
     assert!(position.starts_with("server/notes.js:3:"), "{position}");
     let error = check("import { hooks } from 'ferrobase:server'\nhooks.beforeCommit('mail/messages', () => {})\n").unwrap_err();
     assert!(error.to_string().contains("mail/messages") && error.to_string().contains("server/notes.js:2:"), "{error}");
-    // A collection of a package that is not a peer is refused before the schema is asked (plan 4a-2, ruling 11).
-    assert_eq!(error.code(), "collection_not_a_peer");
+    // A collection of a package that is not installed does not exist: the code of the record API (plan 4a-2, fix round 1).
+    assert_eq!(error.code(), "unknown_collection");
     // A missing collection of the package itself is a plain registration error.
     let error = check("import { hooks } from 'ferrobase:server'\nhooks.beforeCommit('notes/drafts', () => {})\n").unwrap_err();
     assert_eq!(error.code(), "registration");
